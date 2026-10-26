@@ -127,13 +127,16 @@ fn build(root: &Path, invocation: &Path, arch: Arch, fail: bool) -> Result<PathB
             .arg(root)
             .arg(invocation.join("source-manifest.json")),
     )?;
-    fs::copy(
-        output
-            .join("cargo")
-            .join(arch.triple())
-            .join("release/aluminos-kernel"),
-        fat.join("kernel"),
+    let kernel = output
+        .join("cargo")
+        .join(arch.triple())
+        .join("release/aluminos-kernel");
+    checked(
+        Command::new("python3")
+            .arg(root.join("scripts/test-kernel-layout.py"))
+            .arg(&kernel),
     )?;
+    fs::copy(&kernel, fat.join("kernel"))?;
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
     fs::write(
         fat.join("limine.conf"),
@@ -268,6 +271,12 @@ fn boot(
         )
         .into());
     }
+    checked(
+        Command::new("python3")
+            .arg(root.join("scripts/test-boot-state.py"))
+            .arg(arch.name())
+            .arg(logs.join("serial.log")),
+    )?;
     println!(
         "{} {expected:?}: verified serial and board exit; {}",
         arch.name(),
@@ -368,6 +377,8 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-acpi",
                 "-p",
                 "aluminos-serial",
+                "-p",
+                "aluminos-memory",
             ])
             .current_dir(root),
     )?;

@@ -1,4 +1,5 @@
 //! x86-64 bootstrap. Architectural port access stays here.
+pub mod boot_state;
 use core::arch::{asm, global_asm};
 global_asm!(
     r#"

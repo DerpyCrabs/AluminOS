@@ -38,6 +38,7 @@ static mut ACPI_REGIONS: [aluminos_acpi::AcpiMemoryRegion; 128] =
 
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
+    let captured = arch::boot_state::capture();
     if !BASE.is_supported() {
         arch::halt();
     }
@@ -96,6 +97,15 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         )
     }
     .expect("unsupported serial console");
+    captured.report(&mut console).expect("boot diagnostics failed");
+    writeln!(console, "AluminOS: boot placement image-physical={:#018x} image-virtual={:#018x} hhdm={:#018x}",
+        image.physical_base, image.virtual_base, hhdm).expect("serial failed");
+    // These are only the bounded, overflow-checked firmware intervals above,
+    // not a complete mapping manifest or proof of full live-stack coverage.
+    for region in regions {
+        writeln!(console, "AluminOS: firmware-range start={:#018x} length={:#x}",
+            region.start, region.length).expect("serial failed");
+    }
     writeln!(
         console,
         "AluminOS: Limine revision 6; uACPI MADT={} MCFG={} FADT={}",

@@ -1,0 +1,498 @@
+//! Bounded inactive four-level, 512-slot, 4 KiB tables. No activation API.
+//!
+//! These public safe traits describe numeric storage and semantics, not physical
+//! ownership. Arbitrary implementations may lie, share interior mutable backing,
+//! or change their answers. Even successful verification is NOT authority for
+//! hardware activation. Architecture code must separately enforce trusted stable
+//! physical identity, exclusive permanent ownership, control state and safe access
+//! to hardware-updated entries. Neither wrapper lends its store or encoder out.
+use crate::{Manifest, MemoryKind, PAGE_SIZE, Permissions, PhysAddr, VirtAddr};
+
+pub const LEVELS: usize = 4;
+pub const SLOTS: usize = 512;
+
+/// Numeric store index, never an ownership capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableId(pub usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableError {
+    Capacity,
+    Storage,
+    Geometry,
+    Descriptor,
+    Allocation,
+    ReusedTable,
+    UnreachableTable,
+    Mismatch,
+}
+
+/// All pages have 512 entries. Methods must return errors for invalid indices.
+/// Physical addresses must be stable, unique, aligned identities of whole pages.
+/// This is a safe semantic contract, not a trusted hardware access contract.
+pub trait TableStore {
+    fn capacity(&self) -> usize;
+    fn physical_address(&self, table: TableId) -> Result<PhysAddr, TableError>;
+    fn read(&self, table: TableId, slot: usize) -> Result<u64, TableError>;
+    fn write(&mut self, table: TableId, slot: usize, raw: u64) -> Result<(), TableError>;
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub root: usize,
+    pub indices: [usize; LEVELS],
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafAccess {
+    pub readable: bool,
+    pub writable: bool,
+    pub executable: bool,
+    pub user: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decoded<C> {
+    Invalid,
+    Table {
+        address: PhysAddr,
+        context: C,
+    },
+    Leaf {
+        address: PhysAddr,
+        access: LeafAccess,
+        kind: MemoryKind,
+    },
+}
+
+/// Backend geometry and strict descriptor interpretation. Levels are 0..=3,
+/// root first. Only levels 0..=2 may contain tables; only level 3 may contain
+/// leaves. Reject reserved bits, unsupported attributes and huge/block leaves.
+/// `Context` propagates ALL effective ancestor restrictions/attributes; returned
+/// leaf access and kind must describe the effective mapping, not just leaf bits.
+/// Geometry must round-trip locations and reject noncanonical/unsupported VAs.
+/// Physical validation covers the entire aligned 4 KiB page, including PA width.
+/// `invalid()` must decode to Invalid; encoding never silently truncates inputs.
+/// Root count is exactly one or two and all answers must remain stable.
+pub trait TableEncoder {
+    type Context: Copy;
+    fn root_count(&self) -> usize;
+    fn root_context(&self, root: usize) -> Self::Context;
+    fn locate(&self, address: VirtAddr) -> Result<Location, TableError>;
+    /// `offset` is the 48-bit byte offset reconstructed from four indices.
+    fn virtual_address(&self, root: usize, offset: u64) -> Result<VirtAddr, TableError>;
+    fn validate_physical(&self, address: PhysAddr) -> Result<(), TableError>;
+    fn invalid(&self) -> u64;
+    fn encode_table(&self, level: usize, address: PhysAddr) -> Result<u64, TableError>;
+    fn encode_leaf(
+        &self,
+        address: PhysAddr,
+        permissions: Permissions,
+        kind: MemoryKind,
+    ) -> Result<u64, TableError>;
+    fn decode(
+        &self,
+        level: usize,
+        raw: u64,
+        context: Self::Context,
+    ) -> Result<Decoded<Self::Context>, TableError>;
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InspectionReport {
+    /// Includes roots. Every allocated table must be reachable exactly once.
+    pub table_pages: usize,
+    pub leaf_pages: u64,
+    pub root_pages: usize,
+}
+
+/// Consumed by verification; no mutable or borrowed storage escape hatch.
+/// Dropping on failure discards the generic build, not external aliases that an
+/// arbitrary safe store implementation may have created.
+pub struct InactiveTables<S, E, const P: usize, const N: usize> {
+    store: S,
+    encoder: E,
+    manifest: Manifest<N>,
+    roots: [TableId; 2],
+    root_count: usize,
+    allocated: usize,
+}
+/// A semantic inspection result, NOT a hardware activation capability.
+/// No store, encoder, mutation, or activation API is exposed.
+pub struct VerifiedTables<S, E, const P: usize, const N: usize> {
+    tables: InactiveTables<S, E, P, N>,
+    report: InspectionReport,
+}
+impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> InactiveTables<S, E, P, N> {
+    pub fn verify(self) -> Result<VerifiedTables<S, E, P, N>, TableError> {
+        let report = inspect::<S, E, P, N>(
+            &self.store,
+            &self.encoder,
+            &self.roots[..self.root_count],
+            self.allocated,
+            &self.manifest,
+        )?;
+        Ok(VerifiedTables {
+            tables: self,
+            report,
+        })
+    }
+}
+impl<S, E, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
+    pub fn report(&self) -> InspectionReport {
+        self.report
+    }
+    pub fn roots(&self) -> &[TableId] {
+        &self.tables.roots[..self.tables.root_count]
+    }
+}
+fn root_count<E: TableEncoder>(encoder: &E) -> Result<usize, TableError> {
+    match encoder.root_count() {
+        n @ 1..=2 => Ok(n),
+        _ => Err(TableError::Geometry),
+    }
+}
+fn location<E: TableEncoder>(
+    encoder: &E,
+    va: VirtAddr,
+    roots: usize,
+) -> Result<Location, TableError> {
+    let loc = encoder.locate(va)?;
+    if va.get() % PAGE_SIZE != 0 || loc.root >= roots || loc.indices.iter().any(|i| *i >= SLOTS) {
+        return Err(TableError::Geometry);
+    }
+    let offset = loc.indices.iter().fold(0u64, |v, i| (v << 9) | *i as u64) << 12;
+    if encoder.virtual_address(loc.root, offset)? != va {
+        return Err(TableError::Geometry);
+    }
+    Ok(loc)
+}
+fn intentions<E: TableEncoder, const P: usize, const N: usize>(
+    encoder: &E,
+    manifest: &Manifest<N>,
+    roots: usize,
+) -> Result<u64, TableError> {
+    // Refuse enormous ranges before any page-by-page work, even with a lying
+    // backend. A tree with P pages cannot contain more than P*512 leaves.
+    let limit = u64::try_from(P)
+        .ok()
+        .and_then(|n| n.checked_mul(SLOTS as u64))
+        .ok_or(TableError::Capacity)?;
+    let mut count = 0u64;
+    for m in manifest.iter() {
+        count = count
+            .checked_add(m.virtual_range().page_count())
+            .ok_or(TableError::Capacity)?;
+    }
+    if count > limit {
+        return Err(TableError::Capacity);
+    }
+    for m in manifest.iter() {
+        for page in 0..m.virtual_range().page_count() {
+            location(
+                encoder,
+                m.virtual_range().page(page).ok_or(TableError::Geometry)?,
+                roots,
+            )?;
+            encoder
+                .validate_physical(m.physical_range().page(page).ok_or(TableError::Geometry)?)?;
+        }
+    }
+    Ok(count)
+}
+fn physical<S: TableStore, E: TableEncoder>(
+    store: &S,
+    encoder: &E,
+    id: TableId,
+) -> Result<PhysAddr, TableError> {
+    let pa = store.physical_address(id)?;
+    if pa.get() % PAGE_SIZE != 0 || pa.get().checked_add(PAGE_SIZE - 1).is_none() {
+        return Err(TableError::Allocation);
+    }
+    encoder.validate_physical(pa)?;
+    Ok(pa)
+}
+// Exact topology and all required physical identities are checked before writes.
+fn preflight<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
+    store: &S,
+    encoder: &E,
+    manifest: &Manifest<N>,
+    roots: usize,
+) -> Result<([Option<PhysAddr>; P], usize), TableError> {
+    let mut keys = [None; P];
+    let mut count = 0;
+    let mut add = |key| -> Result<(), TableError> {
+        if keys[..count].contains(&Some(key)) {
+            return Ok(());
+        }
+        if count >= P || count >= store.capacity() {
+            return Err(TableError::Capacity);
+        }
+        keys[count] = Some(key);
+        count += 1;
+        Ok(())
+    };
+    for root in 0..roots {
+        add((root, 0usize, 0usize))?;
+    }
+    for m in manifest.iter() {
+        for page in 0..m.virtual_range().page_count() {
+            let loc = location(
+                encoder,
+                m.virtual_range().page(page).ok_or(TableError::Geometry)?,
+                roots,
+            )?;
+            let mut prefix = 0;
+            for depth in 1..LEVELS {
+                prefix = prefix * SLOTS + loc.indices[depth - 1];
+                add((loc.root, depth, prefix))?;
+            }
+        }
+    }
+    let mut addresses = [None; P];
+    for id in 0..count {
+        let pa = physical(store, encoder, TableId(id))?;
+        if addresses[..id].contains(&Some(pa)) {
+            return Err(TableError::Allocation);
+        }
+        addresses[id] = Some(pa);
+    }
+    Ok((addresses, count))
+}
+fn allocate<S: TableStore, E: TableEncoder, const P: usize>(
+    store: &mut S,
+    encoder: &E,
+    allocated: &mut usize,
+    addresses: &[Option<PhysAddr>; P],
+) -> Result<TableId, TableError> {
+    if *allocated >= P || addresses[*allocated].is_none() {
+        return Err(TableError::Capacity);
+    }
+    let id = TableId(*allocated);
+    for slot in 0..SLOTS {
+        store.write(id, slot, encoder.invalid())?;
+    }
+    *allocated += 1;
+    Ok(id)
+}
+fn resolve<const P: usize>(
+    addresses: &[Option<PhysAddr>; P],
+    allocated: usize,
+    pa: PhysAddr,
+) -> Result<TableId, TableError> {
+    addresses[..allocated]
+        .iter()
+        .position(|a| *a == Some(pa))
+        .map(TableId)
+        .ok_or(TableError::Allocation)
+}
+
+/// Consumes store, encoder and validated manifest. Any failure drops all build
+/// state; no partial table handle is returned. P bounds metadata and traversal.
+pub fn build<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
+    mut store: S,
+    encoder: E,
+    manifest: Manifest<N>,
+) -> Result<InactiveTables<S, E, P, N>, TableError> {
+    let root_count = root_count(&encoder)?;
+    intentions::<E, P, N>(&encoder, &manifest, root_count)?;
+    let mut allocated = 0;
+    let (addresses, needed) = preflight::<S, E, P, N>(&store, &encoder, &manifest, root_count)?;
+    let mut roots = [TableId(0); 2];
+    for root in &mut roots[..root_count] {
+        *root = allocate(&mut store, &encoder, &mut allocated, &addresses)?;
+    }
+    for m in manifest.iter() {
+        for page in 0..m.virtual_range().page_count() {
+            let loc = location(
+                &encoder,
+                m.virtual_range().page(page).ok_or(TableError::Geometry)?,
+                root_count,
+            )?;
+            let mut table = roots[loc.root];
+            let mut context = encoder.root_context(loc.root);
+            for level in 0..LEVELS {
+                let slot = loc.indices[level];
+                let decoded = encoder.decode(level, store.read(table, slot)?, context)?;
+                if level == LEVELS - 1 {
+                    if !matches!(decoded, Decoded::Invalid) {
+                        return Err(TableError::Descriptor);
+                    }
+                    let pa = m.physical_range().page(page).ok_or(TableError::Geometry)?;
+                    store.write(
+                        table,
+                        slot,
+                        encoder.encode_leaf(pa, m.permissions(), m.kind())?,
+                    )?;
+                } else {
+                    let (child, next) = match decoded {
+                        Decoded::Invalid => {
+                            let child = allocate(&mut store, &encoder, &mut allocated, &addresses)?;
+                            let pa = addresses[child.0].ok_or(TableError::Allocation)?;
+                            let raw = encoder.encode_table(level, pa)?;
+                            store.write(table, slot, raw)?;
+                            match encoder.decode(level, raw, context)? {
+                                Decoded::Table { address, context } if address == pa => {
+                                    (child, context)
+                                }
+                                _ => return Err(TableError::Descriptor),
+                            }
+                        }
+                        Decoded::Table { address, context } => {
+                            (resolve(&addresses, allocated, address)?, context)
+                        }
+                        _ => return Err(TableError::Descriptor),
+                    };
+                    table = child;
+                    context = next;
+                }
+            }
+        }
+    }
+    if allocated != needed {
+        return Err(TableError::Allocation);
+    }
+    Ok(InactiveTables {
+        store,
+        encoder,
+        manifest,
+        roots,
+        root_count,
+        allocated,
+    })
+}
+
+/// Independent whole-tree inspection. `allocated` names the exact contiguous
+/// prefix of store pages, including roots. No builder bookkeeping is trusted.
+/// Checks every slot of each reachable page; rejects cycles, shared children,
+/// unreachable allocations, illegal levels, extra leaves and missing mappings.
+/// Reads children only after resolving their PA against allocated identities.
+/// Work is bounded by P*512 slots, P^2 identity/reachability lookup, and bounded
+/// manifest comparisons; recursion depth is exactly at most four.
+pub fn inspect<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
+    store: &S,
+    encoder: &E,
+    roots: &[TableId],
+    allocated: usize,
+    manifest: &Manifest<N>,
+) -> Result<InspectionReport, TableError> {
+    let root_count = root_count(encoder)?;
+    if roots.len() != root_count {
+        return Err(TableError::Geometry);
+    }
+    if allocated > P || allocated > store.capacity() || allocated < roots.len() {
+        return Err(TableError::Allocation);
+    }
+    let expected = intentions::<E, P, N>(encoder, manifest, root_count)?;
+    let mut addresses = [None; P];
+    for id in 0..allocated {
+        let pa = physical(store, encoder, TableId(id))?;
+        if addresses[..id].contains(&Some(pa)) {
+            return Err(TableError::Allocation);
+        }
+        addresses[id] = Some(pa);
+    }
+    let mut walker = Walker {
+        store,
+        encoder,
+        manifest,
+        addresses,
+        allocated,
+        seen: [false; P],
+        report: InspectionReport {
+            table_pages: 0,
+            leaf_pages: 0,
+            root_pages: root_count,
+        },
+    };
+    for (root, id) in roots.iter().enumerate() {
+        walker.walk(*id, 0, root, 0, encoder.root_context(root))?;
+    }
+    if walker.report.table_pages != allocated {
+        return Err(TableError::UnreachableTable);
+    }
+    if walker.report.leaf_pages != expected {
+        return Err(TableError::Mismatch);
+    }
+    Ok(walker.report)
+}
+struct Walker<'a, S, E: TableEncoder, const P: usize, const N: usize> {
+    store: &'a S,
+    encoder: &'a E,
+    manifest: &'a Manifest<N>,
+    addresses: [Option<PhysAddr>; P],
+    allocated: usize,
+    seen: [bool; P],
+    report: InspectionReport,
+}
+impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> Walker<'_, S, E, P, N> {
+    fn walk(
+        &mut self,
+        id: TableId,
+        level: usize,
+        root: usize,
+        prefix: u64,
+        context: E::Context,
+    ) -> Result<(), TableError> {
+        if id.0 >= self.allocated {
+            return Err(TableError::Allocation);
+        }
+        if self.seen[id.0] {
+            return Err(TableError::ReusedTable);
+        }
+        self.seen[id.0] = true;
+        self.report.table_pages += 1;
+        let leaves_before = self.report.leaf_pages;
+        for slot in 0..SLOTS {
+            let offset = prefix | ((slot as u64) << (12 + 9 * (3 - level)));
+            match self
+                .encoder
+                .decode(level, self.store.read(id, slot)?, context)?
+            {
+                Decoded::Invalid => (),
+                Decoded::Table { address, context } => {
+                    if level == 3 {
+                        return Err(TableError::Descriptor);
+                    }
+                    let child = resolve(&self.addresses, self.allocated, address)?;
+                    self.walk(child, level + 1, root, offset, context)?;
+                }
+                Decoded::Leaf {
+                    address,
+                    access,
+                    kind,
+                } => {
+                    if level != 3 {
+                        return Err(TableError::Descriptor);
+                    }
+                    self.encoder.validate_physical(address)?;
+                    if address.get() % PAGE_SIZE != 0 {
+                        return Err(TableError::Descriptor);
+                    }
+                    let va = self.encoder.virtual_address(root, offset)?;
+                    let loc = location(self.encoder, va, self.report.root_pages)?;
+                    let actual_offset =
+                        loc.indices.iter().fold(0u64, |v, i| (v << 9) | *i as u64) << 12;
+                    if loc.root != root || actual_offset != offset {
+                        return Err(TableError::Geometry);
+                    }
+                    let m = self
+                        .manifest
+                        .iter()
+                        .find(|m| m.virtual_range().contains(va))
+                        .ok_or(TableError::Mismatch)?;
+                    let page = (va.get() - m.virtual_range().start().get()) / PAGE_SIZE;
+                    if m.physical_range().page(page) != Some(address)
+                        || m.kind() != kind
+                        || !access.readable
+                        || access.user
+                        || access.writable != m.permissions().writable()
+                        || access.executable != m.permissions().executable()
+                    {
+                        return Err(TableError::Mismatch);
+                    }
+                    self.report.leaf_pages += 1;
+                }
+            }
+        }
+        if level != 0 && self.report.leaf_pages == leaves_before {
+            return Err(TableError::Mismatch);
+        }
+        Ok(())
+    }
+}

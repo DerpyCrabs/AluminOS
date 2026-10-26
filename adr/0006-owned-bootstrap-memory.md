@@ -37,9 +37,56 @@ to fit the arena. Reclamation and runtime mapping changes are later work.
 
 Acceptance requires host tests for address/permission/alias/capacity boundaries
 using both production encoders, plus guest walks from actual CR3 or both TTBRs.
-Every reachable entry must belong to the owned arena and match the manifest;
+Every reachable table page must be allocated owned arena storage, and every
+leaf must match the manifest;
 no block/huge leaves, inherited roots or extra mappings may remain. Then exercise
 stack, ACPI and serial after takeover on ARM/KVM and x86/TCG, including negative
 arena/table cases. Linker alignment or checking one device leaf is insufficient.
 BOOT-4K and BOOT-STATIC remain in the ledger until their respective fixes and
 both-target evidence exist. This design does not resolve BOOT-ABORT or BOOT-UNSAFE.
+
+## Finite boundary-remediation scope
+
+Following the [design review](../audits/2026-10-26-memory-design.md), this tranche
+repairs the M0 bootstrap boundary only: address types, manifest, bounded builder,
+both encoders, replacement of existing mappings, permanent firmware/table owners,
+exclusive UART claims and their tests. No allocator, additional driver, SMP,
+runtime mapping consumer or component runtime enters this tranche. The stage
+stays M0 and all four M1 expiry gates remain unchanged. Historical M0 acceptance
+at `335b9d5` does not accept subsequent work. Before broader M1 implementation,
+advance the stage; remaining expired hacks must keep the aggregate gate red.
+
+The returning takeover retains the entire validated bootloader RAM reservations,
+including the live stack and response pointer graph at their original virtual
+addresses. It does not infer stack bounds from a sampled SP. Retain all uACPI
+backing pages, metadata and region storage permanently at their original HHDM
+addresses; references must remain bound to that one-shot permanent owner.
+Unused modules and framebuffer mappings are omitted. Kernel section boundaries
+include padding; classified ranges must cover whole pages without rounding into
+holes. Split retained image aliases to preserve read-only data and physical W^X.
+
+The generic builder owns four-level 512-entry topology, bounded indexed storage,
+manifest validation and semantic whole-tree inspection. Backends own descriptor
+bits, canonical regions, physical-width checks and validated control state.
+Generic verified tables alone do not authorize hardware activation: the trusted
+architecture layer must prove storage physical identity and permanent ownership.
+No safe constructor accepting arbitrary slices plus a physical base may activate
+hardware. Hardware-updated table entries require explicit trusted access rather
+than ordinary immutable Rust references.
+
+The initial x86 contract rejects LA57, PCIDE and PGE; requires long mode/PAE,
+NX/PAT, NXE and WP; preserves validated PAT/MTRR meanings. ARM accepts only the
+reviewed EL1, 4 KiB, two 48-bit halves and supported PA width/TCR/SCTLR/MAIR state.
+Activation acceptance requires an instruction-level review of the lower-half
+trampoline, private transition resources and fault vectors, publication barriers,
+both root break-before-make sequences, global invalidation and return path.
+These contracts remain implementation conditions, not claims of tested support.
+
+The finite register experiment captures inherited state before the existing
+console mapper modifies it, then reports through that console. Its new trusted
+read-only boundary is one ARM register-read asm block and three x86 unsafe
+sites (control-register reads, CPUID intrinsic, feature-gated known-MSR reads).
+These exact ceilings are pending independent implementation review; they do not
+extend a shortcut or establish a supported activation state. Truncated MTRR
+reports must never be used as proof of a complete effective-cache map. The SP
+sample is explicitly not a stack extent or the original entry SP.

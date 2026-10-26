@@ -16,6 +16,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aluminos-memory"
+version = "0.1.0"
+
+[[package]]
 name = "aluminos-serial"
 version = "0.1.0"
 

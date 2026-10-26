@@ -1,24 +1,40 @@
-# AArch64 bootstrap contract
+# Owned EL1 stage-1 descriptor subset
 
-- Arm Architecture Reference Manual DDI0487, VMSAv8-64 translation table format,
-  MAIR_EL1, TCR_EL1, TTBR0_EL1, TLBI and DSB/DMB ordering.
-  https://developer.arm.com/documentation/ddi0487/latest/
-- PSCI DEN0022, SYSTEM_OFF (32-bit function ID 0x84000008) and SMCCC calling
-  convention. Conduit is selected exclusively from ACPI FADT ARM_BOOT_ARCH.
-  https://developer.arm.com/documentation/den0022/latest/
-- Limine protocol base revision 6: 4KiB translation granules, kernel image
-  physical contiguity, reserved MAIR entries 2+, CPU state at entry.
-  https://github.com/Limine-Bootloader/limine-protocol/blob/3a0526b700e356f0eac1b71a77697b3fd1c707a3/PROTOCOL.md
+`paging::Format::new(Snapshot)` validates supplied numbers only. It does not
+establish EL1, non-secure execution, virtualization state, CPU features or live
+register values. Its private fields freeze geometry and selected attributes.
+It cannot authorize activation. Levels 0..2 contain tables; level 3 contains
+4 KiB pages. Only raw zero represents an absent entry in this owned format.
 
-The early UART receives one 4KiB Device-nGnRnE page at a software-owned virtual
-window, with PXN/UXN. The physical address is exclusively from validated SPCR.
-Four statically retained translation pages replace TTBR0; TTBR1 and its existing
-Limine mappings remain unchanged. There are no APs or concurrent map users.
-This is a bootstrap mapping, not the eventual memory-attributes interface.
+The baseline is two complete 48-bit VA regions (upper 16 bits all zero or all
+one), with 32/36/40/42/44/48-bit PA. TCR must equal `0xb5103510 | IPS<<32`:
+48-bit halves, 4 KiB, WBWA inner-shareable walks; other bits zero. This excludes
+TBI, HA/HD, HPD, LPA2 and descriptor extensions. SCTLR.M must be set; WXN and
+both endian controls must be clear. Other SCTLR fields are not certified.
 
-No speculative UART accesses are permitted: reads use volatile access followed
-by DMB OSHLD; writes use DMB OSHST, volatile access, DSB OSHST. Table publication
-uses DSB ISHST, register updates, ISB, TLBI VMALLE1, DSB ISH, ISB. The initial
-entry checks EL1 before accessing EL1 state, then enables FP/SIMD for the Rust ABI.
-EL2/VHE is unsupported here and fails by halting; the reference board disables
-virtualization extensions. No claim is made about general ARM hardware yet.
+Pages use AF=1, SH=3, UXN=1, supervisor AP and PXN from requested permissions.
+The decoder permits AP user bits for semantic inspection, applies APTable
+restrictions to writable/user access and PXNTable to privileged execution.
+UXNTable cannot further restrict the already mandatory UXN=1. NS/NSTable,
+DBM, contiguous hints, nG, software bits and unowned bits fail closed, as do
+all blocks. Hardware AF/dirty changes are disabled: AF must stay set and no
+other descriptor mutations are tolerated as hardware updates.
+
+Primary references:
+
+- [Arm Address Translation guide 100940_0101, §§4.2–4.5](https://documentation-service.arm.com/static/5efa1d23dbdee951c1ccdec5):
+  four-level format, AP/SH/AF and PXN/UXN fields, hierarchical restrictions.
+- [Arm Cortex-A55 TRM 100442_0200, §B2.97](https://documentation-service.arm.com/static/5e7e09f6a3736a0d2e862d2f):
+  TCR field layout and HA/HD controls. The implementation targets the baseline
+  format, not an assertion that the current CPU is an A55.
+- [Arm architecture manual DDI0406C.c, §B3.7, table B3-7](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e):
+  long-descriptor APTable encoding: bit 61 forbids unprivileged access, bit 62
+  forbids writes. The same hierarchical restriction is used in this baseline.
+- [Arm DDI0600A.c, §G1.3.12](https://documentation-service.arm.com/static/5fad544dca04df4095c1c90c):
+  MAIR_EL1 slot encodings shared with VMSAv8-64. Selected Normal slot must be
+  `ff` (inner/outer WB non-transient read/write allocate); Device must be `00`
+  (nGnRnE). No register rewrite or guessed boot slot is performed.
+
+The trusted activation layer still owes complete CPU/control-state validation,
+including extensions outside these snapshots, storage identity, barriers,
+both-root transition and invalidation. No framebuffer consumer is supported.

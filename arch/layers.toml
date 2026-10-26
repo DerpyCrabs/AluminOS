@@ -24,3 +24,7 @@ provenance = "firmware/acpi/vendor/README.md"
 upstream = "https://github.com/uACPI/uACPI"
 revision = "c0edecef62bcac6ce3f783540099190bafadadda"
 license = "firmware/acpi/vendor/uacpi/LICENSE"
+
+[[layer]]
+path = "kernel/memory"
+allow = []

@@ -1,4 +1,5 @@
 //! AArch64 bootstrap. Architectural registers never escape this module.
+pub mod boot_state;
 use core::arch::{asm, global_asm};
 
 global_asm!(
