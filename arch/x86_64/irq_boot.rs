@@ -105,6 +105,8 @@ pub struct Evidence {
 
 #[cfg(not(test))]
 pub use hardware::smoke;
+#[cfg(not(test))]
+pub(crate) use hardware::{Prepared, prepare};
 
 #[derive(Debug)]
 pub struct Selection {
@@ -113,6 +115,33 @@ pub struct Selection {
     pub gsi_base: u32,
     pub pcat: bool,
 }
+
+impl Selection {
+    /// Numeric exclusions, not mapping or port-access authority.
+    pub fn reserved_mmio(&self) -> [Range; 2] {
+        [self.local, self.io]
+    }
+    pub fn reserved_ports(&self) -> &'static [Range] {
+        // PCAT_COMPAT grants the bootstrap owner legacy PIC masking. Reserve
+        // both command/data pairs: another owner must not reprogram these PICs.
+        // No CF8/CFC configuration mechanism is claimed by this preparation.
+        if self.pcat {
+            &[
+                Range {
+                    start: 0x20,
+                    len: 2,
+                },
+                Range {
+                    start: 0xa0,
+                    len: 2,
+                },
+            ]
+        } else {
+            &[]
+        }
+    }
+}
+
 pub fn select<'a>(
     local: u32,
     flags: u32,
@@ -188,7 +217,7 @@ mod hardware {
     // Private permanent reservation: constructed only after complete classification
     // and the irreversible one-shot claim. Active retains page tables, and the
     // caller retains Active/image/firmware resources for the remaining boot lifetime.
-    struct Claim {
+    pub(crate) struct Claim {
         _range: Range,
     }
     fn validate(
@@ -360,6 +389,15 @@ mod hardware {
     }
 
     type Clock = super::super::time::DeadlineTimer;
+    /// Retains the exact controller/clock initialized and tested below. No second
+    /// initialization path or safe constructor can mint this persistent ownership.
+    pub(crate) struct Prepared {
+        pub(crate) controller: interrupt::Controller<Claim, Claim>,
+        pub(crate) clock: Clock,
+        pub(crate) _timer_irq: Binding,
+        pub(crate) reserved_mmio: [Range; 2],
+        pub(crate) reserved_ports: &'static [Range],
+    }
     struct Mask;
     impl Drop for Mask {
         fn drop(&mut self) {
@@ -386,12 +424,12 @@ mod hardware {
     /// CPUID.15 and invariant TSC deadline hardware, no migration/TSC adjustment.
     /// PCAT_COMPAT authorizes exclusive mask writes to both legacy PIC data ports;
     /// if absent, firmware supplies no active legacy PIC. No general port authority.
-    pub unsafe fn smoke(
+    pub(crate) unsafe fn prepare(
         active: &mut Active,
         acpi: &Acpi,
         image: Image,
         entries: &[&limine::memmap::Entry],
-    ) -> Result<Evidence, Error> {
+    ) -> Result<(Prepared, Evidence), Error> {
         let flags: u64;
         unsafe {
             asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
@@ -435,7 +473,44 @@ mod hardware {
             let masked = controller.mask(&binding).map_err(Error::Binding);
             // Controller internally ManuallyDrop-retains every MMIO owner.
             masked?;
-            result
+            let evidence = result?;
+            Ok((
+                Prepared {
+                    controller,
+                    clock: timer,
+                    _timer_irq: binding,
+                    reserved_mmio: selected.reserved_mmio(),
+                    reserved_ports: selected.reserved_ports(),
+                },
+                evidence,
+            ))
         }
+    }
+    /// Run once, after every additive mapping/probe and before display borrowing.
+    /// Any failure is fatal for this boot; do not retry or reclaim any backing.
+    /// # Safety
+    /// Sole bootstrap CPU, no other controller/timer owners, firmware relinquished
+    /// devices; authentic complete unchanged Limine map, retained Acpi and Image
+    /// belonging to this Active. Active/image/ACPI and all fault-handler resources
+    /// must remain permanently alive even on error/unwind. No DMA/remapping owners,
+    /// no aliases of claimed MMIO, no later table/control/descriptor changes.
+    /// Original takeover controls and local masks must still hold. All image data
+    /// (including IRQ storage/stack) is retained RW/NX, text RX. Interrupt handlers
+    /// cannot call Rust, allocate, or borrow foreground state. Architecture-specific
+    /// privilege/access, counter-stability and entry requirements are below.
+
+    /// CPL0, IF=0, no red zone, permanent fatal exception IDT/GDT/TSS/IST; truthful
+    /// CPUID.15 and invariant TSC deadline hardware, no migration/TSC adjustment.
+    /// PCAT_COMPAT authorizes exclusive mask writes to both legacy PIC data ports;
+    /// if absent, firmware supplies no active legacy PIC. No general port authority.
+    pub unsafe fn smoke(
+        active: &mut Active,
+        acpi: &Acpi,
+        image: Image,
+        entries: &[&limine::memmap::Entry],
+    ) -> Result<Evidence, Error> {
+        // SAFETY: identical caller contract; the one production preparation path
+        // performs the unchanged smoke, and its controller retains MMIO forever.
+        unsafe { prepare(active, acpi, image, entries).map(|(_, evidence)| evidence) }
     }
 }

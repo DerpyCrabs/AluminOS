@@ -15,6 +15,14 @@ mod desktop;
 mod heap;
 #[cfg(not(feature = "test-memory"))]
 mod frame_owner;
+#[cfg(not(feature = "test-memory"))]
+mod runtime_smoke;
+#[cfg(not(feature = "test-memory"))]
+mod acpi_host;
+#[cfg(not(feature = "test-memory"))]
+mod acpi_resources;
+#[cfg(not(feature = "test-memory"))]
+mod acpi_guest;
 #[global_allocator]
 static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::new();
 #[cfg(feature = "test-memory")]
@@ -97,7 +105,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     // These retained Limine v6 ranges are mapped RAM; no boot memory is reclaimed.
     // uACPI copies this allowlist into its permanent one-shot owner.
     let regions = &region_storage[..count];
-    let acpi = unsafe { aluminos_acpi::init_with_regions(rsdp, hhdm, regions) }
+    let mut acpi = unsafe { aluminos_acpi::init_with_regions(rsdp, hhdm, regions) }
         .expect("uACPI discovery failed");
     let summary = acpi.summary();
     let mut console = unsafe {
@@ -181,7 +189,35 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         };
         (entry.base, entry.length, kind)
     });
-    let mut manifest = boot_memory::prepare(owned_image, sections, hhdm, inputs)
+    let mut nvs = [aluminos_acpi::AcpiMemoryRegion { start: 0, length: 0 }; 128];
+    let mut nvs_count = 0;
+    for entry in memory.entries() {
+        if entry.type_ == limine::memmap::MEMMAP_ACPI_NVS {
+            assert!(nvs_count < nvs.len(), "NVS region capacity");
+            nvs[nvs_count] = aluminos_acpi::AcpiMemoryRegion { start: entry.base, length: entry.length };
+            nvs_count += 1;
+        }
+    }
+    // SAFETY: authentic retained NVS entries, sole bootstrap CPU; no FACS
+    // references or writers exist. The token remains owned throughout this boot,
+    // and only its authenticated pages become writable in the new manifest.
+    let shared_firmware = match unsafe { acpi.claim_shared_firmware(&nvs[..nvs_count]) } {
+        Ok(owner) => owner,
+        Err(error) => {
+            writeln!(console, "AluminOS: ACPI shared-firmware failure={error:?}").ok();
+            writeln!(console, "AluminOS: TEST FAIL").ok();
+            console.drain().ok();
+            board::exit(false, summary.psci);
+        }
+    };
+    if let Some(pages) = acpi.shared_firmware_pages() {
+        writeln!(console, "AluminOS: ACPI shared-firmware physical={:#x} length={:#x} facs={:#x}",
+            pages.physical_start(), pages.byte_length(), pages.facs_physical()).expect("serial failed");
+    }
+    let shared_range = acpi.shared_firmware_pages().map(|p|
+        aluminos_memory::PhysRange::new(aluminos_memory::PhysAddr::new(p.physical_start()), p.byte_length())
+            .expect("shared firmware page range"));
+    let mut manifest = boot_memory::prepare_with_shared_firmware(owned_image, sections, hhdm, inputs, shared_range)
         .expect("invalid retained boot map");
     let display_boot = if DISPLAY_CASE {
         match boot_display::discover(&FRAMEBUFFER, hhdm, memory.entries()) {
@@ -317,9 +353,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // All live bootstrap storage is image/firmware/bootloader memory;
         // USABLE RAM has no other allocator or references. The sole CPU has
         // interrupts masked and the image-backed heap is initialized above.
-        let mut resources = unsafe {
+        let resources = alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
             frame_owner::FrameOwner::acquire(active, hhdm, owned_image, memory.entries())
-        }.expect("physical frame ownership");
+        }.expect("physical frame ownership")));
         let (frames, active) = resources.split();
         let mut retained_page = frames.allocate(1, 1).expect("retained frame");
         retained_page.as_bytes_mut().fill(0x6d);
@@ -331,8 +367,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // resources. Sole bootstrap CPU remains masked, with no other device
         // owners except the validated serial/display exclusions. All mappings
         // finish before the explicit IRQ-vector handoff; handlers only count.
-        let timer = match unsafe {
-            arch::irq_boot::smoke(active, &acpi, owned_image, memory.entries())
+        let (mut runtime, timer) = match unsafe {
+            arch::runtime::Runtime::initialize(active, &acpi, owned_image, memory.entries())
         } {
             Ok(evidence) => evidence,
             Err(error) => {
@@ -347,6 +383,25 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             "AluminOS: TIMER frequency={} first={} cancelled={} second={} cancel-ticks={}",
             timer.frequency_hz, timer.first_count, timer.cancelled_count,
             timer.second_count, timer.cancel_elapsed_ticks).expect("serial failed");
+        // SAFETY: same permanently retained Active/Runtime and exclusive frame
+        // pool; no application callbacks, live display borrow or other CPU.
+        // The smoke retains every new alias backing even on failure.
+        let runtime_evidence = match unsafe { runtime_smoke::run(frames, active, &mut runtime) } {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                writeln!(console, "AluminOS: RUNTIME failure={error:?}").ok();
+                writeln!(console, "AluminOS: TEST FAIL").ok();
+                console.drain().ok();
+                board::exit(false, summary.psci);
+            }
+        };
+        assert_eq!(runtime_evidence.roots, active.roots());
+        writeln!(console,
+            "AluminOS: RUNTIME frequency={} baseline={} masked={} first={} second={} masked-ticks={} aliases={} roots=unchanged",
+            runtime_evidence.frequency_hz, runtime_evidence.baseline_count,
+            runtime_evidence.masked_count, runtime_evidence.first_count,
+            runtime_evidence.second_count, runtime_evidence.masked_elapsed_ticks,
+            runtime_evidence.alias_pages).expect("serial failed");
         if DISPLAY_CASE {
             use aluminos_display::DisplayOutput;
             let mut output = active.claim_display().expect("exclusive display claim");
@@ -354,6 +409,33 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             assert!(retained_page.as_bytes().iter().all(|&byte| byte == 0x6d));
             writeln!(console, "AluminOS: DISPLAY cache={:?} pitch={} shifts={:?}",
                 output.cache_policy(), output.info().pitch(), output.info().shifts()).expect("serial failed");
+        }
+        let runtime = alloc::boxed::Box::leak(alloc::boxed::Box::new(runtime));
+        // SAFETY: FrameOwner, Runtime and all leases are permanently retained;
+        // the exclusive display borrow ended above. No other service/CPU exists.
+        // Reserve the documented Host aperture and stop permanently on any error.
+        let (_host, namespace) = match unsafe {
+            acpi_guest::start(&HEAP, active, runtime, &mut acpi, shared_firmware,
+                owned_image, memory.entries(), display_boot)
+        } {
+            Ok(result) => result,
+            Err(error) => {
+                writeln!(console, "AluminOS: ACPI runtime failure={error:?}").ok();
+                let mut firmware_log = [0u8; 4096];
+                let used = aluminos_acpi::diagnostic_log(&mut firmware_log);
+                writeln!(console, "AluminOS: ACPI diagnostic begin").ok();
+                if let Ok(log) = core::str::from_utf8(&firmware_log[..used]) {
+                    console.write_str(log).ok();
+                }
+                writeln!(console, "AluminOS: ACPI diagnostic end").ok();
+                writeln!(console, "AluminOS: TEST FAIL").ok();
+                console.drain().ok();
+                board::exit(false, summary.psci);
+            }
+        };
+        writeln!(console, "AluminOS: ACPI namespace roots={} memory-windows={} bus-windows={} pci-reads={}",
+            namespace.roots, namespace.memory_windows, namespace.bus_windows, namespace.pci_reads).expect("serial failed");
+        if DISPLAY_CASE {
             writeln!(console, "AluminOS: DISPLAY ready width=1024 height=768").expect("serial failed");
             writeln!(console, "AluminOS: TEST PASS").expect("serial failed");
             console.drain().expect("serial drain failed");

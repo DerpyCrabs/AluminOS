@@ -10,13 +10,13 @@ version = 1
 "board/qemu-virt/mod.rs" = 4
 "drivers/serial/src/lib.rs" = 0
 "firmware/acpi/build.rs" = 0
-"firmware/acpi/src/lib.rs" = 23
+"firmware/acpi/src/lib.rs" = 28
 "firmware/acpi/tests/discovery.rs" = 6
 "firmware/acpi/tests/parsers.rs" = 0
 "firmware/acpi/src/interrupts.rs" = 0
 "firmware/acpi/tests/interrupts.rs" = 0
 "kernel/build.rs" = 0
-"kernel/src/main.rs" = 25
+"kernel/src/main.rs" = 28
 "kernel/src/frame_owner.rs" = 4
 "tests/architecture/src/frame_owner_tests.rs" = 0
 "xtask/src/lib.rs" = 0
@@ -86,9 +86,36 @@ version = 1
 # B1 resolved and approved by audits/2026-10-26-interrupt-source-r2.md.
 "kernel/platform/src/lib.rs" = 20
 # Timer facade proposal; scoped integration review required before guest use.
-"arch/aarch64/irq_boot.rs" = 7
-"arch/x86_64/irq_boot.rs" = 7
+"arch/aarch64/irq_boot.rs" = 9
+"arch/x86_64/irq_boot.rs" = 9
 "tests/architecture/src/irq_boot_tests.rs" = 0
 
 "arch/aarch64/interrupt_host.rs" = 0
 "arch/x86_64/interrupt_host.rs" = 0
+
+# Full uACPI source boundary reviewed in 2026-10-26-acpi-host-source.md.
+"firmware/acpi/src/host.rs" = 14
+"firmware/acpi/src/callbacks.rs" = 86
+"firmware/acpi/src/pci.rs" = 6
+"firmware/acpi/tests/host.rs" = 2
+"firmware/acpi/tests/mock_host.rs" = 25
+"firmware/acpi/examples/freestanding_link.rs" = 4
+# Persistent owned vectors and safe deferred-work queue source review.
+"arch/aarch64/runtime.rs" = 14
+"arch/x86_64/runtime.rs" = 16
+"tests/architecture/src/runtime_tests.rs" = 0
+"kernel/platform/src/work.rs" = 0
+"kernel/platform/tests/work.rs" = 0
+# Fixed FADT resource decoding is numeric only.
+"kernel/src/acpi_resources.rs" = 0
+"tests/architecture/src/acpi_resources_tests.rs" = 0
+
+# Runtime smoke source audit; Host additions remain gated on their review.
+"kernel/src/runtime_smoke.rs" = 3
+
+# Reviewed in audits/2026-10-26-native-acpi-source.md.
+"kernel/src/acpi_host.rs" = 29
+"kernel/src/acpi_guest.rs" = 2
+"tests/architecture/src/acpi_host_tests.rs" = 0
+"firmware/acpi/src/shared.rs" = 11
+"firmware/acpi/tests/shared_firmware.rs" = 3

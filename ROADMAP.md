@@ -16,7 +16,7 @@ blockers; do not repeat passing checks without a reason.
 | Feature | Status | Next necessary work |
 | --- | --- | --- |
 | Reproducible Limine boot, pinned firmware, immutable build/guest evidence | Verified on both targets | Retain through later changes |
-| ACPI-only early discovery through uACPI; serial and board termination | Verified on both targets | Full interpreter/typed Host implemented; real native callbacks and namespace guests pending |
+| ACPI-only early discovery through uACPI; serial and board termination | Verified on both targets | Full native Host, namespace/root resources and real ECAM reads verified on both targets |
 | Shared typed memory model and page-table builder; both hardware encoders | Verified host tests and both-target builds | Use for the allocator and device mappings |
 | Owned 4 KiB active page tables, retained boot/ACPI storage | Accepted on both targets; resolved memory exceptions retired | Runtime mapping and reclamation remain separate work |
 | Capacity/corrupt-table rejection before activation | Verified in guests on both targets | Include in final memory result |
@@ -29,7 +29,7 @@ blockers; do not repeat passing checks without a reason.
 | Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Both backends source-reviewed; timer IRQ guests pass both targets; SCI/MSI-X/LPI delivery pending | Both backends before driver consumers |
 | Timer interface with generic timer and TSC deadline | Accepted real arm/cancel/rearm with surviving display on both targets | Both hardware backends before scheduling consumers |
 | SMP bring-up interface and both implementations | Not implemented | ACPI discovery, owned per-CPU state and ARM-correct publication |
-| Runtime memory attributes and mapping operations | Accepted additive low-VA mappings, rejection/recovery and display coexistence on both targets | Device/DMA mappings and explicit barriers; no architecture conditionals in generic code |
+| Runtime memory attributes and mapping operations | Accepted additive low-VA mappings, rejection/recovery and display coexistence on both targets | Both post-IRQ RAM mapping probes and ACPI/ECAM integration pass; DMA admission pending |
 
 ## Storage and services
 
@@ -38,7 +38,7 @@ blockers; do not repeat passing checks without a reason.
 | Native filesystem interface and RAM filesystem | Verified host tests and booted CRUD smoke on both targets | Expose to native services and load application resources |
 | Persistent filesystem | Not implemented | Device-class block interface and initial block driver |
 | Future ext4 backend | Planned | Implement the same filesystem interface over block storage; applications must not depend on RAM internals |
-| PCI discovery and device-class block/net/input/display traits | Not implemented | ACPI MCFG discovery, typed registers, DMA ownership and interrupt routing |
+| PCI discovery and device-class block/net/input/display traits | Root discovery/ECAM verified both targets; bounded PCI inventory host-tested, live adapter pending | ACPI MCFG discovery, typed registers, DMA ownership and interrupt routing |
 | QEMU-supported hardware drivers | Not implemented | Specification-based drivers behind those traits; QEMU details stay in boards |
 | Networking, DNS, TCP and TLS | Not implemented | Real host HTTPS connectivity and certificate handling |
 | Time, entropy, configuration and resource loading | Not implemented | Supply browser/TLS prerequisites through direct native calls |
@@ -55,10 +55,10 @@ interface leaves ext4 available without changing callers.
 | Display output and CPU renderer behind a renderer trait | Accepted real framebuffer panels and matching QMP screenshots on both targets | Interactive desktop; GPU implementation stays outside this phase |
 | System-owned retained scene graph | Geometry, clipping, paint order and retained panel update displayed on both targets | App ownership, damage and per-output rendering |
 | Windows, focus, shortcuts and pointer/keyboard input | Not implemented | Direct system components and input-device integration |
-| Text shaping, fonts and system IME | Not implemented | Composition/commit handling shared by native applications |
-| System clipboard and copy/paste | Not implemented | Ownership-based content transfer and browser integration |
-| C/C++ toolchain and libc personality | Real libc, compiler-rt, AK/LibCoreMinimal archives built on both targets; 108 personality imports remain | Implement direct native service calls and TLS/startup; POSIX shapes stay inside the personality |
-| Browser resource image and dependency sysroots | Initial native libc++/libc++abi/simdutf sysroots built; full browser closure pending | Bundle fonts, ICU data, CA and Ladybird assets; complete upstream dependencies |
+| Text shaping, fonts and system IME | Native US Latin/dead-key IME host-tested; no runtime input yet | Composition/commit handling shared by native applications |
+| System clipboard and copy/paste | Owned text clipboard and focused commands host-tested; no runtime frontend yet | Ownership-based content transfer and browser integration |
+| C/C++ toolchain and libc personality | Real libc/compiler-rt and 22 complete engine archives built on both targets; 108 personality imports remain | Implement direct native service calls and TLS/startup; POSIX shapes stay inside the personality |
+| Browser resource image and dependency sysroots | ICU/OpenSSL/SQLite/CPU Skia/fonts built both targets; real canvas objects/bindings; full LibWeb/native service bindings pending | CPU WebGL-unavailable mode implemented; finish typed native bindings and bundle resources |
 | Native Ladybird platform/frontend | Not implemented | Port LibWebView and required runtime dependencies; no browser rewrite |
 | Real HTTPS page in a desktop browser window | Not implemented | Integrate networking, resource storage, rendering and input |
 | End-to-end typing through IME and copy/paste through system clipboard | Not implemented | Exercise visible browser behavior on both targets |
@@ -93,3 +93,14 @@ Both original aggregate runs exposed a host-wrapper import failure; corrected ho
 checks passed separately without repeating the passing guests.
 Scoped [additive mapping acceptance](audits/2026-10-26-additive-acceptance.md)
 excludes IRQ integration, unmapping and reclamation.
+
+In progress: [persistent native runtime](adr/0022-persistent-platform-runtime.md) and
+[full uACPI Host](adr/0021-acpi-native-host.md) have source review and both-target guest proof;
+[independent runtime acceptance](audits/2026-10-26-native-acpi-acceptance.md) is complete for that scope. The [reserved work queue](adr/0024-reserved-deferred-work.md)
+now backs the installed native Host; broader asynchronous service work remains.
+Browser compile-only evidence: [22 engine archives and remaining LibWeb seam](toolchains/cxx/BROWSER.md);
+no C++ target execution or browser success is implied.
+
+Current runtime evidence: [native ACPI runtime record](audits/2026-10-26-acpi-runtime.md).
+The measured fixed-ledger exhaustion was corrected; all twenty expected outcomes
+now pass. Original failures and diagnostic derivatives remain recorded.

@@ -250,3 +250,74 @@ fn missing_disabled_and_unsupported_topologies() {
             .0
     );
 }
+
+#[test]
+fn retained_controller_exclusions_follow_selection() {
+    use aluminos_acpi::interrupts::Entry;
+    let entries = [
+        Entry::LocalApic {
+            uid: 0,
+            id: 0,
+            flags: 1,
+        },
+        Entry::IoApic {
+            id: 0,
+            address: 0x12340000,
+            gsi_base: 0,
+        },
+        Entry::LocalAddressOverride {
+            address: 0x56780000,
+        },
+    ];
+    let selected = x86::select(0x1000, 1, 0, entries).unwrap();
+    let mmio = selected.reserved_mmio();
+    assert_eq!((mmio[0].start, mmio[0].len), (0x56780000, 4096));
+    assert_eq!((mmio[1].start, mmio[1].len), (0x12340000, 4096));
+    assert_eq!(
+        selected.reserved_ports(),
+        &[
+            x86::Range {
+                start: 0x20,
+                len: 2
+            },
+            x86::Range {
+                start: 0xa0,
+                len: 2
+            }
+        ]
+    );
+    assert!(
+        x86::select(0x1000, 0, 0, entries)
+            .unwrap()
+            .reserved_ports()
+            .is_empty()
+    );
+    let selected = arm::select(
+        0,
+        [
+            Entry::GicCpu {
+                interface: 0,
+                uid: 0,
+                flags: 1,
+                cpu_address: 0,
+                redistributor: 0,
+                mpidr: 0,
+            },
+            Entry::GicDistributor {
+                id: 0,
+                address: 0x10000,
+                gsi_base: 0,
+                version: 3,
+            },
+            Entry::GicRedistributor {
+                address: 0x20000,
+                length: 0x80000,
+            },
+        ],
+    )
+    .unwrap();
+    let mmio = selected.reserved_mmio();
+    assert_eq!((mmio[0].start, mmio[0].len), (0x10000, 65536));
+    assert_eq!((mmio[1].start, mmio[1].len), (0x20000, 0x80000));
+    assert!(selected.reserved_ports().is_empty());
+}

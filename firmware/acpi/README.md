@@ -1,18 +1,42 @@
 # aluminos-acpi
 
-Freestanding `no_std` ACPI bootstrap using pinned official uACPI in
-`UACPI_BAREBONES_MODE`. This is table discovery, **not an AML interpreter**.
-See [INTERFACE.md](INTERFACE.md) for the board API and its unsafe memory contract.
+Freestanding `no_std` retained early tables plus the full pinned uACPI interpreter.
+Early bootstrap remains heap-free and does not execute AML. The explicit runtime
+transition requires a permanently installed native Host; no platform backend is
+provided by this crate. See [INTERFACE.md](INTERFACE.md), [Host](src/host.rs),
+[PCI extraction](src/pci.rs), and [ADR0021](../../adr/0021-acpi-native-host.md).
 
-Rust owns a permanent one-shot, 16-byte-aligned 16 KiB table-metadata buffer,
-a copied bounded allowlist, and the immutable RSDP/HHDM callback context. The C
-bridge borrows that buffer alongside upstream's private inline descriptor storage. Clang compiles only tables, context, types, utilities,
-and builtin string/formatting support. No malloc, locks, scheduler, interrupt,
-PCI, or MMIO service callbacks are implemented or linked. Logging is deliberately
-discarded before a console exists; errors are returned as Rust `Error` values.
+All pinned interpreter, resource and event sources are compiled. Vendor content
+and its previously documented table-installation-error patch are unchanged.
+`CLANG`/`LLVM_AR` override the tool executables. Build target selection remains
+in build.rs; generic firmware code contains no architecture dispatch or device
+addresses. Earlier verification below records historical barebones evidence,
+not the current callback surface.
 
-`CLANG` and `LLVM_AR` can override the tool executables. Target selection is in
-`build.rs`; Rust parsing and discovery contain no architecture dispatch.
+## Full boundary verification (Spark3 only)
+
+Isolated workspace `/home/crab/acpi-adr0021`, containing only this crate and a
+minimal workspace manifest. No QEMU or interpreter/AML/MMIO execution in tests.
+The failure-transition fixture enters only table migration and deliberately fails
+its mutex before hardware initialization. Commands (maximum eight jobs):
+
+```sh
+cargo +nightly-2026-10-26 test -p aluminos-acpi --features host-fixtures --test host --test mock_host -j 8
+cargo +nightly-2026-10-26 test -p aluminos-acpi --lib pci::tests -j 8
+RUSTFLAGS="-C panic=abort -C relocation-model=static" cargo +nightly-2026-10-26 build -p aluminos-acpi --example freestanding_link --features link-evidence --target aarch64-unknown-none -j 8
+RUSTFLAGS="-C panic=abort -C relocation-model=static -C code-model=kernel" cargo +nightly-2026-10-26 build -p aluminos-acpi --example freestanding_link --features link-evidence --target x86_64-unknown-none -j 8
+```
+
+The ELF example is link-only; never run it. It retains actual interpreter,
+namespace, resource, event and callback symbols, with no unresolved symbols.
+ABI fixture support is opt-in and excluded from normal builds. Its mock is a
+test oracle, never a platform Host implementation. Missing Host errors, output
+preservation, native allocation/IRQ/work lifetimes and bounded resource decoding
+are checked, including exact dynamic mapping release and permanent early-map retention.
+One existing SPCR bootstrap fixture was rerun because the C build mode changed;
+unchanged parser/interrupt matrices were not rerun. New native/PCI APIs were red
+before implementation. No successful
+namespace boot, DMA domain or input guest acceptance is claimed.
 
 ## Verification (2026-10-26)
 

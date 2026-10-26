@@ -7,6 +7,7 @@ fn run(command: &mut Command) {
 fn main() {
     println!("cargo:rerun-if-changed=vendor/uacpi");
     println!("cargo:rerun-if-changed=bridge.c");
+    println!("cargo:rerun-if-changed=runtime.c");
     println!("cargo:rerun-if-env-changed=CLANG");
     println!("cargo:rerun-if-env-changed=LLVM_AR");
     let target = env::var("TARGET").unwrap();
@@ -20,15 +21,34 @@ fn main() {
         _ => panic!("unsupported ACPI C target: {target}"),
     };
     let mut objects = Vec::new();
-    // The other upstream translation units are compiled out in barebones mode.
-    for source in [
+    // Full pinned interpreter, including events and resource conversion.
+    let mut sources = vec![
         "bridge.c",
+        "runtime.c",
         "vendor/uacpi/source/tables.c",
-        "vendor/uacpi/source/uacpi.c",
         "vendor/uacpi/source/types.c",
-        "vendor/uacpi/source/stdlib.c",
+        "vendor/uacpi/source/uacpi.c",
         "vendor/uacpi/source/utilities.c",
-    ] {
+        "vendor/uacpi/source/interpreter.c",
+        "vendor/uacpi/source/opcodes.c",
+        "vendor/uacpi/source/namespace.c",
+        "vendor/uacpi/source/stdlib.c",
+        "vendor/uacpi/source/opregion.c",
+        "vendor/uacpi/source/default_handlers.c",
+        "vendor/uacpi/source/io.c",
+        "vendor/uacpi/source/notify.c",
+        "vendor/uacpi/source/sleep.c",
+        "vendor/uacpi/source/registers.c",
+        "vendor/uacpi/source/resources.c",
+        "vendor/uacpi/source/event.c",
+        "vendor/uacpi/source/mutex.c",
+        "vendor/uacpi/source/osi.c",
+    ];
+    if env::var_os("CARGO_FEATURE_HOST_FIXTURES").is_some() {
+        sources.push("callback_fixture.c");
+    }
+    println!("cargo:rerun-if-changed=callback_fixture.c");
+    for source in sources {
         let object = out.join(format!("{}.o", source.replace('/', "_")));
         let mut cmd = Command::new(&compiler);
         cmd.arg(format!("--target={clang_target}"))
@@ -44,7 +64,8 @@ fn main() {
                 "-Wall",
                 "-Wextra",
                 "-Werror",
-                "-DUACPI_BAREBONES_MODE",
+                "-DUACPI_SIZED_FREES",
+                "-DUACPI_NATIVE_MMIO",
                 "-DUACPI_USE_BUILTIN_STRING",
                 "-Ivendor/uacpi/include",
                 "-c",
@@ -52,6 +73,9 @@ fn main() {
                 "-o",
             ])
             .arg(&object);
+        if env::var_os("CARGO_FEATURE_HOST_FIXTURES").is_some() {
+            cmd.arg("-DALUMINOS_HOST_FIXTURES");
+        }
         if target == "x86_64-unknown-none" {
             cmd.args([
                 "-mno-red-zone",

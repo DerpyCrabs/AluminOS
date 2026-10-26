@@ -158,3 +158,118 @@ Diagnostic errors preserve the backend cause as `Controller(platform::Error)`,
 TIMER acceptance-marker namespace. No ISR logging or callback is introduced.
 
 X86 mapping state failures additionally retain `MappingState(transition::Error)`.
+
+
+## Persistent platform owner and controlled mapping transition (ADR0022)
+
+`runtime::Runtime::initialize(active, acpi, image, entries)` is the persistent
+alternative to `irq_boot::smoke`, with exactly the same inputs and unsafe boot
+preconditions. It returns `Result<(Runtime, irq_boot::Evidence), runtime::Error>`.
+Choose one path, once. Both call the same production `irq_boot::prepare` code:
+ACPI selection, full-map exclusion, permanent controller mapping/initialization,
+and the unchanged arm/cancel/rearm smoke. Runtime retains its tested controller,
+clock and timer binding (cancelled/masked on return). The standalone smoke API
+and acceptance evidence are unchanged; it does not return reclaimable ownership.
+The refactored irq_boot unsafe-keyword ceiling is **9** (previous 7 plus the
+standalone unsafe wrapper contract/delegation).
+
+Shared Runtime surface (no architecture dispatch needed by the Host):
+
+- `bind(&mut self, id: u32, Trigger, Polarity) -> Result<Binding, Error>`;
+  `mask/unmask(&mut self, &Binding) -> Result<(), Error>`;
+  `count(&self, &Binding) -> u64`.
+- `now_ns(&self) -> Result<u64, Error>`, `now_ticks(&self) -> u64`,
+  `frequency_hz(&self) -> u64`, using the retained real hardware clock.
+- `disable_interrupts(&self) -> InterruptState` and unsafe
+  `restore_interrupts(&self, InterruptState) -> Result<(), Error>`; tokens are
+  private, non-cloneable, same-CPU and consumed in LIFO order. Unsafe
+  `enable_interrupts(&self) -> Result<(), Error>` requires no outstanding critical
+  section/token and all source-service obligations satisfied.
+- Unsafe `extend_mapping(&mut self, &mut Active, Mapping)
+  -> Result<InspectionReport, Error>` preserves the original Active contract.
+- Unsafe `claim_ports<O>(&self, owner: O, base: u16, bytes: usize)
+  -> Result<PortRange<O>, Error>`, then `io_read(&self, &PortRange<O>, offset,
+  IoWidth) -> Result<u32, Error>` and `io_write(..., value: u32)
+  -> Result<(), Error>`. `IoWidth` is the actual `acpi::host::Width` enum.
+
+Runtime, Binding ownership, and mask tokens never expose raw vector pointers or
+hardware controller references. Runtime and port/mask tokens are !Send/!Sync.
+The parent permanently retains Runtime, Active, image/firmware and every old/new
+fault resource; Runtime need not occupy a fixed address because ISR assembly
+never borrows it. The Host must serialize all foreground use on the sole boot
+CPU; its Sync implementation cannot authorize concurrency or reentrancy here.
+Bindings are never freed/reused by this layer. Unregistration means masking and
+joining the parent's foreground callback/work state; the parent may retain that
+binding for reuse rather than bind the same source twice.
+
+The existing direct `Active::extend_mapping` limitation remains: its original
+IDT/VBAR and masked-state checks have not changed. Runtime captures the original
+owned fatal vector identity before preparation (whose mappings validate that
+original state), and the exact installed IRQ identity after successful preparation.
+The sealed mapping guard masks local interrupts, compares the known IRQ vector,
+roots and controls, installs only the captured owned fatal vectors, and calls
+unchanged Active verification/publication. On return or unwind it verifies the
+fatal state, restores only the known IRQ vector, verifies it, then restores the
+incoming local mask. No client closure executes with fatal vectors selected.
+Unexpected state during restoration halts masked; an arbitrary replacement
+pointer is never adopted. A returned mapping error poisons Runtime: retain all
+backing and fail closed, no retry/resumption. Numeric rejection should happen
+in the parent's resource admission before invoking this irreversible boundary.
+
+This is the sole explicit exception to the prior prohibition on later descriptor
+mutation, not general permission to reload descriptors. All roots and backing
+remain permanent; there is still no hardware unmap operation. The original
+fatal and IRQ resources must never be mutated, reclaimed, or aliased. Display
+claim/drawing remain available after mappings complete and the mutable borrow
+ends. SCI routing requires independently validated FADT/MADT trigger/polarity
+and ownership. A binding is not a claim of working SCI or full uACPI acceptance.
+ISRs remain counter/mask/EOI-only assembly: callbacks and deferred work run only
+in parent-managed foreground code after observed delivery, with source service
+and quiescence before re-unmasking. No ITS, MSI, SMP or scheduler is added.
+
+New runtime unsafe-keyword ceiling: **16**. Focused pure runtime tests: **0**.
+
+X86 guard preserves IF only (it does not reload unrelated RFLAGS bits), and
+captures exact IDTR/GDTR, segments/TR, CR0/CR3/CR4, EFER/PAT. Existing Active
+verification additionally rechecks MTRRs and its original owned fault resources
+before/after publication. No GDT/TSS/IST mutation occurs. Port access uses one
+IN/OUT of exactly U8/U16/U32, checking offset+width and the complete claimed
+extent against 65536 without wraparound. Owner authenticates access widths,
+side effects and exclusivity, including exclusion of existing PIC/serial/PCI
+configuration claims. Compiler ordering stays inside the architecture boundary;
+there is no caller-visible raw asm or port-number-only safe constructor.
+
+
+### Native timer service delta
+
+Both Runtime implementations now expose `arm_timer(&mut self, absolute_ns: u64)
+-> Result<(), Error>`, `cancel_timer(&mut self) -> Result<(), Error>`, and
+`timer_count(&self) -> u64`. These reuse Prepared's existing timer binding and
+Clock; successful initialization leaves the actual count at **2**, not zero.
+The mutators take the existing local mask guard and run the unchanged state/
+poison checks before device access. Arm cancels any old compare, masks the timer
+binding, programs the absolute hardware-clock-epoch deadline, then unmasks that
+same binding. If unmask fails, it cancels the newly programmed compare and
+returns the original controller error. Cancel disables the compare and masks
+the binding. Neither method enables local interrupts or changes the caller's
+incoming mask. Invalid state/poison rejects without device access. Counter
+observation follows the existing count() contract and changes no hardware.
+Already accepted pending interrupts cannot be retracted; callers must account
+for them when interpreting delivery after cancellation/rearm.
+
+Review delta is limited to these three methods and this contract: vector guard,
+controller preparation, binding ownership, and existing methods are unchanged.
+No new unsafe tokens, ISR callbacks or test-only success path. Parent verifies
+post-guard rearm/delivery with mapping entered both masked and enabled, using
+count 2 as the initialization baseline and real-counter bounded waits.
+
+
+Host exclusion metadata: `Runtime::reserved_mmio()` and `reserved_ports()` lend
+immutable `&[irq_boot::Range]` numeric intervals from Prepared's actual selection.
+The two MMIO spans are precisely those retained by production mapping, including
+the whole ARM GICR region. ARM ports are empty. X86 PCAT_COMPAT reserves both PIC
+command/data pairs at 0x20..0x22 and 0xa0..0xa2; absent PCAT, ports are empty.
+No CF8/CFC config owner currently exists here, so none is reported. Caller adds
+serial/framebuffer and any separately owned configuration ports. Getters confer
+no mapping/access authority, and unsafe ceilings remain unchanged. ADR0022
+records the focused selection test and kernel runtime-guard acceptance format.

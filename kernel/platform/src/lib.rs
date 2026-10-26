@@ -1,5 +1,6 @@
 #![no_std]
 //! Bootstrap sole-CPU interrupt primitives. No heap, callbacks, or mutable ISR state.
+pub mod work;
 use core::{
     marker::PhantomData,
     ptr::NonNull,

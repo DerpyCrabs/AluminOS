@@ -425,6 +425,14 @@ fn boot(
             .arg(root.join("scripts/test-timer.py"))
             .arg(logs.join("serial.log")))?;
     }
+    if matches!(case, ImageCase::Pass | ImageCase::Display) {
+        checked(Command::new("python3")
+            .arg(root.join("scripts/test-runtime.py"))
+            .arg(logs.join("serial.log")))?;
+        checked(Command::new("python3")
+            .arg(root.join("scripts/test-acpi-runtime.py"))
+            .arg(logs.join("serial.log")))?;
+    }
     println!(
         "{} {} {expected:?}: verified serial and case-specific evidence; {}",
         arch.name(),
@@ -531,6 +539,8 @@ fn host_checks(root: &Path) -> Result<()> {
                 "-p",
                 "aluminos-platform-tests",
                 "-p",
+                "aluminos-platform",
+                "-p",
                 "aluminos-filesystem",
                 "-p",
                 "aluminos-scene",
@@ -539,6 +549,9 @@ fn host_checks(root: &Path) -> Result<()> {
             ])
             .current_dir(root),
     )?;
+    checked(Command::new("cargo")
+        .args(["test", "--locked", "-p", "aluminos-acpi", "--features", "host-fixtures", "--test", "mock_host"])
+        .current_dir(root))?;
     for script in [
         "test-spcr.py",
         "test-arch-check.py",

@@ -1,8 +1,13 @@
 #![no_std]
-//! Heap-free uACPI barebones bootstrap. No AML interpreter or device I/O.
+//! Retained early tables and an explicit full-interpreter/native Host transition.
 //! See `INTERFACE.md` for mapping/lifetime requirements and board integration.
 
 pub mod interrupts;
+pub mod host;
+mod callbacks;
+pub mod pci;
+mod shared;
+pub use shared::{SharedFirmware,SharedFirmwarePages,shared_firmware_address};
 
 use core::{
     ffi::{c_char, c_int, c_void},
@@ -16,6 +21,8 @@ pub enum Error {
     Mapping,
     RegionCapacity,
     DeviceOverlapsMemory,
+    SharedFirmwareOverlap,
+    SharedFirmwareNotNvs,
     InvalidSignature,
     InvalidLength,
     BadChecksum,
@@ -23,6 +30,7 @@ pub enum Error {
     UnsupportedAddressSpace(u8),
     MissingTable([u8; 4]),
     Uacpi(i32),
+    PciRoot { status: i32, stage: pci::RootStage, node: [u8; 4] },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressSpace {
@@ -66,6 +74,8 @@ pub struct Acpi {
     gtdt: Option<&'static [u8]>,
     iort: Option<&'static [u8]>,
     summary: Summary,
+    shared_pages: Option<SharedFirmwarePages>,
+    shared_attempted: bool,
 }
 impl Acpi {
     /// All allowlisted physical RAM must remain reserved, including nested tables.
@@ -357,7 +367,40 @@ fn mapped_address(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn aluminos_acpi_map(phys: u64, len: usize) -> *mut c_void {
     let address = callback_context().and_then(|c| mapped_address(phys, len, c.offset, c.regions()));
-    address.map_or(usize::MAX as *mut c_void, |a| a as *mut c_void)
+    if let Some(address) = address {
+        return address as *mut c_void;
+    }
+    if !pci::ACTIVE.load(Ordering::Acquire)
+        || phys == 0
+        || len == 0
+        || len > isize::MAX as usize
+        || phys.checked_add(len as u64).is_none()
+    {
+        return usize::MAX as *mut c_void;
+    }
+    if callback_context().and_then(|c| c.regions()).is_some_and(|regions| {
+        regions.iter().any(|r| phys < r.start + r.length && r.start < phys + len as u64)
+    }) {
+        return usize::MAX as *mut c_void;
+    }
+    host::get()
+        .and_then(|h| h.map(phys, len))
+        .map_or(usize::MAX as *mut c_void, |p| p.as_ptr().cast())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn aluminos_acpi_unmap(pointer: *mut c_void, len: usize) {
+    if let Some(c) = callback_context() {
+        if let Some(phys) = (pointer as u64).checked_sub(c.offset) {
+            if mapped_address(phys, len, c.offset, c.regions()) == Some(pointer as usize) {
+                return;
+            }
+        }
+    }
+    if let Some(pointer) = core::ptr::NonNull::new(pointer.cast()) {
+        // SAFETY: upstream releases the exact Host lease after final use.
+        unsafe { host::required().unmap(pointer, len); }
+    }
 }
 
 // Private bridge callback; no caller-owned RSDP/HHDM/region references survive.
@@ -371,8 +414,10 @@ extern "C" fn aluminos_acpi_rsdp() -> u64 {
 /// # Safety
 /// Call during single-threaded bootstrap with no other uACPI users. RSDP (at
 /// least 36 readable bytes) and every table range reachable through firmware
-/// pointers must be valid ACPI RAM mapped at `physical + hhdm_offset`, immutable,
-/// and reserved forever. This includes DSDT/FACS references in FADT. The HHDM
+/// pointers must be valid ACPI RAM mapped at `physical + hhdm_offset` and reserved
+/// forever. RSDP/root/SDT bytes stay immutable. FADT's FACS RAM may become explicitly
+/// shared mutable backing only through `claim_shared_firmware` before takeover,
+/// with no escaping Rust byte references and verified RW/NX Normal ownership. The HHDM
 /// offset does NOT establish that an arbitrary physical address is mapped.
 /// Validate boot memory-map ranges first, or use `init_with_regions` to check
 /// every mapping against an allowlist. Neither entry point maps device MMIO.
@@ -387,7 +432,8 @@ pub unsafe fn init(rsdp_phys: u64, hhdm_offset: u64) -> Result<Acpi, Error> {
 ///
 /// # Safety
 /// Regions must describe readable, permanently reserved ACPI RAM with valid
-/// HHDM mappings (not device MMIO). Contents must stay immutable. Single-threaded
+/// HHDM mappings (not device MMIO). Contents stay immutable except explicitly
+/// acquired FACS shared pages; see `claim_shared_firmware`. Single-threaded
 /// bootstrap and lifetime requirements from `init` still apply. The allowlist
 /// may conservatively reject a table crossing adjacent memory-map entries.
 pub unsafe fn init_with_regions(
@@ -464,6 +510,8 @@ unsafe fn initialize(
         gtdt,
         iort,
         summary,
+        shared_pages: None,
+        shared_attempted: false,
     })
 }
 unsafe fn find(sig: &[u8; 4]) -> Result<Option<&'static [u8]>, Error> {
@@ -533,4 +581,16 @@ mod tests {
         assert_eq!(mapped_address(1, 1, u64::MAX, None), None);
         assert_eq!(mapped_address(0, 1, 0, None), None);
     }
+}
+
+
+/// Copies the retained prefix of uACPI warnings/errors (up to 4096 bytes).
+/// Includes early access and AML load diagnostics even when upstream returns OK.
+/// Returns bytes copied; a full output may be truncated. Never clears the log.
+pub fn diagnostic_log(out: &mut [u8]) -> usize {
+    unsafe extern "C" {
+        fn aluminos_uacpi_log_copy(out: *mut u8, capacity: usize) -> usize;
+    }
+    // C serializes the bounded copy with logging and never retains this buffer.
+    unsafe { aluminos_uacpi_log_copy(out.as_mut_ptr(), out.len()) }
 }

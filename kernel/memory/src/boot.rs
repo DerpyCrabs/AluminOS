@@ -13,6 +13,9 @@ pub enum RegionKind {
     Image,
     /// Validated ACPI backing RAM, including explicitly retained mapped-reserved RAM.
     Firmware,
+    /// Authenticated mutable firmware backing (FACS), retained separately from
+    /// immutable SDTs. The boot adapter supplies the ownership proof.
+    FirmwareShared,
     /// Physical holes, device reservations, bad RAM and unused modules/framebuffer.
     /// These are omitted, never treated as generic RAM.
     Reserved,

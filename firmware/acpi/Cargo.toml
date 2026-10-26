@@ -7,3 +7,16 @@ build = "build.rs"
 
 [lib]
 path = "src/lib.rs"
+
+[features]
+# Hardware-free C ABI fixtures only; never enabled by the kernel.
+host-fixtures = []
+link-evidence = []
+
+[[test]]
+name = "mock_host"
+required-features = ["host-fixtures"]
+
+[[example]]
+name = "freestanding_link"
+required-features = ["link-evidence"]

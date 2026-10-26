@@ -3,6 +3,47 @@ use aluminos_memory::{Manifest, PhysAddr, PhysRange};
 pub const MAP_CAPACITY: usize = 512;
 pub type BootManifest = Manifest<MAP_CAPACITY>;
 
+/// Split authenticated shared firmware pages out of an otherwise immutable
+/// firmware interval. This is numeric policy, not permission to acquire RAM:
+/// the caller must retain the FACS owner and prove no immutable table overlaps.
+pub fn prepare_with_shared_firmware(
+    image: Image,
+    sections: [u64; 5],
+    hhdm: u64,
+    inputs: impl IntoIterator<Item = (u64, u64, aluminos_memory::boot::RegionKind)>,
+    shared: Option<PhysRange>,
+) -> Result<BootManifest, &'static str> {
+    use aluminos_memory::boot::RegionKind;
+    let mut matched = 0;
+    let mut invalid = false;
+    let split = inputs.into_iter().flat_map(|(start, length, kind)| {
+        let original = Some((start, length, kind));
+        let Some(shared) = shared else { return [original, None, None]; };
+        let Some(end) = start.checked_add(length) else {
+            invalid = true;
+            return [original, None, None];
+        };
+        let lo = shared.start().get();
+        let hi = shared.end().get();
+        if start >= hi || lo >= end { return [original, None, None]; }
+        if kind != RegionKind::Firmware || start > lo || end < hi {
+            invalid = true;
+            return [original, None, None];
+        }
+        matched += 1;
+        [
+            (start < lo).then_some((start, lo - start, kind)),
+            Some((lo, hi - lo, RegionKind::FirmwareShared)),
+            (hi < end).then_some((hi, end - hi, kind)),
+        ]
+    }).flatten();
+    let manifest = prepare(image, sections, hhdm, split)?;
+    if invalid || (shared.is_some() && matched != 1) {
+        return Err("shared firmware lacks exclusive complete backing");
+    }
+    Ok(manifest)
+}
+
 /// Numeric HHDM coverage request. Only an active architecture owner can attest
 /// that these intentions are its still-retained hardware mappings.
 pub fn hhdm_ram_mapping(range: PhysRange, hhdm: u64) -> Option<aluminos_memory::Mapping> {

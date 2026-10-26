@@ -1,0 +1,170 @@
+//! Pure production bookkeeping only: no Runtime construction, AML or hardware I/O.
+#[path = "../../../kernel/src/acpi_host.rs"]
+mod host;
+use aluminos_acpi::host::HostError;
+use host::*;
+#[test]
+fn acpi_host_extent_pool_and_affine_masks() {
+    assert!(Span::new(u64::MAX, 2).is_err());
+    let a = Span::new(0x1003, 17).unwrap();
+    assert_eq!(a.pages().unwrap(), Span::new(0x1000, 4096).unwrap());
+    assert!(!a.contains(Span::new(0x1000, 1).unwrap()));
+    let mut pool = Pool::<u32, 2>::new();
+    let first = pool.insert(7).unwrap();
+    assert_eq!(pool.remove(first).unwrap(), 7);
+    let second = pool.insert(8).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(pool.get(first), Err(HostError::Invalid));
+    pool.insert(9).unwrap();
+    assert_eq!(pool.insert(10), Err(HostError::NoMemory));
+    let mut masks = MaskStack::<u32, 2>::new();
+    let a = masks.push(12).unwrap();
+    let b = masks.push(13).unwrap();
+    assert_eq!(masks.pop(a), Err(HostError::Denied));
+    assert_eq!(masks.pop(b), Ok(13));
+    assert_eq!(masks.pop(a), Ok(12));
+    assert!(masks.pop(a).is_err());
+}
+#[test]
+fn acpi_host_whole_page_exclusions_and_real_units() {
+    let whole = Span::new(0x1000, 4096).unwrap();
+    let bytes = Span::new(0x1011, 2).unwrap();
+    assert_eq!(
+        authorize_pages(bytes, [bytes].into_iter(), [].into_iter()),
+        Err(HostError::Denied)
+    );
+    assert_eq!(
+        authorize_pages(
+            bytes,
+            [whole].into_iter(),
+            [Span::new(0x1fff, 1).unwrap()].into_iter()
+        ),
+        Err(HostError::Denied)
+    );
+    assert_eq!(
+        authorize_pages(bytes, [whole].into_iter(), [].into_iter()),
+        Ok(whole)
+    );
+    let mut sem = SemaphoreState::new(1);
+    assert!(sem.take());
+    assert!(!sem.take());
+    sem.enter_wait().unwrap();
+    assert_eq!(sem.releasable(), Err(HostError::Denied));
+    sem.signal().unwrap();
+    assert!(sem.take());
+    assert!(!sem.take());
+    sem.leave_wait();
+    sem.releasable().unwrap();
+    assert_eq!(
+        SemaphoreState::new(u32::MAX).signal(),
+        Err(HostError::NoMemory)
+    );
+}
+fn checksum(bytes: &mut [u8]) {
+    bytes[9] = 0;
+    bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)));
+}
+fn table(sig: &[u8; 4], len: usize) -> Vec<u8> {
+    let mut b = vec![0; len];
+    b[..4].copy_from_slice(sig);
+    b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    b[8] = 6;
+    checksum(&mut b);
+    b
+}
+#[test]
+fn acpi_host_sci_routes_and_writable_facs_gate() {
+    use aluminos_platform::{Polarity, Trigger};
+    let mut fadt = table(b"FACP", 276);
+    fadt[46] = 9;
+    checksum(&mut fadt);
+    let mut madt = table(b"APIC", 54);
+    madt[44] = 2;
+    madt[45] = 10;
+    madt[47] = 9;
+    madt[48..52].copy_from_slice(&20u32.to_le_bytes());
+    madt[52] = 15;
+    checksum(&mut madt);
+    assert_eq!(
+        firmware_policy(&fadt, &madt),
+        Ok(Some(Sci {
+            request: 9,
+            gsi: 20,
+            trigger: Trigger::Level,
+            polarity: Polarity::Low
+        }))
+    );
+    madt[52] = 2;
+    checksum(&mut madt);
+    assert_eq!(firmware_policy(&fadt, &madt), Err(InitError::Firmware));
+    fadt[132..140].copy_from_slice(&0x10000u64.to_le_bytes());
+    checksum(&mut fadt);
+    assert_eq!(
+        firmware_policy(&fadt, &madt),
+        Err(InitError::WritableFacsRequired(0x10000))
+    );
+    fadt[112..116].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    checksum(&mut fadt);
+    assert_eq!(firmware_policy(&fadt, &madt), Ok(None));
+}
+#[test]
+fn acpi_host_reserved_work_self_free_and_transitive_fifo() {
+    use aluminos_platform::work::WorkQueue;
+    let mut q = WorkQueue::<usize, 2>::new();
+    let a = q.reserve().unwrap();
+    let b = q.reserve().unwrap();
+    q.enqueue(a, 1).unwrap();
+    assert!(q.release(a).is_err());
+    assert_eq!(q.dequeue(), Some(1));
+    q.release(a).unwrap();
+    q.enqueue(b, 2).unwrap();
+    let c = q.reserve().unwrap();
+    assert_ne!(a, c);
+    q.enqueue(c, 3).unwrap();
+    assert!(q.reserve().is_err());
+    assert_eq!(q.dequeue(), Some(2));
+    assert_eq!(q.dequeue(), Some(3));
+    q.release(b).unwrap();
+    q.release(c).unwrap();
+    assert_eq!(q.pending(), 0);
+}
+#[test]
+fn acpi_host_facs_legacy_wins_like_pinned_uacpi() {
+    let mut fadt = table(b"FACP", 276);
+    fadt[46] = 9;
+    fadt[36..40].copy_from_slice(&0x20000u32.to_le_bytes());
+    fadt[132..140].copy_from_slice(&0x10000u64.to_le_bytes());
+    checksum(&mut fadt);
+    let madt = table(b"APIC", 44);
+    assert_eq!(
+        firmware_policy(&fadt, &madt),
+        Err(InitError::WritableFacsRequired(0x20000))
+    );
+}
+
+#[test]
+fn acpi_host_allocation_ledger_grows_and_checks_exact_frees() {
+    let mut ledger = AllocationLedger::new();
+    for pointer in 1..=4097 {
+        ledger.reserve(1).expect("valid DSDT exceeds former 2048 entries");
+        ledger.record(pointer, pointer % 65);
+    }
+    assert_eq!(ledger.len(), 4097);
+    assert!(ledger.capacity() >= ledger.len());
+    assert_eq!(ledger.remove(2049, 999), Err(HostError::Invalid));
+    assert_eq!(ledger.remove(99999, 0), Err(HostError::Invalid));
+    assert_eq!(ledger.len(), 4097);
+    let capacity = ledger.capacity();
+    assert_eq!(ledger.reserve(usize::MAX), Err(HostError::NoMemory));
+    assert_eq!(ledger.len(), 4097);
+    assert_eq!(ledger.capacity(), capacity);
+    for pointer in (1..=4097).rev() {
+        assert_eq!(ledger.remove(pointer, pointer % 65), Ok(()));
+        assert_eq!(ledger.remove(pointer, pointer % 65), Err(HostError::Invalid));
+    }
+    assert_eq!(ledger.len(), 0);
+    assert_eq!(ledger.capacity(), capacity);
+    ledger.reserve(1).unwrap();
+    ledger.record(1, 0);
+    assert_eq!(ledger.remove(1, 0), Ok(()));
+}

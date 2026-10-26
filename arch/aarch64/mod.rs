@@ -130,3 +130,4 @@ pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingM
 pub mod interrupt;
 pub mod time;
 pub mod irq_boot;
+pub mod runtime;

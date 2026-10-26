@@ -103,12 +103,26 @@ pub struct Evidence {
 
 #[cfg(not(test))]
 pub use hardware::smoke;
+#[cfg(not(test))]
+pub(crate) use hardware::{Prepared, prepare};
 
 #[derive(Debug)]
 pub struct Selection {
     pub distributor: Range,
     pub redistributors: Range,
 }
+
+impl Selection {
+    /// Numeric exclusions, not mapping authority. Preserve the entire mapped GICR
+    /// region, including frames beyond the bootstrap CPU's selected frame pair.
+    pub fn reserved_mmio(&self) -> [Range; 2] {
+        [self.distributor, self.redistributors]
+    }
+    pub fn reserved_ports(&self) -> &'static [Range] {
+        &[]
+    }
+}
+
 pub fn select<'a>(
     bootstrap: u64,
     entries: impl IntoIterator<Item = aluminos_acpi::interrupts::Entry<'a>>,
@@ -216,7 +230,7 @@ mod hardware {
     // Private permanent reservation: constructed only after complete classification
     // and the irreversible one-shot claim. Active retains page tables, and the
     // caller retains Active/image/firmware resources for the remaining boot lifetime.
-    struct Claim {
+    pub(crate) struct Claim {
         _range: Range,
     }
     fn validate(
@@ -383,6 +397,15 @@ mod hardware {
     }
 
     type Clock = super::super::time::GenericTimer;
+    /// Retains the exact controller/clock initialized and tested below. No second
+    /// initialization path or safe constructor can mint this persistent ownership.
+    pub(crate) struct Prepared {
+        pub(crate) controller: interrupt::Controller<Claim, interrupt::MmioRegion<Claim>>,
+        pub(crate) clock: Clock,
+        pub(crate) _timer_irq: Binding,
+        pub(crate) reserved_mmio: [Range; 2],
+        pub(crate) reserved_ports: &'static [Range],
+    }
     struct Mask;
     impl Drop for Mask {
         fn drop(&mut self) {
@@ -408,12 +431,12 @@ mod hardware {
     /// Actual nontrapping EL1t, DAIF=1111; EL2/3 permit GIC system registers and
     /// CNTP/CNTPCT/CNTFRQ. Stable truthful CNTFRQ and physical counter epoch.
     /// Entire interrupt::stack_extent() must be owned image RW/NX, never reused.
-    pub unsafe fn smoke(
+    pub(crate) unsafe fn prepare(
         active: &mut Active,
         acpi: &Acpi,
         image: Image,
         entries: &[&limine::memmap::Entry],
-    ) -> Result<Evidence, Error> {
+    ) -> Result<(Prepared, Evidence), Error> {
         let (daif, el, sp, mpidr): (u64, u64, u64, u64);
         unsafe {
             asm!("mrs {0}, daif", "mrs {1}, CurrentEL", "mrs {2}, SPSel", "mrs {3}, mpidr_el1", out(reg) daif, out(reg) el, out(reg) sp, out(reg) mpidr, options(nostack,preserves_flags));
@@ -508,7 +531,43 @@ mod hardware {
             timer.cancel();
             let masked = controller.mask(&binding).map_err(Error::Binding);
             masked?;
-            result
+            let evidence = result?;
+            Ok((
+                Prepared {
+                    controller,
+                    clock: timer,
+                    _timer_irq: binding,
+                    reserved_mmio: selected.reserved_mmio(),
+                    reserved_ports: selected.reserved_ports(),
+                },
+                evidence,
+            ))
         }
+    }
+    /// Run once, after every additive mapping/probe and before display borrowing.
+    /// Any failure is fatal for this boot; do not retry or reclaim any backing.
+    /// # Safety
+    /// Sole bootstrap CPU, no other controller/timer owners, firmware relinquished
+    /// devices; authentic complete unchanged Limine map, retained Acpi and Image
+    /// belonging to this Active. Active/image/ACPI and all fault-handler resources
+    /// must remain permanently alive even on error/unwind. No DMA/remapping owners,
+    /// no aliases of claimed MMIO, no later table/control/descriptor changes.
+    /// Original takeover controls and local masks must still hold. All image data
+    /// (including IRQ storage/stack) is retained RW/NX, text RX. Interrupt handlers
+    /// cannot call Rust, allocate, or borrow foreground state. Architecture-specific
+    /// privilege/access, counter-stability and entry requirements are below.
+
+    /// Actual nontrapping EL1t, DAIF=1111; EL2/3 permit GIC system registers and
+    /// CNTP/CNTPCT/CNTFRQ. Stable truthful CNTFRQ and physical counter epoch.
+    /// Entire interrupt::stack_extent() must be owned image RW/NX, never reused.
+    pub unsafe fn smoke(
+        active: &mut Active,
+        acpi: &Acpi,
+        image: Image,
+        entries: &[&limine::memmap::Entry],
+    ) -> Result<Evidence, Error> {
+        // SAFETY: identical caller contract; the one production preparation path
+        // performs the unchanged smoke, and its controller retains MMIO forever.
+        unsafe { prepare(active, acpi, image, entries).map(|(_, evidence)| evidence) }
     }
 }

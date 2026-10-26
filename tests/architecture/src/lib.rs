@@ -41,3 +41,10 @@ mod arm_interrupt_tests;
 #[cfg(test)]
 #[path = "../../../arch/x86_64/interrupt_host.rs"]
 mod x86_interrupt_tests;
+
+#[cfg(test)]
+mod runtime_tests;
+#[cfg(test)]
+mod acpi_resources_tests;
+#[cfg(test)]
+mod acpi_host_tests;
