@@ -26,7 +26,7 @@ blockers; do not repeat passing checks without a reason.
 | Growable application heap and low virtual-address GC allocations | Not implemented | Browser allocations exceed the bootstrap arena; validate Ladybird pointer representation on both targets |
 | Component crash unwind/restart | Accepted owned filesystem panic cleanup, two fresh restarts and destructor-panic termination on both targets | Extend the scoped boundary to actual application components |
 | Scheduling and component heap accounting | Not implemented | Extend the initial owned restart boundary to concurrent components |
-| Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Not implemented | Both backends before driver consumers |
+| Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Shared MADT resource decoding tested; hardware backends pending | Both backends before driver consumers |
 | Timer interface with generic timer and TSC deadline | Not implemented | Both backends before scheduling consumers |
 | SMP bring-up interface and both implementations | Not implemented | ACPI discovery, owned per-CPU state and ARM-correct publication |
 | Runtime memory attributes and mapping operations | Partial: bootstrap MAIR/PAT validated | Device/DMA mappings and explicit barriers; no architecture conditionals in generic code |

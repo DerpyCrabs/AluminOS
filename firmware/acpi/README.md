@@ -74,3 +74,24 @@ addresses across owner movement/drop and refusal to reacquire. Parser and mapper
 tests remain passing. `cargo test` and both freestanding target builds pass.
 These are library-only checks, not guest takeover or aggregate policy acceptance.
 See INTERFACE.md for permanent reservations, retained C globals and unsafe sites.
+
+## Interrupt resource decoding
+
+`interrupts::Madt::parse(acpi.madt())` decodes numeric CPU/controller records
+for both controller families. It validates the checksum and entire entry stream
+before lending an iterator, rejects truncated recognized prefixes, accepts later
+extension bytes, and preserves unknown records. It performs no MMIO, selects no
+backend and grants no hardware access. Architecture consumers must still validate
+topology, supported controller versions, reserved flag semantics and exclusive
+resource ownership. GTDT/IORT discovery and full AML support remain separate work.
+
+Layouts follow [ACPI 6.5 §5.2.12](https://uefi.org/specs/ACPI/6.5/05_ACPI_Software_Programming_Model.html#multiple-apic-description-table-madt)
+and the pinned uACPI `include/uacpi/acpi.h`. GICC decoding uses its base through
+MPIDR, accommodating earlier firmware entries without reading optional trailing
+SPE/TRBE fields. LAPIC address overrides are reported, not silently applied.
+
+Focused evidence on spark-3, `/home/crab/Projects/AluminOS-runs/acpi-interrupts-01`:
+`red.log` fails on the missing production module; `green.log` passes four tests
+covering both families, malformed streams/checksums, and unknown/extended records.
+`arm.log` and `x86.log` record freestanding library checks. No new controller has
+been activated and no guest-runtime claim follows from these parser checks.

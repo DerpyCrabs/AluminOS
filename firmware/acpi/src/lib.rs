@@ -2,6 +2,8 @@
 //! Heap-free uACPI barebones bootstrap. No AML interpreter or device I/O.
 //! See `INTERFACE.md` for mapping/lifetime requirements and board integration.
 
+pub mod interrupts;
+
 use core::{
     ffi::{c_char, c_int, c_void},
     mem::MaybeUninit,
