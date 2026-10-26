@@ -1,13 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "xtask", "firmware/acpi", "drivers/serial", "kernel/memory", "tests/architecture", "services/filesystem"]
-default-members = ["xtask", "firmware/acpi", "drivers/serial", "kernel/memory", "tests/architecture", "services/filesystem"]
+members = ["kernel", "xtask", "firmware/acpi", "drivers/serial", "kernel/memory", "tests/architecture", "services/filesystem", "ui/scene"]
+default-members = ["xtask", "firmware/acpi", "drivers/serial", "kernel/memory", "tests/architecture", "services/filesystem", "ui/scene"]
 
 [profile.dev]
-panic = "abort"
+panic = "unwind"
 
 [profile.release]
-panic = "abort"
+panic = "unwind"
 lto = true
 codegen-units = 1
 opt-level = 2
+
+[patch.crates-io]
+# 0.2.10 with only the nightly-2026-10-26 abort intrinsic rename.
+unwinding = { path = "kernel/vendor/unwinding-0.2.10" }

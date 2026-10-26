@@ -3,7 +3,8 @@
 `aluminos-filesystem` is a dependency-free `no_std` + `alloc` library with
 `#![forbid(unsafe_code)]`. It provides the object-safe `Filesystem` trait and
 `RamFilesystem::new(max_file_len: usize)`. It requires a working global allocator
-before construction or use. It is not currently wired into kernel boot.
+before construction or use. Both kernels now exercise CRUD through the real
+bootstrap heap; see `audits/2026-10-26-filesystem-memory-matrix.md` at the repo root.
 
 ```rust
 use aluminos_filesystem::{Filesystem, RamFilesystem};

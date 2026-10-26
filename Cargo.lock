@@ -19,6 +19,7 @@ dependencies = [
  "aluminos-memory",
  "aluminos-serial",
  "limine",
+ "unwinding",
 ]
 
 [[package]]
@@ -34,8 +35,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aluminos-scene"
+version = "0.1.0"
+
+[[package]]
 name = "aluminos-serial"
 version = "0.1.0"
+
+[[package]]
+name = "gimli"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "itoa"
@@ -131,6 +142,13 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unwinding"
+version = "0.2.10"
+dependencies = [
+ "gimli",
+]
 
 [[package]]
 name = "xtask"

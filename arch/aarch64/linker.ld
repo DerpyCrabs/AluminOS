@@ -18,6 +18,11 @@ SECTIONS {
     .rodata : {
         __rodata_start = .;
         *(.rodata .rodata.*)
+        . = ALIGN(8);
+        __eh_frame = .;
+        KEEP(*(.eh_frame)) KEEP(*(.eh_frame.*))
+        LONG(0);
+        KEEP(*(.gcc_except_table .gcc_except_table.*))
         . = ALIGN(4096);
         __rodata_end = .;
     } :rodata
@@ -32,5 +37,7 @@ SECTIONS {
         __data_end = .;
     } :data
     __image_end = .;
-    /DISCARD/ : { *(.eh_frame*) *(.note*) }
+    __executable_start = __text_start;
+    __etext = __text_end;
+    /DISCARD/ : { *(.eh_frame_hdr) *(.note*) }
 }

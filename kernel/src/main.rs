@@ -2,9 +2,14 @@
 #![no_main]
 #![feature(alloc_error_handler)]
 
+#[cfg(not(panic = "unwind"))]
+compile_error!("component recovery requires -Cpanic=unwind and rebuilt core/alloc");
+
+extern crate alloc;
 use core::fmt::Write;
 mod boot_memory;
 mod boot_store;
+mod component_runtime;
 mod heap;
 #[global_allocator]
 static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::new();
@@ -262,12 +267,15 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // exception handlers. No other alias accesses the private heap arena.
         unsafe { HEAP.init(owned_image.virtual_start, owned_image.virtual_end) }
             .expect("heap initialization failed");
+        // SAFETY: owned takeover complete, sole CPU, interrupts masked; no FP owner.
+        unsafe { PREPARE_COMPONENT_UNWIND() };
         filesystem_smoke();
         writeln!(
             console,
             "AluminOS: RAM-FS create/write/read/truncate/remove=ok"
         )
         .expect("serial failed");
+        component_runtime::smoke(&mut console, summary.psci);
     }
     #[cfg(feature = "test-memory")]
     {
@@ -317,17 +325,15 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    // No console may exist yet. The host timeout is a failure, never a pass.
-    arch::halt()
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    component_runtime::panic(info)
 }
 
 #[alloc_error_handler]
 fn allocation_failed(_: core::alloc::Layout) -> ! {
-    arch::halt()
+    component_runtime::fatal("allocation")
 }
 
-#[cfg(not(feature = "test-memory"))]
 fn filesystem_smoke() {
     use aluminos_filesystem::{Filesystem, RamFilesystem};
     let mut fs = RamFilesystem::new(1024 * 1024);

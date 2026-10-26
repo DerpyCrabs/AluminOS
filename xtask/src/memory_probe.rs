@@ -31,12 +31,14 @@ impl MemoryCase {
 pub enum ImageCase {
     Pass,
     DeliberateFail,
+    ComponentFatal,
     Memory(MemoryCase),
 }
 impl ImageCase {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Pass,
         Self::DeliberateFail,
+        Self::ComponentFatal,
         Self::Memory(MemoryCase::Capacity),
         Self::Memory(MemoryCase::MalformedTable),
         Self::Memory(MemoryCase::WriteText),
@@ -48,6 +50,7 @@ impl ImageCase {
         match self {
             Self::Pass => "pass",
             Self::DeliberateFail => "fail",
+            Self::ComponentFatal => "component-fatal",
             Self::Memory(case) => case.id(),
         }
     }
@@ -55,6 +58,7 @@ impl ImageCase {
         match self {
             Self::Pass => None,
             Self::DeliberateFail => Some("test-fail"),
+            Self::ComponentFatal => Some("test-component-fatal"),
             Self::Memory(case) => Some(match case {
                 MemoryCase::Capacity => "test-memory-capacity",
                 MemoryCase::MalformedTable => "test-memory-malformed-table",
@@ -67,7 +71,7 @@ impl ImageCase {
     }
     pub const fn expected(self) -> Verdict {
         match self {
-            Self::DeliberateFail => Verdict::Fail,
+            Self::DeliberateFail | Self::ComponentFatal => Verdict::Fail,
             _ => Verdict::Pass,
         }
     }
@@ -674,15 +678,15 @@ mod tests {
         }
     }
     #[test]
-    fn eight_immutable_cases_and_expected_verdicts() {
+    fn immutable_cases_and_expected_verdicts() {
         let cases = ImageCase::ALL;
-        assert_eq!(cases.len(), 8);
+        assert_eq!(cases.len(), 9);
         let mut ids = std::collections::HashSet::new();
         for case in cases {
             assert!(ids.insert(case.id()));
             assert_eq!(
                 case.expected(),
-                if case == ImageCase::DeliberateFail {
+                if matches!(case, ImageCase::DeliberateFail | ImageCase::ComponentFatal) {
                     Verdict::Fail
                 } else {
                     Verdict::Pass
@@ -698,6 +702,7 @@ mod tests {
         }
         assert_eq!(ImageCase::Pass.feature(), None);
         assert_eq!(ImageCase::DeliberateFail.feature(), Some("test-fail"));
+        assert_eq!(ImageCase::ComponentFatal.feature(), Some("test-component-fatal"));
         assert!(ImageCase::Pass.requires_takeover());
         assert!(ImageCase::DeliberateFail.requires_takeover());
     }

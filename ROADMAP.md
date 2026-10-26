@@ -23,7 +23,9 @@ blockers; do not repeat passing checks without a reason.
 | Hardware write/NX/retired-alias protection probes | Verified on both targets; all sixteen images pass | Retain targeted regression coverage |
 | Heap allocation/deallocation | Verified host tests, both builds and filesystem guest smoke | Replace bounded bootstrap capacity for larger runtime workloads |
 | Physical-page allocation and ownership/reclamation | Not implemented | Retain boot resources safely; allocation for DMA and long-lived services |
-| Component runtime, scheduling and crash unwind/restart | Not implemented | Owned component heaps; unwinding frees resources without stopping the system |
+| Growable application heap and low virtual-address GC allocations | Not implemented | Browser allocations exceed the bootstrap arena; validate Ladybird pointer representation on both targets |
+| Component crash unwind/restart | Accepted owned filesystem panic cleanup, two fresh restarts and destructor-panic termination on both targets | Extend the scoped boundary to actual application components |
+| Scheduling and component heap accounting | Not implemented | Extend the initial owned restart boundary to concurrent components |
 | Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Not implemented | Both backends before driver consumers |
 | Timer interface with generic timer and TSC deadline | Not implemented | Both backends before scheduling consumers |
 | SMP bring-up interface and both implementations | Not implemented | ACPI discovery, owned per-CPU state and ARM-correct publication |
@@ -50,12 +52,13 @@ interface leaves ext4 available without changing callers.
 
 | Feature | Status | Next necessary work |
 | --- | --- | --- |
-| Display output and CPU renderer behind a renderer trait | Not implemented | First visible desktop; GPU implementation stays outside this phase |
-| System-owned retained scene graph | Not implemented | Node ownership, composition, damage and per-output rendering |
+| Display output and CPU renderer behind a renderer trait | CPU renderer implemented and host-tested; no display output | First visible desktop; GPU implementation stays outside this phase |
+| System-owned retained scene graph | Safe retained geometry, clipping and paint order implemented; both-target library builds | Guest integration, app ownership, damage and per-output rendering |
 | Windows, focus, shortcuts and pointer/keyboard input | Not implemented | Direct system components and input-device integration |
 | Text shaping, fonts and system IME | Not implemented | Composition/commit handling shared by native applications |
 | System clipboard and copy/paste | Not implemented | Ownership-based content transfer and browser integration |
 | C/C++ toolchain and libc personality | Not implemented | Recompile existing software; POSIX shapes remain inside this personality |
+| Browser resource image and dependency sysroots | Not implemented | Bundle fonts, ICU data, CA and Ladybird assets; cross-build real upstream archives for both targets |
 | Native Ladybird platform/frontend | Not implemented | Port LibWebView and required runtime dependencies; no browser rewrite |
 | Real HTTPS page in a desktop browser window | Not implemented | Integrate networking, resource storage, rendering and input |
 | End-to-end typing through IME and copy/paste through system clipboard | Not implemented | Exercise visible browser behavior on both targets |
@@ -77,6 +80,9 @@ interface leaves ext4 available without changing callers.
 
 Latest verified runtime evidence:
 [sixteen-image memory and filesystem matrix](audits/2026-10-26-filesystem-memory-matrix.md).
+New component behavior: [unwind and restart matrix](audits/2026-10-26-component-runtime-matrix.md).
 Scoped acceptance: [memory and filesystem audit](audits/2026-10-26-memory-filesystem-acceptance.md).
-BOOT-4K, BOOT-STATIC and BOOT-UNSAFE are retired. BOOT-ABORT remains open;
-component unwind/restart is the next runtime prerequisite.
+All four bootstrap exceptions are retired with independent acceptance, including
+[component unwind/restart](audits/2026-10-26-component-unwind-acceptance.md).
+The declared stage remains M1; general component loading, scheduling and resource
+accounting remain open. No expiry was extended.

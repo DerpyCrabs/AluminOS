@@ -1,12 +1,12 @@
 version = 1
 # Advance this BEFORE beginning the next milestone, never to silence expiry.
-current_milestone = "M0"
+current_milestone = "M1"
 # Explicit host-side tooling only; firmware runtime is not exempt.
 host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs"]
 
 [[layer]]
 path = "kernel"
-allow = ["limine", "firmware/acpi", "drivers/serial", "kernel/memory", "services/filesystem"]
+allow = ["limine", "firmware/acpi", "drivers/serial", "kernel/memory", "services/filesystem", "unwinding"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -37,3 +37,14 @@ allow = ["kernel/memory", "firmware/acpi"]
 [[layer]]
 path = "services/filesystem"
 allow = []
+
+[[layer]]
+path = "ui/scene"
+allow = []
+
+[[vendor]]
+path = "kernel/vendor/unwinding-0.2.10"
+provenance = "kernel/vendor/README.md"
+upstream = "https://github.com/nbdd0121/unwinding"
+revision = "0e2de8fb536b1ca42066024609f58d708cf80e69"
+license = "kernel/vendor/unwinding-0.2.10/LICENSE-MIT"

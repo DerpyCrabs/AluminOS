@@ -52,6 +52,14 @@ class Selection(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn('const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::' + variant + ';', source)
 
+    def test_component_fatal_is_an_exclusive_image(self):
+        code, source = self.run_case(['TEST_COMPONENT_FATAL'])
+        self.assertEqual(code, 0)
+        self.assertIn('const COMPONENT_FATAL: bool = true;', source)
+        for other in (['TEST_FAIL'], ['TEST_MEMORY', 'TEST_MEMORY_CAPACITY']):
+            code, _ = self.run_case(['TEST_COMPONENT_FATAL'] + other)
+            self.assertNotEqual(code, 0)
+
     def test_ambiguous_or_incomplete_selection_fails_closed(self):
         invalid = [['TEST_MEMORY'], ['TEST_MEMORY_CAPACITY'],
                    ['TEST_MEMORY', 'TEST_MEMORY_CAPACITY', 'TEST_FAIL']]

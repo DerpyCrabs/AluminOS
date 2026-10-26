@@ -1,12 +1,13 @@
 # ADR-0007: Direct-call filesystem interface and RAM foundation
 
-Status: IMPLEMENTED as a library foundation; not boot integration or milestone acceptance.
+Status: accepted for native RAM filesystem operations in both booted targets;
+see `audits/2026-10-26-memory-filesystem-acceptance.md`. Not M1 acceptance.
 
 The filesystem starts as `services/filesystem` (`aluminos-filesystem`), a native
 Rust `no_std` + `alloc` crate with no dependencies, architecture conditionals or
-unsafe code. The kernel currently has no allocator for this service; construction
-and use must wait for an allocator supplied by integration. This work does not
-change boot gates, hack expiries, or memory-takeover acceptance.
+unsafe code. The kernel now supplies the bounded heap from ADR-0008 after owned
+memory takeover and exercises this interface in both guests. This does not
+establish component recovery, persistence or a desktop-facing service.
 
 The object-safe `Filesystem` trait exposes file/directory creation, metadata,
 immediate-child listing, offset reads and writes, truncate, and nonrecursive
@@ -43,6 +44,5 @@ namespaces, watchers and journaling are outside this change.
 Focused red-first tests cover actual CRUD, offset/EOF/sparse behavior, truncation
 and bounds, hierarchy/errors, and backend substitution. Four tests and library
 builds for both freestanding targets passed in an isolated spark-2 workspace;
-see the crate README for commands and evidence location. There was no runtime or
-QEMU integration. Parent work owns workspace registration, lockfile, architecture
-layer/unsafe budgets and eventual boot integration.
+see the crate README for isolated commands. Subsequent integration and guest
+evidence is recorded in `audits/2026-10-26-filesystem-memory-matrix.md`.

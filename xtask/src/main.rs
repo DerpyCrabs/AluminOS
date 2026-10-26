@@ -102,6 +102,8 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     cmd.current_dir(root)
         .args([
             "rustc",
+            "-Zbuild-std=core,alloc",
+            "-Zbuild-std-features=",
             "--locked",
             "-p",
             "aluminos-kernel",
@@ -331,10 +333,16 @@ fn boot(
                 .arg(logs.join("serial.log")),
         )?;
     }
-    if matches!(case, ImageCase::Pass | ImageCase::DeliberateFail) {
+    if matches!(case, ImageCase::Pass | ImageCase::DeliberateFail | ImageCase::ComponentFatal) {
         checked(
             Command::new("python3")
                 .arg(root.join("scripts/test-filesystem.py"))
+                .arg(logs.join("serial.log")),
+        )?;
+        checked(
+            Command::new("python3")
+                .arg(root.join("scripts/test-component.py"))
+                .arg(case.id())
                 .arg(logs.join("serial.log")),
         )?;
     }
@@ -445,6 +453,8 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-platform-tests",
                 "-p",
                 "aluminos-filesystem",
+                "-p",
+                "aluminos-scene",
             ])
             .current_dir(root),
     )?;
@@ -452,6 +462,7 @@ fn host_checks(root: &Path) -> Result<()> {
         "test-spcr.py",
         "test-arch-check.py",
         "test-memory-feature-selection.py",
+        "test-component-evidence.py",
     ] {
         checked(Command::new("python3").arg(root.join("scripts").join(script)))?;
     }
@@ -501,11 +512,14 @@ fn run() -> Result<()> {
     if action == "arch-check" {
         return architecture_check(&root);
     }
-    if action == "test" || action == "host-test" {
-        host_checks(&root)?;
-    }
+    let host_result = if action == "test" || action == "host-test" {
+        host_checks(&root)
+    } else { Ok(()) };
     if action == "host-test" {
-        return Ok(());
+        return host_result;
+    }
+    if let Err(error) = &host_result {
+        eprintln!("Host checks failed: {error}; collecting guest diagnostics; overall result remains failure");
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let invocation = root
@@ -513,6 +527,7 @@ fn run() -> Result<()> {
         .join(format!("run-{stamp}-{}", std::process::id()));
     fs::create_dir_all(invocation.parent().unwrap())?;
     fs::create_dir(&invocation)?;
+    fs::write(invocation.join("host-result.txt"), format!("{host_result:?}\n"))?;
     let source = invocation.join("source");
     checked(
         Command::new("python3")
@@ -536,7 +551,7 @@ fn run() -> Result<()> {
             }
         }
     }
-    Ok(())
+    host_result
 }
 
 #[cfg(test)]

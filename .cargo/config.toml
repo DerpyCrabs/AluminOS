@@ -2,7 +2,7 @@
 xtask = "run --package xtask --"
 
 [target.x86_64-unknown-none]
-rustflags = ["-C", "relocation-model=static", "-C", "code-model=kernel"]
+rustflags = ["-C", "panic=unwind", "-C", "force-unwind-tables=yes", "-C", "relocation-model=static", "-C", "code-model=kernel"]
 
 [target.aarch64-unknown-none]
-rustflags = ["-C", "relocation-model=static"]
+rustflags = ["-C", "panic=unwind", "-C", "force-unwind-tables=yes", "-C", "relocation-model=static"]

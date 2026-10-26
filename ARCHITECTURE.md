@@ -3,7 +3,9 @@
 Read GOAL.md first. The destination is a windowed desktop running native Ladybird
 and loading a real HTTPS page, with IME, clipboard and component recovery.
 **Owned bootstrap memory and heap-backed filesystem operations are accepted on both targets.**
-See `audits/2026-10-26-memory-filesystem-acceptance.md`. BOOT-ABORT remains open. This does
+See `audits/2026-10-26-memory-filesystem-acceptance.md`. Owned component unwind and
+two same-boot restarts are also accepted in `audits/2026-10-26-component-unwind-acceptance.md`.
+All four bootstrap exceptions are retired. This does
 not establish any later milestone or the desktop/Ladybird goal. A passing source
 lint alone is never a milestone acceptance.
 
@@ -18,10 +20,13 @@ Owned 4KiB active tables, retained ACPI storage, a bounded heap and a native RAM
 filesystem are verified by the sixteen-image guest matrix. Evidence is recorded
 in `audits/2026-10-26-filesystem-memory-matrix.md`.
 
-There is no runtime component loader, component heap or restart boundary. There
+The trusted boot runtime catches real Rust panics around an owned filesystem
+graph, drops it, verifies heap reclamation and restarts fresh state on both targets.
+There is no general component loader, per-component heap or concurrent supervisor. There
 are no interrupt, timer or SMP interfaces yet. The existing serial trait is not
 a completed device-class architecture. General frame allocation, scheduling, DMA,
-persistent storage, network, UI, personality and Ladybird remain pending.
+persistent storage, network, display, personality and Ladybird remain pending.
+A safe retained scene/CPU renderer is host-tested but has no guest display yet.
 No benchmarks or performance claims exist at this stage.
 
 Native components must share one address space and privilege level, use typed
@@ -46,11 +51,11 @@ assumptions may not be reused for runtime drivers or components.
 | --- | --- | --- |
 | I1: one address space, direct calls | Bootstrap calls Rust functions; assembly-location lint | Native component interface and trap audit, call benchmark; no semantic syscall detector |
 | I2: typed ownership | Serial trait and typed ACPI results; declared Cargo dependency allowlists and common serialization-dependency rejection | Runtime ownership/exchange design, zero-copy instrumentation; lint cannot prove no byte protocols |
-| I3: restartability | No runtime components; BOOT-ABORT records bootstrap halt/abort | Unwinding, cleanup, state recovery and kill/restart tests for each component |
+| I3: restartability | Both targets catch owned filesystem panics, reclaim allocations, restart twice and terminate recursive cleanup panic | General component lifecycle, concurrent ownership and kill/restart tests for each component |
 | I4: device-class traits | Initial serial abstraction; dependency allowlists | Required block/net/input/display/audio traits and conformance tests across implementations |
 | I5: address/DMA types | Distinct address types, owned 4KiB tables and actual-root inspection | Runtime mapping/reclamation and DMA mapper; no cast/MMIO semantic lint |
 | I6: platform isolation | Board exits/SPCR injection, architecture/assembly location lint | Review hardcoded hardware facts and firmware discovery; no comprehensive QEMU-ism detector |
-| I7: retained scene graph | UI absent; new crates require declared layers | Scene graph, renderer trait, framebuffer access review, snapshots |
+| I7: retained scene graph | Safe retained geometry and CPU renderer; host tests and both-target builds | Guest framebuffer integration, app ownership and rendered output verification |
 | I8: directly called services | Native filesystem interface and guest CRUD; serialization dependencies rejected | Runtime services, IME/clipboard/session; no sockets or buses |
 | I9: specification-driven drivers | Serial SPEC.md and register interface exist | Per-driver specification/conformance/fence review; checker does not prove MMIO access correctness |
 | I10: personality-only POSIX | Kernel/UI/system identifier lint plus explicit dependency allowlists | Personality and ports; semantic API audit beyond errno/ioctl/fd/fork tokens |

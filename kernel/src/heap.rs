@@ -87,6 +87,18 @@ impl BootstrapHeap {
         })
     }
 
+    /// Live rounded allocation bytes, including allocator padding.
+    pub fn used_bytes(&self) -> usize {
+        self.with_state(|state| {
+            state
+                .used
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum::<usize>()
+                * UNIT
+        })
+    }
+
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         while self
             .locked

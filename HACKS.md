@@ -15,22 +15,16 @@ separate work; bootstrap heap/FS success does not establish them.
 ```json
 {
   "version": 1,
-  "hacks": [
-    {
-      "id": "BOOT-ABORT",
-      "what": "Workspace panic=abort and kernel panic halt apply only to bootstrap, not restartable applications.",
-      "why": "There is no component runtime, component heap ownership, loader or unwind boundary yet.",
-      "invariants": ["I3"],
-      "expires": "M1",
-      "removal": "Scope abort to irrecoverable bootstrap and provide tested component unwind/restart boundaries before introducing runtime components.",
-      "adr": "adr/0002-component-model.md"
-    }
-  ]
+  "hacks": []
 }
 ```
 
 q35 SPCR injection and barebones uACPI remain explicit platform/bootstrap choices
-in ADR-0003, not claims of a complete ACPI runtime. BOOT-ABORT still blocks M1
-acceptance. No performance, desktop or browser completion follows from these
+in ADR-0003, not claims of a complete ACPI runtime. BOOT-ABORT retirement is
+approved in [the component acceptance audit](audits/2026-10-26-component-unwind-acceptance.md):
+both targets unwind owned filesystem state, reclaim allocations and restart twice;
+recursive cleanup panic terminates explicitly. General loaders, SMP and leaked
+resource reclamation remain separate obligations. No whole-M1 acceptance,
+performance, desktop or browser completion follows from these
 retirements. New trusted authority requires review and exact unsafe budgets;
 ordinary native component crates must forbid unsafe code.

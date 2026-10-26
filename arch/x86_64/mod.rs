@@ -64,3 +64,5 @@ pub mod memory;
 #[cfg(feature = "test-memory")]
 pub mod memory_probe;
 pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::X86_64_4LVL;
+
+pub mod unwind;
