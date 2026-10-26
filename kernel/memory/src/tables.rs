@@ -141,6 +141,33 @@ impl<S, E, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
         &self.tables.roots[..self.tables.root_count]
     }
 }
+impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
+    /// Numeric address only; caller still establishes trusted physical identity.
+    pub fn root_physical_address(&self, root: usize) -> Result<PhysAddr, TableError> {
+        let id = *self.roots().get(root).ok_or(TableError::Geometry)?;
+        physical(&self.tables.store, &self.tables.encoder, id)
+    }
+    /// Reinspect current entries using roots supplied by the trusted architecture
+    /// readback. This numeric API cannot prove the caller actually read registers
+    /// or completed required TLB invalidation. It never exposes mutable backing.
+    pub fn inspect_roots(&self, actual: &[PhysAddr]) -> Result<InspectionReport, TableError> {
+        if actual.len() != self.tables.root_count {
+            return Err(TableError::Geometry);
+        }
+        for (index, address) in actual.iter().enumerate() {
+            if *address != self.root_physical_address(index)? {
+                return Err(TableError::Mismatch);
+            }
+        }
+        inspect::<S, E, P, N>(
+            &self.tables.store,
+            &self.tables.encoder,
+            self.roots(),
+            self.tables.allocated,
+            &self.tables.manifest,
+        )
+    }
+}
 fn root_count<E: TableEncoder>(encoder: &E) -> Result<usize, TableError> {
     match encoder.root_count() {
         n @ 1..=2 => Ok(n),

@@ -56,3 +56,9 @@ pub unsafe fn write_port32(port: u16, value: u32) {
         asm!("out dx, eax", in("dx") port, in("eax") value, options(nostack));
     }
 }
+
+pub mod paging;
+pub mod transition;
+pub mod faults;
+pub mod memory;
+pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::X86_64_4LVL;

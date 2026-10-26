@@ -11,15 +11,13 @@ _Static_assert(offsetof(struct acpi_spcr, base_address) == 40, "SPCR GAS offset"
 _Static_assert(offsetof(struct acpi_fadt, arm_boot_arch) == 129, "FADT ARM flags offset");
 _Static_assert(sizeof(struct acpi_sdt_hdr) == 36, "SDT header size");
 
-static uacpi_phys_addr rsdp_address;
-static _Alignas(16) unsigned char table_storage[16384];
-
-/* Rust performs checked arithmetic and optional RAM-range validation. */
+/* Rust performs checked arithmetic and owned callback-context validation. */
+extern uacpi_phys_addr aluminos_acpi_rsdp(void);
 extern void *aluminos_acpi_map(uacpi_phys_addr address, uacpi_size length);
 
 uacpi_status uacpi_kernel_get_rsdp(uacpi_phys_addr *out)
 {
-    *out = rsdp_address;
+    *out = aluminos_acpi_rsdp();
     return UACPI_STATUS_OK;
 }
 void *uacpi_kernel_map(uacpi_phys_addr address, uacpi_size length)
@@ -38,13 +36,12 @@ void uacpi_kernel_log(uacpi_log_level level, const uacpi_char *message)
     (void)level;
     (void)message;
 }
-int aluminos_uacpi_init(uacpi_phys_addr rsdp)
+int aluminos_uacpi_init(void *storage, uacpi_size size)
 {
-    rsdp_address = rsdp;
     /* Pinned private context: barebones has no initialize(flags) entry point. */
     g_uacpi_rt_ctx.flags = UACPI_FLAG_BAD_CSUM_FATAL |
         UACPI_FLAG_BAD_TBL_SIGNATURE_FATAL | UACPI_FLAG_PROACTIVE_TBL_CSUM;
-    return uacpi_setup_early_table_access(table_storage, sizeof(table_storage));
+    return uacpi_setup_early_table_access(storage, size);
 }
 int aluminos_uacpi_find(const char *signature, const void **bytes, uacpi_size *len)
 {

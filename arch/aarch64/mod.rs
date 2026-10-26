@@ -118,3 +118,8 @@ pub unsafe fn power_off(hvc: bool) -> ! {
     }
     halt()
 }
+
+pub mod paging;
+pub mod transition;
+pub mod memory;
+pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::AARCH64_4LVL;

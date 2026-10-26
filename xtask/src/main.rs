@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use xtask::{classify, qemu_args, Arch, Verdict};
+use xtask::{Arch, Verdict, classify, qemu_args};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TOOLCHAIN: &str = "nightly-2026-10-26";
 fn pin(key: &str) -> &'static str {
@@ -271,12 +271,14 @@ fn boot(
         )
         .into());
     }
-    checked(
-        Command::new("python3")
-            .arg(root.join("scripts/test-boot-state.py"))
-            .arg(arch.name())
-            .arg(logs.join("serial.log")),
-    )?;
+    for script in ["test-boot-state.py", "test-memory-takeover.py"] {
+        checked(
+            Command::new("python3")
+                .arg(root.join("scripts").join(script))
+                .arg(arch.name())
+                .arg(logs.join("serial.log")),
+        )?;
+    }
     println!(
         "{} {expected:?}: verified serial and board exit; {}",
         arch.name(),
@@ -379,6 +381,8 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-serial",
                 "-p",
                 "aluminos-memory",
+                "-p",
+                "aluminos-platform-tests",
             ])
             .current_dir(root),
     )?;

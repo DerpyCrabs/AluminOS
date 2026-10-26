@@ -4,8 +4,9 @@ Freestanding `no_std` ACPI bootstrap using pinned official uACPI in
 `UACPI_BAREBONES_MODE`. This is table discovery, **not an AML interpreter**.
 See [INTERFACE.md](INTERFACE.md) for the board API and its unsafe memory contract.
 
-The C bridge uses a 16 KiB aligned static table-metadata buffer and upstream's
-inline descriptor storage. Clang compiles only tables, context, types, utilities,
+Rust owns a permanent one-shot, 16-byte-aligned 16 KiB table-metadata buffer,
+a copied bounded allowlist, and the immutable RSDP/HHDM callback context. The C
+bridge borrows that buffer alongside upstream's private inline descriptor storage. Clang compiles only tables, context, types, utilities,
 and builtin string/formatting support. No malloc, locks, scheduler, interrupt,
 PCI, or MMIO service callbacks are implemented or linked. Logging is deliberately
 discarded before a console exists; errors are returned as Rust `Error` values.
@@ -59,3 +60,17 @@ cargo build --target x86_64-unknown-none
   There is no x86 COM1 or other hardcoded fallback when SPCR is absent.
 - Parser checks cover lengths and safe byte extraction. MADT device-specific
   records and MCFG allocation semantics remain the consuming driver's concern.
+
+## Ownership verification (2026-10-26)
+
+Focused red/green validation ran only on **spark-2**, in the isolated checkout
+`~/Projects/AluminOS-acpi-ownership/firmware/acpi`. New fixture tests first failed
+against the old API (missing capacity bound/error and owner accessors), then passed.
+The suite covers 17 subprocess scenarios, including region-capacity failure,
+empty/overflowing regions, copied caller storage dropped before callback use,
+repeated acquisition after success/failure, and the existing C metadata exhaustion
+case. A unit test checks 16 KiB size, 16-byte alignment, stable storage/context
+addresses across owner movement/drop and refusal to reacquire. Parser and mapper
+tests remain passing. `cargo test` and both freestanding target builds pass.
+These are library-only checks, not guest takeover or aggregate policy acceptance.
+See INTERFACE.md for permanent reservations, retained C globals and unsafe sites.

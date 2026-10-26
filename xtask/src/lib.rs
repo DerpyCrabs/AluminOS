@@ -88,7 +88,7 @@ pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> io::Result<Completio
                 return Ok(Completion {
                     status,
                     timed_out: false,
-                })
+                });
             }
             Err(e) => {
                 let _ = child.kill();
@@ -128,6 +128,8 @@ pub fn qemu_args(arch: Arch, fat: &Path, code: &Path, vars: &Path) -> Vec<String
             "pc-q35-8.2,acpi=on",
             "-accel",
             "tcg",
+            "-cpu",
+            "Nehalem-v1",
             "-device",
             "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ],
@@ -246,40 +248,48 @@ mod tests {
             ] {
                 assert!(classify(arch, Some(pass), serial, false, &guest_shutdown()).is_err());
             }
-            assert!(classify(
-                arch,
-                Some(1),
+            assert!(
+                classify(
+                    arch,
+                    Some(1),
+                    "AluminOS: TEST PASS",
+                    false,
+                    &guest_shutdown()
+                )
+                .is_err()
+            );
+            assert!(classify(arch, None, "AluminOS: TEST PASS", false, &guest_shutdown()).is_err());
+            assert!(
+                classify(
+                    arch,
+                    Some(pass),
+                    "AluminOS: TEST PASS",
+                    true,
+                    &guest_shutdown()
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            classify(
+                Arch::X86_64,
+                Some(35),
                 "AluminOS: TEST PASS",
                 false,
                 &guest_shutdown()
             )
-            .is_err());
-            assert!(classify(arch, None, "AluminOS: TEST PASS", false, &guest_shutdown()).is_err());
-            assert!(classify(
-                arch,
-                Some(pass),
-                "AluminOS: TEST PASS",
-                true,
+            .is_err()
+        );
+        assert!(
+            classify(
+                Arch::X86_64,
+                Some(33),
+                "AluminOS: TEST FAIL",
+                false,
                 &guest_shutdown()
             )
-            .is_err());
-        }
-        assert!(classify(
-            Arch::X86_64,
-            Some(35),
-            "AluminOS: TEST PASS",
-            false,
-            &guest_shutdown()
-        )
-        .is_err());
-        assert!(classify(
-            Arch::X86_64,
-            Some(33),
-            "AluminOS: TEST FAIL",
-            false,
-            &guest_shutdown()
-        )
-        .is_err());
+            .is_err()
+        );
     }
     #[test]
     fn timeout_reaps_only_its_own_child() {
@@ -332,9 +342,11 @@ mod tests {
             }
             assert!(pair("-serial", "stdio"));
             assert!(pair("-nic", "none"));
-            assert!(!args
-                .iter()
-                .any(|s| s == "-no-shutdown" || s == "-dtb" || s == "-kernel"));
+            assert!(
+                !args
+                    .iter()
+                    .any(|s| s == "-no-shutdown" || s == "-dtb" || s == "-kernel")
+            );
             match arch {
                 Arch::Aarch64 => {
                     assert!(pair(
@@ -347,6 +359,7 @@ mod tests {
                 Arch::X86_64 => {
                     assert!(pair("-machine", "pc-q35-8.2,acpi=on"));
                     assert!(pair("-accel", "tcg"));
+                    assert!(pair("-cpu", "Nehalem-v1"));
                     assert!(pair("-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"));
                 }
             }

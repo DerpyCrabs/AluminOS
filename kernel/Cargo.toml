@@ -16,3 +16,4 @@ test-fail = []
 limine = "=0.6.5"
 aluminos-acpi = { path = "../firmware/acpi" }
 aluminos-serial = { path = "../drivers/serial" }
+aluminos-memory = { path = "memory" }

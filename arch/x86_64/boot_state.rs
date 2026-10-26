@@ -36,8 +36,8 @@ struct Mtrr {
 }
 
 fn cpuid(leaf: u32) -> CpuidResult {
-    // SAFETY: CPUID exists in the x86-64 execution mode required by _start.
-    unsafe { __cpuid(leaf) }
+    // CPUID exists in the x86-64 execution mode required by _start; the intrinsic is safe.
+    __cpuid(leaf)
 }
 
 // Private: callers below gate each known MSR on its architectural CPUID feature

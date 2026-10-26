@@ -484,3 +484,25 @@ fn all_required_physical_identities_are_preflighted_before_writes() {
     assert!(observed.0.borrow().iter().flatten().all(|v| *v == 0xdead));
     assert_eq!(observed.1.get(), 0);
 }
+
+#[test]
+fn post_activation_inspection_requires_exact_roots_and_fresh_entries() {
+    let store = Store::new(4);
+    let mut alias = store.clone();
+    let verified = build::<_, _, 4, 16>(
+        store,
+        Synthetic { split: false },
+        manifest(&[0], Permissions::ReadOnly),
+    )
+    .unwrap()
+    .verify()
+    .unwrap();
+    let root = verified.root_physical_address(0).unwrap();
+    assert_eq!(root, PhysAddr::new(4096));
+    assert!(verified.root_physical_address(1).is_err());
+    assert!(verified.inspect_roots(&[]).is_err());
+    assert!(verified.inspect_roots(&[PhysAddr::new(8192)]).is_err());
+    assert_eq!(verified.inspect_roots(&[root]).unwrap().leaf_pages, 1);
+    alias.write(TableId(3), 0, 0).unwrap();
+    assert!(verified.inspect_roots(&[root]).is_err());
+}

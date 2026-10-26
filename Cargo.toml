@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "xtask", "firmware/acpi", "drivers/serial", "kernel/memory"]
-default-members = ["xtask", "firmware/acpi", "drivers/serial", "kernel/memory"]
+members = ["kernel", "xtask", "firmware/acpi", "drivers/serial", "kernel/memory", "tests/architecture"]
+default-members = ["xtask", "firmware/acpi", "drivers/serial", "kernel/memory", "tests/architecture"]
 
 [profile.dev]
 panic = "abort"

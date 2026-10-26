@@ -6,7 +6,7 @@ host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs"]
 
 [[layer]]
 path = "kernel"
-allow = ["limine", "firmware/acpi", "drivers/serial"]
+allow = ["limine", "firmware/acpi", "drivers/serial", "kernel/memory"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -28,3 +28,8 @@ license = "firmware/acpi/vendor/uacpi/LICENSE"
 [[layer]]
 path = "kernel/memory"
 allow = []
+
+# Host integration tests may combine contracts without reversing native dependencies.
+[[layer]]
+path = "tests/architecture"
+allow = ["kernel/memory", "firmware/acpi"]

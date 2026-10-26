@@ -1,0 +1,529 @@
+//! One-shot EL1 takeover. No safe activation authority or mutable store escapes.
+//!
+//! Proposed unsafe-keyword ceiling: 5 (takeover declaration, capture block,
+//! two store acquisitions, transition call). Review pending.
+//! Architectural basis: Arm DDI 0595 (2021-09-30), MMFR0, SCTLR, TCR and
+//! TTBR0/1 entries; Cortex-X925 TRM 102807_0001_05, A.5.17 (MMFR3).
+//! https://documentation-service.arm.com/static/6166bfbaac265639eac59049
+//! https://documentation-service.arm.com/static/665741bb876c8d213b78610b
+//! The observed boot-state SCTLR baseline is intentionally narrower than the encoder.
+//! MMFR3 extensions are rejected, including implementations of TCR2/SCTLR2;
+//! there is no speculative access to optional, potentially trapped controls.
+
+use super::{
+    paging::{Format, Snapshot},
+    transition,
+};
+use crate::{
+    boot_memory::{BootManifest, Image, MAP_CAPACITY},
+    boot_store::{self, Store},
+};
+use aluminos_acpi::{AcpiMemoryRegion, SerialKind, SerialPort};
+use aluminos_memory::{
+    Manifest, Mapping, MemoryKind, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,
+    tables::{InspectionReport, VerifiedTables, build},
+};
+use core::arch::asm;
+
+const DEVICE_VA: u64 = 0x1000_0000;
+const TRANSITION_VA: u64 = 0x2000_0000;
+const SCTLR_BASELINE: u64 = 0x30d0_199d;
+type FinalTables = VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>;
+type TransitionTables = VerifiedTables<Store, Format, 8, 1>;
+
+pub struct Active {
+    _final_tables: FinalTables,
+    _transition_tables: TransitionTables,
+    report: InspectionReport,
+    roots: [u64; 2],
+}
+impl Active {
+    /// Fresh post-switch walk result, never the pre-activation verification cache.
+    pub fn report(&self) -> InspectionReport {
+        self.report
+    }
+    /// Actual TTBR0/TTBR1 readback, in lower/upper order, without masking fields.
+    pub fn roots(&self) -> [u64; 2] {
+        self.roots
+    }
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    el: u64,
+    mmfr0: u64,
+    mmfr3: u64,
+    tcr: u64,
+    sctlr: u64,
+    mair: u64,
+    roots: [u64; 2],
+    sp: u64,
+    vbar: u64,
+    daif: u64,
+}
+fn capture() -> State {
+    let (el, mmfr0, mmfr3, tcr, sctlr, mair, lower, upper, sp, vbar, daif);
+    // SAFETY: takeover requires nontrapping EL1 register access. MMFR3's encoding
+    // is reserved RES0 on implementations predating its features (TRM A.5.17).
+    // No nomem: this observation must not float across table publication.
+    unsafe {
+        asm!(
+            "mrs {el}, CurrentEL", "mrs {mmfr0}, id_aa64mmfr0_el1",
+            "mrs {mmfr3}, S3_0_C0_C7_3", "mrs {tcr}, tcr_el1",
+            "mrs {sctlr}, sctlr_el1", "mrs {mair}, mair_el1",
+            "mrs {lower}, ttbr0_el1", "mrs {upper}, ttbr1_el1",
+            "mov {sp}, sp", "mrs {vbar}, vbar_el1", "mrs {daif}, daif",
+            el=out(reg) el, mmfr0=out(reg) mmfr0, mmfr3=out(reg) mmfr3,
+            tcr=out(reg) tcr, sctlr=out(reg) sctlr, mair=out(reg) mair,
+            lower=out(reg) lower, upper=out(reg) upper, sp=out(reg) sp,
+            vbar=out(reg) vbar, daif=out(reg) daif,
+            options(nostack, preserves_flags),
+        );
+    }
+    State {
+        el,
+        mmfr0,
+        mmfr3,
+        tcr,
+        sctlr,
+        mair,
+        roots: [lower, upper],
+        sp,
+        vbar,
+        daif,
+    }
+}
+fn format(s: State) -> Result<Format, &'static str> {
+    // Baseline has M/C/I set, WXN/EE/E0E/BT*/EnIA/EnIB/EnDA/EnDB/NMI clear.
+    // Equality rejects unknown controls as well as known unsupported states.
+    if s.el != 4 || s.sctlr != SCTLR_BASELINE || s.mmfr3 != 0 {
+        return Err("ARM unsupported EL/SCTLR/extended controls");
+    }
+    let ips = (s.tcr >> 32) & 7;
+    let implemented = s.mmfr0 & 15;
+    let granule = (s.mmfr0 >> 28) & 15;
+    let asid = (s.mmfr0 >> 4) & 15;
+    if ips > 5 || implemented > 6 || ips > implemented || granule > 1 || !matches!(asid, 0 | 2) {
+        return Err("ARM unsupported physical width/granule/ASID feature");
+    }
+    let bits = [32u8, 36, 40, 42, 44, 48][ips as usize];
+    let mask = ((1u64 << bits) - 1) & !4095;
+    if s.roots.iter().any(|root| root & !mask != 0) {
+        return Err("ARM incoming TTBR has ASID/CnP/low bits or exceeds IPS");
+    }
+    // No attributes or geometry are rewritten. Slot 2 was set by legacy UART
+    // construction; slot 0 is the inherited image/HHDM Normal WB attribute.
+    Format::new(Snapshot {
+        physical_bits: bits,
+        mair: s.mair,
+        normal_slot: 0,
+        device_slot: 2,
+        tcr: s.tcr,
+        sctlr: s.sctlr,
+    })
+    .map_err(|_| "ARM incompatible TCR/MAIR baseline")
+}
+
+// Check contiguous image coverage, exact linear PA identity and optional access.
+fn image_span(
+    manifest: &BootManifest,
+    image: Image,
+    start: u64,
+    end: u64,
+    permissions: Option<Permissions>,
+) -> Result<PhysRange, &'static str> {
+    let physical = image
+        .physical_range(start, end)
+        .ok_or("ARM extent outside image")?;
+    let mut cursor = start;
+    while cursor < end {
+        let m = manifest
+            .iter()
+            .find(|m| m.virtual_range().contains(VirtAddr::new(cursor)))
+            .ok_or("ARM image extent missing from manifest")?;
+        let pa = m
+            .physical_range()
+            .start()
+            .get()
+            .checked_add(cursor - m.virtual_range().start().get());
+        if m.kind() != MemoryKind::Normal
+            || pa != physical.start().get().checked_add(cursor - start)
+            || permissions.is_some_and(|p| m.permissions() != p)
+        {
+            return Err("ARM image identity/access mismatch");
+        }
+        cursor = end.min(m.virtual_range().end().get());
+    }
+    Ok(physical)
+}
+fn stack(manifest: &BootManifest, sp: u64) -> Result<(), &'static str> {
+    if sp & 15 != 0 || sp >> 48 != 0xffff {
+        return Err("ARM invalid high SP");
+    }
+    // SP can be at the exclusive top. Full live-stack extent and old PA identity
+    // remain caller obligations: a numeric SP sample cannot prove either.
+    if !manifest.iter().any(|m| {
+        m.virtual_range().contains(VirtAddr::new(sp - 1))
+            && m.kind() == MemoryKind::Normal
+            && m.permissions() == Permissions::ReadWrite
+    }) {
+        return Err("ARM stack absent from writable retained RAM");
+    }
+    Ok(())
+}
+fn add_uart(manifest: &mut BootManifest, port: SerialPort) -> Result<(), &'static str> {
+    if port.kind != SerialKind::Pl011
+        || port.register_bit_width != 32
+        || port.register_bit_offset != 0
+        || !matches!(port.access_size, 0 | 3)
+    {
+        return Err("ARM unsupported UART GAS");
+    }
+    let page = port
+        .validate_mmio_page(
+            manifest
+                .iter()
+                .filter(|m| m.kind() == MemoryKind::Normal)
+                .map(|m| AcpiMemoryRegion {
+                    start: m.physical_range().start().get(),
+                    length: m.physical_range().end().get() - m.physical_range().start().get(),
+                }),
+        )
+        .map_err(|_| "ARM invalid UART MMIO or RAM overlap")?;
+    manifest
+        .insert(
+            Mapping::new(
+                VirtRange::new(VirtAddr::new(DEVICE_VA), 4096).map_err(|_| "ARM UART VA")?,
+                PhysRange::new(PhysAddr::new(page.physical()), 4096).map_err(|_| "ARM UART PA")?,
+                Permissions::ReadWrite,
+                MemoryKind::Device,
+            )
+            .map_err(|_| "ARM UART mapping")?,
+        )
+        .map_err(|_| "ARM UART manifest conflict")
+}
+
+/// Replace both roots once, leaving DAIF masked and image-owned fatal vectors.
+/// Errors are bounded diagnostics; an error after the switch does not undo it.
+///
+/// # Safety
+/// Caller establishes TRANSITION.md's sole-PE, stable higher-EL/stage-2/VMID,
+/// nontrapping register/maintenance access, coherent RAM and no-debugger contract.
+/// Image is the authentic live linear image; inherited surviving aliases have
+/// compatible Normal WB/Inner Shareable attributes. Both static arenas are unused
+/// and disjoint from inherited tables, executable pages and the entire stack.
+/// The manifest retains the ENTIRE live stack (including builder frames), code,
+/// caller continuation, image globals, boot and ACPI/uACPI graph at unchanged
+/// VA/PA. Firmware reservations must come from the checked retained allowlist;
+/// absence of such evidence is not an empty reservation set. SP/image spot checks
+/// below cannot derive firmware provenance or the full stack from this API.
+/// Caller already owns/validated SPCR against ALL RAM, created its sole UART
+/// handle at DEVICE_VA with the legacy mapper, and never invokes that mapper or
+/// dereferences discarded lower pointers again. No allocation, IRQ or SMP work
+/// may occur; do not unmask interrupts without a permanent vector policy.
+pub unsafe fn takeover(
+    mut manifest: BootManifest,
+    image: Image,
+    port: SerialPort,
+) -> Result<Active, &'static str> {
+    let before = capture();
+    let encoder = format(before)?;
+    stack(&manifest, before.sp)?;
+    if image.virtual_start >> 48 != 0xffff
+        || image.virtual_end <= image.virtual_start
+        || manifest.iter().any(|m| {
+            m.virtual_range().start().get() >> 48 != 0xffff
+                || (m.virtual_range().end().get() - 1) >> 48 != 0xffff
+        })
+    {
+        return Err("ARM final input must contain only retained high mappings");
+    }
+    image_span(
+        &manifest,
+        image,
+        image.virtual_start,
+        image.virtual_end,
+        None,
+    )?;
+    let (start, end, entry, vectors) = {
+        // Address-only linked symbols, no references or dereferences.
+        (
+            core::ptr::addr_of!(transition::__aluminos_transition_start) as u64,
+            core::ptr::addr_of!(transition::__aluminos_transition_end) as u64,
+            core::ptr::addr_of!(transition::__aluminos_transition_low_entry) as u64,
+            core::ptr::addr_of!(transition::__aluminos_transition_vectors) as u64,
+        )
+    };
+    let code = image_span(&manifest, image, start, end, Some(Permissions::ReadExecute))?;
+    if entry < start
+        || entry >= end
+        || vectors < start
+        || vectors & 2047 != 0
+        || vectors.checked_add(2048).is_none_or(|v| v > end)
+    {
+        return Err("ARM invalid linked transition symbols");
+    }
+    let temporary_va = VirtRange::new(VirtAddr::new(TRANSITION_VA), end - start)
+        .map_err(|_| "ARM invalid transition alias")?;
+    let low_entry = TRANSITION_VA
+        .checked_add(entry - start)
+        .ok_or("ARM alias overflow")?;
+    let low_vectors = TRANSITION_VA
+        .checked_add(vectors - start)
+        .ok_or("ARM vector overflow")?;
+    // Whole-image coverage includes both all-code continuation and static data;
+    // additionally check this Rust entry is RX rather than trusting image presence.
+    let pc = takeover as *const () as u64 & !4095;
+    image_span(
+        &manifest,
+        image,
+        pc,
+        pc.checked_add(4096).ok_or("ARM code overflow")?,
+        Some(Permissions::ReadExecute),
+    )?;
+    let (a, b) = boot_store::arena_virtual_extent();
+    let final_arena = image_span(&manifest, image, a, b, Some(Permissions::ReadWrite))?;
+    let (a, b) = boot_store::transition_virtual_extent();
+    let temp_arena = image_span(&manifest, image, a, b, Some(Permissions::ReadWrite))?;
+    if final_arena.overlaps(temp_arena)
+        || final_arena.overlaps(code)
+        || temp_arena.overlaps(code)
+        || before.roots.iter().any(|r| {
+            final_arena.contains(PhysAddr::new(*r)) || temp_arena.contains(PhysAddr::new(*r))
+        })
+    {
+        return Err("ARM table arenas overlap live roots/code");
+    }
+    add_uart(&mut manifest, port)?;
+    // Insertion of the RX alias into a separate manifest is safe only because
+    // high code is RX and the FINAL manifest already forbids writable physical
+    // aliases of it. Final lower space consists of precisely the UART page.
+    let mut temporary = Manifest::<1>::new();
+    temporary
+        .insert(
+            Mapping::new(
+                temporary_va,
+                code,
+                Permissions::ReadExecute,
+                MemoryKind::Normal,
+            )
+            .map_err(|_| "ARM transition mapping")?,
+        )
+        .map_err(|_| "ARM transition manifest")?;
+    // SAFETY: checked full-span image mappings plus caller's authentic identity,
+    // retention/coherency/exclusivity obligations. Tokens are consumed immediately.
+    let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
+        .map_err(|_| "ARM final store acquisition")?;
+    let final_tables =
+        build::<_, _, { boot_store::TABLE_PAGES }, MAP_CAPACITY>(store, encoder, manifest)
+            .and_then(|t| t.verify())
+            .map_err(|_| "ARM final build/verification")?;
+    let store = unsafe {
+        boot_store::take_transition(image.physical, image.virtual_start, image.virtual_end)
+    }
+    .map_err(|_| "ARM transition store acquisition")?;
+    let transition_tables = build::<_, _, 8, 1>(store, encoder, temporary)
+        .and_then(|t| t.verify())
+        .map_err(|_| "ARM transition build/verification")?;
+    let root = |index| {
+        final_tables
+            .root_physical_address(index)
+            .map(|p| p.get())
+            .map_err(|_| "ARM final root identity")
+    };
+    let roots = [root(0)?, root(1)?];
+    let temporary_root = transition_tables
+        .root_physical_address(0)
+        .map_err(|_| "ARM temporary root identity")?
+        .get();
+    // Generic verification proves empty upper manifest coverage AND all allocated
+    // pages reachable. Root 1 is a real owned all-invalid page, not literal zero.
+    let empty = transition_tables
+        .root_physical_address(1)
+        .map_err(|_| "ARM empty root identity")?
+        .get();
+    // SAFETY: verified immutable disjoint owners, exact symbol-derived aliases,
+    // validated controls, retained high image/stack and caller's full contract.
+    // Only audited assembly runs low; no Rust frame or high data access occurs.
+    unsafe {
+        transition::switch_roots(
+            empty,
+            temporary_root,
+            roots[1],
+            roots[0],
+            low_entry,
+            low_vectors,
+        );
+    }
+    let after = capture();
+    if after.el != before.el
+        || after.mmfr0 != before.mmfr0
+        || after.mmfr3 != before.mmfr3
+        || after.tcr != before.tcr
+        || after.sctlr != before.sctlr
+        || after.mair != before.mair
+        || after.vbar != vectors
+        || after.daif != (before.daif | 0x3c0)
+        || after.roots != roots
+    {
+        return Err("ARM post-switch register mismatch");
+    }
+    let report = final_tables
+        .inspect_roots(&after.roots.map(PhysAddr::new))
+        .map_err(|_| "ARM post-switch actual-root inspection")?;
+    Ok(Active {
+        _final_tables: final_tables,
+        _transition_tables: transition_tables,
+        report,
+        roots: after.roots,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn baseline() -> State {
+        State {
+            el: 4,
+            mmfr0: 0x2100022200101122,
+            mmfr3: 0,
+            tcr: 0x2b5103510,
+            sctlr: SCTLR_BASELINE,
+            mair: 0xff,
+            roots: [0x5fa50000, 0x5fa4f000],
+            sp: 0xffff00005fa60df0,
+            vbar: 0,
+            daif: 0,
+        }
+    }
+    #[test]
+    fn audited_geometry_and_fail_closed_controls() {
+        assert!(format(baseline()).is_ok());
+        for bit in 0..64 {
+            let mut s = baseline();
+            s.tcr ^= 1 << bit;
+            // IPS 40 -> 32 is compatible with these physical roots and MMFR0.
+            if bit != 33 {
+                assert!(format(s).is_err(), "TCR bit {bit}");
+            }
+            let mut s = baseline();
+            s.sctlr ^= 1 << bit;
+            assert!(format(s).is_err(), "SCTLR bit {bit}");
+        }
+        for bit in 0..64 {
+            let mut s = baseline();
+            s.mmfr3 = 1 << bit;
+            assert!(format(s).is_err());
+        }
+        for root in 0..2 {
+            for bit in (0..12).chain(40..64) {
+                let mut s = baseline();
+                s.roots[root] |= 1 << bit;
+                assert!(format(s).is_err(), "TTBR{root} bit {bit}");
+            }
+        }
+        for mmfr0 in [0x2100022200101121, 0x21000222f0101122, 0x2100022200101132] {
+            let mut s = baseline();
+            s.mmfr0 = mmfr0;
+            assert!(format(s).is_err());
+        }
+        let mut s = baseline();
+        s.mair |= 0xff << 16;
+        assert!(format(s).is_err());
+    }
+    fn mapping(va: u64, pa: u64, p: Permissions) -> Mapping {
+        Mapping::new(
+            VirtRange::new(VirtAddr::new(va), 4096).unwrap(),
+            PhysRange::new(PhysAddr::new(pa), 4096).unwrap(),
+            p,
+            MemoryKind::Normal,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn image_checks_gaps_identity_and_permissions() {
+        let image = Image {
+            physical: 0x400000,
+            virtual_start: 0xffffffff80000000,
+            virtual_end: 0xffffffff80002000,
+        };
+        let mut m = BootManifest::new();
+        m.insert(mapping(
+            image.virtual_start,
+            image.physical,
+            Permissions::ReadExecute,
+        ))
+        .unwrap();
+        assert!(image_span(&m, image, image.virtual_start, image.virtual_end, None).is_err());
+        m.insert(mapping(
+            image.virtual_start + 4096,
+            image.physical + 4096,
+            Permissions::ReadWrite,
+        ))
+        .unwrap();
+        assert!(image_span(&m, image, image.virtual_start, image.virtual_end, None).is_ok());
+        assert!(
+            image_span(
+                &m,
+                image,
+                image.virtual_start,
+                image.virtual_end,
+                Some(Permissions::ReadExecute)
+            )
+            .is_err()
+        );
+        let wrong = Image {
+            physical: image.physical + 4096,
+            ..image
+        };
+        assert!(image_span(&m, wrong, image.virtual_start, image.virtual_end, None).is_err());
+        assert!(stack(&m, image.virtual_end).is_ok());
+        assert!(stack(&m, image.virtual_start + 4096).is_err());
+        assert!(stack(&m, image.virtual_end - 1).is_err());
+    }
+    #[test]
+    fn uart_rejects_ram_overlap_and_bad_gas() {
+        let port = SerialPort {
+            kind: SerialKind::Pl011,
+            base: 0x9000000,
+            address_space: aluminos_acpi::AddressSpace::SystemMemory,
+            register_bit_width: 32,
+            register_bit_offset: 0,
+            access_size: 3,
+        };
+        let mut m = BootManifest::new();
+        m.insert(mapping(
+            0xffff000009000000,
+            port.base,
+            Permissions::ReadWrite,
+        ))
+        .unwrap();
+        assert!(add_uart(&mut m, port).is_err());
+        assert!(
+            add_uart(
+                &mut BootManifest::new(),
+                SerialPort {
+                    base: port.base + 1,
+                    ..port
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            add_uart(
+                &mut BootManifest::new(),
+                SerialPort {
+                    address_space: aluminos_acpi::AddressSpace::SystemIo,
+                    ..port
+                }
+            )
+            .is_err()
+        );
+        let mut m = BootManifest::new();
+        add_uart(&mut m, port).unwrap();
+        let uart = m.iter().next().unwrap();
+        assert_eq!(uart.virtual_range().start().get(), DEVICE_VA);
+        assert_eq!(uart.kind(), MemoryKind::Device);
+        assert_eq!(uart.permissions(), Permissions::ReadWrite);
+    }
+}

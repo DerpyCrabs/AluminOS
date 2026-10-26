@@ -4,13 +4,15 @@
 
 use core::{
     ffi::{c_char, c_int, c_void},
-    sync::atomic::{AtomicBool, Ordering},
+    mem::MaybeUninit,
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     AlreadyInitialized,
     Mapping,
+    RegionCapacity,
     DeviceOverlapsMemory,
     InvalidSignature,
     InvalidLength,
@@ -54,6 +56,7 @@ pub struct Summary {
 
 #[derive(Debug)]
 pub struct Acpi {
+    owner: PermanentOwner,
     madt: &'static [u8],
     mcfg: &'static [u8],
     fadt: &'static [u8],
@@ -61,6 +64,15 @@ pub struct Acpi {
     summary: Summary,
 }
 impl Acpi {
+    /// All allowlisted physical RAM must remain reserved, including nested tables.
+    /// None identifies the legacy unchecked initializer, never an empty allowlist.
+    pub fn retained_regions(&self) -> Option<&[AcpiMemoryRegion]> {
+        self.owner.context.regions()
+    }
+    pub fn hhdm_offset(&self) -> u64 {
+        self.owner.context.offset
+    }
+
     pub fn madt(&self) -> &[u8] {
         self.madt
     }
@@ -208,13 +220,95 @@ impl SerialPort {
     }
 }
 
+/// Maximum number of copied physical firmware reservations. Never truncated.
+pub const MAX_REGIONS: usize = 256;
+const METADATA_BYTES: usize = 16 * 1024;
+
+#[repr(C, align(16))]
+struct Metadata([u8; METADATA_BYTES]);
+
+#[derive(Debug)]
+struct CallbackContext {
+    rsdp: u64,
+    offset: u64,
+    regions: [AcpiMemoryRegion; MAX_REGIONS],
+    count: usize,
+    checked: bool,
+}
+impl CallbackContext {
+    fn regions(&self) -> Option<&[AcpiMemoryRegion]> {
+        self.checked.then_some(&self.regions[..self.count])
+    }
+}
+
+/// Unique acquisition token. Dropping it never releases storage or permits retry.
+/// C retains metadata pointers even after failure; reclamation is unsupported.
+#[derive(Debug)]
+struct PermanentOwner {
+    context: &'static CallbackContext,
+}
+
 static STARTED: AtomicBool = AtomicBool::new(false);
-// Written after acquiring STARTED and used synchronously during initialization.
-static mut HHDM: u64 = 0;
-static mut REGIONS: Option<&'static [AcpiMemoryRegion]> = None;
+static CONTEXT: AtomicPtr<CallbackContext> = AtomicPtr::new(core::ptr::null_mut());
+// Only the successful STARTED claimant writes these slots. Context becomes
+// immutable before Release publication; metadata is exclusively mutated by C.
+// Never form a Rust reference to metadata while C can retain its pointer.
+static mut CONTEXT_STORAGE: MaybeUninit<CallbackContext> = MaybeUninit::uninit();
+static mut METADATA: Metadata = Metadata([0; METADATA_BYTES]);
+
+impl PermanentOwner {
+    fn acquire(
+        rsdp: u64,
+        offset: u64,
+        regions: Option<&[AcpiMemoryRegion]>,
+    ) -> Result<Self, Error> {
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return Err(Error::AlreadyInitialized);
+        }
+        // Every failure consumes acquisition, including validation/capacity errors.
+        let mut context = CallbackContext {
+            rsdp,
+            offset,
+            regions: [AcpiMemoryRegion {
+                start: 0,
+                length: 0,
+            }; MAX_REGIONS],
+            count: 0,
+            checked: regions.is_some(),
+        };
+        if let Some(regions) = regions {
+            if regions.len() > MAX_REGIONS {
+                return Err(Error::RegionCapacity);
+            }
+            if regions.is_empty()
+                || regions
+                    .iter()
+                    .any(|r| r.length == 0 || r.start.checked_add(r.length).is_none())
+            {
+                return Err(Error::Mapping);
+            }
+            context.regions[..regions.len()].copy_from_slice(regions);
+            context.count = regions.len();
+        }
+        let ptr = (&raw mut CONTEXT_STORAGE).cast::<CallbackContext>();
+        // SAFETY: the one-shot claimant alone initializes permanent aligned storage.
+        // Publication follows initialization, and no path mutates it afterwards.
+        unsafe { ptr.write(context) };
+        CONTEXT.store(ptr, Ordering::Release);
+        Ok(Self {
+            context: unsafe { &*ptr },
+        })
+    }
+}
+
+fn callback_context() -> Option<&'static CallbackContext> {
+    let ptr = CONTEXT.load(Ordering::Acquire);
+    // SAFETY: only fully initialized permanent immutable storage is published.
+    unsafe { ptr.as_ref() }
+}
 
 unsafe extern "C" {
-    fn aluminos_uacpi_init(rsdp: u64) -> c_int;
+    fn aluminos_uacpi_init(storage: *mut c_void, size: usize) -> c_int;
     fn aluminos_uacpi_find(
         signature: *const c_char,
         bytes: *mut *const u8,
@@ -253,8 +347,14 @@ fn mapped_address(
 // Private C callback. Failure is (void*)-1, exactly UACPI_MAP_FAILED, not NULL.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn aluminos_acpi_map(phys: u64, len: usize) -> *mut c_void {
-    let address = unsafe { mapped_address(phys, len, HHDM, REGIONS) };
+    let address = callback_context().and_then(|c| mapped_address(phys, len, c.offset, c.regions()));
     address.map_or(usize::MAX as *mut c_void, |a| a as *mut c_void)
+}
+
+// Private bridge callback; no caller-owned RSDP/HHDM/region references survive.
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_acpi_rsdp() -> u64 {
+    callback_context().map_or(0, |c| c.rsdp)
 }
 
 /// Initialize once, reserving ACPI RAM and uACPI metadata for the kernel lifetime.
@@ -271,7 +371,10 @@ pub unsafe fn init(rsdp_phys: u64, hhdm_offset: u64) -> Result<Acpi, Error> {
     unsafe { initialize(rsdp_phys, hhdm_offset, None) }
 }
 
-/// Like `init`, but reject every table mapping outside the supplied RAM regions.
+/// Preferred owner-backed initializer; copies the borrowed validated allowlist.
+/// Caller region storage may be dropped on return. More than MAX_REGIONS fails
+/// with RegionCapacity; empty/invalid regions fail with Mapping. No retry.
+/// Rejects every table mapping outside the supplied RAM regions.
 ///
 /// # Safety
 /// Regions must describe readable, permanently reserved ACPI RAM with valid
@@ -281,7 +384,7 @@ pub unsafe fn init(rsdp_phys: u64, hhdm_offset: u64) -> Result<Acpi, Error> {
 pub unsafe fn init_with_regions(
     rsdp_phys: u64,
     hhdm_offset: u64,
-    regions: &'static [AcpiMemoryRegion],
+    regions: &[AcpiMemoryRegion],
 ) -> Result<Acpi, Error> {
     unsafe { initialize(rsdp_phys, hhdm_offset, Some(regions)) }
 }
@@ -289,16 +392,10 @@ pub unsafe fn init_with_regions(
 unsafe fn initialize(
     rsdp: u64,
     offset: u64,
-    regions: Option<&'static [AcpiMemoryRegion]>,
+    regions: Option<&[AcpiMemoryRegion]>,
 ) -> Result<Acpi, Error> {
-    if STARTED.swap(true, Ordering::AcqRel) {
-        return Err(Error::AlreadyInitialized);
-    }
-    // A failed attempt also consumes the one-shot initializer. No partial-state retry.
-    unsafe {
-        HHDM = offset;
-        REGIONS = regions;
-    }
+    let owner = PermanentOwner::acquire(rsdp, offset, regions)?;
+    let regions = owner.context.regions();
     let address = mapped_address(rsdp, 36, offset, regions).ok_or(Error::Mapping)?;
     let root = unsafe { core::slice::from_raw_parts(address as *const u8, 36) };
     if &root[..8] != b"RSD PTR " {
@@ -313,7 +410,9 @@ unsafe fn initialize(
         let address = mapped_address(rsdp, len, offset, regions).ok_or(Error::Mapping)?;
         checksum(unsafe { core::slice::from_raw_parts(address as *const u8, len) })?;
     }
-    let status = unsafe { aluminos_uacpi_init(rsdp) };
+    // SAFETY: unique claimant lends stable aligned permanent storage exclusively
+    // to pinned uACPI. It is never moved, reset, or borrowed as Rust bytes.
+    let status = unsafe { aluminos_uacpi_init((&raw mut METADATA).cast(), METADATA_BYTES) };
     if status != 0 {
         return Err(Error::Uacpi(status));
     }
@@ -343,6 +442,7 @@ unsafe fn initialize(
         psci: parse_psci(fadt)?,
     };
     Ok(Acpi {
+        owner,
         madt,
         mcfg,
         fadt,
@@ -369,6 +469,38 @@ unsafe fn find(sig: &[u8; 4]) -> Result<Option<&'static [u8]>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permanent_owner_storage_is_stable_and_acquired_once() {
+        let metadata = (&raw mut METADATA).cast::<u8>();
+        assert_eq!(metadata as usize % 16, 0);
+        assert_eq!(core::mem::size_of::<Metadata>(), 16384);
+        let owner = {
+            let regions = [AcpiMemoryRegion {
+                start: 0x1000,
+                length: 0x2000,
+            }];
+            PermanentOwner::acquire(0x1000, 0x10000, Some(&regions)).unwrap()
+        };
+        let context = owner.context as *const CallbackContext;
+        let moved = Some(owner).unwrap();
+        assert_eq!(moved.context as *const CallbackContext, context);
+        assert_eq!(
+            callback_context().unwrap() as *const CallbackContext,
+            context
+        );
+        assert_eq!((&raw mut METADATA).cast::<u8>(), metadata);
+        assert_eq!(moved.context.regions().unwrap()[0].length, 0x2000);
+        drop(moved);
+        assert_eq!(
+            PermanentOwner::acquire(0, 0, None).unwrap_err(),
+            Error::AlreadyInitialized
+        );
+        assert_eq!(
+            callback_context().unwrap() as *const CallbackContext,
+            context
+        );
+    }
+
     #[test]
     fn mapper_rejects_overflow_holes_and_mmio() {
         let regions = [AcpiMemoryRegion {

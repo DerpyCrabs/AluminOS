@@ -1,0 +1,470 @@
+//! Permanent minimal fatal resources; no interrupt service or recoverable faults.
+#[cfg(test)]
+use core::mem::offset_of;
+use core::mem::size_of;
+
+// Limine revision 6 enters with data selectors 0x30 and zero FS/GS bases.
+// Also admit an earlier bootstrap step that has already cleared both selectors.
+fn supported_boot_segments(fs:u16,gs:u16)->bool { fs==gs && matches!(fs,0|0x30) }
+
+const GDT_ENTRIES: usize = 64;
+const DATA: u16 = 61 * 8;
+const TSS_SELECTOR: u16 = 62 * 8;
+const CODE_DESCRIPTOR: u64 = 0x00af_9b00_0000_ffff;
+const DATA_DESCRIPTOR: u64 = 0x00cf_9300_0000_ffff;
+const STACK_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    AlreadyInstalled,
+    BootstrapState,
+    ChangedResources,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gate {
+    low: u16,
+    selector: u16,
+    ist: u8,
+    access: u8,
+    middle: u16,
+    high: u32,
+    reserved: u32,
+}
+impl Gate {
+    const ZERO: Self = Self {
+        low: 0,
+        selector: 0,
+        ist: 0,
+        access: 0,
+        middle: 0,
+        high: 0,
+        reserved: 0,
+    };
+    fn new(entry: u64, selector: u16, ist: u8) -> Self {
+        Self {
+            low: entry as u16,
+            selector,
+            ist,
+            access: 0x8e,
+            middle: (entry >> 16) as u16,
+            high: (entry >> 32) as u32,
+            reserved: 0,
+        }
+    }
+}
+fn gdt(cs: u16, tss: u64) -> Result<[u64; GDT_ENTRIES], Error> {
+    if cs == 0 || cs & 7 != 0 || cs >= DATA {
+        return Err(Error::BootstrapState);
+    }
+    let mut result = [0; GDT_ENTRIES];
+    // Preserve the selector number so bootstrap IDT gates work under both GDTs.
+    result[(cs / 8) as usize] = CODE_DESCRIPTOR;
+    result[(DATA / 8) as usize] = DATA_DESCRIPTOR;
+    result[(TSS_SELECTOR / 8) as usize] =
+        103 | ((tss & 0xffffff) << 16) | (0x89 << 40) | (((tss >> 24) & 255) << 56);
+    result[(TSS_SELECTOR / 8 + 1) as usize] = tss >> 32;
+    Ok(result)
+}
+fn final_gate(entry: u64, cs: u16, vector: usize) -> Gate {
+    Gate::new(
+        entry,
+        cs,
+        match vector {
+            2 => 1,
+            18 => 2,
+            8 => 3,
+            _ => 0,
+        },
+    )
+}
+fn valid_boot_code(descriptor: u64) -> bool {
+    let required = (1 << 47) | (1 << 44) | (1 << 43) | (1 << 53);
+    descriptor & required == required && descriptor & ((3 << 45) | (1 << 54)) == 0
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Tss {
+    reserved0: u32,
+    rsp: [u64; 3],
+    reserved1: u64,
+    ist: [u64; 7],
+    reserved2: u64,
+    reserved3: u16,
+    iomap: u16,
+}
+impl Tss {
+    const ZERO: Self = Self {
+        reserved0: 0,
+        rsp: [0; 3],
+        reserved1: 0,
+        ist: [0; 7],
+        reserved2: 0,
+        reserved3: 0,
+        iomap: 104,
+    };
+}
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Descriptor {
+    limit: u16,
+    base: u64,
+}
+#[repr(C, align(4096))]
+struct Stack([u8; STACK_BYTES]);
+#[repr(C, align(4096))]
+struct Resources {
+    gdt: [u64; GDT_ENTRIES],
+    bootstrap_idt: [Gate; 256],
+    final_idt: [Gate; 256],
+    tss: Tss,
+    nmi: Stack,
+    machine_check: Stack,
+    double_fault: Stack,
+}
+
+#[cfg(target_arch = "x86_64")]
+mod hardware {
+    use super::*;
+    use core::{
+        arch::{asm, global_asm},
+        cell::UnsafeCell,
+        marker::PhantomData,
+        ptr,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    #[repr(C, align(4096))]
+    struct Owned {
+        claimed: AtomicBool,
+        resources: UnsafeCell<Resources>,
+    }
+    // SAFETY: one AcqRel CAS authorizes initialization on the bootstrap CPU.
+    // Afterwards only CPU descriptor/stack writes occur; no Rust references to
+    // the contents are exposed. There is no reset/drop/reacquisition operation.
+    unsafe impl Sync for Owned {}
+    static OWNED: Owned = Owned {
+        claimed: AtomicBool::new(false),
+        resources: UnsafeCell::new(Resources {
+            gdt: [0; GDT_ENTRIES],
+            bootstrap_idt: [Gate::ZERO; 256],
+            final_idt: [Gate::ZERO; 256],
+            tss: Tss::ZERO,
+            nmi: Stack([0; STACK_BYTES]),
+            machine_check: Stack([0; STACK_BYTES]),
+            double_fault: Stack([0; STACK_BYTES]),
+        }),
+    };
+    global_asm!(
+        r#"
+        .section .text.aluminos_x86_fatal,"ax",@progbits
+        .global aluminos_x86_fatal
+        .type aluminos_x86_fatal,@function
+    aluminos_x86_fatal:
+        cli
+    2:  hlt
+        jmp 2b
+        .size aluminos_x86_fatal, .-aluminos_x86_fatal
+    "#
+    );
+    unsafe extern "C" {
+        fn aluminos_x86_fatal();
+    }
+
+    /// Noncloneable, !Send/!Sync evidence for this CPU; not an interrupt handle.
+    pub struct Installed {
+        gdtr: Descriptor,
+        idtr: Descriptor,
+        cs: u16,
+        _cpu: PhantomData<*mut ()>,
+    }
+    struct Machine {
+        gdtr: Descriptor,
+        idtr: Descriptor,
+        cs: u16,
+        ss: u16,
+        ds: u16,
+        es: u16,
+        fs: u16,
+        gs: u16,
+        tr: u16,
+        flags: u64,
+        cr4: u64,
+    }
+    fn machine() -> Machine {
+        let mut gdtr = Descriptor { limit: 0, base: 0 };
+        let mut idtr = Descriptor { limit: 0, base: 0 };
+        let (cs, ss, ds, es, fs, gs, tr, flags, cr4);
+        // SAFETY: bootstrap CPL0; stack and output operands are valid. No nomem:
+        // SGDT/SIDT write their ten-byte outputs; flags are saved with push/pop.
+        unsafe {
+            asm!(
+            "sgdt [{gdt}]", "sidt [{idt}]", "mov {cs:x}, cs", "mov {ss:x}, ss",
+            "mov {ds:x}, ds", "mov {es:x}, es", "mov {fs:x}, fs", "mov {gs:x}, gs",
+            "str {tr:x}", "pushfq", "pop {flags}", "mov {cr4}, cr4",
+            gdt=in(reg) &mut gdtr,idt=in(reg) &mut idtr,
+            cs=out(reg) cs,ss=out(reg) ss,ds=out(reg) ds,es=out(reg) es,
+            fs=out(reg) fs,gs=out(reg) gs,tr=out(reg) tr,flags=out(reg) flags,cr4=out(reg) cr4,
+            options(preserves_flags));
+        }
+        Machine {
+            gdtr,
+            idtr,
+            cs,
+            ss,
+            ds,
+            es,
+            fs,
+            gs,
+            tr,
+            flags,
+            cr4,
+        }
+    }
+    fn equal(a: Descriptor, b: Descriptor) -> bool {
+        a.limit == b.limit && a.base == b.base
+    }
+    impl Installed {
+        /// Read back hardware selectors/table pointers before root replacement.
+        /// Descriptor contents have no exposed mutable Rust access after install.
+        pub(crate) fn verify_current(&self) -> Result<(), Error> {
+            let m = machine();
+            if !equal(m.gdtr, self.gdtr)
+                || !equal(m.idtr, self.idtr)
+                || m.cs != self.cs
+                || m.tr != TSS_SELECTOR
+                || m.ss != DATA
+                || m.ds != DATA
+                || m.es != DATA
+                || m.fs != 0
+                || m.gs != 0
+                || m.flags & (1 << 9) != 0
+            {
+                return Err(Error::ChangedResources);
+            }
+            Ok(())
+        }
+    }
+    /// Entire permanent writable image extent, including claim flag and IST stacks.
+    /// Half-open VIRTUAL range; parent verifies image identity/permissions/coverage.
+    pub fn storage_extent() -> (u64, u64) {
+        let start = ptr::addr_of!(OWNED) as u64;
+        (start, start + size_of::<Owned>() as u64)
+    }
+    /// Executable image entry; all gates terminate here without Rust/stdio/IRET.
+    pub fn fatal_address() -> u64 {
+        aluminos_x86_fatal as *const () as u64
+    }
+
+    /// Install owned fatal descriptor resources exactly once, before validation.
+    ///
+    /// # Safety
+    /// Single bootstrap CPU at CPL0 in 64-bit mode, IF=0, CET disabled, no concurrent/reentrant
+    /// caller or descriptor/control mutation, valid fully mapped writable live
+    /// stack with enough room for nested fatal delivery. Current GDT and its CS
+    /// descriptor must be readable. Existing CS must select a present ring-0
+    /// 64-bit GDT code descriptor with selector 8..480; FS/GS selectors both 0x30 or both zero, with zero bases and
+    /// no TLS/segment-base-dependent code. Image text and the entire storage_extent
+    /// must be permanently mapped at their original VAs (RW/NX storage, RX code).
+    /// Installation occurs on inherited mappings; preserve those mappings until
+    /// complete. Parent must retain the same resources in the new root. Fatal
+    /// exceptions during installation terminate on the existing stack; stack
+    /// corruption before the final IST IDT is installed is unsupported.
+    /// Never re-enable interrupts, mutate resources through raw aliases, reload
+    /// descriptors or execute on another CPU while relying on the returned token.
+    pub unsafe fn install_fault_resources() -> Result<Installed, Error> {
+        let before = machine();
+        if before.cr4 & (1 << 23) != 0
+            || before.flags & (1 << 9) != 0
+            || !supported_boot_segments(before.fs,before.gs)
+            || before.cs == 0
+            || before.cs & 7 != 0
+            || before.cs >= DATA
+            || before.cs as u32 + 7 > before.gdtr.limit as u32
+        {
+            return Err(Error::BootstrapState);
+        }
+        let address = before
+            .gdtr
+            .base
+            .checked_add(before.cs as u64)
+            .ok_or(Error::BootstrapState)?;
+        let end = address.checked_add(7).ok_or(Error::BootstrapState)?;
+        let canonical = |v: u64| matches!((v as i64) >> 47, 0 | -1);
+        if !canonical(address) || !canonical(end) {
+            return Err(Error::BootstrapState);
+        }
+        // SAFETY: caller guarantees inherited GDT readable; checked exact selector
+        // bounds/canonical arithmetic. Packed descriptors may be unaligned.
+        let code = unsafe { ptr::read_unaligned(address as *const u64) };
+        if !valid_boot_code(code) {
+            return Err(Error::BootstrapState);
+        }
+        OWNED
+            .claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::AlreadyInstalled)?;
+        let storage = OWNED.resources.get();
+        let (gdtr, bootstrap, final_idt);
+        // SAFETY: exclusive one-shot claim, static permanent backing; pointer writes
+        // avoid references to memory that hardware will subsequently modify.
+        unsafe {
+            let tss_address = ptr::addr_of!((*storage).tss) as u64;
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gdt),
+                gdt(before.cs, tss_address)?,
+            );
+            let mut tss = Tss::ZERO;
+            tss.ist[0] = ptr::addr_of!((*storage).nmi) as u64 + STACK_BYTES as u64;
+            tss.ist[1] = ptr::addr_of!((*storage).machine_check) as u64 + STACK_BYTES as u64;
+            tss.ist[2] = ptr::addr_of!((*storage).double_fault) as u64 + STACK_BYTES as u64;
+            ptr::write(ptr::addr_of_mut!((*storage).tss), tss);
+            for vector in 0..256 {
+                ptr::write(
+                    ptr::addr_of_mut!((*storage).bootstrap_idt)
+                        .cast::<Gate>()
+                        .add(vector),
+                    Gate::new(fatal_address(), before.cs, 0),
+                );
+                ptr::write(
+                    ptr::addr_of_mut!((*storage).final_idt)
+                        .cast::<Gate>()
+                        .add(vector),
+                    final_gate(fatal_address(), before.cs, vector),
+                );
+            }
+            gdtr = Descriptor {
+                limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
+                base: ptr::addr_of!((*storage).gdt) as u64,
+            };
+            bootstrap = Descriptor {
+                limit: 4095,
+                base: ptr::addr_of!((*storage).bootstrap_idt) as u64,
+            };
+            final_idt = Descriptor {
+                limit: 4095,
+                base: ptr::addr_of!((*storage).final_idt) as u64,
+            };
+        }
+        // SAFETY: bootstrap IDT first uses the validated current CS selector and
+        // no IST, so it works with either GDT without firmware TSS dependencies.
+        // New GDT preserves that selector. Only after LTR installs the owned TSS
+        // do we publish gates using IST. No partially initialized live IDT writes.
+        unsafe {
+            asm!(
+                "lidt [{bootstrap}]",
+                "xor eax, eax", "mov fs, ax", "mov gs, ax",
+                "lgdt [{gdt}]",
+                "push {code}", "lea rax, [rip + 2f]", "push rax", "retfq", "2:",
+                "mov ax, {data}", "mov ds, ax", "mov es, ax", "mov ss, ax",
+                "mov ax, {tss}", "ltr ax", "lidt [{final_idt}]",
+                bootstrap=in(reg) &bootstrap,gdt=in(reg) &gdtr,final_idt=in(reg) &final_idt,
+                code=in(reg) before.cs as u64,data=const DATA,tss=const TSS_SELECTOR,
+                out("rax") _,
+            );
+        }
+        let installed = Installed {
+            gdtr,
+            idtr: final_idt,
+            cs: before.cs,
+            _cpu: PhantomData,
+        };
+        installed.verify_current()?;
+        Ok(installed)
+    }
+}
+#[cfg(target_arch = "x86_64")]
+pub use hardware::{Installed, fatal_address, install_fault_resources, storage_extent};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fixed_gate_bits_and_address() {
+        let gate = Gate::new(0xffff_ffff_8123_4567, 0x28, 3);
+        assert_eq!(
+            gate,
+            Gate {
+                low: 0x4567,
+                selector: 0x28,
+                ist: 3,
+                access: 0x8e,
+                middle: 0x8123,
+                high: 0xffff_ffff,
+                reserved: 0
+            }
+        );
+    }
+    #[test]
+    fn gdt_tss_fixed_encoding_and_selectors() {
+        let table = gdt(0x28, 0xffff_ffff_8123_4000).unwrap();
+        assert_eq!(table[5], CODE_DESCRIPTOR);
+        assert_eq!(table[61], DATA_DESCRIPTOR);
+        assert_eq!(table[62], 0x8100_8923_4000_0067);
+        assert_eq!(table[63], 0x0000_0000_ffff_ffff);
+        assert_eq!(table[0], 0);
+        for cs in [0, 3, 4, 8 | 3, 61 * 8, 62 * 8, 63 * 8, 64 * 8] {
+            assert_eq!(gdt(cs, 0), Err(Error::BootstrapState));
+        }
+        for cs in [8, 16, 24, 32, 40, 60 * 8] {
+            assert_eq!(gdt(cs, 0).unwrap()[(cs / 8) as usize], CODE_DESCRIPTOR);
+        }
+    }
+    #[test]
+    fn current_code_must_support_ring_zero_long_mode() {
+        assert!(valid_boot_code(CODE_DESCRIPTOR));
+        for bit in [47, 44, 43, 53] {
+            assert!(!valid_boot_code(CODE_DESCRIPTOR & !(1 << bit)));
+        }
+        for bit in [45, 46, 54] {
+            assert!(!valid_boot_code(CODE_DESCRIPTOR | (1 << bit)));
+        }
+    }
+    #[test]
+    fn layouts_and_emergency_stack_alignment() {
+        assert_eq!(size_of::<Gate>(), 16);
+        assert_eq!(size_of::<Tss>(), 104);
+        assert_eq!(size_of::<Descriptor>(), 10);
+        assert_eq!(offset_of!(Tss, ist), 36);
+        assert_eq!(offset_of!(Tss, iomap), 102);
+        for offset in [
+            offset_of!(Resources, nmi),
+            offset_of!(Resources, machine_check),
+            offset_of!(Resources, double_fault),
+        ] {
+            assert_eq!(offset % 4096, 0);
+        }
+        assert_eq!(size_of::<Resources>() % 4096, 0);
+    }
+    #[test]
+    fn all_vectors_present_and_only_three_dedicated_ist_stacks() {
+        let mut counts = [0usize; 4];
+        for vector in 0..256 {
+            let gate = final_gate(0xffff_ffff_8123_4567, 0x28, vector);
+            assert_eq!(gate.access, 0x8e);
+            let reserved = gate.reserved;
+            assert_eq!(reserved, 0);
+            counts[gate.ist as usize] += 1;
+            assert_eq!(
+                gate.ist,
+                match vector {
+                    2 => 1,
+                    18 => 2,
+                    8 => 3,
+                    _ => 0,
+                }
+            );
+        }
+        assert_eq!(counts, [253, 1, 1, 1]);
+    }
+}
+
+#[test]
+fn limine_data_selectors_are_accepted_before_owned_installation() {
+    assert!(supported_boot_segments(0x30,0x30));
+    assert!(supported_boot_segments(0,0));
+    assert!(!supported_boot_segments(0x30,0));
+    assert!(!supported_boot_segments(0x33,0x33));
+}

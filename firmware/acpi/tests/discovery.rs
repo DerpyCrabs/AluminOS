@@ -1,5 +1,7 @@
 //! Each fixture runs in a separate process because initialization is one-shot.
-use aluminos_acpi::{AcpiMemoryRegion, AddressSpace, Error, SerialKind, init_with_regions};
+use aluminos_acpi::{
+    AcpiMemoryRegion, AddressSpace, Error, MAX_REGIONS, SerialKind, init_with_regions,
+};
 
 fn checksum(b: &mut [u8], index: usize) {
     b[index] = 0;
@@ -29,6 +31,9 @@ fn discovery_matrix() {
         "bad-mcfg-length",
         "bad-table-length",
         "capacity-exhausted",
+        "region-capacity",
+        "empty-regions",
+        "invalid-region",
     ] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "fixture_process", "--nocapture"])
@@ -51,10 +56,10 @@ fn fixture_process() {
     // Synthetic physical addresses are offsets in this permanent RAM arena.
     let ram = Box::leak(vec![0u8; 65536].into_boxed_slice());
     let offset = ram.as_ptr() as u64;
-    let regions = Box::leak(Box::new([AcpiMemoryRegion {
+    let mut regions = vec![AcpiMemoryRegion {
         start: 0x100,
         length: 0xff00,
-    }]));
+    }];
     let mut madt = table(b"APIC", if case == "bad-madt-entry" { 46 } else { 44 });
     if case == "bad-madt-entry" {
         madt[45] = 0;
@@ -126,10 +131,36 @@ fn fixture_process() {
     if case == "bad-rsdp-checksum" {
         rsdp[9] ^= 1;
     }
-    let result = unsafe { init_with_regions(0x100, offset, regions) };
+    if case == "region-capacity" {
+        regions.resize(MAX_REGIONS + 1, regions[0]);
+    } else if case == "empty-regions" {
+        regions.clear();
+    } else if case == "invalid-region" {
+        regions[0].length = u64::MAX;
+    }
+    let result = unsafe { init_with_regions(0x100, offset, &regions) };
+    drop(regions); // The callback context must own its copy, not this allocation.
+
     match case.as_str() {
         "spcr" | "no-spcr" => {
             let acpi = result.unwrap();
+            assert_eq!(acpi.hhdm_offset(), offset);
+            assert_eq!(acpi.retained_regions().unwrap()[0].start, 0x100);
+            assert_eq!(acpi.retained_regions().unwrap()[0].length, 0xff00);
+            unsafe extern "C" {
+                fn aluminos_acpi_map(phys: u64, len: usize) -> *mut core::ffi::c_void;
+                fn aluminos_acpi_rsdp() -> u64;
+            }
+            assert_eq!(unsafe { aluminos_acpi_rsdp() }, 0x100);
+            assert_eq!(
+                unsafe { aluminos_acpi_map(0x300, 44) } as u64,
+                offset + 0x300
+            );
+            assert_eq!(
+                unsafe { aluminos_acpi_map(0x9000000, 4) } as usize,
+                usize::MAX
+            );
+
             assert_eq!(&acpi.madt()[..4], b"APIC");
             assert_eq!(&acpi.mcfg()[..4], b"MCFG");
             assert_eq!(&acpi.fadt()[..4], b"FACP");
@@ -144,6 +175,8 @@ fn fixture_process() {
                 assert_eq!(port.base, 0x9000000);
             }
         }
+        "region-capacity" => assert_eq!(result.unwrap_err(), Error::RegionCapacity),
+        "empty-regions" | "invalid-region" => assert_eq!(result.unwrap_err(), Error::Mapping),
         "missing-madt" => assert_eq!(result.unwrap_err(), Error::MissingTable(*b"APIC")),
         "missing-mcfg" => assert_eq!(result.unwrap_err(), Error::MissingTable(*b"MCFG")),
         "missing-fadt" => assert_eq!(result.unwrap_err(), Error::MissingTable(*b"FACP")),
@@ -161,7 +194,7 @@ fn fixture_process() {
         _ => unreachable!(),
     }
     assert_eq!(
-        unsafe { init_with_regions(0x100, offset, regions) }.unwrap_err(),
+        unsafe { init_with_regions(0x100, offset, &[]) }.unwrap_err(),
         Error::AlreadyInitialized
     );
 }

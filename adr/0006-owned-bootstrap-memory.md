@@ -90,3 +90,19 @@ These exact ceilings are pending independent implementation review; they do not
 extend a shortcut or establish a supported activation state. Truncated MTRR
 reports must never be used as proof of a complete effective-cache map. The SP
 sample is explicitly not a stack extent or the original entry SP.
+
+The initial x86 cache interpreter is restricted to the reviewed Intel architectural
+MTRR model. The harness now pins `Nehalem-v1` on q35/TCG, rather than relying on
+QEMU's implicit CPU (which can advertise AMD). This selects an actual emulated
+Intel model; it does not override the vendor string of another model. AMD cache
+extensions require their own implementation/review before admission. Real CPUID,
+control and cache state still must validate at boot; model selection is no proof.
+The Linux comparison guest must use this identical CPU setting. The harness
+argument regression failed before the explicit CPU option and passed afterward
+on spark-3; the first integrated pinned-CPU guest remains the runtime check.
+
+The requested bootstrap stack grows from 64 KiB to 256 KiB for bounded table
+preflight/walker metadata and boot manifests. Retain all bootloader RAM including
+the complete stack reservation; sampled SP never establishes its full extent.
+This memory cost is limited to the finite takeover and is not a runtime allocator
+or component stack policy. Guest stack use and actual-root walks remain required.
