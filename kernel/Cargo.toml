@@ -11,9 +11,17 @@ bench = false
 
 [features]
 test-fail = []
+test-memory = []
+test-memory-capacity = ["test-memory"]
+test-memory-malformed-table = ["test-memory"]
+test-memory-write-text = ["test-memory"]
+test-memory-write-rodata = ["test-memory"]
+test-memory-execute-data = ["test-memory"]
+test-memory-retired-alias = ["test-memory"]
 
 [dependencies]
 limine = "=0.6.5"
 aluminos-acpi = { path = "../firmware/acpi" }
 aluminos-serial = { path = "../drivers/serial" }
 aluminos-memory = { path = "memory" }
+aluminos-filesystem = { path = "../services/filesystem" }

@@ -1,0 +1,82 @@
+# AluminOS roadmap
+
+Goal: one command per target builds, boots and verifies a windowed desktop running
+native Ladybird against a real host-served HTTPS page, with system IME and
+clipboard. Targets are aarch64 QEMU virt/KVM and x86-64 QEMU q35/TCG.
+All execution stays on spark-2/spark-3; no real hardware in this phase.
+
+Status is evidence-based: **verified** means the stated scope passed its checks;
+**implemented** may still need guest integration. Neither means the whole goal
+is complete. Update this file when a feature lands, a guest result changes, or a
+new prerequisite is discovered. Keep checks focused on changed behavior and real
+blockers; do not repeat passing checks without a reason.
+
+## Foundation and execution
+
+| Feature | Status | Next necessary work |
+| --- | --- | --- |
+| Reproducible Limine boot, pinned firmware, immutable build/guest evidence | Verified on both targets | Retain through later changes |
+| ACPI-only early discovery through uACPI; serial and board termination | Verified on both targets | Full ACPI namespace support when a device requires it |
+| Shared typed memory model and page-table builder; both hardware encoders | Verified host tests and both-target builds | Use for the allocator and device mappings |
+| Owned 4 KiB active page tables, retained boot/ACPI storage | Accepted on both targets; resolved memory exceptions retired | Runtime mapping and reclamation remain separate work |
+| Capacity/corrupt-table rejection before activation | Verified in guests on both targets | Include in final memory result |
+| Hardware write/NX/retired-alias protection probes | Verified on both targets; all sixteen images pass | Retain targeted regression coverage |
+| Heap allocation/deallocation | Verified host tests, both builds and filesystem guest smoke | Replace bounded bootstrap capacity for larger runtime workloads |
+| Physical-page allocation and ownership/reclamation | Not implemented | Retain boot resources safely; allocation for DMA and long-lived services |
+| Component runtime, scheduling and crash unwind/restart | Not implemented | Owned component heaps; unwinding frees resources without stopping the system |
+| Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Not implemented | Both backends before driver consumers |
+| Timer interface with generic timer and TSC deadline | Not implemented | Both backends before scheduling consumers |
+| SMP bring-up interface and both implementations | Not implemented | ACPI discovery, owned per-CPU state and ARM-correct publication |
+| Runtime memory attributes and mapping operations | Partial: bootstrap MAIR/PAT validated | Device/DMA mappings and explicit barriers; no architecture conditionals in generic code |
+
+## Storage and services
+
+| Feature | Status | Next necessary work |
+| --- | --- | --- |
+| Native filesystem interface and RAM filesystem | Verified host tests and booted CRUD smoke on both targets | Expose to native services and load application resources |
+| Persistent filesystem | Not implemented | Device-class block interface and initial block driver |
+| Future ext4 backend | Planned | Implement the same filesystem interface over block storage; applications must not depend on RAM internals |
+| PCI discovery and device-class block/net/input/display traits | Not implemented | ACPI MCFG discovery, typed registers, DMA ownership and interrupt routing |
+| QEMU-supported hardware drivers | Not implemented | Specification-based drivers behind those traits; QEMU details stay in boards |
+| Networking, DNS, TCP and TLS | Not implemented | Real host HTTPS connectivity and certificate handling |
+| Time, entropy, configuration and resource loading | Not implemented | Supply browser/TLS prerequisites through direct native calls |
+
+The initial filesystem is volatile, uses owned Rust data and has no POSIX file
+descriptors. Both kernels now exercise it through the real heap during boot;
+there is not yet a desktop or application-facing service. Its backend-neutral
+interface leaves ext4 available without changing callers.
+
+## Desktop and browser
+
+| Feature | Status | Next necessary work |
+| --- | --- | --- |
+| Display output and CPU renderer behind a renderer trait | Not implemented | First visible desktop; GPU implementation stays outside this phase |
+| System-owned retained scene graph | Not implemented | Node ownership, composition, damage and per-output rendering |
+| Windows, focus, shortcuts and pointer/keyboard input | Not implemented | Direct system components and input-device integration |
+| Text shaping, fonts and system IME | Not implemented | Composition/commit handling shared by native applications |
+| System clipboard and copy/paste | Not implemented | Ownership-based content transfer and browser integration |
+| C/C++ toolchain and libc personality | Not implemented | Recompile existing software; POSIX shapes remain inside this personality |
+| Native Ladybird platform/frontend | Not implemented | Port LibWebView and required runtime dependencies; no browser rewrite |
+| Real HTTPS page in a desktop browser window | Not implemented | Integrate networking, resource storage, rendering and input |
+| End-to-end typing through IME and copy/paste through system clipboard | Not implemented | Exercise visible browser behavior on both targets |
+
+## Completion gates
+
+- One command on each target builds, boots and verifies the complete requested
+  desktop/browser interaction. Current `scripts/remote.sh test --target all`
+  verifies bootstrap/memory cases, not the desktop goal.
+- Both targets remain required. ARM/KVM carries heavy development runs; x86/TCG
+  verifies the full supported behavior matrix.
+- Relevant architecture reviews, real guest outcomes and focused regression tests
+  accompany changes. Current bootstrap shortcut expiries are not waived by this
+  roadmap; memory acceptance and remaining runtime/unsafe/unwind obligations are open.
+- Performance CI compares native paths with Linux guests under identical QEMU
+  settings. **Not implemented; no performance claim yet.**
+- Final audit must substantiate the whole goal and hardware-specification design,
+  not merely accept isolated modules. Hypervisor and real-GPU work are out of scope.
+
+Latest verified runtime evidence:
+[sixteen-image memory and filesystem matrix](audits/2026-10-26-filesystem-memory-matrix.md).
+Scoped acceptance: [memory and filesystem audit](audits/2026-10-26-memory-filesystem-acceptance.md).
+BOOT-4K, BOOT-STATIC and BOOT-UNSAFE are retired. BOOT-ABORT remains open;
+component unwind/restart is the next runtime prerequisite.

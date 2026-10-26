@@ -2,8 +2,8 @@
 
 Read GOAL.md first. The destination is a windowed desktop running native Ladybird
 and loading a real HTTPS page, with IME, clipboard and component recovery.
-**M0 bootstrap is accepted with the four documented temporary exceptions.**
-See `audits/2026-10-26-bootstrap-final.md` and the parent matrix report. This does
+**Owned bootstrap memory and heap-backed filesystem operations are accepted on both targets.**
+See `audits/2026-10-26-memory-filesystem-acceptance.md`. BOOT-ABORT remains open. This does
 not establish any later milestone or the desktop/Ladybird goal. A passing source
 lint alone is never a milestone acceptance.
 
@@ -14,12 +14,14 @@ bootstrap, pinned uACPI barebones table discovery behind Rust/C FFI, firmware-ta
 parsing, serial register traits with PL011/16550 implementations, board selection
 and board-specific test exits. See kernel/src/main.rs, firmware/acpi/INTERFACE.md,
 drivers/serial/SPEC.md, arch/aarch64, arch/x86_64 and board/.
-This describes source present, not fresh QEMU verification by this policy task.
+Owned 4KiB active tables, retained ACPI storage, a bounded heap and a native RAM
+filesystem are verified by the sixteen-image guest matrix. Evidence is recorded
+in `audits/2026-10-26-filesystem-memory-matrix.md`.
 
 There is no runtime component loader, component heap or restart boundary. There
 are no interrupt, timer or SMP interfaces yet. The existing serial trait is not
-a completed device-class architecture. Allocation, scheduling, DMA mapping,
-storage, network, UI, personality, ported applications and Ladybird remain pending.
+a completed device-class architecture. General frame allocation, scheduling, DMA,
+persistent storage, network, UI, personality and Ladybird remain pending.
 No benchmarks or performance claims exist at this stage.
 
 Native components must share one address space and privilege level, use typed
@@ -33,12 +35,10 @@ are required on both platforms. Primary: aarch64 QEMU virt, KVM, spark-3.
 Secondary: x86_64 q35, TCG, spark-2. Never use spark-1. See GOAL.md's current scope
 override for precedence over older platform assumptions.
 
-Strictly 4KiB pages are required. The owned device mapping uses 4KiB leaves, but
-Limine's inherited tables may contain block/large pages: current bootstrap is
-**not strictly 4KiB compliant**. Replace and verify all active mappings at the M1
-boundary BEFORE allocator, additional driver or SMP work. The existing M0 serial
-bootstrap is the explicit initial driver exception. BOOT-4K and BOOT-STATIC track
-these obligations; they do not authorize further work on these assumptions.
+Strictly 4KiB pages are required and verified after owned-table takeover on both
+targets. Inherited boot mappings are replaced before heap use. BOOT-4K,
+BOOT-STATIC and BOOT-UNSAFE are retired with independent approval; their old
+assumptions may not be reused for runtime drivers or components.
 
 ## I1–I12: evidence and remaining work
 
@@ -48,13 +48,13 @@ these obligations; they do not authorize further work on these assumptions.
 | I2: typed ownership | Serial trait and typed ACPI results; declared Cargo dependency allowlists and common serialization-dependency rejection | Runtime ownership/exchange design, zero-copy instrumentation; lint cannot prove no byte protocols |
 | I3: restartability | No runtime components; BOOT-ABORT records bootstrap halt/abort | Unwinding, cleanup, state recovery and kill/restart tests for each component |
 | I4: device-class traits | Initial serial abstraction; dependency allowlists | Required block/net/input/display/audio traits and conformance tests across implementations |
-| I5: address/DMA types | Explicit unsafe memory contracts; bootstrap mappings only | PhysAddr/VirtAddr/DmaAddr discipline, DMA mapper, page-table inspection; no cast/MMIO semantic lint |
+| I5: address/DMA types | Distinct address types, owned 4KiB tables and actual-root inspection | Runtime mapping/reclamation and DMA mapper; no cast/MMIO semantic lint |
 | I6: platform isolation | Board exits/SPCR injection, architecture/assembly location lint | Review hardcoded hardware facts and firmware discovery; no comprehensive QEMU-ism detector |
 | I7: retained scene graph | UI absent; new crates require declared layers | Scene graph, renderer trait, framebuffer access review, snapshots |
-| I8: directly called services | Services absent; native serialization dependencies rejected | Typed IME/clipboard/session interfaces; manual audit for sockets, buses, custom protocols |
+| I8: directly called services | Native filesystem interface and guest CRUD; serialization dependencies rejected | Runtime services, IME/clipboard/session; no sockets or buses |
 | I9: specification-driven drivers | Serial SPEC.md and register interface exist | Per-driver specification/conformance/fence review; checker does not prove MMIO access correctness |
 | I10: personality-only POSIX | Kernel/UI/system identifier lint plus explicit dependency allowlists | Personality and ports; semantic API audit beyond errno/ioctl/fd/fork tokens |
-| I11: bounded unsafe | Every first-party Rust file has a numeric ceiling; unknown files and increases fail | Independent unsafe audit, trusted-boundary isolation and ordinary-component forbid(unsafe_code) |
+| I11: bounded unsafe | Reviewed trusted modules with exact ceilings; ordinary native crates forbid unsafe | Apply the same boundary and review rule to new components |
 | I12: measured performance | No benchmarks, no performance result | Same-configuration Linux comparisons, thresholds and measured call/copy/latency evidence |
 
 ## Executable source policy
@@ -120,8 +120,9 @@ uACPI barebones/SPCR choice, q35 injection, static single-CPU scratch mappings a
 bootstrap panic policy. See adr/0001-single-address-space.md,
 adr/0002-component-model.md, adr/0003-firmware-and-platforms.md and
 adr/0004-bootstrap-memory.md. Independent acceptance is recorded in `audits/2026-10-26-bootstrap-final.md`.
-ADR-0006 remains proposed preparation for the owned-memory takeover. Its runtime
-implementation and all later component claims remain unproven.
+ADR-0006 is accepted for the verified owned-memory bootstrap. ADRs 0007/0008
+cover the RAM filesystem and bounded heap. Later runtime-component claims remain
+unproven; BOOT-ABORT must be resolved before their acceptance.
 
 ## Policy verification record — 2026-10-26
 

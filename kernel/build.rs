@@ -1,5 +1,29 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
+    let cases = [
+        ("CAPACITY", "Capacity"),
+        ("MALFORMED_TABLE", "MalformedTable"),
+        ("WRITE_TEXT", "WriteText"),
+        ("WRITE_RODATA", "WriteRodata"),
+        ("EXECUTE_DATA", "ExecuteData"),
+        ("RETIRED_ALIAS", "RetiredAlias"),
+    ];
+    let selected: Vec<_> = cases
+        .iter()
+        .filter(|(feature, _)| {
+            env::var_os(format!("CARGO_FEATURE_TEST_MEMORY_{feature}")).is_some()
+        })
+        .collect();
+    let probe_enabled = env::var_os("CARGO_FEATURE_TEST_MEMORY").is_some();
+    let deliberate_failure = env::var_os("CARGO_FEATURE_TEST_FAIL").is_some();
+    assert!(
+        (selected.is_empty() && !probe_enabled)
+            || (selected.len() == 1 && probe_enabled && !deliberate_failure),
+        "memory test images require exactly one case, test-memory, and no test-fail"
+    );
+    let selection = selected.first().map_or_else(String::new, |(_, variant)| {
+        format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
+    });
     let target = env::var("TARGET").unwrap();
     let (arch, board) = match target.as_str() {
         "aarch64-unknown-none" => ("aarch64", "qemu-virt"),
@@ -12,8 +36,13 @@ fn main() {
         .to_owned();
     let arch_file = root.join(format!("arch/{arch}/mod.rs"));
     let board_file = root.join(format!("board/{board}/mod.rs"));
+    let name = if probe_enabled {
+        format!("const BOOT_ARCH_NAME: &str = {arch:?};\n")
+    } else {
+        String::new()
+    };
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("platform.rs"), format!(
-        "#[path = {arch_file:?}] mod arch;\n#[path = {board_file:?}] mod board;\nconst DELIBERATE_FAILURE: bool = {};\n", env::var_os("CARGO_FEATURE_TEST_FAIL").is_some()
+        "#[path = {arch_file:?}] mod arch;\n#[path = {board_file:?}] mod board;\nconst DELIBERATE_FAILURE: bool = {deliberate_failure};\n{selection}{name}"
     )).unwrap();
     println!(
         "cargo:rustc-link-arg=-T{}",

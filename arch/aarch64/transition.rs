@@ -1,4 +1,4 @@
-//! One-shot EL1 root replacement; deliberately not wired into bootstrap yet.
+//! One-shot EL1 root replacement used by the owned-memory bootstrap facade.
 //! See TRANSITION.md for the state proof and the parent integration gates.
 use core::arch::global_asm;
 

@@ -1,9 +1,10 @@
 # EL1 two-half root transition
 
-Status: isolated implementation for independent assembly review. Not activated,
-not guest-tested, and not ADR-0006 acceptance. Foundation: `e0cfec1` and the
-2026-10-26 memory-design/foundation audits. Only `transition.rs` and this contract
-belong to this implementation. No table builder, module wiring or policy change.
+Status: integrated and exercised in the positive guest matrix; negative probes
+and ADR-0006 acceptance remain pending. See
+[the runtime audit](../../audits/2026-10-26-positive-takeover-runtime.md).
+The isolated implementation evidence below predates integration. Its foundation
+was `e0cfec1` and the 2026-10-26 memory-design/foundation audits.
 
 ## Stable boundary
 

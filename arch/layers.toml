@@ -6,7 +6,7 @@ host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs"]
 
 [[layer]]
 path = "kernel"
-allow = ["limine", "firmware/acpi", "drivers/serial", "kernel/memory"]
+allow = ["limine", "firmware/acpi", "drivers/serial", "kernel/memory", "services/filesystem"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -33,3 +33,7 @@ allow = []
 [[layer]]
 path = "tests/architecture"
 allow = ["kernel/memory", "firmware/acpi"]
+
+[[layer]]
+path = "services/filesystem"
+allow = []

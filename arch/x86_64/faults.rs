@@ -179,6 +179,8 @@ mod hardware {
         idtr: Descriptor,
         cs: u16,
         _cpu: PhantomData<*mut ()>,
+        #[cfg(feature = "test-memory")]
+        probe_used: bool,
     }
     struct Machine {
         gdtr: Descriptor,
@@ -227,6 +229,36 @@ mod hardware {
         a.limit == b.limit && a.base == b.base
     }
     impl Installed {
+        #[cfg(feature = "test-memory")]
+        pub(crate) fn probe(&mut self, case: crate::memory_probe::PostCase) -> Result<super::super::memory_probe::Raw, crate::memory_probe::ProbeError> {
+            use crate::memory_probe::ProbeError;
+            use super::super::memory_probe;
+            self.verify_current().map_err(|_| ProbeError::Setup)?;
+            if self.probe_used { return Err(ProbeError::RepeatedFault); }
+            self.probe_used = true;
+            let mut temporary = [Gate::ZERO; 256];
+            // SAFETY: private permanent IDT, initialized by this Installed token;
+            // sole CPU, no writable aliases. Copy preserves fatal IST gates.
+            unsafe { ptr::copy_nonoverlapping(self.idtr.base as *const Gate, temporary.as_mut_ptr(), 256); }
+            temporary[14] = Gate::new(memory_probe::handler_address(), self.cs, 0);
+            let descriptor = Descriptor { limit: 4095, base: temporary.as_ptr() as u64 };
+            let old_cr2: u64;
+            // SAFETY: complete temporary IDT on retained stack; unchanged selectors,
+            // IF=0. Only fixed finite assembly operation runs before restoration.
+            let raw = unsafe {
+                asm!("mov {}, cr2", out(reg) old_cr2, options(nostack,preserves_flags));
+                asm!("lidt [{}]", in(reg) &descriptor, options(nostack,preserves_flags));
+                let raw = memory_probe::execute(case);
+                asm!("lidt [{}]", "mov cr2, {}", in(reg) &self.idtr, in(reg) old_cr2, options(nostack,preserves_flags));
+                raw
+            };
+            self.verify_current().map_err(|_| ProbeError::Restore)?;
+            let actual_cr2: u64;
+            // SAFETY: fixed read-only CPL0 register after restoring its saved value.
+            unsafe { asm!("mov {}, cr2", out(reg) actual_cr2, options(nostack,preserves_flags)); }
+            if actual_cr2 != old_cr2 { return Err(ProbeError::Restore); }
+            Ok(raw)
+        }
         /// Read back hardware selectors/table pointers before root replacement.
         /// Descriptor contents have no exposed mutable Rust access after install.
         pub(crate) fn verify_current(&self) -> Result<(), Error> {
@@ -370,6 +402,8 @@ mod hardware {
             idtr: final_idt,
             cs: before.cs,
             _cpu: PhantomData,
+            #[cfg(feature = "test-memory")]
+            probe_used: false,
         };
         installed.verify_current()?;
         Ok(installed)

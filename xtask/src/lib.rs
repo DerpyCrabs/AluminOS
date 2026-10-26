@@ -1,3 +1,5 @@
+pub mod memory_probe;
+pub use memory_probe::{classify_memory_probe, ImageCase, MemoryCase};
 pub mod qmp;
 #[derive(Debug, Default)]
 pub struct Lifecycle {

@@ -9,5 +9,16 @@ mod boot_memory;
 #[path = "../../../kernel/src/boot_store.rs"]
 mod boot_store;
 #[cfg(test)]
+#[path = "../../../tests/heap/tests.rs"]
+mod heap_tests;
+#[cfg(test)]
+#[path = "../../../kernel/src/memory_probe.rs"]
+mod memory_probe;
+#[cfg(test)]
+#[path = "../../../kernel/src/probe_store.rs"]
+mod probe_store;
+#[cfg(test)]
+mod probe_store_tests;
+#[cfg(test)]
 #[path = "../../../arch/x86_64/host_tests.rs"]
 mod x86;

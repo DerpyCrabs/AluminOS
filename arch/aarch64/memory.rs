@@ -36,6 +36,10 @@ pub struct Active {
     _transition_tables: TransitionTables,
     report: InspectionReport,
     roots: [u64; 2],
+    #[cfg(feature = "test-memory")]
+    probe_state: State,
+    #[cfg(feature = "test-memory")]
+    probe_used: bool,
 }
 impl Active {
     /// Fresh post-switch walk result, never the pre-activation verification cache.
@@ -49,19 +53,19 @@ impl Active {
 }
 
 #[derive(Clone, Copy)]
-struct State {
+pub(super) struct State {
     el: u64,
     mmfr0: u64,
     mmfr3: u64,
     tcr: u64,
     sctlr: u64,
     mair: u64,
-    roots: [u64; 2],
+    pub(super) roots: [u64; 2],
     sp: u64,
     vbar: u64,
     daif: u64,
 }
-fn capture() -> State {
+pub(super) fn capture() -> State {
     let (el, mmfr0, mmfr3, tcr, sctlr, mair, lower, upper, sp, vbar, daif);
     // SAFETY: takeover requires nontrapping EL1 register access. MMFR3's encoding
     // is reserved RES0 on implementations predating its features (TRM A.5.17).
@@ -93,6 +97,39 @@ fn capture() -> State {
         daif,
     }
 }
+impl State {
+    #[cfg(feature = "test-memory")]
+    pub(super) fn same_controls(self, other: Self) -> bool {
+        self.el == other.el && self.mmfr0 == other.mmfr0 && self.mmfr3 == other.mmfr3
+            && self.tcr == other.tcr && self.sctlr == other.sctlr && self.mair == other.mair
+            && self.roots == other.roots && self.vbar == other.vbar && self.daif == other.daif
+            && self.sp & 15 == 0 && other.sp & 15 == 0
+    }
+}
+#[cfg(feature = "test-memory")]
+impl Active {
+    pub(super) fn begin_probe(&mut self) -> Result<State, crate::memory_probe::ProbeError> {
+        use crate::memory_probe::ProbeError;
+        if self.probe_used { return Err(ProbeError::RepeatedFault); }
+        self.probe_used = true;
+        let state = capture();
+        if !state.same_controls(self.probe_state) || state.daif != 0x3c0 || format(state).is_err() {
+            return Err(ProbeError::StateChanged);
+        }
+        self._final_tables.inspect_roots(&state.roots.map(PhysAddr::new))
+            .map_err(|_| ProbeError::StateChanged)?;
+        Ok(state)
+    }
+    pub(super) fn end_probe(&self, before: State) -> Result<(), crate::memory_probe::ProbeError> {
+        use crate::memory_probe::ProbeError;
+        let state = capture();
+        if !state.same_controls(before) { return Err(ProbeError::Restore); }
+        self._final_tables.inspect_roots(&state.roots.map(PhysAddr::new))
+            .map_err(|_| ProbeError::StateChanged)?;
+        Ok(())
+    }
+}
+
 fn format(s: State) -> Result<Format, &'static str> {
     // Baseline has M/C/I set, WXN/EE/E0E/BT*/EnIA/EnIB/EnDA/EnDB/NMI clear.
     // Equality rejects unknown controls as well as known unsupported states.
@@ -203,29 +240,18 @@ fn add_uart(manifest: &mut BootManifest, port: SerialPort) -> Result<(), &'stati
         .map_err(|_| "ARM UART manifest conflict")
 }
 
-/// Replace both roots once, leaving DAIF masked and image-owned fatal vectors.
-/// Errors are bounded diagnostics; an error after the switch does not undo it.
-///
-/// # Safety
-/// Caller establishes TRANSITION.md's sole-PE, stable higher-EL/stage-2/VMID,
-/// nontrapping register/maintenance access, coherent RAM and no-debugger contract.
-/// Image is the authentic live linear image; inherited surviving aliases have
-/// compatible Normal WB/Inner Shareable attributes. Both static arenas are unused
-/// and disjoint from inherited tables, executable pages and the entire stack.
-/// The manifest retains the ENTIRE live stack (including builder frames), code,
-/// caller continuation, image globals, boot and ACPI/uACPI graph at unchanged
-/// VA/PA. Firmware reservations must come from the checked retained allowlist;
-/// absence of such evidence is not an empty reservation set. SP/image spot checks
-/// below cannot derive firmware provenance or the full stack from this API.
-/// Caller already owns/validated SPCR against ALL RAM, created its sole UART
-/// handle at DEVICE_VA with the legacy mapper, and never invokes that mapper or
-/// dereferences discarded lower pointers again. No allocation, IRQ or SMP work
-/// may occur; do not unmask interrupts without a permanent vector policy.
-pub unsafe fn takeover(
-    mut manifest: BootManifest,
-    image: Image,
-    port: SerialPort,
-) -> Result<Active, &'static str> {
+pub(super) struct Prepared {
+    pub(super) before: State,
+    pub(super) encoder: Format,
+    pub(super) manifest: BootManifest,
+    temporary: Manifest<1>,
+    low_entry: u64,
+    low_vectors: u64,
+    vectors: u64,
+}
+// Shared production input validation, with no arena acquisition or activation.
+pub(super) fn prepare(mut manifest: BootManifest, image: Image, port: SerialPort)
+    -> Result<Prepared, &'static str> {
     let before = capture();
     let encoder = format(before)?;
     stack(&manifest, before.sp)?;
@@ -245,6 +271,10 @@ pub unsafe fn takeover(
         image.virtual_end,
         None,
     )?;
+    #[cfg(feature = "test-memory")]
+    for (start, end, permission) in super::memory_probe::image_extents() {
+        image_span(&manifest, image, start, end, Some(permission))?;
+    }
     let (start, end, entry, vectors) = {
         // Address-only linked symbols, no references or dereferences.
         (
@@ -310,6 +340,34 @@ pub unsafe fn takeover(
             .map_err(|_| "ARM transition mapping")?,
         )
         .map_err(|_| "ARM transition manifest")?;
+    Ok(Prepared { before, encoder, manifest, temporary, low_entry, low_vectors, vectors })
+}
+
+/// Replace both roots once, leaving DAIF masked and image-owned fatal vectors.
+/// Errors are bounded diagnostics; an error after the switch does not undo it.
+///
+/// # Safety
+/// Caller establishes TRANSITION.md's sole-PE, stable higher-EL/stage-2/VMID,
+/// nontrapping register/maintenance access, coherent RAM and no-debugger contract.
+/// Image is the authentic live linear image; inherited surviving aliases have
+/// compatible Normal WB/Inner Shareable attributes. Both static arenas are unused
+/// and disjoint from inherited tables, executable pages and the entire stack.
+/// The manifest retains the ENTIRE live stack (including builder frames), code,
+/// caller continuation, image globals, boot and ACPI/uACPI graph at unchanged
+/// VA/PA. Firmware reservations must come from the checked retained allowlist;
+/// absence of such evidence is not an empty reservation set. SP/image spot checks
+/// below cannot derive firmware provenance or the full stack from this API.
+/// Caller already owns/validated SPCR against ALL RAM, created its sole UART
+/// handle at DEVICE_VA with the legacy mapper, and never invokes that mapper or
+/// dereferences discarded lower pointers again. No allocation, IRQ or SMP work
+/// may occur; do not unmask interrupts without a permanent vector policy.
+pub unsafe fn takeover(
+    manifest: BootManifest,
+    image: Image,
+    port: SerialPort,
+) -> Result<Active, &'static str> {
+    let Prepared { before, encoder, manifest, temporary, low_entry, low_vectors, vectors } =
+        prepare(manifest, image, port)?;
     // SAFETY: checked full-span image mappings plus caller's authentic identity,
     // retention/coherency/exclusivity obligations. Tokens are consumed immediately.
     let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
@@ -376,6 +434,10 @@ pub unsafe fn takeover(
         _transition_tables: transition_tables,
         report,
         roots: after.roots,
+        #[cfg(feature = "test-memory")]
+        probe_state: after,
+        #[cfg(feature = "test-memory")]
+        probe_used: false,
     })
 }
 

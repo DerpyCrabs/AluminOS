@@ -7,10 +7,15 @@ name = "aluminos-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "aluminos-filesystem"
+version = "0.1.0"
+
+[[package]]
 name = "aluminos-kernel"
 version = "0.1.0"
 dependencies = [
  "aluminos-acpi",
+ "aluminos-filesystem",
  "aluminos-memory",
  "aluminos-serial",
  "limine",

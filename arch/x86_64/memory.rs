@@ -68,6 +68,52 @@ pub unsafe fn takeover(
     image: Image,
     port: aluminos_acpi::SerialPort,
 ) -> Result<Active, Error> {
+    let prepared = prepare(manifest, image, port)?;
+    let Prepared { manifest, normal, count, arenas, format } = prepared;
+    let validated = transition::validate(&normal[..count], &arenas, 0, 3).map_err(Error::State)?;
+    // SAFETY: both extents were checked within the bootloader-reported permanent image.
+    let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
+        .map_err(|_| "final table arena acquisition failed")?;
+    let tables = build::<_, _, TABLE_PAGES, MAP_CAPACITY>(store, format, manifest)
+        .map_err(|_| "x86 table build failed")?
+        .verify()
+        .map_err(|_| "x86 inactive table verification failed")?;
+    let root = tables
+        .root_physical_address(0)
+        .map_err(|_| "missing x86 root")?
+        .get();
+    // SAFETY: verified manifest retains complete owned descriptor/fatal resources;
+    // bootstrap identity/descriptor readability and IF=0 are caller obligations.
+    let installed = unsafe { faults::install_fault_resources() }
+        .map_err(|_| "owned x86 fault resources failed")?;
+    // SAFETY: verified tables own exact arena identities; cache/control validation
+    // covers every Normal leaf and every arena page. All live image/stack/firmware
+    // mappings and installed descriptor resources survive at their original VAs.
+    let actual =
+        unsafe { transition::activate(&validated, root, &installed) }.map_err(Error::State)?;
+    let after = transition::validate(&normal[..count], &arenas, 0, 3).map_err(Error::State)?;
+    if after.inherited_root() != actual {
+        return Err(Error::Input("x86 post-switch root changed"));
+    }
+    let report = tables
+        .inspect_roots(&[PhysAddr::new(actual)])
+        .map_err(|_| "x86 active tree inspection failed")?;
+    Ok(Active {
+        _tables: tables,
+        _faults: installed,
+        report,
+        root: actual,
+    })
+}
+
+pub(super) struct Prepared {
+    pub manifest: BootManifest,
+    normal: [Range; MAP_CAPACITY],
+    count: usize,
+    arenas: [Range; 2],
+    pub format: Format,
+}
+pub(super) fn prepare(manifest: BootManifest, image: Image, port: aluminos_acpi::SerialPort) -> Result<Prepared, Error> {
     if port.address_space != aluminos_acpi::AddressSpace::SystemIo {
         return Err(Error::Input("x86 takeover requires port console"));
     }
@@ -135,37 +181,31 @@ pub unsafe fn takeover(
     let validated = transition::validate(&normal[..count], &arenas, 0, 3).map_err(Error::State)?;
     let format =
         Format::new(validated.snapshot()).map_err(|_| "unsupported x86 descriptor state")?;
-    // SAFETY: both extents were checked within the bootloader-reported permanent image.
-    let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
-        .map_err(|_| "final table arena acquisition failed")?;
-    let tables = build::<_, _, TABLE_PAGES, MAP_CAPACITY>(store, format, manifest)
-        .map_err(|_| "x86 table build failed")?
-        .verify()
-        .map_err(|_| "x86 inactive table verification failed")?;
-    let root = tables
-        .root_physical_address(0)
-        .map_err(|_| "missing x86 root")?
-        .get();
-    // SAFETY: verified manifest retains complete owned descriptor/fatal resources;
-    // bootstrap identity/descriptor readability and IF=0 are caller obligations.
-    let installed = unsafe { faults::install_fault_resources() }
-        .map_err(|_| "owned x86 fault resources failed")?;
-    // SAFETY: verified tables own exact arena identities; cache/control validation
-    // covers every Normal leaf and every arena page. All live image/stack/firmware
-    // mappings and installed descriptor resources survive at their original VAs.
-    let actual =
-        unsafe { transition::activate(&validated, root, &installed) }.map_err(Error::State)?;
-    let after = transition::validate(&normal[..count], &arenas, 0, 3).map_err(Error::State)?;
-    if after.inherited_root() != actual {
-        return Err(Error::Input("x86 post-switch root changed"));
+    #[cfg(feature = "test-memory")]
+    for (start, end, permissions) in super::memory_probe::image_extents() {
+        if !covered(&manifest, start, end, permissions) {
+            return Err(Error::Input("missing x86 probe image resource"));
+        }
     }
-    let report = tables
-        .inspect_roots(&[PhysAddr::new(actual)])
-        .map_err(|_| "x86 active tree inspection failed")?;
-    Ok(Active {
-        _tables: tables,
-        _faults: installed,
-        report,
-        root: actual,
-    })
+    #[cfg(feature = "test-memory")]
+    if manifest.iter().any(|m| m.virtual_range().start().get() <= 0x2000_0000
+        && 0x2000_0000 < m.virtual_range().end().get()) {
+        return Err(Error::Input("x86 absent probe address is mapped"));
+    }
+    Ok(Prepared { manifest, normal, count, arenas, format })
+}
+
+#[cfg(feature = "test-memory")]
+impl Active {
+    pub(super) fn check_probe(&self) -> Result<(), crate::memory_probe::ProbeError> {
+        use crate::memory_probe::ProbeError;
+        self._faults.verify_current().map_err(|_| ProbeError::Restore)?;
+        let actual = super::memory_probe::current_root();
+        if actual != self.root { return Err(ProbeError::StateChanged); }
+        self._tables.inspect_roots(&[PhysAddr::new(actual)]).map_err(|_| ProbeError::StateChanged)?;
+        Ok(())
+    }
+    pub(super) fn probe(&mut self, case: crate::memory_probe::PostCase) -> Result<super::memory_probe::Raw, crate::memory_probe::ProbeError> {
+        self._faults.probe(case)
+    }
 }

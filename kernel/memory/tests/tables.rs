@@ -506,3 +506,18 @@ fn post_activation_inspection_requires_exact_roots_and_fresh_entries() {
     alias.write(TableId(3), 0, 0).unwrap();
     assert!(verified.inspect_roots(&[root]).is_err());
 }
+
+#[test]
+fn required_pages_is_exact_and_never_writes() {
+    let store = Store::new(16);
+    let format = Synthetic { split: false };
+    let m = manifest(&[0, 0x200000], Permissions::ReadWrite);
+    let needed = required_pages::<_, _, 16, 16>(&store, &format, &m).unwrap();
+    assert_eq!(store.1.get(), 0);
+    let report = build::<_, _, 16, 16>(store.clone(), format, m)
+        .unwrap()
+        .verify()
+        .unwrap()
+        .report();
+    assert_eq!(needed, report.table_pages);
+}

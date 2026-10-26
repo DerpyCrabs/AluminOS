@@ -1,6 +1,7 @@
 # ADR-0006: Owned 4 KiB boot-memory takeover
 
-Status: PROPOSED — design preparation, not implementation or milestone acceptance.
+Status: ACCEPTED for owned bootstrap memory on both targets; see
+`audits/2026-10-26-memory-filesystem-acceptance.md`. This is not runtime/M1 acceptance.
 
 Replace the inherited address space before adding an allocator, another driver,
 or SMP. Use a bounded, heap-free page-table builder shared by both targets;

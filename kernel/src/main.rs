@@ -1,9 +1,17 @@
 #![no_std]
 #![no_main]
+#![feature(alloc_error_handler)]
 
 use core::fmt::Write;
 mod boot_memory;
 mod boot_store;
+mod heap;
+#[global_allocator]
+static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::new();
+#[cfg(feature = "test-memory")]
+mod memory_probe;
+#[cfg(feature = "test-memory")]
+mod probe_store;
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker, request::*};
 include!(concat!(env!("OUT_DIR"), "/platform.rs"));
 
@@ -162,6 +170,49 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     });
     let manifest = boot_memory::prepare(owned_image, sections, hhdm, inputs)
         .expect("invalid retained boot map");
+    #[cfg(feature = "test-memory")]
+    if SELECTED_MEMORY_CASE.phase() == memory_probe::Phase::Pre {
+        use memory_probe::{Case, PreCase};
+        let case = match SELECTED_MEMORY_CASE {
+            Case::Capacity => PreCase::Capacity,
+            Case::MalformedTable => PreCase::MalformedTable,
+            _ => unreachable!(),
+        };
+        memory_probe::begin(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE)
+            .expect("serial failed");
+        // SAFETY: same validated image, retained map and sole-CPU ownership as
+        // takeover below. The test consumes its inactive store and cannot activate it.
+        let result = unsafe {
+            arch::memory_probe::reject_before_activation(
+                case,
+                manifest,
+                owned_image,
+                summary.spcr.unwrap(),
+            )
+        };
+        let passed = match result {
+            Ok(evidence) => {
+                memory_probe::rejection(&mut console, BOOT_ARCH_NAME, &evidence.record())
+                    .expect("serial failed");
+                memory_probe::passed(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE)
+                    .expect("serial failed");
+                abi_stack_aligned
+            }
+            Err(error) => {
+                memory_probe::failed(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE, error)
+                    .expect("serial failed");
+                false
+            }
+        };
+        writeln!(
+            console,
+            "AluminOS: TEST {}",
+            if passed { "PASS" } else { "FAIL" }
+        )
+        .expect("serial failed");
+        console.drain().expect("serial drain failed");
+        board::exit(passed, summary.psci)
+    }
     // SAFETY: Limine supplies image identity; all classified bootloader/image/
     // firmware RAM is retained at its original VA. The sole CPU owns this console
     // and never reinitializes or reclaims its resource. No SMP or interrupts yet.
@@ -203,6 +254,57 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     }
     assert!(checksum_ok, "post-switch ACPI checksum failure");
     writeln!(console, "AluminOS: ACPI reread checksum=ok").expect("serial failed");
+    #[cfg(not(feature = "test-memory"))]
+    {
+        // SAFETY: Active retains the validated whole image. The static heap and
+        // its metadata are in that image's permanently retained RW/NX data.
+        // This sole bootstrap CPU has interrupts masked and never allocates in
+        // exception handlers. No other alias accesses the private heap arena.
+        unsafe { HEAP.init(owned_image.virtual_start, owned_image.virtual_end) }
+            .expect("heap initialization failed");
+        filesystem_smoke();
+        writeln!(
+            console,
+            "AluminOS: RAM-FS create/write/read/truncate/remove=ok"
+        )
+        .expect("serial failed");
+    }
+    #[cfg(feature = "test-memory")]
+    {
+        use memory_probe::{Case, PostCase};
+        let case = match SELECTED_MEMORY_CASE {
+            Case::WriteText => PostCase::WriteText,
+            Case::WriteRodata => PostCase::WriteRodata,
+            Case::ExecuteData => PostCase::ExecuteData,
+            Case::RetiredAlias => PostCase::RetiredAlias,
+            _ => unreachable!(),
+        };
+        let mut active = active;
+        memory_probe::begin(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE)
+            .expect("serial failed");
+        let passed = match arch::memory_probe::run_after_activation(&mut active, case) {
+            Ok(evidence) => {
+                memory_probe::fault(&mut console, BOOT_ARCH_NAME, &evidence.record())
+                    .expect("serial failed");
+                memory_probe::passed(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE)
+                    .expect("serial failed");
+                abi_stack_aligned
+            }
+            Err(error) => {
+                memory_probe::failed(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE, error)
+                    .expect("serial failed");
+                false
+            }
+        };
+        writeln!(
+            console,
+            "AluminOS: TEST {}",
+            if passed { "PASS" } else { "FAIL" }
+        )
+        .expect("serial failed");
+        console.drain().expect("serial drain failed");
+        board::exit(passed, summary.psci)
+    }
     let passed = abi_stack_aligned && !DELIBERATE_FAILURE;
     writeln!(
         console,
@@ -218,6 +320,30 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
 fn panic(_: &core::panic::PanicInfo) -> ! {
     // No console may exist yet. The host timeout is a failure, never a pass.
     arch::halt()
+}
+
+#[alloc_error_handler]
+fn allocation_failed(_: core::alloc::Layout) -> ! {
+    arch::halt()
+}
+
+#[cfg(not(feature = "test-memory"))]
+fn filesystem_smoke() {
+    use aluminos_filesystem::{Filesystem, RamFilesystem};
+    let mut fs = RamFilesystem::new(1024 * 1024);
+    fs.create_dir("/home").expect("create directory");
+    fs.create_file("/home/welcome.txt").expect("create file");
+    assert_eq!(fs.write("/home/welcome.txt", 0, b"AluminOS").unwrap(), 8);
+    let mut bytes = [0; 16];
+    assert_eq!(fs.read("/home/welcome.txt", 0, &mut bytes).unwrap(), 8);
+    assert_eq!(&bytes[..8], b"AluminOS");
+    fs.truncate("/home/welcome.txt", 3).unwrap();
+    assert_eq!(fs.read("/home/welcome.txt", 0, &mut bytes).unwrap(), 3);
+    assert_eq!(&bytes[..3], b"Alu");
+    assert_eq!(fs.read_dir("/home").unwrap().len(), 1);
+    fs.remove("/home/welcome.txt").unwrap();
+    fs.remove("/home").unwrap();
+    assert!(fs.read_dir("/").unwrap().is_empty());
 }
 
 unsafe extern "C" {

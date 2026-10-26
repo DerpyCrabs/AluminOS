@@ -309,6 +309,19 @@ fn resolve<const P: usize>(
         .ok_or(TableError::Allocation)
 }
 
+/// Exact bounded preflight, without modifying storage or conferring ownership.
+/// The store must already have sufficient capacity; the returned count can be
+/// used to test a deliberately smaller inactive arena. Build revalidates it.
+pub fn required_pages<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
+    store: &S,
+    encoder: &E,
+    manifest: &Manifest<N>,
+) -> Result<usize, TableError> {
+    let roots = root_count(encoder)?;
+    intentions::<E, P, N>(encoder, manifest, roots)?;
+    preflight::<S, E, P, N>(store, encoder, manifest, roots).map(|(_, needed)| needed)
+}
+
 /// Consumes store, encoder and validated manifest. Any failure drops all build
 /// state; no partial table handle is returned. P bounds metadata and traversal.
 pub fn build<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(

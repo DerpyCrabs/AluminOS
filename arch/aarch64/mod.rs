@@ -122,4 +122,6 @@ pub unsafe fn power_off(hvc: bool) -> ! {
 pub mod paging;
 pub mod transition;
 pub mod memory;
+#[cfg(feature = "test-memory")]
+pub mod memory_probe;
 pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::AARCH64_4LVL;

@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use xtask::{Arch, Verdict, classify, qemu_args};
+use xtask::{Arch, ImageCase, classify, classify_memory_probe, qemu_args};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TOOLCHAIN: &str = "nightly-2026-10-26";
 fn pin(key: &str) -> &'static str {
@@ -91,8 +91,8 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
     verify(&efi, pin(name))?;
     Ok(efi)
 }
-fn build(root: &Path, invocation: &Path, arch: Arch, fail: bool) -> Result<PathBuf> {
-    let variant = if fail { "fail" } else { "pass" };
+fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
+    let variant = case.id();
     let output = invocation.join("build").join(arch.name()).join(variant);
     let fat = output.join("fat");
     fs::create_dir_all(fat.join("EFI/BOOT"))?;
@@ -113,11 +113,14 @@ fn build(root: &Path, invocation: &Path, arch: Arch, fail: bool) -> Result<PathB
         .arg(arch.triple());
     // Separate build trees prevent feature-unification or stale artifact confusion.
     cmd.arg("--target-dir").arg(output.join("cargo"));
-    if fail {
-        cmd.args(["--features", "test-fail"]);
+    if let Some(feature) = case.feature() {
+        cmd.args(["--features", feature]);
     }
     // kernel/build.rs owns architecture linker scripts and linker settings.
-    fs::write(output.join("build-command.txt"), format!("{cmd:?}\n"))?;
+    fs::write(
+        output.join("build-command.txt"),
+        format!("case={case:?}\n{cmd:?}\n"),
+    )?;
     checked(&mut cmd)?;
     checked(
         Command::new("python3")
@@ -155,18 +158,54 @@ fn build(root: &Path, invocation: &Path, arch: Arch, fail: bool) -> Result<PathB
     eprintln!("FAT directory: {}", fat.display());
     Ok(fat)
 }
+// Keep the lifecycle classifier unchanged; negative images add stricter
+// acceptance and can never reinterpret ordinary TEST FAIL as expected success.
+fn classify_image(
+    arch: Arch,
+    case: ImageCase,
+    code: Option<i32>,
+    serial: &str,
+    timed_out: bool,
+    lifecycle: &xtask::Lifecycle,
+) -> std::result::Result<xtask::Verdict, String> {
+    let actual = classify(arch, code, serial, timed_out, lifecycle)?;
+    if actual != case.expected() {
+        return Err(format!(
+            "expected {:?}, observed {actual:?}",
+            case.expected()
+        ));
+    }
+    if let ImageCase::Memory(memory) = case {
+        if lifecycle.rejected_event
+            || lifecycle.shutdowns.len() > 1
+            || lifecycle
+                .shutdowns
+                .iter()
+                .any(|reason| reason != "guest-shutdown")
+        {
+            return Err(format!(
+                "negative probe has rejected lifecycle: {lifecycle:?}"
+            ));
+        }
+        classify_memory_probe(arch, memory, serial)?;
+    }
+    Ok(actual)
+}
+
 fn boot(
     root: &Path,
     invocation: &Path,
     arch: Arch,
     fat: &Path,
-    expected: Verdict,
+    case: ImageCase,
     timeout: Duration,
 ) -> Result<()> {
+    let expected = case.expected();
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let logs = invocation.join(format!(
-        "{}-{expected:?}-{stamp}-{}",
+        "{}-{}-{stamp}-{}",
         arch.name(),
+        case.id(),
         std::process::id()
     ));
     fs::create_dir_all(&logs)?;
@@ -174,6 +213,15 @@ fn boot(
     for name in ["source-manifest.json", "provenance.txt"] {
         fs::copy(invocation.join(name), logs.join(name))?;
     }
+    let case_provenance = format!(
+        "case={case:?}\nfeature={:?}\nexpected={expected:?}\n",
+        case.feature()
+    );
+    let provenance = fs::read_to_string(logs.join("provenance.txt"))?;
+    fs::write(
+        logs.join("provenance.txt"),
+        format!("{case_provenance}{provenance}"),
+    )?;
     fs::copy(
         fat.parent().unwrap().join("build-command.txt"),
         logs.join("build-command.txt"),
@@ -242,14 +290,15 @@ fn boot(
             Err(error) => {
                 fs::write(
                     logs.join("result.txt"),
-                    format!("expected={expected:?}\nQMP/process error: {error}\n"),
+                    format!("case={case:?}\nexpected={expected:?}\nQMP/process error: {error}\n"),
                 )?;
                 return Err(error.into());
             }
         };
     let serial = fs::read_to_string(logs.join("serial.log"))?;
-    let verdict = classify(
+    let verdict = classify_image(
         arch,
+        case,
         completion.status.code(),
         &serial,
         completion.timed_out,
@@ -258,7 +307,7 @@ fn boot(
     fs::write(
         logs.join("result.txt"),
         format!(
-            "expected={expected:?}\nexit={:?}\ntimeout={}\nlifecycle={lifecycle:?}\nresult={verdict:?}\n",
+            "case={case:?}\nexpected={expected:?}\nexit={:?}\ntimeout={}\nlifecycle={lifecycle:?}\nresult={verdict:?}\n",
             completion.status.code(),
             completion.timed_out
         ),
@@ -272,6 +321,9 @@ fn boot(
         .into());
     }
     for script in ["test-boot-state.py", "test-memory-takeover.py"] {
+        if script == "test-memory-takeover.py" && !case.requires_takeover() {
+            continue;
+        }
         checked(
             Command::new("python3")
                 .arg(root.join("scripts").join(script))
@@ -279,9 +331,17 @@ fn boot(
                 .arg(logs.join("serial.log")),
         )?;
     }
+    if matches!(case, ImageCase::Pass | ImageCase::DeliberateFail) {
+        checked(
+            Command::new("python3")
+                .arg(root.join("scripts/test-filesystem.py"))
+                .arg(logs.join("serial.log")),
+        )?;
+    }
     println!(
-        "{} {expected:?}: verified serial and board exit; {}",
+        "{} {} {expected:?}: verified serial, probe and board exit; {}",
         arch.name(),
+        case.id(),
         logs.display()
     );
     Ok(())
@@ -383,10 +443,16 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-memory",
                 "-p",
                 "aluminos-platform-tests",
+                "-p",
+                "aluminos-filesystem",
             ])
             .current_dir(root),
     )?;
-    for script in ["test-spcr.py", "test-arch-check.py"] {
+    for script in [
+        "test-spcr.py",
+        "test-arch-check.py",
+        "test-memory-feature-selection.py",
+    ] {
         checked(Command::new("python3").arg(root.join("scripts").join(script)))?;
     }
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
@@ -458,11 +524,16 @@ fn run() -> Result<()> {
     )?;
     record_provenance(&invocation)?;
     for arch in arches {
-        let fat = build(&source, &invocation, arch, false)?;
-        if action == "test" {
-            boot(&source, &invocation, arch, &fat, Verdict::Pass, timeout)?;
-            let fail = build(&source, &invocation, arch, true)?;
-            boot(&source, &invocation, arch, &fail, Verdict::Fail, timeout)?;
+        let cases: &[ImageCase] = if action == "test" {
+            &ImageCase::ALL
+        } else {
+            &[ImageCase::Pass]
+        };
+        for &case in cases {
+            let fat = build(&source, &invocation, arch, case)?;
+            if action == "test" {
+                boot(&source, &invocation, arch, &fat, case, timeout)?;
+            }
         }
     }
     Ok(())
@@ -471,6 +542,54 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn negative_images_require_pass_board_exit_and_clean_lifecycle() {
+        let serial = "AluminOS: BOOT-STATE end support=unvalidated\nAluminOS: ABI stack aligned=true\nAluminOS: MEMORY-PROBE v=1 case=capacity arch=x86_64 phase=pre event=begin\nAluminOS: MEMORY-PROBE v=1 case=capacity arch=x86_64 phase=pre event=reject stage=build error=capacity root0-before=0x0000000000001000 root1-before=0x0000000000000000 root0-after=0x0000000000001000 root1-after=0x0000000000000000 activation-calls=0 injection-count=1\nAluminOS: MEMORY-PROBE v=1 case=capacity arch=x86_64 phase=pre event=pass\nAluminOS: TEST PASS\n";
+        let case = ImageCase::Memory(xtask::MemoryCase::Capacity);
+        let clean = xtask::Lifecycle::default();
+        assert_eq!(
+            classify_image(Arch::X86_64, case, Some(33), serial, false, &clean),
+            Ok(xtask::Verdict::Pass)
+        );
+        for code in [None, Some(0), Some(35)] {
+            assert!(classify_image(Arch::X86_64, case, code, serial, false, &clean).is_err());
+        }
+        assert!(classify_image(Arch::X86_64, case, Some(33), serial, true, &clean).is_err());
+        let reset = xtask::Lifecycle {
+            rejected_event: true,
+            shutdowns: vec![],
+        };
+        assert!(classify_image(Arch::X86_64, case, Some(33), serial, false, &reset).is_err());
+        for reason in ["guest-reset", "guest-panic", "host-signal"] {
+            let bad = xtask::Lifecycle {
+                rejected_event: false,
+                shutdowns: vec![reason.into()],
+            };
+            assert!(classify_image(Arch::X86_64, case, Some(33), serial, false, &bad).is_err());
+        }
+        assert!(
+            classify_image(
+                Arch::X86_64,
+                case,
+                Some(35),
+                "AluminOS: TEST FAIL\n",
+                false,
+                &clean
+            )
+            .is_err()
+        );
+        assert_eq!(
+            classify_image(
+                Arch::X86_64,
+                ImageCase::DeliberateFail,
+                Some(35),
+                "AluminOS: TEST FAIL\n",
+                false,
+                &clean
+            ),
+            Ok(xtask::Verdict::Fail)
+        );
+    }
     #[test]
     fn provenance_records_actual_tools_and_source_manifest() {
         let dir = env::temp_dir().join(format!("aluminos-provenance-test-{}", std::process::id()));

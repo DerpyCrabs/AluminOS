@@ -1,8 +1,11 @@
 # x86 owned-root boundary
 
-Status: **compile/disassembly proof only; not integrated or guest-activated**.
-Independent source/instruction review and parent actual-boot evidence remain
-required. No M0 re-acceptance, ledger deletion or permission-probe claim follows.
+Status: integrated and exercised in the positive guest matrix; negative probes
+and takeover acceptance remain pending. See
+[the runtime audit](../../audits/2026-10-26-positive-takeover-runtime.md).
+The implementation evidence below records the earlier isolated validation.
+Independent source/instruction review and positive boot evidence are recorded
+in that audit. No M0 re-acceptance, ledger deletion or permission-probe claim follows.
 Foundation: `e0cfec1`, ADR-0006, memory-design/foundation and boot-state audits.
 
 ## Parent-facing API and ownership
