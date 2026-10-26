@@ -1,0 +1,50 @@
+Base: v8.2.2 plus patches 0001 and 0002 (preserved unchanged)
+
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -7186,6 +7186,9 @@
+         uint64_t requested_features = env->features[w];
+         uint64_t unavailable_features;
+ #ifndef CONFIG_USER_ONLY
++        if (tcg_enabled() && cpu->tcg_tsc_deadline && w == FEAT_8000_0007_EDX) {
++            host_feat |= CPUID_APM_INVTSC;
++        }
+         if (tcg_enabled() && !cpu->tcg_tsc_deadline && w == FEAT_1_ECX) {
+             host_feat &= ~CPUID_EXT_TSC_DEADLINE_TIMER;
+         }
+@@ -7348,6 +7351,10 @@
+         }
+         env->tsc_khz = env->user_tsc_khz = 1000000;
+         env->cpuid_level = MAX(env->cpuid_level, 0x15);
++        /* This virtual 1 GHz clock is independent of guest P/C/T states,
++         * including HLT. Explicit epoch writes do not change its rate. */
++        env->features[FEAT_8000_0007_EDX] |= CPUID_APM_INVTSC;
++        env->cpuid_xlevel = MAX(env->cpuid_xlevel, 0x80000007U);
+     }
+ #endif
+     x86_cpu_filter_features(cpu, cpu->check_cpuid || cpu->enforce_cpuid);
+diff --git a/tests/tcg/i386/system/tsc-deadline/guest.c b/tests/tcg/i386/system/tsc-deadline/guest.c
+--- a/tests/tcg/i386/system/tsc-deadline/guest.c
++++ b/tests/tcg/i386/system/tsc-deadline/guest.c
+@@ -33,12 +33,19 @@
+  outb(0x21,0xff); outb(0xa1,0xff);
+ #ifdef FEATURE_OFF
+  cpuid(1,&a,&b,&c,&d); CHECK(!(c&(1<<24)));
++ cpuid(0x80000007,&a,&b,&c,&d); CHECK(!(d&(1<<8)));
+  rd(0x6e0); CHECK(gp_count==1); wr(0x6e0,1); CHECK(gp_count==2);
+ #else
+- cpuid(1,&a,&b,&c,&d); CHECK(c&(1<<24));
++ cpuid(1,&a,&b,&c,&d); say("CPUID1 ECX="); hex(c); say(" EDX="); hex(d); say("\n");
++ CHECK(c&(1<<24)); CHECK(d&(1<<4));
++ cpuid(0x80000000,&a,&b,&c,&d); say("CPUID extended max="); hex(a); say("\n"); CHECK(a>=0x80000007);
++ cpuid(0x80000007,&a,&b,&c,&d); say("CPUID80000007 EDX="); hex(d); say("\n"); CHECK(d&(1<<8));
+ 
+  cpuid(0,&a,&b,&c,&d); CHECK(a>=0x15);
+  cpuid(0x15,&a,&b,&c,&d); CHECK(a==1 && b==1 && c==1000000000 && d==0);
++#ifdef CAPABILITY_ONLY
++ say("CAPABILITY CONTRACT PASS\n"); out(0xf4,0); for(;;) __asm__ volatile("cli; hlt");
++#endif
+  before=tsc(); target=rd(0x10); after=tsc(); CHECK(before<=target && target<=after);
+  /* Independent HPET counter checks the CPUID frequency against virtual ns. */
+  volatile u32 *hpet=(void *)0xfed00000;

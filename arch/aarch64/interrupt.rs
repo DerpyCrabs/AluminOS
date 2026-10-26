@@ -1,0 +1,692 @@
+//! Bootstrap GICv3 + physical LPIs/ITS, restricted to one CPU and one requester.
+use aluminos_platform::OrderingBackend;
+use aluminos_platform::{Binding, Error, InterruptController, MsiMessage, Polarity, Trigger};
+use core::{
+    arch::{asm, global_asm},
+    mem::ManuallyDrop,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+};
+static CLAIMED: AtomicBool = AtomicBool::new(false);
+#[unsafe(no_mangle)]
+pub(crate) static ARM_TIMER_INTID: AtomicU32 = AtomicU32::new(u32::MAX);
+#[unsafe(no_mangle)]
+static IRQ_GICD: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static IRQ_GICR: AtomicUsize = AtomicUsize::new(0);
+const LIMIT: usize = 1_000_000;
+#[repr(C, align(4096))]
+struct ExceptionStack([u8; 16384]);
+static mut IRQ_STACK: ExceptionStack = ExceptionStack([0; 16384]);
+unsafe extern "C" {
+    static aluminos_irq_vectors: u8;
+    fn aluminos_prepare_irq_stack(top: *mut u8);
+}
+/// Permanent image-backed exception stack; include the complete RW/NX extent in
+/// the owned image mapping before installation. EL1t exceptions use this stack.
+pub fn stack_extent() -> (u64, u64) {
+    let start = core::ptr::addr_of!(IRQ_STACK) as u64;
+    (start, start + 16384)
+}
+// Hardware saves PSTATE/PC in SPSR/ELR. IRQs remain masked throughout. The entire
+// entry is assembly, calls nothing, never touches FP/SIMD/SVE/SME/TLS state.
+global_asm!(
+    r#"
+.section .text
+.balign 2048
+.global aluminos_irq_vectors
+aluminos_irq_vectors:
+    b aluminos_irq_fatal
+    .balign 128
+    b aluminos_arm_irq
+    .balign 128
+.rept 3
+    b aluminos_irq_fatal
+    .balign 128
+.endr
+    b aluminos_arm_irq
+    .balign 128
+.rept 10
+    b aluminos_irq_fatal
+    .balign 128
+.endr
+// Called under DAIF=1111. Never access SP or memory while the bank differs
+// from the caller's bank. SP_EL1 is not directly accessible from EL1 via MSR.
+.global aluminos_prepare_irq_stack
+aluminos_prepare_irq_stack:
+    mrs x1,SPSel
+    cbnz x1,8f
+    msr SPSel,#1
+    mov sp,x0
+    msr SPSel,#0
+8:  ret
+aluminos_irq_fatal:
+    msr daifset,#15
+1:  wfi
+    b 1b
+aluminos_arm_irq:
+    sub sp,sp,#48
+    stp x0,x1,[sp]
+    stp x2,x3,[sp,#16]
+    stp x4,x5,[sp,#32]
+    mrs x0,icc_iar1_el1
+    isb
+    cmp x0,#1020
+    b.lo 2f
+    cmp x0,#1023
+    b.ls 4f
+2:  mov x1,#16384
+    cmp x0,x1
+    b.hs aluminos_irq_fatal
+    adrp x1,ARM_TIMER_INTID
+    ldr w1,[x1,:lo12:ARM_TIMER_INTID]
+    cmp w0,w1
+    b.ne 6f
+    mrs x1,cntp_ctl_el0
+    tbz x1,#2,3f
+    msr cntp_ctl_el0,xzr
+    isb
+    b 3f
+6:  cmp x0,#1020
+    b.hs 3f
+    mov w2,#1
+    lsl w2,w2,w0
+    cmp x0,#32
+    b.hs 7f
+    adrp x1,IRQ_GICR
+    ldr x1,[x1,:lo12:IRQ_GICR]
+    add x1,x1,#0x10000
+    str w2,[x1,#0x180]
+    sub x1,x1,#0x10000
+    mov w4,#8
+    b 9f
+7:  adrp x1,IRQ_GICD
+    ldr x1,[x1,:lo12:IRQ_GICD]
+    add x1,x1,#0x180
+    lsr x3,x0,#5
+    str w2,[x1,x3,lsl #2]
+    sub x1,x1,#0x180
+    mov w4,#0x80000000
+9:  dsb sy
+    mov w3,#4096
+10: ldr w2,[x1]
+    tst w2,w4
+    b.eq 3f
+    subs w3,w3,#1
+    b.ne 10b
+    b aluminos_irq_fatal
+3:  adrp x1,IRQ_COUNTS
+    add x1,x1,:lo12:IRQ_COUNTS
+    add x1,x1,x0,lsl #3
+    ldar x2,[x1]
+    add x2,x2,#1
+    stlr x2,[x1]
+    dsb sy
+    msr icc_eoir1_el1,x0
+    isb
+4:  ldp x4,x5,[sp,#32]
+    ldp x2,x3,[sp,#16]
+    ldp x0,x1,[sp]
+    add sp,sp,#48
+    eret
+"#
+);
+
+pub struct Controller<D, R> {
+    dist: ManuallyDrop<MmioRegion<D>>,
+    redist: ManuallyDrop<MmioRegion<R>>,
+    lines: u32,
+    affinity: u64,
+    bound: [bool; 1020],
+}
+impl<D, R> Controller<D, R> {
+    /// # Safety
+    /// Sole EL1 bootstrap CPU with DAIF=1111, SPSel=0 or 1, no EL0, permanently
+    /// mapped code/storage including stack_extent(). EL1t uses the owned exception
+    /// stack; EL1h requires 48 bytes plus exception headroom on its live stack.
+    /// EL2/3 permit GIC system registers and nonsecure physical timer. Firmware
+    /// relinquished these discovered GICv3 resources. Selected redistributor belongs
+    /// to this CPU. MMIO and future table owners remain pinned even on failure.
+    pub unsafe fn initialize(dist: MmioRegion<D>, redist: MmioRegion<R>) -> Result<Self, Error> {
+        let mut s = Self {
+            dist: ManuallyDrop::new(dist),
+            redist: ManuallyDrop::new(redist),
+            lines: 0,
+            affinity: 0,
+            bound: [false; 1020],
+        };
+        if s.dist.len() < 65536 || s.redist.len() < 131072 {
+            return Err(Error::InvalidResource);
+        }
+        let daif: u64;
+        let el: u64;
+        let sp: u64;
+        let mpidr: u64;
+        unsafe {
+            asm!("mrs {0},daif","mrs {1},CurrentEL","mrs {2},SPSel","mrs {3},mpidr_el1",out(reg) daif,out(reg) el,out(reg) sp,out(reg) mpidr,options(nostack,preserves_flags));
+        }
+        if daif & 0x3c0 != 0x3c0 || el != 4 || sp > 1 {
+            return Err(Error::Unsupported);
+        }
+        let pfr0: u64;
+        unsafe {
+            asm!("mrs {},id_aa64pfr0_el1",out(reg) pfr0,options(nostack,preserves_flags));
+        }
+        if (pfr0 >> 24) & 15 != 1 {
+            return Err(Error::Unsupported);
+        }
+        s.affinity = mpidr & 0xff00_ffffff;
+        unsafe {
+            if (s.dist.read32(0xffe8) >> 4) & 15 != 3 || (s.redist.read32(0xffe8) >> 4) & 15 != 3 {
+                return Err(Error::Unsupported);
+            }
+            let typer = s.redist.read64(8);
+            let packed = (mpidr & 0xffffff) | ((mpidr >> 8) & 0xff000000);
+            if typer >> 32 != packed || s.redist.read32(0) & 1 != 0 {
+                return Err(Error::Unsupported);
+            }
+            if CLAIMED.swap(true, Ordering::AcqRel) {
+                return Err(Error::Busy);
+            }
+            let ds = s.dist.read32(0) & (1 << 6);
+            s.dist.write32(0, ds);
+            s.wait_dist()?;
+            s.dist.write32(0, ds | (1 << 4));
+            s.wait_dist()?;
+            if s.dist.read32(0) & (1 << 4) == 0 {
+                return Err(Error::Unsupported);
+            }
+            s.lines = (((s.dist.read32(4) & 31) + 1) * 32).min(1020);
+            for n in 1..s.lines.div_ceil(32) as usize {
+                s.dist.write32(0x180 + n * 4, u32::MAX);
+                s.dist.write32(0x280 + n * 4, u32::MAX);
+                s.dist.write32(0x380 + n * 4, u32::MAX);
+                s.dist.write32(0x80 + n * 4, u32::MAX);
+                s.dist.write32(0xd00 + n * 4, 0);
+            }
+            s.wait_dist()?;
+            s.redist.write32(0x14, s.redist.read32(0x14) & !2);
+            s.wait_r(0x14, 4, 0)?;
+            s.redist.write32(0x10180, u32::MAX);
+            s.redist.write32(0x10280, u32::MAX);
+            s.redist.write32(0x10380, u32::MAX);
+            s.redist.write32(0x10080, u32::MAX);
+            s.redist.write32(0x10d00, 0);
+            s.wait_r(0, 8, 0)?;
+            let mut sre: u64;
+            asm!("mrs {0},icc_sre_el1",out(reg) sre,options(nostack,preserves_flags));
+            sre |= 1;
+            asm!("msr icc_sre_el1,{0}","isb","mrs {0},icc_sre_el1",inout(reg) sre,options(nostack,preserves_flags));
+            if sre & 1 == 0 {
+                return Err(Error::Unsupported);
+            }
+            aluminos_prepare_irq_stack(core::ptr::addr_of_mut!(IRQ_STACK).cast::<u8>().add(16384));
+            IRQ_GICD.store(s.dist.virtual_base(), Ordering::Release);
+            IRQ_GICR.store(s.redist.virtual_base(), Ordering::Release);
+            let mut ctl: u64;
+            asm!("mrs {},icc_ctlr_el1",out(reg) ctl,options(nostack,preserves_flags));
+            ctl &= !2;
+            asm!("msr icc_ctlr_el1,{ctl}","msr icc_pmr_el1,{pmr}","msr icc_bpr1_el1,xzr","msr vbar_el1,{vbar}","isb","msr icc_igrpen1_el1,{one}","isb",ctl=in(reg) ctl,pmr=in(reg) 255u64,vbar=in(reg) core::ptr::addr_of!(aluminos_irq_vectors),one=in(reg) 1u64,options(nostack,preserves_flags));
+            s.dist.write32(0, ds | (1 << 4) | 2);
+            s.wait_dist()?;
+        }
+        Ok(s)
+    }
+    fn wait_dist(&self) -> Result<(), Error> {
+        for _ in 0..LIMIT {
+            if unsafe { self.dist.read32(0) } & (1 << 31) == 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(Error::Timeout)
+    }
+    fn wait_r(&self, off: usize, mask: u32, want: u32) -> Result<(), Error> {
+        for _ in 0..LIMIT {
+            if unsafe { self.redist.read32(off) } & mask == want {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(Error::Timeout)
+    }
+    fn valid(&self, b: &Binding) -> Result<u32, Error> {
+        let id = b.id();
+        if id >= self.lines || !self.bound[id as usize] {
+            Err(Error::InvalidInterrupt)
+        } else {
+            Ok(id)
+        }
+    }
+    fn enable(&self, id: u32, enabled: bool) -> Result<(), Error> {
+        let offset = if enabled { 0x100 } else { 0x180 };
+        unsafe {
+            if id < 32 {
+                self.redist.write32(0x10000 + offset, 1 << id);
+                self.wait_r(0, 8, 0)
+            } else {
+                self.dist
+                    .write32(offset + (id / 32) as usize * 4, 1 << (id % 32));
+                self.wait_dist()
+            }
+        }
+    }
+}
+impl<D, R> InterruptController for Controller<D, R> {
+    fn bind(&mut self, id: u32, trigger: Trigger, polarity: Polarity) -> Result<Binding, Error> {
+        if !(16..self.lines).contains(&id) || polarity != Polarity::High {
+            return Err(Error::InvalidInterrupt);
+        }
+        if self.bound[id as usize] {
+            return Err(Error::Busy);
+        }
+        self.enable(id, false)?;
+        unsafe {
+            let field = (id % 16) * 2;
+            let bits = if trigger == Trigger::Edge { 2 } else { 0 };
+            if id < 32 {
+                if self.redist.read32(0x10080) & (1 << id) == 0 {
+                    return Err(Error::Unsupported);
+                }
+                let cfg = self.redist.read32(0x10c04);
+                self.redist
+                    .write32(0x10c04, (cfg & !(3 << field)) | (bits << field));
+                if self.redist.read32(0x10c04) & (3 << field) != bits << field {
+                    return Err(Error::Unsupported);
+                }
+                let off = 0x10400 + (id / 4) as usize * 4;
+                let shift = (id % 4) * 8;
+                self.redist.write32(
+                    off,
+                    (self.redist.read32(off) & !(255 << shift)) | (0xa0 << shift),
+                );
+            } else {
+                if self.dist.read32(0x80 + (id / 32) as usize * 4) & (1 << (id % 32)) == 0 {
+                    return Err(Error::Unsupported);
+                }
+                let off = 0xc00 + (id / 16) as usize * 4;
+                self.dist.write32(
+                    off,
+                    (self.dist.read32(off) & !(3 << field)) | (bits << field),
+                );
+                let off = 0x400 + (id / 4) as usize * 4;
+                let shift = (id % 4) * 8;
+                self.dist.write32(
+                    off,
+                    (self.dist.read32(off) & !(255 << shift)) | (0xa0 << shift),
+                );
+                self.dist.write64(0x6000 + id as usize * 8, self.affinity);
+            }
+        }
+        self.bound[id as usize] = true;
+        Ok(unsafe { Binding::new(id) })
+    }
+    fn mask(&mut self, b: &Binding) -> Result<(), Error> {
+        self.enable(self.valid(b)?, false)
+    }
+    fn unmask(&mut self, b: &Binding) -> Result<(), Error> {
+        self.enable(self.valid(b)?, true)
+    }
+    unsafe fn acknowledge(&self, id: u32) {
+        unsafe {
+            asm!("dsb sy","msr icc_eoir1_el1,{}","isb",in(reg) id as u64,options(nostack,preserves_flags));
+        }
+    }
+}
+
+/// Six independently owned physical allocations. All must be coherent WB RAM;
+/// no allocation is released, including on partially completed initialization.
+pub struct ItsMemory<O> {
+    pub commands: TableMemory<O>,
+    pub devices: TableMemory<O>,
+    pub collections: TableMemory<O>,
+    pub itt: TableMemory<O>,
+    pub properties: TableMemory<O>,
+    pub pending: TableMemory<O>,
+}
+pub struct Its<I, O> {
+    regs: ManuallyDrop<MmioRegion<I>>,
+    memory: ManuallyDrop<ItsMemory<O>>,
+    target: u64,
+    writer: u64,
+    device: u32,
+    event_bits: u8,
+    next: u32,
+    poisoned: bool,
+}
+/// Command constructors encode architectural fields; collection zero only.
+pub fn mapd(device: u32, itt: u64, event_bits: u8) -> Result<[u64; 4], Error> {
+    if itt & 255 != 0 || itt >> 48 != 0 || !(1..=32).contains(&event_bits) {
+        return Err(Error::InvalidResource);
+    }
+    Ok([
+        0x08 | ((device as u64) << 32),
+        (event_bits - 1) as u64,
+        itt | (1 << 63),
+        0,
+    ])
+}
+pub fn mapti(device: u32, event: u32, intid: u32) -> Result<[u64; 4], Error> {
+    if !(8192..16384).contains(&intid) {
+        return Err(Error::InvalidInterrupt);
+    }
+    Ok([
+        0x0a | ((device as u64) << 32),
+        (event as u64) | ((intid as u64) << 32),
+        0,
+        0,
+    ])
+}
+/// Selected ITS table format: 64 KiB allocations and at most 48-bit backing.
+/// Validate every retained buffer before zeroing or publishing hardware pointers.
+pub fn its_table_extent_is_valid(base: usize, physical: u64, len: usize) -> bool {
+    aluminos_platform::table_extent_is_valid(base, physical, len)
+        && base & 65535 == 0
+        && physical & 65535 == 0
+        && len % 65536 == 0
+        && physical
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= 1 << 48)
+}
+
+impl<I, O> Its<I, O> {
+    /// # Safety
+    /// All parent Controller contracts hold. IORT has resolved this PCI requester's
+    /// DeviceID to this discovered ITS, with no translation/remapping domain. Caller
+    /// has proven coherent table walkers and direct PCI MSI writes to TRANSLATER.
+    /// No devices issue messages until successful return; hardware initially quiescent.
+    /// These resources remain permanently pinned; failure requires reboot, not reuse.
+    pub unsafe fn initialize<D, R>(
+        controller: &mut Controller<D, R>,
+        regs: MmioRegion<I>,
+        memory: ItsMemory<O>,
+        device: u32,
+        event_bits: u8,
+    ) -> Result<Self, Error> {
+        let mut s = Self {
+            regs: ManuallyDrop::new(regs),
+            memory: ManuallyDrop::new(memory),
+            target: 0,
+            writer: 0,
+            device,
+            event_bits,
+            next: 0,
+            poisoned: false,
+        };
+        if s.regs.len() < 0x20000 || !(1..=13).contains(&event_bits) {
+            return Err(Error::InvalidResource);
+        }
+        for table in [
+            &s.memory.commands,
+            &s.memory.devices,
+            &s.memory.collections,
+            &s.memory.itt,
+            &s.memory.properties,
+            &s.memory.pending,
+        ] {
+            if !its_table_extent_is_valid(table.virtual_base(), table.physical(), table.len()) {
+                return Err(Error::InvalidResource);
+            }
+        }
+        unsafe {
+            if (s.regs.read32(0xffe8) >> 4) & 15 != 3 || s.regs.read32(0) & 1 != 0 {
+                return Err(Error::Unsupported);
+            }
+            s.wait_quiet()?;
+            if controller.redist.read32(0) & 1 != 0 {
+                return Err(Error::Busy);
+            }
+            let typer = s.regs.read64(8);
+            let rdtyper = controller.redist.read64(8);
+            if typer & 1 == 0
+                || rdtyper & 1 == 0
+                || controller.dist.read32(4) & (1 << 17) == 0
+                || (controller.dist.read32(4) >> 19) & 31 < 13
+            {
+                return Err(Error::Unsupported);
+            }
+            let devbits = ((typer >> 13) & 31) + 1;
+            let idbits = ((typer >> 8) & 31) + 1;
+            let ittesize = ((typer >> 4) & 15) + 1;
+            if (device as u64) >= (1u64 << devbits) || event_bits as u64 > idbits {
+                return Err(Error::Unsupported);
+            }
+            if (s.memory.itt.len() as u64) < (1u64 << event_bits) * ittesize {
+                return Err(Error::InvalidResource);
+            }
+            s.target = if typer & (1 << 19) != 0 {
+                controller.redist.physical()
+            } else {
+                ((rdtyper >> 8) & 65535) << 16
+            };
+            if s.target & 65535 != 0 || s.target >> 48 != 0 {
+                return Err(Error::Unsupported);
+            }
+            s.memory.commands.zero();
+            s.memory.devices.zero();
+            s.memory.collections.zero();
+            s.memory.itt.zero();
+            s.memory.properties.zero();
+            s.memory.pending.zero();
+            let mut found_device = false;
+            let mut found_collection = false;
+            for index in 0..8 {
+                let off = 0x100 + index * 8;
+                let old = s.regs.read64(off);
+                let kind = (old >> 56) & 7;
+                let (pa, len, entries) = match kind {
+                    0 => continue,
+                    1 => {
+                        if found_device {
+                            return Err(Error::Unsupported);
+                        }
+                        found_device = true;
+                        (
+                            s.memory.devices.physical(),
+                            s.memory.devices.len(),
+                            device as u64 + 1,
+                        )
+                    }
+                    4 => {
+                        if found_collection {
+                            return Err(Error::Unsupported);
+                        }
+                        found_collection = true;
+                        (
+                            s.memory.collections.physical(),
+                            s.memory.collections.len(),
+                            1,
+                        )
+                    }
+                    _ => return Err(Error::Unsupported),
+                };
+                let entry_bytes = ((old >> 48) & 31) + 1;
+                let required = entries.checked_mul(entry_bytes).ok_or(Error::Overflow)?;
+                let pages = required.div_ceil(65536).max(1);
+                if pages > 256 || pages * 65536 > len as u64 {
+                    return Err(Error::InvalidResource);
+                }
+                // Direct, valid, InnerShareable, inner/outer WB RaWa, 64 KiB pages.
+                let value = (old & 0x071f_0000_0000_0000)
+                    | (1 << 63)
+                    | (7 << 59)
+                    | (7 << 53)
+                    | (1 << 10)
+                    | (2 << 8)
+                    | pa
+                    | (pages - 1);
+                s.regs.write64(off, value);
+                if s.regs.read64(off) != value {
+                    return Err(Error::Unsupported);
+                }
+            }
+            if !found_device {
+                return Err(Error::Unsupported);
+            }
+            // Collection storage may be entirely internal; HCC must cover collection 0.
+            if !found_collection && ((typer >> 24) & 255) == 0 {
+                return Err(Error::Unsupported);
+            }
+            let cb =
+                (1 << 63) | (7 << 59) | (7 << 53) | (1 << 10) | s.memory.commands.physical() | 15;
+            s.regs.write64(0x80, cb);
+            if s.regs.read64(0x80) != cb {
+                return Err(Error::Unsupported);
+            }
+            s.regs.write64(0x88, 0);
+            if s.regs.read64(0x90) != 0 {
+                return Err(Error::Unsupported);
+            }
+            // 14 INTID bits: 8192 property bytes and 2048 pending bytes, both in
+            // retained 64KiB zeroed allocations. PTZ only on this first publication.
+            let prop = s.memory.properties.physical() | (7 << 7) | (1 << 10) | (7 << 56) | 13;
+            let pend = s.memory.pending.physical() | (7 << 7) | (1 << 10) | (7 << 56) | (1 << 62);
+            controller.redist.write64(0x70, prop);
+            controller.redist.write64(0x78, pend);
+            if controller.redist.read64(0x70) != prop
+                || controller.redist.read64(0x78) & !(1 << 62) != pend & !(1 << 62)
+            {
+                return Err(Error::Unsupported);
+            }
+            controller
+                .redist
+                .write32(0, controller.redist.read32(0) | 1);
+            controller.wait_r(0, 8, 0)?;
+            if controller.redist.read32(0) & 1 == 0 {
+                return Err(Error::Unsupported);
+            }
+            s.regs.write32(0, 1);
+            if s.regs.read32(0) & 1 == 0 {
+                return Err(Error::Unsupported);
+            }
+        }
+        s.command([0x09, 0, s.target | (1 << 63), 0])?;
+        s.command(mapd(device, s.memory.itt.physical(), event_bits)?)?;
+        s.command([0x0d, 0, 0, 0])?;
+        s.sync()?;
+        Ok(s)
+    }
+    fn wait_quiet(&self) -> Result<(), Error> {
+        for _ in 0..LIMIT {
+            if unsafe { self.regs.read32(0) } & (1 << 31) != 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(Error::Timeout)
+    }
+    fn command(&mut self, words: [u64; 4]) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::ChangedHardware);
+        }
+        unsafe {
+            for (i, v) in words.into_iter().enumerate() {
+                self.memory
+                    .commands
+                    .write64(self.writer as usize + i * 8, v);
+            }
+            Barrier::complete();
+            self.writer = (self.writer + 32) & 65535;
+            self.regs.write64(0x88, self.writer);
+        }
+        for _ in 0..LIMIT {
+            let reader = unsafe { self.regs.read64(0x90) };
+            if reader & 1 != 0 {
+                self.poisoned = true;
+                return Err(Error::ChangedHardware);
+            }
+            if reader == self.writer {
+                Barrier::acquire();
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        self.poisoned = true;
+        Err(Error::Timeout)
+    }
+    fn sync(&mut self) -> Result<(), Error> {
+        self.command([5, 0, self.target, 0])
+    }
+    /// One EventID/INTID per permanently retained binding; no reuse while device lives.
+    pub fn allocate_msi(&mut self) -> Result<(Binding, MsiMessage), Error> {
+        if self.next >= 1u32 << self.event_bits || self.next >= 8192 {
+            return Err(Error::Busy);
+        }
+        let event = self.next;
+        self.next += 1;
+        let id = 8192 + event;
+        unsafe {
+            self.memory.properties.write8(event as usize, 0xa2);
+        }
+        self.command(mapti(self.device, event, id)?)?;
+        self.command([0x0c | ((self.device as u64) << 32), event as u64, 0, 0])?;
+        self.sync()?;
+        Ok((
+            unsafe { Binding::new(id) },
+            MsiMessage {
+                address: self.regs.physical() + 0x10040,
+                data: event,
+            },
+        ))
+    }
+    fn property(&mut self, b: &Binding, enabled: bool) -> Result<(), Error> {
+        let event = b
+            .id()
+            .checked_sub(8192)
+            .filter(|&v| v < self.next)
+            .ok_or(Error::InvalidInterrupt)?;
+        if self.poisoned {
+            return Err(Error::ChangedHardware);
+        }
+        unsafe {
+            self.memory
+                .properties
+                .write8(event as usize, 0xa2 | u8::from(enabled));
+        }
+        self.command([0x0c | ((self.device as u64) << 32), event as u64, 0, 0])?;
+        self.sync()
+    }
+    pub fn mask(&mut self, b: &Binding) -> Result<(), Error> {
+        self.property(b, false)
+    }
+    pub fn unmask(&mut self, b: &Binding) -> Result<(), Error> {
+        self.property(b, true)
+    }
+}
+
+/// Architectural ordering for coherent Normal-WB tables and Device-nGnRnE registers.
+pub enum Barrier {}
+unsafe impl OrderingBackend for Barrier {
+    fn publish() {
+        unsafe {
+            asm!("dmb oshst", options(nostack, preserves_flags));
+        }
+    }
+    fn acquire() {
+        unsafe {
+            asm!("dmb oshld", options(nostack, preserves_flags));
+        }
+    }
+    fn complete() {
+        unsafe {
+            asm!("dsb sy", options(nostack, preserves_flags));
+        }
+    }
+}
+pub type MmioRegion<O> = aluminos_platform::MmioRegion<O, Barrier>;
+pub type TableMemory<O> = aluminos_platform::TableMemory<O, Barrier>;
+
+/// # Safety
+/// Successful controller installation and all source/stack ownership contracts
+/// remain live; caller deliberately enters the counter-only IRQ environment.
+pub unsafe fn enable_local() {
+    unsafe {
+        asm!("msr daifclr,#2", "isb", options(nostack));
+    }
+}
+/// # Safety
+/// Sole EL1 bootstrap CPU. Caller accounts for pending interrupts when restoring.
+pub unsafe fn disable_local() {
+    unsafe {
+        asm!("msr daifset,#2", "isb", options(nostack));
+    }
+}

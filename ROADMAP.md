@@ -16,7 +16,7 @@ blockers; do not repeat passing checks without a reason.
 | Feature | Status | Next necessary work |
 | --- | --- | --- |
 | Reproducible Limine boot, pinned firmware, immutable build/guest evidence | Verified on both targets | Retain through later changes |
-| ACPI-only early discovery through uACPI; serial and board termination | Verified on both targets | Full ACPI namespace support when a device requires it |
+| ACPI-only early discovery through uACPI; serial and board termination | Verified on both targets | Full interpreter/typed Host implemented; real native callbacks and namespace guests pending |
 | Shared typed memory model and page-table builder; both hardware encoders | Verified host tests and both-target builds | Use for the allocator and device mappings |
 | Owned 4 KiB active page tables, retained boot/ACPI storage | Accepted on both targets; resolved memory exceptions retired | Runtime mapping and reclamation remain separate work |
 | Capacity/corrupt-table rejection before activation | Verified in guests on both targets | Include in final memory result |
@@ -26,8 +26,8 @@ blockers; do not repeat passing checks without a reason.
 | Growable application heap and low virtual-address GC allocations | Not implemented | Browser allocations exceed the bootstrap arena; validate Ladybird pointer representation on both targets |
 | Component crash unwind/restart | Accepted owned filesystem panic cleanup, two fresh restarts and destructor-panic termination on both targets | Extend the scoped boundary to actual application components |
 | Scheduling and component heap accounting | Not implemented | Extend the initial owned restart boundary to concurrent components |
-| Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Both backends implemented and compile/link tested; source review and guests pending | Both backends before driver consumers |
-| Timer interface with generic timer and TSC deadline | Patched TCG facility and x86 OVMF matrix verified; GTDT decoding ready; both kernel backends compile/link tested; guests pending | Both hardware backends before scheduling consumers |
+| Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Both backends source-reviewed; timer IRQ guests pass both targets; SCI/MSI-X/LPI delivery pending | Both backends before driver consumers |
+| Timer interface with generic timer and TSC deadline | Accepted real arm/cancel/rearm with surviving display on both targets | Both hardware backends before scheduling consumers |
 | SMP bring-up interface and both implementations | Not implemented | ACPI discovery, owned per-CPU state and ARM-correct publication |
 | Runtime memory attributes and mapping operations | Accepted additive low-VA mappings, rejection/recovery and display coexistence on both targets | Device/DMA mappings and explicit barriers; no architecture conditionals in generic code |
 

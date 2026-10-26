@@ -33,7 +33,7 @@ under `target/remote-evidence`. They never use spark-1. Local runner invocation
 is `cargo xtask test --target aarch64` on spark-3, or `--target x86_64` on spark-2.
 The pinned toolchain and runner packages must already be installed. x86 now uses
 the private, hash-pinned [deadline-capable QEMU build](board/qemu-q35/qemu-patches/README.md)
-at `$HOME/qemu-tsc-deadline` on the runner. Its executable and ROM directory are
+at `$HOME/qemu-tsc-deadline-invtsc` on the runner. Its executable and ROM directory are
 copied, verified and retained per run; there is no fallback to distro TCG without
 deadline support. ARM continues to use its installed QEMU/KVM. Unimplemented
 `demo` and `bench` commands fail explicitly.

@@ -327,6 +327,26 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         writeln!(console, "AluminOS: FRAMES allocate/write/release/reuse=ok").expect("serial failed");
         mapping_smoke(frames, active);
         writeln!(console, "AluminOS: MAPPINGS add/reject/recover/readback=ok").expect("serial failed");
+        // SAFETY: retained Active/image/firmware describe these unchanged boot
+        // resources. Sole bootstrap CPU remains masked, with no other device
+        // owners except the validated serial/display exclusions. All mappings
+        // finish before the explicit IRQ-vector handoff; handlers only count.
+        let timer = match unsafe {
+            arch::irq_boot::smoke(active, &acpi, owned_image, memory.entries())
+        } {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                writeln!(console, "AluminOS: IRQ failure={error:?}").ok();
+                writeln!(console, "AluminOS: TEST FAIL").ok();
+                console.drain().ok();
+                board::exit(false, summary.psci);
+            }
+        };
+        assert_eq!(timer.roots, active.roots());
+        writeln!(console,
+            "AluminOS: TIMER frequency={} first={} cancelled={} second={} cancel-ticks={}",
+            timer.frequency_hz, timer.first_count, timer.cancelled_count,
+            timer.second_count, timer.cancel_elapsed_ticks).expect("serial failed");
         if DISPLAY_CASE {
             use aluminos_display::DisplayOutput;
             let mut output = active.claim_display().expect("exclusive display claim");

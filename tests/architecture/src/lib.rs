@@ -28,3 +28,16 @@ mod mapping_tests;
 #[cfg(test)]
 #[path = "../../../arch/x86_64/host_tests.rs"]
 mod x86;
+
+#[cfg(test)]
+mod interrupt_tests;
+
+#[cfg(test)]
+mod irq_boot_tests;
+
+#[cfg(test)]
+#[path = "../../../arch/aarch64/interrupt_host.rs"]
+mod arm_interrupt_tests;
+#[cfg(test)]
+#[path = "../../../arch/x86_64/interrupt_host.rs"]
+mod x86_interrupt_tests;

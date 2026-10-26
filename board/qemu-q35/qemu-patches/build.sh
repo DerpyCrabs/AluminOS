@@ -3,7 +3,7 @@
 set -euo pipefail
 case "$(hostname)" in spark-a862|spark-acb5) ;; *) echo 'Build/test execution requires Spark2 or Spark3' >&2; exit 2;; esac
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
-ROOT=${QEMU_DEADLINE_ROOT:-$HOME/qemu-tsc-deadline}
+ROOT=${QEMU_DEADLINE_ROOT:-$HOME/qemu-tsc-deadline-invtsc}
 mkdir -p "$ROOT"/{downloads,src,src-unpatched,build,build-unpatched,proof,tests}
 exec 9>"$ROOT/build.lock"
 flock -n 9 || { echo 'Another private QEMU build is active' >&2; exit 2; }
@@ -50,10 +50,13 @@ for f in guest.c start.S link.ld; do
  cmp "$HERE/tests/$f" "$ROOT/src/qemu-8.2.2/tests/tcg/i386/system/tsc-deadline/$f"
 done
 cfg=(--target-list=x86_64-softmmu --disable-werror --disable-docs --disable-gtk --disable-sdl --enable-vnc --disable-opengl --enable-pixman --disable-tools --disable-guest-agent)
-(cd "$ROOT/build" && ../src/qemu-8.2.2/configure "${cfg[@]}" >../proof/configure.log 2>&1 && ninja -j12 qemu-system-x86_64 tests/qtest/tsc-deadline-test >../proof/build-patched.log 2>&1)
+(cd "$ROOT/build" && ../src/qemu-8.2.2/configure "${cfg[@]}" >../proof/configure.log 2>&1 && ninja -j8 qemu-system-x86_64 tests/qtest/tsc-deadline-test >../proof/build-patched.log 2>&1)
 # Matching build configuration for the red baseline.
-(cd "$ROOT/build-unpatched" && ../src-unpatched/qemu-8.2.2/configure "${cfg[@]}" >../proof/configure-unpatched.log 2>&1 && ninja -j12 qemu-system-x86_64 >../proof/build-unpatched.log 2>&1)
+(cd "$ROOT/build-unpatched" && ../src-unpatched/qemu-8.2.2/configure "${cfg[@]}" >../proof/configure-unpatched.log 2>&1 && ninja -j8 qemu-system-x86_64 >../proof/build-unpatched.log 2>&1)
 cp "$ROOT/build-unpatched/qemu-system-x86_64" "$ROOT/qemu-system-x86_64-unpatched"
+FROZEN=${QEMU_FROZEN_BINARY:-/home/crab/qemu-tsc-deadline/build/qemu-system-x86_64}
+echo "655a63746d92c64a1881969bdcc0ad87e59e8018af6310fda091664ab339389f  $FROZEN" | sha256sum -c -
+cp "$FROZEN" "$ROOT/qemu-system-x86_64-frozen"
 cp "$HERE"/tests/* "$ROOT/tests/"
 (cd "$ROOT/tests" && bash build-guests.sh)
 python3 "$ROOT/tests/run.py" | tee "$ROOT/proof/focused-results.log"

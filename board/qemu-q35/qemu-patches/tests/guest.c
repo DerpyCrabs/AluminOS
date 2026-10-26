@@ -33,12 +33,19 @@ void main(void) {
  outb(0x21,0xff); outb(0xa1,0xff);
 #ifdef FEATURE_OFF
  cpuid(1,&a,&b,&c,&d); CHECK(!(c&(1<<24)));
+ cpuid(0x80000007,&a,&b,&c,&d); CHECK(!(d&(1<<8)));
  rd(0x6e0); CHECK(gp_count==1); wr(0x6e0,1); CHECK(gp_count==2);
 #else
- cpuid(1,&a,&b,&c,&d); CHECK(c&(1<<24));
+ cpuid(1,&a,&b,&c,&d); say("CPUID1 ECX="); hex(c); say(" EDX="); hex(d); say("\n");
+ CHECK(c&(1<<24)); CHECK(d&(1<<4));
+ cpuid(0x80000000,&a,&b,&c,&d); say("CPUID extended max="); hex(a); say("\n"); CHECK(a>=0x80000007);
+ cpuid(0x80000007,&a,&b,&c,&d); say("CPUID80000007 EDX="); hex(d); say("\n"); CHECK(d&(1<<8));
 
  cpuid(0,&a,&b,&c,&d); CHECK(a>=0x15);
  cpuid(0x15,&a,&b,&c,&d); CHECK(a==1 && b==1 && c==1000000000 && d==0);
+#ifdef CAPABILITY_ONLY
+ say("CAPABILITY CONTRACT PASS\n"); out(0xf4,0); for(;;) __asm__ volatile("cli; hlt");
+#endif
  before=tsc(); target=rd(0x10); after=tsc(); CHECK(before<=target && target<=after);
  /* Independent HPET counter checks the CPUID frequency against virtual ns. */
  volatile u32 *hpet=(void *)0xfed00000;

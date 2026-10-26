@@ -111,3 +111,56 @@ run the AluminOS x86 deadline and ARM generic-timer/controller tests and the
 memory/display matrix, and only then publish the time/interrupt interfaces to
 uACPI/input consumers. Those kernel/harness/policy files were outside this task's
 ownership and were not edited here.
+
+## Correction: advertise the opt-in invariant TSC (current integration pin)
+
+The initial frozen host artifact above was **insufficient for the real AluminOS
+capability contract**. The parent ran the OVMF AluminOS fixture and received
+`Timer(Unsupported)` before enabling the timer. Its existing check correctly
+requires CPUID.80000007H:EDX[8], in addition to TSC, deadline and complete CPUID15.
+No kernel capability checks were relaxed.
+
+A focused CPL0 test on the untouched frozen binary confirmed CPUID1 ECX
+`81982201`, EDX `078bfbfd`, extended maximum `80000008`, and CPUID80000007 EDX
+`00000000`. The same test now passes on the corrected candidate with EDX
+`00000100`. The first run's deadline functionality proof remains valid, but it
+did not cover this required capability predicate.
+
+[Intel SDM revision 089, Vol. 3B §19.17.1](https://cdrdv2-public.intel.com/868137/325462-089-sdm-vol-1-2abcd-3abcd-4.pdf)
+defines invariant TSC as a constant rate across P/C/T states. The existing opt-in
+counter already derives its 1 GHz rate from virtual nanoseconds independently
+of those guest states and continues through HLT. Explicit IA32_TSC epoch writes
+do not change the rate. QMP stop is suspension of the virtual machine, not a
+guest P/C/T transition. Thus advertising invariant TSC is legitimate for this
+mode without changing the timebase or guest hardware interface.
+
+The narrowly scoped appended patch is `0003-opt-in-invariant-tsc.patch`, SHA-256
+`5f60d041e065fda464cd06f74261d6afef1f3ae7630f267ef7d075b8d4438031`.
+It sets the architectural feature and sufficient extended maximum in the opt-in
+realization path, allows that feature through only that CPU's TCG filter, and
+adds the exact required predicate to the CPL0 tests. The global TCG feature mask,
+feature-off behavior and KVM/HVF paths remain unchanged. Patches 0001/0002 and
+all original proof files remain unchanged.
+
+**Current tested binary:**
+`/home/crab/qemu-tsc-deadline-invtsc/build/qemu-system-x86_64`
+
+**SHA-256:**
+`f5f28341bb7568b85560769796d3ac19b8e978c60f3eae2b0e8e321e10e3745d`
+
+Use the same CPU options, pc-q35-8.2, TCG and single vCPU specified above. The
+corresponding private `-L` path is
+`/home/crab/qemu-tsc-deadline-invtsc/src/qemu-8.2.2/pc-bios`.
+The original binary still hashes to `655a6374…`; its root/resources were not
+modified. The candidate was built in a distinct directory on Spark2 with
+`ninja -j8`, limiting both C and C++ work to eight concurrent jobs.
+
+The red-first capability test, previously relevant deadline/clock tests, qtest,
+and feature-off assertions pass on this candidate. Unmodified Linux on the
+identical final binary again selects **lapic-deadline**, completes 20 sleeps,
+and increments LOC **2810 → 2860**. Updated
+[provenance](../board/qemu-q35/qemu-patches/proof-invtsc/provenance.txt),
+[capability proof](../board/qemu-q35/qemu-patches/proof-invtsc/capability-candidate-green.log)
+and [Linux proof](../board/qemu-q35/qemu-patches/proof-invtsc/linux.log) are retained
+separately. Parent owns the x86-only OVMF/AluminOS rerun; no parent harness,
+kernel, dependency or policy files were changed here.

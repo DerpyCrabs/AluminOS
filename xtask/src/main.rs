@@ -287,7 +287,7 @@ fn boot(
         // No PATH fallback can silently select TCG without deadline support.
         let installation = env::var_os("QEMU_DEADLINE_ROOT").map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME required"))
-                .join("qemu-tsc-deadline"));
+                .join("qemu-tsc-deadline-invtsc"));
         let binary = logs.join("qemu-system-x86_64");
         fs::copy(installation.join("build/qemu-system-x86_64"), &binary)?;
         fs::write(logs.join("qemu-binary.sha256"), verify(&binary, pin("qemu_deadline_binary"))?)?;
@@ -420,6 +420,9 @@ fn boot(
     if matches!(case, ImageCase::Pass | ImageCase::DeliberateFail | ImageCase::Display) {
         checked(Command::new("python3")
             .arg(root.join("scripts/test-frames.py"))
+            .arg(logs.join("serial.log")))?;
+        checked(Command::new("python3")
+            .arg(root.join("scripts/test-timer.py"))
             .arg(logs.join("serial.log")))?;
     }
     println!(

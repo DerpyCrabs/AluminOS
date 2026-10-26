@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "xtask", "firmware/acpi", "drivers/serial", "drivers/display", "kernel/memory", "tests/architecture", "services/filesystem", "ui/scene"]
-default-members = ["xtask", "firmware/acpi", "drivers/serial", "drivers/display", "kernel/memory", "tests/architecture", "services/filesystem", "ui/scene"]
+members = ["kernel", "xtask", "firmware/acpi", "drivers/serial", "drivers/display", "kernel/memory", "kernel/platform", "tests/architecture", "services/filesystem", "ui/scene"]
+default-members = ["xtask", "firmware/acpi", "drivers/serial", "drivers/display", "kernel/memory", "kernel/platform", "tests/architecture", "services/filesystem", "ui/scene"]
 
 [profile.dev]
 panic = "unwind"

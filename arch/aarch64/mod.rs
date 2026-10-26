@@ -126,3 +126,7 @@ pub mod memory;
 #[cfg(feature = "test-memory")]
 pub mod memory_probe;
 pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::AARCH64_4LVL;
+
+pub mod interrupt;
+pub mod time;
+pub mod irq_boot;

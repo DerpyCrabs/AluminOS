@@ -68,6 +68,8 @@ def qmp_test(name,variant):
    if p.poll() is None: p.kill(); p.wait()
    pathlib.Path(path).unlink(missing_ok=True)
 
+run('capability-frozen-red',guest_cmd('capability.elf',binary='qemu-system-x86_64-frozen'),3,b'CPUID80000007 EDX=00000000')
+run('capability-candidate-green',guest_cmd('capability.elf'),1,b'CAPABILITY CONTRACT PASS')
 run('guest-unpatched',guest_cmd(binary='qemu-system-x86_64-unpatched',cpu='Nehalem-v1,tsc-deadline=on'),3,b'FAIL')
 run('guest-patched',guest_cmd(),1,b'ALL PASS')
 run('guest-off',guest_cmd('guest-off.elf',cpu='Nehalem-v1,enforce'),1,b'ALL PASS')

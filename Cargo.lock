@@ -26,6 +26,7 @@ dependencies = [
  "aluminos-display",
  "aluminos-filesystem",
  "aluminos-memory",
+ "aluminos-platform",
  "aluminos-scene",
  "aluminos-serial",
  "limine",
@@ -37,12 +38,17 @@ name = "aluminos-memory"
 version = "0.1.0"
 
 [[package]]
+name = "aluminos-platform"
+version = "0.1.0"
+
+[[package]]
 name = "aluminos-platform-tests"
 version = "0.1.0"
 dependencies = [
  "aluminos-acpi",
  "aluminos-display",
  "aluminos-memory",
+ "aluminos-platform",
  "aluminos-scene",
 ]
 

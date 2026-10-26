@@ -67,3 +67,7 @@ pub mod memory_probe;
 pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::X86_64_4LVL;
 
 pub mod unwind;
+
+pub mod interrupt;
+pub mod time;
+pub mod irq_boot;

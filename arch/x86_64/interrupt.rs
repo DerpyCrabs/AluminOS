@@ -1,0 +1,430 @@
+//! Single bootstrap-CPU xAPIC + IOAPIC. See INTERRUPTS.md for installation contract.
+use aluminos_platform::{Error, MsiMessage, Polarity, Trigger};
+pub fn msi_message(destination: u8, vector: u8) -> Result<MsiMessage, Error> {
+    if !(32..=254).contains(&vector) {
+        return Err(Error::InvalidInterrupt);
+    }
+    Ok(MsiMessage {
+        address: 0xfee0_0000 | ((destination as u64) << 12),
+        data: vector as u32,
+    })
+}
+pub fn ioapic_redirection(vector: u8, trigger: Trigger, polarity: Polarity, masked: bool) -> u32 {
+    vector as u32
+        | if trigger == Trigger::Level {
+            1 << 15
+        } else {
+            0
+        }
+        | if polarity == Polarity::Low {
+            1 << 13
+        } else {
+            0
+        }
+        | if masked { 1 << 16 } else { 0 }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod hardware {
+    use super::*;
+    use aluminos_platform::{Binding, InterruptController, OrderingBackend};
+    use core::{
+        arch::{asm, global_asm},
+        mem::ManuallyDrop,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    const TIMER: u32 = 240;
+    const SPURIOUS: u32 = 255;
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    #[unsafe(no_mangle)]
+    static IRQ_LAPIC: AtomicUsize = AtomicUsize::new(0);
+    #[unsafe(no_mangle)]
+    static IRQ_IOAPIC: AtomicUsize = AtomicUsize::new(0);
+    #[unsafe(no_mangle)]
+    static IRQ_IOAPIC_PINS: AtomicUsize = AtomicUsize::new(0);
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct Gate {
+        low: u16,
+        cs: u16,
+        ist: u8,
+        access: u8,
+        mid: u16,
+        high: u32,
+        zero: u32,
+    }
+    impl Gate {
+        const ZERO: Self = Self {
+            low: 0,
+            cs: 0,
+            ist: 0,
+            access: 0,
+            mid: 0,
+            high: 0,
+            zero: 0,
+        };
+        fn new(p: u64, cs: u16) -> Self {
+            Self {
+                low: p as u16,
+                cs,
+                ist: 0,
+                access: 0x8e,
+                mid: (p >> 16) as u16,
+                high: (p >> 32) as u32,
+                zero: 0,
+            }
+        }
+    }
+    #[repr(C, packed)]
+    struct Descriptor {
+        limit: u16,
+        base: u64,
+    }
+    #[repr(C, align(4096))]
+    struct Idt([Gate; 256]);
+    static mut IRQ_IDT: Idt = Idt([Gate::ZERO; 256]);
+    unsafe extern "C" {
+        static aluminos_irq_stubs: [i32; 224];
+    }
+    // All externally delivered IRQs are counter-only assembly. No Rust calls, FP,
+    // SIMD, x87, XSAVE state, or TLS register changes occur in the entry boundary.
+    global_asm!(
+        r#"
+.section .text
+.altmacro
+.macro IRQ_STUB n
+.global aluminos_irq_\n
+aluminos_irq_\n:
+    push \n
+    jmp aluminos_irq_common
+.endm
+.set n,32
+.rept 224
+    IRQ_STUB %n
+    .set n,n+1
+.endr
+aluminos_irq_common:
+    push rax
+    push rcx
+    push rdx
+    mov eax, dword ptr [rsp+24]
+    cmp eax,255
+    je 2f
+    lea rcx,[rip+IRQ_COUNTS]
+    lock inc qword ptr [rcx+rax*8]
+    sub eax,32
+    cmp rax,qword ptr [rip+IRQ_IOAPIC_PINS]
+    jae 3f
+    shl eax,1
+    add eax,0x10
+    mov rdx,qword ptr [rip+IRQ_IOAPIC]
+    mov dword ptr [rdx],eax
+    mov eax,dword ptr [rdx+0x10]
+    or eax,0x10000
+    mov dword ptr [rdx+0x10],eax
+3:  mov rdx,qword ptr [rip+IRQ_LAPIC]
+    mov dword ptr [rdx+0xb0],0
+2:  pop rdx
+    pop rcx
+    pop rax
+    add rsp,8
+    iretq
+.section .rodata
+.balign 8
+.global aluminos_irq_stubs
+aluminos_irq_stubs:
+.macro IRQ_ADDRESS n
+    .long aluminos_irq_\n - aluminos_irq_stubs
+.endm
+.set n,32
+.rept 224
+    IRQ_ADDRESS %n
+    .set n,n+1
+.endr
+.noaltmacro
+"#
+    );
+
+    pub struct Controller<L, I> {
+        lapic: ManuallyDrop<MmioRegion<L>>,
+        io: ManuallyDrop<MmioRegion<I>>,
+        base: u32,
+        pins: u32,
+        apic: u8,
+        bound: [bool; 256],
+    }
+    impl<L, I> Controller<L, I> {
+        /// # Safety
+        /// Sole CPL0 CPU, IF=0, owned permanent fault IDT/GDT/TSS installed; all image
+        /// storage permanently mapped. No later descriptor changes. Stack supports an
+        /// interrupt frame plus 32 bytes; kernel compiled without red zone. No user mode.
+        /// ACPI discovered APICs, legacy PIC already masked by its owner; no interrupt
+        /// remapping domain. MMIO contracts hold, firmware no longer owns controllers.
+        /// Do not invoke this concurrently or use resources on any second CPU.
+        pub unsafe fn initialize(
+            lapic: MmioRegion<L>,
+            io: MmioRegion<I>,
+            gsi_base: u32,
+        ) -> Result<Self, Error> {
+            let mut s = Self {
+                lapic: ManuallyDrop::new(lapic),
+                io: ManuallyDrop::new(io),
+                base: gsi_base,
+                pins: 0,
+                apic: 0,
+                bound: [false; 256],
+            };
+            if s.lapic.len() < 4096 || s.io.len() < 4096 {
+                return Err(Error::InvalidResource);
+            }
+            let flags: u64;
+            unsafe {
+                asm!("pushfq","pop {}",out(reg) flags,options(preserves_flags));
+            }
+            if flags & 512 != 0 {
+                return Err(Error::Busy);
+            }
+            let features = core::arch::x86_64::__cpuid(1);
+            if features.edx & ((1 << 9) | (1 << 5)) != ((1 << 9) | (1 << 5)) {
+                return Err(Error::Unsupported);
+            }
+            let base = unsafe { read_msr(0x1b) };
+            if base & (1 << 10) != 0
+                || base & (1 << 11) == 0
+                || base & 0xffff_ffff_ffff_f000 != s.lapic.physical()
+            {
+                return Err(Error::Unsupported);
+            }
+            if CLAIMED.swap(true, Ordering::AcqRel) {
+                return Err(Error::Busy);
+            }
+            unsafe {
+                s.apic = (s.lapic.read32(0x20) >> 24) as u8;
+                if s.apic == 255 {
+                    return Err(Error::Unsupported);
+                }
+                let version = s.lapic.read32(0x30);
+                if version & 255 < 0x10 || (version >> 16) & 255 < 5 {
+                    return Err(Error::Unsupported);
+                }
+                let io_version = s.io_read(1);
+                s.pins = ((io_version >> 16) & 255) + 1;
+                if s.pins > 120 || gsi_base.checked_add(s.pins).is_none() {
+                    return Err(Error::Unsupported);
+                }
+                for pin in 0..s.pins {
+                    s.io_write(0x10 + pin * 2, 1 << 16);
+                    s.io_write(0x11 + pin * 2, (s.apic as u32) << 24);
+                }
+                for reg in [0x320, 0x330, 0x340, 0x350, 0x360, 0x370] {
+                    s.lapic.write32(reg, 1 << 16);
+                }
+                s.lapic.write32(0x80, 0);
+                let mut old = Descriptor { limit: 0, base: 0 };
+                let cs: u16;
+                asm!("sidt [{}]",in(reg) &mut old,options(nostack,preserves_flags));
+                asm!("mov {0:x}, cs",out(reg) cs,options(nostack,preserves_flags));
+                if old.limit != 4095 {
+                    return Err(Error::InvalidResource);
+                }
+                let dst = core::ptr::addr_of_mut!(IRQ_IDT.0).cast::<Gate>();
+                core::ptr::copy_nonoverlapping(old.base as *const Gate, dst, 256);
+                for v in 32..256 {
+                    dst.add(v).write(Gate::new(
+                        (core::ptr::addr_of!(aluminos_irq_stubs) as u64)
+                            .wrapping_add_signed(aluminos_irq_stubs[v - 32] as i64),
+                        cs,
+                    ));
+                }
+                IRQ_LAPIC.store(s.lapic.virtual_base(), Ordering::Release);
+                IRQ_IOAPIC.store(s.io.virtual_base(), Ordering::Release);
+                IRQ_IOAPIC_PINS.store(s.pins as usize, Ordering::Release);
+                let idtr = Descriptor {
+                    limit: 4095,
+                    base: dst as u64,
+                };
+                asm!("lidt [{}]",in(reg) &idtr,options(nostack,preserves_flags));
+                s.lapic.write32(0xf0, 0x100 | SPURIOUS);
+            }
+            Ok(s)
+        }
+        unsafe fn io_read(&self, reg: u32) -> u32 {
+            let _guard = IrqGuard::new();
+            unsafe {
+                self.io.write32(0, reg);
+                self.io.read32(0x10)
+            }
+        }
+        unsafe fn io_write(&self, reg: u32, value: u32) {
+            let _guard = IrqGuard::new();
+            unsafe {
+                self.io.write32(0, reg);
+                self.io.write32(0x10, value);
+            }
+        }
+        pub fn bind_timer(&mut self) -> Result<Binding, Error> {
+            if core::arch::x86_64::__cpuid(1).ecx & (1 << 24) == 0 {
+                return Err(Error::Unsupported);
+            }
+            if self.bound[TIMER as usize] {
+                return Err(Error::Busy);
+            }
+            self.bound[TIMER as usize] = true;
+            unsafe {
+                self.lapic.write32(0x320, TIMER | (2 << 17) | (1 << 16));
+                Ok(Binding::new(TIMER))
+            }
+        }
+        /// Source MSI-X table owns per-vector masking; keep source masked until ready.
+        /// Caller must establish direct APIC message delivery, without interrupt remapping.
+        pub fn allocate_msi(&mut self) -> Result<(Binding, MsiMessage), Error> {
+            let v = (160..224).find(|&v| !self.bound[v]).ok_or(Error::Busy)?;
+            self.bound[v] = true;
+            Ok((
+                unsafe { Binding::new(v as u32) },
+                msi_message(self.apic, v as u8)?,
+            ))
+        }
+        fn valid(&self, b: &Binding) -> Result<u32, Error> {
+            let v = b.id();
+            if v >= 256 || !self.bound[v as usize] {
+                Err(Error::InvalidInterrupt)
+            } else {
+                Ok(v)
+            }
+        }
+    }
+    impl<L, I> InterruptController for Controller<L, I> {
+        fn bind(
+            &mut self,
+            gsi: u32,
+            trigger: Trigger,
+            polarity: Polarity,
+        ) -> Result<Binding, Error> {
+            let _guard = IrqGuard::new();
+            let p = gsi
+                .checked_sub(self.base)
+                .filter(|&p| p < self.pins)
+                .ok_or(Error::InvalidInterrupt)?;
+            let v = p + 32;
+            if self.bound[v as usize] {
+                return Err(Error::Busy);
+            }
+            unsafe {
+                self.io_write(
+                    0x10 + p * 2,
+                    ioapic_redirection(v as u8, trigger, polarity, true),
+                );
+            }
+            self.bound[v as usize] = true;
+            Ok(unsafe { Binding::new(v) })
+        }
+        fn mask(&mut self, b: &Binding) -> Result<(), Error> {
+            let _guard = IrqGuard::new();
+            let v = self.valid(b)?;
+            unsafe {
+                if v == TIMER {
+                    self.lapic
+                        .write32(0x320, self.lapic.read32(0x320) | (1 << 16));
+                } else if v >= 32 && v < 32 + self.pins {
+                    let r = 0x10 + (v - 32) * 2;
+                    self.io_write(r, self.io_read(r) | (1 << 16));
+                } else {
+                    return Err(Error::Unsupported);
+                }
+            }
+            Ok(())
+        }
+        fn unmask(&mut self, b: &Binding) -> Result<(), Error> {
+            let _guard = IrqGuard::new();
+            let v = self.valid(b)?;
+            unsafe {
+                if v == TIMER {
+                    self.lapic
+                        .write32(0x320, self.lapic.read32(0x320) & !(1 << 16));
+                } else if v >= 32 && v < 32 + self.pins {
+                    let r = 0x10 + (v - 32) * 2;
+                    self.io_write(r, self.io_read(r) & !(1 << 16));
+                } else {
+                    return Err(Error::Unsupported);
+                }
+            }
+            Ok(())
+        }
+        unsafe fn acknowledge(&self, _id: u32) {
+            unsafe {
+                self.lapic.write32(0xb0, 0);
+            }
+        }
+    }
+    pub(crate) unsafe fn read_msr(reg: u32) -> u64 {
+        let lo: u32;
+        let hi: u32;
+        unsafe {
+            asm!("rdmsr",in("ecx") reg,out("eax") lo,out("edx") hi,options(nostack,preserves_flags));
+        }
+        ((hi as u64) << 32) | lo as u64
+    }
+    pub(crate) unsafe fn write_msr(reg: u32, value: u64) {
+        unsafe {
+            asm!("wrmsr",in("ecx") reg,in("eax") value as u32,in("edx") (value>>32) as u32,options(nostack,preserves_flags));
+        }
+    }
+
+    /// # Safety
+    /// Owned IRQ IDT/controller installed and retained, CPL0 sole CPU; caller
+    /// deliberately enables the counter-only IRQ environment with a valid stack.
+    pub unsafe fn enable_local() {
+        unsafe {
+            asm!("sti", options(nostack));
+        }
+    }
+    /// # Safety
+    /// Sole CPL0 bootstrap CPU. Caller accounts for pending IRQs when restoring.
+    pub unsafe fn disable_local() {
+        unsafe {
+            asm!("cli", options(nostack));
+        }
+    }
+    // Serialize IOREGSEL/IOWIN with the assembly wired-source mask path.
+    struct IrqGuard(u64);
+    impl IrqGuard {
+        fn new() -> Self {
+            let flags: u64;
+            unsafe {
+                asm!("pushfq","pop {}","cli",out(reg) flags);
+            }
+            Self(flags)
+        }
+    }
+    impl Drop for IrqGuard {
+        fn drop(&mut self) {
+            if self.0 & 512 != 0 {
+                unsafe {
+                    asm!("sti", options(nostack));
+                }
+            }
+        }
+    }
+    /// Ordering for UC APIC registers; x86 RAM ordering still includes compiler fences.
+    pub enum Barrier {}
+    unsafe impl OrderingBackend for Barrier {
+        fn publish() {
+            core::sync::atomic::fence(Ordering::Release);
+        }
+        fn acquire() {
+            core::sync::atomic::fence(Ordering::Acquire);
+        }
+        fn complete() {
+            unsafe {
+                asm!("mfence", options(nostack, preserves_flags));
+            }
+        }
+    }
+    pub type MmioRegion<O> = aluminos_platform::MmioRegion<O, Barrier>;
+    pub type TableMemory<O> = aluminos_platform::TableMemory<O, Barrier>;
+}
+#[cfg(target_arch = "x86_64")]
+pub use hardware::{Barrier, Controller, MmioRegion, TableMemory, disable_local, enable_local};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use hardware::{read_msr, write_msr};

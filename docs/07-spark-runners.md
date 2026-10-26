@@ -14,7 +14,7 @@ Installed on Sparks 2 and 3: `qemu-system-arm`, `qemu-system-x86` (8.2.2), `qemu
 
 The x86 test harness now requires the private patched QEMU described in
 [ADR0015](../adr/0015-tcg-tsc-deadline.md), installed on spark-2 at
-`~/qemu-tsc-deadline`. See its [build and proof instructions](../board/qemu-q35/qemu-patches/README.md).
+`~/qemu-tsc-deadline-invtsc`. See its [build and proof instructions](../board/qemu-q35/qemu-patches/README.md).
 The harness pins the exact reviewed executable and complete ROM manifest in
 `xtask/dependencies.txt`; `QEMU_DEADLINE_ROOT` on the runner changes only the
 installation path. An alternate runner must receive the identical verified

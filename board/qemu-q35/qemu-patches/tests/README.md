@@ -1,3 +1,7 @@
+Current evidence is in `../proof-invtsc/`; the original run below remains
+historical evidence in `../proof/`. Patch 0003 adds complete invariant-TSC
+capability checks and preserves the earlier test patch unchanged.
+
 # Finite acceptance and evidence
 
 All compilation and execution occurred on **Spark2**. No local QEMU execution,
@@ -58,3 +62,19 @@ change. Its exact command and hashes are in `linux-command.txt` and
 `linux-artifacts.sha256`. Neither the guest nor the Linux test exercises the
 parent's OVMF/AluminOS fixture; both-backend AluminOS arm/cancel/rearm/idle-wake,
 interrupt integration and memory/display regression gates remain with the parent.
+
+## Corrected capability run
+
+`capability-frozen-red.log` records actual CPL0 CPUID on the untouched frozen
+binary: CPUID1 ECX `81982201`, EDX `078bfbfd`; extended maximum `80000008`;
+CPUID80000007 EDX `00000000`. It fails the invariant-TSC assertion with exit 3.
+The same capability-only ELF on the candidate reports EDX `00000100` and passes
+with exit 1. The guest also checks the basic leaf maximum, TSC/deadline bits and
+complete 1:1 / 1 GHz CPUID15 tuple. Feature-off checks assert invariant TSC is
+still absent.
+
+All previous focused deadline/clock/control-plane tests pass on the candidate.
+Linux selects lapic-deadline, completes 20 sleeps, and increases LOC **2810 →
+2860** on that same binary. The exact command, firmware/payload hashes and logs
+are retained in `../proof-invtsc/`. The build used at most eight concurrent jobs;
+no original source or binary was overwritten, and no AluminOS matrix was run.

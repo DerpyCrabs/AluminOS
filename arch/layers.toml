@@ -6,7 +6,7 @@ host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs", "
 
 [[layer]]
 path = "kernel"
-allow = ["limine", "firmware/acpi", "drivers/serial", "drivers/display", "kernel/memory", "services/filesystem", "ui/scene", "unwinding"]
+allow = ["limine", "firmware/acpi", "drivers/serial", "drivers/display", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "unwinding"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -32,7 +32,7 @@ allow = []
 # Host integration tests may combine contracts without reversing native dependencies.
 [[layer]]
 path = "tests/architecture"
-allow = ["kernel/memory", "firmware/acpi", "drivers/display", "ui/scene"]
+allow = ["kernel/memory", "kernel/platform", "firmware/acpi", "drivers/display", "ui/scene"]
 
 [[layer]]
 path = "services/filesystem"
@@ -52,3 +52,7 @@ provenance = "kernel/vendor/README.md"
 upstream = "https://github.com/nbdd0121/unwinding"
 revision = "0e2de8fb536b1ca42066024609f58d708cf80e69"
 license = "kernel/vendor/unwinding-0.2.10/LICENSE-MIT"
+
+[[layer]]
+path = "kernel/platform"
+allow = []
