@@ -48,3 +48,6 @@ mod runtime_tests;
 mod acpi_resources_tests;
 #[cfg(test)]
 mod acpi_host_tests;
+
+#[cfg(test)]
+mod pci_guest_tests;

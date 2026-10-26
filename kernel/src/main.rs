@@ -23,6 +23,7 @@ mod acpi_host;
 mod acpi_resources;
 #[cfg(not(feature = "test-memory"))]
 mod acpi_guest;
+mod pci_guest;
 #[global_allocator]
 static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::new();
 #[cfg(feature = "test-memory")]
@@ -435,6 +436,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         };
         writeln!(console, "AluminOS: ACPI namespace roots={} memory-windows={} bus-windows={} pci-reads={}",
             namespace.roots, namespace.memory_windows, namespace.bus_windows, namespace.pci_reads).expect("serial failed");
+        writeln!(console, "AluminOS: PCI inventory roots={} buses={} functions={} reads={}",
+            namespace.inventory.roots, namespace.inventory.buses, namespace.inventory.functions, namespace.inventory.reads).expect("serial failed");
         if DISPLAY_CASE {
             writeln!(console, "AluminOS: DISPLAY ready width=1024 height=768").expect("serial failed");
             writeln!(console, "AluminOS: TEST PASS").expect("serial failed");

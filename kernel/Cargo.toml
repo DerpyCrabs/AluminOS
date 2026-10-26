@@ -32,3 +32,5 @@ aluminos-scene = { path = "../ui/scene" }
 unwinding = { version = "=0.2.10", default-features = false, features = ["unwinder", "fde-static", "personality", "panic", "dwarf-expr"] }
 
 aluminos-platform = { path = "platform" }
+
+aluminos-pci = { path = "../drivers/pci" }

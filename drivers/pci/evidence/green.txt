@@ -1,0 +1,32 @@
+   Compiling aluminos-pci v0.1.0 (/tmp/aluminos-pci-ltsvQC0y)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.28s
+     Running unittests src/lib.rs (target/debug/build/aluminos-pci/b5f7ad580c5e82bc/out/aluminos_pci-b5f7ad580c5e82bc)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/discovery.rs (target/debug/build/aluminos-pci/04e368e81f3a17ac/out/discovery-04e368e81f3a17ac)
+
+running 12 tests
+test capabilities_virtio_and_msix_are_descriptors ... ok
+test capability_cycles_and_bad_pointers_fail_without_publishing_function ... ok
+test crs_and_cardbus_are_explicit_errors ... ok
+test capability_overlap_limit_and_reserved_virtio_fields ... ok
+test budgets_and_root_overlap_fail_explicitly ... ok
+test bridge_escape_loop_and_sibling_overlap_rejected ... ok
+test follows_bridges_and_multifunction_only ... ok
+test typed_addresses_and_windows ... ok
+test truncated_vendor_and_msix_capabilities_are_errors ... ok
+test full_conventional_list_terminates_and_nonvirtio_vendor_is_opaque ... ok
+test read_failure_preserves_only_completed_prefix ... ok
+test window_gaps_unconfigured_bridge_and_read_budget ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests aluminos_pci
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

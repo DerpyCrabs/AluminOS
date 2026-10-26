@@ -1,0 +1,238 @@
+   Compiling aluminos-pci v0.1.0 (/tmp/aluminos-pci-ltsvQC0y)
+error[E0425]: cannot find type `Address` in this scope
+ --> tests/discovery.rs:5:76
+  |
+5 | struct Config { functions: BTreeMap<(u16,u8,u8,u8), [u8;256]>, reads: Vec<(Address,usize,Width)>, fail: Option<(u8,usize)> }
+  |                                                                            ^^^^^^^ not found in this scope
+  |
+help: you might be missing a type parameter
+  |
+5 | struct Config<Address> { functions: BTreeMap<(u16,u8,u8,u8), [u8;256]>, reads: Vec<(Address,usize,Width)>, fail: Option<(u8,usize)> }
+  |              +++++++++
+
+error[E0425]: cannot find type `Width` in this scope
+ --> tests/discovery.rs:5:90
+  |
+5 | struct Config { functions: BTreeMap<(u16,u8,u8,u8), [u8;256]>, reads: Vec<(Address,usize,Width)>, fail: Option<(u8,usize)> }
+  |                                                                                          ^^^^^ not found in this scope
+  |
+help: you might be missing a type parameter
+  |
+5 | struct Config<Width> { functions: BTreeMap<(u16,u8,u8,u8), [u8;256]>, reads: Vec<(Address,usize,Width)>, fail: Option<(u8,usize)> }
+  |              +++++++
+
+error[E0405]: cannot find trait `ConfigRead` in this scope
+  --> tests/discovery.rs:16:6
+   |
+16 | impl ConfigRead for Config {
+   |      ^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find type `Address` in this scope
+  --> tests/discovery.rs:18:25
+   |
+18 |     fn read(&mut self,a:Address,o:usize,w:Width)->Result<u32,Self::Error> {
+   |                         ^^^^^^^ not found in this scope
+
+error[E0425]: cannot find type `Width` in this scope
+  --> tests/discovery.rs:18:43
+   |
+18 |     fn read(&mut self,a:Address,o:usize,w:Width)->Result<u32,Self::Error> {
+   |                                           ^^^^^ not found in this scope
+
+error[E0425]: cannot find type `Function` in this scope
+  --> tests/discovery.rs:26:29
+   |
+26 | fn run(c:&mut Config)->(Vec<Function>,Result<Summary,Failure<&'static str>>) {
+   |                             ^^^^^^^^ not found in this scope
+   |
+help: you might be missing a type parameter
+   |
+26 | fn run<Function>(c:&mut Config)->(Vec<Function>,Result<Summary,Failure<&'static str>>) {
+   |       ++++++++++
+
+error[E0425]: cannot find type `Summary` in this scope
+  --> tests/discovery.rs:26:46
+   |
+26 | fn run(c:&mut Config)->(Vec<Function>,Result<Summary,Failure<&'static str>>) {
+   |                                              ^^^^^^^ not found in this scope
+   |
+help: you might be missing a type parameter
+   |
+26 | fn run<Summary>(c:&mut Config)->(Vec<Function>,Result<Summary,Failure<&'static str>>) {
+   |       +++++++++
+
+error[E0425]: cannot find type `Failure` in this scope
+  --> tests/discovery.rs:26:54
+   |
+26 | fn run(c:&mut Config)->(Vec<Function>,Result<Summary,Failure<&'static str>>) {
+   |                                                      ^^^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Error` in this scope
+  --> tests/discovery.rs:89:68
+   |
+89 |     assert_eq!(e.address.unwrap().bus,20);assert!(matches!(e.error,Error::Read("read failed")));
+   |                                                                    ^^^^^ use of undeclared type `Error`
+   |
+help: consider importing one of these items
+   |
+ 1 + use std::error::Error;
+   |
+ 1 + use std::fmt::Error;
+   |
+ 1 + use std::io::Error;
+   |
+
+error[E0422]: cannot find struct, variant or union type `Limits` in this scope
+  --> tests/discovery.rs:95:36
+   |
+95 |     let e=enumerate(&mut c,&[root],Limits{functions:1,..Limits::default()}, |_|n+=1).unwrap_err();
+   |                                    ^^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Error` in this scope
+  --> tests/discovery.rs:96:46
+   |
+96 |     assert_eq!(n,1);assert!(matches!(e.error,Error::Limit));
+   |                                              ^^^^^ use of undeclared type `Error`
+   |
+help: consider importing one of these items
+   |
+ 1 + use std::error::Error;
+   |
+ 1 + use std::fmt::Error;
+   |
+ 1 + use std::io::Error;
+   |
+
+warning: unused import: `aluminos_pci::*`
+ --> tests/discovery.rs:1:5
+  |
+1 | use aluminos_pci::*;
+  |     ^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0433]: cannot find type `BusWindow` in this scope
+  --> tests/discovery.rs:27:18
+   |
+27 |     let windows=[BusWindow::new(16,31).unwrap()];
+   |                  ^^^^^^^^^ use of undeclared type `BusWindow`
+
+error[E0433]: cannot find type `Root` in this scope
+  --> tests/discovery.rs:28:16
+   |
+28 |     let roots=[Root::new(7,16,&windows).unwrap()];
+   |                ^^^^ use of undeclared type `Root`
+
+error[E0433]: cannot find type `Limits` in this scope
+  --> tests/discovery.rs:30:35
+   |
+30 |     let result=enumerate(c,&roots,Limits::default(),|f|functions.push(*f));
+   |                                   ^^^^^^ use of undeclared type `Limits`
+
+error[E0433]: cannot find type `Address` in this scope
+  --> tests/discovery.rs:35:13
+   |
+35 |     assert!(Address::new(0,0,32,0).is_err()); assert!(Address::new(0,0,0,8).is_err());
+   |             ^^^^^^^ use of undeclared type `Address`
+
+error[E0433]: cannot find type `Address` in this scope
+  --> tests/discovery.rs:35:55
+   |
+35 |     assert!(Address::new(0,0,32,0).is_err()); assert!(Address::new(0,0,0,8).is_err());
+   |                                                       ^^^^^^^ use of undeclared type `Address`
+
+error[E0433]: cannot find type `BusWindow` in this scope
+  --> tests/discovery.rs:36:13
+   |
+36 |     assert!(BusWindow::new(8,7).is_err());
+   |             ^^^^^^^^^ use of undeclared type `BusWindow`
+
+error[E0433]: cannot find type `Root` in this scope
+  --> tests/discovery.rs:37:13
+   |
+37 |     assert!(Root::new(0,0,&[BusWindow::new(1,3).unwrap()]).is_err());
+   |             ^^^^ use of undeclared type `Root`
+
+error[E0433]: cannot find type `BusWindow` in this scope
+  --> tests/discovery.rs:37:29
+   |
+37 |     assert!(Root::new(0,0,&[BusWindow::new(1,3).unwrap()]).is_err());
+   |                             ^^^^^^^^^ use of undeclared type `BusWindow`
+
+error[E0433]: cannot find type `Root` in this scope
+  --> tests/discovery.rs:38:13
+   |
+38 |     assert!(Root::new(0,1,&[BusWindow::new(1,3).unwrap(),BusWindow::new(3,4).unwrap()]).is_err());
+   |             ^^^^ use of undeclared type `Root`
+
+error[E0433]: cannot find type `BusWindow` in this scope
+  --> tests/discovery.rs:38:29
+   |
+38 |     assert!(Root::new(0,1,&[BusWindow::new(1,3).unwrap(),BusWindow::new(3,4).unwrap()]).is_err());
+   |                             ^^^^^^^^^ use of undeclared type `BusWindow`
+
+error[E0433]: cannot find type `BusWindow` in this scope
+  --> tests/discovery.rs:38:58
+   |
+38 |     assert!(Root::new(0,1,&[BusWindow::new(1,3).unwrap(),BusWindow::new(3,4).unwrap()]).is_err());
+   |                                                          ^^^^^^^^^ use of undeclared type `BusWindow`
+
+error[E0433]: cannot find type `CapabilityKind` in this scope
+  --> tests/discovery.rs:61:9
+   |
+61 |     let CapabilityKind::Virtio(v)=f.capabilities()[0].kind else {panic!()};
+   |         ^^^^^^^^^^^^^^ use of undeclared type `CapabilityKind`
+
+error[E0433]: cannot find type `CapabilityKind` in this scope
+  --> tests/discovery.rs:63:9
+   |
+63 |     let CapabilityKind::Msix(m)=f.capabilities()[1].kind else {panic!()};
+   |         ^^^^^^^^^^^^^^ use of undeclared type `CapabilityKind`
+
+error[E0433]: cannot find type `BusWindow` in this scope
+  --> tests/discovery.rs:94:12
+   |
+94 |     let w=[BusWindow::new(16,31).unwrap()];let root=Root::new(7,16,&w).unwrap();let mut n=0;
+   |            ^^^^^^^^^ use of undeclared type `BusWindow`
+
+error[E0433]: cannot find type `Root` in this scope
+  --> tests/discovery.rs:94:53
+   |
+94 |     let w=[BusWindow::new(16,31).unwrap()];let root=Root::new(7,16,&w).unwrap();let mut n=0;
+   |                                                     ^^^^ use of undeclared type `Root`
+
+error[E0433]: cannot find type `Limits` in this scope
+  --> tests/discovery.rs:95:57
+   |
+95 |     let e=enumerate(&mut c,&[root],Limits{functions:1,..Limits::default()}, |_|n+=1).unwrap_err();
+   |                                                         ^^^^^^ use of undeclared type `Limits`
+
+error[E0433]: cannot find type `Limits` in this scope
+  --> tests/discovery.rs:97:59
+   |
+97 |     c.reads.clear();assert!(enumerate(&mut c,&[root,root],Limits::default(), |_|{}).is_err());assert!(c.reads.is_empty());
+   |                                                           ^^^^^^ use of undeclared type `Limits`
+
+error[E0425]: cannot find function `enumerate` in this scope
+  --> tests/discovery.rs:30:16
+   |
+30 |     let result=enumerate(c,&roots,Limits::default(),|f|functions.push(*f));
+   |                ^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `enumerate` in this scope
+  --> tests/discovery.rs:95:11
+   |
+95 |     let e=enumerate(&mut c,&[root],Limits{functions:1,..Limits::default()}, |_|n+=1).unwrap_err();
+   |           ^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `enumerate` in this scope
+  --> tests/discovery.rs:97:29
+   |
+97 |     c.reads.clear();assert!(enumerate(&mut c,&[root,root],Limits::default(), |_|{}).is_err());assert!(c.reads.is_empty());
+   |                             ^^^^^^^^^ not found in this scope
+
+Some errors have detailed explanations: E0405, E0422, E0425, E0433.
+For more information about an error, try `rustc --explain E0405`.
+warning: `aluminos-pci` (test "discovery") generated 1 warning
+error: could not compile `aluminos-pci` (test "discovery") due to 31 previous errors; 1 warning emitted
+warning: build failed, waiting for other jobs to finish...

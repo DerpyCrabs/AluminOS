@@ -1,0 +1,11 @@
+spark-acb5
+rustc 1.101.0-nightly (76456a688 2026-10-25)
+binary: rustc
+commit-hash: 76456a688bc0ed897fa23a677d4ddb5b3fdb575a
+commit-date: 2026-10-25
+host: aarch64-unknown-linux-gnu
+release: 1.101.0-nightly
+LLVM version: 23.1.4
+fd25c7ad9bc86e936c0c449676fece7b61fcdf94edeb1f1a37288aefbcf4c332  Cargo.toml
+ee0c9f5a37bfbca6a2244c1dc75832981a18d9a6e4dba40db9d920deb7781a69  src/lib.rs
+92ca4ec52eec7731ebf78ad72e1a3779748f9cff18958c2eba2860db38a0cabe  tests/discovery.rs

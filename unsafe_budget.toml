@@ -119,3 +119,8 @@ version = 1
 "tests/architecture/src/acpi_host_tests.rs" = 0
 "firmware/acpi/src/shared.rs" = 11
 "firmware/acpi/tests/shared_firmware.rs" = 3
+
+"kernel/src/pci_guest.rs" = 0
+"tests/architecture/src/pci_guest_tests.rs" = 0
+"drivers/pci/src/lib.rs" = 0
+"drivers/pci/tests/discovery.rs" = 0

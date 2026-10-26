@@ -13,3 +13,12 @@ for name in sys.argv[1:]:
     assert 0 < roots <= 16 and memory >= roots and buses >= roots and reads == roots
     assert text.index('AluminOS: RUNTIME frequency=') < text.index(lines[0]) < text.index('AluminOS: TEST PASS')
     print(f'{name}: namespace resources and real ECAM reads verified')
+
+    inventory = [line for line in text.splitlines() if line.startswith('AluminOS: PCI inventory')]
+    assert len(inventory) == 1, 'missing or duplicate PCI inventory'
+    match = re.fullmatch(r'AluminOS: PCI inventory roots=(\d+) buses=(\d+) functions=(\d+) reads=(\d+)', inventory[0])
+    assert match, 'incomplete PCI inventory'
+    scan_roots, scan_buses, functions, config_reads = map(int, match.groups())
+    assert scan_roots == roots and scan_buses >= roots and 0 < functions <= 128 and config_reads > functions
+    assert text.index(lines[0]) < text.index(inventory[0]) < text.index('AluminOS: TEST PASS')
+    print(f'{name}: complete native PCI inventory verified')

@@ -1,0 +1,4 @@
+   Compiling aluminos-pci v0.1.0 (/tmp/aluminos-pci-ltsvQC0y)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.11s
+   Compiling aluminos-pci v0.1.0 (/tmp/aluminos-pci-ltsvQC0y)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s

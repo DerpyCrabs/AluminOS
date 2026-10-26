@@ -38,7 +38,7 @@ blockers; do not repeat passing checks without a reason.
 | Native filesystem interface and RAM filesystem | Verified host tests and booted CRUD smoke on both targets | Expose to native services and load application resources |
 | Persistent filesystem | Not implemented | Device-class block interface and initial block driver |
 | Future ext4 backend | Planned | Implement the same filesystem interface over block storage; applications must not depend on RAM internals |
-| PCI discovery and device-class block/net/input/display traits | Root discovery/ECAM verified both targets; bounded PCI inventory host-tested, live adapter pending | ACPI MCFG discovery, typed registers, DMA ownership and interrupt routing |
+| PCI discovery and device-class block/net/input/display traits | Native PCI inventory accepted on both targets (ARM 2 functions, x86 6) | ACPI MCFG discovery, typed registers, DMA ownership and interrupt routing |
 | QEMU-supported hardware drivers | Not implemented | Specification-based drivers behind those traits; QEMU details stay in boards |
 | Networking, DNS, TCP and TLS | Not implemented | Real host HTTPS connectivity and certificate handling |
 | Time, entropy, configuration and resource loading | Not implemented | Supply browser/TLS prerequisites through direct native calls |

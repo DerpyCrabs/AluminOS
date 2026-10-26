@@ -11,3 +11,5 @@ aluminos-display = { path = "../../drivers/display" }
 aluminos-scene = { path = "../../ui/scene" }
 
 aluminos-platform = { path = "../../kernel/platform" }
+
+aluminos-pci = { path = "../../drivers/pci" }

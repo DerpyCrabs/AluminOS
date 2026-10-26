@@ -26,6 +26,7 @@ dependencies = [
  "aluminos-display",
  "aluminos-filesystem",
  "aluminos-memory",
+ "aluminos-pci",
  "aluminos-platform",
  "aluminos-scene",
  "aluminos-serial",
@@ -35,6 +36,10 @@ dependencies = [
 
 [[package]]
 name = "aluminos-memory"
+version = "0.1.0"
+
+[[package]]
+name = "aluminos-pci"
 version = "0.1.0"
 
 [[package]]
@@ -48,6 +53,7 @@ dependencies = [
  "aluminos-acpi",
  "aluminos-display",
  "aluminos-memory",
+ "aluminos-pci",
  "aluminos-platform",
  "aluminos-scene",
 ]

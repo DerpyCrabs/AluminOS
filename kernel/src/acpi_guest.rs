@@ -5,8 +5,8 @@ use aluminos_memory::{VirtAddr,VirtRange};
 use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resources,Space},
     arch::{memory::Active,runtime::Runtime}, boot_memory::Image,heap::BootstrapHeap};
 #[derive(Debug)]
-pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice }
-pub struct Evidence {pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize}
+pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error) }
+pub struct Evidence {pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary}
 fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err(Error::Native)}
 /// # Safety
 /// Permanent unique owners, authentic complete boot entries and firmware/image
@@ -57,7 +57,7 @@ pub unsafe fn start(
         host.enable_interrupts().map_err(Error::Native)?;
         let mut interpreter=acpi.start_interpreter().map_err(|error| Error::Start(error, host.allocation_failure()))?;
         let roots=interpreter.pci_roots().map_err(|error| Error::Roots(error, host.allocation_failure()))?;
-        let mut evidence=Evidence {roots:0,memory_windows:0,bus_windows:0,pci_reads:0};
+        let mut evidence=Evidence {roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default()};
         for root in roots.iter() {
             let mut memory=0; let mut buses=0;
             for window in root.windows() {match window.kind {ResourceKind::Memory=>memory+=1,ResourceKind::Bus=>buses+=1,ResourceKind::Io=>{}}}
@@ -73,6 +73,10 @@ pub unsafe fn start(
             evidence.pci_reads+=1;
         }
         if evidence.roots==0 {return Err(Error::EmptyRoot);}
+        let inventory=crate::pci_guest::run(host,interpreter.acpi(),&roots).map_err(Error::Inventory)?;
+        evidence.inventory=inventory.summary();
+        if inventory.functions().is_empty() {return Err(Error::MissingDevice);}
+        drop(inventory);
         host.dispatch().map_err(Error::Native)?;
         Ok((host,evidence))
     }

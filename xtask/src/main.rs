@@ -546,6 +546,8 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-scene",
                 "-p",
                 "aluminos-display",
+                "-p",
+                "aluminos-pci",
             ])
             .current_dir(root),
     )?;
