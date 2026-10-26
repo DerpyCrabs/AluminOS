@@ -100,6 +100,28 @@ impl<const N: usize> Manifest<N> {
     pub fn iter(&self) -> impl Iterator<Item = &Mapping> {
         self.entries[..self.len].iter().flatten()
     }
+    /// Exact coverage, including translation identity and attributes. This is
+    /// numeric evidence, not authority to access physical bytes.
+    pub fn covers(&self, requested: Mapping) -> bool {
+        let mut cursor = requested.virtual_range.start().get();
+        let end = requested.virtual_range.end().get();
+        while cursor < end {
+            let Some(mapping) = self.iter().find(|mapping| {
+                mapping.virtual_range.start().get() <= cursor
+                    && cursor < mapping.virtual_range.end().get()
+            }) else { return false; };
+            if mapping.permissions != requested.permissions || mapping.kind != requested.kind {
+                return false;
+            }
+            let actual = mapping.physical_range.start().get()
+                + (cursor - mapping.virtual_range.start().get());
+            let expected = requested.physical_range.start().get()
+                + (cursor - requested.virtual_range.start().get());
+            if actual != expected { return false; }
+            cursor = end.min(mapping.virtual_range.end().get());
+        }
+        true
+    }
     pub fn insert(&mut self, mapping: Mapping) -> Result<(), ManifestError> {
         for prior in self.iter() {
             if prior.virtual_range.overlaps(mapping.virtual_range) {

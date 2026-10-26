@@ -140,6 +140,11 @@ impl<S, E, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
     pub fn roots(&self) -> &[TableId] {
         &self.tables.roots[..self.tables.root_count]
     }
+    /// Coverage in the immutable verified intentions; hardware activation and
+    /// continued ownership remain the architecture owner's responsibility.
+    pub fn covers(&self, requested: crate::Mapping) -> bool {
+        self.tables.manifest.covers(requested)
+    }
 }
 impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
     /// Numeric address only; caller still establishes trusted physical identity.

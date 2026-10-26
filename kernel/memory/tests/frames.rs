@@ -1,0 +1,125 @@
+use aluminos_memory::{PAGE_SIZE, PhysAddr, PhysRange};
+#[path = "../src/frames.rs"]
+mod frames;
+use frames::{FrameError, NumericFramePool};
+
+fn range(start: u64, pages: u64) -> PhysRange {
+    PhysRange::new(PhysAddr::new(start * PAGE_SIZE), pages * PAGE_SIZE).unwrap()
+}
+
+#[test]
+fn live_leases_alignment_holes_and_reservations() {
+    let pool = NumericFramePool::<16>::new(
+        &[range(20, 4), range(1, 15)],
+        &[range(5, 3), range(7, 2), range(0, 2), range(40, 2)],
+    )
+    .unwrap();
+    let a = pool.allocate(2, 4).unwrap();
+    let b = pool.allocate(3, 1).unwrap();
+    assert_eq!(a.range(), range(12, 2));
+    assert_eq!(b.range(), range(2, 3));
+    assert!(!a.range().overlaps(b.range()));
+    assert_eq!(pool.allocate(7, 1).err(), Some(FrameError::OutOfMemory));
+    drop(a);
+    drop(b);
+    assert_eq!(pool.allocate(7, 1).unwrap().range(), range(9, 7));
+}
+
+#[test]
+fn exhaustion_return_and_both_sided_coalescing() {
+    let pool = NumericFramePool::<4>::new(&[range(0, 4)], &[]).unwrap();
+    let a = pool.allocate(1, 1).unwrap();
+    let b = pool.allocate(1, 1).unwrap();
+    let c = pool.allocate(2, 1).unwrap();
+    assert_eq!(pool.allocate(1, 1).err(), Some(FrameError::OutOfMemory));
+    drop(a);
+    drop(c);
+    drop(b);
+    assert_eq!(pool.allocate(4, 1).unwrap().range(), range(0, 4));
+}
+
+#[test]
+fn metadata_preflight_preserves_state_and_drop_needs_no_slot() {
+    let pool = NumericFramePool::<1>::new(&[range(1, 8)], &[]).unwrap();
+    assert_eq!(pool.allocate(2, 4).err(), Some(FrameError::Capacity));
+    let all = pool.allocate(8, 1).unwrap();
+    drop(all);
+    assert_eq!(pool.allocate(8, 1).unwrap().range(), range(1, 8));
+    let pool = NumericFramePool::<3>::new(&[range(1, 8)], &[]).unwrap();
+    let middle = pool.allocate(2, 4).unwrap();
+    let left = pool.allocate(3, 1).unwrap();
+    let right = pool.allocate(3, 1).unwrap();
+    drop(middle);
+    drop(left);
+    drop(right);
+    assert_eq!(pool.allocate(8, 1).unwrap().range(), range(1, 8));
+}
+
+#[test]
+fn constructor_checks_final_capacity_overlap_and_reservation_union() {
+    assert_eq!(
+        NumericFramePool::<1>::new(&[range(0, 8)], &[range(2, 2)]).err(),
+        Some(FrameError::Capacity)
+    );
+    assert_eq!(
+        NumericFramePool::<4>::new(&[range(0, 8), range(7, 2)], &[]).err(),
+        Some(FrameError::Overlap)
+    );
+    let pool = NumericFramePool::<1>::new(&[range(4, 4), range(0, 4)], &[]).unwrap();
+    assert_eq!(pool.allocate(8, 1).unwrap().range(), range(0, 8));
+    let pool = NumericFramePool::<0>::new(&[range(0, 8)], &[range(4, 4), range(0, 5)]).unwrap();
+    assert_eq!(pool.allocate(1, 1).err(), Some(FrameError::OutOfMemory));
+    assert!(NumericFramePool::<0>::new(&[], &[]).is_ok());
+}
+
+#[test]
+fn invalid_requests_and_overflow_do_not_mutate() {
+    let pool = NumericFramePool::<4>::new(&[range(0, 4)], &[]).unwrap();
+    for (pages, alignment) in [(0, 1), (1, 0), (1, 3)] {
+        assert_eq!(
+            pool.allocate(pages, alignment).err(),
+            Some(FrameError::InvalidRequest)
+        );
+    }
+    assert_eq!(pool.allocate(u64::MAX, 1).err(), Some(FrameError::Overflow));
+    assert_eq!(pool.allocate(1, 1 << 63).err(), Some(FrameError::Overflow));
+    assert_eq!(pool.allocate(4, 1).unwrap().range(), range(0, 4));
+    let top = u64::MAX / PAGE_SIZE;
+    let pool = NumericFramePool::<2>::new(&[range(top - 1, 1)], &[]).unwrap();
+    assert_eq!(pool.allocate(1, 4).err(), Some(FrameError::OutOfMemory));
+    assert_eq!(pool.allocate(1, 1).unwrap().range(), range(top - 1, 1));
+}
+
+#[test]
+fn retained_lease_is_never_reissued_and_scan_skips_metadata_expensive_fit() {
+    let pool = NumericFramePool::<2>::new(&[range(0, 4), range(8, 1)], &[]).unwrap();
+    let retained = pool.allocate(1, 1).unwrap().retain();
+    assert_eq!(retained, range(8, 1));
+    assert_eq!(pool.allocate(1, 1).err(), Some(FrameError::Capacity));
+    let rest = pool.allocate(4, 1).unwrap();
+    drop(rest);
+    assert_eq!(pool.allocate(4, 1).unwrap().range(), range(0, 4));
+}
+
+#[test]
+fn every_drop_order_at_full_metadata_capacity_recovers_the_whole_run() {
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let order = [a, b, c, d];
+                    if (0..4).any(|i| order[..i].contains(&order[i])) {
+                        continue;
+                    }
+                    let pool = NumericFramePool::<4>::new(&[range(0, 4)], &[]).unwrap();
+                    let mut leases =
+                        core::array::from_fn::<_, 4, _>(|_| Some(pool.allocate(1, 1).unwrap()));
+                    for index in order {
+                        drop(leases[index].take());
+                    }
+                    assert_eq!(pool.allocate(4, 1).unwrap().range(), range(0, 4));
+                }
+            }
+        }
+    }
+}

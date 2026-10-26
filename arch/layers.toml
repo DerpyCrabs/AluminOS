@@ -2,7 +2,7 @@ version = 1
 # Advance this BEFORE beginning the next milestone, never to silence expiry.
 current_milestone = "M1"
 # Explicit host-side tooling only; firmware runtime is not exempt.
-host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs"]
+host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs", "toolchains/cxx/probe"]
 
 [[layer]]
 path = "kernel"

@@ -395,6 +395,11 @@ fn boot(
                 .arg(logs.join("serial.log")),
         )?;
     }
+    if matches!(case, ImageCase::Pass | ImageCase::DeliberateFail | ImageCase::Display) {
+        checked(Command::new("python3")
+            .arg(root.join("scripts/test-frames.py"))
+            .arg(logs.join("serial.log")))?;
+    }
     println!(
         "{} {} {expected:?}: verified serial and case-specific evidence; {}",
         arch.name(),

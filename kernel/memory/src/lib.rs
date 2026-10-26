@@ -107,3 +107,4 @@ pub use manifest::{Manifest, ManifestError, Mapping, MemoryKind, Permissions};
 pub mod tables;
 
 pub mod boot;
+pub mod frames;

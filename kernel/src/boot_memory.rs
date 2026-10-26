@@ -2,6 +2,20 @@
 use aluminos_memory::{Manifest, PhysAddr, PhysRange};
 pub const MAP_CAPACITY: usize = 512;
 pub type BootManifest = Manifest<MAP_CAPACITY>;
+
+/// Numeric HHDM coverage request. Only an active architecture owner can attest
+/// that these intentions are its still-retained hardware mappings.
+pub fn hhdm_ram_mapping(range: PhysRange, hhdm: u64) -> Option<aluminos_memory::Mapping> {
+    use aluminos_memory::{Mapping, MemoryKind, Permissions, VirtAddr, VirtRange};
+    let start = range.start().get().checked_add(hhdm)?;
+    let length = range.end().get() - range.start().get();
+    Mapping::new(
+        VirtRange::new(VirtAddr::new(start), length).ok()?,
+        range,
+        Permissions::ReadWrite,
+        MemoryKind::Normal,
+    ).ok()
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Image {
     pub physical: u64,

@@ -13,6 +13,8 @@ mod boot_store;
 mod component_runtime;
 mod desktop;
 mod heap;
+#[cfg(not(feature = "test-memory"))]
+mod frame_owner;
 #[global_allocator]
 static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::new();
 #[cfg(feature = "test-memory")]
@@ -242,7 +244,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     // SAFETY: Limine supplies image identity; all classified bootloader/image/
     // firmware RAM is retained at its original VA. The sole CPU owns this console
     // and never reinitializes or reclaims its resource. No SMP or interrupts yet.
-    let mut active =
+    let active =
         match unsafe {
             match display_boot {
                 Some(display) => arch::memory::takeover_display(manifest, owned_image, summary.spcr.unwrap(), display),
@@ -302,10 +304,23 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         )
         .expect("serial failed");
         component_runtime::smoke(&mut console, summary.psci);
+        // SAFETY: these are the unchanged boot inputs used for this Active.
+        // All live bootstrap storage is image/firmware/bootloader memory;
+        // USABLE RAM has no other allocator or references. The sole CPU has
+        // interrupts masked and the image-backed heap is initialized above.
+        let mut resources = unsafe {
+            frame_owner::FrameOwner::acquire(active, hhdm, owned_image, memory.entries())
+        }.expect("physical frame ownership");
+        let (frames, active) = resources.split();
+        let mut retained_page = frames.allocate(1, 1).expect("retained frame");
+        retained_page.as_bytes_mut().fill(0x6d);
+        frame_smoke(frames);
+        writeln!(console, "AluminOS: FRAMES allocate/write/release/reuse=ok").expect("serial failed");
         if DISPLAY_CASE {
             use aluminos_display::DisplayOutput;
             let mut output = active.claim_display().expect("exclusive display claim");
             desktop::draw(&mut output).expect("desktop presentation");
+            assert!(retained_page.as_bytes().iter().all(|&byte| byte == 0x6d));
             writeln!(console, "AluminOS: DISPLAY cache={:?} pitch={} shifts={:?}",
                 output.cache_policy(), output.info().pitch(), output.info().shifts()).expect("serial failed");
             writeln!(console, "AluminOS: DISPLAY ready width=1024 height=768").expect("serial failed");
@@ -361,6 +376,25 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     .expect("serial result failed");
     console.drain().expect("serial drain failed");
     board::exit(passed, summary.psci)
+}
+
+#[cfg(not(feature = "test-memory"))]
+fn frame_smoke(frames: &frame_owner::Frames) {
+    let mut first = frames.allocate(16, 16).expect("aligned frames");
+    let mut second = frames.allocate(32, 1).expect("second frames");
+    assert_eq!(first.range().start().get() % 65536, 0);
+    assert!(!first.range().overlaps(second.range()));
+    assert!(first.as_bytes().iter().chain(second.as_bytes()).all(|&b| b == 0));
+    first.as_bytes_mut().fill(0xa5);
+    second.as_bytes_mut().fill(0x5a);
+    assert!(first.as_bytes().iter().all(|&b| b == 0xa5));
+    assert!(second.as_bytes().iter().all(|&b| b == 0x5a));
+    let released = first.range();
+    drop(first);
+    let reused = frames.allocate(16, 16).expect("released frames reused");
+    assert_eq!(reused.range(), released);
+    assert!(reused.as_bytes().iter().all(|&b| b == 0));
+    assert!(second.as_bytes().iter().all(|&b| b == 0x5a));
 }
 
 #[panic_handler]

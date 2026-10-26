@@ -11,6 +11,27 @@ fn mapping(va: u64, pa: u64, size: u64, permissions: Permissions, kind: MemoryKi
     .unwrap()
 }
 #[test]
+fn coverage_requires_complete_identity_attributes_and_permissions() {
+    use MemoryKind::{Device, Normal};
+    use Permissions::{ReadOnly, ReadWrite};
+    let mut manifest = Manifest::<4>::new();
+    // Deliberately insert out of virtual order; coverage may cross boundaries.
+    manifest.insert(mapping(0x12000, 0x22000, 0x2000, ReadWrite, Normal)).unwrap();
+    manifest.insert(mapping(0x10000, 0x20000, 0x2000, ReadWrite, Normal)).unwrap();
+    assert!(manifest.covers(mapping(0x10000, 0x20000, 0x4000, ReadWrite, Normal)));
+    assert!(manifest.covers(mapping(0x11000, 0x21000, 0x2000, ReadWrite, Normal)));
+    for request in [
+        mapping(0x10000, 0x21000, 0x4000, ReadWrite, Normal),
+        mapping(0x10000, 0x20000, 0x5000, ReadWrite, Normal),
+        mapping(0x10000, 0x20000, 0x4000, ReadOnly, Normal),
+        mapping(0x10000, 0x20000, 0x4000, ReadWrite, Device),
+    ] { assert!(!manifest.covers(request)); }
+    let mut holes = Manifest::<2>::new();
+    holes.insert(mapping(0x10000, 0x20000, 0x1000, ReadWrite, Normal)).unwrap();
+    holes.insert(mapping(0x12000, 0x22000, 0x1000, ReadWrite, Normal)).unwrap();
+    assert!(!holes.covers(mapping(0x10000, 0x20000, 0x3000, ReadWrite, Normal)));
+}
+#[test]
 fn protects_physical_aliases_not_only_virtual_ranges() {
     let mut manifest = Manifest::<4>::new();
     manifest

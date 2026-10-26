@@ -44,6 +44,12 @@ pub struct Active {
     probe_used: bool,
 }
 impl Active {
+    /// The immutable final manifest was inspected from actual TTBRs at takeover.
+    /// No safe API can alter those mappings while this owner is retained.
+    pub fn contains_normal_ram(&self, range: PhysRange, hhdm: u64) -> bool {
+        crate::boot_memory::hhdm_ram_mapping(range, hhdm)
+            .is_some_and(|mapping| self._final_tables.covers(mapping))
+    }
     /// Lend the exclusively retained mapping once; copied metadata grants no access.
     pub fn claim_display(&mut self) -> Result<super::display::BootDisplay<'_>, &'static str> {
         if self.display_claimed { return Err("display already claimed".into()); }

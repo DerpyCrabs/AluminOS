@@ -22,7 +22,7 @@ blockers; do not repeat passing checks without a reason.
 | Capacity/corrupt-table rejection before activation | Verified in guests on both targets | Include in final memory result |
 | Hardware write/NX/retired-alias protection probes | Verified on both targets; all sixteen images pass | Retain targeted regression coverage |
 | Heap allocation/deallocation | Verified host tests, both builds and filesystem guest smoke | Replace bounded bootstrap capacity for larger runtime workloads |
-| Physical-page allocation and ownership/reclamation | Not implemented | Retain boot resources safely; allocation for DMA and long-lived services |
+| Physical-page allocation and ownership/reclamation | Accepted real writes, release/reuse and display coexistence on both targets | Runtime mapping, growable heap and DMA remain separate |
 | Growable application heap and low virtual-address GC allocations | Not implemented | Browser allocations exceed the bootstrap arena; validate Ladybird pointer representation on both targets |
 | Component crash unwind/restart | Accepted owned filesystem panic cleanup, two fresh restarts and destructor-panic termination on both targets | Extend the scoped boundary to actual application components |
 | Scheduling and component heap accounting | Not implemented | Extend the initial owned restart boundary to concurrent components |
