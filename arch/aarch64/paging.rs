@@ -19,6 +19,7 @@ pub struct Format {
     mask: u64,
     normal: u8,
     device: u8,
+    framebuffer: Option<u8>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
@@ -27,6 +28,15 @@ pub struct Context {
     user: bool,
 }
 impl Format {
+    /// Opt in to the pinned loader's distinct framebuffer slot; no hardware writes.
+    pub fn new_with_framebuffer(s: Snapshot) -> Result<Self, TableError> {
+        let mut format = Self::new(s)?;
+        if s.normal_slot == 1 || s.device_slot == 1 || !matches!((s.mair >> 8) & 255, 0xff | 0x44) {
+            return Err(TableError::Geometry);
+        }
+        format.framebuffer = Some(1);
+        Ok(format)
+    }
     pub fn new(s: Snapshot) -> Result<Self, TableError> {
         let ips = match s.physical_bits {
             32 => 0,
@@ -52,6 +62,7 @@ impl Format {
             mask: ((1u64 << s.physical_bits) - 1) & !4095,
             normal: s.normal_slot,
             device: s.device_slot,
+            framebuffer: None,
         })
     }
 }
@@ -108,6 +119,8 @@ impl TableEncoder for Format {
         self.validate_physical(pa)?;
         let slot = match k {
             MemoryKind::Normal => self.normal,
+            MemoryKind::BootFramebuffer if !p.executable() =>
+                self.framebuffer.ok_or(TableError::Descriptor)?,
             MemoryKind::Device if !p.executable() => self.device,
             _ => return Err(TableError::Descriptor),
         };
@@ -154,6 +167,10 @@ impl TableEncoder for Format {
         let slot = ((raw >> 2) & 7) as u8;
         let kind = if slot == self.normal {
             MemoryKind::Normal
+        } else if Some(slot) == self.framebuffer {
+            // Even a restrictive ancestor cannot excuse an executable scanout leaf.
+            if raw & (1 << 53) == 0 { return Err(TableError::Descriptor); }
+            MemoryKind::BootFramebuffer
         } else if slot == self.device {
             MemoryKind::Device
         } else {
@@ -170,4 +187,20 @@ impl TableEncoder for Format {
             kind,
         })
     }
+}
+
+/// Checked PoC cache-clean envelope from CTR_EL0.DminLine. Numeric plan only.
+/// Maintenance never addresses a line outside the exclusively retained pages.
+pub fn framebuffer_clean_range(
+    base: u64, bytes: usize, page_start: u64, page_end: u64, ctr: u64,
+) -> Result<(u64, u64, u64), TableError> {
+    let line = 4u64 << ((ctr >> 16) & 15);
+    let end = base.checked_add(bytes as u64).ok_or(TableError::Geometry)?;
+    let start = base & !(line - 1);
+    let end = end.checked_add(line - 1).ok_or(TableError::Geometry)? & !(line - 1);
+    if bytes == 0 || page_start & 4095 != 0 || page_end & 4095 != 0
+        || start < page_start || end > page_end || start >= end {
+        return Err(TableError::Geometry);
+    }
+    Ok((start, end, line))
 }

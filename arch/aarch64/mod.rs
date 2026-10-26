@@ -119,6 +119,7 @@ pub unsafe fn power_off(hvc: bool) -> ! {
     halt()
 }
 
+pub mod display;
 pub mod paging;
 pub mod transition;
 pub mod memory;

@@ -1,0 +1,8 @@
+[package]
+name = "aluminos-display"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aluminos-memory = { path = "../../kernel/memory" }
+aluminos-scene = { path = "../../ui/scene" }

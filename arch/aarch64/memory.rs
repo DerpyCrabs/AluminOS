@@ -1,7 +1,7 @@
 //! One-shot EL1 takeover. No safe activation authority or mutable store escapes.
 //!
-//! Proposed unsafe-keyword ceiling: 5 (takeover declaration, capture block,
-//! two store acquisitions, transition call). Review pending.
+//! Unsafe-keyword ceiling: 10: takeover wrappers/shared implementation, capture,
+//! two store acquisitions, transition call and borrowed display construction.
 //! Architectural basis: Arm DDI 0595 (2021-09-30), MMFR0, SCTLR, TCR and
 //! TTBR0/1 entries; Cortex-X925 TRM 102807_0001_05, A.5.17 (MMFR3).
 //! https://documentation-service.arm.com/static/6166bfbaac265639eac59049
@@ -32,6 +32,8 @@ type FinalTables = VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MA
 type TransitionTables = VerifiedTables<Store, Format, 8, 1>;
 
 pub struct Active {
+    display: Option<super::display::Resource>,
+    display_claimed: bool,
     _final_tables: FinalTables,
     _transition_tables: TransitionTables,
     report: InspectionReport,
@@ -42,6 +44,16 @@ pub struct Active {
     probe_used: bool,
 }
 impl Active {
+    /// Lend the exclusively retained mapping once; copied metadata grants no access.
+    pub fn claim_display(&mut self) -> Result<super::display::BootDisplay<'_>, &'static str> {
+        if self.display_claimed { return Err("display already claimed".into()); }
+        let resource = self.display.ok_or("no owned display")?;
+        self.display_claimed = true;
+        // SAFETY: successful takeover inspected the actual roots and retains their
+        // owner. The one-shot claim and mutable borrow exclude another writer.
+        Ok(unsafe { super::display::BootDisplay::new(self, resource) })
+    }
+
     /// Fresh post-switch walk result, never the pre-activation verification cache.
     pub fn report(&self) -> InspectionReport {
         self.report
@@ -130,7 +142,26 @@ impl Active {
     }
 }
 
-fn format(s: State) -> Result<Format, &'static str> {
+fn check_display(manifest: &BootManifest, display: Option<aluminos_display::ValidatedBootDisplay>)
+    -> Result<(), &'static str> {
+    let expected = display.map(|d| d.page_mapping());
+    let mut found = false;
+    for mapping in manifest.iter() {
+        if mapping.kind() == MemoryKind::BootFramebuffer {
+            if Some(*mapping) != expected || found {
+                return Err("framebuffer manifest differs from exact resource");
+            }
+            found = true;
+        } else if expected.is_some_and(|e| e.physical_range().overlaps(mapping.physical_range())) {
+            return Err("framebuffer aliases another retained resource");
+        }
+    }
+    if found != expected.is_some() { return Err("framebuffer resource missing from manifest"); }
+    Ok(())
+}
+
+fn format(s: State) -> Result<Format, &'static str> { format_display(s, false) }
+fn format_display(s: State, display: bool) -> Result<Format, &'static str> {
     // Baseline has M/C/I set, WXN/EE/E0E/BT*/EnIA/EnIB/EnDA/EnDB/NMI clear.
     // Equality rejects unknown controls as well as known unsupported states.
     if s.el != 4 || s.sctlr != SCTLR_BASELINE || s.mmfr3 != 0 {
@@ -150,7 +181,8 @@ fn format(s: State) -> Result<Format, &'static str> {
     }
     // No attributes or geometry are rewritten. Slot 2 was set by legacy UART
     // construction; slot 0 is the inherited image/HHDM Normal WB attribute.
-    Format::new(Snapshot {
+    let constructor = if display { Format::new_with_framebuffer } else { Format::new };
+    constructor(Snapshot {
         physical_bits: bits,
         mair: s.mair,
         normal_slot: 0,
@@ -250,10 +282,13 @@ pub(super) struct Prepared {
     vectors: u64,
 }
 // Shared production input validation, with no arena acquisition or activation.
-pub(super) fn prepare(mut manifest: BootManifest, image: Image, port: SerialPort)
-    -> Result<Prepared, &'static str> {
+pub(super) fn prepare(manifest: BootManifest, image: Image, port: SerialPort)
+    -> Result<Prepared, &'static str> { prepare_display(manifest, image, port, None) }
+fn prepare_display(mut manifest: BootManifest, image: Image, port: SerialPort,
+    display: Option<aluminos_display::ValidatedBootDisplay>) -> Result<Prepared, &'static str> {
+    check_display(&manifest, display)?;
     let before = capture();
-    let encoder = format(before)?;
+    let encoder = format_display(before, display.is_some())?;
     stack(&manifest, before.sp)?;
     if image.virtual_start >> 48 != 0xffff
         || image.virtual_end <= image.virtual_start
@@ -366,8 +401,35 @@ pub unsafe fn takeover(
     image: Image,
     port: SerialPort,
 ) -> Result<Active, &'static str> {
+    // SAFETY: forwards the unchanged takeover contract with no display resource.
+    unsafe { takeover_inner(manifest, image, port, None) }
+}
+
+/// Take ownership of a validated boot framebuffer as well as the retained image.
+/// # Safety
+/// All `takeover` obligations apply. The display must describe the authentic
+/// exclusively owned loader framebuffer reservation, with no surviving writer or
+/// conflicting inherited alias. Its page mapping must already be in the manifest.
+/// Register/cache-maintenance access must remain nontrapping on the sole CPU.
+pub unsafe fn takeover_display(
+    manifest: BootManifest,
+    image: Image,
+    port: SerialPort,
+    display: aluminos_display::ValidatedBootDisplay,
+) -> Result<Active, &'static str> {
+    // SAFETY: forwards the caller's authentic exclusive framebuffer ownership.
+    unsafe { takeover_inner(manifest, image, port, Some(display)) }
+}
+
+unsafe fn takeover_inner(
+    manifest: BootManifest,
+    image: Image,
+    port: SerialPort,
+    display: Option<aluminos_display::ValidatedBootDisplay>,
+) -> Result<Active, &'static str> {
     let Prepared { before, encoder, manifest, temporary, low_entry, low_vectors, vectors } =
-        prepare(manifest, image, port)?;
+        prepare_display(manifest, image, port, display)?;
+    let display_resource = display.map(|d| super::display::Resource::prepare(d, before.mair)).transpose()?;
     // SAFETY: checked full-span image mappings plus caller's authentic identity,
     // retention/coherency/exclusivity obligations. Tokens are consumed immediately.
     let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
@@ -430,6 +492,8 @@ pub unsafe fn takeover(
         .inspect_roots(&after.roots.map(PhysAddr::new))
         .map_err(|_| "ARM post-switch actual-root inspection")?;
     Ok(Active {
+        display: display_resource,
+        display_claimed: false,
         _final_tables: final_tables,
         _transition_tables: transition_tables,
         report,

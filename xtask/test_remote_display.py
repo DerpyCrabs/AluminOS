@@ -1,0 +1,70 @@
+"""Remote forwarding fixtures: mock transport, never launch a VM."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+class RemoteCaseTests(unittest.TestCase):
+    def test_remote_body_without_optional_fifth_argument(self):
+        # SSH rebuilds a remote shell command and an empty final argument can
+        # disappear. Exercise the actual remote body with four arguments.
+        text = (Path(__file__).parents[1]/'scripts/remote.sh').read_text()
+        body = text.split("<<'REMOTE'", 1)[1].split('\n', 1)[1].split('\nREMOTE', 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root/'bin'
+            binary.mkdir()
+            cargo = binary/'cargo'
+            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FIXTURE_LOG"\n')
+            cargo.chmod(0o755)
+            log = root/'calls'
+            env = dict(os.environ, HOME=str(root), PATH=str(binary)+':'+os.environ['PATH'], FIXTURE_LOG=str(log))
+            result = subprocess.run(['bash', '-s', '--', str(root), 'test', 'aarch64', '120'],
+                                    input=body, text=True, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('xtask test --target aarch64 --timeout 120', log.read_text())
+            self.assertNotIn('--case', log.read_text())
+
+    def test_validated_forwarding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'scripts').mkdir()
+            script = root/'scripts/remote.sh'
+            shutil.copyfile(Path(__file__).parents[1]/'scripts/remote.sh', script)
+            binary = root/'bin'
+            binary.mkdir()
+            ssh = binary/'ssh'
+            ssh.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+if 'bash' not in sys.argv:
+    print('/home/crab/Projects/AluminOS-runs/run.Fixture123')
+else:
+    with open(os.environ['FIXTURE_LOG'], 'a') as out:
+        out.write(json.dumps(sys.argv[1:])+'\\n')
+    text = sys.stdin.read()
+    assert 'case_args=(--case "$5")' in text
+    assert '"${case_args[@]}"' in text
+''')
+            ssh.chmod(0o755)
+            rsync = binary/'rsync'
+            rsync.write_text('#!/bin/sh\nexit 0\n')
+            rsync.chmod(0o755)
+            log = root/'calls'
+            env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'], FIXTURE_LOG=str(log))
+            import json
+            for arch, runner in [('aarch64','spark-3'), ('x86_64','spark-2')]:
+                result = subprocess.run(['bash',str(script),'test','--target',arch,'--case','display'],env=env,capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                args = json.loads(log.read_text().splitlines()[-1])
+                self.assertIn(runner,args)
+                self.assertEqual(args[-4:],['test',arch,'120','display'])
+            before = log.read_text()
+            for flags in [('--case','bogus'),('--case','display;echo BAD'),('--target','spark-1')]:
+                result = subprocess.run(['bash',str(script),'test',*flags],env=env,capture_output=True)
+                self.assertEqual(result.returncode,2)
+                self.assertEqual(log.read_text(),before)
+
+if __name__ == '__main__': unittest.main()

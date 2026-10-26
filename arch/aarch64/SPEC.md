@@ -37,4 +37,33 @@ Primary references:
 
 The trusted activation layer still owes complete CPU/control-state validation,
 including extensions outside these snapshots, storage identity, barriers,
-both-root transition and invalidation. No framebuffer consumer is supported.
+both-root transition and invalidation.
+
+
+## Owned boot framebuffer
+
+`Format::new_with_framebuffer` additionally accepts inherited MAIR slot 1 only
+when its byte is `ff` (Normal WB) or `44` (Normal NC), distinct from Normal slot
+0 and UART slot 2. Slot 1 is never rewritten. Encode/decode preserve a distinct
+`BootFramebuffer` kind, Inner Shareable, UXN/PXN; executable framebuffer leaves
+fail even if an ancestor would mask execution. Existing snapshot literals and
+no-display constructors remain unchanged.
+
+`memory::takeover_display` adds an authentic exclusive framebuffer obligation
+to `takeover`'s existing contract. Its exact RW/NX page mapping must occur once
+in the bounded manifest, with no other framebuffer mapping or resource alias.
+The final high root alone contains scanout; temporary roots remain unchanged.
+The owner retains both table sets and inspects actual TTBR roots before lending
+its one-shot mutable `BootDisplay` borrow. Copied metadata confers no writes.
+
+Presentation uses checked word conversion, aligned volatile stores to visible
+pixels only, and no scanout reads. MAIR1 WB requires `DC CVAC` for the envelope
+rounded using `CTR_EL0.DminLine` (`4 << field`); numeric preflight proves every
+line lies within the owned page envelope. `DSB SY` completes cleans before
+return. NC requires only `DSB SY`. Register/cache maintenance must be nontrapping,
+controls stable, and the sole CPU/exclusive-reservation contract persists while
+the handle exists. Publication is not vblank synchronization. No table or
+manifest capacity increase is made.
+
+Loader/cache provenance: ADR-0011's pinned-source correction; Arm DC CVAC cleans
+to PoC, rather than merely ordering WB writes with a barrier.

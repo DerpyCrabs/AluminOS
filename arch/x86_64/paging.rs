@@ -15,7 +15,8 @@ pub struct Snapshot {
     pub cr0: u64,
     pub cr4: u64,
     pub efer: u64,
-    /// Caller reports WB MTRR type throughout every table and mapped physical page.
+    /// Caller reports WB MTRR type throughout every table and Normal physical page.
+    /// Framebuffer coverage requires a separate effective-WC proof.
     /// This encoder neither reads MTRRs nor establishes that assertion.
     pub uniform_wb_mtrrs: bool,
 }
@@ -24,6 +25,7 @@ pub struct Format {
     mask: u64,
     normal: u8,
     device: u8,
+    framebuffer: Option<u8>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
@@ -32,6 +34,15 @@ pub struct Context {
     user: bool,
 }
 impl Format {
+    /// Opt in to the pinned loader's distinct framebuffer slot; no hardware writes.
+    pub fn new_with_framebuffer(s: Snapshot) -> Result<Self, TableError> {
+        let mut format = Self::new(s)?;
+        if s.normal_slot == 5 || s.device_slot == 5 || (s.pat >> 40) & 255 != 1 {
+            return Err(TableError::Geometry);
+        }
+        format.framebuffer = Some(5);
+        Ok(format)
+    }
     pub fn new(s: Snapshot) -> Result<Self, TableError> {
         let required_cr0 = (1 << 31) | (1 << 16) | 1;
         let required_efer = (1 << 8) | (1 << 10) | (1 << 11);
@@ -55,6 +66,7 @@ impl Format {
             mask: ((1u64 << s.physical_bits) - 1) & !4095,
             normal: s.normal_slot,
             device: s.device_slot,
+            framebuffer: None,
         })
     }
     fn slot_bits(slot: u8) -> u64 {
@@ -118,6 +130,8 @@ impl TableEncoder for Format {
         self.validate_physical(pa)?;
         let slot = match k {
             MemoryKind::Normal => self.normal,
+            MemoryKind::BootFramebuffer if !p.executable() =>
+                self.framebuffer.ok_or(TableError::Descriptor)?,
             MemoryKind::Device if !p.executable() => self.device,
             _ => return Err(TableError::Descriptor),
         };
@@ -155,6 +169,10 @@ impl TableEncoder for Format {
         let slot = (((raw >> 3) & 3) | ((raw >> 5) & 4)) as u8;
         let kind = if slot == self.normal {
             MemoryKind::Normal
+        } else if Some(slot) == self.framebuffer {
+            // Even a restrictive ancestor cannot excuse an executable scanout leaf.
+            if raw & (1 << 63) == 0 { return Err(TableError::Descriptor); }
+            MemoryKind::BootFramebuffer
         } else if slot == self.device {
             MemoryKind::Device
         } else {

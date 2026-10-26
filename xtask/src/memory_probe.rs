@@ -32,10 +32,11 @@ pub enum ImageCase {
     Pass,
     DeliberateFail,
     ComponentFatal,
+    Display,
     Memory(MemoryCase),
 }
 impl ImageCase {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Pass,
         Self::DeliberateFail,
         Self::ComponentFatal,
@@ -45,12 +46,14 @@ impl ImageCase {
         Self::Memory(MemoryCase::WriteRodata),
         Self::Memory(MemoryCase::ExecuteData),
         Self::Memory(MemoryCase::RetiredAlias),
+        Self::Display,
     ];
     pub const fn id(self) -> &'static str {
         match self {
             Self::Pass => "pass",
             Self::DeliberateFail => "fail",
             Self::ComponentFatal => "component-fatal",
+            Self::Display => "display",
             Self::Memory(case) => case.id(),
         }
     }
@@ -59,6 +62,7 @@ impl ImageCase {
             Self::Pass => None,
             Self::DeliberateFail => Some("test-fail"),
             Self::ComponentFatal => Some("test-component-fatal"),
+            Self::Display => Some("test-display"),
             Self::Memory(case) => Some(match case {
                 MemoryCase::Capacity => "test-memory-capacity",
                 MemoryCase::MalformedTable => "test-memory-malformed-table",
@@ -332,7 +336,7 @@ fn verify_fault(arch: Arch, case: MemoryCase, evidence: &str) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use crate::{Arch, ImageCase, MemoryCase, Verdict, classify_memory_probe};
+    use crate::{classify_memory_probe, Arch, ImageCase, MemoryCase, Verdict};
 
     fn prefix(arch: Arch, case: MemoryCase) -> String {
         format!(
@@ -680,7 +684,7 @@ mod tests {
     #[test]
     fn immutable_cases_and_expected_verdicts() {
         let cases = ImageCase::ALL;
-        assert_eq!(cases.len(), 9);
+        assert_eq!(cases.len(), 10);
         let mut ids = std::collections::HashSet::new();
         for case in cases {
             assert!(ids.insert(case.id()));
@@ -702,7 +706,10 @@ mod tests {
         }
         assert_eq!(ImageCase::Pass.feature(), None);
         assert_eq!(ImageCase::DeliberateFail.feature(), Some("test-fail"));
-        assert_eq!(ImageCase::ComponentFatal.feature(), Some("test-component-fatal"));
+        assert_eq!(
+            ImageCase::ComponentFatal.feature(),
+            Some("test-component-fatal")
+        );
         assert!(ImageCase::Pass.requires_takeover());
         assert!(ImageCase::DeliberateFail.requires_takeover());
     }

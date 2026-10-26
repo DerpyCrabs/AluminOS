@@ -52,8 +52,8 @@ interface leaves ext4 available without changing callers.
 
 | Feature | Status | Next necessary work |
 | --- | --- | --- |
-| Display output and CPU renderer behind a renderer trait | CPU renderer implemented and host-tested; no display output | First visible desktop; GPU implementation stays outside this phase |
-| System-owned retained scene graph | Safe retained geometry, clipping and paint order implemented; both-target library builds | Guest integration, app ownership, damage and per-output rendering |
+| Display output and CPU renderer behind a renderer trait | Accepted real framebuffer panels and matching QMP screenshots on both targets | Interactive desktop; GPU implementation stays outside this phase |
+| System-owned retained scene graph | Geometry, clipping, paint order and retained panel update displayed on both targets | App ownership, damage and per-output rendering |
 | Windows, focus, shortcuts and pointer/keyboard input | Not implemented | Direct system components and input-device integration |
 | Text shaping, fonts and system IME | Not implemented | Composition/commit handling shared by native applications |
 | System clipboard and copy/paste | Not implemented | Ownership-based content transfer and browser integration |
@@ -81,6 +81,7 @@ interface leaves ext4 available without changing callers.
 Latest verified runtime evidence:
 [sixteen-image memory and filesystem matrix](audits/2026-10-26-filesystem-memory-matrix.md).
 New component behavior: [unwind and restart matrix](audits/2026-10-26-component-runtime-matrix.md).
+Display behavior: [twenty-image matrix and actual screenshots](audits/2026-10-26-display-matrix.md).
 Scoped acceptance: [memory and filesystem audit](audits/2026-10-26-memory-filesystem-acceptance.md).
 All four bootstrap exceptions are retired with independent acceptance, including
 [component unwind/restart](audits/2026-10-26-component-unwind-acceptance.md).

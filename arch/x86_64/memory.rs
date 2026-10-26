@@ -31,12 +31,24 @@ impl From<&'static str> for Error {
     }
 }
 pub struct Active {
+    display: Option<super::display::Resource>,
+    display_claimed: bool,
     _tables: VerifiedTables<Store, Format, TABLE_PAGES, MAP_CAPACITY>,
     _faults: faults::Installed,
     report: InspectionReport,
     root: u64,
 }
 impl Active {
+    /// Lend the exclusively retained mapping once; copied metadata grants no access.
+    pub fn claim_display(&mut self) -> Result<super::display::BootDisplay<'_>, Error> {
+        if self.display_claimed { return Err("display already claimed".into()); }
+        let resource = self.display.ok_or("no owned display")?;
+        self.display_claimed = true;
+        // SAFETY: successful takeover inspected the actual roots and retains their
+        // owner. The one-shot claim and mutable borrow exclude another writer.
+        Ok(unsafe { super::display::BootDisplay::new(self, resource) })
+    }
+
     pub fn report(&self) -> InspectionReport {
         self.report
     }
@@ -44,6 +56,24 @@ impl Active {
         [self.root, 0]
     }
 }
+fn check_display(manifest: &BootManifest, display: Option<aluminos_display::ValidatedBootDisplay>)
+    -> Result<(), &'static str> {
+    let expected = display.map(|d| d.page_mapping());
+    let mut found = false;
+    for mapping in manifest.iter() {
+        if mapping.kind() == MemoryKind::BootFramebuffer {
+            if Some(*mapping) != expected || found {
+                return Err("framebuffer manifest differs from exact resource");
+            }
+            found = true;
+        } else if expected.is_some_and(|e| e.physical_range().overlaps(mapping.physical_range())) {
+            return Err("framebuffer aliases another retained resource");
+        }
+    }
+    if found != expected.is_some() { return Err("framebuffer resource missing from manifest"); }
+    Ok(())
+}
+
 fn covered(manifest: &BootManifest, start: u64, end: u64, permissions: Permissions) -> bool {
     start < end
         && manifest.iter().any(|m| {
@@ -68,9 +98,36 @@ pub unsafe fn takeover(
     image: Image,
     port: aluminos_acpi::SerialPort,
 ) -> Result<Active, Error> {
-    let prepared = prepare(manifest, image, port)?;
-    let Prepared { manifest, normal, count, arenas, format } = prepared;
-    let validated = transition::validate(&normal[..count], &arenas, 0, 3).map_err(Error::State)?;
+    // SAFETY: forwards the unchanged takeover contract with no display resource.
+    unsafe { takeover_inner(manifest, image, port, None) }
+}
+
+/// Take ownership of a validated boot framebuffer as well as the retained image.
+/// # Safety
+/// All `takeover` obligations apply. The display must describe the authentic
+/// exclusively owned loader framebuffer reservation, with no surviving writer or
+/// conflicting inherited alias. Its page mapping must already be in the manifest.
+/// Register/cache-maintenance access must remain nontrapping on the sole CPU.
+pub unsafe fn takeover_display(
+    manifest: BootManifest,
+    image: Image,
+    port: aluminos_acpi::SerialPort,
+    display: aluminos_display::ValidatedBootDisplay,
+) -> Result<Active, Error> {
+    // SAFETY: forwards the caller's authentic exclusive framebuffer ownership.
+    unsafe { takeover_inner(manifest, image, port, Some(display)) }
+}
+
+unsafe fn takeover_inner(
+    manifest: BootManifest,
+    image: Image,
+    port: aluminos_acpi::SerialPort,
+    display: Option<aluminos_display::ValidatedBootDisplay>,
+) -> Result<Active, Error> {
+    let prepared = prepare_display(manifest, image, port, display)?;
+    let display_resource = display.map(super::display::Resource::prepare);
+    let Prepared { manifest, normal, count, arenas, framebuffer, format } = prepared;
+    let validated = transition::validate_display(&normal[..count], &arenas, &framebuffer[..usize::from(display.is_some())], 0, 3).map_err(Error::State)?;
     // SAFETY: both extents were checked within the bootloader-reported permanent image.
     let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
         .map_err(|_| "final table arena acquisition failed")?;
@@ -91,7 +148,7 @@ pub unsafe fn takeover(
     // mappings and installed descriptor resources survive at their original VAs.
     let actual =
         unsafe { transition::activate(&validated, root, &installed) }.map_err(Error::State)?;
-    let after = transition::validate(&normal[..count], &arenas, 0, 3).map_err(Error::State)?;
+    let after = transition::validate_display(&normal[..count], &arenas, &framebuffer[..usize::from(display.is_some())], 0, 3).map_err(Error::State)?;
     if after.inherited_root() != actual {
         return Err(Error::Input("x86 post-switch root changed"));
     }
@@ -99,6 +156,8 @@ pub unsafe fn takeover(
         .inspect_roots(&[PhysAddr::new(actual)])
         .map_err(|_| "x86 active tree inspection failed")?;
     Ok(Active {
+        display: display_resource,
+        display_claimed: false,
         _tables: tables,
         _faults: installed,
         report,
@@ -111,15 +170,26 @@ pub(super) struct Prepared {
     normal: [Range; MAP_CAPACITY],
     count: usize,
     arenas: [Range; 2],
+    framebuffer: [Range; 1],
     pub format: Format,
 }
 pub(super) fn prepare(manifest: BootManifest, image: Image, port: aluminos_acpi::SerialPort) -> Result<Prepared, Error> {
+    prepare_display(manifest, image, port, None)
+}
+fn prepare_display(manifest: BootManifest, image: Image, port: aluminos_acpi::SerialPort,
+    display: Option<aluminos_display::ValidatedBootDisplay>) -> Result<Prepared, Error> {
+    check_display(&manifest, display)?;
+    let framebuffer = [display.map(|d| Range {
+        start: d.page_mapping().physical_range().start().get(),
+        end: d.page_mapping().physical_range().end().get(),
+    }).unwrap_or(Range { start: 0, end: 0 })];
     if port.address_space != aluminos_acpi::AddressSpace::SystemIo {
         return Err(Error::Input("x86 takeover requires port console"));
     }
     let mut normal = [Range { start: 0, end: 0 }; MAP_CAPACITY];
     let mut count = 0;
     for mapping in manifest.iter() {
+        if mapping.kind() == MemoryKind::BootFramebuffer { continue; }
         if mapping.kind() != MemoryKind::Normal {
             return Err(Error::Input("unsupported x86 device mapping"));
         }
@@ -178,9 +248,9 @@ pub(super) fn prepare(manifest: BootManifest, image: Image, port: aluminos_acpi:
         return Err(Error::Input("missing retained x86 activation resource"));
     }
     // Actual PAT slot 0 WB / slot 3 UC is a validated boot contract, not rewritten.
-    let validated = transition::validate(&normal[..count], &arenas, 0, 3).map_err(Error::State)?;
-    let format =
-        Format::new(validated.snapshot()).map_err(|_| "unsupported x86 descriptor state")?;
+    let validated = transition::validate_display(&normal[..count], &arenas, &framebuffer[..usize::from(display.is_some())], 0, 3).map_err(Error::State)?;
+    let constructor = if display.is_some() { Format::new_with_framebuffer } else { Format::new };
+    let format = constructor(validated.snapshot()).map_err(|_| "unsupported x86 descriptor state")?;
     #[cfg(feature = "test-memory")]
     for (start, end, permissions) in super::memory_probe::image_extents() {
         if !covered(&manifest, start, end, permissions) {
@@ -192,7 +262,7 @@ pub(super) fn prepare(manifest: BootManifest, image: Image, port: aluminos_acpi:
         && 0x2000_0000 < m.virtual_range().end().get()) {
         return Err(Error::Input("x86 absent probe address is mapped"));
     }
-    Ok(Prepared { manifest, normal, count, arenas, format })
+    Ok(Prepared { manifest, normal, count, arenas, framebuffer, format })
 }
 
 #[cfg(feature = "test-memory")]

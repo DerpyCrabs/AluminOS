@@ -60,6 +60,14 @@ class Selection(unittest.TestCase):
             code, _ = self.run_case(['TEST_COMPONENT_FATAL'] + other)
             self.assertNotEqual(code, 0)
 
+    def test_display_is_an_exclusive_image(self):
+        code, source = self.run_case(['TEST_DISPLAY'])
+        self.assertEqual(code, 0)
+        self.assertIn('const DISPLAY_CASE: bool = true;', source)
+        for other in (['TEST_FAIL'], ['TEST_COMPONENT_FATAL'], ['TEST_MEMORY', 'TEST_MEMORY_CAPACITY']):
+            code, _ = self.run_case(['TEST_DISPLAY'] + other)
+            self.assertNotEqual(code, 0)
+
     def test_ambiguous_or_incomplete_selection_fails_closed(self):
         invalid = [['TEST_MEMORY'], ['TEST_MEMORY_CAPACITY'],
                    ['TEST_MEMORY', 'TEST_MEMORY_CAPACITY', 'TEST_FAIL']]

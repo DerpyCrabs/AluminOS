@@ -2,6 +2,9 @@
 #[cfg(target_arch = "aarch64")]
 #[path = "memory.rs"]
 mod memory;
+#[cfg(target_arch = "aarch64")]
+#[path = "display.rs"]
+mod display;
 #[path = "paging.rs"]
 mod paging;
 #[cfg(target_arch = "aarch64")]

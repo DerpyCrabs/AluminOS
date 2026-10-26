@@ -8,8 +8,10 @@ compile_error!("component recovery requires -Cpanic=unwind and rebuilt core/allo
 extern crate alloc;
 use core::fmt::Write;
 mod boot_memory;
+mod boot_display;
 mod boot_store;
 mod component_runtime;
+mod desktop;
 mod heap;
 #[global_allocator]
 static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::new();
@@ -38,6 +40,9 @@ static MAP: MemmapRequest = MemmapRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static IMAGE: ExecutableAddressRequest = ExecutableAddressRequest::new();
+#[used]
+#[unsafe(link_section = ".requests")]
+static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static STACK: StackSizeRequest = StackSizeRequest::new(256 * 1024);
@@ -173,8 +178,24 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         };
         (entry.base, entry.length, kind)
     });
-    let manifest = boot_memory::prepare(owned_image, sections, hhdm, inputs)
+    let mut manifest = boot_memory::prepare(owned_image, sections, hhdm, inputs)
         .expect("invalid retained boot map");
+    let display_boot = if DISPLAY_CASE {
+        match boot_display::discover(&FRAMEBUFFER, hhdm, memory.entries()) {
+            Ok(display) => {
+                manifest.insert(display.page_mapping()).expect("framebuffer aliases retained RAM");
+                Some(display)
+            }
+            Err(error) => {
+                writeln!(console, "AluminOS: DISPLAY ERROR {error}").ok();
+                writeln!(console, "AluminOS: TEST FAIL").ok();
+                console.drain().ok();
+                board::exit(false, summary.psci)
+            }
+        }
+    } else {
+        None
+    };
     #[cfg(feature = "test-memory")]
     if SELECTED_MEMORY_CASE.phase() == memory_probe::Phase::Pre {
         use memory_probe::{Case, PreCase};
@@ -221,8 +242,13 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     // SAFETY: Limine supplies image identity; all classified bootloader/image/
     // firmware RAM is retained at its original VA. The sole CPU owns this console
     // and never reinitializes or reclaims its resource. No SMP or interrupts yet.
-    let active =
-        match unsafe { arch::memory::takeover(manifest, owned_image, summary.spcr.unwrap()) } {
+    let mut active =
+        match unsafe {
+            match display_boot {
+                Some(display) => arch::memory::takeover_display(manifest, owned_image, summary.spcr.unwrap(), display),
+                None => arch::memory::takeover(manifest, owned_image, summary.spcr.unwrap()),
+            }
+        } {
             Ok(active) => active,
             Err(error) => {
                 writeln!(console, "AluminOS: MEMORY ERROR {error:?}").ok();
@@ -276,6 +302,19 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         )
         .expect("serial failed");
         component_runtime::smoke(&mut console, summary.psci);
+        if DISPLAY_CASE {
+            use aluminos_display::DisplayOutput;
+            let mut output = active.claim_display().expect("exclusive display claim");
+            desktop::draw(&mut output).expect("desktop presentation");
+            writeln!(console, "AluminOS: DISPLAY cache={:?} pitch={} shifts={:?}",
+                output.cache_policy(), output.info().pitch(), output.info().shifts()).expect("serial failed");
+            writeln!(console, "AluminOS: DISPLAY ready width=1024 height=768").expect("serial failed");
+            writeln!(console, "AluminOS: TEST PASS").expect("serial failed");
+            console.drain().expect("serial drain failed");
+            // The display harness captures real scanout then explicitly quits
+            // QEMU. This halt is not reported as a guest shutdown.
+            arch::halt();
+        }
     }
     #[cfg(feature = "test-memory")]
     {

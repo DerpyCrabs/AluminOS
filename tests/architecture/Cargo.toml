@@ -7,3 +7,5 @@ publish = false
 [dev-dependencies]
 aluminos-memory = { path = "../../kernel/memory" }
 aluminos-acpi = { path = "../../firmware/acpi" }
+aluminos-display = { path = "../../drivers/display" }
+aluminos-scene = { path = "../../ui/scene" }

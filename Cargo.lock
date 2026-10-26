@@ -7,6 +7,14 @@ name = "aluminos-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "aluminos-display"
+version = "0.1.0"
+dependencies = [
+ "aluminos-memory",
+ "aluminos-scene",
+]
+
+[[package]]
 name = "aluminos-filesystem"
 version = "0.1.0"
 
@@ -15,8 +23,10 @@ name = "aluminos-kernel"
 version = "0.1.0"
 dependencies = [
  "aluminos-acpi",
+ "aluminos-display",
  "aluminos-filesystem",
  "aluminos-memory",
+ "aluminos-scene",
  "aluminos-serial",
  "limine",
  "unwinding",
@@ -31,7 +41,9 @@ name = "aluminos-platform-tests"
 version = "0.1.0"
 dependencies = [
  "aluminos-acpi",
+ "aluminos-display",
  "aluminos-memory",
+ "aluminos-scene",
 ]
 
 [[package]]

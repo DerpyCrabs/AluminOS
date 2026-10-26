@@ -42,6 +42,7 @@ pub struct Validated<'a> {
     state: State,
     normal: &'a [Range],
     arena: &'a [Range],
+    framebuffer: &'a [Range],
     normal_slot: u8,
     device_slot: u8,
 }
@@ -61,6 +62,14 @@ impl State {
             // caller-supplied coverage passes MTRR verification.
             uniform_wb_mtrrs: true,
         }
+    }
+    fn check_framebuffer(&self, ranges: &[Range], normal_slot: u8, device_slot: u8) -> Result<(), Error> {
+        if !ranges.is_empty() {
+            Format::new_with_framebuffer(self.snapshot(normal_slot, device_slot))
+                .map_err(|_| Error::Controls)?;
+            self.mtrrs.verify_framebuffer(ranges)?;
+        }
+        Ok(())
     }
     fn check(&self, normal_slot: u8, device_slot: u8) -> Result<(), Error> {
         // Intel architectural model only. No AMD TOM2/SYSCFG or encryption model.
@@ -176,6 +185,18 @@ pub fn validate<'a>(
     normal_slot: u8,
     device_slot: u8,
 ) -> Result<Validated<'a>, Error> {
+    validate_display(normal, arena, &[], normal_slot, device_slot)
+}
+
+/// As `validate`, with separately proven framebuffer coverage using PAT 5 WC.
+#[cfg(target_arch = "x86_64")]
+pub fn validate_display<'a>(
+    normal: &'a [Range],
+    arena: &'a [Range],
+    framebuffer: &'a [Range],
+    normal_slot: u8,
+    device_slot: u8,
+) -> Result<Validated<'a>, Error> {
     if normal.is_empty() || arena.is_empty() {
         return Err(Error::EmptyCoverage);
     }
@@ -183,10 +204,12 @@ pub fn validate<'a>(
     state.check(normal_slot, device_slot)?;
     state.mtrrs.verify(normal)?;
     state.mtrrs.verify(arena)?;
+    state.check_framebuffer(framebuffer, normal_slot, device_slot)?;
     Ok(Validated {
         state,
         normal,
         arena,
+        framebuffer,
         normal_slot,
         device_slot,
     })
@@ -198,8 +221,10 @@ pub fn validate<'a>(
 /// Caller consumes its independently verified permanent physical table owner.
 /// `root` must identify that exact owned PML4; every reachable child is allocated
 /// owned storage, non-global and verified with `validated.snapshot()`. Every Normal
-/// leaf is covered by `normal`; every table by `arena`. Device leaves are excluded
-/// from this finite port-I/O-only contract. No writable/executable or cache aliases.
+/// leaf is covered by `normal`; every table by `arena`. BootFramebuffer leaves
+/// must exactly match borrowed `framebuffer` coverage and use PAT 5 WC, RW/NX;
+/// caller owns their exclusive authentic boot reservation with compatible inherited
+/// aliases. Other device leaves remain excluded. No writable/executable or cache aliases.
 /// Preserve the entire live stack, code, return path, referenced data and table
 /// access mappings at their existing VAs in BOTH roots, with correct permissions.
 /// Before calling, use faults::install_fault_resources() to install the owned
@@ -223,6 +248,7 @@ pub unsafe fn activate(
     // Recheck the borrowed coverage rather than trusting an exported snapshot.
     current.mtrrs.verify(validated.normal)?;
     current.mtrrs.verify(validated.arena)?;
+    current.check_framebuffer(validated.framebuffer, validated.normal_slot, validated.device_slot)?;
     check_root(root, current.mtrrs.bits)?;
     if !validated
         .arena
@@ -250,6 +276,14 @@ pub unsafe fn activate(
     if actual != root {
         return Err(Error::Readback);
     }
+    let after = capture()?;
+    let mut expected = current;
+    expected.cr3 = root;
+    if after != expected { return Err(Error::ChangedState); }
+    after.check(validated.normal_slot, validated.device_slot)?;
+    after.mtrrs.verify(validated.normal)?;
+    after.mtrrs.verify(validated.arena)?;
+    after.check_framebuffer(validated.framebuffer, validated.normal_slot, validated.device_slot)?;
     Ok(actual)
 }
 

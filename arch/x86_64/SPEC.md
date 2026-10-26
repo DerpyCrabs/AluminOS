@@ -26,9 +26,43 @@ when PCIDE=0; this module does not accept or validate CR3. Final 4 KiB leaves
 select `4*PAT+2*PCD+PWT` with PAT at bit 7. These are separate rules.
 
 Normal selects immutable PAT value 6 (WB), Device selects 0 (UC), never UC-.
-The software assertion `uniform_wb_mtrrs` must cover every mapped and table page;
+The software assertion `uniform_wb_mtrrs` must cover every Normal and table page;
 WB-MTRR plus WB/UC-PAT yields WB/UC under normal caching
 ([Intel memory-type table 11-7](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-3a-part-1-manual.pdf)).
 A later trusted layer must establish that assertion from actual per-range MTRR
 state, validate CR3 and CPU/model state, and preserve these meanings. There is
-no MTRR reader, PAT rewrite, framebuffer/WC support, TLB operation or activation.
+no PAT rewrite in the encoder; live validation and activation belong to `transition`.
+
+
+## Owned boot framebuffer
+
+`Format::new_with_framebuffer` preserves the normal constructor and Snapshot
+literals while additionally requiring PAT slot 5 = 1 (WC), distinct from Normal
+and Device slots. It encodes PWT=1/PCD=0/PAT=1 (4 KiB bit 7) and decodes the
+slot as `BootFramebuffer`, requiring the leaf NX bit itself. No cache controls
+are rewritten. Normal mappings and every allocated/spare arena page retain the
+unchanged strict WB MTRR proof.
+
+`cache::Mtrrs::verify_framebuffer` validates the same finite complete register
+model and walks every fixed/variable boundary. Fixed MTRRs take precedence below
+1 MiB; variable matches resolve identical types, UC dominance, and WB+WT=WT.
+Other overlaps are undefined and rejected. Supported resolved UC/WC/WT/WP/WB
+all combine with PAT WC as WC: Intel SDM revision 089 volume 3A table 13-7,
+[manual](https://cdrdv2-public.intel.com/868137/325462-089-sdm-vol-1-2abcd-3abcd-4.pdf).
+UC dominance applies to MTRR resolution, not the subsequent PAT combination.
+The pre-existing enabled fixed/default-WB model remains required.
+
+`transition::Validated` borrows framebuffer coverage separately; validation,
+activation preflight and post-switch capture recheck it as well as strict Normal
+and arena WB coverage. Post-switch controls must exactly equal the preflight
+state except CR3. `memory::takeover_display` requires the exact resource mapping
+once in the bounded manifest, rejects extra framebuffer leaves/resource aliases,
+and keeps actual-root whole-tree inspection. Other device leaves remain excluded.
+
+The retained owner lends a noncloneable `BootDisplay` once via a mutable borrow.
+Only authentic exclusive framebuffer ownership at unsafe takeover permits that
+claim; copied numeric metadata cannot construct a writer. Presentation packs
+visible pixels into aligned volatile words without reading scanout or writing
+padding, then issues `SFENCE` before return. Cache controls/mappings remain stable
+for the borrowed lifetime. This is completed WC-store publication, not vblank
+synchronization. Existing 512-page/512-entry preflight limits are unchanged.

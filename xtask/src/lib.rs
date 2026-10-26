@@ -1,3 +1,4 @@
+pub mod display;
 pub mod memory_probe;
 pub use memory_probe::{classify_memory_probe, ImageCase, MemoryCase};
 pub mod qmp;
@@ -367,4 +368,23 @@ mod tests {
             }
         }
     }
+}
+
+/// Only the display image changes graphics devices; all existing board options survive.
+pub fn qemu_args_for_case(
+    arch: Arch,
+    fat: &Path,
+    code: &Path,
+    vars: &Path,
+    case: ImageCase,
+) -> Vec<String> {
+    let mut args = qemu_args(arch, fat, code, vars);
+    if case == ImageCase::Display {
+        let graphics = match arch {
+            Arch::Aarch64 => ["-device", "ramfb"],
+            Arch::X86_64 => ["-vga", "std"],
+        };
+        args.extend(graphics.map(str::to_owned));
+    }
+    args
 }

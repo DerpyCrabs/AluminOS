@@ -20,5 +20,7 @@ mod probe_store;
 #[cfg(test)]
 mod probe_store_tests;
 #[cfg(test)]
+mod display_tests;
+#[cfg(test)]
 #[path = "../../../arch/x86_64/host_tests.rs"]
 mod x86;

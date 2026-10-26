@@ -12,6 +12,7 @@ bench = false
 [features]
 test-fail = []
 test-component-fatal = []
+test-display = []
 test-memory = []
 test-memory-capacity = ["test-memory"]
 test-memory-malformed-table = ["test-memory"]
@@ -26,4 +27,6 @@ aluminos-acpi = { path = "../firmware/acpi" }
 aluminos-serial = { path = "../drivers/serial" }
 aluminos-memory = { path = "memory" }
 aluminos-filesystem = { path = "../services/filesystem" }
+aluminos-display = { path = "../drivers/display" }
+aluminos-scene = { path = "../ui/scene" }
 unwinding = { version = "=0.2.10", default-features = false, features = ["unwinder", "fde-static", "personality", "panic", "dwarf-expr"] }

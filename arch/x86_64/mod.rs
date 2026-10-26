@@ -57,6 +57,7 @@ pub unsafe fn write_port32(port: u16, value: u32) {
     }
 }
 
+pub mod display;
 pub mod paging;
 pub mod transition;
 pub mod faults;

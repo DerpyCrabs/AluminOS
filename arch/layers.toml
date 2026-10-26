@@ -6,7 +6,7 @@ host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs"]
 
 [[layer]]
 path = "kernel"
-allow = ["limine", "firmware/acpi", "drivers/serial", "kernel/memory", "services/filesystem", "unwinding"]
+allow = ["limine", "firmware/acpi", "drivers/serial", "drivers/display", "kernel/memory", "services/filesystem", "ui/scene", "unwinding"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -32,7 +32,7 @@ allow = []
 # Host integration tests may combine contracts without reversing native dependencies.
 [[layer]]
 path = "tests/architecture"
-allow = ["kernel/memory", "firmware/acpi"]
+allow = ["kernel/memory", "firmware/acpi", "drivers/display", "ui/scene"]
 
 [[layer]]
 path = "services/filesystem"
@@ -41,6 +41,10 @@ allow = []
 [[layer]]
 path = "ui/scene"
 allow = []
+
+[[layer]]
+path = "drivers/display"
+allow = ["kernel/memory", "ui/scene"]
 
 [[vendor]]
 path = "kernel/vendor/unwinding-0.2.10"

@@ -11,6 +11,7 @@ pub enum Error {
     Unsupported,
     InvalidRange,
     Malformed,
+    UndefinedOverlap { start: u64, end: u64, types: u8 },
     NonWb { start: u64, end: u64, types: u8 },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +27,15 @@ impl Mtrrs {
     /// Only WB is accepted. All non-WB/undefined intersections are returned,
     /// never coerced to WB. `types` is a bitset of matching MTRR type codes.
     pub fn verify(&self, ranges: &[Range]) -> Result<(), Error> {
+        self.verify_ranges(ranges, false)
+    }
+    /// PAT slot 5 must independently be proven WC. Intel SDM vol. 3A table
+    /// 13-7 combines PAT WC with every supported resolved MTRR type as WC.
+    /// Undefined variable overlaps are rejected before that combination.
+    pub fn verify_framebuffer(&self, ranges: &[Range]) -> Result<(), Error> {
+        self.verify_ranges(ranges, true)
+    }
+    fn verify_ranges(&self, ranges: &[Range], framebuffer: bool) -> Result<(), Error> {
         if !(32..=52).contains(&self.bits)
             || ranges.len() > 4096
             || self.cap & !0x5ff != 0
@@ -126,7 +136,15 @@ impl Mtrrs {
                 }
                 // With PAT=WB, only an all-WB MTRR match is effective WB.
                 // UC dominance, WB+WT=>WT, and undefined mixtures all fail.
-                if types != 1 << 6 {
+                if framebuffer {
+                    // MTRR resolution: UC dominates; identical types collapse;
+                    // WB+WT resolves WT. Every other mixture is undefined.
+                    let defined = types & 1 != 0 || types.is_power_of_two()
+                        || types == ((1 << 6) | (1 << 4));
+                    if !defined {
+                        return Err(Error::UndefinedOverlap { start: cursor, end, types });
+                    }
+                } else if types != 1 << 6 {
                     return Err(Error::NonWb {
                         start: cursor,
                         end,

@@ -15,6 +15,7 @@ fn main() {
         })
         .collect();
     let component_fatal = env::var_os("CARGO_FEATURE_TEST_COMPONENT_FATAL").is_some();
+    let display = env::var_os("CARGO_FEATURE_TEST_DISPLAY").is_some();
     let probe_enabled = env::var_os("CARGO_FEATURE_TEST_MEMORY").is_some();
     let deliberate_failure = env::var_os("CARGO_FEATURE_TEST_FAIL").is_some();
     assert!(
@@ -25,6 +26,10 @@ fn main() {
     assert!(
         !component_fatal || (!probe_enabled && !deliberate_failure),
         "component fatal image excludes memory and test-fail images"
+    );
+    assert!(
+        !display || (!probe_enabled && !deliberate_failure && !component_fatal),
+        "display image excludes all failure and memory probe images"
     );
     let selection = selected.first().map_or_else(String::new, |(_, variant)| {
         format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
@@ -52,7 +57,7 @@ fn main() {
         String::new()
     };
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("platform.rs"), format!(
-        "#[path = {arch_file:?}] mod arch;\n#[path = {board_file:?}] mod board;\nconst DELIBERATE_FAILURE: bool = {deliberate_failure};\nconst COMPONENT_FATAL: bool = {component_fatal};\nconst PREPARE_COMPONENT_UNWIND: unsafe fn() = {unwind_init};\n{selection}{name}"
+        "#[path = {arch_file:?}] mod arch;\n#[path = {board_file:?}] mod board;\nconst DELIBERATE_FAILURE: bool = {deliberate_failure};\nconst COMPONENT_FATAL: bool = {component_fatal};\nconst DISPLAY_CASE: bool = {display};\nconst PREPARE_COMPONENT_UNWIND: unsafe fn() = {unwind_init};\n{selection}{name}"
     )).unwrap();
     println!(
         "cargo:rustc-link-arg=-T{}",

@@ -25,8 +25,10 @@ graph, drops it, verifies heap reclamation and restarts fresh state on both targ
 There is no general component loader, per-component heap or concurrent supervisor. There
 are no interrupt, timer or SMP interfaces yet. The existing serial trait is not
 a completed device-class architecture. General frame allocation, scheduling, DMA,
-persistent storage, network, display, personality and Ladybird remain pending.
-A safe retained scene/CPU renderer is host-tested but has no guest display yet.
+persistent storage, network, interactive window policy, personality and Ladybird remain pending.
+A safe retained scene/CPU renderer presents actual framebuffer panels on both targets;
+the twenty-image matrix and matching QMP captures are accepted in
+`audits/2026-10-26-display-final.md`. Input and text are not implemented.
 No benchmarks or performance claims exist at this stage.
 
 Native components must share one address space and privilege level, use typed
@@ -55,7 +57,7 @@ assumptions may not be reused for runtime drivers or components.
 | I4: device-class traits | Initial serial abstraction; dependency allowlists | Required block/net/input/display/audio traits and conformance tests across implementations |
 | I5: address/DMA types | Distinct address types, owned 4KiB tables and actual-root inspection | Runtime mapping/reclamation and DMA mapper; no cast/MMIO semantic lint |
 | I6: platform isolation | Board exits/SPCR injection, architecture/assembly location lint | Review hardcoded hardware facts and firmware discovery; no comprehensive QEMU-ism detector |
-| I7: retained scene graph | Safe retained geometry and CPU renderer; host tests and both-target builds | Guest framebuffer integration, app ownership and rendered output verification |
+| I7: retained scene graph | Safe retained geometry, CPU renderer and actual framebuffer captures on both targets | App ownership, interactive window policy, text and multi-output integration |
 | I8: directly called services | Native filesystem interface and guest CRUD; serialization dependencies rejected | Runtime services, IME/clipboard/session; no sockets or buses |
 | I9: specification-driven drivers | Serial SPEC.md and register interface exist | Per-driver specification/conformance/fence review; checker does not prove MMIO access correctness |
 | I10: personality-only POSIX | Kernel/UI/system identifier lint plus explicit dependency allowlists | Personality and ports; semantic API audit beyond errno/ioctl/fd/fork tokens |

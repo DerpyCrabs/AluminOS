@@ -1,11 +1,14 @@
 //! Synchronous nonblocking QMP pump. QEMU starts stopped so no guest event can
 //! precede capability negotiation; the same loop owns events and the deadline.
-use crate::{Completion, Lifecycle};
+use crate::{
+    display::{self, DisplayEvidence},
+    Completion, Lifecycle,
+};
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::net::UnixListener,
     path::Path,
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -16,6 +19,10 @@ struct Protocol {
     buffer: Vec<u8>,
     stage: u8,
     lifecycle: Lifecycle,
+    display: bool,
+    evidence: DisplayEvidence,
+    pending: Option<String>,
+    shot_done: bool,
 }
 impl Protocol {
     fn message(&mut self, value: Value) -> io::Result<Option<Value>> {
@@ -24,16 +31,36 @@ impl Protocol {
         }
         if let Some(event) = value.get("event").and_then(Value::as_str) {
             match event {
-                "SHUTDOWN" => self.lifecycle.shutdowns.push(
-                    value["data"]["reason"]
-                        .as_str()
-                        .unwrap_or("missing-reason")
-                        .into(),
-                ),
+                "SHUTDOWN" => {
+                    if self.display
+                        && (!self.evidence.quit_requested || value["data"]["guest"] != false)
+                    {
+                        self.lifecycle.rejected_event = true;
+                    }
+                    self.lifecycle.shutdowns.push(
+                        value["data"]["reason"]
+                            .as_str()
+                            .unwrap_or("missing-reason")
+                            .into(),
+                    );
+                }
                 "RESET" | "GUEST_PANICKED" | "GUEST_CRASHLOADED" => {
                     self.lifecycle.rejected_event = true
                 }
                 _ => (),
+            }
+            return Ok(None);
+        }
+        if self.stage == 3
+            && self.pending.as_deref() == value["id"].as_str()
+            && self.pending.is_some()
+            && value.get("return").is_some()
+        {
+            let id = self.pending.take().unwrap();
+            if id == "display-quit" {
+                self.evidence.quit_acknowledged = true;
+            } else {
+                self.shot_done = true;
             }
             return Ok(None);
         }
@@ -55,7 +82,18 @@ impl Protocol {
             ))),
         }
     }
-    fn pump(&mut self, stream: &mut UnixStream, log: &mut fs::File) -> io::Result<()> {
+    fn send(
+        stream: &mut (impl Read + Write),
+        log: &mut fs::File,
+        command: &Value,
+    ) -> io::Result<()> {
+        // Preserve outbound commands alongside the raw inbound QMP records.
+        writeln!(log, "{}", json!({"host-command": command}))?;
+        let mut bytes = serde_json::to_vec(command)?;
+        bytes.push(b'\n');
+        stream.write_all(&bytes)
+    }
+    fn pump(&mut self, stream: &mut (impl Read + Write), log: &mut fs::File) -> io::Result<()> {
         // Bound each turn even if a broken peer streams forever. Neither reads
         // nor writes can block the process deadline.
         for _ in 0..16 {
@@ -63,23 +101,36 @@ impl Protocol {
             let n = match stream.read(&mut bytes) {
                 Ok(0) => {
                     if !self.buffer.is_empty() {
+                        log.write_all(&self.buffer)?;
                         return Err(io::Error::other("truncated QMP JSON"));
                     }
                     return Ok(());
                 }
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                // QEMU may reset its socket after acknowledging our display quit.
+                // This ends transport only; run_inner still waits/reaps and the
+                // display classifier still checks exit, deadline and lifecycle.
+                Err(e)
+                    if e.kind() == io::ErrorKind::ConnectionReset
+                        && self.display
+                        && self.evidence.screenshot_checked
+                        && self.evidence.quit_requested
+                        && self.evidence.quit_acknowledged
+                        && self.pending.is_none()
+                        && self.buffer.is_empty() =>
+                {
+                    return Ok(())
+                }
                 Err(e) => return Err(e),
             };
-            log.write_all(&bytes[..n])?;
             self.buffer.extend_from_slice(&bytes[..n]);
             while let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<_> = self.buffer.drain(..=end).collect();
+                log.write_all(&line)?;
                 let value: Value = serde_json::from_slice(&line)?;
                 if let Some(command) = self.message(value)? {
-                    let mut bytes = serde_json::to_vec(&command)?;
-                    bytes.push(b'\n');
-                    stream.write_all(&bytes)?;
+                    Self::send(stream, log, &command)?;
                 }
             }
             if self.buffer.len() > 65536 {
@@ -95,6 +146,26 @@ pub fn run_qmp(
     timeout: Duration,
     log_path: &Path,
 ) -> io::Result<(Completion, Lifecycle)> {
+    run_inner(cmd, timeout, log_path, None)
+        .map(|(completion, lifecycle, _)| (completion, lifecycle))
+}
+
+pub fn run_display_qmp(
+    cmd: &mut Command,
+    timeout: Duration,
+    log_path: &Path,
+    serial: &Path,
+    screenshot: &Path,
+) -> io::Result<(Completion, Lifecycle, DisplayEvidence)> {
+    run_inner(cmd, timeout, log_path, Some((serial, screenshot)))
+}
+
+fn run_inner(
+    cmd: &mut Command,
+    timeout: Duration,
+    log_path: &Path,
+    display_paths: Option<(&Path, &Path)>,
+) -> io::Result<(Completion, Lifecycle, DisplayEvidence)> {
     // Keep Unix socket paths below sockaddr_un's limit, regardless of checkout path.
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -119,7 +190,12 @@ pub fn run_qmp(
     let mut child = cmd.spawn()?;
     let started = Instant::now();
     let mut stream = None;
-    let mut protocol = Protocol::default();
+    let mut protocol = Protocol {
+        display: display_paths.is_some(),
+        ..Protocol::default()
+    };
+    let mut shots = 0u64;
+    let mut next_shot = Instant::now();
     let result = (|| {
         loop {
             if stream.is_none() {
@@ -151,6 +227,7 @@ pub fn run_qmp(
                         timed_out: false,
                     },
                     std::mem::take(&mut protocol.lifecycle),
+                    protocol.evidence,
                 ));
             }
             if started.elapsed() >= timeout {
@@ -162,7 +239,66 @@ pub fn run_qmp(
                         timed_out: true,
                     },
                     std::mem::take(&mut protocol.lifecycle),
+                    protocol.evidence,
                 ));
+            }
+            if let (Some((serial_path, screenshot)), Some(connection)) =
+                (display_paths, stream.as_mut())
+            {
+                if protocol.stage == 3
+                    && protocol.pending.is_none()
+                    && !protocol.evidence.quit_requested
+                {
+                    if protocol.shot_done {
+                        protocol.shot_done = false;
+                        let check_log =
+                            fs::File::create(log_path.with_file_name("display-check.txt"))?;
+                        let mut check = Command::new("python3");
+                        check
+                            .args(["-c", include_str!("../../scripts/test-display.py")])
+                            .arg(screenshot)
+                            .stdout(check_log.try_clone()?)
+                            .stderr(check_log);
+                        let completion = crate::run_bounded(
+                            &mut check,
+                            timeout.saturating_sub(started.elapsed()),
+                        )?;
+                        protocol.evidence.screenshot_checked =
+                            !completion.timed_out && completion.status.success();
+                        next_shot = Instant::now() + Duration::from_millis(50);
+                    }
+                    let serial = fs::read_to_string(serial_path)?;
+                    if display::ready(&serial)
+                        && !protocol.lifecycle.rejected_event
+                        && protocol.lifecycle.shutdowns.is_empty()
+                        && started.elapsed() < timeout
+                    {
+                        if protocol.evidence.screenshot_checked {
+                            protocol.evidence.quit_requested = true;
+                            protocol.pending = Some("display-quit".into());
+                            Protocol::send(
+                                connection,
+                                &mut log,
+                                &json!({"execute":"quit", "id":"display-quit"}),
+                            )?;
+                        } else if Instant::now() >= next_shot {
+                            // Never accept a file left behind by an earlier command/run.
+                            match fs::remove_file(screenshot) {
+                                Ok(()) => (),
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                                Err(e) => return Err(e),
+                            }
+                            shots += 1;
+                            let id = format!("display-shot-{shots}");
+                            protocol.pending = Some(id.clone());
+                            Protocol::send(
+                                connection,
+                                &mut log,
+                                &json!({"execute":"screendump", "arguments":{"filename":screenshot}, "id":id}),
+                            )?;
+                        }
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -177,6 +313,94 @@ pub fn run_qmp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reset_after_display_quit_ack_is_closed_transport_only() {
+        struct ResetAfter(std::io::Cursor<Vec<u8>>);
+        impl Read for ResetAfter {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(bytes)? {
+                    0 => Err(io::Error::from_raw_os_error(104)),
+                    count => Ok(count),
+                }
+            }
+        }
+        impl Write for ResetAfter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("display-quit-reset-{}.jsonl", std::process::id()));
+        let mut log = fs::File::create(&path).unwrap();
+        for (ack, partial, display_case) in [
+            (true, false, true),
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let mut p = Protocol {
+                stage: 3,
+                display: display_case,
+                pending: Some("display-quit".into()),
+                evidence: DisplayEvidence {
+                    screenshot_checked: true,
+                    quit_requested: true,
+                    quit_acknowledged: false,
+                },
+                ..Protocol::default()
+            };
+            let mut transcript = b"{\"event\":\"SHUTDOWN\",\"data\":{\"reason\":\"host-qmp-quit\",\"guest\":false}}\n".to_vec();
+            if ack {
+                transcript.extend_from_slice(b"{\"return\":{},\"id\":\"display-quit\"}\n");
+            }
+            if partial {
+                transcript.extend_from_slice(b"{\"event\":");
+            }
+            let mut stream = ResetAfter(std::io::Cursor::new(transcript));
+            let result = p.pump(&mut stream, &mut log);
+            let expected = ack && !partial && display_case;
+            assert_eq!(
+                result.is_ok(),
+                expected,
+                "ack={ack} partial={partial} display={display_case}: {result:?}"
+            );
+            if expected {
+                assert!(
+                    p.pump(&mut stream, &mut log).is_ok(),
+                    "exit drain also tolerates the closed transport"
+                );
+                let serial = "AluminOS: DISPLAY ready width=1024 height=768\nAluminOS: TEST PASS\n";
+                assert!(display::classify_display(
+                    Some(0),
+                    serial,
+                    false,
+                    &p.lifecycle,
+                    &p.evidence
+                )
+                .is_ok());
+                assert!(display::classify_display(
+                    Some(1),
+                    serial,
+                    false,
+                    &p.lifecycle,
+                    &p.evidence
+                )
+                .is_err());
+                assert!(display::classify_display(
+                    Some(0),
+                    serial,
+                    true,
+                    &p.lifecycle,
+                    &p.evidence
+                )
+                .is_err());
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
     #[test]
     fn structured_events_and_negotiation() {
         let mut p = Protocol::default();

@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use xtask::{Arch, ImageCase, classify, classify_memory_probe, qemu_args};
+use xtask::{classify, classify_memory_probe, qemu_args_for_case, Arch, ImageCase};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TOOLCHAIN: &str = "nightly-2026-10-26";
 fn pin(key: &str) -> &'static str {
@@ -143,10 +143,7 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     )?;
     fs::copy(&kernel, fat.join("kernel"))?;
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
-    fs::write(
-        fat.join("limine.conf"),
-        "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n",
-    )?;
+    fs::write(fat.join("limine.conf"), limine_config(case))?;
     // These paths belong to this invocation only; never modify a boot image.
     for path in [
         fat.join("kernel"),
@@ -159,6 +156,14 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     }
     eprintln!("FAT directory: {}", fat.display());
     Ok(fat)
+}
+fn limine_config(case: ImageCase) -> String {
+    let mut config =
+        "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n".to_owned();
+    if case == ImageCase::Display {
+        config.push_str("    resolution: 1024x768x32\n");
+    }
+    config
 }
 // Keep the lifecycle classifier unchanged; negative images add stricter
 // acceptance and can never reinterpret ordinary TEST FAIL as expected success.
@@ -262,7 +267,7 @@ fn boot(
     fs::write(logs.join("firmware.sha256"), hashes)?;
     let vars_copy = logs.join("VARS.fd");
     fs::copy(vars, &vars_copy)?;
-    let mut args = qemu_args(arch, fat, Path::new(code), &vars_copy);
+    let mut args = qemu_args_for_case(arch, fat, Path::new(code), &vars_copy, case);
     if arch == Arch::X86_64 {
         checked(
             Command::new("python3")
@@ -286,30 +291,68 @@ fn boot(
     fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
     let version = Command::new(&binary).arg("--version").output()?;
     fs::write(logs.join("qemu-version.txt"), version.stdout)?;
-    let (completion, lifecycle) =
-        match xtask::qmp::run_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl")) {
-            Ok(result) => result,
-            Err(error) => {
-                fs::write(
-                    logs.join("result.txt"),
-                    format!("case={case:?}\nexpected={expected:?}\nQMP/process error: {error}\n"),
-                )?;
-                return Err(error.into());
-            }
-        };
+    let outcome = if case == ImageCase::Display {
+        xtask::qmp::run_display_qmp(
+            &mut cmd,
+            timeout,
+            &logs.join("qmp.jsonl"),
+            &logs.join("serial.log"),
+            &logs.join("display.ppm"),
+        )
+    } else {
+        xtask::qmp::run_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl")).map(
+            |(completion, lifecycle)| {
+                (
+                    completion,
+                    lifecycle,
+                    xtask::display::DisplayEvidence::default(),
+                )
+            },
+        )
+    };
+    let (completion, lifecycle, display_evidence) = match outcome {
+        Ok(result) => result,
+        Err(error) => {
+            fs::write(
+                logs.join("result.txt"),
+                format!("case={case:?}\nexpected={expected:?}\nQMP/process error: {error}\n"),
+            )?;
+            return Err(error.into());
+        }
+    };
     let serial = fs::read_to_string(logs.join("serial.log"))?;
-    let verdict = classify_image(
-        arch,
-        case,
-        completion.status.code(),
-        &serial,
-        completion.timed_out,
-        &lifecycle,
-    );
+    let verdict = if case == ImageCase::Display {
+        xtask::display::classify_display(
+            completion.status.code(),
+            &serial,
+            completion.timed_out,
+            &lifecycle,
+            &display_evidence,
+        )
+    } else {
+        classify_image(
+            arch,
+            case,
+            completion.status.code(),
+            &serial,
+            completion.timed_out,
+            &lifecycle,
+        )
+    };
+    if case == ImageCase::Display && logs.join("display.ppm").is_file() {
+        let hashes = Command::new("sha256sum")
+            .current_dir(&logs)
+            .arg("display.ppm")
+            .output()?;
+        if !hashes.status.success() {
+            return Err("screenshot hashing failed".into());
+        }
+        fs::write(logs.join("display.sha256"), hashes.stdout)?;
+    }
     fs::write(
         logs.join("result.txt"),
         format!(
-            "case={case:?}\nexpected={expected:?}\nexit={:?}\ntimeout={}\nlifecycle={lifecycle:?}\nresult={verdict:?}\n",
+            "case={case:?}\nexpected={expected:?}\nexit={:?}\ntimeout={}\nlifecycle={lifecycle:?}\ndisplay={display_evidence:?}\nresult={verdict:?}\n",
             completion.status.code(),
             completion.timed_out
         ),
@@ -333,7 +376,13 @@ fn boot(
                 .arg(logs.join("serial.log")),
         )?;
     }
-    if matches!(case, ImageCase::Pass | ImageCase::DeliberateFail | ImageCase::ComponentFatal) {
+    if matches!(
+        case,
+        ImageCase::Pass
+            | ImageCase::DeliberateFail
+            | ImageCase::ComponentFatal
+            | ImageCase::Display
+    ) {
         checked(
             Command::new("python3")
                 .arg(root.join("scripts/test-filesystem.py"))
@@ -347,7 +396,7 @@ fn boot(
         )?;
     }
     println!(
-        "{} {} {expected:?}: verified serial, probe and board exit; {}",
+        "{} {} {expected:?}: verified serial and case-specific evidence; {}",
         arch.name(),
         case.id(),
         logs.display()
@@ -455,6 +504,8 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-filesystem",
                 "-p",
                 "aluminos-scene",
+                "-p",
+                "aluminos-display",
             ])
             .current_dir(root),
     )?;
@@ -467,6 +518,8 @@ fn host_checks(root: &Path) -> Result<()> {
         checked(Command::new("python3").arg(root.join("scripts").join(script)))?;
     }
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
+    checked(Command::new("python3").arg(root.join("xtask/test_display.py")))?;
+    checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
     architecture_check(root)
 }
 fn main() {
@@ -479,7 +532,7 @@ fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let action = args
         .next()
-        .ok_or("usage: cargo xtask build|test --target aarch64|x86_64|all [--timeout SECONDS]")?;
+        .ok_or("usage: cargo xtask build|test --target aarch64|x86_64|all [--timeout SECONDS] [--case CASE]")?;
     if ["demo", "bench", "run"].contains(&action.as_str()) {
         return Err(format!("{action} is not implemented; M0 host harness only").into());
     }
@@ -488,9 +541,19 @@ fn run() -> Result<()> {
     }
     let mut target = "all".to_owned();
     let mut timeout = Duration::from_secs(120);
+    let mut selected_case = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--target" => target = args.next().ok_or("missing --target value")?,
+            "--case" => {
+                let id = args.next().ok_or("missing --case value")?;
+                selected_case = Some(
+                    ImageCase::ALL
+                        .into_iter()
+                        .find(|case| case.id() == id)
+                        .ok_or("invalid image case")?,
+                );
+            }
             "--timeout" => {
                 let seconds = args.next().ok_or("missing timeout")?.parse::<u64>()?;
                 if seconds == 0 {
@@ -514,7 +577,9 @@ fn run() -> Result<()> {
     }
     let host_result = if action == "test" || action == "host-test" {
         host_checks(&root)
-    } else { Ok(()) };
+    } else {
+        Ok(())
+    };
     if action == "host-test" {
         return host_result;
     }
@@ -527,7 +592,10 @@ fn run() -> Result<()> {
         .join(format!("run-{stamp}-{}", std::process::id()));
     fs::create_dir_all(invocation.parent().unwrap())?;
     fs::create_dir(&invocation)?;
-    fs::write(invocation.join("host-result.txt"), format!("{host_result:?}\n"))?;
+    fs::write(
+        invocation.join("host-result.txt"),
+        format!("{host_result:?}\n"),
+    )?;
     let source = invocation.join("source");
     checked(
         Command::new("python3")
@@ -539,7 +607,9 @@ fn run() -> Result<()> {
     )?;
     record_provenance(&invocation)?;
     for arch in arches {
-        let cases: &[ImageCase] = if action == "test" {
+        let cases: &[ImageCase] = if let Some(case) = &selected_case {
+            std::slice::from_ref(case)
+        } else if action == "test" {
             &ImageCase::ALL
         } else {
             &[ImageCase::Pass]
@@ -557,6 +627,16 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn display_resolution_is_entry_local_and_case_specific() {
+        assert_eq!(limine_config(ImageCase::Display), "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n    resolution: 1024x768x32\n");
+        for case in ImageCase::ALL {
+            assert_eq!(
+                limine_config(case).contains("resolution:"),
+                case == ImageCase::Display
+            );
+        }
+    }
     #[test]
     fn negative_images_require_pass_board_exit_and_clean_lifecycle() {
         let serial = "AluminOS: BOOT-STATE end support=unvalidated\nAluminOS: ABI stack aligned=true\nAluminOS: MEMORY-PROBE v=1 case=capacity arch=x86_64 phase=pre event=begin\nAluminOS: MEMORY-PROBE v=1 case=capacity arch=x86_64 phase=pre event=reject stage=build error=capacity root0-before=0x0000000000001000 root1-before=0x0000000000000000 root0-after=0x0000000000001000 root1-after=0x0000000000000000 activation-calls=0 injection-count=1\nAluminOS: MEMORY-PROBE v=1 case=capacity arch=x86_64 phase=pre event=pass\nAluminOS: TEST PASS\n";
@@ -582,17 +662,15 @@ mod evidence_tests {
             };
             assert!(classify_image(Arch::X86_64, case, Some(33), serial, false, &bad).is_err());
         }
-        assert!(
-            classify_image(
-                Arch::X86_64,
-                case,
-                Some(35),
-                "AluminOS: TEST FAIL\n",
-                false,
-                &clean
-            )
-            .is_err()
-        );
+        assert!(classify_image(
+            Arch::X86_64,
+            case,
+            Some(35),
+            "AluminOS: TEST FAIL\n",
+            false,
+            &clean
+        )
+        .is_err());
         assert_eq!(
             classify_image(
                 Arch::X86_64,
