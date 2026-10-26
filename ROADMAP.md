@@ -26,10 +26,10 @@ blockers; do not repeat passing checks without a reason.
 | Growable application heap and low virtual-address GC allocations | Not implemented | Browser allocations exceed the bootstrap arena; validate Ladybird pointer representation on both targets |
 | Component crash unwind/restart | Accepted owned filesystem panic cleanup, two fresh restarts and destructor-panic termination on both targets | Extend the scoped boundary to actual application components |
 | Scheduling and component heap accounting | Not implemented | Extend the initial owned restart boundary to concurrent components |
-| Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Shared MADT resource decoding tested; hardware backends pending | Both backends before driver consumers |
-| Timer interface with generic timer and TSC deadline | Not implemented | Both backends before scheduling consumers |
+| Interrupt interface with GICv3 ITS/LPIs and LAPIC/MSI-X | Both backends implemented and compile/link tested; source review and guests pending | Both backends before driver consumers |
+| Timer interface with generic timer and TSC deadline | Patched TCG facility and x86 OVMF matrix verified; GTDT decoding ready; both kernel backends compile/link tested; guests pending | Both hardware backends before scheduling consumers |
 | SMP bring-up interface and both implementations | Not implemented | ACPI discovery, owned per-CPU state and ARM-correct publication |
-| Runtime memory attributes and mapping operations | Partial: bootstrap MAIR/PAT validated | Device/DMA mappings and explicit barriers; no architecture conditionals in generic code |
+| Runtime memory attributes and mapping operations | Accepted additive low-VA mappings, rejection/recovery and display coexistence on both targets | Device/DMA mappings and explicit barriers; no architecture conditionals in generic code |
 
 ## Storage and services
 
@@ -57,8 +57,8 @@ interface leaves ext4 available without changing callers.
 | Windows, focus, shortcuts and pointer/keyboard input | Not implemented | Direct system components and input-device integration |
 | Text shaping, fonts and system IME | Not implemented | Composition/commit handling shared by native applications |
 | System clipboard and copy/paste | Not implemented | Ownership-based content transfer and browser integration |
-| C/C++ toolchain and libc personality | Not implemented | Recompile existing software; POSIX shapes remain inside this personality |
-| Browser resource image and dependency sysroots | Not implemented | Bundle fonts, ICU data, CA and Ladybird assets; cross-build real upstream archives for both targets |
+| C/C++ toolchain and libc personality | Real libc, compiler-rt, AK/LibCoreMinimal archives built on both targets; 108 personality imports remain | Implement direct native service calls and TLS/startup; POSIX shapes stay inside the personality |
+| Browser resource image and dependency sysroots | Initial native libc++/libc++abi/simdutf sysroots built; full browser closure pending | Bundle fonts, ICU data, CA and Ladybird assets; complete upstream dependencies |
 | Native Ladybird platform/frontend | Not implemented | Port LibWebView and required runtime dependencies; no browser rewrite |
 | Real HTTPS page in a desktop browser window | Not implemented | Integrate networking, resource storage, rendering and input |
 | End-to-end typing through IME and copy/paste through system clipboard | Not implemented | Exercise visible browser behavior on both targets |
@@ -87,3 +87,9 @@ All four bootstrap exceptions are retired with independent acceptance, including
 [component unwind/restart](audits/2026-10-26-component-unwind-acceptance.md).
 The declared stage remains M1; general component loading, scheduling and resource
 accounting remain open. No expiry was extended.
+
+Latest bounded mapping evidence: [runtime record](audits/2026-10-26-additive-runtime.md).
+Both original aggregate runs exposed a host-wrapper import failure; corrected host
+checks passed separately without repeating the passing guests.
+Scoped [additive mapping acceptance](audits/2026-10-26-additive-acceptance.md)
+excludes IRQ integration, unmapping and reclamation.

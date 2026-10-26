@@ -132,7 +132,7 @@ pub fn qemu_args(arch: Arch, fat: &Path, code: &Path, vars: &Path) -> Vec<String
             "-accel",
             "tcg",
             "-cpu",
-            "Nehalem-v1",
+            "Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce",
             "-device",
             "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ],
@@ -362,7 +362,7 @@ mod tests {
                 Arch::X86_64 => {
                     assert!(pair("-machine", "pc-q35-8.2,acpi=on"));
                     assert!(pair("-accel", "tcg"));
-                    assert!(pair("-cpu", "Nehalem-v1"));
+                    assert!(pair("-cpu", "Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce"));
                     assert!(pair("-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"));
                 }
             }

@@ -13,9 +13,11 @@ HTTPS page, with system IME and clipboard, verified by one command on each targe
 | aarch64 | QEMU virt | spark-3 | KVM |
 | x86-64 | QEMU q35 | spark-2 | TCG |
 
-**Current implementation is a bootstrap self-test, not a desktop or browser.**
-Limine hands off to Rust; uACPI discovers tables and the serial console; separate
-passing/failing images exercise serial result and guest termination handling.
+**Current implementation renders retained desktop panels on both targets.**
+Boot checks also exercise owned 4 KiB mappings, physical RAM allocation/reuse,
+RAM filesystem operations, component panic cleanup and fresh restarts. Interactive
+input, native Ladybird, networking, IME and clipboard remain unfinished; see
+[the live roadmap](ROADMAP.md).
 No Linux guest performance comparison has been implemented or claimed.
 
 From this checkout, with the documented SSH aliases:
@@ -29,7 +31,11 @@ From this checkout, with the documented SSH aliases:
 The scripts use dedicated runner directories, retain evidence and retrieve logs
 under `target/remote-evidence`. They never use spark-1. Local runner invocation
 is `cargo xtask test --target aarch64` on spark-3, or `--target x86_64` on spark-2.
-The pinned toolchain and runner packages must already be installed. Unimplemented
+The pinned toolchain and runner packages must already be installed. x86 now uses
+the private, hash-pinned [deadline-capable QEMU build](board/qemu-q35/qemu-patches/README.md)
+at `$HOME/qemu-tsc-deadline` on the runner. Its executable and ROM directory are
+copied, verified and retained per run; there is no fallback to distro TCG without
+deadline support. ARM continues to use its installed QEMU/KVM. Unimplemented
 `demo` and `bench` commands fail explicitly.
 
 - [Goal and acceptance criteria](GOAL.md)

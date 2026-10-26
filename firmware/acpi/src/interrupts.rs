@@ -6,6 +6,27 @@
 
 use crate::{Error, table, u32_at, u64_at};
 
+/// GTDT GSIV and raw ACPI timer flags, not a controller binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timer { pub interrupt: u32, pub flags: u32 }
+
+/// Fixed architectural timer fields from ACPI 6.5 §5.2.25. Platform timer
+/// subtables and optional EL2 virtual timers are not interpreted by this API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gtdt {
+    pub physical_el1: Timer,
+    pub virtual_el1: Timer,
+    pub physical_el2: Timer,
+}
+impl Gtdt {
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes = table(bytes, b"GTDT", 96)?;
+        if bytes[8] >= 3 && bytes.len() < 104 { return Err(Error::InvalidLength); }
+        let timer = |offset| Timer { interrupt:u32_at(bytes,offset), flags:u32_at(bytes,offset+4) };
+        Ok(Self { physical_el1:timer(56), virtual_el1:timer(64), physical_el2:timer(72) })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry<'a> {
     LocalApic {

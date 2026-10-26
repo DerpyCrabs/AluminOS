@@ -1,4 +1,4 @@
-//! Bounded inactive four-level, 512-slot, 4 KiB tables. No activation API.
+//! Bounded four-level, 512-slot, 4 KiB tables and additive plans. No activation API.
 //!
 //! These public safe traits describe numeric storage and semantics, not physical
 //! ownership. Arbitrary implementations may lie, share interior mutable backing,
@@ -24,6 +24,7 @@ pub enum TableError {
     ReusedTable,
     UnreachableTable,
     Mismatch,
+    Manifest(crate::ManifestError),
 }
 
 /// All pages have 512 entries. Methods must return errors for invalid indices.
@@ -113,7 +114,7 @@ pub struct InactiveTables<S, E, const P: usize, const N: usize> {
     allocated: usize,
 }
 /// A semantic inspection result, NOT a hardware activation capability.
-/// No store, encoder, mutation, or activation API is exposed.
+/// No store, encoder, or activation API is exposed. Extensions are additive only.
 pub struct VerifiedTables<S, E, const P: usize, const N: usize> {
     tables: InactiveTables<S, E, P, N>,
     report: InspectionReport,
@@ -538,6 +539,342 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> Walker<'_, 
         if level != 0 && self.report.leaf_pages == leaves_before {
             return Err(TableError::Mismatch);
         }
+        Ok(())
+    }
+}
+
+/// A numeric descriptor write, not permission to access physical memory.
+/// Publication writes name previously invalid entries in existing tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtensionWrite {
+    pub table: TableId,
+    pub table_address: PhysAddr,
+    pub slot: usize,
+    pub expected: u64,
+    pub value: u64,
+}
+const EMPTY_WRITE: ExtensionWrite = ExtensionWrite {
+    table: TableId(0),
+    table_address: PhysAddr::new(0),
+    slot: 0,
+    expected: 0,
+    value: 0,
+};
+
+/// Consumes the old wrapper and holds a completely inspected prospective tree.
+/// W bounds descriptor writes (excluding initialization of new pages to invalid).
+/// Dropping this plan before publish performs no writes. No mutable store escapes.
+pub struct PreparedExtension<S, E, const P: usize, const N: usize, const W: usize> {
+    old: VerifiedTables<S, E, P, N>,
+    manifest: Manifest<N>,
+    addresses: [Option<PhysAddr>; P],
+    writes: [ExtensionWrite; W],
+    count: usize,
+    publication_count: usize,
+    needed: usize,
+}
+struct ExtensionPlan<const P: usize, const N: usize, const W: usize> {
+    manifest: Manifest<N>,
+    addresses: [Option<PhysAddr>; P],
+    writes: [ExtensionWrite; W],
+    count: usize,
+    publication_count: usize,
+    needed: usize,
+}
+impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
+    /// Read-only preflight of one additive mapping. Rejects even identical VA
+    /// overlap. Revalidates the entire old tree, manifest aliases, exact topology,
+    /// identities, effective ancestor permissions and the complete proposed tree.
+    /// Failure consumes this numeric wrapper, but performs no storage writes.
+    /// Runtime owners should use `try_prepare_extension` to retain ownership on
+    /// rejected requests. This convenience entry preserves the original API.
+    pub fn prepare_extension<const W: usize>(
+        self,
+        requested: crate::Mapping,
+    ) -> Result<PreparedExtension<S, E, P, N, W>, TableError> {
+        self.try_prepare_extension(requested)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Recoverable read-only preflight. On ANY error, returns the original owner
+    /// unchanged together with the error; no storage writes have occurred.
+    /// Returning the owner preserves its lifetime, not proof that externally
+    /// corrupted storage remains valid. A malformed old tree still requires the
+    /// trusted caller to fail closed. Successful plans preserve all old mappings.
+    pub fn try_prepare_extension<const W: usize>(
+        self,
+        requested: crate::Mapping,
+    ) -> Result<PreparedExtension<S, E, P, N, W>, (TableError, Self)> {
+        match self.plan_extension::<W>(requested) {
+            Ok(plan) => Ok(PreparedExtension {
+                old: self,
+                manifest: plan.manifest,
+                addresses: plan.addresses,
+                writes: plan.writes,
+                count: plan.count,
+                publication_count: plan.publication_count,
+                needed: plan.needed,
+            }),
+            Err(error) => Err((error, self)),
+        }
+    }
+
+    fn plan_extension<const W: usize>(
+        &self,
+        requested: crate::Mapping,
+    ) -> Result<ExtensionPlan<P, N, W>, TableError> {
+        let t = &self.tables;
+        inspect::<S, E, P, N>(&t.store, &t.encoder, self.roots(), t.allocated, &t.manifest)?;
+        let mut manifest = Manifest::new();
+        for m in t.manifest.iter() {
+            manifest.insert(*m).map_err(TableError::Manifest)?;
+        }
+        manifest.insert(requested).map_err(TableError::Manifest)?;
+        intentions::<E, P, N>(&t.encoder, &manifest, t.root_count)?;
+        let (addresses, needed) =
+            preflight::<S, E, P, N>(&t.store, &t.encoder, &manifest, t.root_count)?;
+        let mut overlay = ExtensionOverlay {
+            store: &t.store,
+            addresses: &addresses,
+            old_count: t.allocated,
+            invalid: t.encoder.invalid(),
+            writes: [EMPTY_WRITE; W],
+            count: 0,
+        };
+        let mut allocated = t.allocated;
+        for page in 0..requested.virtual_range().page_count() {
+            let loc = location(
+                &t.encoder,
+                requested
+                    .virtual_range()
+                    .page(page)
+                    .ok_or(TableError::Geometry)?,
+                t.root_count,
+            )?;
+            let mut table = t.roots[loc.root];
+            let mut context = t.encoder.root_context(loc.root);
+            for level in 0..LEVELS {
+                let slot = loc.indices[level];
+                let raw = overlay.read(table, slot)?;
+                let decoded = t.encoder.decode(level, raw, context)?;
+                if level == LEVELS - 1 {
+                    if !matches!(decoded, Decoded::Invalid) {
+                        return Err(TableError::Descriptor);
+                    }
+                    let pa = requested
+                        .physical_range()
+                        .page(page)
+                        .ok_or(TableError::Geometry)?;
+                    overlay.write(
+                        table,
+                        slot,
+                        t.encoder
+                            .encode_leaf(pa, requested.permissions(), requested.kind())?,
+                    )?;
+                } else {
+                    let (child, next) = match decoded {
+                        Decoded::Invalid => {
+                            if allocated >= needed {
+                                return Err(TableError::Capacity);
+                            }
+                            let child = TableId(allocated);
+                            allocated += 1;
+                            let pa = addresses[child.0].ok_or(TableError::Allocation)?;
+                            let value = t.encoder.encode_table(level, pa)?;
+                            overlay.write(table, slot, value)?;
+                            match t.encoder.decode(level, value, context)? {
+                                Decoded::Table { address, context } if address == pa => {
+                                    (child, context)
+                                }
+                                _ => return Err(TableError::Descriptor),
+                            }
+                        }
+                        Decoded::Table { address, context } => {
+                            (resolve(&addresses, allocated, address)?, context)
+                        }
+                        _ => return Err(TableError::Descriptor),
+                    };
+                    table = child;
+                    context = next;
+                }
+            }
+        }
+        if allocated != needed {
+            return Err(TableError::Allocation);
+        }
+        inspect::<_, E, P, N>(&overlay, &t.encoder, self.roots(), needed, &manifest)?;
+        let count = overlay.count;
+        let mut writes = overlay.writes;
+        writes[..count].sort_unstable_by_key(|w| w.table.0 >= t.allocated);
+        let publication_count = writes[..count]
+            .iter()
+            .filter(|w| w.table.0 < t.allocated)
+            .count();
+        Ok(ExtensionPlan {
+            manifest,
+            addresses,
+            writes,
+            count,
+            publication_count,
+            needed,
+        })
+    }
+}
+impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize, const W: usize>
+    PreparedExtension<S, E, P, N, W>
+{
+    /// Exact additional arena slots, a contiguous suffix of the owned allocation.
+    pub fn new_pages(&self) -> impl Iterator<Item = (TableId, PhysAddr)> + '_ {
+        (self.old.tables.allocated..self.needed)
+            .map(|id| (TableId(id), self.addresses[id].expect("preflight identity")))
+    }
+    pub fn publication_writes(&self) -> &[ExtensionWrite] {
+        &self.writes[..self.publication_count]
+    }
+    /// Writes applied to new, unreachable pages after their invalid initialization.
+    pub fn initialization_writes(&self) -> &[ExtensionWrite] {
+        &self.writes[self.publication_count..self.count]
+    }
+    /// Initialize unreachable pages, then let a caller publish only the listed
+    /// invalid entries. The callback must perform the writes; there is no generic
+    /// live-store mutation API. Commit intentions only after callback success AND
+    /// independent whole-tree readback. A no-op callback cannot certify success.
+    ///
+    /// This is a SAFE NUMERIC protocol, NOT a hardware publication capability.
+    /// A trusted architecture caller must establish stable/exclusive ownership of
+    /// the entire arena (including unused slots), serialize all access, preserve
+    /// existing mappings and permanent RAM coverage, check invalid destinations,
+    /// and provide architecture-specific atomic writes, barriers, cache/TLB
+    /// maintenance and hardware-updated-bit handling. New pages must remain
+    /// unreachable until fully initialized and visible. The callback must finish
+    /// publication before returning success. No trait here proves these facts.
+    /// For RAM aliases the caller must consume/retain the relevant owned Pages
+    /// and prevent existing slice access before lending access through a new
+    /// alias. For MMIO it must reject overlaps with ALL RAM, including RAM not
+    /// present in this manifest. Numeric alias checks confer neither authority.
+    /// Active mappings and FrameOwner immutable coverage must remain unchanged.
+    ///
+    /// Errors after staging/publication are NOT rollback: writes may remain and
+    /// the wrapper is consumed. A live caller must retain permanent ownership and
+    /// fail closed or recover under its own transition protocol, never free RAM.
+    pub fn publish(
+        mut self,
+        publish: impl FnOnce(&[ExtensionWrite]) -> Result<(), TableError>,
+    ) -> Result<VerifiedTables<S, E, P, N>, TableError> {
+        let t = &mut self.old.tables;
+        // Repeat semantic preflight before the first write, catching changed
+        // backing/identities. Safe lying or racing implementations remain numeric.
+        inspect::<S, E, P, N>(
+            &t.store,
+            &t.encoder,
+            &t.roots[..t.root_count],
+            t.allocated,
+            &t.manifest,
+        )?;
+        for id in 0..self.needed {
+            if Some(physical(&t.store, &t.encoder, TableId(id))?) != self.addresses[id] {
+                return Err(TableError::Allocation);
+            }
+        }
+        for w in &self.writes[..self.publication_count] {
+            if t.store.read(w.table, w.slot)? != w.expected {
+                return Err(TableError::Mismatch);
+            }
+        }
+        let overlay = ExtensionOverlay {
+            store: &t.store,
+            addresses: &self.addresses,
+            old_count: t.allocated,
+            invalid: t.encoder.invalid(),
+            writes: self.writes,
+            count: self.count,
+        };
+        inspect::<_, E, P, N>(
+            &overlay,
+            &t.encoder,
+            &t.roots[..t.root_count],
+            self.needed,
+            &self.manifest,
+        )?;
+        for id in t.allocated..self.needed {
+            for slot in 0..SLOTS {
+                t.store.write(TableId(id), slot, t.encoder.invalid())?;
+            }
+        }
+        for w in &self.writes[self.publication_count..self.count] {
+            t.store.write(w.table, w.slot, w.value)?;
+        }
+        publish(&self.writes[..self.publication_count])?;
+        let report = inspect::<S, E, P, N>(
+            &t.store,
+            &t.encoder,
+            &t.roots[..t.root_count],
+            self.needed,
+            &self.manifest,
+        )?;
+        t.manifest = self.manifest;
+        t.allocated = self.needed;
+        self.old.report = report;
+        Ok(self.old)
+    }
+}
+// Read-only prospective store. Its write method records a finite plan, never
+// forwards writes to the actual store. New pages read as invalid plus the plan.
+struct ExtensionOverlay<'a, S, const P: usize, const W: usize> {
+    store: &'a S,
+    addresses: &'a [Option<PhysAddr>; P],
+    old_count: usize,
+    invalid: u64,
+    writes: [ExtensionWrite; W],
+    count: usize,
+}
+impl<S: TableStore, const P: usize, const W: usize> TableStore for ExtensionOverlay<'_, S, P, W> {
+    fn capacity(&self) -> usize {
+        self.store.capacity().min(P)
+    }
+    fn physical_address(&self, table: TableId) -> Result<PhysAddr, TableError> {
+        self.addresses
+            .get(table.0)
+            .copied()
+            .flatten()
+            .ok_or(TableError::Allocation)
+    }
+    fn read(&self, table: TableId, slot: usize) -> Result<u64, TableError> {
+        self.physical_address(table)?;
+        if slot >= SLOTS {
+            return Err(TableError::Storage);
+        }
+        if let Some(w) = self.writes[..self.count]
+            .iter()
+            .find(|w| w.table == table && w.slot == slot)
+        {
+            return Ok(w.value);
+        }
+        if table.0 < self.old_count {
+            self.store.read(table, slot)
+        } else {
+            Ok(self.invalid)
+        }
+    }
+    fn write(&mut self, table: TableId, slot: usize, value: u64) -> Result<(), TableError> {
+        if self.count == W {
+            return Err(TableError::Capacity);
+        }
+        if self.writes[..self.count]
+            .iter()
+            .any(|w| w.table == table && w.slot == slot)
+        {
+            return Err(TableError::Descriptor);
+        }
+        let expected = self.read(table, slot)?;
+        self.writes[self.count] = ExtensionWrite {
+            table,
+            table_address: self.physical_address(table)?,
+            slot,
+            expected,
+            value,
+        };
+        self.count += 1;
         Ok(())
     }
 }

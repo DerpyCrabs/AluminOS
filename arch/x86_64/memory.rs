@@ -1,7 +1,9 @@
 //! x86 integration of the shared builder with trusted retained boot resources.
+//! Unsafe-keyword ceiling: 14 (10 existing plus extension, publication, MSR read,
+//! and privileged mapping-state capture).
 use super::{
     faults,
-    paging::Format,
+    paging::{Format, Snapshot},
     transition::{self, cache::Range},
 };
 use crate::{
@@ -9,7 +11,7 @@ use crate::{
     boot_store::{self, Store, TABLE_PAGES},
 };
 use aluminos_memory::{
-    MemoryKind, Permissions, PhysAddr,
+    Mapping, MemoryKind, Permissions, PhysAddr,
     tables::{InspectionReport, VerifiedTables, build},
 };
 
@@ -33,7 +35,11 @@ impl From<&'static str> for Error {
 pub struct Active {
     display: Option<super::display::Resource>,
     display_claimed: bool,
-    _tables: VerifiedTables<Store, Format, TABLE_PAGES, MAP_CAPACITY>,
+    _tables: Option<VerifiedTables<Store, Format, TABLE_PAGES, MAP_CAPACITY>>,
+    publication: boot_store::Publication,
+    retained: &'static BootManifest,
+    mapping_snapshot: Snapshot,
+    mapping_mtrrs: transition::cache::Mtrrs,
     _faults: faults::Installed,
     report: InspectionReport,
     root: u64,
@@ -42,12 +48,20 @@ impl Active {
     /// The immutable final manifest was inspected from actual CR3 at takeover.
     /// No safe API can alter those mappings while this owner is retained.
     pub fn contains_normal_ram(&self, range: aluminos_memory::PhysRange, hhdm: u64) -> bool {
-        crate::boot_memory::hhdm_ram_mapping(range, hhdm)
-            .is_some_and(|mapping| self._tables.covers(mapping))
+        crate::boot_memory::hhdm_ram_mapping(range, hhdm).is_some_and(|mapping| {
+            self._tables
+                .as_ref()
+                .is_some_and(|tables| tables.covers(mapping))
+        })
     }
     /// Lend the exclusively retained mapping once; copied metadata grants no access.
     pub fn claim_display(&mut self) -> Result<super::display::BootDisplay<'_>, Error> {
-        if self.display_claimed { return Err("display already claimed".into()); }
+        if self._tables.is_none() {
+            return Err("x86 mapping owner poisoned".into());
+        }
+        if self.display_claimed {
+            return Err("display already claimed".into());
+        }
         let resource = self.display.ok_or("no owned display")?;
         self.display_claimed = true;
         // SAFETY: successful takeover inspected the actual roots and retains their
@@ -55,6 +69,7 @@ impl Active {
         Ok(unsafe { super::display::BootDisplay::new(self, resource) })
     }
 
+    /// Last successful actual-root inspection; historical if publication poisoned.
     pub fn report(&self) -> InspectionReport {
         self.report
     }
@@ -62,8 +77,228 @@ impl Active {
         [self.root, 0]
     }
 }
-fn check_display(manifest: &BootManifest, display: Option<aluminos_display::ValidatedBootDisplay>)
-    -> Result<(), &'static str> {
+impl Active {
+    /// Add bounded RW/NX pages; return a fresh actual-CR3 inspection report.
+    /// Preflight failure restores the exact owner. Failure after staging poisons
+    /// extension/display access; permanent arena storage is never released.
+    ///
+    /// # Safety
+    /// Sole CPL0 bootstrap CPU with IF=0, owned fatal resources, nontrapping
+    /// control/MSR access, no concurrent control/cache/table changes or migration.
+    /// All takeover ownership and retention obligations still hold. Authenticate
+    /// backing: consume/retain Pages and forbid existing slice access before
+    /// lending a new RAM alias. For Device reject ALL RAM, including unmapped RAM,
+    /// authenticate MMIO ownership, and exclude incompatible physical aliases.
+    /// Do extensions before lending long-lived display borrows.
+    /// No SMP/IRQ-enabled use. On publication failure retain backing and fail closed.
+    #[inline(never)]
+    pub unsafe fn extend_mapping(&mut self, mapping: Mapping) -> Result<InspectionReport, Error> {
+        if self._tables.is_none() {
+            return Err("x86 mapping owner poisoned".into());
+        }
+        boot_store::extension_allowed(&self.retained, mapping)?;
+        self._faults
+            .verify_current()
+            .map_err(|_| "x86 fault resources changed")?;
+        let before = mapping_capture(self.mapping_snapshot)?;
+        self.check_mapping_state(&before)?;
+        let range = Range {
+            start: mapping.physical_range().start().get(),
+            end: mapping.physical_range().end().get(),
+        };
+        if mapping.kind() == MemoryKind::Normal {
+            before
+                .mtrrs
+                .verify(&[range])
+                .map_err(|e| Error::State(e.into()))?;
+        } else {
+            device_cache(&before.mtrrs, before.snapshot.pat, range)?;
+        }
+        let tables = self._tables.take().ok_or("x86 mapping owner poisoned")?;
+        let allocated = tables.report().table_pages;
+        self.publish_extension(
+            Self::preflight_extension(tables, mapping),
+            before,
+            allocated,
+        )
+    }
+    // Keep the generic planner's large temporaries out of the publication
+    // caller frame even under LTO; the result is written into the caller slot.
+    #[inline(never)]
+    fn preflight_extension(
+        tables: VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
+        mapping: Mapping,
+    ) -> Result<
+        aluminos_memory::tables::PreparedExtension<
+            Store,
+            Format,
+            { boot_store::TABLE_PAGES },
+            MAP_CAPACITY,
+            { boot_store::EXTENSION_WRITES },
+        >,
+        (
+            aluminos_memory::tables::TableError,
+            VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
+        ),
+    > {
+        tables.try_prepare_extension::<{ boot_store::EXTENSION_WRITES }>(mapping)
+    }
+    #[inline(never)]
+    fn publish_extension(
+        &mut self,
+        prepared: Result<
+            aluminos_memory::tables::PreparedExtension<
+                Store,
+                Format,
+                { boot_store::TABLE_PAGES },
+                MAP_CAPACITY,
+                { boot_store::EXTENSION_WRITES },
+            >,
+            (
+                aluminos_memory::tables::TableError,
+                VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
+            ),
+        >,
+        before: MappingState,
+        allocated: usize,
+    ) -> Result<InspectionReport, Error> {
+        let plan = match prepared {
+            Ok(plan) => plan,
+            Err((_, tables)) => {
+                self._tables = Some(tables);
+                return Err("x86 extension preflight rejected".into());
+            }
+        };
+        let tables = plan.publish(|writes| {
+            // SAFETY: sole CPU/masked, WB coherent arena and PCIDE=PGE=0 were
+            // checked above. x86 orders WB child stores before aligned parent
+            // stores. MOV CR3 (same root, no no-flush bit) serializes and flushes
+            // non-global TLB/PSC entries. No nomem compiler escape is permitted.
+            unsafe {
+                let result = self.publication.publish(writes, allocated);
+                core::arch::asm!("mov cr3, {}", in(reg) self.root, options(nostack, preserves_flags));
+                result
+            }
+        }).map_err(|_| "x86 publication failed; owner poisoned")?;
+        let after = mapping_capture(self.mapping_snapshot)?;
+        self.check_mapping_state(&after)?;
+        if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
+            return Err("x86 controls changed during publication; owner poisoned".into());
+        }
+        self._faults
+            .verify_current()
+            .map_err(|_| "x86 fault resources changed; owner poisoned")?;
+        let report = tables
+            .inspect_roots(&[PhysAddr::new(after.root)])
+            .map_err(|_| "x86 extension readback failed; owner poisoned")?;
+        self._tables = Some(tables);
+        self.report = report;
+        self.root = after.root;
+        Ok(report)
+    }
+    fn check_mapping_state(&self, state: &MappingState) -> Result<(), Error> {
+        let base = self.mapping_snapshot;
+        let now = state.snapshot;
+        // FP setup legitimately clears CR0.EM/TS and sets CR4.OSFXSR. These bits
+        // do not affect paging. All other changes, especially PGE/PCIDE, fail.
+        let fp0 = (1 << 2) | (1 << 3);
+        let fp4 = 1 << 9;
+        if state.root != self.root
+            || state.flags & (1 << 9) != 0
+            || now.cr0 & !fp0 != base.cr0 & !fp0
+            || now.cr0 & fp0 & !base.cr0 != 0
+            || now.cr4 & !fp4 != base.cr4 & !fp4
+            || base.cr4 & fp4 & !now.cr4 != 0
+            || now.efer != base.efer
+            || now.pat != base.pat
+            || state.mtrrs != self.mapping_mtrrs
+        {
+            return Err("x86 mapping controls/cache/root changed".into());
+        }
+        let constructor = if self.display.is_some() {
+            Format::new_with_framebuffer
+        } else {
+            Format::new
+        };
+        constructor(now).map_err(|_| "x86 unsupported extension control state")?;
+        Ok(())
+    }
+}
+struct MappingState {
+    snapshot: Snapshot,
+    root: u64,
+    flags: u64,
+    mtrrs: transition::cache::Mtrrs,
+}
+fn mapping_msr(index: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: private caller has the takeover's Intel/MSR/MTRR feature proof.
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") index, out("eax") lo, out("edx") hi,
+        options(nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+fn mapping_mtrrs(bits: u8) -> Result<transition::cache::Mtrrs, Error> {
+    let cap = mapping_msr(0xfe);
+    if cap & !0x5ff != 0 || cap & 255 > 16 || cap & (1 << 8) == 0 {
+        return Err("x86 unsupported extension MTRRs".into());
+    }
+    let mut variable = [(0, 0); 16];
+    for (i, pair) in variable.iter_mut().take((cap & 255) as usize).enumerate() {
+        *pair = (
+            mapping_msr(0x200 + 2 * i as u32),
+            mapping_msr(0x201 + 2 * i as u32),
+        );
+    }
+    Ok(transition::cache::Mtrrs {
+        bits,
+        cap,
+        default: mapping_msr(0x2ff),
+        variable,
+        fixed: [
+            0x250, 0x258, 0x259, 0x268, 0x269, 0x26a, 0x26b, 0x26c, 0x26d, 0x26e, 0x26f,
+        ]
+        .map(mapping_msr),
+    })
+}
+fn mapping_capture(base: Snapshot) -> Result<MappingState, Error> {
+    let (cr0, root, cr4, flags);
+    // SAFETY: private readback under the unsafe entry's CPL0/retained-stack contract.
+    unsafe {
+        core::arch::asm!("mov {}, cr0", "mov {}, cr3", "mov {}, cr4", "pushfq", "pop {}",
+        out(reg) cr0, out(reg) root, out(reg) cr4, out(reg) flags);
+    }
+    Ok(MappingState {
+        snapshot: Snapshot {
+            cr0,
+            cr4,
+            pat: mapping_msr(0x277),
+            efer: mapping_msr(0xc0000080),
+            ..base
+        },
+        root,
+        flags,
+        mtrrs: mapping_mtrrs(base.physical_bits)?,
+    })
+}
+fn device_cache(mtrrs: &transition::cache::Mtrrs, pat: u64, range: Range) -> Result<(), Error> {
+    if (pat >> 24) & 255 != 0 {
+        return Err("x86 Device requires PAT3 UC".into());
+    }
+    // Reuse the production bounded MTRR resolver's defined-overlap predicate.
+    // Despite its framebuffer name this method's numeric proof is only that
+    // resolution is defined. PAT UC combines with every defined MTRR type as UC
+    // (Intel SDM Vol.3A table 13-7); it is not the UC-minus PAT encoding.
+    mtrrs
+        .verify_framebuffer(&[range])
+        .map_err(|e| Error::State(e.into()))
+}
+
+fn check_display(
+    manifest: &BootManifest,
+    display: Option<aluminos_display::ValidatedBootDisplay>,
+) -> Result<(), &'static str> {
     let expected = display.map(|d| d.page_mapping());
     let mut found = false;
     for mapping in manifest.iter() {
@@ -76,7 +311,9 @@ fn check_display(manifest: &BootManifest, display: Option<aluminos_display::Vali
             return Err("framebuffer aliases another retained resource");
         }
     }
-    if found != expected.is_some() { return Err("framebuffer resource missing from manifest"); }
+    if found != expected.is_some() {
+        return Err("framebuffer resource missing from manifest");
+    }
     Ok(())
 }
 
@@ -132,11 +369,30 @@ unsafe fn takeover_inner(
 ) -> Result<Active, Error> {
     let prepared = prepare_display(manifest, image, port, display)?;
     let display_resource = display.map(super::display::Resource::prepare);
-    let Prepared { manifest, normal, count, arenas, framebuffer, format } = prepared;
-    let validated = transition::validate_display(&normal[..count], &arenas, &framebuffer[..usize::from(display.is_some())], 0, 3).map_err(Error::State)?;
+    let Prepared {
+        manifest,
+        normal,
+        count,
+        arenas,
+        framebuffer,
+        format,
+    } = prepared;
+    let validated = transition::validate_display(
+        &normal[..count],
+        &arenas,
+        &framebuffer[..usize::from(display.is_some())],
+        0,
+        3,
+    )
+    .map_err(Error::State)?;
     // SAFETY: both extents were checked within the bootloader-reported permanent image.
-    let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
-        .map_err(|_| "final table arena acquisition failed")?;
+    let mut store =
+        unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
+            .map_err(|_| "final table arena acquisition failed")?;
+    let publication = store.publication();
+    let retained = store
+        .retain_manifest(&manifest)
+        .map_err(|_| "retained coverage storage")?;
     let tables = build::<_, _, TABLE_PAGES, MAP_CAPACITY>(store, format, manifest)
         .map_err(|_| "x86 table build failed")?
         .verify()
@@ -154,17 +410,30 @@ unsafe fn takeover_inner(
     // mappings and installed descriptor resources survive at their original VAs.
     let actual =
         unsafe { transition::activate(&validated, root, &installed) }.map_err(Error::State)?;
-    let after = transition::validate_display(&normal[..count], &arenas, &framebuffer[..usize::from(display.is_some())], 0, 3).map_err(Error::State)?;
+    let after = transition::validate_display(
+        &normal[..count],
+        &arenas,
+        &framebuffer[..usize::from(display.is_some())],
+        0,
+        3,
+    )
+    .map_err(Error::State)?;
     if after.inherited_root() != actual {
         return Err(Error::Input("x86 post-switch root changed"));
     }
     let report = tables
         .inspect_roots(&[PhysAddr::new(actual)])
         .map_err(|_| "x86 active tree inspection failed")?;
+    let mapping_snapshot = after.snapshot();
+    let mapping_mtrrs = mapping_mtrrs(mapping_snapshot.physical_bits)?;
     Ok(Active {
         display: display_resource,
         display_claimed: false,
-        _tables: tables,
+        _tables: Some(tables),
+        publication,
+        retained,
+        mapping_snapshot,
+        mapping_mtrrs,
         _faults: installed,
         report,
         root: actual,
@@ -179,23 +448,35 @@ pub(super) struct Prepared {
     framebuffer: [Range; 1],
     pub format: Format,
 }
-pub(super) fn prepare(manifest: BootManifest, image: Image, port: aluminos_acpi::SerialPort) -> Result<Prepared, Error> {
+pub(super) fn prepare(
+    manifest: BootManifest,
+    image: Image,
+    port: aluminos_acpi::SerialPort,
+) -> Result<Prepared, Error> {
     prepare_display(manifest, image, port, None)
 }
-fn prepare_display(manifest: BootManifest, image: Image, port: aluminos_acpi::SerialPort,
-    display: Option<aluminos_display::ValidatedBootDisplay>) -> Result<Prepared, Error> {
+fn prepare_display(
+    manifest: BootManifest,
+    image: Image,
+    port: aluminos_acpi::SerialPort,
+    display: Option<aluminos_display::ValidatedBootDisplay>,
+) -> Result<Prepared, Error> {
     check_display(&manifest, display)?;
-    let framebuffer = [display.map(|d| Range {
-        start: d.page_mapping().physical_range().start().get(),
-        end: d.page_mapping().physical_range().end().get(),
-    }).unwrap_or(Range { start: 0, end: 0 })];
+    let framebuffer = [display
+        .map(|d| Range {
+            start: d.page_mapping().physical_range().start().get(),
+            end: d.page_mapping().physical_range().end().get(),
+        })
+        .unwrap_or(Range { start: 0, end: 0 })];
     if port.address_space != aluminos_acpi::AddressSpace::SystemIo {
         return Err(Error::Input("x86 takeover requires port console"));
     }
     let mut normal = [Range { start: 0, end: 0 }; MAP_CAPACITY];
     let mut count = 0;
     for mapping in manifest.iter() {
-        if mapping.kind() == MemoryKind::BootFramebuffer { continue; }
+        if mapping.kind() == MemoryKind::BootFramebuffer {
+            continue;
+        }
         if mapping.kind() != MemoryKind::Normal {
             return Err(Error::Input("unsupported x86 device mapping"));
         }
@@ -254,9 +535,21 @@ fn prepare_display(manifest: BootManifest, image: Image, port: aluminos_acpi::Se
         return Err(Error::Input("missing retained x86 activation resource"));
     }
     // Actual PAT slot 0 WB / slot 3 UC is a validated boot contract, not rewritten.
-    let validated = transition::validate_display(&normal[..count], &arenas, &framebuffer[..usize::from(display.is_some())], 0, 3).map_err(Error::State)?;
-    let constructor = if display.is_some() { Format::new_with_framebuffer } else { Format::new };
-    let format = constructor(validated.snapshot()).map_err(|_| "unsupported x86 descriptor state")?;
+    let validated = transition::validate_display(
+        &normal[..count],
+        &arenas,
+        &framebuffer[..usize::from(display.is_some())],
+        0,
+        3,
+    )
+    .map_err(Error::State)?;
+    let constructor = if display.is_some() {
+        Format::new_with_framebuffer
+    } else {
+        Format::new
+    };
+    let format =
+        constructor(validated.snapshot()).map_err(|_| "unsupported x86 descriptor state")?;
     #[cfg(feature = "test-memory")]
     for (start, end, permissions) in super::memory_probe::image_extents() {
         if !covered(&manifest, start, end, permissions) {
@@ -264,24 +557,44 @@ fn prepare_display(manifest: BootManifest, image: Image, port: aluminos_acpi::Se
         }
     }
     #[cfg(feature = "test-memory")]
-    if manifest.iter().any(|m| m.virtual_range().start().get() <= 0x2000_0000
-        && 0x2000_0000 < m.virtual_range().end().get()) {
+    if manifest.iter().any(|m| {
+        m.virtual_range().start().get() <= 0x2000_0000
+            && 0x2000_0000 < m.virtual_range().end().get()
+    }) {
         return Err(Error::Input("x86 absent probe address is mapped"));
     }
-    Ok(Prepared { manifest, normal, count, arenas, framebuffer, format })
+    Ok(Prepared {
+        manifest,
+        normal,
+        count,
+        arenas,
+        framebuffer,
+        format,
+    })
 }
 
 #[cfg(feature = "test-memory")]
 impl Active {
     pub(super) fn check_probe(&self) -> Result<(), crate::memory_probe::ProbeError> {
         use crate::memory_probe::ProbeError;
-        self._faults.verify_current().map_err(|_| ProbeError::Restore)?;
+        self._faults
+            .verify_current()
+            .map_err(|_| ProbeError::Restore)?;
         let actual = super::memory_probe::current_root();
-        if actual != self.root { return Err(ProbeError::StateChanged); }
-        self._tables.inspect_roots(&[PhysAddr::new(actual)]).map_err(|_| ProbeError::StateChanged)?;
+        if actual != self.root {
+            return Err(ProbeError::StateChanged);
+        }
+        self._tables
+            .as_ref()
+            .ok_or(ProbeError::StateChanged)?
+            .inspect_roots(&[PhysAddr::new(actual)])
+            .map_err(|_| ProbeError::StateChanged)?;
         Ok(())
     }
-    pub(super) fn probe(&mut self, case: crate::memory_probe::PostCase) -> Result<super::memory_probe::Raw, crate::memory_probe::ProbeError> {
+    pub(super) fn probe(
+        &mut self,
+        case: crate::memory_probe::PostCase,
+    ) -> Result<super::memory_probe::Raw, crate::memory_probe::ProbeError> {
         self._faults.probe(case)
     }
 }

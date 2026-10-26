@@ -18,6 +18,9 @@ fn table(signature: &[u8; 4], len: usize) -> Vec<u8> {
 fn discovery_matrix() {
     for case in [
         "no-spcr",
+        "interrupt-tables",
+        "bad-gtdt-length",
+        "bad-iort-length",
         "spcr",
         "missing-madt",
         "missing-mcfg",
@@ -78,6 +81,16 @@ fn fixture_process() {
     // Intentionally outside RAM: discovery must never try mapping UART MMIO.
     spcr[44..52].copy_from_slice(&0x9000000u64.to_le_bytes());
     let mut entries = Vec::new();
+    if matches!(case.as_str(), "interrupt-tables" | "bad-gtdt-length" | "bad-iort-length") {
+        let mut gtdt = table(b"GTDT", if case == "bad-gtdt-length" { 95 } else { 96 });
+        gtdt[8] = 2;
+        let iort = table(b"IORT", if case == "bad-iort-length" { 47 } else { 48 });
+        for (addr, mut bytes) in [(0xa00, gtdt), (0xb00, iort)] {
+            checksum(&mut bytes, 9);
+            ram[addr..addr + bytes.len()].copy_from_slice(&bytes);
+            entries.push(addr as u64);
+        }
+    }
     for (sig, addr, mut bytes) in [
         ("madt", 0x300, madt),
         ("mcfg", 0x400, mcfg),
@@ -142,8 +155,14 @@ fn fixture_process() {
     drop(regions); // The callback context must own its copy, not this allocation.
 
     match case.as_str() {
-        "spcr" | "no-spcr" => {
+        "spcr" | "no-spcr" | "interrupt-tables" => {
             let acpi = result.unwrap();
+            if case == "interrupt-tables" {
+                assert_eq!(&acpi.gtdt().unwrap()[..4], b"GTDT");
+                assert_eq!(&acpi.iort().unwrap()[..4], b"IORT");
+            } else {
+                assert!(acpi.gtdt().is_none() && acpi.iort().is_none());
+            }
             assert_eq!(acpi.hhdm_offset(), offset);
             assert_eq!(acpi.retained_regions().unwrap()[0].start, 0x100);
             assert_eq!(acpi.retained_regions().unwrap()[0].length, 0xff00);
@@ -186,7 +205,7 @@ fn fixture_process() {
             assert_eq!(result.unwrap_err(), Error::Uacpi(3))
         }
         "outside-ram" => assert_eq!(result.unwrap_err(), Error::Uacpi(1)),
-        "bad-madt-entry" | "bad-mcfg-length" => {
+        "bad-madt-entry" | "bad-mcfg-length" | "bad-gtdt-length" | "bad-iort-length" => {
             assert_eq!(result.unwrap_err(), Error::InvalidLength)
         }
         "bad-table-length" => assert_eq!(result.unwrap_err(), Error::Uacpi(5)),

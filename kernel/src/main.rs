@@ -47,7 +47,8 @@ static IMAGE: ExecutableAddressRequest = ExecutableAddressRequest::new();
 static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
-static STACK: StackSizeRequest = StackSizeRequest::new(256 * 1024);
+// Bounded bootstrap inspection/extension call graph, see ADR0017.
+static STACK: StackSizeRequest = StackSizeRequest::new(512 * 1024);
 #[used]
 #[unsafe(link_section = ".requests")]
 static PAGING: PagingModeRequest = PagingModeRequest::new(
@@ -273,6 +274,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         Some(acpi.mcfg()),
         Some(acpi.fadt()),
         acpi.spcr(),
+        acpi.gtdt(),
+        acpi.iort(),
     ]
     .into_iter()
     .flatten()
@@ -287,6 +290,12 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     }
     assert!(checksum_ok, "post-switch ACPI checksum failure");
     writeln!(console, "AluminOS: ACPI reread checksum=ok").expect("serial failed");
+    let topology = aluminos_acpi::interrupts::Madt::parse(acpi.madt()).expect("MADT records");
+    if let Some(bytes) = acpi.gtdt() {
+        aluminos_acpi::interrupts::Gtdt::parse(bytes).expect("GTDT timer fields");
+    }
+    writeln!(console, "AluminOS: ACPI interrupt records={} gtdt={} iort={}",
+        topology.entries().count(), acpi.gtdt().is_some(), acpi.iort().is_some()).expect("serial failed");
     #[cfg(not(feature = "test-memory"))]
     {
         // SAFETY: Active retains the validated whole image. The static heap and
@@ -316,6 +325,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         retained_page.as_bytes_mut().fill(0x6d);
         frame_smoke(frames);
         writeln!(console, "AluminOS: FRAMES allocate/write/release/reuse=ok").expect("serial failed");
+        mapping_smoke(frames, active);
+        writeln!(console, "AluminOS: MAPPINGS add/reject/recover/readback=ok").expect("serial failed");
         if DISPLAY_CASE {
             use aluminos_display::DisplayOutput;
             let mut output = active.claim_display().expect("exclusive display claim");
@@ -395,6 +406,49 @@ fn frame_smoke(frames: &frame_owner::Frames) {
     assert_eq!(reused.range(), released);
     assert!(reused.as_bytes().iter().all(|&b| b == 0));
     assert!(second.as_bytes().iter().all(|&b| b == 0x5a));
+}
+
+#[cfg(not(feature = "test-memory"))]
+fn mapping_smoke(frames: &frame_owner::Frames, active: &mut arch::memory::Active) {
+    use aluminos_memory::{Mapping, MemoryKind, Permissions, VirtAddr, VirtRange};
+    let first = frames.allocate(1, 1).expect("first mapped page");
+    let second = frames.allocate(1, 1).expect("second mapped page");
+    let roots = active.roots();
+    let mapping = |va, range| Mapping::new(
+        VirtRange::new(VirtAddr::new(va), 4096).unwrap(), range,
+        Permissions::ReadWrite, MemoryKind::Normal,
+    ).unwrap();
+    let first_map = mapping(0x4000_0000, first.range());
+    // SAFETY: genuine exclusive leases retain the WB RAM for these aliases.
+    // No slice into either allocation is live, no other CPU/IRQ can access it,
+    // and the aliases are never handed to another component. Leases remain
+    // reserved permanently below because this API deliberately cannot unmap.
+    unsafe { active.extend_mapping(first_map) }.expect("first additive mapping");
+    // SAFETY: the same resource and exclusion contract holds. The existing VA
+    // must be rejected before any descriptor change, preserving its owner.
+    assert!(unsafe { active.extend_mapping(first_map) }.is_err());
+    // SAFETY: disjoint owned allocation, same permanent retention contract.
+    unsafe { active.extend_mapping(mapping(0x4000_1000, second.range())) }
+        .expect("mapping after recoverable rejection");
+    assert_eq!(active.roots(), roots);
+    for (address, page, value) in [(0x4000_0000usize, &first, 0x1234_5678_9abc_def0u64),
+                                 (0x4000_1000usize, &second, 0xfedc_ba98_7654_3210u64)] {
+        // SAFETY: successfully published and inspected exact RW/NX mapping,
+        // aligned initialized owned page, no live HHDM slice during access.
+        unsafe {
+            let start = core::ptr::with_exposed_provenance_mut::<u64>(address);
+            start.write_volatile(value);
+            start.add(511).write_volatile(!value);
+            assert_eq!(start.read_volatile(), value);
+            assert_eq!(start.add(511).read_volatile(), !value);
+        }
+        assert_eq!(&page.as_bytes()[..8], &value.to_ne_bytes());
+        assert_eq!(&page.as_bytes()[4088..], &(!value).to_ne_bytes());
+    }
+    // The initial additive mapping API is permanent. These two explicit boot
+    // reservations may never return to the pool while their aliases exist.
+    core::mem::forget(first);
+    core::mem::forget(second);
 }
 
 #[panic_handler]

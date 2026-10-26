@@ -282,7 +282,29 @@ fn boot(
                 .map(str::to_owned),
         );
     }
-    let binary = format!("qemu-system-{}", arch.name());
+    let binary = if arch == Arch::X86_64 {
+        // Freeze and verify the executable and every ROM input before launch.
+        // No PATH fallback can silently select TCG without deadline support.
+        let installation = env::var_os("QEMU_DEADLINE_ROOT").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME required"))
+                .join("qemu-tsc-deadline"));
+        let binary = logs.join("qemu-system-x86_64");
+        fs::copy(installation.join("build/qemu-system-x86_64"), &binary)?;
+        fs::write(logs.join("qemu-binary.sha256"), verify(&binary, pin("qemu_deadline_binary"))?)?;
+        let mut permissions = fs::metadata(&binary)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&binary, permissions)?;
+        let roms = logs.join("qemu-roms");
+        let manifest = logs.join("qemu-roms.json");
+        checked(Command::new("python3").arg("-c").arg(include_str!("../snapshot.py"))
+            .arg(installation.join("src/qemu-8.2.2/pc-bios"))
+            .arg(&roms).arg(&manifest))?;
+        fs::write(logs.join("qemu-roms.sha256"), verify(&manifest, pin("qemu_deadline_rom_manifest"))?)?;
+        args.extend(["-L".into(), roms.to_string_lossy().into_owned()]);
+        binary
+    } else {
+        PathBuf::from(format!("qemu-system-{}", arch.name()))
+    };
     let mut cmd = Command::new(&binary);
     cmd.args(args)
         .stdin(Stdio::null())

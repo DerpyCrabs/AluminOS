@@ -1,7 +1,7 @@
 //! One-shot EL1 takeover. No safe activation authority or mutable store escapes.
 //!
-//! Unsafe-keyword ceiling: 10: takeover wrappers/shared implementation, capture,
-//! two store acquisitions, transition call and borrowed display construction.
+//! Unsafe-keyword ceiling: 12: prior takeover/capture/display sites plus
+//! extension contract and ordered additive publication block.
 //! Architectural basis: Arm DDI 0595 (2021-09-30), MMFR0, SCTLR, TCR and
 //! TTBR0/1 entries; Cortex-X925 TRM 102807_0001_05, A.5.17 (MMFR3).
 //! https://documentation-service.arm.com/static/6166bfbaac265639eac59049
@@ -34,7 +34,10 @@ type TransitionTables = VerifiedTables<Store, Format, 8, 1>;
 pub struct Active {
     display: Option<super::display::Resource>,
     display_claimed: bool,
-    _final_tables: FinalTables,
+    _final_tables: Option<FinalTables>,
+    publication: boot_store::Publication,
+    retained: &'static BootManifest,
+    mapping_state: State,
     _transition_tables: TransitionTables,
     report: InspectionReport,
     roots: [u64; 2],
@@ -47,12 +50,20 @@ impl Active {
     /// The immutable final manifest was inspected from actual TTBRs at takeover.
     /// No safe API can alter those mappings while this owner is retained.
     pub fn contains_normal_ram(&self, range: PhysRange, hhdm: u64) -> bool {
-        crate::boot_memory::hhdm_ram_mapping(range, hhdm)
-            .is_some_and(|mapping| self._final_tables.covers(mapping))
+        crate::boot_memory::hhdm_ram_mapping(range, hhdm).is_some_and(|mapping| {
+            self._final_tables
+                .as_ref()
+                .is_some_and(|tables| tables.covers(mapping))
+        })
     }
     /// Lend the exclusively retained mapping once; copied metadata grants no access.
     pub fn claim_display(&mut self) -> Result<super::display::BootDisplay<'_>, &'static str> {
-        if self.display_claimed { return Err("display already claimed".into()); }
+        if self._final_tables.is_none() {
+            return Err("ARM mapping owner poisoned");
+        }
+        if self.display_claimed {
+            return Err("display already claimed".into());
+        }
         let resource = self.display.ok_or("no owned display")?;
         self.display_claimed = true;
         // SAFETY: successful takeover inspected the actual roots and retains their
@@ -60,13 +71,136 @@ impl Active {
         Ok(unsafe { super::display::BootDisplay::new(self, resource) })
     }
 
-    /// Fresh post-switch walk result, never the pre-activation verification cache.
+    /// Last successful fresh actual-root inspection (also refreshed on extension).
+    /// A poisoned owner retains this historical report; it cannot claim display.
     pub fn report(&self) -> InspectionReport {
         self.report
     }
     /// Actual TTBR0/TTBR1 readback, in lower/upper order, without masking fields.
     pub fn roots(&self) -> [u64; 2] {
         self.roots
+    }
+}
+
+impl Active {
+    /// Add bounded RW/NX pages without replacing any existing mapping.
+    /// Returns the fresh post-publication report. Preflight failures retain the
+    /// exact owner; failures after staging poison this owner permanently.
+    ///
+    /// # Safety
+    /// Sole PE at nontrapping EL1, DAIF fully masked, stable higher-EL/stage-2
+    /// controls, coherent Inner Shareable WB table memory, no concurrent table or
+    /// control access. All takeover ownership/retention obligations still hold.
+    /// Caller authenticates new backing: retain/consume owned Pages and forbid
+    /// existing slice access before lending a RAM alias; for Device exclude ALL
+    /// RAM including unmapped RAM and authenticate the MMIO resource. Preserve
+    /// physical cache compatibility of every surviving alias. No SMP/IRQ users.
+    /// Perform extensions before lending long-lived display borrows.
+    /// On a publication error keep all backing permanent and halt/fail closed.
+    #[inline(never)]
+    pub unsafe fn extend_mapping(
+        &mut self,
+        mapping: Mapping,
+    ) -> Result<InspectionReport, &'static str> {
+        if self._final_tables.is_none() {
+            return Err("ARM mapping owner poisoned");
+        }
+        boot_store::extension_allowed(&self.retained, mapping)?;
+        let before = capture();
+        if !before.same_controls(self.mapping_state) || before.daif != 0x3c0 {
+            return Err("ARM extension controls/root changed");
+        }
+        format_display(before, self.display.is_some())?;
+        let tables = self
+            ._final_tables
+            .take()
+            .ok_or("ARM mapping owner poisoned")?;
+        let allocated = tables.report().table_pages;
+        self.publish_extension(
+            Self::preflight_extension(tables, mapping),
+            before,
+            allocated,
+        )
+    }
+    // Keep the generic planner's large temporaries out of the publication
+    // caller frame even under LTO; the result is written into the caller slot.
+    #[inline(never)]
+    fn preflight_extension(
+        tables: VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
+        mapping: Mapping,
+    ) -> Result<
+        aluminos_memory::tables::PreparedExtension<
+            Store,
+            Format,
+            { boot_store::TABLE_PAGES },
+            MAP_CAPACITY,
+            { boot_store::EXTENSION_WRITES },
+        >,
+        (
+            aluminos_memory::tables::TableError,
+            VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
+        ),
+    > {
+        tables.try_prepare_extension::<{ boot_store::EXTENSION_WRITES }>(mapping)
+    }
+    #[inline(never)]
+    fn publish_extension(
+        &mut self,
+        prepared: Result<
+            aluminos_memory::tables::PreparedExtension<
+                Store,
+                Format,
+                { boot_store::TABLE_PAGES },
+                MAP_CAPACITY,
+                { boot_store::EXTENSION_WRITES },
+            >,
+            (
+                aluminos_memory::tables::TableError,
+                VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
+            ),
+        >,
+        before: State,
+        allocated: usize,
+    ) -> Result<InspectionReport, &'static str> {
+        let plan = match prepared {
+            Ok(plan) => plan,
+            Err((_, tables)) => {
+                self._final_tables = Some(tables);
+                return Err("ARM extension preflight rejected");
+            }
+        };
+        let tables = plan
+            .publish(|writes| {
+                // SAFETY: caller's sole-PE/masked/coherent arena contract; the plan
+                // has initialized unreachable pages. Order them before parent stores,
+                // then invalidate all stage-1 EL1 translations under the SAME TTBRs.
+                // No nomem: compiler ordering includes all staging/publication writes.
+                unsafe {
+                    asm!("dsb ishst", options(nostack, preserves_flags));
+                    let result = self.publication.publish(writes, allocated);
+                    asm!(
+                        "dsb ishst",
+                        "tlbi vmalle1is",
+                        "dsb ish",
+                        "isb",
+                        options(nostack, preserves_flags)
+                    );
+                    result
+                }
+            })
+            .map_err(|_| "ARM extension publication failed; owner poisoned")?;
+        let after = capture();
+        if !after.same_controls(before) || after.roots != self.roots {
+            return Err("ARM post-extension controls/root changed; owner poisoned");
+        }
+        format_display(after, self.display.is_some())?;
+        let report = tables
+            .inspect_roots(&after.roots.map(PhysAddr::new))
+            .map_err(|_| "ARM extension readback failed; owner poisoned")?;
+        self._final_tables = Some(tables);
+        self.report = report;
+        self.roots = after.roots;
+        Ok(report)
     }
 }
 
@@ -116,40 +250,58 @@ pub(super) fn capture() -> State {
     }
 }
 impl State {
-    #[cfg(feature = "test-memory")]
     pub(super) fn same_controls(self, other: Self) -> bool {
-        self.el == other.el && self.mmfr0 == other.mmfr0 && self.mmfr3 == other.mmfr3
-            && self.tcr == other.tcr && self.sctlr == other.sctlr && self.mair == other.mair
-            && self.roots == other.roots && self.vbar == other.vbar && self.daif == other.daif
-            && self.sp & 15 == 0 && other.sp & 15 == 0
+        self.el == other.el
+            && self.mmfr0 == other.mmfr0
+            && self.mmfr3 == other.mmfr3
+            && self.tcr == other.tcr
+            && self.sctlr == other.sctlr
+            && self.mair == other.mair
+            && self.roots == other.roots
+            && self.vbar == other.vbar
+            && self.daif == other.daif
+            && self.sp & 15 == 0
+            && other.sp & 15 == 0
     }
 }
 #[cfg(feature = "test-memory")]
 impl Active {
     pub(super) fn begin_probe(&mut self) -> Result<State, crate::memory_probe::ProbeError> {
         use crate::memory_probe::ProbeError;
-        if self.probe_used { return Err(ProbeError::RepeatedFault); }
+        if self.probe_used {
+            return Err(ProbeError::RepeatedFault);
+        }
         self.probe_used = true;
         let state = capture();
         if !state.same_controls(self.probe_state) || state.daif != 0x3c0 || format(state).is_err() {
             return Err(ProbeError::StateChanged);
         }
-        self._final_tables.inspect_roots(&state.roots.map(PhysAddr::new))
+        self._final_tables
+            .as_ref()
+            .ok_or(ProbeError::StateChanged)?
+            .inspect_roots(&state.roots.map(PhysAddr::new))
             .map_err(|_| ProbeError::StateChanged)?;
         Ok(state)
     }
     pub(super) fn end_probe(&self, before: State) -> Result<(), crate::memory_probe::ProbeError> {
         use crate::memory_probe::ProbeError;
         let state = capture();
-        if !state.same_controls(before) { return Err(ProbeError::Restore); }
-        self._final_tables.inspect_roots(&state.roots.map(PhysAddr::new))
+        if !state.same_controls(before) {
+            return Err(ProbeError::Restore);
+        }
+        self._final_tables
+            .as_ref()
+            .ok_or(ProbeError::StateChanged)?
+            .inspect_roots(&state.roots.map(PhysAddr::new))
             .map_err(|_| ProbeError::StateChanged)?;
         Ok(())
     }
 }
 
-fn check_display(manifest: &BootManifest, display: Option<aluminos_display::ValidatedBootDisplay>)
-    -> Result<(), &'static str> {
+fn check_display(
+    manifest: &BootManifest,
+    display: Option<aluminos_display::ValidatedBootDisplay>,
+) -> Result<(), &'static str> {
     let expected = display.map(|d| d.page_mapping());
     let mut found = false;
     for mapping in manifest.iter() {
@@ -162,11 +314,15 @@ fn check_display(manifest: &BootManifest, display: Option<aluminos_display::Vali
             return Err("framebuffer aliases another retained resource");
         }
     }
-    if found != expected.is_some() { return Err("framebuffer resource missing from manifest"); }
+    if found != expected.is_some() {
+        return Err("framebuffer resource missing from manifest");
+    }
     Ok(())
 }
 
-fn format(s: State) -> Result<Format, &'static str> { format_display(s, false) }
+fn format(s: State) -> Result<Format, &'static str> {
+    format_display(s, false)
+}
 fn format_display(s: State, display: bool) -> Result<Format, &'static str> {
     // Baseline has M/C/I set, WXN/EE/E0E/BT*/EnIA/EnIB/EnDA/EnDB/NMI clear.
     // Equality rejects unknown controls as well as known unsupported states.
@@ -187,7 +343,11 @@ fn format_display(s: State, display: bool) -> Result<Format, &'static str> {
     }
     // No attributes or geometry are rewritten. Slot 2 was set by legacy UART
     // construction; slot 0 is the inherited image/HHDM Normal WB attribute.
-    let constructor = if display { Format::new_with_framebuffer } else { Format::new };
+    let constructor = if display {
+        Format::new_with_framebuffer
+    } else {
+        Format::new
+    };
     constructor(Snapshot {
         physical_bits: bits,
         mair: s.mair,
@@ -288,10 +448,19 @@ pub(super) struct Prepared {
     vectors: u64,
 }
 // Shared production input validation, with no arena acquisition or activation.
-pub(super) fn prepare(manifest: BootManifest, image: Image, port: SerialPort)
-    -> Result<Prepared, &'static str> { prepare_display(manifest, image, port, None) }
-fn prepare_display(mut manifest: BootManifest, image: Image, port: SerialPort,
-    display: Option<aluminos_display::ValidatedBootDisplay>) -> Result<Prepared, &'static str> {
+pub(super) fn prepare(
+    manifest: BootManifest,
+    image: Image,
+    port: SerialPort,
+) -> Result<Prepared, &'static str> {
+    prepare_display(manifest, image, port, None)
+}
+fn prepare_display(
+    mut manifest: BootManifest,
+    image: Image,
+    port: SerialPort,
+    display: Option<aluminos_display::ValidatedBootDisplay>,
+) -> Result<Prepared, &'static str> {
     check_display(&manifest, display)?;
     let before = capture();
     let encoder = format_display(before, display.is_some())?;
@@ -381,7 +550,15 @@ fn prepare_display(mut manifest: BootManifest, image: Image, port: SerialPort,
             .map_err(|_| "ARM transition mapping")?,
         )
         .map_err(|_| "ARM transition manifest")?;
-    Ok(Prepared { before, encoder, manifest, temporary, low_entry, low_vectors, vectors })
+    Ok(Prepared {
+        before,
+        encoder,
+        manifest,
+        temporary,
+        low_entry,
+        low_vectors,
+        vectors,
+    })
 }
 
 /// Replace both roots once, leaving DAIF masked and image-owned fatal vectors.
@@ -433,13 +610,27 @@ unsafe fn takeover_inner(
     port: SerialPort,
     display: Option<aluminos_display::ValidatedBootDisplay>,
 ) -> Result<Active, &'static str> {
-    let Prepared { before, encoder, manifest, temporary, low_entry, low_vectors, vectors } =
-        prepare_display(manifest, image, port, display)?;
-    let display_resource = display.map(|d| super::display::Resource::prepare(d, before.mair)).transpose()?;
+    let Prepared {
+        before,
+        encoder,
+        manifest,
+        temporary,
+        low_entry,
+        low_vectors,
+        vectors,
+    } = prepare_display(manifest, image, port, display)?;
+    let display_resource = display
+        .map(|d| super::display::Resource::prepare(d, before.mair))
+        .transpose()?;
     // SAFETY: checked full-span image mappings plus caller's authentic identity,
     // retention/coherency/exclusivity obligations. Tokens are consumed immediately.
-    let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
-        .map_err(|_| "ARM final store acquisition")?;
+    let mut store =
+        unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
+            .map_err(|_| "ARM final store acquisition")?;
+    let publication = store.publication();
+    let retained = store
+        .retain_manifest(&manifest)
+        .map_err(|_| "retained coverage storage")?;
     let final_tables =
         build::<_, _, { boot_store::TABLE_PAGES }, MAP_CAPACITY>(store, encoder, manifest)
             .and_then(|t| t.verify())
@@ -500,7 +691,10 @@ unsafe fn takeover_inner(
     Ok(Active {
         display: display_resource,
         display_claimed: false,
-        _final_tables: final_tables,
+        _final_tables: Some(final_tables),
+        publication,
+        retained,
+        mapping_state: after,
         _transition_tables: transition_tables,
         report,
         roots: after.roots,

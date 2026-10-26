@@ -12,6 +12,15 @@ SSH: aliases in `~/.ssh/config`, key `~/.ssh/dgx_spark_ed25519`, user `crab`, pa
 
 Installed on Sparks 2 and 3: `qemu-system-arm`, `qemu-system-x86` (8.2.2), `qemu-utils`, `ovmf`, `qemu-efi-aarch64`, `build-essential`, `clang`, `lld`, `llvm`, `pkg-config`; `crab` in group `kvm`; rustup nightly with `rust-src`, `llvm-tools`, targets `x86_64-unknown-none` and `aarch64-unknown-none`. KVM is built into the NVIDIA kernel and works (`info kvm` → enabled). x86 QEMU on these hosts is TCG only.
 
+The x86 test harness now requires the private patched QEMU described in
+[ADR0015](../adr/0015-tcg-tsc-deadline.md), installed on spark-2 at
+`~/qemu-tsc-deadline`. See its [build and proof instructions](../board/qemu-q35/qemu-patches/README.md).
+The harness pins the exact reviewed executable and complete ROM manifest in
+`xtask/dependencies.txt`; `QEMU_DEADLINE_ROOT` on the runner changes only the
+installation path. An alternate runner must receive the identical verified
+artifacts or complete explicit review of a new build hash. System QEMU packages
+are not replaced. ARM/KVM continues using the installed QEMU.
+
 ## Measured boot-to-panic (Linux kernel, no rootfs, Spark 3)
 
 | Guest | Accel | Wall | In-guest kernel time |

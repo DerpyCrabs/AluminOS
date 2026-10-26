@@ -1,4 +1,25 @@
-use aluminos_acpi::interrupts::{Entry, Madt};
+use aluminos_acpi::interrupts::{Entry, Gtdt, Madt, Timer};
+
+#[test]
+fn generic_timer_fields_and_revision_bounds() {
+    let mut bytes = vec![0; 96];
+    bytes[..4].copy_from_slice(b"GTDT");
+    bytes[4..8].copy_from_slice(&96u32.to_le_bytes());
+    bytes[8] = 2;
+    bytes[56..60].copy_from_slice(&30u32.to_le_bytes());
+    bytes[60..64].copy_from_slice(&4u32.to_le_bytes());
+    bytes[64..68].copy_from_slice(&27u32.to_le_bytes());
+    bytes[68..72].copy_from_slice(&2u32.to_le_bytes());
+    sum(&mut bytes);
+    let timers = Gtdt::parse(&bytes).unwrap();
+    assert_eq!(timers.physical_el1, Timer { interrupt:30, flags:4 });
+    assert_eq!(timers.virtual_el1, Timer { interrupt:27, flags:2 });
+    for len in 0..96 { assert!(Gtdt::parse(&bytes[..len]).is_err()); }
+    bytes[8] = 3; sum(&mut bytes);
+    assert!(Gtdt::parse(&bytes).is_err());
+    bytes.resize(104,0); bytes[4..8].copy_from_slice(&104u32.to_le_bytes()); sum(&mut bytes);
+    assert!(Gtdt::parse(&bytes).is_ok());
+}
 
 fn table(entries: &[u8]) -> Vec<u8> {
     let mut b = vec![0; 44];

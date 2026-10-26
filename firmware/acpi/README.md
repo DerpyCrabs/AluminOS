@@ -83,7 +83,7 @@ before lending an iterator, rejects truncated recognized prefixes, accepts later
 extension bytes, and preserves unknown records. It performs no MMIO, selects no
 backend and grants no hardware access. Architecture consumers must still validate
 topology, supported controller versions, reserved flag semantics and exclusive
-resource ownership. GTDT/IORT discovery and full AML support remain separate work.
+resource ownership. Full AML support remains separate work.
 
 Layouts follow [ACPI 6.5 §5.2.12](https://uefi.org/specs/ACPI/6.5/05_ACPI_Software_Programming_Model.html#multiple-apic-description-table-madt)
 and the pinned uACPI `include/uacpi/acpi.h`. GICC decoding uses its base through
@@ -95,3 +95,20 @@ Focused evidence on spark-3, `/home/crab/Projects/AluminOS-runs/acpi-interrupts-
 covering both families, malformed streams/checksums, and unknown/extended records.
 `arm.log` and `x86.log` record freestanding library checks. No new controller has
 been activated and no guest-runtime claim follows from these parser checks.
+
+The early owner additionally retains optional `gtdt()` and `iort()` tables through
+the same permanent uACPI references and RAM allowlist. Absence remains `None`.
+GTDT's fixed timer fields are decoded by `interrupts::Gtdt`; flags remain raw
+until the controller validates its supported interrupt binding. IORT is exposed
+only as checksum-checked bytes with its 48-byte header; node graphs, requester-ID
+translation and DMA-domain validation are not implemented here. The header follows
+[Arm DEN0049 Table 3](https://documentation-service.arm.com/static/68c159178a337a2bc6645aea).
+
+In the same isolated directory, `optional-red.log` fails on missing accessors;
+`optional-green.log` passes the expanded 20-scenario discovery fixture, including
+both absent and present optional tables and short-table rejection. `gtdt-red.log`
+fails on the missing decoder; `gtdt-green.log` passes the focused offset/revision
+test. `optional-arm.log` and `optional-x86.log` pass freestanding checks. The new
+unsafe site (ceiling 22 → 23) groups only the two existing trusted table-finder
+calls; no new raw-memory operation or mutable table reference is introduced.
+Independent review and actual guest retention verification remain pending.

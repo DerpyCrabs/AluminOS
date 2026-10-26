@@ -24,5 +24,7 @@ mod display_tests;
 #[cfg(test)]
 mod frame_owner_tests;
 #[cfg(test)]
+mod mapping_tests;
+#[cfg(test)]
 #[path = "../../../arch/x86_64/host_tests.rs"]
 mod x86;

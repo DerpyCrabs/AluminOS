@@ -1,0 +1,50 @@
+2026-10-26T14:12:26Z
+spark-a862
+Linux spark-a862 7.0.0-1019-nvidia #19~24.04.2-Ubuntu SMP PREEMPT_DYNAMIC Sun Sep  6 18:35:11 UTC 2 aarch64 aarch64 aarch64 GNU/Linux
+cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Copyright (C) 2023 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+Ubuntu clang version 18.1.3 (1ubuntu1)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /usr/bin
+Ubuntu LLD 18.1.3 (compatible with GNU linkers)
+1.13.2.git.kitware.jobserver-pipe-1
+1.2.3
+configure --target-list=x86_64-softmmu --disable-werror --disable-docs --disable-gtk --disable-sdl --enable-vnc --disable-opengl --enable-pixman --disable-tools --disable-guest-agent
+base 11aa0b1ff115b86160c4d37e7c37e6a6b13b77ea
+458db9a9024bfba892107b688a460c15e89188fa383caf87ba7d48578c376770  0001-system-tcg-tsc-deadline.patch
+23cde762bf1d02d834fae7f1ad84ece71936324bffa095f218606f1d4c6504b1  0002-tsc-deadline-tests.patch
+847346c1b82c1a54b2c38f6edbd85549edeb17430b7d4d3da12620e2962bc4f3  /home/crab/qemu-tsc-deadline/downloads/qemu-8.2.2.tar.xz
+b943e43170f01f21f264b52a6f9c240c24f0eb4ffdb7e939f7f126813bfeee34  /home/crab/qemu-tsc-deadline/downloads/glib-dev.deb
+7a7701e6c1224666b7fbd4cacface20ad80dd9c3345ccdcf7ee56fb0babe9ffe  /home/crab/qemu-tsc-deadline/downloads/pcre-dev.deb
+019acc35083e9e3fde9fe69710bdebbec8927dc2c4870b812ec5194550da7634  /home/crab/qemu-tsc-deadline/downloads/pixman-dev.deb
+17d9124ffad38f5bbb6b198a8de5ecc55ebcd164d35a1d9dae06b8de0605a252  /home/crab/qemu-tsc-deadline/downloads/meson-1.2.3-py3-none-any.whl
+d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622  /home/crab/qemu-tsc-deadline/downloads/ninja-1.13.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
+655a63746d92c64a1881969bdcc0ad87e59e8018af6310fda091664ab339389f  /home/crab/qemu-tsc-deadline/build/qemu-system-x86_64
+631ef1ba1e4f151345dd2edfd58be802246d241ab918bb5905b0104a7a1cf890  /home/crab/qemu-tsc-deadline/qemu-system-x86_64-unpatched
+9014efb440c22575d58012ac738c97d2cc946239cf0d65383768c0ec91b7f1f6  /home/crab/qemu-tsc-deadline/tests/guest.elf
+3b2def911685958e6e20f016b065b9fc80c9aa223c10476a07dd073f2d5930d6  /home/crab/qemu-tsc-deadline/tests/guest-INIT.elf
+b03e569dd99b1b829c4e5838e61f35cc702db97561cc3fd688b1a70a1f0c3dea  /home/crab/qemu-tsc-deadline/tests/guest-off.elf
+643d4e5ed55e6efc4366da6062b282aca0fb2b094581c8dea8b66aece260d2b2  /home/crab/qemu-tsc-deadline/tests/guest-PAUSE.elf
+47374a849d40ae81ea3aefae2cbfbace07df2b9ebe78318884028e6278bbd7ed  /home/crab/qemu-tsc-deadline/tests/guest-RDTSCP.elf
+b2e25baa4df001710c7048da6df9bf69cf8a011343eeb488ce5b9935c3755ad4  /home/crab/qemu-tsc-deadline/tests/guest-RESET.elf
+f1d4f396011197eb989029659cde250751cc711c336b8fbbe6f77cfe0dc5dcd8  /home/crab/qemu-tsc-deadline/src/qemu-8.2.2/pc-bios/bios-256k.bin
+651513519f9e0d5b99d3b051a8f5c68db69e987339b59a441d371068c34c146b  /home/crab/qemu-tsc-deadline/src/qemu-8.2.2/pc-bios/vgabios-stdvga.bin
+	linux-vdso.so.1 (0x0000ea423596c000)
+	libpixman-1.so.0 => /lib/aarch64-linux-gnu/libpixman-1.so.0 (0x0000ea4234190000)
+	libz.so.1 => /lib/aarch64-linux-gnu/libz.so.1 (0x0000ea4234150000)
+	libzstd.so.1 => /lib/aarch64-linux-gnu/libzstd.so.1 (0x0000ea4234090000)
+	libncursesw.so.6 => /lib/aarch64-linux-gnu/libncursesw.so.6 (0x0000ea4234030000)
+	libtinfo.so.6 => /lib/aarch64-linux-gnu/libtinfo.so.6 (0x0000ea4233fe0000)
+	libglib-2.0.so.0 => /lib/aarch64-linux-gnu/libglib-2.0.so.0 (0x0000ea4233e60000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000ea4233db0000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ea4233bf0000)
+	/lib/ld-linux-aarch64.so.1 (0x0000ea4235930000)
+	libpcre2-8.so.0 => /lib/aarch64-linux-gnu/libpcre2-8.so.0 (0x0000ea4233b40000)
+libglib2.0-0t64:arm64	2.80.0-6ubuntu3.9
+libpcre2-8-0:arm64	10.42-4ubuntu2.1
+libpixman-1-0:arm64	0.42.2-1build1
+zlib1g:arm64	1:1.3.dfsg-3.1ubuntu2.2

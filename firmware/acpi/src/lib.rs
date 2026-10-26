@@ -63,6 +63,8 @@ pub struct Acpi {
     mcfg: &'static [u8],
     fadt: &'static [u8],
     spcr: Option<&'static [u8]>,
+    gtdt: Option<&'static [u8]>,
+    iort: Option<&'static [u8]>,
     summary: Summary,
 }
 impl Acpi {
@@ -78,6 +80,11 @@ impl Acpi {
     pub fn madt(&self) -> &[u8] {
         self.madt
     }
+    /// Optional timer description; absence never authorizes guessed resources.
+    pub fn gtdt(&self) -> Option<&[u8]> { self.gtdt }
+    /// Optional I/O topology. Node/mapping interpretation belongs to discovery;
+    /// these retained bytes alone do not establish a direct DMA domain.
+    pub fn iort(&self) -> Option<&[u8]> { self.iort }
     pub fn mcfg(&self) -> &[u8] {
         self.mcfg
     }
@@ -422,6 +429,11 @@ unsafe fn initialize(
     let mcfg = unsafe { find(b"MCFG") }?.ok_or(Error::MissingTable(*b"MCFG"))?;
     let fadt = unsafe { find(b"FACP") }?.ok_or(Error::MissingTable(*b"FACP"))?;
     let spcr = unsafe { find(b"SPCR") }?;
+    // SAFETY: same unique early-table context and permanent retained RAM as
+    // the required tables above; optional tables retain their uACPI references.
+    let (gtdt, iort) = unsafe { (find(b"GTDT")?, find(b"IORT")?) };
+    let gtdt = gtdt.map(|bytes| table(bytes, b"GTDT", 96)).transpose()?;
+    let iort = iort.map(|bytes| table(bytes, b"IORT", 48)).transpose()?;
     let madt = table(madt, b"APIC", 44)?;
     // Validate variable MADT entries to prevent board-side zero-length loops.
     let mut pos = 44;
@@ -449,6 +461,8 @@ unsafe fn initialize(
         mcfg,
         fadt,
         spcr,
+        gtdt,
+        iort,
         summary,
     })
 }

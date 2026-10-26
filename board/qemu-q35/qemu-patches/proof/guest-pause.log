@@ -1,0 +1,4 @@
+CPL0 deadline tests
+PASS CPUID-frequency/HPET/TSC coherence
+PAUSE READY
+PAUSE VIRTUAL CLOCK PASS

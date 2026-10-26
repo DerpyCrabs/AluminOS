@@ -1,3 +1,5 @@
+#[path = "../../src/boot_memory.rs"]
+mod boot_memory;
 #[path = "../../src/boot_store.rs"]
 mod boot_store;
 use aluminos_memory::tables::{TableId, TableStore};
