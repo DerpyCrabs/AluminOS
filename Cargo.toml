@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "xtask", "firmware/acpi", "drivers/serial"]
+default-members = ["xtask", "firmware/acpi", "drivers/serial"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 2

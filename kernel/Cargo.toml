@@ -1,0 +1,18 @@
+[package]
+name = "aluminos-kernel"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "aluminos-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+test-fail = []
+
+[dependencies]
+limine = "=0.6.5"
+aluminos-acpi = { path = "../firmware/acpi" }
+aluminos-serial = { path = "../drivers/serial" }

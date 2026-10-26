@@ -1,0 +1,31 @@
+use aluminos_acpi::{AddressSpace, Psci, SerialKind, SerialPort};
+pub type Console = aluminos_serial::Serial<crate::arch::Mmio>;
+/// Safety: called once before SMP, firmware descriptors validated by uACPI.
+pub unsafe fn console(
+    port: SerialPort,
+    image_physical: u64,
+    image_virtual: u64,
+    protected: impl Iterator<Item = aluminos_acpi::AcpiMemoryRegion>,
+) -> Option<Console> {
+    if port.kind != SerialKind::Pl011
+        || port.address_space != AddressSpace::SystemMemory
+        || port.register_bit_width != 32
+        || port.register_bit_offset != 0
+        || !matches!(port.access_size, 0 | 3)
+        || port.base & 4095 != 0
+    {
+        return None;
+    }
+    let page = port.validate_mmio_page(protected).ok()?;
+    let base = unsafe { crate::arch::map_device_page(page, image_physical, image_virtual)? };
+    Some(Console::new(
+        unsafe { crate::arch::Mmio::new(base) },
+        aluminos_serial::Kind::Pl011,
+    ))
+}
+pub fn exit(_passed: bool, psci: Psci) -> ! {
+    if !psci.compliant {
+        crate::arch::halt();
+    }
+    unsafe { crate::arch::power_off(psci.use_hvc) }
+}

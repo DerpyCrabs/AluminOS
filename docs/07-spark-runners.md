@@ -1,0 +1,30 @@
+# 07 · DGX Spark dev/test runners
+
+Set up 2026-10-26. Three NVIDIA DGX Sparks (GB10, 20× Cortex-X925/A725, 121 GB RAM, 3.7 TB NVMe, Ubuntu 24.04, aarch64). Spark 1 hosts personal services and inference and is **not** used for AluminOS. Sparks 2 and 3 are the runners.
+
+| Alias (from this desktop) | Host | LAN IP | Private link from Spark 1 | Role |
+|---|---|---|---|---|
+| `spark-1` | spark-13c3 | 192.168.8.238 | — | services (llama-swap, sparkDash, spark-brain, postgres, inbox). Leave alone. |
+| `spark-2` | spark-a862 | 192.168.8.101 | 10.77.0.2 | AluminOS runner |
+| `spark-3` | spark-acb5 | 192.168.8.166 | 10.78.0.3 | AluminOS runner |
+
+SSH: aliases in `~/.ssh/config`, key `~/.ssh/dgx_spark_ed25519`, user `crab`, passwordless sudo on all three. Sparks 2/3 reach each other and Spark 1 over the 200 GbE links (10.77.0.x / 10.78.0.x).
+
+Installed on Sparks 2 and 3: `qemu-system-arm`, `qemu-system-x86` (8.2.2), `qemu-utils`, `ovmf`, `qemu-efi-aarch64`, `build-essential`, `clang`, `lld`, `llvm`, `pkg-config`; `crab` in group `kvm`; rustup nightly with `rust-src`, `llvm-tools`, targets `x86_64-unknown-none` and `aarch64-unknown-none`. KVM is built into the NVIDIA kernel and works (`info kvm` → enabled). x86 QEMU on these hosts is TCG only.
+
+## Measured boot-to-panic (Linux kernel, no rootfs, Spark 3)
+
+| Guest | Accel | Wall | In-guest kernel time |
+|---|---|---|---|
+| aarch64 (Ubuntu 7.0 kernel, 68 MB) | KVM, 4 vcpu | 0.34 s | 0.077 s |
+| aarch64 same | TCG, 4 vcpu | 2.13 s | 0.947 s |
+| x86-64 (this desktop's Arch 7.2 kernel) | TCG, 4 vcpu | 4.96 s | 2.41 s |
+| x86-64 same | TCG, 1 vcpu | 5.41 s | 2.90 s |
+
+TCG is ~12× slower than KVM in guest time on this hardware. An x86 Linux kernel boots under TCG in 5 s; AluminOS test images will be far smaller. Kernel and driver tests under x86 TCG are fine here. Ladybird-in-guest runs will want the aarch64/KVM path (`board/qemu-virt`) or the x86 desktop.
+
+## Use
+
+- Agents on a Spark build with `cargo` for both targets and run `cargo xtask test` locally: x86 images under TCG, aarch64 images under KVM.
+- From the desktop: `ssh spark-3 'cd ~/Projects/AluminOS && cargo xtask test'`. Record/replay (`-icount ... rr=record`) is TCG and works for both targets.
+- The two runners are independent; split the test matrix across them (e.g. spark-2 x86 TCG, spark-3 aarch64 KVM + record/replay).

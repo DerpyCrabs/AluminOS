@@ -1,0 +1,19 @@
+--- a/source/tables.c
++++ b/source/tables.c
+@@ -805,6 +805,7 @@
+             "bogus table '%.4s' (0x%016"UACPI_PRIX64") size: %u bytes",
+             hdr.signature, UACPI_FMT64(phys), hdr.length
+         );
++        return UACPI_STATUS_INVALID_TABLE_LENGTH;
+     }
+ 
+     if (expected_signature != UACPI_NULL) {
+@@ -859,7 +860,7 @@
+ 
+     if (virt != UACPI_NULL)
+         uacpi_kernel_unmap(virt, hdr.length);
+-    return UACPI_STATUS_OK;
++    return ret;
+ }
+ 
+ uacpi_status uacpi_table_install_physical_with_origin(

@@ -1,0 +1,26 @@
+version = 1
+# Advance this BEFORE beginning the next milestone, never to silence expiry.
+current_milestone = "M0"
+# Explicit host-side tooling only; firmware runtime is not exempt.
+host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs"]
+
+[[layer]]
+path = "kernel"
+allow = ["limine", "firmware/acpi", "drivers/serial"]
+[[layer]]
+path = "firmware/acpi"
+allow = []
+[[layer]]
+path = "drivers/serial"
+allow = []
+[[layer]]
+path = "xtask"
+allow = ["serde_json"]
+
+# Source-only quarantine, not blanket permission for firmware/ or foreign code.
+[[vendor]]
+path = "firmware/acpi/vendor/uacpi"
+provenance = "firmware/acpi/vendor/README.md"
+upstream = "https://github.com/uACPI/uACPI"
+revision = "c0edecef62bcac6ce3f783540099190bafadadda"
+license = "firmware/acpi/vendor/uacpi/LICENSE"

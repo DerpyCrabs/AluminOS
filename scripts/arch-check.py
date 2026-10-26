@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Conservative bootstrap source-policy lint, not an architecture proof. Python 3.11+."""
+import argparse
+import json
+import pathlib
+import re
+import sys
+import tomllib
+
+# Only checkout-root output/metadata directories are exempt. The same names
+# below source directories may contain ordinary source files or whole crates.
+EXCLUDED_ROOTS = {'.git', 'target', '__pycache__', '.venv'}
+SOURCE = {'.rs', '.c', '.h', '.s', '.S', '.asm'}
+
+
+def under(path, prefix):
+    return path == prefix or path.startswith(prefix.rstrip('/') + '/')
+
+
+def code_only(text):
+    """Mask comments and string/character literals, preserving newlines.
+
+    Handles nested Rust block comments and raw strings. Deliberately not a Rust
+    parser: macro expansion, includes and generated sources require review.
+    """
+    out = []
+    i = 0
+    while i < len(text):
+        end = None
+        if text.startswith('//', i):
+            end = text.find('\n', i)
+            if end < 0:
+                end = len(text)
+        elif text.startswith('/*', i):
+            end, depth = i + 2, 1
+            while end < len(text) and depth:
+                if text.startswith('/*', end):
+                    depth += 1
+                    end += 2
+                elif text.startswith('*/', end):
+                    depth -= 1
+                    end += 2
+                else:
+                    end += 1
+        else:
+            raw = re.match(r'(?:br|cr|r)(#*)"', text[i:])
+            if raw:
+                closing = '"' + raw[1]
+                found = text.find(closing, i + raw.end())
+                end = len(text) if found < 0 else found + len(closing)
+            elif text[i] == '"':
+                end = i + 1
+                while end < len(text):
+                    if text[end] == '\\':
+                        end += 2
+                    elif text[end] == '"':
+                        end += 1
+                        break
+                    else:
+                        end += 1
+            elif text[i] == "'":
+                char = re.match(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'", text[i:])
+                if char:
+                    end = i + char.end()
+        if end is None:
+            out.append(text[i])
+            i += 1
+        else:
+            out.append(''.join('\n' if c == '\n' else ' ' for c in text[i:end]))
+            i = end
+    return ''.join(out)
+
+
+def milestone(value):
+    if not isinstance(value, str) or not re.fullmatch(r'M[0-7]', value):
+        raise ValueError(f'invalid milestone: {value!r}')
+    return int(value[1:])
+
+
+def dependencies(data):
+    for key, value in data.items():
+        if key in {'dependencies', 'dev-dependencies', 'build-dependencies'}:
+            yield from value.items()
+        elif isinstance(value, dict):
+            yield from dependencies(value)
+
+
+def check(root):
+    errors = []
+    policy = tomllib.loads((root / 'arch/layers.toml').read_text())
+    budget = tomllib.loads((root / 'unsafe_budget.toml').read_text())
+    blocks = re.findall(r'^```json\s*\n(.*?)^```\s*$', (root / 'HACKS.md').read_text(), re.M | re.S)
+    if len(blocks) != 1:
+        raise ValueError('HACKS.md must contain exactly one JSON ledger')
+    ledger = json.loads(blocks[0])
+    if any(d['version'] != 1 for d in (policy, budget, ledger)):
+        raise ValueError('unsupported policy version')
+    stage = milestone(policy['current_milestone'])
+    ids = set()
+    for hack in ledger['hacks']:
+        for key in ('id', 'what', 'why', 'invariants', 'expires', 'removal', 'adr'):
+            if not hack.get(key):
+                raise ValueError(f'hack missing {key}')
+        if hack['id'] in ids:
+            raise ValueError('duplicate hack id')
+        ids.add(hack['id'])
+        if not (root / hack['adr']).is_file():
+            errors.append(f"{hack['id']}: missing ADR")
+        if milestone(hack['expires']) <= stage:
+            errors.append(f"{hack['id']}: expired at {hack['expires']} (current {policy['current_milestone']})")
+    vendors = policy.get('vendor', [])
+    for vendor in vendors:
+        provenance = (root / vendor['provenance']).read_text()
+        if not re.fullmatch('[0-9a-f]{40}', vendor['revision']):
+            raise ValueError('vendor revision must be a pinned commit')
+        if vendor['revision'] not in provenance or vendor['upstream'] not in provenance:
+            errors.append(f"{vendor['path']}: provenance lacks pinned upstream/revision")
+        if not (root / vendor['license']).is_file():
+            errors.append(f"{vendor['path']}: missing vendor license")
+    files = sorted(p for p in root.rglob('*') if p.is_file()
+                   and p.relative_to(root).parts[0] not in EXCLUDED_ROOTS)
+    seen = set()
+    for file in files:
+        rel = file.relative_to(root).as_posix()
+        vendor = any(under(rel, v['path']) for v in vendors)
+        if 'vendor' in file.relative_to(root).parts and file.suffix in SOURCE and not vendor:
+            errors.append(f'{rel}: unregistered vendor source')
+        if vendor:
+            continue
+        host = any(under(rel, p) for p in policy['host_paths'])
+        platform = any(under(rel, p) for p in ('arch/aarch64', 'arch/x86_64', 'board'))
+        if file.suffix in SOURCE:
+            code = code_only(file.read_text())
+            if not (host or platform):
+                if re.search(r'\b(target_arch|target_os|target_env|target_vendor|target_pointer_width|target_endian|target_feature|__aarch64__|__x86_64__)\b', code):
+                    errors.append(f'{rel}: architecture dispatch outside arch/board/host tooling')
+                if file.suffix in {'.s', '.S', '.asm'} or re.search(r'\b(asm|global_asm|naked_asm|__asm__)\b', code):
+                    errors.append(f'{rel}: assembly outside arch/board/host tooling')
+            if any(under(rel, p) for p in ('kernel', 'ui', 'system')) and not host:
+                if re.search(r'\b(errno|ioctl|fd|fork)\b', code):
+                    errors.append(f'{rel}: POSIX identifier outside personality')
+            if file.suffix == '.rs':
+                seen.add(rel)
+                count = len(re.findall(r'\bunsafe\b', code))
+                limit = budget['budget'].get(rel)
+                if limit is None:
+                    errors.append(f'{rel}: missing unsafe budget (observed {count})')
+                elif type(limit) is not int or limit < 0:
+                    raise ValueError(f'{rel}: invalid unsafe budget')
+                elif count > limit:
+                    errors.append(f'{rel}: unsafe budget exceeded: {count} > {limit}')
+        if file.name == 'Cargo.toml':
+            manifest = tomllib.loads(file.read_text())
+            if 'package' not in manifest:
+                continue
+            crate = file.parent.relative_to(root).as_posix()
+            layer = next((p for p in policy['layer'] if p['path'] == crate), None)
+            if layer is None:
+                errors.append(f'{rel}: unregistered layer')
+                continue
+            for alias, spec in dependencies(manifest):
+                if isinstance(spec, dict) and spec.get('workspace') is True:
+                    errors.append(f'{rel}: workspace dependency {alias} is unsupported; declare it directly')
+                    continue
+                name = spec.get('package', alias) if isinstance(spec, dict) else alias
+                if not host and not under(crate, 'personality') and name in {'serde', 'serde_json', 'bincode', 'postcard', 'rmp-serde'}:
+                    errors.append(f'{rel}: native serialization dependency {name}')
+                dep = name
+                if isinstance(spec, dict) and 'path' in spec:
+                    dep = (file.parent / spec['path']).resolve().relative_to(root).as_posix()
+                if dep not in layer['allow']:
+                    errors.append(f'{rel}: forbidden layer dependency {dep}')
+    for stale in budget['budget'].keys() - seen:
+        errors.append(f'{stale}: stale unsafe budget entry')
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent.parent)
+    args = parser.parse_args()
+    try:
+        errors = check(args.root.resolve())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f'arch-check: policy configuration error: {error}', file=sys.stderr)
+        return 1
+    for error in errors:
+        print(f'arch-check: {error}', file=sys.stderr)
+    if errors:
+        return 1
+    print('arch-check: bootstrap source policy passed (not a runtime architecture audit)')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

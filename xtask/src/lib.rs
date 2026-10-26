@@ -1,0 +1,355 @@
+pub mod qmp;
+#[derive(Debug, Default)]
+pub struct Lifecycle {
+    pub shutdowns: Vec<String>,
+    pub rejected_event: bool,
+}
+
+use std::{
+    io,
+    path::Path,
+    process::{Command, ExitStatus},
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    Aarch64,
+    X86_64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+}
+impl Arch {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "aarch64",
+            Self::X86_64 => "x86_64",
+        }
+    }
+    pub fn triple(self) -> String {
+        format!("{}-unknown-none", self.name())
+    }
+}
+pub fn classify(
+    arch: Arch,
+    code: Option<i32>,
+    serial: &str,
+    timed_out: bool,
+    lifecycle: &Lifecycle,
+) -> Result<Verdict, String> {
+    if timed_out {
+        return Err("QEMU timed out".into());
+    }
+    let pass = serial
+        .lines()
+        .filter(|l| *l == "AluminOS: TEST PASS")
+        .count();
+    let fail = serial
+        .lines()
+        .filter(|l| *l == "AluminOS: TEST FAIL")
+        .count();
+    let result = match (pass, fail) {
+        (1, 0) => Verdict::Pass,
+        (0, 1) => Verdict::Fail,
+        _ => return Err("missing or conflicting serial result markers".into()),
+    };
+    let expected = match (arch, result) {
+        (Arch::X86_64, Verdict::Pass) => 33,
+        (Arch::X86_64, Verdict::Fail) => 35,
+        (Arch::Aarch64, _) => 0,
+    };
+    if code != Some(expected) {
+        return Err(format!(
+            "serial {result:?}, but exit {code:?}; expected {expected}"
+        ));
+    }
+    if arch == Arch::Aarch64
+        && (lifecycle.rejected_event || lifecycle.shutdowns != ["guest-shutdown"])
+    {
+        return Err(format!(
+            "ARM requires one QMP guest-shutdown without reset/crash: {lifecycle:?}"
+        ));
+    }
+    Ok(result)
+}
+pub struct Completion {
+    pub status: ExitStatus,
+    pub timed_out: bool,
+}
+pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> io::Result<Completion> {
+    let mut child = cmd.spawn()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(Completion {
+                    status,
+                    timed_out: false,
+                })
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+            Ok(None) => (),
+        }
+        if started.elapsed() >= timeout {
+            // kill() addresses this Child only, never a name, process group or other runner.
+            if let Err(e) = child.kill() {
+                if child.try_wait()?.is_none() {
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            }
+            return Ok(Completion {
+                status: child.wait()?,
+                timed_out: true,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+pub fn qemu_args(arch: Arch, fat: &Path, code: &Path, vars: &Path) -> Vec<String> {
+    let board: &[&str] = match arch {
+        Arch::Aarch64 => &[
+            "-machine",
+            "virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off",
+            "-accel",
+            "kvm",
+            "-cpu",
+            "host",
+        ],
+        Arch::X86_64 => &[
+            "-machine",
+            "pc-q35-8.2,acpi=on",
+            "-accel",
+            "tcg",
+            "-device",
+            "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        ],
+    };
+    let mut args: Vec<String> = board.iter().map(|s| s.to_string()).collect();
+    args.extend(
+        [
+            "-m",
+            "512M",
+            "-smp",
+            "1",
+            "-display",
+            "none",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-nic",
+            "none",
+            "-no-reboot",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    args.extend([
+        "-drive".into(),
+        format!("if=pflash,format=raw,readonly=on,file={}", code.display()),
+        "-drive".into(),
+        format!("if=pflash,format=raw,file={}", vars.display()),
+        "-drive".into(),
+        format!(
+            "{}format=raw,readonly=on,file=fat:ro:{}",
+            if arch == Arch::X86_64 {
+                "if=none,id=esp,"
+            } else {
+                ""
+            },
+            fat.display()
+        ),
+    ]);
+    if arch == Arch::X86_64 {
+        args.extend(["-device".into(), "virtio-blk-pci,drive=esp".into()]);
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn guest_shutdown() -> Lifecycle {
+        Lifecycle {
+            shutdowns: vec!["guest-shutdown".into()],
+            rejected_event: false,
+        }
+    }
+    #[test]
+    fn arm_requires_unambiguous_guest_shutdown_after_result() {
+        for marker in ["AluminOS: TEST PASS", "AluminOS: TEST FAIL"] {
+            for reason in [
+                "guest-reset",
+                "host-qmp-quit",
+                "host-signal",
+                "guest-panic",
+                "unknown",
+            ] {
+                let lifecycle = Lifecycle {
+                    shutdowns: vec![reason.into()],
+                    rejected_event: false,
+                };
+                assert!(
+                    classify(Arch::Aarch64, Some(0), marker, false, &lifecycle).is_err(),
+                    "accepted {reason}"
+                );
+            }
+            assert!(
+                classify(Arch::Aarch64, Some(0), marker, false, &Lifecycle::default()).is_err()
+            );
+            let mut lifecycle = guest_shutdown();
+            lifecycle.rejected_event = true;
+            assert!(classify(Arch::Aarch64, Some(0), marker, false, &lifecycle).is_err());
+            lifecycle.rejected_event = false;
+            lifecycle.shutdowns.push("guest-shutdown".into());
+            assert!(classify(Arch::Aarch64, Some(0), marker, false, &lifecycle).is_err());
+        }
+    }
+    #[test]
+    fn serial_and_board_exit_must_agree() {
+        for (arch, pass, fail) in [(Arch::X86_64, 33, 35), (Arch::Aarch64, 0, 0)] {
+            assert_eq!(
+                classify(
+                    arch,
+                    Some(pass),
+                    "AluminOS: TEST PASS\r\n",
+                    false,
+                    &guest_shutdown()
+                ),
+                Ok(Verdict::Pass)
+            );
+            assert_eq!(
+                classify(
+                    arch,
+                    Some(fail),
+                    "AluminOS: TEST FAIL\n",
+                    false,
+                    &guest_shutdown()
+                ),
+                Ok(Verdict::Fail)
+            );
+            for serial in [
+                "",
+                "prefix AluminOS: TEST PASS",
+                "AluminOS: TEST PASS\nAluminOS: TEST FAIL",
+                "AluminOS: TEST PASS extra",
+                "AluminOS: TEST PASS\nAluminOS: TEST PASS",
+                "AluminOS: TEST FAIL\nAluminOS: TEST FAIL",
+            ] {
+                assert!(classify(arch, Some(pass), serial, false, &guest_shutdown()).is_err());
+            }
+            assert!(classify(
+                arch,
+                Some(1),
+                "AluminOS: TEST PASS",
+                false,
+                &guest_shutdown()
+            )
+            .is_err());
+            assert!(classify(arch, None, "AluminOS: TEST PASS", false, &guest_shutdown()).is_err());
+            assert!(classify(
+                arch,
+                Some(pass),
+                "AluminOS: TEST PASS",
+                true,
+                &guest_shutdown()
+            )
+            .is_err());
+        }
+        assert!(classify(
+            Arch::X86_64,
+            Some(35),
+            "AluminOS: TEST PASS",
+            false,
+            &guest_shutdown()
+        )
+        .is_err());
+        assert!(classify(
+            Arch::X86_64,
+            Some(33),
+            "AluminOS: TEST FAIL",
+            false,
+            &guest_shutdown()
+        )
+        .is_err());
+    }
+    #[test]
+    fn timeout_reaps_only_its_own_child() {
+        let mut bystander = Command::new("sleep").arg("10").spawn().unwrap();
+        let started = std::time::Instant::now();
+        let result = run_bounded(Command::new("sleep").arg("10"), Duration::from_millis(60));
+        let unaffected = bystander.try_wait().unwrap().is_none();
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+        let result = result.unwrap();
+        assert!(result.timed_out);
+        assert!(!result.status.success());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(unaffected);
+    }
+    #[test]
+    fn normal_completion_is_not_timeout() {
+        let result = run_bounded(
+            Command::new("sh").args(["-c", "exit 7"]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(!result.timed_out);
+        assert_eq!(result.status.code(), Some(7));
+    }
+    #[test]
+    fn qemu_commands_use_correct_boards_firmware_and_acceleration() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            let args = qemu_args(
+                arch,
+                Path::new("/fat"),
+                Path::new("/code"),
+                Path::new("/vars"),
+            );
+            let pair =
+                |flag: &str, value: &str| args.windows(2).any(|p| p[0] == flag && p[1] == value);
+            assert!(pair(
+                "-drive",
+                "if=pflash,format=raw,readonly=on,file=/code"
+            ));
+            assert!(pair("-drive", "if=pflash,format=raw,file=/vars"));
+            if arch == Arch::X86_64 {
+                assert!(pair(
+                    "-drive",
+                    "if=none,id=esp,format=raw,readonly=on,file=fat:ro:/fat"
+                ));
+                assert!(pair("-device", "virtio-blk-pci,drive=esp"));
+            } else {
+                assert!(pair("-drive", "format=raw,readonly=on,file=fat:ro:/fat"));
+            }
+            assert!(pair("-serial", "stdio"));
+            assert!(pair("-nic", "none"));
+            assert!(!args
+                .iter()
+                .any(|s| s == "-no-shutdown" || s == "-dtb" || s == "-kernel"));
+            match arch {
+                Arch::Aarch64 => {
+                    assert!(pair(
+                        "-machine",
+                        "virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off"
+                    ));
+                    assert!(pair("-accel", "kvm"));
+                    assert!(pair("-cpu", "host"));
+                }
+                Arch::X86_64 => {
+                    assert!(pair("-machine", "pc-q35-8.2,acpi=on"));
+                    assert!(pair("-accel", "tcg"));
+                    assert!(pair("-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"));
+                }
+            }
+        }
+    }
+}

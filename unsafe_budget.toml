@@ -1,0 +1,20 @@
+# Exact initial ceilings, not a reserve. Increases require ADR + independent review.
+# Count unsafe keywords after masking comments/literals, including attributes and tests.
+# Per-file subdivision prevents moving a crate budget to unrelated unsafe code.
+version = 1
+
+[budget]
+"arch/aarch64/mod.rs" = 8
+"arch/x86_64/mod.rs" = 6
+"board/qemu-q35/mod.rs" = 3
+"board/qemu-virt/mod.rs" = 4
+"drivers/serial/src/lib.rs" = 0
+"firmware/acpi/build.rs" = 0
+"firmware/acpi/src/lib.rs" = 20
+"firmware/acpi/tests/discovery.rs" = 2
+"firmware/acpi/tests/parsers.rs" = 0
+"kernel/build.rs" = 0
+"kernel/src/main.rs" = 13
+"xtask/src/lib.rs" = 0
+"xtask/src/main.rs" = 0
+"xtask/src/qmp.rs" = 0

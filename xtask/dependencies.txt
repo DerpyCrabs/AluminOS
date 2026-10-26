@@ -1,0 +1,12 @@
+# Immutable release archive; verified before extraction.
+limine_version=12.9.4
+limine_url=https://github.com/Limine-Bootloader/Limine/releases/download/v12.9.4/limine-binary.tar.xz
+limine_sha256=9880cc04681262214db9b824ed8a5c55296955027d8caa9f55ab52a6dd85d6a0
+BOOTAA64.EFI=82d5dfc9f46d1f1a96728fa165579e18e1da02449a5bfb78cae667ac23aee6f4
+BOOTX64.EFI=8a7214bfd8b9a044b780f1e71b2752dc12ecc25c06b9cf39ac6a0a341c802282
+# Ubuntu runner firmware. Each run additionally records actual hashes.
+OVMF_CODE_4M.fd=ad23261d43116abc3747d59a7837fbf578c9586a8993f4eeba064cd07eccb083
+OVMF_VARS_4M.fd=5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e
+AAVMF_CODE.fd=545e2eda871a00dba51c0df48a34829fe3b0de6ec10ea760c75f1fc1c6a29dc5
+AAVMF_VARS.fd=b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f
+rust_toolchain=nightly-2026-10-26

@@ -1,0 +1,119 @@
+//! AArch64 bootstrap. Architectural registers never escape this module.
+use core::arch::{asm, global_asm};
+
+global_asm!(
+    r#"
+.section .text.entry
+.global _start
+_start:
+    mrs x0, CurrentEL
+    cmp x0, #4
+    b.ne 2f
+    // Rust and C may emit SIMD even for structure copies.
+    mov x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
+    mov x0, sp
+    and x0, x0, #15
+    cmp x0, #0
+    cset x0, eq
+    bl kernel_main
+2:  wfe
+    b 2b
+"#
+);
+
+pub fn halt() -> ! {
+    loop {
+        unsafe { asm!("wfe", options(nomem, nostack)) };
+    }
+}
+
+#[repr(C, align(4096))]
+struct Tables([[u64; 512]; 4]);
+static mut TABLES: Tables = Tables([[0; 512]; 4]);
+const DEVICE_WINDOW: u64 = 0x1000_0000;
+
+/// One bootstrap mapping in a fresh lower-half translation tree.
+/// Safety: called once on the sole running CPU; image offset matches Limine;
+/// caller owns the physical device and retains this image's table storage.
+pub unsafe fn map_device_page(
+    page: aluminos_acpi::SerialMmioPage,
+    image_physical: u64,
+    image_virtual: u64,
+) -> Option<*mut u32> {
+    let physical = page.physical();
+    if physical & 4095 != 0 || physical >> 48 != 0 {
+        return None;
+    }
+    let base = core::ptr::addr_of_mut!(TABLES).cast::<u64>();
+    let table_phys = (base as u64)
+        .checked_sub(image_virtual)?
+        .checked_add(image_physical)?;
+    if table_phys & 4095 != 0 || table_phys >> 48 != 0 {
+        return None;
+    }
+    // The bootloader's MAIR entries 0/1 stay intact. Base revision 6 reserves 2+.
+    unsafe {
+        base.add(0).write(table_phys + 4096 | 3);
+        base.add(512).write(table_phys + 8192 | 3);
+        base.add(1024 + ((DEVICE_WINDOW >> 21) & 511) as usize)
+            .write(table_phys + 12288 | 3);
+        // Page, AF, inner-shareable, Attr2 Device-nGnRnE, PXN and UXN.
+        base.add(1536)
+            .write(physical | 3 | (2 << 2) | (3 << 8) | (1 << 10) | (3 << 53));
+        let mut mair: u64;
+        let mut tcr: u64;
+        asm!("mrs {0}, mair_el1", out(reg) mair, options(nomem, nostack));
+        asm!("mrs {0}, tcr_el1", out(reg) tcr, options(nomem, nostack));
+        mair &= !(0xff << 16);
+        // Replace only TTBR0 controls: 48-bit VA, 4KiB, WBWA table walks, inner-shareable.
+        tcr = (tcr & !0xffff) | 16 | (1 << 8) | (1 << 10) | (3 << 12);
+        asm!("dsb ishst", "msr mair_el1, {mair}", "msr ttbr0_el1, {root}",
+            "msr tcr_el1, {tcr}", "isb", "tlbi vmalle1", "dsb ish", "isb",
+            mair=in(reg) mair, root=in(reg) table_phys, tcr=in(reg) tcr, options(nostack));
+    }
+    Some(DEVICE_WINDOW as *mut u32)
+}
+
+pub struct Mmio {
+    base: *mut u32,
+}
+impl Mmio {
+    /// Safety: base refers to an exclusively owned 4KiB Device-mapped UART page.
+    pub unsafe fn new(base: *mut u32) -> Self {
+        Self { base }
+    }
+}
+impl aluminos_serial::Registers for Mmio {
+    fn read(&mut self, offset: usize) -> u32 {
+        assert!(offset < 4096 && offset % 4 == 0);
+        unsafe {
+            let value = self.base.byte_add(offset).read_volatile();
+            asm!("dmb oshld", options(nostack));
+            value
+        }
+    }
+    fn write(&mut self, offset: usize, value: u32) {
+        assert!(offset < 4096 && offset % 4 == 0);
+        unsafe {
+            asm!("dmb oshst", options(nostack));
+            self.base.byte_add(offset).write_volatile(value);
+            asm!("dsb oshst", options(nostack));
+        }
+    }
+}
+
+/// PSCI v0.2 SYSTEM_OFF. Caller checked FADT PSCI compliance/conduit.
+pub unsafe fn power_off(hvc: bool) -> ! {
+    unsafe {
+        if hvc {
+            asm!("hvc #0", inout("x0") 0x84000008u64 => _, inout("x1") 0u64 => _,
+                inout("x2") 0u64 => _, inout("x3") 0u64 => _, clobber_abi("C"));
+        } else {
+            asm!("smc #0", inout("x0") 0x84000008u64 => _, inout("x1") 0u64 => _,
+                inout("x2") 0u64 => _, inout("x3") 0u64 => _, clobber_abi("C"));
+        }
+    }
+    halt()
+}

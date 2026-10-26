@@ -1,0 +1,30 @@
+use aluminos_acpi::{AddressSpace, Psci, SerialKind, SerialPort};
+pub type Console = aluminos_serial::Serial<crate::arch::PortIo>;
+/// Safety: called once before SMP, firmware descriptors validated by uACPI.
+pub unsafe fn console(
+    port: SerialPort,
+    _: u64,
+    _: u64,
+    _: impl Iterator<Item = aluminos_acpi::AcpiMemoryRegion>,
+) -> Option<Console> {
+    if !matches!(port.kind, SerialKind::Ns16550 | SerialKind::Ns16550Subset)
+        || port.address_space != AddressSpace::SystemIo
+        || port.base > 65528
+        || port.register_bit_width != 8
+        || port.register_bit_offset != 0
+        || !matches!(port.access_size, 0 | 1)
+    {
+        return None;
+    }
+    Some(Console::new(
+        unsafe { crate::arch::PortIo::new(port.base as u16) },
+        aluminos_serial::Kind::Uart16550,
+    ))
+}
+pub fn exit(passed: bool, _: Psci) -> ! {
+    // QEMU test instrumentation, not hardware discovery or a native system API.
+    unsafe {
+        crate::arch::write_port32(0xf4, if passed { 0x10 } else { 0x11 });
+    }
+    crate::arch::halt()
+}
