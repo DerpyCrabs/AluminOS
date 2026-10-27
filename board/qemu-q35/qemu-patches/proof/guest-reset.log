@@ -1,6 +1,0 @@
-CPL0 deadline tests
-PASS CPUID-frequency/HPET/TSC coherence
-RESET READY
-CPL0 deadline tests
-PASS CPUID-frequency/HPET/TSC coherence
-RESET INIT CLEAR PASS

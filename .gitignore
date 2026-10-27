@@ -1,6 +1,24 @@
-/target/
+# Cargo outputs, including standalone test crates.
+target/
+
+# Local caches, archived run output, and downloaded/build artifacts.
 /.cache/
 /artifacts/
 
+# Python environments and bytecode.
+.venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+
+# Generated diagnostics. Keep source fixtures, manifests, hash pins and
+# required firmware inputs in evidence directories visible to Git.
+*.log
+*.log.tail.txt
+**/evidence/**/*.ppm
+**/evidence/**/*.png
+**/evidence/**/*.jsonl
+**/evidence/**/*.map
+**/evidence/**/*.map.gz
+/toolchains/qemu/net-header/evidence/inventories.tar.gz
+/toolchains/qemu/slirp/evidence/source-inventories.tar.gz

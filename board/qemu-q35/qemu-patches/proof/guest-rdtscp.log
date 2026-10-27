@@ -1,9 +1,0 @@
-CPL0 deadline tests
-PASS CPUID-frequency/HPET/TSC coherence
-RDTSCP COHERENCE PASS
-PASS future/HLT/count/divider/one-shot
-PASS cancel/rearm/equal/past
-PASS mask/IF/TPR/EOI/pending-cancel
-PASS mode/TSC-writes/u64
-PASS countdown
-ALL PASS

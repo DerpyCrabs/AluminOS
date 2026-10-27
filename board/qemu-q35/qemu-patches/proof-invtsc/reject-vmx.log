@@ -1,1 +1,0 @@
-qemu-system-x86_64: tcg-tsc-deadline requires Nehalem-v1, pc-q35-8.2, system TCG, one vCPU/maxcpus, xAPIC, tsc-deadline=on, 1 GHz; icount/replay/nested virtualization/incoming unsupported

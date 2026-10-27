@@ -1,3 +1,0 @@
-qemu-system-x86_64-unpatched: warning: TCG doesn't support requested feature: CPUID.01H:ECX.tsc-deadline [bit 24]
-CPL0 deadline tests
-FAIL line=00000026
