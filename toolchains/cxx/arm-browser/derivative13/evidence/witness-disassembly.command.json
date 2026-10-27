@@ -1,0 +1,9 @@
+{
+  "argv": [
+    "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/llvm-objdump",
+    "-dr",
+    "--demangle",
+    "/home/crab/Projects/AluminOS-cxx-arm/refresh-13/policy-witness.o"
+  ],
+  "cwd": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-libc"
+}

@@ -65,6 +65,8 @@ mod browser_owner;
 #[cfg(feature = "test-browser")]
 mod browser_services;
 #[cfg(feature = "test-browser")]
+mod native_surfaces;
+#[cfg(feature = "test-browser")]
 mod personality_threads;
 #[cfg(not(feature = "test-memory"))]
 mod device_smoke;
@@ -115,7 +117,9 @@ static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 // Bounded bootstrap inspection/extension call graph, see ADR0017.
-static STACK: StackSizeRequest = StackSizeRequest::new(1024 * 1024);
+static STACK: StackSizeRequest = StackSizeRequest::new(
+    if cfg!(all(feature="test-browser-google",not(feature="test-browser-speedometer"))) {8*1024*1024}
+    else if cfg!(feature="test-browser-google") {4*1024*1024} else {1024*1024});
 #[used]
 #[unsafe(link_section = ".requests")]
 static PAGING: PagingModeRequest = PagingModeRequest::new(
@@ -381,6 +385,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         proof.root_pages, proof.table_pages, proof.leaf_pages
     )
     .expect("serial failed");
+    #[cfg(feature="test-browser-google")]
+    writeln!(console,"AluminOS: bootstrap-blocks descriptors={} block-bytes=2097152 base-page-bytes=4096 canonical-leaf-runs={}",proof.block_leaves,proof.canonical_leaf_runs).expect("serial failed");
     writeln!(console, "AluminOS: active roots={:x?}", active.roots()).expect("serial failed");
     let mut checksum_ok = true;
     for bytes in [
@@ -439,9 +445,14 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         {
             // SAFETY: authentic permanently retained Frames, initialized global
             // allocator, sole bootstrap CPU still masked before Runtime/Host.
-            unsafe { heap_growth::grow(&HEAP, frames, 32 * 1024 * 1024) }
+            // Native surface ownership keeps both raster stores and overlapping
+            // resize generations in the OS heap. Provision that shared resource
+            // domain explicitly; the C++ allocator's separate owned mappings do
+            // not provide storage to Rust Vec/Arc allocations.
+            let growth = if cfg!(feature = "test-browser-google") { 128 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+            unsafe { heap_growth::grow(&HEAP, frames, growth) }
                 .expect("owned heap growth");
-            writeln!(console, "AluminOS: HEAP capacity={} growth=33554432", HEAP.capacity_bytes()).expect("serial failed");
+            writeln!(console, "AluminOS: HEAP capacity={} growth={growth}", HEAP.capacity_bytes()).expect("serial failed");
         }
         let mut retained_page = frames.allocate(1, 1).expect("retained frame");
         retained_page.as_bytes_mut().fill(0x6d);
@@ -496,6 +507,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         unsafe { owned_view_smoke::run(frames, active, &mut runtime) }
             .expect("owned virtual view smoke");
         writeln!(console, "AluminOS: OWNED-VIEWS guarded/ro/rw/unmap/reuse=ok").expect("serial failed");
+        #[cfg(feature="test-browser-google")]
+        writeln!(console,"AluminOS: OWNED-VIEWS aligned=262144 bytes=12288 read/write/unmap/reuse=ok").expect("serial failed");
         if DISPLAY_CASE {
             use aluminos_display::DisplayOutput;
             let output = active.claim_display().expect("exclusive display claim");
@@ -581,7 +594,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 let route=board::network::route(u64::from_le_bytes(seed));
                 let proof=launch.as_ref().expect("launch proof");
                 if let Err(error)=network_guest::run(host,namespace.network.as_mut().expect("native network device"),
-                    proof.https(),route,board::network::endpoint(),board::network::elapsed_ns,&mut console) {
+                    proof.https(),route,board::network::endpoint(),board::network::wall_time,&mut console) {
                     writeln!(console,"AluminOS: NET guest failure={error:?}").ok();
                     writeln!(console,"AluminOS: TEST FAIL").ok();console.drain().ok();board::exit(false,summary.psci);
                 }

@@ -1,0 +1,3 @@
+case=BrowserSpeedometer
+expected=Pass
+QMP/process error: Connection reset by peer (os error 104)

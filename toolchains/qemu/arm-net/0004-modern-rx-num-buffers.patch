@@ -1,0 +1,24 @@
+Subject: [PROPOSED] virtio-net: write receive buffer count for VERSION_1
+
+Virtio 1.2 section 5.1.6.4.1 requires num_buffers=1 without MRG_RXBUF.
+VERSION_1 has the field even without MRG_RXBUF. Include it in the existing
+scatter/gather writeback before descriptors are returned to the guest.
+Without merging the loop can successfully consume only one buffer, so i=1.
+Legacy non-mergeable guests retain their ten-byte header.
+
+Semantic backport of upstream c17ad4b11bd268a35506cd976884562df6ca69d7;
+not a cherry-pick: 8.2.2 receive_header only copies the first ten bytes.
+Parent diagnostic confirmed stage=5, flags/gso=0, num_buffers=0.
+
+--- a/hw/net/virtio-net.c
++++ b/hw/net/virtio-net.c
+@@ -1964,7 +1964,8 @@
+         sg = elem->in_sg;
+         if (i == 0) {
+             assert(offset == 0);
+-            if (n->mergeable_rx_bufs) {
++            if (n->mergeable_rx_bufs ||
++                virtio_has_feature(vdev->guest_features, VIRTIO_F_VERSION_1)) {
+                 mhdr_cnt = iov_copy(mhdr_sg, ARRAY_SIZE(mhdr_sg),
+                                     sg, elem->in_num,
+                                     offsetof(typeof(mhdr), num_buffers),

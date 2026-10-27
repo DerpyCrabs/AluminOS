@@ -22,12 +22,15 @@ while (($#)); do
 done
 case "$action" in demo|build|run|test|host-test|arch-check) ;; *) echo 'Use demo, build, run, test, host-test or arch-check' >&2; exit 2 ;; esac
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
-case "$image_case" in ""|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-google|browser-speedometer) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
 if [[ "$action" == demo && ( "$target" != x86_64 || "$image_case" != browser ) ]]; then
     echo 'demo requires x86_64 and the complete browser image' >&2; exit 2
 fi
-if [[ ( "$image_case" == cxx || "$image_case" == browser ) && "$target" != x86_64 ]]; then
+if [[ ( "$image_case" == browser-google || "$image_case" == browser-speedometer ) && "$target" != aarch64 ]]; then
+    echo "$image_case requires explicit --target aarch64" >&2; exit 2
+fi
+if [[ "$image_case" == cxx && "$target" != x86_64 ]]; then
     echo "$image_case requires explicit --target x86_64" >&2; exit 2
 fi
 if [[ "$action" == run && ( "$target" == all || -z "$image_case" ) ]]; then

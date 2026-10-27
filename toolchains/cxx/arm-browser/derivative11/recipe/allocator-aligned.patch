@@ -1,0 +1,34 @@
+--- a/include/mlibc/allocator.hpp
++++ b/include/mlibc/allocator.hpp
+@@ -29,6 +29,7 @@
+ // map()/unmap() shared by the sharded-slab policies below.
+ struct ShardedSlabBasePolicy {
+ 	void *map(size_t size);
++	void *map(size_t size, size_t alignment);
+ 	void unmap(void *ptr, size_t size);
+ };
+ 
+--- a/allocator.cpp
++++ b/allocator.cpp
+@@ -1,5 +1,6 @@
+ 
+ #include <string.h>
++#include <aluminos/runtime-v1.h>
+ 
+ #include <bits/ensure.h>
+ #include <frg/eternal.hpp>
+@@ -47,6 +48,14 @@
+ void *ShardedSlabBasePolicy::map(size_t size) {
+ 	void *ptr;
+ 	__ensure(!mlibc::sysdep<AnonAllocate>(size, &ptr));
++	return ptr;
++}
++
++// Exact-size owned native lease. frg's aligned_map_policy branch records the
++// requested extent size and passes that same size to the existing unmap path.
++void *ShardedSlabBasePolicy::map(size_t size, size_t alignment) {
++	void *ptr = nullptr;
++	__ensure(!aluminos_libc_v1_AnonAllocateAligned(size, alignment, &ptr));
+ 	return ptr;
+ }
+ 

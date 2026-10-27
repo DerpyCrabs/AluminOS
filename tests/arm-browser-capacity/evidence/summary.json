@@ -1,0 +1,15 @@
+{
+  "build_only": true,
+  "guest_run": false,
+  "source": "kernel/src/boot_memory.rs",
+  "source_sha256": "6f0bd0f12c49a067cadfa0212a9108a8dce24769840f769d502c06f56ed6d275",
+  "runner": "spark-3",
+  "checkout": "/home/crab/Projects/AluminOS-runs/run.puIQzmhS",
+  "manifest_capacity": 1024,
+  "default_capacity": 512,
+  "bootstrap_affected_chain_bytes": 746560,
+  "bootstrap_stack_bytes": 1048576,
+  "browser_metadata_chain_bytes": 400032,
+  "admitted_thread_stack_bytes": 786432,
+  "browser_owner_stack_bytes": 4194304
+}

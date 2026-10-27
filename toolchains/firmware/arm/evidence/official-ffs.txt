@@ -1,0 +1,970 @@
+Found volume magic at 0x1000
+Firmware Volume: FFS2 attr 0x000cfeff, rev 2, cksum 0xa3f8, size 0x1ff000 (2093056 bytes)
+  Firmware Volume Blocks: (511, 0x1000)
+  File 0: 469fc080-aec1-11df-927c-0002a5d5c51b type 0x03, attr 0x04, chsm 0xaa94, state 0x07, size 0xbfb8 (49080 bytes), (security core)
+    Section 0: type 0x18, size 0xed4 (3796 bytes) (Free-form GUID section)
+    Section 1: type 0x12, size 0xb0cc (45260 bytes) (Terse executable (TE) section)
+  File 1: 52c05b14-0b98-496c-bc3b-04b50211d680 (LENOVO_PEI_MAIN_GUID) type 0x04, attr 0x04, chsm 0xaaaa, state 0x07, size 0x68f4 (26868 bytes), (pei core)
+    Section 0: type 0x18, size 0x144 (324 bytes) (Free-form GUID section)
+    Section 1: type 0x12, size 0x6784 (26500 bytes) (Terse executable (TE) section)
+    Section 2: type 0x15, size 0x14 (20 bytes) (User interface name section)
+      Name: PeiCore
+  File 2: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaa2a, state 0x07, size 0x6f0 (1776 bytes), (ffs padding)
+  File 3: 2ad0fc59-2314-4bf3-8633-13fa22a624a0 type 0x06, attr 0x2c, chsm 0xaa6c, state 0x07, size 0x1834 (6196 bytes), (pei module)
+    Section 0: type 0x1b, size 0x28 (40 bytes) (PEI dependency expression section)
+      PUSH EFI_PEI_PCD_PPI_GUID (01f34d25-4de2-23ad-3ff3-36353ff323f1)
+      PUSH EFI_PEI_PERMANENT_MEMORY_INSTALLED_PPI_GUID (f894643d-c449-42d1-8ea8-85bdd8c65bde)
+      AND
+      END
+    Section 1: type 0x18, size 0x134 (308 bytes) (Free-form GUID section)
+    Section 2: type 0x12, size 0x16a4 (5796 bytes) (Terse executable (TE) section)
+    Section 3: type 0x15, size 0x1c (28 bytes) (User interface name section)
+      Name: PlatformPei
+  File 4: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaa51, state 0x07, size 0x7c8 (1992 bytes), (ffs padding)
+  File 5: 0fbffd44-f98f-4e1c-9922-e9b21f13c3f8 type 0x06, attr 0x2c, chsm 0xaa3a, state 0x07, size 0x1e32 (7730 bytes), (pei module)
+    Section 0: type 0x1b, size 0x16 (22 bytes) (PEI dependency expression section)
+      PUSH EFI_PEI_PCD_PPI_GUID (01f34d25-4de2-23ad-3ff3-36353ff323f1)
+      END
+    Section 1: type 0x18, size 0x144 (324 bytes) (Free-form GUID section)
+    Section 2: type 0x12, size 0x1ca4 (7332 bytes) (Terse executable (TE) section)
+    Section 3: type 0x15, size 0x1a (26 bytes) (User interface name section)
+      Name: MemoryInit
+  File 6: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaa57, state 0x07, size 0x1c8 (456 bytes), (ffs padding)
+  File 7: 2fd8b7ad-f8fa-4021-9fc0-0aa572147cdc type 0x06, attr 0x2c, chsm 0xaae2, state 0x07, size 0x182a (6186 bytes), (pei module)
+    Section 0: type 0x1b, size 0x28 (40 bytes) (PEI dependency expression section)
+      PUSH EFI_PEI_PERMANENT_MEMORY_INSTALLED_PPI_GUID (f894643d-c449-42d1-8ea8-85bdd8c65bde)
+      PUSH EFI_PEI_PCD_PPI_GUID (01f34d25-4de2-23ad-3ff3-36353ff323f1)
+      AND
+      END
+    Section 1: type 0x18, size 0x134 (308 bytes) (Free-form GUID section)
+    Section 2: type 0x12, size 0x16a4 (5796 bytes) (Terse executable (TE) section)
+    Section 3: type 0x15, size 0x12 (18 bytes) (User interface name section)
+      Name: CpuPei
+  File 8: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaa49, state 0x07, size 0x7d0 (2000 bytes), (ffs padding)
+  File 9: 86d70125-baa3-4296-a62f-602bebbb9081 type 0x06, attr 0x2c, chsm 0xaa01, state 0x07, size 0x34ca (13514 bytes), (pei module)
+    Section 0: type 0x1b, size 0x3a (58 bytes) (PEI dependency expression section)
+      PUSH EFI_PEI_LOAD_FILE_GUID (b9e0abfe-5979-4914-977f-6dee78c278a6)
+      PUSH 7408d748-fc8c-4ee6-9288-c4bec092a410
+      PUSH EFI_PEI_PCD_PPI_GUID (01f34d25-4de2-23ad-3ff3-36353ff323f1)
+      AND
+      AND
+      END
+    Section 1: type 0x18, size 0x120 (288 bytes) (Free-form GUID section)
+    Section 2: type 0x12, size 0x3344 (13124 bytes) (Terse executable (TE) section)
+    Section 3: type 0x15, size 0x12 (18 bytes) (User interface name section)
+      Name: DxeIpl
+  File 10: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaae5, state 0x07, size 0xb30 (2864 bytes), (ffs padding)
+  File 11: 9b3ada4f-ae56-4c24-8dea-f03b7558ae50 type 0x06, attr 0x2c, chsm 0xaa9f, state 0x07, size 0x242c (9260 bytes), (pei module)
+    Section 0: type 0x19, size 0xdc (220 bytes) (Raw section)
+    Section 1: type 0x1b, size 0x6 (6 bytes) (PEI dependency expression section)
+      TRUE
+      END
+    Section 2: type 0x18, size 0x78 (120 bytes) (Free-form GUID section)
+    Section 3: type 0x12, size 0x22a4 (8868 bytes) (Terse executable (TE) section)
+    Section 4: type 0x15, size 0x14 (20 bytes) (User interface name section)
+      Name: PcdPeim
+  File 12: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaa45, state 0x07, size 0xbd0 (3024 bytes), (ffs padding)
+  File 13: 6141e486-7543-4f1a-a579-ff532ed78e75 type 0x06, attr 0x2c, chsm 0xaa60, state 0x07, size 0xfba (4026 bytes), (pei module)
+    Section 0: type 0x1b, size 0x16 (22 bytes) (PEI dependency expression section)
+      PUSH EFI_PEI_PCD_PPI_GUID (01f34d25-4de2-23ad-3ff3-36353ff323f1)
+      END
+    Section 1: type 0x18, size 0x144 (324 bytes) (Free-form GUID section)
+    Section 2: type 0x12, size 0xe24 (3620 bytes) (Terse executable (TE) section)
+    Section 3: type 0x15, size 0x22 (34 bytes) (User interface name section)
+      Name: ResetSystemPei
+  File 14: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaae0, state 0x07, size 0x40 (64 bytes), (ffs padding)
+  File 15: bf7f2b0c-9f2f-4889-ab5c-12460022be87 type 0x06, attr 0x2c, chsm 0xaa55, state 0x07, size 0x798 (1944 bytes), (pei module)
+    Section 0: type 0x1b, size 0x28 (40 bytes) (PEI dependency expression section)
+      PUSH b9a61ad0-2802-41f3-b513-9651ce6bd575
+      PUSH EFI_PEI_PCD_PPI_GUID (01f34d25-4de2-23ad-3ff3-36353ff323f1)
+      AND
+      END
+    Section 1: type 0x18, size 0x134 (308 bytes) (Free-form GUID section)
+    Section 2: type 0x12, size 0x604 (1540 bytes) (Terse executable (TE) section)
+    Section 3: type 0x15, size 0x20 (32 bytes) (User interface name section)
+      Name: Tcg2ConfigPei
+  File 16: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaab0, state 0x07, size 0x868 (2152 bytes), (ffs padding)
+  File 17: a0c98b77-cba5-4bb8-993b-4af6ce33ece4 type 0x06, attr 0x2c, chsm 0xaa4e, state 0x07, size 0x714c (29004 bytes), (pei module)
+    Section 0: type 0x1b, size 0x4c (76 bytes) (PEI dependency expression section)
+      PUSH 7408d748-fc8c-4ee6-9288-c4bec092a410
+      PUSH 7f4158d3-074d-456d-8cb2-01f9c8f79daa
+      PUSH EFI_PEI_PCD_PPI_GUID (01f34d25-4de2-23ad-3ff3-36353ff323f1)
+      PUSH 6cc45765-cce4-42fd-bc56-011aaac6c9a8
+      AND
+      AND
+      AND
+      END
+    Section 1: type 0x18, size 0x110 (272 bytes) (Free-form GUID section)
+    Section 2: type 0x12, size 0x6fc4 (28612 bytes) (Terse executable (TE) section)
+    Section 3: type 0x15, size 0x14 (20 bytes) (User interface name section)
+      Name: Tcg2Pei
+  File 18: 9e21fd93-9c72-4c15-8c4b-e77f1db2d792 type 0x0b, attr 0x00, chsm 0xaa5b, state 0x07, size 0x114e08 (1134088 bytes), (firmware volume image)
+    Section 0: type 0x02, size 0x114df0 (1134064 bytes) (Guid Defined section)
+      Guid-Defined: ee4e5898-3914-4259-9d6e-dc7bd79403cf offset= 0x18 attrs= 0x1 (PROCESSING_REQUIRED)
+        Section 0: type 0x19, size 0xc (12 bytes) (Raw section)
+        Section 1: type 0x17, size 0x693c04 (6896644 bytes) (Firmware volume image section)
+          Firmware Volume: FFS2 nameGuid 64074afe-340a-4be6-94ba-91b5b4d0f71e, attr 0x0004feff, rev 2, cksum 0x14d5, size 0x693c00 (6896640 bytes)
+            Firmware Volume Blocks: (107760, 0x40)
+            File 0: ffffffff-ffff-ffff-ffff-ffffffffffff type 0xf0, attr 0x00, chsm 0xaaf4, state 0x07, size 0x2c (44 bytes), (ffs padding)
+            File 1: d6a2cb7f-6a18-4e2f-b43b-9920a733700a (DXE_CORE_FILE_NAME_GUID) type 0x05, attr 0x00, chsm 0xaa9b, state 0x07, size 0x37030 (225328 bytes), (dxe core)
+              Section 0: type 0x10, size 0x37004 (225284 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: DxeCore
+            File 2: 80cf7257-87ab-47f9-a3fe-d50b76d89541 type 0x07, attr 0x00, chsm 0xaa36, state 0x07, size 0x6232 (25138 bytes), (driver)
+              Section 0: type 0x19, size 0x1ec (492 bytes) (Raw section)
+              Section 1: type 0x13, size 0x16 (22 bytes) (DXE dependency expression section)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                END
+              Section 2: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 3: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: PcdDxe
+            File 3: 0049858f-8ca7-4ccd-918b-d952cbf32975 type 0x07, attr 0x00, chsm 0xaaf7, state 0x07, size 0x4076 (16502 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: VirtioFdtDxe
+            File 4: 9a871b00-1c16-4f61-8d2c-93b6654b5ad6 type 0x07, attr 0x00, chsm 0xaa57, state 0x07, size 0x5052 (20562 bytes), (driver)
+              Section 0: type 0x13, size 0x16 (22 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                END
+              Section 1: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: FdtClientDxe
+            File 5: 63ea1463-fbfa-428a-b97f-e222755852d7 type 0x07, attr 0x00, chsm 0xaa90, state 0x07, size 0x3082 (12418 bytes), (driver)
+              Section 0: type 0x13, size 0x4c (76 bytes) (DXE dependency expression section)
+                PUSH EFI_CPU_ARCH_PROTOCOL_GUID (26baccb1-6f42-11d4-bce7-0080c73c8881)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x3004 (12292 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1a (26 bytes) (User interface name section)
+                Name: HighMemDxe
+            File 6: b8d9777e-d72a-451f-9bdb-bafb52a68415 type 0x07, attr 0x00, chsm 0xaa42, state 0x07, size 0x9080 (36992 bytes), (driver)
+              Section 0: type 0x13, size 0x4c (76 bytes) (DXE dependency expression section)
+                PUSH 2890b3ea-053d-1643-ad0c-d64808da3ff1
+                PUSH 32898322-2da1-474a-baaa-f3f7cf569470
+                OR
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x9004 (36868 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: ArmCpuDxe
+            File 7: b601f8c4-43b7-4784-95b1-f4226cb40cee (LENOVO_SYSTEM_RUNTIME_DXE_GUID) type 0x07, attr 0x00, chsm 0xaae9, state 0x07, size 0x4005e (262238 bytes), (driver)
+              Section 0: type 0x13, size 0x28 (40 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                END
+              Section 1: type 0x10, size 0x40004 (262148 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1a (26 bytes) (User interface name section)
+                Name: RuntimeDxe
+            File 8: f80697e9-7fd6-4665-8646-88e33ef71dfc type 0x07, attr 0x00, chsm 0xaa4e, state 0x07, size 0x4068 (16488 bytes), (driver)
+              Section 0: type 0x13, size 0x28 (40 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x24 (36 bytes) (User interface name section)
+                Name: SecurityStubDxe
+            File 9: 42857f0a-13f2-4b21-8a23-53d3f714b840 type 0x07, attr 0x00, chsm 0xaaf3, state 0x07, size 0x3006c (196716 bytes), (driver)
+              Section 0: type 0x13, size 0x28 (40 bytes) (DXE dependency expression section)
+                PUSH EFI_VARIABLE_WRITE_ARCH_PROTOCOL_GUID (6441f818-6362-4e44-b570-7dba31dd2453)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                AND
+                END
+              Section 1: type 0x10, size 0x30004 (196612 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x28 (40 bytes) (User interface name section)
+                Name: CapsuleRuntimeDxe
+            File 10: fe5cea76-4f72-49e8-986f-2cd899dffe5d type 0x07, attr 0x00, chsm 0xaa87, state 0x07, size 0x5098 (20632 bytes), (driver)
+              Section 0: type 0x13, size 0x4c (76 bytes) (DXE dependency expression section)
+                PUSH EFI_FIRMWARE_VOLUME_BLOCK2_PROTOCOL_GUID (8f644fa9-e850-4db1-9ce2-0b44698e8da4)
+                PUSH EFI_RUNTIME_ARCH_PROTOCOL_GUID (b7dfb4e1-052f-449f-87be-9818fc91b733)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x30 (48 bytes) (User interface name section)
+                Name: FaultTolerantWriteDxe
+            File 11: cbd2e4d5-7068-4ff5-b462-9822b4ad8d60 (FILE_GUID) type 0x07, attr 0x00, chsm 0xaae3, state 0x07, size 0x40082 (262274 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH d1a86e3f-0707-4c35-83cd-dc2c29c891a3
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x40004 (262148 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x2a (42 bytes) (User interface name section)
+                Name: VariableRuntimeDxe
+            File 12: ad608272-d07f-4964-801e-7bd3b7888652 (LENOVO_SYSTEM_MONOTONIC_COUNTER_RT_GUID) type 0x07, attr 0x00, chsm 0xaa64, state 0x07, size 0x30092 (196754 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                PUSH EFI_VARIABLE_WRITE_ARCH_PROTOCOL_GUID (6441f818-6362-4e44-b570-7dba31dd2453)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x30004 (196612 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x3a (58 bytes) (User interface name section)
+                Name: MonotonicCounterRuntimeDxe
+            File 13: 4b28e4c7-ff36-4e10-93cf-a82159e777c5 type 0x07, attr 0x00, chsm 0xaa15, state 0x07, size 0x40088 (262280 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x40004 (262148 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x30 (48 bytes) (User interface name section)
+                Name: ResetSystemRuntimeDxe
+            File 14: b336f62d-4135-4a55-ae4e-4971bbf0885d type 0x07, attr 0x00, chsm 0xaaf3, state 0x07, size 0x3009c (196764 bytes), (driver)
+              Section 0: type 0x13, size 0x5e (94 bytes) (DXE dependency expression section)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_CPU_ARCH_PROTOCOL_GUID (26baccb1-6f42-11d4-bce7-0080c73c8881)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x30004 (196612 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x20 (32 bytes) (User interface name section)
+                Name: RealTimeClock
+            File 15: 4c6e0267-c77d-410d-8100-1495911a989d type 0x07, attr 0x00, chsm 0xaa98, state 0x07, size 0x4062 (16482 bytes), (driver)
+              Section 0: type 0x13, size 0x28 (40 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: MetronomeDxe
+            File 16: 348c4d62-bfbd-4882-9ece-c80bb1c4783b (LENOVO_SYSTEM_HII_DATABASE_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa1c, state 0x07, size 0x16060 (90208 bytes), (driver)
+              Section 0: type 0x13, size 0x28 (40 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                END
+              Section 1: type 0x10, size 0x16004 (90116 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1c (28 bytes) (User interface name section)
+                Name: HiiDatabase
+            File 17: 51ccf399-4fdf-4e55-a45b-e123f84d456a (LENOVO_SYSTEM_CON_PLATFORM_DXE_GUID) type 0x07, attr 0x00, chsm 0xaafa, state 0x07, size 0x503e (20542 bytes), (driver)
+              Section 0: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x22 (34 bytes) (User interface name section)
+                Name: ConPlatformDxe
+            File 18: 408edcec-cf6d-477c-a5a8-b4844e3de281 (LENOVO_SYSTEM_CON_SPLITTER_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa33, state 0x07, size 0x803e (32830 bytes), (driver)
+              Section 0: type 0x10, size 0x8004 (32772 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x22 (34 bytes) (User interface name section)
+                Name: ConSplitterDxe
+            File 19: cccb0c28-4b24-11d5-9a5a-0090273fc14d (LENOVO_SYSTEM_GRAPHICS_CONSOLE_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa2b, state 0x07, size 0x7046 (28742 bytes), (driver)
+              Section 0: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x2a (42 bytes) (User interface name section)
+                Name: GraphicsConsoleDxe
+            File 20: 9e863906-a40f-4875-977f-5b93ff237fc6 (LENOVO_SYSTEM_TERMINAL_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa03, state 0x07, size 0x8038 (32824 bytes), (driver)
+              Section 0: type 0x10, size 0x8004 (32772 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x1c (28 bytes) (User interface name section)
+                Name: TerminalDxe
+            File 21: 9a5163e7-5c29-453f-825c-837a46a81e15 type 0x07, attr 0x00, chsm 0xaa33, state 0x07, size 0x404c (16460 bytes), (driver)
+              Section 0: type 0x13, size 0x16 (22 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: SerialDxe
+            File 22: de371f7c-dec4-4d21-adf1-593abcc15882 type 0x07, attr 0x00, chsm 0xaaf1, state 0x07, size 0x5070 (20592 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: ArmGicDxe
+            File 23: 49ea041e-6752-42ca-b0b1-7344fe2546b7 type 0x07, attr 0x00, chsm 0xaae3, state 0x07, size 0x4084 (16516 bytes), (driver)
+              Section 0: type 0x13, size 0x4c (76 bytes) (DXE dependency expression section)
+                PUSH 2890b3ea-053d-1643-ad0c-d64808da3ff1
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1c (28 bytes) (User interface name section)
+                Name: ArmTimerDxe
+            File 24: e452cabd-5fe1-4d97-8161-e80ed6a409a8 type 0x07, attr 0x00, chsm 0xaa85, state 0x07, size 0x4008c (262284 bytes), (driver)
+              Section 0: type 0x13, size 0x4c (76 bytes) (DXE dependency expression section)
+                PUSH EFI_CPU_ARCH_PROTOCOL_GUID (26baccb1-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x40004 (262148 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x24 (36 bytes) (User interface name section)
+                Name: VirtNorFlashDxe
+            File 25: f099d67f-71ae-4c36-b2a3-dceb0eb2b7d8 (LENOVO_SYSTEM_WATCHDOG_TIMER_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa57, state 0x07, size 0x4078 (16504 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_TIMER_ARCH_PROTOCOL_GUID (26baccb3-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x20 (32 bytes) (User interface name section)
+                Name: WatchdogTimer
+            File 26: 6b38f7b4-ad98-40e9-9093-aca2b5a253c4 type 0x07, attr 0x00, chsm 0xaada, state 0x07, size 0x5034 (20532 bytes), (driver)
+              Section 0: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: DiskIoDxe
+            File 27: 1fa1f39e-feff-4aae-bd7b-38a070a3b609 type 0x07, attr 0x00, chsm 0xaa37, state 0x07, size 0x603a (24634 bytes), (driver)
+              Section 0: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: PartitionDxe
+            File 28: 961578fe-b6b7-44c3-af35-6bc705cd2b1f (LENOVO_SYSTEM_ENHANCED_FAT_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa7a, state 0x07, size 0x9028 (36904 bytes), (driver)
+              Section 0: type 0x10, size 0x9004 (36868 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0xc (12 bytes) (User interface name section)
+                Name: Fat
+            File 29: cd3bafb6-50fb-4fe8-8e4e-ab74d2c1a600 type 0x07, attr 0x00, chsm 0xaa60, state 0x07, size 0x4036 (16438 bytes), (driver)
+              Section 0: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x1a (26 bytes) (User interface name section)
+                Name: EnglishDxe
+            File 30: 905f13b0-8f91-4b0a-bd76-e1e78f9422e4 type 0x07, attr 0x00, chsm 0xaa10, state 0x07, size 0x702e (28718 bytes), (driver)
+              Section 0: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: UdfDxe
+            File 31: 7bd9ddf7-8b83-488e-aec9-24c78610289c type 0x07, attr 0x00, chsm 0xaa89, state 0x07, size 0x7038 (28728 bytes), (driver)
+              Section 0: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x1c (28 bytes) (User interface name section)
+                Name: VirtioFsDxe
+            File 32: d93ce3d8-a7eb-4730-8c8e-cc466a9ecc3c type 0x07, attr 0x00, chsm 0xaa56, state 0x07, size 0x4008a (262282 bytes), (driver)
+              Section 0: type 0x13, size 0x28 (40 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                END
+              Section 1: type 0x10, size 0x40004 (262148 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x46 (70 bytes) (User interface name section)
+                Name: ReportStatusCodeRouterRuntimeDxe
+            File 33: 11d92dfb-3ca9-4f93-ba2e-4780ed3e03b5 type 0x07, attr 0x00, chsm 0xaa04, state 0x07, size 0x503a (20538 bytes), (driver)
+              Section 0: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: VirtioBlkDxe
+            File 34: a92cdb4b-82f1-4e0b-a516-8a655d371524 type 0x07, attr 0x00, chsm 0xaa21, state 0x07, size 0x603a (24634 bytes), (driver)
+              Section 0: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: VirtioNetDxe
+            File 35: fab5d4f4-83c0-4aaf-8480-442d11df6cea type 0x07, attr 0x00, chsm 0xaaff, state 0x07, size 0x503c (20540 bytes), (driver)
+              Section 0: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x20 (32 bytes) (User interface name section)
+                Name: VirtioScsiDxe
+            File 36: 58e26f0d-cbac-4bba-b70f-18221415665a type 0x07, attr 0x00, chsm 0xaa54, state 0x07, size 0x503a (20538 bytes), (driver)
+              Section 0: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: VirtioRngDxe
+            File 37: 23cace14-eba4-49f6-9681-c697ff0b649e type 0x07, attr 0x00, chsm 0xaa2c, state 0x07, size 0x7040 (28736 bytes), (driver)
+              Section 0: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x24 (36 bytes) (User interface name section)
+                Name: VirtioSerialDxe
+            File 38: 7c04a583-9e3e-4f1c-ad65-e05268d0b4d1 type 0x09, attr 0x00, chsm 0xaa92, state 0x07, size 0xd2048 (860232 bytes), (application)
+              Section 0: type 0x15, size 0x10 (16 bytes) (User interface name section)
+                Name: Shell
+              Section 1: type 0x19, size 0x1c (28 bytes) (Raw section)
+              Section 2: type 0x10, size 0xd2004 (860164 bytes) (PE32 image section)
+            File 39: a487a478-51ef-48aa-8794-7bee2a0562f1 type 0x07, attr 0x00, chsm 0xaa24, state 0x07, size 0xb0a6 (45222 bytes), (driver)
+              Section 0: type 0x13, size 0x5e (94 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0xb004 (45060 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x2a (42 bytes) (User interface name section)
+                Name: tftpDynamicCommand
+            File 40: 19618bce-55ae-09c6-37e9-4ce04084c7a1 type 0x07, attr 0x00, chsm 0xaa66, state 0x07, size 0xd0a6 (53414 bytes), (driver)
+              Section 0: type 0x13, size 0x5e (94 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0xd004 (53252 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x2a (42 bytes) (User interface name section)
+                Name: httpDynamicCommand
+            File 41: 17d0ef2a-5933-4007-8950-5749169d3dc5 type 0x07, attr 0x00, chsm 0xaa9e, state 0x07, size 0xa0ba (41146 bytes), (driver)
+              Section 0: type 0x13, size 0x5e (94 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0xa004 (40964 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x3e (62 bytes) (User interface name section)
+                Name: VariablePolicyDynamicCommand
+            File 42: 2f30da26-f51b-4b6f-85c4-31873c281bca type 0x07, attr 0x00, chsm 0xaa38, state 0x07, size 0x90be (37054 bytes), (driver)
+              Section 0: type 0x13, size 0x5e (94 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x9004 (36868 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x42 (66 bytes) (User interface name section)
+                Name: LinuxInitrdDynamicShellCommand
+            File 43: 9b680fce-ad6b-4f3a-b60b-f59899003443 (LENOVO_SYSTEM_DEVICE_PATH_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa06, state 0x07, size 0xd044 (53316 bytes), (driver)
+              Section 0: type 0x13, size 0x6 (6 bytes) (DXE dependency expression section)
+                TRUE
+                END
+              Section 1: type 0x10, size 0xd004 (53252 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x20 (32 bytes) (User interface name section)
+                Name: DevicePathDxe
+            File 44: e660ea85-058e-4b55-a54b-f02f83a24707 type 0x07, attr 0x00, chsm 0xaaa6, state 0x07, size 0x120c8 (73928 bytes), (driver)
+              Section 0: type 0x13, size 0x70 (112 bytes) (DXE dependency expression section)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                PUSH a770c357-b693-4e6d-a6cf-d21c728e550b
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x19, size 0x1c (28 bytes) (Raw section)
+              Section 2: type 0x10, size 0x12004 (73732 bytes) (PE32 image section)
+              Section 3: type 0x15, size 0x20 (32 bytes) (User interface name section)
+                Name: DisplayEngine
+            File 45: ebf342fe-b1d3-4ef8-957c-8048606ff671 type 0x07, attr 0x00, chsm 0xaa37, state 0x07, size 0x1309a (77978 bytes), (driver)
+              Section 0: type 0x13, size 0x5e (94 bytes) (DXE dependency expression section)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x13004 (77828 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: SetupBrowser
+            File 46: ebf8ed7c-0dd1-4787-84f1-f48d537dcacf type 0x07, attr 0x00, chsm 0xaa27, state 0x07, size 0x710a (28938 bytes), (driver)
+              Section 0: type 0x13, size 0x70 (112 bytes) (DXE dependency expression section)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_FORM_BROWSER2_PROTOCOL_GUID (b9d4c360-bcfb-4f9b-9298-53c136982258)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x19, size 0x4c (76 bytes) (Raw section)
+              Section 2: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 3: type 0x15, size 0x32 (50 bytes) (User interface name section)
+                Name: DriverHealthManagerDxe
+            File 47: 6d33944a-ec75-4855-a54d-809c75241f6c type 0x07, attr 0x00, chsm 0xaa58, state 0x07, size 0x130c2 (78018 bytes), (driver)
+              Section 0: type 0x13, size 0x94 (148 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                PUSH EFI_RSC_HANDLER_PROTOCOL_GUID (86212936-0e76-41c8-a03a-2af2fc1c39e2)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x13004 (77828 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: BdsDxe
+            File 48: 462caa21-7614-4503-836e-8ab6f4662331 type 0x09, attr 0x00, chsm 0xaad8, state 0x07, size 0x1d060 (118880 bytes), (application)
+              Section 0: type 0x15, size 0x10 (16 bytes) (User interface name section)
+                Name: UiApp
+              Section 1: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 2: type 0x10, size 0x1d004 (118788 bytes) (PE32 image section)
+            File 49: 806040ca-dad9-4978-a3b4-2d2ab0c8a48f type 0x07, attr 0x00, chsm 0xaa5a, state 0x07, size 0x5098 (20632 bytes), (driver)
+              Section 0: type 0x13, size 0x4c (76 bytes) (DXE dependency expression section)
+                PUSH EFI_REAL_TIME_CLOCK_ARCH_PROTOCOL_GUID (27cfac87-46cc-11d4-9a38-0090273fc14d)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x30 (48 bytes) (User interface name section)
+                Name: QemuKernelLoaderFsDxe
+            File 50: a210f973-229d-4f4d-aa37-9895e6c9eaba (LENOVO_DPC_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaa99, state 0x07, size 0x4046 (16454 bytes), (driver)
+              Section 0: type 0x13, size 0x16 (22 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: DpcDxe
+            File 51: e4f61863-fe2c-4b56-a8f4-08519bc439df type 0x07, attr 0x00, chsm 0xaa8d, state 0x07, size 0x7070 (28784 bytes), (driver)
+              Section 0: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 1: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x20 (32 bytes) (User interface name section)
+                Name: VlanConfigDxe
+            File 52: 025bbfc7-e6a9-4b8b-82ad-6815a1aeaf4a (LENOVO_MNP_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaaff, state 0x07, size 0x902e (36910 bytes), (driver)
+              Section 0: type 0x10, size 0x9004 (36868 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: MnpDxe
+            File 53: 529d3f93-e8e9-4e73-b1e1-bdf6a9d50113 (LENOVO_ARP_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaa41, state 0x07, size 0x602e (24622 bytes), (driver)
+              Section 0: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: ArpDxe
+            File 54: 94734718-0bbc-47fb-96a5-ee7a5ae6a2ad (LENOVO_DHCP4_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaa96, state 0x07, size 0x9032 (36914 bytes), (driver)
+              Section 0: type 0x10, size 0x9004 (36868 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x16 (22 bytes) (User interface name section)
+                Name: Dhcp4Dxe
+            File 55: 9fb1a1f3-3b71-4324-b39a-745cbb015fff (LENOVO_IP4_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaa58, state 0x07, size 0x11062 (69730 bytes), (driver)
+              Section 0: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 1: type 0x10, size 0x11004 (69636 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: Ip4Dxe
+            File 56: 6d6963ab-906d-4a65-a7ca-bd40e5d6af2b (LENOVO_UDP4_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaaa6, state 0x07, size 0x9030 (36912 bytes), (driver)
+              Section 0: type 0x10, size 0x9004 (36868 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: Udp4Dxe
+            File 57: dc3641b8-2fa8-4ed3-bc1f-f9962a03454b (LENOVO_MTFTP4_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaafb, state 0x07, size 0xa034 (41012 bytes), (driver)
+              Section 0: type 0x10, size 0xa004 (40964 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: Mtftp4Dxe
+            File 58: 95e3669d-34be-4775-a651-7ea41b69d89e (LENOVO_DHCP6_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaaeb, state 0x07, size 0xa032 (41010 bytes), (driver)
+              Section 0: type 0x10, size 0xa004 (40964 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x16 (22 bytes) (User interface name section)
+                Name: Dhcp6Dxe
+            File 59: 5bedb5cc-d830-4eb2-8742-2d4cc9b54f2c (LENOVO_IP6_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaa1a, state 0x07, size 0x17062 (94306 bytes), (driver)
+              Section 0: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 1: type 0x10, size 0x17004 (94212 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: Ip6Dxe
+            File 60: d912c7bc-f098-4367-92ba-e911083c7b0e (LENOVO_UDP6_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaa86, state 0x07, size 0x9030 (36912 bytes), (driver)
+              Section 0: type 0x10, size 0x9004 (36868 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: Udp6Dxe
+            File 61: 99f03b99-98d8-49dd-a8d3-3219d0ffe41e (LENOVO_MTFTP6_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaa9b, state 0x07, size 0xa034 (41012 bytes), (driver)
+              Section 0: type 0x10, size 0xa004 (40964 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: Mtftp6Dxe
+            File 62: 1a7e4468-2f55-4a56-903c-01265eb7622b (LENOVO_TCP_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaaee, state 0x07, size 0xe02e (57390 bytes), (driver)
+              Section 0: type 0x10, size 0xe004 (57348 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: TcpDxe
+            File 63: b95e9fda-26de-48d2-8807-1f9107ac5e3a (LENOVO_UEFI_PXE_BC_DXE_BIN_GUID) type 0x07, attr 0x00, chsm 0xaa95, state 0x07, size 0x1012a (65834 bytes), (driver)
+              Section 0: type 0x13, size 0xee (238 bytes) (DXE dependency expression section)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                PUSH EFI_BDS_ARCH_PROTOCOL_GUID (665e3ff6-46cc-11d4-9a38-0090273fc14d)
+                PUSH EFI_CPU_ARCH_PROTOCOL_GUID (26baccb1-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_METRONOME_ARCH_PROTOCOL_GUID (26baccb2-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_MONOTONIC_COUNTER_ARCH_PROTOCOL_GUID (1da97072-bddc-4b30-99f1-72a0b56fff2a)
+                PUSH EFI_REAL_TIME_CLOCK_ARCH_PROTOCOL_GUID (27cfac87-46cc-11d4-9a38-0090273fc14d)
+                PUSH EFI_RESET_ARCH_PROTOCOL_GUID (27cfac88-46cc-11d4-9a38-0090273fc14d)
+                PUSH EFI_RUNTIME_ARCH_PROTOCOL_GUID (b7dfb4e1-052f-449f-87be-9818fc91b733)
+                PUSH EFI_SECURITY_ARCH_PROTOCOL_GUID (a46423e3-4617-49f1-b9ff-d1bfa9115839)
+                PUSH EFI_TIMER_ARCH_PROTOCOL_GUID (26baccb3-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_VARIABLE_WRITE_ARCH_PROTOCOL_GUID (6441f818-6362-4e44-b570-7dba31dd2453)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                PUSH EFI_WATCHDOG_TIMER_ARCH_PROTOCOL_GUID (665e3ff5-46cc-11d4-9a38-0090273fc14d)
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x10004 (65540 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: UefiPxeBcDxe
+            File 64: 3aceb0c0-3c72-11e4-9a56-74d435052646 type 0x07, attr 0x00, chsm 0xaad5, state 0x07, size 0xdf02e (913454 bytes), (driver)
+              Section 0: type 0x10, size 0xdf004 (913412 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: TlsDxe
+            File 65: 7ca1024f-eb17-11e5-9dba-28d2447c4829 type 0x07, attr 0x00, chsm 0xaa66, state 0x07, size 0xa10a (41226 bytes), (driver)
+              Section 0: type 0x13, size 0x94 (148 bytes) (DXE dependency expression section)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                PUSH EFI_FORM_BROWSER2_PROTOCOL_GUID (b9d4c360-bcfb-4f9b-9298-53c136982258)
+                PUSH EFI_VARIABLE_WRITE_ARCH_PROTOCOL_GUID (6441f818-6362-4e44-b570-7dba31dd2453)
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 2: type 0x10, size 0xa004 (40964 bytes) (PE32 image section)
+              Section 3: type 0x15, size 0x26 (38 bytes) (User interface name section)
+                Name: TlsAuthConfigDxe
+            File 66: b219e140-dffc-11e3-b956-0022681e6906 type 0x07, attr 0x00, chsm 0xaa1a, state 0x07, size 0xd02e (53294 bytes), (driver)
+              Section 0: type 0x10, size 0xd004 (53252 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x12 (18 bytes) (User interface name section)
+                Name: DnsDxe
+            File 67: 2366c20f-e15a-11e3-8bf1-e4115b28bc50 type 0x07, attr 0x00, chsm 0xaa90, state 0x07, size 0xb030 (45104 bytes), (driver)
+              Section 0: type 0x10, size 0xb004 (45060 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: HttpDxe
+            File 68: 22ea234f-e72a-11e4-91f9-28d2447c4829 type 0x07, attr 0x00, chsm 0xaa16, state 0x07, size 0x406a (16490 bytes), (driver)
+              Section 0: type 0x13, size 0x28 (40 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x26 (38 bytes) (User interface name section)
+                Name: HttpUtilitiesDxe
+            File 69: ecebcb00-d9c8-11e4-af3d-8cdcd426c973 type 0x07, attr 0x00, chsm 0xaadb, state 0x07, size 0xf06c (61548 bytes), (driver)
+              Section 0: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 1: type 0x10, size 0xf004 (61444 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1c (28 bytes) (User interface name section)
+                Name: HttpBootDxe
+            File 70: 0167ccc4-d0f7-4f21-a3ef-9e64b7cdce8b (LENOVO_SYSTEM_SCSI_BUS_DXE_GUID) type 0x07, attr 0x00, chsm 0xaad9, state 0x07, size 0x5030 (20528 bytes), (driver)
+              Section 0: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: ScsiBus
+            File 71: 0a66e322-3740-4cce-ad62-bd172cecca35 (LENOVO_SYSTEM_SCSI_DISK_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa17, state 0x07, size 0xb032 (45106 bytes), (driver)
+              Section 0: type 0x10, size 0xb004 (45060 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x16 (22 bytes) (User interface name section)
+                Name: ScsiDisk
+            File 72: 5be3bdf4-53cf-46a3-a6a9-73c34a6e5ee3 type 0x07, attr 0x00, chsm 0xaab5, state 0x07, size 0x903c (36924 bytes), (driver)
+              Section 0: type 0x10, size 0x9004 (36868 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x20 (32 bytes) (User interface name section)
+                Name: NvmExpressDxe
+            File 73: f9d88642-0737-49bc-81b5-6889cd57d9ea type 0x07, attr 0x00, chsm 0xaa3f, state 0x07, size 0x6070 (24688 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: SmbiosDxe
+            File 74: 4110465d-5ff3-4f4b-b580-24ed0d06747a type 0x07, attr 0x00, chsm 0xaa12, state 0x07, size 0x4080 (16512 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_SMBIOS_PROTOCOL_GUID (03583ff6-cb36-4940-947e-b9b39f4afaf7)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x28 (40 bytes) (User interface name section)
+                Name: SmbiosPlatformDxe
+            File 75: 9d1dd27f-6d7f-427b-aec4-b62f6279c2f1 type 0x07, attr 0x00, chsm 0xaa9a, state 0x07, size 0x4086 (16518 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x2e (46 bytes) (User interface name section)
+                Name: PlatformHasAcpiDtDxe
+            File 76: 9622e42c-8e38-4a08-9e8f-54f784652f6b type 0x07, attr 0x00, chsm 0xaa38, state 0x07, size 0x7076 (28790 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH f0966b41-c23f-41b9-9604-0ff7e111965a
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: AcpiTableDxe
+            File 77: b8e62775-bb0a-43f0-a843-5be8b14f8ccd type 0x07, attr 0x00, chsm 0xaaa6, state 0x07, size 0x405a (16474 bytes), (driver)
+              Section 0: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x3e (62 bytes) (User interface name section)
+                Name: BootGraphicsResourceTableDxe
+            File 78: 17985e6f-e778-4d94-aefa-c5dd2b77e186 type 0x07, attr 0x00, chsm 0xaa02, state 0x07, size 0x6088 (24712 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_ACPI_TABLE_PROTOCOL_GUID (ffe06bdd-6107-46a6-7bb2-5a9c7ec5275c)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x30 (48 bytes) (User interface name section)
+                Name: QemuFwCfgAcpiPlatform
+            File 79: fbc36d76-cf22-2584-dbd8-85ff765baef1 type 0x07, attr 0x00, chsm 0xaa77, state 0x07, size 0x4060 (16480 bytes), (driver)
+              Section 0: type 0x13, size 0x28 (40 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1c (28 bytes) (User interface name section)
+                Name: CpuMmio2Dxe
+            File 80: 128fb770-5e79-4176-9e51-9bb268a17dd1 type 0x07, attr 0x00, chsm 0xaaee, state 0x07, size 0x80a2 (32930 bytes), (driver)
+              Section 0: type 0x13, size 0x5e (94 bytes) (DXE dependency expression section)
+                PUSH EFI_CPU_IO2_PROTOCOL_GUID (ad61f191-ae5f-4c0e-b9fa-e869d288c64f)
+                PUSH EFI_CPU_ARCH_PROTOCOL_GUID (26baccb1-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x8004 (32772 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x26 (38 bytes) (User interface name section)
+                Name: PciHostBridgeDxe
+            File 81: 93b80004-9fb3-11d4-9a3a-0090273fc14d (LENOVO_SYSTEM_PCI_BUS_DXE_GUID) type 0x07, attr 0x00, chsm 0xaab6, state 0x07, size 0xc124 (49444 bytes), (driver)
+              Section 0: type 0x13, size 0xee (238 bytes) (DXE dependency expression section)
+                PUSH EFI_BDS_ARCH_PROTOCOL_GUID (665e3ff6-46cc-11d4-9a38-0090273fc14d)
+                PUSH EFI_CPU_ARCH_PROTOCOL_GUID (26baccb1-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_METRONOME_ARCH_PROTOCOL_GUID (26baccb2-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_MONOTONIC_COUNTER_ARCH_PROTOCOL_GUID (1da97072-bddc-4b30-99f1-72a0b56fff2a)
+                PUSH EFI_REAL_TIME_CLOCK_ARCH_PROTOCOL_GUID (27cfac87-46cc-11d4-9a38-0090273fc14d)
+                PUSH EFI_RESET_ARCH_PROTOCOL_GUID (27cfac88-46cc-11d4-9a38-0090273fc14d)
+                PUSH EFI_RUNTIME_ARCH_PROTOCOL_GUID (b7dfb4e1-052f-449f-87be-9818fc91b733)
+                PUSH EFI_SECURITY_ARCH_PROTOCOL_GUID (a46423e3-4617-49f1-b9ff-d1bfa9115839)
+                PUSH EFI_TIMER_ARCH_PROTOCOL_GUID (26baccb3-6f42-11d4-bce7-0080c73c8881)
+                PUSH EFI_VARIABLE_WRITE_ARCH_PROTOCOL_GUID (6441f818-6362-4e44-b570-7dba31dd2453)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                PUSH EFI_WATCHDOG_TIMER_ARCH_PROTOCOL_GUID (665e3ff5-46cc-11d4-9a38-0090273fc14d)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0xc004 (49156 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: PciBusDxe
+            File 82: 11a6edf6-a9be-426d-a6cc-b22fe51d9224 type 0x07, attr 0x00, chsm 0xaa7e, state 0x07, size 0x4080 (16512 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x28 (40 bytes) (User interface name section)
+                Name: PciHotPlugInitDxe
+            File 83: 83dd3b39-7caf-4fac-a542-e050b767e3a7 type 0x07, attr 0x00, chsm 0xaaba, state 0x07, size 0x4046 (16454 bytes), (driver)
+              Section 0: type 0x10, size 0x4004 (16388 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x2a (42 bytes) (User interface name section)
+                Name: VirtioPciDeviceDxe
+            File 84: 0170f60c-1d40-4651-956d-f0bd9879d527 type 0x07, attr 0x00, chsm 0xaa54, state 0x07, size 0x5032 (20530 bytes), (driver)
+              Section 0: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x16 (22 bytes) (User interface name section)
+                Name: Virtio10
+            File 85: dce1b094-7dc6-45d0-9fdd-d7fc3cc3e4ef type 0x07, attr 0x00, chsm 0xaab9, state 0x07, size 0x5076 (20598 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x5004 (20484 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: QemuRamfbDxe
+            File 86: d6099b94-cd97-4cc5-8714-7f6312701a8a type 0x07, attr 0x00, chsm 0xaa29, state 0x07, size 0x703a (28730 bytes), (driver)
+              Section 0: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x1e (30 bytes) (User interface name section)
+                Name: VirtioGpuDxe
+            File 87: d9dcc5df-4007-435e-9098-8970935504b2 type 0x07, attr 0x00, chsm 0xaaa9, state 0x07, size 0x60f0 (24816 bytes), (driver)
+              Section 0: type 0x13, size 0x82 (130 bytes) (DXE dependency expression section)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                PUSH EFI_VARIABLE_WRITE_ARCH_PROTOCOL_GUID (6441f818-6362-4e44-b570-7dba31dd2453)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 2: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 3: type 0x15, size 0x1c (28 bytes) (User interface name section)
+                Name: PlatformDxe
+            File 88: 2fb92efa-2ee0-4bae-9eb6-7464125e1ef7 (DELL_UHCI_GUID) type 0x07, attr 0x00, chsm 0xaa91, state 0x07, size 0x7030 (28720 bytes), (driver)
+              Section 0: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: UhciDxe
+            File 89: bdfe430e-8f2a-4db0-9991-6f856594777e (LENOVO_SYSTEM_EHCI_DXE_GUID) type 0x07, attr 0x00, chsm 0xaa7b, state 0x07, size 0x8030 (32816 bytes), (driver)
+              Section 0: type 0x10, size 0x8004 (32772 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: EhciDxe
+            File 90: b7f50e91-a759-412c-ade4-dcd03e7f7c28 type 0x07, attr 0x00, chsm 0xaad3, state 0x07, size 0xa030 (41008 bytes), (driver)
+              Section 0: type 0x10, size 0xa004 (40964 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: XhciDxe
+            File 91: 240612b7-a063-11d4-9a3a-0090273fc14d (LENOVO_SYSTEM_USB_BUS_DXE_GUID) type 0x07, attr 0x00, chsm 0xaaa2, state 0x07, size 0x7034 (28724 bytes), (driver)
+              Section 0: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x18 (24 bytes) (User interface name section)
+                Name: UsbBusDxe
+            File 92: 2d2e62cf-9ecf-43b7-8219-94e7fc713dfe (LENOVO_SYSTEM_USB_KB_DXE_GUID) type 0x07, attr 0x00, chsm 0xaab6, state 0x07, size 0x6032 (24626 bytes), (driver)
+              Section 0: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x16 (22 bytes) (User interface name section)
+                Name: UsbKbDxe
+            File 93: 9fb4b4a7-42c0-4bcd-8540-9bcc6711f83e (LENOVO_SYSTEM_USB_MASS_STORAGE_DXE_GUID) type 0x07, attr 0x00, chsm 0xaab3, state 0x07, size 0x6044 (24644 bytes), (driver)
+              Section 0: type 0x10, size 0x6004 (24580 bytes) (PE32 image section)
+              Section 1: type 0x15, size 0x28 (40 bytes) (User interface name section)
+                Name: UsbMassStorageDxe
+            File 94: fdff263d-5f68-4591-87ba-b768f445a9af type 0x07, attr 0x00, chsm 0xaa78, state 0x07, size 0xe0b4 (57524 bytes), (driver)
+              Section 0: type 0x13, size 0x82 (130 bytes) (DXE dependency expression section)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0xe004 (57348 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: Tcg2Dxe
+            File 95: 4d9cbef0-15a0-4d0c-83db-5213e710c23f type 0x07, attr 0x00, chsm 0xaad0, state 0x07, size 0xb118 (45336 bytes), (driver)
+              Section 0: type 0x13, size 0xa6 (166 bytes) (DXE dependency expression section)
+                PUSH 607f766c-7455-42be-930b-e4d76db2720f
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_VARIABLE_ARCH_PROTOCOL_GUID (1e5668e2-8481-11d4-bcf1-0080c73c8881)
+                PUSH EFI_VARIABLE_WRITE_ARCH_PROTOCOL_GUID (6441f818-6362-4e44-b570-7dba31dd2453)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH e11faca0-4710-4c8e-a7a2-01baa2591b4c
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 2: type 0x10, size 0xb004 (45060 bytes) (PE32 image section)
+              Section 3: type 0x15, size 0x20 (32 bytes) (User interface name section)
+                Name: Tcg2ConfigDxe
+            File 96: f74d20ee-37e7-48fc-97f7-9b1047749c69 type 0x07, attr 0x00, chsm 0xaa70, state 0x07, size 0x706c (28780 bytes), (driver)
+              Section 0: type 0x13, size 0x3a (58 bytes) (DXE dependency expression section)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH 1a1241e6-8f19-41a9-bc0e-e8ef39e06546
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                AND
+                AND
+                END
+              Section 1: type 0x10, size 0x7004 (28676 bytes) (PE32 image section)
+              Section 2: type 0x15, size 0x14 (20 bytes) (User interface name section)
+                Name: LogoDxe
+            File 97: 28a03ff4-12b3-4305-a417-bb1a4f94081e type 0x07, attr 0x00, chsm 0xaa5b, state 0x07, size 0xa15c (41308 bytes), (driver)
+              Section 0: type 0x13, size 0x70 (112 bytes) (DXE dependency expression section)
+                PUSH EFI_HII_CONFIG_ROUTING_PROTOCOL_GUID (587e72d7-cc50-4f79-8209-ca291fc1a10f)
+                PUSH EFI_HII_DATABASE_PROTOCOL_GUID (ef9fc172-a1b2-4693-b327-6d32fc416042)
+                PUSH EFI_PCD_PROTOCOL_GUID (13a3f0f6-264a-3ef0-f2e0-dec512342f34)
+                PUSH EFI_DEVICE_PATH_UTILITIES_PROTOCOL_GUID (0379be4e-d706-437d-b037-edb82fb772a4)
+                PUSH EFI_HII_STRING_PROTOCOL_GUID (0fd96974-23aa-4cdc-b9cb-98d17750322a)
+                PUSH EFI_FORM_BROWSER2_PROTOCOL_GUID (b9d4c360-bcfb-4f9b-9298-53c136982258)
+                AND
+                AND
+                AND
+                AND
+                AND
+                END
+              Section 1: type 0x19, size 0x34 (52 bytes) (Raw section)
+              Section 2: type 0x10, size 0xa004 (40964 bytes) (PE32 image section)
+              Section 3: type 0x15, size 0x1a (26 bytes) (User interface name section)
+                Name: RamDiskDxe
+              Section 4: type 0x19, size 0x80 (128 bytes) (Raw section)

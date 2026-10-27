@@ -34,6 +34,12 @@ pub enum Layout {
     Plain,
     Guarded,
 }
+impl Layout {
+    /// Request numeric virtual alignment without granting backing authority.
+    pub fn aligned(alignment:u64)->Result<Self,&'static str> {
+        if alignment==PAGE_SIZE {Ok(Self::Plain)} else {Err("owned aligned placement unsupported")}
+    }
+}
 /// Non-cloneable capability. Dropping leaks the lease deliberately: only verified
 /// unmap may return it to Frames. No HHDM slice, pointer or Pages accessor exists.
 pub struct OwnedMapping {

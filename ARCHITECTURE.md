@@ -1,25 +1,77 @@
-# AluminOS architecture: bootstrap status and policy
+# AluminOS architecture
 
-Read GOAL.md first. The destination is a windowed desktop running native Ladybird
-and loading a real HTTPS page, with IME, clipboard and component recovery.
-**Owned bootstrap memory and heap-backed filesystem operations are accepted on both targets.**
-See `audits/2026-10-26-memory-filesystem-acceptance.md`. Owned component unwind and
-two same-boot restarts are also accepted in `audits/2026-10-26-component-unwind-acceptance.md`.
-All four bootstrap exceptions are retired. This does
-not establish any later milestone or the desktop/Ladybird goal. A passing source
-lint alone is never a milestone acceptance.
+AluminOS is a shared-address-space native OS. On ARM, genuine Ladybird C++
+archives, the Rust OS, desktop, compositor and native services are linked into
+one kernel image and execute at EL1. The browser is not a Linux process behind
+an emulated syscall boundary. Its libc personality and C ABI adapters translate
+library APIs into direct native calls. They remain useful compatibility code;
+removing a function call would not remove an additional process boundary.
 
-## Current execution and evidence
+ARM virt/KVM on Spark3 is the primary implementation and verification platform.
+The existing x86 implementation is preserved. ROADMAP.md distinguishes current
+changes from accepted guest evidence; the historical bootstrap records below
+are not the current browser feature inventory.
 
-Current target work is x86-only by user instruction; Spark1 QEMU use is now
-permitted. Preserve ARM source and prior both-target evidence without treating
-new x86 results as dual-target acceptance. `ROADMAP.md` records the later finite
-tranches: real ACPI/PCI/DMA, cooperative native tasks, owned virtual views, native
-TCP/TLS, libc/C++ startup, retained browser presentation and system Interaction.
-The fresh ADR0082/ADR0083 x86 commands pass real HTTPS rendering, composition,
-clipboard and acknowledged teardown. Its five captures were visually inspected;
-the evidence report records exact source/ELF identities and earlier failures. This does not establish general component recovery,
-SMP, multiple device implementations or Linux-relative performance.
+## Native subsystem boundaries
+
+| Responsibility | Native contract and current implementation |
+| --- | --- |
+| Execution | `services/executor` owns callback/timer ordering, cancellation, wake/park and owner-thread retirement. The browser personality only exports the C adapter. The kernel uses the native runtime directly. LibWeb task/microtask/render ordering remains in the browser. |
+| Threads | The OS cooperative scheduler owns stacks, TLS and CPU context. The browser engine owner, raster worker and network workers share the address space. A worker boundary is not a process boundary; callbacks transfer owned captures without serialized messages. |
+| Rendering | `ui/scene::SurfacePool` owns native CPU allocations. Exclusive write leases become immutable retained Images. The ARM raster worker paints directly into that allocation, then the desktop retains the same pixels by identity. BGRA is explicit. CPU composition and scanout still write the output frame. |
+| Presentation retirement | One outstanding browser presentation orders reuse of its two stores. The desktop replaces its prior reader before acknowledging the frame. Retained readers prevent a new writer. Resize may keep old and new generations alive together. |
+| Bulk memory | `services/native` already exposes owned page and mapping leases, aligned page allocation, protection and release. Genuine C++ anonymous/aligned allocations use those native mechanisms through the personality adapter. The native UI heap is separately backed by authenticated owned frame leases. No fd or simulated process map is needed. |
+| Networking | Native DNS/routing, TCP, TLS and HTTP drive real traffic. Request callbacks cross a direct asynchronous ownership boundary and return to the engine owner. Certificate/name/time validation is part of that service. |
+| UI and input | Native desktop, retained scene, system chrome and input routing run in the OS domain. NativeView is an in-process PageClient with direct callbacks. |
+| Files/resources | Typed owned file/directory interfaces hide storage implementation. Current RAM-backed resources do not require future ext4 consumers to know RAM filesystem internals. |
+
+A single address space does not mean one undifferentiated callback queue or one
+thread. Web task ordering, microtasks, nested pumps, worker ownership and frame
+retirement are observable contracts. They remain explicit even when no IPC,
+system-call trap or process address-space switch is involved. Structured cloning
+required by web APIs likewise remains a web semantic operation.
+
+## Architectural changes in this tranche
+
+ADR0096 extracts the reusable native executor without changing dispatch policy.
+ADR0097 defines the native surface lease and retirement protocol. Fresh ARM
+guests verified Google form search/scrolling and completed Speedometer2.0
+(6.458runs/minute, with the retained compatibility caveats). Genuine ARM
+derivative14 replaces three archive members to use that protocol. The legacy
+snapshot presentation ABI remains for the preserved x86 archive closure.
+
+The surface producer receives a fresh writable view for each paint. Temporary
+Gfx/Skia wrappers are destroyed before publication; persistent backing-store
+wrappers retain only identity/lifetime and cannot access pixels outside a write
+lease. The safe scene enforces retained-reader exclusion. The composition root
+handles the narrow trusted C++ pointer boundary under the existing cooperative
+context and allocator rules. This contract is CPU-only; asynchronous GPU and
+SMP publication require their own implementation and evidence.
+
+New Google/Speedometer configurations use 1 vCPU and 8GiB RAM, as requested.
+The native UI heap receives a 128MiB owned growth region because surface resize
+must overlap live old/new allocations. The table arena is configured for the
+verifier's existing covered-memory bound at that RAM size. These are resource
+provisioning changes, not allocator or page-table algorithm optimizations.
+
+## Remaining subsystem work and external applications
+
+The architecture provides direct calls, owned shared resources and native
+execution for the current browser/UI experiment. Native applications are built
+into the OS image; there will be no general native application loader. Complete
+component lifecycle/restart support, SMP and an in-OS Linux VM application bridge
+remain future work.
+
+The intended compatibility boundary is an explicit Linux VM for Linux apps.
+Cross-VM input, display, files and network exchanges will need an owned service
+interface; their IPC cost belongs at that boundary. The current ARM Linux VM is
+a comparison machine on Spark3, not an application VM hosted inside AluminOS.
+
+This tranche does not tune GC, allocation algorithms, layout, raster loops,
+network heuristics or the benchmark. Subsequent performance work must measure
+those actual subsystem implementations. Historical scores with different RAM,
+archive and instrumentation configurations are not causal evidence for a
+particular architecture change.
 
 ## Bootstrap acceptance baseline (2026-10-26)
 
@@ -37,10 +89,11 @@ in `audits/2026-10-26-filesystem-memory-matrix.md`.
 
 The trusted boot runtime catches real Rust panics around an owned filesystem
 graph, drops it, verifies heap reclamation and restarts fresh state on both targets.
-There is no general component loader, per-component heap or concurrent supervisor. There
+Native components are integrated into the OS image; a general application loader
+is out of scope. There is no per-component heap or concurrent supervisor. There
 are no interrupt, timer or SMP interfaces yet. The existing serial trait is not
 a completed device-class architecture. General frame allocation, scheduling, DMA,
-persistent storage, network, interactive window policy, personality and Ladybird remain pending.
+At that historical baseline, persistent storage, network, interactive window policy, personality and Ladybird were pending. See the current inventory above and ROADMAP.md.
 A safe retained scene/CPU renderer presents actual framebuffer panels on both targets;
 the twenty-image matrix and matching QMP captures are accepted in
 `audits/2026-10-26-display-final.md`. Input and text are not implemented.
@@ -66,8 +119,8 @@ assumptions may not be reused for runtime drivers or components.
 
 | Invariant | Current evidence / automated scope | Pending acceptance |
 | --- | --- | --- |
-| I1: one address space, direct calls | Native service traits and genuine x86 browser/C++ execution use direct calls; no process transport was added | Whole-image trap audit and call benchmark; no ≤20 ns claim |
-| I2: typed ownership | Owned frames/mappings, device/DMA leases, HTTP events, browser task captures and Interaction batches | End-to-end copy accounting and general exchange lifetime proof; current network/presentation paths copy |
+| I1: one address space, direct calls | Native service traits and genuine ARM/x86 browser/C++ execution use direct calls; no process transport was added | Whole-image trap audit and call benchmark; no ≤20 ns claim |
+| I2: typed ownership | Owned frames/mappings, device/DMA leases, HTTP events, browser task captures and Interaction batches | End-to-end copy accounting and general exchange lifetime proof; HTTP delivery still copies; the new ARM surface path retains native storage directly |
 | I3: restartability | Accepted owned filesystem panic cleanup and two restarts; native thread join/reclamation | Browser Exit quarantines the component and halts; application kill/reload and general restart remain absent |
 | I4: device-class traits | Serial pair; input/net/display interfaces and genuine x86 virtio input/net plus framebuffer use | Block/audio classes and second input/net/display implementations with conformance suites |
 | I5: address/DMA types | Distinct address domains; actual-root inspection; device-bound DMA; x86 owned map/protect/unmap and retired reservation reuse | Broader DMA platforms, mapping fault probes and general runtime acceptance; finite capacities remain |

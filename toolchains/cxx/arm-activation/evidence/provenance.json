@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "architecture": "aarch64",
+  "archive_count": 76,
+  "link_count": 77,
+  "evidence_sha256": {
+    "toolchains/cxx/arm-activation/activation.lock.json": "f63cae71daf32adcbdfe1ac6971a749ee43097449443207ea4bf01e3f2956f8c",
+    "personality/libc/runtime/bridge/allocator.cpp": "986e21c76d4d183737d6d0009f7a916b9e8ac0de0461f94a40c3f7a420581ec4",
+    "toolchains/cxx/arm-activation/allocator.cpp": "986e21c76d4d183737d6d0009f7a916b9e8ac0de0461f94a40c3f7a420581ec4",
+    "toolchains/cxx/arm-activation/arm-libc-command.json": "2d9fa53332b5d2106fbcd72031b0f225939671e4869443fc510b8aff64af65f4",
+    "toolchains/cxx/arm-activation/archives.lock.json": "8b88841c763bb2e9e95ee4b3e02d570eedba377b353c635ddbf55d4910dc31ac",
+    "toolchains/cxx/arm-browser/evidence/inputs-manifest.json": "96d03a01ca3cc48e8a7a48508151acef35a1bc25c6fdfc87311d8b96feb82e2e",
+    "toolchains/cxx/arm-browser/recipe.lock.json": "16b9d74f71b48d2e6ac8c8ea1b44c89325224a9709f1538cb6cc1a3b983bf1e3"
+  }
+}

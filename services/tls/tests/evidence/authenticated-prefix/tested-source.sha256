@@ -1,0 +1,8 @@
+734887d45b3798e1be9377c3f21b951f576436bb0377074e58fda2a1ac044700  services/tls/src/lib.rs
+e532bf108758a5081d4b302f3e45389d517580a965a67bc768f8dbf5ea60285e  services/tls/src/crypto/aead.rs
+c75f6ee4184a97b4371c0c1cb5cca2a4ced5e5bc74e84b4ced706f18c35fa1cc  services/tls/src/crypto/hash.rs
+5fd2c1709a9339021ecd8167d7a6d7f13ec22cbe310d809fd9b6adf5f5ae7cb4  services/tls/src/crypto/hmac.rs
+7a8493f776f4123b0d79d3cdc92d677095a492c27d5871ae79087862b4e4a12c  services/tls/src/crypto/mod.rs
+4c7e47376a89c7ca1fda693c07c67b7e9f9a9662ea2d116a0d78360fe58be771  services/tls/src/crypto/verify.rs
+05a489515c13bd05755f0c3608049f947b2da73df9a4ef3fb01cc7d4f8229645  services/http/src/client.rs
+5b3035b2d9c2fa7656408ef182d1c870f46db6ecf2b58e8b0baaf91f6f720399  services/http/tests/client.rs

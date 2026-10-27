@@ -1,0 +1,261 @@
+[
+  {
+    "QMP": {
+      "version": {
+        "qemu": {
+          "micro": 2,
+          "minor": 2,
+          "major": 8
+        },
+        "package": ""
+      },
+      "capabilities": [
+        "oob"
+      ]
+    }
+  },
+  {
+    "return": {}
+  },
+  {
+    "return": {
+      "status": "running",
+      "singlestep": false,
+      "running": true
+    }
+  },
+  {
+    "return": {
+      "enabled": true,
+      "present": true
+    }
+  },
+  {
+    "return": [
+      {
+        "thread-id": 1921070,
+        "props": {
+          "core-id": 0,
+          "thread-id": 0,
+          "socket-id": 0,
+          "cluster-id": 0
+        },
+        "qom-path": "/machine/unattached/device[0]",
+        "cpu-index": 0,
+        "target": "aarch64"
+      }
+    ]
+  },
+  {
+    "return": {
+      "base-memory": 2147483648,
+      "plugged-memory": 0
+    }
+  },
+  {
+    "return": [
+      {
+        "bus": 0,
+        "devices": [
+          {
+            "irq_pin": 0,
+            "bus": 0,
+            "qdev_id": "",
+            "slot": 0,
+            "class_info": {
+              "class": 1536,
+              "desc": "Host bridge"
+            },
+            "id": {
+              "device": 8,
+              "subsystem-vendor": 6900,
+              "vendor": 6966,
+              "subsystem": 4352
+            },
+            "function": 0,
+            "regions": []
+          },
+          {
+            "irq_pin": 1,
+            "bus": 0,
+            "qdev_id": "",
+            "irq": 255,
+            "slot": 1,
+            "class_info": {
+              "class": 256,
+              "desc": "SCSI controller"
+            },
+            "id": {
+              "device": 4162,
+              "subsystem-vendor": 6900,
+              "vendor": 6900,
+              "subsystem": 4352
+            },
+            "function": 0,
+            "regions": [
+              {
+                "prefetch": false,
+                "mem_type_64": false,
+                "bar": 1,
+                "size": 4096,
+                "address": 268435456,
+                "type": "memory"
+              },
+              {
+                "prefetch": true,
+                "mem_type_64": true,
+                "bar": 4,
+                "size": 16384,
+                "address": 549755813888,
+                "type": "memory"
+              }
+            ]
+          },
+          {
+            "irq_pin": 1,
+            "bus": 0,
+            "qdev_id": "",
+            "irq": 255,
+            "slot": 2,
+            "class_info": {
+              "class": 256,
+              "desc": "SCSI controller"
+            },
+            "id": {
+              "device": 4162,
+              "subsystem-vendor": 6900,
+              "vendor": 6900,
+              "subsystem": 4352
+            },
+            "function": 0,
+            "regions": [
+              {
+                "prefetch": false,
+                "mem_type_64": false,
+                "bar": 1,
+                "size": 4096,
+                "address": 268439552,
+                "type": "memory"
+              },
+              {
+                "prefetch": true,
+                "mem_type_64": true,
+                "bar": 4,
+                "size": 16384,
+                "address": 549755830272,
+                "type": "memory"
+              }
+            ]
+          },
+          {
+            "irq_pin": 1,
+            "bus": 0,
+            "qdev_id": "",
+            "irq": 255,
+            "slot": 3,
+            "class_info": {
+              "class": 2304,
+              "desc": "Keyboard"
+            },
+            "id": {
+              "device": 4178,
+              "subsystem-vendor": 6900,
+              "vendor": 6900,
+              "subsystem": 4352
+            },
+            "function": 0,
+            "regions": [
+              {
+                "prefetch": false,
+                "mem_type_64": false,
+                "bar": 1,
+                "size": 4096,
+                "address": 268443648,
+                "type": "memory"
+              },
+              {
+                "prefetch": true,
+                "mem_type_64": true,
+                "bar": 4,
+                "size": 16384,
+                "address": 549755846656,
+                "type": "memory"
+              }
+            ]
+          },
+          {
+            "irq_pin": 1,
+            "bus": 0,
+            "qdev_id": "",
+            "irq": 255,
+            "slot": 4,
+            "class_info": {
+              "class": 2432
+            },
+            "id": {
+              "device": 4178,
+              "subsystem-vendor": 6900,
+              "vendor": 6900,
+              "subsystem": 4352
+            },
+            "function": 0,
+            "regions": [
+              {
+                "prefetch": false,
+                "mem_type_64": false,
+                "bar": 1,
+                "size": 4096,
+                "address": 268447744,
+                "type": "memory"
+              },
+              {
+                "prefetch": true,
+                "mem_type_64": true,
+                "bar": 4,
+                "size": 16384,
+                "address": 549755863040,
+                "type": "memory"
+              }
+            ]
+          },
+          {
+            "irq_pin": 1,
+            "bus": 0,
+            "qdev_id": "",
+            "irq": 255,
+            "slot": 5,
+            "class_info": {
+              "class": 512,
+              "desc": "Ethernet controller"
+            },
+            "id": {
+              "device": 4161,
+              "subsystem-vendor": 6900,
+              "vendor": 6900,
+              "subsystem": 4352
+            },
+            "function": 0,
+            "regions": [
+              {
+                "prefetch": false,
+                "mem_type_64": false,
+                "bar": 1,
+                "size": 4096,
+                "address": 268451840,
+                "type": "memory"
+              },
+              {
+                "prefetch": true,
+                "mem_type_64": true,
+                "bar": 4,
+                "size": 16384,
+                "address": 549755879424,
+                "type": "memory"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -10,6 +10,13 @@
 #include <LibURL/Parser.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <stdlib.h>
+#include <string.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Element.h>
+#include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/Scripting/ClassicScript.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibJS/Runtime/PrimitiveString.h>
 
 namespace {
 GC::Root<AluminOSBrowser::NativeView> view;
@@ -216,4 +223,72 @@ extern "C" uint32_t aluminos_browser_entry_v1_interaction_focus(uint32_t active)
     aluminos_browser_v1_assert_owner_thread();
     if (active > 1) return ALUMINOS_INTERACTION_INVALID_RESULT;
     return view ? view->interaction_focus(active != 0) : ALUMINOS_INTERACTION_NO_EDITOR;
+}
+
+extern "C" uint32_t aluminos_browser_entry_v1_observe(uint32_t kind, uint8_t* output, size_t capacity, size_t* written)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    constexpr size_t limit = 1024 * 1024;
+    if (!written || kind > 1 || capacity > limit || (capacity && !output))
+        return 3;
+    *written = 0;
+    if (!view)
+        return 2;
+    auto* document = view->page().top_level_browsing_context().active_document();
+    if (!document)
+        return 1;
+    if (kind == 1) {
+        // Native DOM observations avoid running diagnostic JS during timing.
+        // A bodyless/error load is never considered a completed benchmark.
+        auto summary = document->get_element_by_id("summarized-results"_fly_string);
+        if (!summary)
+            return 1;
+        if (!summary->class_names().contains([](auto const& name) { return name == "selected"_fly_string; }))
+            return 1;
+        auto result = document->get_element_by_id("result-number"_fly_string);
+        if (!result || !result->text_content().has_value() || result->text_content()->is_empty())
+            return 1;
+    }
+    // Fixed read-only observations only: never replace benchmark callbacks,
+    // clocks, metrics or score. The URL records upstream query configuration.
+    StringView source = kind == 0
+        ? R"JS(JSON.stringify({title:document.title,url:location.href,readyState:document.readyState}))JS"sv
+        : R"JS((() => {
+            const summary = document.getElementById('summarized-results');
+            const result = document.getElementById('result-number')?.textContent;
+            const client = globalThis.benchmarkClient;
+            const measured = client?._measuredValuesList;
+            if (!summary?.classList.contains('selected') || !result ||
+                !/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(result) || !Number.isFinite(Number(result)) ||
+                !Array.isArray(measured) || measured.length !== 10 ||
+                client.iterationCount !== 10 || client.suitesCount !== 16 ||
+                client.stepCount !== 480 || client._finishedTestCount !== 480 ||
+                client.displayUnit !== 'runs/min' ||
+                !measured.every(value => Number.isFinite(value.score) && value.score > 0 &&
+                    Number.isFinite(value.total) && value.total > 0 && value.tests))
+                return undefined;
+            return JSON.stringify({version:'2.0',title:document.title,url:location.href,
+                readyState:document.readyState,summaryClass:summary.className,
+                resultNumber:result,measuredValues:measured,
+                confidence:document.getElementById('confidence-number')?.textContent,
+                resultsWithStatistics:document.getElementById('results-with-statistics')?.textContent,
+                observations:{query:location.search,viewportWidth:innerWidth,
+                    viewportHeight:innerHeight,devicePixelRatio:devicePixelRatio,
+                    iterationCount:client.iterationCount,stepCount:client.stepCount,
+                    finishedTestCount:client._finishedTestCount,suitesCount:client.suitesCount,
+                    displayUnit:client.displayUnit}});
+        })())JS"sv;
+    auto& settings = document->relevant_settings_object();
+    auto script = Web::HTML::ClassicScript::create("(AluminOS fixed observation)", source,
+        settings.realm(), settings.api_base_url());
+    auto completion = script->run(Web::HTML::ClassicScript::RethrowErrors::Yes);
+    if (completion.is_error() || !completion.value().is_string())
+        return 2;
+    auto json = completion.value().as_string().utf8_string();
+    *written = json.byte_count();
+    if (json.byte_count() > limit || json.byte_count() > capacity)
+        return 4;
+    if (json.byte_count())
+        memcpy(output, json.bytes().data(), json.byte_count());
+    return 0;
 }

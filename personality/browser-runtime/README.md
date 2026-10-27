@@ -1,6 +1,8 @@
 # Native browser owner queue
 
-Isolated `no_std` crate, with no dependencies or allocator. Parent integration:
+Thin `no_std` browser ABI adapter over `services/executor`, without an allocator.
+`BrowserTask` aliases native `Task`; `Runtime`, `Activation`, `NativeServices` and
+`queue` are compatibility reexports. Parent integration:
 
 1. Implement unsafe `NativeServices` with actual native context/owner identity,
    IRQ/allocation mask, monotonic milliseconds, event polling, compare/park and
@@ -36,5 +38,6 @@ Network/presentation and concrete native hooks remain parent work.
 
 Run `python3 verify-spark3.py` only on Spark3. It runs red mutation checks before
 host tests and x86 freestanding compilation, at most eight jobs. Evidence includes
-source hashes and exact commands. No local build, ARM target or VM is needed.
+source hashes and exact commands. Use pinned nightly-2026-10-26. Mutations target the shared executor source.
+No local build or VM is needed.
 This is not a linked C++ browser test or a boot acceptance claim.

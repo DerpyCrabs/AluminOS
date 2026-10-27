@@ -1,0 +1,12 @@
+Live serial snapshot bytes 183542 sha256 8aa18790721a97535b120ed8922e1069177558ecffcf71c02d9dddca97cfe50a
+AluminOS: browser-native owned-va forgotten-hole count=1 start=0x40014838000 end=0x4001488b000
+AluminOS: browser-native owned-va forgotten-hole count=2 start=0x4001488b000 end=0x400148de000
+AluminOS: browser-native owned-va forgotten-hole count=4 start=0x40014931000 end=0x40014984000
+AluminOS: browser-native owned-va forgotten-hole count=8 start=0x40014afd000 end=0x40014b50000
+AluminOS: browser-native owned-va forgotten-hole count=16 start=0x400136c7000 end=0x4001371a000
+AluminOS: browser-native owned-va forgotten-hole count=32 start=0x40013cf7000 end=0x40013d4a000
+AluminOS: browser-native owned-va forgotten-hole count=64 start=0x40016ca3000 end=0x40016cf6000
+AluminOS: browser-native owned-va forgotten-hole count=128 start=0x400183e3000 end=0x40018436000
+AluminOS: browser-native owned-va forgotten-hole count=256 start=0x40012b0d000 end=0x40012b60000
+AluminOS: browser-native owned-va forgotten-hole count=512 start=0x4003b847000 end=0x4003b89a000
+AluminOS: browser-native owned-va forgotten-hole count=1024 start=0x4005186c000 end=0x400518bf000

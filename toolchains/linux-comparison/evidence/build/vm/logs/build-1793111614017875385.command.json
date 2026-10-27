@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "/home/aluminos/linux-comparison/tools/host/python/cmake/data/bin/cmake",
+    "--build",
+    "/home/aluminos/linux-comparison/build",
+    "--parallel",
+    "8"
+  ],
+  "cwd": "/home/aluminos/linux-comparison"
+}

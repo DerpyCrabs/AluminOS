@@ -1,0 +1,27 @@
+{
+  "build_only": true,
+  "guest_run": false,
+  "checkout": "/home/crab/Projects/AluminOS-runs/run.SeHekMEl",
+  "invocation": "run-1793093752978634408-3229838",
+  "manifest_capacity": 2048,
+  "extent_limit": 2048,
+  "table_pages": 1024,
+  "ram_mib": 1024,
+  "bootstrap_stack_bytes": 2097152,
+  "bootstrap_affected_chain_bytes": 1387008,
+  "browser_metadata_chain_bytes": 772304,
+  "mapping_allowance_unchanged": 786432,
+  "mapping_allowance_margin_bytes": 14128,
+  "current_child_stack_minimum_unchanged": 1048576,
+  "source_pins": {
+    "kernel/src/boot_memory.rs": "3dbcc5773fd5e64b6871611cf11528c94a3d2a96b06c21496112bc6f4fd1a0c1",
+    "kernel/src/frame_owner.rs": "67e6ac570d09bd1a74407076fc7360977fa87c0f91c5e487d63a0a37f9f59b82",
+    "kernel/src/main.rs": "0d478251c983cddbf32b293472c236237bed452fc93f83ae1b40c3d1c513b3e3",
+    "kernel/src/boot_store.rs": "6ae53daecc5d7a1f27fa88b895ed5edc0241752e4d6d286480c2e2b1ab388e0f",
+    "kernel/src/browser_guest.rs": "c20453a5d9ae14dc4dd641d6551539d0c87d8bda33580d59bcd6d6e03b4cf2b7",
+    "kernel/src/personality_threads.rs": "64b6244ce0b2c1a70e05049cf66af9bd0216ce36d9505504db7c3e598bd44204",
+    "personality/libc/thread-runtime/src/mapping.rs": "4c46abf792ec304b0f0c597f0cc750dd5dc4ce0093a218ca3b6dbaa1283c7918",
+    "personality/libc/thread-runtime/src/lib.rs": "1a2e558d837b914564a3adb0c729876b3c80e1de48f766128a0dd4b4a0ad9a70"
+  },
+  "previous_serial_sha256": "143af137931c02a07a8e8395297da87ae35d3d28006920120ad77fdfb55e75be"
+}

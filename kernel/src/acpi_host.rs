@@ -620,7 +620,18 @@ mod native {
                 if !foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth) {
                     return Err(HostError::Denied);
                 }
-                s.runtime.map_owned(s.active, pages, layout).map_err(|error| {
+                #[cfg(feature="test-browser-google")]
+                let page_count=pages.range().page_count();
+                #[cfg(feature="test-browser-google")]
+                let map_start=s.runtime.now_ns().ok();
+                let result=s.runtime.map_owned(s.active, pages, layout);
+                #[cfg(feature="test-browser-google")]
+                if let (Some(before),Ok(after))=(map_start,s.runtime.now_ns()) {
+                    crate::browser_guest::mapping_time(after.saturating_sub(before));
+                }
+                #[cfg(feature="test-browser-google")]
+                crate::browser_guest::mapping_metric(page_count,if result.is_ok(){"map"}else{"failed"});
+                result.map_err(|error| {
                     s.poisoned = true;
                     #[cfg(feature="test-browser")]
                     crate::browser_guest::native_failure(format_args!("owned-map error={error:?}"));
@@ -655,7 +666,12 @@ mod native {
                 if !foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth) {
                     return Err(HostError::Denied);
                 }
-                s.runtime.unmap_owned(s.active, owner).map_err(|error| {
+                #[cfg(feature="test-browser-google")]
+                let page_count=owner.bytes()/4096;
+                let result=s.runtime.unmap_owned(s.active, owner);
+                #[cfg(feature="test-browser-google")]
+                if result.is_ok(){crate::browser_guest::mapping_metric(page_count,"unmap");}
+                result.map_err(|error| {
                     s.poisoned = true;
                     #[cfg(feature="test-browser")]
                     crate::browser_guest::native_failure(format_args!("owned-unmap error={error:?}"));

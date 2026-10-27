@@ -2,11 +2,25 @@ version = 1
 # Advance this BEFORE beginning the next milestone, never to silence expiry.
 current_milestone = "M1"
 # Explicit host-side tooling only; firmware runtime is not exempt.
-host_paths = ["xtask", "scripts", "kernel/build.rs", "kernel/scheduler/build.rs", "firmware/acpi/build.rs", "toolchains/cxx/probe"]
+host_paths = [
+    # Retained host CMake compiler probe from the Linux comparison failure.
+    "toolchains/linux-comparison/evidence/build/vm/logs/failure-root-cross-03/CMakeFiles/3.30.5/CompilerIdC/CMakeCCompilerId.c","xtask", "scripts", "kernel/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "firmware/acpi/build.rs", "toolchains/cxx/probe",
+    # Compile-only architecture ABI/ELF fixtures, never native runtime objects.
+    "personality/libc/runtime/abi/target.c", "tests/arm-libc-stat/src/lib.rs", "tests/arm-cxx-image/fixture.S",
+    # Exact retained primary-source evidence (hash/provenance in test evidence).
+    "tests/arm-entropy/evidence/sources/arm-smccc.h",
+    "tests/arm-entropy/evidence/sources/hypercalls.c",
+    "tests/arm-entropy/evidence/sources/smccc-call.S",
+    "tests/arm-entropy/evidence/sources/trng.c",
+    "tests/arm-wall-clock/evidence/primary/arch/arm64/kvm/hypercalls.c",
+    "tests/arm-wall-clock/evidence/primary/drivers/clocksource/arm_arch_timer.c",
+    "tests/arm-wall-clock/evidence/primary/drivers/firmware/smccc/kvm_guest.c",
+    "tests/arm-wall-clock/evidence/primary/drivers/firmware/smccc/smccc.c",
+    "tests/arm-wall-clock/evidence/primary/include/linux/arm-smccc.h"]
 
 [[layer]]
 path = "kernel"
-allow = ["services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding"]
+allow = ["services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -103,7 +117,7 @@ allow = ["drivers/net", "smoltcp"]
 
 [[layer]]
 path = "services/tls"
-allow = ["rustls", "chacha20poly1305", "sha2", "hmac", "x25519-dalek", "p256", "zeroize", "rcgen", "getrandom"]
+allow = ["rustls", "chacha20poly1305", "sha2", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "rcgen", "getrandom"]
 
 [[layer]]
 path = "tests/boot-https"
@@ -131,7 +145,7 @@ allow = ["kernel/memory"]
 
 [[layer]]
 path = "personality/browser-runtime"
-allow = []
+allow = ["services/executor"]
 
 [[layer]]
 path = "personality/browser-services"
@@ -172,3 +186,18 @@ allow = []
 [[layer]]
 path = "tests/browser-chrome"
 allow = ["ui/text", "services/interaction", "drivers/input", "ui/font", "ui/scene", "ui/desktop"]
+
+# Host tests inspect ARM numeric metadata and authentic target ABI evidence.
+[[layer]]
+path = "tests/arm-cxx-image"
+allow = ["kernel/memory"]
+[[layer]]
+path = "tests/arm-personality-tls"
+allow = []
+[[layer]]
+path = "tests/arm-libc-stat"
+allow = ["personality/libc/runtime"]
+
+[[layer]]
+path = "services/executor"
+allow = []

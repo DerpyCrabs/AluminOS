@@ -97,6 +97,26 @@ pub fn verify_https(serial:&str, server:&str, nonce:&str)->Result<(),String> {
     Ok(())
 }
 
+/// ARM activation gate only: one real HTTPS document and its checked raster.
+/// Deliberately does not claim navigation, IME, Google or benchmark acceptance.
+pub fn verify_startup_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
+    if !crate::network::valid_nonce(nonce) || !ready(serial)?
+        || server != format!("GET /browser host=aluminos.test nonce={nonce}\nBROWSER RESPONSE 200 nonce={nonce}\n") {
+        return Err("browser startup requires its real nonce-bound HTTPS response".into());
+    }
+    Ok(())
+}
+pub fn classify_startup(code: Option<i32>, serial: &str, timed_out: bool,
+    lifecycle: &Lifecycle, display: &DisplayEvidence, evidence: &TextEvidence) -> Result<Verdict, String> {
+    if code != Some(0) || timed_out || !ready(serial)? || !evidence.input.baseline_checked
+        || evidence.input.commands_acknowledged != 0 || !display.screenshot_checked
+        || !display.quit_requested || !display.quit_acknowledged || lifecycle.rejected_event
+        || lifecycle.shutdowns != ["host-qmp-quit"] {
+        return Err(format!("browser startup requires checked real raster and clean quit: {evidence:?} {display:?} {lifecycle:?}"));
+    }
+    Ok(Verdict::Pass)
+}
+
 pub fn classify(arch:Arch, code:Option<i32>, serial:&str, timed_out:bool,
     lifecycle:&Lifecycle, display:&DisplayEvidence, evidence:&TextEvidence)->Result<Verdict,String> {
     if arch!=Arch::X86_64 || code!=Some(0) || timed_out || !ready(serial)?
@@ -235,4 +255,156 @@ pub fn verify_qmp_clock(transcript: &str) -> Result<(), String> {
     }
     if next != COMMAND_COUNT || pending.is_some() { return Err("incomplete browser clock input sequence".into()); }
     crate::network::verify_qmp_clock(&filtered)
+}
+
+/// Stop diagnostics on concrete guest failures without requiring fixture startup.
+pub fn google_fatal(serial:&str)->bool {
+    ["BROWSER fatal", "BROWSER terminal", "BROWSER pump-result=", "BROWSER unexpected-owner-exit=",
+     "Stack smashing detected!", "VERIFICATION FAILED:", "panicked at", "TEST FAIL", "native-services fatal"]
+        .iter().any(|marker| serial.contains(marker))
+}
+/// Deliberately has no success branch: actual Google search is still unverified.
+pub fn classify_google_diagnostic(serial:&str)->Result<Verdict,String> {
+    Err(if google_fatal(serial) {"unverified: Google diagnostic guest failed"}
+        else {"unverified: actual Google search interaction has not been verified"}.into())
+}
+
+/// Official page load is diagnostic until real completion/metrics are integrated.
+pub fn classify_speedometer_diagnostic(serial:&str)->Result<Verdict,String> {
+    Err(if google_fatal(serial) {"unverified: Speedometer diagnostic guest failed"}
+        else {"unverified: official Speedometer completion and metrics have not been verified"}.into())
+}
+
+/// Official default Speedometer 2.0 suite identities and their third step.
+/// Source: pinned resources/tests.js; the disabled MailClient is excluded.
+pub const SPEEDOMETER20_SUITES: [(&str, &str); 16] = [
+    ("VanillaJS-TodoMVC", "DeletingAllItems"),
+    ("Vanilla-ES2015-TodoMVC", "DeletingItems"),
+    ("Vanilla-ES2015-Babel-Webpack-TodoMVC", "DeletingItems"),
+    ("React-TodoMVC", "DeletingAllItems"),
+    ("React-Redux-TodoMVC", "DeletingItems"),
+    ("EmberJS-TodoMVC", "DeletingItems"),
+    ("EmberJS-Debug-TodoMVC", "DeletingItems"),
+    ("BackboneJS-TodoMVC", "DeletingAllItems"),
+    ("AngularJS-TodoMVC", "DeletingAllItems"),
+    ("Angular2-TypeScript-TodoMVC", "DeletingItems"),
+    ("VueJS-TodoMVC", "DeletingAllItems"),
+    ("jQuery-TodoMVC", "DeletingAllItems"),
+    ("Preact-TodoMVC", "DeletingItems"),
+    ("Inferno-TodoMVC", "DeletingItems"),
+    ("Elm-TodoMVC", "DeletingItems"),
+    ("Flight-TodoMVC", "DeletingItems"),
+];
+fn result_fields(value: &Value, names: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| object.len() == names.len()
+        && names.iter().all(|name| object.contains_key(*name)))
+}
+fn result_number(value: &Value, positive: bool) -> bool {
+    value.as_f64().is_some_and(|n| n.is_finite() && if positive { n > 0.0 } else { n >= 0.0 })
+}
+fn result_display_number(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| text.trim() == text
+        && serde_json::from_str::<Value>(text).ok().is_some_and(|number| result_number(&number, true)))
+}
+// Value parsing validates syntax but permits repeated object names. Native
+// JSON.stringify emits unique names; reject ambiguous original JSON at every
+// nesting level, including escaped aliases of the same key.
+fn result_unique_keys(text: &str) -> bool {
+    enum Container { Object(Vec<String>, bool), Array }
+    let mut stack = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => stack.push(Container::Object(Vec::new(), true)),
+            b'[' => stack.push(Container::Array),
+            b'}' | b']' => { stack.pop(); }
+            b',' => { if let Some(Container::Object(_, key)) = stack.last_mut() { *key = true; } }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' { i += 2; }
+                    else if bytes[i] == b'"' { i += 1; break; }
+                    else { i += 1; }
+                }
+                if let Some(Container::Object(keys, key)) = stack.last_mut() {
+                    if *key {
+                        let Ok(name) = serde_json::from_str::<String>(&text[start..i]) else { return false; };
+                        if keys.contains(&name) { return false; }
+                        keys.push(name);
+                        *key = false;
+                    }
+                }
+                continue;
+            }
+            _ => (),
+        }
+        i += 1;
+    }
+    stack.is_empty()
+}
+fn speedometer20_schema(value: &Value) -> bool {
+    if !result_fields(value, &["version","title","url","readyState","summaryClass","resultNumber",
+        "measuredValues","confidence","resultsWithStatistics","observations"])
+        || value["version"] != "2.0" || value["url"] != "https://aluminos.test/speedometer/"
+        || value["readyState"] != "complete" || !value["title"].is_string()
+        || !value["confidence"].is_string() || !value["resultsWithStatistics"].is_string()
+        || !value["summaryClass"].as_str().is_some_and(|s| s.split_ascii_whitespace().any(|c| c == "selected"))
+        || !result_display_number(&value["resultNumber"])
+    { return false; }
+    let o = &value["observations"];
+    if !result_fields(o, &["query","viewportWidth","viewportHeight","devicePixelRatio","iterationCount",
+        "stepCount","finishedTestCount","suitesCount","displayUnit"])
+        || o["query"] != "" || o["iterationCount"] != 10 || o["suitesCount"] != 16
+        || o["stepCount"] != 480 || o["finishedTestCount"] != 480 || o["displayUnit"] != "runs/min"
+        || !o["viewportWidth"].as_u64().is_some_and(|n| n >= 850)
+        || !o["viewportHeight"].as_u64().is_some_and(|n| n >= 650)
+        || !result_number(&o["devicePixelRatio"], true)
+    { return false; }
+    let Some(iterations) = value["measuredValues"].as_array() else { return false; };
+    iterations.len() == 10 && iterations.iter().all(|iteration| {
+        if !result_fields(iteration, &["tests","total","mean","geomean","score"])
+            || !["total","mean","geomean","score"].iter().all(|key| result_number(&iteration[*key], true))
+        { return false; }
+        let Some(suites) = iteration["tests"].as_object() else { return false; };
+        suites.len() == 16 && SPEEDOMETER20_SUITES.iter().all(|(name, deletion)| {
+            let Some(suite) = suites.get(*name) else { return false; };
+            if !result_fields(suite, &["tests","total"]) || !result_number(&suite["total"], false) { return false; }
+            let Some(steps) = suite["tests"].as_object() else { return false; };
+            steps.len() == 3 && ["Adding100Items", "CompletingAllItems", *deletion].iter().all(|name| {
+                let Some(step) = steps.get(*name) else { return false; };
+                result_fields(step, &["tests","total"]) && result_number(&step["total"], false)
+                    && result_fields(&step["tests"], &["Sync","Async"])
+                    && result_number(&step["tests"]["Sync"], false) && result_number(&step["tests"]["Async"], false)
+            })
+        })
+    })
+}
+/// Retain the original native JSON bytes; validation never calculates a score.
+/// Only newline-committed kind1 reports count. Truncated final serial lines are
+/// pending. A complete malformed/duplicate result is a diagnostic error.
+pub fn capture_speedometer20_result(serial: &str) -> Result<Option<String>, String> {
+    let mut captured = None;
+    for line in serial.split_inclusive('\n').filter_map(|line| line.strip_suffix('\n')) {
+        let line = line.trim_end_matches('\r');
+        let Some((_, report)) = line.split_once("observation kind=1 ") else { continue; };
+        if !report.contains(" json=") {
+            if report.starts_with("status=1 ") { continue; }
+            return Err("malformed/failed complete Speedometer native observation".into());
+        }
+        if captured.is_some() { return Err("duplicate Speedometer native result".into()); }
+        let (header, original) = report.split_once(" json=").unwrap();
+        let fields: Vec<_> = header.split_ascii_whitespace().collect();
+        if fields.len() != 2 || !fields[0].strip_prefix("ns=").is_some_and(|n| n.parse::<u64>().is_ok()) {
+            return Err("malformed Speedometer observation header".into());
+        }
+        let bytes = fields[1].strip_prefix("bytes=").and_then(|n| n.parse::<usize>().ok())
+            .ok_or("malformed Speedometer byte length")?;
+        if bytes > 1024*1024 || bytes != original.len() { return Err("Speedometer byte length mismatch/limit".into()); }
+        let value: Value = serde_json::from_str(original).map_err(|_| "malformed Speedometer JSON")?;
+        if !result_unique_keys(original) || !speedometer20_schema(&value) { return Err("invalid complete Speedometer 2.0 result schema".into()); }
+        captured = Some(original.to_owned());
+    }
+    Ok(captured)
 }

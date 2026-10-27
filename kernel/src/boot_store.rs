@@ -11,7 +11,12 @@ use core::{
 
 // Finite bootstrap configuration: default 512 MiB RAM plus image aliases.
 // Exact builder preflight rejects configurations that exceed this arena.
-pub const TABLE_PAGES: usize = 512;
+// Google/Speedometer admit 8 GiB RAM plus aliases. The generic verifier
+// intentionally bounds covered 4 KiB pages by TABLE_PAGES*512 even when static
+// blocks compress the hardware tree; 2048 therefore capped coverage at 4 GiB.
+// 8192 retains that verifier contract with 16 GiB total coverage headroom.
+// Established images retain their original finite table arena.
+pub const TABLE_PAGES: usize = if cfg!(feature = "test-browser-google") { 8192 } else { 512 };
 #[repr(C, align(4096))]
 struct Pages<const P: usize>(UnsafeCell<[[u64; 512]; P]>);
 struct Storage<const P: usize> {

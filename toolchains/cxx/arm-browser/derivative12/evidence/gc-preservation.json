@@ -1,0 +1,35 @@
+{
+  "before": {
+    "BlockAllocator.cpp.o": "f39b5f84844451178825e9cba2e3496da19c4b057df2291b22e598978ca13336",
+    "Cell.cpp.o": "85481cea757c67aa366b80a6808d07fd98fb342ab3d3e27c841367004456a236",
+    "CellAllocator.cpp.o": "4ed27870ab963aec7424a9137e4aa429f62b31bb1ad63fcca36d412107322de4",
+    "ConservativeVector.cpp.o": "0e91dcb2b5e643611901fa2d587cbc87ada40d5e40588264f63260a612c17b86",
+    "ForeignCell.cpp.o": "4ccd6277c04d44f2d2c2190045091393efd661ef4f3999635b9598243826ebd8",
+    "Root.cpp.o": "5b33ece9ad443f28af7503b0c2c0c8000a1d5841a898e9fb2a11659322db2974",
+    "RootHashMap.cpp.o": "323bea004111f22bb64c750aaac39c689d5d72ebf9ff2b9845caa6e71a4e9758",
+    "RootVector.cpp.o": "55294f71820028d7d4338b15fc5429f70c1061bec650b0e64689ccc800936acd",
+    "Heap.cpp.o": "b0313183edbfbf1f290abd52114a6318833c32fd049ff20e208f2c0db35b043e",
+    "HeapBlock.cpp.o": "ffcaadef7d17aa26ac1fd78c438a03742f0fe4f1e900a904054c78c13464eec5",
+    "WeakBlock.cpp.o": "1ffbf02a24bfb4cfa44dd73b6980d7f8acd56676a7377d9cf96949f1d80c01d5",
+    "WeakContainer.cpp.o": "b85afbc112e0dca2295e05f40d4f0bd3eba022d2f2953ba0467aa889343afda7"
+  },
+  "after": {
+    "BlockAllocator.cpp.o": "f39b5f84844451178825e9cba2e3496da19c4b057df2291b22e598978ca13336",
+    "Cell.cpp.o": "85481cea757c67aa366b80a6808d07fd98fb342ab3d3e27c841367004456a236",
+    "CellAllocator.cpp.o": "4ed27870ab963aec7424a9137e4aa429f62b31bb1ad63fcca36d412107322de4",
+    "ConservativeVector.cpp.o": "0e91dcb2b5e643611901fa2d587cbc87ada40d5e40588264f63260a612c17b86",
+    "ForeignCell.cpp.o": "4ccd6277c04d44f2d2c2190045091393efd661ef4f3999635b9598243826ebd8",
+    "Root.cpp.o": "5b33ece9ad443f28af7503b0c2c0c8000a1d5841a898e9fb2a11659322db2974",
+    "RootHashMap.cpp.o": "323bea004111f22bb64c750aaac39c689d5d72ebf9ff2b9845caa6e71a4e9758",
+    "RootVector.cpp.o": "55294f71820028d7d4338b15fc5429f70c1061bec650b0e64689ccc800936acd",
+    "Heap.cpp.o": "eca9f595ed4846649b84724ac2df7fcbe3b7b9af0fcd38b200b56498c32bfe06",
+    "HeapBlock.cpp.o": "ffcaadef7d17aa26ac1fd78c438a03742f0fe4f1e900a904054c78c13464eec5",
+    "WeakBlock.cpp.o": "1ffbf02a24bfb4cfa44dd73b6980d7f8acd56676a7377d9cf96949f1d80c01d5",
+    "WeakContainer.cpp.o": "b85afbc112e0dca2295e05f40d4f0bd3eba022d2f2953ba0467aa889343afda7"
+  },
+  "changed_members": [
+    "Heap.cpp.o"
+  ],
+  "before_sha256": "96b6196d1c028d96272d2a871cc2479f7c95faa4a60424e7f81010b683a6a629",
+  "after_sha256": "87d3e1b87b508cf02bc66ed5201e105152cd49cad4ce94ccfc497354acf7d7db"
+}

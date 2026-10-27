@@ -1,0 +1,11 @@
+{
+  "bytes": 28672,
+  "legacy_signature": "55aa",
+  "legacy_image_size_units512": 56,
+  "legacy_declared_bytes": 28672,
+  "pcir_pointer": 0,
+  "pcir_signature_occurrences": 0,
+  "efi_rom_signature_occurrences": 0,
+  "image_checksum_mod256": 0,
+  "initial_opcode_at3": "0xe9"
+}

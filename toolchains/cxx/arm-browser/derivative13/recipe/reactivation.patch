@@ -1,0 +1,67 @@
+--- derivative12/frg/sharded_slab.hpp
++++ derivative13/frg/sharded_slab.hpp
+@@ -138,8 +138,6 @@
+ 	static constexpr size_t chunk_boundary = 1 << 18;
+ 	static constexpr size_t chunk_size = chunk_boundary;
+ 
+-	// TODO: We may want to make this dependent on the number of objects in the chunk.
+-	static constexpr size_t reactivate_threshold = 8;
+ 
+ 	// Stores the address of an object as the object's offset vs. its chunk_header.
+ 	// This is needed to be able to compress the chunk_state struct below to a size that can be manipulated by a single CAS.
+@@ -449,6 +447,18 @@
+ 		}
+ 	}
+ 
++	static size_t first_object_offset(size_t object_size) {
++        size_t object_align = size_t{1} << std::countr_zero(object_size);
++        return (sizeof(chunk_header) + object_align - 1) & ~(object_align - 1);
++    }
++    // A full chunk split between owner/threaded free lists must reactivate on
++    // at least one side. Keep the old threshold for capacities >=15.
++    static size_t reactivate_threshold(bucket const *bkt) {
++        size_t capacity = (chunk_size - first_object_offset(bkt->object_size)) / bkt->object_size;
++        size_t half = (capacity + 1) / 2;
++        return half < 8 ? half : 8;
++    }
++
+ 	frg::expected<error> slab_chunk_create(bucket *bkt) {
+ 		FRG_ASSERT(!bkt->head_chunk);
+ 
+@@ -479,8 +489,7 @@
+ 		// Place the first object after the header, aligned to the largest power of two dividing object_size.
+ 		// This is the greatest alignment that this bucket can serve, see aligned_size_implies_aligned_bucket().
+ 		static_assert(policy_traits::aligned_size_implies_aligned_bucket());
+-		size_t object_align = size_t{1} << std::countr_zero(object_size);
+-		size_t first_offset = (sizeof(chunk_header) + object_align - 1) & ~(object_align - 1);
++		size_t first_offset = first_object_offset(object_size);
+ 
+ 		compressed_address prev = 0;
+ 		size_t count = 0;
+@@ -579,7 +588,7 @@
+ 		chunk_state new_state;
+ 		do {
+ 			// Too many objects in threaded_free, keep as ACTIVE.
+-			if (current_state.threaded_count >= reactivate_threshold) {
++			if (current_state.threaded_count >= reactivate_threshold(bkt)) {
+ 				chunk->next_in_list = bkt->active_list;
+ 				bkt->active_list = chunk;
+ 				return;
+@@ -646,7 +655,7 @@
+ 		chunk->owner_count++;
+ 
+ 		// If chunk is INACTIVE and owner_count exceeds threshold, transition to PENDING.
+-		if (!(chunk->owner_count >= reactivate_threshold))
++		if (!(chunk->owner_count >= reactivate_threshold(chunk->bkt)))
+ 			return;
+ 
+ 		chunk_state current_state = chunk->state.load(std::memory_order_relaxed);
+@@ -691,7 +700,7 @@
+ 				.inactive{current_state.inactive},
+ 			};
+ 			// If INACTIVE and count exceeds threshold, transition to PENDING.
+-			if (current_state.inactive && new_state.threaded_count >= reactivate_threshold)
++			if (current_state.inactive && new_state.threaded_count >= reactivate_threshold(chunk->bkt))
+ 				new_state.inactive = false;
+ 		} while (!chunk->state.compare_exchange_weak(
+ 			current_state, new_state,

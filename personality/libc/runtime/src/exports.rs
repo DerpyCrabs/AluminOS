@@ -28,6 +28,15 @@ macro_rules! export_runtime {
         }
         #[unsafe(no_mangle)]
         #[allow(unused_unsafe)]
+        pub unsafe extern "C" fn aluminos_libc_v1_AnonAllocateAligned(
+            size: usize,
+            alignment: usize,
+            out: *mut *mut core::ffi::c_void,
+        ) -> i32 {
+            unsafe { $slot.get().anon_allocate_aligned(size, alignment, out) }
+        }
+        #[unsafe(no_mangle)]
+        #[allow(unused_unsafe)]
         pub unsafe extern "C" fn aluminos_libc_v1_AnonFree(
             pointer: *mut core::ffi::c_void,
             size: usize,

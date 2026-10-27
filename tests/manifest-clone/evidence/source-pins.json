@@ -1,0 +1,7 @@
+{
+  "kernel/memory/src/manifest.rs": "1f9186556f7a7ce5859cd9d4c14a1a45e4298532e4f49bc1ab4fc6000acec2c7",
+  "kernel/memory/src/tables.rs": "00d0f4921a94f5a1ad0052ea4221ef5cbb196d0bca55cdd05bc57c3d88794669",
+  "kernel/memory/tests/removal.rs": "912066f4b2894f9932bfe242c71695899db54c19a1128816ec7c031966092ecf",
+  "kernel/memory/tests/manifest.rs": "5300a83b63f7e01fa2131b540b7ac4931c49f0280dd3e1d1b2ed4fc6a20fcff4",
+  "kernel/memory/tests/extensions.rs": "4f62dae9c36af237ba193897daab443b9dc4da00c5677d6bad2d09a961e02d07"
+}

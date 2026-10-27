@@ -1,0 +1,9 @@
+{
+  "argv": [
+    "sudo",
+    "-n",
+    "apt-get",
+    "update"
+  ],
+  "cwd": "/home/aluminos/linux-comparison"
+}

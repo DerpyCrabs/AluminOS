@@ -1,0 +1,7 @@
+{
+  "argv": [
+    "ldd",
+    "/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang++"
+  ],
+  "cwd": "/home/aluminos/linux-comparison"
+}

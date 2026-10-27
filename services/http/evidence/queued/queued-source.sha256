@@ -1,0 +1,3 @@
+c1012370647873d6dda1bea1e0e493a231fb5d414b6510bd3776564eba14a8f0  services/http/src/client.rs
+9025a40bac68b4b7e83e5dc1a7bb142a74c0816bd38b72ce1930393802973669  services/http/tests/client.rs
+f1b171736ad8454f7e7cadf50a0c4d10733f56a17add32cde8e871045ae8b7b0  services/http/tests/dns.rs.inc

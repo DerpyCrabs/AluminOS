@@ -1,0 +1,3019 @@
+[
+  {
+    "index": 0,
+    "name": "musl-generic-math_acos.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/acos.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 1,
+    "name": "musl-generic-math_acosf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/acosf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 2,
+    "name": "musl-generic-math_acosh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/acosh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 3,
+    "name": "musl-generic-math_acoshf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/acoshf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 4,
+    "name": "musl-generic-math_acoshl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/acoshl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 5,
+    "name": "musl-generic-math_acosl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/acosl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 6,
+    "name": "musl-generic-math_asin.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/asin.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 7,
+    "name": "musl-generic-math_asinf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/asinf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 8,
+    "name": "musl-generic-math_asinh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/asinh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 9,
+    "name": "musl-generic-math_asinhf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/asinhf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 10,
+    "name": "musl-generic-math_asinhl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/asinhl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 11,
+    "name": "musl-generic-math_asinl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/asinl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 12,
+    "name": "musl-generic-math_atan2.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atan2.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 13,
+    "name": "musl-generic-math_atan2f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atan2f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 14,
+    "name": "musl-generic-math_atan2l.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atan2l.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 15,
+    "name": "musl-generic-math_atan.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atan.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 16,
+    "name": "musl-generic-math_atanf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atanf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 17,
+    "name": "musl-generic-math_atanh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atanh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 18,
+    "name": "musl-generic-math_atanhf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atanhf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 19,
+    "name": "musl-generic-math_atanhl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atanhl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 20,
+    "name": "musl-generic-math_atanl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/atanl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 21,
+    "name": "musl-generic-math_cbrt.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/cbrt.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 22,
+    "name": "musl-generic-math_cbrtf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/cbrtf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 23,
+    "name": "musl-generic-math_cbrtl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/cbrtl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 24,
+    "name": "musl-generic-math_ceil.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ceil.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 25,
+    "name": "musl-generic-math_ceilf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ceilf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 26,
+    "name": "musl-generic-math_ceill.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ceill.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 27,
+    "name": "musl-generic-math_copysign.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/copysign.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 28,
+    "name": "musl-generic-math_copysignf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/copysignf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 29,
+    "name": "musl-generic-math_copysignl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/copysignl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 30,
+    "name": "musl-generic-math___cos.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__cos.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 31,
+    "name": "musl-generic-math_cos.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/cos.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 32,
+    "name": "musl-generic-math___cosdf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__cosdf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 33,
+    "name": "musl-generic-math_cosf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/cosf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 34,
+    "name": "musl-generic-math_cosh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/cosh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 35,
+    "name": "musl-generic-math_coshf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/coshf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 36,
+    "name": "musl-generic-math_coshl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/coshl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 37,
+    "name": "musl-generic-math___cosl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__cosl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 38,
+    "name": "musl-generic-math_cosl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/cosl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 39,
+    "name": "musl-generic-math_erf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/erf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 40,
+    "name": "musl-generic-math_erff.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/erff.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 41,
+    "name": "musl-generic-math_erfl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/erfl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 42,
+    "name": "musl-generic-math_exp10.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/exp10.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 43,
+    "name": "musl-generic-math_exp10f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/exp10f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 44,
+    "name": "musl-generic-math_exp10l.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/exp10l.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 45,
+    "name": "musl-generic-math_exp2.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/exp2.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 46,
+    "name": "musl-generic-math_exp2f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/exp2f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 47,
+    "name": "musl-generic-math_exp2l.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/exp2l.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 48,
+    "name": "musl-generic-math_exp.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/exp.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 49,
+    "name": "musl-generic-math_expf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/expf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 50,
+    "name": "musl-generic-math_expl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/expl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 51,
+    "name": "musl-generic-math_expm1.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/expm1.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 52,
+    "name": "musl-generic-math_expm1f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/expm1f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 53,
+    "name": "musl-generic-math_expm1l.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/expm1l.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 54,
+    "name": "musl-generic-math___expo2.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__expo2.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 55,
+    "name": "musl-generic-math___expo2f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__expo2f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 56,
+    "name": "musl-generic-math_fabs.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fabs.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 57,
+    "name": "musl-generic-math_fabsf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fabsf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 58,
+    "name": "musl-generic-math_fabsl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fabsl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 59,
+    "name": "musl-generic-math_fdim.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fdim.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 60,
+    "name": "musl-generic-math_fdimf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fdimf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 61,
+    "name": "musl-generic-math_fdiml.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fdiml.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 62,
+    "name": "musl-generic-math_finite.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/finite.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 63,
+    "name": "musl-generic-math_finitef.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/finitef.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 64,
+    "name": "musl-generic-math_floor.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/floor.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 65,
+    "name": "musl-generic-math_floorf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/floorf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 66,
+    "name": "musl-generic-math_floorl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/floorl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 67,
+    "name": "musl-generic-math_fma.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fma.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 68,
+    "name": "musl-generic-math_fmaf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmaf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 69,
+    "name": "musl-generic-math_fmal.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmal.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 70,
+    "name": "musl-generic-math_fmax.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmax.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 71,
+    "name": "musl-generic-math_fmaxf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmaxf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 72,
+    "name": "musl-generic-math_fmaxl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmaxl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 73,
+    "name": "musl-generic-math_fmin.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmin.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 74,
+    "name": "musl-generic-math_fminf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fminf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 75,
+    "name": "musl-generic-math_fminl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fminl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 76,
+    "name": "musl-generic-math_fmod.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmod.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 77,
+    "name": "musl-generic-math_fmodf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmodf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 78,
+    "name": "musl-generic-math_fmodl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/fmodl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 79,
+    "name": "musl-generic-math___fpclassify.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__fpclassify.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 80,
+    "name": "musl-generic-math___fpclassifyf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__fpclassifyf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 81,
+    "name": "musl-generic-math___fpclassifyl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__fpclassifyl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 82,
+    "name": "musl-generic-math_frexp.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/frexp.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 83,
+    "name": "musl-generic-math_frexpf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/frexpf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 84,
+    "name": "musl-generic-math_frexpl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/frexpl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 85,
+    "name": "musl-generic-math_hypot.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/hypot.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 86,
+    "name": "musl-generic-math_hypotf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/hypotf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 87,
+    "name": "musl-generic-math_hypotl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/hypotl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 88,
+    "name": "musl-generic-math_ilogb.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ilogb.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 89,
+    "name": "musl-generic-math_ilogbf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ilogbf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 90,
+    "name": "musl-generic-math_ilogbl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ilogbl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 91,
+    "name": "musl-generic-math___invtrigl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__invtrigl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 92,
+    "name": "musl-generic-math_j0.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/j0.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 93,
+    "name": "musl-generic-math_j0f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/j0f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 94,
+    "name": "musl-generic-math_j1.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/j1.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 95,
+    "name": "musl-generic-math_j1f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/j1f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 96,
+    "name": "musl-generic-math_jn.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/jn.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 97,
+    "name": "musl-generic-math_jnf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/jnf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 98,
+    "name": "musl-generic-math_ldexp.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ldexp.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 99,
+    "name": "musl-generic-math_ldexpf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ldexpf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 100,
+    "name": "musl-generic-math_ldexpl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/ldexpl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 101,
+    "name": "musl-generic-math_lgamma.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lgamma.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 102,
+    "name": "musl-generic-math_lgammaf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lgammaf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 103,
+    "name": "musl-generic-math_lgammaf_r.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lgammaf_r.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 104,
+    "name": "musl-generic-math_lgammal.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lgammal.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 105,
+    "name": "musl-generic-math_lgamma_r.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lgamma_r.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 106,
+    "name": "musl-generic-math_llrint.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/llrint.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 107,
+    "name": "musl-generic-math_llrintf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/llrintf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 108,
+    "name": "musl-generic-math_llrintl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/llrintl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 109,
+    "name": "musl-generic-math_llround.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/llround.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 110,
+    "name": "musl-generic-math_llroundf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/llroundf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 111,
+    "name": "musl-generic-math_llroundl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/llroundl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 112,
+    "name": "musl-generic-math_log10.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log10.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 113,
+    "name": "musl-generic-math_log10f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log10f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 114,
+    "name": "musl-generic-math_log10l.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log10l.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 115,
+    "name": "musl-generic-math_log1p.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log1p.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 116,
+    "name": "musl-generic-math_log1pf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log1pf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 117,
+    "name": "musl-generic-math_log1pl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log1pl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 118,
+    "name": "musl-generic-math_log2.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log2.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 119,
+    "name": "musl-generic-math_log2f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log2f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 120,
+    "name": "musl-generic-math_log2l.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log2l.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 121,
+    "name": "musl-generic-math_logb.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/logb.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 122,
+    "name": "musl-generic-math_logbf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/logbf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 123,
+    "name": "musl-generic-math_logbl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/logbl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 124,
+    "name": "musl-generic-math_log.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/log.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 125,
+    "name": "musl-generic-math_logf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/logf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 126,
+    "name": "musl-generic-math_logl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/logl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 127,
+    "name": "musl-generic-math_lrint.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lrint.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 128,
+    "name": "musl-generic-math_lrintf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lrintf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 129,
+    "name": "musl-generic-math_lrintl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lrintl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 130,
+    "name": "musl-generic-math_lround.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lround.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 131,
+    "name": "musl-generic-math_lroundf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lroundf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 132,
+    "name": "musl-generic-math_lroundl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/lroundl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 133,
+    "name": "musl-generic-math_modf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/modf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 134,
+    "name": "musl-generic-math_modff.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/modff.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 135,
+    "name": "musl-generic-math_modfl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/modfl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 136,
+    "name": "musl-generic-math_nan.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nan.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 137,
+    "name": "musl-generic-math_nanf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nanf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 138,
+    "name": "musl-generic-math_nanl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nanl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 139,
+    "name": "musl-generic-math_nearbyint.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nearbyint.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 140,
+    "name": "musl-generic-math_nearbyintf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nearbyintf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 141,
+    "name": "musl-generic-math_nearbyintl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nearbyintl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 142,
+    "name": "musl-generic-math_nextafter.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nextafter.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 143,
+    "name": "musl-generic-math_nextafterf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nextafterf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 144,
+    "name": "musl-generic-math_nextafterl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nextafterl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 145,
+    "name": "musl-generic-math_nexttoward.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nexttoward.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 146,
+    "name": "musl-generic-math_nexttowardf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nexttowardf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 147,
+    "name": "musl-generic-math_nexttowardl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/nexttowardl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 148,
+    "name": "musl-generic-math___polevll.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__polevll.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 149,
+    "name": "musl-generic-math_pow.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/pow.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 150,
+    "name": "musl-generic-math_powf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/powf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 151,
+    "name": "musl-generic-math_powl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/powl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 152,
+    "name": "musl-generic-math_remainder.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/remainder.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 153,
+    "name": "musl-generic-math_remainderf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/remainderf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 154,
+    "name": "musl-generic-math_remainderl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/remainderl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 155,
+    "name": "musl-generic-math___rem_pio2.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__rem_pio2.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 156,
+    "name": "musl-generic-math___rem_pio2f.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__rem_pio2f.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 157,
+    "name": "musl-generic-math___rem_pio2_large.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__rem_pio2_large.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 158,
+    "name": "musl-generic-math___rem_pio2l.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__rem_pio2l.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 159,
+    "name": "musl-generic-math_remquo.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/remquo.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 160,
+    "name": "musl-generic-math_remquof.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/remquof.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 161,
+    "name": "musl-generic-math_remquol.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/remquol.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 162,
+    "name": "musl-generic-math_rint.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/rint.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 163,
+    "name": "musl-generic-math_rintf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/rintf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 164,
+    "name": "musl-generic-math_rintl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/rintl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 165,
+    "name": "musl-generic-math_round.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/round.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 166,
+    "name": "musl-generic-math_roundf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/roundf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 167,
+    "name": "musl-generic-math_roundl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/roundl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 168,
+    "name": "musl-generic-math_scalb.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/scalb.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 169,
+    "name": "musl-generic-math_scalbf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/scalbf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 170,
+    "name": "musl-generic-math_scalbln.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/scalbln.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 171,
+    "name": "musl-generic-math_scalblnf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/scalblnf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 172,
+    "name": "musl-generic-math_scalblnl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/scalblnl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 173,
+    "name": "musl-generic-math_scalbn.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/scalbn.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 174,
+    "name": "musl-generic-math_scalbnf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/scalbnf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 175,
+    "name": "musl-generic-math_scalbnl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/scalbnl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 176,
+    "name": "musl-generic-math___signbit.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__signbit.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 177,
+    "name": "musl-generic-math___signbitf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__signbitf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 178,
+    "name": "musl-generic-math___signbitl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__signbitl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 179,
+    "name": "musl-generic-math_signgam.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/signgam.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 180,
+    "name": "musl-generic-math_significand.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/significand.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 181,
+    "name": "musl-generic-math_significandf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/significandf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 182,
+    "name": "musl-generic-math___sin.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__sin.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 183,
+    "name": "musl-generic-math_sin.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sin.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 184,
+    "name": "musl-generic-math_sincos.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sincos.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 185,
+    "name": "musl-generic-math_sincosf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sincosf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 186,
+    "name": "musl-generic-math_sincosl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sincosl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 187,
+    "name": "musl-generic-math___sindf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__sindf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 188,
+    "name": "musl-generic-math_sinf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sinf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 189,
+    "name": "musl-generic-math_sinh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sinh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 190,
+    "name": "musl-generic-math_sinhf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sinhf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 191,
+    "name": "musl-generic-math_sinhl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sinhl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 192,
+    "name": "musl-generic-math___sinl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__sinl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 193,
+    "name": "musl-generic-math_sinl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sinl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 194,
+    "name": "musl-generic-math_sqrt.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sqrt.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 195,
+    "name": "musl-generic-math_sqrtf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sqrtf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 196,
+    "name": "musl-generic-math_sqrtl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/sqrtl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 197,
+    "name": "musl-generic-math___tan.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__tan.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 198,
+    "name": "musl-generic-math_tan.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tan.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 199,
+    "name": "musl-generic-math___tandf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__tandf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 200,
+    "name": "musl-generic-math_tanf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tanf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 201,
+    "name": "musl-generic-math_tanh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tanh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 202,
+    "name": "musl-generic-math_tanhf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tanhf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 203,
+    "name": "musl-generic-math_tanhl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tanhl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 204,
+    "name": "musl-generic-math___tanl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/__tanl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 205,
+    "name": "musl-generic-math_tanl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tanl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 206,
+    "name": "musl-generic-math_tgamma.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tgamma.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 207,
+    "name": "musl-generic-math_tgammaf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tgammaf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 208,
+    "name": "musl-generic-math_tgammal.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/tgammal.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 209,
+    "name": "musl-generic-math_trunc.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/trunc.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 210,
+    "name": "musl-generic-math_truncf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/truncf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 211,
+    "name": "musl-generic-math_truncl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/musl-generic-math/truncl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 212,
+    "name": "musl-generic-regex_fnmatch.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/musl-generic-regex/fnmatch.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 213,
+    "name": "musl-generic-regex_glob.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/musl-generic-regex/glob.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 214,
+    "name": "musl-generic-regex_regcomp.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/musl-generic-regex/regcomp.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 215,
+    "name": "musl-generic-regex_regerror.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/musl-generic-regex/regerror.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 216,
+    "name": "musl-generic-regex_regexec.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/musl-generic-regex/regexec.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 217,
+    "name": "musl-generic-regex_tre-mem.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/musl-generic-regex/tre-mem.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 218,
+    "name": "sysdeps_aluminos_sysdeps.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/recipe/libc-sysdeps/sysdeps.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 219,
+    "name": "sysdeps_aluminos_glue.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/recipe/libc-sysdeps/glue.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 220,
+    "name": "options_elf_generic_startup.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/elf/generic/startup.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 221,
+    "name": "options_elf_generic_phdr.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/elf/generic/phdr.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 222,
+    "name": "options_posix_generic_arpa-inet.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/arpa-inet.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 223,
+    "name": "options_posix_generic_dirent.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/dirent.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 224,
+    "name": "options_posix_generic_dlfcn.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/dlfcn.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 225,
+    "name": "options_posix_generic_fcntl.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/fcntl.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 226,
+    "name": "options_posix_generic_ftw.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/ftw.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 227,
+    "name": "options_posix_generic_grp.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/grp.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 228,
+    "name": "options_posix_generic_langinfo.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/langinfo.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 229,
+    "name": "options_posix_generic_libgen.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/libgen.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 230,
+    "name": "options_posix_generic_lookup.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/lookup.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 231,
+    "name": "options_posix_generic_netdb.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/netdb.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 232,
+    "name": "options_posix_generic_net-if.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/net-if.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 233,
+    "name": "options_posix_generic_poll.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/poll.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 234,
+    "name": "options_posix_generic_posix_ctype.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix_ctype.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 235,
+    "name": "options_posix_generic_posix_devctl.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix_devctl.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 236,
+    "name": "options_posix_generic_posix-file-io.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix-file-io.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 237,
+    "name": "options_posix_generic_posix_locale.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix_locale.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 238,
+    "name": "options_posix_generic_posix_signal.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix_signal.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 239,
+    "name": "options_posix_generic_posix_stdio.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix_stdio.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 240,
+    "name": "options_posix_generic_posix_stdlib.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix_stdlib.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 241,
+    "name": "options_posix_generic_posix_string.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix_string.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 242,
+    "name": "options_posix_generic_posix_time.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/posix_time.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 243,
+    "name": "options_posix_generic_pthread.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/pthread.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 244,
+    "name": "options_posix_generic_pwd.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/pwd.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 245,
+    "name": "options_posix_generic_resolv_conf.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/resolv_conf.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 246,
+    "name": "options_posix_generic_sched.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sched.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 247,
+    "name": "options_posix_generic_spawn.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/spawn.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 248,
+    "name": "options_posix_generic_strings.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/strings.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 249,
+    "name": "options_posix_generic_services.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/services.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 250,
+    "name": "options_posix_generic_sys-file.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-file.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 251,
+    "name": "options_posix_generic_syslog.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/syslog.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 252,
+    "name": "options_posix_generic_sys-mman.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-mman.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 253,
+    "name": "options_posix_generic_sys-resource.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-resource.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 254,
+    "name": "options_posix_generic_sys-select.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-select.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 255,
+    "name": "options_posix_generic_sys-shm.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-shm.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 256,
+    "name": "options_posix_generic_sys-socket.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-socket.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 257,
+    "name": "options_posix_generic_sys-stat.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-stat.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 258,
+    "name": "options_posix_generic_sys-statvfs.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-statvfs.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 259,
+    "name": "options_posix_generic_sys-times.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-times.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 260,
+    "name": "options_posix_generic_sys-time.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-time.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 261,
+    "name": "options_posix_generic_sys-uio.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-uio.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 262,
+    "name": "options_posix_generic_sys-utsname.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-utsname.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 263,
+    "name": "options_posix_generic_sys-wait.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-wait.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 264,
+    "name": "options_posix_generic_termios.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/termios.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 265,
+    "name": "options_posix_generic_unistd.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/unistd.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 266,
+    "name": "options_posix_generic_utime.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/utime.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 267,
+    "name": "options_posix_generic_ucontext.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/ucontext.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 268,
+    "name": "options_posix_generic_semaphore.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/semaphore.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 269,
+    "name": "options_posix_generic_search.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/search.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 270,
+    "name": "options_posix_generic_sys-msg.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-msg.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 271,
+    "name": "options_posix_generic_sys-sem.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-sem.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 272,
+    "name": "options_posix_generic_sys-ipc.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/sys-ipc.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 273,
+    "name": "options_posix_generic_time.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/time.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 274,
+    "name": "options_posix_generic_wchar.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/wchar.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 275,
+    "name": "options_posix_generic_wordexp.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/wordexp.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 276,
+    "name": "options_posix_generic_mqueue.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/mqueue.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 277,
+    "name": "options_posix_generic_utmpx.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/utmpx.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 278,
+    "name": "options_posix_generic_monetary.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/monetary.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 279,
+    "name": "options_posix_generic_aio.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/posix/generic/aio.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 280,
+    "name": "options_glibc_generic_dlfcn.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/dlfcn.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 281,
+    "name": "options_glibc_generic_getopt.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/getopt.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 282,
+    "name": "options_glibc_generic_stdio_ext.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/stdio_ext.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 283,
+    "name": "options_glibc_generic_sys-ioctl.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/sys-ioctl.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 284,
+    "name": "options_glibc_generic_err.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/err.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 285,
+    "name": "options_glibc_generic_error.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/error.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 286,
+    "name": "options_glibc_generic_resolv.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/resolv.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 287,
+    "name": "options_glibc_generic_shadow.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/shadow.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 288,
+    "name": "options_glibc_generic_printf.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/printf.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 289,
+    "name": "options_glibc_generic_glibc-signal.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/glibc-signal.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 290,
+    "name": "options_glibc_generic_execinfo.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/execinfo.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 291,
+    "name": "options_glibc_generic_string.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/string.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 292,
+    "name": "options_glibc_generic_personality.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/personality.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 293,
+    "name": "options_glibc_generic_gshadow.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/gshadow.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 294,
+    "name": "options_glibc_generic_sys-timex.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/sys-timex.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 295,
+    "name": "options_glibc_generic_glibc-assert.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/glibc-assert.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 296,
+    "name": "options_glibc_generic_malloc.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/malloc.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 297,
+    "name": "options_glibc_generic_sys-cachectl.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/sys-cachectl.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 298,
+    "name": "options_glibc_generic_sys-io.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/sys-io.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 299,
+    "name": "options_glibc_generic_search.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/search.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 300,
+    "name": "options_glibc_generic_stdlib.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/glibc/generic/stdlib.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 301,
+    "name": "options_bsd_generic_arpa-nameser.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/bsd/generic/arpa-nameser.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 302,
+    "name": "options_bsd_generic_ether.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/bsd/generic/ether.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 303,
+    "name": "options_bsd_generic_getopt.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/bsd/generic/getopt.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 304,
+    "name": "options_bsd_generic_bsd_stdlib.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/bsd/generic/bsd_stdlib.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 305,
+    "name": "options_bsd_generic_pty.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/bsd/generic/pty.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 306,
+    "name": "options_internal_generic_allocator.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-12/source/allocator.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 307,
+    "name": "options_internal_generic_c-locale-defaults.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/c-locale-defaults.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 308,
+    "name": "options_internal_generic_charcode.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/charcode.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 309,
+    "name": "options_internal_generic_charset.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/charset.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 310,
+    "name": "options_internal_generic_ctype.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/ctype.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 311,
+    "name": "options_internal_generic_debug.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/debug.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 312,
+    "name": "options_internal_generic_ensure.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/ensure.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 313,
+    "name": "options_internal_generic_essential.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/essential.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 314,
+    "name": "options_internal_generic_exiting.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/exiting.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 315,
+    "name": "options_internal_generic_frigg.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/frigg.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 316,
+    "name": "options_internal_generic_getopt.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/getopt.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 317,
+    "name": "options_internal_generic_global-config.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/global-config.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 318,
+    "name": "options_internal_generic_inline-emitter.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/inline-emitter.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 319,
+    "name": "options_internal_generic_locale.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/locale.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 320,
+    "name": "options_internal_generic_locale-defaults.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/locale-defaults.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 321,
+    "name": "options_internal_generic_sigset.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/sigset.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 322,
+    "name": "options_internal_generic_strings.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/strings.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 323,
+    "name": "options_internal_generic_ubsan.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/ubsan.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 324,
+    "name": "options_internal_generic_threads.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/threads.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 325,
+    "name": "options_internal_generic_search.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/search.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 326,
+    "name": "options_internal_generic_stdlib.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/stdlib.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 327,
+    "name": "options_internal_generic_wide.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/generic/wide.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 328,
+    "name": "options_internal_gcc_stack_protector.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/gcc/stack_protector.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 329,
+    "name": "options_internal_gcc_guard-abi.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/gcc/guard-abi.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 330,
+    "name": "options_internal_gcc-extra_cxxabi.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/gcc-extra/cxxabi.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 331,
+    "name": "options_internal_aarch64_assembly-asserts.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/aarch64/assembly-asserts.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 332,
+    "name": "options_internal_aarch64_atomics.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/aarch64/atomics.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 333,
+    "name": "options_internal_aarch64_setjmp.S.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/aarch64/setjmp.S",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 334,
+    "name": "options_internal_aarch64_fenv.S.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/aarch64/fenv.S",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 335,
+    "name": "options_ansi_generic_stdlib.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/stdlib.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 336,
+    "name": "options_ansi_generic_assert.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/assert.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 337,
+    "name": "options_ansi_generic_complex.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 338,
+    "name": "options_ansi_generic_complex_csqrt.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csqrt.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 339,
+    "name": "options_ansi_generic_complex_csinhf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csinhf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 340,
+    "name": "options_ansi_generic_complex_csinhl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csinhl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 341,
+    "name": "options_ansi_generic_complex_ccoshf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ccoshf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 342,
+    "name": "options_ansi_generic_complex_ccoshl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ccoshl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 343,
+    "name": "options_ansi_generic_complex_cacosh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cacosh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 344,
+    "name": "options_ansi_generic_complex_cacoshl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cacoshl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 345,
+    "name": "options_ansi_generic_complex_casinf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/casinf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 346,
+    "name": "options_ansi_generic_complex_casinl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/casinl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 347,
+    "name": "options_ansi_generic_complex_clogf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/clogf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 348,
+    "name": "options_ansi_generic_complex_csqrtf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csqrtf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 349,
+    "name": "options_ansi_generic_complex_csqrtl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csqrtl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 350,
+    "name": "options_ansi_generic_complex_cimag.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cimag.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 351,
+    "name": "options_ansi_generic_complex_catanh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/catanh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 352,
+    "name": "options_ansi_generic_complex_carg.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/carg.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 353,
+    "name": "options_ansi_generic_complex_cproj.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cproj.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 354,
+    "name": "options_ansi_generic_complex_cephes_subr.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cephes_subr.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 355,
+    "name": "options_ansi_generic_complex_ccos.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ccos.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 356,
+    "name": "options_ansi_generic_complex_cexp.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cexp.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 357,
+    "name": "options_ansi_generic_complex_crealf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/crealf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 358,
+    "name": "options_ansi_generic_complex_cabs.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cabs.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 359,
+    "name": "options_ansi_generic_complex_csinh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csinh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 360,
+    "name": "options_ansi_generic_complex_casinhf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/casinhf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 361,
+    "name": "options_ansi_generic_complex_casinhl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/casinhl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 362,
+    "name": "options_ansi_generic_complex_cephes_subrf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cephes_subrf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 363,
+    "name": "options_ansi_generic_complex_cephes_subrl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cephes_subrl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 364,
+    "name": "options_ansi_generic_complex_creal.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/creal.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 365,
+    "name": "options_ansi_generic_complex_casin.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/casin.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 366,
+    "name": "options_ansi_generic_complex_conjf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/conjf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 367,
+    "name": "options_ansi_generic_complex_conjl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/conjl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 368,
+    "name": "options_ansi_generic_complex_cpowf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cpowf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 369,
+    "name": "options_ansi_generic_complex_cpowl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cpowl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 370,
+    "name": "options_ansi_generic_complex_cacosf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cacosf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 371,
+    "name": "options_ansi_generic_complex_cacosl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cacosl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 372,
+    "name": "options_ansi_generic_complex_csinf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csinf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 373,
+    "name": "options_ansi_generic_complex_csinl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csinl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 374,
+    "name": "options_ansi_generic_complex_ctanh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ctanh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 375,
+    "name": "options_ansi_generic_complex_ctanhf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ctanhf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 376,
+    "name": "options_ansi_generic_complex_ctanhl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ctanhl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 377,
+    "name": "options_ansi_generic_complex_cargf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cargf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 378,
+    "name": "options_ansi_generic_complex_cabsf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cabsf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 379,
+    "name": "options_ansi_generic_complex_cpow.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cpow.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 380,
+    "name": "options_ansi_generic_complex_csin.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/csin.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 381,
+    "name": "options_ansi_generic_complex_cprojf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cprojf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 382,
+    "name": "options_ansi_generic_complex_cprojl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cprojl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 383,
+    "name": "options_ansi_generic_complex_catan.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/catan.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 384,
+    "name": "options_ansi_generic_complex_ctanf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ctanf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 385,
+    "name": "options_ansi_generic_complex_ctanl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ctanl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 386,
+    "name": "options_ansi_generic_complex_ctan.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ctan.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 387,
+    "name": "options_ansi_generic_complex_clog.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/clog.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 388,
+    "name": "options_ansi_generic_complex_catanf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/catanf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 389,
+    "name": "options_ansi_generic_complex_catanl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/catanl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 390,
+    "name": "options_ansi_generic_complex_cacos.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cacos.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 391,
+    "name": "options_ansi_generic_complex_cexpf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cexpf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 392,
+    "name": "options_ansi_generic_complex_cexpl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cexpl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 393,
+    "name": "options_ansi_generic_complex_ccosh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ccosh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 394,
+    "name": "options_ansi_generic_complex_cimagf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cimagf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 395,
+    "name": "options_ansi_generic_complex_cacoshf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cacoshf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 396,
+    "name": "options_ansi_generic_complex_conj.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/conj.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 397,
+    "name": "options_ansi_generic_complex_catanhf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/catanhf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 398,
+    "name": "options_ansi_generic_complex_catanhl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/catanhl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 399,
+    "name": "options_ansi_generic_complex_ccosf.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ccosf.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 400,
+    "name": "options_ansi_generic_complex_ccosl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/ccosl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 401,
+    "name": "options_ansi_generic_complex_casinh.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/casinh.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 402,
+    "name": "options_ansi_generic_complex_cabsl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cabsl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 403,
+    "name": "options_ansi_generic_complex_cargl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/cargl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 404,
+    "name": "options_ansi_generic_complex_clogl.c.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/complex/clogl.c",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 405,
+    "name": "options_ansi_generic_ctype.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/ctype.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 406,
+    "name": "options_ansi_generic_environment.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/environment.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 407,
+    "name": "options_ansi_generic_errno.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/errno.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 408,
+    "name": "options_ansi_generic_fenv.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/fenv.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 409,
+    "name": "options_ansi_generic_file-io.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/file-io.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 410,
+    "name": "options_ansi_generic_inttypes.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/inttypes.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 411,
+    "name": "options_ansi_generic_locale.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/locale.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 412,
+    "name": "options_ansi_generic_signal.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/signal.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 413,
+    "name": "options_ansi_generic_stdio.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/stdio.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 414,
+    "name": "options_ansi_generic_string.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/string.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 415,
+    "name": "options_ansi_generic_threads.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/threads.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 416,
+    "name": "options_ansi_generic_time.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/time.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 417,
+    "name": "options_ansi_generic_uchar.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/uchar.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 418,
+    "name": "options_ansi_generic_wchar.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/wchar.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 419,
+    "name": "options_ansi_generic_wctype.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/ansi/generic/wctype.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 420,
+    "name": "options_lsb_generic_auxv.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/lsb/generic/auxv.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 421,
+    "name": "options_lsb_generic_dso_exit.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/lsb/generic/dso_exit.cpp",
+    "consumes_allocator": true,
+    "consumes_frg": true
+  },
+  {
+    "index": 422,
+    "name": "options_lsb_generic_tls.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/lsb/generic/tls.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 423,
+    "name": "dummy-libs_libpthread_src_dummy.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/dummy-libs/libpthread/src/dummy.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 424,
+    "name": "dummy-libs_librt_src_dummy.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/dummy-libs/librt/src/dummy.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 425,
+    "name": "dummy-libs_libutil_src_dummy.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/dummy-libs/libutil/src/dummy.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 426,
+    "name": "dummy-libs_libm_src_dummy.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/dummy-libs/libm/src/dummy.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 427,
+    "name": "dummy-libs_libresolv_src_dummy.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/dummy-libs/libresolv/src/dummy.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 428,
+    "name": "dummy-libs_libdl_src_dummy.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/dummy-libs/libdl/src/dummy.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 429,
+    "name": "dummy-libs_libssp_src_dummy.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/dummy-libs/libssp/src/dummy.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  },
+  {
+    "index": 430,
+    "name": "dummy-libs_libssp_nonshared_src_shared-dummy.cpp.o",
+    "source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/dummy-libs/libssp_nonshared/src/shared-dummy.cpp",
+    "consumes_allocator": false,
+    "consumes_frg": false
+  }
+]

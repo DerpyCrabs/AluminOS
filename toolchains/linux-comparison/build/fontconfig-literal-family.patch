@@ -1,0 +1,15 @@
+--- a/Libraries/LibWebView/Plugins/FontPlugin.cpp
++++ b/Libraries/LibWebView/Plugins/FontPlugin.cpp
+@@ -108,8 +108,11 @@
+     auto* config = Gfx::GlobalFontConfig::the().get();
+     VERIFY(config);
+ 
+-    FcPattern* pattern = FcNameParse(reinterpret_cast<FcChar8 const*>(pattern_string));
++    // Generic family is a literal name, not Fontconfig's name-pattern syntax:
++    // an unescaped hyphen in "sans-serif" otherwise starts the size field.
++    FcPattern* pattern = FcPatternCreate();
+     VERIFY(pattern);
++    VERIFY(FcPatternAddString(pattern, FC_FAMILY, reinterpret_cast<FcChar8 const*>(pattern_string)));
+ 
+     auto success = FcConfigSubstitute(config, pattern, FcMatchPattern);
+     VERIFY(success);

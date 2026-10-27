@@ -1,0 +1,24 @@
+{
+  "node_id": "TA_kwDOANGqLdoAKDRiMzZhNDRiZTZmNDBmZjIzM2Q5YWEwMDM4OWRjMzgyY2EwYmE5NmQ",
+  "sha": "4b36a44be6f40ff233d9aa00389dc382ca0ba96d",
+  "url": "https://api.github.com/repos/ARM-software/arm-trusted-firmware/git/tags/4b36a44be6f40ff233d9aa00389dc382ca0ba96d",
+  "tagger": {
+    "name": "Olivier Deprez",
+    "email": "olivier.deprez@arm.com",
+    "date": "2025-11-24T14:28:03Z"
+  },
+  "object": {
+    "sha": "1d5aa939bc8d3d892e2ed9945fa50e36a1a924cc",
+    "type": "commit",
+    "url": "https://api.github.com/repos/ARM-software/arm-trusted-firmware/git/commits/1d5aa939bc8d3d892e2ed9945fa50e36a1a924cc"
+  },
+  "tag": "v2.14.0",
+  "message": "Trusted Firmware-A release v2.14.0\n-----BEGIN PGP SIGNATURE-----\n\niQIzBAABCgAdFiEEXW+JYEOt7997dr+qicCM/bhnPgwFAmkka3MACgkQicCM/bhn\nPgzIFQ/+KThA5vvmmTA/O9rG+Eaq8hnK559TuI8+be0Afuz1EuAV23k8U8pCLzNc\nsILiw+FXr+TdAFP7UVogwacPqn2WD0K2qpTf8lnQB8TBAW9H8xJHJ1P28MfaLqLV\nS1DXJdC/xFQJIp4vMDIg6n9aHpt1zvJOjscaJXvA/7HgaQo5FUmoLiqsu1H6VgoQ\nDm5z8JUTwpnoEkb9QgbRh0M01r1sdo5iA1Bbqw3GD+muO1O9InCDYbV5cqzJC55s\ntaauGb6aqdO7Xn/0SvlTSKtPNoO/t5by8TlvRMGmFQiWX+hbOBqn/H3LcXC6QKLa\nzN3i6YuW0XlXMWpyi+5c+rkeHa4i4sJ/VzElRghlL1fs3w4Dj8aGr29uZqnniA6y\nG8RaB7lKI+90KP4j0Vd/93j3aYdf6GnBDxvSFhjz/84tk4UeJ4sK+2/Js4j8IX73\nlVPVeDO+o7QmoFjsCM46HU0w6i2ZxkNglCgo20LfrU9rsHh/b14/mqajbfXlEX+e\nrGZrv8dI1vcbszEBr2hNCm8q14InYU5kqf7C6FGF3x20ToKQxUgw+r6eTWh0E677\nlei0m9OStDyeYlifuPdHhDRXnSfDRqG6YHTNZVA77brrUoRb0eJ0N3W0P7k3wg8Q\n3M4isBWWNzzRRjjfBchddzB1E/pGTlslXkQlRV8GRpyWvG2H1hU=\n=2teM\n-----END PGP SIGNATURE-----\n",
+  "verification": {
+    "verified": true,
+    "reason": "valid",
+    "signature": "-----BEGIN PGP SIGNATURE-----\n\niQIzBAABCgAdFiEEXW+JYEOt7997dr+qicCM/bhnPgwFAmkka3MACgkQicCM/bhn\nPgzIFQ/+KThA5vvmmTA/O9rG+Eaq8hnK559TuI8+be0Afuz1EuAV23k8U8pCLzNc\nsILiw+FXr+TdAFP7UVogwacPqn2WD0K2qpTf8lnQB8TBAW9H8xJHJ1P28MfaLqLV\nS1DXJdC/xFQJIp4vMDIg6n9aHpt1zvJOjscaJXvA/7HgaQo5FUmoLiqsu1H6VgoQ\nDm5z8JUTwpnoEkb9QgbRh0M01r1sdo5iA1Bbqw3GD+muO1O9InCDYbV5cqzJC55s\ntaauGb6aqdO7Xn/0SvlTSKtPNoO/t5by8TlvRMGmFQiWX+hbOBqn/H3LcXC6QKLa\nzN3i6YuW0XlXMWpyi+5c+rkeHa4i4sJ/VzElRghlL1fs3w4Dj8aGr29uZqnniA6y\nG8RaB7lKI+90KP4j0Vd/93j3aYdf6GnBDxvSFhjz/84tk4UeJ4sK+2/Js4j8IX73\nlVPVeDO+o7QmoFjsCM46HU0w6i2ZxkNglCgo20LfrU9rsHh/b14/mqajbfXlEX+e\nrGZrv8dI1vcbszEBr2hNCm8q14InYU5kqf7C6FGF3x20ToKQxUgw+r6eTWh0E677\nlei0m9OStDyeYlifuPdHhDRXnSfDRqG6YHTNZVA77brrUoRb0eJ0N3W0P7k3wg8Q\n3M4isBWWNzzRRjjfBchddzB1E/pGTlslXkQlRV8GRpyWvG2H1hU=\n=2teM\n-----END PGP SIGNATURE-----\n",
+    "payload": "object 1d5aa939bc8d3d892e2ed9945fa50e36a1a924cc\ntype commit\ntag v2.14.0\ntagger Olivier Deprez <olivier.deprez@arm.com> 1763994483 +0100\n\nTrusted Firmware-A release v2.14.0\n",
+    "verified_at": "2025-11-26T05:04:33Z"
+  }
+}

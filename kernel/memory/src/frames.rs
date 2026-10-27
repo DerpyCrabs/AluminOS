@@ -140,6 +140,21 @@ impl<const N: usize> NumericFramePool<N> {
         })
     }
 
+    /// Numeric diagnostics only; no allocation or memory-access authority.
+    pub fn availability(&self) -> (usize, u64, u64) {
+        let state = self.state.borrow();
+        let mut free = 0;
+        let mut largest = 0;
+        for entry in &state.entries[..state.len] {
+            if entry.free {
+                let pages = (entry.end-entry.start)/PAGE_SIZE;
+                free += pages;
+                largest = largest.max(pages);
+            }
+        }
+        (state.len, free, largest)
+    }
+
     /// First feasible contiguous run, aligned to a power-of-two number of pages.
     /// All errors leave state unchanged. Capacity is distinct from physical OOM;
     /// later extents are tried if an earlier fit requires too many splits.

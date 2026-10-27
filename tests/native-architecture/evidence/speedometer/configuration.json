@@ -1,0 +1,27 @@
+{
+  "architecture": "aarch64",
+  "platform": "Spark3 QEMU virt-8.2 KVM",
+  "cpus": 1,
+  "memory_mib": 8192,
+  "archives": "inputs-14",
+  "native_heap_growth_bytes": 134217728,
+  "native_heap_total_bytes": 142606336,
+  "table_pages": 8192,
+  "surface_format": "BGRA8 premultiplied",
+  "viewport": [
+    960,
+    668
+  ],
+  "device_pixel_ratio": 1,
+  "version": "Speedometer 2.0",
+  "iterations": 10,
+  "suites": 16,
+  "completed_steps": 480,
+  "displayed_result": "6.458",
+  "inferno_errors": 30,
+  "confidence_interval": null,
+  "benchmark_changed": false,
+  "algorithm_optimization": false,
+  "automated_classification": "unverified",
+  "manual_visual_verification": true
+}

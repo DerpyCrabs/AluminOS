@@ -1,0 +1,3 @@
+case=Input
+expected=Pass
+QMP/process error: input requires x86 and distinct baseline/final paths

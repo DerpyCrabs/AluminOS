@@ -1,0 +1,85 @@
+--- a/Libraries/LibCore/AnonymousBuffer.cpp
++++ b/Libraries/LibCore/AnonymousBuffer.cpp
+@@ -8,32 +8,81 @@
+ #include <LibCore/AnonymousBuffer.h>
+ #include <LibCore/System.h>
+ #include <fcntl.h>
++#ifdef AK_OS_ALUMINOS
++#    include <AK/NumericLimits.h>
++#    include <stdlib.h>
++#    include <string.h>
++#endif
+ #include <sys/mman.h>
+ 
+ namespace Core {
+ 
+ ErrorOr<AnonymousBuffer> AnonymousBuffer::create_with_size(size_t size)
+ {
++#ifdef AK_OS_ALUMINOS
++    auto impl = TRY(AnonymousBufferImpl::create(size));
++    return AnonymousBuffer(move(impl));
++#else
+     auto fd = TRY(Core::System::anon_create(size, O_CLOEXEC));
+     return create_from_anon_fd(fd, size);
++#endif
+ }
+ 
+-ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(int fd, size_t size)
++#ifdef AK_OS_ALUMINOS
++ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(size_t size)
+ {
++    // Native shared ownership, not a descriptor or cross-process mapping.
++    // Preserve page alignment and zeroed padding of the former mapping contract.
++    if (size == 0)
++        return Error::from_errno(EINVAL);
++    auto page_size = PAGE_SIZE;
++    if (page_size <= 0)
++        return Error::from_errno(EINVAL);
++    auto alignment = static_cast<size_t>(page_size);
++    if ((alignment & (alignment - 1)) != 0 || alignment < sizeof(void*))
++        return Error::from_errno(EINVAL);
++    size_t maximum_size = NumericLimits<ptrdiff_t>::max() & ~(alignment - 1);
++    if (size > maximum_size)
++        return Error::from_errno(EOVERFLOW);
++    auto allocation_size = round_up_to_power_of_two(size, alignment);
++    auto* data = aligned_alloc(alignment, allocation_size);
++    if (!data)
++        return Error::from_errno(ENOMEM);
++    memset(data, 0, allocation_size);
++    auto* impl = new (nothrow) AnonymousBufferImpl(-1, size, data);
++    if (!impl) {
++        free(data);
++        return Error::from_errno(ENOMEM);
++    }
++    return adopt_ref(*impl);
++}
++#endif
++
++ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create([[maybe_unused]] int fd, [[maybe_unused]] size_t size)
++{
++#ifdef AK_OS_ALUMINOS
++    // No fd ownership is acquired on rejection; caller retains the descriptor.
++    return Error::from_errno(ENOTSUP);
++#else
+     auto* data = mmap(nullptr, round_up_to_power_of_two(size, PAGE_SIZE), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+     if (data == MAP_FAILED)
+         return Error::from_errno(errno);
+     return AK::adopt_nonnull_ref_or_enomem(new (nothrow) AnonymousBufferImpl(fd, size, data));
++#endif
+ }
+ 
+ AnonymousBufferImpl::~AnonymousBufferImpl()
+ {
++#ifdef AK_OS_ALUMINOS
++    free(m_data);
++#else
+     if (m_fd != -1) {
+         auto rc = close(m_fd);
+         VERIFY(rc == 0);
+     }
+     auto rc = munmap(m_data, round_up_to_power_of_two(m_size, PAGE_SIZE));
+     VERIFY(rc == 0);
++#endif
+ }
+ 
+ ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_anon_fd(int fd, size_t size)

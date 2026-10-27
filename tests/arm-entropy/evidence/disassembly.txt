@@ -1,0 +1,987 @@
+
+entropy.o:	file format elf64-littleaarch64
+
+Disassembly of section .text._RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_:
+
+0000000000000000 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_>:
+       0: d10743ff     	sub	sp, sp, #0x1d0
+       4: a91c7bfd     	stp	x29, x30, [sp, #0x1c0]
+       8: 9103a3e8     	add	x8, sp, #0xe8
+       c: f90023e8     	str	x8, [sp, #0x40]
+      10: f90027e1     	str	x1, [sp, #0x48]
+      14: f9002be0     	str	x0, [sp, #0x50]
+      18: 94000000     	bl	0x18 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x18>
+		0000000000000018:  R_AARCH64_CALL26	_RNvMNtCs277mFzCSb9Q_4core5sliceSh8is_emptyCs1v5uUUJBVIx_7compile
+      1c: 370001a0     	tbnz	w0, #0x0, 0x50 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x50>
+      20: 14000001     	b	0x24 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x24>
+      24: 52800a08     	mov	w8, #0x50               // =80
+      28: 72b08008     	movk	w8, #0x8400, lsl #16
+      2c: 2a0803e1     	mov	w1, w8
+      30: 910183e8     	add	x8, sp, #0x60
+      34: 91017be0     	add	x0, sp, #0x5e
+      38: aa1f03e2     	mov	x2, xzr
+      3c: 94000000     	bl	0x3c <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x3c>
+		000000000000003c:  R_AARCH64_CALL26	.text._RNvYNvNtCs1v5uUUJBVIx_7compile7entropy3hvcINtNtNtCs277mFzCSb9Q_4core3ops8function5FnMutTyyEE8call_mutB6_
+      40: 7940c7e8     	ldrh	w8, [sp, #0x62]
+      44: 71000508     	subs	w8, w8, #0x1
+      48: 54000301     	b.ne	0xa8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0xa8>
+      4c: 14000004     	b	0x5c <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x5c>
+      50: 52800048     	mov	w8, #0x2                // =2
+      54: 39017fe8     	strb	w8, [sp, #0x5f]
+      58: 140000a0     	b	0x2d8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2d8>
+      5c: 52800a08     	mov	w8, #0x50               // =80
+      60: 72b08008     	movk	w8, #0x8400, lsl #16
+      64: f90057e8     	str	x8, [sp, #0xa8]
+      68: 52800a28     	mov	w8, #0x51               // =81
+      6c: 72b08008     	movk	w8, #0x8400, lsl #16
+      70: f9005be8     	str	x8, [sp, #0xb0]
+      74: 52800a68     	mov	w8, #0x53               // =83
+      78: 72b88008     	movk	w8, #0xc400, lsl #16
+      7c: f9005fe8     	str	x8, [sp, #0xb8]
+      80: 910203e8     	add	x8, sp, #0x80
+      84: f9001fe8     	str	x8, [sp, #0x38]
+      88: 9102a3e0     	add	x0, sp, #0xa8
+      8c: 94000000     	bl	0x8c <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x8c>
+		000000000000008c:  R_AARCH64_CALL26	_RNvXs0_NtNtCs277mFzCSb9Q_4core5array4iterAyj3_NtNtNtNtB9_4iter6traits7collect12IntoIterator9into_iterCs1v5uUUJBVIx_7compile
+      90: f9401fe1     	ldr	x1, [sp, #0x38]
+      94: 52800508     	mov	w8, #0x28               // =40
+      98: 2a0803e2     	mov	w2, w8
+      9c: 910303e0     	add	x0, sp, #0xc0
+      a0: 94000000     	bl	0xa0 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0xa0>
+		00000000000000a0:  R_AARCH64_CALL26	memcpy
+      a4: 14000009     	b	0xc8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0xc8>
+      a8: f94027e1     	ldr	x1, [sp, #0x48]
+      ac: f9402be0     	ldr	x0, [sp, #0x50]
+      b0: 2a1f03e2     	mov	w2, wzr
+      b4: b90037e2     	str	w2, [sp, #0x34]
+      b8: 94000000     	bl	0xb8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0xb8>
+		00000000000000b8:  R_AARCH64_CALL26	_RNvMNtCs277mFzCSb9Q_4core5sliceSh4fillCs1v5uUUJBVIx_7compile
+      bc: b94037e8     	ldr	w8, [sp, #0x34]
+      c0: 39017fe8     	strb	w8, [sp, #0x5f]
+      c4: 14000085     	b	0x2d8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2d8>
+      c8: 910303e0     	add	x0, sp, #0xc0
+      cc: 94000000     	bl	0xcc <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0xcc>
+		00000000000000cc:  R_AARCH64_CALL26	_RNvXs3_NtNtCs277mFzCSb9Q_4core5array4iterINtB5_8IntoIteryKj3_ENtNtNtNtB9_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile
+      d0: f94023e8     	ldr	x8, [sp, #0x40]
+      d4: f9000100     	str	x0, [x8]
+      d8: f9000501     	str	x1, [x8, #0x8]
+      dc: f9400108     	ldr	x8, [x8]
+      e0: f1000508     	subs	x8, x8, #0x1
+      e4: 540001c1     	b.ne	0x11c <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x11c>
+      e8: 14000001     	b	0xec <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0xec>
+      ec: f94023e8     	ldr	x8, [sp, #0x40]
+      f0: f9400502     	ldr	x2, [x8, #0x8]
+      f4: 52800a28     	mov	w8, #0x51               // =81
+      f8: 72b08008     	movk	w8, #0x8400, lsl #16
+      fc: 2a0803e1     	mov	w1, w8
+     100: 9103e3e8     	add	x8, sp, #0xf8
+     104: 91017be0     	add	x0, sp, #0x5e
+     108: 94000000     	bl	0x108 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x108>
+		0000000000000108:  R_AARCH64_CALL26	.text._RNvYNvNtCs1v5uUUJBVIx_7compile7entropy3hvcINtNtNtCs277mFzCSb9Q_4core3ops8function5FnMutTyyEE8call_mutB6_
+     10c: f94023e8     	ldr	x8, [sp, #0x40]
+     110: b9401108     	ldr	w8, [x8, #0x10]
+     114: 35000e48     	cbnz	w8, 0x2dc <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2dc>
+     118: 17ffffec     	b	0xc8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0xc8>
+     11c: 910303e0     	add	x0, sp, #0xc0
+     120: 94000000     	bl	0x120 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x120>
+		0000000000000120:  R_AARCH64_CALL26	_RINvNtCs277mFzCSb9Q_4core3ptr9drop_glueINtNtNtB4_5array4iter8IntoIteryKj3_EECs1v5uUUJBVIx_7compile
+     124: f9402be0     	ldr	x0, [sp, #0x50]
+     128: f94027e1     	ldr	x1, [sp, #0x48]
+     12c: 90000003     	adrp	x3, 0x0 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_>
+		000000000000012c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.1
+     130: 91000063     	add	x3, x3, #0x0
+		0000000000000130:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.1
+     134: 52800108     	mov	w8, #0x8                // =8
+     138: 2a0803e2     	mov	w2, w8
+     13c: 9104c3e8     	add	x8, sp, #0x130
+     140: f90017e8     	str	x8, [sp, #0x28]
+     144: 94000000     	bl	0x144 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x144>
+		0000000000000144:  R_AARCH64_CALL26	_RNvMNtCs277mFzCSb9Q_4core5sliceSh10chunks_mutCs1v5uUUJBVIx_7compile
+     148: f94017e0     	ldr	x0, [sp, #0x28]
+     14c: 910463e8     	add	x8, sp, #0x118
+     150: 94000000     	bl	0x150 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x150>
+		0000000000000150:  R_AARCH64_CALL26	_RNvXNtNtNtCs277mFzCSb9Q_4core4iter6traits7collectINtNtNtB8_5slice4iter9ChunksMuthENtB2_12IntoIterator9into_iterCs1v5uUUJBVIx_7compile
+     154: f94023e9     	ldr	x9, [sp, #0x40]
+     158: f9401928     	ldr	x8, [x9, #0x30]
+     15c: f9401d2a     	ldr	x10, [x9, #0x38]
+     160: f940212b     	ldr	x11, [x9, #0x40]
+     164: f900392b     	str	x11, [x9, #0x70]
+     168: f900352a     	str	x10, [x9, #0x68]
+     16c: f9003128     	str	x8, [x9, #0x60]
+     170: 14000001     	b	0x174 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x174>
+     174: 910523e0     	add	x0, sp, #0x148
+     178: 94000000     	bl	0x178 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x178>
+		0000000000000178:  R_AARCH64_CALL26	_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile
+     17c: f94023e8     	ldr	x8, [sp, #0x40]
+     180: f9003d00     	str	x0, [x8, #0x78]
+     184: f9004101     	str	x1, [x8, #0x80]
+     188: f9403d08     	ldr	x8, [x8, #0x78]
+     18c: b4000208     	cbz	x8, 0x1cc <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x1cc>
+     190: 14000001     	b	0x194 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x194>
+     194: f94023e8     	ldr	x8, [sp, #0x40]
+     198: f9403d00     	ldr	x0, [x8, #0x78]
+     19c: f9000fe0     	str	x0, [sp, #0x18]
+     1a0: f9404100     	ldr	x0, [x8, #0x80]
+     1a4: f90013e0     	str	x0, [sp, #0x20]
+     1a8: aa1f03e0     	mov	x0, xzr
+     1ac: f9004500     	str	x0, [x8, #0x88]
+     1b0: 52800148     	mov	w8, #0xa                // =10
+     1b4: 2a0803e1     	mov	w1, w8
+     1b8: 94000000     	bl	0x1b8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x1b8>
+		00000000000001b8:  R_AARCH64_CALL26	_RNvXNtNtNtCs277mFzCSb9Q_4core4iter6traits7collectINtNtNtB8_3ops5range5RangejENtB2_12IntoIterator9into_iterCs1v5uUUJBVIx_7compile
+     1bc: f94023e8     	ldr	x8, [sp, #0x40]
+     1c0: f9004d00     	str	x0, [x8, #0x98]
+     1c4: f9005101     	str	x1, [x8, #0xa0]
+     1c8: 14000008     	b	0x1e8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x1e8>
+     1cc: 52800048     	mov	w8, #0x2                // =2
+     1d0: 39017fe8     	strb	w8, [sp, #0x5f]
+     1d4: 14000001     	b	0x1d8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x1d8>
+     1d8: 39417fe0     	ldrb	w0, [sp, #0x5f]
+     1dc: a95c7bfd     	ldp	x29, x30, [sp, #0x1c0]
+     1e0: 910743ff     	add	sp, sp, #0x1d0
+     1e4: d65f03c0     	ret
+     1e8: 910603e0     	add	x0, sp, #0x180
+     1ec: 94000000     	bl	0x1ec <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x1ec>
+		00000000000001ec:  R_AARCH64_CALL26	_RNvXs4_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtNtNtB7_6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile
+     1f0: f1000408     	subs	x8, x0, #0x1
+     1f4: 54000281     	b.ne	0x244 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x244>
+     1f8: 14000001     	b	0x1fc <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x1fc>
+     1fc: 52800a68     	mov	w8, #0x53               // =83
+     200: 72b88008     	movk	w8, #0xc400, lsl #16
+     204: 2a0803e1     	mov	w1, w8
+     208: 52800808     	mov	w8, #0x40               // =64
+     20c: 2a0803e2     	mov	w2, w8
+     210: 910643e8     	add	x8, sp, #0x190
+     214: 91017be0     	add	x0, sp, #0x5e
+     218: 94000000     	bl	0x218 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x218>
+		0000000000000218:  R_AARCH64_CALL26	.text._RNvYNvNtCs1v5uUUJBVIx_7compile7entropy3hvcINtNtNtCs277mFzCSb9Q_4core3ops8function5FnMutTyyEE8call_mutB6_
+     21c: f94023e8     	ldr	x8, [sp, #0x40]
+     220: f9405508     	ldr	x8, [x8, #0xa8]
+     224: aa0803e9     	mov	x9, x8
+     228: f9000be9     	str	x9, [sp, #0x10]
+     22c: b1000d08     	adds	x8, x8, #0x3
+     230: 54fffdc0     	b.eq	0x1e8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x1e8>
+     234: 14000001     	b	0x238 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x238>
+     238: f9400be8     	ldr	x8, [sp, #0x10]
+     23c: b40000c8     	cbz	x8, 0x254 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x254>
+     240: 14000001     	b	0x244 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x244>
+     244: f94023e8     	ldr	x8, [sp, #0x40]
+     248: b9408908     	ldr	w8, [x8, #0x88]
+     24c: 37000108     	tbnz	w8, #0x0, 0x26c <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x26c>
+     250: 1400001b     	b	0x2bc <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2bc>
+     254: f94023e9     	ldr	x9, [sp, #0x40]
+     258: f9406128     	ldr	x8, [x9, #0xc0]
+     25c: 5280002a     	mov	w10, #0x1               // =1
+     260: f900452a     	str	x10, [x9, #0x88]
+     264: f9004928     	str	x8, [x9, #0x90]
+     268: 17fffff7     	b	0x244 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x244>
+     26c: f94023e8     	ldr	x8, [sp, #0x40]
+     270: f9404900     	ldr	x0, [x8, #0x90]
+     274: 94000000     	bl	0x274 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x274>
+		0000000000000274:  R_AARCH64_CALL26	.text._RNvMs7_NtCs277mFzCSb9Q_4core3numy11to_le_bytesCs1v5uUUJBVIx_7compile
+     278: f94023e9     	ldr	x9, [sp, #0x40]
+     27c: f94013e1     	ldr	x1, [sp, #0x20]
+     280: f9006920     	str	x0, [x9, #0xd0]
+     284: f9406928     	ldr	x8, [x9, #0xd0]
+     288: f9006528     	str	x8, [x9, #0xc8]
+     28c: 90000002     	adrp	x2, 0x0 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_>
+		000000000000028c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.2
+     290: 91000042     	add	x2, x2, #0x0
+		0000000000000290:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.2
+     294: 9106c3e0     	add	x0, sp, #0x1b0
+     298: 94000000     	bl	0x298 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x298>
+		0000000000000298:  R_AARCH64_CALL26	_RNvXsd_NtCs277mFzCSb9Q_4core5arrayAhj8_INtNtNtB7_3ops5index5IndexINtNtBG_5range7RangeTojEE5indexCs1v5uUUJBVIx_7compile
+     29c: aa0003e2     	mov	x2, x0
+     2a0: f9400fe0     	ldr	x0, [sp, #0x18]
+     2a4: aa0103e3     	mov	x3, x1
+     2a8: f94013e1     	ldr	x1, [sp, #0x20]
+     2ac: 90000004     	adrp	x4, 0x0 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_>
+		00000000000002ac:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.3
+     2b0: 91000084     	add	x4, x4, #0x0
+		00000000000002b0:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.3
+     2b4: 94000000     	bl	0x2b4 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2b4>
+		00000000000002b4:  R_AARCH64_CALL26	_RNvMNtCs277mFzCSb9Q_4core5sliceSh15copy_from_sliceCs1v5uUUJBVIx_7compile
+     2b8: 17ffffaf     	b	0x174 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x174>
+     2bc: f94027e1     	ldr	x1, [sp, #0x48]
+     2c0: f9402be0     	ldr	x0, [sp, #0x50]
+     2c4: 2a1f03e2     	mov	w2, wzr
+     2c8: 94000000     	bl	0x2c8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2c8>
+		00000000000002c8:  R_AARCH64_CALL26	_RNvMNtCs277mFzCSb9Q_4core5sliceSh4fillCs1v5uUUJBVIx_7compile
+     2cc: 52800028     	mov	w8, #0x1                // =1
+     2d0: 39017fe8     	strb	w8, [sp, #0x5f]
+     2d4: 14000001     	b	0x2d8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2d8>
+     2d8: 17ffffc0     	b	0x1d8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x1d8>
+     2dc: f94027e1     	ldr	x1, [sp, #0x48]
+     2e0: f9402be0     	ldr	x0, [sp, #0x50]
+     2e4: 2a1f03e2     	mov	w2, wzr
+     2e8: b9000fe2     	str	w2, [sp, #0xc]
+     2ec: 94000000     	bl	0x2ec <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2ec>
+		00000000000002ec:  R_AARCH64_CALL26	_RNvMNtCs277mFzCSb9Q_4core5sliceSh4fillCs1v5uUUJBVIx_7compile
+     2f0: b9400fe8     	ldr	w8, [sp, #0xc]
+     2f4: 39017fe8     	strb	w8, [sp, #0x5f]
+     2f8: 910303e0     	add	x0, sp, #0xc0
+     2fc: 94000000     	bl	0x2fc <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2fc>
+		00000000000002fc:  R_AARCH64_CALL26	_RINvNtCs277mFzCSb9Q_4core3ptr9drop_glueINtNtNtB4_5array4iter8IntoIteryKj3_EECs1v5uUUJBVIx_7compile
+     300: 17fffff6     	b	0x2d8 <_RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_+0x2d8>
+
+Disassembly of section .text._RINvNtCs277mFzCSb9Q_4core3ptr9drop_glueINtNtNtB4_5array4iter8IntoIteryKj3_EECs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RINvNtCs277mFzCSb9Q_4core3ptr9drop_glueINtNtNtB4_5array4iter8IntoIteryKj3_EECs1v5uUUJBVIx_7compile>:
+       0: f81f0ffe     	str	x30, [sp, #-0x10]!
+       4: 94000000     	bl	0x4 <_RINvNtCs277mFzCSb9Q_4core3ptr9drop_glueINtNtNtB4_5array4iter8IntoIteryKj3_EECs1v5uUUJBVIx_7compile+0x4>
+		0000000000000004:  R_AARCH64_CALL26	_RNvXs5_NtNtCs277mFzCSb9Q_4core5array4iterINtB5_8IntoIteryKj3_ENtNtNtB9_3ops4drop4Drop4dropCs1v5uUUJBVIx_7compile
+       8: f84107fe     	ldr	x30, [sp], #0x10
+       c: d65f03c0     	ret
+
+Disassembly of section .text._RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile>:
+       0: d10103ff     	sub	sp, sp, #0x40
+       4: f9001bfe     	str	x30, [sp, #0x30]
+       8: f90007e4     	str	x4, [sp, #0x8]
+       c: f9000be3     	str	x3, [sp, #0x10]
+      10: f9000fe2     	str	x2, [sp, #0x18]
+      14: f90013e1     	str	x1, [sp, #0x20]
+      18: f90017e0     	str	x0, [sp, #0x28]
+      1c: eb030028     	subs	x8, x1, x3
+      20: 54000061     	b.ne	0x2c <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile+0x2c>
+      24: 14000001     	b	0x28 <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile+0x28>
+      28: 14000005     	b	0x3c <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile+0x3c>
+      2c: f94007e2     	ldr	x2, [sp, #0x8]
+      30: f9400be1     	ldr	x1, [sp, #0x10]
+      34: f94013e0     	ldr	x0, [sp, #0x20]
+      38: 94000000     	bl	0x38 <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile+0x38>
+		0000000000000038:  R_AARCH64_CALL26	_RNvNvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_impl17len_mismatch_fail
+      3c: f94013e4     	ldr	x4, [sp, #0x20]
+      40: f94017e1     	ldr	x1, [sp, #0x28]
+      44: f9400fe0     	ldr	x0, [sp, #0x18]
+      48: 90000005     	adrp	x5, 0x0 <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile>
+		0000000000000048:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.5
+      4c: 910000a5     	add	x5, x5, #0x0
+		000000000000004c:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.5
+      50: 52800028     	mov	w8, #0x1                // =1
+      54: 2a0803e3     	mov	w3, w8
+      58: aa0303e2     	mov	x2, x3
+      5c: 94000000     	bl	0x5c <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile+0x5c>
+		000000000000005c:  R_AARCH64_CALL26	.text._RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile
+      60: 14000001     	b	0x64 <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile+0x64>
+      64: f94013e2     	ldr	x2, [sp, #0x20]
+      68: f9400fe1     	ldr	x1, [sp, #0x18]
+      6c: f94017e0     	ldr	x0, [sp, #0x28]
+      70: 94000000     	bl	0x70 <_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile+0x70>
+		0000000000000070:  R_AARCH64_CALL26	memcpy
+      74: f9401bfe     	ldr	x30, [sp, #0x30]
+      78: 910103ff     	add	sp, sp, #0x40
+      7c: d65f03c0     	ret
+
+Disassembly of section .text._RNvMNtCs277mFzCSb9Q_4core5sliceSh10chunks_mutCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh10chunks_mutCs1v5uUUJBVIx_7compile>:
+       0: d10103ff     	sub	sp, sp, #0x40
+       4: f9001bfe     	str	x30, [sp, #0x30]
+       8: f90007e3     	str	x3, [sp, #0x8]
+       c: f9000be2     	str	x2, [sp, #0x10]
+      10: f9000fe1     	str	x1, [sp, #0x18]
+      14: f90013e0     	str	x0, [sp, #0x20]
+      18: f90017e8     	str	x8, [sp, #0x28]
+      1c: b5000102     	cbnz	x2, 0x3c <_RNvMNtCs277mFzCSb9Q_4core5sliceSh10chunks_mutCs1v5uUUJBVIx_7compile+0x3c>
+      20: 14000001     	b	0x24 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh10chunks_mutCs1v5uUUJBVIx_7compile+0x24>
+      24: f94007e2     	ldr	x2, [sp, #0x8]
+      28: 90000000     	adrp	x0, 0x0 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh10chunks_mutCs1v5uUUJBVIx_7compile>
+		0000000000000028:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.6
+      2c: 91000000     	add	x0, x0, #0x0
+		000000000000002c:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.6
+      30: 528006e8     	mov	w8, #0x37               // =55
+      34: 2a0803e1     	mov	w1, w8
+      38: 94000000     	bl	0x38 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh10chunks_mutCs1v5uUUJBVIx_7compile+0x38>
+		0000000000000038:  R_AARCH64_CALL26	_RNvNtCs277mFzCSb9Q_4core9panicking9panic_fmt
+      3c: f9400be8     	ldr	x8, [sp, #0x10]
+      40: f94017e9     	ldr	x9, [sp, #0x28]
+      44: f9400fea     	ldr	x10, [sp, #0x18]
+      48: f94013eb     	ldr	x11, [sp, #0x20]
+      4c: f900012b     	str	x11, [x9]
+      50: f900052a     	str	x10, [x9, #0x8]
+      54: f9000928     	str	x8, [x9, #0x10]
+      58: f9401bfe     	ldr	x30, [sp, #0x30]
+      5c: 910103ff     	add	sp, sp, #0x40
+      60: d65f03c0     	ret
+
+Disassembly of section .text._RNvMNtCs277mFzCSb9Q_4core5sliceSh15copy_from_sliceCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh15copy_from_sliceCs1v5uUUJBVIx_7compile>:
+       0: f81f0ffe     	str	x30, [sp, #-0x10]!
+       4: 94000000     	bl	0x4 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh15copy_from_sliceCs1v5uUUJBVIx_7compile+0x4>
+		0000000000000004:  R_AARCH64_CALL26	_RINvNtCs277mFzCSb9Q_4core5slice20copy_from_slice_implhECs1v5uUUJBVIx_7compile
+       8: f84107fe     	ldr	x30, [sp], #0x10
+       c: d65f03c0     	ret
+
+Disassembly of section .text._RNvMNtCs277mFzCSb9Q_4core5sliceSh4fillCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh4fillCs1v5uUUJBVIx_7compile>:
+       0: f81f0ffe     	str	x30, [sp, #-0x10]!
+       4: 94000000     	bl	0x4 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh4fillCs1v5uUUJBVIx_7compile+0x4>
+		0000000000000004:  R_AARCH64_CALL26	.text._RNvXs0_NtNtCs277mFzCSb9Q_4core5slice10specializeShINtB5_8SpecFillhE9spec_fillCs1v5uUUJBVIx_7compile
+       8: f84107fe     	ldr	x30, [sp], #0x10
+       c: d65f03c0     	ret
+
+Disassembly of section .text._RNvMNtCs277mFzCSb9Q_4core5sliceSh8is_emptyCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvMNtCs277mFzCSb9Q_4core5sliceSh8is_emptyCs1v5uUUJBVIx_7compile>:
+       0: f1000028     	subs	x8, x1, #0x0
+       4: 1a9f17e0     	cset	w0, eq
+       8: d65f03c0     	ret
+
+Disassembly of section .text._RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile>:
+       0: d10083ff     	sub	sp, sp, #0x20
+       4: f9000bfe     	str	x30, [sp, #0x10]
+       8: f90003e1     	str	x1, [sp]
+       c: f90007e0     	str	x0, [sp, #0x8]
+      10: f1000429     	subs	x9, x1, #0x1
+      14: ca090028     	eor	x8, x1, x9
+      18: eb090108     	subs	x8, x8, x9
+      1c: 54000128     	b.hi	0x40 <_RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile+0x40>
+      20: 14000001     	b	0x24 <_RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile+0x24>
+      24: 90000000     	adrp	x0, 0x0 <_RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile>
+		0000000000000024:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.7
+      28: 91000000     	add	x0, x0, #0x0
+		0000000000000028:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.7
+      2c: 90000002     	adrp	x2, 0x0 <_RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile>
+		000000000000002c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.9
+      30: 91000042     	add	x2, x2, #0x0
+		0000000000000030:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.9
+      34: 52800aa8     	mov	w8, #0x55               // =85
+      38: 2a0803e1     	mov	w1, w8
+      3c: 94000000     	bl	0x3c <_RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile+0x3c>
+		000000000000003c:  R_AARCH64_CALL26	_RNvNtCs277mFzCSb9Q_4core9panicking9panic_fmt
+      40: f94007e8     	ldr	x8, [sp, #0x8]
+      44: f94003e9     	ldr	x9, [sp]
+      48: f1000529     	subs	x9, x9, #0x1
+      4c: ea090108     	ands	x8, x8, x9
+      50: 1a9f17e0     	cset	w0, eq
+      54: f9400bfe     	ldr	x30, [sp, #0x10]
+      58: 910083ff     	add	sp, sp, #0x20
+      5c: d65f03c0     	ret
+
+Disassembly of section .text._RNvMs7_NtCs277mFzCSb9Q_4core3numy11to_le_bytesCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvMs7_NtCs277mFzCSb9Q_4core3numy11to_le_bytesCs1v5uUUJBVIx_7compile>:
+       0: d10043ff     	sub	sp, sp, #0x10
+       4: d370fc08     	lsr	x8, x0, #48
+       8: 2a0803e9     	mov	w9, w8
+       c: 910023e8     	add	x8, sp, #0x8
+      10: 91001108     	add	x8, x8, #0x4
+      14: 38002d09     	strb	w9, [x8, #0x2]!
+      18: d378fc09     	lsr	x9, x0, #56
+      1c: 39000509     	strb	w9, [x8, #0x1]
+      20: d358fc09     	lsr	x9, x0, #24
+      24: 39002fe9     	strb	w9, [sp, #0xb]
+      28: d350fc09     	lsr	x9, x0, #16
+      2c: 39002be9     	strb	w9, [sp, #0xa]
+      30: 2a0003e9     	mov	w9, w0
+      34: 390023e9     	strb	w9, [sp, #0x8]
+      38: d348fc09     	lsr	x9, x0, #8
+      3c: 390027e9     	strb	w9, [sp, #0x9]
+      40: d368fc09     	lsr	x9, x0, #40
+      44: 390037e9     	strb	w9, [sp, #0xd]
+      48: d360fc09     	lsr	x9, x0, #32
+      4c: 390033e9     	strb	w9, [sp, #0xc]
+      50: 39400509     	ldrb	w9, [x8, #0x1]
+      54: 39400108     	ldrb	w8, [x8]
+      58: 53103d08     	lsl	w8, w8, #16
+      5c: 2a096108     	orr	w8, w8, w9, lsl #24
+      60: 394037ea     	ldrb	w10, [sp, #0xd]
+      64: 394033e9     	ldrb	w9, [sp, #0xc]
+      68: 2a0a2129     	orr	w9, w9, w10, lsl #8
+      6c: 2a090108     	orr	w8, w8, w9
+      70: 2a0803e9     	mov	w9, w8
+      74: 394027e8     	ldrb	w8, [sp, #0x9]
+      78: 2a0803ea     	mov	w10, w8
+      7c: 394023e8     	ldrb	w8, [sp, #0x8]
+      80: aa0a210a     	orr	x10, x8, x10, lsl #8
+      84: 39402fe8     	ldrb	w8, [sp, #0xb]
+      88: 2a0803eb     	mov	w11, w8
+      8c: 39402be8     	ldrb	w8, [sp, #0xa]
+      90: d370bd08     	lsl	x8, x8, #16
+      94: aa0b6108     	orr	x8, x8, x11, lsl #24
+      98: aa0a0108     	orr	x8, x8, x10
+      9c: aa098100     	orr	x0, x8, x9, lsl #32
+      a0: 910043ff     	add	sp, sp, #0x10
+      a4: d65f03c0     	ret
+
+Disassembly of section .text._RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile>:
+       0: d101c3ff     	sub	sp, sp, #0x70
+       4: f90033fe     	str	x30, [sp, #0x60]
+       8: f9000be1     	str	x1, [sp, #0x10]
+       c: f9000fe0     	str	x0, [sp, #0x18]
+      10: f9400408     	ldr	x8, [x0, #0x8]
+      14: f9400009     	ldr	x9, [x0]
+      18: eb090108     	subs	x8, x8, x9
+      1c: b5000288     	cbnz	x8, 0x6c <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0x6c>
+      20: 14000001     	b	0x24 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0x24>
+      24: f9400be8     	ldr	x8, [sp, #0x10]
+      28: f9400fe9     	ldr	x9, [sp, #0x18]
+      2c: 9000000a     	adrp	x10, 0x0 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile>
+		000000000000002c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata.cst16
+      30: 9100014a     	add	x10, x10, #0x0
+		0000000000000030:  R_AARCH64_ADD_ABS_LO12_NC	.rodata.cst16
+      34: f940014b     	ldr	x11, [x10]
+      38: f940054a     	ldr	x10, [x10, #0x8]
+      3c: f9001beb     	str	x11, [sp, #0x30]
+      40: f9001fea     	str	x10, [sp, #0x38]
+      44: 91004129     	add	x9, x9, #0x10
+      48: f90023e9     	str	x9, [sp, #0x40]
+      4c: f90027e8     	str	x8, [sp, #0x48]
+      50: f94023e9     	ldr	x9, [sp, #0x40]
+      54: f94027e8     	ldr	x8, [sp, #0x48]
+      58: f9002be9     	str	x9, [sp, #0x50]
+      5c: f9002fe8     	str	x8, [sp, #0x58]
+      60: aa1f03e8     	mov	x8, xzr
+      64: f90013e8     	str	x8, [sp, #0x20]
+      68: 14000005     	b	0x7c <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0x7c>
+      6c: f9400fe8     	ldr	x8, [sp, #0x18]
+      70: f9400108     	ldr	x8, [x8]
+      74: f90007e8     	str	x8, [sp, #0x8]
+      78: 14000006     	b	0x90 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0x90>
+      7c: f94013e0     	ldr	x0, [sp, #0x20]
+      80: f94017e1     	ldr	x1, [sp, #0x28]
+      84: f94033fe     	ldr	x30, [sp, #0x60]
+      88: 9101c3ff     	add	sp, sp, #0x70
+      8c: d65f03c0     	ret
+      90: f94007e0     	ldr	x0, [sp, #0x8]
+      94: 90000002     	adrp	x2, 0x0 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile>
+		0000000000000094:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.12
+      98: 91000042     	add	x2, x2, #0x0
+		0000000000000098:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.12
+      9c: 52800028     	mov	w8, #0x1                // =1
+      a0: 2a0803e1     	mov	w1, w8
+      a4: 94000000     	bl	0xa4 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0xa4>
+		00000000000000a4:  R_AARCH64_CALL26	.text._RNvNvMs9_NtCs277mFzCSb9Q_4core3numj13unchecked_add18precondition_checkCs1v5uUUJBVIx_7compile
+      a8: 14000001     	b	0xac <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0xac>
+      ac: f9400be8     	ldr	x8, [sp, #0x10]
+      b0: f94007ea     	ldr	x10, [sp, #0x8]
+      b4: f9400fe9     	ldr	x9, [sp, #0x18]
+      b8: 9100054b     	add	x11, x10, #0x1
+      bc: f801052b     	str	x11, [x9], #0x10
+      c0: f9001fea     	str	x10, [sp, #0x38]
+      c4: 5280002a     	mov	w10, #0x1               // =1
+      c8: f9001bea     	str	x10, [sp, #0x30]
+      cc: f90023e9     	str	x9, [sp, #0x40]
+      d0: f90027e8     	str	x8, [sp, #0x48]
+      d4: f94023e9     	ldr	x9, [sp, #0x40]
+      d8: f94027e8     	ldr	x8, [sp, #0x48]
+      dc: f9002be9     	str	x9, [sp, #0x50]
+      e0: f9002fe8     	str	x8, [sp, #0x58]
+      e4: f9401fe8     	ldr	x8, [sp, #0x38]
+      e8: f90003e8     	str	x8, [sp]
+      ec: 14000001     	b	0xf0 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0xf0>
+      f0: f94003e0     	ldr	x0, [sp]
+      f4: f94027e1     	ldr	x1, [sp, #0x48]
+      f8: 90000002     	adrp	x2, 0x0 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile>
+		00000000000000f8:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.14
+      fc: 91000042     	add	x2, x2, #0x0
+		00000000000000fc:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.14
+     100: 94000000     	bl	0x100 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0x100>
+		0000000000000100:  R_AARCH64_CALL26	.text._RNvNvXs0_NtNtCs277mFzCSb9Q_4core5slice5indexjINtB7_10SliceIndexSpE13get_unchecked18precondition_checkCs1v5uUUJBVIx_7compile
+     104: 14000001     	b	0x108 <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0x108>
+     108: f94003e9     	ldr	x9, [sp]
+     10c: f94023e8     	ldr	x8, [sp, #0x40]
+     110: f8697908     	ldr	x8, [x8, x9, lsl #3]
+     114: f90017e8     	str	x8, [sp, #0x28]
+     118: 52800028     	mov	w8, #0x1                // =1
+     11c: f90013e8     	str	x8, [sp, #0x20]
+     120: 17ffffd7     	b	0x7c <_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile+0x7c>
+
+Disassembly of section .text._RNvNtCs1v5uUUJBVIx_7compile7entropy3hvc:
+
+0000000000000000 <_RNvNtCs1v5uUUJBVIx_7compile7entropy3hvc>:
+       0: d10203ff     	sub	sp, sp, #0x80
+       4: 6d033bef     	stp	d15, d14, [sp, #0x30]
+       8: 6d0433ed     	stp	d13, d12, [sp, #0x40]
+       c: 6d052beb     	stp	d11, d10, [sp, #0x50]
+      10: 6d0623e9     	stp	d9, d8, [sp, #0x60]
+      14: f9003bfe     	str	x30, [sp, #0x70]
+      18: f90007e8     	str	x8, [sp, #0x8]
+      1c: f9000be0     	str	x0, [sp, #0x10]
+      20: f9000fe1     	str	x1, [sp, #0x18]
+      24: f9400be0     	ldr	x0, [sp, #0x10]
+      28: f9400fe1     	ldr	x1, [sp, #0x18]
+      2c: aa1f03e7     	mov	x7, xzr
+      30: aa0703e2     	mov	x2, x7
+      34: aa0703e3     	mov	x3, x7
+      38: aa0703e4     	mov	x4, x7
+      3c: aa0703e5     	mov	x5, x7
+      40: aa0703e6     	mov	x6, x7
+      44: d4000002     	hvc	#0
+      48: f94007e9     	ldr	x9, [sp, #0x8]
+      4c: f9000be0     	str	x0, [sp, #0x10]
+      50: f9000fe1     	str	x1, [sp, #0x18]
+      54: f90013e2     	str	x2, [sp, #0x20]
+      58: f90017e3     	str	x3, [sp, #0x28]
+      5c: f9400bec     	ldr	x12, [sp, #0x10]
+      60: f9400feb     	ldr	x11, [sp, #0x18]
+      64: f94013ea     	ldr	x10, [sp, #0x20]
+      68: f94017e8     	ldr	x8, [sp, #0x28]
+      6c: f900012c     	str	x12, [x9]
+      70: f900052b     	str	x11, [x9, #0x8]
+      74: f900092a     	str	x10, [x9, #0x10]
+      78: f9000d28     	str	x8, [x9, #0x18]
+      7c: f9403bfe     	ldr	x30, [sp, #0x70]
+      80: 6d4623e9     	ldp	d9, d8, [sp, #0x60]
+      84: 6d452beb     	ldp	d11, d10, [sp, #0x50]
+      88: 6d4433ed     	ldp	d13, d12, [sp, #0x40]
+      8c: 6d433bef     	ldp	d15, d14, [sp, #0x30]
+      90: 910203ff     	add	sp, sp, #0x80
+      94: d65f03c0     	ret
+
+Disassembly of section .text._RNvNtCs1v5uUUJBVIx_7compile7entropy4fill:
+
+0000000000000000 <_RNvNtCs1v5uUUJBVIx_7compile7entropy4fill>:
+       0: f81f0ffe     	str	x30, [sp, #-0x10]!
+       4: 94000000     	bl	0x4 <_RNvNtCs1v5uUUJBVIx_7compile7entropy4fill+0x4>
+		0000000000000004:  R_AARCH64_CALL26	.text._RINvNtCs1v5uUUJBVIx_7compile7entropy7collectNvB2_3hvcEB4_
+       8: f84107fe     	ldr	x30, [sp], #0x10
+       c: d65f03c0     	ret
+
+Disassembly of section .text._RNvNtCs277mFzCSb9Q_4core10intrinsics9cold_pathCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvNtCs277mFzCSb9Q_4core10intrinsics9cold_pathCs1v5uUUJBVIx_7compile>:
+       0: d65f03c0     	ret
+
+Disassembly of section .text._RNvNvMs9_NtCs277mFzCSb9Q_4core3numj13unchecked_add18precondition_checkCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvNvMs9_NtCs277mFzCSb9Q_4core3numj13unchecked_add18precondition_checkCs1v5uUUJBVIx_7compile>:
+       0: d10083ff     	sub	sp, sp, #0x20
+       4: f9000bfe     	str	x30, [sp, #0x10]
+       8: f90007e2     	str	x2, [sp, #0x8]
+       c: 8b010008     	add	x8, x0, x1
+      10: eb000108     	subs	x8, x8, x0
+      14: 540000a3     	b.lo	0x28 <_RNvNvMs9_NtCs277mFzCSb9Q_4core3numj13unchecked_add18precondition_checkCs1v5uUUJBVIx_7compile+0x28>
+      18: 14000001     	b	0x1c <_RNvNvMs9_NtCs277mFzCSb9Q_4core3numj13unchecked_add18precondition_checkCs1v5uUUJBVIx_7compile+0x1c>
+      1c: f9400bfe     	ldr	x30, [sp, #0x10]
+      20: 910083ff     	add	sp, sp, #0x20
+      24: d65f03c0     	ret
+      28: f94007e3     	ldr	x3, [sp, #0x8]
+      2c: 90000000     	adrp	x0, 0x0 <_RNvNvMs9_NtCs277mFzCSb9Q_4core3numj13unchecked_add18precondition_checkCs1v5uUUJBVIx_7compile>
+		000000000000002c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.15
+      30: 91000000     	add	x0, x0, #0x0
+		0000000000000030:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.15
+      34: 52802ea8     	mov	w8, #0x175              // =373
+      38: 2a0803e1     	mov	w1, w8
+      3c: 2a1f03e2     	mov	w2, wzr
+      40: 94000000     	bl	0x40 <_RNvNvMs9_NtCs277mFzCSb9Q_4core3numj13unchecked_add18precondition_checkCs1v5uUUJBVIx_7compile+0x40>
+		0000000000000040:  R_AARCH64_CALL26	_RNvNtCs277mFzCSb9Q_4core9panicking18panic_nounwind_fmt
+
+Disassembly of section .text._RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile>:
+       0: d10143ff     	sub	sp, sp, #0x50
+       4: f90023fe     	str	x30, [sp, #0x40]
+       8: f90007e5     	str	x5, [sp, #0x8]
+       c: f9000be4     	str	x4, [sp, #0x10]
+      10: f9000fe3     	str	x3, [sp, #0x18]
+      14: f90013e2     	str	x2, [sp, #0x20]
+      18: f90017e1     	str	x1, [sp, #0x28]
+      1c: f9001be0     	str	x0, [sp, #0x30]
+      20: b50000a4     	cbnz	x4, 0x34 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x34>
+      24: 14000001     	b	0x28 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x28>
+      28: 52800028     	mov	w8, #0x1                // =1
+      2c: 3900ffe8     	strb	w8, [sp, #0x3f]
+      30: 14000006     	b	0x48 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x48>
+      34: f94013e8     	ldr	x8, [sp, #0x20]
+      38: f1000108     	subs	x8, x8, #0x0
+      3c: 1a9f17e8     	cset	w8, eq
+      40: 3900ffe8     	strb	w8, [sp, #0x3f]
+      44: 14000001     	b	0x48 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x48>
+      48: f9400fe1     	ldr	x1, [sp, #0x18]
+      4c: f9401be0     	ldr	x0, [sp, #0x30]
+      50: 3940ffe8     	ldrb	w8, [sp, #0x3f]
+      54: b90007e8     	str	w8, [sp, #0x4]
+      58: 94000000     	bl	0x58 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x58>
+		0000000000000058:  R_AARCH64_CALL26	_RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile
+      5c: 37000060     	tbnz	w0, #0x0, 0x68 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x68>
+      60: 14000001     	b	0x64 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x64>
+      64: 14000004     	b	0x74 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x74>
+      68: b94007e8     	ldr	w8, [sp, #0x4]
+      6c: 370000c8     	tbnz	w8, #0x0, 0x84 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x84>
+      70: 14000002     	b	0x78 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x78>
+      74: 1400000a     	b	0x9c <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x9c>
+      78: f9401be8     	ldr	x8, [sp, #0x30]
+      7c: b5000068     	cbnz	x8, 0x88 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x88>
+      80: 17fffffd     	b	0x74 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x74>
+      84: 14000001     	b	0x88 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x88>
+      88: f9400fe1     	ldr	x1, [sp, #0x18]
+      8c: f94017e0     	ldr	x0, [sp, #0x28]
+      90: 94000000     	bl	0x90 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x90>
+		0000000000000090:  R_AARCH64_CALL26	_RNvMNtNtCs277mFzCSb9Q_4core3ptr9const_ptrPu13is_aligned_toCs1v5uUUJBVIx_7compile
+      94: 37000080     	tbnz	w0, #0x0, 0xa4 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xa4>
+      98: 14000002     	b	0xa0 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xa0>
+      9c: 14000011     	b	0xe0 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xe0>
+      a0: 14000004     	b	0xb0 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xb0>
+      a4: 3940ffe8     	ldrb	w8, [sp, #0x3f]
+      a8: 370000c8     	tbnz	w8, #0x0, 0xc0 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xc0>
+      ac: 14000002     	b	0xb4 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xb4>
+      b0: 17fffffb     	b	0x9c <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0x9c>
+      b4: f94017e8     	ldr	x8, [sp, #0x28]
+      b8: b5000068     	cbnz	x8, 0xc4 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xc4>
+      bc: 17fffffd     	b	0xb0 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xb0>
+      c0: 14000001     	b	0xc4 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xc4>
+      c4: f9400be3     	ldr	x3, [sp, #0x10]
+      c8: f94013e2     	ldr	x2, [sp, #0x20]
+      cc: f94017e1     	ldr	x1, [sp, #0x28]
+      d0: f9401be0     	ldr	x0, [sp, #0x30]
+      d4: 94000000     	bl	0xd4 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xd4>
+		00000000000000d4:  R_AARCH64_CALL26	.text._RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile
+      d8: 37000120     	tbnz	w0, #0x0, 0xfc <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xfc>
+      dc: 14000001     	b	0xe0 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xe0>
+      e0: f94007e3     	ldr	x3, [sp, #0x8]
+      e4: 90000000     	adrp	x0, 0x0 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile>
+		00000000000000e4:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.16
+      e8: 91000000     	add	x0, x0, #0x0
+		00000000000000e8:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.16
+      ec: 528046e8     	mov	w8, #0x237              // =567
+      f0: 2a0803e1     	mov	w1, w8
+      f4: 2a1f03e2     	mov	w2, wzr
+      f8: 94000000     	bl	0xf8 <_RNvNvNtCs277mFzCSb9Q_4core3ptr19copy_nonoverlapping18precondition_checkCs1v5uUUJBVIx_7compile+0xf8>
+		00000000000000f8:  R_AARCH64_CALL26	_RNvNtCs277mFzCSb9Q_4core9panicking18panic_nounwind_fmt
+      fc: f94023fe     	ldr	x30, [sp, #0x40]
+     100: 910143ff     	add	sp, sp, #0x50
+     104: d65f03c0     	ret
+
+Disassembly of section .text._RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile>:
+       0: d10143ff     	sub	sp, sp, #0x50
+       4: f90023fe     	str	x30, [sp, #0x40]
+       8: f9000be0     	str	x0, [sp, #0x10]
+       c: f9000fe1     	str	x1, [sp, #0x18]
+      10: 9b037c49     	mul	x9, x2, x3
+      14: 9bc37c4a     	umulh	x10, x2, x3
+      18: aa1f03e8     	mov	x8, xzr
+      1c: eb0a0108     	subs	x8, x8, x10
+      20: 1a9f07e8     	cset	w8, ne
+      24: f90013e9     	str	x9, [sp, #0x20]
+      28: 370001a8     	tbnz	w8, #0x0, 0x5c <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile+0x5c>
+      2c: 14000001     	b	0x30 <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile+0x30>
+      30: f9400be8     	ldr	x8, [sp, #0x10]
+      34: f9400fe9     	ldr	x9, [sp, #0x18]
+      38: f94013ea     	ldr	x10, [sp, #0x20]
+      3c: f9001bea     	str	x10, [sp, #0x30]
+      40: 5280002a     	mov	w10, #0x1               // =1
+      44: f90017ea     	str	x10, [sp, #0x28]
+      48: f9401bea     	ldr	x10, [sp, #0x30]
+      4c: f90007ea     	str	x10, [sp, #0x8]
+      50: eb090108     	subs	x8, x8, x9
+      54: 54000183     	b.lo	0x84 <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile+0x84>
+      58: 14000006     	b	0x70 <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile+0x70>
+      5c: 90000000     	adrp	x0, 0x0 <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile>
+		000000000000005c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.17
+      60: 91000000     	add	x0, x0, #0x0
+		0000000000000060:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.17
+      64: 528007a8     	mov	w8, #0x3d               // =61
+      68: 2a0803e1     	mov	w1, w8
+      6c: 94000000     	bl	0x6c <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile+0x6c>
+		000000000000006c:  R_AARCH64_CALL26	_RNvNtCs277mFzCSb9Q_4core9panicking14panic_nounwind
+      70: f9400be8     	ldr	x8, [sp, #0x10]
+      74: f9400fe9     	ldr	x9, [sp, #0x18]
+      78: eb090108     	subs	x8, x8, x9
+      7c: f9001fe8     	str	x8, [sp, #0x38]
+      80: 14000006     	b	0x98 <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile+0x98>
+      84: f9400fe8     	ldr	x8, [sp, #0x18]
+      88: f9400be9     	ldr	x9, [sp, #0x10]
+      8c: eb090108     	subs	x8, x8, x9
+      90: f9001fe8     	str	x8, [sp, #0x38]
+      94: 14000001     	b	0x98 <_RNvNvNtCs277mFzCSb9Q_4core9ub_checks23maybe_is_nonoverlapping7runtimeCs1v5uUUJBVIx_7compile+0x98>
+      98: f94007e9     	ldr	x9, [sp, #0x8]
+      9c: f9401fe8     	ldr	x8, [sp, #0x38]
+      a0: eb090108     	subs	x8, x8, x9
+      a4: 1a9f37e0     	cset	w0, hs
+      a8: f94023fe     	ldr	x30, [sp, #0x40]
+      ac: 910143ff     	add	sp, sp, #0x50
+      b0: d65f03c0     	ret
+
+Disassembly of section .text._RNvNvXs0_NtNtCs277mFzCSb9Q_4core5slice5indexjINtB7_10SliceIndexSpE13get_unchecked18precondition_checkCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvNvXs0_NtNtCs277mFzCSb9Q_4core5slice5indexjINtB7_10SliceIndexSpE13get_unchecked18precondition_checkCs1v5uUUJBVIx_7compile>:
+       0: d10083ff     	sub	sp, sp, #0x20
+       4: f9000bfe     	str	x30, [sp, #0x10]
+       8: f90007e2     	str	x2, [sp, #0x8]
+       c: eb010008     	subs	x8, x0, x1
+      10: 54000123     	b.lo	0x34 <_RNvNvXs0_NtNtCs277mFzCSb9Q_4core5slice5indexjINtB7_10SliceIndexSpE13get_unchecked18precondition_checkCs1v5uUUJBVIx_7compile+0x34>
+      14: 14000001     	b	0x18 <_RNvNvXs0_NtNtCs277mFzCSb9Q_4core5slice5indexjINtB7_10SliceIndexSpE13get_unchecked18precondition_checkCs1v5uUUJBVIx_7compile+0x18>
+      18: f94007e3     	ldr	x3, [sp, #0x8]
+      1c: 90000000     	adrp	x0, 0x0 <_RNvNvXs0_NtNtCs277mFzCSb9Q_4core5slice5indexjINtB7_10SliceIndexSpE13get_unchecked18precondition_checkCs1v5uUUJBVIx_7compile>
+		000000000000001c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.18
+      20: 91000000     	add	x0, x0, #0x0
+		0000000000000020:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.18
+      24: 528035a8     	mov	w8, #0x1ad              // =429
+      28: 2a0803e1     	mov	w1, w8
+      2c: 2a1f03e2     	mov	w2, wzr
+      30: 94000000     	bl	0x30 <_RNvNvXs0_NtNtCs277mFzCSb9Q_4core5slice5indexjINtB7_10SliceIndexSpE13get_unchecked18precondition_checkCs1v5uUUJBVIx_7compile+0x30>
+		0000000000000030:  R_AARCH64_CALL26	_RNvNtCs277mFzCSb9Q_4core9panicking18panic_nounwind_fmt
+      34: f9400bfe     	ldr	x30, [sp, #0x10]
+      38: 910083ff     	add	sp, sp, #0x20
+      3c: d65f03c0     	ret
+
+Disassembly of section .text._RNvXNtNtNtCs277mFzCSb9Q_4core4iter6traits7collectINtNtNtB8_3ops5range5RangejENtB2_12IntoIterator9into_iterCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXNtNtNtCs277mFzCSb9Q_4core4iter6traits7collectINtNtNtB8_3ops5range5RangejENtB2_12IntoIterator9into_iterCs1v5uUUJBVIx_7compile>:
+       0: d65f03c0     	ret
+
+Disassembly of section .text._RNvXNtNtNtCs277mFzCSb9Q_4core4iter6traits7collectINtNtNtB8_5slice4iter9ChunksMuthENtB2_12IntoIterator9into_iterCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXNtNtNtCs277mFzCSb9Q_4core4iter6traits7collectINtNtNtB8_5slice4iter9ChunksMuthENtB2_12IntoIterator9into_iterCs1v5uUUJBVIx_7compile>:
+       0: aa0803e9     	mov	x9, x8
+       4: f9400008     	ldr	x8, [x0]
+       8: f940040a     	ldr	x10, [x0, #0x8]
+       c: f940080b     	ldr	x11, [x0, #0x10]
+      10: f900092b     	str	x11, [x9, #0x10]
+      14: f900052a     	str	x10, [x9, #0x8]
+      18: f9000128     	str	x8, [x9]
+      1c: d65f03c0     	ret
+
+Disassembly of section .text._RNvXs0_NtNtCs277mFzCSb9Q_4core5array4iterAyj3_NtNtNtNtB9_4iter6traits7collect12IntoIterator9into_iterCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXs0_NtNtCs277mFzCSb9Q_4core5array4iterAyj3_NtNtNtNtB9_4iter6traits7collect12IntoIterator9into_iterCs1v5uUUJBVIx_7compile>:
+       0: d10243ff     	sub	sp, sp, #0x90
+       4: f90043fe     	str	x30, [sp, #0x80]
+       8: f9000be8     	str	x8, [sp, #0x10]
+       c: f9400008     	ldr	x8, [x0]
+      10: f9400409     	ldr	x9, [x0, #0x8]
+      14: f940080a     	ldr	x10, [x0, #0x10]
+      18: f90017ea     	str	x10, [sp, #0x28]
+      1c: f90013e9     	str	x9, [sp, #0x20]
+      20: f9000fe8     	str	x8, [sp, #0x18]
+      24: aa1f03e8     	mov	x8, xzr
+      28: f9001be8     	str	x8, [sp, #0x30]
+      2c: 52800068     	mov	w8, #0x3                // =3
+      30: f9001fe8     	str	x8, [sp, #0x38]
+      34: f9400fe8     	ldr	x8, [sp, #0x18]
+      38: f94013e9     	ldr	x9, [sp, #0x20]
+      3c: f94017ea     	ldr	x10, [sp, #0x28]
+      40: f9002bea     	str	x10, [sp, #0x50]
+      44: f90027e9     	str	x9, [sp, #0x48]
+      48: f90023e8     	str	x8, [sp, #0x40]
+      4c: 52800508     	mov	w8, #0x28               // =40
+      50: 2a0803e2     	mov	w2, w8
+      54: f90007e2     	str	x2, [sp, #0x8]
+      58: 910163e0     	add	x0, sp, #0x58
+      5c: f90003e0     	str	x0, [sp]
+      60: 9100c3e1     	add	x1, sp, #0x30
+      64: 94000000     	bl	0x64 <_RNvXs0_NtNtCs277mFzCSb9Q_4core5array4iterAyj3_NtNtNtNtB9_4iter6traits7collect12IntoIterator9into_iterCs1v5uUUJBVIx_7compile+0x64>
+		0000000000000064:  R_AARCH64_CALL26	memcpy
+      68: f94003e1     	ldr	x1, [sp]
+      6c: f94007e2     	ldr	x2, [sp, #0x8]
+      70: f9400be0     	ldr	x0, [sp, #0x10]
+      74: 94000000     	bl	0x74 <_RNvXs0_NtNtCs277mFzCSb9Q_4core5array4iterAyj3_NtNtNtNtB9_4iter6traits7collect12IntoIterator9into_iterCs1v5uUUJBVIx_7compile+0x74>
+		0000000000000074:  R_AARCH64_CALL26	memcpy
+      78: f94043fe     	ldr	x30, [sp, #0x80]
+      7c: 910243ff     	add	sp, sp, #0x90
+      80: d65f03c0     	ret
+
+Disassembly of section .text._RNvXs0_NtNtCs277mFzCSb9Q_4core5slice10specializeShINtB5_8SpecFillhE9spec_fillCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXs0_NtNtCs277mFzCSb9Q_4core5slice10specializeShINtB5_8SpecFillhE9spec_fillCs1v5uUUJBVIx_7compile>:
+       0: d10083ff     	sub	sp, sp, #0x20
+       4: f9000bfe     	str	x30, [sp, #0x10]
+       8: b9000fe2     	str	w2, [sp, #0xc]
+       c: aa0103e2     	mov	x2, x1
+      10: b9400fe1     	ldr	w1, [sp, #0xc]
+      14: 94000000     	bl	0x14 <_RNvXs0_NtNtCs277mFzCSb9Q_4core5slice10specializeShINtB5_8SpecFillhE9spec_fillCs1v5uUUJBVIx_7compile+0x14>
+		0000000000000014:  R_AARCH64_CALL26	memset
+      18: f9400bfe     	ldr	x30, [sp, #0x10]
+      1c: 910083ff     	add	sp, sp, #0x20
+      20: d65f03c0     	ret
+
+Disassembly of section .text._RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile>:
+       0: d10103ff     	sub	sp, sp, #0x40
+       4: f9001bfe     	str	x30, [sp, #0x30]
+       8: f9000fe0     	str	x0, [sp, #0x18]
+       c: f9400408     	ldr	x8, [x0, #0x8]
+      10: b4000208     	cbz	x8, 0x50 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0x50>
+      14: 14000001     	b	0x18 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0x18>
+      18: f9400fe8     	ldr	x8, [sp, #0x18]
+      1c: f940010a     	ldr	x10, [x8]
+      20: f9400509     	ldr	x9, [x8, #0x8]
+      24: f9400908     	ldr	x8, [x8, #0x10]
+      28: eb08012b     	subs	x11, x9, x8
+      2c: 9a883128     	csel	x8, x9, x8, lo
+      30: aa0803eb     	mov	x11, x8
+      34: f90003eb     	str	x11, [sp]
+      38: f90007ea     	str	x10, [sp, #0x8]
+      3c: aa0903ea     	mov	x10, x9
+      40: f9000bea     	str	x10, [sp, #0x10]
+      44: eb090108     	subs	x8, x8, x9
+      48: 54000209     	b.ls	0x88 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0x88>
+      4c: 14000008     	b	0x6c <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0x6c>
+      50: 90000008     	adrp	x8, 0x0 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile>
+		0000000000000050:  R_AARCH64_ADR_PREL_PG_HI21	.rodata.cst16
+      54: 91000108     	add	x8, x8, #0x0
+		0000000000000054:  R_AARCH64_ADD_ABS_LO12_NC	.rodata.cst16
+      58: f9400109     	ldr	x9, [x8]
+      5c: f9400508     	ldr	x8, [x8, #0x8]
+      60: f90013e9     	str	x9, [sp, #0x20]
+      64: f90017e8     	str	x8, [sp, #0x28]
+      68: 14000013     	b	0xb4 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0xb4>
+      6c: 90000000     	adrp	x0, 0x0 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile>
+		000000000000006c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.19
+      70: 91000000     	add	x0, x0, #0x0
+		0000000000000070:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.19
+      74: 90000002     	adrp	x2, 0x0 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile>
+		0000000000000074:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.21
+      78: 91000042     	add	x2, x2, #0x0
+		0000000000000078:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.21
+      7c: 52800468     	mov	w8, #0x23               // =35
+      80: 2a0803e1     	mov	w1, w8
+      84: 94000000     	bl	0x84 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0x84>
+		0000000000000084:  R_AARCH64_CALL26	_RNvNtCs277mFzCSb9Q_4core9panicking5panic
+      88: f94003e8     	ldr	x8, [sp]
+      8c: f94007e9     	ldr	x9, [sp, #0x8]
+      90: f9400feb     	ldr	x11, [sp, #0x18]
+      94: f9400bea     	ldr	x10, [sp, #0x10]
+      98: 8b08012c     	add	x12, x9, x8
+      9c: eb08014a     	subs	x10, x10, x8
+      a0: f900016c     	str	x12, [x11]
+      a4: f900056a     	str	x10, [x11, #0x8]
+      a8: f90013e9     	str	x9, [sp, #0x20]
+      ac: f90017e8     	str	x8, [sp, #0x28]
+      b0: 14000001     	b	0xb4 <_RNvXs1f_NtNtCs277mFzCSb9Q_4core5slice4iterINtB6_9ChunksMuthENtNtNtNtBa_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0xb4>
+      b4: f94013e0     	ldr	x0, [sp, #0x20]
+      b8: f94017e1     	ldr	x1, [sp, #0x28]
+      bc: f9401bfe     	ldr	x30, [sp, #0x30]
+      c0: 910103ff     	add	sp, sp, #0x40
+      c4: d65f03c0     	ret
+
+Disassembly of section .text._RNvXs3_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtB5_17RangeIteratorImpl9spec_nextCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXs3_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtB5_17RangeIteratorImpl9spec_nextCs1v5uUUJBVIx_7compile>:
+       0: d10103ff     	sub	sp, sp, #0x40
+       4: f9001bfe     	str	x30, [sp, #0x30]
+       8: f9000fe0     	str	x0, [sp, #0x18]
+       c: f9400008     	ldr	x8, [x0]
+      10: f9400409     	ldr	x9, [x0, #0x8]
+      14: eb090108     	subs	x8, x8, x9
+      18: 540000a3     	b.lo	0x2c <_RNvXs3_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtB5_17RangeIteratorImpl9spec_nextCs1v5uUUJBVIx_7compile+0x2c>
+      1c: 14000001     	b	0x20 <_RNvXs3_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtB5_17RangeIteratorImpl9spec_nextCs1v5uUUJBVIx_7compile+0x20>
+      20: aa1f03e8     	mov	x8, xzr
+      24: f90013e8     	str	x8, [sp, #0x20]
+      28: 1400000f     	b	0x64 <_RNvXs3_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtB5_17RangeIteratorImpl9spec_nextCs1v5uUUJBVIx_7compile+0x64>
+      2c: f9400fe8     	ldr	x8, [sp, #0x18]
+      30: f9400100     	ldr	x0, [x8]
+      34: f90007e0     	str	x0, [sp, #0x8]
+      38: 52800028     	mov	w8, #0x1                // =1
+      3c: 2a0803e1     	mov	w1, w8
+      40: f9000be1     	str	x1, [sp, #0x10]
+      44: 94000000     	bl	0x44 <_RNvXs3_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtB5_17RangeIteratorImpl9spec_nextCs1v5uUUJBVIx_7compile+0x44>
+		0000000000000044:  R_AARCH64_CALL26	.text._RNvXsL_NtNtCs277mFzCSb9Q_4core4iter5rangejNtB5_4Step17forward_uncheckedCs1v5uUUJBVIx_7compile
+      48: f9400fea     	ldr	x10, [sp, #0x18]
+      4c: f94007e9     	ldr	x9, [sp, #0x8]
+      50: f9400be8     	ldr	x8, [sp, #0x10]
+      54: f9000140     	str	x0, [x10]
+      58: f90017e9     	str	x9, [sp, #0x28]
+      5c: f90013e8     	str	x8, [sp, #0x20]
+      60: 14000001     	b	0x64 <_RNvXs3_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtB5_17RangeIteratorImpl9spec_nextCs1v5uUUJBVIx_7compile+0x64>
+      64: f94013e0     	ldr	x0, [sp, #0x20]
+      68: f94017e1     	ldr	x1, [sp, #0x28]
+      6c: f9401bfe     	ldr	x30, [sp, #0x30]
+      70: 910103ff     	add	sp, sp, #0x40
+      74: d65f03c0     	ret
+
+Disassembly of section .text._RNvXs3_NtNtCs277mFzCSb9Q_4core5array4iterINtB5_8IntoIteryKj3_ENtNtNtNtB9_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXs3_NtNtCs277mFzCSb9Q_4core5array4iterINtB5_8IntoIteryKj3_ENtNtNtNtB9_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile>:
+       0: f81f0ffe     	str	x30, [sp, #-0x10]!
+       4: 52800068     	mov	w8, #0x3                // =3
+       8: 2a0803e1     	mov	w1, w8
+       c: 94000000     	bl	0xc <_RNvXs3_NtNtCs277mFzCSb9Q_4core5array4iterINtB5_8IntoIteryKj3_ENtNtNtNtB9_4iter6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0xc>
+		000000000000000c:  R_AARCH64_CALL26	_RNvMs8_NtNtNtCs277mFzCSb9Q_4core5array4iter10iter_innerINtB5_15PolymorphicIterSINtNtNtBb_3mem12maybe_uninit11MaybeUninityEE4nextCs1v5uUUJBVIx_7compile
+      10: f84107fe     	ldr	x30, [sp], #0x10
+      14: d65f03c0     	ret
+
+Disassembly of section .text._RNvXs4_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtNtNtB7_6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXs4_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtNtNtB7_6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile>:
+       0: f81f0ffe     	str	x30, [sp, #-0x10]!
+       4: 94000000     	bl	0x4 <_RNvXs4_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtNtNtB7_6traits8iterator8Iterator4nextCs1v5uUUJBVIx_7compile+0x4>
+		0000000000000004:  R_AARCH64_CALL26	_RNvXs3_NtNtCs277mFzCSb9Q_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtB5_17RangeIteratorImpl9spec_nextCs1v5uUUJBVIx_7compile
+       8: f84107fe     	ldr	x30, [sp], #0x10
+       c: d65f03c0     	ret
+
+Disassembly of section .text._RNvXs5_NtNtCs277mFzCSb9Q_4core5array4iterINtB5_8IntoIteryKj3_ENtNtNtB9_3ops4drop4Drop4dropCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXs5_NtNtCs277mFzCSb9Q_4core5array4iterINtB5_8IntoIteryKj3_ENtNtNtB9_3ops4drop4Drop4dropCs1v5uUUJBVIx_7compile>:
+       0: 14000001     	b	0x4 <_RNvXs5_NtNtCs277mFzCSb9Q_4core5array4iterINtB5_8IntoIteryKj3_ENtNtNtB9_3ops4drop4Drop4dropCs1v5uUUJBVIx_7compile+0x4>
+       4: d65f03c0     	ret
+
+Disassembly of section .text._RNvXsL_NtNtCs277mFzCSb9Q_4core4iter5rangejNtB5_4Step17forward_uncheckedCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXsL_NtNtCs277mFzCSb9Q_4core4iter5rangejNtB5_4Step17forward_uncheckedCs1v5uUUJBVIx_7compile>:
+       0: d10083ff     	sub	sp, sp, #0x20
+       4: f9000bfe     	str	x30, [sp, #0x10]
+       8: f90003e1     	str	x1, [sp]
+       c: f90007e0     	str	x0, [sp, #0x8]
+      10: 14000001     	b	0x14 <_RNvXsL_NtNtCs277mFzCSb9Q_4core4iter5rangejNtB5_4Step17forward_uncheckedCs1v5uUUJBVIx_7compile+0x14>
+      14: f94003e1     	ldr	x1, [sp]
+      18: f94007e0     	ldr	x0, [sp, #0x8]
+      1c: 90000002     	adrp	x2, 0x0 <_RNvXsL_NtNtCs277mFzCSb9Q_4core4iter5rangejNtB5_4Step17forward_uncheckedCs1v5uUUJBVIx_7compile>
+		000000000000001c:  R_AARCH64_ADR_PREL_PG_HI21	.rodata..Lanon.7fbef38ec11325167664795030d762e0.23
+      20: 91000042     	add	x2, x2, #0x0
+		0000000000000020:  R_AARCH64_ADD_ABS_LO12_NC	.rodata..Lanon.7fbef38ec11325167664795030d762e0.23
+      24: 94000000     	bl	0x24 <_RNvXsL_NtNtCs277mFzCSb9Q_4core4iter5rangejNtB5_4Step17forward_uncheckedCs1v5uUUJBVIx_7compile+0x24>
+		0000000000000024:  R_AARCH64_CALL26	.text._RNvNvMs9_NtCs277mFzCSb9Q_4core3numj13unchecked_add18precondition_checkCs1v5uUUJBVIx_7compile
+      28: 14000001     	b	0x2c <_RNvXsL_NtNtCs277mFzCSb9Q_4core4iter5rangejNtB5_4Step17forward_uncheckedCs1v5uUUJBVIx_7compile+0x2c>
+      2c: f94007e8     	ldr	x8, [sp, #0x8]
+      30: f94003e9     	ldr	x9, [sp]
+      34: 8b090100     	add	x0, x8, x9
+      38: f9400bfe     	ldr	x30, [sp, #0x10]
+      3c: 910083ff     	add	sp, sp, #0x20
+      40: d65f03c0     	ret
+
+Disassembly of section .text._RNvXsd_NtCs277mFzCSb9Q_4core5arrayAhj8_INtNtNtB7_3ops5index5IndexINtNtBG_5range7RangeTojEE5indexCs1v5uUUJBVIx_7compile:
+
+0000000000000000 <_RNvXsd_NtCs277mFzCSb9Q_4core5arrayAhj8_INtNtNtB7_3ops5index5IndexINtNtBG_5range7RangeTojEE5indexCs1v5uUUJBVIx_7compile>:
+       0: d10103ff     	sub	sp, sp, #0x40
+       4: f9001bfe     	str	x30, [sp, #0x30]
+       8: f90003e2     	str	x2, [sp]
+       c: f90007e1     	str	x1, [sp, #0x8]
+      10: f9000be0     	str	x0, [sp, #0x10]
+      14: f90017e1     	str	x1, [sp, #0x28]
+      18: 52800028     	mov	w8, #0x1                // =1
+      1c: f90013e8     	str	x8, [sp, #0x20]
+      20: f94017e0     	ldr	x0, [sp, #0x28]
+      24: f9000fe0     	str	x0, [sp, #0x18]
+      28: f1002428     	subs	x8, x1, #0x9
+      2c: 54000103     	b.lo	0x4c <_RNvXsd_NtCs277mFzCSb9Q_4core5arrayAhj8_INtNtNtB7_3ops5index5IndexINtNtBG_5range7RangeTojEE5indexCs1v5uUUJBVIx_7compile+0x4c>
+      30: 14000001     	b	0x34 <_RNvXsd_NtCs277mFzCSb9Q_4core5arrayAhj8_INtNtNtB7_3ops5index5IndexINtNtBG_5range7RangeTojEE5indexCs1v5uUUJBVIx_7compile+0x34>
+      34: f94003e3     	ldr	x3, [sp]
+      38: f94007e1     	ldr	x1, [sp, #0x8]
+      3c: 52800108     	mov	w8, #0x8                // =8
+      40: 2a0803e2     	mov	w2, w8
+      44: aa1f03e0     	mov	x0, xzr
+      48: 94000000     	bl	0x48 <_RNvXsd_NtCs277mFzCSb9Q_4core5arrayAhj8_INtNtNtB7_3ops5index5IndexINtNtBG_5range7RangeTojEE5indexCs1v5uUUJBVIx_7compile+0x48>
+		0000000000000048:  R_AARCH64_CALL26	_RNvNtNtCs277mFzCSb9Q_4core5slice5index16slice_index_fail
+      4c: f9400fe1     	ldr	x1, [sp, #0x18]
+      50: f9400be0     	ldr	x0, [sp, #0x10]
+      54: f9401bfe     	ldr	x30, [sp, #0x30]
+      58: 910103ff     	add	sp, sp, #0x40
+      5c: d65f03c0     	ret
+
+Disassembly of section .text._RNvYNvNtCs1v5uUUJBVIx_7compile7entropy3hvcINtNtNtCs277mFzCSb9Q_4core3ops8function5FnMutTyyEE8call_mutB6_:
+
+0000000000000000 <_RNvYNvNtCs1v5uUUJBVIx_7compile7entropy3hvcINtNtNtCs277mFzCSb9Q_4core3ops8function5FnMutTyyEE8call_mutB6_>:
+       0: d10083ff     	sub	sp, sp, #0x20
+       4: f9000bfe     	str	x30, [sp, #0x10]
+       8: f90003e1     	str	x1, [sp]
+       c: f90007e2     	str	x2, [sp, #0x8]
+      10: f94003e0     	ldr	x0, [sp]
+      14: f94007e1     	ldr	x1, [sp, #0x8]
+      18: 94000000     	bl	0x18 <_RNvYNvNtCs1v5uUUJBVIx_7compile7entropy3hvcINtNtNtCs277mFzCSb9Q_4core3ops8function5FnMutTyyEE8call_mutB6_+0x18>
+		0000000000000018:  R_AARCH64_CALL26	.text._RNvNtCs1v5uUUJBVIx_7compile7entropy3hvc
+      1c: f9400bfe     	ldr	x30, [sp, #0x10]
+      20: 910083ff     	add	sp, sp, #0x20
+      24: d65f03c0     	ret

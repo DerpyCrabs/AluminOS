@@ -163,6 +163,8 @@ fn exact_capacity_and_consuming_verification() {
         InspectionReport {
             table_pages: 4,
             leaf_pages: 1,
+            block_leaves: 0,
+            canonical_leaf_runs: 0,
             root_pages: 1
         }
     );
@@ -313,6 +315,8 @@ fn empty_manifest_has_only_roots_and_dirty_store_is_cleared() {
     assert_eq!(
         v.report(),
         InspectionReport {
+            block_leaves: 0,
+            canonical_leaf_runs: 0,
             root_pages: 2,
             table_pages: 2,
             leaf_pages: 0
@@ -520,4 +524,76 @@ fn required_pages_is_exact_and_never_writes() {
         .unwrap()
         .report();
     assert_eq!(needed, report.table_pages);
+}
+
+// Default span validation must retain checks on interior 4 KiB pages. Checking
+// only first/last pages would accept these deliberately inconsistent encoders.
+struct InteriorFault {
+    physical: bool,
+}
+impl TableEncoder for InteriorFault {
+    type Context = bool;
+    fn root_count(&self) -> usize {
+        1
+    }
+    fn root_context(&self, _: usize) -> bool {
+        true
+    }
+    fn locate(&self, va: VirtAddr) -> Result<Location, TableError> {
+        if !self.physical && va.get() == 4096 {
+            return Err(TableError::Geometry);
+        }
+        Synthetic { split: false }.locate(va)
+    }
+    fn virtual_address(&self, root: usize, offset: u64) -> Result<VirtAddr, TableError> {
+        Synthetic { split: false }.virtual_address(root, offset)
+    }
+    fn validate_physical(&self, pa: PhysAddr) -> Result<(), TableError> {
+        if self.physical && pa.get() == 0x401000 {
+            return Err(TableError::Geometry);
+        }
+        Synthetic { split: false }.validate_physical(pa)
+    }
+    fn invalid(&self) -> u64 {
+        Synthetic { split: false }.invalid()
+    }
+    fn encode_table(&self, level: usize, pa: PhysAddr) -> Result<u64, TableError> {
+        Synthetic { split: false }.encode_table(level, pa)
+    }
+    fn encode_leaf(&self, pa: PhysAddr, p: Permissions, k: MemoryKind) -> Result<u64, TableError> {
+        Synthetic { split: false }.encode_leaf(pa, p, k)
+    }
+    fn decode(&self, level: usize, raw: u64, c: bool) -> Result<Decoded<bool>, TableError> {
+        Synthetic { split: false }.decode(level, raw, c)
+    }
+}
+#[test]
+fn default_span_validation_checks_interior_geometry_and_physical_pages_before_writes() {
+    let mut m = Manifest::<16>::new();
+    m.insert(
+        Mapping::new(
+            VirtRange::new(VirtAddr::new(0), 3 * 4096).unwrap(),
+            PhysRange::new(PhysAddr::new(0x400000), 3 * 4096).unwrap(),
+            Permissions::ReadWrite,
+            MemoryKind::Normal,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for physical in [false, true] {
+        let store = Store::new(8);
+        let before = store.1.get();
+        let encoder = InteriorFault { physical };
+        assert!(encoder.locate(VirtAddr::new(0)).is_ok());
+        assert!(encoder.locate(VirtAddr::new(8192)).is_ok());
+        assert_eq!(
+            required_pages::<_, _, 8, 16>(&store, &encoder, &m),
+            Err(TableError::Geometry)
+        );
+        assert!(matches!(
+            build::<_, _, 8, 16>(store.clone(), encoder, m.clone()),
+            Err(TableError::Geometry)
+        ));
+        assert_eq!(store.1.get(), before);
+    }
 }

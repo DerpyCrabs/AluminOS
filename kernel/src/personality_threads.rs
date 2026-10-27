@@ -1,4 +1,4 @@
-//! Actual x86 foreign task construction. Parent owns activation and termination.
+//! Actual native foreign task construction. Parent owns activation and termination.
 //! No POSIX types or errno values enter this module.
 extern crate alloc;
 use alloc::boxed::Box;
@@ -11,7 +11,9 @@ use crate::{acpi_host::BootstrapHost, arch, frame_owner::Frames, personality_bac
 use aluminos_acpi::host::{Host, InterruptState};
 use arch::{memory::owned::{OwnedMapping, Layout}, personality_tls::{Owner, InitialThread, TcbLayoutV1, TlsMetadata}};
 
-const LIMIT:usize=64;
+// Child TLS/TCBs remain quarantined after off-stack reap. The ARM-only Google
+// profile allows160 suite loads plus finite headroom, not general reclamation.
+const LIMIT:usize=if cfg!(feature="test-browser-google") {256} else {64};
 pub struct Hooks {
     pub is_current_context:fn()->bool,
     pub entropy:fn(&mut [u8])->RuntimeResult<()>,
@@ -28,10 +30,23 @@ pub struct Hooks {
 struct Mask { host:&'static BootstrapHost, saved:Option<InterruptState> }
 impl Mask { fn new(host:&'static BootstrapHost)->Self { Self{host,saved:Some(host.disable_interrupts())} } }
 impl Drop for Mask { fn drop(&mut self) { if let Some(s)=self.saved.take(){self.host.restore_interrupts(s);} } }
+// Public Google has a separate finite metadata/stack budget. Keep the completed
+// Speedometer profile's4MiB floor/2MiB remaining admission unchanged.
+const GOOGLE_STACK_BYTES:usize=if cfg!(feature="test-browser-speedometer") {4*1024*1024} else {8*1024*1024};
+const GOOGLE_MAPPING_REMAINING:usize=if cfg!(feature="test-browser-speedometer") {2*1024*1024} else {4*1024*1024};
+pub(crate) fn admits_current_mapping_stack(bounds:Option<StackInfo>,sp:usize)->bool {
+    admits_stack(bounds,sp) && (!cfg!(feature="test-browser-google") || bounds.is_some_and(|stack|
+        stack.size>=GOOGLE_STACK_BYTES && sp.checked_sub(stack.base).is_some_and(|n|n>=GOOGLE_MAPPING_REMAINING)))
+}
+fn stack_bytes(requested:usize)->usize {
+    // The ABI reports actual size to libc. Stronger backend headroom does not
+    // weaken the native request floor or grant authority to caller-owned memory.
+    if cfg!(feature="test-browser-google") {requested.max(GOOGLE_STACK_BYTES)} else {requested}
+}
 fn admit_mapping(stack:fn()->Option<StackInfo>)->Result<()> {
     let bounds=stack();
     let sp = context::stack_pointer();
-    if admits_stack(bounds,sp){Ok(())}else{Err(Error::Denied)}
+    if admits_current_mapping_stack(bounds,sp){Ok(())}else{Err(Error::Denied)}
 }
 struct OwnedStack { mapping_stack:fn()->Option<StackInfo>, host:&'static BootstrapHost, mapping:Option<OwnedMapping>, fatal:fn()->! }
 impl OwnedStack { fn info(&self)->StackInfo { let m=self.mapping.as_ref().unwrap(); StackInfo{base:m.address() as usize,size:m.bytes() as usize} } }
@@ -92,6 +107,29 @@ impl Backend {
         Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,records:RefCell::new(core::array::from_fn(|_|None)),initial:RefCell::new(None)})
     }
     fn check(&self) {if !(self.hooks.is_current_context)(){(self.hooks.fatal)();}}
+    fn tcb_diagnostic(&self,stage:&str,success:bool,detail:core::fmt::Arguments<'_>) {
+        #[cfg(feature="test-browser-google")]
+        {
+            // Only copy counts under the registry borrow. Output never queries
+            // Host, execution context, scheduler state or retained TCB pointers.
+            let stats={self.records.try_borrow().ok().map(|records| {
+                let used=records.iter().flatten().count();
+                let handles=records.iter().flatten().filter(|r|r.handle.is_some()).count();
+                let prepared=records.iter().flatten().filter(|r|r.prepared.is_some()).count();
+                let quarantined=records.iter().flatten().filter(|r|r.handle.is_none() && r.prepared.is_none()).count();
+                (used,handles,prepared,quarantined)
+            })};
+            if let Some((used,handles,prepared,quarantined))=stats {
+                if !success || used.is_power_of_two() || used==65 {
+                    crate::browser_guest::native_failure(format_args!("thread-tcb stage={stage} success={success} records-used={used} quarantined={quarantined} live-handles={handles} prepared={prepared} limit={LIMIT} {detail}"));
+                }
+            } else {
+                crate::browser_guest::native_failure(format_args!("thread-tcb stage={stage} success={success} records-unavailable limit={LIMIT} {detail}"));
+            }
+        }
+        #[cfg(not(feature="test-browser-google"))]
+        let _=(stage,success,detail);
+    }
     /// # Safety
     /// id is an authentic task of this scheduler, using exactly this retained
     /// stack and TLS; parent retains both through component quiescence. Call
@@ -115,10 +153,20 @@ impl Backend {
         result
     }
     fn stack(&self,bytes:usize)->Result<OwnedStack> {
-        admit_mapping(self.hooks.mapping_stack)?;
-        if bytes/4096 > arch::memory::owned::MAX_PAGES as usize {return Err(Error::Unsupported);}
-        let pages=self.frames.allocate((bytes/4096) as u64,1).map_err(|_|Error::Exhausted)?;
-        let mapping=mapping_result(self.host.map_owned(pages,Layout::Guarded),self.hooks.fatal);
+        let bytes=stack_bytes(bytes);
+        admit_mapping(self.hooks.mapping_stack).map_err(|error|{
+            self.tcb_diagnostic("stack-admission",false,format_args!("bytes={bytes} error={error:?}"));error
+        })?;
+        if bytes/4096 > arch::memory::owned::MAX_PAGES as usize {
+            self.tcb_diagnostic("stack-size",false,format_args!("bytes={bytes} error=Unsupported"));
+            return Err(Error::Unsupported);
+        }
+        let pages=self.frames.allocate((bytes/4096) as u64,1).map_err(|error|{
+            self.tcb_diagnostic("stack-frames",false,format_args!("bytes={bytes} error={error:?}"));Error::Exhausted
+        })?;
+        let mapping=mapping_result(self.host.map_owned(pages,Layout::Guarded).inspect_err(|error|{
+            self.tcb_diagnostic("stack-map",false,format_args!("bytes={bytes} error={error:?}"));
+        }),self.hooks.fatal);
         Ok(OwnedStack{mapping_stack:self.hooks.mapping_stack,host:self.host,mapping:Some(mapping),fatal:self.hooks.fatal})
     }
     /// Nonblocking supervisor reap; never runs destructors itself. try_join only
@@ -168,18 +216,40 @@ unsafe impl NativeServices for Backend {
     fn is_current_context(&self)->bool {(self.hooks.is_current_context)()}
     fn fatal(&self)->! {(self.hooks.fatal)()}
     fn allocate_tcb(&self)->Result<usize> {
-        self.check();admit_mapping(self.hooks.mapping_stack)?;
+        self.check();admit_mapping(self.hooks.mapping_stack).map_err(|error|{
+            self.tcb_diagnostic("admission",false,format_args!("error={error:?}"));error
+        })?;
         let _mask=Mask::new(self.host);
-        let index={self.records.try_borrow().map_err(|_|Error::Busy)?.iter().position(|r|r.is_none()).ok_or(Error::Exhausted)?};
-        let prepared=self.scheduler.prepare_thread().map_err(|_|Error::Exhausted)?;
-        let id=prepared.id();let tid=i32::try_from(id.get()).map_err(|_|Error::Exhausted)?;
-        let stack=self.stack(1024*1024)?;let info=stack.info();
-        let mut entropy=[0;8];(self.hooks.entropy)(&mut entropy).map_err(|_|Error::Exhausted)?;
+        let available={self.records.try_borrow().map_err(|error|{
+            self.tcb_diagnostic("registry",false,format_args!("error={error:?}"));Error::Busy
+        })?.iter().position(|r|r.is_none())};
+        let index=available.ok_or_else(||{
+            self.tcb_diagnostic("record-capacity",false,format_args!("error=Exhausted"));Error::Exhausted
+        })?;
+        let prepared=self.scheduler.prepare_thread().map_err(|error|{
+            self.tcb_diagnostic("scheduler",false,format_args!("error={error:?}"));Error::Exhausted
+        })?;
+        let id=prepared.id();let tid=i32::try_from(id.get()).map_err(|error|{
+            self.tcb_diagnostic("tid",false,format_args!("error={error:?}"));Error::Exhausted
+        })?;
+        let stack=self.stack(1024*1024).map_err(|error|{
+            self.tcb_diagnostic("stack",false,format_args!("error={error:?}"));error
+        })?;let info=stack.info();
+        let mut entropy=[0;8];(self.hooks.entropy)(&mut entropy).map_err(|error|{
+            self.tcb_diagnostic("entropy",false,format_args!("error={error:?}"));Error::Exhausted
+        })?;
         let canary=usize::from_le_bytes(entropy);
-        let thread=InitialThread::new(tid,info.base,info.base+info.size,4096,canary).map_err(|_|Error::Invalid)?;
-        let tls=unsafe{Owner::construct(self.frames,self.image,self.initialized,self.descriptor,thread)}.map_err(|_|Error::Exhausted)?;
+        let thread=InitialThread::new(tid,info.base,info.base+info.size,4096,canary).map_err(|error|{
+            self.tcb_diagnostic("initial-thread",false,format_args!("error={error:?}"));Error::Invalid
+        })?;
+        let tls=unsafe{Owner::construct(self.frames,self.image,self.initialized,self.descriptor,thread)}.map_err(|error|{
+            self.tcb_diagnostic("tls",false,format_args!("error={error:?}"));Error::Exhausted
+        })?;
         let pointer=tls.tcb_pointer();
-        self.records.try_borrow_mut().unwrap_or_else(|_|(self.hooks.fatal)())[index]=Some(Record{id,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None});
+        self.records.try_borrow_mut().unwrap_or_else(|_|{
+            self.tcb_diagnostic("publication",false,format_args!("error=Busy"));(self.hooks.fatal)()
+        })[index]=Some(Record{id,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None});
+        self.tcb_diagnostic("new-tcb",true,format_args!("id={} tcb={pointer:#x}",id.get()));
         Ok(pointer)
     }
     fn prepare_stack(&self,tcb:usize,entry:usize,argument:usize,request:StackRequest)->Result<PreparedStack> {
@@ -189,7 +259,7 @@ unsafe impl NativeServices for Backend {
         if entry==0 || StackRequest::new(0,request.bytes,request.guard)? != request {return Err(Error::Invalid);}
         self.with_record(tcb,|r|{
         if r.prepared.is_none() || r.entry.is_some(){return Err(Error::Busy);}
-        if r.info.size!=request.bytes {
+        if r.info.size!=stack_bytes(request.bytes) {
             let stack=self.stack(request.bytes)?;let info=stack.info();
             let thread=InitialThread::new(r.id.get() as i32,info.base,info.base+info.size,4096,r.tls.canary()).map_err(|_|Error::Invalid)?;
             unsafe {r.tls.rebind_unstarted_stack(thread);}

@@ -1,0 +1,8 @@
+{
+  "iterations": 10,
+  "suites_per_iteration": 16,
+  "steps": 480,
+  "finite_sync_async_values": 960,
+  "reported_score": "30.49",
+  "original_json_preserved": true
+}

@@ -1,0 +1,5 @@
+subject=C = US, O = Google Trust Services LLC, CN = GTS Root R4
+issuer=C = US, O = Google Trust Services LLC, CN = GTS Root R4
+notBefore=Jun 22 00:00:00 2016 GMT
+notAfter=Jun 22 00:00:00 2036 GMT
+sha256 Fingerprint=34:9D:FA:40:58:C5:E2:63:12:3B:39:8A:E7:95:57:3C:4E:13:13:C8:3F:E6:8F:93:55:6C:D5:E8:03:1B:3C:7D

@@ -231,7 +231,9 @@ fn actual_peer_reset_is_failure() {
 #[test]
 fn release_invalidates_handle_and_reclaims_connecting_slots() {
     let (mut network, ..) = setup();
-    let ids: Vec<_> = (0..MAX_CONNECTIONS).map(|_| network.connect(endpoint(), 0).unwrap()).collect();
+    let ids: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| network.connect(endpoint(), 0).unwrap())
+        .collect();
     for id in ids {
         network.release(id).unwrap();
         assert_eq!(network.state(id), Err(Error::InvalidConnection));
@@ -241,4 +243,131 @@ fn release_invalidates_handle_and_reclaims_connecting_slots() {
         let id = network.connect(endpoint(), 0).unwrap();
         network.release(id).unwrap();
     }
+}
+
+// Synthetic Ethernet/ARP/UDP peer exercise: no host DNS or real guest claim.
+fn dns_server(sockets: &mut SocketSet<'static>) -> smoltcp::iface::SocketHandle {
+    use smoltcp::socket::udp;
+    let mut socket = udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]),
+    );
+    socket.bind(53).unwrap();
+    sockets.add(socket)
+}
+
+#[test]
+fn synthetic_dns_query_response_same_poll_owner_and_stale_result() {
+    use smoltcp::socket::udp;
+    let (mut network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
+    let server = dns_server(&mut sockets);
+    let query = network
+        .start_resolve_ipv4([10, 0, 2, 2], "www.google.com", 0)
+        .unwrap();
+    let tcp = network.connect(endpoint(), 0).unwrap();
+    assert_eq!(network.resolve_result(query, 0), Ok(None));
+    let mut answered = false;
+    for t in 0..100 {
+        network.poll(&mut wire, t).unwrap();
+        iface.poll(Instant::from_millis(t as i64), &mut peer, &mut sockets);
+        let socket = sockets.get_mut::<udp::Socket>(server);
+        if socket.can_recv() {
+            let (packet, metadata) = socket.recv().unwrap();
+            assert_eq!(&packet[12..], b"\x03www\x06google\x03com\0\0\x01\0\x01");
+            let mut response = packet.to_vec();
+            response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+            response
+                .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 142, 250, 74, 4]);
+            socket.send_slice(&response, metadata.endpoint).unwrap();
+            answered = true;
+        }
+    }
+    assert!(answered);
+    assert_eq!(network.state(tcp), Ok(State::Connected));
+    assert_eq!(
+        network.resolve_result(query, 100),
+        Ok(Some([142, 250, 74, 4]))
+    );
+    assert_eq!(network.resolve_result(query, 100), Err(Error::InvalidQuery));
+    assert_eq!(network.cancel_resolve(query), Err(Error::InvalidQuery));
+}
+
+#[test]
+fn dns_capacity_timeout_cancel_validation_and_monotonic_time() {
+    let (mut network, ..) = setup();
+    for name in [
+        "",
+        ".",
+        "a..b",
+        "-bad.test",
+        "bad-.test",
+        "http://google.com",
+        "你好.test",
+    ] {
+        assert_eq!(
+            network.start_resolve_ipv4([10, 0, 2, 3], name, 0),
+            Err(Error::InvalidName)
+        );
+    }
+    assert_eq!(
+        network.start_resolve_ipv4([127, 0, 0, 1], "google.com", 0),
+        Err(Error::InvalidEndpoint)
+    );
+    let first = network
+        .start_resolve_ipv4([10, 0, 2, 3], "google.com.", 0)
+        .unwrap();
+    for _ in 1..MAX_DNS_QUERIES {
+        network
+            .start_resolve_ipv4([10, 0, 2, 2], "google.com", 0)
+            .unwrap();
+    }
+    assert_eq!(
+        network.start_resolve_ipv4([10, 0, 2, 3], "google.com", 0),
+        Err(Error::Capacity)
+    );
+    network.cancel_resolve(first).unwrap();
+    let replacement = network
+        .start_resolve_ipv4([10, 0, 2, 3], "google.com", 0)
+        .unwrap();
+    assert_ne!(first, replacement);
+    assert_eq!(network.resolve_result(first, 0), Err(Error::InvalidQuery));
+    assert_eq!(
+        network.resolve_result(replacement, DNS_TIMEOUT_MS - 1),
+        Ok(None)
+    );
+    assert_eq!(
+        network.resolve_result(replacement, DNS_TIMEOUT_MS),
+        Err(Error::DnsTimeout)
+    );
+    assert_eq!(
+        network.resolve_result(replacement, DNS_TIMEOUT_MS),
+        Err(Error::InvalidQuery)
+    );
+    assert_eq!(
+        network.start_resolve_ipv4([10, 0, 2, 3], "google.com", 0),
+        Err(Error::InvalidTime)
+    );
+}
+
+#[test]
+fn synthetic_dns_nxdomain_is_failure_and_frees_slot() {
+    use smoltcp::socket::udp;
+    let (mut network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
+    let server = dns_server(&mut sockets);
+    let query = network
+        .start_resolve_ipv4([10, 0, 2, 2], "missing.example", 0)
+        .unwrap();
+    for t in 0..100 {
+        network.poll(&mut wire, t).unwrap();
+        iface.poll(Instant::from_millis(t as i64), &mut peer, &mut sockets);
+        let socket = sockets.get_mut::<udp::Socket>(server);
+        if socket.can_recv() {
+            let (packet, metadata) = socket.recv().unwrap();
+            let mut response = packet.to_vec();
+            response[2..12].copy_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
+            socket.send_slice(&response, metadata.endpoint).unwrap();
+        }
+    }
+    assert_eq!(network.resolve_result(query, 100), Err(Error::DnsFailed));
+    assert_eq!(network.cancel_resolve(query), Err(Error::InvalidQuery));
 }

@@ -1,0 +1,30 @@
+{
+  "build_only": true,
+  "guest_run": false,
+  "runner": "spark-3",
+  "checkout": "/home/crab/Projects/AluminOS-runs/run.JPpXGHUG",
+  "invocation": "run-1793092398445531780-2985372",
+  "extent_limit": 1024,
+  "default_extent_limit": 512,
+  "manifest_capacity": 1024,
+  "table_pages": 1024,
+  "ram_mib": 1024,
+  "bootstrap_affected_chain_bytes": 805376,
+  "bootstrap_stack_bytes": 1048576,
+  "browser_metadata_chain_bytes": 444624,
+  "admitted_thread_stack_bytes": 786432,
+  "browser_owner_stack_bytes": 4194304,
+  "source_pins": {
+    "kernel/src/frame_owner.rs": "b96522c6d5f79ad6ff0913993eefed35f5d5408fcb5be1a8139ef8bb63cfd833",
+    "kernel/src/boot_store.rs": "6ae53daecc5d7a1f27fa88b895ed5edc0241752e4d6d286480c2e2b1ab388e0f",
+    "kernel/src/boot_memory.rs": "6f0bd0f12c49a067cadfa0212a9108a8dce24769840f769d502c06f56ed6d275"
+  },
+  "previous_failure": {
+    "serial": "target/remote-evidence/spark-3/run.JP2PaAzL/logs/run-1793092195557902851-2946859/aarch64-browser-google-1793092218414340764-2946859/serial.log",
+    "sha256": "3285fd694b993d549ce4f476b5482be7527137573074cddfe787c31362c02ed8",
+    "requested_pages": 128,
+    "extent_count": 512,
+    "free_pages": 124655,
+    "largest_free_extent_pages": 106174
+  }
+}

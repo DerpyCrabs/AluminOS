@@ -8,7 +8,14 @@ use crate::boot_memory::Image;
 use aluminos_memory::{PAGE_SIZE, PhysAddr, PhysRange, frames::FrameError};
 
 const MAP_LIMIT: usize = 256;
-const EXTENT_LIMIT: usize = 512;
+// The ARM-only Google profile needs occupied leases plus separating free
+// fragments, not just MAP_CAPACITY entries. Reserve twice that bound plus512
+// entries for permanent/unpublished leases and initial usable islands. This is
+// a finite diagnostic allowance, not a guarantee for arbitrary fragmentation.
+// Other images retain512; ownership/coalescing/failure semantics are unchanged.
+const EXTENT_LIMIT: usize = if cfg!(feature = "test-browser-google") {
+    2 * crate::boot_memory::MAP_CAPACITY + 2 * MAP_LIMIT
+} else { 512 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -190,6 +197,8 @@ mod owned {
         hhdm: u64,
     }
     impl Frames {
+        /// Numeric extent count/free pages/largest free extent; no exposed lease.
+        pub fn availability(&self) -> (usize,u64,u64) {self.pool.availability()}
         pub fn allocate(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
             let lease = self.pool.allocate(pages, alignment_pages)?;
             let backing = backing(lease.range(), self.hhdm)?;

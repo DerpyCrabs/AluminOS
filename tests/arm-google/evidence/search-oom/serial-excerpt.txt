@@ -1,0 +1,54 @@
+AluminOS: browser-native owned-mapping-time count=64 total-ns=952433568 last-ns=13841168
+AluminOS: browser-native owned-mapping-time count=128 total-ns=1883299920 last-ns=14080672
+AluminOS: browser-native observation kind=0 ns=508459953083008 bytes=59 json={"title":"","url":"about:blank","readyState":"interactive"}
+AluminOS: browser-native owned-mapping-time count=192 total-ns=2920634384 last-ns=14860672
+AluminOS: browser-native observation kind=0 ns=508461960089248 bytes=56 json={"title":"","url":"about:blank","readyState":"complete"}
+AluminOS: browser-native observation kind=0 ns=508463987209264 bytes=67 json={"title":"","url":"https://www.google.com/","readyState":"loading"}
+AluminOS: browser-native owned-mapping-time count=256 total-ns=4020352288 last-ns=14748928
+AluminOS: browser-native owned-mapping-time count=320 total-ns=5031909024 last-ns=27692240
+AluminOS: browser-native owned-mapping-time count=384 total-ns=5999739920 last-ns=14886736
+AluminOS: browser-native owned-mapping-time count=448 total-ns=6967071280 last-ns=15135216
+AluminOS: browser-native owned-mapping-time count=512 total-ns=7953359504 last-ns=15635888
+AluminOS: browser-native owned-mapping-time count=576 total-ns=8968639216 last-ns=15974464
+AluminOS: browser-native owned-mapping-time count=640 total-ns=10010832176 last-ns=16433184
+AluminOS: browser-native owned-mapping-time count=704 total-ns=11119629984 last-ns=16740816
+AluminOS: browser-native owned-mapping-time count=768 total-ns=12191372832 last-ns=16861040
+AluminOS: browser-native owned-mapping-time count=832 total-ns=13285993456 last-ns=17341200
+AluminOS: browser-native owned-mapping-time count=896 total-ns=14511285280 last-ns=17761616
+AluminOS: browser-native owned-mapping-time count=960 total-ns=15676959456 last-ns=18667184
+AluminOS: browser-native owned-mapping-time count=1024 total-ns=16877039920 last-ns=18656352
+AluminOS: browser-native owned-mapping-time count=1088 total-ns=18142933872 last-ns=19721168
+AluminOS: browser-native owned-mapping-time count=1152 total-ns=19383658784 last-ns=19156896
+AluminOS: browser-native owned-mapping-time count=1216 total-ns=20635715456 last-ns=19349952
+AluminOS: browser-native owned-mapping-time count=1280 total-ns=22159747904 last-ns=19751856
+AluminOS: browser-native owned-mapping-time count=1344 total-ns=23432231504 last-ns=19934512
+AluminOS: browser-native owned-mapping-time count=1408 total-ns=24945977680 last-ns=20060544
+AluminOS: browser-native observation kind=0 ns=508498101089488 bytes=77 json={"title":"Google","url":"https://www.google.com/","readyState":"interactive"}
+AluminOS: browser-native owned-mapping-time count=1472 total-ns=26251619856 last-ns=20643680
+AluminOS: browser-native owned-mapping-time count=1536 total-ns=27589846608 last-ns=21349984
+AluminOS: browser-native observation kind=0 ns=508501226052624 bytes=74 json={"title":"Google","url":"https://www.google.com/","readyState":"complete"}
+AluminOS: browser-native owned-mapping-time count=1600 total-ns=29019930928 last-ns=21408544
+AluminOS: browser-native owned-mapping-time count=1664 total-ns=30406646432 last-ns=21786448
+AluminOS: browser-native owned-mapping-time count=1728 total-ns=31812086272 last-ns=22130880
+AluminOS: browser-native owned-mapping-time count=1792 total-ns=33239686256 last-ns=22381264
+AluminOS: browser-native observation kind=0 ns=508510896502944 bytes=74 json={"title":"Google","url":"https://www.google.com/","readyState":"complete"}
+AluminOS: browser-native owned-mapping-time count=1856 total-ns=34979431408 last-ns=64896208
+AluminOS: browser-native observation kind=0 ns=508513132719104 bytes=74 json={"title":"Google","url":"https://www.google.com/","readyState":"complete"}
+AluminOS: browser-native url navigate=https://www.google.com/search?q=aluminos accepted
+AluminOS: browser-native observation kind=0 ns=508515139372528 bytes=74 json={"title":"Google","url":"https://www.google.com/","readyState":"complete"}
+AluminOS: browser-native observation kind=0 ns=508517182752896 bytes=74 json={"title":"Google","url":"https://www.google.com/","readyState":"complete"}
+AluminOS: browser-native owned-mapping-time count=1920 total-ns=36897700992 last-ns=23061376
+AluminOS: browser-response id=28 headers=200 fields=28
+AluminOS: browser-response id=28 finish=0
+AluminOS: browser-native observation kind=0 ns=508519255311344 bytes=74 json={"title":"Google","url":"https://www.google.com/","readyState":"complete"}
+AluminOS: browser-native owned-mapping-time count=1984 total-ns=38385654480 last-ns=23384864
+AluminOS: browser-native owned-mapping-time count=2048 total-ns=39921715104 last-ns=23786336
+AluminOS: browser-native owned-mapping-time count=2112 total-ns=41481108096 last-ns=24129744
+AluminOS: browser-native observation kind=0 ns=508525503613872 bytes=74 json={"title":"Google","url":"https://www.google.com/","readyState":"complete"}
+AluminOS: browser-native owned-mapping-time count=2176 total-ns=43136957760 last-ns=24826288
+AluminOS: browser-native owned-mapping-time count=2240 total-ns=44733462352 last-ns=25167872
+AluminOS: browser-native owned-mapping-time count=2304 total-ns=46418254128 last-ns=25367600
+AluminOS: browser-native owned-mapping-time count=2368 total-ns=48062240752 last-ns=26084432
+AluminOS: browser-native owned-mapping-time count=2432 total-ns=49751998608 last-ns=26772288
+AluminOS: browser-native observation kind=0 ns=508535494760144 bytes=101 json={"title":"Google Search","url":"https://www.google.com/search?q=aluminos","readyState":"interactive"}
+AluminOS: browser-native frame-allocation pages=128 error=Allocation(OutOfMemory) availability=(1629, 2688, 126)

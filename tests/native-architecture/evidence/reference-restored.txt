@@ -1,0 +1,5 @@
+The original Linux reference VM was left running with its existing result.
+Its unchanged pinned-asset queued HTTPS fixture was restarted after native
+verification, preserving original logs and using a new directory:
+/home/crab/Projects/AluminOS-linux-comparison/runtime/after-native-architecture.x56eFXGB
+Spark3 PID3842325; loopback8443 listening. No Linux benchmark rerun.

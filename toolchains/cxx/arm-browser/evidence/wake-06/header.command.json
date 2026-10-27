@@ -1,0 +1,8 @@
+{
+  "argv": [
+    "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/llvm-readelf",
+    "-h",
+    "/home/crab/Projects/AluminOS-cxx-arm/refresh-06/CoreLoop.cpp.o"
+  ],
+  "cwd": "/home/crab/Projects/AluminOS-cxx-arm/refresh-06"
+}

@@ -1,0 +1,9 @@
+{
+  "kernel/memory/src/tables.rs": "fc1125deb06aef1bc22135fb16168dcc59107ec8b8ee9f0198a658074a5d6146",
+  "arch/aarch64/paging.rs": "dfbd7519e5642f0483450a6c9f2ce0a4dc08da70d5a0897e9539b843e4588e79",
+  "kernel/memory/tests/canonical_runs.rs": "c5adcee0d1f002781315eb65dcdd5073daff5809007e5987e1ace2c806bbe865",
+  "kernel/memory/tests/tables.rs": "03444b5ad7ee4cfaef03c65dbd4430e70516e1a67f20fe0ff338389342ee72d5",
+  "kernel/memory/tests/extensions.rs": "4f62dae9c36af237ba193897daab443b9dc4da00c5677d6bad2d09a961e02d07",
+  "kernel/memory/tests/removal.rs": "912066f4b2894f9932bfe242c71695899db54c19a1128816ec7c031966092ecf",
+  "kernel/memory/tests/static_blocks.rs": "f512586372ca6d4f3712e7d9ade213be8a61c4592edf21b08da781e6b32a71a8"
+}

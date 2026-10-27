@@ -1,0 +1,12 @@
+[
+  {
+    "name": "<aluminos_kernel::frame_owner::owned::FrameOwner>::acquire",
+    "old_frame": 98496,
+    "new_frame": 209088
+  },
+  {
+    "name": "kernel_main",
+    "old_frame": 1503408,
+    "new_frame": 1724592
+  }
+]

@@ -1,4 +1,4 @@
-//! Private mlibc ABI 7 x86-64 data. Checked by abi/target.c against the pinned
+//! Private mlibc ABI 7 data, selected for the target architecture. Checked by abi/target.c against the pinned
 //! generated target sysroot; never against the Spark host's libc.
 use crate::native::*;
 #[repr(C)]
@@ -7,32 +7,8 @@ pub struct Timespec {
     pub seconds: i64,
     pub nanos: i64,
 }
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Stat {
-    pub device: u64,
-    pub inode: u64,
-    pub links: u64,
-    pub mode: u32,
-    pub uid: u32,
-    pub gid: u32,
-    pub pad: u32,
-    pub special_device: u64,
-    pub size: i64,
-    pub block_size: i64,
-    pub blocks: i64,
-    pub accessed: Timespec,
-    pub modified: Timespec,
-    pub changed: Timespec,
-    pub unused: [i64; 3],
-}
-const _: () = {
-    assert!(core::mem::size_of::<Stat>() == 144);
-    assert!(core::mem::align_of::<Stat>() == 8);
-    assert!(core::mem::offset_of!(Stat, mode) == 24);
-    assert!(core::mem::offset_of!(Stat, accessed) == 72);
-    assert!(core::mem::offset_of!(Stat, unused) == 120);
-};
+include!(concat!(env!("OUT_DIR"), "/stat.rs"));
+pub use stat::{Stat, O_LARGEFILE, O_DIRECTORY, O_NOFOLLOW};
 /// Positive errors; caller's libc wrapper sets errno.
 pub fn errno(error: Error) -> i32 {
     match error {
@@ -59,8 +35,6 @@ pub fn errno(error: Error) -> i32 {
     }
 }
 pub const O_CLOEXEC: i32 = 0o2000000;
-// Pinned x86 mlibc flag; native offsets/cursors are already 64-bit.
-pub const O_LARGEFILE: i32 = 0o100000;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Open {
     pub native: OpenOptions,
@@ -68,7 +42,7 @@ pub struct Open {
     pub close_on_exec: bool,
 }
 pub fn open(flags: i32, mode: u32) -> Result<Open> {
-    const ALLOWED: i32 = 3 | 0o100 | 0o200 | 0o1000 | 0o2000 | 0o200000 | 0o400000 | O_CLOEXEC | O_LARGEFILE;
+    const ALLOWED: i32 = 3 | 0o100 | 0o200 | 0o1000 | 0o2000 | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_LARGEFILE;
     if flags & !ALLOWED != 0 {
         return Err(Error::Unsupported);
     }
@@ -94,8 +68,8 @@ pub fn open(flags: i32, mode: u32) -> Result<Open> {
             create,
             exclusive,
             truncate,
-            directory: flags & 0o200000 != 0,
-            follow_links: flags & 0o400000 == 0,
+            directory: flags & O_DIRECTORY != 0,
+            follow_links: flags & O_NOFOLLOW == 0,
             permissions: Permissions {
                 read: create && mode & 0o400 != 0,
                 write: create && mode & 0o200 != 0,

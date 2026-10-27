@@ -1,0 +1,72 @@
+[
+  {
+    "version": "baseline12",
+    "mode": "owner",
+    "expected_status": 1,
+    "actual_status": 1,
+    "output": "FAIL 32768 bounded chunk reuse maps=2\n"
+  },
+  {
+    "version": "baseline12",
+    "mode": "remote",
+    "expected_status": 1,
+    "actual_status": 1,
+    "output": "FAIL 32768 bounded chunk reuse maps=2\n"
+  },
+  {
+    "version": "baseline12",
+    "mode": "mixed3-4",
+    "expected_status": 1,
+    "actual_status": 1,
+    "output": "FAIL 32768 bounded chunk reuse maps=2\n"
+  },
+  {
+    "version": "baseline12",
+    "mode": "mixed4-3",
+    "expected_status": 1,
+    "actual_status": 1,
+    "output": "FAIL 32768 bounded chunk reuse maps=2\n"
+  },
+  {
+    "version": "baseline12",
+    "mode": "16384",
+    "expected_status": 0,
+    "actual_status": 0,
+    "output": "PASS 16384 capacity15 threshold8 maps=2\n"
+  },
+  {
+    "version": "corrected13",
+    "mode": "owner",
+    "expected_status": 0,
+    "actual_status": 0,
+    "output": "PASS 32768 owner=7 remote=0 maps=1\n"
+  },
+  {
+    "version": "corrected13",
+    "mode": "remote",
+    "expected_status": 0,
+    "actual_status": 0,
+    "output": "PASS 32768 owner=0 remote=7 maps=1\n"
+  },
+  {
+    "version": "corrected13",
+    "mode": "mixed3-4",
+    "expected_status": 0,
+    "actual_status": 0,
+    "output": "PASS 32768 owner=3 remote=4 maps=1\n"
+  },
+  {
+    "version": "corrected13",
+    "mode": "mixed4-3",
+    "expected_status": 0,
+    "actual_status": 0,
+    "output": "PASS 32768 owner=4 remote=3 maps=1\n"
+  },
+  {
+    "version": "corrected13",
+    "mode": "16384",
+    "expected_status": 0,
+    "actual_status": 0,
+    "output": "PASS 16384 capacity15 threshold8 maps=2\n"
+  }
+]

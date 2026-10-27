@@ -1,0 +1,8 @@
+{
+  "base": "/home/crab/Projects/AluminOS-cxx-arm/refresh-04/libc.a",
+  "base_sha256": "98d8983670e47bcf993dcb84831a16ce7053b063d2c7261406f4e961b77623c7",
+  "sha256": "ad39148ba64beb3bf3eb7718849edae786bfaea8f6155971618da21f1bafc0e6",
+  "changed_members": [
+    "options_internal_gcc_stack_protector.cpp.o"
+  ]
+}

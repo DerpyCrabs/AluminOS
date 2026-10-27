@@ -1,0 +1,7 @@
+{
+  "argv": [
+    "apt-config",
+    "dump"
+  ],
+  "cwd": "/home/aluminos/linux-comparison"
+}

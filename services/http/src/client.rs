@@ -4,13 +4,15 @@
 //! every call, and every drop (including returned events and rejected inputs).
 //! Deliver returned owned events later on the engine owner, outside service
 //! mutation. Call `shutdown` and deliver its events before dropping a live owner.
+use crate::{Header, Response};
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use aluminos_net::NetworkDevice;
-use aluminos_network::{Connection, Endpoint, Network, Received, State as TcpState};
+use aluminos_network::{Connection, DnsQuery, Endpoint, Network, Received, State as TcpState};
 use aluminos_tls::{Client, EncryptedInput, Plaintext, Runtime, State as TlsState, TimeSource};
-use crate::{Header, Response};
 
 pub const MAX_SESSIONS: usize = 4;
+/// Total accepted live and queued requests; transport slots remain MAX_SESSIONS.
+pub const MAX_QUEUED_REQUESTS: usize = 32;
 const CIPHERTEXT_LIMIT: usize = 262_144;
 
 /// Caller-authenticated mapping, never DNS guessed from an untrusted URL.
@@ -36,23 +38,59 @@ pub struct Limits {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(u64);
-impl RequestId { pub fn get(self) -> u64 { self.0 } }
+impl RequestId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
-    Capacity, Exhausted, InvalidRoute, InvalidLimits, InvalidTime, Timeout, Cancelled,
-    Http(crate::Error), Network(aluminos_network::Error), Tls(aluminos_tls::Error),
+    Capacity,
+    Exhausted,
+    InvalidRoute,
+    InvalidLimits,
+    InvalidTime,
+    Timeout,
+    Cancelled,
+    Http(crate::Error),
+    Network(aluminos_network::Error),
+    Tls(aluminos_tls::Error),
 }
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    Headers { id: RequestId, status: u16, headers: Vec<Header> },
-    Body { id: RequestId, bytes: Vec<u8> },
-    Finish { id: RequestId, result: Result<(), Error> },
+    /// Terminal TLS error after an exactly framed authenticated HTTP response.
+    /// Diagnostic only: the failed record contributes no bytes, TLS is Failed,
+    /// and the connection is released. This is never another completion.
+    TlsFailure { id: RequestId, error: aluminos_tls::Error },
+    Headers {
+        id: RequestId,
+        status: u16,
+        headers: Vec<Header>,
+    },
+    Body {
+        id: RequestId,
+        bytes: Vec<u8>,
+    },
+    Finish {
+        id: RequestId,
+        result: Result<(), Error>,
+    },
 }
-struct Ciphertext { chunks: VecDeque<Vec<u8>>, bytes: usize }
+struct Ciphertext {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
 impl Ciphertext {
-    fn new() -> Self { Self { chunks: VecDeque::new(), bytes: 0 } }
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            bytes: 0,
+        }
+    }
     fn append(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
-        if bytes.len() > CIPHERTEXT_LIMIT - self.bytes { return Err(Error::Capacity); }
+        if bytes.len() > CIPHERTEXT_LIMIT - self.bytes {
+            return Err(Error::Capacity);
+        }
         self.bytes += bytes.len();
         for chunk in bytes.chunks(aluminos_network::BUFFER_BYTES) {
             self.chunks.push_back(chunk.to_vec());
@@ -64,68 +102,389 @@ impl Ciphertext {
             let len = chunk.len();
             match network.write(connection, chunk) {
                 Ok(()) => self.bytes -= len,
-                Err(e) if e.error == aluminos_network::Error::WouldBlock => self.chunks.push_front(e.bytes),
+                Err(e) if e.error == aluminos_network::Error::WouldBlock => {
+                    self.chunks.push_front(e.bytes)
+                }
                 Err(e) => return Err(Error::Network(e.error)),
             }
         }
         Ok(())
     }
 }
+#[derive(Clone, Copy)]
+enum Transport {
+    Resolving { query: DnsQuery, port: u16 },
+    Connected(Connection),
+    // DNS terminal results consume the query before TCP creation can fail.
+    Unbound,
+}
 struct Session {
-    id: RequestId, connection: Connection, tls: Client, pending: Ciphertext,
-    request: Vec<u8>, sent: usize, response: Response, deadline: u64, polls: u32,
+    id: RequestId,
+    transport: Transport,
+    tls: Client,
+    pending: Ciphertext,
+    request: Vec<u8>,
+    sent: usize,
+    response: Response,
+    deadline: u64,
+    polls: u32,
 }
 /// IDs are scoped to this owner and never reused, including after shutdown.
 /// Owns the network so connections cannot be mixed between stacks. Drop destroys
 /// all storage; shutdown is required to obtain terminal events for live requests.
-pub struct Manager { network: Network, sessions: Vec<Session>, next: u64, now: u64 }
+enum QueuedTarget {
+    Fixed(Endpoint),
+    Dns { server_name: String, dns_server: [u8; 4], port: u16 },
+}
+struct Queued {
+    session: Session,
+    target: QueuedTarget,
+}
+pub struct Manager {
+    network: Network,
+    sessions: Vec<Session>,
+    queued: VecDeque<Queued>,
+    next: u64,
+    now: u64,
+}
 impl Manager {
     pub fn new(network: Network) -> Self {
-        Self { network, sessions: Vec::with_capacity(MAX_SESSIONS), next: 1, now: 0 }
+        Self {
+            network,
+            sessions: Vec::with_capacity(MAX_SESSIONS),
+            queued: VecDeque::new(),
+            next: 1,
+            now: 0,
+        }
     }
-    pub fn active(&self) -> usize { self.sessions.len() }
+    pub fn active(&self) -> usize {
+        self.sessions.len() + self.queued.len()
+    }
     /// Err rejects the request before acceptance (no ID or terminal event).
     /// Ok transfers ownership and guarantees one Finish through poll/cancel/shutdown.
     #[allow(clippy::too_many_arguments)]
-    pub fn start(&mut self, route: Route, request: Request, trusted_roots: Vec<Vec<u8>>,
-        time: &'static dyn TimeSource, runtime: &'static Runtime, limits: Limits, now_ms: u64,
+    pub fn start(
+        &mut self,
+        route: Route,
+        request: Request,
+        trusted_roots: Vec<Vec<u8>>,
+        time: &'static dyn TimeSource,
+        runtime: &'static Runtime,
+        limits: Limits,
+        now_ms: u64,
     ) -> Result<RequestId, Error> {
-        if self.sessions.len() == MAX_SESSIONS { return Err(Error::Capacity); }
-        if self.next == u64::MAX { return Err(Error::Exhausted); }
-        if now_ms < self.now { return Err(Error::InvalidTime); }
+        self.fixed_inner(route, request, trusted_roots, time, runtime, limits, now_ms, false)
+    }
+    /// Accept a caller-authenticated fixed Route into the same bounded FIFO as
+    /// queued DNS requests. No DNS query is made. TLS/request validation happens
+    /// before acceptance, and original deadlines/poll budgets include queue time.
+    /// At most four live transports and MAX_QUEUED_REQUESTS total owned requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_queued(&mut self, route: Route, request: Request,
+        trusted_roots: Vec<Vec<u8>>, time: &'static dyn TimeSource,
+        runtime: &'static Runtime, limits: Limits, now_ms: u64,
+    ) -> Result<RequestId, Error> {
+        self.fixed_inner(route, request, trusted_roots, time, runtime, limits, now_ms, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn fixed_inner(&mut self, route: Route, request: Request,
+        trusted_roots: Vec<Vec<u8>>, time: &'static dyn TimeSource,
+        runtime: &'static Runtime, limits: Limits, now_ms: u64, queue: bool,
+    ) -> Result<RequestId, Error> {
+        let deadline = self.acceptance_with_capacity(limits, now_ms,
+            if queue { MAX_QUEUED_REQUESTS } else { MAX_SESSIONS })?;
+        validate_route(&route)?;
+        let head = request.method == b"HEAD";
+        let bytes = crate::request(
+            &request.method,
+            &request.path,
+            &route.authority,
+            &request.headers,
+            &request.body,
+        )
+        .map_err(Error::Http)?;
+        let tls = Client::new(
+            aluminos_tls::Config {
+                trusted_roots,
+                server_name: route.server_name,
+                time,
+            },
+            runtime,
+        )
+        .map_err(Error::Tls)?;
+        if queue && (route.endpoint.port == 0 || route.endpoint.address[0] == 0
+            || route.endpoint.address[0] == 127 || route.endpoint.address[0] >= 224) {
+            return Err(Error::Network(aluminos_network::Error::InvalidEndpoint));
+        }
+        if queue && now_ms > i64::MAX as u64 / 2000 {
+            return Err(Error::Network(aluminos_network::Error::InvalidTime));
+        }
+        let wait = queue && (self.sessions.len() == MAX_SESSIONS || !self.queued.is_empty());
+        let transport = if wait { Transport::Unbound } else {
+            Transport::Connected(self.network.connect(route.endpoint, now_ms).map_err(Error::Network)?)
+        };
+        self.now = now_ms;
+        let id = RequestId(self.next);
+        self.next += 1;
+        let session = Session {
+            id,
+            transport,
+            tls,
+            pending: Ciphertext::new(),
+            request: bytes,
+            sent: 0,
+            response: Response::new(limits.max_body, head),
+            deadline,
+            polls: limits.max_polls,
+        };
+        if wait { self.queued.push_back(Queued { session, target: QueuedTarget::Fixed(route.endpoint) }); }
+        else { self.sessions.push(session); }
+        Ok(id)
+    }
+    /// Resolve an authorized DNS hostname asynchronously through the same Network
+    /// owner, then connect using that address. DNS never changes the TLS identity
+    /// or HTTP authority. Pending DNS counts toward MAX_SESSIONS and the same
+    /// start-relative deadline/poll budget; request and TLS setup reject before ID
+    /// acceptance. Caller authorizes the hostname, authority, port and DNS server.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_resolving(
+        &mut self,
+        server_name: String,
+        authority: Vec<u8>,
+        port: u16,
+        dns_server: [u8; 4],
+        request: Request,
+        trusted_roots: Vec<Vec<u8>>,
+        time: &'static dyn TimeSource,
+        runtime: &'static Runtime,
+        limits: Limits,
+        now_ms: u64,
+    ) -> Result<RequestId, Error> {
+        self.resolving_inner(
+            server_name,
+            authority,
+            port,
+            dns_server,
+            request,
+            trusted_roots,
+            time,
+            runtime,
+            limits,
+            now_ms,
+            false,
+        )
+    }
+    /// Accept an owned DNS request into a bounded FIFO when transport slots are
+    /// occupied. IDs, deadlines and poll budgets begin at acceptance, not promotion.
+    /// active() includes queued requests. Immediate start APIs retain their limits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_queued_resolving(
+        &mut self,
+        server_name: String,
+        authority: Vec<u8>,
+        port: u16,
+        dns_server: [u8; 4],
+        request: Request,
+        trusted_roots: Vec<Vec<u8>>,
+        time: &'static dyn TimeSource,
+        runtime: &'static Runtime,
+        limits: Limits,
+        now_ms: u64,
+    ) -> Result<RequestId, Error> {
+        self.resolving_inner(
+            server_name,
+            authority,
+            port,
+            dns_server,
+            request,
+            trusted_roots,
+            time,
+            runtime,
+            limits,
+            now_ms,
+            true,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn resolving_inner(
+        &mut self,
+        server_name: String,
+        authority: Vec<u8>,
+        port: u16,
+        dns_server: [u8; 4],
+        request: Request,
+        trusted_roots: Vec<Vec<u8>>,
+        time: &'static dyn TimeSource,
+        runtime: &'static Runtime,
+        limits: Limits,
+        now_ms: u64,
+        queue: bool,
+    ) -> Result<RequestId, Error> {
+        let deadline = self.acceptance_with_capacity(
+            limits,
+            now_ms,
+            if queue {
+                MAX_QUEUED_REQUESTS
+            } else {
+                MAX_SESSIONS
+            },
+        )?;
+        if port == 0 {
+            return Err(Error::InvalidRoute);
+        }
+        if now_ms > i64::MAX as u64 / 2000 {
+            return Err(Error::Network(aluminos_network::Error::InvalidTime));
+        }
+        // Reuse the established authority/name validation; no endpoint is used
+        // until DNS completes. start(Route,...) retains its reviewed port mapping.
+        let route = Route {
+            server_name,
+            authority,
+            endpoint: Endpoint {
+                address: dns_server,
+                port,
+            },
+        };
+        validate_route(&route)?;
+        let head = request.method == b"HEAD";
+        let bytes = crate::request(
+            &request.method,
+            &request.path,
+            &route.authority,
+            &request.headers,
+            &request.body,
+        )
+        .map_err(Error::Http)?;
+        let tls = Client::new(
+            aluminos_tls::Config {
+                trusted_roots,
+                server_name: route.server_name.clone(),
+                time,
+            },
+            runtime,
+        )
+        .map_err(Error::Tls)?;
+        // Validate DNS inputs even when no Network slot is available. Matches
+        // Network::start_resolve_ipv4 admission, without allocating a socket.
+        let host = route
+            .server_name
+            .strip_suffix('.')
+            .unwrap_or(&route.server_name);
+        if dns_server[0] == 0
+            || dns_server[0] == 127
+            || dns_server[0] >= 224
+            || dns_server == [255; 4]
+        {
+            return Err(Error::Network(aluminos_network::Error::InvalidEndpoint));
+        }
+        if host.is_empty()
+            || host.len() > 253
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label.as_bytes()[0].is_ascii_alphanumeric()
+                    && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(Error::Network(aluminos_network::Error::InvalidName));
+        }
+        let wait = queue && (self.sessions.len() == MAX_SESSIONS || !self.queued.is_empty());
+        let transport = if wait {
+            Transport::Unbound
+        } else {
+            let query = self
+                .network
+                .start_resolve_ipv4(dns_server, &route.server_name, now_ms)
+                .map_err(Error::Network)?;
+            Transport::Resolving { query, port }
+        };
+        self.now = now_ms;
+        let id = RequestId(self.next);
+        self.next += 1;
+        let session = Session {
+            id,
+            transport,
+            tls,
+            pending: Ciphertext::new(),
+            request: bytes,
+            sent: 0,
+            response: Response::new(limits.max_body, head),
+            deadline,
+            polls: limits.max_polls,
+        };
+        if wait {
+            self.queued.push_back(Queued {
+                session,
+                target: QueuedTarget::Dns { server_name: route.server_name, dns_server, port },
+            });
+        } else {
+            self.sessions.push(session);
+        }
+        Ok(id)
+    }
+    fn acceptance_with_capacity(
+        &self,
+        limits: Limits,
+        now_ms: u64,
+        capacity: usize,
+    ) -> Result<u64, Error> {
+        if self.active() >= capacity {
+            return Err(Error::Capacity);
+        }
+        if self.next == u64::MAX {
+            return Err(Error::Exhausted);
+        }
+        if now_ms < self.now {
+            return Err(Error::InvalidTime);
+        }
         if limits.timeout_ms == 0 || limits.max_polls == 0 || limits.max_body > crate::BODY_LIMIT {
             return Err(Error::InvalidLimits);
         }
-        let deadline = now_ms.checked_add(u64::from(limits.timeout_ms)).ok_or(Error::InvalidTime)?;
-        validate_route(&route)?;
-        let head = request.method == b"HEAD";
-        let bytes = crate::request(&request.method, &request.path, &route.authority, &request.headers, &request.body).map_err(Error::Http)?;
-        let tls = Client::new(aluminos_tls::Config { trusted_roots, server_name: route.server_name, time }, runtime).map_err(Error::Tls)?;
-        let connection = self.network.connect(route.endpoint, now_ms).map_err(Error::Network)?;
-        self.now = now_ms;
-        let id = RequestId(self.next); self.next += 1;
-        self.sessions.push(Session { id, connection, tls, pending: Ciphertext::new(), request: bytes,
-            sent: 0, response: Response::new(limits.max_body, head), deadline, polls: limits.max_polls });
-        Ok(id)
+        let deadline = now_ms
+            .checked_add(u64::from(limits.timeout_ms))
+            .ok_or(Error::InvalidTime)?;
+        Ok(deadline)
     }
     pub fn cancel(&mut self, id: RequestId) -> Option<Event> {
-        let index = self.sessions.iter().position(|s| s.id == id)?;
-        Some(self.finish(index, Err(Error::Cancelled)))
+        if let Some(index) = self.sessions.iter().position(|s| s.id == id) {
+            return Some(self.finish(index, Err(Error::Cancelled)));
+        }
+        let index = self.queued.iter().position(|q| q.session.id == id)?;
+        self.queued.remove(index);
+        Some(Event::Finish {
+            id,
+            result: Err(Error::Cancelled),
+        })
     }
     pub fn shutdown(&mut self) -> Vec<Event> {
         self.fail_all(Error::Cancelled)
     }
     fn fail_all(&mut self, error: Error) -> Vec<Event> {
         let mut events = Vec::new();
-        while !self.sessions.is_empty() { events.push(self.finish(0, Err(error.clone()))); }
+        while let Some(q) = self.queued.pop_front() {
+            events.push(Event::Finish {
+                id: q.session.id,
+                result: Err(error.clone()),
+            });
+        }
+        while !self.sessions.is_empty() {
+            events.push(self.finish(0, Err(error.clone())));
+        }
         events
     }
     fn finish(&mut self, index: usize, result: Result<(), Error>) -> Event {
         let session = self.sessions.remove(index);
         let id = session.id;
-        // Private ownership guarantees a live connection. Release also destroys
-        // TCP's retained queues. Frames already handed to a NIC cannot be recalled.
-        let released = self.network.release(session.connection);
+        // Drop the one privately owned DNS query or TCP connection, including
+        // retained buffers. Frames already handed to a NIC cannot be recalled.
+        let released = match session.transport {
+            Transport::Resolving { query, .. } => self.network.cancel_resolve(query),
+            Transport::Connected(connection) => self.network.release(connection),
+            Transport::Unbound => Ok(()),
+        };
         debug_assert!(released.is_ok());
         drop(session);
         Event::Finish { id, result }
@@ -134,22 +493,70 @@ impl Manager {
     /// and one application record per session. Returned events retain no borrows.
     /// Time is real caller monotonic milliseconds; max_polls bounds a stalled clock.
     pub fn poll(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Vec<Event> {
-        if now_ms < self.now { return self.fail_all(Error::InvalidTime); }
+        if now_ms < self.now {
+            return self.fail_all(Error::InvalidTime);
+        }
         self.now = now_ms;
-        if let Err(e) = self.network.poll(device, now_ms) { return self.fail_all(Error::Network(e)); }
+        if let Err(e) = self.network.poll(device, now_ms) {
+            return self.fail_all(Error::Network(e));
+        }
         let mut events = Vec::new();
+        // Waiting consumes exactly the same initial budget as an active session.
+        let mut i = 0;
+        while i < self.queued.len() {
+            let s = &mut self.queued[i].session;
+            if now_ms >= s.deadline || s.polls == 0 {
+                let q = self.queued.remove(i).unwrap();
+                events.push(Event::Finish {
+                    id: q.session.id,
+                    result: Err(Error::Timeout),
+                });
+            } else {
+                s.polls -= 1;
+                i += 1;
+            }
+        }
         let mut i = 0;
         while i < self.sessions.len() {
             let s = &mut self.sessions[i];
-            let result = if now_ms >= s.deadline || s.polls == 0 { Err(Error::Timeout) }
-                else { s.polls -= 1; s.step(&mut self.network) };
+            let result = if now_ms >= s.deadline || s.polls == 0 {
+                Err(Error::Timeout)
+            } else {
+                s.polls -= 1;
+                s.step(&mut self.network, now_ms)
+            };
             match result {
                 Err(e) => events.push(self.finish(i, Err(e))),
                 Ok(batch) => {
                     let done = self.sessions[i].response.complete();
                     events.extend(batch);
-                    if done { events.push(self.finish(i, Ok(()))); } else { i += 1; }
+                    if done {
+                        events.push(self.finish(i, Ok(())));
+                    } else {
+                        i += 1;
+                    }
                 }
+            }
+        }
+        while self.sessions.len() < MAX_SESSIONS {
+            let Some(mut q) = self.queued.pop_front() else {
+                break;
+            };
+            let promoted = match q.target {
+                QueuedTarget::Fixed(endpoint) => self.network.connect(endpoint, now_ms).map(Transport::Connected),
+                QueuedTarget::Dns { server_name, dns_server, port } => self.network
+                    .start_resolve_ipv4(dns_server, &server_name, now_ms)
+                    .map(|query| Transport::Resolving { query, port }),
+            };
+            match promoted {
+                Ok(transport) => {
+                    q.session.transport = transport;
+                    self.sessions.push(q.session);
+                }
+                Err(e) => events.push(Event::Finish {
+                    id: q.session.id,
+                    result: Err(Error::Network(e)),
+                }),
             }
         }
         events
@@ -158,21 +565,53 @@ impl Manager {
 fn validate_route(route: &Route) -> Result<(), Error> {
     let authority = core::str::from_utf8(&route.authority).map_err(|_| Error::InvalidRoute)?;
     let host = if let Some((host, port)) = authority.split_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().is_none_or(|p| p == 0)
+        {
             return Err(Error::InvalidRoute);
         }
         host
-    } else { authority };
-    if host.is_empty() || !host.eq_ignore_ascii_case(&route.server_name) { return Err(Error::InvalidRoute); }
+    } else {
+        authority
+    };
+    if host.is_empty() || !host.eq_ignore_ascii_case(&route.server_name) {
+        return Err(Error::InvalidRoute);
+    }
     Ok(())
 }
 impl Session {
-    fn step(&mut self, network: &mut Network) -> Result<Vec<Event>, Error> {
-        self.pending.send_one(network, self.connection)?;
-        let tcp = network.state(self.connection).map_err(Error::Network)?;
-        if matches!(tcp, TcpState::Closed | TcpState::Failed) { return Err(Error::Network(aluminos_network::Error::Closed)); }
-        if tcp == TcpState::Connecting || !self.pending.chunks.is_empty() { return Ok(Vec::new()); }
-        let bytes = match network.receive(self.connection).map_err(Error::Network)? {
+    fn step(&mut self, network: &mut Network, now_ms: u64) -> Result<Vec<Event>, Error> {
+        let connection = match self.transport {
+            Transport::Resolving { query, port } => {
+                let result = network.resolve_result(query, now_ms);
+                if matches!(result, Ok(None)) {
+                    return Ok(Vec::new());
+                }
+                // Every terminal DNS result consumes its query. Record that
+                // ownership transition before a failed result/connect can exit.
+                self.transport = Transport::Unbound;
+                let address = result
+                    .map_err(Error::Network)?
+                    .ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
+                let connection = network
+                    .connect(Endpoint { address, port }, now_ms)
+                    .map_err(Error::Network)?;
+                self.transport = Transport::Connected(connection);
+                return Ok(Vec::new());
+            }
+            Transport::Connected(connection) => connection,
+            Transport::Unbound => return Err(Error::Network(aluminos_network::Error::Closed)),
+        };
+        self.pending.send_one(network, connection)?;
+        let tcp = network.state(connection).map_err(Error::Network)?;
+        if matches!(tcp, TcpState::Closed | TcpState::Failed) {
+            return Err(Error::Network(aluminos_network::Error::Closed));
+        }
+        if tcp == TcpState::Connecting || !self.pending.chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bytes = match network.receive(connection).map_err(Error::Network)? {
             Received::Bytes(bytes) => bytes,
             Received::Pending => Vec::new(),
             Received::End => {
@@ -181,24 +620,58 @@ impl Session {
                 return Ok(Vec::new());
             }
         };
-        let progress = self.tls.advance(EncryptedInput(bytes)).map_err(Error::Tls)?;
+        let (progress, terminal_error) = match self.tls.advance_preserving(EncryptedInput(bytes)) {
+            Ok(progress) => (progress, None),
+            Err(failure) => (aluminos_tls::Progress {
+                encrypted: aluminos_tls::EncryptedOutput(Vec::new()),
+                plaintext: failure.plaintext, state: TlsState::Failed,
+            }, Some(failure.error)),
+        };
         self.pending.append(progress.encrypted.0)?;
-        if !progress.plaintext.0.is_empty() && self.sent == 0 { return Err(Error::Http(crate::Error::Invalid)); }
+        if !progress.plaintext.0.is_empty() && self.sent == 0 {
+            return Err(Error::Http(crate::Error::Invalid));
+        }
         let mut events = Vec::new();
-        for event in self.response.feed(&progress.plaintext.0).map_err(Error::Http)? {
+        for event in self
+            .response
+            .feed(&progress.plaintext.0)
+            .map_err(Error::Http)?
+        {
             match event {
-                crate::Event::Headers { status, headers } => events.push(Event::Headers { id: self.id, status, headers }),
+                crate::Event::Headers { status, headers } => events.push(Event::Headers {
+                    id: self.id,
+                    status,
+                    headers,
+                }),
                 crate::Event::Body(bytes) => events.push(Event::Body { id: self.id, bytes }),
                 crate::Event::Complete => (),
             }
         }
-        if self.response.complete() { return Ok(events); }
-        if matches!(progress.state, TlsState::PeerClosed | TlsState::Closed | TlsState::Failed) {
+        if self.response.complete() {
+            // Only authenticated prefix bytes can establish exact HTTP framing.
+            // Report the terminal TLS error separately before the sole Finish;
+            // the failed connection is released and never reused.
+            if let Some(error) = terminal_error {
+                events.push(Event::TlsFailure { id: self.id, error });
+            }
+            return Ok(events);
+        }
+        if let Some(error) = terminal_error { return Err(Error::Tls(error)); }
+        if matches!(
+            progress.state,
+            TlsState::PeerClosed | TlsState::Closed | TlsState::Failed
+        ) {
             return Err(Error::Http(crate::Error::Incomplete));
         }
         if progress.state == TlsState::Connected && self.sent < self.request.len() {
-            let end = self.request.len().min(self.sent + aluminos_tls::MAX_PLAINTEXT);
-            let encrypted = self.tls.write(Plaintext(self.request[self.sent..end].to_vec())).map_err(|e| Error::Tls(e.error))?;
+            let end = self
+                .request
+                .len()
+                .min(self.sent + aluminos_tls::MAX_PLAINTEXT);
+            let encrypted = self
+                .tls
+                .write(Plaintext(self.request[self.sent..end].to_vec()))
+                .map_err(|e| Error::Tls(e.error))?;
             self.pending.append(encrypted.0)?;
             self.sent = end;
         }

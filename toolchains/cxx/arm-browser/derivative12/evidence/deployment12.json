@@ -1,0 +1,14 @@
+{
+  "inputs": "/home/crab/Projects/AluminOS-cxx-arm-activation/inputs-12",
+  "changed_archives": [
+    "liblagom-gc.a",
+    "libc.a"
+  ],
+  "unchanged_archives": 74,
+  "artifacts": {
+    "libc.a": "b4162b224ca54a5e65793ef734334e7273aad21fff0fc350198933b4a460dbfc",
+    "liblagom-gc.a": "87d3e1b87b508cf02bc66ed5201e105152cd49cad4ce94ccfc497354acf7d7db",
+    "allocator-bridge.o": "0c1cbffabd15c66cae27c4ef47f62c69e5a758cf11cc687a272d99021b1c55e4"
+  },
+  "manifest_sha256": "3ae2e580bc2cbb7609c9852470e04e80931e291a23d6fbb10fd5a12b9dc9621c"
+}

@@ -1,4 +1,4 @@
-//! Host evidence for the x86 native keyboard/pointer guest. No text/IME claim.
+//! Host evidence for native keyboard/pointer guests. No text/IME claim.
 use crate::{display, display::DisplayEvidence, Arch, Lifecycle, Verdict};
 use serde_json::{json, Value};
 
@@ -40,7 +40,7 @@ pub fn ready(serial: &str) -> bool {
     serial.ends_with('\n') && progress(serial) == Ok(1)
 }
 pub fn classify_input(
-    arch: Arch,
+    _arch: Arch,
     code: Option<i32>,
     serial: &str,
     timed_out: bool,
@@ -48,8 +48,7 @@ pub fn classify_input(
     display: &DisplayEvidence,
     input: &InputEvidence,
 ) -> Result<Verdict, String> {
-    if arch != Arch::X86_64
-        || !serial.ends_with('\n')
+    if !serial.ends_with('\n')
         || progress(serial) != Ok(4)
         || !input.baseline_checked
         || input.commands_acknowledged != COMMAND_COUNT

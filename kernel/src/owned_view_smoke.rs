@@ -29,6 +29,25 @@ pub unsafe fn run(frames: &'static Frames, active: &mut Active, runtime: &mut Ru
     if view.address() != address { return Err("owned smoke virtual reuse"); }
     let pages = runtime.unmap_owned(active, view).map_err(|_| "owned smoke final unmap")?;
     drop(pages);
+    #[cfg(feature="test-browser-google")]
+    {
+        let pages=frames.allocate(3,1).map_err(|_|"aligned smoke allocation")?;
+        let view=runtime.map_owned(active,pages,Layout::aligned(256*1024)?).map_err(|_|"aligned smoke map")?;
+        let aligned=view.address();
+        if aligned%(256*1024)!=0 || view.bytes()!=3*4096{return Err("aligned smoke exact geometry");}
+        // SAFETY: exclusive live RW mapping, exact three-page bounds. This
+        // forces actual translated access at both ends before retiring the view.
+        unsafe {
+            (aligned as *mut u8).write_volatile(0x53);
+            ((aligned+12287) as *mut u8).write_volatile(0x97);
+            if (aligned as *const u8).read_volatile()!=0x53{return Err("aligned smoke access");}
+        }
+        let pages=runtime.unmap_owned(active,view).map_err(|_|"aligned smoke unmap")?;
+        if pages.as_bytes()[0]!=0x53 || pages.as_bytes()[12287]!=0x97{return Err("aligned smoke backing");}
+        let view=runtime.map_owned(active,pages,Layout::aligned(256*1024)?).map_err(|_|"aligned smoke reuse")?;
+        if view.address()!=aligned{return Err("aligned smoke exact reuse");}
+        drop(runtime.unmap_owned(active,view).map_err(|_|"aligned smoke final unmap")?);
+    }
     if active.roots() != roots { return Err("owned smoke roots"); }
     Ok(())
 }

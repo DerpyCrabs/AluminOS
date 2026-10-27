@@ -213,6 +213,12 @@ pub unsafe trait NativeServices {
     ) -> Result<Self::OwnedFile>;
     fn snapshot_directory(&self, directory: &Self::OwnedFile) -> Result<Self::Directory>;
     fn allocate_pages(&self, count: usize) -> Result<Self::Pages>;
+    /// Allocate pages with an explicit power-of-two base alignment in pages.
+    /// The returned lease has exactly count pages; alignment grants no extra range.
+    fn allocate_aligned_pages(&self, count: usize, alignment_pages: usize) -> Result<Self::Pages> {
+        if !alignment_pages.is_power_of_two() { return Err(Error::Invalid); }
+        if alignment_pages == 1 { self.allocate_pages(count) } else { Err(Error::Unsupported) }
+    }
     fn open(&self, path: &[u8], options: OpenOptions) -> Result<Self::OwnedFile>;
     fn read_at(&self, file: &Self::OwnedFile, offset: u64, output: &mut [u8]) -> Result<usize>;
     /// Append selection and writing must be atomic against all opens of the file.

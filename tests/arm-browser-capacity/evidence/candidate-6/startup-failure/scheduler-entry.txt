@@ -1,0 +1,100 @@
+
+/home/crab/Projects/AluminOS-runs/run.k3L81PIC/target/xtask/logs/run-1793098943226773187-4188575/build/aarch64/browser-speedometer/cargo/aarch64-unknown-none/release/aluminos-kernel:     file format elf64-littleaarch64
+
+
+Disassembly of section .text:
+
+ffffffff80027bac <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry>:
+ffffffff80027bac:	sub	sp, sp, #0x50
+ffffffff80027bb0:	stp	x30, x23, [sp, #32]
+ffffffff80027bb4:	stp	x22, x21, [sp, #48]
+ffffffff80027bb8:	stp	x20, x19, [sp, #64]
+ffffffff80027bbc:	ldp	x8, x1, [x0, #16]
+ffffffff80027bc0:	str	xzr, [x0, #16]
+ffffffff80027bc4:	cbz	x8, ffffffff80027cc8 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x11c>
+ffffffff80027bc8:	mov	x19, x0
+ffffffff80027bcc:	ldr	x0, [x0, #256]
+ffffffff80027bd0:	bl	ffffffff80055c28 <<aluminos_kernel::acpi_host::native::BootstrapHost as aluminos_acpi::host::Host>::restore_interrupts>
+ffffffff80027bd4:	adrp	x8, ffffffff86ee3000 <ALUMINOS_ARM_IRQ_DEPTH>
+ffffffff80027bd8:	add	x8, x8, #0x48
+ffffffff80027bdc:	ldarb	w8, [x8]
+ffffffff80027be0:	cbnz	w8, ffffffff80027ca0 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0xf4>
+ffffffff80027be4:	adrp	x8, ffffffff86ee3000 <ALUMINOS_ARM_IRQ_DEPTH>
+ffffffff80027be8:	add	x8, x8, #0x4c
+ffffffff80027bec:	ldarb	w8, [x8]
+ffffffff80027bf0:	cbnz	w8, ffffffff80027ca0 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0xf4>
+ffffffff80027bf4:	adrp	x8, ffffffff86ee3000 <ALUMINOS_ARM_IRQ_DEPTH>
+ffffffff80027bf8:	add	x8, x8, #0x40
+ffffffff80027bfc:	ldar	x8, [x8]
+ffffffff80027c00:	cbnz	x8, ffffffff80027ca0 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0xf4>
+ffffffff80027c04:	add	x20, x19, #0x100
+ffffffff80027c08:	ldr	x0, [x20]
+ffffffff80027c0c:	bl	ffffffff80055b20 <<aluminos_kernel::acpi_host::native::BootstrapHost as aluminos_acpi::host::Host>::disable_interrupts>
+ffffffff80027c10:	ldrb	w9, [x19, #272]
+ffffffff80027c14:	mov	w8, #0x1                   	// #1
+ffffffff80027c18:	stp	x0, x20, [sp, #16]
+ffffffff80027c1c:	str	x8, [sp, #8]
+ffffffff80027c20:	strb	w8, [x19, #272]
+ffffffff80027c24:	tbnz	w9, #0, ffffffff80027ce4 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x138>
+ffffffff80027c28:	ldr	x8, [x19]
+ffffffff80027c2c:	cbz	x8, ffffffff80027d00 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x154>
+ffffffff80027c30:	ldr	x8, [x19, #8]
+ffffffff80027c34:	ldr	x1, [x19, #240]
+ffffffff80027c38:	cmp	x8, x1
+ffffffff80027c3c:	b.cs	ffffffff80027cb4 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x108>  // b.hs, b.nlast
+ffffffff80027c40:	ldr	x9, [x19, #232]
+ffffffff80027c44:	ldr	x8, [x9, x8, lsl #3]
+ffffffff80027c48:	cbz	x8, ffffffff80027d0c <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x160>
+ffffffff80027c4c:	ldr	x8, [x8, #232]
+ffffffff80027c50:	mov	x22, x0
+ffffffff80027c54:	ldp	x23, x20, [x8]
+ffffffff80027c58:	ldr	x21, [x8, #16]
+ffffffff80027c5c:	cbz	x23, ffffffff80027c74 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0xc8>
+ffffffff80027c60:	ldr	x8, [x21, #24]
+ffffffff80027c64:	mov	x0, x20
+ffffffff80027c68:	blr	x8
+ffffffff80027c6c:	mov	x21, x0
+ffffffff80027c70:	mov	x20, x1
+ffffffff80027c74:	ldr	x0, [x19, #256]
+ffffffff80027c78:	strb	wzr, [x19, #272]
+ffffffff80027c7c:	mov	x1, x22
+ffffffff80027c80:	bl	ffffffff80055c28 <<aluminos_kernel::acpi_host::native::BootstrapHost as aluminos_acpi::host::Host>::restore_interrupts>
+ffffffff80027c84:	cbz	w23, ffffffff80027d1c <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x170>
+ffffffff80027c88:	adrp	x2, ffffffff82f41000 <ps_tableinit.f_center_34+0x4520>
+ffffffff80027c8c:	add	x2, x2, #0x9a8
+ffffffff80027c90:	mov	x0, x20
+ffffffff80027c94:	mov	x1, x19
+ffffffff80027c98:	blr	x21
+ffffffff80027c9c:	b	ffffffff80027d60 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x1b4>
+ffffffff80027ca0:	adrp	x0, ffffffff83595000 <aluminos_kernel::browser_guest::TLS_CLOCK+0x651e60>
+ffffffff80027ca4:	add	x0, x0, #0x20c
+ffffffff80027ca8:	mov	w1, #0x15                  	// #21
+ffffffff80027cac:	bl	ffffffff8003c93c <aluminos_kernel::component_runtime::fatal>
+ffffffff80027cb0:	b	ffffffff80027d60 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x1b4>
+ffffffff80027cb4:	adrp	x2, ffffffff82f3d000 <ps_tableinit.f_center_34+0x520>
+ffffffff80027cb8:	add	x2, x2, #0x8e8
+ffffffff80027cbc:	mov	x0, x8
+ffffffff80027cc0:	bl	ffffffff800b3cd8 <core::panicking::panic_bounds_check>
+ffffffff80027cc4:	b	ffffffff80027d60 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x1b4>
+ffffffff80027cc8:	adrp	x0, ffffffff82f41000 <ps_tableinit.f_center_34+0x4520>
+ffffffff80027ccc:	add	x0, x0, #0xa48
+ffffffff80027cd0:	adrp	x2, ffffffff82f41000 <ps_tableinit.f_center_34+0x4520>
+ffffffff80027cd4:	add	x2, x2, #0xa58
+ffffffff80027cd8:	mov	w1, #0xb                   	// #11
+ffffffff80027cdc:	bl	ffffffff800b5b40 <core::option::expect_failed>
+ffffffff80027ce0:	b	ffffffff80027d60 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x1b4>
+ffffffff80027ce4:	adrp	x0, ffffffff82f3b000 <reverse_direction(SkPathDirection)::gOpposite+0x38df0>
+ffffffff80027ce8:	add	x0, x0, #0xa70
+ffffffff80027cec:	adrp	x2, ffffffff82f3b000 <reverse_direction(SkPathDirection)::gOpposite+0x38df0>
+ffffffff80027cf0:	add	x2, x2, #0xa88
+ffffffff80027cf4:	mov	w1, #0x23                  	// #35
+ffffffff80027cf8:	bl	ffffffff800b23bc <core::panicking::panic_fmt>
+ffffffff80027cfc:	b	ffffffff80027d60 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x1b4>
+ffffffff80027d00:	adrp	x0, ffffffff82f3d000 <ps_tableinit.f_center_34+0x520>
+ffffffff80027d04:	add	x0, x0, #0x8d0
+ffffffff80027d08:	b	ffffffff80027d14 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x168>
+ffffffff80027d0c:	adrp	x0, ffffffff82f3d000 <ps_tableinit.f_center_34+0x520>
+ffffffff80027d10:	add	x0, x0, #0x900
+ffffffff80027d14:	bl	ffffffff800b4b38 <core::option::unwrap_failed>
+ffffffff80027d18:	b	ffffffff80027d60 <<aluminos_scheduler::Scheduler<aluminos_kernel::thread_runtime::ClockIrq>>::entry+0x1b4>
+ffffffff80027d1c:	ldr	x8, [x21, #32]

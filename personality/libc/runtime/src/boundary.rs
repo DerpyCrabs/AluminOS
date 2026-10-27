@@ -91,6 +91,15 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             Ok(())
         })())
     }
+    pub unsafe fn anon_allocate_aligned(&self, size: usize, alignment: usize, out: *mut *mut c_void) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let p = self.state(|s| s.memory.allocate_aligned(self.backend, size, alignment))?;
+            unsafe { out.write(p.as_ptr().cast()) };
+            Ok(())
+        })())
+    }
     pub unsafe fn anon_free(&self, p: *mut c_void, size: usize) -> i32 {
         self.check();
         code((|| {

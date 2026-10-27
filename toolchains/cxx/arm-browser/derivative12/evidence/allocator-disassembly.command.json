@@ -1,0 +1,9 @@
+{
+  "argv": [
+    "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/llvm-objdump",
+    "-dr",
+    "--demangle",
+    "/home/crab/Projects/AluminOS-cxx-arm/refresh-12/options_internal_generic_allocator.cpp.o"
+  ],
+  "cwd": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-libc"
+}

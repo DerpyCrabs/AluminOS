@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "patch",
+    "--batch",
+    "--fuzz=0",
+    "-p1",
+    "-i",
+    "/home/aluminos/linux-comparison/recipe/fontconfig-literal-family.patch"
+  ],
+  "cwd": "/home/aluminos/linux-comparison/sources/ladybird-197c851802f23cf956800d8dfe5083e18a424490"
+}

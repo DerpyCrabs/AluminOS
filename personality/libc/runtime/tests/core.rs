@@ -213,6 +213,6 @@ fn scheduling_forwarding_errors_and_real_ids() {
 #[test]
 fn fontconfig_largefile_read_is_native_64_bit_read() {
     let base = abi::open(abi::O_CLOEXEC, 0).unwrap();
-    assert_eq!(abi::open(0o100000 | abi::O_CLOEXEC, 0), Ok(base));
-    assert_eq!(abi::open(0o100000 | 0o40000, 0), Err(Error::Unsupported));
+    assert_eq!(abi::open(abi::O_LARGEFILE | abi::O_CLOEXEC, 0), Ok(base));
+    assert_eq!(abi::open(abi::O_LARGEFILE | 0x40000000, 0), Err(Error::Unsupported));
 }

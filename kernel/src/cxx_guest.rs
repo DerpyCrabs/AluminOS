@@ -45,7 +45,7 @@ pub fn capture(file: &[u8], image: crate::boot_memory::Image, sections: [u64; 5]
 
 struct Services {
     host: &'static BootstrapHost,
-    stamp: u64,
+    clock: board::network::Clock,
     psci: aluminos_acpi::Psci,
     console: UnsafeCell<board::Console>,
     console_busy: AtomicBool,
@@ -99,9 +99,8 @@ fn entropy(out: &mut [u8]) -> native::Result<()> {
 fn wall() -> native::Result<Timestamp> {
     if !context_ok() { return Err(native::Error::Denied); }
     let s = services().ok_or(native::Error::Denied)?;
-    let ns = board::network::elapsed_ns(s.host.now_ns()).ok_or(native::Error::TimedOut)?;
-    let seconds = s.stamp.checked_add(ns / 1_000_000_000).ok_or(native::Error::Overflow)?;
-    Ok(Timestamp { seconds: i64::try_from(seconds).map_err(|_| native::Error::Overflow)?, nanos: (ns % 1_000_000_000) as u32 })
+    let (seconds, nanos) = s.clock.read(s.host.now_ns()).ok_or(native::Error::TimedOut)?;
+    Ok(Timestamp { seconds: i64::try_from(seconds).map_err(|_| native::Error::Overflow)?, nanos })
 }
 struct Mask(&'static BootstrapHost, Option<InterruptState>);
 impl Mask { fn new(host: &'static BootstrapHost) -> Self { Self(host, Some(host.disable_interrupts())) } }
@@ -173,7 +172,7 @@ pub unsafe fn run(
     console: board::Console, psci: aluminos_acpi::Psci,
 ) -> ! {
     let setup = Mask::new(host);
-    let s = Box::leak(Box::new(Services { host, stamp: require(config.unix_seconds(0)), psci,
+    let s = Box::leak(Box::new(Services { host, clock: require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut)), psci,
         console: UnsafeCell::new(console), console_busy: AtomicBool::new(false) }));
     if SERVICES.compare_exchange(ptr::null_mut(), s, Ordering::Release, Ordering::Relaxed).is_err() { fatal(); }
     if !context_ok() || !crate::component_runtime::native_threads_allowed() { fatal(); }

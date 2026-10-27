@@ -32,4 +32,11 @@ pub fn exit(_passed: bool, psci: Psci) -> ! {
     unsafe { crate::arch::power_off(psci.use_hvc) }
 }
 
+#[cfg(not(feature="test-network"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
+#[cfg(all(feature="test-network", not(feature="test-browser-google")))]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
+#[cfg(feature="test-browser-google")]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
+#[cfg(feature="test-network")]
+pub mod network;

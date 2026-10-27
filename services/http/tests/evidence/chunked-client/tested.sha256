@@ -1,0 +1,5 @@
+da63c94b7a0242685a9e61b345c77cb33893ede437606654acf1cc61c677f002  services/http/src/lib.rs
+a676692db014c17499ded3a6fbecff6d37a3041de5786a343673f52fd3dacc04  services/http/src/client.rs
+052a524996807800a127d5e0f2085ba6feec34c2df9af481f7c8ad9cc728080b  services/http/tests/client.rs
+c81955db338e9eca9c474b9105e88dac22ae82b01a36e13637d61bd2daa095f4  services/http/tests/dns.rs.inc
+5dc0f00c5db9242315e1ed4c176efd15f1fddfdb34832b3c5bb0a30bf208f25a  services/http/Cargo.lock

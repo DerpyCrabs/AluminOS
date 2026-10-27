@@ -15,6 +15,8 @@ pub struct Inputs {
     pub network: Network,
     pub device: NativeNet,
     pub route: Route,
+    /// Boot-authorized Google HTTPS policy; fixture mapping remains separate.
+    pub google: bool,
     pub roots: Vec<Vec<u8>>,
     pub time: &'static dyn TimeSource,
     pub entropy: &'static EntropyRuntime,
@@ -30,6 +32,7 @@ pub(crate) struct State {
     manager: Manager,
     device: NativeNet,
     route: Route,
+    google: bool,
     roots: Vec<Vec<u8>>,
     time: &'static dyn TimeSource,
     entropy: &'static EntropyRuntime,
@@ -56,6 +59,7 @@ impl State {
             manager: Manager::new(i.network),
             device: i.device,
             route: i.route,
+            google: i.google,
             roots: i.roots,
             time: i.time,
             entropy: i.entropy,
@@ -67,7 +71,7 @@ impl State {
             view_id: i.view_id,
             output: i.output,
             preedit:None, font:Some(aluminos_font::Font::embedded().map_err(|_|())?),
-            chrome:crate::browser_chrome::Chrome::new("https://aluminos.test/browser"),chrome_dirty:false,handoff:None,
+            chrome:crate::browser_chrome::Chrome::new(crate::browser_guest::INITIAL_URL),chrome_dirty:false,handoff:None,
         };
         state.refresh_chrome()?;Ok(state)
     }
@@ -129,31 +133,44 @@ impl State {
         if self.stopped || self.mapping.admit(r.id).is_err() {
             return 7;
         }
-        let request = match unsafe { aluminos_browser_services::copy_request(r) } {
+        let (origin, request) = match unsafe { aluminos_browser_services::copy_request_with_origin(r) } {
             Ok(r) => r,
             Err(e) => return e as u32,
         };
-        let route = Route {
-            server_name: self.route.server_name.clone(),
-            authority: self.route.authority.clone(),
-            endpoint: self.route.endpoint,
+        // Only the exact fixture authority can use the authenticated port map.
+        // Public DNS answers supply an address, never TLS identity or authority.
+        let result = if origin.server_name == "aluminos.test" && origin.authority == b"aluminos.test" {
+            let route=Route {
+                server_name: self.route.server_name.clone(),
+                authority: self.route.authority.clone(), endpoint: self.route.endpoint,
+            };
+            if self.google {
+                self.manager.start_queued(route,request,self.roots.clone(),self.time,self.entropy,self.limits,now)
+            } else {
+                self.manager.start(route,request,self.roots.clone(),self.time,self.entropy,self.limits,now)
+            }
+        } else if self.google && origin.port == 443 && google_origin(&origin.server_name) {
+            crate::browser_guest::native_failure(format_args!("https request={} host={} path={}",
+                r.id, origin.server_name, core::str::from_utf8(&request.path).unwrap_or("<invalid>")));
+            self.manager.start_queued_resolving(origin.server_name, origin.authority, origin.port,
+                [10,0,2,3], request,
+                alloc::vec![include_bytes!("../../resources/tls/gts-root-r4.der").to_vec()],
+                self.time, self.entropy, self.limits, now)
+        } else {
+            crate::browser_guest::native_failure(format_args!("https denied host={} port={}",origin.server_name,origin.port));
+            return 7;
         };
-        match self.manager.start(
-            route,
-            request,
-            self.roots.clone(),
-            self.time,
-            self.entropy,
-            self.limits,
-            now,
-        ) {
+        match result {
             Ok(native) => {
                 self.mapping
                     .insert(r.id, native)
                     .unwrap_or_else(|_| owner.die());
                 0
             }
-            Err(e) => error(&e),
+            Err(e) => {
+                crate::browser_guest::native_failure(format_args!("https start error={e:?}"));
+                error(&e)
+            },
         }
     }
     fn transfer(
@@ -164,6 +181,11 @@ impl State {
         let mut tasks = Vec::new();
         for event in events {
             let native = match &event {
+                Event::TlsFailure {id,error} => {
+                    let cpp=self.mapping.cpp(*id,false).unwrap_or_else(||owner.die());
+                    crate::browser_guest::native_failure(format_args!("https request={cpp} terminal-tls={error:?} authenticated-http-framing=complete"));
+                    continue;
+                }
                 Event::Headers { id, .. } | Event::Body { id, .. } | Event::Finish { id, .. } => {
                     *id
                 }
@@ -172,7 +194,11 @@ impl State {
                 .mapping
                 .cpp(native, matches!(event, Event::Finish { .. }))
                 .unwrap_or_else(|| owner.die());
+            if let Event::Finish {result:Err(ref e),..} = event {
+                crate::browser_guest::native_failure(format_args!("https request={cpp} error={e:?}"));
+            }
             let completion = match event {
+                Event::TlsFailure {..} => continue,
                 Event::Headers {
                     status, headers, ..
                 } => Completion::headers(cpp, u32::from(status), headers),
@@ -218,6 +244,13 @@ impl State {
         let events = self.manager.shutdown();
         self.transfer(owner, events)
     }
+    pub fn accepts_view(&self, view: u64) -> bool { !self.stopped && view == self.view_id }
+    pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image) -> Result<(), ()> {
+        if !self.accepts_view(view) { return Err(()); }
+        self.desktop.set_content(self.window, image).map_err(|_| ())?;
+        self.render();
+        Ok(())
+    }
     pub unsafe fn present(&mut self, f: &aluminos_browser_services::Frame) -> Result<(), ()> {
         if self.stopped || f.view_id != self.view_id {
             return Err(());
@@ -261,4 +294,11 @@ impl Delivery {
             drop(Box::from_raw(p.cast::<Self>()));
         }
     }
+}
+
+/// This experimental browser boot authorizes Google and its static assets only.
+/// DNS must match a whole label suffix; TLS still authenticates the exact host.
+fn google_origin(host: &str) -> bool {
+    ["google.com", "gstatic.com"].iter().any(|domain|
+        host == *domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.')))
 }

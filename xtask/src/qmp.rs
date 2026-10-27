@@ -27,10 +27,18 @@ struct Protocol {
     pending: Option<String>,
     shot_done: bool,
     input_ack: Option<String>,
+    google_capture_failed: bool,
 }
 impl Protocol {
     fn message(&mut self, value: Value) -> io::Result<Option<Value>> {
         if value.get("error").is_some() {
+            if self.pending.as_deref().is_some_and(|id|id.starts_with("browser-google-shot-") && value["id"].as_str()==Some(id)) {
+                // No framebuffer may exist early in firmware startup. Preserve
+                // the raw error and retry the diagnostic capture later.
+                self.pending = None;
+                self.google_capture_failed = true;
+                return Ok(None);
+            }
             return Err(io::Error::other(format!("QMP error: {value}")));
         }
         if let Some(event) = value.get("event").and_then(Value::as_str) {
@@ -60,6 +68,9 @@ impl Protocol {
             && self.pending.is_some()
             && value.get("return").is_some()
         {
+            if self.pending.as_deref() == Some("display-quit") && value.get("return") != Some(&json!({})) {
+                return Err(io::Error::other("malformed QMP quit acknowledgement"));
+            }
             let id = self.pending.take().unwrap();
             if id == "display-quit" {
                 self.evidence.quit_acknowledged = true;
@@ -115,14 +126,17 @@ impl Protocol {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 // QEMU may reset its socket after acknowledging our display quit.
-                // This ends transport only; run_inner still waits/reaps and the
-                // display classifier still checks exit, deadline and lifecycle.
+                // This ends transport only after the explicit host-quit lifecycle.
+                // A diagnostic scanout need not be visually accepted to close QMP;
+                // classifiers independently check scanout, exit and deadline.
                 Err(e)
                     if e.kind() == io::ErrorKind::ConnectionReset
                         && self.display
-                        && self.evidence.screenshot_checked
+                        && self.stage == 3
                         && self.evidence.quit_requested
                         && self.evidence.quit_acknowledged
+                        && !self.lifecycle.rejected_event
+                        && self.lifecycle.shutdowns == ["host-qmp-quit"]
                         && self.pending.is_none()
                         && self.buffer.is_empty() =>
                 {
@@ -152,7 +166,7 @@ pub fn run_qmp(
     timeout: Duration,
     log_path: &Path,
 ) -> io::Result<(Completion, Lifecycle)> {
-    run_inner(cmd, timeout, log_path, None, None, None, false)
+    run_inner(cmd, timeout, log_path, None, None, None, false, false, None)
         .map(|(completion, lifecycle, _, _, _)| (completion, lifecycle))
 }
 
@@ -171,14 +185,16 @@ pub fn run_display_qmp(
         None,
         None,
         false,
+        false,
+        None,
     )
     .map(|(completion, lifecycle, display, _, _)| (completion, lifecycle, display))
 }
 
-/// x86-only native input acceptance, sharing the display/lifecycle QMP pump.
+/// Native input acceptance, sharing the display/lifecycle QMP pump.
 /// Baseline and final must be distinct artifact paths.
 pub fn run_input_qmp(
-    arch: Arch,
+    _arch: Arch,
     cmd: &mut Command,
     timeout: Duration,
     log_path: &Path,
@@ -186,9 +202,9 @@ pub fn run_input_qmp(
     baseline: &Path,
     screenshot: &Path,
 ) -> io::Result<(Completion, Lifecycle, DisplayEvidence, InputEvidence)> {
-    if arch != Arch::X86_64 || baseline == screenshot {
+    if baseline == screenshot {
         return Err(io::Error::other(
-            "input requires x86 and distinct baseline/final paths",
+            "input requires distinct baseline/final paths",
         ));
     }
     run_inner(
@@ -199,6 +215,8 @@ pub fn run_input_qmp(
         Some(baseline),
         None,
         false,
+        false,
+        None,
     )
     .map(|(completion, lifecycle, display, input, _)| (completion, lifecycle, display, input))
 }
@@ -231,6 +249,8 @@ pub fn run_text_qmp(
         Some(baseline),
         Some(preedit),
         false,
+        false,
+        None,
     )
     .map(|(completion, lifecycle, display, _, text)| (completion, lifecycle, display, text))
 }
@@ -239,10 +259,25 @@ pub fn run_text_qmp(
 pub fn run_browser_qmp(arch:Arch, cmd:&mut Command, timeout:Duration,
     log_path:&Path, serial:&Path, baseline:&Path, preedit:&Path, screenshot:&Path)
     ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    if arch!=Arch::X86_64 || baseline==preedit || baseline==screenshot || preedit==screenshot {
-        return Err(io::Error::other("browser requires x86 and distinct capture paths"));
+    if baseline==preedit || baseline==screenshot || preedit==screenshot {
+        return Err(io::Error::other("browser requires distinct capture paths"));
     }
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),Some(baseline),Some(preedit),true)
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),Some(baseline),Some(preedit),true,arch==Arch::Aarch64, None)
+        .map(|(c,l,d,_,t)|(c,l,d,t))
+}
+/// External Google navigation diagnostic: periodic real scanout, never acceptance.
+pub fn run_browser_google_qmp(cmd:&mut Command, timeout:Duration,
+    log_path:&Path, serial:&Path, screenshot:&Path)
+    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false, Some(false))
+        .map(|(c,l,d,_,t)|(c,l,d,t))
+}
+/// Speedometer uses the same owned diagnostic capture/teardown, with strict
+/// native result retention before the final scanout and QMP quit. Never acceptance.
+pub fn run_browser_speedometer_qmp(cmd:&mut Command, timeout:Duration,
+    log_path:&Path, serial:&Path, screenshot:&Path)
+    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(true))
         .map(|(c,l,d,_,t)|(c,l,d,t))
 }
 fn check_browser(path:&Path, phase:&str, log_path:&Path, timeout:Duration)->io::Result<bool> {
@@ -301,6 +336,8 @@ fn run_inner(
     baseline: Option<&Path>,
     preedit: Option<&Path>,
     browser_mode: bool,
+    startup_only: bool,
+    google_diagnostic: Option<bool>,
 ) -> io::Result<(
     Completion,
     Lifecycle,
@@ -308,6 +345,9 @@ fn run_inner(
     InputEvidence,
     TextEvidence,
 )> {
+    let speedometer_diagnostic = google_diagnostic == Some(true);
+    let google_diagnostic = google_diagnostic.is_some();
+    let mut speedometer_result_captured = false;
     // Keep Unix socket paths below sockaddr_un's limit, regardless of checkout path.
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -331,6 +371,9 @@ fn run_inner(
     let mut log = fs::File::create(log_path)?;
     let mut child = cmd.spawn()?;
     let started = Instant::now();
+    let control = log_path.with_file_name("google-input.jsonl");
+    if google_diagnostic {fs::write(&control, "")?;}
+    let mut control_sent = 0usize;
     let mut stream = None;
     let mut protocol = Protocol {
         display: display_paths.is_some(),
@@ -341,7 +384,9 @@ fn run_inner(
     let mut browser_sequence=browser::Sequence::default();
     let mut input_sent = 0u8;
     let mut shots = 0u64;
-    let mut next_shot = Instant::now();
+    let mut next_shot = Instant::now() + if google_diagnostic {Duration::from_secs(5)} else {Duration::ZERO};
+    let mut google_stopping = false;
+    let mut google_acknowledged = false;
     let result = (|| {
         loop {
             if stream.is_none() {
@@ -399,7 +444,85 @@ fn run_inner(
                     && protocol.pending.is_none()
                     && !protocol.evidence.quit_requested
                 {
-                    if browser_mode {
+                    if google_diagnostic {
+                        // Capture independently of the fixture-specific ready parser.
+                        // No HTTP response or screenshot can grant acceptance here.
+                        let serial = fs::read_to_string(serial_path)?;
+                        let fatal = browser::google_fatal(&serial);
+                        if speedometer_diagnostic && !speedometer_result_captured {
+                            if let Some(result) = browser::capture_speedometer20_result(&serial).map_err(io::Error::other)? {
+                                fs::write(log_path.with_file_name("speedometer-result.json"), result.as_bytes())?;
+                                speedometer_result_captured = true;
+                            }
+                        }
+                        let stop_requested = fatal || speedometer_result_captured;
+                        if let Some(id) = protocol.input_ack.take() {
+                            if id.starts_with("browser-google-input-") {
+                                // Actual input ACK is retained in qmp.jsonl; never acceptance.
+                            } else {
+                                let index = id.strip_prefix("browser-google-shot-")
+                                    .and_then(|n| n.parse::<u64>().ok())
+                                    .ok_or_else(||io::Error::other("unexpected Google capture ACK"))?;
+                                let path = log_path.with_file_name(format!("browser-google-{index:03}.ppm"));
+                                fs::copy(&path,screenshot)?;
+                                google_acknowledged = true;
+                                next_shot = Instant::now() + Duration::from_secs(5);
+                            }
+                        }
+                        let failed = std::mem::take(&mut protocol.google_capture_failed);
+                        if failed { next_shot = Instant::now() + Duration::from_secs(5); }
+                        if google_stopping && (google_acknowledged || failed) {
+                            protocol.evidence.quit_requested = true;
+                            protocol.pending = Some("display-quit".into());
+                            Protocol::send(connection,&mut log,&json!({"execute":"quit","id":"display-quit"}))?;
+                        } else if stop_requested || Instant::now() >= next_shot {
+                            let path = log_path.with_file_name(format!("browser-google-{shots:03}.ppm"));
+                            let id = format!("browser-google-shot-{shots}");
+                            shots += 1;
+                            google_stopping = stop_requested;
+                            google_acknowledged = false;
+                            protocol.pending = Some(id.clone());
+                            Protocol::send(connection,&mut log,&json!({"execute":"screendump","arguments":{"filename":path},"id":id}))?;
+                        } else if !fatal {
+                            // Host experiment control: newline-committed QMP input event arrays.
+                            // Only physical input is admitted; commands cannot access guest state.
+                            let controls = fs::read_to_string(&control)?;
+                            if let Some(line) = controls.split_inclusive('\n').filter(|s|s.ends_with('\n')).nth(control_sent) {
+                                let events: Value = serde_json::from_str(line).map_err(io::Error::other)?;
+                                if !events.as_array().is_some_and(|a| !a.is_empty() && a.len() <= 64) {
+                                    return Err(io::Error::other("expected bounded QMP input event array"));
+                                }
+                                let id = format!("browser-google-input-{control_sent}");
+                                control_sent += 1;
+                                protocol.pending = Some(id.clone());
+                                Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","arguments":{"events":events},"id":id}))?;
+                            }
+                        }
+
+                    } else if browser_mode && startup_only {
+                        let serial = fs::read_to_string(serial_path)?;
+                        let ready = browser::ready(&serial).map_err(io::Error::other)?;
+                        if let Some(id) = protocol.input_ack.take() {
+                            if id != "browser-startup" { return Err(io::Error::other("unexpected startup capture ACK")); }
+                            let checked = check_browser(screenshot, "baseline", log_path, timeout.saturating_sub(started.elapsed()))?;
+                            protocol.evidence.screenshot_checked = checked;
+                            text_evidence.input.baseline_checked = checked;
+                            next_shot = Instant::now() + Duration::from_millis(250);
+                        }
+                        if ready && !protocol.lifecycle.rejected_event && protocol.lifecycle.shutdowns.is_empty()
+                            && started.elapsed() < timeout && Instant::now() >= next_shot {
+                            let command = if protocol.evidence.screenshot_checked {
+                                protocol.evidence.quit_requested = true;
+                                protocol.pending = Some("display-quit".into());
+                                json!({"execute":"quit", "id":"display-quit"})
+                            } else {
+                                match fs::remove_file(screenshot) { Ok(()) => (), Err(e) if e.kind()==io::ErrorKind::NotFound => (), Err(e) => return Err(e) }
+                                protocol.pending = Some("browser-startup".into());
+                                json!({"execute":"screendump", "arguments":{"filename":screenshot}, "id":"browser-startup"})
+                            };
+                            Protocol::send(connection, &mut log, &command)?;
+                        }
+                    } else if browser_mode {
                         let baseline=baseline.expect("browser baseline");
                         let preedit=preedit.expect("browser preedit");
                         let serial=fs::read_to_string(serial_path)?;
@@ -719,40 +842,41 @@ fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct ResetAfter(std::io::Cursor<Vec<u8>>);
+    impl Read for ResetAfter {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(bytes)? {
+                0 => Err(io::Error::from_raw_os_error(104)),
+                count => Ok(count),
+            }
+        }
+    }
+    impl Write for ResetAfter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
     #[test]
     fn reset_after_display_quit_ack_is_closed_transport_only() {
-        struct ResetAfter(std::io::Cursor<Vec<u8>>);
-        impl Read for ResetAfter {
-            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-                match self.0.read(bytes)? {
-                    0 => Err(io::Error::from_raw_os_error(104)),
-                    count => Ok(count),
-                }
-            }
-        }
-        impl Write for ResetAfter {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         let path =
             std::env::temp_dir().join(format!("display-quit-reset-{}.jsonl", std::process::id()));
         let mut log = fs::File::create(&path).unwrap();
-        for (ack, partial, display_case) in [
-            (true, false, true),
-            (false, false, true),
-            (true, true, true),
-            (true, false, false),
+        for (ack, partial, display_case, checked) in [
+            (true, false, true, true),
+            (true, false, true, false),
+            (false, false, true, false),
+            (true, true, true, false),
+            (true, false, false, false),
         ] {
             let mut p = Protocol {
                 stage: 3,
                 display: display_case,
                 pending: Some("display-quit".into()),
                 evidence: DisplayEvidence {
-                    screenshot_checked: true,
+                    screenshot_checked: checked,
                     quit_requested: true,
                     quit_acknowledged: false,
                 },
@@ -779,14 +903,10 @@ mod tests {
                     "exit drain also tolerates the closed transport"
                 );
                 let serial = "AluminOS: DISPLAY ready width=1024 height=768\nAluminOS: TEST PASS\n";
-                assert!(display::classify_display(
-                    Some(0),
-                    serial,
-                    false,
-                    &p.lifecycle,
-                    &p.evidence
-                )
-                .is_ok());
+                assert_eq!(display::classify_display(
+                    Some(0), serial, false, &p.lifecycle, &p.evidence
+                ).is_ok(), checked, "transport closure cannot grant visual PASS");
+                assert_eq!(p.evidence.screenshot_checked, checked);
                 assert!(display::classify_display(
                     Some(1),
                     serial,
@@ -805,6 +925,71 @@ mod tests {
                 .is_err());
             }
         }
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn reset_after_quit_requires_exact_transport_lifecycle() {
+        let path=std::env::temp_dir().join(format!("qmp-reset-guards-{}.jsonl",std::process::id()));
+        let mut log=fs::File::create(&path).unwrap();
+        for invalid in 0..9 {
+            let mut p=Protocol { stage:3, display:true,
+                evidence:DisplayEvidence {screenshot_checked:false,quit_requested:true,quit_acknowledged:true},
+                ..Protocol::default() };
+            p.lifecycle.shutdowns.push("host-qmp-quit".into());
+            match invalid {
+                0=>p.evidence.quit_requested=false,
+                1=>p.evidence.quit_acknowledged=false,
+                2=>p.pending=Some("other-command".into()),
+                3=>p.buffer.extend_from_slice(b"{partial"),
+                4=>p.lifecycle.shutdowns.clear(),
+                5=>p.lifecycle.shutdowns[0]="guest-shutdown".into(),
+                6=>p.lifecycle.rejected_event=true,
+                7=>p.lifecycle.shutdowns.push("host-qmp-quit".into()),
+                8=>p.stage=2,
+                _=>unreachable!(),
+            }
+            assert!(p.pump(&mut ResetAfter(std::io::Cursor::new(Vec::new())),&mut log).is_err(),"invalid prerequisite {invalid}");
+            assert!(!p.evidence.screenshot_checked);
+        }
+        for reply in [b"{bad-json}\n".as_slice(),b"{\"return\":null,\"id\":\"display-quit\"}\n",b"{\"return\":{},\"id\":\"wrong-quit\"}\n"] {
+            let mut p=Protocol{stage:3,display:true,pending:Some("display-quit".into()),..Protocol::default()};
+            p.evidence.quit_requested=true;
+            p.lifecycle.shutdowns.push("host-qmp-quit".into());
+            assert!(p.pump(&mut ResetAfter(std::io::Cursor::new(reply.to_vec())),&mut log).is_err());
+            assert!(!p.evidence.quit_acknowledged && !p.evidence.screenshot_checked);
+        }
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn reset_after_retained_speedometer_quit_tail_is_transport_only() {
+        // Exact genuine completed-run QMP tail; only the subsequent reset is
+        // synthetic. This neither reruns nor reclassifies the benchmark.
+        let raw=include_str!("../../tests/arm-speedometer/evidence/2.0-completed/qmp.jsonl");
+        let marker="{\"host-command\":{\"execute\":\"quit\",\"id\":\"display-quit\"}}\n";
+        let start=raw.rfind(marker).expect("retained explicit quit request");
+        let tail=&raw[start..];
+        let mut lines=tail.split_inclusive('\n');
+        let command:Value=serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(command["host-command"],json!({"execute":"quit","id":"display-quit"}));
+        let inbound=lines.collect::<String>();
+        assert_eq!(inbound.lines().count(),2,"exact SHUTDOWN then quit ACK tail");
+        let mut p=Protocol {stage:3,display:true,pending:Some("display-quit".into()),..Protocol::default()};
+        p.evidence.quit_requested=true;
+        let path=std::env::temp_dir().join(format!("qmp-speedometer-tail-{}.jsonl",std::process::id()));
+        let mut log=fs::File::create(&path).unwrap();
+        log.write_all(marker.as_bytes()).unwrap();
+        let mut stream=ResetAfter(std::io::Cursor::new(inbound.into_bytes()));
+        assert!(p.pump(&mut stream,&mut log).is_ok());
+        assert!(p.pump(&mut stream,&mut log).is_ok(),"subsequent exit drain tolerates reset");
+        assert!(p.evidence.quit_requested && p.evidence.quit_acknowledged);
+        assert!(p.pending.is_none() && p.buffer.is_empty());
+        assert_eq!(p.lifecycle.shutdowns,["host-qmp-quit"]);
+        assert!(!p.lifecycle.rejected_event && !p.evidence.screenshot_checked);
+        let serial="AluminOS: DISPLAY ready width=1024 height=768\nAluminOS: TEST PASS\n";
+        assert!(display::classify_display(Some(0),serial,false,&p.lifecycle,&p.evidence).is_err());
+        assert!(browser::classify_speedometer_diagnostic("").unwrap_err().starts_with("unverified:"));
+        drop(log);
+        assert_eq!(fs::read(&path).unwrap(),tail.as_bytes(),"retained tail bytes unchanged by replay");
         fs::remove_file(path).unwrap();
     }
     #[test]

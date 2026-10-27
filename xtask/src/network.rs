@@ -34,6 +34,16 @@ pub fn write_modules(directory: &Path, fat: &Path) -> io::Result<()> {
     fs::write(fat.join("https-root.der"), root)?;
     fs::write(fat.join("https-nonce"), nonce)
 }
+pub const SPEEDOMETER_ROOT: &str = "/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5/Speedometer2.0";
+pub const SPEEDOMETER_REVISION: &str = "67c14ad5dc159daa71b48d3a5a6d354edd87d7b2";
+pub const SPEEDOMETER_MANIFEST: &str = "72aaeb45e871aacc65a3cc062254be8f6c23a4cb5f8e201f86292d18b8415c2f";
+pub const SPEEDOMETER_URL: &str = "https://aluminos.test/speedometer/";
+pub fn speedometer_ready(value:&serde_json::Value,pid:u32)->bool {
+    value["pid"].as_u64()==Some(pid.into()) && value["root"]==SPEEDOMETER_ROOT
+        && value["revision"]==SPEEDOMETER_REVISION && value["manifest_sha256"]==SPEEDOMETER_MANIFEST
+        && value["files"]==563 && value["bind"]=="127.0.0.1:8443"
+        && value["max_clients"]==4 && value["timeout_seconds"]==10
+}
 pub struct Fixture { child: Child, directory: PathBuf }
 impl Fixture {
     pub fn start(directory: &Path) -> io::Result<Self> {
@@ -48,6 +58,47 @@ impl Fixture {
             if fixture.child.try_wait()?.is_some() { return Err(io::Error::other("HTTPS fixture exited before readiness; see server.stderr.log")); }
             if fs::read_to_string(&ready).ok().as_deref() == Some(&format!("{}\n", fixture.child.id())) { return Ok(fixture); }
             if started.elapsed() > Duration::from_secs(5) { return Err(io::Error::other("HTTPS fixture readiness timeout")); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    /// Owned official static server; authenticates all upstream bytes before bind.
+    pub fn start_speedometer(server: &Path, directory: &Path) -> io::Result<Self> {
+        if fs::read(server)? != include_bytes!("../../toolchains/speedometer-2.0/server.py") {
+            return Err(io::Error::other("Speedometer server source changed since harness build"));
+        }
+        let root = Path::new(SPEEDOMETER_ROOT);
+        let ready = directory.join("ready.json");
+        if ready.exists() { return Err(io::Error::other("Speedometer log directory already used")); }
+        fs::copy(server,directory.join("speedometer-server.py"))?;
+        for name in ["prepared.json","files.sha256"] {
+            fs::copy(root.parent().unwrap().join(name),directory.join(name))?;
+        }
+        fs::write(directory.join("speedometer-config.json"),serde_json::to_vec_pretty(&serde_json::json!({
+            "url":SPEEDOMETER_URL,"root":SPEEDOMETER_ROOT,"revision":SPEEDOMETER_REVISION,
+            "version":"2.0","enabled_suites":16,"total_steps":480,"start":"physical Start Test button",
+            "iterations":10,"iterations_source":"unmodified upstream default",
+            "default_timeout_seconds":120,"outcome":"unverified","server":server,
+            "argv":[root,directory,directory]}))?)?;
+        let pin = Command::new("sha256sum").arg(server).output()?;
+        if !pin.status.success() { return Err(io::Error::other("server source hashing failed")); }
+        fs::write(directory.join("speedometer-server.sha256"),pin.stdout)?;
+        let child = Command::new("python3").arg(server).arg(root).arg(directory).arg(directory)
+            .stdin(Stdio::null()).stdout(fs::File::create(directory.join("server.stdout.log"))?)
+            .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
+        let mut fixture = Self { child,directory:directory.to_owned() };
+        let started = Instant::now();
+        loop {
+            if fixture.child.try_wait()?.is_some() { return Err(io::Error::other("Speedometer server exited before authentication/readiness; see server.stderr.log")); }
+            if let Ok(bytes) = fs::read(&ready) {
+                if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if !speedometer_ready(&record,fixture.child.id()) {
+                        return Err(io::Error::other("Speedometer readiness identity mismatch"));
+                    }
+                    fs::write(directory.join("speedometer-verification.json"),bytes)?;
+                    return Ok(fixture);
+                }
+            }
+            if started.elapsed() > Duration::from_secs(5) { return Err(io::Error::other("Speedometer authentication/readiness timeout")); }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

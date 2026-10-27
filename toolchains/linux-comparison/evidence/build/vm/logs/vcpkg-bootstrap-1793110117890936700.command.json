@@ -1,0 +1,7 @@
+{
+  "argv": [
+    "/home/aluminos/linux-comparison/vcpkg/bootstrap-vcpkg.sh",
+    "-disableMetrics"
+  ],
+  "cwd": "/home/aluminos/linux-comparison"
+}

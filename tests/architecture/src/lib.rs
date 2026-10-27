@@ -70,3 +70,6 @@ mod input_handoff_tests;
 #[cfg(test)]
 #[path = "../../../arch/x86_64/entropy.rs"]
 mod entropy;
+
+#[cfg(test)]
+mod arm_static_blocks_tests;

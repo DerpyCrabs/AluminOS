@@ -1,0 +1,5 @@
+[
+  "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/llvm-readelf",
+  "-h",
+  "/home/crab/Projects/AluminOS-cxx-arm/refresh-03/Engine.cpp.o"
+]

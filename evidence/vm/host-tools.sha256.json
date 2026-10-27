@@ -1,0 +1,6 @@
+{
+  "/usr/bin/qemu-img": "f26da24f8a7fd880ab13f6fcabf42d099fb68ea86df5de0c55e6faadfe2d9a6e",
+  "/usr/bin/xorriso": "a11630d0b7667c95f6849fedac013ad6a435efd2ddc3a5cacb63a6f46423a7a4",
+  "/usr/bin/ssh": "42ad9db0a3afdcf4ad67d66d508b344e532be787c969e5ca2247ea789ac7243e",
+  "/usr/bin/gpgv": "e4d7e8ce2f59e4e3098981cfea5d6178411d5bbd3670b88914078b53a400c146"
+}

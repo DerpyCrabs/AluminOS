@@ -1,0 +1,10 @@
+{
+  "ref": "refs/tags/v7.0",
+  "node_id": "MDM6UmVmMjMyNTI5ODpyZWZzL3RhZ3MvdjcuMA==",
+  "url": "https://api.github.com/repos/torvalds/linux/git/refs/tags/v7.0",
+  "object": {
+    "sha": "3131ff5a117498bb4b9db3a238bb311cbf8383ce",
+    "type": "tag",
+    "url": "https://api.github.com/repos/torvalds/linux/git/tags/3131ff5a117498bb4b9db3a238bb311cbf8383ce"
+  }
+}

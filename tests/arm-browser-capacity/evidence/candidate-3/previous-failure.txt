@@ -1,0 +1,26 @@
+Source: target/remote-evidence/spark-3/run.JP2PaAzL/logs/run-1793092195557902851-2946859/aarch64-browser-google-1793092218414340764-2946859/serial.log
+AluminOS: browser-native owned-mapping-time count=64 total-ns=934054336 last-ns=13452112
+AluminOS: browser-native owned-mapping action=map requested-pages=3 live=17 pages=2844 maps=64
+AluminOS: browser-native owned-mapping-time count=128 total-ns=1856031904 last-ns=13868512
+AluminOS: browser-native owned-mapping action=map requested-pages=128 live=50 pages=6663 maps=128
+AluminOS: browser-native owned-mapping-time count=192 total-ns=2888513648 last-ns=14217920
+AluminOS: browser-native owned-mapping action=map requested-pages=128 live=89 pages=13640 maps=192
+AluminOS: browser-native owned-mapping-time count=256 total-ns=3968831984 last-ns=14373808
+AluminOS: browser-native owned-mapping action=map requested-pages=76 live=130 pages=17596 maps=256
+AluminOS: browser-native owned-mapping-time count=320 total-ns=4941832816 last-ns=27480928
+AluminOS: browser-native owned-mapping action=map requested-pages=265 live=167 pages=22260 maps=320
+AluminOS: browser-native owned-mapping-time count=384 total-ns=5931952720 last-ns=14827520
+AluminOS: browser-native owned-mapping action=map requested-pages=79 live=201 pages=26256 maps=384
+AluminOS: browser-native owned-mapping-time count=448 total-ns=6951745968 last-ns=15131216
+AluminOS: browser-native owned-mapping action=map requested-pages=75 live=238 pages=30974 maps=448
+AluminOS: browser-native owned-mapping-time count=512 total-ns=7943633872 last-ns=15702560
+AluminOS: browser-native owned-mapping action=map requested-pages=128 live=295 pages=37613 maps=512
+AluminOS: browser-native owned-mapping-time count=576 total-ns=8964500368 last-ns=16034544
+AluminOS: browser-native owned-mapping action=map requested-pages=76 live=358 pages=44747 maps=576
+AluminOS: browser-native owned-mapping-time count=640 total-ns=10013521872 last-ns=16506000
+AluminOS: browser-native owned-mapping action=map requested-pages=128 live=412 pages=50638 maps=640
+AluminOS: browser-native owned-mapping-time count=704 total-ns=11093229472 last-ns=16522336
+AluminOS: browser-native owned-mapping action=map requested-pages=85 live=427 pages=52844 maps=704
+AluminOS: browser-native frame-allocation pages=128 error=Allocation(Capacity) availability=(512, 124655, 106174)
+AluminOS: browser-fatal boundary=native-services
+AluminOS: BROWSER fatal (acceptance unavailable)

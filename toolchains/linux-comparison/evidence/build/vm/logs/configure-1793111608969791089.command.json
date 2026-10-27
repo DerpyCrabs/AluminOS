@@ -1,0 +1,33 @@
+{
+  "argv": [
+    "/home/aluminos/linux-comparison/tools/host/python/cmake/data/bin/cmake",
+    "-S",
+    "/home/aluminos/linux-comparison/sources/ladybird-197c851802f23cf956800d8dfe5083e18a424490",
+    "-B",
+    "/home/aluminos/linux-comparison/build",
+    "-G",
+    "Ninja",
+    "-DPKG_CONFIG_EXECUTABLE=/usr/bin/pkg-config",
+    "-DCMAKE_SYSTEM_PROCESSOR=aarch64",
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DENABLE_LTO_FOR_RELEASE=OFF",
+    "-DBUILD_SHARED_LIBS=OFF",
+    "-DBUILD_TESTING=OFF",
+    "-DENABLE_GUI_TARGETS=ON",
+    "-DENABLE_QT=ON",
+    "-DENABLE_ADDRESS_SANITIZER=OFF",
+    "-DENABLE_MEMORY_SANITIZER=OFF",
+    "-DENABLE_UNDEFINED_SANITIZER=OFF",
+    "-DCMAKE_C_COMPILER=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang",
+    "-DCMAKE_CXX_COMPILER=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang++",
+    "-DCMAKE_MAKE_PROGRAM=/home/aluminos/linux-comparison/tools/host/python/ninja/data/bin/ninja",
+    "-DCMAKE_TOOLCHAIN_FILE=/home/aluminos/linux-comparison/vcpkg/scripts/buildsystems/vcpkg.cmake",
+    "-DVCPKG_TARGET_TRIPLET=arm64-linux-release",
+    "-DVCPKG_HOST_TRIPLET=arm64-linux-release",
+    "-DVCPKG_OVERLAY_TRIPLETS=/home/aluminos/linux-comparison/recipe/triplets",
+    "-DVCPKG_OVERLAY_PORTS=/home/aluminos/linux-comparison/recipe/ports",
+    "-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=/home/aluminos/linux-comparison/recipe/clang19-linux.cmake",
+    "-DENABLE_WEBGL=OFF"
+  ],
+  "cwd": "/home/aluminos/linux-comparison"
+}

@@ -28,7 +28,19 @@ fn fixture_with_fragments(
     bad_signature: bool,
     fragment_size: Option<usize>,
 ) -> (Vec<u8>, rustls::ServerConnection) {
-    let root_key = rcgen::KeyPair::generate().unwrap();
+    fixture_with_curves(bad_signature, fragment_size, false, false)
+}
+fn fixture_with_curves(
+    bad_signature: bool,
+    fragment_size: Option<usize>,
+    p384_root: bool,
+    p384_leaf: bool,
+) -> (Vec<u8>, rustls::ServerConnection) {
+    let root_key = if p384_root {
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap()
+    } else {
+        rcgen::KeyPair::generate().unwrap()
+    };
     let mut root_params = rcgen::CertificateParams::new(vec![]).unwrap();
     root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let root = root_params.self_signed(&root_key).unwrap();
@@ -43,7 +55,11 @@ fn fixture_with_fragments(
         .signed_by(&intermediate_key, &issuer)
         .unwrap();
     let issuer = rcgen::Issuer::from_params(&intermediate_params, &intermediate_key);
-    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_key = if p384_leaf {
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap()
+    } else {
+        rcgen::KeyPair::generate().unwrap()
+    };
     let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])
         .unwrap()
         .signed_by(&leaf_key, &issuer)
@@ -521,4 +537,89 @@ fn fragmented_key_update_then_write() {
 #[test]
 fn fragmented_key_update_then_close() {
     fragmented_interleave(false, true, true);
+}
+
+// Synthetic certificate chains, signed independently by ring through rcgen.
+// Google-like shape: P384 root -> P256 intermediate -> P256 leaf; also exercise
+// a P384 leaf's TLS CertificateVerify signature, without changing cipher suites.
+#[test]
+fn p384_root_chain_and_p384_certificate_verify_are_authenticated() {
+    for p384_leaf in [false, true] {
+        let (root, mut server) = fixture_with_curves(false, None, true, p384_leaf);
+        let mut client = client(root, "localhost", now());
+        exchange(&mut client, &mut server).unwrap();
+        assert_eq!(client.state(), State::Connected);
+        assert!(!server.is_handshaking());
+    }
+}
+
+#[test]
+fn p384_root_rejects_forged_intermediate_signature() {
+    let (root, mut server) = fixture_with_curves(true, None, true, false);
+    let error = exchange(&mut client(root, "localhost", now()), &mut server).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            aluminos_tls::Error::Tls(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature
+            ))
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn p384_chain_preserves_name_time_and_root_checks() {
+    for (name, time, untrusted) in [
+        ("wrong.localhost", now(), false),
+        ("localhost", 0, false),
+        ("localhost", 100_000_000_000, false),
+        ("localhost", now(), true),
+    ] {
+        let (mut root, mut server) = fixture_with_curves(false, None, true, false);
+        if untrusted {
+            root = fixture_with_curves(false, None, true, false).0;
+        }
+        let error = exchange(&mut client(root, name, time), &mut server).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                aluminos_tls::Error::Tls(rustls::Error::InvalidCertificate(_))
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+fn authenticated_then_corrupt_wire(server: &mut rustls::ServerConnection, prefix: &[u8], corrupt_body: bool) -> Vec<u8> {
+    server.writer().write_all(prefix).unwrap();
+    let mut wire=Vec::new();server.write_tls(&mut wire).unwrap();
+    if corrupt_body { *wire.last_mut().unwrap()^=1;return wire; }
+    server.send_close_notify();
+    let mut close=Vec::new();server.write_tls(&mut close).unwrap();
+    *close.last_mut().unwrap()^=1;wire.extend(close);wire
+}
+#[test]
+fn terminal_read_error_retains_only_previously_authenticated_prefix_once() {
+    let (root,mut server)=fixture();let mut client=client(root,"localhost",now());exchange(&mut client,&mut server).unwrap();
+    let response=b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    let wire=authenticated_then_corrupt_wire(&mut server,response,false);
+    let failure=client.advance_preserving(EncryptedInput(wire)).unwrap_err();
+    assert_eq!(failure.error,aluminos_tls::Error::Tls(rustls::Error::DecryptError));
+    assert_eq!(failure.plaintext.0,response);
+    assert_eq!(client.state(),State::Failed);
+    let again=client.advance_preserving(EncryptedInput(vec![])).unwrap_err();
+    assert_eq!(again.error,aluminos_tls::Error::Closed);assert!(again.plaintext.0.is_empty());
+    assert!(client.write(Plaintext(b"no reuse".to_vec())).is_err());
+}
+#[test]
+fn corrupt_record_produces_no_prefix_and_old_advance_still_returns_terminal_error() {
+    for preserving in [false,true] {
+        let(root,mut server)=fixture();let mut client=client(root,"localhost",now());exchange(&mut client,&mut server).unwrap();
+        let wire=authenticated_then_corrupt_wire(&mut server,b"must not authenticate",true);
+        if preserving { let failure=client.advance_preserving(EncryptedInput(wire)).unwrap_err();
+            assert_eq!(failure.error,aluminos_tls::Error::Tls(rustls::Error::DecryptError));assert!(failure.plaintext.0.is_empty());
+        } else { assert_eq!(client.advance(EncryptedInput(wire)).unwrap_err(),aluminos_tls::Error::Tls(rustls::Error::DecryptError)); }
+        assert_eq!(client.state(),State::Failed);
+    }
 }

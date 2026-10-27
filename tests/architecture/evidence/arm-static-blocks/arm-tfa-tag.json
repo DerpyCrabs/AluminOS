@@ -1,0 +1,10 @@
+{
+  "ref": "refs/tags/v2.14.0",
+  "node_id": "MDM6UmVmMTM3NDA1ODk6cmVmcy90YWdzL3YyLjE0LjA=",
+  "url": "https://api.github.com/repos/ARM-software/arm-trusted-firmware/git/refs/tags/v2.14.0",
+  "object": {
+    "sha": "4b36a44be6f40ff233d9aa00389dc382ca0ba96d",
+    "type": "tag",
+    "url": "https://api.github.com/repos/ARM-software/arm-trusted-firmware/git/tags/4b36a44be6f40ff233d9aa00389dc382ca0ba96d"
+  }
+}

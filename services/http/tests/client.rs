@@ -160,6 +160,10 @@ impl TimeSource for Clock {
 }
 static CLOCK: Clock = Clock;
 fn fixture() -> (Vec<u8>, rustls::ServerConnection) {
+    let (root, config) = fixture_config();
+    (root, rustls::ServerConnection::new(config).unwrap())
+}
+fn fixture_config() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -170,7 +174,7 @@ fn fixture() -> (Vec<u8>, rustls::ServerConnection) {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth()
         .with_single_cert(vec![leaf.der().clone()], rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into()).unwrap();
-    (root.der().to_vec(), rustls::ServerConnection::new(Arc::new(config)).unwrap())
+    (root.der().to_vec(), Arc::new(config))
 }
 fn route() -> Route { Route { server_name: "localhost".into(), authority: b"localhost".to_vec(), endpoint: endpoint() } }
 fn request() -> Request { Request { method: b"GET".to_vec(), path: b"/actual".to_vec(), headers: vec![], body: vec![] } }
@@ -229,13 +233,17 @@ fn exchange(response: &[u8], request_body: Vec<u8>, wrong_name: bool) -> (Vec<Ev
     exchange_with_cancel(response, request_body, wrong_name, false)
 }
 fn exchange_with_cancel(response: &[u8], request_body: Vec<u8>, wrong_name: bool, cancel_mid_request: bool) -> (Vec<Event>, Vec<u8>, Manager) {
+    exchange_with_tls_corruption(response, request_body, wrong_name, cancel_mid_request, false, false)
+}
+fn exchange_with_tls_corruption(response: &[u8], request_body: Vec<u8>, wrong_name: bool,
+    cancel_mid_request: bool, corrupt_close: bool, corrupt_body: bool) -> (Vec<Event>, Vec<u8>, Manager) {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
     let (root, mut tls) = fixture(); let mut m = Manager::new(network);
     let mut req = request(); req.method = b"POST".to_vec(); req.body = request_body.clone();
     req.headers.push(aluminos_http::Header::new(b"X-Owned", b"yes"));
     let mut r = route(); if wrong_name { r.server_name = "wrong.test".into(); r.authority = b"wrong.test".to_vec(); }
     let id = m.start(r, req, vec![root], &CLOCK, &RUNTIME, limits(), 0).unwrap();
-    let mut encrypted_received = 0; let mut received = Vec::new(); let mut pending = VecDeque::new(); let mut sent_response = false; let mut events = Vec::new();
+    let mut encrypted_received = 0; let mut received = Vec::new(); let mut pending = VecDeque::new(); let mut sent_response = false; let mut events = Vec::new(); let mut mutated = false;
     for t in 0..10_000 {
         // Delay NIC and peer reads after handshake, exercising retained ciphertext
         // across driver and TCP backpressure with a multi-record request body.
@@ -263,7 +271,14 @@ fn exchange_with_cancel(response: &[u8], request_body: Vec<u8>, wrong_name: bool
         if !sent_response && received.windows(4).position(|p| p == b"\r\n\r\n").is_some_and(|i| received.len() == i + 4 + request_body.len()) {
             tls.writer().write_all(response).unwrap(); tls.send_close_notify(); sent_response = true;
         }
-        if tls.wants_write() { let mut bytes = Vec::new(); tls.write_tls(&mut bytes).unwrap(); pending.extend(bytes); }
+        if tls.wants_write() {
+            let mut bytes = Vec::new(); tls.write_tls(&mut bytes).unwrap();
+            if sent_response && !mutated && (corrupt_close || corrupt_body) {
+                let index = if corrupt_body { 5 + u16::from_be_bytes([bytes[3],bytes[4]]) as usize - 1 } else { bytes.len()-1 };
+                bytes[index] ^= 1; mutated = true;
+            }
+            pending.extend(bytes);
+        }
         if socket.can_send() && !pending.is_empty() {
             let bytes: Vec<_> = pending.iter().copied().take(1500).collect();
             let n = socket.send_slice(&bytes).unwrap(); pending.drain(..n);
@@ -293,7 +308,7 @@ fn real_tcp_tls_status_headers_body_and_large_owned_request_under_backpressure()
 fn real_tls_rejects_wrong_identity_and_codec_unsupported_or_truncated_response() {
     let (events, _, _) = exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", vec![], true);
     assert!(matches!(events.as_slice(), [Event::Finish { result: Err(aluminos_http::client::Error::Tls(_)), .. }]));
-    for response in [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(), b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"] {
+    for response in [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n".as_slice(), b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"] {
         let (events, _, _) = exchange(response, vec![], false);
         assert!(matches!(events.last(), Some(Event::Finish { result: Err(aluminos_http::client::Error::Http(_)), .. })));
     }
@@ -347,3 +362,68 @@ fn cancel_destroys_live_tls_and_pending_multirecord_request() {
     assert!(next.get() > 1);
     assert!(manager.cancel(next).is_some());
 }
+
+#[path = "dns.rs.inc"]
+mod dns;
+
+
+#[test]
+fn real_tls_chunked_response_emits_decoded_body_and_one_finish() {
+    // Synthetic in-memory transport with an actual rustls TLS peer. Exercise
+    // both the formerly rejected valid empty body and a multi-record response.
+    for body in [Vec::new(), vec![b'c'; 20_000]] {
+        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Actual: yes\r\n\r\n".to_vec();
+        for chunk in body.chunks(1700) {
+            response.extend_from_slice(format!("{:x};part=actual\r\n", chunk.len()).as_bytes());
+            response.extend_from_slice(chunk);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\nX-Checksum: yes\r\n\r\n");
+        let (events, received, _) = exchange(&response, vec![], false);
+        assert!(received.starts_with(b"POST /actual HTTP/1.1\r\nHost: localhost\r\n"));
+        let id = match events.first() {
+            Some(Event::Headers { id, status: 200, .. }) => *id,
+            other => panic!("expected authenticated response headers: {other:?}"),
+        };
+        let actual: Vec<_> = events.iter().filter_map(|event| match event {
+            Event::Body { id: got, bytes } => { assert_eq!(*got, id); Some(bytes.as_slice()) }
+            _ => None,
+        }).flatten().copied().collect();
+        assert_eq!(actual, body);
+        assert_eq!(events.last(), Some(&Event::Finish { id, result: Ok(()) }));
+        assert_eq!(events.iter().filter(|event| matches!(event, Event::Finish { .. })).count(), 1);
+    }
+}
+
+
+#[test]
+fn exact_authenticated_http_finishes_with_separate_later_tls_failure_diagnostic() {
+    for response in [b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"] {
+        let(events,_,mut manager)=exchange_with_tls_corruption(response,vec![],false,false,true,false);
+        let id=match events.first(){Some(Event::Headers{id,status:200,..})=>*id,other=>panic!("{other:?}")};
+        let body:Vec<u8>=events.iter().filter_map(|event|match event{Event::Body{bytes,..}=>Some(bytes.as_slice()),_=>None}).flatten().copied().collect();
+        assert_eq!(body,b"hello");
+        assert!(matches!(&events[events.len()-2],Event::TlsFailure{id:got,error:aluminos_tls::Error::Tls(rustls::Error::DecryptError)} if *got==id));
+        assert_eq!(events.last(),Some(&Event::Finish{id,result:Ok(())}));
+        assert_eq!(events.iter().filter(|event|matches!(event,Event::TlsFailure{..})).count(),1);
+        assert!(manager.cancel(id).is_none());
+        let(root,_)=fixture();let next=start(&mut manager,&root,10_001);assert!(next.get()>id.get());assert!(manager.cancel(next).is_some());
+    }
+}
+#[test]
+fn incomplete_or_tampered_http_cannot_use_authenticated_prefix_as_completion() {
+    for response in [b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort".as_slice(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"] {
+        let(events,_,_)=exchange_with_tls_corruption(response,vec![],false,false,true,false);
+        assert!(matches!(events.last(),Some(Event::Finish{result:Err(aluminos_http::client::Error::Tls(aluminos_tls::Error::Tls(rustls::Error::DecryptError))),..})));
+        assert!(!events.iter().any(|event|matches!(event,Event::TlsFailure{..})));
+    }
+    let(events,_,_)=exchange_with_tls_corruption(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",vec![],false,false,false,true);
+    assert!(matches!(events.as_slice(),[Event::Finish{result:Err(aluminos_http::client::Error::Tls(_)),..}]));
+    let(events,_,_)=exchange_with_tls_corruption(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA",vec![],false,false,true,false);
+    assert!(matches!(events.last(),Some(Event::Finish{result:Err(aluminos_http::client::Error::Http(_)),..})));
+}
+
+#[path = "fixed_queue.rs.inc"]
+mod fixed_queue;

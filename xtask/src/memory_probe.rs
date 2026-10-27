@@ -39,6 +39,8 @@ pub enum ImageCase {
     Network,
     Cxx,
     Browser,
+    BrowserGoogle,
+    BrowserSpeedometer,
     Memory(MemoryCase),
 }
 impl ImageCase {
@@ -71,6 +73,8 @@ impl ImageCase {
             Self::Network => "network",
             Self::Cxx => "cxx",
             Self::Browser => "browser",
+            Self::BrowserGoogle => "browser-google",
+            Self::BrowserSpeedometer => "browser-speedometer",
             Self::Memory(case) => case.id(),
         }
     }
@@ -86,6 +90,8 @@ impl ImageCase {
             Self::Network => Some("test-network"),
             Self::Cxx => Some("test-cxx"),
             Self::Browser => Some("test-browser"),
+            Self::BrowserGoogle => Some("test-browser-google"),
+            Self::BrowserSpeedometer => Some("test-browser-speedometer"),
             Self::Memory(case) => Some(match case {
                 MemoryCase::Capacity => "test-memory-capacity",
                 MemoryCase::MalformedTable => "test-memory-malformed-table",
@@ -96,8 +102,10 @@ impl ImageCase {
             }),
         }
     }
-    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser) }
-    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser) }
+    pub const fn is_diagnostic_browser(self) -> bool { matches!(self, Self::BrowserGoogle | Self::BrowserSpeedometer) }
+    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer) }
+    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer) }
+    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer) }
     pub const fn expected(self) -> Verdict {
         match self {
             Self::DeliberateFail | Self::ComponentFatal => Verdict::Fail,

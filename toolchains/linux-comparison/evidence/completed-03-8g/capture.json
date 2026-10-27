@@ -1,0 +1,11 @@
+{
+  "session": "1bec412b-3ac5-44d3-853c-bb8d9b742843",
+  "profile": "performance",
+  "cpus": 1,
+  "memory_bytes": 8589934592,
+  "qmp_from_ns": 1793113795547553288,
+  "result_observer": "collect-result.js identical read-only completion gate from native derivative10",
+  "manual_render_review": true,
+  "physical_start": "QMP mouse down/up",
+  "browser_binaries_unchanged": true
+}

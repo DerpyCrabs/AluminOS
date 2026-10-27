@@ -1,0 +1,14 @@
+[
+  {
+    "host": "www.gstatic.com",
+    "body_bytes": 261429,
+    "sha256": "09c8f009d2caae088ac2c230187c3829dfbc656f1b8c6286edb3e545d772427b",
+    "independent_buffered_ring_body_identical": true
+  },
+  {
+    "host": "www.google.com",
+    "body_bytes": 1212699,
+    "sha256": "3e2a51614263f5ba033824cca7d1749f1dd1db71da3359dc8a67dd866ade2622",
+    "independent_buffered_ring_body_identical": true
+  }
+]

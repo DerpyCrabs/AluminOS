@@ -77,7 +77,7 @@ impl StatPolicy {
         Ok(abi::Stat {
             device: self.device,
             inode: m.object,
-            links: m.links,
+            links: m.links.try_into().map_err(|_| Error::Overflow)?,
             mode: kind
                 | if m.permissions.read {
                     self.read_mode
@@ -96,19 +96,18 @@ impl StatPolicy {
                 },
             uid: self.principal.uid,
             gid: self.principal.gid,
-            pad: 0,
             special_device: if m.kind == FileKind::Diagnostic {
                 self.diagnostic_device
             } else {
                 0
             },
             size,
-            block_size: self.block_size as i64,
+            block_size: self.block_size.try_into().map_err(|_| Error::Overflow)?,
             blocks: (m.length / 512 + u64::from(m.length % 512 != 0)) as i64,
             accessed: time(m.accessed)?,
             modified: time(m.modified)?,
             changed: time(m.changed)?,
-            unused: [0; 3],
+            ..abi::Stat::default()
         })
     }
 }

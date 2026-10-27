@@ -1,0 +1,8 @@
+{
+  "vm-build.py": "32372977e94b1cb1cf6e35872682b5416f02cdd2275cc64636efa603ef87d7a6",
+  "attest.py": "a2a07bc396aff1a591524a535b008d16d638f17feec940be07a7e9e743ea8279",
+  "profile.json": "e8f278e4bf67953d3d9821f90808cc4a4370c0fb251d1007908d81618ebaab13",
+  "webgl-cpu-portable.patch": "f037d6f836d928c37b389cdcea2e6e132e6369b3c2bb9e76888e11fc6da97632",
+  "fontconfig-literal-family.patch": "48def9fc46cf91e63508a46a36d3bdf3183f78bbb736ed73322c7ff886b4de43",
+  "ports/vcpkg-make/vcpkg_make_common.cmake": "bebe6b3e93d207881f35f3a1e639281f9e43068e1a5fc0ceacf7476cc4cb0adb"
+}

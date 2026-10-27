@@ -41,7 +41,6 @@ fn main() {
         format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
     });
     let target = env::var("TARGET").unwrap();
-    assert!(!cxx || target == "x86_64-unknown-none", "native C++ integration is x86-only");
     if cxx {
         let input_variable = if browser { "ALUMINOS_BROWSER_INPUTS" } else { "ALUMINOS_CXX_INPUTS" };
         let inputs = PathBuf::from(env::var_os(input_variable)
@@ -97,9 +96,8 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=ALUMINOS_CXX_INPUTS");
     println!("cargo:rerun-if-env-changed=ALUMINOS_BROWSER_INPUTS");
-    assert!(!input || target == "x86_64-unknown-none", "input guest integration currently targets x86-64 only");
     assert!(!threads || (target == "x86_64-unknown-none" && !input), "thread smoke is a separate x86-64 image");
-    assert!(!network || (target == "x86_64-unknown-none" && (!input || browser) && !threads), "network guest is a separate x86-64 image");
+    assert!(!network || ((!input || browser) && !threads), "network guest is separate from input/thread smokes");
     let (arch, board) = match target.as_str() {
         "aarch64-unknown-none" => ("aarch64", "qemu-virt"),
         "x86_64-unknown-none" => ("x86_64", "qemu-q35"),

@@ -504,8 +504,12 @@ mod production {
         }
         #[cfg(feature="test-cxx")]
         fn publish_view(&self,pages:Pages<'static>,access:MappingAccess)->Result<NativeMapping>{
+            self.publish_view_layout(pages,access,arch::memory::owned::Layout::Plain)
+        }
+        #[cfg(feature="test-cxx")]
+        fn publish_view_layout(&self,pages:Pages<'static>,access:MappingAccess,layout:arch::memory::owned::Layout)->Result<NativeMapping>{
             // All initialization ended before transfer; no HHDM access follows.
-            let mut owner=self.host.map_owned(pages,arch::memory::owned::Layout::Plain).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
+            let mut owner=self.host.map_owned(pages,layout).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
             if access==MappingAccess::ReadOnly{
                 self.host.protect_owned(&mut owner,arch::memory::owned::Access::ReadOnly).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
             }
@@ -582,7 +586,11 @@ mod production {
             {
                 self.vm_admitted()?;let _mask=IrqMask::new(self.host);
                 if count==0 || count>7168{return Err(Error::Invalid);}
-                let mut pages=self.frames.allocate(count as u64,1).map_err(|_|Error::Exhausted)?;
+                let mut pages=self.frames.allocate(count as u64,1).map_err(|error| {
+                    #[cfg(feature="test-browser-google")]
+                    crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
+                    let _=error; Error::Exhausted
+                })?;
                 pages.as_bytes_mut().fill(0);
                 self.publish_view(pages,access)
             }
@@ -601,7 +609,11 @@ mod production {
                 let pages=self.with_files(|s|{
                     let m=s.metadata(index)?;
                     let (count,copy)=file_view_plan(m,offset,length,access,view)?;
-                    let mut pages=self.frames.allocate(count as u64,1).map_err(|_|Error::Exhausted)?;
+                    let mut pages=self.frames.allocate(count as u64,1).map_err(|error| {
+                    #[cfg(feature="test-browser-google")]
+                    crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
+                    let _=error; Error::Exhausted
+                })?;
                     populate_view(pages.as_bytes_mut(),copy,offset,|at,out|s.read(index,at,out,now))?;
                     Ok(pages)
                 })?;
@@ -659,6 +671,40 @@ mod production {
             let mut pages = self.frames.allocate(count as u64, 1).map_err(|_| Error::Exhausted)?;
             let base = NonNull::new(pages.as_bytes_mut().as_mut_ptr()).ok_or(Error::Io)?;
             Ok(NativePages { host: self.host, backing: PageBacking::Frames(ManuallyDrop::new(pages)), base, bytes })
+        }
+        fn allocate_aligned_pages(&self,count:usize,alignment_pages:usize)->Result<NativePages>{
+            self.check();
+            if !alignment_pages.is_power_of_two(){return Err(Error::Invalid);}
+            if alignment_pages==1{return self.allocate_pages(count);}
+            #[cfg(feature="test-cxx")]
+            {
+                if !self.vm.is_some_and(|v|v.anonymous){return Err(Error::Unsupported);}
+                let admission=self.vm_admitted()?;
+                if count==0 || count>7168{return Err(Error::Invalid);}
+                let bytes=count.checked_mul(4096).ok_or(Error::Overflow)?;
+                let alignment=alignment_pages.checked_mul(4096).ok_or(Error::Overflow)?;
+                let layout=arch::memory::owned::Layout::aligned(alignment as u64).map_err(|_|Error::Unsupported)?;
+                let _mask=IrqMask::new(self.host);
+                let mut pages=self.frames.allocate(count as u64,1).map_err(|error|{
+                    #[cfg(feature="test-browser-google")]
+                    crate::browser_guest::native_failure(format_args!("aligned-frame-allocation pages={count} alignment={alignment} error={error:?} availability={:?}",self.frames.availability()));
+                    let _=error;Error::Exhausted
+                })?;
+                pages.as_bytes_mut().fill(0);
+                let mapping=self.publish_view_layout(pages,MappingAccess::ReadWrite,layout)?;
+                let base=mapping.base();
+                #[cfg(feature="test-browser-google")]
+                {
+                    use core::sync::atomic::{AtomicBool,Ordering};
+                    static REPORTED:AtomicBool=AtomicBool::new(false);
+                    if !REPORTED.swap(true,Ordering::Relaxed){
+                        crate::browser_guest::native_failure(format_args!("aligned-anonymous bytes={bytes} alignment={alignment} base={:#x}",base.as_ptr() as usize));
+                    }
+                }
+                Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),base,bytes})
+            }
+            #[cfg(not(feature="test-cxx"))]
+            {let _=count;Err(Error::Unsupported)}
         }
         fn open(&self, bytes: &[u8], options: OpenOptions) -> Result<OwnedFile> {
             self.check(); let _mask = IrqMask::new(self.host);

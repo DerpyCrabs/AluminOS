@@ -1,0 +1,23 @@
+{
+  "official_names": 106,
+  "variant_names": 105,
+  "removed_names": [
+    "VirtioNetDxe"
+  ],
+  "added_names": [],
+  "source_delta": [
+    "ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc"
+  ],
+  "unexpected_post_build_source_changes": [],
+  "virtio_modules": [
+    "Virtio10",
+    "VirtioBlkDxe",
+    "VirtioFdtDxe",
+    "VirtioFsDxe",
+    "VirtioGpuDxe",
+    "VirtioPciDeviceDxe",
+    "VirtioRngDxe",
+    "VirtioScsiDxe",
+    "VirtioSerialDxe"
+  ]
+}

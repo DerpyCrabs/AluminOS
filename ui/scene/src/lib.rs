@@ -3,6 +3,9 @@
 //! System-owned retained geometry; direct calls, no display or window policy.
 extern crate alloc;
 
+pub mod surface;
+pub use surface::{SurfaceError, SurfaceId, SurfacePool};
+
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -190,10 +193,11 @@ impl Scene {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
     Rgba8Premultiplied,
+    Bgra8Premultiplied,
 }
 
 /// Reusable owned CPU storage. Stride is bytes per row, including padding.
-/// RGBA byte order is independent of host endianness. Construction checks all
+/// Explicit RGBA/BGRA byte order is independent of host endianness. Construction checks all
 /// size arithmetic and reports storage reservation failure. Zero sizes are legal.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -201,10 +205,19 @@ pub struct Frame {
     height: u32,
     stride: usize,
     bytes: Vec<u8>,
+    format: PixelFormat,
 }
 
 impl Frame {
     pub fn new(width: u32, height: u32, stride: usize) -> Result<Self> {
+        Self::new_with_format(width, height, stride, PixelFormat::Rgba8Premultiplied)
+    }
+    pub fn new_with_format(
+        width: u32,
+        height: u32,
+        stride: usize,
+        format: PixelFormat,
+    ) -> Result<Self> {
         let row = usize::try_from(width)
             .ok()
             .and_then(|w| w.checked_mul(4))
@@ -224,6 +237,7 @@ impl Frame {
             height,
             stride,
             bytes,
+            format,
         })
     }
     /// Consume this frame into immutable retained storage without copying pixels.
@@ -232,6 +246,12 @@ impl Frame {
     /// and is not validated or rendered. Allocation of the Arc header follows
     /// the allocator's normal allocation-failure policy.
     pub fn freeze(self) -> Result<Image> {
+        self.validate()?;
+        Ok(Image {
+            frame: Arc::new(self),
+        })
+    }
+    fn validate(&self) -> Result<()> {
         let row_bytes = self.width as usize * 4;
         if row_bytes != 0 {
             for row in self.bytes.chunks_exact(self.stride) {
@@ -243,9 +263,7 @@ impl Frame {
                 }
             }
         }
-        Ok(Image {
-            frame: Arc::new(self),
-        })
+        Ok(())
     }
     pub fn width(&self) -> u32 {
         self.width
@@ -257,7 +275,7 @@ impl Frame {
         self.stride
     }
     pub fn format(&self) -> PixelFormat {
-        PixelFormat::Rgba8Premultiplied
+        self.format
     }
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -268,9 +286,8 @@ impl Frame {
     }
 }
 
-/// Immutable owned premultiplied RGBA8 pixels, created only by `Frame::freeze`.
-/// Clones share storage. Only shared byte slices escape; no mutable access or
-/// conversion back to Frame is exposed, even when there is only one owner.
+/// Immutable owned premultiplied pixels, created only by `Frame::freeze`.
+/// Clones share storage. Exclusive ownership can be recovered with try_into_frame.
 /// Storage is released after the last Image (including retained nodes) is dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -278,6 +295,10 @@ pub struct Image {
 }
 
 impl Image {
+    /// Recover the same pixel allocation only when no other Image retains it.
+    pub fn try_into_frame(self) -> core::result::Result<Frame, Self> {
+        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame })
+    }
     pub fn width(&self) -> u32 {
         self.frame.width()
     }
@@ -297,6 +318,7 @@ impl Image {
 
 /// Backend substitution boundary. Render replaces the complete frame, clears
 /// padding and unused pixels to zero, and preserves its allocation and geometry.
+/// CpuRenderer writes RGBA premultiplied output and sets its format accordingly.
 /// Presentation/device synchronization belongs to the future display backend.
 pub trait Renderer {
     fn render(&mut self, scene: &Scene, frame: &mut Frame);
@@ -334,6 +356,7 @@ impl Bounds {
 impl Renderer for CpuRenderer {
     fn render(&mut self, scene: &Scene, frame: &mut Frame) {
         frame.bytes.fill(0);
+        frame.format = PixelFormat::Rgba8Premultiplied;
         let screen = Bounds::rect(0, 0, frame.width, frame.height);
         let mut pending = Vec::new();
         for id in scene.roots.iter().rev() {
@@ -389,6 +412,14 @@ impl Renderer for CpuRenderer {
                             (py - y) as usize * image.stride() + (px - x) as usize * 4;
                         let destination_offset = py as usize * frame.stride + px as usize * 4;
                         let source = &image.bytes()[source_offset..source_offset + 4];
+                        let source = match image.format() {
+                            PixelFormat::Rgba8Premultiplied => {
+                                [source[0], source[1], source[2], source[3]]
+                            }
+                            PixelFormat::Bgra8Premultiplied => {
+                                [source[2], source[1], source[0], source[3]]
+                            }
+                        };
                         let alpha = u32::from(source[3]);
                         for (channel, source) in source.iter().enumerate() {
                             let destination = u32::from(frame.bytes[destination_offset + channel]);

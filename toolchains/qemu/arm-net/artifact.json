@@ -1,0 +1,65 @@
+{
+  "architecture": "aarch64",
+  "build_host": "spark-13c3",
+  "runtime_host": "spark3",
+  "binary": {
+    "path": "/home/crab/qemu-arm-net/build/qemu-system-aarch64",
+    "resolved": "/home/crab/qemu-arm-net/build/qemu-system-aarch64",
+    "sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446"
+  },
+  "runtime_files": [
+    {
+      "path": "/lib/aarch64-linux-gnu/libz.so.1",
+      "resolved": "/usr/lib/aarch64-linux-gnu/libz.so.1.3",
+      "sha256": "e3bc90ee8cce46778c2f46c2a3e580d3b930f7b455910f25ea400a0b797fb9dc"
+    },
+    {
+      "path": "/lib/aarch64-linux-gnu/libpixman-1.so.0",
+      "resolved": "/usr/lib/aarch64-linux-gnu/libpixman-1.so.0.42.2",
+      "sha256": "363ba9156d08a0064be9445c0576ca920cc7c2cb9325a106285a03e20e64ff5b"
+    },
+    {
+      "path": "/lib/aarch64-linux-gnu/libzstd.so.1",
+      "resolved": "/usr/lib/aarch64-linux-gnu/libzstd.so.1.5.5",
+      "sha256": "fe726238b170b83aa83bf1f8a79109b8b61b9eb45234304511d093bbe5f5fb20"
+    },
+    {
+      "path": "/home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu/libslirp.so.0",
+      "resolved": "/home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu/libslirp.so.0.4.0",
+      "sha256": "8323b74b15d0636350d559cdbf38ad9b8460f20580c1a45e9cad02ffe1164e0e"
+    },
+    {
+      "path": "/lib/aarch64-linux-gnu/libglib-2.0.so.0",
+      "resolved": "/usr/lib/aarch64-linux-gnu/libglib-2.0.so.0.8000.0",
+      "sha256": "75df2de8cef893e4ae32dd151eda7f4f23587fbb18d3c19cb33615d964db1ecd"
+    },
+    {
+      "path": "/lib/aarch64-linux-gnu/libm.so.6",
+      "resolved": "/usr/lib/aarch64-linux-gnu/libm.so.6",
+      "sha256": "5e0391562de36de323fb9cb0f2c1b6bd6d034c840b1dac018499f5fe4ded1b4a"
+    },
+    {
+      "path": "/lib/aarch64-linux-gnu/libc.so.6",
+      "resolved": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+      "sha256": "0f1905dc27dbc6715875c70527bc8da846a10084c9c483e9d8ff76dce8d69d0e"
+    },
+    {
+      "path": "/lib/ld-linux-aarch64.so.1",
+      "resolved": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+      "sha256": "390027e5f45f236bd1838bc54bf464c5ff01d260ab9f8b415ea8276641bce505"
+    },
+    {
+      "path": "/lib/aarch64-linux-gnu/libpcre2-8.so.0",
+      "resolved": "/usr/lib/aarch64-linux-gnu/libpcre2-8.so.0.11.2",
+      "sha256": "aa4e91ff910dbb8e40472ed4fcaaeebfef19ad13fe925d9ed8e22e87d45ce13b"
+    },
+    {
+      "path": "/usr/share/seabios/vgabios-ramfb.bin",
+      "resolved": "/usr/share/seabios/vgabios-ramfb.bin",
+      "sha256": "547afbe25102dd113e6c6c20a84d135e252ad2ba0d35521c097abbe16b85c29a"
+    }
+  ],
+  "source_package": "qemu 1:8.2.2+ds-0ubuntu1.18",
+  "patch_sha256": "a23732d1f8c8826590a05615324d5ffc00c50547ba13f4fe4b89cbe505d6735e",
+  "guest_qualification": false
+}

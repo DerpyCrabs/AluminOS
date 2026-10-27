@@ -1,0 +1,20 @@
+[
+  {
+    "host": "www.gstatic.com",
+    "authenticated_bytes": 262271,
+    "body_bytes": 261429,
+    "sha256": "bc8872f4979f01afea7cdd094f2ccbaf5f08bf5300bc8cb9a8e2dd0ff3b24bc9",
+    "transfer_encoding": "",
+    "content_length": "261429",
+    "framing_complete": true
+  },
+  {
+    "host": "www.google.com",
+    "authenticated_bytes": 1213518,
+    "body_bytes": 1212699,
+    "sha256": "a7d15880de7ac3dcd23ceb4baa9c49a097e503499d8320893d82dd6f3cf8faf0",
+    "transfer_encoding": "",
+    "content_length": "1212699",
+    "framing_complete": true
+  }
+]

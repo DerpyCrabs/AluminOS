@@ -1,0 +1,35 @@
+{
+  "build_only": true,
+  "guest_run": false,
+  "checkout": "/home/crab/Projects/AluminOS-runs/run.BWIARLT1",
+  "invocation": "run-1793095260805622877-3515677",
+  "contract_version": 5,
+  "ram_mib": 2048,
+  "table_pages": 2048,
+  "manifest_capacity_unchanged": 2048,
+  "extent_limit_unchanged": 2048,
+  "bootstrap_stack_bytes": 2097152,
+  "bootstrap_affected_chain_bytes": 1421808,
+  "browser_metadata_chain_bytes": 807104,
+  "current_remaining_guard_unchanged": 1048576,
+  "current_worker_floor_unchanged": 2097152,
+  "source_pins": {
+    "board/qemu-virt/google-launch-contract.txt": "9ac17037d7135764b7c6e3dcf8488d8d230763bd7f2201ecb0e969117c532903",
+    "kernel/src/boot_store.rs": "08cba11116631bfe7cbce57620e4156da191c839bf26bcc8bd27961a0dd01da4",
+    "kernel/src/boot_memory.rs": "3dbcc5773fd5e64b6871611cf11528c94a3d2a96b06c21496112bc6f4fd1a0c1",
+    "kernel/src/frame_owner.rs": "67e6ac570d09bd1a74407076fc7360977fa87c0f91c5e487d63a0a37f9f59b82",
+    "kernel/src/main.rs": "0d478251c983cddbf32b293472c236237bed452fc93f83ae1b40c3d1c513b3e3",
+    "kernel/src/boot_launch.rs": "d10010322a94162c7919381432daaa50a564fd353c7c3ac50b47ce6605b772f6",
+    "kernel/src/personality_threads.rs": "5502eb0794e804644a6ec4064c73c7923834e76a454c6600a2878c575b154c32",
+    "xtask/src/main.rs": "d4ab3e6cb742694c017d98e272f6a7988d9d3d723a7dc13e1289361c827e899f",
+    "xtask/src/launch.rs": "79d540c402c5ecea9d2321a4f8413a751843f6061210fe300cd63fc81c15eb14",
+    "xtask/src/lib.rs": "798fe438ef69d886ac68926277af3422eca47bccc850487bb789cdd875a934a1"
+  },
+  "previous_failure": {
+    "serial_sha256": "9b2d545d24cce2152cd8a88349edea4a13de8ad9d15b9942638638852d514f79",
+    "request_pages": 128,
+    "extent_count": 1629,
+    "free_pages": 2688,
+    "largest_free_extent_pages": 126
+  }
+}

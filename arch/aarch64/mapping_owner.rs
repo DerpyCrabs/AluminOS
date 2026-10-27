@@ -33,6 +33,15 @@ impl Access {
 pub enum Layout {
     Plain,
     Guarded,
+    /// Plain exact backing with an aligned virtual base, not physical backing.
+    Aligned(u64),
+}
+impl Layout {
+    /// Request numeric virtual alignment without granting backing authority.
+    pub fn aligned(alignment:u64)->Result<Self,&'static str> {
+        if alignment<PAGE_SIZE || !alignment.is_power_of_two(){return Err("owned alignment geometry");}
+        Ok(Self::Aligned(alignment))
+    }
 }
 /// Non-cloneable capability. Dropping leaks the lease deliberately: only verified
 /// unmap may return it to Frames. No HHDM slice, pointer or Pages accessor exists.
@@ -84,25 +93,29 @@ impl Active {
         &mut self,
         pages: Pages<'static>,
         layout: Layout,
+        profile_clock: Option<&MappingProfileClock>,
     ) -> Result<OwnedMapping, &'static str> {
         let length = pages.range().page_count() * PAGE_SIZE;
         if length == 0 || length / PAGE_SIZE > MAX_PAGES {
             return Err("owned allocation exceeds bound".into());
         }
+        let started = mapping_profile_start(profile_clock);
         let guard = if layout == Layout::Guarded {
             PAGE_SIZE
         } else {
             0
         };
         let bytes = length.checked_add(guard * 2).ok_or("owned window overflow")?;
-        let span = self.owned_ranges.reserve(bytes)?;
+        let span = match layout {
+            Layout::Aligned(alignment) => self.owned_ranges.reserve_aligned(bytes, alignment)?,
+            Layout::Plain | Layout::Guarded => self.owned_ranges.reserve(bytes)?,
+        };
         let reservation = VirtRange::new(VirtAddr::new(span.start()), span.end() - span.start())
             .map_err(|_| "owned reservation")?;
         let tables = self._final_tables.as_ref().ok_or("ARM mapping owner poisoned")?;
-        if !tables
-            .vacant(reservation)
-            .map_err(|_| "owned reservation inspection")?
-        {
+        let vacant = tables.vacant(reservation);
+        mapping_profile_end(profile_clock, 0, started);
+        if !vacant.map_err(|_| "owned reservation inspection")? {
             return Err("owned virtual reservation overlaps mapping".into());
         }
         let start = span.start() + guard;
@@ -120,9 +133,18 @@ impl Active {
         for offset in (0..length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
             // SAFETY: genuine consumed Pages; no alias access escapes. Entire
             // exclusive reservation was vacant; Runtime owns execution boundary.
-            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?) }?;
+            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?, profile_clock) }?;
         }
         owner.healthy = true;
+        #[cfg(feature="test-browser-google")]
+        {
+            use core::sync::atomic::{AtomicU64,Ordering};
+            static MAPS: AtomicU64 = AtomicU64::new(0);
+            let count=MAPS.fetch_add(1,Ordering::Relaxed)+1;
+            if count%256==0 {
+                crate::browser_guest::native_failure(format_args!("owned-va maps={count} end={:#x} tables={}",span.end(),self._final_tables.as_ref().ok_or("owned map poisoned")?.report().table_pages));
+            }
+        }
         Ok(owner)
     }
     pub(crate) unsafe fn protect_owned_inner(
@@ -169,6 +191,15 @@ impl Active {
         // Full free metadata safely forgets only this vacant hole. It never
         // releases live reservations or weakens the physical lease contract.
         let _remembered = self.owned_ranges.release(owner.reservation)?;
+        #[cfg(feature="test-browser-google")]
+        if !_remembered {
+            use core::sync::atomic::{AtomicU64,Ordering};
+            static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+            let count=FORGOTTEN.fetch_add(1,Ordering::Relaxed)+1;
+            if count.is_power_of_two() {
+                crate::browser_guest::native_failure(format_args!("owned-va forgotten-hole count={count} start={:#x} end={:#x}",owner.reservation.start(),owner.reservation.end()));
+            }
+        }
         Ok(ManuallyDrop::into_inner(owner.pages))
     }
     #[inline(never)]

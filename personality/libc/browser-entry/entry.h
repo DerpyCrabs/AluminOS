@@ -34,6 +34,16 @@ uint32_t aluminos_browser_entry_v1_key(uint32_t down, uint32_t key, uint32_t mod
  * buttons bits: primary=1 secondary=2 middle=4 back=8 forward=16.
  * Coordinates device pixels, wheel deltas signed upstream units. */
 uint32_t aluminos_browser_entry_v1_pointer(uint32_t kind, int32_t x, int32_t y, uint32_t button, uint32_t buttons, uint32_t modifiers, int32_t wheel_x, int32_t wheel_y);
+/* Owner-only, nonrecursive observation between event dispatches. Caller supplies
+ * authentic writable output[capacity] and written, disjoint for the whole call.
+ * capacity <= 1 MiB; null output allowed only at zero capacity. No pointer is
+ * retained; UTF-8 JSON is copied without a trailing NUL. kind0 observes actual
+ * title/URL/readiness; kind1 exports completed upstream Speedometer metrics.
+ * Returns 0=written, 1=pending, 2=engine/error, 3=invalid arguments, 4=oversize.
+ * written is zero on pending/error, required byte length on oversize. This bounds
+ * exported bytes, not intermediate JS allocation. Never invoke from callbacks.
+ */
+uint32_t aluminos_browser_entry_v1_observe(uint32_t kind, uint8_t *output, size_t capacity, size_t *written);
 uint32_t aluminos_browser_entry_v1_status(void);
 /* Closes view and drops genuine GC root; not VM/thread/service shutdown.
  * Parent must still drain/cancel owned tasks and release presented frames. */

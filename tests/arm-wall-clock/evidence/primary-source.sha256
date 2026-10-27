@@ -1,0 +1,5 @@
+2906ee153384800a6520bc7e4cf1f4b13c6d5d56ef5172bfba7dc82449a48573  ./arch/arm64/kvm/hypercalls.c
+0613e2f5d21a736e98fb993db17e8db5c8e050b813c59035fb5bd4a696dd7ead  ./drivers/clocksource/arm_arch_timer.c
+007c3c6c8c20a6c7f04a0aafef357119b2c0d96852545b790b415942494bd184  ./drivers/firmware/smccc/kvm_guest.c
+36fc831335186bf40d5e482dddf0dd019400711e8098efba3fe6db266c8d2135  ./drivers/firmware/smccc/smccc.c
+0b30476cc0d779bd8b57df7323b5fe8fa61b09c52ef6452e39841d44e8a4de76  ./include/linux/arm-smccc.h

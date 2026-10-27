@@ -1,0 +1,4 @@
+/home/crab/Projects/AluminOS-runs/aavmf-qemu-source/empty-path
+/usr/share/qemu
+/usr/share/seabios
+/usr/lib/ipxe/qemu

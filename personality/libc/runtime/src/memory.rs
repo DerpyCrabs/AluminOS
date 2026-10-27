@@ -26,6 +26,17 @@ impl<P: PageLease, const N: usize> Ledger<P, N> {
         backend: &B,
         size: usize,
     ) -> Result<NonNull<u8>> {
+        self.allocate_aligned(backend, size, PAGE_BYTES)
+    }
+    pub fn allocate_aligned<B: NativeServices<Pages = P>>(
+        &mut self,
+        backend: &B,
+        size: usize,
+        alignment_bytes: usize,
+    ) -> Result<NonNull<u8>> {
+        if alignment_bytes < PAGE_BYTES || !alignment_bytes.is_power_of_two() {
+            return Err(Error::Invalid);
+        }
         if size == 0 {
             return Err(Error::Invalid);
         }
@@ -37,12 +48,15 @@ impl<P: PageLease, const N: usize> Ledger<P, N> {
             .slots
             .iter_mut()
             .find(|s| s.is_none())
-            .ok_or(Error::Exhausted)?;
-        let lease = backend.allocate_pages(rounded)?;
+            .ok_or_else(|| {
+                backend.diagnostic(b"AluminOS: libc anonymous allocation ledger full\n");
+                Error::Exhausted
+            })?;
+        let lease = backend.allocate_aligned_pages(rounded, alignment_bytes / PAGE_BYTES)?;
         // NativeServices/PageLease are unsafe contracts: validate sizing anyway.
         if lease.bytes() != rounded * PAGE_BYTES
             || lease.bytes() % PAGE_BYTES != 0
-            || lease.base().as_ptr() as usize % PAGE_BYTES != 0
+            || lease.base().as_ptr() as usize % alignment_bytes != 0
         {
             return Err(Error::Io);
         }

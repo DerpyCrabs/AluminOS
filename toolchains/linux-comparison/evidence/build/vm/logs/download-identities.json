@@ -1,0 +1,282 @@
+{
+  "downloads/pnggroup-libpng-v1.6.50.tar.gz": {
+    "bytes": 1582079,
+    "sha256": "71158e53cfdf2877bc99bcab33641d78df3f48e6e0daad030afe9cb8c031aa46"
+  },
+  "downloads/libproxy-libproxy-0.4.18.tar.gz": {
+    "bytes": 98037,
+    "sha256": "0b4a9218d88f6cf9fa25996a3f38329a11f688a9d026141d9d0e966d8fa63837"
+  },
+  "downloads/gperf-3.3.tar.gz": {
+    "bytes": 1831294,
+    "sha256": "fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8"
+  },
+  "downloads/libtiff-libtiff-v4.7.1.tar.gz": {
+    "bytes": 2542874,
+    "sha256": "6ab956415ddb6cae497faad18398ff0fd056d17d8bf7b5921cc194c55b0191fc"
+  },
+  "downloads/mm2-Little-CMS-lcms2.18.tar.gz": {
+    "bytes": 5601241,
+    "sha256": "4f52a4459a93ac02b88e49b04dc0679e52fc92d36d3b722e5a1a44dbe8118236"
+  },
+  "downloads/libuuid-1.0.3.tar.gz": {
+    "bytes": 318256,
+    "sha256": "46af3275291091009ad7f1b899de3d0cea0252737550e7919d17237997db5644"
+  },
+  "downloads/KhronosGroup-OpenGL-Registry-d38ff693f3e99ac5a61e3858de76c6c02976fa67.tar.gz": {
+    "bytes": 113889313,
+    "sha256": "f5f0420a4945fb5630dfade4b6524bda77c962f3d21478fb2acab3ce7774b01e"
+  },
+  "downloads/xiph-ogg-v1.3.6.tar.gz": {
+    "bytes": 254178,
+    "sha256": "95b643da661155d79db9de2fca55daed3a8d491039829def246aacb3d9201c81"
+  },
+  "downloads/icu4c-78.1-sources.tgz": {
+    "bytes": 27979449,
+    "sha256": "6217f58ca39b23127605cfc6c7e0d3475fe4b0d63157011383d716cb41617886"
+  },
+  "downloads/xiph-theora-v1.2.0.tar.gz": {
+    "bytes": 1220808,
+    "sha256": "e0c35771b425c32a052ffb358a2aed14219340ab850b48dc85b01939c0513a31"
+  },
+  "downloads/dbus-dbus-dbus-1.16.2.tar.gz": {
+    "bytes": 1581272,
+    "sha256": "d77cc71acd93e85f2bd2a6fe3a40e5bd023519e3e9fa9b5361e7109f42b74060"
+  },
+  "downloads/pkgconf-pkgconf-pkgconf-2.5.1.tar.gz": {
+    "bytes": 133113,
+    "sha256": "79721badcad1987dead9c3609eb4877ab9b58821c06bdacb824f2c8897c11f2a"
+  },
+  "downloads/google-skia-ee20d565acb08dece4a32e3f209cdd41119015ca.tar.gz": {
+    "bytes": 63756996,
+    "sha256": "8ff4c6b0a592ee8013d697c074d3c1989b581e9e22152d2839a12db1726bfce2"
+  },
+  "downloads/gni-to-cmake.py": {
+    "bytes": 17754,
+    "sha256": "687f7099f7ca29561895e0555e6f1c9eef5b3169a75355a68a4c837dfe6168bd"
+  },
+  "downloads/giflib-5.2.2.tar.gz": {
+    "bytes": 447175,
+    "sha256": "be7ffbd057cadebe2aa144542fd90c6838c6a083b5e8a9048b8ee3b66b29d5fb"
+  },
+  "downloads/GNOME-libxml2-v2.13.8.tar.gz": {
+    "bytes": 3716385,
+    "sha256": "f33a6353a80ccdb483abc3f895d4283f799b8ee9fae778da7a97b73604929138"
+  },
+  "downloads/ngtcp2-nghttp3-v1.14.0.tar.gz": {
+    "bytes": 213053,
+    "sha256": "547c45ed48b477531312f4bc6cdf94efe27ed64e9fc718c3b5b675bd5fbf3257"
+  },
+  "downloads/ngtcp2-sfparse-ff7f230e7df2844afef7dc49631cda03a30455f3.tar.gz": {
+    "bytes": 36569,
+    "sha256": "7dcca433f31aac6514ca2a4f9de1640a668cd9b45a37f129f2fc0fe5617661c6"
+  },
+  "downloads/KhronosGroup-Vulkan-Headers-vulkan-sdk-1.4.328.0.tar.gz": {
+    "bytes": 2765889,
+    "sha256": "ff6d96541fe836f4f18a0db71c4957cdfcdbbf4d2eca1e55ca05a0a2d3483d6b"
+  },
+  "downloads/google-angle-79ac1a8cd767a32cce6401203e20c4bd4ca4d539.tar.gz": {
+    "bytes": 15509372,
+    "sha256": "89e6ddc439215d2a808d78e19217c934937c5dcc288fdc606e6aceb05cbcf991"
+  },
+  "downloads/automake-1.17.tar.gz": {
+    "bytes": 2451070,
+    "sha256": "397767d4db3018dd4440825b60c64258b636eaf6bf99ac8b0897f06c89310acd"
+  },
+  "downloads/curl-curl-curl-8_16_0.tar.gz": {
+    "bytes": 3476261,
+    "sha256": "d4d9a5001b491f5726efe9b50bc4aad03029506e73c9261272e809c64b05e814"
+  },
+  "downloads/abseil-abseil-cpp-20250814.1.tar.gz": {
+    "bytes": 2235716,
+    "sha256": "1692f77d1739bacf3f94337188b78583cf09bab7e420d2dc6c5605a4f86785a1"
+  },
+  "downloads/gn-linux-arm64.zip": {
+    "bytes": 3272099,
+    "sha256": "540956fa42eda1229744f30ce1e7304553e60118e3a3ce33166395cb2ec6ab60"
+  },
+  "downloads/freetype-freetype-VER-2-13-3.tar.gz": {
+    "bytes": 2482495,
+    "sha256": "bc5c898e4756d373e0d991bab053036c5eb2aa7c0d5c67e8662ddc6da40c4103"
+  },
+  "downloads/WebKitCompilerFlags.cmake": {
+    "bytes": 22109,
+    "sha256": "1012604dbf0014071c5f12f2a0a6974eb6e313645993d6ea52ff7df429245dbe"
+  },
+  "downloads/libexpat-libexpat-R_2_7_3.tar.gz": {
+    "bytes": 8441347,
+    "sha256": "7c853a76f7c2a562c3edfd84ca47e487d9eff3966786191dfb60cc441daf82d6"
+  },
+  "downloads/patchelf-0.15.5-aarch64.tar.gz": {
+    "bytes": 479807,
+    "sha256": "6b4c8206c6c1c2f1da76a283fb564df3b339ce844096e0488654001621177435"
+  },
+  "downloads/videolan-dav1d-1.5.1.tar.gz": {
+    "bytes": 1710628,
+    "sha256": "fa635e2bdb25147b1384007c83e15de44c589582bb3b9a53fc1579cb9d74b695"
+  },
+  "downloads/google-highway-1.3.0.tar.gz": {
+    "bytes": 3634890,
+    "sha256": "07b3c1ba2c1096878a85a31a5b9b3757427af963b1141ca904db2f9f4afe0bc2"
+  },
+  "downloads/facebook-zstd-v1.5.7.tar.gz": {
+    "bytes": 2451884,
+    "sha256": "37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3"
+  },
+  "downloads/openssl-openssl-openssl-3.5.3.tar.gz": {
+    "bytes": 53366336,
+    "sha256": "073f7c905a676586c334e6ae420c7ac4f4082ccb2104e8a369308d10b35ba973"
+  },
+  "downloads/webmproject-libwebp-v1.6.0.tar.gz": {
+    "bytes": 3833512,
+    "sha256": "93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136"
+  },
+  "downloads/KhronosGroup-EGL-Registry-3ae2b7c48690d2ce13cc6db3db02dfc0572be65e.tar.gz": {
+    "bytes": 3371678,
+    "sha256": "00f6d5656d8a075ee72ec2ccbe9b803d29bb56695b05622ac4cde95d760a1528"
+  },
+  "downloads/simdutf-simdutf-v7.4.0.tar.gz": {
+    "bytes": 2211861,
+    "sha256": "8fd729ebfd5ec56cb0395bcc176c4801e1f8a0ea834d166d52279d7b9e801283"
+  },
+  "downloads/include_CMakeLists.txt": {
+    "bytes": 1416,
+    "sha256": "c7855853548440805364e501c7d1522d60061fd8c650158e3e33c3b4cab54477"
+  },
+  "downloads/bzip2-1.0.8.tar.gz": {
+    "bytes": 810029,
+    "sha256": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269"
+  },
+  "downloads/nghttp2-nghttp2-v1.68.0.tar.gz": {
+    "bytes": 1041178,
+    "sha256": "07dfdadf670193baa7d6c23a007afa6ff2d3e4301b2a701c41dfd053e3468f09"
+  },
+  "downloads/xiph-vorbis-v1.3.7.tar.gz": {
+    "bytes": 1234573,
+    "sha256": "270c76933d0934e42c5ee0a54a36280e2d87af1de3cc3e584806357e237afd13"
+  },
+  "downloads/parsetab.py": {
+    "bytes": 15336,
+    "sha256": "6b930b6e4e6c2684825d73aa377ab9eecbe3915307aef3c0f7d5839ff77efc14"
+  },
+  "downloads/libjpeg-turbo-libjpeg-turbo-3.1.1.tar.gz": {
+    "bytes": 2506010,
+    "sha256": "304165ae11e64ab752e9cfc07c37bfdc87abd0bfe4bc699e59f34036d9c84f72"
+  },
+  "downloads/harfbuzz-harfbuzz-10.2.0.tar.gz": {
+    "bytes": 36853300,
+    "sha256": "11749926914fd488e08e744538f19329332487a6243eec39ef3c63efa154a578"
+  },
+  "downloads/google-brotli-v1.2.0.tar.gz": {
+    "bytes": 646315,
+    "sha256": "816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec"
+  },
+  "downloads/jeremy-rifkin-cpptrace-v1.0.2.tar.gz": {
+    "bytes": 492768,
+    "sha256": "f92825b3c839c3af851204c79ea2a63871f9060f016e7c0411cfdc1727978feb"
+  },
+  "downloads/ffmpeg-ffmpeg-n7.1.1.tar.gz": {
+    "bytes": 15898141,
+    "sha256": "f117507dc501f2a6c11f9241d8d0c3213846cfad91764361af37befd6b6c523d"
+  },
+  "downloads/AOMediaCodec-libavif-v1.3.0.tar.gz": {
+    "bytes": 14062497,
+    "sha256": "0a545e953cc049bf5bcf4ee467306a2f113a75110edf59e61248873101cd26c1"
+  },
+  "downloads/libsdl-org-SDL-release-3.2.28.tar.gz": {
+    "bytes": 16135500,
+    "sha256": "5c908f07a93087037d3319bc5d820ba8df14ac98bdbdf24af9084ef460ce01b1"
+  },
+  "downloads/skia-bb217acdca1cc0c16b704669dd6f91a1b509c406.tar.gz": {
+    "bytes": 37084,
+    "sha256": "b4448a14576c68286ff6bb07916bb2d77ca757552f8ee355a2917c5d64105751"
+  },
+  "downloads/GPUOpen-LibrariesAndSDKs-VulkanMemoryAllocator-v3.3.0.tar.gz": {
+    "bytes": 962176,
+    "sha256": "c4f6bbe6b5a45c2eb610ca9d231158e313086d5b1a40c9922cb42b597419b14e"
+  },
+  "downloads/sqlite-autoconf-3500400.zip": {
+    "bytes": 3173050,
+    "sha256": "a3db587a1b92ee5ddac2f66b3edb41b26f9c867275782d46c3a088977d6a5b18"
+  },
+  "downloads/webmproject-libvpx-v1.15.2.tar.gz": {
+    "bytes": 5630368,
+    "sha256": "26fcd3db88045dee380e581862a6ef106f49b74b6396ee95c2993a260b4636aa"
+  },
+  "downloads/xiph-opus-v1.5.2.tar.gz": {
+    "bytes": 4183352,
+    "sha256": "9480e329e989f70d69886ded470c7f8cfe6c0667cc4196d4837ac9e668fb7404"
+  },
+  "downloads/skia-e3f919ccfe3ef542cfc983a82146070258fb57f8.tar.gz": {
+    "bytes": 327239,
+    "sha256": "fc72dc638b5a4bbecca1d7992a1f2f15a4e8f597c2f4b5b3ac56d0818b22b14b"
+  },
+  "downloads/simdjson-simdjson-v4.2.4.tar.gz": {
+    "bytes": 6042120,
+    "sha256": "6f942d018561a6c30838651a386a17e6e4abbfc396afd0f62740dea1810dedea"
+  },
+  "downloads/libyuv-d98915a654d3564e4802a0004add46221c4e4348.tar.gz": {
+    "bytes": 616851,
+    "sha256": "46b57ce9a0678369e7767a4378368ff07ba4f25bfb4c59d86ebc8529c4d0826c"
+  },
+  "downloads/ngtcp2-ngtcp2-v1.19.0.tar.gz": {
+    "bytes": 699632,
+    "sha256": "3bd1217c259d0a41807fe442368b9843ff2315910b7051211d0f24bac53acd39"
+  },
+  "downloads/madler-zlib-v1.3.1.tar.gz": {
+    "bytes": 1572744,
+    "sha256": "17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c"
+  },
+  "downloads/fontconfig-fontconfig-2.15.0.tar.gz": {
+    "bytes": 572009,
+    "sha256": "cdebb4b805d33e9bdefcc0ef9743db638d2acb21139bbe1a6a85878d4c3e8c9e"
+  },
+  "downloads/google-woff2-v1.0.2.tar.gz": {
+    "bytes": 38934,
+    "sha256": "add272bb09e6384a4833ffca4896350fdb16e0ca22df68c0384773c67a175594"
+  },
+  "downloads/tukaani-project-xz-v5.8.2.tar.gz": {
+    "bytes": 1603572,
+    "sha256": "f21fdf2c1ee004de30ca40377a273e3369186e6b7ab7b50a410eaa2e2bbefafb"
+  },
+  "downloads/libpng-1.6.50-apng.patch.gz": {
+    "bytes": 10705,
+    "sha256": "687ddc0c7cb128a3ea58e159b5129252537c27ede0c32a93f11f03127f0c0165"
+  },
+  "downloads/davea42-libdwarf-code-v2.2.0.tar.gz": {
+    "bytes": 3566122,
+    "sha256": "379bc309a86a713ca0227c95e4f7f79e5c463200741e315feaa804b43a33d2d9"
+  },
+  "downloads/meson-1.9.0.tar.gz": {
+    "bytes": 4925665,
+    "sha256": "12ca5979a3a625c8944e093c17c32c4c2bd03a48c8877354d88a7077860ef740"
+  },
+  "downloads/libjxl-libjxl-v0.11.1.tar.gz": {
+    "bytes": 1876134,
+    "sha256": "1492dfef8dd6c3036446ac3b340005d92ab92f7d48ee3271b5dac1d36945d3d9"
+  },
+  "downloads/cisco-openh264-v2.6.0.tar.gz": {
+    "bytes": 60302243,
+    "sha256": "558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69"
+  },
+  "downloads/fastfloat-fast_float-v8.1.0.tar.gz": {
+    "bytes": 125830,
+    "sha256": "4bfabb5979716995090ce68dce83f88f99629bc17ae280eae79311c5340143e1"
+  },
+  "downloads/angle-4028ebf8710ee39d2286cb0f847f9b95c59f84d8.tar.gz": {
+    "bytes": 612784,
+    "sha256": "0faddcbd2c5141edf7ea6d2905188754698e40536a9984ece0afcadb385ed476"
+  },
+  "downloads/DetectSSE2.cmake": {
+    "bytes": 2431,
+    "sha256": "6dda18967c5c5eee67e8dfd10d2303dc507b0a50875e6530cb93e7194da7858e"
+  },
+  "downloads/libtom-libtommath-v1.3.0.tar.gz": {
+    "bytes": 251695,
+    "sha256": "6d099e93ff00fa9b18346f4bcd97dcc48c3e91286f7e16c4ac5515a7171c3149"
+  },
+  "downloads/WebKitMacros.cmake": {
+    "bytes": 18897,
+    "sha256": "351d98747698b1b3defe5407de07136c37acdbf82a3017acbfc2f18f324cd594"
+  }
+}

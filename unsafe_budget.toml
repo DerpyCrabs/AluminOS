@@ -16,7 +16,7 @@ version = 1
 "firmware/acpi/src/interrupts.rs" = 0
 "firmware/acpi/tests/interrupts.rs" = 0
 "kernel/build.rs" = 0
-"kernel/src/main.rs" = 33
+"kernel/src/main.rs" = 34
 "kernel/src/frame_owner.rs" = 4
 "tests/architecture/src/frame_owner_tests.rs" = 0
 "xtask/src/lib.rs" = 0
@@ -49,7 +49,7 @@ version = 1
 "arch/aarch64/host_tests.rs" = 0
 "arch/x86_64/host_tests.rs" = 0
 "tests/architecture/src/lib.rs" = 0
-"arch/aarch64/memory.rs" = 12
+"arch/aarch64/memory.rs" = 14
 "arch/x86_64/memory.rs" = 16
 "tests/architecture/src/mapping_tests.rs" = 5
 "kernel/src/memory_probe.rs" = 0
@@ -78,7 +78,7 @@ version = 1
 "xtask/tests/display.rs" = 0
 
 # Paired IRQ/timer source review; shared policy correction separately reviewed.
-"arch/aarch64/interrupt.rs" = 31
+"arch/aarch64/interrupt.rs" = 33
 "arch/aarch64/time.rs" = 6
 "arch/x86_64/interrupt.rs" = 33
 "arch/x86_64/time.rs" = 6
@@ -101,7 +101,7 @@ version = 1
 "firmware/acpi/tests/mock_host.rs" = 25
 "firmware/acpi/examples/freestanding_link.rs" = 4
 # Persistent owned vectors and safe deferred-work queue source review.
-"arch/aarch64/runtime.rs" = 14
+"arch/aarch64/runtime.rs" = 17
 "arch/x86_64/runtime.rs" = 19
 "tests/architecture/src/runtime_tests.rs" = 0
 "kernel/platform/src/work.rs" = 0
@@ -191,7 +191,7 @@ version = 1
 "kernel/scheduler/src/model_context.rs" = 2
 "kernel/scheduler/src/tests.rs" = 16
 "arch/x86_64/context.rs" = 15
-"arch/aarch64/context.rs" = 4
+"arch/aarch64/context.rs" = 11
 "kernel/src/thread_runtime.rs" = 3
 "kernel/src/thread_smoke.rs" = 9
 "tests/architecture/src/context_tests.rs" = 0
@@ -258,9 +258,9 @@ version = 1
 "tests/foreign-context/src/lib.rs" = 0
 "personality/libc/runtime/src/abi.rs" = 0
 "personality/libc/runtime/src/activation.rs" = 16
-"personality/libc/runtime/src/boundary.rs" = 43
+"personality/libc/runtime/src/boundary.rs" = 45
 "personality/libc/runtime/src/descriptors.rs" = 0
-"personality/libc/runtime/src/exports.rs" = 217
+"personality/libc/runtime/src/exports.rs" = 220
 "personality/libc/runtime/src/lib.rs" = 0
 "personality/libc/runtime/src/lifecycle.rs" = 0
 "personality/libc/runtime/src/memory.rs" = 1
@@ -268,6 +268,7 @@ version = 1
 "personality/libc/runtime/src/services.rs" = 0
 "personality/libc/runtime/tests/boundary.rs" = 16
 "personality/libc/runtime/tests/core.rs" = 7
+"personality/libc/runtime/tests/aligned_allocation.rs" = 7
 "personality/libc/runtime/tests/support/mod.rs" = 4
 "kernel/src/cxx_guest.rs" = 29
 "arch/x86_64/cxx_image.rs" = 15
@@ -275,18 +276,20 @@ version = 1
 
 # Scoped owned-view source review, audits/2026-10-27-owned-vm-integration-source.md.
 "arch/x86_64/mapping_owner.rs" = 8
-"kernel/memory/tests/removal.rs" = 4
+"kernel/memory/tests/removal.rs" = 6
 
 # Browser queue/services and VM source reviews, 2026-10-27; thread fixes remain separate.
-"personality/browser-runtime/src/lib.rs" = 13
+"personality/browser-runtime/src/lib.rs" = 0
 "personality/browser-runtime/src/exports.rs" = 11
-"personality/browser-runtime/src/queue.rs" = 0
+"services/executor/src/queue.rs" = 0
+"services/executor/src/lib.rs" = 13
+"services/executor/tests/owner.rs" = 29
 "personality/browser-runtime/tests/owner.rs" = 29
-"personality/browser-services/src/lib.rs" = 30
+"personality/browser-services/src/lib.rs" = 34
 "kernel/src/browser_services.rs" = 10
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 14
-"tests/browser-services/src/lib.rs" = 17
+"kernel/src/browser_owner.rs" = 20
+"tests/browser-services/src/lib.rs" = 20
 "personality/libc/runtime/src/vm.rs" = 4
 
 # Thread R3 and browser image source reviews, 2026-10-27.
@@ -299,7 +302,7 @@ version = 1
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
-"kernel/src/browser_guest.rs" = 39
+"kernel/src/browser_guest.rs" = 40
 "personality/libc/runtime/src/browser.rs" = 40
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
@@ -338,3 +341,47 @@ version = 1
 # ADR0092: native URL editor and focused tests are safe; navigation adds one checked FFI call.
 "kernel/src/browser_chrome.rs" = 0
 "tests/browser-chrome/src/lib.rs" = 0
+
+# ARM KVM SMCCC entropy/PTP: one bounded register-only HVC wrapper each.
+"arch/aarch64/entropy.rs" = 1
+"arch/aarch64/wall_clock.rs" = 1
+"board/qemu-virt/network.rs" = 0
+"tests/arm-entropy/compile.rs" = 0
+"tests/arm-entropy/protocol.rs" = 0
+"tests/arm-wall-clock/compile.rs" = 0
+"tests/arm-wall-clock/protocol.rs" = 0
+
+# Target-selected libc ABI layouts and bounded-write regression.
+"arch/aarch64/libc_stat.rs" = 0
+"arch/x86_64/libc_stat.rs" = 0
+"personality/libc/runtime/build.rs" = 0
+"tests/arm-libc-stat/src/lib.rs" = 1
+
+# Scoped ARM checkpoint review: tests/arm-policy/README.md (ADR0093/0094,
+# owned-view evidence); exact ceilings, no reserve and no runtime exemption.
+"arch/aarch64/cxx_image.rs" = 11
+"arch/aarch64/mapping_owner.rs" = 8
+"arch/aarch64/owned_ranges.rs" = 0
+"arch/aarch64/personality_tls.rs" = 7
+"kernel/src/owned_view_smoke.rs" = 4
+"tests/arm-cxx-image/src/lib.rs" = 0
+"tests/arm-personality-tls/src/lib.rs" = 0
+"xtask/tests/browser_google.rs" = 0
+
+# Focused ARM browser mapping/clock tests and retained numeric source evidence.
+"kernel/memory/tests/canonical_runs.rs" = 0
+"kernel/memory/tests/identity_index.rs" = 0
+"kernel/memory/tests/manifest_index.rs" = 0
+"kernel/memory/tests/static_blocks.rs" = 0
+"tests/architecture/src/arm_static_blocks_tests.rs" = 0
+"tests/arm-owned-ranges/aligned.rs" = 0
+"tests/arm-owned-ranges/churn.rs" = 0
+"tests/arm-owned-ranges/evidence/arm-owned-ranges.rs" = 0
+"tests/arm-owned-ranges/evidence/x86-owned-ranges.rs" = 0
+"tests/board-network-clock/clock.rs" = 0
+"tests/board-network-clock/compile.rs" = 0
+"xtask/tests/browser_speedometer.rs" = 0
+
+"ui/scene/src/surface.rs" = 0
+"ui/scene/tests/surface.rs" = 0
+"kernel/src/native_surfaces.rs" = 0

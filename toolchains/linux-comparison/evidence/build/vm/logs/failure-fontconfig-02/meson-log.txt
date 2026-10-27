@@ -1,0 +1,1310 @@
+Build started at 2026-10-27T14:18:29.140690
+Main binary: /usr/bin/python3
+Build Options: -Dnls=disabled -Dtools=disabled -Ddoc=disabled -Dcache-build=disabled -Diconv=enabled -Dtests=disabled -Doptimization=plain -Ddebug=false '-Dcmake_prefix_path=['"'"'/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release'"'"','"'"'/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/debug'"'"']' -Dprefix=/home/aluminos/linux-comparison/vcpkg/packages/fontconfig_arm64-linux-release -Dlibdir=lib -Dbackend=ninja -Dwrap_mode=nodownload -Dpkgconfig.relocatable=True '-Dpkg_config_path=['"'"'/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig'"'"','"'"'/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig'"'"']' --native-file=/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/meson-arm64-linux-release-rel.log
+Python system: Linux
+The Meson build system
+Version: 1.9.0
+Source dir: /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean
+Build dir: /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel
+Build type: native build
+DEPRECATION: WrapDB v1 is deprecated, updated using `meson wrap update expat`
+DEPRECATION: WrapDB v1 is deprecated, updated using `meson wrap update zlib`
+DEPRECATION: WrapDB v1 is deprecated, updated using `meson wrap update libpng`
+Project name: fontconfig
+Project version: 2.15.0
+-----------
+Detecting compiler via: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG --version` -> 0
+stdout:
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin
+-----------
+Running command: -x c -E -dM -
+-----
+-----------
+Detecting linker via: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -Wl,--version -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+stdout:
+Ubuntu LLD 19.1.1 (compatible with GNU linkers)
+-----------
+-----------
+Detecting LLD linker via: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld -Wl,-v -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib` -> 1
+stdout:
+Ubuntu LLD 19.1.1 (compatible with GNU linkers)
+-----------
+stderr:
+ld.lld: error: undefined symbol: main
+>>> referenced by /lib/aarch64-linux-gnu/Scrt1.o:(_start)
+>>> referenced by /lib/aarch64-linux-gnu/Scrt1.o:(_start)
+clang: error: linker command failed with exit code 1 (use -v to see invocation)
+-----------
+Sanity testing C compiler: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG
+Is cross compiler: False.
+Sanity check compiler command line: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG sanitycheckc.c -o sanitycheckc.exe -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include -D_FILE_OFFSET_BITS=64 -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib
+Sanity check compile stdout:
+
+-----
+Sanity check compile stderr:
+
+-----
+Running test binary command:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/sanitycheckc.exe
+-----------
+Sanity check: `/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/sanitycheckc.exe` -> 0
+C compiler for the host machine: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG (clang 19.1.1 "Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)")
+C linker for the host machine: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG ld.lld 19.1.1
+-----------
+Detecting archiver via: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/llvm-ar --version` -> 0
+stdout:
+Ubuntu LLVM version 19.1.1
+  Optimized build.
+-----------
+-----------
+Detecting compiler via: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG --version` -> 0
+stdout:
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin
+-----------
+Running command: -x c -E -dM -
+-----
+-----------
+Detecting linker via: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -Wl,--version -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+stdout:
+Ubuntu LLD 19.1.1 (compatible with GNU linkers)
+-----------
+-----------
+Detecting LLD linker via: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld -Wl,-v -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib` -> 1
+stdout:
+Ubuntu LLD 19.1.1 (compatible with GNU linkers)
+-----------
+stderr:
+ld.lld: error: undefined symbol: main
+>>> referenced by /lib/aarch64-linux-gnu/Scrt1.o:(_start)
+>>> referenced by /lib/aarch64-linux-gnu/Scrt1.o:(_start)
+clang: error: linker command failed with exit code 1 (use -v to see invocation)
+-----------
+Sanity testing C compiler: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG
+Is cross compiler: False.
+Sanity check compiler command line: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG sanitycheckc.c -o sanitycheckc.exe -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include -D_FILE_OFFSET_BITS=64 -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib
+Sanity check compile stdout:
+
+-----
+Sanity check compile stderr:
+
+-----
+Running test binary command:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/sanitycheckc.exe
+-----------
+Sanity check: `/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/sanitycheckc.exe` -> 0
+C compiler for the build machine: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG (clang 19.1.1 "Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)")
+C linker for the build machine: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG ld.lld 19.1.1
+-----------
+Detecting archiver via: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/llvm-ar --version` -> 0
+stdout:
+Ubuntu LLVM version 19.1.1
+  Optimized build.
+-----------
+Build machine cpu family: aarch64
+Build machine cpu: aarch64
+Host machine cpu family: aarch64
+Host machine cpu: aarch64
+Target machine cpu family: aarch64
+Target machine cpu: aarch64
+Pkg-config binary for host machine specified from cross file, native file, or env var as ['/bin/pkg-config']
+Found pkg-config: YES (/bin/pkg-config) 1.8.1
+Determining dependency 'freetype2' with pkg-config executable '/bin/pkg-config'
+env[PKG_CONFIG]: /bin/pkg-config
+env[PKG_CONFIG_PATH]: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig:/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig
+-----------
+Called: `/bin/pkg-config --modversion freetype2` -> 0
+stdout:
+26.2.20
+-----------
+env[PKG_CONFIG]: /bin/pkg-config
+env[PKG_CONFIG_PATH]: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig:/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig
+-----------
+Called: `/bin/pkg-config --cflags freetype2` -> 0
+stdout:
+-I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include/libpng16
+-----------
+env[PKG_CONFIG]: /bin/pkg-config
+env[PKG_CONFIG_ALLOW_SYSTEM_LIBS]: 1
+env[PKG_CONFIG_PATH]: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig:/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig
+-----------
+Called: `/bin/pkg-config --libs freetype2` -> 0
+stdout:
+-L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib -lfreetype -lbz2 -lpng16 -lz -lbrotlidec -lbrotlicommon -lm
+-----------
+env[PKG_CONFIG]: /bin/pkg-config
+env[PKG_CONFIG_PATH]: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig:/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig
+-----------
+Called: `/bin/pkg-config --libs freetype2` -> 0
+stdout:
+-L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib -lfreetype -lbz2 -lpng16 -lz -lbrotlidec -lbrotlicommon -lm
+-----------
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpi3j7f_xb
+Code:
+
+        #include<stddef.h>
+        #include<stdio.h>
+        int main(void) {
+            printf("%ld\n", (long)(sizeof(void *)));
+            return 0;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpi3j7f_xb/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpi3j7f_xb/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Program stdout:
+
+8
+
+Program stderr:
+
+
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpwcvutze2
+Code:
+
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpwcvutze2/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpwcvutze2/output.obj -c -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Werror=unknown-warning-option -Werror=unused-command-line-argument -Werror=ignored-optimization-argument --print-search-dirs` -> 0
+stdout:
+programs: =/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin:/usr/lib/gcc/aarch64-linux-gnu/13/../../../../aarch64-linux-gnu/bin
+libraries: =/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/lib/clang/19:/usr/lib/gcc/aarch64-linux-gnu/13:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:/lib:/usr/lib
+-----------
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpx0tcvyzn
+Code:
+int main(void) { return 0; }
+
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpx0tcvyzn/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpx0tcvyzn/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -lm -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld -Wl,--allow-shlib-undefined -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Run-time dependency freetype2 found: YES 26.2.20
+Determining dependency 'expat' with pkg-config executable '/bin/pkg-config'
+env[PKG_CONFIG]: /bin/pkg-config
+env[PKG_CONFIG_PATH]: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig:/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig
+-----------
+Called: `/bin/pkg-config --modversion expat` -> 0
+stdout:
+2.7.3
+-----------
+env[PKG_CONFIG]: /bin/pkg-config
+env[PKG_CONFIG_PATH]: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig:/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig
+-----------
+Called: `/bin/pkg-config --cflags expat` -> 0
+stdout:
+-I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include -DXML_STATIC
+-----------
+env[PKG_CONFIG]: /bin/pkg-config
+env[PKG_CONFIG_ALLOW_SYSTEM_LIBS]: 1
+env[PKG_CONFIG_PATH]: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig:/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig
+-----------
+Called: `/bin/pkg-config --libs expat` -> 0
+stdout:
+-L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib -lexpat -lm
+-----------
+env[PKG_CONFIG]: /bin/pkg-config
+env[PKG_CONFIG_PATH]: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig:/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/share/pkgconfig
+-----------
+Called: `/bin/pkg-config --libs expat` -> 0
+stdout:
+-L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib -lexpat -lm
+-----------
+Run-time dependency expat found: YES 2.7.3
+Program python3 found: YES (/usr/bin/python3)
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpfm7dy381
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("dirent.h")
+          #error "Header 'dirent.h' could not be found"
+         #endif
+        #else
+         #include <dirent.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpfm7dy381/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "dirent.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmptuttq8mk
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("fcntl.h")
+          #error "Header 'fcntl.h' could not be found"
+         #endif
+        #else
+         #include <fcntl.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmptuttq8mk/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "fcntl.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpg829zt4d
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("stdlib.h")
+          #error "Header 'stdlib.h' could not be found"
+         #endif
+        #else
+         #include <stdlib.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpg829zt4d/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "stdlib.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpg36etmey
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("string.h")
+          #error "Header 'string.h' could not be found"
+         #endif
+        #else
+         #include <string.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpg36etmey/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "string.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp9esh6fwy
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("unistd.h")
+          #error "Header 'unistd.h' could not be found"
+         #endif
+        #else
+         #include <unistd.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp9esh6fwy/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "unistd.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpmdu02h0y
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("sys/statvfs.h")
+          #error "Header 'sys/statvfs.h' could not be found"
+         #endif
+        #else
+         #include <sys/statvfs.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpmdu02h0y/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "sys/statvfs.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpxg1370mk
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("sys/vfs.h")
+          #error "Header 'sys/vfs.h' could not be found"
+         #endif
+        #else
+         #include <sys/vfs.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpxg1370mk/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "sys/vfs.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpvjozo2q6
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("sys/statfs.h")
+          #error "Header 'sys/statfs.h' could not be found"
+         #endif
+        #else
+         #include <sys/statfs.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpvjozo2q6/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "sys/statfs.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmppji1_tv6
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("sys/param.h")
+          #error "Header 'sys/param.h' could not be found"
+         #endif
+        #else
+         #include <sys/param.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmppji1_tv6/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "sys/param.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpp86nejk7
+Code:
+
+        #ifdef __has_include
+         #if !__has_include("sys/mount.h")
+          #error "Header 'sys/mount.h' could not be found"
+         #endif
+        #else
+         #include <sys/mount.h>
+        #endif
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpp86nejk7/testfile.c -E -P -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -P -O0 -Werror=implicit-function-declaration` -> 0
+Has header "sys/mount.h" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpkwqhcirk
+Code:
+
+        #define link meson_disable_define_of_link
+        
+        #include <limits.h>
+        #undef link
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char link (void);
+        
+        #if defined __stub_link || defined __stub___link
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return link ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpkwqhcirk/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpkwqhcirk/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "link" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpm_k8jl7m
+Code:
+
+        #define mkstemp meson_disable_define_of_mkstemp
+        
+        #include <limits.h>
+        #undef mkstemp
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char mkstemp (void);
+        
+        #if defined __stub_mkstemp || defined __stub___mkstemp
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return mkstemp ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpm_k8jl7m/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpm_k8jl7m/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "mkstemp" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpa63hf6tz
+Code:
+
+        #define mkostemp meson_disable_define_of_mkostemp
+        
+        #include <limits.h>
+        #undef mkostemp
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char mkostemp (void);
+        
+        #if defined __stub_mkostemp || defined __stub___mkostemp
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return mkostemp ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpa63hf6tz/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpa63hf6tz/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "mkostemp" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpcntldym_
+Code:
+
+        #define _mktemp_s meson_disable_define_of__mktemp_s
+        
+        #include <limits.h>
+        #undef _mktemp_s
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char _mktemp_s (void);
+        
+        #if defined __stub__mktemp_s || defined __stub____mktemp_s
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return _mktemp_s ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpcntldym_/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpcntldym_/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 1
+stderr:
+ld.lld: error: undefined symbol: _mktemp_s
+>>> referenced by testfile.c
+>>>               /tmp/testfile-50cc6c.o:(main)
+clang: error: linker command failed with exit code 1 (use -v to see invocation)
+-----------
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpctb5cxtl
+Code:
+
+        int main(void) {
+
+        /* With some toolchains (MSYS2/mingw for example) the compiler
+         * provides various builtins which are not really implemented and
+         * fall back to the stdlib where they aren't provided and fail at
+         * build/link time. In case the user provides a header, including
+         * the header didn't lead to the function being defined, and the
+         * function we are checking isn't a builtin itself we assume the
+         * builtin is not functional and we just error out. */
+        #if !1 && !defined(_mktemp_s) && !0
+            #error "No definition for __builtin__mktemp_s found in the prefix"
+        #endif
+
+        #ifdef __has_builtin
+            #if !__has_builtin(__builtin__mktemp_s)
+                #error "__builtin__mktemp_s not found"
+            #endif
+        #elif ! defined(_mktemp_s)
+            __builtin__mktemp_s;
+        #endif
+        return 0;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpctb5cxtl/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpctb5cxtl/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 1
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpctb5cxtl/testfile.c:17:18: error: "__builtin__mktemp_s not found"
+   17 |                 #error "__builtin__mktemp_s not found"
+      |                  ^
+1 error generated.
+-----------
+Checking for function "_mktemp_s" : NO 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp84q5m7ui
+Code:
+
+        #define mkdtemp meson_disable_define_of_mkdtemp
+        
+        #include <limits.h>
+        #undef mkdtemp
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char mkdtemp (void);
+        
+        #if defined __stub_mkdtemp || defined __stub___mkdtemp
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return mkdtemp ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp84q5m7ui/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp84q5m7ui/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "mkdtemp" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmppiqei_vp
+Code:
+
+        #define getopt meson_disable_define_of_getopt
+        
+        #include <limits.h>
+        #undef getopt
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char getopt (void);
+        
+        #if defined __stub_getopt || defined __stub___getopt
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return getopt ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmppiqei_vp/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmppiqei_vp/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "getopt" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpqq036mz_
+Code:
+
+        #define getopt_long meson_disable_define_of_getopt_long
+        
+        #include <limits.h>
+        #undef getopt_long
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char getopt_long (void);
+        
+        #if defined __stub_getopt_long || defined __stub___getopt_long
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return getopt_long ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpqq036mz_/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpqq036mz_/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "getopt_long" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpvav248x0
+Code:
+
+        #define getprogname meson_disable_define_of_getprogname
+        
+        #include <limits.h>
+        #undef getprogname
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char getprogname (void);
+        
+        #if defined __stub_getprogname || defined __stub___getprogname
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return getprogname ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpvav248x0/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpvav248x0/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 1
+stderr:
+ld.lld: error: undefined symbol: getprogname
+>>> referenced by testfile.c
+>>>               /tmp/testfile-5211dd.o:(main)
+clang: error: linker command failed with exit code 1 (use -v to see invocation)
+-----------
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpblsk4q1r
+Code:
+
+        int main(void) {
+
+        /* With some toolchains (MSYS2/mingw for example) the compiler
+         * provides various builtins which are not really implemented and
+         * fall back to the stdlib where they aren't provided and fail at
+         * build/link time. In case the user provides a header, including
+         * the header didn't lead to the function being defined, and the
+         * function we are checking isn't a builtin itself we assume the
+         * builtin is not functional and we just error out. */
+        #if !1 && !defined(getprogname) && !0
+            #error "No definition for __builtin_getprogname found in the prefix"
+        #endif
+
+        #ifdef __has_builtin
+            #if !__has_builtin(__builtin_getprogname)
+                #error "__builtin_getprogname not found"
+            #endif
+        #elif ! defined(getprogname)
+            __builtin_getprogname;
+        #endif
+        return 0;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpblsk4q1r/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpblsk4q1r/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 1
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpblsk4q1r/testfile.c:17:18: error: "__builtin_getprogname not found"
+   17 |                 #error "__builtin_getprogname not found"
+      |                  ^
+1 error generated.
+-----------
+Checking for function "getprogname" : NO 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmptl1acth3
+Code:
+
+        #define getexecname meson_disable_define_of_getexecname
+        
+        #include <limits.h>
+        #undef getexecname
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char getexecname (void);
+        
+        #if defined __stub_getexecname || defined __stub___getexecname
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return getexecname ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmptl1acth3/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmptl1acth3/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 1
+stderr:
+ld.lld: error: undefined symbol: getexecname
+>>> referenced by testfile.c
+>>>               /tmp/testfile-7023cc.o:(main)
+clang: error: linker command failed with exit code 1 (use -v to see invocation)
+-----------
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpc9f8o6zw
+Code:
+
+        int main(void) {
+
+        /* With some toolchains (MSYS2/mingw for example) the compiler
+         * provides various builtins which are not really implemented and
+         * fall back to the stdlib where they aren't provided and fail at
+         * build/link time. In case the user provides a header, including
+         * the header didn't lead to the function being defined, and the
+         * function we are checking isn't a builtin itself we assume the
+         * builtin is not functional and we just error out. */
+        #if !1 && !defined(getexecname) && !0
+            #error "No definition for __builtin_getexecname found in the prefix"
+        #endif
+
+        #ifdef __has_builtin
+            #if !__has_builtin(__builtin_getexecname)
+                #error "__builtin_getexecname not found"
+            #endif
+        #elif ! defined(getexecname)
+            __builtin_getexecname;
+        #endif
+        return 0;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpc9f8o6zw/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpc9f8o6zw/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 1
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpc9f8o6zw/testfile.c:17:18: error: "__builtin_getexecname not found"
+   17 |                 #error "__builtin_getexecname not found"
+      |                  ^
+1 error generated.
+-----------
+Checking for function "getexecname" : NO 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpkkj4nppt
+Code:
+
+        #define rand meson_disable_define_of_rand
+        
+        #include <limits.h>
+        #undef rand
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char rand (void);
+        
+        #if defined __stub_rand || defined __stub___rand
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return rand ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpkkj4nppt/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpkkj4nppt/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "rand" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp85yl7nvq
+Code:
+
+        #define random meson_disable_define_of_random
+        
+        #include <limits.h>
+        #undef random
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char random (void);
+        
+        #if defined __stub_random || defined __stub___random
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return random ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp85yl7nvq/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp85yl7nvq/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "random" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmphbzn4vvg
+Code:
+
+        #define lrand48 meson_disable_define_of_lrand48
+        
+        #include <limits.h>
+        #undef lrand48
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char lrand48 (void);
+        
+        #if defined __stub_lrand48 || defined __stub___lrand48
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return lrand48 ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmphbzn4vvg/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmphbzn4vvg/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "lrand48" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmphoacw9ir
+Code:
+
+        #define random_r meson_disable_define_of_random_r
+        
+        #include <limits.h>
+        #undef random_r
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char random_r (void);
+        
+        #if defined __stub_random_r || defined __stub___random_r
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return random_r ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmphoacw9ir/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmphoacw9ir/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "random_r" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpe6q4_nl7
+Code:
+
+        #define rand_r meson_disable_define_of_rand_r
+        
+        #include <limits.h>
+        #undef rand_r
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char rand_r (void);
+        
+        #if defined __stub_rand_r || defined __stub___rand_r
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return rand_r ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpe6q4_nl7/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpe6q4_nl7/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "rand_r" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpcree34n4
+Code:
+
+        #define readlink meson_disable_define_of_readlink
+        
+        #include <limits.h>
+        #undef readlink
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char readlink (void);
+        
+        #if defined __stub_readlink || defined __stub___readlink
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return readlink ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpcree34n4/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpcree34n4/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "readlink" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp7yn4wt4_
+Code:
+
+        #define fstatvfs meson_disable_define_of_fstatvfs
+        
+        #include <limits.h>
+        #undef fstatvfs
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char fstatvfs (void);
+        
+        #if defined __stub_fstatvfs || defined __stub___fstatvfs
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return fstatvfs ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp7yn4wt4_/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp7yn4wt4_/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "fstatvfs" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpdhpurvb6
+Code:
+
+        #define fstatfs meson_disable_define_of_fstatfs
+        
+        #include <limits.h>
+        #undef fstatfs
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char fstatfs (void);
+        
+        #if defined __stub_fstatfs || defined __stub___fstatfs
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return fstatfs ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpdhpurvb6/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpdhpurvb6/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "fstatfs" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpxbyaxt5w
+Code:
+
+        #define lstat meson_disable_define_of_lstat
+        
+        #include <limits.h>
+        #undef lstat
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char lstat (void);
+        
+        #if defined __stub_lstat || defined __stub___lstat
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return lstat ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpxbyaxt5w/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpxbyaxt5w/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "lstat" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp8bgmbv0o
+Code:
+
+        #define mmap meson_disable_define_of_mmap
+        
+        #include <limits.h>
+        #undef mmap
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char mmap (void);
+        
+        #if defined __stub_mmap || defined __stub___mmap
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return mmap ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp8bgmbv0o/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp8bgmbv0o/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "mmap" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp53417gxw
+Code:
+
+        #define vprintf meson_disable_define_of_vprintf
+        
+        #include <limits.h>
+        #undef vprintf
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char vprintf (void);
+        
+        #if defined __stub_vprintf || defined __stub___vprintf
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return vprintf ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp53417gxw/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp53417gxw/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp53417gxw/testfile.c:10:14: warning: incompatible redeclaration of library function 'vprintf' [-Wincompatible-library-redeclaration]
+   10 |         char vprintf (void);
+      |              ^
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp53417gxw/testfile.c:10:14: note: 'vprintf' is a builtin with type 'int (const char *restrict, __builtin_va_list)'
+1 warning generated.
+-----------
+Checking for function "vprintf" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpzjj6hvda
+Code:
+
+        #define FT_Get_BDF_Property meson_disable_define_of_FT_Get_BDF_Property
+        
+        #include <limits.h>
+        #undef FT_Get_BDF_Property
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char FT_Get_BDF_Property (void);
+        
+        #if defined __stub_FT_Get_BDF_Property || defined __stub___FT_Get_BDF_Property
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return FT_Get_BDF_Property ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include/libpng16 /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpzjj6hvda/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpzjj6hvda/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Wl,--start-group /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libfreetype.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbz2.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libpng16.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libz.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlidec.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlicommon.a -lm -Wl,--end-group -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "FT_Get_BDF_Property" with dependency freetype2: YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp65d_g0kl
+Code:
+
+        #define FT_Get_PS_Font_Info meson_disable_define_of_FT_Get_PS_Font_Info
+        
+        #include <limits.h>
+        #undef FT_Get_PS_Font_Info
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char FT_Get_PS_Font_Info (void);
+        
+        #if defined __stub_FT_Get_PS_Font_Info || defined __stub___FT_Get_PS_Font_Info
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return FT_Get_PS_Font_Info ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include/libpng16 /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp65d_g0kl/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp65d_g0kl/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Wl,--start-group /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libfreetype.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbz2.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libpng16.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libz.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlidec.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlicommon.a -lm -Wl,--end-group -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "FT_Get_PS_Font_Info" with dependency freetype2: YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp8s92s5a_
+Code:
+
+        #define FT_Has_PS_Glyph_Names meson_disable_define_of_FT_Has_PS_Glyph_Names
+        
+        #include <limits.h>
+        #undef FT_Has_PS_Glyph_Names
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char FT_Has_PS_Glyph_Names (void);
+        
+        #if defined __stub_FT_Has_PS_Glyph_Names || defined __stub___FT_Has_PS_Glyph_Names
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return FT_Has_PS_Glyph_Names ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include/libpng16 /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp8s92s5a_/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp8s92s5a_/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Wl,--start-group /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libfreetype.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbz2.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libpng16.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libz.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlidec.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlicommon.a -lm -Wl,--end-group -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "FT_Has_PS_Glyph_Names" with dependency freetype2: YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp394mkiqs
+Code:
+
+        #define FT_Get_X11_Font_Format meson_disable_define_of_FT_Get_X11_Font_Format
+        
+        #include <limits.h>
+        #undef FT_Get_X11_Font_Format
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char FT_Get_X11_Font_Format (void);
+        
+        #if defined __stub_FT_Get_X11_Font_Format || defined __stub___FT_Get_X11_Font_Format
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return FT_Get_X11_Font_Format ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include/libpng16 /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp394mkiqs/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp394mkiqs/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Wl,--start-group /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libfreetype.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbz2.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libpng16.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libz.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlidec.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlicommon.a -lm -Wl,--end-group -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "FT_Get_X11_Font_Format" with dependency freetype2: YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmptpu9p6xq
+Code:
+
+        #define FT_Done_MM_Var meson_disable_define_of_FT_Done_MM_Var
+        
+        #include <limits.h>
+        #undef FT_Done_MM_Var
+        
+        #ifdef __cplusplus
+        extern "C"
+        #endif
+        char FT_Done_MM_Var (void);
+        
+        #if defined __stub_FT_Done_MM_Var || defined __stub___FT_Done_MM_Var
+        fail fail fail this function is not going to work
+        #endif
+        
+        int main(void) {
+          return FT_Done_MM_Var ();
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../include/libpng16 /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmptpu9p6xq/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmptpu9p6xq/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Wl,--start-group /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libfreetype.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbz2.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libpng16.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libz.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlidec.a /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib/pkgconfig/../../lib/libbrotlicommon.a -lm -Wl,--end-group -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking for function "FT_Done_MM_Var" with dependency freetype2: YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpt0x_ndvq
+Code:
+
+        #include <fcntl.h>
+        int main(void) {
+            /* If it's not defined as a macro, try to use as a symbol */
+            #ifndef posix_fadvise
+                posix_fadvise;
+            #endif
+            return 0;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpt0x_ndvq/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpt0x_ndvq/output.obj -c -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Werror=unknown-warning-option -Werror=unused-command-line-argument -Werror=ignored-optimization-argument` -> 0
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpt0x_ndvq/testfile.c:6:17: warning: expression result unused [-Wunused-value]
+    6 |                 posix_fadvise;
+      |                 ^~~~~~~~~~~~~
+1 warning generated.
+-----------
+Header "fcntl.h" has symbol "posix_fadvise" : YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmph45g0nr8
+Code:
+#include <sys/statvfs.h>
+
+        void bar(void) {
+            struct statvfs foo;
+            (void) ( foo.f_basetype );
+
+            (void) foo;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmph45g0nr8/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmph45g0nr8/output.obj -c -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Werror=unknown-warning-option -Werror=unused-command-line-argument -Werror=ignored-optimization-argument` -> 1
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmph45g0nr8/testfile.c:5:26: error: no member named 'f_basetype' in 'struct statvfs'
+    5 |             (void) ( foo.f_basetype );
+      |                      ~~~ ^
+1 error generated.
+-----------
+Checking whether type "struct statvfs" has member "f_basetype" : NO 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp6ddwsgjt
+Code:
+#include <sys/statvfs.>
+
+        void bar(void) {
+            struct statvfs foo;
+            (void) ( foo.f_fstypename );
+
+            (void) foo;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp6ddwsgjt/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp6ddwsgjt/output.obj -c -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Werror=unknown-warning-option -Werror=unused-command-line-argument -Werror=ignored-optimization-argument` -> 1
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp6ddwsgjt/testfile.c:1:10: fatal error: 'sys/statvfs.' file not found
+    1 | #include <sys/statvfs.>
+      |          ^~~~~~~~~~~~~~
+1 error generated.
+-----------
+Checking whether type "struct statvfs" has member "f_fstypename" : NO 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpj19tptsx
+Code:
+
+        void bar(void) {
+            struct statfs foo;
+            (void) ( foo.f_flags );
+
+            (void) foo;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpj19tptsx/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpj19tptsx/output.obj -c -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Werror=unknown-warning-option -Werror=unused-command-line-argument -Werror=ignored-optimization-argument` -> 1
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpj19tptsx/testfile.c:3:27: error: variable has incomplete type 'struct statfs'
+    3 |             struct statfs foo;
+      |                           ^
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpj19tptsx/testfile.c:3:20: note: forward declaration of 'struct statfs'
+    3 |             struct statfs foo;
+      |                    ^
+1 error generated.
+-----------
+Checking whether type "struct statfs" has member "f_flags" : NO 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpjqad8lox
+Code:
+
+        void bar(void) {
+            struct statfs foo;
+            (void) ( foo.f_fstypename );
+
+            (void) foo;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpjqad8lox/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpjqad8lox/output.obj -c -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Werror=unknown-warning-option -Werror=unused-command-line-argument -Werror=ignored-optimization-argument` -> 1
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpjqad8lox/testfile.c:3:27: error: variable has incomplete type 'struct statfs'
+    3 |             struct statfs foo;
+      |                           ^
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpjqad8lox/testfile.c:3:20: note: forward declaration of 'struct statfs'
+    3 |             struct statfs foo;
+      |                    ^
+1 error generated.
+-----------
+Checking whether type "struct statfs" has member "f_fstypename" : NO 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpgf9fynge
+Code:
+#include <sys/types.h>
+#include <dirent.h>
+
+        void bar(void) {
+            struct dirent foo;
+            (void) ( foo.d_type );
+
+            (void) foo;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpgf9fynge/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpgf9fynge/output.obj -c -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Werror=unknown-warning-option -Werror=unused-command-line-argument -Werror=ignored-optimization-argument` -> 0
+Checking whether type "struct dirent" has member "d_type" : YES 
+Using cached run result:
+Code:
+ 
+        #include<stddef.h>
+        #include<stdio.h>
+        int main(void) {
+            printf("%ld\n", (long)(sizeof(void *)));
+            return 0;
+        }
+Args:
+ functools.partial(<bound method CompilerHolder._determine_args of <[CompilerHolder] holds [ClangCCompiler]: <ClangCCompiler: v19.1.1 `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG`>>>, {'args': [], 'dependencies': [], 'include_directories': [], 'prefix': '', 'no_builtin_args': False})
+Cached run returncode:
+ 0
+Cached run stdout:
+ 8
+
+Cached run stderr:
+ 
+Checking for size of "void *" : 8 (cached)
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpja_7ow_1
+Code:
+
+        #include <stdio.h>
+        #include <stddef.h>
+        struct tmp {
+            char c;
+            void * target;
+        };
+        int main(void) {
+            printf("%d", (int)offsetof(struct tmp, target));
+            return 0;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpja_7ow_1/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpja_7ow_1/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Program stdout:
+
+8
+Program stderr:
+
+
+Checking for alignment of "void *" : 8 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpwmm6106t
+Code:
+
+        #include <stdio.h>
+        #include <stddef.h>
+        struct tmp {
+            char c;
+            double target;
+        };
+        int main(void) {
+            printf("%d", (int)offsetof(struct tmp, target));
+            return 0;
+        }
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpwmm6106t/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpwmm6106t/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Program stdout:
+
+8
+Program stderr:
+
+
+Checking for alignment of "double" : 8 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp3kolp99m
+Source file: /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/flexible-array-member-test.c
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/flexible-array-member-test.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp3kolp99m/output.obj -c -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -Werror=unknown-warning-option -Werror=unused-command-line-argument -Werror=ignored-optimization-argument` -> 0
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp4oi1j_na
+Source file: /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/stdatomic-primitives-test.c
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/stdatomic-primitives-test.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp4oi1j_na/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking if "stdatomic.h atomics" links: YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpbjdl732b
+Source file: /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/intel-atomic-primitives-test.c
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/intel-atomic-primitives-test.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmpbjdl732b/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Checking if "Intel atomics" links: YES 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp16p26jis
+Source file: /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/solaris-atomic-operations.c
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/solaris-atomic-operations.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp16p26jis/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 1
+stderr:
+/home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/solaris-atomic-operations.c:1:10: fatal error: 'atomic.h' file not found
+    1 | #include <atomic.h>
+      |          ^~~~~~~~~~
+1 error generated.
+-----------
+Checking if "Solaris atomic ops" links: NO 
+Running compile:
+Working directory:  /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp44_q60t0
+Code:
+#include <iconv.h>
+
+int main() {
+    iconv_open("","");
+}
+-----------
+Command line: `/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -march=armv8-a -O3 -DNDEBUG -L/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/lib -I/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/include /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp44_q60t0/testfile.c -o /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/arm64-linux-release-rel/meson-private/tmp44_q60t0/output.exe -march=armv8-a -O3 -DNDEBUG -D_FILE_OFFSET_BITS=64 -O0 -Werror=implicit-function-declaration -fuse-ld=/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/ld.lld` -> 0
+Run-time dependency iconv found: YES
+Run-time dependency threads found: YES
+Program gperf found: YES
+Running command: /home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/tools/gperf/gperf -L ANSI-C /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/gperf.txt
+
+../src/2.15.0-60477b99d1.clean/meson.build:352:18: ERROR: Could not execute command `/home/aluminos/linux-comparison/build/vcpkg_installed/arm64-linux-release/tools/gperf/gperf -L ANSI-C /home/aluminos/linux-comparison/vcpkg/buildtrees/fontconfig/src/2.15.0-60477b99d1.clean/meson-cc-tests/gperf.txt`.

@@ -159,9 +159,9 @@ mod native {
             CLOCK.0.store(0, Ordering::Release);
         }
     }
-    fn update_time(boot: &boot_https::Config, elapsed: Option<u64>) -> Result<(), Error> {
+    fn update_time(time: Option<(u64, u32)>) -> Result<(), Error> {
         CLOCK.0.store(0, Ordering::Release);
-        let seconds = boot.unix_seconds(elapsed.ok_or(Error::Clock)?).map_err(|_| Error::Clock)?;
+        let (seconds, _) = time.ok_or(Error::Clock)?;
         CLOCK.0.store(seconds, Ordering::Release);
         Ok(())
     }
@@ -176,14 +176,15 @@ mod native {
     pub fn run(
         host: &BootstrapHost, device: &mut NativeNet, boot: &boot_https::Config,
         route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
-        wall_elapsed: impl Fn(u64) -> Option<u64>, serial: &mut impl core::fmt::Write,
+        wall_time: impl Fn(u64, u64) -> Option<(u64, u32)>, serial: &mut impl core::fmt::Write,
     ) -> Result<(), Error> {
         let start = host.now_ns();
+        let stamp = boot.unix_seconds(0).map_err(|_| Error::Clock)?;
         // Owned is constructed first so every failure also invalidates the clock.
         let mut owned = Owned { host, session: None };
         {
             let _mask = Mask::new(host);
-            update_time(boot, wall_elapsed(start))?;
+            update_time(wall_time(stamp, start))?;
             let mut network = Network::new(route, device, start / 1_000_000).map_err(|e| network_error(serial, "new", e))?;
             let connection = network.connect(endpoint, start / 1_000_000).map_err(|e| network_error(serial, "connect", e))?;
             let tls = Client::new(aluminos_tls::Config {
@@ -224,7 +225,7 @@ mod native {
                     };
                     // Sample the qualified time immediately before rustls can
                     // authenticate a certificate, never from a raw host counter.
-                    update_time(boot, wall_elapsed(now))?;
+                    update_time(wall_time(stamp, now))?;
                     let progress = s.tls.advance(EncryptedInput(bytes)).map_err(|_| Error::Tls)?;
                     s.pending.append(progress.encrypted.0)?;
                     if !progress.plaintext.0.is_empty() && !s.requested { return Err(Error::Http); }

@@ -10,14 +10,17 @@ use std::{
 pub struct Pages {
     ptr: NonNull<u8>,
     size: usize,
+    alignment: usize,
+    reported_offset: usize,
+    reported_extra: usize,
     dropped: Rc<Cell<usize>>,
 }
 unsafe impl PageLease for Pages {
     fn base(&self) -> NonNull<u8> {
-        self.ptr
+        NonNull::new(self.ptr.as_ptr().wrapping_add(self.reported_offset)).unwrap()
     }
     fn bytes(&self) -> usize {
-        self.size
+        self.size + self.reported_extra
     }
 }
 impl Drop for Pages {
@@ -26,7 +29,7 @@ impl Drop for Pages {
         unsafe {
             dealloc(
                 self.ptr.as_ptr(),
-                Layout::from_size_align(self.size, 4096).unwrap(),
+                Layout::from_size_align(self.size, self.alignment).unwrap(),
             );
         }
     }
@@ -42,6 +45,9 @@ impl Drop for File {
     }
 }
 pub struct Backend {
+    pub aligned_request: Cell<Option<(usize,usize)>>,
+    pub bad_alignment: Cell<bool>,
+    pub bad_size: Cell<bool>,
     pub depth: Cell<usize>,
     pub context: Cell<bool>,
     pub hook: Cell<Option<fn()>>,
@@ -61,6 +67,9 @@ pub struct Backend {
 impl Backend {
     pub fn new() -> Self {
         Self {
+            aligned_request: Cell::new(None),
+            bad_alignment: Cell::new(false),
+            bad_size: Cell::new(false),
             depth: Cell::new(0),
             context: Cell::new(true),
             hook: Cell::new(None),
@@ -117,15 +126,24 @@ unsafe impl NativeServices for Backend {
         Ok(())
     }
     fn allocate_pages(&self, count: usize) -> Result<Pages> {
+        self.allocate_aligned_pages(count, 1)
+    }
+    fn allocate_aligned_pages(&self, count: usize, alignment_pages: usize) -> Result<Pages> {
+        if !alignment_pages.is_power_of_two() { return Err(Error::Invalid); }
+        self.aligned_request.set(Some((count,alignment_pages)));
+        let alignment = alignment_pages.checked_mul(4096).ok_or(Error::Overflow)?;
         if self.fail.get() {
             return Err(Error::Exhausted);
         }
         let size = count.checked_mul(4096).ok_or(Error::Overflow)?;
-        let layout = Layout::from_size_align(size, 4096).map_err(|_| Error::Overflow)?;
+        let layout = Layout::from_size_align(size, alignment).map_err(|_| Error::Overflow)?;
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(Error::Exhausted)?;
         Ok(Pages {
             ptr,
             size,
+            alignment,
+            reported_offset: if self.bad_alignment.get() {4096} else {0},
+            reported_extra: if self.bad_size.get() {4096} else {0},
             dropped: self.pages.clone(),
         })
     }

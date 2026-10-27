@@ -22,3 +22,6 @@ __pycache__/
 **/evidence/**/*.map.gz
 /toolchains/qemu/net-header/evidence/inventories.tar.gz
 /toolchains/qemu/slirp/evidence/source-inventories.tar.gz
+
+# Generated HTTPS fixture private key; retain locally, never in source history.
+/tests/arm-network/evidence/https/server.key

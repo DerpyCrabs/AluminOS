@@ -267,6 +267,16 @@ fn c_boundary_semantics() {
         assert_eq!(aluminos_libc_v1_FutexWake(memory.cast(), true), 2);
         assert_eq!(aluminos_libc_v1_AnonFree(memory, 4096), 0);
         assert_eq!(aluminos_libc_v1_AnonFree(memory, 4096), 22);
+        // Synthetic aligned lease exercises the actual exported ABI and exact free.
+        let mut aligned = 1usize as *mut c_void;
+        assert_eq!(aluminos_libc_v1_AnonAllocateAligned(4097, 4097, &mut aligned), 22);
+        assert_eq!(aligned as usize, 1);
+        assert_eq!(aluminos_libc_v1_AnonAllocateAligned(4097, 262144, ptr::null_mut()), 22);
+        assert_eq!(aluminos_libc_v1_AnonAllocateAligned(4097, 262144, &mut aligned), 0);
+        assert_eq!(aligned as usize % 262144, 0);
+        assert_eq!(aluminos_libc_v1_AnonFree(aligned, 8192), 22);
+        assert_eq!(aluminos_libc_v1_AnonFree(aligned, 4097), 0);
+        assert_eq!(aluminos_libc_v1_AnonFree(aligned, 4097), 22);
         assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 2, &mut read), 22);
         assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 0, &mut read), 0);
         aluminos_libc_v1_Yield();

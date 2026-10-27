@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "GTS Root R4",
+  "source_uri": "https://pki.goog/repo/certs/gtsr4.pem",
+  "repository_uri": "https://pki.goog/repository/",
+  "pem": {
+    "path": "resources/tls/gts-root-r4.pem",
+    "bytes": 765,
+    "sha256": "7e8b80d078d3dd77d3ed2108dd2b33412c12d7d72cb0965741c70708691776a2"
+  },
+  "der": {
+    "path": "resources/tls/gts-root-r4.der",
+    "bytes": 525,
+    "sha256": "349dfa4058c5e263123b398ae795573c4e1313c83fe68f93556cd5e8031b3c7d"
+  },
+  "subject_and_issuer": "C=US, O=Google Trust Services LLC, CN=GTS Root R4",
+  "public_key": "EC secp384r1 / NIST P-384, 384 bits",
+  "signature": "ecdsa-with-SHA384",
+  "not_before": "2016-06-22T00:00:00Z",
+  "not_after": "2036-06-22T00:00:00Z",
+  "self_signature_verified": true,
+  "ubuntu_package": "ca-certificates 20260601~24.04.1",
+  "ubuntu_certificate": "/usr/share/ca-certificates/mozilla/GTS_Root_R4.crt",
+  "ubuntu_pem_and_der_byte_identical": true
+}

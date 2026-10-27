@@ -15,3 +15,20 @@ pub fn endpoint()->aluminos_network::Endpoint {
 pub fn elapsed_ns(now_ns:u64)->Option<u64> {
     (now_ns<=300_000_000_000).then_some(now_ns)
 }
+
+pub fn wall_time(stamp: u64, now_ns: u64) -> Option<(u64, u32)> {
+    let elapsed = elapsed_ns(now_ns)?;
+    Some((stamp.checked_add(elapsed / 1_000_000_000)?, (elapsed % 1_000_000_000) as u32))
+}
+
+/// Owned wrapper retaining the existing qualified finite x86 clock policy.
+pub struct Clock { stamp: u64 }
+impl Clock {
+    pub fn new(stamp: u64, now_ns: u64) -> Option<Self> {
+        wall_time(stamp, now_ns)?;
+        Some(Self { stamp })
+    }
+    pub fn read(&self, now_ns: u64) -> Option<(u64, u32)> {
+        wall_time(self.stamp, now_ns)
+    }
+}

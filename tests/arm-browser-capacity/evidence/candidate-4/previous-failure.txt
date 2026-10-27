@@ -1,0 +1,11 @@
+Source: target/remote-evidence/spark-3/run.ZNUjlWEF/logs/run-1793093436075674744-3172701/aarch64-browser-google-1793093462129521404-3172701/serial.log
+AluminOS: browser-native owned-mapping action=map requested-pages=103 live=666 pages=80500 maps=1024
+AluminOS: browser-native owned-mapping-time count=1088 total-ns=18426032272 last-ns=19769056
+AluminOS: browser-native owned-mapping action=map requested-pages=128 live=720 pages=87881 maps=1088
+AluminOS: browser-native owned-mapping-time count=1152 total-ns=19713051632 last-ns=20351472
+AluminOS: browser-native owned-mapping action=map requested-pages=78 live=758 pages=91287 maps=1152
+AluminOS: browser-native owned-mapping-time count=1216 total-ns=21019019936 last-ns=20167232
+AluminOS: browser-native owned-mapping action=map requested-pages=103 live=779 pages=93865 maps=1216
+AluminOS: browser-native owned-map error=OwnedMemory("ARM extension preflight manifest capacity")
+AluminOS: browser-fatal boundary=native-services
+AluminOS: BROWSER fatal (acceptance unavailable)

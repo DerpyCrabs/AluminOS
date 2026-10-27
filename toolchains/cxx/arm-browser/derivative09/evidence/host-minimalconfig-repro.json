@@ -1,0 +1,44 @@
+[
+  {
+    "query": "sans-serif",
+    "literal": false,
+    "parsed_family": "sans",
+    "matched_family": "Liberation Mono",
+    "result": 0
+  },
+  {
+    "query": "sans-serif",
+    "literal": true,
+    "parsed_family": "sans-serif",
+    "matched_family": "Liberation Sans",
+    "result": 0
+  },
+  {
+    "query": "serif",
+    "literal": false,
+    "parsed_family": "serif",
+    "matched_family": "Liberation Serif",
+    "result": 0
+  },
+  {
+    "query": "serif",
+    "literal": true,
+    "parsed_family": "serif",
+    "matched_family": "Liberation Serif",
+    "result": 0
+  },
+  {
+    "query": "monospace",
+    "literal": false,
+    "parsed_family": "monospace",
+    "matched_family": "Liberation Mono",
+    "result": 0
+  },
+  {
+    "query": "monospace",
+    "literal": true,
+    "parsed_family": "monospace",
+    "matched_family": "Liberation Mono",
+    "result": 0
+  }
+]

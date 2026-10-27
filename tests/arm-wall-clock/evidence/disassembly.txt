@@ -1,0 +1,96 @@
+
+wall-clock.o:     file format elf64-littleaarch64
+
+
+Disassembly of section .text._RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos:
+
+0000000000000000 <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos>:
+   0:	6dbb3bef 	stp	d15, d14, [sp, #-80]!
+   4:	6d0133ed 	stp	d13, d12, [sp, #16]
+   8:	6d022beb 	stp	d11, d10, [sp, #32]
+   c:	6d0323e9 	stp	d9, d8, [sp, #48]
+  10:	a9044ffe 	stp	x30, x19, [sp, #64]
+  14:	aa1f03e1 	mov	x1, xzr
+  18:	aa1f03e2 	mov	x2, xzr
+  1c:	aa1f03e3 	mov	x3, xzr
+  20:	aa1f03e4 	mov	x4, xzr
+  24:	aa1f03e5 	mov	x5, xzr
+  28:	aa1f03e6 	mov	x6, xzr
+  2c:	aa1f03e7 	mov	x7, xzr
+  30:	52b00000 	mov	w0, #0x80000000            	// #-2147483648
+  34:	aa0803f3 	mov	x19, x8
+  38:	d4000002 	hvc	#0x0
+  3c:	12103c08 	and	w8, w0, #0xffff0000
+  40:	72003c1f 	tst	w0, #0xffff
+  44:	52a00029 	mov	w9, #0x10000               	// #65536
+  48:	7a491100 	ccmp	w8, w9, #0x0, ne	// ne = any
+  4c:	540006e1 	b.ne	128 <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos+0x128>  // b.any
+  50:	529fe020 	mov	w0, #0xff01                	// #65281
+  54:	aa1f03e1 	mov	x1, xzr
+  58:	aa1f03e2 	mov	x2, xzr
+  5c:	aa1f03e3 	mov	x3, xzr
+  60:	aa1f03e4 	mov	x4, xzr
+  64:	aa1f03e5 	mov	x5, xzr
+  68:	aa1f03e6 	mov	x6, xzr
+  6c:	aa1f03e7 	mov	x7, xzr
+  70:	72b0c000 	movk	w0, #0x8600, lsl #16
+  74:	d4000002 	hvc	#0x0
+  78:	d2995528 	mov	x8, #0xcaa9                	// #51881
+  7c:	d2968509 	mov	x9, #0xb428                	// #46120
+  80:	b3607c20 	bfi	x0, x1, #32, #32
+  84:	f2aac968 	movk	x8, #0x564b, lsl #16
+  88:	f2b6cde9 	movk	x9, #0xb66f, lsl #16
+  8c:	b3607c62 	bfi	x2, x3, #32, #32
+  90:	f2c009a8 	movk	x8, #0x4d, lsl #32
+  94:	f2d8a5c9 	movk	x9, #0xc52e, lsl #32
+  98:	f2ee8748 	movk	x8, #0x743a, lsl #48
+  9c:	f2fd2229 	movk	x9, #0xe911, lsl #48
+  a0:	ca080048 	eor	x8, x2, x8
+  a4:	ca090009 	eor	x9, x0, x9
+  a8:	aa080128 	orr	x8, x9, x8
+  ac:	b50003e8 	cbnz	x8, 128 <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos+0x128>
+  b0:	aa1f03e1 	mov	x1, xzr
+  b4:	aa1f03e2 	mov	x2, xzr
+  b8:	aa1f03e3 	mov	x3, xzr
+  bc:	aa1f03e4 	mov	x4, xzr
+  c0:	aa1f03e5 	mov	x5, xzr
+  c4:	aa1f03e6 	mov	x6, xzr
+  c8:	aa1f03e7 	mov	x7, xzr
+  cc:	52b0c000 	mov	w0, #0x86000000            	// #-2046820352
+  d0:	d4000002 	hvc	#0x0
+  d4:	927f7808 	and	x8, x0, #0xfffffffe
+  d8:	92618908 	and	x8, x8, #0xffffffff80000003
+  dc:	f100091f 	cmp	x8, #0x2
+  e0:	54000241 	b.ne	128 <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos+0x128>  // b.any
+  e4:	52800020 	mov	w0, #0x1                   	// #1
+  e8:	aa1f03e1 	mov	x1, xzr
+  ec:	aa1f03e2 	mov	x2, xzr
+  f0:	72b0c000 	movk	w0, #0x8600, lsl #16
+  f4:	aa1f03e3 	mov	x3, xzr
+  f8:	aa1f03e4 	mov	x4, xzr
+  fc:	aa1f03e5 	mov	x5, xzr
+ 100:	aa1f03e6 	mov	x6, xzr
+ 104:	aa1f03e7 	mov	x7, xzr
+ 108:	d4000002 	hvc	#0x0
+ 10c:	3100041f 	cmn	w0, #0x1
+ 110:	540001e0 	b.eq	14c <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos+0x14c>  // b.none
+ 114:	37f80220 	tbnz	w0, #31, 158 <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos+0x158>
+ 118:	b3607c01 	bfi	x1, x0, #32, #32
+ 11c:	2a1f03e8 	mov	w8, wzr
+ 120:	f9000661 	str	x1, [x19, #8]
+ 124:	14000003 	b	130 <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos+0x130>
+ 128:	3900067f 	strb	wzr, [x19, #1]
+ 12c:	52800028 	mov	w8, #0x1                   	// #1
+ 130:	39000268 	strb	w8, [x19]
+ 134:	a9444ffe 	ldp	x30, x19, [sp, #64]
+ 138:	6d4323e9 	ldp	d9, d8, [sp, #48]
+ 13c:	6d422beb 	ldp	d11, d10, [sp, #32]
+ 140:	6d4133ed 	ldp	d13, d12, [sp, #16]
+ 144:	6cc53bef 	ldp	d15, d14, [sp], #80
+ 148:	d65f03c0 	ret
+ 14c:	52800028 	mov	w8, #0x1                   	// #1
+ 150:	39000668 	strb	w8, [x19, #1]
+ 154:	17fffff7 	b	130 <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos+0x130>
+ 158:	52800048 	mov	w8, #0x2                   	// #2
+ 15c:	39000668 	strb	w8, [x19, #1]
+ 160:	17fffff3 	b	12c <_RNvNtCs1v5uUUJBVIx_7compile10wall_clock10unix_nanos+0x12c>

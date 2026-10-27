@@ -1,0 +1,8 @@
+[package]
+name = "aluminos-arm-libc-stat-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[workspace]
+[dependencies]
+aluminos-libc-native-runtime = { path = "../../personality/libc/runtime" }

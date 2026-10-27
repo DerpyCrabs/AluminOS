@@ -1,0 +1,1 @@
+browser scanout barrier passed: baseline

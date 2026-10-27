@@ -1,0 +1,67 @@
+AluminOS: browser-native owned-va maps=256 end=0x400050f6000 tables=193
+AluminOS: browser-native owned-va maps=512 end=0x40007385000 tables=212
+AluminOS: browser-native owned-va maps=768 end=0x4000798f000 tables=226
+AluminOS: browser-native owned-va maps=1024 end=0x4000a81e000 tables=237
+AluminOS: browser-native owned-va maps=1280 end=0x4000daea000 tables=262
+AluminOS: browser-native owned-va maps=1536 end=0x40008935000 tables=297
+AluminOS: browser-native owned-va maps=1792 end=0x4000d14f000 tables=297
+AluminOS: browser-native owned-va maps=2048 end=0x4000d58e000 tables=297
+AluminOS: browser-native owned-va maps=2304 end=0x40012b0d000 tables=302
+AluminOS: browser-native owned-va forgotten-hole count=1 start=0x40014838000 end=0x4001488b000
+AluminOS: browser-native owned-va forgotten-hole count=2 start=0x4001488b000 end=0x400148de000
+AluminOS: browser-native owned-va forgotten-hole count=4 start=0x40014931000 end=0x40014984000
+AluminOS: browser-native owned-va forgotten-hole count=8 start=0x40014afd000 end=0x40014b50000
+AluminOS: browser-native owned-va maps=2560 end=0x40012530000 tables=326
+AluminOS: browser-native owned-va maps=2816 end=0x40017db3000 tables=343
+AluminOS: browser-native owned-va forgotten-hole count=16 start=0x400136c7000 end=0x4001371a000
+AluminOS: browser-native owned-va forgotten-hole count=32 start=0x40013cf7000 end=0x40013d4a000
+AluminOS: browser-native owned-va forgotten-hole count=64 start=0x40016ca3000 end=0x40016cf6000
+AluminOS: browser-native owned-va forgotten-hole count=128 start=0x400183e3000 end=0x40018436000
+AluminOS: browser-native owned-va maps=3072 end=0x40007ca7000 tables=357
+AluminOS: browser-native owned-va maps=3328 end=0x400131e3000 tables=357
+AluminOS: browser-native owned-va maps=3584 end=0x4001b090000 tables=369
+AluminOS: browser-native owned-va forgotten-hole count=256 start=0x40012b0d000 end=0x40012b60000
+AluminOS: browser-native owned-va maps=3840 end=0x40012598000 tables=386
+AluminOS: browser-native owned-va maps=4096 end=0x4002110f000 tables=417
+AluminOS: browser-native owned-va maps=4352 end=0x4002485b000 tables=445
+AluminOS: browser-native owned-va maps=4608 end=0x4002986f000 tables=485
+AluminOS: browser-native owned-va maps=4864 end=0x4002dc19000 tables=519
+AluminOS: browser-native owned-va maps=5120 end=0x40016379000 tables=547
+AluminOS: browser-native owned-va maps=5376 end=0x40007ca0000 tables=574
+AluminOS: browser-native owned-va maps=5632 end=0x40004f5f000 tables=593
+AluminOS: browser-native owned-va maps=5888 end=0x40037e48000 tables=600
+AluminOS: browser-native owned-va maps=6144 end=0x4000e0fb000 tables=623
+AluminOS: browser-native owned-va maps=6400 end=0x4003d0e5000 tables=644
+AluminOS: browser-native owned-va forgotten-hole count=512 start=0x4003b847000 end=0x4003b89a000
+AluminOS: browser-native owned-va maps=6656 end=0x4000e1ec000 tables=655
+AluminOS: browser-native owned-va maps=6912 end=0x40010dd4000 tables=686
+AluminOS: browser-native owned-va maps=7168 end=0x4000ff81000 tables=709
+AluminOS: browser-native owned-va maps=7424 end=0x40011455000 tables=729
+AluminOS: browser-native owned-va maps=7680 end=0x40025a77000 tables=744
+AluminOS: browser-native owned-va maps=7936 end=0x4004d6aa000 tables=773
+AluminOS: browser-native owned-va maps=8192 end=0x400515b2000 tables=804
+AluminOS: browser-native owned-va forgotten-hole count=1024 start=0x4005186c000 end=0x400518bf000
+AluminOS: browser-native owned-va maps=8448 end=0x40054d00000 tables=832
+AluminOS: browser-native owned-va maps=8704 end=0x40058a1d000 tables=863
+AluminOS: browser-native owned-va maps=8960 end=0x400491ca000 tables=894
+AluminOS: browser-native owned-va maps=9216 end=0x40037938000 tables=929
+AluminOS: browser-native owned-va maps=9472 end=0x4000eac9000 tables=960
+AluminOS: browser-native owned-va maps=9728 end=0x4000e365000 tables=975
+AluminOS: browser-native owned-va maps=9984 end=0x4001c847000 tables=990
+AluminOS: browser-native owned-va maps=10240 end=0x4006d1cc000 tables=1026
+AluminOS: browser-native owned-va maps=10496 end=0x40071bc5000 tables=1063
+AluminOS: browser-native owned-va maps=10752 end=0x40074c12000 tables=1088
+AluminOS: browser-native owned-va forgotten-hole count=2048 start=0x40069a7d000 end=0x40069ad0000
+AluminOS: browser-native owned-va maps=11008 end=0x400796a7000 tables=1125
+AluminOS: browser-native owned-va maps=11264 end=0x4007d826000 tables=1158
+AluminOS: browser-native owned-va maps=11520 end=0x40081c7c000 tables=1193
+AluminOS: browser-native owned-va maps=11776 end=0x40085841000 tables=1223
+AluminOS: browser-native owned-va maps=12032 end=0x400457b9000 tables=1250
+AluminOS: browser-native owned-va maps=12288 end=0x4008cecb000 tables=1282
+AluminOS: browser-native owned-va maps=12544 end=0x400910ce000 tables=1315
+AluminOS: browser-native owned-va maps=12800 end=0x40095cba000 tables=1353
+AluminOS: browser-native owned-va maps=13056 end=0x40098c69000 tables=1377
+AluminOS: browser-native owned-va maps=13312 end=0x4009ccf0000 tables=1409
+AluminOS: browser-native owned-va forgotten-hole count=4096 start=0x4009bc78000 end=0x4009bccb000
+AluminOS: browser-native owned-va maps=13568 end=0x400a0a5a000 tables=1443
+AluminOS: browser-native owned-va maps=13824 end=0x400084d2000 tables=1457

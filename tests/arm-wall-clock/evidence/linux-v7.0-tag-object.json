@@ -1,0 +1,24 @@
+{
+  "node_id": "TA_kwDOACN7MtoAKDMxMzFmZjVhMTE3NDk4YmI0YjlkYjNhMjM4YmIzMTFjYmY4MzgzY2U",
+  "sha": "3131ff5a117498bb4b9db3a238bb311cbf8383ce",
+  "url": "https://api.github.com/repos/torvalds/linux/git/tags/3131ff5a117498bb4b9db3a238bb311cbf8383ce",
+  "tagger": {
+    "name": "Linus Torvalds",
+    "email": "torvalds@linux-foundation.org",
+    "date": "2026-04-12T20:48:06Z"
+  },
+  "object": {
+    "sha": "028ef9c96e96197026887c0f092424679298aae8",
+    "type": "commit",
+    "url": "https://api.github.com/repos/torvalds/linux/git/commits/028ef9c96e96197026887c0f092424679298aae8"
+  },
+  "tag": "v7.0",
+  "message": "Linux 7.0\n-----BEGIN PGP SIGNATURE-----\n\niQFSBAABCgA8FiEEq68RxlopcLEwq+PEeb4+QwBBGIYFAmncBQYeHHRvcnZhbGRz\nQGxpbnV4LWZvdW5kYXRpb24ub3JnAAoJEHm+PkMAQRiG5xwIAJGuqNJIVCUei/SV\n+gJb5KXD2E0oTA7TQk26Rje7uQeUqIEiW6Cp9mW2nbYxhKGCj7kb6SMD0MiH0nSo\nuxvG06vivfM/fMP/kxgIzRak9jN02ZFbV727o6OxbEfWXJ+EhhkusZvz6x0VhzXj\naT9uVb1fOvL1VYzrI0tlk3one+h/povBhZBB3HRe8etZuRRE+5c0Jae7HnVE06fW\nz4Jbfol0ysv79ArA4GOIhYSXhknGptznTtNc5LjAbUNwlivuEKVFgjMm0DtPQIog\nIAthQf6//xlevAT4FIRsEh35ovEvee/ZPnFAvyt37wJIVKi9kwvo2JZY5tYYSZpc\nkJxxo38=\n=oJXo\n-----END PGP SIGNATURE-----\n",
+  "verification": {
+    "verified": false,
+    "reason": "unknown_key",
+    "signature": "-----BEGIN PGP SIGNATURE-----\n\niQFSBAABCgA8FiEEq68RxlopcLEwq+PEeb4+QwBBGIYFAmncBQYeHHRvcnZhbGRz\nQGxpbnV4LWZvdW5kYXRpb24ub3JnAAoJEHm+PkMAQRiG5xwIAJGuqNJIVCUei/SV\n+gJb5KXD2E0oTA7TQk26Rje7uQeUqIEiW6Cp9mW2nbYxhKGCj7kb6SMD0MiH0nSo\nuxvG06vivfM/fMP/kxgIzRak9jN02ZFbV727o6OxbEfWXJ+EhhkusZvz6x0VhzXj\naT9uVb1fOvL1VYzrI0tlk3one+h/povBhZBB3HRe8etZuRRE+5c0Jae7HnVE06fW\nz4Jbfol0ysv79ArA4GOIhYSXhknGptznTtNc5LjAbUNwlivuEKVFgjMm0DtPQIog\nIAthQf6//xlevAT4FIRsEh35ovEvee/ZPnFAvyt37wJIVKi9kwvo2JZY5tYYSZpc\nkJxxo38=\n=oJXo\n-----END PGP SIGNATURE-----\n",
+    "payload": "object 028ef9c96e96197026887c0f092424679298aae8\ntype commit\ntag v7.0\ntagger Linus Torvalds <torvalds@linux-foundation.org> 1776026886 -0700\n\nLinux 7.0\n",
+    "verified_at": null
+  }
+}

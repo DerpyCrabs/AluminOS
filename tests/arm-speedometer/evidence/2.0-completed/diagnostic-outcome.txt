@@ -1,0 +1,2 @@
+unverified
+Native Speedometer result JSON retained and hashed; QMP/process diagnostic failed before final rendering review.

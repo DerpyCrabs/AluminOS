@@ -1,0 +1,82 @@
+//! Native CPU surface ownership. Foreign identities are lookup keys, never
+//! dereferenced. The composition root authenticates context and write intervals.
+use alloc::collections::BTreeMap;
+use aluminos_scene::{Image, PixelFormat, SurfaceId, SurfacePool, SurfaceError};
+#[derive(Debug)]
+pub enum Error { Invalid, Surface(SurfaceError) }
+use aluminos_scheduler::ThreadId;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WriteView {
+    pub handle: u64,
+    pub pixels: *mut u8,
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+}
+struct Entry {
+    surface: SurfaceId,
+    view: u64,
+    producer: usize,
+    address: usize,
+    writer: Option<ThreadId>,
+}
+pub struct Registry {
+    pool: SurfacePool,
+    entries: BTreeMap<u64, Entry>,
+    next: u64,
+}
+impl Registry {
+    pub fn new() -> Self {
+        Self { pool: SurfacePool::new(32), entries: BTreeMap::new(), next: 1 }
+    }
+    pub fn create(&mut self, view: u64, width: u32, height: u32, writer: ThreadId) -> Result<WriteView, Error> {
+        let stride = (width as usize).checked_mul(4).ok_or(Error::Invalid)?;
+        let bytes = stride.checked_mul(height as usize).ok_or(Error::Invalid)?;
+        if width == 0 || height == 0 || width > 8192 || height > 8192 || bytes > aluminos_browser_services::PIXEL_LIMIT { return Err(Error::Invalid); }
+        let next = self.next.checked_add(1).ok_or(Error::Invalid)?;
+        let surface = self.pool.create(width, height, stride, PixelFormat::Bgra8Premultiplied).map_err(Error::Surface)?;
+        let frame = self.pool.begin_write(surface).map_err(Error::Surface)?;
+        let pixels = frame.bytes_mut().as_mut_ptr();
+        let handle = self.next;
+        self.next = next;
+        self.entries.insert(handle, Entry { surface, view, producer: 0, address: pixels as usize, writer: Some(writer) });
+        Ok(WriteView { handle, pixels, width, height, stride })
+    }
+    pub fn bind(&mut self, handle: u64, producer: usize, writer: ThreadId) -> Result<(), Error> {
+        if producer == 0 || self.entries.values().any(|e| e.producer == producer) { return Err(Error::Invalid); }
+        let entry = self.entries.get_mut(&handle).ok_or(Error::Invalid)?;
+        if entry.producer != 0 || entry.writer != Some(writer) { return Err(Error::Invalid); }
+        entry.producer = producer;
+        Ok(())
+    }
+    pub fn begin(&mut self, producer: usize, writer: ThreadId) -> Result<WriteView, Error> {
+        let (&handle, entry) = self.entries.iter_mut().find(|(_, e)| e.producer != 0 && e.producer == producer).ok_or(Error::Invalid)?;
+        if entry.writer.is_some() { return Err(Error::Invalid); }
+        let frame = self.pool.begin_write(entry.surface).map_err(Error::Surface)?;
+        let view = WriteView { handle, width: frame.width(), height: frame.height(), stride: frame.stride(), pixels: frame.bytes_mut().as_mut_ptr() };
+        if view.pixels as usize != entry.address { return Err(Error::Invalid); }
+        entry.writer = Some(writer);
+        Ok(view)
+    }
+    pub fn finish(&mut self, handle: u64, writer: ThreadId) -> Result<(), Error> {
+        let entry = self.entries.get_mut(&handle).ok_or(Error::Invalid)?;
+        if entry.writer != Some(writer) { return Err(Error::Invalid); }
+        self.pool.finish_write(entry.surface).map_err(Error::Surface)?;
+        entry.writer = None;
+        Ok(())
+    }
+    pub fn image(&self, view: u64, address: usize) -> Result<Image, Error> {
+        let entry = self.entries.values().find(|e| e.view == view && e.address == address).ok_or(Error::Invalid)?;
+        if entry.writer.is_some() { return Err(Error::Invalid); }
+        self.pool.image(entry.surface).map_err(Error::Surface)
+    }
+    pub fn release(&mut self, handle: u64) -> Result<(), Error> {
+        let entry = self.entries.get(&handle).ok_or(Error::Invalid)?;
+        if entry.writer.is_some() { return Err(Error::Invalid); }
+        self.pool.release(entry.surface).map_err(Error::Surface)?;
+        self.entries.remove(&handle);
+        Ok(())
+    }
+}

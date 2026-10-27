@@ -75,6 +75,9 @@ impl Mapping {
 
 /// Bounded mapping intentions. Insertion validates physical aliases as well as VA.
 /// It does not reserve frames or lend references to their contents.
+// Cloning preserves the exact validated intentions; it confers no frame or
+// mutation authority and exposes no way to edit entries without validation.
+#[derive(Clone)]
 pub struct Manifest<const N: usize> {
     entries: [Option<Mapping>; N],
     len: usize,
@@ -126,6 +129,20 @@ impl<const N: usize> Manifest<N> {
         }
         true
     }
+    /// Internal exact removal preserves every surviving entry and alias rule.
+    /// This numeric operation cannot split/change a mapping or mutate tables.
+    pub(crate) fn remove_exact(&mut self, mapping: Mapping) -> bool {
+        let Some(index) = self.entries[..self.len]
+            .iter()
+            .position(|entry| *entry == Some(mapping))
+        else {
+            return false;
+        };
+        self.entries.copy_within(index + 1..self.len, index);
+        self.len -= 1;
+        self.entries[self.len] = None;
+        true
+    }
     pub fn insert(&mut self, mapping: Mapping) -> Result<(), ManifestError> {
         self.insert_with_alias_policy(mapping, false)
     }
@@ -169,5 +186,141 @@ impl<const N: usize> Manifest<N> {
         self.entries[self.len] = Some(mapping);
         self.len += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod clone_tests {
+    extern crate std;
+    use super::*;
+    use crate::{PhysAddr, VirtAddr};
+    fn mapping(va: u64, pa: u64, pages: u64, access: Permissions, kind: MemoryKind) -> Mapping {
+        Mapping::new(
+            VirtRange::new(VirtAddr::new(va), pages * 4096).unwrap(),
+            PhysRange::new(PhysAddr::new(pa), pages * 4096).unwrap(),
+            access,
+            kind,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn cloned_full_manifest_preserves_order_capacity_and_all_new_alias_checks() {
+        let mut original = Manifest::<2048>::new();
+        for i in 0..2048 {
+            original
+                .insert(mapping(
+                    0x100000 + i * 8192,
+                    0x10000000 + i * 4096,
+                    1,
+                    if i == 0 {
+                        Permissions::ReadExecute
+                    } else {
+                        Permissions::ReadWrite
+                    },
+                    MemoryKind::Normal,
+                ))
+                .unwrap();
+        }
+        let before: std::vec::Vec<_> = original.iter().copied().collect();
+        let mut cloned = original.clone();
+        assert_eq!(cloned.iter().copied().collect::<std::vec::Vec<_>>(), before);
+        let extra = mapping(
+            0x4000000,
+            0x20000000,
+            1,
+            Permissions::ReadWrite,
+            MemoryKind::Normal,
+        );
+        assert_eq!(cloned.insert(extra), Err(ManifestError::Capacity));
+        let removed = before[1024];
+        assert!(cloned.remove_exact(removed));
+        assert_eq!(
+            cloned.insert(mapping(
+                0x4000000,
+                0x10000000,
+                1,
+                Permissions::ReadWrite,
+                MemoryKind::Normal
+            )),
+            Err(ManifestError::WritableExecutableAlias)
+        );
+        assert_eq!(
+            cloned.insert(mapping(
+                0x4000000,
+                0x10000000,
+                1,
+                Permissions::ReadOnly,
+                MemoryKind::Device
+            )),
+            Err(ManifestError::CacheAlias)
+        );
+        assert_eq!(cloned.insert(before[1]), Err(ManifestError::VirtualOverlap));
+        cloned.insert(extra).unwrap();
+        assert_eq!(cloned.len(), 2048);
+        assert_eq!(
+            original.iter().copied().collect::<std::vec::Vec<_>>(),
+            before
+        );
+        assert!(original.covers(removed));
+        assert!(!cloned.covers(removed));
+    }
+    #[test]
+    fn cloned_owned_aliases_survive_exact_removal_without_policy_relaxation() {
+        let rw = mapping(
+            0x10000,
+            0x100000,
+            2,
+            Permissions::ReadWrite,
+            MemoryKind::Normal,
+        );
+        let ro = mapping(
+            0x20000,
+            0x100000,
+            2,
+            Permissions::ReadOnly,
+            MemoryKind::Normal,
+        );
+        let mut original = Manifest::<4>::new();
+        original.insert(rw).unwrap();
+        original.insert_owned_alias(ro).unwrap();
+        let mut cloned = original.clone();
+        assert!(cloned.covers(rw) && cloned.covers(ro));
+        for wrong in [
+            mapping(
+                0x10000,
+                0x100000,
+                1,
+                Permissions::ReadWrite,
+                MemoryKind::Normal,
+            ),
+            mapping(
+                0x10000,
+                0x101000,
+                2,
+                Permissions::ReadWrite,
+                MemoryKind::Normal,
+            ),
+            mapping(
+                0x10000,
+                0x100000,
+                2,
+                Permissions::ReadOnly,
+                MemoryKind::Normal,
+            ),
+        ] {
+            assert!(!cloned.remove_exact(wrong));
+            assert_eq!(cloned.len(), 2);
+        }
+        assert!(cloned.remove_exact(rw));
+        assert_eq!(cloned.iter().copied().collect::<std::vec::Vec<_>>(), [ro]);
+        assert_eq!(cloned.insert(rw), Err(ManifestError::WritableReadOnlyAlias));
+        cloned.insert_owned_alias(rw).unwrap();
+        assert!(cloned.remove_exact(rw));
+        assert!(cloned.remove_exact(ro));
+        assert!(cloned.is_empty());
+        assert!(!cloned.remove_exact(ro));
+        cloned.insert(rw).unwrap();
+        assert_eq!(original.len(), 2);
+        assert!(original.covers(ro));
     }
 }

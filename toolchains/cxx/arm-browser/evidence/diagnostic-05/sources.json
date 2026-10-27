@@ -1,0 +1,6 @@
+{
+  "original": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/native-source/mlibc/options/internal/gcc/stack_protector.cpp",
+  "original_sha256": "30ce708457f4b01128b174c89987bd468c0b07d334f8b9ad4cceb902e3ed82de",
+  "overlay_sha256": "f0bb11799c12d5296c1a24c2f618eee5c4612ff482edb91d98677f5aa9f3fbf5",
+  "recipe_sha256": "79df969e4b5534a867120837e1d9ce968e4a780da0120f3300e0db6bede22728"
+}

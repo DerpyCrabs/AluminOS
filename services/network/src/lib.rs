@@ -8,13 +8,15 @@ use alloc::{vec, vec::Vec};
 use aluminos_net::{MacAddress, NetworkDevice};
 use smoltcp::{
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
-    socket::tcp,
+    socket::{dns, tcp},
     time::{Duration, Instant},
-    wire::{EthernetAddress, IpCidr, Ipv4Address},
+    wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address},
 };
 
 pub const MAX_CONNECTIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
+pub const MAX_DNS_QUERIES: usize = 4;
+pub const DNS_TIMEOUT_MS: u64 = 10_000;
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub address: [u8; 4],
@@ -33,12 +35,20 @@ pub struct Endpoint {
 /// Never mix handles from different Network instances. Reused slots reject old IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Connection(u64);
+/// Opaque query identity scoped to its issuing Network. Never mix owners.
+/// Result consumption or cancellation permanently invalidates this identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsQuery(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidConfig,
     InvalidEndpoint,
     InvalidTime,
     InvalidConnection,
+    InvalidQuery,
+    InvalidName,
+    DnsFailed,
+    DnsTimeout,
     Capacity,
     Exhausted,
     WouldBlock,
@@ -72,11 +82,19 @@ struct Entry {
     closing: bool,
     failed: bool,
 }
+struct DnsEntry {
+    id: DnsQuery,
+    socket: SocketHandle,
+    query: dns::QueryHandle,
+    deadline: u64,
+}
 pub struct Network {
     interface: Interface,
     sockets: SocketSet<'static>,
     adapter: Adapter,
     entries: Vec<Entry>,
+    dns_entries: Vec<DnsEntry>,
+    next_dns: u64,
     config: Config,
     mac: MacAddress,
     now: u64,
@@ -129,6 +147,8 @@ impl Network {
             sockets: SocketSet::new(vec![]),
             adapter,
             entries: Vec::with_capacity(MAX_CONNECTIONS),
+            dns_entries: Vec::with_capacity(MAX_DNS_QUERIES),
+            next_dns: 1,
             config,
             mac,
             now: now_ms,
@@ -148,6 +168,105 @@ impl Network {
             .iter()
             .position(|e| e.id == id)
             .ok_or(Error::InvalidConnection)
+    }
+    /// Start one bounded A lookup against an explicit DNS server. Continue using
+    /// the same owner's poll(). DNS is unauthenticated routing data; TLS must
+    /// independently verify the originally requested hostname and certificates.
+    /// Names are ASCII DNS hostnames (use caller-provided IDNA A-labels).
+    pub fn start_resolve_ipv4(
+        &mut self,
+        server: [u8; 4],
+        name: &str,
+        now_ms: u64,
+    ) -> Result<DnsQuery, Error> {
+        self.time(now_ms)?;
+        if !unicast(server) {
+            return Err(Error::InvalidEndpoint);
+        }
+        let host = name.strip_suffix('.').unwrap_or(name);
+        if host.is_empty()
+            || host.len() > 253
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label.as_bytes()[0].is_ascii_alphanumeric()
+                    && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(Error::InvalidName);
+        }
+        if self.dns_entries.len() == MAX_DNS_QUERIES {
+            return Err(Error::Capacity);
+        }
+        let next = self.next_dns.checked_add(1).ok_or(Error::Exhausted)?;
+        // Separate sockets preserve each query's explicit server. Each owns one
+        // slot and starts exactly one query; smoltcp never grows its slot vector.
+        let mut socket =
+            dns::Socket::new(&[IpAddress::Ipv4(Ipv4Address::from(server))], vec![None]);
+        let query = socket
+            .start_query(self.interface.context(), host, DnsQueryType::A)
+            .map_err(|_| Error::InvalidName)?;
+        let id = DnsQuery(self.next_dns);
+        self.next_dns = next;
+        let socket = self.sockets.add(socket);
+        self.dns_entries.push(DnsEntry {
+            id,
+            socket,
+            query,
+            deadline: now_ms + DNS_TIMEOUT_MS,
+        });
+        Ok(id)
+    }
+    /// Pending is Ok(None). A terminal result (including failure/timeout) removes
+    /// the query/socket; subsequent use of that identity is InvalidQuery. Bounds
+    /// elapsed time from start, including time waiting on a busy device.
+    pub fn resolve_result(&mut self, id: DnsQuery, now_ms: u64) -> Result<Option<[u8; 4]>, Error> {
+        self.time(now_ms)?;
+        let index = self
+            .dns_entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or(Error::InvalidQuery)?;
+        let entry = &self.dns_entries[index];
+        let result = if now_ms >= entry.deadline {
+            Err(Error::DnsTimeout)
+        } else {
+            match self
+                .sockets
+                .get_mut::<dns::Socket>(entry.socket)
+                .get_query_result(entry.query)
+            {
+                Err(dns::GetQueryResultError::Pending) => return Ok(None),
+                Err(dns::GetQueryResultError::Failed) => Err(Error::DnsFailed),
+                Ok(addresses) => addresses
+                    .into_iter()
+                    .find_map(|ip| match ip {
+                        IpAddress::Ipv4(a) if unicast(a.octets()) => Some(a.octets()),
+                        _ => None,
+                    })
+                    .map(Some)
+                    .ok_or(Error::DnsFailed),
+            }
+        };
+        let entry = self.dns_entries.remove(index);
+        // Dropping the entire socket also cancels any still-pending query.
+        self.sockets.remove(entry.socket);
+        result
+    }
+    /// Cancel and reclaim a query/socket. Already queued network frames cannot
+    /// be recalled; no completion will be delivered under the cancelled ID.
+    pub fn cancel_resolve(&mut self, id: DnsQuery) -> Result<(), Error> {
+        let index = self
+            .dns_entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or(Error::InvalidQuery)?;
+        let entry = self.dns_entries.remove(index);
+        self.sockets.remove(entry.socket);
+        Ok(())
     }
     pub fn connect(&mut self, endpoint: Endpoint, now_ms: u64) -> Result<Connection, Error> {
         self.time(now_ms)?;

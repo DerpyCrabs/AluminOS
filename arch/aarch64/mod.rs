@@ -133,6 +133,10 @@ pub mod interrupt;
 pub mod time;
 pub mod irq_boot;
 pub mod runtime;
+#[cfg(feature="test-network")]
+pub mod entropy;
+#[cfg(feature="test-network")]
+pub mod wall_clock;
 
 #[cfg(not(feature = "test-memory"))]
 pub mod personality_tls;

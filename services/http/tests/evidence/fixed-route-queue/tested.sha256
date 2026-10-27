@@ -1,0 +1,5 @@
+8434743207e970a481a1fa2e982289f7f66ae4b7b043357f003024988cf20731  services/http/src/client.rs
+fe51d115ee7c9b4413e05bf85ba2030c3e73201bd1d521b58b28fb701138043c  services/http/tests/client.rs
+9ac28e0bb4e29b8e21c505ff0ed92d4059d40d3dbdd3461b63c093703ec41066  services/http/tests/fixed_queue.rs.inc
+f1b171736ad8454f7e7cadf50a0c4d10733f56a17add32cde8e871045ae8b7b0  services/http/tests/dns.rs.inc
+5dc0f00c5db9242315e1ed4c176efd15f1fddfdb34832b3c5bb0a30bf208f25a  services/http/Cargo.lock

@@ -1,6 +1,10 @@
 //! Validated numeric boot inputs; physical ownership is acquired by the store.
 use aluminos_memory::{Manifest, PhysAddr, PhysRange};
-pub const MAP_CAPACITY: usize = 512;
+// The explicit Google diagnostic retains more live owned-view intentions.
+// Other images keep the established bound; this changes no alias policy.
+pub const MAP_CAPACITY: usize = if cfg!(all(feature="test-browser-google",not(feature="test-browser-speedometer"))) {
+    8192
+} else if cfg!(feature="test-browser-google") { 4096 } else { 512 };
 pub type BootManifest = Manifest<MAP_CAPACITY>;
 
 /// Split authenticated shared firmware pages out of an otherwise immutable

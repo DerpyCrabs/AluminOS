@@ -212,3 +212,106 @@ mod frames_and_wait {
         assert_eq!(poll_deadline_ns(u64::MAX, None), None);
     }
 }
+
+#[cfg(test)]
+mod origins {
+    use aluminos_browser_services::*;
+    #[test]
+    fn dns_origin_and_target_are_canonical_and_owned() {
+        let (origin, path) =
+            origin_request_path(b"https://WWW.Google.COM:08443/search?q=hi#fragment").unwrap();
+        assert_eq!(origin.server_name, "www.google.com");
+        assert_eq!(origin.authority, b"www.google.com:8443");
+        assert_eq!(origin.port, 8443);
+        assert_eq!(path, b"/search?q=hi");
+        let (origin, path) = origin_request_path(b"https://example.org?x=1").unwrap();
+        assert_eq!(origin.port, 443);
+        assert_eq!(origin.authority, b"example.org");
+        assert_eq!(path, b"/?x=1");
+        assert_eq!(
+            origin_request_path(b"https://example.org#x").unwrap().1,
+            b"/"
+        );
+        for port in [1, 65535] {
+            assert_eq!(
+                origin_request_path(format!("https://example.org:{port}").as_bytes())
+                    .unwrap()
+                    .0
+                    .port,
+                port
+            );
+        }
+    }
+    #[test]
+    fn malformed_origins_do_not_select_endpoints() {
+        for url in [
+            "http://example.org",
+            "https://",
+            "https://u@example.org",
+            "https://example.org:",
+            "https://example.org:0",
+            "https://example.org:65536",
+            "https://example.org:-1",
+            "https://example.org:44:3",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "https://2130706433",
+            "https://0x7f000001",
+            "https://0x7f.0.0.1",
+            "https://-bad.example",
+            "https://bad-.example",
+            "https://bad..example",
+            "https://example.org.",
+            "https://bad_name.example",
+            "https://example.org/a b",
+            "https://example.org/#bad\\name",
+            "https://example.org/#bad\n",
+            "https://é.example",
+        ] {
+            assert!(origin_request_path(url.as_bytes()).is_err(), "{url:?}");
+        }
+        assert!(origin_request_path(format!("https://{}.org", "a".repeat(64)).as_bytes()).is_err());
+        assert!(origin_request_path(&vec![b'a'; 8193]).is_err());
+    }
+    #[test]
+    fn request_uses_origin_and_reuses_http_framing_policy() {
+        let mut url = b"https://Example.org:8443/a?q#f".to_vec();
+        let mut r = Request {
+            id: 3,
+            method: Bytes::from_slice(b"GET"),
+            url: Bytes::from_slice(&url),
+            body: Bytes::from_slice(b""),
+            headers: core::ptr::null(),
+            header_count: 0,
+            cache_mode: 0,
+        };
+        let (origin, request) = unsafe { copy_request_with_origin(&r) }.unwrap();
+        url.fill(b'x');
+        assert_eq!(request.path, b"/a?q");
+        assert_eq!(origin.authority, b"example.org:8443");
+        let wire = aluminos_http::request(
+            &request.method,
+            &request.path,
+            &origin.authority,
+            &request.headers,
+            &request.body,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(wire)
+                .unwrap()
+                .contains("Host: example.org:8443\r\n")
+        );
+        r.url = Bytes::from_slice(b"https://example.org/");
+        assert!(unsafe { copy_request(&r) }.is_err());
+        for name in [b"Host".as_slice(), b"Content-Length", b"Transfer-Encoding"] {
+            let field = Header {
+                name: Bytes::from_slice(name),
+                value: Bytes::from_slice(b"evil"),
+            };
+            r.headers = &field;
+            r.header_count = 1;
+            assert!(unsafe { copy_request_with_origin(&r) }.is_err());
+        }
+    }
+}

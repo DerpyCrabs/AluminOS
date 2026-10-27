@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["personality/browser-interaction", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "services/http"]
+exclude = ["services/executor", "personality/browser-interaction", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "services/http"]
 resolver = "2"
 members = ["services/native", "kernel", "kernel/scheduler", "xtask", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/pci", "drivers/input", "drivers/virtio", "services/interaction", "kernel/memory", "kernel/platform", "tests/architecture", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "services/network", "services/tls"]
 default-members = ["xtask", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/pci", "drivers/input", "drivers/virtio", "services/interaction", "kernel/memory", "kernel/platform", "tests/architecture", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "services/network", "services/tls"]

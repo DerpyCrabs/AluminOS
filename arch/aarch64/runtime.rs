@@ -267,7 +267,11 @@ mod hardware {
             let guard=MappingGuard::enter(&self.boundary,active)?;
             // SAFETY: guard owns CPU mask/vectors; private Active authenticates
             // backing and reserves a vacant range without caller numeric authority.
-            let result=unsafe { active.map_owned_inner(pages,layout) }.map_err(Error::OwnedMemory);
+            #[cfg(feature = "test-browser-google")]
+            let profile_clock = Some(&self.prepared.clock);
+            #[cfg(not(feature = "test-browser-google"))]
+            let profile_clock = None;
+            let result=unsafe { active.map_owned_inner(pages,layout,profile_clock) }.map_err(Error::OwnedMemory);
             drop(guard);
             if result.is_err() { self.poisoned=true; }
             result

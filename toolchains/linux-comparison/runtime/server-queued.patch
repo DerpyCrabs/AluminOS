@@ -1,0 +1,28 @@
+--- server.py
++++ server-queued.py
+@@ -13,6 +13,7 @@
+ import ssl
+ import stat
+ import threading
++import time
+ from urllib.parse import unquote_to_bytes, urlsplit
+ 
+ REVISION = '67c14ad5dc159daa71b48d3a5a6d354edd87d7b2'
+@@ -178,8 +179,15 @@
+         slots = threading.BoundedSemaphore(MAX_CLIENTS)
+         def process_request(self, request, client_address):
+             if not self.slots.acquire(blocking=False):
+-                request.close()
+-                return
++                # One accept-loop waiter; keep the same four TLS workers and
++                # bounded backlog instead of dropping a concurrent handshake.
++                started = time.monotonic_ns()
++                admitted = self.slots.acquire(timeout=SOCKET_TIMEOUT)
++                record(dict(event='admission-queued', admitted=admitted,
++                            wait_ns=time.monotonic_ns() - started))
++                if not admitted:
++                    request.close()
++                    return
+             try:
+                 super().process_request(request, client_address)
+             except BaseException:

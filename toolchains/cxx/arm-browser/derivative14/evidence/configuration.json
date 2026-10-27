@@ -1,0 +1,16 @@
+{
+  "jobs": 1,
+  "base": "inputs-13",
+  "define": "ALUMINOS_NATIVE_SURFACES=1",
+  "changed_members": {
+    "liblagom-web.a": [
+      "RenderingThread.cpp.o",
+      "BackingStoreManager.cpp.o"
+    ],
+    "liblagom-webview.a": [
+      "NativeView.cpp.o"
+    ]
+  },
+  "guest_acceptance": false,
+  "initial_archive_failure": "copied directory mode 0555, corrected to 0755; compiled objects unchanged"
+}

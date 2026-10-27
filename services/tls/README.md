@@ -23,6 +23,16 @@ let hello = tls.advance(aluminos_tls::EncryptedInput(Vec::new()))?;
 ```
 
 Each `advance` consumes its input. Errors are terminal, including oversized input.
+`advance_preserving` additionally returns a `ReadError { error, plaintext }` on
+failure: plaintext is only the authenticated prefix produced before the failed
+record in that call. The TLS connection remains Failed; failed-record bytes are
+never returned, no retry is permitted, and the prefix transfers exactly once.
+Applications may use that prefix only under their own exact framing. The HTTP
+manager accepts only a fully authenticated complete body and retains a separate
+terminal-TLS diagnostic; incomplete or tampered responses still fail. This does
+not establish clean TLS EOF or authorize certificate/name/time bypass. Existing
+`advance` retains its original Error-only behavior. See
+[focused evidence](tests/evidence/authenticated-prefix/README.md).
 `write` returns the original plaintext allocation on rejection. Keep ciphertext
 until TCP accepts it; split it into writes of at most the network service's 4096
 bytes. Do not rerun `write` to recover from transport backpressure. TLS chunks and

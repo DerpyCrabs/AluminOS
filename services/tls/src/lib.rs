@@ -51,6 +51,14 @@ pub enum Error {
     Tls(rustls::Error),
     Internal,
 }
+/// A terminal TLS read error plus plaintext authenticated earlier in the same
+/// call. The failed record contributes no bytes. This is not clean TLS EOF;
+/// callers may use the prefix only under their own exact application framing.
+#[derive(Debug)]
+pub struct ReadError {
+    pub error: Error,
+    pub plaintext: Plaintext,
+}
 #[derive(Debug)]
 pub struct WriteError {
     pub error: Error,
@@ -124,15 +132,24 @@ impl Client {
     /// is terminal. Success returns ciphertext to send in order and authenticated
     /// plaintext. Empty input drains initial ClientHello / pending work.
     pub fn advance(&mut self, input: EncryptedInput) -> Result<Progress, Error> {
+        self.advance_preserving(input).map_err(|failure| failure.error)
+    }
+    /// Like advance, but preserves any already-authenticated plaintext when a
+    /// later record in the same batch fails. Every error still terminates TLS;
+    /// no failed-record bytes, retry or authentication bypass is exposed. The
+    /// prefix is returned once and cannot be read again from this connection.
+    pub fn advance_preserving(&mut self, input: EncryptedInput) -> Result<Progress, ReadError> {
+        let reject = |error| ReadError { error, plaintext: Plaintext(Vec::new()) };
         if matches!(self.state, State::Failed | State::Closed) {
-            return Err(Error::Closed);
+            return Err(reject(Error::Closed));
         }
         if self.incoming.len().saturating_add(input.0.len()) > MAX_INPUT {
             self.state = State::Failed;
-            return Err(Error::Capacity);
+            self.incoming.clear();
+            return Err(reject(Error::Capacity));
         }
         self.incoming.extend(input.0);
-        self.run(None, false)
+        self.run_preserving(None, false)
     }
     /// Encrypts all bytes or returns their ownership. Caller must retain returned
     /// ciphertext through TCP backpressure; success does not mean peer delivery.
@@ -169,6 +186,9 @@ impl Client {
         }
     }
     fn run(&mut self, plaintext: Option<&[u8]>, close: bool) -> Result<Progress, Error> {
+        self.run_preserving(plaintext, close).map_err(|failure| failure.error)
+    }
+    fn run_preserving(&mut self, plaintext: Option<&[u8]>, close: bool) -> Result<Progress, ReadError> {
         let result = self.drive(plaintext, close);
         if result.is_err() {
             self.state = State::Failed;
@@ -176,10 +196,11 @@ impl Client {
         }
         result
     }
-    fn drive(&mut self, plaintext: Option<&[u8]>, close: bool) -> Result<Progress, Error> {
+    fn drive(&mut self, plaintext: Option<&[u8]>, close: bool) -> Result<Progress, ReadError> {
         let mut output = Vec::new();
         let mut received = Vec::new();
         let mut scratch = vec![0; MAX_INPUT];
+        let result = (|| -> Result<(), Error> {
         for _ in 0..MAX_STEPS {
             // Rustls can retain offsets into incoming for a handshake message
             // fragmented across complete TLS records, even at WriteTraffic.
@@ -202,6 +223,9 @@ impl Client {
                     while let Some(record) = traffic.next_record() {
                         let record = record.map_err(Error::Tls)?;
                         discard += record.discard;
+                        if received.len().saturating_add(record.payload.len()) > MAX_INPUT {
+                            return Err(Error::Capacity);
+                        }
                         received.extend_from_slice(record.payload);
                     }
                 }
@@ -250,13 +274,16 @@ impl Client {
                 return Err(Error::Capacity);
             }
             if stop {
-                return Ok(Progress {
-                    encrypted: EncryptedOutput(output),
-                    plaintext: Plaintext(received),
-                    state: self.state,
-                });
+                return Ok(());
             }
         }
         Err(Error::Capacity)
+        })();
+        match result {
+            Ok(()) => Ok(Progress {
+                encrypted: EncryptedOutput(output), plaintext: Plaintext(received), state: self.state,
+            }),
+            Err(error) => Err(ReadError { error, plaintext: Plaintext(received) }),
+        }
     }
 }

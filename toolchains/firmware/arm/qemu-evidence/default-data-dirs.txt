@@ -1,0 +1,3 @@
+/usr/share/qemu
+/usr/share/seabios
+/usr/lib/ipxe/qemu

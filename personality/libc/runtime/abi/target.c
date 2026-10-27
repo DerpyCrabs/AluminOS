@@ -1,6 +1,6 @@
 
 #include <sys/mman.h>
-/* Compile only, with -nostdinc and the pinned x86 target headers. */
+/* Compile only, with -nostdinc and the pinned architecture target headers. */
 #include <stddef.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -13,21 +13,44 @@ EQ(sizeof(void *),8); EQ(sizeof(pid_t),4); EQ(sizeof(mode_t),4);
 EQ(sizeof(off_t),8); EQ(sizeof(time_t),8); EQ(sizeof(long),8);
 EQ(sizeof(struct timespec),16); EQ(_Alignof(struct timespec),8);
 EQ(offsetof(struct timespec,tv_sec),0); EQ(offsetof(struct timespec,tv_nsec),8);
-EQ(sizeof(struct stat),144); EQ(_Alignof(struct stat),8);
+EQ(_Alignof(struct stat),8);
+#if defined(__x86_64__)
+EQ(sizeof(struct stat),144); EQ(sizeof(nlink_t),8); EQ(sizeof(blksize_t),8);
+#elif defined(__aarch64__)
+EQ(sizeof(struct stat),128); EQ(sizeof(nlink_t),4); EQ(sizeof(blksize_t),4);
+#else
+#error Unsupported native libc architecture
+#endif
 EQ(offsetof(struct stat,st_dev),0); EQ(offsetof(struct stat,st_ino),8);
+#if defined(__x86_64__)
 EQ(offsetof(struct stat,st_nlink),16); EQ(offsetof(struct stat,st_mode),24);
 EQ(offsetof(struct stat,st_uid),28); EQ(offsetof(struct stat,st_gid),32);
 EQ(offsetof(struct stat,__pad0),36); EQ(offsetof(struct stat,st_rdev),40);
+#else
+EQ(offsetof(struct stat,st_mode),16); EQ(offsetof(struct stat,st_nlink),20);
+EQ(offsetof(struct stat,st_uid),24); EQ(offsetof(struct stat,st_gid),28);
+EQ(offsetof(struct stat,st_rdev),32); EQ(offsetof(struct stat,__pad1),40);
+EQ(offsetof(struct stat,__pad2),60);
+#endif
 EQ(offsetof(struct stat,st_size),48); EQ(offsetof(struct stat,st_blksize),56);
 EQ(offsetof(struct stat,st_blocks),64); EQ(offsetof(struct stat,st_atim),72);
 EQ(offsetof(struct stat,st_mtim),88); EQ(offsetof(struct stat,st_ctim),104);
-EQ(offsetof(struct stat,__unused),120);
+#if defined(__x86_64__)
+EQ(offsetof(struct stat,__unused),120); EQ(sizeof(((struct stat*)0)->__unused),24);
+#else
+EQ(offsetof(struct stat,__pad3),120); EQ(sizeof(((struct stat*)0)->__pad3),8);
+#endif
 EQ(EMFILE,24); EQ(EINVAL,22); EQ(ENOENT,2); EQ(EACCES,13); EQ(ENOMEM,12); EQ(EBUSY,16);
 EQ(EINTR,4); EQ(ETIMEDOUT,110); EQ(EAGAIN,11); EQ(ENOTDIR,20); EQ(EISDIR,21);
 EQ(EROFS,30); EQ(EEXIST,17); EQ(ESPIPE,29); EQ(ENOTTY,25); EQ(ENAMETOOLONG,36);
 EQ(EOVERFLOW,75); EQ(EIO,5); EQ(EOPNOTSUPP,95); EQ(EBADF,9);
-EQ(O_LARGEFILE,0100000); EQ(O_CLOEXEC,02000000); EQ(O_CREAT,0100); EQ(O_EXCL,0200); EQ(O_TRUNC,01000);
-EQ(O_APPEND,02000); EQ(O_DIRECTORY,0200000); EQ(O_NOFOLLOW,0400000);
+#if defined(__x86_64__)
+EQ(O_LARGEFILE,0100000); EQ(O_DIRECTORY,0200000); EQ(O_NOFOLLOW,0400000);
+#else
+EQ(O_LARGEFILE,0400000); EQ(O_DIRECTORY,040000); EQ(O_NOFOLLOW,0100000);
+#endif
+EQ(O_CLOEXEC,02000000); EQ(O_CREAT,0100); EQ(O_EXCL,0200); EQ(O_TRUNC,01000);
+EQ(O_APPEND,02000);
 EQ(O_RDONLY,0); EQ(O_WRONLY,1); EQ(O_RDWR,2);
 EQ(CLOCK_REALTIME,0); EQ(CLOCK_MONOTONIC,1);
 EQ(ESRCH,3); EQ(ERANGE,34);
@@ -35,7 +58,7 @@ EQ(AT_FDCWD,-100); EQ(AT_SYMLINK_NOFOLLOW,0x100);
 EQ(AT_NO_AUTOMOUNT,0x800); EQ(AT_EMPTY_PATH,0x1000);
 /* Verify every boundary's signature with the actual generated target types. */
 #define FN(name,type) _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_##name),type),#name)
-FN(AnonAllocate,int (*)(size_t,void **)); FN(AnonFree,int (*)(void *,size_t));
+FN(AnonAllocate,int (*)(size_t,void **)); FN(AnonAllocateAligned,int (*)(size_t,size_t,void **)); FN(AnonFree,int (*)(void *,size_t));
 FN(Open,int (*)(const char *,int,mode_t,int *)); FN(Close,int (*)(int));
 FN(Dup2,int (*)(int,int,int)); FN(Read,int (*)(int,void *,size_t,ssize_t *));
 FN(Write,int (*)(int,const void *,size_t,ssize_t *)); FN(Seek,int (*)(int,off_t,int,off_t *));

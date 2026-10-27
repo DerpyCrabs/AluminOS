@@ -384,6 +384,12 @@ pub fn qemu_args_for_case(
     case: ImageCase,
 ) -> Vec<String> {
     let mut args = qemu_args(arch, fat, code, vars);
+    // Separate Google ARM profile: fixed memory for every other case/arch stays
+    // unchanged, and launch validation authenticates this exact case selection.
+    if arch == Arch::Aarch64 && case.is_diagnostic_browser() {
+        let memory = args.iter().position(|a| a == "-m").unwrap();
+        args[memory + 1] = "8192M".into();
+    }
     if case.uses_display() {
         let graphics = match arch {
             Arch::Aarch64 => ["-device", "ramfb"],
@@ -394,9 +400,10 @@ pub fn qemu_args_for_case(
             "-device", "virtio-tablet-pci,disable-legacy=on,disable-modern=off"].map(str::to_owned));
     }
     if case.uses_network() {
-        assert_eq!(arch, Arch::X86_64, "network image requires x86_64");
-        let cpu = args.iter().position(|a| a == "-cpu").unwrap();
-        args[cpu + 1] = network::CPU.into();
+        if arch == Arch::X86_64 {
+            let cpu = args.iter().position(|a| a == "-cpu").unwrap();
+            args[cpu + 1] = network::CPU.into();
+        }
         args.extend(["-netdev", "user,id=net0", "-device", network::DEVICE].map(str::to_owned));
     }
     args

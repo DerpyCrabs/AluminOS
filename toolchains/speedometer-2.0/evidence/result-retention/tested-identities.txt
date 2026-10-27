@@ -1,0 +1,12 @@
+484bffa93eec21cbacee613e0023528b89e4cf61c312c939f3e8bdca59667fac  xtask/src/browser.rs
+135322bf1874bb30e12182c911e1caa8feb8bea316089f9535036b670e1c4ab4  xtask/src/qmp.rs
+4061ab11eb1803dcffc96364435b8c4bc954748a734b2b9ebe0cff5463d63ede  xtask/src/main.rs
+21fe190871239b4598f206a5a93f0269c781498c274334c862b262fb750d5a39  xtask/tests/browser_speedometer.rs
+a49f5071dee33797e8838b65b91c9d561a6c4c5cf0a6d615d37f6fa4b9399961  Cargo.lock
+rustc 1.101.0-nightly (76456a688 2026-10-25)
+binary: rustc
+commit-hash: 76456a688bc0ed897fa23a677d4ddb5b3fdb575a
+commit-date: 2026-10-25
+host: aarch64-unknown-linux-gnu
+release: 1.101.0-nightly
+LLVM version: 23.1.4

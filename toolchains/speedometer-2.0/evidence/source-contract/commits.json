@@ -1,0 +1,84 @@
+[
+  {
+    "sha": "67c14ad5dc159daa71b48d3a5a6d354edd87d7b2",
+    "node_id": "C_kwDOExyGPdoAKDY3YzE0YWQ1ZGMxNTlkYWE3MWI0OGQzYTVhNmQzNTRlZGQ4N2Q3YjI",
+    "commit": {
+      "author": {
+        "name": "Ryosuke Niwa",
+        "email": "rniwa@webkit.org",
+        "date": "2025-03-31T19:31:36Z"
+      },
+      "committer": {
+        "name": "Ryosuke Niwa",
+        "email": "rniwa@webkit.org",
+        "date": "2025-03-31T19:31:36Z"
+      },
+      "message": "browserbench.org: Update preview image and notes in older versions\nhttps://bugs.webkit.org/show_bug.cgi?id=290784\n\nReviewed by Abrar Rahman Protyasha and Matthieu Dubet.\n\nUpdate preview image and notes in older versions to refer to 3.1\nAlso update the top page to link to 3.1.\n\n* Websites/browserbench.org/Speedometer/index.html:\n* Websites/browserbench.org/Speedometer2.0/index.html:\n* Websites/browserbench.org/Speedometer2.1/index.html:\n* Websites/browserbench.org/Speedometer3.0/index.html:\n* Websites/browserbench.org/announcements/speedometer3.1/index.html:\n* Websites/browserbench.org/announcements/speedometer3.1/preview.png: Added.\n* Websites/browserbench.org/index.html:\n\nCanonical link: https://commits.webkit.org/292950@main",
+      "tree": {
+        "sha": "0811d4e29f1573c81595026f927e03d11e8a6ee0",
+        "url": "https://api.github.com/repos/WebKit/WebKit/git/trees/0811d4e29f1573c81595026f927e03d11e8a6ee0"
+      },
+      "url": "https://api.github.com/repos/WebKit/WebKit/git/commits/67c14ad5dc159daa71b48d3a5a6d354edd87d7b2",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/WebKit/WebKit/commits/67c14ad5dc159daa71b48d3a5a6d354edd87d7b2",
+    "html_url": "https://github.com/WebKit/WebKit/commit/67c14ad5dc159daa71b48d3a5a6d354edd87d7b2",
+    "comments_url": "https://api.github.com/repos/WebKit/WebKit/commits/67c14ad5dc159daa71b48d3a5a6d354edd87d7b2/comments",
+    "author": {
+      "login": "rniwa",
+      "id": 285965,
+      "node_id": "MDQ6VXNlcjI4NTk2NQ==",
+      "avatar_url": "https://avatars.githubusercontent.com/u/285965?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/rniwa",
+      "html_url": "https://github.com/rniwa",
+      "followers_url": "https://api.github.com/users/rniwa/followers",
+      "following_url": "https://api.github.com/users/rniwa/following{/other_user}",
+      "gists_url": "https://api.github.com/users/rniwa/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/rniwa/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/rniwa/subscriptions",
+      "organizations_url": "https://api.github.com/users/rniwa/orgs",
+      "repos_url": "https://api.github.com/users/rniwa/repos",
+      "events_url": "https://api.github.com/users/rniwa/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/rniwa/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "rniwa",
+      "id": 285965,
+      "node_id": "MDQ6VXNlcjI4NTk2NQ==",
+      "avatar_url": "https://avatars.githubusercontent.com/u/285965?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/rniwa",
+      "html_url": "https://github.com/rniwa",
+      "followers_url": "https://api.github.com/users/rniwa/followers",
+      "following_url": "https://api.github.com/users/rniwa/following{/other_user}",
+      "gists_url": "https://api.github.com/users/rniwa/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/rniwa/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/rniwa/subscriptions",
+      "organizations_url": "https://api.github.com/users/rniwa/orgs",
+      "repos_url": "https://api.github.com/users/rniwa/repos",
+      "events_url": "https://api.github.com/users/rniwa/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/rniwa/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "d6ff729b478f61f156974af0eabd3f78a813ef50",
+        "url": "https://api.github.com/repos/WebKit/WebKit/commits/d6ff729b478f61f156974af0eabd3f78a813ef50",
+        "html_url": "https://github.com/WebKit/WebKit/commit/d6ff729b478f61f156974af0eabd3f78a813ef50"
+      }
+    ]
+  }
+]

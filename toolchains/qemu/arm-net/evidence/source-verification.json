@@ -1,0 +1,8 @@
+{
+  "original_matches_copied": true,
+  "changed_files": [
+    "hw/net/virtio-net.c"
+  ],
+  "original_virtio_net": "d8c4408116b5bedcddcc5817c2f6d2b1c609fedb89a55abbcd2ed07c59681ea5",
+  "patched_virtio_net": "c1e1177ea4db8667438a5c18ad9783363071c4a2ea7dafd1203aed4de009e54f"
+}

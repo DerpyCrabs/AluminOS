@@ -1,0 +1,11 @@
+7e0af01f606c4aa66a0cd13ae1c8dc44cab69c502ba27553bd714140ea2fa1c8  /home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu/libslirp.a
+Package: libslirp0
+Version: 4.7.0-1ubuntu3.1
+Architecture: arm64
+57cdfe5bfbd6c63813bd47b2a7880a9503bee3e80c4f5ac305ea4616557f6030  /home/crab/qemu-arm-net/downloads/libslirp0_4.7.0-1ubuntu3.1_arm64.deb
+2e0b8792b7164e18d30a7bc5a9fb9b823882ae40e46b06282bd2af17d3f5c832  /home/crab/qemu-arm-net/downloads/libslirp-dev_4.7.0-1ubuntu3.1_arm64.deb
+17d9124ffad38f5bbb6b198a8de5ecc55ebcd164d35a1d9dae06b8de0605a252  /home/crab/qemu-arm-net/downloads/meson-1.2.3-py3-none-any.whl
+d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622  /home/crab/qemu-arm-net/downloads/ninja-1.13.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
+b943e43170f01f21f264b52a6f9c240c24f0eb4ffdb7e939f7f126813bfeee34  /home/crab/qemu-arm-net/downloads/glib-dev.deb
+019acc35083e9e3fde9fe69710bdebbec8927dc2c4870b812ec5194550da7634  /home/crab/qemu-arm-net/downloads/pixman-dev.deb
+7a7701e6c1224666b7fbd4cacface20ad80dd9c3345ccdcf7ee56fb0babe9ffe  /home/crab/qemu-arm-net/downloads/pcre-dev.deb

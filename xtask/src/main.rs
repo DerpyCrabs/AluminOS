@@ -121,7 +121,7 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     if case == ImageCase::Cxx {
         cmd.env("ALUMINOS_CXX_INPUTS", invocation.join("cxx-inputs"));
     }
-    if case == ImageCase::Browser {
+    if case.is_browser() {
         cmd.env("ALUMINOS_BROWSER_INPUTS", invocation.join("browser-inputs"));
     }
     // kernel/build.rs owns architecture linker scripts and linker settings.
@@ -154,7 +154,7 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
         permissions.set_readonly(true);
         fs::set_permissions(&retained, permissions)?;
     }
-    if case == ImageCase::Browser {
+    if case.is_browser() {
         let retained = invocation.join("browser-kernel.elf");
         fs::copy(&kernel, &retained)?;
         let mut permissions = fs::metadata(&retained)?.permissions();
@@ -168,7 +168,7 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     fs::copy(&kernel, fat.join("kernel"))?;
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
     fs::write(fat.join("limine.conf"), limine_config(arch, case))?;
-    fs::write(fat.join("launch-contract"), if case.uses_network() { xtask::launch::network_contract() } else { xtask::launch::contract(arch) })?;
+    fs::write(fat.join("launch-contract"), if case.uses_network() { xtask::launch::network_contract_for_case(arch, case) } else { xtask::launch::contract(arch) })?;
     if case.uses_network() {
         let fixture = output.join("https");
         xtask::network::prepare(&fixture)?;
@@ -236,14 +236,19 @@ fn verify_closed_fat(fat: &Path, expected: &[PathBuf]) -> Result<()> {
 fn limine_config(arch: Arch, case: ImageCase) -> String {
     let mut config =
         "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v1\n".to_owned();
-    if arch == Arch::X86_64 { config=config.replace("aluminos-launch-v1", "aluminos-launch-v2"); }
+    if xtask::launch::contract(arch).starts_with(b"AluminOS trusted launch v2\n") {
+        config=config.replace("aluminos-launch-v1", "aluminos-launch-v2");
+    }
     if case.uses_network() {
         config = config.replace("aluminos-launch-v2", "aluminos-launch-v3");
+        if arch == Arch::Aarch64 && case.is_diagnostic_browser() {
+            config = config.replace("aluminos-launch-v3", "aluminos-launch-v5");
+        }
         for (name, marker) in xtask::network::MODULES {
             config.push_str(&format!("    module_path: boot():/{name}\n    module_string: {marker}\n"));
         }
     }
-    if case == ImageCase::Browser {
+    if case.is_browser() {
         config.push_str("    module_path: boot():/browser-resources.tar\n    module_string: aluminos-browser-resources-v1\n");
     }
     if case.uses_display() {
@@ -319,20 +324,23 @@ fn boot(
         fat.parent().unwrap().join("build-command.txt"),
         logs.join("build-command.txt"),
     )?;
+    let arm_firmware = root.join("toolchains/firmware/arm/evidence/artifacts");
+    let arm_code = arm_firmware.join("AAVMF_CODE.no-net.fd");
+    let arm_vars = arm_firmware.join("AAVMF_VARS.no-net.fd");
     let (default_code, vars) = match arch {
         Arch::Aarch64 => (
-            "/usr/share/AAVMF/AAVMF_CODE.fd",
-            "/usr/share/AAVMF/AAVMF_VARS.fd",
+            arm_code.as_path(),
+            arm_vars.as_path(),
         ),
         Arch::X86_64 => (
-            "/usr/share/OVMF/OVMF_CODE_4M.fd",
-            "/usr/share/OVMF/OVMF_VARS_4M.fd",
+            Path::new("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+            Path::new("/usr/share/OVMF/OVMF_VARS_4M.fd"),
         ),
     };
     // Network CODE is copied from the frozen source (or explicit frozen input),
     // never substituted by the installed v2 firmware.
     let code_copy = logs.join("CODE.fd");
-    let code = if case.uses_network() {
+    let code = if case.uses_network() && arch == Arch::X86_64 {
         let input = invocation.join("network-firmware.fd");
         verify(&input, pin("OVMF_CODE_4M.no-net.fd"))?;
         fs::copy(&input, &code_copy)?;
@@ -341,22 +349,35 @@ fn boot(
         permissions.set_readonly(true);
         fs::set_permissions(&code_copy, permissions)?;
         code_copy.as_path()
-    } else { Path::new(default_code) };
+    } else if arch == Arch::Aarch64 {
+        verify(default_code, pin("AAVMF_CODE.no-net.fd"))?;
+        fs::copy(default_code, &code_copy)?;
+        code_copy.as_path()
+    } else { default_code };
     let mut hashes = String::new();
-    for path in [code, Path::new(vars)] {
+    for path in [code, vars] {
         hashes.push_str(&verify(
             path,
-            if path == code && case.uses_network() { pin("OVMF_CODE_4M.no-net.fd") }
+            if path == code && case.uses_network() && arch == Arch::X86_64 { pin("OVMF_CODE_4M.no-net.fd") }
+            else if arch == Arch::Aarch64 && path == code { pin("AAVMF_CODE.no-net.fd") }
+            else if arch == Arch::Aarch64 { pin("AAVMF_VARS.no-net.fd") }
             else { pin(path.file_name().unwrap().to_str().unwrap()) },
         )?);
     }
     fs::write(logs.join("firmware.sha256"), hashes)?;
     let vars_copy = logs.join("VARS.fd");
     fs::copy(vars, &vars_copy)?;
+    // The ARM template is part of the read-only source snapshot. Only this
+    // invocation's disposable copy may be written by firmware.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&vars_copy)?.permissions().mode();
+        fs::set_permissions(&vars_copy, fs::Permissions::from_mode(mode | 0o200))?;
+    }
     let mut args = qemu_args_for_case(arch, fat, code, &vars_copy, case);
     let contract = if case.uses_network() {
-        xtask::launch::validate_network(arch, &args)?;
-        xtask::launch::network_contract()
+        xtask::launch::validate_network_for_case(arch, case, &args)?;
+        xtask::launch::network_contract_for_case(arch, case)
     } else {
         xtask::launch::validate_base(arch, &args)?;
         xtask::launch::contract(arch)
@@ -405,14 +426,32 @@ fn boot(
         binary
     } else {
         let binary = logs.join("qemu-system-aarch64");
-        fs::copy("/usr/bin/qemu-system-aarch64", &binary)?;
-        fs::write(logs.join("qemu-binary.sha256"), verify(&binary, pin("qemu_arm_binary"))?)?;
+        let (input, binary_pin) = if case.uses_network() {
+            fs::write(logs.join("libslirp.sha256"), verify(
+                Path::new("/home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu/libslirp.so.0.4.0"),
+                pin("qemu_arm_network_slirp"))?)?;
+            (env::var_os("QEMU_ARM_NETWORK_BINARY").map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/home/crab/qemu-arm-net/build/qemu-system-aarch64")), "qemu_arm_network_binary")
+        } else { (PathBuf::from("/usr/bin/qemu-system-aarch64"), "qemu_arm_binary") };
+        fs::copy(input, &binary)?;
+        fs::write(logs.join("qemu-binary.sha256"), verify(&binary, pin(binary_pin))?)?;
         let mut permissions = fs::metadata(&binary)?.permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&binary, permissions)?;
+        // QEMU adds -L before its compiled default paths; it does not replace
+        // them. ramfb requests this one legacy VGA ROM through fw_cfg. Freeze
+        // it in the first directory and use a fresh CWD below so neither the
+        // relative-name lookup nor a default directory supplies its bytes.
+        let roms = logs.join("qemu-roms");
+        fs::create_dir(&roms)?;
+        let rom = roms.join("vgabios-ramfb.bin");
+        fs::copy(root.join("toolchains/firmware/arm/qemu-evidence/vgabios-ramfb.bin"), &rom)?;
+        fs::write(logs.join("qemu-roms.sha256"), verify(&rom, pin("qemu_arm_ramfb_rom"))?)?;
+        args.extend(["-L".into(), roms.to_string_lossy().into_owned()]);
         binary
     };
     let mut cmd = Command::new(&binary);
+    if arch == Arch::Aarch64 { cmd.current_dir(&logs); }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(fs::File::create(logs.join("serial.log"))?)
@@ -426,11 +465,13 @@ fn boot(
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
             fs::copy(fat.parent().unwrap().join("https").join(name), directory.join(name))?;
         }
-        Some(xtask::network::Fixture::start(&directory)?)
+        Some(if case == ImageCase::BrowserSpeedometer {
+            xtask::network::Fixture::start_speedometer(&root.join("toolchains/speedometer-2.0/server.py"), &directory)?
+        } else { xtask::network::Fixture::start(&directory)? })
     } else { None };
     let clock_window = if case.uses_network() {
         let dates = xtask::network::certificate_dates(&logs.join("https"))?;
-        Some(if case==ImageCase::Browser {xtask::network::ClockWindow::stamp_browser(dates)?}else{xtask::network::ClockWindow::stamp(dates)?})
+        Some(if case.is_browser() {xtask::network::ClockWindow::stamp_browser(dates)?}else{xtask::network::ClockWindow::stamp(dates)?})
     } else { None };
     if let Some(clock) = &clock_window {
         // Certificates already exist and compilation is complete. Refresh this
@@ -443,14 +484,18 @@ fn boot(
         permissions.set_readonly(true);
         fs::set_permissions(&time, permissions)?;
         clock.check(&logs.join("clock-provenance.txt"), "stamp")?;
-        fs::copy(invocation.join("network-firmware.sha256"), logs.join("network-firmware-input.sha256"))?;
+        if arch == Arch::X86_64 {
+            fs::copy(invocation.join("network-firmware.sha256"), logs.join("network-firmware-input.sha256"))?;
+        } else {
+            fs::copy(logs.join("firmware.sha256"), logs.join("network-firmware-input.sha256"))?;
+        }
     }
     let mut image_files = vec![fat.join("kernel"), fat.join("limine.conf"), fat.join("launch-contract")];
     image_files.push(fat.join("EFI/BOOT").join(if arch == Arch::X86_64 { "BOOTX64.EFI" } else { "BOOTAA64.EFI" }));
     if case.uses_network() {
         image_files.extend(xtask::network::MODULES.map(|(name, _)| fat.join(name)));
     }
-    if case == ImageCase::Browser {
+    if case.is_browser() {
         verify(&fat.join("browser-resources.tar"), &browser_resource_hash()?)?;
         image_files.push(fat.join("browser-resources.tar"));
     }
@@ -468,7 +513,12 @@ fn boot(
     if let Some(clock) = &clock_window {
         clock.check(&logs.join("clock-prelaunch.txt"), "before-spawn")?;
     }
-    let outcome = if case == ImageCase::Browser {
+    let outcome = if case.is_diagnostic_browser() {
+        let diagnostic = if case == ImageCase::BrowserSpeedometer { xtask::qmp::run_browser_speedometer_qmp } else { xtask::qmp::run_browser_google_qmp };
+        diagnostic(&mut cmd,timeout,&logs.join("qmp.jsonl"),
+            &logs.join("serial.log"),&logs.join("display.ppm"))
+            .map(|(c,l,d,t)|(c,l,d,t.input,t))
+    } else if case.is_browser() {
         xtask::qmp::run_browser_qmp(arch,&mut cmd,timeout,&logs.join("qmp.jsonl"),
             &logs.join("serial.log"),&logs.join("browser-baseline.ppm"),&logs.join("browser-preedit.ppm"),&logs.join("display.ppm"))
             .map(|(c,l,d,t)|(c,l,d,t.input,t))
@@ -501,9 +551,19 @@ fn boot(
             },
         )
     };
+    if case == ImageCase::BrowserSpeedometer && logs.join("speedometer-result.json").is_file() {
+        let hashes = Command::new("sha256sum").current_dir(&logs).arg("speedometer-result.json").output()?;
+        if !hashes.status.success() { return Err("Speedometer result hashing failed".into()); }
+        fs::write(logs.join("speedometer-result.sha256"), hashes.stdout)?;
+    }
     let (completion, lifecycle, display_evidence, input_evidence, text_evidence) = match outcome {
         Ok(result) => result,
         Err(error) => {
+            if case.is_diagnostic_browser() {
+                fs::write(logs.join("diagnostic-outcome.txt"), if case == ImageCase::BrowserSpeedometer && logs.join("speedometer-result.json").is_file() {
+                    "unverified\nNative Speedometer result JSON retained and hashed; QMP/process diagnostic failed before final rendering review.\n"
+                } else { "unverified\nQMP/process diagnostic failed before verification.\n" })?;
+            }
             fs::write(
                 logs.join("result.txt"),
                 format!("case={case:?}\nexpected={expected:?}\nQMP/process error: {error}\n"),
@@ -512,9 +572,17 @@ fn boot(
         }
     };
     let serial = fs::read_to_string(logs.join("serial.log"))?;
-    let mut verdict = if case == ImageCase::Browser {
-        xtask::browser::classify(arch,completion.status.code(),&serial,completion.timed_out,
-            &lifecycle,&display_evidence,&text_evidence)
+    let mut verdict = if case.is_diagnostic_browser() {
+        if case == ImageCase::BrowserSpeedometer { xtask::browser::classify_speedometer_diagnostic(&serial) }
+        else { xtask::browser::classify_google_diagnostic(&serial) }
+    } else if case.is_browser() {
+        if arch == Arch::Aarch64 {
+            xtask::browser::classify_startup(completion.status.code(), &serial, completion.timed_out,
+                &lifecycle, &display_evidence, &text_evidence)
+        } else {
+            xtask::browser::classify(arch,completion.status.code(),&serial,completion.timed_out,
+                &lifecycle,&display_evidence,&text_evidence)
+        }
     } else if case == ImageCase::Text {
         xtask::text::classify_text(arch, completion.status.code(), &serial, completion.timed_out,
             &lifecycle, &display_evidence, &text_evidence)
@@ -540,14 +608,17 @@ fn boot(
         )
     };
     if let Some(fixture) = &mut https_fixture {
-        let nonce = fs::read_to_string(fat.join("https-nonce"))?;
-        let evidence = fixture.evidence()?;
-        verdict = verdict.and_then(|v| (if case == ImageCase::Browser { xtask::browser::verify_qmp_clock } else { xtask::network::verify_qmp_clock })(&fs::read_to_string(logs.join("qmp.jsonl")).map_err(|e| e.to_string())?).map(|()| v));
-        verdict = verdict.and_then(|v| {
-            let result=if case==ImageCase::Browser {xtask::browser::verify_https(&serial,&evidence,&nonce)}
-                else {xtask::network::verify_https(&serial,&evidence,&nonce)};
-            result.map(|()|v)
-        });
+        if !case.is_diagnostic_browser() {
+            let nonce = fs::read_to_string(fat.join("https-nonce"))?;
+            let evidence = fixture.evidence()?;
+            verdict = verdict.and_then(|v| (if case == ImageCase::Browser && arch == Arch::X86_64 { xtask::browser::verify_qmp_clock } else { xtask::network::verify_qmp_clock })(&fs::read_to_string(logs.join("qmp.jsonl")).map_err(|e| e.to_string())?).map(|()| v));
+            verdict = verdict.and_then(|v| {
+                let result=if case==ImageCase::Browser && arch==Arch::Aarch64 {xtask::browser::verify_startup_https(&serial,&evidence,&nonce)}
+                    else if case==ImageCase::Browser {xtask::browser::verify_https(&serial,&evidence,&nonce)}
+                    else {xtask::network::verify_https(&serial,&evidence,&nonce)};
+                result.map(|()|v)
+            });
+        }
     }
     drop(https_fixture);
     if case == ImageCase::Cxx {
@@ -582,6 +653,14 @@ fn boot(
             }
         }
     }
+    if case.is_diagnostic_browser() {
+        let message = if case == ImageCase::BrowserSpeedometer {
+            if logs.join("speedometer-result.json").is_file() {
+                "unverified\nNative Speedometer 2.0 result schema validated and original JSON retained; actual final rendering and benchmark acceptance require review.\n"
+            } else { "unverified\nOfficial Speedometer completion/result has not been verified.\n" }
+        } else { "unverified\nGoogle search interaction has not been verified.\n" };
+        fs::write(logs.join("diagnostic-outcome.txt"), message)?;
+    }
     fs::write(
         logs.join("result.txt"),
         format!(
@@ -604,7 +683,7 @@ fn boot(
         }
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts").join(script));
-        if case == ImageCase::Browser { parser.arg("--browser"); }
+        if case.is_browser() { parser.arg("--browser"); }
         checked(parser.arg(arch.name()).arg(logs.join("serial.log")))?;
     }
     if matches!(
@@ -873,7 +952,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Browser])
+                        .chain([ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -887,6 +966,9 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             }
             _ => return Err(format!("unknown argument {arg}").into()),
         }
+    }
+    if selected_case.is_some_and(ImageCase::is_diagnostic_browser) && target != "aarch64" {
+        return Err("diagnostic browser requires explicit --target aarch64".into());
     }
     if demo && (target != "x86_64" || selected_case != Some(ImageCase::Browser)) {
         return Err("demo requires x86_64 and the complete browser image".into());
@@ -911,8 +993,8 @@ fn run() -> Result<()> {
     if selected_case == Some(ImageCase::Cxx) && target != "x86_64" {
         return Err("cxx requires explicit --target x86_64".into());
     }
-    if selected_case == Some(ImageCase::Browser) && target != "x86_64" {
-        return Err("browser requires explicit --target x86_64".into());
+    if selected_case.is_some_and(ImageCase::is_browser) && target == "all" {
+        return Err("browser requires one explicit target".into());
     }
     enforce_runner()?;
     let root = root();
@@ -970,8 +1052,10 @@ fn run() -> Result<()> {
         checked(Command::new("python3").arg(source.join("toolchains/cxx/native-inputs.py"))
             .arg(invocation.join("cxx-inputs")))?;
     }
-    if selected_case == Some(ImageCase::Browser) {
-        checked(Command::new("python3").arg(source.join("toolchains/cxx/browser-inputs.py"))
+    if selected_case.is_some_and(ImageCase::is_browser) {
+        let freezer = if target == "aarch64" { "toolchains/cxx/arm-activation/browser-inputs.py" }
+            else { "toolchains/cxx/browser-inputs.py" };
+        checked(Command::new("python3").arg(source.join(freezer))
             .arg(invocation.join("browser-inputs")))?;
     }
     record_provenance(&invocation)?;
@@ -984,7 +1068,7 @@ fn run() -> Result<()> {
             &[ImageCase::Pass]
         };
         for &case in cases {
-            if matches!(case, ImageCase::Input | ImageCase::Threads | ImageCase::Text | ImageCase::Network | ImageCase::Cxx | ImageCase::Browser) && arch != Arch::X86_64 {
+            if matches!(case, ImageCase::Threads | ImageCase::Text | ImageCase::Cxx) && arch != Arch::X86_64 {
                 if selected_case.is_some() { return Err("selected image is x86-only".into()); }
                 continue;
             }
@@ -1000,6 +1084,39 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn speedometer_case_is_explicit_arm_only_and_default120() {
+        let parse = |args:&[&str]|parse_options(args.iter().map(|s|s.to_string()));
+        let (_,_,timeout,case)=parse(&["run","--target","aarch64","--case","browser-speedometer"]).unwrap();
+        assert_eq!(timeout,Duration::from_secs(120));assert_eq!(case,Some(ImageCase::BrowserSpeedometer));
+        assert!(parse(&["run","--target","x86_64","--case","browser-speedometer"]).is_err());
+        assert!(parse(&["build","--case","browser-speedometer"]).is_err());
+        assert_eq!(limine_config(Arch::Aarch64,ImageCase::BrowserSpeedometer),limine_config(Arch::Aarch64,ImageCase::BrowserGoogle));
+    }
+    #[test]
+    fn google_launch_marker_is_distinct_without_changing_other_network_images() {
+        let google=limine_config(Arch::Aarch64,ImageCase::BrowserGoogle);
+        assert!(google.contains("module_string: aluminos-launch-v5\n"));
+        assert!(!google.contains("module_string: aluminos-launch-v3\n"));
+        for arch in [Arch::Aarch64,Arch::X86_64] {
+            for case in [ImageCase::Network,ImageCase::Browser] {
+                let normal=limine_config(arch,case);
+                assert!(normal.contains("module_string: aluminos-launch-v3\n"));
+                assert!(!normal.contains("module_string: aluminos-launch-v5\n"));
+            }
+        }
+    }
+    #[test]
+    fn google_case_is_explicit_arm_only_and_keeps_deadline() {
+        let parse = |args: &[&str]| parse_options(args.iter().map(|s| s.to_string()));
+        let (_,target,timeout,case)=parse(&["run","--target","aarch64","--case","browser-google"]).unwrap();
+        assert_eq!(target,"aarch64");assert_eq!(timeout,Duration::from_secs(120));
+        let case=case.unwrap();assert_eq!(case,ImageCase::BrowserGoogle);
+        assert!(case.is_browser() && case.uses_network() && case.uses_display());
+        assert_eq!(case.feature(),Some("test-browser-google"));
+        assert!(parse(&["run","--target","x86_64","--case","browser-google"]).is_err());
+        assert!(parse(&["build","--case","browser-google"]).is_err());
+    }
     #[test]
     fn demo_selects_complete_x86_browser_pipeline() {
         let parse = |args: &[&str]| parse_options(args.iter().map(|s| s.to_string()));

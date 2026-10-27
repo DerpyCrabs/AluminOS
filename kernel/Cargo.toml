@@ -18,7 +18,9 @@ test-threads = ["test-display", "dep:aluminos-scheduler"]
 test-text = ["test-input", "dep:aluminos-font"]
 test-network = ["test-display", "dep:aluminos-network", "dep:aluminos-tls"]
 test-cxx = ["test-network", "dep:aluminos-native-services", "dep:aluminos-scheduler", "dep:aluminos-libc-native-runtime"]
-test-browser = ["test-cxx", "test-input", "dep:aluminos-font", "dep:aluminos-browser-interaction", "dep:aluminos-libc-thread-runtime", "dep:aluminos-browser-runtime", "dep:aluminos-browser-services", "dep:aluminos-http", "dep:rustls"]
+test-browser-speedometer = ["test-browser-google"]
+test-browser-google = ["test-browser"]
+test-browser = ["test-cxx", "test-input", "dep:aluminos-font", "dep:aluminos-browser-interaction", "dep:aluminos-libc-thread-runtime", "dep:aluminos-browser-runtime", "dep:aluminos-executor", "dep:aluminos-browser-services", "dep:aluminos-http", "dep:rustls"]
 test-memory = []
 test-memory-capacity = ["test-memory"]
 test-memory-malformed-table = ["test-memory"]
@@ -64,3 +66,5 @@ aluminos-http = { path = "../services/http", optional = true }
 rustls = { version = "=0.23.46", default-features = false, optional = true }
 
 aluminos-browser-interaction = { path = "../personality/browser-interaction", optional = true }
+
+aluminos-executor = { path = "../services/executor", optional = true }

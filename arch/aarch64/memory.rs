@@ -25,6 +25,30 @@ use aluminos_memory::{
 };
 use core::arch::asm;
 
+// Observations use only the already-initialized runtime clock. Bootstrap
+// extensions pass None; no timer is constructed or raw counter read added here.
+#[cfg(feature="test-browser-google")]
+type MappingProfileClock = super::time::GenericTimer;
+#[cfg(not(feature="test-browser-google"))]
+type MappingProfileClock = ();
+fn mapping_profile_start(clock: Option<&MappingProfileClock>) -> Option<u64> {
+    #[cfg(feature = "test-browser-google")]
+    { clock.map(|clock| clock.now_ticks()) }
+    #[cfg(not(feature = "test-browser-google"))]
+    {
+        let _ = clock;
+        None
+    }
+}
+fn mapping_profile_end(clock: Option<&MappingProfileClock>, stage: u8, started: Option<u64>) {
+    #[cfg(feature = "test-browser-google")]
+    if let (Some(clock), Some(started)) = (clock, started) {
+        crate::browser_guest::mapping_phase(stage, clock.now_ticks().wrapping_sub(started), clock.frequency());
+    }
+    #[cfg(not(feature = "test-browser-google"))]
+    let _ = (clock, stage, started);
+}
+
 #[path = "mapping_owner.rs"]
 pub mod owned;
 #[path = "owned_ranges.rs"]
@@ -39,7 +63,10 @@ type FinalTables = VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MA
 type TransitionTables = VerifiedTables<Store, Format, 8, 1>;
 
 pub struct Active {
-    owned_ranges: owned_ranges::Arena<128>,
+    // Each successfully mapped owner contributes at least one intention.
+    // Match the Google profile's admitted working set instead of discarding
+    // retired holes after128 entries and growing VA/page-table highwater.
+    owned_ranges: owned_ranges::Arena<{ if cfg!(feature="test-browser-google") {MAP_CAPACITY} else {128} }>,
     display: Option<super::display::Resource>,
     display_claimed: bool,
     _final_tables: Option<FinalTables>,
@@ -126,11 +153,13 @@ impl Active {
         }
         // SAFETY: identical caller contract; only the affine owned path may use
         // the separately reserved virtual window.
-        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping) }
+        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping, None) }
     }
     #[inline(never)]
     unsafe fn extend_mapping_inner<const W: usize>(
-        &mut self, mapping: Mapping,
+        &mut self,
+        mapping: Mapping,
+        profile_clock: Option<&MappingProfileClock>,
     ) -> Result<InspectionReport, &'static str> {
         if self._final_tables.is_none() {
             return Err("ARM mapping owner poisoned");
@@ -146,11 +175,10 @@ impl Active {
             .take()
             .ok_or("ARM mapping owner poisoned")?;
         let allocated = tables.report().table_pages;
-        self.publish_extension::<W>(
-            Self::preflight_extension::<W>(tables, mapping),
-            before,
-            allocated,
-        )
+        let started = mapping_profile_start(profile_clock);
+        let prepared = Self::preflight_extension::<W>(tables, mapping);
+        mapping_profile_end(profile_clock, 1, started);
+        self.publish_extension::<W>(prepared, before, allocated, profile_clock)
     }
     // Keep the generic planner's large temporaries out of the publication
     // caller frame even under LTO; the result is written into the caller slot.
@@ -191,16 +219,35 @@ impl Active {
         >,
         before: State,
         allocated: usize,
+        profile_clock: Option<&MappingProfileClock>,
     ) -> Result<InspectionReport, &'static str> {
         let plan = match prepared {
             Ok(plan) => plan,
-            Err((_, tables)) => {
+            Err((error, tables)) => {
+                #[cfg(feature="test-browser-google")]
+                crate::browser_guest::native_failure(format_args!("ARM preflight error={error:?} tables={allocated} table-limit={} write-limit={W}",boot_store::TABLE_PAGES));
                 self._final_tables = Some(tables);
-                return Err("ARM extension preflight rejected");
+                use aluminos_memory::{tables::TableError as T, ManifestError as M};
+                return Err(match error {
+                    T::Capacity => "ARM extension preflight table/write capacity",
+                    T::Manifest(M::Capacity) => "ARM extension preflight manifest capacity",
+                    T::Manifest(M::VirtualOverlap) => "ARM extension preflight virtual overlap",
+                    T::Manifest(M::CacheAlias) => "ARM extension preflight cache alias",
+                    T::Manifest(M::WritableExecutableAlias) => "ARM extension preflight W/X alias",
+                    T::Manifest(M::WritableReadOnlyAlias) => "ARM extension preflight W/RO alias",
+                    T::Manifest(_) => "ARM extension preflight manifest geometry",
+                    T::Storage => "ARM extension preflight storage",
+                    T::Geometry => "ARM extension preflight geometry",
+                    T::Descriptor => "ARM extension preflight descriptor",
+                    T::Allocation => "ARM extension preflight allocation",
+                    T::ReusedTable => "ARM extension preflight reused table",
+                    T::UnreachableTable => "ARM extension preflight unreachable table",
+                    T::Mismatch => "ARM extension preflight mismatch",
+                });
             }
         };
-        let tables = plan
-            .publish(|writes| {
+        let started = mapping_profile_start(profile_clock);
+        let published = plan.publish(|writes| {
                 // SAFETY: caller's sole-PE/masked/coherent arena contract; the plan
                 // has initialized unreachable pages. Order them before parent stores,
                 // then invalidate all stage-1 EL1 translations under the SAME TTBRs.
@@ -217,16 +264,19 @@ impl Active {
                     );
                     result
                 }
-            })
-            .map_err(|_| "ARM extension publication failed; owner poisoned")?;
+            });
+        // Includes all publish validation/readback and the unchanged TLBI path.
+        mapping_profile_end(profile_clock, 2, started);
+        let tables = published.map_err(|_| "ARM extension publication failed; owner poisoned")?;
         let after = capture();
         if !after.same_controls(before) || after.roots != self.roots {
             return Err("ARM post-extension controls/root changed; owner poisoned");
         }
         format_display(after, self.display.is_some())?;
-        let report = tables
-            .inspect_roots(&after.roots.map(PhysAddr::new))
-            .map_err(|_| "ARM extension readback failed; owner poisoned")?;
+        let started = mapping_profile_start(profile_clock);
+        let inspected = tables.inspect_roots(&after.roots.map(PhysAddr::new));
+        mapping_profile_end(profile_clock, 3, started);
+        let report = inspected.map_err(|_| "ARM extension readback failed; owner poisoned")?;
         self._final_tables = Some(tables);
         self.report = report;
         self.roots = after.roots;
@@ -661,10 +711,21 @@ unsafe fn takeover_inner(
     let retained = store
         .retain_manifest(&manifest)
         .map_err(|_| "retained coverage storage")?;
+    // Only the diagnostic ARM browser opts into large, immutable bootstrap
+    // Normal/RW RAM leaves. The transition and all owned mutations stay 4 KiB.
+    #[cfg(feature="test-browser-google")]
+    let final_encoder = encoder.with_static_blocks().with_canonical_leaf_runs();
+    #[cfg(not(feature="test-browser-google"))]
+    let final_encoder = encoder;
     let final_tables =
-        build::<_, _, { boot_store::TABLE_PAGES }, MAP_CAPACITY>(store, encoder, manifest)
+        build::<_, _, { boot_store::TABLE_PAGES }, MAP_CAPACITY>(store, final_encoder, manifest)
             .and_then(|t| t.verify())
-            .map_err(|_| "ARM final build/verification")?;
+            .map_err(|e| match e {
+                aluminos_memory::tables::TableError::Capacity => "ARM final build/verification capacity",
+                aluminos_memory::tables::TableError::Geometry => "ARM final build/verification geometry",
+                aluminos_memory::tables::TableError::Mismatch => "ARM final build/verification mismatch",
+                _ => "ARM final build/verification",
+            })?;
     let store = unsafe {
         boot_store::take_transition(image.physical, image.virtual_start, image.virtual_end)
     }

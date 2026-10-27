@@ -18,7 +18,9 @@ pub fn capture() -> Option<Verified> {
     let modules=MODULES.response()?.modules();
     let version_two=crate::board::LAUNCH_CONTRACT.starts_with(b"AluminOS trusted launch v2\n");
     let version_three=crate::board::LAUNCH_CONTRACT.starts_with(b"AluminOS trusted launch v3\n");
-    let marker=if version_three {"aluminos-launch-v3"} else if version_two {"aluminos-launch-v2"} else {"aluminos-launch-v1"};
+    let version_four=crate::board::LAUNCH_CONTRACT.starts_with(b"AluminOS trusted launch v4\n");
+    let version_five=crate::board::LAUNCH_CONTRACT.starts_with(b"AluminOS trusted launch v5\n");
+    let marker=if version_five {"aluminos-launch-v5"} else if version_four {"aluminos-launch-v4"} else if version_three {"aluminos-launch-v3"} else if version_two {"aluminos-launch-v2"} else {"aluminos-launch-v1"};
     let unique=|marker:&str| {
         let mut matches=modules.iter().filter(|m|m.cmdline()==marker);
         let file=matches.next()?;
@@ -28,7 +30,7 @@ pub fn capture() -> Option<Verified> {
     if unique(marker)?!=crate::board::LAUNCH_CONTRACT {return None;}
     #[cfg(feature = "test-network")]
     let https={
-        if !version_three {return None;}
+        if !version_three && !version_four && !version_five {return None;}
         crate::boot_https::Config::parse(unique("aluminos-time-v1")?,
             unique("aluminos-https-root-v1")?,unique("aluminos-https-nonce-v1")?).ok()?
     };
@@ -37,7 +39,7 @@ pub fn capture() -> Option<Verified> {
     Some(Verified {
         #[cfg(feature = "test-browser")]
         resources,
-        input_handoff: (version_two || version_three) && crate::board::LAUNCH_CONTRACT
+        input_handoff: (version_two || version_three || version_four || version_five) && crate::board::LAUNCH_CONTRACT
         .split(|&b|b==b'\n').any(|line|line==b"input-handoff=virtio-pci-cfg-idle-v1"),
         #[cfg(feature = "test-network")]
         https,
@@ -68,6 +70,6 @@ impl Verified {
 /// minting follows early exact v2 launch validation and its reviewed premise.
 pub struct VerifiedInputHandoff(());
 
-/// Minted only by the separate network image after exact v3 module validation,
+/// Minted only by the separate network image after exact v3/v4/v5 module validation,
 /// including copied trust/time/nonce inputs. The v2 path cannot construct it.
 pub struct VerifiedNetworkHandoff(());

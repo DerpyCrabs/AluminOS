@@ -12,11 +12,15 @@ use aluminos_libc_native_runtime::activation::{self, Allocator, Config, Principa
 use aluminos_native_services::{self as native, Access, Permissions, Timestamp};
 use aluminos_scheduler::{context, Exit, RunResult, Scheduler, Stack, Task, Tls};
 use core::{cell::UnsafeCell, ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicI32, Ordering}};
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicI32, AtomicU64, Ordering}};
 
-type Runtime = activation::Runtime<Backend, 128, 1024, 64>;
+#[cfg(feature = "test-browser-google")]
+const ANONYMOUS_ALLOCATIONS: usize = if cfg!(feature="test-browser-speedometer") {4096} else {8192};
+#[cfg(not(feature = "test-browser-google"))]
+const ANONYMOUS_ALLOCATIONS: usize = 1024;
+type Runtime = activation::Runtime<Backend, 128, ANONYMOUS_ALLOCATIONS, 64>;
 aluminos_libc_thread_runtime::export_threads!(THREADS, personality_threads::Backend, early_thread_fatal);
-aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 128, 1024, 64, early_runtime_fatal);
+aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 128, ANONYMOUS_ALLOCATIONS, 64, early_runtime_fatal);
 
 unsafe extern "C" {
     static __tls_start: u8;
@@ -50,7 +54,7 @@ pub fn capture(file: &[u8], image: crate::boot_memory::Image, sections: [u64; 5]
 
 struct Services {
     host: &'static BootstrapHost,
-    stamp: u64,
+    clock: board::network::Clock,
     psci: aluminos_acpi::Psci,
     console: UnsafeCell<board::Console>,
     console_busy: AtomicBool,
@@ -126,7 +130,8 @@ pub(crate) fn response_diagnostic(completion: &aluminos_browser_services::Comple
     });
 }
 fn stage(name: &str) {
-    if !with_console(|c| { writeln!(c, "AluminOS: browser-startup stage={name}").ok(); }) { fatal(); }
+    let ns = services().map_or(0, |s| s.host.now_ns());
+    if !with_console(|c| { writeln!(c, "AluminOS: browser-startup stage={name} ns={ns}").ok(); }) { fatal(); }
 }
 fn entropy(out: &mut [u8]) -> native::Result<()> {
     if !context_ok() { return Err(native::Error::Denied); }
@@ -135,9 +140,8 @@ fn entropy(out: &mut [u8]) -> native::Result<()> {
 fn wall() -> native::Result<Timestamp> {
     if !context_ok() { return Err(native::Error::Denied); }
     let s = services().ok_or(native::Error::Denied)?;
-    let ns = board::network::elapsed_ns(s.host.now_ns()).ok_or(native::Error::TimedOut)?;
-    let seconds = s.stamp.checked_add(ns / 1_000_000_000).ok_or(native::Error::Overflow)?;
-    Ok(Timestamp { seconds: i64::try_from(seconds).map_err(|_| native::Error::Overflow)?, nanos: (ns % 1_000_000_000) as u32 })
+    let (seconds, nanos) = s.clock.read(s.host.now_ns()).ok_or(native::Error::TimedOut)?;
+    Ok(Timestamp { seconds: i64::try_from(seconds).map_err(|_| native::Error::Overflow)?, nanos })
 }
 struct Mask(&'static BootstrapHost, Option<InterruptState>);
 impl Mask { fn new(host: &'static BootstrapHost) -> Self { Self(host, Some(host.disable_interrupts())) } }
@@ -161,6 +165,8 @@ unsafe extern "C" {
     fn aluminos_libc_publish_initial_tls_v1(tcb: *mut c_void, canary: usize) -> i32;
     fn aluminos_browser_entry_v1_start(url: *const u8, length: usize, width: u32, height: u32, view_id: u64) -> u32;
     fn aluminos_browser_entry_v1_pump(count: u32) -> u32;
+    #[cfg(feature="test-browser-google")]
+    fn aluminos_browser_entry_v1_observe(kind:u32, output:*mut u8, capacity:usize, written:*mut usize)->u32;
     fn aluminos_browser_v1_response_headers(id: u64, status: u32, headers: *const aluminos_browser_services::Header, length: usize);
     fn aluminos_browser_v1_response_chunk(id: u64, bytes: aluminos_browser_services::Bytes);
     fn aluminos_browser_v1_response_finish(id: u64, error: u32);
@@ -213,8 +219,7 @@ fn mapping_stack() -> Option<StackInfo> {
 fn current_stack_admitted() -> bool {
     let Some(stack) = mapping_stack() else {return false;};
     let sp = context::stack_pointer();
-    stack.size >= 1024*1024 && stack.contains(sp, 1)
-        && sp.checked_sub(stack.base).is_some_and(|remaining| remaining >= 768*1024)
+    crate::personality_threads::admits_current_mapping_stack(Some(stack),sp)
 }
 unsafe fn register_tcb(tcb:*mut c_void, task:native::TaskId) -> native::Result<()> {
     unsafe { RUNTIME.get().register_tcb(tcb, task) }
@@ -245,6 +250,11 @@ static TLS_CLOCK:TlsClock = TlsClock;
 static TLS_ENTROPY:TlsEntropy = TlsEntropy;
 static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
 
+pub const INITIAL_URL: &str = if cfg!(feature="test-browser-speedometer") {
+    "https://aluminos.test/speedometer/"
+} else if cfg!(feature="test-browser-google") {
+    "https://www.google.com/"
+} else { "https://aluminos.test/browser" };
 struct Boot {
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: &'static arch::cxx_image::Prepared,
@@ -264,7 +274,10 @@ struct Started {
 fn setup(boot: Boot) -> Started {
     let Boot {host,frames,prepared,resources,roots,mut device,inputs,route,endpoint,physical_pages} = boot;
     let _mask = Mask::new(host);
-    if !current_stack_admitted() {fatal();}
+    if !current_stack_admitted() {
+        native_failure(format_args!("startup-stack rejected bounds={:?} sp={:#x}", mapping_stack(), context::stack_pointer()));
+        fatal();
+    }
     stage("resources");
     let permissions = Permissions {read:true,write:true,execute:true};
     let mut backend = require(unsafe {Backend::new(host,frames,initial().scheduler,
@@ -316,7 +329,7 @@ fn setup(boot: Boot) -> Started {
     let output = require(aluminos_scene::Frame::new(1024,768,4096));
     let owner: &'static BrowserOwner = Box::leak(Box::new(unsafe {BrowserOwner::new(host,
         initial().scheduler,initial().id,crate::browser_owner::Hooks {context:context_ok,fatal:owner_fatal}, inputs,
-        crate::browser_services::Inputs {network,device,
+        crate::browser_services::Inputs {network,device,google:cfg!(feature="test-browser-google"),
             route:aluminos_http::client::Route {server_name:"aluminos.test".into(),authority:b"aluminos.test".to_vec(),endpoint},
             roots,time:&TLS_CLOCK,entropy:&TLS_RUNTIME,
             limits:aluminos_http::client::Limits {timeout_ms:60_000,max_polls:1_200_000,max_body:aluminos_http::BODY_LIMIT},
@@ -338,20 +351,48 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     stage("constructors");
     require(unsafe {started.runtime.initialize(started.preinit,started.init)});
     stage("entry");
-    let url = b"https://aluminos.test/browser";
+    let url = INITIAL_URL.as_bytes();
     let result = unsafe {aluminos_browser_entry_v1_start(url.as_ptr(),url.len(),960,668,1)};
     with_console(|c| {writeln!(c,"AluminOS: BROWSER entry-result={result} startup=ready").ok();});
     if result != 0 {terminate_component(result as i32);}
     stage("pump");
+    #[cfg(feature="test-browser-google")]
+    let (observation, mut next_observation, mut observed_done) = {
+        let _mask=Mask::new(services().unwrap_or_else(||fatal()).host);
+        (Box::leak(alloc::vec![0u8;1024*1024].into_boxed_slice()),0u64,false)
+    };
     loop {
         // Reap off departed child stacks, on the authentic initial owner stack.
         require(THREADS.get().reap());
+        let before = services().unwrap_or_else(||fatal()).host.now_ns();
         let result = unsafe {aluminos_browser_entry_v1_pump(1)};
+        let elapsed = services().unwrap_or_else(||fatal()).host.now_ns().saturating_sub(before);
+        if elapsed > 100_000_000 {native_failure(format_args!("slow-pump ns={elapsed}"));}
         if result != 0 {
             with_console(|c| {writeln!(c,"AluminOS: BROWSER pump-result={result}").ok();});
             terminate_component(result as i32);
         }
         started.owner.refresh_input_overlay();
+        #[cfg(feature="test-browser-google")]
+        {
+            let now=services().unwrap_or_else(||fatal()).host.now_ns();
+            if !observed_done && now>=next_observation {
+                next_observation=now.saturating_add(2_000_000_000);
+                let mut written=0usize;
+                let kind=u32::from(cfg!(feature="test-browser-speedometer"));
+                // SAFETY: authentic engine owner at dispatch boundary; disjoint
+                // live writable buffer/length, no other access or retained pointer.
+                let status=unsafe {aluminos_browser_entry_v1_observe(kind,observation.as_mut_ptr(),observation.len(),&mut written)};
+                if status==0 && written<=observation.len() {
+                    let text=core::str::from_utf8(&observation[..written]).unwrap_or_else(|_|fatal());
+                    native_failure(format_args!("observation kind={kind} ns={now} bytes={written} json={text}"));
+                    if kind==1 {observed_done=true;}
+                } else if status!=1 {
+                    native_failure(format_args!("observation kind={kind} status={status} required={written}"));
+                    if kind==1 {observed_done=true;}
+                }
+            }
+        }
         initial().scheduler.yield_now();
     }
 }
@@ -370,7 +411,7 @@ pub unsafe fn run(
     console:board::Console,psci:Psci,
 ) -> ! {
     let setup_mask = Mask::new(host);
-    let services = Box::leak(Box::new(Services {host,stamp:require(config.unix_seconds(0)),psci,
+    let services = Box::leak(Box::new(Services {host,clock:require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut)),psci,
         console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
     if SERVICES.compare_exchange(ptr::null_mut(),services,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     if !context_ok() {fatal();}
@@ -394,7 +435,12 @@ pub unsafe fn run(
     let scheduler = require(unsafe {Scheduler::new(ClockIrq(host),64)});
     let scheduler: &'static NativeScheduler = Box::leak(unsafe {Pin::into_inner_unchecked(scheduler)});
     let identity = require(scheduler.prepare_thread());
-    let stack = Box::leak(Box::new(require(host.map_owned(require(frames.allocate(1024,1)),arch::memory::owned::Layout::Guarded))));
+    // Google startup constructs the larger owned libc ledger in a measured
+    // 3.56 MiB temporary frame; retain the 2 MiB mapping headroom underneath it.
+    let owner_stack_pages = if cfg!(all(feature="test-browser-google",not(feature="test-browser-speedometer"))) {
+        4096
+    } else if cfg!(feature="test-browser-google") {2048} else {1024};
+    let stack = Box::leak(Box::new(require(host.map_owned(require(frames.allocate(owner_stack_pages,1)),arch::memory::owned::Layout::Guarded))));
     let (bottom,top) = RetainedStack(stack).bounds();
     let mut random=[0u8;8];require(entropy(&mut random));
     let thread = require(arch::personality_tls::InitialThread::new(require(i32::try_from(identity.id().get())),bottom,top,4096,usize::from_le_bytes(random)));
@@ -434,5 +480,46 @@ pub unsafe fn run(
             let now=host.now_ns();
             if next_deadline.is_none_or(|deadline|deadline>now) {host.stall_us(50);}
         }
+    }
+}
+
+#[cfg(feature="test-browser-google")]
+pub(crate) fn mapping_metric(pages: u64, action: &str) {
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+    static MAPS: AtomicU64 = AtomicU64::new(0);
+    match action {
+        "map" => {LIVE.fetch_add(1,Ordering::Relaxed);PAGES.fetch_add(pages,Ordering::Relaxed);},
+        "unmap" => {LIVE.fetch_sub(1,Ordering::Relaxed);PAGES.fetch_sub(pages,Ordering::Relaxed);},
+        _ => (),
+    }
+    let count=if action=="map" {MAPS.fetch_add(1,Ordering::Relaxed)+1} else {MAPS.load(Ordering::Relaxed)};
+    if action=="failed" || (action=="map" && count%64==0) {
+        native_failure(format_args!("owned-mapping action={action} requested-pages={pages} live={} pages={} maps={count}",
+            LIVE.load(Ordering::Relaxed),PAGES.load(Ordering::Relaxed)));
+    }
+}
+
+#[cfg(feature="test-browser-google")]
+pub(crate) fn mapping_time(ns:u64) {
+    static TOTAL:AtomicU64=AtomicU64::new(0);
+    static COUNT:AtomicU64=AtomicU64::new(0);
+    let total=TOTAL.fetch_add(ns,Ordering::Relaxed)+ns;
+    let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
+    if count%64==0 {native_failure(format_args!("owned-mapping-time count={count} total-ns={total} last-ns={ns}"));}
+}
+
+/// Read-only timing observations from the authenticated ARM timer owner.
+#[cfg(feature="test-browser-google")]
+pub(crate) fn mapping_phase(stage:u8,ticks:u64,hz:u64) {
+    static TOTAL:[AtomicU64;4]=[const {AtomicU64::new(0)};4];
+    static COUNT:[AtomicU64;4]=[const {AtomicU64::new(0)};4];
+    let index=usize::from(stage);
+    if index>=TOTAL.len() || hz==0 {return;}
+    let ns=(u128::from(ticks)*1_000_000_000/u128::from(hz)).min(u128::from(u64::MAX)) as u64;
+    let total=TOTAL[index].fetch_add(ns,Ordering::Relaxed)+ns;
+    let count=COUNT[index].fetch_add(1,Ordering::Relaxed)+1;
+    if count%64==0 {
+        native_failure(format_args!("mapping-phase stage={stage} count={count} total-ns={total} last-ns={ns}"));
     }
 }

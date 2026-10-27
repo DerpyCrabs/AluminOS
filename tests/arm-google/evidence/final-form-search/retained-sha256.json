@@ -1,0 +1,20 @@
+{
+  "README.md": "58ae23abea4800f2abc1e8cec020987b8f4e6a10c1758b6320cd7ffeb50febfb",
+  "clock-provenance.txt": "a6b7e7d9ac38654c0439204431bd8f85215fbb144fed51444a5d17d435d95596",
+  "command.txt": "c7f486aa3323e7049c797bbb74fbbab1baff7785942c19f25547fb25dccb3f0a",
+  "diagnostic-outcome.txt": "ced58efa84a53562e515cedd3b95c43c6d19fa6e9abaff1331f15517ef9e57bc",
+  "firmware.sha256": "548a846537d306372b9e235de45250f4c9d654ce46780bfbac30fc3e300473d8",
+  "google-input.jsonl": "8697133211fe0f120368bf73cabe426635b2c422c321164c25c6925683584bd3",
+  "home-consent.png": "fc1c2a26308ba88ceff76f682d14aa662ebcace492887d31cd2d9ebb3ec7b836",
+  "home.png": "2d7a3dc5a95662d67c32ab484f73cea43cca233a4aab2b49370829d4e6a8dd1d",
+  "image.sha256": "3cad6b1eac1aa6a35b836f6229cb7f904c50d2e12799bfd3ae0f952c91a468f7",
+  "libslirp.sha256": "e761fb0d5b103e813a7a4a1f700ee235478c264f73c65666c9069980d9a5d110",
+  "post-settle-scroll.png": "e9db2eb2dd7165b0907f21814d10b15ceaa06eccbb2dcc05bbf51fc5b914c3fb",
+  "provenance.txt": "2d86efdeb3acdbab371b5a3b0d9a59064bec96cbe57adcc6ac869d1e6ab6f43a",
+  "qemu-binary.sha256": "e23255be581ad4aedd4092c200721a5d305ea8e7e261fcdad8b7597129344d85",
+  "qmp.jsonl": "f98492f520acf27e85e171a4948ade3c889a3d308cc8ec9e3947e2438aa11345",
+  "result.txt": "198478d5d52c24a01c2183f8c79ac3acfcf456dee5fe05d4d2077fc7f03f0d88",
+  "search-images.png": "6eda72b1e6a698a341b9d00f07faa2f63f78cdfbce21a5140b2c8a399258c2aa",
+  "search-text.png": "636a387fc2e0501014b7c4a019c5a29b9f9d3215304234cfb7ff4a3e5010dc67",
+  "serial.log": "169b64a35c27a5334017132c1c185ad58f7cf009930e13aafc26dd8f10d3fef3"
+}

@@ -7,7 +7,7 @@ use crate::{
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use aluminos_input::InputSource;
 use aluminos_acpi::host::{Host, InterruptState};
-use aluminos_browser_runtime::{Activation, BrowserTask, NativeServices, Runtime};
+use aluminos_executor::{Activation, Task as BrowserTask, NativeServices, Runtime};
 use aluminos_browser_services::{Frame, Request, Services};
 use aluminos_scheduler::{Scheduler, Thread, ThreadId, WaitToken};
 use core::{
@@ -39,6 +39,7 @@ pub struct BrowserOwner {
     token: WaitToken,
     hooks: Hooks,
     state: RefCell<State>,
+    surfaces: RefCell<crate::native_surfaces::Registry>,
     callbacks: Callbacks,
     interaction: RefCell<aluminos_interaction::Interaction>,
     inputs: RefCell<NativeSeat>,
@@ -104,6 +105,7 @@ impl BrowserOwner {
             token,
             hooks,
             state: RefCell::new(state),
+            surfaces: RefCell::new(crate::native_surfaces::Registry::new()),
             callbacks,
             runtime,
             identity,
@@ -113,7 +115,9 @@ impl BrowserOwner {
         drop(mask);
         result
     }
+    #[track_caller]
     pub fn die(&self) -> ! {
+        crate::browser_guest::native_failure(format_args!("owner-failure at={}", core::panic::Location::caller()));
         (self.hooks.fatal)()
     }
     fn check(&self) {
@@ -161,6 +165,8 @@ impl BrowserOwner {
                 let mut batches=crate::browser_input::Batches::default();
                 for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
                 if !batches.0.is_empty() {
+                    #[cfg(feature="test-browser-google")]
+                    for events in &batches.0 {crate::browser_guest::native_failure(format_args!("physical-input events={events:?}"));}
                     let NativeSeat {routing,pending,..}=&mut *input;
                     self.state(|s| {
                         for events in &batches.0 {s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
@@ -296,7 +302,14 @@ impl BrowserOwner {
         // delivery stays reserved through all calls, preventing nested reentry.
         let result=crate::browser_input::drain_commands(
             || {let _mask=self.irq_mask();self.inputs.borrow().pending.front().copied()},
-            |command|self.dispatch_input(command),
+            |command| {
+                let result=self.dispatch_input(command);
+                #[cfg(feature="test-browser-google")]
+                if !matches!(result,Ok(crate::browser_input::Dispatch::Busy)) {
+                    crate::browser_guest::native_failure(format_args!("input-dispatch command={command:?} result={result:?}"));
+                }
+                result
+            },
             |result| {
                 {let _mask=self.irq_mask();self.inputs.borrow_mut().pending.pop_front();}
                 if let crate::browser_input::Dispatch::Rejected(status)=result {
@@ -338,6 +351,15 @@ impl BrowserOwner {
         let _mask = self.irq_mask();
         let mut s = self.state.try_borrow_mut().unwrap_or_else(|_| self.die());
         f(&mut s)
+    }
+    fn surfaces<R>(&self, operation: &str, f: impl FnOnce(&mut crate::native_surfaces::Registry) -> Result<R, crate::native_surfaces::Error>) -> R {
+        self.check();
+        let _mask = self.irq_mask();
+        let mut surfaces = self.surfaces.try_borrow_mut().unwrap_or_else(|_| self.die());
+        f(&mut surfaces).unwrap_or_else(|error| {
+            crate::browser_guest::native_failure(format_args!("surface operation={operation} error={error:?}"));
+            self.die()
+        })
     }
     fn immortal(&self) -> &'static Self {
         self.identity.get()
@@ -402,6 +424,7 @@ unsafe impl NativeServices for BrowserOwner {
         self.check();
         self.scheduler.wake(&self.token, true);
     }
+    #[track_caller]
     fn fatal(&self) -> ! {
         self.die()
     }
@@ -427,14 +450,27 @@ unsafe impl Services for BrowserOwner {
         }
         // consume_frame releases after processor returns, including every normal
         // rejection. No state/Host/IRQ borrow spans the foreign release callback.
-        let _shown = unsafe {
+        let before = self.host.now_ns();
+        let mut composed_ns=0;
+        let mut scanout_ns=0;
+        let shown = unsafe {
             aluminos_browser_services::consume_frame(f, |f| {
                 self.state(|s| {
+                    let start=if cfg!(feature="test-browser-google") {self.host.now_ns()} else {0};
                     s.present(f)?;
-                    self.host.present_frame(&s.output).map_err(|_| ())
+                    let composed=if cfg!(feature="test-browser-google") {self.host.now_ns()} else {0};
+                    composed_ns=composed.saturating_sub(start);
+                    let result=self.host.present_frame(&s.output).map_err(|_| ());
+                    if cfg!(feature="test-browser-google") {scanout_ns=self.host.now_ns().saturating_sub(composed);}
+                    result
                 })
             })
         };
+        if cfg!(feature="test-browser-google") {
+            let now = self.host.now_ns();
+            crate::browser_guest::native_failure(format_args!("presentation ok={} ns={} elapsed-ns={} compose-ns={composed_ns} scanout-ns={scanout_ns}",
+                shown.is_ok(), now, now.saturating_sub(before)));
+        }
     }
 }
 
@@ -463,3 +499,52 @@ unsafe impl aluminos_browser_interaction::NativeServices for BrowserOwner {
     fn fatal(&self)->! {self.die()}
 }
 aluminos_browser_interaction::export_browser_interaction!(INTERACTION,BrowserOwner,activation_fatal);
+
+// Native surface ABI. Caller obligations are in surface-v1.h and ADR0097.
+// Context is checked on every call; only begin/create lend writable bytes and
+// only finish ends that lease. No foreign callback runs under a native borrow.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32) -> crate::native_surfaces::WriteView {
+    let owner = SERVICES.get();
+    owner.assert_owner();
+    if !owner.state(|s| s.accepts_view(view)) { owner.die(); }
+    if cfg!(feature = "test-browser-google") {
+        let _mask = owner.irq_mask();
+        crate::browser_guest::native_failure(format_args!("surface-create view={view} width={width} height={height} heap-used={} heap-capacity={}", crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()));
+    }
+    owner.surfaces("create", |s| s.create(view, width, height, owner.scheduler.current_id()))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_surface_v1_bind(handle: u64, producer: usize) {
+    let owner = SERVICES.get();
+    owner.assert_owner();
+    owner.surfaces("bind", |s| s.bind(handle, producer, owner.scheduler.current_id()));
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_surface_v1_begin(producer: usize) -> crate::native_surfaces::WriteView {
+    let owner = SERVICES.get();
+    owner.surfaces("begin", |s| s.begin(producer, owner.scheduler.current_id()))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_surface_v1_finish(handle: u64) {
+    let owner = SERVICES.get();
+    owner.surfaces("finish", |s| s.finish(handle, owner.scheduler.current_id()));
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_surface_v1_release(handle: u64) {
+    let owner = SERVICES.get();
+    owner.surfaces("release", |s| s.release(handle));
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
+    let owner = SERVICES.get();
+    owner.assert_owner();
+    // Retain under the allocator mask and transfer directly to the scene. The
+    // producer may only reacquire after this Image is replaced/dropped.
+    let _mask = owner.irq_mask();
+    let image = owner.surfaces("image", |s| s.image(view, address));
+    owner.state(|s| {
+        s.present_image(view, image).unwrap_or_else(|_| owner.die());
+        owner.host.present_frame(&s.output).unwrap_or_else(|_| owner.die());
+    });
+}

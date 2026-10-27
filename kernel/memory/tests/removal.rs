@@ -70,6 +70,25 @@ fn exact_removal_protection_and_reuse_real_store() {
     assert!(tables.covers(ro));
     assert!(tables.covers(retained));
     assert!(!tables.covers(original));
+    // The retained manifest now deliberately contains a RW backing alias and
+    // its RO owned view. Cloning for another extension/removal must preserve
+    // both without relaxing validation of the new request or splitting either.
+    let extra = mapping(0x9000, 0x300000, 1, Permissions::ReadWrite);
+    tables = tables
+        .try_prepare_extension::<64>(extra)
+        .ok()
+        .unwrap()
+        .publish(|writes| unsafe { publication.publish(writes, allocated) })
+        .unwrap();
+    assert!(tables.covers(ro) && tables.covers(retained) && tables.covers(extra));
+    tables = tables
+        .try_prepare_change::<64>(extra, None)
+        .ok()
+        .unwrap()
+        .publish(|writes| unsafe { publication.replace(writes, allocated, 0x60) })
+        .unwrap();
+    assert!(tables.covers(ro) && tables.covers(retained));
+    assert!(tables.vacant(extra.virtual_range()).unwrap());
     tables = match tables.try_prepare_change::<1>(ro, None) {
         Err((_, owner)) => owner,
         Ok(_) => panic!("write limit ignored"),

@@ -3,4 +3,7 @@ name = "aluminos-browser-runtime"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+[dependencies]
+aluminos-executor = { path = "../../services/executor" }
+
 [workspace]

@@ -1,6 +1,31 @@
 use std::path::Path;
 use xtask::{Arch, ImageCase};
 #[test]
+fn arm_idle_handoff_binds_its_own_firmware_and_closed_boot_chain() {
+    let contract = std::str::from_utf8(xtask::launch::contract(Arch::Aarch64)).unwrap();
+    assert!(contract.starts_with("AluminOS trusted launch v2\n"));
+    for clause in ["input-handoff=virtio-pci-cfg-idle-v1",
+        "virtio-input-queues=never-initialized-before-kernel",
+        "firmware-runtime-input-reconfiguration=absent",
+        "qemu-rom-search-path=private-pinned-ramfb-first",
+        "boot-media=generated-closed-read-only-fat",
+        "boot-vars=fresh-pinned-template", "boot-intervention=forbidden"] {
+        assert!(contract.lines().any(|line| line == clause), "{clause}");
+    }
+    for (field, pin_key) in [("aavmf-code-sha256=", "AAVMF_CODE.no-net.fd="),
+        ("aavmf-pristine-vars-sha256=", "AAVMF_VARS.no-net.fd="),
+        ("limine-efi-sha256=", "BOOTAA64.EFI="),
+        ("qemu-sha256=", "qemu_arm_binary="),
+        ("ramfb-legacy-rom-sha256=", "qemu_arm_ramfb_rom=")] {
+        let expected = include_str!("../dependencies.txt").lines()
+            .find_map(|line| line.strip_prefix(pin_key)).unwrap();
+        assert_eq!(contract.lines().find_map(|line| line.strip_prefix(field)), Some(expected));
+    }
+    // Input authorization must not silently grant the separate network proof.
+    assert!(!contract.contains("network-handoff="));
+}
+
+#[test]
 fn launch_contract_rejects_unreviewed_devices_and_translation() {
     for arch in [Arch::Aarch64, Arch::X86_64] {
         let args=xtask::qemu_args_for_case(arch,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),ImageCase::Display);
@@ -23,6 +48,35 @@ fn network_args() -> Vec<String> {
     );
 
     args
+}
+
+#[test]
+fn arm_network_requires_native_kvm_cpu_and_closed_modern_nic() {
+    let args = xtask::qemu_args_for_case(Arch::Aarch64, Path::new("/fat"),
+        Path::new("/code"), Path::new("/vars"), ImageCase::Network);
+    assert!(xtask::launch::validate_network(Arch::Aarch64, &args).is_ok());
+    assert!(xtask::launch::validate_base(Arch::Aarch64, &args).is_err());
+    for (key, value) in [("-cpu", "max"), ("-accel", "tcg"), ("-netdev", "tap,id=net0")] {
+        let mut bad = args.clone();
+        let i = bad.iter().position(|a| a == key).unwrap(); bad[i+1] = value.into();
+        assert!(xtask::launch::validate_network(Arch::Aarch64, &bad).is_err());
+    }
+    for nic in [NETWORK_DEVICE.trim_end_matches(",romfile=").to_owned(),
+        format!("{NETWORK_DEVICE}efi-virtio.rom"), format!("{NETWORK_DEVICE},romfile=")] {
+        let mut bad = args.clone(); *bad.last_mut().unwrap() = nic;
+        assert!(xtask::launch::validate_network(Arch::Aarch64, &bad).is_err());
+    }
+    let contract = std::str::from_utf8(xtask::launch::network_contract_for(Arch::Aarch64)).unwrap();
+    assert!(contract.starts_with("AluminOS trusted launch v3\n"));
+    for clause in ["network-handoff=virtio-pci-cfg-idle-v1",
+        "virtio-network-queues=never-initialized-before-kernel",
+        "entropy=kvm-smccc-trng-host-crypto-no-seed-or-replay",
+        "network-option-rom=explicitly-empty"] {
+        assert!(contract.lines().any(|line| line == clause));
+    }
+    let pin = include_str!("../dependencies.txt").lines()
+        .find_map(|line| line.strip_prefix("qemu_arm_network_binary=")).unwrap();
+    assert_eq!(contract.lines().find_map(|line| line.strip_prefix("qemu-sha256=")), Some(pin));
 }
 
 #[test]
@@ -147,5 +201,62 @@ fn network_cpu_forbids_deterministic_entropy_and_unreviewed_features() {
         let mut args = network_args();
         args.extend(extra.map(str::to_owned));
         assert!(xtask::launch::validate_network(Arch::X86_64, &args).is_err());
+    }
+}
+
+#[test]
+fn google_arm_has_separate_eight_gib_launch_without_weakening_existing_profiles() {
+    let args = xtask::qemu_args_for_case(Arch::Aarch64, Path::new("/fat"),
+        Path::new("/code"), Path::new("/vars"), ImageCase::BrowserGoogle);
+    let memory = args.iter().position(|a| a == "-m").unwrap();
+    assert_eq!(args[memory + 1], "8192M");
+    assert!(xtask::launch::validate_network_for_case(Arch::Aarch64, ImageCase::BrowserGoogle, &args).is_ok());
+    assert!(xtask::launch::validate_network(Arch::Aarch64, &args).is_err());
+    assert!(xtask::launch::validate_base(Arch::Aarch64, &args).is_err());
+    for case in [ImageCase::Network, ImageCase::Browser] {
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64, case, &args).is_err());
+    }
+    for changed in ["512M", "1024M", "8G", "8192M,slots=2"] {
+        let mut bad=args.clone(); bad[memory+1]=changed.into();
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64, ImageCase::BrowserGoogle, &bad).is_err());
+    }
+    let nic = args.iter().position(|a| a == NETWORK_DEVICE).unwrap();
+    for changed in [NETWORK_DEVICE.trim_end_matches(",romfile=").to_owned(),
+        format!("{NETWORK_DEVICE}efi-virtio.rom"), format!("{NETWORK_DEVICE},romfile=")] {
+        let mut bad=args.clone(); bad[nic]=changed;
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64, ImageCase::BrowserGoogle, &bad).is_err());
+    }
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for case in [ImageCase::Network, ImageCase::Browser, ImageCase::Display] {
+            let normal=xtask::qemu_args_for_case(arch,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),case);
+            let index=normal.iter().position(|a|a=="-m").unwrap();assert_eq!(normal[index+1],"512M");
+            if case.uses_network() {
+                assert!(xtask::launch::validate_network_for_case(arch,case,&normal).is_ok());
+                let mut oversized=normal;oversized[index+1]="1024M".into();
+                assert!(xtask::launch::validate_network(arch,&oversized).is_err());
+                assert!(xtask::launch::validate_network_for_case(arch,case,&oversized).is_err());
+            } else {
+                let mut oversized=normal;oversized[index+1]="1024M".into();
+                assert!(xtask::launch::validate_base(arch,&oversized).is_err());
+            }
+        }
+    }
+    let x86=xtask::qemu_args_for_case(Arch::X86_64,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),ImageCase::BrowserGoogle);
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::BrowserGoogle,&x86).is_err());
+    let index=x86.iter().position(|a|a=="-m").unwrap();assert_eq!(x86[index+1],"512M");
+}
+
+#[test]
+fn google_v5_changes_only_version_and_memory_of_arm_network_contract() {
+    let old=xtask::launch::network_contract_for(Arch::Aarch64);
+    let google=xtask::launch::network_contract_for_case(Arch::Aarch64,ImageCase::BrowserGoogle);
+    let expected=std::str::from_utf8(old).unwrap()
+        .replacen("AluminOS trusted launch v3\n","AluminOS trusted launch v5\n",1)
+        .replacen("memory=512MiB\n","memory=8192MiB\n",1);
+    assert_eq!(google,expected.as_bytes());assert_ne!(old,google);
+    for arch in [Arch::Aarch64,Arch::X86_64] {
+        for case in [ImageCase::Network,ImageCase::Browser] {
+            assert_eq!(xtask::launch::network_contract_for_case(arch,case),xtask::launch::network_contract_for(arch));
+        }
     }
 }

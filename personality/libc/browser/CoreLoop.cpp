@@ -10,6 +10,36 @@
 #include <LibCore/ThreadEventQueue.h>
 
 namespace AluminOSBrowser {
+namespace {
+// One engine owner and one component lifetime, matching install_core_loop().
+// Producers only reserve a wake and transfer its capture to the native queue.
+// This state outlives every loop/capture, including shutdown retirement.
+bool core_wake_pending { false };
+void schedule_core_wake()
+{
+    if (__atomic_exchange_n(&core_wake_pending, true, __ATOMIC_ACQ_REL))
+        return;
+    struct Capture { bool ran { false }; };
+    auto* capture = new Capture;
+    aluminos_browser_v1_enqueue({ capture,
+        [](void* pointer) {
+            auto& capture = *static_cast<Capture*>(pointer);
+            capture.ran = true;
+            // Clear BEFORE callbacks: a callback/reentrant producer may post
+            // more events and must reserve a subsequent owner-queue wake.
+            __atomic_store_n(&core_wake_pending, false, __ATOMIC_RELEASE);
+            Core::ThreadEventQueue::current().process();
+        },
+        [](void* pointer) {
+            auto* capture = static_cast<Capture*>(pointer);
+            // Queue quit destroys unrun captures on the owner. A completed
+            // capture must not clear a newer wake posted while it processed.
+            if (!capture->ran)
+                __atomic_store_n(&core_wake_pending, false, __ATOMIC_RELEASE);
+            delete capture;
+        } });
+}
+}
 class CoreLoop final : public Core::EventLoopImplementation {
 public:
     virtual int exec() override
@@ -31,7 +61,7 @@ public:
         return m_thread_event_queue.process();
     }
     virtual void quit(int code) override { m_code = code; m_exit = true; wake(); }
-    virtual void wake() override { aluminos_browser_v1_enqueue(owned_task([] { Core::ThreadEventQueue::current().process(); })); }
+    virtual void wake() override { schedule_core_wake(); }
     virtual bool was_exit_requested() const override { return m_exit || aluminos_browser_v1_quit_requested(); }
     // Cross-thread producer transfers an owned Function directly. Parent queues
     // it to the engine owner; it never executes or destroys it on the producer.
@@ -81,7 +111,7 @@ public:
     }
     virtual void did_post_event() override
     {
-        aluminos_browser_v1_enqueue(owned_task([] { Core::ThreadEventQueue::current().process(); }));
+        schedule_core_wake();
     }
     // No fd readiness or process-signal transport exists in this native engine
     // profile. These void APIs cannot report unsupported; fail if accidentally

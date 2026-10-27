@@ -81,7 +81,7 @@ fn input_markers_and_evidence_are_exact_ordered_and_finite() {
         &display,
         &evidence
     )
-    .is_err());
+    .is_ok());
     assert!(classify_input(
         Arch::X86_64,
         Some(0),

@@ -1,0 +1,32 @@
+{
+  "changed_sources": [
+    "include/frg/sharded_slab.hpp"
+  ],
+  "selected_consumer_count": 50,
+  "all_selected_consume_both": true,
+  "bridge_consumes_both": true,
+  "bridge_rebuilt": true,
+  "stat_member_unchanged": true,
+  "stat_header_sha256": "61af8c4e29869270e982f4ae586d8e0c0fd54f8654286ec9e2491338204a0ed3",
+  "counter_direct_calls": [
+    "aluminos_libc_v1_LibcLog"
+  ],
+  "counter_frame_bytes": 1088,
+  "counter_log_buffer_bytes": 1024,
+  "raw_log_path": "LibcLog -> bounded C string -> backend.diagnostic -> native output -> console byte loop",
+  "original_source_pins": {
+    "Heap.cpp": "6b07815f2ed65046a2904d3cb73d3f82eb65e17f306728ce31e399b38a93fa35",
+    "frg/sharded_slab.hpp": "9eacbe3c4095123a28ca391feb200c1a2e6302450ab2c362a6e269a362b4ca2a",
+    "allocator.cpp": "49e9fafe787ac45fea47b3b5b5e4247a3c4ab82920c7d309ba30fb7e6c15deb1",
+    "mlibc/allocator.hpp": "09dde11f4cedc23df5228bc9f73f61f1e7da1775e69f591e491f47479f4bf1e0",
+    "allocator-bridge.cpp": "986e21c76d4d183737d6d0009f7a916b9e8ac0de0461f94a40c3f7a420581ec4"
+  },
+  "changed_libc_members": 34,
+  "gc_changed_members": [],
+  "inputs_manifest_sha256": "b102284cebecb314e92907092c2119fbfc8f52e11428b79e4c9a7d3eadc70cdd",
+  "artifacts": {
+    "libc.a": "a1eeb7ab5bb36d44465ea065d0c0deae31091a980c1f062c8a26444238edf823",
+    "liblagom-gc.a": "87d3e1b87b508cf02bc66ed5201e105152cd49cad4ce94ccfc497354acf7d7db",
+    "allocator-bridge.o": "b328fd42568d144b6c81c9989475d7169db033e07a695ee7c614a273692ef306"
+  }
+}

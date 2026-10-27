@@ -1,0 +1,10 @@
+{
+  "original": "tests/arm-speedometer/evidence/2.0-completed/qmp.jsonl",
+  "original_sha256": "fb043ccf77ba23354be06ece0562c7835242ac68b201b6f55eed606494666ced",
+  "tail_sha256": "a7de839b85578b2c96f87244b17517aab81f222494574cbe0fd7d7d7c80229f7",
+  "tail_bytes": 232,
+  "tail_modified": false,
+  "synthetic_part": "Read returns ConnectionReset after the two retained inbound QMP messages",
+  "benchmark_rerun": false,
+  "visual_acceptance_granted": false
+}

@@ -1,0 +1,22 @@
+{
+  "source_url": "https://cloud-images.ubuntu.com/noble/20261017/",
+  "image_sha256_authenticated": "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e",
+  "qemu_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+  "slirp_sha256": "8323b74b15d0636350d559cdbf38ad9b8460f20580c1a45e9cad02ffe1164e0e",
+  "keyring_sha256": "c2d40d925557dbe9a0745c12ca0dc98bed593ce9a6652f1b2faa1ff0858dbf2f",
+  "artifacts": {
+    "base/noble-server-cloudimg-arm64.img": "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e",
+    "base/SHA256SUMS.gpg": "d02eea6175e0db61c9aaa76201ef24ff92dba94250ae68d4409bb3c0fb1a3266",
+    "base/noble-server-cloudimg-arm64.manifest": "820cdc3ef86f90ed996308913718960b6dbd1bccf8cd7cfad4032d0344f60711",
+    "base/index.html": "ce94a02fd2c1132c49344114fce4d5827408993edc8925c706fff16d2d28e239",
+    "base/SHA256SUMS": "9b23b24fb44b7b6549ec732211614e6066faefd59cc28143e6692f51a1bb4187",
+    "firmware/CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+    "firmware/VARS.pristine.fd": "b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f",
+    "roms/vgabios-ramfb.bin": "547afbe25102dd113e6c6c20a84d135e252ad2ba0d35521c097abbe16b85c29a",
+    "seed/network-config": "15e4faa7d6f5c54982bda1e85ef076bbdce0629e4871092e8571b4f24e9640af",
+    "seed/user-data": "11300176ab36edb74ed4e880577f3904d043368018050ea6af21e45011d9cb75",
+    "seed/meta-data": "18c4a2344678f83c2e749c271848c57f19388a07c1343d750e102612c79c957b",
+    "run/seed.iso": "4e2ca7b0fdc866317bd25623e9a1b1e0dc7a4018b3087a41ee9decd32fb320b4",
+    "private/id_ed25519.pub": "395c208b607d63f40f66267652409212d2161097e2690d12464041cb438b968e"
+  }
+}

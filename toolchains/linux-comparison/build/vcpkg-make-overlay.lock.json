@@ -1,0 +1,16 @@
+{
+  "baseline": "2fa7118fb2ce0c27ab73e08ab1991f4cb67af880",
+  "before_sha256": "60d7ef4419af18b40f0a34dffb1496d79a90d7d2b057230c2fb94dfbe9fb349b",
+  "after_sha256": "bebe6b3e93d207881f35f3a1e639281f9e43068e1a5fc0ceacf7476cc4cb0adb",
+  "files": {
+    "ports/vcpkg-make/configure.ac": "a86eec2982cd252e954ec3470542af2e16e7fffc4b3bae39c654ded0d3738d10",
+    "ports/vcpkg-make/portfile.cmake": "c234e0c835ecaa6261b37fee498866ca60d01faa406409e3eb6886aec1fde19b",
+    "ports/vcpkg-make/vcpkg-port-config.cmake": "6c1a9c0789164b002d4aec9c065945bf6ef54bbf8e9ff4f2f7553039972239df",
+    "ports/vcpkg-make/vcpkg.json": "c34b0287d878b0371be75248f85ad271f2eb2f615576161e54862917dd34a51b",
+    "ports/vcpkg-make/vcpkg_make.cmake": "9de5392fdbd6b364fc3116ae82718968afa4cd4c38705578e7d10dbd904cbb9f",
+    "ports/vcpkg-make/vcpkg_make_common.cmake": "bebe6b3e93d207881f35f3a1e639281f9e43068e1a5fc0ceacf7476cc4cb0adb",
+    "ports/vcpkg-make/vcpkg_make_configure.cmake": "b88ebdf9eee2ec04ff7b8c91e42bcaf3d04d61ebfbe55a26322421e2a120fed2",
+    "ports/vcpkg-make/vcpkg_make_install.cmake": "396de71f71049f5182a324e67ab7e98f429966feeb4ac1266f8d5937618c163d",
+    "ports/vcpkg-make/vcpkg_scripts.cmake": "b139baef54d53fe8c0e55bc055d3dbacae44d4b3a94707c1d49c1bc619c81cf5"
+  }
+}

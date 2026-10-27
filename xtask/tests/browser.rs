@@ -1,6 +1,27 @@
 use xtask::{browser::{self,Action,Sequence},display::DisplayEvidence,text::TextEvidence,input::InputEvidence,Arch,Lifecycle};
 fn serial()->String {format!("{}\n{}\nAluminOS: browser-response id=1 headers=200 fields=5\nAluminOS: browser-response id=1 bytes=2123\nAluminOS: browser-response id=1 finish=0\nAluminOS: browser-native preedit=nihao presented\nAluminOS: browser-native url text=你好 presented\nAluminOS: browser-native url latin-edit=browserx presented\nAluminOS: browser-native url navigate=https://aluminos.test/browser accepted\nAluminOS: browser-response id=3 headers=200 fields=5\nAluminOS: browser-response id=3 bytes=2123\nAluminOS: browser-response id=3 finish=0\n",browser::REUSE,browser::READY)}
 #[test]
+fn arm_startup_scope_requires_real_response_raster_and_quit() {
+ let s=serial(); let s=s.split("AluminOS: browser-native").next().unwrap();
+ let nonce="0123456789abcdef0123456789abcdef";
+ let server=format!("GET /browser host=aluminos.test nonce={nonce}\nBROWSER RESPONSE 200 nonce={nonce}\n");
+ assert!(browser::verify_startup_https(s,&server,nonce).is_ok());
+ assert!(browser::verify_startup_https(s,&server.repeat(2),nonce).is_err());
+ assert!(browser::verify_https(s,&server,nonce).is_err()); // No navigation claim.
+ let e=TextEvidence{input:InputEvidence{baseline_checked:true,..Default::default()},..Default::default()};
+ let d=DisplayEvidence{screenshot_checked:true,quit_requested:true,quit_acknowledged:true};
+ let life=Lifecycle{shutdowns:vec!["host-qmp-quit".into()],rejected_event:false};
+ assert!(browser::classify_startup(Some(0),s,false,&life,&d,&e).is_ok());
+ for bit in 0..6 {
+  let(mut e,mut d,mut life)=(e,d,Lifecycle{shutdowns:life.shutdowns.clone(),rejected_event:life.rejected_event});
+  match bit {0=>e.input.baseline_checked=false,1=>d.screenshot_checked=false,
+   2=>d.quit_acknowledged=false,3=>life.rejected_event=true,
+   4=>life.shutdowns=vec!["guest-shutdown".into()],_=>e.input.commands_acknowledged=1};
+  assert!(browser::classify_startup(Some(0),s,false,&life,&d,&e).is_err());
+ }
+ assert!(browser::classify_startup(Some(0),s,true,&life,&d,&e).is_err());
+}
+#[test]
 fn browser_acceptance_requires_exact_network_and_complete_lifecycle() {
  let s=serial(); let nonce="0123456789abcdef0123456789abcdef";
  let server=format!("GET /browser host=aluminos.test nonce={nonce}\nBROWSER RESPONSE 200 nonce={nonce}\n").repeat(2);

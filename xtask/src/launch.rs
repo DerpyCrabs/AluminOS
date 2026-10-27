@@ -1,8 +1,11 @@
 //! Closed bootstrap launch contract. This is trusted harness provenance, not
 //! hardware attestation and not a substitute for guest ACPI/domain validation.
-use crate::Arch;
+use crate::{Arch, ImageCase};
 use std::collections::BTreeMap;
 pub fn validate_base(arch:Arch,args:&[String])->Result<(), &'static str> {
+    validate_base_memory(arch, args, "512M")
+}
+fn validate_base_memory(arch:Arch,args:&[String],memory:&str)->Result<(), &'static str> {
     let mut values=BTreeMap::<&str,Vec<&str>>::new();
     let mut i=0;
     while i<args.len() {
@@ -15,7 +18,7 @@ pub fn validate_base(arch:Arch,args:&[String])->Result<(), &'static str> {
     let mut exact=|key:&str,expected:&str|->Result<(), &'static str> {
         if values.remove(key).as_deref()!=Some(&[expected]) {return Err("changed launch contract");} Ok(())
     };
-    for (key,value) in [("-m","512M"),("-smp","1"),("-display","none"),("-serial","stdio"),("-monitor","none"),("-nic","none"),("-no-reboot","")] {exact(key,value)?;}
+    for (key,value) in [("-m",memory),("-smp","1"),("-display","none"),("-serial","stdio"),("-monitor","none"),("-nic","none"),("-no-reboot","")] {exact(key,value)?;}
     match arch {
         Arch::Aarch64=> {exact("-machine","virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off")?;exact("-accel","kvm")?;exact("-cpu","host")?;},
         Arch::X86_64=> {exact("-machine","pc-q35-8.2,acpi=on")?;exact("-accel","tcg")?;exact("-cpu","Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce")?;},
@@ -48,13 +51,23 @@ pub fn contract(arch:Arch)->&'static [u8] {
     }
 }
 
-/// Validate the separate x86 network launch. This checks arguments only; the
+/// Validate the separate network launch. This checks arguments only; the
 /// caller must independently authenticate artifacts, boot media and history.
 /// In particular, success does not mint a guest network handoff proof.
 pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str> {
-    if arch != Arch::X86_64 {
-        return Err("network launch requires x86_64");
-    }
+    validate_network_memory(arch, args, "512M")
+}
+/// Validate an explicitly selected network image. Only ARM BrowserGoogle uses
+/// the separate 8GiB contract; existing APIs continue authenticating 512MiB.
+pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
+    if !case.uses_network() { return Err("non-network image case"); }
+    let memory = if case.is_diagnostic_browser() {
+        if arch != Arch::Aarch64 { return Err("Google launch requires ARM"); }
+        "8192M"
+    } else { "512M" };
+    validate_network_memory(arch, args, memory)
+}
+fn validate_network_memory(arch: Arch, args: &[String], memory: &str) -> Result<(), &'static str> {
     const NIC: &str = "virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=";
     let mut base = Vec::with_capacity(args.len());
     let (mut nics, mut backends) = (0, 0);
@@ -74,7 +87,7 @@ pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str>
             backends += 1;
         } else if key == "-device" && value == NIC {
             nics += 1;
-        } else if key == "-cpu" {
+        } else if key == "-cpu" && arch == Arch::X86_64 {
             if value != crate::network::CPU { return Err("changed network CPU"); }
             base.extend(["-cpu".into(), "Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce".into()]);
         } else {
@@ -88,11 +101,28 @@ pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str>
     // Preserve the complete v2 policy, including -nic none (suppresses default
     // NICs), fixed input/display/boot devices and rejection of all extra options.
     // Exact NIC/backend strings above also reject duplicate QEMU properties.
-    validate_base(arch, &base)
+    validate_base_memory(arch, &base, memory)
 }
 
 /// Exact v3 bytes for the separately authenticated x86 network image.
 /// Existing contract(arch) deliberately continues returning v2.
 pub fn network_contract() -> &'static [u8] {
     include_bytes!("../../board/qemu-q35/network-launch-contract.txt")
+}
+
+pub fn network_contract_for(arch: Arch) -> &'static [u8] {
+    match arch {
+        Arch::X86_64 => network_contract(),
+        Arch::Aarch64 => include_bytes!("../../board/qemu-virt/network-launch-contract.txt"),
+    }
+}
+
+/// Contract selection must be paired with validate_network_for_case. The old
+/// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
+pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if arch == Arch::Aarch64 && case.is_diagnostic_browser() {
+        include_bytes!("../../board/qemu-virt/google-launch-contract.txt")
+    } else {
+        network_contract_for(arch)
+    }
 }

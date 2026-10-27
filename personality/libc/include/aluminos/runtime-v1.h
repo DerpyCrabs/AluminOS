@@ -24,6 +24,7 @@ void aluminos_libc_v1_LibcLog(const char *message);
 __attribute__((noreturn)) void aluminos_libc_v1_LibcPanic(void);
 pid_t aluminos_libc_v1_FutexTid(void);
 int aluminos_libc_v1_AnonAllocate(size_t size, void **pointer);
+int aluminos_libc_v1_AnonAllocateAligned(size_t size, size_t alignment, void **pointer);
 int aluminos_libc_v1_AnonFree(void *pointer, size_t size);
 int aluminos_libc_v1_Stat(int fsfdt, int fd, const char *path, int flags, struct stat *statbuf);
 int aluminos_libc_v1_VmMap(void *hint, size_t size, int prot, int flags, int fd, off_t offset, void **window);
