@@ -1,0 +1,131 @@
+--- a/Meta/Lagom/CMakeLists.txt
++++ b/Meta/Lagom/CMakeLists.txt
+@@ -72,8 +72,14 @@
+ # We need to make sure not to build code generators for Fuzzer builds, as they already have their own main.cpp
+ # Instead, we import them from a previous install of Lagom. This mandates a two-stage build for fuzzers.
+ # The same concern goes for cross-compile builds, where we need the tools built for the host
++option(ALUMINOS_ARCHIVES_ONLY "Build only native AK/CoreMinimal; no generated IPC" OFF)
++if(ALUMINOS_ARCHIVES_ONLY AND NOT (CMAKE_SYSTEM_NAME STREQUAL "AluminOS" AND LAGOM_TOOLS_ONLY))
++    message(FATAL_ERROR "ALUMINOS_ARCHIVES_ONLY requires AluminOS and LAGOM_TOOLS_ONLY")
++endif()
+ set(BUILD_LAGOM_TOOLS ON)
+-if (ENABLE_FUZZERS OR CMAKE_CROSSCOMPILING)
++if(ALUMINOS_ARCHIVES_ONLY)
++    set(BUILD_LAGOM_TOOLS OFF)
++elseif (ENABLE_FUZZERS OR CMAKE_CROSSCOMPILING)
+     find_package(LagomTools REQUIRED)
+     set(BUILD_LAGOM_TOOLS OFF)
+ endif()
+@@ -188,6 +194,10 @@
+ # LibCoreMinimal
+ add_ladybird_subdirectory(Libraries/LibCore)
+ 
++if(ALUMINOS_ARCHIVES_ONLY)
++    return()
++endif()
++
+ # LibMain
+ add_ladybird_subdirectory(Libraries/LibMain)
+ 
+--- a/AK/Platform.h
++++ b/AK/Platform.h
+@@ -77,6 +77,10 @@
+ #    define AK_LIBC_GLIBC_PREREQ(maj, min) __GLIBC_PREREQ((maj), (min))
+ #else
+ #    define AK_LIBC_GLIBC_PREREQ(maj, min) 0
++#endif
++
++#if defined(__aluminos__)
++#    define AK_OS_ALUMINOS
+ #endif
+ 
+ #if defined(__serenity__)
+--- a/AK/Random.cpp
++++ b/AK/Random.cpp
+@@ -12,6 +12,10 @@
+ #include <AK/UFixedBigInt.h>
+ #include <AK/UFixedBigIntDivision.h>
+ 
++#if defined(AK_OS_ALUMINOS)
++#    include <aluminos/native.h>
++#endif
++
+ #if defined(AK_OS_LINUX)
+ #    include <sys/random.h>
+ #endif
+@@ -24,7 +28,10 @@
+ {
+     // We shouldn't use OpenSSL's RAND_bytes function here, because we want to avoid adding dependencies to AK.
+     // Therefore, we will use the best platform-specific CSPRNG.
+-#if defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID) || defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || AK_LIBC_GLIBC_PREREQ(2, 36)
++#if defined(AK_OS_ALUMINOS)
++    if (int error = aluminos_libc_getentropy(buf, size); error != 0)
++        return Error::from_errno(error);
++#elif defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID) || defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || AK_LIBC_GLIBC_PREREQ(2, 36)
+     // This target also covers MacOS and iOS and they both seem to support arc4random_buf
+     arc4random_buf(buf, size);
+ #elif defined(AK_OS_LINUX)
+--- a/AK/StackInfo.cpp
++++ b/AK/StackInfo.cpp
+@@ -10,7 +10,9 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
+-#ifdef AK_OS_SERENITY
++#if defined(AK_OS_ALUMINOS)
++#    include <aluminos/native.h>
++#elif defined(AK_OS_SERENITY)
+ #    include <serenity.h>
+ #elif defined(AK_OS_LINUX) || defined(AK_LIBC_GLIBC) || defined(AK_OS_MACOS) || defined(AK_OS_IOS) || defined(AK_OS_NETBSD) || defined(AK_OS_SOLARIS) || defined(AK_OS_HAIKU)
+ #    include <pthread.h>
+@@ -28,7 +30,11 @@
+ 
+ StackInfo::StackInfo()
+ {
+-#ifdef AK_OS_SERENITY
++#if defined(AK_OS_ALUMINOS)
++    void* base = nullptr;
++    VERIFY(aluminos_libc_stack_bounds(&base, &m_size) == 0);
++    m_base = reinterpret_cast<FlatPtr>(base);
++#elif defined(AK_OS_SERENITY)
+     if (get_stack_bounds(&m_base, &m_size) < 0) {
+         perror("get_stack_bounds");
+         VERIFY_NOT_REACHED();
+--- a/AK/Format.cpp
++++ b/AK/Format.cpp
+@@ -1312,7 +1312,9 @@
+ 
+ static auto current_thread_id()
+ {
+-#if defined(AK_OS_LINUX)
++#if defined(AK_OS_ALUMINOS)
++    return reinterpret_cast<FlatPtr>(pthread_self());
++#elif defined(AK_OS_LINUX)
+     return gettid();
+ #elif defined(AK_OS_WINDOWS)
+     return GetCurrentThreadId();
+--- a/Libraries/LibCore/System.cpp
++++ b/Libraries/LibCore/System.cpp
+@@ -27,6 +27,10 @@
+ #include <termios.h>
+ #include <unistd.h>
+ 
++#if defined(AK_OS_ALUMINOS)
++#    include <aluminos/native.h>
++#endif
++
+ #if defined(AK_OS_LINUX) && !defined(MFD_CLOEXEC)
+ #    include <linux/memfd.h>
+ #    include <sys/syscall.h>
+@@ -732,7 +736,10 @@
+ ErrorOr<ByteString> current_executable_path()
+ {
+     char path[4096] = {};
+-#if defined(AK_OS_LINUX) || defined(AK_OS_ANDROID)
++#if defined(AK_OS_ALUMINOS)
++    if (int error = aluminos_libc_executable_path(path, sizeof(path)); error != 0)
++        return Error::from_errno(error);
++#elif defined(AK_OS_LINUX) || defined(AK_OS_ANDROID)
+     auto ret = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
+     // Ignore error if it wasn't a symlink
+     if (ret == -1 && errno != EINVAL)

@@ -1,0 +1,37 @@
+--- a/src/ports/SkMemory_malloc.cpp
++++ b/src/ports/SkMemory_malloc.cpp
+@@ -15,7 +15,7 @@
+ 
+ #if defined(SK_BUILD_FOR_MAC) || defined(SK_BUILD_FOR_IOS)
+ #include <malloc/malloc.h>
+-#elif defined(SK_BUILD_FOR_ANDROID) || defined(SK_BUILD_FOR_UNIX)
++#elif defined(SK_BUILD_FOR_ANDROID) || (defined(SK_BUILD_FOR_UNIX) && !defined(__aluminos__))
+ #include <malloc.h>
+ #elif defined(SK_BUILD_FOR_WIN)
+ #include <malloc.h>
+@@ -126,7 +126,7 @@
+     #elif defined(SK_BUILD_FOR_ANDROID) && __ANDROID_API__ >= 17
+         completeSize = malloc_usable_size(addr);
+         SkASSERT(completeSize >= size);
+-    #elif defined(SK_BUILD_FOR_UNIX)
++    #elif defined(SK_BUILD_FOR_UNIX) && !defined(__aluminos__)
+         completeSize = malloc_usable_size(addr);
+         SkASSERT(completeSize >= size);
+     #elif defined(SK_BUILD_FOR_WIN)
+--- a/third_party/harfbuzz/BUILD.gn
++++ b/third_party/harfbuzz/BUILD.gn
+@@ -7,12 +7,13 @@
+ import("../third_party.gni")
+ 
+ declare_args() {
++  skia_system_harfbuzz_include_path = "/usr/include/harfbuzz"
+   skia_use_system_harfbuzz = is_official_build && !is_wasm
+ }
+ 
+ if (skia_use_system_harfbuzz) {
+   system("harfbuzz") {
+-    include_dirs = [ "/usr/include/harfbuzz" ]
++    include_dirs = [ skia_system_harfbuzz_include_path ]
+     libs = [ "harfbuzz" ]
+     if (skia_pdf_subset_harfbuzz) {
+       libs += [ "harfbuzz-subset" ]

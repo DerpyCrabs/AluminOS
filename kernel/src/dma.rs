@@ -1,0 +1,313 @@
+//! Native coherent DMA ownership. Only board proof + genuine PCI/Pages admit.
+use aluminos_acpi::pci::{ResourceKind, Window};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Firmware,
+    Platform,
+    Device,
+    Namespace,
+    Aperture,
+    Mask,
+    Bounds,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    ToDevice,
+    FromDevice,
+    Bidirectional,
+}
+
+/// Numeric validation only. Never constructs a device address or RAM authority.
+/// Namespace windows translate bus -> CPU; mapping applies the inverse once.
+pub(crate) fn mapped_extent(
+    pa: u64,
+    bytes: u64,
+    mask: u64,
+    bits: u8,
+    first: u64,
+    end: u64,
+    windows: &[Window],
+) -> Result<u64, Error> {
+    if bytes == 0 || pa.checked_add(bytes).is_none() || first >= end || bits == 0 || bits > 64 {
+        return Err(Error::Bounds);
+    }
+    if mask == 0 || mask & mask.wrapping_add(1) != 0 {
+        return Err(Error::Mask);
+    }
+    let mut selected = None;
+    for w in windows {
+        if w.kind != ResourceKind::Memory {
+            return Err(Error::Namespace);
+        }
+        if let Some(bus) = pa.checked_sub(w.translation) {
+            if w.translate(bus, bytes).ok() == Some(pa) {
+                if selected.replace(bus).is_some() {
+                    return Err(Error::Aperture);
+                }
+            }
+        }
+    }
+    let bus = if windows.is_empty() {
+        pa
+    } else {
+        selected.ok_or(Error::Aperture)?
+    };
+    let limit = bus.checked_add(bytes).ok_or(Error::Bounds)?;
+    if bus < first || limit > end {
+        return Err(Error::Aperture);
+    }
+    if limit - 1 > mask || (bits < 64 && limit - 1 >= (1u64 << bits)) {
+        return Err(Error::Mask);
+    }
+    Ok(bus)
+}
+
+#[cfg(not(test))]
+pub use native::{CpuBuffer, DeviceBuffer, Domain};
+#[cfg(not(test))]
+mod native {
+    use super::*;
+    use crate::{board::dma::Platform, frame_owner::Pages, pci_device::Device};
+    use aluminos_acpi::{
+        dma::{self, PendingDomain, RootInput},
+        pci::{DmaTables, NamespaceDma},
+    };
+    use aluminos_memory::DmaAddr;
+    use core::mem::ManuallyDrop;
+
+    /// Non-Clone immutable capability. Device claim, firmware and board proof
+    /// stay borrowed; no numeric PendingDomain supplied by a caller is trusted.
+    pub struct Domain<'d, 'h> {
+        device: &'d Device<'h>,
+        platform: Platform<'d>,
+        namespace: NamespaceDma<'d>,
+        pending: PendingDomain,
+    }
+    impl<'d, 'h> Domain<'d, 'h> {
+        pub fn admit(device: &'d Device<'h>, platform: Platform<'d>) -> Result<Self, Error> {
+            device.dma_preflight().map_err(|_| Error::Device)?;
+            let root = device.root();
+            let address = device.address();
+            platform.validate_device(device)?;
+            let namespace = root.namespace_dma();
+            if namespace.examined_nodes() == 0 || namespace.coherent() == Some(false) {
+                return Err(Error::Namespace);
+            }
+            let mut first = 255u8;
+            let mut last = 0u8;
+            let mut count = 0;
+            for w in root.windows().filter(|w| w.kind == ResourceKind::Bus) {
+                first = w.bus_start as u8;
+                last = (w.bus_start + w.length - 1) as u8;
+                count += 1;
+            }
+            if count != 1 {
+                return Err(Error::Namespace);
+            }
+            let mut storage = [Window {
+                kind: ResourceKind::Memory,
+                bus_start: 0,
+                length: 0,
+                translation: 0,
+            }; 16];
+            let mut n = 0;
+            for w in namespace.windows() {
+                if n == storage.len() {
+                    return Err(Error::Namespace);
+                }
+                storage[n] = w;
+                n += 1;
+            }
+            if (namespace.dma_definitions() == 0) != (n == 0) {
+                return Err(Error::Namespace);
+            }
+            let tables = platform.tables();
+            let pending = dma::evaluate(
+                RootInput {
+                    segment: root.segment(),
+                    first_bus: first,
+                    last_bus: last,
+                    requester_id: ((address.bus as u16) << 8)
+                        | ((address.device() as u16) << 3)
+                        | address.function() as u16,
+                    cca: namespace.coherent().or(platform.default_coherence()),
+                    address_bits: Some(platform.address_bits()),
+                    local_dma: if n == 0 { None } else { Some(&storage[..n]) },
+                },
+                DmaTables {
+                    iort: tables.iort,
+                    dmar: tables.dmar,
+                    viot: tables.viot,
+                },
+            )
+            .map_err(|_| Error::Firmware)?;
+            platform.validate(&pending)?;
+            Ok(Self {
+                device,
+                platform,
+                namespace,
+                pending,
+            })
+        }
+        /// Exact affine Device identity, never equality of numeric PCI addresses.
+        pub(crate) fn belongs_to(&self, device: &Device<'_>) -> bool {
+            core::ptr::eq(self.device, device)
+        }
+        /// Admit bus mastering through this authenticated immutable DMA domain.
+        /// Native Device/Host revalidate the claim and verify command readback.
+        pub fn enable_bus_master(&self) -> Result<(), Error> {
+            self.device.enable_bus_master(self).map_err(|_| Error::Device)
+        }
+        pub fn requester(&self) -> aluminos_pci::Address {
+            self.device.address()
+        }
+        /// ITS DeviceID is interrupt evidence ONLY, never used for buffer addresses.
+        pub fn evidence(&self) -> &PendingDomain {
+            &self.pending
+        }
+        pub fn map_owned<'b, 'p>(
+            &'b self,
+            pages: Pages<'p>,
+            direction: Direction,
+            mask: u64,
+        ) -> Result<CpuBuffer<'b, 'd, 'h, 'p>, Error> {
+            let range = pages.range();
+            let mut storage = [Window {
+                kind: ResourceKind::Memory,
+                bus_start: 0,
+                length: 0,
+                translation: 0,
+            }; 16];
+            let mut n = 0;
+            for w in self.namespace.windows() {
+                storage[n] = w;
+                n += 1;
+            }
+            let (first, end) = self.platform.aperture();
+            let bus = mapped_extent(
+                range.start().get(),
+                range.end().get() - range.start().get(),
+                mask,
+                self.pending.address_bits.ok_or(Error::Mask)?,
+                first,
+                end,
+                &storage[..n],
+            )?;
+            // SAFETY: domain authenticates root/RID and board memory path;
+            // Pages exclusively retains actual initialized Normal WB RAM under
+            // FrameOwner's verified Active (PAT/MTRR on x86, shareable on ARM).
+            // Full translation, mask and aperture have just been checked.
+            let address = unsafe { DmaAddr::from_admitted_mapping(bus) };
+            Ok(CpuBuffer {
+                pages,
+                domain: self,
+                address,
+                direction,
+            })
+        }
+    }
+    /// CPU references can exist only while this state is borrowed. Publication
+    /// consumes it, so Rust cannot keep a slice alive across device ownership.
+    pub struct CpuBuffer<'b, 'd, 'h, 'p> {
+        pages: Pages<'p>,
+        domain: &'b Domain<'d, 'h>,
+        address: DmaAddr,
+        direction: Direction,
+    }
+    impl<'b, 'd, 'h, 'p> CpuBuffer<'b, 'd, 'h, 'p> {
+        pub fn as_bytes(&self) -> &[u8] {
+            self.pages.as_bytes()
+        }
+        pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+            self.pages.as_bytes_mut()
+        }
+        pub fn publish(mut self) -> DeviceBuffer<'b, 'd, 'h, 'p> {
+            let base = self.pages.as_bytes_mut().as_mut_ptr();
+            let length = self.pages.as_bytes().len();
+            crate::arch::dma::publish();
+            DeviceBuffer {
+                pages: ManuallyDrop::new(self.pages),
+                domain: self.domain,
+                address: self.address,
+                direction: self.direction,
+                base,
+                length,
+            }
+        }
+    }
+    /// No Rust byte references are exposed. Dropping this state permanently
+    /// quarantines its allocation (even on unwind); the FrameOwner one-shot
+    /// prevents acquiring it anew. Host claims and ACPI table storage are already
+    /// permanent. A domain drop cannot reconfigure this immutable board path.
+    pub struct DeviceBuffer<'b, 'd, 'h, 'p> {
+        pages: ManuallyDrop<Pages<'p>>,
+        domain: &'b Domain<'d, 'h>,
+        address: DmaAddr,
+        direction: Direction,
+        base: *mut u8,
+        length: usize,
+    }
+    impl<'b, 'd, 'h, 'p> DeviceBuffer<'b, 'd, 'h, 'p> {
+        pub fn address(&self) -> DmaAddr {
+            self.address
+        }
+        pub fn len(&self) -> usize {
+            self.length
+        }
+        pub fn direction(&self) -> Direction {
+            self.direction
+        }
+        /// Orders queue availability before MMIO notification. Call after the
+        /// driver's volatile availability store and before its doorbell write.
+        pub fn before_doorbell(&self) {
+            crate::arch::dma::before_doorbell();
+        }
+        fn check(&self, offset: usize, bytes: usize) -> Result<(), Error> {
+            if offset % bytes != 0 || offset.checked_add(bytes).is_none_or(|n| n > self.length) {
+                Err(Error::Bounds)
+            } else {
+                Ok(())
+            }
+        }
+        /// # Safety
+        /// Driver owns this aligned queue field or protocol permits concurrent
+        /// observation. Validate completion ID/length before accepting ownership.
+        pub unsafe fn read_u16(&self, offset: usize) -> Result<u16, Error> {
+            self.check(offset, 2)?;
+            let value = unsafe { self.base.add(offset).cast::<u16>().read_volatile() };
+            crate::arch::dma::acquire();
+            Ok(u16::from_le(value))
+        }
+        /// # Safety
+        /// Driver exclusively owns this queue field under the device protocol;
+        /// hardware must not mutate/read it until the protocol publishes it.
+        pub unsafe fn write_u16(&mut self, offset: usize, value: u16) -> Result<(), Error> {
+            self.check(offset, 2)?;
+            crate::arch::dma::publish();
+            unsafe {
+                self.base
+                    .add(offset)
+                    .cast::<u16>()
+                    .write_volatile(value.to_le())
+            };
+            Ok(())
+        }
+        /// # Safety
+        /// Prove this exact requester's hardware can no longer access ANY byte
+        /// in the allocation: validated protocol completion for all descriptors,
+        /// or completed device reset/quiescence. A used-ring index alone is not
+        /// sufficient for the ring allocation itself. No DMA may be resubmitted
+        /// using copied addresses while the returned CPU state exists.
+        pub unsafe fn reclaim_quiesced(mut self) -> CpuBuffer<'b, 'd, 'h, 'p> {
+            crate::arch::dma::acquire();
+            let pages = unsafe { ManuallyDrop::take(&mut self.pages) };
+            CpuBuffer {
+                pages,
+                domain: self.domain,
+                address: self.address,
+                direction: self.direction,
+            }
+        }
+    }
+}

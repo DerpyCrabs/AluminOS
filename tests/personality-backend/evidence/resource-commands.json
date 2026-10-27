@@ -1,0 +1,84 @@
+[
+  {
+    "command": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "red-resource-readonly.log",
+    "exit": 101
+  },
+  {
+    "command": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "red-resource-owned-copy.log",
+    "exit": 101
+  },
+  {
+    "command": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "red-resource-capacity.log",
+    "exit": 101
+  },
+  {
+    "command": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "red-resource-atomicity.log",
+    "exit": 101
+  },
+  {
+    "command": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "green-resources.log",
+    "exit": 0
+  },
+  {
+    "command": [
+      "python3",
+      "tests/personality-backend/verify-spark.py",
+      "--x86-only"
+    ],
+    "log": "resource-x86-driver.log",
+    "exit": 0
+  },
+  {
+    "command": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "green-resources.log",
+    "exit": 0,
+    "reason": "Added assertions that imported directories deny new files while original root creation policy remains effective"
+  }
+]

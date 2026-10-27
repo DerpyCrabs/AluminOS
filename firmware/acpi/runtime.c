@@ -20,6 +20,7 @@ int aluminos_uacpi_start(void)
 }
 
 #define WINDOW_LIMIT 16
+#define ANCESTOR_LIMIT 32
 /* Only normalized scalar records cross into Rust. No upstream ABI types. */
 struct native_window {
     uint64_t minimum, maximum, translation, length;
@@ -30,6 +31,8 @@ struct native_root {
     uint64_t segment, base_bus, cca;
     uint32_t crs_count, dma_count, dma_present, cca_present;
     struct native_window crs[WINDOW_LIMIT], dma[WINDOW_LIMIT];
+    uint32_t namespace_nodes, dma_definitions, effective_count, namespace_complete;
+    struct native_window effective[WINDOW_LIMIT];
 };
 struct resource_context {
     struct native_window *windows;
@@ -66,6 +69,9 @@ static uacpi_iteration_decision resource(void *user, uacpi_resource *r)
         !c->fixed_min_address || !c->fixed_max_address || c->type > UACPI_RANGE_BUS ||
         (c->type == UACPI_RANGE_IO && (c->attribute.io.translation || c->attribute.io.translation_type)) ||
         (c->type == UACPI_RANGE_MEMORY && c->attribute.memory.translation)) {
+        ctx->status = UACPI_STATUS_UNIMPLEMENTED; goto stop;
+    }
+    if (ctx->dma && (c->direction != UACPI_PRODUCER || !w.length)) {
         ctx->status = UACPI_STATUS_UNIMPLEMENTED; goto stop;
     }
     if (!w.length) return UACPI_ITERATION_DECISION_CONTINUE;
@@ -107,6 +113,107 @@ static void root_stage(struct roots_context *ctx, uint32_t stage,
     uacpi_object_name name = uacpi_namespace_node_name(node);
     for (unsigned i = 0; i < 4; i++) ctx->diagnostic->node[i] = name.text[i];
 }
+/* Supported subset: disjoint fixed positive memory windows, additive unsigned
+ * offsets, each entire child output covered by one parent input. No split,
+ * subtractive, wrapping, resource-source or non-memory translation guesses. */
+static uacpi_status dma_bounds(const struct native_window *w)
+{
+    if (w->kind || !w->length || w->minimum > UINT64_MAX - w->length ||
+        w->maximum != w->minimum + w->length - 1 ||
+        w->translation > UINT64_MAX - (w->minimum + w->length))
+        return UACPI_STATUS_UNIMPLEMENTED;
+    return UACPI_STATUS_OK;
+}
+static uacpi_status compose_dma(struct native_root *r,
+                               const struct native_window *next, uint32_t count)
+{
+    if (!count) return UACPI_STATUS_UNIMPLEMENTED;
+    for (uint32_t i = 0; i < count; i++) {
+        if (dma_bounds(&next[i])) return UACPI_STATUS_UNIMPLEMENTED;
+        for (uint32_t j = 0; j < i; j++) {
+            const struct native_window *a=&next[i], *b=&next[j];
+            if ((a->minimum <= b->maximum && b->minimum <= a->maximum) ||
+                (a->minimum+a->translation <= b->maximum+b->translation &&
+                 b->minimum+b->translation <= a->maximum+a->translation))
+                return UACPI_STATUS_UNIMPLEMENTED;
+        }
+    }
+    if (!r->dma_definitions) {
+        for (uint32_t i=0; i<count; i++) r->effective[i]=next[i];
+        r->effective_count=count;
+    } else {
+        for (uint32_t i=0; i<r->effective_count; i++) {
+            struct native_window *w=&r->effective[i];
+            uint64_t start=w->minimum+w->translation, end=w->maximum+w->translation;
+            const struct native_window *cover=UACPI_NULL;
+            for (uint32_t j=0; j<count; j++)
+                if (next[j].minimum <= start && end <= next[j].maximum) cover=&next[j];
+            if (!cover || cover->translation > UINT64_MAX-w->translation)
+                return UACPI_STATUS_UNIMPLEMENTED;
+            w->translation+=cover->translation;
+            if (dma_bounds(w)) return UACPI_STATUS_UNIMPLEMENTED;
+        }
+    }
+    r->dma_definitions++;
+    return UACPI_STATUS_OK;
+}
+/* Presence is a namespace lookup result, never an AML evaluation status.
+ * uACPI node_find does not search ancestors (unlike AML namepath resolution). */
+static uacpi_status namespace_dma(struct roots_context *ctx,
+                                 uacpi_namespace_node *node, struct native_root *r)
+{
+    uacpi_namespace_node *chain[ANCESTOR_LIMIT], *object;
+    uint32_t count=0;
+    for (uacpi_namespace_node *p=node; p; p=uacpi_namespace_node_parent(p)) {
+        root_stage(ctx, ROOT_DMA, p);
+        if (count==ANCESTOR_LIMIT) return UACPI_STATUS_OUT_OF_MEMORY;
+        chain[count++]=p;
+    }
+    r->namespace_nodes=count;
+    /* Highest defining device wins; overridden descendant methods are ignored. */
+    for (uint32_t i=count; i>0; i--) {
+        uacpi_namespace_node *p=chain[i-1];
+        uacpi_bool device;
+        root_stage(ctx, ROOT_CCA, p);
+        uacpi_status s=uacpi_namespace_node_is(p,UACPI_OBJECT_DEVICE,&device);
+        if (s) return s;
+        if (!device) continue;
+        s=uacpi_namespace_node_find(p,"_CCA",&object);
+        if (s==UACPI_STATUS_NOT_FOUND) continue;
+        if (s) return s;
+        s=uacpi_eval_simple_integer(p,"_CCA",&r->cca);
+        if (s) return s;
+        if (r->cca>1) return UACPI_STATUS_INVALID_ARGUMENT;
+        r->cca_present=1;
+        break;
+    }
+    for (uint32_t i=0; i<count; i++) {
+        uacpi_namespace_node *p=chain[i];
+        uacpi_bool device;
+        root_stage(ctx, ROOT_DMA, p);
+        uacpi_status s=uacpi_namespace_node_is(p,UACPI_OBJECT_DEVICE,&device);
+        if (s) return s;
+        if (!device) continue;
+        s=uacpi_namespace_node_find(p,"_DMA",&object);
+        if (s==UACPI_STATUS_NOT_FOUND) continue;
+        if (s) return s;
+        /* _DMA is valid only on a bus with its own _CRS definition. */
+        s=uacpi_namespace_node_find(p,"_CRS",&object);
+        if (s) return s;
+        struct native_window windows[WINDOW_LIMIT]={0};
+        uint32_t n=0;
+        s=resources(p,"_DMA",windows,&n);
+        if (s) return s;
+        if (i==0) {
+            r->dma_present=1; r->dma_count=n;
+            for (uint32_t j=0; j<n; j++) r->dma[j]=windows[j];
+        }
+        s=compose_dma(r,windows,n);
+        if (s) return s;
+    }
+    r->namespace_complete=1;
+    return UACPI_STATUS_OK;
+}
 static uacpi_iteration_decision root(void *user, uacpi_namespace_node *node, uint32_t depth)
 {
     (void)depth;
@@ -122,20 +229,7 @@ static uacpi_iteration_decision root(void *user, uacpi_namespace_node *node, uin
     CHECK(optional_integer(node, "_BBN", &r->base_bus));
     root_stage(ctx, ROOT_CRS, node);
     CHECK(resources(node, "_CRS", r->crs, &r->crs_count));
-    /* _CCA is inherited from the nearest ancestor that defines it. */
-    for (uacpi_namespace_node *p = node; p; p = uacpi_namespace_node_parent(p)) {
-        root_stage(ctx, ROOT_CCA, p);
-        ctx->status = uacpi_eval_simple_integer(p, "_CCA", &r->cca);
-        if (ctx->status == UACPI_STATUS_NOT_FOUND) continue;
-        if (ctx->status != UACPI_STATUS_OK) goto stop;
-        r->cca_present = 1;
-        break;
-    }
-    root_stage(ctx, ROOT_DMA, node);
-    ctx->status = resources(node, "_DMA", r->dma, &r->dma_count);
-    if (ctx->status == UACPI_STATUS_OK) r->dma_present = 1;
-    else if (ctx->status != UACPI_STATUS_NOT_FOUND) goto stop;
-    ctx->status = UACPI_STATUS_OK;
+    CHECK(namespace_dma(ctx, node, r));
     ctx->count++;
     return UACPI_ITERATION_DECISION_CONTINUE;
 stop:
@@ -198,7 +292,7 @@ int aluminos_uacpi_roots(struct native_root *out, size_t capacity, size_t *count
 
 _Static_assert(sizeof(struct root_diagnostic) == 8, "root diagnostic ABI");
 _Static_assert(sizeof(struct native_window) == 40, "native window ABI");
-_Static_assert(sizeof(struct native_root) == 1320, "native root ABI");
+_Static_assert(sizeof(struct native_root) == 1976, "native root ABI");
 #ifdef ALUMINOS_HOST_FIXTURES
 /* Actual pinned resource decoding, with a bounded byte fixture, never AML execution. */
 int aluminos_resource_fixture(void)

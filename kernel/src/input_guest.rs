@@ -1,0 +1,88 @@
+//! Native input test desktop. Real device batches drive retained windows.
+//! This proves key delivery, not text composition or browser input.
+use aluminos_input::{Event,InputSink,Key,KeyState};
+use aluminos_desktop::{Desktop,WindowId};
+use aluminos_scene::{Color,Frame,Point,Rect};
+
+pub struct State { desktop:Desktop, frame:Frame, top:WindowId, keys:usize, releases:usize, held:[bool;2], gestures:u8, pointer_held:bool, invalid:bool }
+impl State {
+ pub fn new()->Result<Self,aluminos_scene::Error> {
+  let mut desktop=Desktop::new(1024,768)?;
+  desktop.add_window(Rect{x:96,y:112,width:520,height:360},Color::rgba(225,231,240,255))?;
+  let top=desktop.add_window(Rect{x:448,y:240,width:420,height:300},Color::rgba(238,241,246,255))?;
+  desktop.set_resizable(top,true)?;
+  Ok(Self{desktop,frame:Frame::new(1024,768,4096)?,top,keys:0,releases:0,held:[false;2],gestures:0,pointer_held:false,invalid:false})
+ }
+ pub fn render(&mut self)->&Frame {self.desktop.render(&mut self.frame);&self.frame}
+ pub fn complete(&self)->bool {
+  !self.invalid && self.keys==2 && self.releases==2 && self.held==[false,false] && self.gestures==2 && !self.pointer_held
+   && self.desktop.pointer()==Some(Point{x:620,y:335})
+   && self.desktop.position(self.top)==Some(Point{x:568,y:320})
+   && self.desktop.bounds(self.top)==Some(Rect{x:568,y:320,width:300,height:220})
+   && self.desktop.focused()==Some(self.top)
+ }
+}
+impl InputSink for State {
+ fn batch(&mut self,events:&[Event]) {
+  self.desktop.batch(events);
+  for event in events {match *event {
+   Event::Resynchronize=>{self.invalid=true;}
+   Event::Button{button:aluminos_input::Button::Primary,pressed}=>{
+    if pressed {if self.pointer_held||self.gestures>=2 {self.invalid=true;}self.pointer_held=true;}
+    else {
+     if !self.pointer_held||self.gestures>=2 {self.invalid=true;}
+     let expected=if self.gestures==0 {Rect{x:568,y:320,width:420,height:300}} else {Rect{x:568,y:320,width:300,height:220}};
+     if self.desktop.bounds(self.top)!=Some(expected) {self.invalid=true;}
+     self.pointer_held=false;self.gestures=self.gestures.saturating_add(1);
+    }
+   }
+   Event::Key{key:Key::Us(c),state} if c=='a'||c=='b'=>{
+    let i=usize::from(c=='b');
+    match state {
+     KeyState::Pressed=>{if (self.gestures!=2||self.pointer_held)||self.releases!=i||self.held[i]||self.keys!=i||self.desktop.focused()!=Some(self.top){self.invalid=true;}self.held[i]=true;self.keys+=1;}
+     KeyState::Released=>{if !self.held[i]||self.releases!=i||self.keys!=i+1{self.invalid=true;}self.held[i]=false;self.releases+=1;}
+     KeyState::Repeat=>{self.invalid=true;}
+    }
+   }
+   _=>{}
+  }}
+ }
+}
+
+#[cfg(all(not(test),feature="test-input"))]
+mod native {
+ use super::*;
+ use alloc::boxed::Box;
+ use aluminos_acpi::host::{Host,InterruptState};
+ use aluminos_input::InputSource;
+ use crate::{acpi_host::BootstrapHost,input_device::NativeInput};
+ #[derive(Debug)]
+ pub enum Error { Capabilities, Allocation, Display, Input(aluminos_input::Error), Firmware, Serial, Timeout }
+ struct Mask<'a>{host:&'a BootstrapHost, token:Option<InterruptState>}
+ impl<'a> Mask<'a>{fn new(host:&'a BootstrapHost)->Self{Self{host,token:Some(host.disable_interrupts())}}}
+ impl Drop for Mask<'_>{fn drop(&mut self){self.host.restore_interrupts(self.token.take().expect("owned IRQ mask"));}}
+ /// Permanent system scene/frame, same foreground thread as device/Host owners.
+ /// No synthetic guest events: the harness injects through actual PCI devices.
+ pub fn run(host:&BootstrapHost,devices:&mut [NativeInput],serial:&mut impl core::fmt::Write)->Result<(),Error>{
+  if devices.len()!=2 || devices.iter().filter(|d|d.capabilities().keyboard).count()!=1
+   || devices.iter().filter(|d|d.capabilities().absolute_pointer).count()!=1 {return Err(Error::Capabilities);}
+  let state={let _mask=Mask::new(host);Box::leak(Box::new(State::new().map_err(|_|Error::Allocation)?))};
+  {let _mask=Mask::new(host);host.present_frame(state.render()).map_err(|_|Error::Display)?;}
+  writeln!(serial,"AluminOS: INPUT ready keyboard=1 pointer=1").map_err(|_|Error::Serial)?;
+  let deadline=host.now_ns().saturating_add(60_000_000_000);
+  loop {
+   let mut received=0;
+   for device in devices.iter_mut(){received+=device.poll(256,state).map_err(Error::Input)?;}
+   if received!=0 {let _mask=Mask::new(host);host.present_frame(state.render()).map_err(|_|Error::Display)?;}
+   if state.complete(){
+    writeln!(serial,"AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220").map_err(|_|Error::Serial)?;
+    return Ok(());
+   }
+   host.dispatch().map_err(|_|Error::Firmware)?;
+   if host.now_ns()>=deadline {return Err(Error::Timeout);}
+   host.stall_us(50);
+  }
+ }
+}
+#[cfg(all(not(test),feature="test-input"))]
+pub use native::run;

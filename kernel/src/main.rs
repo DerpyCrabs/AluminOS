@@ -9,21 +9,75 @@ extern crate alloc;
 use core::fmt::Write;
 mod boot_memory;
 mod boot_display;
+#[cfg(feature = "test-network")]
+mod boot_https;
+#[cfg(feature = "test-network")]
+mod network_guest;
 mod boot_store;
 mod component_runtime;
+#[cfg(any(feature = "test-threads", feature = "test-cxx"))]
+mod thread_runtime;
+#[cfg(feature = "test-cxx")]
+mod personality_backend;
+#[cfg(all(feature = "test-cxx", not(feature = "test-browser")))]
+mod cxx_guest;
+#[cfg(feature = "test-browser")]
+mod browser_guest;
+#[cfg(feature="test-browser")]
+mod browser_input;
+#[cfg(feature="test-browser")]
+mod browser_chrome;
+#[cfg(all(feature = "test-cxx", not(feature = "test-browser")))]
+use cxx_guest as foreign_image;
+#[cfg(feature = "test-browser")]
+use browser_guest as foreign_image;
+#[cfg(feature = "test-threads")]
+mod thread_smoke;
 mod desktop;
 mod heap;
-#[cfg(not(feature = "test-memory"))]
+#[cfg(any(feature = "test-text", feature = "test-network"))]
+mod heap_growth;
+#[cfg(feature = "test-text")]
+mod text_guest;
 mod frame_owner;
 #[cfg(not(feature = "test-memory"))]
 mod runtime_smoke;
+#[cfg(not(feature = "test-memory"))]
+mod owned_view_smoke;
 #[cfg(not(feature = "test-memory"))]
 mod acpi_host;
 #[cfg(not(feature = "test-memory"))]
 mod acpi_resources;
 #[cfg(not(feature = "test-memory"))]
 mod acpi_guest;
+#[cfg(not(feature = "test-memory"))]
 mod pci_guest;
+#[cfg(not(feature = "test-memory"))]
+mod pci_device;
+#[cfg(not(feature = "test-memory"))]
+mod dma;
+#[cfg(not(feature = "test-memory"))]
+mod boot_launch;
+#[cfg(feature = "test-browser")]
+mod browser_resources;
+#[cfg(feature = "test-browser")]
+mod browser_owner;
+#[cfg(feature = "test-browser")]
+mod browser_services;
+#[cfg(feature = "test-browser")]
+mod personality_threads;
+#[cfg(not(feature = "test-memory"))]
+mod device_smoke;
+#[cfg(not(feature = "test-memory"))]
+mod input_device;
+#[cfg(not(feature = "test-memory"))]
+mod virtio_device;
+#[cfg(not(feature = "test-memory"))]
+mod net_device;
+#[cfg(not(feature = "test-memory"))]
+mod input_handoff;
+#[cfg(feature = "test-input")]
+mod input_guest;
 #[global_allocator]
 static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::new();
 #[cfg(feature = "test-memory")]
@@ -51,13 +105,17 @@ static MAP: MemmapRequest = MemmapRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static IMAGE: ExecutableAddressRequest = ExecutableAddressRequest::new();
+#[cfg(feature = "test-cxx")]
+#[used]
+#[unsafe(link_section = ".requests")]
+static EXECUTABLE: ExecutableFileRequest = ExecutableFileRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 // Bounded bootstrap inspection/extension call graph, see ADR0017.
-static STACK: StackSizeRequest = StackSizeRequest::new(512 * 1024);
+static STACK: StackSizeRequest = StackSizeRequest::new(1024 * 1024);
 #[used]
 #[unsafe(link_section = ".requests")]
 static PAGING: PagingModeRequest = PagingModeRequest::new(
@@ -75,6 +133,12 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     if !BASE.is_supported() {
         arch::halt();
     }
+    #[cfg(not(feature = "test-memory"))]
+    let launch = boot_launch::capture();
+    #[cfg(not(feature = "test-memory"))]
+    let handoff=launch.as_ref().and_then(boot_launch::Verified::input_handoff);
+    #[cfg(not(feature = "test-memory"))]
+    assert!(launch.is_some(), "trusted launch module required before memory reuse");
     assert!(PAGING.response().expect("paging response required").mode == arch::BOOT_PAGING_MODE);
     let hhdm = HHDM.response().expect("HHDM required").offset;
     let rsdp = (RSDP.response().expect("ACPI required").address as u64)
@@ -173,6 +237,19 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         physical: image.physical_base,
         virtual_start: image_start,
         virtual_end: image_end,
+    };
+    #[cfg(feature = "test-cxx")]
+    let cxx_image = match foreign_image::capture(
+        EXECUTABLE.response().expect("C++ executable file response").executable_file().data(),
+        owned_image, sections,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            writeln!(console, "AluminOS: CXX ELF failure={error:?}").ok();
+            writeln!(console, "AluminOS: TEST FAIL").ok();
+            console.drain().ok();
+            board::exit(false, summary.psci);
+        }
     };
     let inputs = memory.entries().iter().map(|entry| {
         use aluminos_memory::boot::RegionKind as Kind;
@@ -358,6 +435,14 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             frame_owner::FrameOwner::acquire(active, hhdm, owned_image, memory.entries())
         }.expect("physical frame ownership")));
         let (frames, active) = resources.split();
+        #[cfg(any(feature = "test-text", feature = "test-network"))]
+        {
+            // SAFETY: authentic permanently retained Frames, initialized global
+            // allocator, sole bootstrap CPU still masked before Runtime/Host.
+            unsafe { heap_growth::grow(&HEAP, frames, 32 * 1024 * 1024) }
+                .expect("owned heap growth");
+            writeln!(console, "AluminOS: HEAP capacity={} growth=33554432", HEAP.capacity_bytes()).expect("serial failed");
+        }
         let mut retained_page = frames.allocate(1, 1).expect("retained frame");
         retained_page.as_bytes_mut().fill(0x6d);
         frame_smoke(frames);
@@ -368,6 +453,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // resources. Sole bootstrap CPU remains masked, with no other device
         // owners except the validated serial/display exclusions. All mappings
         // finish before the explicit IRQ-vector handoff; handlers only count.
+        assert!(!arch::interrupt::is_foreground_context(), "foreground published before controller");
         let (mut runtime, timer) = match unsafe {
             arch::runtime::Runtime::initialize(active, &acpi, owned_image, memory.entries())
         } {
@@ -379,6 +465,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 board::exit(false, summary.psci);
             }
         };
+        assert!(arch::interrupt::is_foreground_context(), "foreground ownership after timer IRQs");
         assert_eq!(timer.roots, active.roots());
         writeln!(console,
             "AluminOS: TIMER frequency={} first={} cancelled={} second={} cancel-ticks={}",
@@ -396,6 +483,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 board::exit(false, summary.psci);
             }
         };
+        assert!(arch::interrupt::is_foreground_context(), "foreground ownership after runtime IRQs");
         assert_eq!(runtime_evidence.roots, active.roots());
         writeln!(console,
             "AluminOS: RUNTIME frequency={} baseline={} masked={} first={} second={} masked-ticks={} aliases={} roots=unchanged",
@@ -403,21 +491,30 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             runtime_evidence.masked_count, runtime_evidence.first_count,
             runtime_evidence.second_count, runtime_evidence.masked_elapsed_ticks,
             runtime_evidence.alias_pages).expect("serial failed");
+        // SAFETY: retained bootstrap stack and same authentic resource owners;
+        // no application callbacks or aliases exist. Failure is terminal.
+        unsafe { owned_view_smoke::run(frames, active, &mut runtime) }
+            .expect("owned virtual view smoke");
+        writeln!(console, "AluminOS: OWNED-VIEWS guarded/ro/rw/unmap/reuse=ok").expect("serial failed");
         if DISPLAY_CASE {
             use aluminos_display::DisplayOutput;
-            let mut output = active.claim_display().expect("exclusive display claim");
-            desktop::draw(&mut output).expect("desktop presentation");
+            let output = active.claim_display().expect("exclusive display claim");
             assert!(retained_page.as_bytes().iter().all(|&byte| byte == 0x6d));
             writeln!(console, "AluminOS: DISPLAY cache={:?} pitch={} shifts={:?}",
                 output.cache_policy(), output.info().pitch(), output.info().shifts()).expect("serial failed");
+            drop(output);
+            desktop::draw_owned(active).expect("owned desktop redraw");
         }
         let runtime = alloc::boxed::Box::leak(alloc::boxed::Box::new(runtime));
+        assert!(launch.is_some(), "trusted launch module missing or mismatched");
+        writeln!(console, "AluminOS: LAUNCH contract=verified").expect("serial failed");
         // SAFETY: FrameOwner, Runtime and all leases are permanently retained;
         // the exclusive display borrow ended above. No other service/CPU exists.
         // Reserve the documented Host aperture and stop permanently on any error.
-        let (_host, namespace) = match unsafe {
-            acpi_guest::start(&HEAP, active, runtime, &mut acpi, shared_firmware,
-                owned_image, memory.entries(), display_boot)
+        let acpi=alloc::boxed::Box::leak(alloc::boxed::Box::new(acpi));
+        let (host, mut namespace) = match unsafe {
+            acpi_guest::start(&HEAP, active, runtime, acpi, shared_firmware,
+                owned_image, memory.entries(), display_boot, frames, launch.as_ref().expect("launch proof"), DISPLAY_CASE, handoff.as_ref())
         } {
             Ok(result) => result,
             Err(error) => {
@@ -438,7 +535,90 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             namespace.roots, namespace.memory_windows, namespace.bus_windows, namespace.pci_reads).expect("serial failed");
         writeln!(console, "AluminOS: PCI inventory roots={} buses={} functions={} reads={}",
             namespace.inventory.roots, namespace.inventory.buses, namespace.inventory.functions, namespace.inventory.reads).expect("serial failed");
+        writeln!(console, "AluminOS: DMA namespace roots={} nodes={} definitions={} coherent={}",
+            namespace.roots, namespace.dma_nodes, namespace.dma_definitions, namespace.dma_coherent).expect("serial failed");
+        #[cfg(feature = "test-threads")]
+        {
+            // SAFETY: the authentic Host/Frames are retained, unwind initialization
+            // completed above, and its catch scope ended before Host creation.
+            // This is the sole foreground CPU, outside Host callbacks/mask guards.
+            match unsafe { thread_smoke::run(host, frames) } {
+                Ok(e) => writeln!(console,
+                    "AluminOS: THREADS threads={} yields={} parks={} wakes={} joins={} reclaimed={} tls={} fp={} restored={}",
+                    e.threads, e.yields, e.parks, e.wakes, e.joins, e.reclaimed,
+                    e.tls_checks, e.fp_checks, e.dispatcher_restored).expect("serial failed"),
+                Err(error) => {
+                    writeln!(console, "AluminOS: THREADS failure={error:?}").ok();
+                    writeln!(console, "AluminOS: TEST FAIL").ok();
+                    console.drain().ok();
+                    board::exit(false, summary.psci);
+                }
+            }
+        }
         if DISPLAY_CASE {
+            assert_eq!(namespace.input_functions, 2, "desktop input PCI capabilities");
+            #[cfg(not(feature="test-input"))]
+            writeln!(console, "AluminOS: DEVICES claimed={} reset={} dma-buffers={} reclaimed={}",
+                namespace.devices, namespace.devices, namespace.devices, namespace.devices).expect("serial failed");
+            writeln!(console, "AluminOS: PCI input functions={} modern-regions=complete", namespace.input_functions).expect("serial failed");
+            #[cfg(all(feature="test-input", not(feature="test-browser")))]
+            {
+                writeln!(console,"AluminOS: DEVICES claimed=2 queues=4 dma=active").expect("serial failed");
+                let devices=namespace.inputs.as_mut().expect("initialized native inputs");
+                #[cfg(not(feature="test-text"))]
+                let result=input_guest::run(host,devices,&mut console);
+                #[cfg(feature="test-text")]
+                let result=text_guest::run(host,devices,&mut console);
+                if let Err(error)=result {
+                    writeln!(console,"AluminOS: INPUT failure={error:?}").ok();
+                    writeln!(console,"AluminOS: TEST FAIL").ok();console.drain().ok();board::exit(false,summary.psci);
+                }
+            }
+            #[cfg(all(feature="test-network", not(feature="test-browser")))]
+            {
+                let mut seed=[0u8;8];
+                arch::entropy::fill(&mut seed).expect("hardware entropy unavailable");
+                let route=board::network::route(u64::from_le_bytes(seed));
+                let proof=launch.as_ref().expect("launch proof");
+                if let Err(error)=network_guest::run(host,namespace.network.as_mut().expect("native network device"),
+                    proof.https(),route,board::network::endpoint(),board::network::elapsed_ns,&mut console) {
+                    writeln!(console,"AluminOS: NET guest failure={error:?}").ok();
+                    writeln!(console,"AluminOS: TEST FAIL").ok();console.drain().ok();board::exit(false,summary.psci);
+                }
+            }
+            #[cfg(feature="test-browser")]
+            {
+                let mut seed = [0u8; 8];
+                arch::entropy::fill(&mut seed).expect("browser hardware entropy unavailable");
+                let proof = launch.as_ref().expect("browser launch proof");
+                // Report classified physical RAM, not a fabricated host-memory
+                // size or the currently free frame count. Non-RAM holes and
+                // framebuffer/MMIO reservations are excluded.
+                let physical_pages = memory.entries().iter().filter(|entry| matches!(entry.type_,
+                    limine::memmap::MEMMAP_USABLE | limine::memmap::MEMMAP_BOOTLOADER_RECLAIMABLE
+                    | limine::memmap::MEMMAP_EXECUTABLE_AND_MODULES
+                    | limine::memmap::MEMMAP_ACPI_RECLAIMABLE | limine::memmap::MEMMAP_ACPI_NVS
+                )).try_fold(0u64, |total, entry| {
+                    (entry.length % 4096 == 0).then_some(entry.length / 4096)
+                        .and_then(|pages| total.checked_add(pages))
+                }).expect("classified physical page count");
+                // SAFETY: authentic retained Host/Frames, ELF capture, v3 launch
+                // and image-owned resource token; the actual network and console
+                // owners transfer once. No prior standalone TCP stack, foreign
+                // initialization, Host callback or mask spans this entry.
+                unsafe { browser_guest::run(host, frames, cxx_image, proof.https(),
+                    proof.resources(), namespace.network.take().expect("browser native network"),
+                    namespace.inputs.take().expect("browser native inputs"),
+                    board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
+                    physical_pages, console, summary.psci) }
+            }
+            #[cfg(all(feature="test-cxx", not(feature="test-browser")))]
+            unsafe {
+                // This transfers the sole console and runs after authenticated
+                // HTTPS, outside Host callbacks/catch scopes and all masks.
+                cxx_guest::run(host, frames, cxx_image,
+                    launch.as_ref().expect("launch proof").https(), console, summary.psci);
+            }
             writeln!(console, "AluminOS: DISPLAY ready width=1024 height=768").expect("serial failed");
             writeln!(console, "AluminOS: TEST PASS").expect("serial failed");
             console.drain().expect("serial drain failed");

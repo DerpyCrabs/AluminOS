@@ -1,0 +1,21 @@
+Relocation section '.rela.init_array' at offset 0x2306070 contains 6 entries:
+    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
+0000000000000000  0000001f00000001 R_X86_64_64            0000000000000000 .text + 10cc0
+0000000000000008  0000001f00000001 R_X86_64_64            0000000000000000 .text + 13990
+0000000000000010  0000001f00000001 R_X86_64_64            0000000000000000 .text + 1eca0
+0000000000000018  0000001f00000001 R_X86_64_64            0000000000000000 .text + de720
+0000000000000020  0000001f00000001 R_X86_64_64            0000000000000000 .text + e3d20
+0000000000000028  0000001f00000001 R_X86_64_64            0000000000000000 .text + 1007c0
+
+Relocation section '.rela.init_array.50' at offset 0x2f082e8 contains 1 entries:
+    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
+0000000000000000  0000126e00000001 R_X86_64_64            00000000000d2520 _ZN5mlibc9init_libcEv + 0
+
+Relocation section '.rela.init_array.51' at offset 0x2f127a0 contains 1 entries:
+    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
+0000000000000000  0000001f00000001 R_X86_64_64            0000000000000000 .text + ee130
+
+Relocation section '.rela.fini_array' at offset 0x2f459b0 contains 1 entries:
+    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
+0000000000000000  0000230d00000001 R_X86_64_64            00000000001018c0 _Z22__mlibc_do_destructorsv + 0
+

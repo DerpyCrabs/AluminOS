@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.30)
+project(AluminOSSQLite LANGUAGES C)
+# Official pinned amalgamation, unchanged. Real POSIX VFS stays in personality.
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
+    message(FATAL_ERROR "Native cross-build required")
+endif()
+add_library(sqlite3 STATIC "${SQLITE_SOURCE}/sqlite3.c")
+target_include_directories(sqlite3 PUBLIC "${SQLITE_SOURCE}")
+target_compile_definitions(sqlite3 PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION=1)
+install(TARGETS sqlite3 ARCHIVE DESTINATION lib)
+install(FILES "${SQLITE_SOURCE}/sqlite3.h" "${SQLITE_SOURCE}/sqlite3ext.h" DESTINATION include)

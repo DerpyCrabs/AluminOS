@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.30)
+project(AluminOS_Cxx_Entry LANGUAGES C CXX)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
+    message(FATAL_ERROR "This probe requires the AluminOS cross toolchain")
+endif()
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+add_library(abi OBJECT abi.c)
+# Real upstream translation units, not substitutes or fabricated archives.
+# Independent targets expose both first failures, before fetching the dependency closure.
+add_library(AK-entry OBJECT "${LADYBIRD_SOURCE}/AK/Base64.cpp")
+add_library(LibCoreMinimal-entry OBJECT "${LADYBIRD_SOURCE}/Libraries/LibCore/AddressInfoVector.cpp")
+foreach(target AK-entry LibCoreMinimal-entry)
+    target_include_directories(${target} PRIVATE "${LADYBIRD_SOURCE}" "${LADYBIRD_SOURCE}/Libraries")
+endforeach()

@@ -1,0 +1,26 @@
+[
+  {
+    "path": "Libraries/LibWeb/CMakeFiles/AluminOSWebCanvas.dir/Bindings/HTMLCanvasElementPrototype.cpp.o",
+    "sha256": "11b896c44030e89315d5af2237a91cbd57374a9566039c94a8f499e8c83144a0",
+    "bytes": 83280,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "path": "Libraries/LibWeb/CMakeFiles/AluminOSWebCanvas.dir/Bindings/OffscreenCanvasPrototype.cpp.o",
+    "sha256": "8fdb67a269e4c21b480a3273b3aa9733755969b16588d853289c6de0ac893091",
+    "bytes": 87256,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "path": "Libraries/LibWeb/CMakeFiles/AluminOSWebCanvas.dir/HTML/HTMLCanvasElement.cpp.o",
+    "sha256": "9ef7434464983e8275d6cc737781789b92c0e44d236981b009ca0fe1279e9306",
+    "bytes": 161552,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "path": "Libraries/LibWeb/CMakeFiles/AluminOSWebCanvas.dir/HTML/OffscreenCanvas.cpp.o",
+    "sha256": "b305edd016f0357cbf3829cf15dd6a732f67ad647b2ca061b015bf450dd369d2",
+    "bytes": 111872,
+    "machine": "EM_AARCH64"
+  }
+]

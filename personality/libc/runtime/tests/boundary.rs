@@ -1,0 +1,355 @@
+//! Only this host test instantiates the private model. Production symbol checks
+//! instantiate the separate parent's real Host/Frames/Scheduler backend.
+use aluminos_libc_native_runtime::{abi, activation::*, native::*};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+mod support;
+use support::Backend;
+extern "C" fn early_fatal() -> ! {
+    std::process::exit(85)
+}
+aluminos_libc_native_runtime::export_runtime!(ACTIVE, Backend, 16, 16, 8, early_fatal);
+static CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static PIN: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_SIZE: AtomicUsize = AtomicUsize::new(0);
+unsafe extern "C" fn allocate(size: usize) -> *mut c_void {
+    ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    // Deliberately reenter the personality just as mlibc's allocator does.
+    let mut memory = ptr::null_mut();
+    if unsafe { aluminos_libc_v1_AnonAllocate(size, &mut memory) } != 0 {
+        return ptr::null_mut();
+    }
+    ALLOC_SIZE.store(size, Ordering::Relaxed);
+    memory
+}
+unsafe extern "C" fn free(p: *mut c_void) {
+    let e = unsafe { aluminos_libc_v1_AnonFree(p, ALLOC_SIZE.load(Ordering::Relaxed)) };
+    if e != 0 {
+        early_fatal()
+    }
+}
+unsafe extern "C" fn init() {
+    CALLBACKS.store(
+        CALLBACKS.load(Ordering::Relaxed) * 10 + 1,
+        Ordering::Relaxed,
+    );
+    unsafe { aluminos_libc_v1_Yield() };
+}
+unsafe extern "C" fn fini_a() {
+    CALLBACKS.store(
+        CALLBACKS.load(Ordering::Relaxed) * 10 + 2,
+        Ordering::Relaxed,
+    );
+    unsafe { aluminos_libc_v1_Fini() };
+}
+unsafe extern "C" fn fini_b() {
+    CALLBACKS.store(
+        CALLBACKS.load(Ordering::Relaxed) * 10 + 3,
+        Ordering::Relaxed,
+    );
+    unsafe { aluminos_libc_v1_Yield() };
+}
+fn config() -> Config {
+    let arg = Box::leak(Box::new(*b"entry\0"));
+    let argv = Box::leak(Box::new([
+        arg.as_mut_ptr().cast::<c_char>(),
+        ptr::null_mut(),
+    ]));
+    let envp = Box::leak(Box::new([ptr::null_mut()]));
+    Config {
+        startup: Startup {
+            argc: 1,
+            argv: argv.as_mut_ptr(),
+            envc: 0,
+            envp: envp.as_mut_ptr(),
+        },
+        cwd: b"/",
+        fini: &[fini_a, fini_b],
+        allocator: Allocator { allocate, free },
+        stat: StatPolicy {
+            storage: 2,
+            device: 91,
+            principal: Principal { uid: 12, gid: 34 },
+            block_size: 4096,
+            read_mode: 0o444,
+            write_mode: 0o200,
+            execute_mode: 0o100,
+            diagnostic_device: 92,
+        },
+    }
+}
+fn setup() -> (&'static Backend, &'static Runtime<Backend, 16, 16, 8>) {
+    let b = Box::leak(Box::new(Backend::new()));
+    let options = abi::open(2, 0).unwrap().native;
+    let streams = [
+        Some((b.open(b"/input", options).unwrap(), Access::Read)),
+        Some((b.open(b"/console", options).unwrap(), Access::Write)),
+        Some((b.open(b"/console", options).unwrap(), Access::Write)),
+    ];
+    let r = Box::leak(Box::new(
+        unsafe { Runtime::new(b, config(), streams) }.unwrap(),
+    ));
+    ACTIVE.install(r).unwrap();
+    (b, r)
+}
+fn nested() {
+    unsafe { aluminos_libc_v1_LibcLog(c"reentry".as_ptr()) };
+}
+fn parked() {
+    // This will fail with EBUSY because wait pins its tracked backing allocation.
+    assert_eq!(
+        unsafe { aluminos_libc_v1_AnonFree(PIN.load(Ordering::Relaxed) as *mut c_void, 4096) },
+        16
+    );
+    nested();
+}
+#[test]
+fn c_boundary_semantics() {
+    unsafe {
+        let (b, r) = setup();
+        assert_eq!(ACTIVE.install(r), Err(Error::Busy));
+        let mut argc = -1;
+        let mut argv = ptr::null_mut();
+        let mut envp = ptr::null_mut();
+        aluminos_libc_v1_Startup(&mut argc, &mut argv, &mut envp);
+        assert_eq!(argc, 1);
+        assert_eq!(CStr::from_ptr(*argv).to_bytes(), b"entry");
+        assert!((*envp).is_null());
+        aluminos_libc_v1_Startup(&mut argc, &mut argv, &mut envp);
+        assert_eq!(argc, 1);
+        b.hook.set(Some(nested));
+        r.initialize(&[], &[init]).unwrap();
+        assert_eq!(r.initialize(&[], &[]), Err(Error::Busy));
+        assert_eq!(CALLBACKS.load(Ordering::Relaxed), 1);
+        assert_eq!(aluminos_libc_v1_GetPid(), 19);
+        assert_eq!(aluminos_libc_v1_FutexTid(), 23);
+        assert_eq!(aluminos_libc_v1_Isatty(1), 0);
+        let mut written = -9;
+        assert_eq!(
+            aluminos_libc_v1_Write(1, c"ok".as_ptr().cast(), 2, &mut written),
+            0
+        );
+        assert_eq!(written, 2);
+        let mut fd = -7;
+        assert_eq!(aluminos_libc_v1_Open(c"file".as_ptr(), 2, 0, &mut fd), 0);
+        assert_eq!(fd, 3);
+        let mut untouched = 811;
+        assert_eq!(
+            aluminos_libc_v1_Open(c"x".as_ptr(), 0x40000000, 0, &mut untouched),
+            95
+        );
+        assert_eq!(untouched, 811);
+        assert_eq!(aluminos_libc_v1_Dup2(fd, 0, 10), 0);
+        let mut buf = [0u8; 2];
+        let mut read = -9;
+        assert_eq!(
+            aluminos_libc_v1_Read(fd, buf.as_mut_ptr().cast(), 2, &mut read),
+            0
+        );
+        assert_eq!(read, 2);
+        let mut pos = -9;
+        assert_eq!(aluminos_libc_v1_Seek(10, 0, 1, &mut pos), 0);
+        assert_eq!(pos, 2);
+        assert_eq!(aluminos_libc_v1_Seek(10, 0, 99, &mut pos), 22);
+        assert_eq!(pos, 2);
+        let mut path = ptr::null_mut();
+        assert_eq!(aluminos_libc_v1_FdToPath(fd, &mut path), 0);
+        assert_eq!(CStr::from_ptr(path).to_bytes(), b"/file");
+        assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 1);
+        free(path.cast());
+        let mut stat = abi::Stat {
+            inode: 999,
+            ..Default::default()
+        };
+        assert_eq!(aluminos_libc_v1_Stat(2, fd, ptr::null(), 0, &mut stat), 0);
+        assert_eq!(stat.device, 91);
+        assert_eq!(stat.inode, 7);
+        assert_eq!(stat.uid, 12);
+        assert_eq!(stat.gid, 34);
+        assert_eq!(stat.blocks, 1);
+        assert_eq!(stat.mode, 0o100644);
+        assert_eq!(aluminos_libc_v1_Stat(0, fd, ptr::null(), 0, &mut stat), 22);
+        assert_eq!(stat.inode, 7);
+        assert_eq!(
+            aluminos_libc_v1_Stat(1, -999, c"relative".as_ptr(), 0x800 | 0x100, &mut stat),
+            0
+        );
+        assert_eq!(
+            aluminos_libc_v1_Stat(3, fd, c"".as_ptr(), 0x1000, &mut stat),
+            0
+        );
+        assert_eq!(
+            aluminos_libc_v1_Stat(3, fd, c"child".as_ptr(), 0, &mut stat),
+            20
+        );
+        let mut dir = -1;
+        assert_eq!(aluminos_libc_v1_Open(c"/dir".as_ptr(), 0, 0, &mut dir), 0);
+        assert_eq!(
+            aluminos_libc_v1_Stat(3, dir, c"child".as_ptr(), 0, &mut stat),
+            0
+        );
+        assert_eq!(
+            aluminos_libc_v1_Stat(3, -100, c"child".as_ptr(), 0, &mut stat),
+            0
+        );
+        assert_eq!(
+            aluminos_libc_v1_Stat(3, -999, c"/absolute".as_ptr(), 0, &mut stat),
+            0
+        );
+        stat.inode = 999;
+        assert_eq!(
+            aluminos_libc_v1_Stat(3, dir, c"child".as_ptr(), 0x400000, &mut stat),
+            22
+        );
+        assert_eq!(stat.inode, 999);
+        let mut seconds = 811;
+        let mut nanos = 812;
+        assert_eq!(aluminos_libc_v1_ClockGet(888, &mut seconds, &mut nanos), 22);
+        assert_eq!((seconds, nanos), (811, 812));
+        b.time.set(Some(Timestamp {
+            seconds: 42,
+            nanos: 17,
+        }));
+        assert_eq!(aluminos_libc_v1_ClockGet(1, &mut seconds, &mut nanos), 0);
+        assert_eq!((seconds, nanos), (42, 17));
+        let mut entropy = [0x44u8; 16];
+        assert_eq!(
+            aluminos_libc_v1_GetEntropy(entropy.as_mut_ptr().cast(), 16),
+            95
+        );
+        assert_eq!(entropy, [0x44; 16]);
+        b.entropy_ok.set(true);
+        assert_eq!(
+            aluminos_libc_v1_GetEntropy(entropy.as_mut_ptr().cast(), 16),
+            0
+        );
+        assert_eq!(entropy, [0xa5; 16]);
+        let tcb = Box::leak(Box::new([0u64; 19])).as_mut_ptr().cast();
+        r.register_tcb(tcb, TaskId::assigned(23).unwrap()).unwrap();
+        assert_eq!(
+            r.register_tcb(tcb, TaskId::assigned(23).unwrap()),
+            Err(Error::AlreadyExists)
+        );
+        let mut name = [0x44 as c_char; 16];
+        assert_eq!(
+            aluminos_libc_v1_ThreadGetname(tcb, name.as_mut_ptr(), 16),
+            0
+        );
+        assert_eq!(CStr::from_ptr(name.as_ptr()).to_bytes(), b"task");
+        name.fill(0x44);
+        assert_eq!(
+            aluminos_libc_v1_ThreadGetname(ptr::null_mut(), name.as_mut_ptr(), 16),
+            3
+        );
+        assert_eq!(
+            aluminos_libc_v1_ThreadGetname(tcb, name.as_mut_ptr(), 4),
+            34
+        );
+        assert_eq!(name, [0x44; 16]);
+        let mut memory = ptr::null_mut();
+        assert_eq!(aluminos_libc_v1_AnonAllocate(4096, &mut memory), 0);
+        (memory as *mut i32).write(5);
+        PIN.store(memory as usize, Ordering::Relaxed);
+        b.hook.set(Some(parked));
+        assert_eq!(
+            aluminos_libc_v1_FutexWait(memory.cast(), 5, ptr::null()),
+            110
+        );
+        assert_eq!(
+            aluminos_libc_v1_FutexWait(memory.cast(), 4, ptr::null()),
+            11
+        );
+        b.hook.set(Some(nested));
+        assert_eq!(aluminos_libc_v1_FutexWake(memory.cast(), true), 2);
+        assert_eq!(aluminos_libc_v1_AnonFree(memory, 4096), 0);
+        assert_eq!(aluminos_libc_v1_AnonFree(memory, 4096), 22);
+        assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 2, &mut read), 22);
+        assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 0, &mut read), 0);
+        aluminos_libc_v1_Yield();
+        aluminos_libc_v1_Fini();
+        aluminos_libc_v1_Fini();
+        assert_eq!(CALLBACKS.load(Ordering::Relaxed), 132);
+        assert_eq!(b.depth.get(), 0);
+        assert!(!b.messages.borrow().is_empty());
+        assert_eq!(aluminos_libc_v1_Close(fd), 0);
+        assert_eq!(aluminos_libc_v1_Close(10), 0);
+        assert_eq!(aluminos_libc_v1_Close(10), 9);
+    }
+}
+#[test]
+fn activation_rejects_bad_vectors_and_policy() {
+    unsafe {
+        let b = Box::leak(Box::new(Backend::new()));
+        let mut c = config();
+        c.startup.argv = ptr::null_mut();
+        assert!(matches!(
+            Runtime::<_, 8, 8, 8>::new(b, c, [None, None, None]),
+            Err(Error::Invalid)
+        ));
+        let mut c = config();
+        c.stat.block_size = 0;
+        assert!(matches!(
+            Runtime::<_, 8, 8, 8>::new(b, c, [None, None, None]),
+            Err(Error::Invalid)
+        ));
+    }
+}
+#[test]
+fn fatal_child() {
+    let Ok(case) = std::env::var("LIBC_BOUNDARY_FATAL") else {
+        return;
+    };
+    unsafe {
+        if case == "before" {
+            aluminos_libc_v1_GetPid();
+        }
+        let (b, _) = setup();
+        match case.as_str() {
+            "context" => {
+                b.context.set(false);
+                aluminos_libc_v1_GetPid();
+            }
+            "reentry" => {
+                b.hook.set(Some(nested));
+                b.reenter_read.set(true);
+                let mut byte = 0u8;
+                let mut count = 0;
+                aluminos_libc_v1_Read(0, (&mut byte as *mut u8).cast(), 1, &mut count);
+            }
+            "panic" => {
+                b.panic_log.set(true);
+                aluminos_libc_v1_LibcLog(c"panic".as_ptr());
+            }
+            "fatal" => aluminos_libc_v1_LibcPanic(),
+            "exit" => aluminos_libc_v1_ThreadExit(),
+            _ => panic!("unknown fatal case"),
+        }
+    }
+    panic!("fatal C boundary returned");
+}
+#[test]
+fn fatal_and_unwind_never_cross_c() {
+    for (case, expected) in [
+        ("before", Some(85)),
+        ("context", Some(86)),
+        ("fatal", Some(86)),
+        ("reentry", Some(86)),
+        ("exit", Some(87)),
+        ("panic", None),
+    ] {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fatal_child", "--nocapture"])
+            .env("LIBC_BOUNDARY_FATAL", case)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{case}");
+        assert_eq!(result.status.code(), expected, "{case}");
+        if case == "panic" {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("cannot unwind"));
+        }
+    }
+}

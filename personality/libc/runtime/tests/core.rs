@@ -1,0 +1,218 @@
+use aluminos_libc_native_runtime::{abi, descriptors::*, lifecycle::*, memory::*, native::*};
+use std::{
+    alloc::{Layout, dealloc},
+    ptr::NonNull,
+    sync::atomic::AtomicI32,
+};
+mod support;
+use support::*;
+fn options() -> OpenOptions {
+    abi::open(2, 0).unwrap().native
+}
+#[test]
+fn exact_free_and_zero_fill() {
+    let b = Backend::new();
+    let mut ledger = Ledger::<Pages, 2>::default();
+    let p = ledger.allocate(&b, 4097).unwrap();
+    assert_eq!(p.as_ptr() as usize % 4096, 0);
+    assert!(
+        unsafe { std::slice::from_raw_parts(p.as_ptr(), 8192) }
+            .iter()
+            .all(|x| *x == 0)
+    );
+    assert_eq!(unsafe { ledger.free(p, 8192) }, Err(Error::Invalid));
+    assert_eq!(
+        unsafe { ledger.free(NonNull::new(p.as_ptr().wrapping_add(1)).unwrap(), 4097) },
+        Err(Error::Invalid)
+    );
+    assert_eq!(b.pages.get(), 0);
+    assert_eq!(ledger.outstanding(), 1);
+    unsafe { ledger.free(p, 4097) }.unwrap();
+    assert_eq!(b.pages.get(), 1);
+    assert_eq!(unsafe { ledger.free(p, 4097) }, Err(Error::Invalid));
+}
+#[test]
+fn allocation_failure_preserves_ledger() {
+    let b = Backend::new();
+    let mut ledger = Ledger::<Pages, 1>::default();
+    assert_eq!(ledger.allocate(&b, 0), Err(Error::Invalid));
+    assert_eq!(ledger.allocate(&b, usize::MAX), Err(Error::Overflow));
+    b.fail.set(true);
+    assert_eq!(ledger.allocate(&b, 1), Err(Error::Exhausted));
+    assert_eq!(ledger.outstanding(), 0);
+    b.fail.set(false);
+    let p = ledger.allocate(&b, 1).unwrap();
+    assert_eq!(ledger.allocate(&b, 1), Err(Error::Exhausted));
+    unsafe { ledger.free(p, 1) }.unwrap();
+}
+#[test]
+fn dropping_ledger_does_not_reclaim_live_c_pointer() {
+    let b = Backend::new();
+    let p;
+    {
+        let mut ledger = Ledger::<Pages, 1>::default();
+        p = ledger.allocate(&b, 1).unwrap();
+    }
+    assert_eq!(b.pages.get(), 0);
+    unsafe {
+        p.as_ptr().write(7);
+        assert_eq!(p.as_ptr().read(), 7);
+        dealloc(p.as_ptr(), Layout::from_size_align(4096, 4096).unwrap());
+    }
+}
+#[test]
+fn dup_shares_cursor_and_last_close_owns_file() {
+    let b = Backend::new();
+    let mut d = Descriptors::<File, 4>::default();
+    let a = d.open(&b, b"/file", options(), false, true).unwrap();
+    d.dup2(a, 3, false).unwrap();
+    assert!(!d.close_on_exec(3).unwrap());
+    let mut out = [0; 2];
+    assert_eq!(d.read(&b, a, &mut out), Ok(2));
+    assert_eq!(&out, b"ab");
+    assert_eq!(d.read(&b, 3, &mut out), Ok(2));
+    assert_eq!(&out, b"cd");
+    assert_eq!(d.cursor(a), Ok(4));
+    d.close(a).unwrap();
+    assert_eq!(b.files.get(), 0);
+    d.close(3).unwrap();
+    assert_eq!(b.files.get(), 1);
+    assert_eq!(d.close(3), Err(Error::BadHandle));
+}
+#[test]
+fn dup_replacement_and_alias_replacement() {
+    let b = Backend::new();
+    let mut d = Descriptors::<File, 4>::default();
+    let a = d.open(&b, b"a", options(), false, false).unwrap();
+    let target = d.open(&b, b"b", options(), false, false).unwrap();
+    assert_eq!(d.dup2(-1, target, false), Err(Error::BadHandle));
+    assert_eq!(b.files.get(), 0);
+    d.dup2(a, target, true).unwrap();
+    assert_eq!(b.files.get(), 1);
+    assert!(d.close_on_exec(target).unwrap());
+    d.dup2(a, target, false).unwrap();
+    assert_eq!(b.files.get(), 1);
+    assert_eq!(d.dup2(a, a, true), Err(Error::Invalid));
+    d.dup2(a, a, false).unwrap();
+    drop(d);
+    assert_eq!(b.files.get(), 2);
+}
+#[test]
+fn capacity_checked_before_native_open() {
+    let b = Backend::new();
+    let mut d = Descriptors::<File, 1>::default();
+    d.open(&b, b"a", options(), false, false).unwrap();
+    assert_eq!(
+        d.open(&b, b"b", options(), false, false),
+        Err(Error::HandleLimit)
+    );
+    assert_eq!(b.opens.get(), 1);
+}
+#[test]
+fn error_io_and_seek_preserve_cursor_and_buffers() {
+    let b = Backend::new();
+    let mut d = Descriptors::<File, 2>::default();
+    let fd = d.open(&b, b"a", options(), false, false).unwrap();
+    let mut out = [0xaa; 2];
+    b.fail.set(true);
+    assert_eq!(d.read(&b, fd, &mut out), Err(Error::Io));
+    assert_eq!(out, [0xaa; 2]);
+    assert_eq!(d.cursor(fd), Ok(0));
+    assert_eq!(d.write(&b, fd, b"x"), Err(Error::ReadOnly));
+    assert_eq!(d.cursor(fd), Ok(0));
+    assert_eq!(d.seek(&b, fd, -1, SeekFrom::Start), Err(Error::Invalid));
+    d.seek(&b, fd, i64::MAX, SeekFrom::Start).unwrap();
+    assert_eq!(d.seek(&b, fd, 1, SeekFrom::Current), Err(Error::Overflow));
+    assert_eq!(d.cursor(fd), Ok(i64::MAX as u64));
+    b.fail.set(false);
+    assert_eq!(d.read(&b, fd, &mut out), Err(Error::Overflow));
+    assert_eq!(out, [0xaa; 2]);
+}
+#[test]
+fn append_and_independent_opens() {
+    let b = Backend::new();
+    let mut d = Descriptors::<File, 3>::default();
+    let a = d.open(&b, b"a", options(), true, false).unwrap();
+    let other = d.open(&b, b"a", options(), false, false).unwrap();
+    assert_eq!(d.write(&b, a, b"XY"), Ok(2));
+    assert_eq!(d.cursor(a), Ok(8));
+    assert_eq!(d.cursor(other), Ok(0));
+    assert_eq!(&*b.data.borrow(), b"abcdefXY");
+}
+#[test]
+fn abi_validation_and_identity() {
+    assert_eq!(abi::open(3, 0), Err(Error::Invalid));
+    assert_eq!(abi::open(0x40000000, 0), Err(Error::Unsupported));
+    assert_eq!(abi::open(0o100 | 2, 0o777), Err(Error::Unsupported));
+    assert_eq!(
+        abi::timeout(abi::Timespec {
+            seconds: -1,
+            nanos: 0
+        }),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        abi::timeout(abi::Timespec {
+            seconds: 0,
+            nanos: 1_000_000_000
+        }),
+        Err(Error::Invalid)
+    );
+    assert_eq!(abi::clock(999), Err(Error::Invalid));
+    assert_eq!(abi::dup_flags(1), Err(Error::Invalid));
+    assert_eq!(TaskId::assigned(0), Err(Error::Invalid));
+    assert_eq!(ComponentId::assigned(u32::MAX), Err(Error::Overflow));
+    assert_eq!(abi::errno(Error::CompareMismatch), 11);
+    assert_eq!(abi::errno(Error::TimedOut), 110);
+}
+#[test]
+fn lifecycle_reentry_and_once_only() {
+    let mut life = Lifecycle::default();
+    assert_eq!(life.begin_fini(), Err(Error::Busy));
+    life.begin_start().unwrap();
+    assert_eq!(life.begin_start(), Err(Error::Busy));
+    life.complete_start(true).unwrap();
+    assert_eq!(life.begin_fini(), Ok(true));
+    assert_eq!(life.begin_fini(), Ok(false));
+    life.complete_fini().unwrap();
+    assert_eq!(life.begin_fini(), Ok(false));
+    assert_eq!(life.begin_start(), Err(Error::Busy));
+}
+#[test]
+fn scheduling_forwarding_errors_and_real_ids() {
+    use aluminos_libc_native_runtime::services::Services;
+    let b = Backend::new();
+    let services = Services(&b);
+    let word = AtomicI32::new(4);
+    assert_eq!(services.futex_tid(), 23);
+    assert_eq!(services.component_id(), 19);
+    assert_eq!(services.wait(&word, 3, None), Err(Error::CompareMismatch));
+    assert_eq!(b.waits.get(), 0);
+    assert_eq!(
+        services.wait(
+            &word,
+            4,
+            Some(abi::Timespec {
+                seconds: 0,
+                nanos: -1
+            })
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(b.waits.get(), 0);
+    assert_eq!(services.wait(&word, 4, None), Err(Error::TimedOut));
+    assert_eq!(b.waits.get(), 1);
+    assert_eq!(services.wake(&word, true), Err(Error::Missing));
+    services.yield_now();
+    assert_eq!(b.yields.get(), 1);
+    let mut bytes = [0x44; 16];
+    assert_eq!(services.entropy(&mut bytes), Err(Error::Unsupported));
+    assert_eq!(bytes, [0x44; 16]);
+}
+
+#[test]
+fn fontconfig_largefile_read_is_native_64_bit_read() {
+    let base = abi::open(abi::O_CLOEXEC, 0).unwrap();
+    assert_eq!(abi::open(0o100000 | abi::O_CLOEXEC, 0), Ok(base));
+    assert_eq!(abi::open(0o100000 | 0o40000, 0), Err(Error::Unsupported));
+}

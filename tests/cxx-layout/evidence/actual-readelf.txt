@@ -1,0 +1,46 @@
+There are 17 section headers, starting at offset 0x2ddbad0:
+
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [ 1] .requests         PROGBITS        ffffffff80000000 001000 001000 00 WAR  0   0  8
+  [ 2] .text             PROGBITS        ffffffff80001000 002000 238000 00  AX  0   0 16
+  [ 3] .rodata           PROGBITS        ffffffff80239000 23a000 20e1068 00 AMS  0   0 64
+  [ 4] .preinit_array    PROGBITS        ffffffff8231a068 231b068 000000 00   A  0   0  8
+  [ 5] .init_array       INIT_ARRAY      ffffffff8231a068 231b068 000040 00  WA  0   0  8
+  [ 6] .fini_array       FINI_ARRAY      ffffffff8231a0a8 231b0a8 000008 00  WA  0   0  8
+  [ 7] .rela.dyn         RELA            ffffffff8231a0b0 231b0b0 000018 18   A  0   0  8
+  [ 8] .rodata_padding   PROGBITS        ffffffff8231a0c8 231b0c8 000f38 00   A  0   0  1
+  [ 9] .data             PROGBITS        ffffffff8231b000 231c000 a39ed0 00  WA  0   0 4096
+  [10] .tdata            PROGBITS        ffffffff82d55000 2d56000 000000 00  WA  0   0  1
+  [11] .tbss             NOBITS          ffffffff82d55000 2d56000 00023c 00 WAT  0   0  8
+  [12] .bss              NOBITS          ffffffff82d56000 2d56000 038000 00  WA  0   0 4096
+  [13] .comment          PROGBITS        0000000000000000 2d56000 0000ea 01  MS  0   0  1
+  [14] .symtab           SYMTAB          0000000000000000 2d560f0 026e68 18     16 3113  8
+  [15] .shstrtab         STRTAB          0000000000000000 2d7cf58 000095 00      0   0  1
+  [16] .strtab           STRTAB          0000000000000000 2d7cfed 05eadd 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  R (retain), D (mbind), l (large), p (processor specific)
+
+Elf file type is EXEC (Executable file)
+Entry point 0xffffffff8000183c
+There are 5 program headers, starting at offset 64
+
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x001000 0xffffffff80000000 0xffffffff80000000 0x001000 0x001000 RW  0x1000
+  LOAD           0x002000 0xffffffff80001000 0xffffffff80001000 0x238000 0x238000 R E 0x1000
+  LOAD           0x23a000 0xffffffff80239000 0xffffffff80239000 0x20e2000 0x20e2000 R   0x1000
+  LOAD           0x231c000 0xffffffff8231b000 0xffffffff8231b000 0xa3a000 0xa73000 RW  0x1000
+  TLS            0x2d56000 0xffffffff82d55000 0xffffffff82d55000 0x000000 0x00023c R   0x8
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .requests 
+   01     .text 
+   02     .rodata .preinit_array .init_array .fini_array .rela.dyn .rodata_padding 
+   03     .data .bss 
+   04     .tbss 

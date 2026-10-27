@@ -61,8 +61,19 @@ else:
                 args = json.loads(log.read_text().splitlines()[-1])
                 self.assertIn(runner,args)
                 self.assertEqual(args[-4:],['test',arch,'120','display'])
+            result = subprocess.run(['bash',str(script),'test','--target','x86_64','--case','cxx'],env=env,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-4:], ['test','x86_64','120','cxx'])
+            result = subprocess.run(['bash',str(script),'demo'],env=env,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-4:], ['demo','x86_64','440','browser'])
             before = log.read_text()
-            for flags in [('--case','bogus'),('--case','display;echo BAD'),('--target','spark-1')]:
+            for flags in [('--target','all'),('--target','aarch64'),('--case','pass'),('--case','display')]:
+                result = subprocess.run(['bash',str(script),'demo',*flags],env=env,capture_output=True)
+                self.assertEqual(result.returncode,2)
+                self.assertEqual(log.read_text(),before)
+            before = log.read_text()
+            for flags in [('--case','bogus'),('--case','display;echo BAD'),('--target','spark-1'),('--case','cxx'),('--target','aarch64','--case','cxx')]:
                 result = subprocess.run(['bash',str(script),'test',*flags],env=env,capture_output=True)
                 self.assertEqual(result.returncode,2)
                 self.assertEqual(log.read_text(),before)

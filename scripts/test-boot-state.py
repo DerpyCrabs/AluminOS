@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 
-def check(arch, path):
+def check(arch, path, browser=False):
     serial = Path(path).read_text(errors='replace')
     begin = f'AluminOS: BOOT-STATE v1 arch={arch} phase=before-console'
     end = 'AluminOS: BOOT-STATE end support=unvalidated'
@@ -32,17 +32,23 @@ def check(arch, path):
         assert 'CPUID ' in body and 'pa-bits=' in body and 'nx=' in body and 'pat=' in body
         assert 'MTRR ' in body, 'missing MTRR summary'
     assert 'image-physical=0x' in serial and 'hhdm=0x' in serial, 'missing placement'
-    assert serial.index(end) < serial.index('AluminOS: TEST '), 'diagnostics must precede verdict'
+    boundary = 'AluminOS: BROWSER entry-result=0 startup=ready' if browser else 'AluminOS: TEST '
+    if browser:
+        assert serial.count(boundary) == 1 and boundary + '\n' in serial, 'missing or duplicate browser startup'
+        assert 'AluminOS: TEST FAIL' not in serial, 'guest failure'
+    assert serial.index(end) < serial.index(boundary), 'diagnostics must precede verdict'
     print(f'{path}: boot-state evidence present ({arch}); support remains unvalidated')
 
 
 if __name__ == '__main__':
+    browser = len(sys.argv) > 1 and sys.argv[1] == '--browser'
+    if browser: del sys.argv[1]
     if len(sys.argv) < 3 or sys.argv[1] not in ('aarch64', 'x86_64'):
         sys.exit('usage: test-boot-state.py {aarch64|x86_64} SERIAL_LOG [...]')
     failed = False
     for argument in sys.argv[2:]:
         try:
-            check(sys.argv[1], argument)
+            check(sys.argv[1], argument, browser)
         except (AssertionError, ValueError, OSError) as error:
             print(f'{argument}: FAIL: {error}', file=sys.stderr)
             failed = True

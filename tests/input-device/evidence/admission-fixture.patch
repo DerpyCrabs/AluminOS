@@ -1,0 +1,75 @@
+--- a/kernel/src/pci_device.rs
++++ b/kernel/src/pci_device.rs
+@@ -142,6 +142,31 @@
+         return Err(HostError::Invalid);
+     }
+     Ok(())
++}
++
++/// Polling-only enable transaction. Caller authenticates Domain and claim,
++/// checks DMA translation state, and quarantines on every mutation failure.
++pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
++    let command = c.read(4, true)?;
++    if command & 7 != 2 { return Err(HostError::Denied); }
++    if c.read(6, true)? & 0x10 != 0 {
++        let mut next = (c.read(0x34, false)? & 255) as usize;
++        let mut seen = [false; 256];
++        while next != 0 {
++            if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
++                return Err(HostError::Invalid);
++            }
++            seen[next] = true;
++            let header = c.read(next, false)?;
++            let kind = header & 255;
++            let control = header >> 16;
++            if (kind == 5 && control & 1 != 0)
++                || (kind == 0x11 && control & 0x8000 != 0) { return Err(HostError::Denied); }
++            next = ((header >> 8) & 255) as usize;
++        }
++    }
++    // BME and INTx Disable, retaining memory decode. No numeric config API.
++    checked_write(c, 4, true, command | 0x404)
+ }
+ 
+ #[cfg(not(test))]
+@@ -196,6 +221,13 @@
+         pub fn address(&self) -> aluminos_pci::Address {
+             self.address
+         }
++        pub(crate) fn belongs_to(&self, host: &BootstrapHost) -> bool {
++            core::ptr::eq(self.host, host)
++        }
++        pub(crate) fn enable_bus_master(&self, domain: &crate::dma::Domain<'_, '_>) -> Result<()> {
++            if !domain.belongs_to(self) { return Err(HostError::Denied); }
++            self.host.device_enable_bus_master(&self.id)
++        }
+         pub fn dma_preflight(&self) -> Result<()> {
+             self.host.device_dma_preflight(&self.id)
+         }
+--- a/kernel/src/acpi_host.rs
++++ b/kernel/src/acpi_host.rs
+@@ -1083,6 +1083,24 @@
+                 Ok(unsafe { read((c.0 + offset) as *mut u8, memory_width(w)) } as u32)
+             })
+         }
++        pub(crate) fn device_enable_bus_master(&self, token: &FunctionToken) -> Result<()> {
++            self.with(|s| {
++                use crate::pci_device::Configuration;
++                let id = token.0;
++                let mut c = s.device_config(id)?;
++                dma_off(&mut c)?;
++                let d = s.devices.get(id)?;
++                if d.bars.iter().flatten().any(|b| b.lease.is_none())
++                    || d.borrowed_bars == 0 { return Err(HostError::Denied); }
++                let command = c.read(4, true)?;
++                let result = crate::pci_device::admit_bus_master(&mut c);
++                if result.is_err() {
++                    s.devices.get_mut(id)?.healthy = false;
++                    crate::pci_device::quarantine_decode(&mut c, command, &mut s.poisoned);
++                }
++                result
++            })
++        }
+         pub(crate) fn device_enable_memory(&self, token: &FunctionToken) -> Result<()> {
+             let id = token.0;
+             self.with(|s| {

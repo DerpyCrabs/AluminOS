@@ -1,6 +1,13 @@
 # AluminOS · Goal for autonomous development
 
-## Current scope override (2026-10-26)
+## Current execution instructions (2026-10-27)
+
+The user subsequently restricted implementation and testing to **x86 only**, and
+permitted QEMU setup/testing on Spark1. Preserve existing ARM sources; do not
+infer ARM acceptance from x86 results. The original both-target objective below
+remains unfulfilled, rather than being silently narrowed to x86 completion.
+
+## Original scope override (2026-10-26; execution instructions above supersede runner/target restrictions)
 
 The owner's current instruction supersedes older x86-only and real-hardware
 plans below and in `docs/`. The acceptance demo must run on **both** aarch64

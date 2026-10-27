@@ -1,0 +1,13 @@
+{
+  "host": "spark-a862",
+  "root": "/home/crab/qemu-tsc-deadline-slirp",
+  "binary": "build/qemu-system-x86_64",
+  "binary_sha256": "a958341cffa899c9303db4891598f8e84c823544e6131e2a4cb46a8178517072",
+  "resources": "src/qemu-8.2.2/pc-bios",
+  "rom_manifest_sha256": "ec54e007def69f4a8bc4dbbb48944b1dfd766e880fa75b8f7e077d26be389db4",
+  "libslirp_package_version": "4.7.0-1ubuntu3.1",
+  "libslirp_linkage": "static",
+  "libslirp_archive_sha256": "7e0af01f606c4aa66a0cd13ae1c8dc44cab69c502ba27553bd714140ea2fa1c8",
+  "guest_execution": false,
+  "parent_acceptance": "pending; network-only selection"
+}

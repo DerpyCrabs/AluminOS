@@ -1,0 +1,349 @@
+use aluminos_net::{Error as DriverError, Frame, FrameRef, FrameSink, MacAddress, NetworkDevice};
+use aluminos_network::*;
+use aluminos_http::client::{Manager, Route, Request, Limits, Event};
+use smoltcp::{
+    iface::{Config as IfConfig, Interface, SocketSet},
+    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    socket::tcp,
+    time::Instant,
+    wire::{EthernetAddress, IpCidr, Ipv4Address},
+};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+type Queue = Rc<RefCell<VecDeque<Vec<u8>>>>;
+struct Wire {
+    input: Queue,
+    output: Queue,
+    busy: bool,
+    fault: bool,
+    sent: usize,
+}
+impl NetworkDevice for Wire {
+    fn mac_address(&self) -> MacAddress {
+        MacAddress([2, 0, 0, 0, 0, 1])
+    }
+    fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), DriverError> {
+        if self.fault {
+            return Err(DriverError::Device);
+        }
+        if self.busy {
+            return Err(DriverError::Busy);
+        }
+        self.output.borrow_mut().push_back(frame.bytes().to_vec());
+        self.sent += 1;
+        Ok(())
+    }
+    fn poll(&mut self, budget: usize, sink: &mut dyn FrameSink) -> Result<usize, DriverError> {
+        if self.fault { return Err(DriverError::Device); }
+        let mut count = 0;
+        for _ in 0..budget {
+            let Some(bytes) = self.input.borrow_mut().pop_front() else {
+                break;
+            };
+            sink.receive(Frame::copy_from(FrameRef::new(&bytes).unwrap()).as_ref());
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+struct Peer {
+    input: Queue,
+    output: Queue,
+}
+struct Rx(Vec<u8>);
+struct Tx(Queue);
+impl RxToken for Rx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+impl TxToken for Tx {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut b = vec![0; len];
+        let r = f(&mut b);
+        self.0.borrow_mut().push_back(b);
+        r
+    }
+}
+impl Device for Peer {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = Tx;
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx)> {
+        self.input
+            .borrow_mut()
+            .pop_front()
+            .map(|b| (Rx(b), Tx(self.output.clone())))
+    }
+    fn transmit(&mut self, _: Instant) -> Option<Tx> {
+        Some(Tx(self.output.clone()))
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = 1514;
+        c
+    }
+}
+fn setup() -> (
+    Network,
+    Wire,
+    Peer,
+    Interface,
+    SocketSet<'static>,
+    smoltcp::iface::SocketHandle,
+) {
+    let a = Queue::default();
+    let b = Queue::default();
+    let wire = Wire {
+        input: a.clone(),
+        output: b.clone(),
+        busy: false,
+        fault: false,
+        sent: 0,
+    };
+    let mut peer = Peer {
+        input: b,
+        output: a,
+    };
+    let mut cfg = IfConfig::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into());
+    cfg.random_seed = 456;
+    let mut iface = Interface::new(cfg, &mut peer, Instant::from_millis(0));
+    iface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(Ipv4Address::new(10, 0, 2, 2).into(), 24))
+            .unwrap();
+    });
+    let mut sockets = SocketSet::new(vec![]);
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 8192]),
+        tcp::SocketBuffer::new(vec![0; 8192]),
+    );
+    socket.listen(443).unwrap();
+    let handle = sockets.add(socket);
+    let net = Network::new(
+        Config {
+            address: [10, 0, 2, 15],
+            prefix_len: 24,
+            gateway: Some([10, 0, 2, 2]),
+            random_seed: 123,
+            connect_timeout_ms: 1000,
+        },
+        &wire,
+        0,
+    )
+    .unwrap();
+    (net, wire, peer, iface, sockets, handle)
+}
+fn endpoint() -> Endpoint {
+    Endpoint {
+        address: [10, 0, 2, 2],
+        port: 443,
+    }
+}
+#[test]
+fn manager_starts_empty() {
+    let (network, ..) = setup();
+    assert_eq!(Manager::new(network).active(), 0);
+}
+
+use aluminos_tls::{Entropy, EntropyError, Runtime, TimeSource};
+use std::{io::{Cursor, Read, Write}, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
+#[derive(Debug)]
+struct OsEntropy;
+impl Entropy for OsEntropy {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError> { getrandom::getrandom(bytes).map_err(|_| EntropyError) }
+}
+static ENTROPY: OsEntropy = OsEntropy;
+static RUNTIME: Runtime = Runtime::new(&ENTROPY);
+#[derive(Debug)]
+struct Clock;
+impl TimeSource for Clock {
+    fn unix_time(&self) -> Option<u64> { SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()) }
+}
+static CLOCK: Clock = Clock;
+fn fixture() -> (Vec<u8>, rustls::ServerConnection) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let root = params.self_signed(&key).unwrap();
+    let issuer = rcgen::Issuer::from_params(&params, &key);
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth()
+        .with_single_cert(vec![leaf.der().clone()], rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into()).unwrap();
+    (root.der().to_vec(), rustls::ServerConnection::new(Arc::new(config)).unwrap())
+}
+fn route() -> Route { Route { server_name: "localhost".into(), authority: b"localhost".to_vec(), endpoint: endpoint() } }
+fn request() -> Request { Request { method: b"GET".to_vec(), path: b"/actual".to_vec(), headers: vec![], body: vec![] } }
+fn limits() -> Limits { Limits { timeout_ms: 30_000, max_polls: 10_000, max_body: 100_000 } }
+fn start(m: &mut Manager, root: &[u8], now: u64) -> aluminos_http::client::RequestId {
+    m.start(route(), request(), vec![root.to_vec()], &CLOCK, &RUNTIME, limits(), now).unwrap()
+}
+#[test]
+fn cancellation_capacity_nonreuse_and_shutdown() {
+    let (network, mut wire, ..) = setup();
+    let (root, _) = fixture();
+    let mut m = Manager::new(network);
+    let ids: Vec<_> = (0..4).map(|_| start(&mut m, &root, 0)).collect();
+    assert_eq!(m.start(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0), Err(aluminos_http::client::Error::Capacity));
+    for id in ids {
+        assert_eq!(m.cancel(id), Some(Event::Finish { id, result: Err(aluminos_http::client::Error::Cancelled) }));
+        assert!(m.cancel(id).is_none());
+    }
+    for _ in 0..12 { let id = start(&mut m, &root, 0); assert!(id.get() > 4); assert!(m.cancel(id).is_some()); }
+    let id = start(&mut m, &root, 0);
+    assert_eq!(m.shutdown(), vec![Event::Finish { id, result: Err(aluminos_http::client::Error::Cancelled) }]);
+    assert!(m.shutdown().is_empty());
+    assert!(m.poll(&mut wire, 0).is_empty());
+}
+#[test]
+fn timeout_stalled_clock_backward_clock_and_device_failure_finish_once() {
+    let (network, mut wire, ..) = setup(); let (root, _) = fixture(); let mut m = Manager::new(network);
+    let mut cap = limits(); cap.max_polls = 2;
+    let id = m.start(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, cap, 0).unwrap();
+    assert!(m.poll(&mut wire, 0).is_empty()); assert!(m.poll(&mut wire, 0).is_empty());
+    assert_eq!(m.poll(&mut wire, 0), vec![Event::Finish { id, result: Err(aluminos_http::client::Error::Timeout) }]);
+    let id = start(&mut m, &root, 1);
+    assert_eq!(m.poll(&mut wire, 0), vec![Event::Finish { id, result: Err(aluminos_http::client::Error::InvalidTime) }]);
+    let id = start(&mut m, &root, 2); wire.fault = true;
+    assert_eq!(m.poll(&mut wire, 2), vec![Event::Finish { id, result: Err(aluminos_http::client::Error::Network(Error::Device(DriverError::Device))) }]);
+    assert_eq!(m.active(), 0); assert!(m.cancel(id).is_none());
+    wire.fault = false;
+    let id = start(&mut m, &root, 3);
+    assert_eq!(m.poll(&mut wire, 30_003), vec![Event::Finish { id, result: Err(aluminos_http::client::Error::Timeout) }]);
+}
+#[test]
+fn rejects_unbound_authority_and_accepts_attested_port_translation() {
+    let (network, ..) = setup(); let (root, _) = fixture(); let mut m = Manager::new(network);
+    for authority in [b"other.test".as_slice(), b"localhost:0", b"localhost:65536", b"localhost:abc", b"localhost:443:443"] {
+        let mut r = route(); r.authority = authority.to_vec();
+        assert_eq!(m.start(r, request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0), Err(aluminos_http::client::Error::InvalidRoute));
+    }
+    let mut r = route(); r.endpoint.port = 8443;
+    let id = m.start(r, request(), vec![root], &CLOCK, &RUNTIME, limits(), 0).unwrap();
+    assert_eq!(id.get(), 1); assert!(m.cancel(id).is_some());
+}
+
+// In-memory Ethernet is a model device only. The production Manager runs the
+// actual Network and TLS services; this peer implements TCP and a real TLS server.
+fn exchange(response: &[u8], request_body: Vec<u8>, wrong_name: bool) -> (Vec<Event>, Vec<u8>, Manager) {
+    exchange_with_cancel(response, request_body, wrong_name, false)
+}
+fn exchange_with_cancel(response: &[u8], request_body: Vec<u8>, wrong_name: bool, cancel_mid_request: bool) -> (Vec<Event>, Vec<u8>, Manager) {
+    let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
+    let (root, mut tls) = fixture(); let mut m = Manager::new(network);
+    let mut req = request(); req.method = b"POST".to_vec(); req.body = request_body.clone();
+    req.headers.push(aluminos_http::Header::new(b"X-Owned", b"yes"));
+    let mut r = route(); if wrong_name { r.server_name = "wrong.test".into(); r.authority = b"wrong.test".to_vec(); }
+    let id = m.start(r, req, vec![root], &CLOCK, &RUNTIME, limits(), 0).unwrap();
+    let mut encrypted_received = 0; let mut received = Vec::new(); let mut pending = VecDeque::new(); let mut sent_response = false; let mut events = Vec::new();
+    for t in 0..10_000 {
+        // Delay NIC and peer reads after handshake, exercising retained ciphertext
+        // across driver and TCP backpressure with a multi-record request body.
+        wire.busy = (10..30).contains(&t) || (70..130).contains(&t);
+        events.extend(m.poll(&mut wire, t));
+        iface.poll(Instant::from_millis(t as i64), &mut peer, &mut sockets);
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        if !(40..200).contains(&t) && socket.can_recv() {
+            let bytes = socket.recv(|b| (b.len(), b.to_vec())).unwrap();
+            encrypted_received += bytes.len();
+            let mut cursor = Cursor::new(bytes);
+            while cursor.position() < cursor.get_ref().len() as u64 {
+                assert!(tls.read_tls(&mut cursor).unwrap() > 0);
+                tls.process_new_packets().unwrap();
+            }
+            let mut plain = vec![0; 65536];
+            loop {
+                match tls.reader().read(&mut plain) { Ok(0) | Err(_) => break, Ok(n) => received.extend_from_slice(&plain[..n]) }
+            }
+        }
+        if cancel_mid_request && received.len() >= 16384 {
+            events.push(m.cancel(id).expect("live encrypted request"));
+            break;
+        }
+        if !sent_response && received.windows(4).position(|p| p == b"\r\n\r\n").is_some_and(|i| received.len() == i + 4 + request_body.len()) {
+            tls.writer().write_all(response).unwrap(); tls.send_close_notify(); sent_response = true;
+        }
+        if tls.wants_write() { let mut bytes = Vec::new(); tls.write_tls(&mut bytes).unwrap(); pending.extend(bytes); }
+        if socket.can_send() && !pending.is_empty() {
+            let bytes: Vec<_> = pending.iter().copied().take(1500).collect();
+            let n = socket.send_slice(&bytes).unwrap(); pending.drain(..n);
+        }
+        if events.iter().any(|e| matches!(e, Event::Finish { .. })) { break; }
+    }
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Finish { id: got, .. } if *got == id)).count(), 1, "events={events:?} received={} pending={} sent_response={} tcp={:?} encrypted_received={} handshake={} rx={} tx={}", received.len(), pending.len(), sent_response, sockets.get::<tcp::Socket>(handle).state(), encrypted_received, tls.is_handshaking(), sockets.get::<tcp::Socket>(handle).recv_queue(), sockets.get::<tcp::Socket>(handle).send_queue());
+    assert_eq!(m.active(), 0); assert!(m.cancel(id).is_none()); assert!(m.poll(&mut wire, 10_001).is_empty());
+    (events, received, m)
+}
+#[test]
+fn real_tcp_tls_status_headers_body_and_large_owned_request_under_backpressure() {
+    let body: Vec<_> = (0..70_000).map(|i| (i % 251) as u8).collect();
+    let response_body = vec![b'x'; 20_000];
+    let mut response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 20000\r\nX-Actual: yes\r\n\r\n".to_vec(); response.extend(&response_body);
+    let (events, received, mut m) = exchange(&response, body.clone(), false);
+    assert!(matches!(events.first(), Some(Event::Headers { status: 404, .. })));
+    assert!(matches!(events.last(), Some(Event::Finish { result: Ok(()), .. })));
+    let actual: Vec<_> = events.into_iter().filter_map(|e| match e { Event::Body { bytes, .. } => Some(bytes), _ => None }).flatten().collect();
+    assert_eq!(actual, response_body);
+    assert!(received.starts_with(b"POST /actual HTTP/1.1\r\nHost: localhost\r\n"));
+    let offset = received.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(&received[offset..], body);
+    let (root, _) = fixture(); let id = start(&mut m, &root, 10_001); assert!(id.get() > 1); assert!(m.cancel(id).is_some());
+}
+#[test]
+fn real_tls_rejects_wrong_identity_and_codec_unsupported_or_truncated_response() {
+    let (events, _, _) = exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", vec![], true);
+    assert!(matches!(events.as_slice(), [Event::Finish { result: Err(aluminos_http::client::Error::Tls(_)), .. }]));
+    for response in [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(), b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"] {
+        let (events, _, _) = exchange(response, vec![], false);
+        assert!(matches!(events.last(), Some(Event::Finish { result: Err(aluminos_http::client::Error::Http(_)), .. })));
+    }
+}
+
+#[test]
+fn six_real_exchanges_reuse_one_owner_after_completion_and_cancel() {
+    let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
+    let mut m = Manager::new(network); let mut now = 0; let mut last_id = 0;
+    for _ in 0..6 {
+        let (root, mut tls) = fixture();
+        let cancelled = start(&mut m, &root, now); assert!(m.cancel(cancelled).is_some());
+        let socket = sockets.get_mut::<tcp::Socket>(handle); socket.abort(); socket.listen(443).unwrap();
+        let id = start(&mut m, &root, now); assert!(id.get() > last_id); last_id = id.get();
+        let mut received = Vec::new(); let mut pending = VecDeque::new(); let mut answered = false; let mut events = Vec::new();
+        for _ in 0..2_000 {
+            now += 1; events.extend(m.poll(&mut wire, now));
+            iface.poll(Instant::from_millis(now as i64), &mut peer, &mut sockets);
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            if socket.can_recv() {
+                let bytes = socket.recv(|b| (b.len(), b.to_vec())).unwrap(); let mut cursor = Cursor::new(bytes);
+                while cursor.position() < cursor.get_ref().len() as u64 {
+                    assert!(tls.read_tls(&mut cursor).unwrap() > 0); tls.process_new_packets().unwrap();
+                }
+                let mut plain = [0; 4096];
+                while let Ok(n) = tls.reader().read(&mut plain) { if n == 0 { break; } received.extend_from_slice(&plain[..n]); }
+            }
+            if !answered && received.ends_with(b"\r\n\r\n") {
+                tls.writer().write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\nyes").unwrap(); answered = true;
+            }
+            if tls.wants_write() { let mut bytes = Vec::new(); tls.write_tls(&mut bytes).unwrap(); pending.extend(bytes); }
+            if socket.can_send() && !pending.is_empty() {
+                let bytes: Vec<_> = pending.iter().copied().take(1500).collect(); let n = socket.send_slice(&bytes).unwrap(); pending.drain(..n);
+            }
+            if events.iter().any(|e| matches!(e, Event::Finish { .. })) { break; }
+        }
+        assert!(matches!(events.first(), Some(Event::Headers { status: 201, .. })), "{events:?}");
+        assert_eq!(events.last(), Some(&Event::Finish { id, result: Ok(()) }));
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::Finish { .. })).count(), 1);
+        assert_eq!(m.active(), 0);
+    }
+}
+
+#[test]
+fn cancel_destroys_live_tls_and_pending_multirecord_request() {
+    let (events, received, mut manager) = exchange_with_cancel(b"", vec![7; 70_000], false, true);
+    assert!(matches!(events.as_slice(), [Event::Finish { result: Err(aluminos_http::client::Error::Cancelled), .. }]));
+    assert!(received.len() >= 16384 && received.len() < 70_000);
+    let (root, _) = fixture();
+    let next = start(&mut manager, &root, 10_001);
+    assert!(next.get() > 1);
+    assert!(manager.cancel(next).is_some());
+}

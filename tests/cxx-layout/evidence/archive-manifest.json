@@ -1,0 +1,18 @@
+{
+  "allocator-bridge.o": "5be1238c93eb7fe83dbb7a5beb54510886076dd0cb90aaca0581e368e4efe92c",
+  "inputs-manifest.json": "cf36b042a817260093e7ec960ae10c82f7ba6efe76c23e7ce29a537ad3b8a338",
+  "libaluminos-native-entry.a": "bf42b6cb23ceb626b846d52ce83fc32d29e1e1b51f28df8479941ec18d0ce946",
+  "libc++.a": "fc6890d7d81df742f4d62ad90b526a3881da4a4d7e9df8ccb161052e2b2765d9",
+  "libc++abi.a": "cd9759f4498f760a630453f0a3f305973d1656677cc6ae8b6c34c25adb232159",
+  "libc.a": "50ed7a27755b12dcfe260539a446aa77bb8ea4d194006cb401ef6f925af15b93",
+  "libclang_rt.builtins-x86_64.a": "58b9d4fda80d8c65053b06ad10bf1d8faf4baab66ebd92bab20b43cd6eaf0e6f",
+  "libicudata.a": "5b8f37bedcd5f8cd1efda3fae803af00282dabf0053315df3f9005ca09a780de",
+  "libicuuc.a": "cf3d3d541ba7d2522a0efe6a92e4fe8b2ac0ac2fc53004ba89fa73be81b73672",
+  "liblagom-ak.a": "e11dde3b6a0903467eb1883930aeb527ab3a4c9818676fcbc72386947283826e",
+  "liblagom-textcodec.a": "9a728dbf8b546d32012bcf232ca51919367d559ae690dccfccae157581c3fc4d",
+  "liblagom-unicode.a": "bbc09b60b092523d379f9272f787c55fe4ed87ba40c1c3748eb26973172feeba",
+  "liblagom-url.a": "15d973e60479390092fdb32273e2892d8e2fb8762cabf29af79ba40d9c3efd39",
+  "libsimdutf.a": "7e4afe46ebe57de59712755f2c2370dc16b78e83456b2c44bb88dd6783e6c819",
+  "link-inputs.txt": "4bf5e6bebd2bb606ecf87b14bf4a3f75a5d6d8a8349867bbf078becf8009f558",
+  "provenance.json": "b1132316ce58fdf61102f030344f229fd37b665f0483eebe1b4e192d76559026"
+}

@@ -1,0 +1,38 @@
+[
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-core.a",
+    "sha256": "b28b4a18e8fc341274d00099ddeea943d10ab3dd34fa16b471b371c2057b6c0b"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibCore/AnonymousBuffer.cpp",
+    "sha256": "97951ceeffc94e5e64c56575bc8bdecc55b66f9b6bf4c448560a090aee854228"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibCore/AnonymousBuffer.h",
+    "sha256": "c66283f1e3a79b77375fb4b803aafca5d82b94231ef897b7b69c7a9eb4d1f90a"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a",
+    "sha256": "50ed7a27755b12dcfe260539a446aa77bb8ea4d194006cb401ef6f925af15b93"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/liblagom-ak.a",
+    "sha256": "e11dde3b6a0903467eb1883930aeb527ab3a4c9818676fcbc72386947283826e"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libicuuc.a",
+    "sha256": "cf3d3d541ba7d2522a0efe6a92e4fe8b2ac0ac2fc53004ba89fa73be81b73672"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/toolchains/cxx/native-memory/anonymous-buffer.patch",
+    "sha256": "f852a0d71b49a5fca323f3a1cac0cad17a46d2a8cae70b8a1c031cbb49748319"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/toolchains/cxx/native-memory/ownership-probe.cpp",
+    "sha256": "4baaf7a4b969693a437ec5e88bce0e6aed9cd19522b55c792cbd7322aafd2c78"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/toolchains/cxx/native-memory/build.py",
+    "sha256": "2fa752e109c7d3fd7f546a4536c63b4bc693f689bd6916c44b8c79b7df79aed6"
+  }
+]

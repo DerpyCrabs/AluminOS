@@ -1,0 +1,9 @@
+[package]
+name = "aluminos-network"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+aluminos-net = { path = "../../drivers/net" }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }

@@ -1,10 +1,10 @@
 # 07 · DGX Spark dev/test runners
 
-Set up 2026-10-26. Three NVIDIA DGX Sparks (GB10, 20× Cortex-X925/A725, 121 GB RAM, 3.7 TB NVMe, Ubuntu 24.04, aarch64). Spark 1 hosts personal services and inference and is **not** used for AluminOS. Sparks 2 and 3 are the runners.
+Set up 2026-10-26. Three NVIDIA DGX Sparks (GB10, 20× Cortex-X925/A725, 121 GB RAM, 3.7 TB NVMe, Ubuntu 24.04, aarch64). Spark 1 also hosts personal services and inference. The user authorized QEMU setup and tests there on 2026-10-26; existing services are left running. Sparks 2 and 3 remain the build runners. Current target development/testing is x86-only by user direction.
 
 | Alias (from this desktop) | Host | LAN IP | Private link from Spark 1 | Role |
 |---|---|---|---|---|
-| `spark-1` | spark-13c3 | 192.168.8.238 | — | services (llama-swap, sparkDash, spark-brain, postgres, inbox). Leave alone. |
+| `spark-1` | spark-13c3 | 192.168.8.238 | — | services plus authorized QEMU test capacity |
 | `spark-2` | spark-a862 | 192.168.8.101 | 10.77.0.2 | AluminOS runner |
 | `spark-3` | spark-acb5 | 192.168.8.166 | 10.78.0.3 | AluminOS runner |
 
@@ -34,6 +34,24 @@ TCG is ~12× slower than KVM in guest time on this hardware. An x86 Linux kernel
 
 ## Use
 
+Current x86 browser demo: `./scripts/remote.sh demo` from the desktop, or
+`cargo xtask demo` in a provisioned Spark2 checkout. This defaults to x86 Browser
+and 290 seconds, running the same complete verification as the explicit browser
+case. ARM/all and weaker case overrides are rejected. Source snapshots, pinned
+browser inputs and original requested arguments are retained per invocation.
+The historical broader runner examples below do not override the current
+x86-only execution instruction.
+
 - Agents on a Spark build with `cargo` for both targets and run `cargo xtask test` locally: x86 images under TCG, aarch64 images under KVM.
 - From the desktop: `ssh spark-3 'cd ~/Projects/AluminOS && cargo xtask test'`. Record/replay (`-icount ... rr=record`) is TCG and works for both targets.
 - The two runners are independent; split the test matrix across them (e.g. spark-2 x86 TCG, spark-3 aarch64 KVM + record/replay).
+
+## Spark 1 QEMU setup (2026-10-26)
+
+Installed qemu-system-x86/qemu-utils 8.2.2 and ovmf 2024.02-2ubuntu0.10.
+Copied the existing reviewed deadline binary and complete pc-bios resource tree
+from Spark 2 to `~/qemu-tsc-deadline-invtsc`. The copied binary reports 8.2.2 and
+SHA256 `f5f28341bb7568b85560769796d3ac19b8e978c60f3eae2b0e8e321e10e3745d`.
+Installed CODE/VARS match the current dependency pins. No service was restarted.
+This establishes installed artifacts, not a successful AluminOS guest run on
+Spark 1. The current remote wrapper still builds/runs x86 on Spark 2.

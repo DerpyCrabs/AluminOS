@@ -1,0 +1,8 @@
+{
+  "cwd": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser",
+  "argv": [
+    "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/llvm-readelf",
+    "-sW",
+    "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-03/original-Time.cpp.o"
+  ]
+}

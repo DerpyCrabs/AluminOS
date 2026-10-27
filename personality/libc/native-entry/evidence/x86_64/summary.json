@@ -1,0 +1,30 @@
+{
+  "host": "spark-a862",
+  "target": "x86_64-unknown-aluminos",
+  "parallel_jobs": 1,
+  "roots": [
+    "aluminos_native_entry_v1",
+    "aluminos_libc_tcb_layout_v1",
+    "aluminos_libc_construct_tcb_v1",
+    "aluminos_libc_publish_initial_tls_v1",
+    "_ZN5mlibc9init_libcEv"
+  ],
+  "strict_exit": 1,
+  "undefined_count": 108,
+  "retained_member_count": 164,
+  "retained_archives": [
+    "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-unicode.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry/libaluminos-native-entry.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/aluminos/libclang_rt.builtins-x86_64.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicudata.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libsimdutf.a"
+  ],
+  "execution_claim": false
+}

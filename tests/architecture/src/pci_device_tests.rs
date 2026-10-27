@@ -1,0 +1,325 @@
+//! Production BAR transaction with fault-injected configuration, never hardware.
+#[path = "../../../kernel/src/pci_device.rs"]
+mod device;
+use aluminos_acpi::{
+    host::{HostError, Result},
+    pci::{ResourceKind, Window},
+};
+use device::*;
+struct Config {
+    command: u16,
+    bars: [u32; 6],
+    masks: [u32; 6],
+    writes: Vec<(usize, u32)>,
+    fail: Option<usize>,
+}
+impl Config {
+    fn new() -> Self {
+        Self {
+            command: 3,
+            bars: [0x80000000, 0, 0, 0, 0, 0],
+            masks: [0xfffff000, 0, 0, 0, 0, 0],
+            writes: vec![],
+            fail: None,
+        }
+    }
+}
+impl Configuration for Config {
+    fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
+        if short {
+            assert_eq!(offset, 4);
+            return Ok(self.command as u32);
+        }
+        let n = (offset - 16) / 4;
+        Ok(if self.bars[n] == u32::MAX {
+            self.masks[n]
+        } else {
+            self.bars[n]
+        })
+    }
+    fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
+        self.writes.push((offset, value));
+        if self.fail == Some(self.writes.len()) {
+            return Err(HostError::Mapping);
+        }
+        if short {
+            self.command = value as u16;
+        } else {
+            assert_eq!(self.command & 7, 0);
+            self.bars[(offset - 16) / 4] = value;
+        }
+        Ok(())
+    }
+}
+#[test]
+fn pci_device_sizes_and_restores() {
+    let mut c = Config::new();
+    let saved = c.bars;
+    let bars = size_bars(&mut c).unwrap();
+    assert_eq!(
+        bars[0],
+        Some(SizedBar {
+            bus: 0x80000000,
+            bytes: 4096
+        })
+    );
+    assert!(bars[1..].iter().all(Option::is_none));
+    assert_eq!(c.bars, saved);
+    assert_eq!(c.command, 3);
+}
+#[test]
+fn pci_device_pairs_and_unassigned() {
+    let mut c = Config::new();
+    c.bars[0] = 4;
+    c.bars[1] = 2;
+    c.masks[0] = 0xffffc004;
+    c.masks[1] = u32::MAX;
+    assert_eq!(
+        size_bars(&mut c).unwrap()[0],
+        Some(SizedBar {
+            bus: 0x200000000,
+            bytes: 16384
+        })
+    );
+    assert_eq!(c.bars[0], 4);
+    assert_eq!(c.bars[1], 2);
+    let mut c = Config::new();
+    c.bars[0] = 0;
+    assert_eq!(size_bars(&mut c), Err(HostError::Denied));
+    assert_eq!(c.command & 7, 0);
+}
+#[test]
+fn pci_device_faults_never_reenable_decode() {
+    for failure in 1..=27 {
+        let mut c = Config::new();
+        c.fail = Some(failure);
+        let result = size_bars(&mut c);
+        if result.is_err() {
+            assert_eq!(c.command & 7, 0, "failure {failure}");
+        }
+    }
+    let mut c = Config::new();
+    c.command = 7;
+    assert_eq!(size_bars(&mut c), Err(HostError::Denied));
+    assert!(c.writes.is_empty());
+}
+#[test]
+fn pci_device_rejects_malformed_masks_and_pair_tail() {
+    let mut c = Config::new();
+    c.masks[0] = 0xff00f000;
+    assert_eq!(size_bars(&mut c), Err(HostError::Invalid));
+    let mut c = Config::new();
+    c.bars[5] = 4;
+    assert_eq!(size_bars(&mut c), Err(HostError::Unsupported));
+}
+#[test]
+fn pci_device_full_translation_and_bounds() {
+    let w = Window {
+        kind: ResourceKind::Memory,
+        bus_start: 0x80000000,
+        length: 0x2000,
+        translation: 0x100000000,
+    };
+    let b = SizedBar {
+        bus: 0x80001000,
+        bytes: 4096,
+    };
+    assert_eq!(translate(b, [w].into_iter()), Ok(0x180001000));
+    assert!(translate(SizedBar { bytes: 8192, ..b }, [w].into_iter()).is_err());
+    assert!(translate(b, [w, w].into_iter()).is_err());
+    assert!(bounds(16, 12, 4).is_ok());
+    assert!(bounds(16, 13, 4).is_err());
+    assert!(bounds(16, 16, 1).is_err());
+    assert!(bounds(16, usize::MAX, 8).is_err());
+}
+
+#[path = "../../../kernel/src/acpi_host.rs"]
+mod host_policy;
+#[test]
+fn pci_device_claim_blocks_ecam_bar_and_unknown_extents_on_failure() {
+    use host_policy::{DeviceBar, FunctionClaim, Span};
+    let mut claim = FunctionClaim {
+        config: Span::new(0x100000, 4096).unwrap(),
+        lease: core::num::NonZeroUsize::new(1).unwrap(),
+        bars: [None; 6],
+        quarantine_windows: [None; 16],
+        healthy: true,
+        borrowed_bars: 0,
+    };
+    claim.bars[0] = Some(DeviceBar {
+        physical: Span::new(0x80000000, 4096).unwrap(),
+        lease: None,
+    });
+    claim.quarantine_windows[0] = Some(Span::new(0x80000000, 0x100000).unwrap());
+    assert!(claim.conflicts(Span::new(0x100004, 2).unwrap()));
+    assert!(claim.conflicts(Span::new(0x80000fff, 2).unwrap()));
+    assert!(!claim.conflicts(Span::new(0x80001000, 4).unwrap()));
+    assert_eq!(claim.borrow_bar(0), Ok(4096));
+    assert_eq!(claim.borrow_bar(0), Err(HostError::Denied));
+    assert_eq!(claim.borrow_bar(1), Err(HostError::Invalid));
+    claim.release_bar(0);
+    assert_eq!(claim.borrow_bar(0), Ok(4096));
+    claim.healthy = false;
+    claim.release_bar(0);
+    assert_eq!(claim.borrow_bar(0), Err(HostError::Denied));
+    assert!(claim.conflicts(Span::new(0x80001000, 4).unwrap()));
+    assert!(!claim.conflicts(Span::new(0x90000000, 4).unwrap()));
+}
+#[test]
+fn pci_device_partial_ambiguous_translation_is_denied() {
+    let a = Window {
+        kind: ResourceKind::Memory,
+        bus_start: 0x80000000,
+        length: 0x4000,
+        translation: 0,
+    };
+    let b = Window {
+        bus_start: 0x80001800,
+        length: 0x4000,
+        ..a
+    };
+    assert_eq!(
+        translate(
+            SizedBar {
+                bus: 0x80001000,
+                bytes: 0x1000
+            },
+            [a, b].into_iter()
+        ),
+        Err(HostError::Denied)
+    );
+    assert!(
+        translate(
+            SizedBar {
+                bus: u64::MAX - 15,
+                bytes: 32
+            },
+            [a].into_iter()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn pci_device_read_and_applied_write_faults_restore_or_quarantine() {
+    struct Fault {
+        c: Config,
+        reads: usize,
+        fail_read: usize,
+        fail_after_write: usize,
+        ignore_write: usize,
+    }
+    impl Configuration for Fault {
+        fn read(&mut self, o: usize, s: bool) -> Result<u32> {
+            self.reads += 1;
+            if self.reads == self.fail_read {
+                return Err(HostError::Mapping);
+            }
+            self.c.read(o, s)
+        }
+        fn write(&mut self, o: usize, s: bool, v: u32) -> Result<()> {
+            if self.c.writes.len() + 1 == self.ignore_write {
+                self.c.writes.push((o, v));
+                return Ok(());
+            }
+            self.c.write(o, s, v)?;
+            if self.c.writes.len() == self.fail_after_write {
+                return Err(HostError::Mapping);
+            }
+            Ok(())
+        }
+    }
+    let make = || Fault {
+        c: Config::new(),
+        reads: 0,
+        fail_read: 0,
+        fail_after_write: 0,
+        ignore_write: 0,
+    };
+    let mut success = make();
+    size_bars(&mut success).unwrap();
+    for fail in 1..=success.reads {
+        let mut c = make();
+        c.fail_read = fail;
+        assert!(size_bars(&mut c).is_err());
+        assert_eq!(c.c.bars, [0x80000000, 0, 0, 0, 0, 0]);
+        if !c.c.writes.is_empty() {
+            assert_eq!(c.c.command & 7, 0);
+        }
+    }
+    for fail in 1..=success.c.writes.len() {
+        let mut c = make();
+        c.fail_after_write = fail;
+        assert!(size_bars(&mut c).is_err());
+        assert_eq!(c.c.command & 7, 0);
+        assert_eq!(c.c.bars, [0x80000000, 0, 0, 0, 0, 0]);
+    }
+    // Silent failed disable, restore of the first BAR, and command restoration.
+    for fail in [1, 3, success.c.writes.len()] {
+        let mut c = make();
+        c.ignore_write = fail;
+        assert!(size_bars(&mut c).is_err());
+        assert_eq!(c.c.command & 7, 0);
+    }
+}
+
+#[test]
+fn pci_device_live_a_revoked_when_b_decode_cleanup_is_unverified() {
+    use host_policy::{DeviceBar, FunctionClaim, Span, require_healthy_host};
+    struct Cleanup { command: u32, fault: u8 }
+    impl Configuration for Cleanup {
+        fn read(&mut self, offset:usize, short:bool)->Result<u32> {
+            assert_eq!((offset,short),(4,true));
+            if self.fault==2 {Err(HostError::Mapping)} else {Ok(self.command)}
+        }
+        fn write(&mut self, offset:usize, short:bool, value:u32)->Result<()> {
+            assert_eq!((offset,short),(4,true));
+            match self.fault {
+                1=>Err(HostError::Mapping),
+                3=>Ok(()), // Silently ignored: decode remains enabled.
+                _=>{self.command=value;Ok(())}
+            }
+        }
+    }
+    for fault in 0..=3 {
+        let mut a=FunctionClaim {
+            config:Span::new(0x100000,4096).unwrap(),
+            lease:core::num::NonZeroUsize::new(1).unwrap(),
+            bars:[None;6], quarantine_windows:[None;16],healthy:true,borrowed_bars:0,
+        };
+        a.bars[0]=Some(DeviceBar{physical:Span::new(0x80000000,4096).unwrap(),lease:None});
+        // A already holds its live BAR before B enters failed-claim cleanup.
+        assert_eq!(a.borrow_bar(0),Ok(4096));
+        let mut poisoned=false;
+        require_healthy_host(poisoned);
+        let mut b=Cleanup{command:3,fault};
+        quarantine_decode(&mut b,3,&mut poisoned);
+        let admission=std::panic::catch_unwind(||require_healthy_host(poisoned));
+        assert_eq!(admission.is_err(),fault!=0,"cleanup fault {fault}");
+        // Revocation is Host-wide, not deletion/recycling of A's owner/backing.
+        assert!(a.healthy);
+        assert_eq!(a.borrowed_bars,1);
+        assert!(a.bars[0].is_some());
+    }
+    // Successful cleanup must not clear a prior mapping/publication poison.
+    let mut poisoned=true;
+    quarantine_decode(&mut Cleanup{command:3,fault:0},3,&mut poisoned);
+    assert!(poisoned);
+}
+
+#[test]
+fn pci_device_reset_followed_by_bme_clear_sizing_never_restores_firmware_bme() {
+    let mut c = Config::new();
+    c.command = 6;
+    clear_bus_master(&mut c).unwrap();
+    assert_eq!(c.writes, [(4, 2)]);
+    size_bars(&mut c).unwrap();
+    assert_eq!(c.command, 2);
+    assert!(c.writes.iter().filter(|w| w.0 == 4).all(|w| w.1 & 4 == 0));
+}
+#[test]
+fn pci_device_bme_clear_write_failure_stops_before_sizing() {
+    let mut c = Config::new(); c.command = 6; c.fail = Some(1);
+    assert_eq!(clear_bus_master(&mut c), Err(HostError::Mapping));
+    assert_eq!(c.writes, [(4, 2)]);
+}

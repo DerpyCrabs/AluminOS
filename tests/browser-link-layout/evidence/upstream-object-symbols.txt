@@ -1,0 +1,27 @@
+                                  U _ZSt15get_new_handlerv
+0000000000000000 000000000000000a W _ZdaPv
+0000000000000000 000000000000000a W _ZdaPvRKSt9nothrow_t
+0000000000000000 000000000000000a W _ZdaPvSt11align_val_t
+0000000000000000 000000000000000a W _ZdaPvSt11align_val_tRKSt9nothrow_t
+0000000000000000 000000000000000a W _ZdaPvm
+0000000000000000 000000000000000d W _ZdaPvmSt11align_val_t
+0000000000000000 000000000000000a W _ZdlPv
+0000000000000000 000000000000000a W _ZdlPvRKSt9nothrow_t
+0000000000000000 000000000000000a W _ZdlPvSt11align_val_t
+0000000000000000 000000000000000a W _ZdlPvSt11align_val_tRKSt9nothrow_t
+0000000000000000 000000000000000a W _ZdlPvm
+0000000000000000 000000000000000d W _ZdlPvmSt11align_val_t
+0000000000000050 000000000000000a W _Znam
+0000000000000000 0000000000000077 W _ZnamRKSt9nothrow_t
+00000000000000e0 000000000000000a W _ZnamSt11align_val_t
+0000000000000000 0000000000000083 W _ZnamSt11align_val_tRKSt9nothrow_t
+0000000000000000 000000000000004e W _Znwm
+0000000000000000 0000000000000077 W _ZnwmRKSt9nothrow_t
+0000000000000060 0000000000000071 W _ZnwmSt11align_val_t
+0000000000000000 0000000000000083 W _ZnwmSt11align_val_tRKSt9nothrow_t
+                                  U __start___lcxx_override
+                                  U __stop___lcxx_override
+                                  U abort_message
+                                  U aligned_alloc
+                                  U free
+                                  U malloc

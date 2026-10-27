@@ -3,7 +3,7 @@
 //! System-owned retained geometry; direct calls, no display or window policy.
 extern crate alloc;
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -12,6 +12,7 @@ pub enum Error {
     InvalidNode,
     IdExhausted,
     InvalidFrame,
+    InvalidPremultipliedPixel,
     NoSpace,
 }
 
@@ -51,10 +52,12 @@ impl Color {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Content {
     Group,
+    /// Exact-size pixels; position and clips apply without scaling.
+    Image(Image),
     Solid {
         width: u32,
         height: u32,
@@ -64,7 +67,7 @@ pub enum Content {
 
 /// Position is relative to the parent. Clip is local to this node and clips
 /// both its content and descendants. Content bounds do not clip children.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     pub position: Point,
     pub clip: Option<Rect>,
@@ -142,6 +145,21 @@ impl Scene {
         Ok(())
     }
 
+    /// Raise an entire subtree above its siblings without changing identity.
+    pub fn raise(&mut self, id: NodeId) -> Result<()> {
+        let parent = self.nodes.get(&id).ok_or(Error::InvalidNode)?.parent;
+        let siblings = match parent {
+            Some(parent) => &mut self.nodes.get_mut(&parent).expect("live parent").children,
+            None => &mut self.roots,
+        };
+        let index = siblings
+            .iter()
+            .position(|&n| n == id)
+            .expect("live sibling");
+        siblings[index..].rotate_left(1);
+        Ok(())
+    }
+
     pub fn roots(&self) -> &[NodeId] {
         &self.roots
     }
@@ -177,6 +195,7 @@ pub enum PixelFormat {
 /// Reusable owned CPU storage. Stride is bytes per row, including padding.
 /// RGBA byte order is independent of host endianness. Construction checks all
 /// size arithmetic and reports storage reservation failure. Zero sizes are legal.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     width: u32,
     height: u32,
@@ -207,6 +226,27 @@ impl Frame {
             bytes,
         })
     }
+    /// Consume this frame into immutable retained storage without copying pixels.
+    /// Every visible RGB channel must be <= alpha (including zero RGB at zero
+    /// alpha). Invalid pixels are rejected, never normalized. Padding is opaque
+    /// and is not validated or rendered. Allocation of the Arc header follows
+    /// the allocator's normal allocation-failure policy.
+    pub fn freeze(self) -> Result<Image> {
+        let row_bytes = self.width as usize * 4;
+        if row_bytes != 0 {
+            for row in self.bytes.chunks_exact(self.stride) {
+                if row[..row_bytes]
+                    .chunks_exact(4)
+                    .any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3])
+                {
+                    return Err(Error::InvalidPremultipliedPixel);
+                }
+            }
+        }
+        Ok(Image {
+            frame: Arc::new(self),
+        })
+    }
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -225,6 +265,33 @@ impl Frame {
     /// Backends must preserve premultiplied channel invariants in visible pixels.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
+    }
+}
+
+/// Immutable owned premultiplied RGBA8 pixels, created only by `Frame::freeze`.
+/// Clones share storage. Only shared byte slices escape; no mutable access or
+/// conversion back to Frame is exposed, even when there is only one owner.
+/// Storage is released after the last Image (including retained nodes) is dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    frame: Arc<Frame>,
+}
+
+impl Image {
+    pub fn width(&self) -> u32 {
+        self.frame.width()
+    }
+    pub fn height(&self) -> u32 {
+        self.frame.height()
+    }
+    pub fn stride(&self) -> usize {
+        self.frame.stride()
+    }
+    pub fn format(&self) -> PixelFormat {
+        self.frame.format()
+    }
+    pub fn bytes(&self) -> &[u8] {
+        self.frame.bytes()
     }
 }
 
@@ -274,7 +341,7 @@ impl Renderer for CpuRenderer {
         }
         while let Some((id, parent_x, parent_y, inherited_clip)) = pending.pop() {
             let entry = &scene.nodes[&id];
-            let node = entry.node;
+            let node = &entry.node;
             let x = parent_x.saturating_add(i64::from(node.position.x));
             let y = parent_y.saturating_add(i64::from(node.position.y));
             let clip = match node.clip {
@@ -293,9 +360,9 @@ impl Renderer for CpuRenderer {
                 width,
                 height,
                 color,
-            } = node.content
+            } = &node.content
             {
-                let area = clip.intersect(Bounds::rect(x, y, width, height));
+                let area = clip.intersect(Bounds::rect(x, y, *width, *height));
                 let alpha = u32::from(color.a);
                 let channels = [color.r, color.g, color.b, color.a];
                 for py in area.top..area.bottom {
@@ -314,9 +381,79 @@ impl Renderer for CpuRenderer {
                     }
                 }
             }
+            if let Content::Image(image) = &node.content {
+                let area = clip.intersect(Bounds::rect(x, y, image.width(), image.height()));
+                for py in area.top..area.bottom {
+                    for px in area.left..area.right {
+                        let source_offset =
+                            (py - y) as usize * image.stride() + (px - x) as usize * 4;
+                        let destination_offset = py as usize * frame.stride + px as usize * 4;
+                        let source = &image.bytes()[source_offset..source_offset + 4];
+                        let alpha = u32::from(source[3]);
+                        for (channel, source) in source.iter().enumerate() {
+                            let destination = u32::from(frame.bytes[destination_offset + channel]);
+                            frame.bytes[destination_offset + channel] = (u32::from(*source)
+                                + (destination * (255 - alpha) + 127) / 255)
+                                as u8;
+                        }
+                    }
+                }
+            }
             for child in entry.children.iter().rev() {
                 pending.push((*child, x, y, clip));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_and_removing_nodes_release_retained_pixels() {
+        let image = Frame::new(1, 1, 4).unwrap().freeze().unwrap();
+        let allocation = image.bytes().as_ptr();
+        let old = Arc::downgrade(&image.frame);
+        let mut scene = Scene::new();
+        let parent = scene.insert(None, Node::group()).unwrap();
+        let node = Node {
+            content: Content::Image(image),
+            ..Node::group()
+        };
+        let clone = node.clone();
+        let first = scene.insert(Some(parent), node).unwrap();
+        scene.insert(Some(parent), clone).unwrap();
+        assert_eq!(old.strong_count(), 2);
+        assert_eq!(old.upgrade().unwrap().bytes().as_ptr(), allocation);
+        let replacement = Frame::new(1, 1, 4).unwrap().freeze().unwrap();
+        let new = Arc::downgrade(&replacement.frame);
+        scene
+            .update(
+                first,
+                Node {
+                    content: Content::Image(replacement),
+                    ..Node::group()
+                },
+            )
+            .unwrap();
+        assert_eq!(old.strong_count(), 1);
+        scene.remove(parent).unwrap();
+        assert!(old.upgrade().is_none());
+        assert!(new.upgrade().is_none());
+
+        let image = Frame::new(1, 1, 4).unwrap().freeze().unwrap();
+        let replaced = Arc::downgrade(&image.frame);
+        let id = scene
+            .insert(
+                None,
+                Node {
+                    content: Content::Image(image),
+                    ..Node::group()
+                },
+            )
+            .unwrap();
+        scene.update(id, Node::group()).unwrap();
+        assert!(replaced.upgrade().is_none());
     }
 }

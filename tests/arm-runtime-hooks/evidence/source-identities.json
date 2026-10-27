@@ -1,0 +1,18 @@
+{
+  "arch/aarch64/interrupt.rs": {
+    "current": "5417bc63b0102337728beb33edef761935268dd4febfa608f18064677c6b6ef0",
+    "guest": "5417bc63b0102337728beb33edef761935268dd4febfa608f18064677c6b6ef0"
+  },
+  "arch/aarch64/memory.rs": {
+    "current": "125c29161235a9a0b553e737c7fe33ae7bc4aacee4f5b26d63e81be7698591ee",
+    "guest": "125c29161235a9a0b553e737c7fe33ae7bc4aacee4f5b26d63e81be7698591ee"
+  },
+  "kernel/src/main.rs": {
+    "current": "dd140db2411eb78a2611acb0f94a400f1279e3ce4f4e8d4d3f4d20b60ef44982",
+    "guest": "dd140db2411eb78a2611acb0f94a400f1279e3ce4f4e8d4d3f4d20b60ef44982"
+  },
+  "kernel/src/desktop.rs": {
+    "current": "1f31f0b2577aa1d3ad800360dde844db208a0c85d969806f01604b7ac61d81e9",
+    "guest": "1f31f0b2577aa1d3ad800360dde844db208a0c85d969806f01604b7ac61d81e9"
+  }
+}

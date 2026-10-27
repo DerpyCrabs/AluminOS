@@ -1,0 +1,27 @@
+{
+  "removed_by_fine_sections": [
+    "aluminos_libc_v1_ClockGetres",
+    "aluminos_libc_v1_Faccessat",
+    "aluminos_libc_v1_Fallocate",
+    "aluminos_libc_v1_Fchdir",
+    "aluminos_libc_v1_Fchmodat",
+    "aluminos_libc_v1_Flock",
+    "aluminos_libc_v1_Fstatvfs",
+    "aluminos_libc_v1_GetPpid",
+    "aluminos_libc_v1_GetTid",
+    "aluminos_libc_v1_Linkat",
+    "aluminos_libc_v1_Mkdirat",
+    "aluminos_libc_v1_Pwrite",
+    "aluminos_libc_v1_Readlinkat",
+    "aluminos_libc_v1_Readv",
+    "aluminos_libc_v1_Renameat",
+    "aluminos_libc_v1_Statvfs",
+    "aluminos_libc_v1_Symlinkat",
+    "aluminos_libc_v1_TcbSet",
+    "aluminos_libc_v1_Truncate",
+    "aluminos_libc_v1_Writev"
+  ],
+  "added_by_fine_sections": [],
+  "removed_by_native_memory": [],
+  "added_by_native_memory": []
+}

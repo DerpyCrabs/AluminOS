@@ -1,5 +1,8 @@
 //! Single bootstrap-CPU xAPIC + IOAPIC. See INTERRUPTS.md for installation contract.
 use aluminos_platform::{Error, MsiMessage, Polarity, Trigger};
+pub fn foreground_context_matches(installed_cpu: usize, current_cpu: usize, irq_depth: usize) -> bool {
+    installed_cpu < 255 && installed_cpu == current_cpu && irq_depth == 0
+}
 pub fn msi_message(destination: u8, vector: u8) -> Result<MsiMessage, Error> {
     if !(32..=254).contains(&vector) {
         return Err(Error::InvalidInterrupt);
@@ -36,6 +39,18 @@ mod hardware {
     const TIMER: u32 = 240;
     const SPURIOUS: u32 = 255;
     static CLAIMED: AtomicBool = AtomicBool::new(false);
+    static FOREGROUND_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+    #[unsafe(no_mangle)]
+    static ALUMINOS_IRQ_DEPTH: AtomicUsize = AtomicUsize::new(0);
+    /// Published only by successful controller installation. Fatal exceptions
+    /// never resume into callers; ordinary IRQ entry tracks its actual extent.
+    pub fn is_foreground_context() -> bool {
+        foreground_context_matches(
+            FOREGROUND_CPU.load(Ordering::Acquire),
+            (core::arch::x86_64::__cpuid(1).ebx >> 24) as usize,
+            ALUMINOS_IRQ_DEPTH.load(Ordering::Acquire),
+        )
+    }
     #[unsafe(no_mangle)]
     static IRQ_LAPIC: AtomicUsize = AtomicUsize::new(0);
     #[unsafe(no_mangle)]
@@ -104,6 +119,7 @@ aluminos_irq_\n:
     .set n,n+1
 .endr
 aluminos_irq_common:
+    lock inc qword ptr [rip+ALUMINOS_IRQ_DEPTH]
     push rax
     push rcx
     push rdx
@@ -128,6 +144,7 @@ aluminos_irq_common:
     pop rcx
     pop rax
     add rsp,8
+    lock dec qword ptr [rip+ALUMINOS_IRQ_DEPTH]
     iretq
 .section .rodata
 .balign 8
@@ -246,6 +263,7 @@ aluminos_irq_stubs:
                 asm!("lidt [{}]",in(reg) &idtr,options(nostack,preserves_flags));
                 s.lapic.write32(0xf0, 0x100 | SPURIOUS);
             }
+            FOREGROUND_CPU.store(s.apic as usize, Ordering::Release);
             Ok(s)
         }
         unsafe fn io_read(&self, reg: u32) -> u32 {
@@ -425,6 +443,6 @@ aluminos_irq_stubs:
     pub type TableMemory<O> = aluminos_platform::TableMemory<O, Barrier>;
 }
 #[cfg(target_arch = "x86_64")]
-pub use hardware::{Barrier, Controller, MmioRegion, TableMemory, disable_local, enable_local};
+pub use hardware::{Barrier, Controller, MmioRegion, TableMemory, disable_local, enable_local, is_foreground_context};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use hardware::{read_msr, write_msr};

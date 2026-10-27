@@ -15,7 +15,7 @@ Runtime wiring remains gated on component unwind/recovery acceptance.
   scene, enforce ownership and revoke app resources. Apps do not own graph
   pointers. Do not expose unrestricted `&mut Scene` as an app permission boundary.
 - `Node` contains parent-relative integer position, optional local clip and
-  `Content::{Group, Solid}`. Every node may have children. `update` replaces only
+  `Content::{Group, Solid, Image}`. Node and Content are Clone, not Copy. Every node may have children. `update` replaces only
   node data, preserving parent and sibling order. No reparenting or cycles.
 - `roots`, `children`, `get` expose read-only traversal for external renderers.
   Scene is neither cloneable nor serializable. Borrowing serializes mutations.
@@ -46,9 +46,22 @@ input replaces the destination. Output storage/geometry are reused unchanged.
 The eventual scanout adapter must handle device format and compositing against an
 opaque background; this Frame is not an MMIO framebuffer.
 
-Groups and rectangles suffice for a background and overlapping window panels.
-Owned images and text are deferred until their first consumer, through the
-non-exhaustive Content enum. Focus, hit testing, window policy, layout, fonts,
+`Frame::freeze(self) -> Result<Image>` consumes owned pixels without copying their
+allocation. Every visible RGB channel must be <= alpha, or freezing returns
+`Error::InvalidPremultipliedPixel` (and drops the consumed frame). Padding is
+preserved but neither validated nor painted. Zero extents are valid. `Image`
+privately shares ownership through Arc and exposes only `width`, `height`,
+`stride`, `format`, and immutable `bytes`. No mutable storage can escape after
+freezing. Image/Node clones share pixels; the final clone's drop releases them.
+
+To submit an owned browser frame or rasterized text surface, fill a Frame with
+premultiplied RGBA, freeze it, and insert/update `Node { content:
+Content::Image(image), ..Node::group() }`. Image content paints at exact native
+size with the same translation, clips and order as solids. It uses the source's
+stride and blends its already-premultiplied channels directly, without applying
+alpha twice. No scaling or color conversion is performed. Producers must convert
+other formats before freezing and supply a new owned Frame for replacements.
+See [ADR0042](../../adr/0042-retained-immutable-images.md). Focus, hit testing, window policy, layout, fonts,
 shaping, IME, damage tracking, GPU resources and presentation are not implemented.
 The renderer trait permits independent backends today; a GPU-native presentation
 path may later need an additional target/submission interface rather than forcing
@@ -73,3 +86,16 @@ ssh spark-2 'cd /tmp/aluminos-scene-UNIQUE && ~/.cargo/bin/cargo +nightly test -
 No local builds, Spark1 execution, QEMU, screenshots, guest-display evidence or
 performance claims. Parent workspace, allocator/policy and display integration
 are separate work.
+
+## Immutable image verification (2026-10-26)
+
+In isolated Spark3 tree `/home/crab/Projects/AluminOS-runs/bitmap.Bz65z6O5`, an
+x86 `no_std` library API probe first failed for missing `freeze` and `Image`, then
+passed after implementation. `cargo +nightly-2026-10-26 build -p aluminos-scene
+-p aluminos-desktop --lib --target x86_64-unknown-none -j 8` passed.
+
+New exact-pixel and ownership tests are present but **not executed**: this task
+permits only x86 library targets and disallows ARM, QEMU and local tests. Spark3
+is ARM-hosted. The older evidence above applies only to the original scene tests;
+it is not a passing result for the new tests. No guest/browser acceptance is
+claimed. Source review is required before parent guest integration.

@@ -1,0 +1,26 @@
+spark-a862
+rustc 1.101.0-nightly (76456a688 2026-10-25)
+binary: rustc
+commit-hash: 76456a688bc0ed897fa23a677d4ddb5b3fdb575a
+commit-date: 2026-10-25
+host: aarch64-unknown-linux-gnu
+release: 1.101.0-nightly
+LLVM version: 23.1.4
+cb39f798de02aedadec5ba8b7d3889a32f93b384defaf40709ae4cd4279d6a2f  kernel/src/browser_owner.rs
+f4b83ee492f47bc5344f10a274c3680408b9f692aa11e4236464a3ebedf50450  kernel/src/browser_services.rs
+51f4e3ec9361129a202804425698505bad833894272c44c7c2ec241c2efa3fac  personality/browser-services/src/lib.rs
+b3ad3a0e231c5b7d72a673fd6ab647616deb4727e2ce06e44d5a04233199b0e5  personality/browser-services/Cargo.toml
+77a0b4c2cba322614aea89d69daaa2720397b4a4e84a5e8da72b392fe32725a3  personality/libc/browser/include/aluminos/browser-v1.h
+33eaf8836f5984f047c1dad977c7b96527acba3fe3644c0bd1953c7e2a32a554  personality/libc/browser/Requests/RequestClient.cpp
+e83ba8900ebbca90d7d97634785839858f66473fd9a68b8544287c7d062d0d35  personality/browser-runtime/src/lib.rs
+efb1704ca52cc096bb643b59735563d75998e92ba332f2698a49d8c0635db6a7  personality/browser-runtime/src/queue.rs
+597f79c67d919945dfa9059e074b05e2e83ed2b7d381e5d3b8d69626719aa00c  services/http/src/client.rs
+a338d1a56d1fe9dd483b310efdab108b464b60f573fcf0be1ee2ec3109552fbd  services/network/src/lib.rs
+a570ff9109cec50db21f0bfce589e56df61914ba0c41b4b65d4d9bc13b3a5819  kernel/src/net_device.rs
+d17d6220bf20a1be231836def91cf8ea594860b25374141375dad0b6a16041d6  kernel/scheduler/src/lib.rs
+ddb62c50d5838d6140dc0e8a48188e42ce2567c4099f2ea95278dcacdebdfd38  ui/scene/src/lib.rs
+d65de2635677fd600a00492ec29a6489e2aebfe697a56bd3db12e352637bd16b  ui/desktop/src/lib.rs
+b4737f76fd9b9eb91d6bb530e1b1eb71619379b6c57467dcafbea81c509d10ac  tests/browser-services/src/lib.rs
+a91be556183ad527f8690dde3268a56e425c85f94a2ef6709067b129b48fb94d  tests/browser-services/verify-spark.py
+0d0ca1d109e61b20783898c05751f141da409a91cf14255ff15d46db03cee775  tests/browser-services/compile-spark.py
+db564f556026da188440b9c1add2b42874cd6be8e0ac8854ae0b43d261188d5c  tests/browser-services/Cargo.lock

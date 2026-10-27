@@ -1,0 +1,6 @@
+{
+  "url": "https://downloads.sourceforge.net/project/libpng-apng/libpng16/1.6.50/libpng-1.6.50-apng.patch.gz",
+  "vcpkg_port_tree": "54b6eefbef1cb0f477c6eb54e2236badd140feea",
+  "sha512": "f9b3b5ef42a7d3e61b435af69e04174c9ea6319d8fc8b5fd3443a3a9f0a0e9803bc2b0fe6658a91d0a76b06dfd846d29b63edffebeedd1cb26f4d2cf0c87f8b1",
+  "patch_sha256": "cb8dfa58cc89dfd08f95bca02a4fc4ca8f23c3790e036f5e60f3e60f000b42d5"
+}

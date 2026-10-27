@@ -11,6 +11,8 @@ pub enum Error {
     Mapping(&'static str),
     #[cfg(not(test))]
     MappingState(super::transition::Error),
+    #[cfg(not(test))]
+    MappingTables(&'static str, aluminos_memory::tables::TableError, aluminos_memory::tables::InspectionReport),
     Controller(aluminos_platform::Error),
     Timer(aluminos_platform::Error),
     Binding(aluminos_platform::Error),
@@ -297,6 +299,7 @@ mod hardware {
                     .map_err(|error| match error {
                         super::super::memory::Error::Input(message) => Error::Mapping(message),
                         super::super::memory::Error::State(cause) => Error::MappingState(cause),
+                        super::super::memory::Error::Tables(stage, cause, report) => Error::MappingTables(stage, cause, report),
                     })?;
             }
             offset += length;

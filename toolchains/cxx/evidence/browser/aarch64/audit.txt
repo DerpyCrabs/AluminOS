@@ -1,0 +1,5 @@
+aarch64 js: strict link exit 1; 108 personality imports, 0 other unresolved
+aarch64 engine: strict link exit 1; 108 personality imports, 0 other unresolved
+aarch64 skia: strict link exit 1; 107 personality imports, 0 other unresolved
+aarch64 sdl: strict link exit 1; 107 personality imports, 0 other unresolved
+aarch64: 19 Ladybird archives, 26 dependency archives, 8 syntax + 3 WebIDL objects; target-only command/header checks passed

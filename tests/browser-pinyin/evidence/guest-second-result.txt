@@ -1,0 +1,9 @@
+case=Browser
+expected=Pass
+exit=None
+timeout=true
+lifecycle=Lifecycle { shutdowns: [], rejected_event: false }
+display=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }
+input=InputEvidence { baseline_checked: true, commands_acknowledged: 54, final_checked: false }
+text=TextEvidence { input: InputEvidence { baseline_checked: true, commands_acknowledged: 54, final_checked: false }, preedit_checked: true, pinyin_checked: true }
+result=Err("browser requires HTTPS startup, 66 ordered ACKs, resize/IME scanouts and clean acknowledged quit: TextEvidence { input: InputEvidence { baseline_checked: true, commands_acknowledged: 54, final_checked: false }, preedit_checked: true, pinyin_checked: true } DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false } Lifecycle { shutdowns: [], rejected_event: false }")

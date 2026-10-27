@@ -1,0 +1,1 @@
+Replace real service is_current result with constant 1. External owner focus must invalidate the cached session.

@@ -1,0 +1,29 @@
+ffffffff800018a0 t <aluminos_virtio::pci::Region>::read::<aluminos_kernel::virtio_device::native::Backend>
+ffffffff80001960 t <aluminos_virtio::pci::Region>::write::<aluminos_kernel::virtio_device::native::Backend>
+ffffffff800093b0 t <aluminos_virtio::net::Driver<aluminos_kernel::virtio_device::native::Backend>>::fail
+ffffffff80009490 t <aluminos_virtio::net::Driver<aluminos_kernel::virtio_device::native::Backend>>::healthy
+ffffffff8000aa40 t <aluminos_virtio::pci::Modern<aluminos_kernel::virtio_device::native::Backend>>::initialize
+ffffffff8000ad80 t <aluminos_virtio::pci::Modern<aluminos_kernel::virtio_device::native::Backend>>::queue_size
+ffffffff8000af30 t <aluminos_virtio::pci::Modern<aluminos_kernel::virtio_device::native::Backend>>::input_config
+ffffffff8000b350 t <aluminos_virtio::pci::Modern<aluminos_kernel::virtio_device::native::Backend>>::configure_queue
+ffffffff8000b5e0 t <aluminos_virtio::pci::Modern<aluminos_kernel::virtio_device::native::Backend>>::discover_device
+ffffffff8000c050 t <aluminos_virtio::pci::Modern<aluminos_kernel::virtio_device::native::Backend>>::finish
+ffffffff8000c130 t <aluminos_virtio::pci::Modern<aluminos_kernel::virtio_device::native::Backend>>::status
+ffffffff8000c1b0 t <aluminos_virtio::input::Driver<aluminos_kernel::virtio_device::native::Backend>>::event
+ffffffff80011630 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::virtio_device::native::Memory, 64>>::read_buffer
+ffffffff80011730 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::virtio_device::native::Memory, 64>>::write_buffer
+ffffffff800117e0 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::virtio_device::native::Memory, 64>>::new
+ffffffff80011a90 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::virtio_device::native::Memory, 64>>::submit
+ffffffff80011c70 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::virtio_device::native::Memory, 64>>::pop_used
+ffffffff80017050 t aluminos_kernel::input_handoff::claim_network
+ffffffff800177a0 t aluminos_kernel::net_device::native::initialize
+ffffffff80018d80 t aluminos_kernel::input_device::native::initialize
+ffffffff80019f10 t aluminos_kernel::virtio_device::native::prepare
+ffffffff8001fa60 t <aluminos_kernel::net_device::native::NativeNet as aluminos_net::NetworkDevice>::mac_address
+ffffffff8001fa80 t <aluminos_kernel::net_device::native::NativeNet as aluminos_net::NetworkDevice>::poll
+ffffffff8001feb0 t <aluminos_kernel::net_device::native::NativeNet as aluminos_net::NetworkDevice>::transmit
+ffffffff80020270 t <aluminos_kernel::input_device::native::NativeInput as aluminos_input::InputSource>::poll
+ffffffff80020790 t <aluminos_kernel::input_device::native::NativeInput as aluminos_input::InputSource>::set_led
+ffffffff80020d30 t <aluminos_kernel::virtio_device::native::Backend as aluminos_virtio::Transport>::enable_dma
+ffffffff80021020 t <aluminos_kernel::virtio_device::native::Backend as aluminos_virtio::Transport>::config_read
+ffffffff800211c0 t <aluminos_kernel::virtio_device::native::Backend as aluminos_virtio::Transport>::allocate

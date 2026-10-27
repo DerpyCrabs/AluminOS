@@ -1,0 +1,21 @@
+
+/home/crab/Projects/AluminOS-cxx-entry/logs/runtime/x86_64/tls-layout-fixture.elf:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000201230 <aluminos_tls_layout_anchor>:
+  201230: 55                           	pushq	%rbp
+  201231: 48 89 e5                     	movq	%rsp, %rbp
+  201234: 64 48 8b 04 25 00 00 00 00   	movq	%fs:0x0, %rax
+  20123d: 48 8d 80 c0 ff ff ff         	leaq	-0x40(%rax), %rax
+  201244: 5d                           	popq	%rbp
+  201245: c3                           	retq
+  201246: 66 2e 0f 1f 84 00 00 00 00 00	nopw	%cs:(%rax,%rax)
+
+0000000000201250 <aluminos_tls_layout_zero>:
+  201250: 55                           	pushq	%rbp
+  201251: 48 89 e5                     	movq	%rsp, %rbp
+  201254: 64 48 8b 04 25 00 00 00 00   	movq	%fs:0x0, %rax
+  20125d: 48 8d 80 c3 ff ff ff         	leaq	-0x3d(%rax), %rax
+  201264: 5d                           	popq	%rbp
+  201265: c3                           	retq

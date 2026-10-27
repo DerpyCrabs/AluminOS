@@ -1,0 +1,8 @@
+[package]
+name = "browser-interaction-tests"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+aluminos-browser-interaction = { path = "../../personality/browser-interaction" }
+aluminos-interaction = { path = "../../services/interaction" }

@@ -41,13 +41,40 @@ def check(path):
     shoff = struct.unpack_from('<Q', data, 40)[0]
     shsize, shcount = struct.unpack_from('<HH', data, 58)
     assert shsize == 64
+    shstrndx = struct.unpack_from('<H', data, 62)[0]
+    assert shstrndx < shcount
+    strings_header = shoff + shstrndx * shsize
+    strings_offset, strings_size = struct.unpack_from('<QQ', data, strings_header + 24)
+    strings = data[strings_offset:strings_offset + strings_size]
+    lifecycle_types = {'.preinit_array': 16, '.init_array': 14, '.fini_array': 15}
+    seen_lifecycle = set()
     for index in range(shcount):
-        _, _, flags, va, _, size, _, _, _, _ = struct.unpack_from('<IIQQQQIIQQ', data, shoff + index * shsize)
+        name_offset, kind, flags, va, offset, size, _, _, alignment, entry_size = struct.unpack_from('<IIQQQQIIQQ', data, shoff + index * shsize)
+        name = strings[name_offset:strings.index(b'\0', name_offset)].decode()
+        immutable_lifecycle = False
+        if name in lifecycle_types:
+            assert name not in seen_lifecycle, 'duplicate lifecycle section'
+            seen_lifecycle.add(name)
+            start = symbols[f'__{name[1:]}_start']
+            end = symbols[f'__{name[1:]}_end']
+            # LLD emits empty, symbol-only output sections as PROGBITS.
+            assert kind == lifecycle_types[name] or (size == 0 and kind == 1), 'incorrect lifecycle section type'
+            assert flags in (2, 3), 'unexpected lifecycle section flags'
+            assert va == start and va + size == end, 'lifecycle bounds mismatch'
+            assert va % 8 == size % 8 == 0 and (size == 0 or alignment >= 8), 'unaligned lifecycle array'
+            assert entry_size in (0, 8), 'incorrect lifecycle entry size'
+            assert spans[2][0] <= start <= end <= spans[2][1], 'lifecycle outside immutable range'
+            assert offset + size <= len(data), 'truncated lifecycle array'
+            immutable_lifecycle = True
         if flags & 2 and size:
             matching = [pflags for start, end, pflags in loads if start <= va and va + size <= end]
             assert len(matching) == 1, 'unclassified allocated section'
-            assert not flags & 1 or matching[0] & 2, 'writable section in read-only segment'
+            assert not flags & 1 or matching[0] & 2 or (immutable_lifecycle and matching[0] == 4), 'writable section in read-only segment'
             assert not flags & 4 or matching[0] & 1, 'executable section in NX segment'
+    for name in lifecycle_types:
+        start = symbols.get(f'__{name[1:]}_start')
+        end = symbols.get(f'__{name[1:]}_end')
+        assert start == end or name in seen_lifecycle, 'missing lifecycle section'
     print(f'{path}: page-aligned image sections and full LOAD coverage verified')
 
 

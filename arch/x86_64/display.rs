@@ -8,7 +8,8 @@ pub(super) struct Resource { display: ValidatedBootDisplay }
 impl Resource {
     pub(super) fn prepare(display: ValidatedBootDisplay) -> Self { Self { display } }
 }
-/// Noncloneable one-shot borrow; metadata cannot be used to construct a writer.
+/// Noncloneable exclusive borrow; metadata cannot be used to construct a writer.
+/// Active lends this externally once, or internally for one scoped presentation.
 pub struct BootDisplay<'a> {
     _owner: &'a mut Active,
     resource: Resource,
@@ -16,7 +17,7 @@ pub struct BootDisplay<'a> {
 impl<'a> BootDisplay<'a> {
     /// # Safety
     /// This resource belongs to the actually inspected active owner, has proven
-    /// PAT5/effective WC coverage, and is exclusively claimed once. Controls and
+    /// PAT5/effective WC coverage, and is exclusively borrowed. Controls and
     /// mappings remain stable for the entire borrowed lifetime.
     pub(super) unsafe fn new(owner: &'a mut Active, resource: Resource) -> Self {
         Self { _owner: owner, resource }

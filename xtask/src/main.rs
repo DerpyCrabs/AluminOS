@@ -118,6 +118,12 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     if let Some(feature) = case.feature() {
         cmd.args(["--features", feature]);
     }
+    if case == ImageCase::Cxx {
+        cmd.env("ALUMINOS_CXX_INPUTS", invocation.join("cxx-inputs"));
+    }
+    if case == ImageCase::Browser {
+        cmd.env("ALUMINOS_BROWSER_INPUTS", invocation.join("browser-inputs"));
+    }
     // kernel/build.rs owns architecture linker scripts and linker settings.
     fs::write(
         output.join("build-command.txt"),
@@ -141,12 +147,43 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
             .arg(root.join("scripts/test-kernel-layout.py"))
             .arg(&kernel),
     )?;
+    if case == ImageCase::Cxx {
+        let retained = invocation.join("cxx-kernel.elf");
+        fs::copy(&kernel, &retained)?;
+        let mut permissions = fs::metadata(&retained)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&retained, permissions)?;
+    }
+    if case == ImageCase::Browser {
+        let retained = invocation.join("browser-kernel.elf");
+        fs::copy(&kernel, &retained)?;
+        let mut permissions = fs::metadata(&retained)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&retained, permissions)?;
+        let hashes = Command::new("sha256sum").arg(&retained).output()?;
+        if !hashes.status.success() { return Err("browser kernel hashing failed".into()); }
+        fs::write(invocation.join("browser-kernel.sha256"), hashes.stdout)?;
+        copy_browser_resources(invocation, &fat)?;
+    }
     fs::copy(&kernel, fat.join("kernel"))?;
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
-    fs::write(fat.join("limine.conf"), limine_config(case))?;
+    fs::write(fat.join("limine.conf"), limine_config(arch, case))?;
+    fs::write(fat.join("launch-contract"), if case.uses_network() { xtask::launch::network_contract() } else { xtask::launch::contract(arch) })?;
+    if case.uses_network() {
+        let fixture = output.join("https");
+        xtask::network::prepare(&fixture)?;
+        xtask::network::write_modules(&fixture, &fat)?;
+        for (name, _) in xtask::network::MODULES {
+            let path = fat.join(name);
+            let mut permissions = fs::metadata(&path)?.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(path, permissions)?;
+        }
+    }
     // These paths belong to this invocation only; never modify a boot image.
     for path in [
         fat.join("kernel"),
+        fat.join("launch-contract"),
         fat.join("limine.conf"),
         fat.join("EFI/BOOT").join(efi.file_name().unwrap()),
     ] {
@@ -157,10 +194,59 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     eprintln!("FAT directory: {}", fat.display());
     Ok(fat)
 }
-fn limine_config(case: ImageCase) -> String {
+// This hash belongs to the reviewed frozen browser closure, never a caller path.
+fn browser_resource_hash() -> Result<String> {
+    let lock: serde_json::Value = serde_json::from_str(include_str!("../../toolchains/cxx/browser-inputs.lock.json"))?;
+    Ok(lock["resources"]["sha256"].as_str().ok_or("missing browser resource pin")?.to_owned())
+}
+fn copy_browser_resources(invocation: &Path, fat: &Path) -> Result<()> {
+    let source = invocation.join("browser-inputs/resources.tar");
+    let metadata = fs::symlink_metadata(&source)?;
+    if !metadata.file_type().is_file() || !metadata.permissions().readonly() {
+        return Err("browser resources must be a frozen read-only regular file".into());
+    }
+    let hash = browser_resource_hash()?;
+    verify(&source, &hash)?;
+    let destination = fat.join("browser-resources.tar");
+    fs::copy(&source, &destination)?;
+    verify(&destination, &hash)?;
+    let mut permissions = fs::metadata(&destination)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&destination, permissions)?;
+    Ok(())
+}
+fn verify_closed_fat(fat: &Path, expected: &[PathBuf]) -> Result<()> {
+    fn walk(directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() { walk(&entry.path(), files)?; }
+            else if kind.is_file() { files.push(entry.path()); }
+            else { return Err("non-regular FAT input".into()); }
+        }
+        Ok(())
+    }
+    let mut actual = Vec::new();
+    walk(fat, &mut actual)?;
+    let mut expected = expected.to_vec();
+    actual.sort(); expected.sort();
+    if actual != expected { return Err("unexpected FAT file set".into()); }
+    Ok(())
+}
+fn limine_config(arch: Arch, case: ImageCase) -> String {
     let mut config =
-        "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n".to_owned();
-    if case == ImageCase::Display {
+        "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v1\n".to_owned();
+    if arch == Arch::X86_64 { config=config.replace("aluminos-launch-v1", "aluminos-launch-v2"); }
+    if case.uses_network() {
+        config = config.replace("aluminos-launch-v2", "aluminos-launch-v3");
+        for (name, marker) in xtask::network::MODULES {
+            config.push_str(&format!("    module_path: boot():/{name}\n    module_string: {marker}\n"));
+        }
+    }
+    if case == ImageCase::Browser {
+        config.push_str("    module_path: boot():/browser-resources.tar\n    module_string: aluminos-browser-resources-v1\n");
+    }
+    if case.uses_display() {
         config.push_str("    resolution: 1024x768x32\n");
     }
     config
@@ -233,21 +319,7 @@ fn boot(
         fat.parent().unwrap().join("build-command.txt"),
         logs.join("build-command.txt"),
     )?;
-    let mut image_files = vec![fat.join("kernel"), fat.join("limine.conf")];
-    for file in fs::read_dir(fat.join("EFI/BOOT"))? {
-        image_files.push(file?.path());
-    }
-    let mut hash_command = Command::new("sha256sum");
-    hash_command.current_dir(fat);
-    for path in &image_files {
-        hash_command.arg(path.strip_prefix(fat)?);
-    }
-    let hashes = hash_command.output()?;
-    if !hashes.status.success() {
-        return Err("image hashing failed".into());
-    }
-    fs::write(logs.join("image.sha256"), hashes.stdout)?;
-    let (code, vars) = match arch {
+    let (default_code, vars) = match arch {
         Arch::Aarch64 => (
             "/usr/share/AAVMF/AAVMF_CODE.fd",
             "/usr/share/AAVMF/AAVMF_VARS.fd",
@@ -257,17 +329,41 @@ fn boot(
             "/usr/share/OVMF/OVMF_VARS_4M.fd",
         ),
     };
+    // Network CODE is copied from the frozen source (or explicit frozen input),
+    // never substituted by the installed v2 firmware.
+    let code_copy = logs.join("CODE.fd");
+    let code = if case.uses_network() {
+        let input = invocation.join("network-firmware.fd");
+        verify(&input, pin("OVMF_CODE_4M.no-net.fd"))?;
+        fs::copy(&input, &code_copy)?;
+        verify(&code_copy, pin("OVMF_CODE_4M.no-net.fd"))?;
+        let mut permissions = fs::metadata(&code_copy)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&code_copy, permissions)?;
+        code_copy.as_path()
+    } else { Path::new(default_code) };
     let mut hashes = String::new();
-    for path in [code, vars] {
+    for path in [code, Path::new(vars)] {
         hashes.push_str(&verify(
-            Path::new(path),
-            pin(Path::new(path).file_name().unwrap().to_str().unwrap()),
+            path,
+            if path == code && case.uses_network() { pin("OVMF_CODE_4M.no-net.fd") }
+            else { pin(path.file_name().unwrap().to_str().unwrap()) },
         )?);
     }
     fs::write(logs.join("firmware.sha256"), hashes)?;
     let vars_copy = logs.join("VARS.fd");
     fs::copy(vars, &vars_copy)?;
-    let mut args = qemu_args_for_case(arch, fat, Path::new(code), &vars_copy, case);
+    let mut args = qemu_args_for_case(arch, fat, code, &vars_copy, case);
+    let contract = if case.uses_network() {
+        xtask::launch::validate_network(arch, &args)?;
+        xtask::launch::network_contract()
+    } else {
+        xtask::launch::validate_base(arch, &args)?;
+        xtask::launch::contract(arch)
+    };
+    if fs::read(fat.join("launch-contract"))? != contract {
+        return Err("launch module changed".into());
+    }
     if arch == Arch::X86_64 {
         checked(
             Command::new("python3")
@@ -285,12 +381,17 @@ fn boot(
     let binary = if arch == Arch::X86_64 {
         // Freeze and verify the executable and every ROM input before launch.
         // No PATH fallback can silently select TCG without deadline support.
-        let installation = env::var_os("QEMU_DEADLINE_ROOT").map(PathBuf::from)
+        let (root_variable, default_root, binary_pin) = if case.uses_network() {
+            ("QEMU_NETWORK_ROOT", "qemu-tsc-deadline-net-header", "qemu_network_binary")
+        } else {
+            ("QEMU_DEADLINE_ROOT", "qemu-tsc-deadline-invtsc", "qemu_deadline_binary")
+        };
+        let installation = env::var_os(root_variable).map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME required"))
-                .join("qemu-tsc-deadline-invtsc"));
+                .join(default_root));
         let binary = logs.join("qemu-system-x86_64");
         fs::copy(installation.join("build/qemu-system-x86_64"), &binary)?;
-        fs::write(logs.join("qemu-binary.sha256"), verify(&binary, pin("qemu_deadline_binary"))?)?;
+        fs::write(logs.join("qemu-binary.sha256"), verify(&binary, pin(binary_pin))?)?;
         let mut permissions = fs::metadata(&binary)?.permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&binary, permissions)?;
@@ -303,7 +404,13 @@ fn boot(
         args.extend(["-L".into(), roms.to_string_lossy().into_owned()]);
         binary
     } else {
-        PathBuf::from(format!("qemu-system-{}", arch.name()))
+        let binary = logs.join("qemu-system-aarch64");
+        fs::copy("/usr/bin/qemu-system-aarch64", &binary)?;
+        fs::write(logs.join("qemu-binary.sha256"), verify(&binary, pin("qemu_arm_binary"))?)?;
+        let mut permissions = fs::metadata(&binary)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&binary, permissions)?;
+        binary
     };
     let mut cmd = Command::new(&binary);
     cmd.args(args)
@@ -313,14 +420,74 @@ fn boot(
     fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
     let version = Command::new(&binary).arg("--version").output()?;
     fs::write(logs.join("qemu-version.txt"), version.stdout)?;
-    let outcome = if case == ImageCase::Display {
+    let mut https_fixture = if case.uses_network() {
+        let directory = logs.join("https");
+        fs::create_dir(&directory)?;
+        for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
+            fs::copy(fat.parent().unwrap().join("https").join(name), directory.join(name))?;
+        }
+        Some(xtask::network::Fixture::start(&directory)?)
+    } else { None };
+    let clock_window = if case.uses_network() {
+        let dates = xtask::network::certificate_dates(&logs.join("https"))?;
+        Some(if case==ImageCase::Browser {xtask::network::ClockWindow::stamp_browser(dates)?}else{xtask::network::ClockWindow::stamp(dates)?})
+    } else { None };
+    if let Some(clock) = &clock_window {
+        // Certificates already exist and compilation is complete. Refresh this
+        // scalar directly before the closed image hash, never before compilation.
+        let time = fat.join("boot-time");
+        fs::remove_file(&time)?;
+        let seconds = clock.seconds();
+        fs::write(&time, seconds.to_le_bytes())?;
+        let mut permissions = fs::metadata(&time)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&time, permissions)?;
+        clock.check(&logs.join("clock-provenance.txt"), "stamp")?;
+        fs::copy(invocation.join("network-firmware.sha256"), logs.join("network-firmware-input.sha256"))?;
+    }
+    let mut image_files = vec![fat.join("kernel"), fat.join("limine.conf"), fat.join("launch-contract")];
+    image_files.push(fat.join("EFI/BOOT").join(if arch == Arch::X86_64 { "BOOTX64.EFI" } else { "BOOTAA64.EFI" }));
+    if case.uses_network() {
+        image_files.extend(xtask::network::MODULES.map(|(name, _)| fat.join(name)));
+    }
+    if case == ImageCase::Browser {
+        verify(&fat.join("browser-resources.tar"), &browser_resource_hash()?)?;
+        image_files.push(fat.join("browser-resources.tar"));
+    }
+    verify_closed_fat(fat, &image_files)?;
+    let mut hash_command = Command::new("sha256sum");
+    hash_command.current_dir(fat);
+    for path in &image_files {
+        hash_command.arg(path.strip_prefix(fat)?);
+    }
+    let hashes = hash_command.output()?;
+    if !hashes.status.success() {
+        return Err("image hashing failed".into());
+    }
+    fs::write(logs.join("image.sha256"), hashes.stdout)?;
+    if let Some(clock) = &clock_window {
+        clock.check(&logs.join("clock-prelaunch.txt"), "before-spawn")?;
+    }
+    let outcome = if case == ImageCase::Browser {
+        xtask::qmp::run_browser_qmp(arch,&mut cmd,timeout,&logs.join("qmp.jsonl"),
+            &logs.join("serial.log"),&logs.join("browser-baseline.ppm"),&logs.join("browser-preedit.ppm"),&logs.join("display.ppm"))
+            .map(|(c,l,d,t)|(c,l,d,t.input,t))
+    } else if case == ImageCase::Text {
+        xtask::qmp::run_text_qmp(arch, &mut cmd, timeout, &logs.join("qmp.jsonl"),
+            &logs.join("serial.log"), &logs.join("text-baseline.ppm"), &logs.join("text-preedit.ppm"), &logs.join("display.ppm"))
+            .map(|(c,l,d,t)| (c,l,d,t.input,t))
+    } else if case == ImageCase::Input {
+        xtask::qmp::run_input_qmp(arch, &mut cmd, timeout, &logs.join("qmp.jsonl"),
+            &logs.join("serial.log"), &logs.join("input-baseline.ppm"), &logs.join("display.ppm"))
+            .map(|(c,l,d,i)| (c,l,d,i,xtask::text::TextEvidence::default()))
+    } else if case.uses_display() {
         xtask::qmp::run_display_qmp(
             &mut cmd,
             timeout,
             &logs.join("qmp.jsonl"),
             &logs.join("serial.log"),
             &logs.join("display.ppm"),
-        )
+        ).map(|(completion,lifecycle,evidence)| (completion,lifecycle,evidence,xtask::input::InputEvidence::default(),xtask::text::TextEvidence::default()))
     } else {
         xtask::qmp::run_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl")).map(
             |(completion, lifecycle)| {
@@ -328,11 +495,13 @@ fn boot(
                     completion,
                     lifecycle,
                     xtask::display::DisplayEvidence::default(),
+                    xtask::input::InputEvidence::default(),
+                    xtask::text::TextEvidence::default(),
                 )
             },
         )
     };
-    let (completion, lifecycle, display_evidence) = match outcome {
+    let (completion, lifecycle, display_evidence, input_evidence, text_evidence) = match outcome {
         Ok(result) => result,
         Err(error) => {
             fs::write(
@@ -343,7 +512,16 @@ fn boot(
         }
     };
     let serial = fs::read_to_string(logs.join("serial.log"))?;
-    let verdict = if case == ImageCase::Display {
+    let mut verdict = if case == ImageCase::Browser {
+        xtask::browser::classify(arch,completion.status.code(),&serial,completion.timed_out,
+            &lifecycle,&display_evidence,&text_evidence)
+    } else if case == ImageCase::Text {
+        xtask::text::classify_text(arch, completion.status.code(), &serial, completion.timed_out,
+            &lifecycle, &display_evidence, &text_evidence)
+    } else if case == ImageCase::Input {
+        xtask::input::classify_input(arch, completion.status.code(), &serial, completion.timed_out,
+            &lifecycle, &display_evidence, &input_evidence)
+    } else if case.uses_display() {
         xtask::display::classify_display(
             completion.status.code(),
             &serial,
@@ -361,7 +539,25 @@ fn boot(
             &lifecycle,
         )
     };
-    if case == ImageCase::Display && logs.join("display.ppm").is_file() {
+    if let Some(fixture) = &mut https_fixture {
+        let nonce = fs::read_to_string(fat.join("https-nonce"))?;
+        let evidence = fixture.evidence()?;
+        verdict = verdict.and_then(|v| (if case == ImageCase::Browser { xtask::browser::verify_qmp_clock } else { xtask::network::verify_qmp_clock })(&fs::read_to_string(logs.join("qmp.jsonl")).map_err(|e| e.to_string())?).map(|()| v));
+        verdict = verdict.and_then(|v| {
+            let result=if case==ImageCase::Browser {xtask::browser::verify_https(&serial,&evidence,&nonce)}
+                else {xtask::network::verify_https(&serial,&evidence,&nonce)};
+            result.map(|()|v)
+        });
+    }
+    drop(https_fixture);
+    if case == ImageCase::Cxx {
+        let result = Command::new("python3").arg(root.join("scripts/test-cxx.py"))
+            .arg(logs.join("serial.log")).output()?;
+        fs::write(logs.join("cxx-parser.stdout"), &result.stdout)?;
+        fs::write(logs.join("cxx-parser.stderr"), &result.stderr)?;
+        if !result.status.success() { verdict = Err("invalid native CXX evidence; see cxx-parser.stderr".into()); }
+    }
+    if case.uses_display() && logs.join("display.ppm").is_file() {
         let hashes = Command::new("sha256sum")
             .current_dir(&logs)
             .arg("display.ppm")
@@ -371,10 +567,25 @@ fn boot(
         }
         fs::write(logs.join("display.sha256"), hashes.stdout)?;
     }
+    if case == ImageCase::Input && logs.join("input-baseline.ppm").is_file() {
+        let hashes = Command::new("sha256sum").current_dir(&logs).arg("input-baseline.ppm").output()?;
+        if !hashes.status.success() { return Err("baseline screenshot hashing failed".into()); }
+        fs::write(logs.join("input-baseline.sha256"), hashes.stdout)?;
+    }
+    if matches!(case,ImageCase::Text|ImageCase::Browser) {
+        let names=if case==ImageCase::Browser {["browser-baseline","browser-preedit"]} else {["text-baseline","text-preedit"]};
+        for name in names {
+            if logs.join(format!("{name}.ppm")).is_file() {
+                let hashes = Command::new("sha256sum").current_dir(&logs).arg(format!("{name}.ppm")).output()?;
+                if !hashes.status.success() { return Err("text screenshot hashing failed".into()); }
+                fs::write(logs.join(format!("{name}.sha256")), hashes.stdout)?;
+            }
+        }
+    }
     fs::write(
         logs.join("result.txt"),
         format!(
-            "case={case:?}\nexpected={expected:?}\nexit={:?}\ntimeout={}\nlifecycle={lifecycle:?}\ndisplay={display_evidence:?}\nresult={verdict:?}\n",
+            "case={case:?}\nexpected={expected:?}\nexit={:?}\ntimeout={}\nlifecycle={lifecycle:?}\ndisplay={display_evidence:?}\ninput={input_evidence:?}\ntext={text_evidence:?}\nresult={verdict:?}\n",
             completion.status.code(),
             completion.timed_out
         ),
@@ -391,12 +602,10 @@ fn boot(
         if script == "test-memory-takeover.py" && !case.requires_takeover() {
             continue;
         }
-        checked(
-            Command::new("python3")
-                .arg(root.join("scripts").join(script))
-                .arg(arch.name())
-                .arg(logs.join("serial.log")),
-        )?;
+        let mut parser = Command::new("python3");
+        parser.arg(root.join("scripts").join(script));
+        if case == ImageCase::Browser { parser.arg("--browser"); }
+        checked(parser.arg(arch.name()).arg(logs.join("serial.log")))?;
     }
     if matches!(
         case,
@@ -404,6 +613,9 @@ fn boot(
             | ImageCase::DeliberateFail
             | ImageCase::ComponentFatal
             | ImageCase::Display
+            | ImageCase::Input
+            | ImageCase::Threads
+            | ImageCase::Text
     ) {
         checked(
             Command::new("python3")
@@ -417,7 +629,7 @@ fn boot(
                 .arg(logs.join("serial.log")),
         )?;
     }
-    if matches!(case, ImageCase::Pass | ImageCase::DeliberateFail | ImageCase::Display) {
+    if matches!(case, ImageCase::Pass | ImageCase::DeliberateFail | ImageCase::Display | ImageCase::Input | ImageCase::Threads | ImageCase::Text) {
         checked(Command::new("python3")
             .arg(root.join("scripts/test-frames.py"))
             .arg(logs.join("serial.log")))?;
@@ -425,13 +637,24 @@ fn boot(
             .arg(root.join("scripts/test-timer.py"))
             .arg(logs.join("serial.log")))?;
     }
-    if matches!(case, ImageCase::Pass | ImageCase::Display) {
+    if matches!(case, ImageCase::Pass | ImageCase::Display | ImageCase::Input | ImageCase::Threads | ImageCase::Text) {
         checked(Command::new("python3")
             .arg(root.join("scripts/test-runtime.py"))
             .arg(logs.join("serial.log")))?;
         checked(Command::new("python3")
             .arg(root.join("scripts/test-acpi-runtime.py"))
             .arg(logs.join("serial.log")))?;
+    }
+    if case == ImageCase::Threads {
+        checked(Command::new("python3")
+            .arg(root.join("scripts/test-threads.py"))
+            .arg(logs.join("serial.log")))?;
+    }
+    if let Some(clock) = &clock_window {
+        if let Err(error) = clock.check(&logs.join("clock-finish.txt"), "after-complete-evidence") {
+            fs::write(logs.join("result.txt"), format!("case={case:?}\nresult=Err({error})\n"))?;
+            return Err(error.into());
+        }
     }
     println!(
         "{} {} {expected:?}: verified serial and case-specific evidence; {}",
@@ -517,7 +740,38 @@ fn architecture_check(root: &Path) -> Result<()> {
             .arg(root.join("scripts/arch-check.py"))
             .arg("--root")
             .arg(root),
-    )
+    )?;
+    checked(Command::new("python3").arg(root.join("tests/native-contract/check.py")))
+}
+// The explicit Browser command checks its affected host contract and policy.
+// It does not rebuild the historical dual-target suite during x86-only work.
+fn browser_host_checks(root:&Path)->Result<()> {
+    checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-chrome/Cargo.toml", "--target-dir"])
+        .arg(root.join("target/browser-chrome")).current_dir(root))?;
+    checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-interaction/Cargo.toml", "--target-dir"])
+        .arg(root.join("target/browser-interaction")).current_dir(root))?;
+    checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
+        .arg(root.join("target/browser-input")).current_dir(root))?;
+    checked(Command::new("python3").arg(root.join("tests/browser-harness/test_contract.py")))?;
+    checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
+    checked(Command::new("cargo").args(["test","--locked","-p","xtask","--test","browser","--lib","--bin","xtask"]).current_dir(root))?;
+    checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
+    architecture_check(root)
+}
+// Explicit x86 input work verifies the affected scene/guest state and QMP pump.
+// The default ALL suite retains its existing broader checks.
+fn text_host_checks(root: &Path) -> Result<()> {
+    checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-text", "-p", "aluminos-interaction", "-p", "aluminos-font"]).current_dir(root))?;
+    checked(Command::new("cargo").args(["test", "--manifest-path", "tests/text-guest/Cargo.toml", "--target-dir"])
+        .arg(root.join("target/text-guest")).current_dir(root))?;
+    checked(Command::new("cargo").args(["test", "--locked", "-p", "xtask", "--test", "text"]).current_dir(root))?;
+    checked(Command::new("python3").arg(root.join("toolchains/fonts/cjk-bitmap.py")).arg(root.join("resources/fonts/cjk")).arg("--check"))?;
+    architecture_check(root)
+}
+fn input_host_checks(root: &Path) -> Result<()> {
+    checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-desktop"]).current_dir(root))?;
+    checked(Command::new("cargo").args(["test", "--locked", "-p", "xtask", "--test", "input"]).current_dir(root))?;
+    architecture_check(root)
 }
 fn host_checks(root: &Path) -> Result<()> {
     checked(
@@ -545,9 +799,22 @@ fn host_checks(root: &Path) -> Result<()> {
                 "-p",
                 "aluminos-scene",
                 "-p",
+                "aluminos-desktop",
+                "-p",
                 "aluminos-display",
                 "-p",
                 "aluminos-pci",
+                "-p",
+                "aluminos-input",
+                "-p",
+                "aluminos-virtio",
+                "-p",
+                "aluminos-interaction",
+                "-p", "aluminos-text",
+                "-p", "aluminos-font",
+                "-p", "aluminos-scheduler",
+                "-p", "aluminos-network",
+                "-p", "aluminos-tls",
             ])
             .current_dir(root),
     )?;
@@ -559,12 +826,21 @@ fn host_checks(root: &Path) -> Result<()> {
         "test-arch-check.py",
         "test-memory-feature-selection.py",
         "test-component-evidence.py",
+        "test-dma-namespace.py",
     ] {
         checked(Command::new("python3").arg(root.join("scripts").join(script)))?;
     }
+    checked(Command::new("python3").arg(root.join("xtask/test_https_fixture.py")))?;
+    checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_display.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
+    checked(Command::new("python3").arg(root.join("scripts/test-threads.py")).arg("--fixtures"))?;
+    checked(Command::new("python3").arg(root.join("scripts/test-cxx.py")).arg("--fixtures"))?;
+    checked(Command::new("cargo").args(["test", "--manifest-path", "tests/text-guest/Cargo.toml"]).current_dir(root))?;
+    for manifest in ["tests/boot-https/Cargo.toml", "tests/https-guest/Cargo.toml"] {
+        checked(Command::new("cargo").args(["test", "--manifest-path", manifest]).current_dir(root))?;
+    }
     architecture_check(root)
 }
 fn main() {
@@ -573,20 +849,22 @@ fn main() {
         std::process::exit(1);
     }
 }
-fn run() -> Result<()> {
-    let mut args = env::args().skip(1);
+// Normalize demo once, before runner checks or side effects. All subsequent
+// build, host, guest, clock and teardown paths are exactly the test pipeline.
+fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, String, Duration, Option<ImageCase>)> {
     let action = args
         .next()
-        .ok_or("usage: cargo xtask build|test --target aarch64|x86_64|all [--timeout SECONDS] [--case CASE]")?;
-    if ["demo", "bench", "run"].contains(&action.as_str()) {
-        return Err(format!("{action} is not implemented; M0 host harness only").into());
+        .ok_or("usage: cargo xtask demo | build|run|test --target aarch64|x86_64|all [--timeout SECONDS] [--case CASE]")?;
+    if action == "bench" {
+        return Err(format!("{action} is not implemented").into());
     }
-    if !["build", "test", "host-test", "arch-check"].contains(&action.as_str()) {
+    if !["demo", "build", "run", "test", "host-test", "arch-check"].contains(&action.as_str()) {
         return Err(format!("unknown command {action}").into());
     }
-    let mut target = "all".to_owned();
-    let mut timeout = Duration::from_secs(120);
-    let mut selected_case = None;
+    let demo = action == "demo";
+    let mut target = if demo { "x86_64" } else { "all" }.to_owned();
+    let mut timeout = Duration::from_secs(if demo { 440 } else { 120 });
+    let mut selected_case = demo.then_some(ImageCase::Browser);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--target" => target = args.next().ok_or("missing --target value")?,
@@ -595,6 +873,7 @@ fn run() -> Result<()> {
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
+                        .chain([ImageCase::Browser])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -609,18 +888,44 @@ fn run() -> Result<()> {
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
+    if demo && (target != "x86_64" || selected_case != Some(ImageCase::Browser)) {
+        return Err("demo requires x86_64 and the complete browser image".into());
+    }
+    if !["aarch64", "x86_64", "all"].contains(&target.as_str()) {
+        return Err("invalid target".into());
+    }
+    if action=="run" && (target=="all" || selected_case.is_none()) {
+        return Err("run requires one explicit --target and --case; host suites are not run".into());
+    }
+    Ok((if demo { "test".into() } else { action }, target, timeout, selected_case))
+}
+fn run() -> Result<()> {
+    let requested: Vec<String> = env::args().skip(1).collect();
+    let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
     let arches = match target.as_str() {
         "aarch64" => vec![Arch::Aarch64],
         "x86_64" => vec![Arch::X86_64],
         "all" => vec![Arch::Aarch64, Arch::X86_64],
         _ => return Err("invalid target".into()),
     };
+    if selected_case == Some(ImageCase::Cxx) && target != "x86_64" {
+        return Err("cxx requires explicit --target x86_64".into());
+    }
+    if selected_case == Some(ImageCase::Browser) && target != "x86_64" {
+        return Err("browser requires explicit --target x86_64".into());
+    }
     enforce_runner()?;
     let root = root();
     if action == "arch-check" {
         return architecture_check(&root);
     }
-    let host_result = if action == "test" || action == "host-test" {
+    let host_result = if action=="test" && selected_case==Some(ImageCase::Browser) {
+        browser_host_checks(&root)
+    } else if action=="test" && selected_case==Some(ImageCase::Text) && target=="x86_64" {
+        text_host_checks(&root)
+    } else if action=="test" && selected_case==Some(ImageCase::Input) && target=="x86_64" {
+        input_host_checks(&root)
+    } else if action == "test" || action == "host-test" {
         host_checks(&root)
     } else {
         Ok(())
@@ -637,9 +942,10 @@ fn run() -> Result<()> {
         .join(format!("run-{stamp}-{}", std::process::id()));
     fs::create_dir_all(invocation.parent().unwrap())?;
     fs::create_dir(&invocation)?;
+    fs::write(invocation.join("requested-command.json"), serde_json::to_vec_pretty(&requested)?)?;
     fs::write(
         invocation.join("host-result.txt"),
-        format!("{host_result:?}\n"),
+        if action=="run" {String::from("Skipped: focused guest run; no host suite claimed\n")}else{format!("{host_result:?}\n")},
     )?;
     let source = invocation.join("source");
     checked(
@@ -650,6 +956,24 @@ fn run() -> Result<()> {
             .arg(&source)
             .arg(invocation.join("source-manifest.json")),
     )?;
+    if arches.contains(&Arch::X86_64) && (selected_case.is_some_and(ImageCase::uses_network) || (selected_case.is_none() && action == "test")) {
+        let input = env::var_os("ALUMINOS_NETWORK_CODE").map(PathBuf::from).unwrap_or_else(|| root.join("toolchains/firmware/evidence/artifacts/OVMF_CODE_4M.no-net.fd"));
+        let frozen = invocation.join("network-firmware.fd");
+        fs::copy(&input, &frozen)?;
+        let hash = verify(&frozen, pin("OVMF_CODE_4M.no-net.fd"))?;
+        fs::write(invocation.join("network-firmware.sha256"), format!("input={}\n{hash}", input.display()))?;
+        let mut permissions = fs::metadata(&frozen)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&frozen, permissions)?;
+    }
+    if arches.contains(&Arch::X86_64) && (selected_case == Some(ImageCase::Cxx) || (selected_case.is_none() && action == "test")) {
+        checked(Command::new("python3").arg(source.join("toolchains/cxx/native-inputs.py"))
+            .arg(invocation.join("cxx-inputs")))?;
+    }
+    if selected_case == Some(ImageCase::Browser) {
+        checked(Command::new("python3").arg(source.join("toolchains/cxx/browser-inputs.py"))
+            .arg(invocation.join("browser-inputs")))?;
+    }
     record_provenance(&invocation)?;
     for arch in arches {
         let cases: &[ImageCase] = if let Some(case) = &selected_case {
@@ -660,8 +984,12 @@ fn run() -> Result<()> {
             &[ImageCase::Pass]
         };
         for &case in cases {
+            if matches!(case, ImageCase::Input | ImageCase::Threads | ImageCase::Text | ImageCase::Network | ImageCase::Cxx | ImageCase::Browser) && arch != Arch::X86_64 {
+                if selected_case.is_some() { return Err("selected image is x86-only".into()); }
+                continue;
+            }
             let fat = build(&source, &invocation, arch, case)?;
-            if action == "test" {
+            if action == "test" || action == "run" {
                 boot(&source, &invocation, arch, &fat, case, timeout)?;
             }
         }
@@ -673,14 +1001,53 @@ fn run() -> Result<()> {
 mod evidence_tests {
     use super::*;
     #[test]
+    fn demo_selects_complete_x86_browser_pipeline() {
+        let parse = |args: &[&str]| parse_options(args.iter().map(|s| s.to_string()));
+        let demo = parse(&["demo"]).unwrap();
+        let explicit = parse(&["test", "--target", "x86_64", "--case", "browser", "--timeout", "440"]).unwrap();
+        assert_eq!(demo, explicit);
+        assert_eq!(parse(&["demo", "--target", "x86_64", "--case", "browser", "--timeout", "240"]).unwrap().2, Duration::from_secs(240));
+        for args in [vec!["demo", "--target", "all"], vec!["demo", "--target", "aarch64"],
+            vec!["demo", "--case", "pass"], vec!["demo", "--case", "display"],
+            vec!["demo", "--case", "cxx"], vec!["demo", "--case", "invalid"],
+            vec!["demo", "--timeout", "0"], vec!["demo", "--target"], vec!["demo", "--bogus"]] {
+            assert!(parse(&args).is_err(), "accepted {args:?}");
+        }
+        let ordinary = parse(&["test"]).unwrap();
+        assert_eq!(ordinary.1, "all");
+        assert_eq!(ordinary.2, Duration::from_secs(120));
+        assert_eq!(ordinary.3, None);
+    }
+    #[test]
     fn display_resolution_is_entry_local_and_case_specific() {
-        assert_eq!(limine_config(ImageCase::Display), "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n    resolution: 1024x768x32\n");
+        assert_eq!(limine_config(Arch::X86_64, ImageCase::Display), "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v2\n    resolution: 1024x768x32\n");
         for case in ImageCase::ALL {
             assert_eq!(
-                limine_config(case).contains("resolution:"),
-                case == ImageCase::Display
+                limine_config(Arch::X86_64, case).contains("resolution:"),
+                case.uses_display()
             );
         }
+    }
+    #[test]
+    fn network_config_and_closed_fat_modules() {
+        let config = limine_config(Arch::X86_64, ImageCase::Network);
+        assert_eq!(config, limine_config(Arch::X86_64, ImageCase::Cxx));
+        assert!(config.contains("module_string: aluminos-launch-v3\n"));
+        for (name, marker) in xtask::network::MODULES {
+            assert!(config.contains(&format!("module_path: boot():/{name}\n    module_string: {marker}\n")));
+            assert!(!limine_config(Arch::X86_64, ImageCase::Display).contains(marker));
+        }
+        let directory = env::temp_dir().join(format!("closed-fat-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let files: Vec<_> = ["kernel", "limine.conf", "launch-contract", "boot-time", "https-root.der", "https-nonce"].map(|name| directory.join(name)).into();
+        for path in &files { fs::write(path, b"fixture").unwrap(); }
+        assert!(verify_closed_fat(&directory, &files).is_ok());
+        fs::write(directory.join("unexpected.efi"), b"extra").unwrap();
+        assert!(verify_closed_fat(&directory, &files).is_err());
+        fs::remove_file(directory.join("unexpected.efi")).unwrap();
+        fs::remove_file(&files[3]).unwrap();
+        assert!(verify_closed_fat(&directory, &files).is_err());
+        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn negative_images_require_pass_board_exit_and_clean_lifecycle() {
@@ -742,3 +1109,7 @@ mod evidence_tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/browser-harness/browser.rs"]
+mod browser_harness_tests;

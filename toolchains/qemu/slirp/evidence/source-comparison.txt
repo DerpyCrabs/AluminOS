@@ -1,0 +1,14 @@
+{
+  "old": "/home/crab/qemu-tsc-deadline-slirp/proof/old-source.json",
+  "new": "/home/crab/qemu-tsc-deadline-slirp/proof/new-source-before.json",
+  "source_files": 74996,
+  "differences": [],
+  "excluded": "generated __pycache__ only"
+}
+{
+  "old": "/home/crab/qemu-tsc-deadline-slirp/proof/old-source.json",
+  "new": "/home/crab/qemu-tsc-deadline-slirp/proof/new-source-after.json",
+  "source_files": 74996,
+  "differences": [],
+  "excluded": "generated __pycache__ only"
+}

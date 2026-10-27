@@ -1,0 +1,73 @@
+//! Copy-free early validation of a trusted bootloader module; the owned token
+//! survives takeover without retaining a module address or slice.
+use limine::request::ModulesRequest;
+#[used]
+#[unsafe(link_section = ".requests")]
+static MODULES: ModulesRequest = ModulesRequest::new();
+
+/// Trust comes from the immutable harness/bootloader chain, not these bytes.
+/// This private token cannot be constructed by application components.
+pub struct Verified {
+    input_handoff: bool,
+    #[cfg(feature = "test-browser")]
+    resources: crate::browser_resources::Verified,
+    #[cfg(feature = "test-network")]
+    https: crate::boot_https::Config,
+}
+pub fn capture() -> Option<Verified> {
+    let modules=MODULES.response()?.modules();
+    let version_two=crate::board::LAUNCH_CONTRACT.starts_with(b"AluminOS trusted launch v2\n");
+    let version_three=crate::board::LAUNCH_CONTRACT.starts_with(b"AluminOS trusted launch v3\n");
+    let marker=if version_three {"aluminos-launch-v3"} else if version_two {"aluminos-launch-v2"} else {"aluminos-launch-v1"};
+    let unique=|marker:&str| {
+        let mut matches=modules.iter().filter(|m|m.cmdline()==marker);
+        let file=matches.next()?;
+        if matches.next().is_some() {return None;}
+        Some(file.data())
+    };
+    if unique(marker)?!=crate::board::LAUNCH_CONTRACT {return None;}
+    #[cfg(feature = "test-network")]
+    let https={
+        if !version_three {return None;}
+        crate::boot_https::Config::parse(unique("aluminos-time-v1")?,
+            unique("aluminos-https-root-v1")?,unique("aluminos-https-nonce-v1")?).ok()?
+    };
+    #[cfg(feature = "test-browser")]
+    let resources = crate::browser_resources::authenticate(unique("aluminos-browser-resources-v1")?)?;
+    Some(Verified {
+        #[cfg(feature = "test-browser")]
+        resources,
+        input_handoff: (version_two || version_three) && crate::board::LAUNCH_CONTRACT
+        .split(|&b|b==b'\n').any(|line|line==b"input-handoff=virtio-pci-cfg-idle-v1"),
+        #[cfg(feature = "test-network")]
+        https,
+    })
+}
+impl Verified {
+    #[cfg(feature = "test-browser")]
+    pub fn resources(&self) -> &crate::browser_resources::Verified { &self.resources }
+    #[cfg(feature = "test-network")]
+    pub fn network_handoff(&self)->VerifiedNetworkHandoff { VerifiedNetworkHandoff(()) }
+    #[cfg(feature = "test-network")]
+    pub fn https(&self)->&crate::boot_https::Config { &self.https }
+    pub fn input_handoff(&self)->Option<VerifiedInputHandoff> {
+        self.input_handoff.then_some(VerifiedInputHandoff(()))
+    }
+    /// Only bootstrap calls this before admitting a device. Configuration must
+    /// remain immutable; there is no hotplug or firmware-reconfiguration API.
+    pub fn platform<'a>(&self,interpreter:&'a aluminos_acpi::pci::Interpreter<'_>)->Result<crate::board::dma::Platform<'a>,crate::dma::Error> {
+        // SAFETY: this token comes only from early capture of the exact trusted
+        // harness declaration. The runner validates its closed device/options
+        // list and executable pin before launch; QMP permits no topology change.
+        // Board admission additionally checks actual retained firmware tables.
+        unsafe {crate::board::dma::Platform::from_boot_contract(interpreter)}
+    }
+}
+
+/// Exact reviewed firmware input-handoff premise. No constructor is exposed;
+/// minting follows early exact v2 launch validation and its reviewed premise.
+pub struct VerifiedInputHandoff(());
+
+/// Minted only by the separate network image after exact v3 module validation,
+/// including copied trust/time/nonce inputs. The v2 path cannot construct it.
+pub struct VerifiedNetworkHandoff(());

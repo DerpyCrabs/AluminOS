@@ -1,0 +1,8 @@
+ladybird: clean archive + exact patches matches working source files
+icu: clean archive + exact patches matches working source files
+libtommath: clean archive + exact patches matches working source files
+llvm/libcxx: clean archive + exact patches matches working source files
+openssl: clean archive + exact patches matches working source files
+zlib: clean archive + exact patches matches working source files
+skia: clean archive + exact patches matches working source files
+sdl: clean archive + exact patches matches working source files

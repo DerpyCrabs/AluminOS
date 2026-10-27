@@ -294,3 +294,20 @@ preserving that gate; it does not relabel a counter as a deadline backend.
 
 This addendum used source/network reads only and appended only ADR-0012.
 No implementation, build, tests, VM, remote runner, agents or commits.
+
+## Desktop device configuration proof, 2026-10-26
+
+The display case now explicitly adds modern `virtio-keyboard-pci` and
+`virtio-tablet-pci` on both boards, with legacy disabled and modern enabled.
+The focused configuration test failed before these arguments and passed after
+on Spark3 input-config.D36JUgye. Both real display guests then discovered two
+1af4:1052 functions with nonempty common/notify/ISR/device capability regions:
+
+- Spark3 input.klD3BrzF, invocation run-1793036006034643598-1242614.
+- Spark2 input.HMo5udMa, invocation run-1793036007668481666-862637.
+
+Both aggregate runs pass, retain real screenshots, and report 4/8 total PCI
+functions respectively. This establishes device presence only, not BAR extent
+ownership, DMA queues, interrupt delivery, keyboard typing or pointer movement.
+The prior timer and full-uACPI blockers above have been resolved in accepted
+ADRs 0019 and 0021–0025; current work is exclusive BAR and DMA ownership.

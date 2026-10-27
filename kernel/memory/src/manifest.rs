@@ -109,7 +109,9 @@ impl<const N: usize> Manifest<N> {
             let Some(mapping) = self.iter().find(|mapping| {
                 mapping.virtual_range.start().get() <= cursor
                     && cursor < mapping.virtual_range.end().get()
-            }) else { return false; };
+            }) else {
+                return false;
+            };
             if mapping.permissions != requested.permissions || mapping.kind != requested.kind {
                 return false;
             }
@@ -117,12 +119,32 @@ impl<const N: usize> Manifest<N> {
                 + (cursor - mapping.virtual_range.start().get());
             let expected = requested.physical_range.start().get()
                 + (cursor - requested.virtual_range.start().get());
-            if actual != expected { return false; }
+            if actual != expected {
+                return false;
+            }
             cursor = end.min(mapping.virtual_range.end().get());
         }
         true
     }
     pub fn insert(&mut self, mapping: Mapping) -> Result<(), ManifestError> {
+        self.insert_with_alias_policy(mapping, false)
+    }
+    /// Numeric intentions for an owned virtual view. Unlike ordinary insertion,
+    /// permits RO/NX and RW/NX aliases. This proves neither access authority nor
+    /// physical immutability; the trusted owner must consume the backing lease
+    /// and exclude all exposed alias access. Writable/executable aliases remain
+    /// forbidden globally. No executable owned views are admitted here.
+    pub fn insert_owned_alias(&mut self, mapping: Mapping) -> Result<(), ManifestError> {
+        if mapping.permissions.executable() {
+            return Err(ManifestError::WritableExecutableAlias);
+        }
+        self.insert_with_alias_policy(mapping, true)
+    }
+    fn insert_with_alias_policy(
+        &mut self,
+        mapping: Mapping,
+        owned: bool,
+    ) -> Result<(), ManifestError> {
         for prior in self.iter() {
             if prior.virtual_range.overlaps(mapping.virtual_range) {
                 return Err(ManifestError::VirtualOverlap);
@@ -136,7 +158,7 @@ impl<const N: usize> Manifest<N> {
                 {
                     return Err(ManifestError::WritableExecutableAlias);
                 }
-                if prior.permissions.writable() != mapping.permissions.writable() {
+                if !owned && prior.permissions.writable() != mapping.permissions.writable() {
                     return Err(ManifestError::WritableReadOnlyAlias);
                 }
             }

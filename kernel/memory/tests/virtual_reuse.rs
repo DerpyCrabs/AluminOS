@@ -1,0 +1,111 @@
+//! X86 table-retention pressure; safe numeric storage, no hardware authority.
+#![forbid(unsafe_code)]
+#[path = "../../../arch/x86_64/paging.rs"] mod x86;
+use aluminos_memory::{tables::*, *};
+use std::{cell::RefCell, rc::Rc};
+#[derive(Clone)]
+struct Store(Rc<RefCell<Vec<[u64;512]>>>);
+impl TableStore for Store {
+    fn capacity(&self)->usize {self.0.borrow().len()}
+    fn physical_address(&self,id:TableId)->Result<PhysAddr,TableError> {
+        if id.0>=self.capacity(){return Err(TableError::Storage);}
+        Ok(PhysAddr::new((id.0 as u64+1)*4096))
+    }
+    fn read(&self,id:TableId,slot:usize)->Result<u64,TableError> {
+        self.0.borrow().get(id.0).and_then(|p|p.get(slot)).copied().ok_or(TableError::Storage)
+    }
+    fn write(&mut self,id:TableId,slot:usize,value:u64)->Result<(),TableError> {
+        *self.0.borrow_mut().get_mut(id.0).and_then(|p|p.get_mut(slot)).ok_or(TableError::Storage)?=value;Ok(())
+    }
+}
+fn apply(store:&mut Store,writes:&[ExtensionWrite])->Result<(),TableError> {
+    for w in writes {assert_eq!(store.read(w.table,w.slot)?,w.expected);}
+    for w in writes {store.write(w.table,w.slot,w.value)?;}
+    Ok(())
+}
+fn mapping(va:u64)->Mapping {
+    Mapping::new(VirtRange::new(VirtAddr::new(va),4096).unwrap(),
+        PhysRange::new(PhysAddr::new(0x100000),4096).unwrap(),Permissions::ReadWrite,MemoryKind::Normal).unwrap()
+}
+#[test]
+fn retired_empty_tables_exhaust_monotonic_views_but_verified_vacancies_reuse_them() {
+    let mut store=Store(Rc::new(RefCell::new(vec![[0;512];8])));
+    let format=x86::Format::new(x86::Snapshot {physical_bits:48,pat:6,normal_slot:0,device_slot:1,
+        nx:true,pat_supported:true,cr0:(1<<31)|(1<<16)|1,cr4:1<<5,
+        efer:(1<<8)|(1<<10)|(1<<11),uniform_wb_mtrrs:true}).unwrap();
+    let mut tables=build::<_,_,8,16>(store.clone(),format,Manifest::new()).unwrap().verify().unwrap();
+    let base=0x400_0000_0000;
+    for i in 0..5 {
+        let m=mapping(base+i*0x200000);
+        tables=tables.try_prepare_extension::<8>(m).ok().unwrap().publish(|w|apply(&mut store,w)).unwrap();
+        tables=tables.try_prepare_change::<8>(m,None).ok().unwrap().publish(|w|apply(&mut store,w)).unwrap();
+        assert_eq!(tables.report().leaf_pages,0);
+    }
+    assert_eq!(tables.report().table_pages,8);
+    tables=match tables.try_prepare_extension::<8>(mapping(base+5*0x200000)) {
+        Err((TableError::Capacity,t))=>t,_=>panic!("expected exhausted retained arena"),
+    };
+    let mut ranges=ranges::Arena::<4>::new(base,base+0x200000);
+    for _ in 0..32 {
+        let span=ranges.reserve(3*4096).unwrap();
+        let m=mapping(span.start()+4096);
+        assert!(tables.vacant(m.virtual_range()).unwrap());
+        tables=tables.try_prepare_extension::<8>(m).ok().unwrap().publish(|w|apply(&mut store,w)).unwrap();
+        assert_eq!(tables.report().table_pages,8);
+        assert!(tables.vacant(VirtRange::new(VirtAddr::new(span.start()),4096).unwrap()).unwrap());
+        assert!(tables.vacant(VirtRange::new(VirtAddr::new(span.end()-4096),4096).unwrap()).unwrap());
+        tables=tables.try_prepare_change::<8>(m,None).ok().unwrap().publish(|w|apply(&mut store,w)).unwrap();
+        tables.inspect_roots(&[tables.root_physical_address(0).unwrap()]).unwrap();
+        assert!(tables.vacant(VirtRange::new(VirtAddr::new(span.start()),span.end()-span.start()).unwrap()).unwrap());
+        assert!(ranges.release(span).unwrap());
+    }
+}
+
+#[path = "../../../arch/x86_64/owned_ranges.rs"] mod ranges;
+#[test]
+fn retired_reservations_coalesce_without_reissuing_live_guards() {
+    let mut arena=ranges::Arena::<4>::new(0x1000,0x11000);
+    let a=arena.reserve(0x3000).unwrap(); // payload plus both guards
+    let b=arena.reserve(0x2000).unwrap();
+    let c=arena.reserve(0x3000).unwrap();
+    assert_eq!((a.start(),a.end()),(0x1000,0x4000));
+    assert!(arena.release(b).unwrap());
+    let d=arena.reserve(0x1000).unwrap();
+    assert_eq!((d.start(),d.end()),(0x4000,0x5000));
+    assert!(arena.release(a).unwrap());
+    assert!(arena.release(a).is_err());
+    assert!(arena.release(c).unwrap());
+    assert!(arena.release(d).unwrap());
+    for _ in 0..100 {
+        let all=arena.reserve(0x10000).unwrap();
+        assert_eq!((all.start(),all.end()),(0x1000,0x11000));
+        assert!(arena.reserve(0x1000).is_err());
+        assert!(arena.release(all).unwrap());
+    }
+    for invalid in [0,1,4095,u64::MAX] {assert!(arena.reserve(invalid).is_err());}
+}
+#[test]
+fn full_free_metadata_forgets_only_released_space() {
+    let mut arena=ranges::Arena::<1>::new(0x1000,0x11000);
+    let a=arena.reserve(0x1000).unwrap();
+    let _b=arena.reserve(0x1000).unwrap();
+    let c=arena.reserve(0x1000).unwrap();
+    let _d=arena.reserve(0x1000).unwrap();
+    assert!(arena.release(a).unwrap());
+    assert!(!arena.release(c).unwrap()); // safe loss of reusable VA, no live overlap
+    assert_eq!(arena.reserve(0x1000).unwrap().start(),a.start());
+    assert_eq!(arena.reserve(0x1000).unwrap().start(),0x5000);
+}
+
+#[test]
+fn every_four_owner_retirement_order_restores_full_extent() {
+    for a in 0..4 {for b in 0..4 {for c in 0..4 {for d in 0..4 {
+        let order=[a,b,c,d];
+        if (0..4).any(|i|order[..i].contains(&order[i])) {continue;}
+        let mut arena=ranges::Arena::<4>::new(0x1000,0x11000);
+        let spans=[arena.reserve(8192).unwrap(),arena.reserve(12288).unwrap(),
+            arena.reserve(4096).unwrap(),arena.reserve(8192).unwrap()];
+        for index in order {assert!(arena.release(spans[index]).unwrap());}
+        assert_eq!(arena.reserve(65536).unwrap().start(),0x1000);
+    }}}}
+}

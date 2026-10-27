@@ -1,0 +1,54 @@
+There are 45 section headers, starting at offset 0x1e78:
+
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [ 1] .strtab           STRTAB          0000000000000000 001b2e 000343 00      0   0  1
+  [ 2] .text             PROGBITS        0000000000000000 000040 000000 00  AX  0   0  4
+  [ 3] __lcxx_override   PROGBITS        0000000000000000 000040 0000ea 00  AX  0   0 16
+  [ 4] .rela__lcxx_override RELA         0000000000000000 001450 000108 18   I 44   3  8
+  [ 5] .text._ZnwmRKSt9nothrow_t PROGBITS 0000000000000000 000130 000077 00  AX  0   0 16
+  [ 6] .rela.text._ZnwmRKSt9nothrow_t RELA 0000000000000000 001558 0000c0 18   I 44   5  8
+  [ 7] .text._ZnamRKSt9nothrow_t PROGBITS 0000000000000000 0001b0 000077 00  AX  0   0 16
+  [ 8] .rela.text._ZnamRKSt9nothrow_t RELA 0000000000000000 001618 0000c0 18   I 44   7  8
+  [ 9] .text._ZdlPv      PROGBITS        0000000000000000 000230 00000a 00  AX  0   0 16
+  [10] .rela.text._ZdlPv RELA            0000000000000000 0016d8 000018 18   I 44   9  8
+  [11] .text._ZdlPvRKSt9nothrow_t PROGBITS 0000000000000000 000240 00000a 00  AX  0   0 16
+  [12] .rela.text._ZdlPvRKSt9nothrow_t RELA 0000000000000000 0016f0 000018 18   I 44  11  8
+  [13] .text._ZdlPvm     PROGBITS        0000000000000000 000250 00000a 00  AX  0   0 16
+  [14] .rela.text._ZdlPvm RELA           0000000000000000 001708 000018 18   I 44  13  8
+  [15] .text._ZdaPv      PROGBITS        0000000000000000 000260 00000a 00  AX  0   0 16
+  [16] .rela.text._ZdaPv RELA            0000000000000000 001720 000018 18   I 44  15  8
+  [17] .text._ZdaPvRKSt9nothrow_t PROGBITS 0000000000000000 000270 00000a 00  AX  0   0 16
+  [18] .rela.text._ZdaPvRKSt9nothrow_t RELA 0000000000000000 001738 000018 18   I 44  17  8
+  [19] .text._ZdaPvm     PROGBITS        0000000000000000 000280 00000a 00  AX  0   0 16
+  [20] .rela.text._ZdaPvm RELA           0000000000000000 001750 000018 18   I 44  19  8
+  [21] .text._ZnwmSt11align_val_tRKSt9nothrow_t PROGBITS 0000000000000000 000290 000083 00  AX  0   0 16
+  [22] .rela.text._ZnwmSt11align_val_tRKSt9nothrow_t RELA 0000000000000000 001768 0000a8 18   I 44  21  8
+  [23] .text._ZnamSt11align_val_tRKSt9nothrow_t PROGBITS 0000000000000000 000320 000083 00  AX  0   0 16
+  [24] .rela.text._ZnamSt11align_val_tRKSt9nothrow_t RELA 0000000000000000 001810 0000a8 18   I 44  23  8
+  [25] .text._ZdlPvSt11align_val_t PROGBITS 0000000000000000 0003b0 00000a 00  AX  0   0 16
+  [26] .rela.text._ZdlPvSt11align_val_t RELA 0000000000000000 0018b8 000018 18   I 44  25  8
+  [27] .text._ZdlPvSt11align_val_tRKSt9nothrow_t PROGBITS 0000000000000000 0003c0 00000a 00  AX  0   0 16
+  [28] .rela.text._ZdlPvSt11align_val_tRKSt9nothrow_t RELA 0000000000000000 0018d0 000018 18   I 44  27  8
+  [29] .text._ZdlPvmSt11align_val_t PROGBITS 0000000000000000 0003d0 00000d 00  AX  0   0 16
+  [30] .rela.text._ZdlPvmSt11align_val_t RELA 0000000000000000 0018e8 000018 18   I 44  29  8
+  [31] .text._ZdaPvSt11align_val_t PROGBITS 0000000000000000 0003e0 00000a 00  AX  0   0 16
+  [32] .rela.text._ZdaPvSt11align_val_t RELA 0000000000000000 001900 000018 18   I 44  31  8
+  [33] .text._ZdaPvSt11align_val_tRKSt9nothrow_t PROGBITS 0000000000000000 0003f0 00000a 00  AX  0   0 16
+  [34] .rela.text._ZdaPvSt11align_val_tRKSt9nothrow_t RELA 0000000000000000 001918 000018 18   I 44  33  8
+  [35] .text._ZdaPvmSt11align_val_t PROGBITS 0000000000000000 000400 00000d 00  AX  0   0 16
+  [36] .rela.text._ZdaPvmSt11align_val_t RELA 0000000000000000 001930 000018 18   I 44  35  8
+  [37] .rodata.str1.1    PROGBITS        0000000000000000 00040d 0008d1 01 AMS  0   0  1
+  [38] .linker-options   LLVM_LINKER_OPTIONS 0000000000000000 000cde 000000 00   E  0   0  1
+  [39] .comment          PROGBITS        0000000000000000 000cde 000030 01  MS  0   0  1
+  [40] .note.GNU-stack   PROGBITS        0000000000000000 000d0e 000000 00      0   0  1
+  [41] .eh_frame         X86_64_UNWIND   0000000000000000 000d10 0002d8 00   A  0   0  8
+  [42] .rela.eh_frame    RELA            0000000000000000 001948 0001e0 18   I 44  41  8
+  [43] .llvm_addrsig     LLVM_ADDRSIG    0000000000000000 001b28 000006 00   E 44   0  1
+  [44] .symtab           SYMTAB          0000000000000000 000fe8 000468 18      1  20  8
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  R (retain), l (large), p (processor specific)

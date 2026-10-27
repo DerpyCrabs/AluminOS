@@ -1,0 +1,37 @@
+liblagom-textcodec.a Decoder.cpp.o coarse functions: 37
+  .text 0000000000001c4b R_X86_64_PLT32           AK::vdbg(AK::StringView, AK::TypeErasedFormatParams&, bool)-0x4
+  .text 00000000000022d5 R_X86_64_PLT32           AK::vdbg(AK::StringView, AK::TypeErasedFormatParams&, bool)-0x4
+liblagom-textcodec.a Encoder.cpp.o coarse functions: 14
+  .text 0000000000000591 R_X86_64_PLT32           AK::vdbg(AK::StringView, AK::TypeErasedFormatParams&, bool)-0x4
+  .text 0000000000002804 R_X86_64_PLT32           AK::vdbg(AK::StringView, AK::TypeErasedFormatParams&, bool)-0x4
+libc.a options_internal_generic_threads.cpp.o coarse functions: 0
+  .text._ZN5mlibc12_GLOBAL__N_17do_exitEv 0000000000000005 R_X86_64_PLT32           std::invoke_result<mlibc::SysdepImpl<ThreadExit>>::type mlibc::sysdep_or_panic<ThreadExit>()-0x4
+  .text._ZN5mlibc15sysdep_or_panicI10ThreadExitJEEENSt13invoke_resultINS_10SysdepImplIT_EEJDpT0_EE4typeEDpOS6_ 0000000000000005 R_X86_64_PLT32           mlibc::SysdepImpl<ThreadExit>::operator()()-0x4
+libc.a sysdeps_aluminos_sysdeps.cpp.o coarse functions: 0
+  .text._ZN5mlibc10SysdepImplI10ThreadExitEclEv 0000000000000005 R_X86_64_PLT32           aluminos_libc_v1_ThreadExit-0x4
+liblagom-ak.a FlyString.cpp.o coarse functions: 23
+  .text 0000000000000133 R_X86_64_PLT32           sched_yield-0x4
+  .text 00000000000002f2 R_X86_64_PLT32           sched_yield-0x4
+  .text 0000000000000484 R_X86_64_PLT32           sched_yield-0x4
+  .text 0000000000000652 R_X86_64_PLT32           sched_yield-0x4
+  .text 00000000000007ae R_X86_64_PLT32           sched_yield-0x4
+  .text 0000000000000941 R_X86_64_PLT32           sched_yield-0x4
+  .text 0000000000000a15 R_X86_64_PLT32           sched_yield-0x4
+  .text 0000000000000eb1 R_X86_64_PLT32           sched_yield-0x4
+  .text 00000000000018d1 R_X86_64_PLT32           sched_yield-0x4
+liblagom-ak.a Format.cpp.o coarse functions: 0
+  .text._ZN2AK17StandardFormatter5parseERNS_22TypeErasedFormatParamsERNS_12FormatParserE 0000000000000442 R_X86_64_PLT32           AK::vdbg(AK::StringView, AK::TypeErasedFormatParams&, bool)-0x4
+  .text._ZN2AK4voutEP17__mlibc_file_baseNS_10StringViewERNS_22TypeErasedFormatParamsEb 000000000000017b R_X86_64_PLT32           AK::vdbg(AK::StringView, AK::TypeErasedFormatParams&, bool)-0x4
+  .text._ZN2AK4vdbgENS_10StringViewERNS_22TypeErasedFormatParamsEb 0000000000000226 R_X86_64_PLT32           getpid-0x4
+  .text._ZN2AK4vdbgENS_10StringViewERNS_22TypeErasedFormatParamsEb 000000000000027e R_X86_64_PLT32           pthread_getname_np-0x4
+liblagom-ak.a Utf16FlyString.cpp.o coarse functions: 7
+  .text 0000000000000071 R_X86_64_PLT32           sched_yield-0x4
+  .text 0000000000000533 R_X86_64_PLT32           sched_yield-0x4
+  .text 000000000000059f R_X86_64_PLT32           sched_yield-0x4
+  .text 00000000000006a4 R_X86_64_PLT32           sched_yield-0x4
+  .text 0000000000000791 R_X86_64_PLT32           sched_yield-0x4
+  .text._ZN2AK14Utf16FlyString28create_fly_string_from_cacheINS_10StringViewEEENS_8OptionalIS0_EERKT_ 00000000000000e9 R_X86_64_PLT32           sched_yield-0x4
+  .text._ZN2AK14Utf16FlyString28create_fly_string_from_cacheINS_10StringViewEEENS_8OptionalIS0_EERKT_ 0000000000000256 R_X86_64_PLT32           sched_yield-0x4
+  .text._ZN2AK14Utf16FlyString28create_fly_string_from_cacheINS_9Utf16ViewEEENS_8OptionalIS0_EERKT_ 00000000000000f5 R_X86_64_PLT32           sched_yield-0x4
+  .text._ZN2AK14Utf16FlyString28create_fly_string_from_cacheINS_9Utf16ViewEEENS_8OptionalIS0_EERKT_ 000000000000039d R_X86_64_PLT32           sched_yield-0x4
+  .text._ZN2AK6Detail15Utf16StringDataD2Ev 0000000000000071 R_X86_64_PLT32           sched_yield-0x4

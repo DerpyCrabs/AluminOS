@@ -1,0 +1,22 @@
+{
+  "runtime_exports_source": "personality/browser-runtime/src/exports.rs",
+  "runtime_exports_source_sha256": "80b69e892d4a9c61132f242afaa7e058caba9ce5bbd2059f5900e02e381398b5",
+  "queue_export_count": 7,
+  "queue_exports": [
+    "aluminos_browser_v1_assert_owner_thread",
+    "aluminos_browser_v1_cancel_task",
+    "aluminos_browser_v1_dispatch_one",
+    "aluminos_browser_v1_enqueue",
+    "aluminos_browser_v1_enqueue_after",
+    "aluminos_browser_v1_quit_requested",
+    "aluminos_browser_v1_request_quit"
+  ],
+  "queue_exports_missing_from_inventory": [],
+  "other_browser_imports": [
+    "aluminos_browser_v1_present",
+    "aluminos_browser_v1_request_cancel",
+    "aluminos_browser_v1_request_start"
+  ],
+  "rust_tests_rerun": false,
+  "native_execution_claim": false
+}

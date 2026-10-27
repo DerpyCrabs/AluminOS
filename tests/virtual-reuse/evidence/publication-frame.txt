@@ -1,0 +1,33 @@
+
+/home/crab/Projects/AluminOS-runs/run.G8u7N7Hl/target/xtask/logs/run-1793070121873249279-3195701/browser-kernel.elf:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+ffffffff800043e0 <<aluminos_kernel::arch::memory::Active>::publish_extension::<256>>:
+ffffffff800043e0:      	pushq	%rbp
+ffffffff800043e1:      	pushq	%r15
+ffffffff800043e3:      	pushq	%r14
+ffffffff800043e5:      	pushq	%r13
+ffffffff800043e7:      	pushq	%r12
+ffffffff800043e9:      	pushq	%rbx
+ffffffff800043ea:      	movq	%rsp, %r11
+ffffffff800043ed:      	subq	$0x1b000, %r11  # imm = 0x1B000
+ffffffff800043f4:      	subq	$0x1000, %rsp   # imm = 0x1000
+ffffffff800043fb:      	movq	$0x0, (%rsp)
+ffffffff80004403:      	cmpq	%r11, %rsp
+ffffffff80004406:      	jne	0xffffffff800043f4 <<aluminos_kernel::arch::memory::Active>::publish_extension::<256>+0x14>
+ffffffff80004408:      	subq	$0xa48, %rsp    # imm = 0xA48
+ffffffff8000440f:      	movq	%rdx, %r12
+ffffffff80004412:      	movq	%rsi, %r14
+ffffffff80004415:      	movq	%rdi, %rbx
+ffffffff80004418:      	movq	%r9, 0x68(%rsp)
+ffffffff8000441d:      	cmpl	$0x2, (%rdx)
+ffffffff80004420:      	jne	0xffffffff800044b9 <<aluminos_kernel::arch::memory::Active>::publish_extension::<256>+0xd9>
+ffffffff80004426:      	movzbl	0x8(%r12), %ebp
+ffffffff8000442c:      	leaq	0x10(%r12), %rsi
+ffffffff80004431:      	addq	$0xc48, %r14    # imm = 0xC48
+ffffffff80004438:      	movl	$0x5070, %edx   # imm = 0x5070
+ffffffff8000443d:      	movq	%r14, %rdi
+ffffffff80004440:      	callq	*0x6c391f2(%rip) # 0xffffffff86c3d638 <xmlXPathXMLNamespaceStruct+0x38>
+ffffffff80004446:      	movq	0x20(%r12), %rax
+ffffffff8000444b:      	movq	%rax, 0x1198e(%rsp)

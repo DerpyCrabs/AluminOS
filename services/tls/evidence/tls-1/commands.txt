@@ -1,0 +1,26 @@
+Host: spark-2
+Isolated working directory: /tmp/aluminos-tls-fix-NtGa9kpZ
+Toolchain: nightly-2026-10-26
+Fixture: copy services/tls, excluding prior evidence; append [workspace] ONLY to remote Cargo.toml.
+No local manifest/lockfile or parent workspace changes.
+
+Before production fix:
+cargo +nightly-2026-10-26 test --locked -j8 fragmented_
+  red-fragmented.log; exit 101; 2 panics, 4 passes.
+
+After production fix and cargo +nightly-2026-10-26 fmt on the remote snapshot:
+cargo +nightly-2026-10-26 test --locked -j8 fragmented_
+  green-fragmented.log; exit 0; 6 passes.
+cargo +nightly-2026-10-26 build --locked --release --target x86_64-unknown-none -j8
+  x86-fragmented.log; exit 0.
+cargo +nightly-2026-10-26 test --locked -j8 -- --skip fragmented_
+  green-existing.log; exit 0; 13 passes.
+
+Target flags in .cargo/config.toml (fingerprinted in runner-source.sha256):
+--cfg poly1305_force_soft
+--cfg chacha20_force_soft
+--cfg 'curve25519_dalek_backend="serial"'
+sha2 force-soft feature remains enabled in Cargo.toml.
+
+The runner manifest differs from local Cargo.toml only by appended [workspace].
+All code/test/lock/config fingerprints in runner-source.sha256 match local-source.sha256.

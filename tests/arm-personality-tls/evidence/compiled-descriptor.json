@@ -1,0 +1,25 @@
+{
+  "object": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-libc/libc.a.p/sysdeps_aluminos_glue.cpp.o",
+  "sha256": "013b32f5036d62de575f192421f7ebe9ec5ff1bc9c15f5cb56b7fe5c4ab2c3b8",
+  "machine": 183,
+  "descriptor": [
+    1,
+    144,
+    8,
+    16,
+    0,
+    8,
+    16,
+    24,
+    28,
+    32,
+    40,
+    104,
+    112,
+    120,
+    128,
+    136,
+    16,
+    1024
+  ]
+}

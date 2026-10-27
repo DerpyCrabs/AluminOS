@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Direct-call filesystem API and volatile RAM implementation. Requires an allocator.
 extern crate alloc;
+pub mod archive;
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 

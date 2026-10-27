@@ -45,7 +45,14 @@ struct RawRoot {
     cca_present: u32,
     crs: [RawWindow; WINDOWS],
     dma: [RawWindow; WINDOWS],
+    namespace_nodes: u32,
+    dma_definitions: u32,
+    effective_count: u32,
+    namespace_complete: u32,
+    effective: [RawWindow; WINDOWS],
 }
+const _: () = assert!(core::mem::size_of::<RawRoot>() == 1976);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceKind {
     Memory,
@@ -106,7 +113,36 @@ impl RawWindow {
 pub struct PciRoot {
     raw: RawRoot,
 }
+/// Authenticated namespace snapshot, borrowed from a genuine interpreter root.
+/// No public constructor or boolean can manufacture it. This is firmware
+/// evidence only: platform admission and owned mapping remain mandatory.
+/// No windows means no _DMA was defined, never an unrestricted DMA aperture.
+/// Snapshot validity requires unchanged firmware resource configuration: after
+/// _SRS or namespace reconfiguration discard the roots and enumerate again.
+///
+/// ```compile_fail
+/// use aluminos_acpi::pci::NamespaceDma;
+/// let forged = NamespaceDma { root: todo!() };
+/// ```
+pub struct NamespaceDma<'a> {
+    root: &'a PciRoot,
+}
+impl NamespaceDma<'_> {
+    pub fn root(&self) -> &PciRoot { self.root }
+    /// Effective inherited _CCA; no ISA default is applied.
+    pub fn coherent(&self) -> Option<bool> { self.root.coherent() }
+    pub fn examined_nodes(&self) -> u32 { self.root.raw.namespace_nodes }
+    pub fn dma_definitions(&self) -> u32 { self.root.raw.dma_definitions }
+    /// Composed child-to-ancestor numeric ranges, not usable DMA addresses.
+    pub fn windows(&self) -> impl Iterator<Item = Window> + '_ {
+        self.root.raw.effective[..self.root.raw.effective_count as usize]
+            .iter().map(|w| w.checked().expect("validated namespace DMA"))
+    }
+}
 impl PciRoot {
+    /// Available only after complete bounded namespace extraction and validation.
+    pub fn namespace_dma(&self) -> NamespaceDma<'_> { NamespaceDma { root: self } }
+
     /// MCFG is bus-zero-relative. This yields a checked physical descriptor,
     /// never a mapping; callers still need owned device-map authorization.
     pub fn configuration_address(
@@ -197,6 +233,13 @@ impl Acpi {
     }
 }
 impl Interpreter<'_> {
+    /// Query the retained, initialized firmware table inventory. Absence is
+    /// distinct from lookup failure and proves nothing about unknown hardware.
+    pub fn has_table(&self, signature: &[u8; 4]) -> Result<bool, Error> {
+        // SAFETY: this borrow retains the unique initialized interpreter and
+        // its immutable table mappings, just like dma_tables below.
+        Ok(unsafe { crate::find(signature)? }.is_some())
+    }
     pub fn acpi(&self) -> &Acpi {
         self.acpi
     }
@@ -247,12 +290,21 @@ fn validate_root(r: &RawRoot) -> Result<(), Error> {
         || (r.cca_present != 0 && r.cca > 1)
         || r.crs_count as usize > WINDOWS
         || r.dma_count as usize > WINDOWS
+        || r.effective_count as usize > WINDOWS
+        || r.namespace_complete != 1
+        || r.namespace_nodes == 0 || r.namespace_nodes > 32
+        || r.dma_definitions > r.namespace_nodes
+        || (r.dma_definitions == 0) != (r.effective_count == 0)
+        || r.dma_present > 1 || r.cca_present > 1
+        || (r.dma_present == 0 && r.dma_count != 0)
+        || (r.dma_present == 1 && (r.dma_count == 0 || r.dma_definitions == 0))
     {
         return Err(Error::InvalidLength);
     }
     for list in [
         &r.crs[..r.crs_count as usize],
         &r.dma[..r.dma_count as usize],
+        &r.effective[..r.effective_count as usize],
     ] {
         for (i, raw) in list.iter().enumerate() {
             let w = raw.checked()?;
@@ -266,6 +318,11 @@ fn validate_root(r: &RawRoot) -> Result<(), Error> {
                     return Err(Error::InvalidLength);
                 }
             }
+        }
+    }
+    for w in &r.effective[..r.effective_count as usize] {
+        if w.kind != 0 || w.maximum.checked_add(w.translation).is_none_or(|n| n == u64::MAX) {
+            return Err(Error::InvalidLength);
         }
     }
     if !r.crs[..r.crs_count as usize]
@@ -285,6 +342,8 @@ mod tests {
             segment: 3,
             base_bus: 17,
             crs_count: 2,
+            namespace_nodes: 1,
+            namespace_complete: 1,
             ..RawRoot::default()
         };
         r.crs[0] = RawWindow {
@@ -303,6 +362,32 @@ mod tests {
             ..RawWindow::default()
         };
         r
+    }
+    #[test]
+    fn namespace_evidence_is_bound_and_validated() {
+        let mut r = root();
+        let authentic = PciRoot { raw: r };
+        let evidence = authentic.namespace_dma();
+        assert!(core::ptr::eq(evidence.root(), &authentic));
+        assert_eq!(evidence.coherent(), None);
+        assert_eq!(evidence.dma_definitions(), 0);
+        assert_eq!(evidence.examined_nodes(), 1);
+        assert_eq!(evidence.windows().count(), 0);
+        r.namespace_complete = 0;
+        assert!(validate_root(&r).is_err());
+        r.namespace_complete = 1;
+        r.dma_definitions = 1;
+        assert!(validate_root(&r).is_err());
+        r.effective_count = 1;
+        r.effective[0] = r.crs[1];
+        validate_root(&r).unwrap();
+        let authentic = PciRoot { raw: r };
+        assert!(authentic.dma_windows().is_none());
+        assert_eq!(authentic.namespace_dma().windows().next().unwrap().translation, 0x10000);
+        r.effective[0].kind = 1;
+        assert!(validate_root(&r).is_err());
+        r = root(); r.namespace_nodes = 33;
+        assert!(validate_root(&r).is_err());
     }
     #[test]
     fn root_bounds_translation_and_nonzero_ecam_bus() {

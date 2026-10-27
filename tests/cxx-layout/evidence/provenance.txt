@@ -1,0 +1,5 @@
+Base frozen source: /home/crab/Projects/AluminOS-runs/run.c2NkCCAh/target/xtask/logs/run-1793049937020291108-3605769/source
+Only three source changes: arch/x86_64/linker.ld, scripts/test-kernel-layout.py, tests/cxx-layout/check.py
+Archive inputs byte-identical to failed invocation. Original run untouched.
+Command: CARGO_BUILD_JOBS=8 ALUMINOS_CXX_INPUTS=/home/crab/Projects/AluminOS-runs/cxx-layout.T83xgYFj/cxx-inputs rustup run nightly-2026-10-26 cargo rustc -j8 -Zbuild-std=core,alloc -Zbuild-std-features= --locked -p aluminos-kernel --bin aluminos-kernel --release --target x86_64-unknown-none --target-dir /home/crab/Projects/AluminOS-runs/cxx-layout.T83xgYFj/cargo --features test-cxx
+No guest execution.

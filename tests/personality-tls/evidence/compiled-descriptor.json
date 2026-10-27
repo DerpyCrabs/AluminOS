@@ -1,0 +1,27 @@
+{
+  "object": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/sysdeps_aluminos_glue.cpp.o",
+  "sha256": "71119d87100abb3eaff51ab0c78bbdce348d5cd467f94a46de5406877cd66d3d",
+  "elf_machine": 62,
+  "section": ".rodata.aluminos_libc_tcb_layout_v1",
+  "uint64_members_in_header_order": [
+    1,
+    152,
+    8,
+    0,
+    0,
+    8,
+    16,
+    24,
+    28,
+    40,
+    48,
+    112,
+    120,
+    128,
+    136,
+    144,
+    16,
+    1024
+  ],
+  "method": "ELF64 little-endian section extraction; no build or execution"
+}

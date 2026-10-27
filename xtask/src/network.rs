@@ -1,0 +1,159 @@
+//! Native TLS fixture evidence, composed with the existing display classifier.
+use std::{fs, io, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+pub const CPU: &str = "Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce";
+pub const DEVICE: &str = "virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=";
+pub const MODULES: [(&str, &str); 3] = [("boot-time", "aluminos-time-v1"), ("https-root.der", "aluminos-https-root-v1"), ("https-nonce", "aluminos-https-nonce-v1")];
+pub fn valid_nonce(nonce: &str) -> bool {
+    nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub fn verify_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
+    if !valid_nonce(nonce) || !serial.ends_with('\n') { return Err("invalid HTTPS nonce/transcript".into()); }
+    let expected = format!("AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce={nonce}");
+    let lines: Vec<_> = serial.lines().collect();
+    let records: Vec<_> = lines.iter().enumerate().filter(|(_, l)| l.contains("HTTPS")).collect();
+    let ready = lines.iter().position(|l| *l == crate::display::READY).ok_or("missing display ready")?;
+    if records.len() != 1 || *records[0].1 != expected || records[0].0 >= ready {
+        return Err("missing, conflicting or out-of-order native HTTPS result".into());
+    }
+    if server != format!("GET /aluminos host=aluminos.test nonce={nonce}\nRESPONSE 200 nonce={nonce}\n") {
+        return Err("missing or conflicting actual HTTPS request/response".into());
+    }
+    Ok(())
+}
+pub fn prepare(directory: &Path) -> io::Result<()> {
+    let result = Command::new("python3").args(["-c", include_str!("../https_fixture.py"), "prepare"]).arg(directory).output()?;
+    if !result.status.success() { return Err(io::Error::other(format!("HTTPS certificate preparation failed: {}", String::from_utf8_lossy(&result.stderr)))); }
+    Ok(())
+}
+pub fn write_modules(directory: &Path, fat: &Path) -> io::Result<()> {
+    let root = fs::read(directory.join("https-root.der"))?;
+    let nonce = fs::read_to_string(directory.join("https-nonce"))?;
+    if root.is_empty() || root.len() > 16384 || !valid_nonce(&nonce) { return Err(io::Error::other("invalid HTTPS boot modules")); }
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs();
+    fs::write(fat.join("boot-time"), seconds.to_le_bytes())?;
+    fs::write(fat.join("https-root.der"), root)?;
+    fs::write(fat.join("https-nonce"), nonce)
+}
+pub struct Fixture { child: Child, directory: PathBuf }
+impl Fixture {
+    pub fn start(directory: &Path) -> io::Result<Self> {
+        let ready = directory.join("ready");
+        if ready.exists() { return Err(io::Error::other("fixture directory already used")); }
+        let child = Command::new("python3").args(["-c", include_str!("../https_fixture.py"), "serve"]).arg(directory)
+            .stdin(Stdio::null()).stdout(fs::File::create(directory.join("requests.log"))?)
+            .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
+        let mut fixture = Self { child, directory: directory.to_owned() };
+        let started = Instant::now();
+        loop {
+            if fixture.child.try_wait()?.is_some() { return Err(io::Error::other("HTTPS fixture exited before readiness; see server.stderr.log")); }
+            if fs::read_to_string(&ready).ok().as_deref() == Some(&format!("{}\n", fixture.child.id())) { return Ok(fixture); }
+            if started.elapsed() > Duration::from_secs(5) { return Err(io::Error::other("HTTPS fixture readiness timeout")); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    pub fn evidence(&mut self) -> io::Result<String> {
+        if self.child.try_wait()?.is_some() { return Err(io::Error::other("HTTPS fixture exited during guest")); }
+        fs::read_to_string(self.directory.join("requests.log"))
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+}
+
+pub const CLOCK_BUDGET_SECONDS: u64 = 300;
+pub const BROWSER_CLOCK_BUDGET_SECONDS: u64 = 450;
+pub const CLOCK_ALLOWANCE_SECONDS: u64 = 2;
+// One extra second covers flooring the paired realtime sample.
+pub const CLOCK_WINDOW_SECONDS: u64 = CLOCK_BUDGET_SECONDS + CLOCK_ALLOWANCE_SECONDS + 1;
+
+/// Pure acceptance predicate shared by the prelaunch and final evidence gates.
+/// Dates are the actual leaf and CA [notBefore, notAfter] Unix seconds.
+pub fn validate_clock_window(start: Duration, finish: Duration, elapsed: Duration, dates: &[[u64; 2]; 2]) -> Result<(), String> {
+    validate_window(start,finish,elapsed,dates,CLOCK_BUDGET_SECONDS)
+}
+pub fn validate_browser_clock_window(start:Duration,finish:Duration,elapsed:Duration,dates:&[[u64;2];2])->Result<(),String> {
+    validate_window(start,finish,elapsed,dates,BROWSER_CLOCK_BUDGET_SECONDS)
+}
+fn validate_window(start:Duration,finish:Duration,elapsed:Duration,dates:&[[u64;2];2],budget:u64)->Result<(),String> {
+    if elapsed > Duration::from_secs(budget) {
+        return Err(format!("network evidence exceeded {budget}-second stamp-to-finish budget"));
+    }
+    let stamp = start.as_secs();
+    let upper = stamp.checked_add(budget+CLOCK_ALLOWANCE_SECONDS+1).ok_or("clock window overflow")?;
+    if dates.iter().any(|[before, after]| *before > stamp || *after < upper) {
+        return Err("leaf/CA validity does not cover complete finite clock window".into());
+    }
+    let predicted = start.checked_add(elapsed).ok_or("clock prediction overflow")?;
+    let divergence = if finish >= predicted { finish - predicted } else { predicted - finish };
+    if divergence > Duration::from_secs(CLOCK_ALLOWANCE_SECONDS)
+        || finish < Duration::from_secs(stamp) || finish > Duration::from_secs(upper) {
+        return Err("host realtime/monotonic divergence or out-of-window realtime".into());
+    }
+    Ok(())
+}
+
+pub fn certificate_dates(directory: &Path) -> io::Result<[[u64; 2]; 2]> {
+    let result = Command::new("python3").args(["-c", include_str!("../https_fixture.py"), "dates"]).arg(directory).output()?;
+    if !result.status.success() { return Err(io::Error::other(format!("certificate date decoding failed: {}", String::from_utf8_lossy(&result.stderr)))); }
+    serde_json::from_slice(&result.stdout).map_err(io::Error::other)
+}
+
+/// Owned monotonic epoch and paired host realtime at the final FAT stamp.
+/// Endpoint checks assume no intervening clock step that later reverses.
+pub struct ClockWindow {
+    monotonic: Instant,
+    realtime: Duration,
+    dates: [[u64; 2]; 2],
+    budget:u64,
+}
+impl ClockWindow {
+    pub fn stamp(dates: [[u64; 2]; 2]) -> io::Result<Self> {Self::with_budget(dates,CLOCK_BUDGET_SECONDS)}
+    pub fn stamp_browser(dates:[[u64;2];2])->io::Result<Self> {Self::with_budget(dates,BROWSER_CLOCK_BUDGET_SECONDS)}
+    fn with_budget(dates:[[u64;2];2],budget:u64)->io::Result<Self> {
+        let monotonic = Instant::now();
+        let realtime = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+        Ok(Self { monotonic, realtime, dates, budget })
+    }
+    pub fn seconds(&self) -> u64 { self.realtime.as_secs() }
+    /// Always retain the measured samples and verdict, including rejected gates.
+    pub fn check(&self, evidence: &Path, phase: &str) -> io::Result<()> {
+        let finish = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+        let elapsed = self.monotonic.elapsed();
+        let budget=self.budget;
+        let result = validate_window(self.realtime, finish, elapsed, &self.dates,budget);
+        let stamp = self.seconds();
+        let upper = stamp.checked_add(budget+CLOCK_ALLOWANCE_SECONDS+1).ok_or_else(|| io::Error::other("clock window overflow"))?;
+        fs::write(evidence, format!("phase={phase}\nstart-realtime-ns={}\nfinish-realtime-ns={}\nmonotonic-start=0-relative-owned-Instant\nmonotonic-finish-ns={}\nduration-ns={}\nbudget-seconds={budget}\ndivergence-allowance-seconds={CLOCK_ALLOWANCE_SECONDS}\nrounding-allowance-seconds=1\nwindow-start={stamp}\nwindow-end={upper}\nleaf-notBefore={}\nleaf-notAfter={}\nca-notBefore={}\nca-notAfter={}\nclock-premise=ADR0053-reset-relative-1GHz-no-TSC-writes\noperational-premise=no-host-clock-step-even-if-later-reversed\nresult={result:?}\n", self.realtime.as_nanos(), finish.as_nanos(), elapsed.as_nanos(), elapsed.as_nanos(), self.dates[0][0], self.dates[0][1], self.dates[1][0], self.dates[1][1]))?;
+        result.map_err(io::Error::other)
+    }
+}
+
+/// Additional network-only clock continuity gate over retained QMP JSONL.
+/// The initial RESUME may arrive before or after cont's response.
+pub fn verify_qmp_clock(transcript: &str) -> Result<(), String> {
+    let (mut cont, mut resume, mut acknowledged, mut quit) = (false, false, false, false);
+    if !transcript.ends_with('\n') { return Err("truncated QMP clock evidence".into()); }
+    for line in transcript.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("invalid QMP clock evidence: {e}"))?;
+        if let Some(command) = value.get("host-command") {
+            match command["execute"].as_str() {
+                Some("cont") if !cont && command["id"] == "start" => cont = true,
+                Some("quit") if resume && acknowledged && !quit => quit = true,
+                Some("qmp_capabilities" | "screendump") => (),
+                _ => return Err("unexpected command in network QMP clock evidence".into()),
+            }
+        }
+        if value["id"] == "start" && value.get("return").is_some() {
+            if !cont || acknowledged { return Err("unexpected cont acknowledgment".into()); }
+            acknowledged = true;
+        }
+        match value["event"].as_str() {
+            Some("RESUME") if cont && !resume && !quit => resume = true,
+            Some("RESUME" | "RESET" | "SUSPEND" | "SUSPEND_DISK" | "WAKEUP" | "MIGRATION" | "MIGRATION_PASS" | "COLO_EXIT") => return Err("network clock discontinuity".into()),
+            Some("STOP") if cont => return Err("network paused after cont".into()),
+            _ => (),
+        }
+    }
+    if !cont || !resume || !acknowledged { return Err("missing initial cont/RESUME evidence".into()); }
+    Ok(())
+}

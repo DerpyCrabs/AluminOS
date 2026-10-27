@@ -1,0 +1,51 @@
+[
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-native-lagom/lib/liblagom-ak.a",
+    "sha256": "94ddc61ad1aafb05e54b321f3d4ed348e54185c15b7204dfceff07da8a771486",
+    "bytes": 1207940,
+    "members": 38,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-native-lagom/lib/liblagom-coreminimal.a",
+    "sha256": "a5d25c3f540def65b086a37c71feb37183ce4e4977fc70302d0c1b6f91e08f92",
+    "bytes": 352072,
+    "members": 12,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libsimdutf.a",
+    "sha256": "c05ab6b631f0079a91ff22e97e36d1b7fbfb334832408b91c04a3ea25184cc69",
+    "bytes": 471684,
+    "members": 1,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libc++.a",
+    "sha256": "426f123d1399bfaaa6eea092e0f69b83555948a7632386e05155f0ac7022db5d",
+    "bytes": 699480,
+    "members": 42,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libc++abi.a",
+    "sha256": "488ad881eaa465208cbc1704477b9cd8ab40554aab42dc30709a68839dd6c953",
+    "bytes": 740374,
+    "members": 17,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libc.a",
+    "sha256": "172d2c64f78f56ab3f19d16e8db5710cb78d1e976647bc3e6bb73de3f3a9961b",
+    "bytes": 23815622,
+    "members": 423,
+    "machine": "EM_AARCH64"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/aluminos/libclang_rt.builtins-aarch64.a",
+    "sha256": "135b8a2324b7c8f867952092dd003f3366b4183b975ed9cc9bf98c8c989d0544",
+    "bytes": 363012,
+    "members": 281,
+    "machine": "EM_AARCH64"
+  }
+]

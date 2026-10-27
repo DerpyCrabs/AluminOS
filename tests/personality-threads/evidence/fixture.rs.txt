@@ -1,0 +1,4 @@
+
+mod personality_threads;
+extern "C" fn thread_fixture_fatal()->! { component_runtime::fatal("thread-compile-fixture") }
+aluminos_libc_thread_runtime::export_threads!(THREAD_FIXTURE,personality_threads::Backend,thread_fixture_fatal);

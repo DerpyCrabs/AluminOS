@@ -1,0 +1,14 @@
+{
+  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry/libaluminos-native-entry.a": "bf42b6cb23ceb626b846d52ce83fc32d29e1e1b51f28df8479941ec18d0ce946",
+  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a": "15d973e60479390092fdb32273e2892d8e2fb8762cabf29af79ba40d9c3efd39",
+  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a": "9a728dbf8b546d32012bcf232ca51919367d559ae690dccfccae157581c3fc4d",
+  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-unicode.a": "bbc09b60b092523d379f9272f787c55fe4ed87ba40c1c3748eb26973172feeba",
+  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a": "548b4a5c18031cc70f6e6582ac7cbe2147080c2fb9d71d8b249884067a3e18b7",
+  "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a": "47a922dcb7aef42b60b77c4197a8ffd1086c59a57aa6395de4cb2cce2f448af9",
+  "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicudata.a": "5b8f37bedcd5f8cd1efda3fae803af00282dabf0053315df3f9005ca09a780de",
+  "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libsimdutf.a": "7e4afe46ebe57de59712755f2c2370dc16b78e83456b2c44bb88dd6783e6c819",
+  "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a": "fc6890d7d81df742f4d62ad90b526a3881da4a4d7e9df8ccb161052e2b2765d9",
+  "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a": "cd9759f4498f760a630453f0a3f305973d1656677cc6ae8b6c34c25adb232159",
+  "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a": "946e228acea098dcbe319a9d8af9ef6b9bc3c5565404797b6341c1ec4eb2b12a",
+  "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/aluminos/libclang_rt.builtins-x86_64.a": "58b9d4fda80d8c65053b06ad10bf1d8faf4baab66ebd92bab20b43cd6eaf0e6f"
+}

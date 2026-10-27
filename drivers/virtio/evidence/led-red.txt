@@ -1,0 +1,24 @@
+   Compiling aluminos-virtio v0.1.0 (/tmp/aluminos-virtio-shAs603C/virtio)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.20s
+     Running tests/device.rs (target/debug/build/aluminos-virtio/4f786bde006b7fdc/out/device-4f786bde006b7fdc)
+
+running 1 test
+test led_failure_reports_loss_on_next_poll ... FAILED
+
+failures:
+
+---- led_failure_reports_loss_on_next_poll stdout ----
+
+thread 'led_failure_reports_loss_on_next_poll' (1565193) panicked at virtio/tests/device.rs:81:5:
+assertion `left == right` failed
+  left: Some([Key { key: Us('a'), state: Pressed }])
+ right: Some([Resynchronize])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    led_failure_reports_loss_on_next_poll
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p aluminos-virtio --test device`

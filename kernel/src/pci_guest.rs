@@ -190,6 +190,9 @@ mod native {
         _same_cpu: PhantomData<*mut ()>,
     }
     impl Inventory<'_> {
+        pub(crate) fn belongs_to(&self, host: &BootstrapHost) -> bool {
+            core::ptr::eq(self.host, host)
+        }
         pub fn functions(&self) -> &[Function] {
             &self.functions
         }

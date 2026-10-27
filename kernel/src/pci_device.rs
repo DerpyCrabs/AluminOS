@@ -1,0 +1,370 @@
+//! Exclusive native PCI ownership. Numeric BAR descriptions are never authority.
+//! Claims and mapping backing are permanently retained by BootstrapHost (ADR0030).
+use aluminos_acpi::{
+    host::{HostError, Result},
+    pci::{ResourceKind, Window},
+};
+
+/// Last claim operation attempted; diagnostics confer no device authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimStage {
+    Inventory, Header, RootConfig, ConfigExclusivity, ConfigMap, Identity,
+    DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, NetworkReset, BusMasterClear, BarSizing, BarTranslation,
+    BarExclusions, BarMap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SizedBar {
+    pub bus: u64,
+    pub bytes: u64,
+}
+/// Internal transaction seam; production accesses only the admitted Host ECAM lease.
+pub(crate) trait Configuration {
+    fn read(&mut self, offset: usize, short: bool) -> Result<u32>;
+    fn read8(&mut self, _offset: usize) -> Result<u8> { Err(HostError::Unsupported) }
+    fn write8(&mut self, _offset: usize, _value: u8) -> Result<()> { Err(HostError::Unsupported) }
+    fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()>;
+}
+fn checked_write(c: &mut impl Configuration, offset: usize, short: bool, value: u32) -> Result<()> {
+    c.write(offset, short, value)?;
+    if c.read(offset, short)? != value {
+        return Err(HostError::Mapping);
+    }
+    Ok(())
+}
+/// Only a caller holding a device reset receipt may invoke this resource step.
+/// A command readback is containment, not a substitute for device reset.
+pub(crate) fn clear_bus_master(c: &mut impl Configuration) -> Result<()> {
+    let command = c.read(4, true)?;
+    checked_write(c, 4, true, command & !4)
+}
+/// Final failed-claim/enable cleanup; resources remain retained in all cases.
+pub(crate) fn quarantine_decode(c: &mut impl Configuration, command: u32, poisoned: &mut bool) {
+    // A failed/ignored write or failed/mismatched readback leaves B's decoded
+    // extent uncertain. Root-window exclusion alone cannot revoke live A handles:
+    // poison the shared Host admission, retaining every claim and mapping.
+    if checked_write(c, 4, true, command & !7).is_err() {
+        *poisoned = true;
+    }
+}
+/// Snapshot first, disable I/O+memory decode and bus mastering, size pairs, restore.
+/// Every mutation failure stays quarantined by the caller even if cleanup succeeds.
+/// Error cleanup never re-enables decode. No BAR restoration if disabling cannot
+/// be verified: touching addresses with live decode would compound the failure.
+pub(crate) fn size_bars(c: &mut impl Configuration) -> Result<[Option<SizedBar>; 6]> {
+    let command = c.read(4, true)?;
+    if command & 4 != 0 {
+        return Err(HostError::Denied);
+    }
+    let disabled = command & !7;
+    let mut saved = [0; 6];
+    for (i, v) in saved.iter_mut().enumerate() {
+        *v = c.read(16 + i * 4, false)?;
+    }
+    if let Err(e) = checked_write(c, 4, true, disabled) {
+        let _ = checked_write(c, 4, true, disabled);
+        return Err(e);
+    }
+    let probe = (|| {
+        let mut result = [None; 6];
+        let mut i = 0;
+        while i < 6 {
+            let low = saved[i];
+            if low & 1 != 0 || low & 6 == 2 || low & 6 == 6 {
+                return Err(HostError::Unsupported);
+            }
+            let wide = low & 6 == 4;
+            if wide && i == 5 {
+                return Err(HostError::Unsupported);
+            }
+            c.write(16 + i * 4, false, u32::MAX)?;
+            if wide {
+                c.write(20 + i * 4, false, u32::MAX)?;
+            }
+            let mask_low = c.read(16 + i * 4, false)?;
+            let mask_high = if wide { c.read(20 + i * 4, false)? } else { 0 };
+            // Restore this BAR before continuing; paired halves with decode off.
+            checked_write(c, 16 + i * 4, false, low)?;
+            if wide {
+                checked_write(c, 20 + i * 4, false, saved[i + 1])?;
+            }
+            if mask_low == 0 && !wide {
+                if low != 0 {
+                    return Err(HostError::Invalid);
+                }
+                i += 1;
+                continue;
+            }
+            if mask_low & 15 != low & 15 {
+                return Err(HostError::Invalid);
+            }
+            let mask = (mask_low & !15) as u64 | ((mask_high as u64) << 32);
+            let bus = (low & !15) as u64 | if wide { (saved[i + 1] as u64) << 32 } else { 0 };
+            let bytes = if wide {
+                (!mask).checked_add(1)
+            } else {
+                Some((!mask as u32 as u64) + 1)
+            }
+            .filter(|n| *n >= 16 && n.is_power_of_two())
+            .ok_or(HostError::Invalid)?;
+            if bus == 0 || bus & (bytes - 1) != 0 || bus.checked_add(bytes).is_none() {
+                return Err(HostError::Denied);
+            }
+            result[i] = Some(SizedBar { bus, bytes });
+            i += if wide { 2 } else { 1 };
+        }
+        Ok(result)
+    })();
+    if probe.is_err() {
+        // Continue all cleanup attempts, including a half-written 64-bit pair.
+        for (i, v) in saved.iter().enumerate() {
+            let _ = checked_write(c, 16 + i * 4, false, *v);
+        }
+        let _ = checked_write(c, 4, true, disabled);
+        return probe;
+    }
+    if let Err(e) = checked_write(c, 4, true, command) {
+        let _ = checked_write(c, 4, true, disabled);
+        return Err(e);
+    }
+    probe
+}
+pub(crate) fn translate(bar: SizedBar, windows: impl Iterator<Item = Window>) -> Result<u64> {
+    let mut found = None;
+    for w in windows.filter(|w| w.kind == ResourceKind::Memory) {
+        let end = bar.bus.checked_add(bar.bytes).ok_or(HostError::Invalid)?;
+        let window_end = w
+            .bus_start
+            .checked_add(w.length)
+            .ok_or(HostError::Invalid)?;
+        if bar.bus < window_end && w.bus_start < end {
+            let cpu = w
+                .translate(bar.bus, bar.bytes)
+                .map_err(|_| HostError::Denied)?;
+            if found.replace(cpu).is_some() {
+                return Err(HostError::Denied);
+            }
+        }
+    }
+    found.ok_or(HostError::Denied)
+}
+pub(crate) fn bounds(length: u64, offset: usize, bytes: usize) -> Result<()> {
+    if !matches!(bytes, 1 | 2 | 4 | 8)
+        || offset % bytes != 0
+        || (offset as u64)
+            .checked_add(bytes as u64)
+            .is_none_or(|end| end > length)
+    {
+        return Err(HostError::Invalid);
+    }
+    Ok(())
+}
+
+/// Polling-only enable transaction. Caller authenticates Domain and claim,
+/// checks DMA translation state, and quarantines on every mutation failure.
+pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
+    let command = c.read(4, true)?;
+    if command & 7 != 2 { return Err(HostError::Denied); }
+    if c.read(6, true)? & 0x10 != 0 {
+        let mut next = (c.read(0x34, false)? & 255) as usize;
+        let mut seen = [false; 256];
+        while next != 0 {
+            if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
+                return Err(HostError::Invalid);
+            }
+            seen[next] = true;
+            let header = c.read(next, false)?;
+            let kind = header & 255;
+            let control = header >> 16;
+            if (kind == 5 && control & 1 != 0)
+                || (kind == 0x11 && control & 0x8000 != 0) { return Err(HostError::Denied); }
+            next = ((header >> 8) & 255) as usize;
+        }
+    }
+    // BME and INTx Disable, retaining memory decode. No numeric config API.
+    checked_write(c, 4, true, command | 0x404)
+}
+
+#[cfg(not(test))]
+pub use native::{Bar, Device, claim, claim_diagnosed};
+#[cfg(not(test))]
+pub(crate) use native::claim_handoff;
+#[cfg(not(test))]
+mod native {
+    use super::*;
+    use crate::{acpi_host::{BootstrapHost, FunctionToken}, pci_guest::Inventory};
+    use aluminos_acpi::{host::MemoryWidth, pci::PciRoot};
+    use core::marker::PhantomData;
+    /// Affine bootstrap-thread capability; dropping it never returns the function
+    /// to firmware. No public constructor, numeric token, pointer or Clone.
+    pub struct Device<'h> {
+        host: &'h BootstrapHost,
+        id: FunctionToken,
+        root: PciRoot,
+        address: aluminos_pci::Address,
+        _cpu: PhantomData<*mut ()>,
+    }
+    pub fn claim<'h>(
+        host: &'h BootstrapHost,
+        root: &PciRoot,
+        inventory: &Inventory<'h>,
+        index: usize,
+    ) -> Result<Device<'h>> {
+        claim_diagnosed(host, root, inventory, index, &mut ClaimStage::Inventory)
+    }
+    /// Same claim transaction, with its last attempted stage on error.
+    pub fn claim_diagnosed<'h>(
+        host: &'h BootstrapHost,
+        root: &PciRoot,
+        inventory: &Inventory<'h>,
+        index: usize,
+        stage: &mut ClaimStage,
+    ) -> Result<Device<'h>> {
+        claim_inner(host, root, inventory, index, None, stage)
+    }
+    pub(crate) fn claim_handoff<'h>(
+        host: &'h BootstrapHost, root: &PciRoot, inventory: &Inventory<'h>, index: usize,
+        proof: crate::input_handoff::FirmwareHandoff<'_>, stage: &mut ClaimStage,
+    ) -> Result<Device<'h>> {
+        claim_inner(host, root, inventory, index, Some(proof), stage)
+    }
+    fn claim_inner<'h>(
+        host: &'h BootstrapHost, root: &PciRoot, inventory: &Inventory<'h>, index: usize,
+        proof: Option<crate::input_handoff::FirmwareHandoff<'_>>, stage: &mut ClaimStage,
+    ) -> Result<Device<'h>> {
+        *stage = ClaimStage::Inventory;
+        if !inventory.belongs_to(host) {
+            return Err(HostError::Denied);
+        }
+        let function = inventory.functions().get(index).ok_or(HostError::Invalid)?;
+        let id = host.claim_function(root, function, proof, stage)?;
+        Ok(Device {
+            host,
+            id,
+            root: *root,
+            address: function.address,
+            _cpu: PhantomData,
+        })
+    }
+    impl Device<'_> {
+        pub fn root(&self) -> &PciRoot {
+            &self.root
+        }
+        pub fn address(&self) -> aluminos_pci::Address {
+            self.address
+        }
+        pub(crate) fn belongs_to(&self, host: &BootstrapHost) -> bool {
+            core::ptr::eq(self.host, host)
+        }
+        pub(crate) fn enable_bus_master(&self, domain: &crate::dma::Domain<'_, '_>) -> Result<()> {
+            if !domain.belongs_to(self) { return Err(HostError::Denied); }
+            self.host.device_enable_bus_master(&self.id)
+        }
+        pub fn dma_preflight(&self) -> Result<()> {
+            self.host.device_dma_preflight(&self.id)
+        }
+        pub fn config_read(&self, offset: usize, width: aluminos_acpi::host::Width) -> Result<u32> {
+            self.host.device_config_read(&self.id, offset, width)
+        }
+
+        /// Enable memory decode only, after every BAR is validated and mapped.
+        /// This cannot enable bus mastering or grant DMA/interrupt authority.
+        pub fn enable_memory(&self) -> Result<()> {
+            self.host.device_enable_memory(&self.id)
+        }
+        pub fn bar(&self, index: u8) -> Result<Bar<'_>> {
+            let length = self.host.device_bar_length(&self.id, index)?;
+            Ok(Bar {
+                host: self.host,
+                id: &self.id,
+                index,
+                offset: 0,
+                length,
+                release: true,
+                _borrow: PhantomData,
+            })
+        }
+    }
+    /// Bounded MMIO: Host admits one live top-level handle per disjoint BAR.
+    /// Shared Device borrow permits a DMA Domain to retain authentic identity;
+    /// each subregion exclusively borrows its parent MMIO handle.
+    /// No raw-address escape. Register semantics remain the driver's obligation.
+    pub struct Bar<'d> {
+        host: &'d BootstrapHost,
+        id: &'d FunctionToken,
+        index: u8,
+        offset: u64,
+        length: u64,
+        release: bool,
+        _borrow: PhantomData<&'d mut Device<'d>>,
+    }
+    impl Drop for Bar<'_> {
+        fn drop(&mut self) {
+            if self.release {
+                self.host.device_release_bar(self.id, self.index);
+            }
+        }
+    }
+    impl Bar<'_> {
+        pub fn len(&self) -> u64 {
+            self.length
+        }
+        pub fn subregion(&mut self, offset: u64, length: u64) -> Result<Bar<'_>> {
+            if length == 0
+                || offset
+                    .checked_add(length)
+                    .is_none_or(|end| end > self.length)
+            {
+                return Err(HostError::Invalid);
+            }
+            Ok(Bar {
+                host: self.host,
+                id: self.id,
+                index: self.index,
+                offset: self.offset.checked_add(offset).ok_or(HostError::Invalid)?,
+                length,
+                release: false,
+                _borrow: PhantomData,
+            })
+        }
+        fn access(&mut self, offset: usize, width: MemoryWidth, write: Option<u64>) -> Result<u64> {
+            let bytes = match width {
+                MemoryWidth::U8 => 1,
+                MemoryWidth::U16 => 2,
+                MemoryWidth::U32 => 4,
+                MemoryWidth::U64 => 8,
+            };
+            bounds(self.length, offset, bytes)?;
+            let offset = self
+                .offset
+                .checked_add(offset as u64)
+                .ok_or(HostError::Invalid)?;
+            self.host
+                .device_access(self.id, self.index, offset, width, write)
+        }
+        pub fn read8(&mut self, o: usize) -> Result<u8> {
+            self.access(o, MemoryWidth::U8, None).map(|v| v as u8)
+        }
+        pub fn read16(&mut self, o: usize) -> Result<u16> {
+            self.access(o, MemoryWidth::U16, None).map(|v| v as u16)
+        }
+        pub fn read32(&mut self, o: usize) -> Result<u32> {
+            self.access(o, MemoryWidth::U32, None).map(|v| v as u32)
+        }
+        pub fn read64(&mut self, o: usize) -> Result<u64> {
+            self.access(o, MemoryWidth::U64, None)
+        }
+        pub fn write8(&mut self, o: usize, v: u8) -> Result<()> {
+            self.access(o, MemoryWidth::U8, Some(v as u64)).map(|_| ())
+        }
+        pub fn write16(&mut self, o: usize, v: u16) -> Result<()> {
+            self.access(o, MemoryWidth::U16, Some(v as u64)).map(|_| ())
+        }
+        pub fn write32(&mut self, o: usize, v: u32) -> Result<()> {
+            self.access(o, MemoryWidth::U32, Some(v as u64)).map(|_| ())
+        }
+        pub fn write64(&mut self, o: usize, v: u64) -> Result<()> {
+            self.access(o, MemoryWidth::U64, Some(v)).map(|_| ())
+        }
+    }
+}

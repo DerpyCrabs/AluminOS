@@ -1,0 +1,6 @@
+   Compiling aluminos-input v0.1.0 (/tmp/aluminos-virtio-shAs603C/input)
+   Compiling aluminos-virtio v0.1.0 (/tmp/aluminos-virtio-shAs603C/virtio)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.13s
+   Compiling aluminos-input v0.1.0 (/tmp/aluminos-virtio-shAs603C/input)
+   Compiling aluminos-virtio v0.1.0 (/tmp/aluminos-virtio-shAs603C/virtio)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.11s

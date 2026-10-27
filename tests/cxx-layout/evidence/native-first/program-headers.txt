@@ -1,0 +1,21 @@
+
+Elf file type is EXEC (Executable file)
+Entry point 0xffffffff8000183c
+There are 5 program headers, starting at offset 64
+
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x001000 0xffffffff80000000 0xffffffff80000000 0x001000 0x001000 RW  0x1000
+  LOAD           0x002000 0xffffffff80001000 0xffffffff80001000 0x19c118 0x19c118 R E 0x1000
+  LOAD           0x19e140 0xffffffff8019d140 0xffffffff8019d140 0x20c0ec0 0x20c0ec0 R   0x1000
+  LOAD           0x225f000 0xffffffff8225e000 0xffffffff8225e000 0xa39000 0xa72000 RW  0x1000
+  TLS            0x2c98000 0xffffffff82c97000 0xffffffff82c97000 0x000000 0x00023c R   0x8
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .requests 
+   01     .text __lcxx_override .iplt .rela.dyn 
+   02     .rodata 
+   03     .data .bss 
+   04     .tbss 
+   None   .tdata .comment .symtab .shstrtab .strtab 

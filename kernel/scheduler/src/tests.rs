@@ -1,0 +1,316 @@
+extern crate std;
+use super::*;
+use std::rc::Rc;
+#[test]
+fn prepared_identity_is_scheduler_bound_and_survives_tls_setup() {
+    let make = || unsafe {
+        Scheduler::new(TestHost { depth: Rc::new(Cell::new(0)) }, 1).unwrap()
+    };
+    let first = make();
+    let second = make();
+    let prepared = first.prepare_thread().unwrap();
+    let expected = prepared.id();
+    let d = Rc::new(Cell::new(0));
+    let stack = || Box::new(Memory {
+        bytes: std::vec![0; 512].into_boxed_slice(), drops: d.clone(),
+    }) as Box<dyn Stack>;
+    assert!(matches!(second.spawn_prepared(prepared, stack(), Box::new(Local), Task::new(|_| Exit(0))), Err(Error::UnknownThread)));
+    let prepared = first.prepare_thread().unwrap();
+    assert_ne!(prepared.id(), expected);
+    let expected = prepared.id();
+    let handle = first.spawn_prepared(prepared, stack(), Box::new(Local), Task::new(|_| Exit(0))).unwrap();
+    assert_eq!(handle.id(), expected);
+    first.locked(|c| c.slots[0].as_mut().unwrap().state = State::Exited(Exit(0)));
+    let mut handle = handle;
+    assert_eq!(first.try_join(&mut handle), Ok(Some(Exit(0))));
+}
+struct Memory {
+    bytes: Box<[u128]>,
+    drops: Rc<Cell<usize>>,
+}
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+unsafe impl Stack for Memory {
+    fn bounds(&self) -> (usize, usize) {
+        let p = self.bytes.as_ptr() as usize;
+        (p, p + self.bytes.len() * 16)
+    }
+}
+struct Local;
+unsafe impl Tls for Local {
+    fn thread_pointer(&self) -> usize {
+        0
+    }
+}
+fn slot(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'static>>> {
+    Some(Box::new(Slot {
+        id: ThreadId(identity().unwrap()),
+        state,
+        context: context::Context::default(),
+        task: Box::new(Task::new(|_| Exit(0))),
+        _stack: Box::new(Memory {
+            bytes: std::vec![0; 512].into_boxed_slice(),
+            drops: drops.clone(),
+        }),
+        _tls: Box::new(Local),
+        wake: WaitResult::Woken,
+    }))
+}
+#[test]
+fn round_robin_skips_waiters_and_zombies() {
+    let d = Rc::new(Cell::new(0));
+    let token = identity().unwrap();
+    let slots = [
+        slot(State::Ready, &d),
+        slot(State::Waiting(token, None), &d),
+        slot(State::Exited(Exit(7)), &d),
+        slot(State::Ready, &d),
+    ];
+    assert_eq!(choose(&slots, 1), Some(3));
+    assert_eq!(choose(&slots, 0), Some(0));
+}
+#[test]
+fn wake_one_all_and_wrong_token() {
+    let d = Rc::new(Cell::new(0));
+    let t = identity().unwrap();
+    let mut slots = [
+        slot(State::Waiting(t, None), &d),
+        slot(State::Waiting(t, None), &d),
+    ];
+    assert_eq!(wake_slots(&mut slots, identity().unwrap(), true), 0);
+    assert_eq!(wake_slots(&mut slots, t, false), 1);
+    assert_eq!(wake_slots(&mut slots, t, true), 1);
+    assert_eq!(wake_slots(&mut slots, t, true), 0);
+}
+#[test]
+fn deadline_equality_and_wake_wins_once_published() {
+    let d = Rc::new(Cell::new(0));
+    let t = identity().unwrap();
+    let mut slots = [
+        slot(State::Waiting(t, Some(10)), &d),
+        slot(State::Waiting(t, Some(11)), &d),
+    ];
+    expire(&mut slots, 9);
+    assert_eq!(choose(&slots, 0), None);
+    expire(&mut slots, 10);
+    assert_eq!(slots[0].as_ref().unwrap().wake, WaitResult::TimedOut);
+    assert_eq!(wake_slots(&mut slots, t, true), 1);
+    expire(&mut slots, 11);
+    assert_eq!(slots[1].as_ref().unwrap().wake, WaitResult::Woken);
+}
+struct TestHost {
+    depth: Rc<Cell<usize>>,
+}
+unsafe impl Host for TestHost {
+    type Mask = usize;
+    fn disable(&self) -> usize {
+        let d = self.depth.get();
+        self.depth.set(d + 1);
+        d
+    }
+    fn restore(&self, d: usize) {
+        assert_eq!(self.depth.get(), d + 1);
+        self.depth.set(d);
+    }
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
+#[test]
+fn join_reclaims_only_zombie_and_ids_never_recycle() {
+    let d = Rc::new(Cell::new(0));
+    let scheduler = unsafe {
+        Scheduler::new(
+            TestHost {
+                depth: Rc::new(Cell::new(0)),
+            },
+            1,
+        )
+        .unwrap()
+    };
+    let item = slot(State::Ready, &d);
+    let id = item.as_ref().unwrap().id;
+    scheduler.locked(|c| c.slots[0] = item);
+    let mut h = JoinHandle { id, joined: false };
+    assert_eq!(scheduler.try_join(&mut h), Ok(None));
+    assert_eq!(d.get(), 0);
+    scheduler.locked(|c| c.slots[0].as_mut().unwrap().state = State::Exited(Exit(42)));
+    assert_eq!(scheduler.try_join(&mut h), Ok(Some(Exit(42))));
+    assert_eq!(d.get(), 1);
+    assert_eq!(scheduler.try_join(&mut h), Err(Error::AlreadyJoined));
+    assert!(identity().unwrap().get() > id.get());
+    assert_eq!(scheduler.host.depth.get(), 0);
+}
+#[test]
+fn condition_recheck_is_masked_and_mismatch_precedes_timeout() {
+    let d = Rc::new(Cell::new(0));
+    let scheduler = unsafe {
+        Scheduler::new(
+            TestHost {
+                depth: Rc::new(Cell::new(0)),
+            },
+            1,
+        )
+        .unwrap()
+    };
+    scheduler.locked(|c| {
+        c.slots[0] = slot(State::Running, &d);
+        c.current = Some(0);
+    });
+    let token = WaitToken::new().unwrap();
+    assert_eq!(
+        scheduler.wait(&token, Some(0), &mut || {
+            assert!(scheduler.host.depth.get() > 0);
+            false
+        }),
+        WaitResult::Changed
+    );
+    assert_eq!(
+        scheduler.wait(&token, Some(0), &mut || true),
+        WaitResult::TimedOut
+    );
+    scheduler.locked(|c| assert_eq!(c.slots[0].as_ref().unwrap().state, State::Running));
+    assert_eq!(scheduler.host.depth.get(), 0);
+}
+#[test]
+fn failed_spawn_drops_all_transferred_owners() {
+    struct Capture(Rc<Cell<usize>>);
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    let d = Rc::new(Cell::new(0));
+    let scheduler = unsafe {
+        Scheduler::new(
+            TestHost {
+                depth: Rc::new(Cell::new(0)),
+            },
+            1,
+        )
+        .unwrap()
+    };
+    scheduler.locked(|c| c.slots[0] = slot(State::Ready, &d));
+    let capture = Capture(d.clone());
+    let task = Task::new(move |_| {
+        drop(capture);
+        Exit(0)
+    });
+    let stack = Box::new(Memory {
+        bytes: std::vec![0;512].into_boxed_slice(),
+        drops: d.clone(),
+    });
+    assert!(matches!(
+        scheduler.spawn(stack, Box::new(Local), task),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(d.get(), 2);
+}
+#[test]
+fn retained_foreign_context_drops_on_join() {
+    struct Capture(Rc<Cell<usize>>);
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    unsafe fn unused(_: *mut Capture, _: &dyn Thread) -> ! {
+        panic!("model must not execute foreign entry")
+    }
+    let d = Rc::new(Cell::new(0));
+    let scheduler = unsafe {
+        Scheduler::new(
+            TestHost {
+                depth: Rc::new(Cell::new(0)),
+            },
+            1,
+        )
+        .unwrap()
+    };
+    let mut item = slot(State::Exited(Exit(0)), &d).unwrap();
+    item.task = Box::new(unsafe { Task::foreign(Capture(d.clone()), unused) });
+    let mut handle = JoinHandle {
+        id: item.id,
+        joined: false,
+    };
+    scheduler.locked(|c| c.slots[0] = Some(item));
+    assert_eq!(d.get(), 0);
+    scheduler.try_join(&mut handle).unwrap();
+    assert_eq!(d.get(), 2); // stack and retained context, after leaving departed stack
+}
+
+#[test]
+fn join_destroys_retained_context_with_heap_mask() {
+    struct RequiresMask(Rc<Cell<usize>>, Rc<Cell<usize>>);
+    impl Drop for RequiresMask {
+        fn drop(&mut self) {
+            assert!(self.0.get() > 0, "join destruction requires heap mask");
+            self.1.set(self.1.get() + 1);
+        }
+    }
+    unsafe fn unused(_: *mut RequiresMask, _: &dyn Thread) -> ! {
+        panic!("model must not enter task")
+    }
+    let depth = Rc::new(Cell::new(0));
+    let drops = Rc::new(Cell::new(0));
+    let scheduler = unsafe { Scheduler::new(TestHost { depth: depth.clone() }, 1).unwrap() };
+    let mut item = slot(State::Exited(Exit(0)), &drops).unwrap();
+    item.task = Box::new(unsafe { Task::foreign(RequiresMask(depth.clone(), drops.clone()), unused) });
+    let mut handle = JoinHandle { id: item.id, joined: false };
+    scheduler.locked(|core| core.slots[0] = Some(item));
+    assert_eq!(depth.get(), 0);
+    assert_eq!(scheduler.try_join(&mut handle), Ok(Some(Exit(0))));
+    assert_eq!(drops.get(), 2);
+    assert_eq!(depth.get(), 0);
+}
+
+#[test]
+fn capacity_cleanup_admission_can_read_current_id_under_caller_mask() {
+    // Hosted model executes actual spawn/locked/drop ordering, never switching.
+    struct AdmittedStack {
+        memory: Memory,
+        scheduler: &'static Scheduler<'static, TestHost>,
+        expected: ThreadId,
+        admitted: Rc<Cell<usize>>,
+    }
+    impl Drop for AdmittedStack {
+        fn drop(&mut self) {
+            assert!(self.scheduler.host.depth.get() > 0, "caller allocation mask lost");
+            // Same scheduler read required by authentic mapping-stack admission.
+            assert_eq!(self.scheduler.current_id(), self.expected);
+            self.admitted.set(self.admitted.get() + 1);
+        }
+    }
+    unsafe impl Stack for AdmittedStack {
+        fn bounds(&self) -> (usize, usize) { self.memory.bounds() }
+    }
+    let depth = Rc::new(Cell::new(0));
+    let drops = Rc::new(Cell::new(0));
+    let admitted = Rc::new(Cell::new(0));
+    let pinned = unsafe { Scheduler::new(TestHost { depth: depth.clone() }, 1).unwrap() };
+    // Stable test-only scheduler reference for a destructor callback. No dispatch.
+    let scheduler: &'static Scheduler<'static, TestHost> = Box::leak(unsafe { Pin::into_inner_unchecked(pinned) });
+    scheduler.locked(|c| c.slots[0] = slot(State::Ready, &drops));
+    let expected = scheduler.current_id();
+    let prepared = scheduler.prepare_thread().unwrap();
+    let caller_mask = Mask(&scheduler.host, Some(scheduler.host.disable()));
+    let stack = Box::new(AdmittedStack {
+        memory: Memory { bytes: std::vec![0;512].into_boxed_slice(), drops: drops.clone() },
+        scheduler, expected, admitted: admitted.clone(),
+    });
+    assert!(matches!(scheduler.spawn_prepared(prepared, stack, Box::new(Local), Task::new(|_| Exit(0))), Err(Error::Capacity)));
+    assert_eq!(admitted.get(), 1);
+    assert_eq!(drops.get(), 1);
+    assert_eq!(scheduler.current_id(), expected);
+    assert_eq!(depth.get(), 1);
+    drop(caller_mask);
+    assert_eq!(depth.get(), 0);
+    // Rejected publication did not disturb the occupied slot.
+    let occupied = scheduler.locked(|c| c.slots[0].take());
+    assert!(occupied.is_some());
+    drop(occupied);
+    assert_eq!(drops.get(), 2);
+}

@@ -1,0 +1,5 @@
+1a2e558d837b914564a3adb0c729876b3c80e1de48f766128a0dd4b4a0ad9a70  personality/libc/thread-runtime/src/lib.rs
+4c46abf792ec304b0f0c597f0cc750dd5dc4ce0093a218ca3b6dbaa1283c7918  personality/libc/thread-runtime/src/mapping.rs
+d4920db97f42869cfeb760d85eab6395d8f66791d169856ca406ebd80647dcdb  kernel/src/personality_threads.rs
+fa5f86336a5e2d81521d0b3794c2a5feaa6b521c4a66ababea801233ace158d4  tests/personality-threads/src/lib.rs
+6768923a6df62d886265fa20d5b22833721fc65a5e79fca2f07b0a0dc3acae59  tests/personality-threads/verify-p1.py

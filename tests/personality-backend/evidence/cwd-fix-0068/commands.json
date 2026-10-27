@@ -1,0 +1,25 @@
+{
+  "host": "spark-3 (spark-acb5)",
+  "cwd": "/home/crab/Projects/AluminOS-runs/personality-backend-0060/source",
+  "argv": [
+    "~/.cargo/bin/cargo",
+    "+nightly-2026-10-26",
+    "test",
+    "--manifest-path",
+    "tests/personality-backend/Cargo.toml",
+    "-j8",
+    "browser_export_calls_real_resources_dirents_and_partial_pread"
+  ],
+  "runs": [
+    {
+      "log": "red.log",
+      "exit": 101,
+      "source": "unchanged frozen browser.rs + new regression"
+    },
+    {
+      "log": "green.log",
+      "exit": 0,
+      "source": "tested.sha256"
+    }
+  ]
+}

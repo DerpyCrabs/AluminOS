@@ -1,0 +1,136 @@
+extern crate alloc;
+#[cfg(test)]
+#[path="../../../kernel/src/browser_input.rs"]
+mod routing;
+#[cfg(test)]
+mod tests {
+    use super::routing::*;
+    use alloc::collections::VecDeque;
+    use aluminos_input::{Axis,Button,Event,Key,KeyState};
+    use aluminos_scene::{Rect,Color};
+    fn desktop()->(aluminos_desktop::Desktop,aluminos_desktop::WindowId) {
+        let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();
+        let w=d.add_window(Rect{x:32,y:32,width:960,height:704},Color::rgba(255,255,255,255)).unwrap();(d,w)
+    }
+    fn point(x:u16,y:u16)->[Event;2] {[
+        Event::Absolute{axis:Axis::X,position:((u32::from(x)*65535+511)/1023)as u16},
+        Event::Absolute{axis:Axis::Y,position:((u32::from(y)*65535+383)/767)as u16}]}
+    #[test] fn address_chord_is_native_and_keeps_modifier_edges() {
+        let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
+        for (key,state) in [(Key::LeftControl,KeyState::Pressed),(Key::Us('l'),KeyState::Pressed),(Key::Us('l'),KeyState::Released),(Key::LeftControl,KeyState::Released)] {
+            seat.batch(&mut d,w,&[Event::Key{key,state}],&mut q).unwrap();
+        }
+        assert!(matches!(q.pop_front(),Some(Command::Key{key:Key::LeftControl,..})));
+        assert_eq!(q.pop_front(),Some(Command::AddressFocus));
+        assert!(matches!(q.pop_front(),Some(Command::Key{key:Key::Us('l'),state:KeyState::Released,..})));
+        assert!(matches!(q.pop_front(),Some(Command::Key{modifiers:0,..})));
+    }
+    #[test] fn key_batches_do_not_repaint_unchanged_shell() {
+        let (mut d,w)=desktop(); let mut seat=Seat::new();let mut out=VecDeque::new();
+        let events=[Event::Key{key:Key::Us('n'),state:KeyState::Pressed},Event::Key{key:Key::Us('n'),state:KeyState::Released}];
+        let mut before=aluminos_scene::Frame::new(1024,768,4096).unwrap();
+        d.render(&mut before);
+        seat.batch(&mut d,w,&events,&mut out).unwrap();
+        let mut after=aluminos_scene::Frame::new(1024,768,4096).unwrap();d.render(&mut after);
+        assert_eq!(before.bytes(),after.bytes());assert_eq!(out.len(),2);
+        assert!(!shell_redraw(&events));
+        assert!(shell_redraw(&point(100,330)));
+        assert!(shell_redraw(&[Event::Button{button:Button::Primary,pressed:true}]));
+        assert!(shell_redraw(&[Event::Resynchronize]));
+    }
+    #[test] fn bounded_delivery_preserves_order_busy_and_rejected_commands() {
+        use core::cell::RefCell;
+        let queue=RefCell::new((0..12).map(|width|Command::Resize{width,height:1}).collect::<VecDeque<_>>());
+        let count=core::cell::Cell::new(0);
+        drain_commands(||queue.borrow().front().copied(),|command| {
+            assert_eq!(command,Command::Resize{width:count.get(),height:1});
+            count.set(count.get()+1);Ok(Dispatch::Rejected(13))
+        },|_|{queue.borrow_mut().pop_front();}).unwrap();
+        assert_eq!(count.get(),8);assert_eq!(queue.borrow().len(),4);
+        drain_commands(||queue.borrow().front().copied(),|_|Ok(Dispatch::Busy),|_|panic!("BUSY retired")).unwrap();
+        assert_eq!(queue.borrow().len(),4);
+        assert_eq!(drain_commands(||queue.borrow().front().copied(),|_|Err(15),|_|panic!("error retired")),Err(15));
+        assert_eq!(queue.borrow().len(),4);
+        drain_commands(||queue.borrow().front().copied(),|_|Ok(Dispatch::Completed),|_|{queue.borrow_mut().pop_front();}).unwrap();
+        assert!(queue.borrow().is_empty());
+    }
+    #[test] fn one_delivery_survives_nested_poll_and_retries_after_retirement() {
+        let mut delivery=Delivery::default();
+        let mut pending=VecDeque::from([12u32,0]);
+        assert!(!delivery.reserve(false));
+        assert!(delivery.reserve(!pending.is_empty()));
+        assert!(!delivery.reserve(true)); // queued, then running callback
+        assert_eq!(disposition(*pending.front().unwrap()),Ok(Dispatch::Busy));
+        assert!(!delivery.reserve(true)); // nested native poll cannot reenter
+        assert!(delivery.retire());
+        assert!(!delivery.retire()); // duplicate release is an invariant failure
+        assert!(delivery.reserve(true));
+        pending.pop_front();
+        assert!(delivery.retire());
+        assert!(delivery.reserve(true));
+        assert_eq!(disposition(*pending.front().unwrap()),Ok(Dispatch::Completed));
+        pending.pop_front();
+        assert!(delivery.retire());
+        assert!(!delivery.reserve(!pending.is_empty()));
+    }
+    #[test] fn normal_rejection_consumes_once_and_next_edit_remains_live() {
+        for rejected in [1,4,13] {
+            let mut pending=VecDeque::from([rejected,0]);
+            assert_eq!(disposition(*pending.front().unwrap()),Ok(Dispatch::Rejected(rejected)));
+            pending.pop_front(); // caller consumes; never legacy fallback/retry
+            assert_eq!(disposition(*pending.front().unwrap()),Ok(Dispatch::Completed));
+        }
+        assert_eq!(disposition(12),Ok(Dispatch::Busy));
+        assert_eq!(disposition(15),Err(15));
+        assert_eq!(disposition(3),Err(3));
+    }
+    #[test] fn complete_pointer_report_and_outside_release() {
+        let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
+        seat.batch(&mut d,w,&point(100,320),&mut q).unwrap();
+        assert_eq!(q.pop_front(),Some(Command::Pointer{kind:2,x:68,y:252,button:0,buttons:0,modifiers:0}));
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+        assert!(matches!(q.pop_front(),Some(Command::Pointer{kind:0,buttons:1,..})));
+        seat.batch(&mut d,w,&point(0,0),&mut q).unwrap();
+        assert!(matches!(q.pop_front(),Some(Command::Pointer{kind:2,x:-32,y:-68,buttons:1,..})));
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
+        assert!(matches!(q.pop_front(),Some(Command::Pointer{kind:1,buttons:0,..})));
+    }
+    #[test] fn independent_modifiers_and_system_labels() {
+        let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
+        for (key,state) in [(Key::LeftControl,KeyState::Pressed),(Key::RightControl,KeyState::Pressed),(Key::LeftControl,KeyState::Released),(Key::Us('c'),KeyState::Pressed)] {
+            seat.batch(&mut d,w,&[Event::Key{key,state}],&mut q).unwrap();
+        }
+        assert!(matches!(q.back(),Some(Command::Key{modifiers:4,..})));
+        assert_eq!(browser_modifiers(4),2);assert_eq!(browser_modifiers(8),1);assert_eq!(browser_modifiers(1),4);
+        assert_eq!(system_key(Key::Us('\'')),(1,39));
+        assert_eq!(browser_key(Key::Us('a')),0x41);
+    }
+    #[test] fn title_drag_is_system_owned() {
+        let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
+        seat.batch(&mut d,w,&point(100,40),&mut q).unwrap();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+        seat.batch(&mut d,w,&point(120,60),&mut q).unwrap();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
+        assert!(q.iter().all(|c|!matches!(c,Command::Pointer{kind:0|1,..})));
+        assert_eq!(d.position(w).unwrap().y,52);
+    }
+    #[test] fn event_loss_never_becomes_successful_input() {
+        let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
+        assert_eq!(seat.batch(&mut d,w,&[Event::Resynchronize],&mut q),Err(()));assert!(q.is_empty());
+    }
+    #[test] fn corner_resize_is_system_owned_and_updates_viewport_before_pointer() {
+        let (mut d,w)=desktop();d.set_resizable(w,true).unwrap();
+        let mut seat=Seat::new();let mut q=VecDeque::new();
+        seat.batch(&mut d,w,&point(988,732),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+        seat.batch(&mut d,w,&point(868,632),&mut q).unwrap();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
+        assert!(q.contains(&Command::Resize{width:840,height:568}));
+        assert!(q.iter().all(|c|!matches!(c,Command::Pointer{kind:0|1,..})),"shell capture leaked to DOM");
+        assert_eq!(d.bounds(w),Some(Rect{x:32,y:32,width:840,height:604}));
+        q.clear();seat.batch(&mut d,w,&point(100,320),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&point(900,600),&mut q).unwrap();
+        assert!(matches!(q.front(),Some(Command::Pointer{kind:3,..})),"old fixed viewport retained");
+    }
+
+}

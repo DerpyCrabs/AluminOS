@@ -1,0 +1,44 @@
+
+/home/crab/Projects/AluminOS-scheduler-0034/kernel/scheduler/evidence/aarch64.elf:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000210120 <aluminos_context_switch_arm>:
+  210120: a9005013     	stp	x19, x20, [x0]
+  210124: a9015815     	stp	x21, x22, [x0, #0x10]
+  210128: a9026017     	stp	x23, x24, [x0, #0x20]
+  21012c: a9036819     	stp	x25, x26, [x0, #0x30]
+  210130: a904701b     	stp	x27, x28, [x0, #0x40]
+  210134: a905781d     	stp	x29, x30, [x0, #0x50]
+  210138: 910003e2     	mov	x2, sp
+  21013c: d538d083     	mrs	x3, TPIDR_EL1
+  210140: a9060c02     	stp	x2, x3, [x0, #0x60]
+  210144: 6d072408     	stp	d8, d9, [x0, #0x70]
+  210148: 6d082c0a     	stp	d10, d11, [x0, #0x80]
+  21014c: 6d09340c     	stp	d12, d13, [x0, #0x90]
+  210150: 6d0a3c0e     	stp	d14, d15, [x0, #0xa0]
+  210154: d53b4402     	mrs	x2, FPCR
+  210158: d53b4423     	mrs	x3, FPSR
+  21015c: a90b0c02     	stp	x2, x3, [x0, #0xb0]
+  210160: a9405033     	ldp	x19, x20, [x1]
+  210164: a9415835     	ldp	x21, x22, [x1, #0x10]
+  210168: a9426037     	ldp	x23, x24, [x1, #0x20]
+  21016c: a9436839     	ldp	x25, x26, [x1, #0x30]
+  210170: a944703b     	ldp	x27, x28, [x1, #0x40]
+  210174: a945783d     	ldp	x29, x30, [x1, #0x50]
+  210178: a9460c22     	ldp	x2, x3, [x1, #0x60]
+  21017c: 9100005f     	mov	sp, x2
+  210180: d518d083     	msr	TPIDR_EL1, x3
+  210184: 6d472428     	ldp	d8, d9, [x1, #0x70]
+  210188: 6d482c2a     	ldp	d10, d11, [x1, #0x80]
+  21018c: 6d49342c     	ldp	d12, d13, [x1, #0x90]
+  210190: 6d4a3c2e     	ldp	d14, d15, [x1, #0xa0]
+  210194: a94b0c22     	ldp	x2, x3, [x1, #0xb0]
+  210198: d51b4402     	msr	FPCR, x2
+  21019c: d51b4423     	msr	FPSR, x3
+  2101a0: d65f03c0     	ret
+
+00000000002101a4 <aluminos_thread_start_arm>:
+  2101a4: aa1303e0     	mov	x0, x19
+  2101a8: d63f0280     	blr	x20
+  2101ac: d4200000     	brk	#0

@@ -1,0 +1,3 @@
+pub struct ResourceFile<'a> { pub path: &'a [u8], pub data: &'a [u8] }
+pub fn Backend::install_resources(&mut self, files: &[ResourceFile<'_>]) -> native::Result<()>
+backend_sha256=10507b22d720f40d466bb66ea8ba1756dd06d0c5bf1be3c2424f117375e0790f

@@ -1,0 +1,6 @@
+b47ae432a3fea77da16c808294cade10a2cd4d1474fb8b2dd86bbbcc25d857e4  arch/aarch64/cxx_image.rs
+44c748f78ee678415cc430b88ee513b4014c78c49aa21ae0f18d5394eda9f93d  arch/aarch64/linker.ld
+0f222059a79c5f1d640db29ee2a04401385546967873381139c0c94bd8bf2e90  arch/aarch64/context.rs
+3fd3070fbded682ffc1766ad2a7b92667a2b75fa20c20428c63f55a73b5a61e7  arch/aarch64/mod.rs
+de924318bb15fde679e98b1382d160f765db3d8996e32aa7f7dbe7587267952d  tests/arm-cxx-image/src/lib.rs
+5109a18845195ea2e7dde187d1d47eca8d5c2f787e11d69b57070fa617de647a  tests/arm-cxx-image/fixture.S

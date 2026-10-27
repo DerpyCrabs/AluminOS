@@ -1,0 +1,12 @@
+
+/home/crab/Projects/AluminOS-cxx-entry/logs/native/aarch64/abi-contract.o:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000000000 <aluminos_personality_tls_address>:
+       0: d538d088     	mrs	x8, TPIDR_EL1
+       4: 91400108     	add	x8, x8, #0x0, lsl #12   // =0x0
+		0000000000000004:  R_AARCH64_TLSLE_ADD_TPREL_HI12	aluminos_personality_tls_probe
+       8: 91000100     	add	x0, x8, #0x0
+		0000000000000008:  R_AARCH64_TLSLE_ADD_TPREL_LO12_NC	aluminos_personality_tls_probe
+       c: d65f03c0     	ret

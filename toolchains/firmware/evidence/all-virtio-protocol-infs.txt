@@ -1,0 +1,13 @@
+./OvmfPkg/VirtioNetDxe/VirtioNet.inf:56:  gVirtioDeviceProtocolGuid      ## TO_START
+./OvmfPkg/VirtioRngDxe/VirtioRng.inf:37:  gVirtioDeviceProtocolGuid        ## TO_START
+./OvmfPkg/Virtio10Dxe/Virtio10.inf:37:  gVirtioDeviceProtocolGuid ## BY_START
+./OvmfPkg/VirtioScsiDxe/VirtioScsi.inf:38:  gVirtioDeviceProtocolGuid        ## TO_START
+./OvmfPkg/VirtioFsDxe/VirtioFsDxe.inf:131:  gVirtioDeviceProtocolGuid             ## TO_START
+./OvmfPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf:78:  gVirtioDeviceProtocolGuid
+./OvmfPkg/Library/VirtioMmioDeviceLib/VirtioMmioDeviceLib.inf:37:  gVirtioDeviceProtocolGuid		## PRODUCES
+./OvmfPkg/Library/PlatformBootManagerLibLight/PlatformBootManagerLib.inf:79:  gVirtioDeviceProtocolGuid
+./OvmfPkg/VirtioBlkDxe/VirtioBlk.inf:37:  gVirtioDeviceProtocolGuid ## TO_START
+./OvmfPkg/VirtioGpuDxe/VirtioGpu.inf:46:  gVirtioDeviceProtocolGuid      ## TO_START
+./OvmfPkg/VirtioPciDeviceDxe/VirtioPciDeviceDxe.inf:38:  gVirtioDeviceProtocolGuid ## BY_START
+./OvmfPkg/RiscVVirt/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf:75:  gVirtioDeviceProtocolGuid
+./OvmfPkg/VirtioSerialDxe/VirtioSerial.inf:39:  gVirtioDeviceProtocolGuid        ## TO_START

@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Per-invocation authenticated TLS fixture; stdout is an exact evidence protocol."""
+import http.server
+import json
+import os
+from pathlib import Path
+import secrets
+import ssl
+import subprocess
+import sys
+
+
+def prepare(directory):
+    directory = Path(directory)
+    directory.mkdir(mode=0o700)
+    def openssl(*args):
+        subprocess.run(['openssl', *args], cwd=directory, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
+    openssl('ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', 'ca.key')
+    openssl('req', '-new', '-x509', '-sha256', '-key', 'ca.key', '-days', '2',
+            '-subj', '/CN=AluminOS invocation CA', '-addext', 'basicConstraints=critical,CA:TRUE',
+            '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', 'ca.pem')
+    openssl('ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', 'server.key')
+    openssl('req', '-new', '-key', 'server.key', '-subj', '/CN=aluminos.test', '-out', 'server.csr')
+    (directory / 'extensions').write_text('subjectAltName=DNS:aluminos.test\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n')
+    openssl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+            '-CAcreateserial', '-days', '1', '-sha256', '-extfile', 'extensions', '-out', 'server.pem')
+    openssl('x509', '-in', 'ca.pem', '-outform', 'DER', '-out', 'https-root.der')
+    (directory / 'https-nonce').write_text(secrets.token_hex(16))
+    for name in ['ca.key', 'server.key']:
+        (directory / name).chmod(0o600)
+
+
+
+def browser_page(nonce):
+    if len(nonce) != 32 or any(c not in '0123456789abcdef' for c in nonce):
+        raise ValueError('invalid browser nonce')
+    # One self-contained real document. The editors start empty; only actual
+    # browser input events can populate the displayed values and status below.
+    return ('''<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>AluminOS native browser</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; padding: 32px; color: #182033; background: #f4f6fb;
+       font: 20px Arial, sans-serif; }
+h1 { margin: 0 0 16px; font-size: 32px; }
+#identity { padding: 16px; background: #dceeff; border-left: 12px solid #2468c4; }
+code { font: 16px monospace; }
+#editors { display: flex; gap: 24px; margin-top: 32px; }
+label { display: block; width: 420px; }
+textarea { display: block; width: 100%; height: 120px; margin-top: 12px;
+           padding: 12px; border: 2px solid #61708a; background: white;
+           color: #182033; font: 28px Arial, sans-serif; resize: none; }
+#status { margin-top: 24px; padding: 16px; background: #fff0c2; }
+#values { white-space: pre-wrap; font: 22px monospace; }
+#viewport { position: fixed; right: 16px; bottom: 16px; width: 40px; height: 16px; background: #7560c7; }
+</style>
+<h1>Ladybird on AluminOS</h1>
+<div id="identity">Host HTTPS document<br>Nonce: <code id="nonce">''' + nonce + r'''</code></div>
+<div id="editors">
+<label>System IME<textarea id="source" spellcheck="false" aria-label="System IME"></textarea></label>
+<label>System clipboard<textarea id="destination" spellcheck="false" aria-label="System clipboard"></textarea></label>
+</div>
+<div id="status">Waiting for typing and copy/paste</div><pre id="values"></pre><div id="viewport"></div>
+<script>
+const source = document.getElementById('source');
+const destination = document.getElementById('destination');
+function viewportChanged() {
+  document.getElementById('viewport').style.backgroundColor =
+    innerWidth === 840 && innerHeight === 568 ? '#20a090' :
+    innerWidth === 960 && innerHeight === 668 ? '#7560c7' : '#ff0000';
+}
+window.addEventListener('resize', viewportChanged);
+viewportChanged();
+function changed() {
+  document.getElementById('values').textContent =
+    'Source: ' + source.value + '\nDestination: ' + destination.value;
+  const matched = source.value === 'café' && destination.value === 'café';
+  document.getElementById('status').textContent = matched ?
+    'Both editors contain the same text' : 'Editing through native system services';
+  document.getElementById('status').style.backgroundColor = matched ? '#c7eed4' : '#fff0c2';
+}
+source.addEventListener('beforeinput', event => { if (event.data === 'x' && source.value === '') event.preventDefault(); });
+source.addEventListener('input', changed);
+destination.addEventListener('input', changed);
+source.addEventListener('focus', () => { document.getElementById('status').style.backgroundColor = '#e6d6ff'; });
+destination.addEventListener('focus', () => { document.getElementById('status').style.backgroundColor = '#ffd6e7'; });
+</script></html>
+''').encode('utf-8')
+
+
+def serve(directory):
+    directory = Path(directory)
+    nonce = (directory / 'https-nonce').read_text()
+    body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            if self.path not in ('/aluminos', '/browser') or self.headers.get_all('Host') != ['aluminos.test']:
+                self.send_error(400)
+                return
+            is_browser = self.path == '/browser'
+            payload = browser_page(nonce) if is_browser else body
+            print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8' if is_browser else 'text/plain')
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+            print(f'{"BROWSER RESPONSE" if is_browser else "RESPONSE"} 200 nonce={nonce}', flush=True)
+    # Reuse closed connections in TIME_WAIT, never a live listener. No
+    # SO_REUSEPORT: an active competing fixture must still fail to bind.
+    class Server(http.server.HTTPServer):
+        allow_reuse_address = True
+        def get_request(self):
+            sock, address = super().get_request()
+            sock.settimeout(5)
+            try:
+                return context.wrap_socket(sock, server_side=True), address
+            except Exception:
+                sock.close()
+                raise
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(directory / 'server.pem', directory / 'server.key')
+    with Server(('127.0.0.1', 8443), Handler) as server:
+        (directory / 'ready').write_text(f'{os.getpid()}\n')
+        server.serve_forever(poll_interval=0.05)
+
+def dates(directory):
+    directory = Path(directory)
+    # Decode the actual certificates loaded by the fixture, not issue-time guesses.
+    # The CA PEM must be the same DER root carried by the guest boot module.
+    if ssl.PEM_cert_to_DER_cert((directory / 'ca.pem').read_text()) != (directory / 'https-root.der').read_bytes():
+        raise ValueError('CA PEM/guest DER mismatch')
+    result = []
+    for name in ['server.pem', 'ca.pem']:
+        cert = ssl._ssl._test_decode_cert(str(directory / name))
+        result.append([int(ssl.cert_time_to_seconds(cert[field])) for field in ['notBefore', 'notAfter']])
+    print(json.dumps(result))
+
+if __name__ == '__main__':
+    {'prepare': prepare, 'serve': serve, 'dates': dates}[sys.argv[1]](sys.argv[2])

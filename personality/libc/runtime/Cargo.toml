@@ -1,0 +1,16 @@
+[package]
+name = "aluminos-libc-native-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"
+
+# Independently testable personality; its native contract is owned inward.
+[workspace]
+
+
+
+[dependencies]
+aluminos-native-services = { path = "../../../services/native" }

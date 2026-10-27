@@ -1,0 +1,21 @@
+# Sourced by browser.sh; upstream generic C codecs, no OS loader/network/device.
+[[ "$arch" != host ]] || exit 2
+mkdir -p "$work/build/$arch-ffmpeg"
+cd "$work/build/$arch-ffmpeg"
+# A kernel component has no ELF process auxiliary vector/startup stack.
+# Exclude that LSB API even though mlibc exports a loader-dependent definition.
+export ALUMINOS_LIBC_SYMBOLS="$PWD/libc-functions.txt"
+"$ALUMINOS_LLVM/llvm-nm" --defined-only --format=posix "$prefix/lib/libc.a" | awk '($2 == "T" || $2 == "W") && $1 != "getauxval" {print $1}' | sort -u > "$ALUMINOS_LIBC_SYMBOLS"
+"$src/ffmpeg/configure" --prefix=/usr --libdir=/usr/lib --target-os=aluminos --arch="$arch" \
+    --enable-cross-compile --cc="$ALUMINOS_LLVM/clang $target_flags" \
+    --cxx="$ALUMINOS_LLVM/clang++ $target_cxx_flags" --ar="$ALUMINOS_LLVM/llvm-ar" \
+    --nm="$ALUMINOS_LLVM/llvm-nm" --ranlib="$ALUMINOS_LLVM/llvm-ranlib" \
+    --extra-ldflags='-fuse-ld=lld -nostdlib -static -Wl,-e,main' \
+    --disable-shared --enable-static --disable-asm --disable-autodetect --disable-programs \
+    --disable-doc --disable-network --disable-avdevice --disable-avfilter --disable-swscale \
+    --disable-everything --enable-avcodec --enable-avformat --enable-swresample \
+    --enable-decoder=aac,flac,mp3,opus,pcm_s16le,vorbis,vp8,vp9,h264 \
+    --enable-demuxer=matroska,mov,ogg,wav,flac,mp3,aac \
+    --enable-parser=aac,flac,mpegaudio,opus,vorbis,vp8,vp9,h264
+make -j "$jobs"
+make DESTDIR="$ALUMINOS_SYSROOT" install-libs install-headers

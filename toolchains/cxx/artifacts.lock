@@ -1,0 +1,15 @@
+# SHA256 kind filename HTTPS URL (host binaries are arm64 Linux only)
+8016ade99c0cc7890da3ca3243a99ce7040930a6664e5228c0522f5363b4ab24 source ladybird.tar.gz https://codeload.github.com/LadybirdBrowser/ladybird/tar.gz/197c851802f23cf956800d8dfe5083e18a424490
+4bda735a7ded35820567ae66bf4a710637e2dbaa4101e82b493cb11183694390 source mlibc.tar.gz https://codeload.github.com/managarm/mlibc/tar.gz/18b69d3716ae68e56c6868abbed8abde9040b14b
+3ae092b1e59795e8b1ba149ed6d5ca8c2937ecad47337b62191f73acdef0065c source libcxx-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/libcxx-19.1.1.src.tar.xz
+0d31c7044d4109bfee056513c0b0cadb444ce65b763604c0633537210ff8cece source libcxxabi-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/libcxxabi-19.1.1.src.tar.xz
+b63dc6d6210752eb1eb42d28549346bb3543951bfbd014152eec648f5dbad4a7 source compiler-rt-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/compiler-rt-19.1.1.src.tar.xz
+8745857ecb4b1b6ae51f96b7c6085b7b7e6fb3c82310739b355e5d76e30e8724 deb clang-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/clang-19_19.1.1-1ubuntu1~24.04.2_arm64.deb
+f1a867213143cdbef8ed5f7e1afdb3d24cad32d2eccb461b498160aca1ba7022 deb libllvm19.deb https://ports.ubuntu.com/ubuntu-ports/pool/main/l/llvm-toolchain-19/libllvm19_19.1.1-1ubuntu1~24.04.2_arm64.deb
+0328224fc2ec2bee72c353f9a2bcafcb077dba087ce02b5d5f3c76ce51015d27 deb libclang-cpp19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/libclang-cpp19_19.1.1-1ubuntu1~24.04.2_arm64.deb
+54ee0775d1c199456a119e5b7ae76822556883428e005c0a9b8fe8789f022260 deb libclang-common-19-dev.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/libclang-common-19-dev_19.1.1-1ubuntu1~24.04.2_arm64.deb
+6972c2d7da896e155594be3920cd3c6aa058192b8dcd93278b60fe30edadce95 deb llvm-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/llvm-19_19.1.1-1ubuntu1~24.04.2_arm64.deb
+e3e8ccc4342362e570b26ed97c307fbe2307f8f06102f2564fa6a1c1f679b035 deb lld-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/lld-19_19.1.1-1ubuntu1~24.04.2_arm64.deb
+b3a662e22dba1288b678daa5544a62a05da1992e0b654e799217e22bc7e5194a wheel cmake-3.30.5-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl https://files.pythonhosted.org/packages/07/be/fd3d89b2d5744aacdc1fc9e7b7187b283cef3598f61bb8aad34ccaf0f5fb/cmake-3.30.5-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl
+73b93c14046447c7c5cc892433d4fae65d6364bec6685411cb97a8bcf815f93a wheel ninja-1.11.1.1-py2.py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl https://files.pythonhosted.org/packages/01/c8/96424839fd127b4492229acf50763ed9940d864ca35d17d151934aef1f6f/ninja-1.11.1.1-py2.py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
+77706e2368a00d789c097632ccf4fc39251fba56d03e1e1b262559a3c7a08f5b wheel meson-1.5.2-py3-none-any.whl https://files.pythonhosted.org/packages/55/a6/47b9353c331318a13eb050887eacfd61eb075746285f9baf7ef7de6ae235/meson-1.5.2-py3-none-any.whl

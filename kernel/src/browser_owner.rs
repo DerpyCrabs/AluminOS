@@ -1,0 +1,465 @@
+//! Real cooperative browser owner. Immortal, once-activated, sole foreground CPU.
+use crate::{
+    acpi_host::BootstrapHost,
+    browser_services::{Callbacks, Inputs, State},
+    thread_runtime::ClockIrq,
+};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use aluminos_input::InputSource;
+use aluminos_acpi::host::{Host, InterruptState};
+use aluminos_browser_runtime::{Activation, BrowserTask, NativeServices, Runtime};
+use aluminos_browser_services::{Frame, Request, Services};
+use aluminos_scheduler::{Scheduler, Thread, ThreadId, WaitToken};
+use core::{
+    cell::RefCell,
+    sync::atomic::{AtomicU64, Ordering},
+};
+pub type NativeScheduler = Scheduler<'static, ClockIrq<'static>>;
+pub const QUEUE_CAPACITY: usize = 1024;
+pub type OwnerRuntime = Runtime<BrowserOwner, QUEUE_CAPACITY>;
+pub struct Hooks {
+    pub context: fn() -> bool,
+    pub fatal: fn() -> !,
+}
+pub struct IrqMask<'a> {
+    host: &'a BootstrapHost,
+    saved: Option<InterruptState>,
+}
+impl Drop for IrqMask<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.saved.take() {
+            self.host.restore_interrupts(s)
+        }
+    }
+}
+pub struct BrowserOwner {
+    host: &'static BootstrapHost,
+    scheduler: &'static NativeScheduler,
+    owner: ThreadId,
+    token: WaitToken,
+    hooks: Hooks,
+    state: RefCell<State>,
+    callbacks: Callbacks,
+    interaction: RefCell<aluminos_interaction::Interaction>,
+    inputs: RefCell<NativeSeat>,
+    runtime: Activation<BrowserOwner, QUEUE_CAPACITY>,
+    identity: aluminos_browser_services::Activation<BrowserOwner>,
+}
+struct NativeSeat {
+    devices: [crate::input_device::NativeInput;2],
+    routing: crate::browser_input::Seat,
+    pending: VecDeque<crate::browser_input::Command>,
+    delivery: crate::browser_input::Delivery,
+}
+// SAFETY: constructor requires actual single-CPU/no-IRQ execution authentication.
+// Every mutable access checks it, masks IRQs and checks exclusive RefCell borrow.
+// This is NOT synchronization for SMP. Scheduler itself is intentionally !Sync.
+unsafe impl Sync for BrowserOwner {}
+impl BrowserOwner {
+    /// # Safety
+    /// Host/scheduler/device/network/window must be the real admitted resources.
+    /// Called on the registered running engine task (never dispatcher); owner is
+    /// its authentic Thread::id. Context hook proves sole foreground CPU, outside
+    /// IRQ/panic, no migration, no SMP. Hooks cannot allocate, yield or reenter.
+    /// Authenticate route, roots, wall time and entropy before transfer. Callback
+    /// addresses are authentic image-lifetime nonthrowing C++ entry points.
+    /// Leak/pin this owner forever before activation; no unwinding/foreign exit
+    /// across service calls. Dispatcher drives Host timers and Scheduler::run.
+    pub unsafe fn new(
+        host: &'static BootstrapHost,
+        scheduler: &'static NativeScheduler,
+        owner: ThreadId,
+        hooks: Hooks,
+        devices: [crate::input_device::NativeInput;2],
+        inputs: Inputs,
+    ) -> Self {
+        if !(hooks.context)() || scheduler.current_id() != owner {
+            (hooks.fatal)()
+        }
+        let saved = host.disable_interrupts();
+        let mask = IrqMask {
+            host,
+            saved: Some(saved),
+        };
+        if inputs.route.server_name != "aluminos.test"
+            || inputs.route.authority != b"aluminos.test"
+            || inputs.route.endpoint.address != [10, 0, 2, 2]
+            || inputs.route.endpoint.port != 8443
+            || inputs.roots.is_empty()
+            || inputs.view_id == 0
+        {
+            (hooks.fatal)()
+        }
+        if devices.iter().filter(|d| d.capabilities().keyboard).count()!=1
+            || devices.iter().filter(|d| d.capabilities().absolute_pointer).count()!=1 {(hooks.fatal)()}
+        let token = WaitToken::new().unwrap_or_else(|_| (hooks.fatal)());
+        let callbacks = inputs.callbacks;
+        let runtime = Activation::new(hooks.fatal);
+        let identity = aluminos_browser_services::Activation::new(hooks.fatal);
+        let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
+        let result = Self {
+            host,
+            scheduler,
+            owner,
+            token,
+            hooks,
+            state: RefCell::new(state),
+            callbacks,
+            runtime,
+            identity,
+            interaction:RefCell::new(aluminos_interaction::Interaction::new()),
+            inputs:RefCell::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default()}),
+        };
+        drop(mask);
+        result
+    }
+    pub fn die(&self) -> ! {
+        (self.hooks.fatal)()
+    }
+    fn check(&self) {
+        if !(self.hooks.context)() {
+            self.die()
+        }
+    }
+    pub fn assert_owner(&self) {
+        self.check();
+        if self.scheduler.current_id() != self.owner {
+            self.die()
+        }
+    }
+    pub fn irq_mask(&self) -> IrqMask<'_> {
+        self.check();
+        IrqMask {
+            host: self.host,
+            saved: Some(self.host.disable_interrupts()),
+        }
+    }
+    pub fn callbacks(&self) -> Callbacks {
+        self.callbacks
+    }
+    /// Runtime must have been constructed with precisely this owner. Immutable
+    /// one-time activation after both objects are immortal, before ABI exports.
+    /// # Safety
+    /// `runtime` was constructed from this exact owner, and no ABI calls or
+    /// producers can enter until this installation and parent export slots finish.
+    pub unsafe fn activate(&'static self, runtime: &'static OwnerRuntime) {
+        self.assert_owner();
+        self.runtime.install(runtime);
+        self.identity.install(self);
+        QUEUE.install(runtime);
+        SERVICES.install(self);
+        let _mask=self.irq_mask();
+        let interaction=Box::leak(Box::new(aluminos_browser_interaction::Runtime::new(self)));
+        INTERACTION.install(interaction)
+    }
+    fn poll_input(&self) {
+        self.assert_owner();
+        let schedule = {
+            let _mask=self.irq_mask();
+            let mut input=self.inputs.try_borrow_mut().unwrap_or_else(|_|self.die());
+            if input.pending.is_empty() {
+                let mut batches=crate::browser_input::Batches::default();
+                for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
+                if !batches.0.is_empty() {
+                    let NativeSeat {routing,pending,..}=&mut *input;
+                    self.state(|s| {
+                        for events in &batches.0 {s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
+                        if batches.0.iter().any(|events|crate::browser_input::shell_redraw(events)) {
+                            s.render();
+                            self.host.present_frame(&s.output).unwrap_or_else(|_|self.die());
+                        }
+                    });
+                }
+            }
+            let has_work=!input.pending.is_empty();
+            input.delivery.reserve(has_work)
+        };
+        if schedule {
+            let task=BrowserTask {
+                capture:core::ptr::from_ref(self.immortal()).cast_mut().cast(),
+                run:Some(Self::deliver_input),destroy:Some(Self::retire_input),
+            };
+            // SAFETY: the capture is this immortal authenticated owner. The
+            // reserved delivery is exclusive until destroy; both callbacks are
+            // image-lifetime, owner-only and nonthrowing. No mask/borrow spans
+            // adoption. A short delay bounds BUSY retries and permits other work.
+            unsafe {self.runtime.get().enqueue_after(1,task);}
+        }
+    }
+    extern "C" fn deliver_input(capture:*mut core::ffi::c_void) {
+        // SAFETY: only poll_input supplies this immortal BrowserOwner pointer;
+        // Runtime executes the callback on its authenticated owner after all
+        // queue borrows and masks end. Nested polling keeps delivery reserved.
+        let owner=unsafe {&*capture.cast::<Self>()};
+        owner.service_input();
+    }
+    extern "C" fn retire_input(capture:*mut core::ffi::c_void) {
+        // SAFETY: same immortal capture as deliver_input. Runtime calls destroy
+        // exactly once, after run returns or when discarding the queued task.
+        let owner=unsafe {&*capture.cast::<Self>()};
+        owner.assert_owner();
+        let _mask=owner.irq_mask();
+        if !owner.inputs.borrow_mut().delivery.retire() {owner.die();}
+    }
+    fn chrome_handoff(&self)->Option<Result<crate::browser_input::Dispatch,u32>> {
+        use crate::browser_input::{Command,Dispatch};
+        use crate::browser_services::ChromeHandoff;
+        if !self.state(|s|s.handoff.is_some()) {return None;}
+        match crate::browser_input::dispatch(Command::Focus(true)) {
+            Ok(Dispatch::Busy)=>return Some(Ok(Dispatch::Busy)),
+            Ok(Dispatch::Completed)=>{},
+            Ok(_)=>return Some(Err(15)),Err(e)=>return Some(Err(e)),
+        }
+        let action=self.state(|s|s.handoff.take().unwrap());
+        let result=match &action {
+            ChromeHandoff::Close=>Ok(Dispatch::Completed),
+            ChromeHandoff::Forward(command)=>crate::browser_input::dispatch(*command),
+            ChromeHandoff::Navigate(url)=>{
+                let result=crate::browser_input::navigate(url);
+                if matches!(result,Ok(Dispatch::Completed)) {
+                    crate::browser_guest::native_failure(format_args!("url navigate={url} accepted"));
+                }
+                result
+            },
+        };
+        {let _mask=self.irq_mask();drop(action);}
+        if matches!(result,Ok(Dispatch::Rejected(_))) {
+            self.state(|s|{s.chrome.reject();s.refresh_chrome().unwrap_or_else(|_|self.die());s.render();self.host.present_frame(&s.output).unwrap_or_else(|_|self.die());});
+        }
+        Some(result)
+    }
+    fn dispatch_input(&self,command:crate::browser_input::Command)->Result<crate::browser_input::Dispatch,u32> {
+        use crate::browser_input::{Command,Dispatch};
+        use crate::browser_services::ChromeHandoff;
+        if let Some(result)=self.chrome_handoff() {return result;}
+        let active=self.state(|s|s.chrome.focused());
+        if command==Command::AddressFocus {
+            if !active {
+                match crate::browser_input::dispatch(Command::Focus(false))? {
+                    Dispatch::Busy=>return Ok(Dispatch::Busy),Dispatch::Completed=>{},_=>return Err(15),
+                }
+            }
+            self.state(|s| {
+                let mut i=self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die());
+                s.chrome.focus(&mut i).map_err(|_|15u32)?;
+                s.clear_preedit();s.refresh_chrome().map_err(|_|15u32)?;s.render();
+                self.host.present_frame(&s.output).map_err(|_|8u32)
+            })?;
+            return Ok(Dispatch::Completed);
+        }
+        if let Command::Key{key,state,..}=command {
+            self.state(|s| {
+                let mut i=self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die());
+                if let Some(action)=s.chrome.key(&mut i,key,state).map_err(|_|15u32)? {
+                    s.chrome.blur(&mut i).map_err(|_|15u32)?;
+                    s.handoff=Some(match action {
+                        crate::browser_chrome::Action::Close=>ChromeHandoff::Close,
+                        crate::browser_chrome::Action::Navigate(url)=>ChromeHandoff::Navigate(url),
+                    });
+                }
+                if active && state!=aluminos_input::KeyState::Released {s.chrome_dirty=true;}
+                Ok::<_,u32>(())
+            })?;
+            if active {return self.chrome_handoff().unwrap_or(Ok(Dispatch::Completed));}
+        }
+        if active {
+            if matches!(command,Command::Pointer{kind:0,..}|Command::Focus(false)) {
+                self.state(|s| {
+                    let mut i=self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die());
+                    s.chrome.blur(&mut i).map_err(|_|15u32)?;
+                    if matches!(command,Command::Pointer{..}) {s.handoff=Some(ChromeHandoff::Forward(command));}
+                    s.refresh_chrome().map_err(|_|15u32)?;s.render();self.host.present_frame(&s.output).map_err(|_|8u32)
+                })?;
+                if let Some(result)=self.chrome_handoff() {return result;}
+            }else if matches!(command,Command::Pointer{..}) {return Ok(Dispatch::Completed);}
+        }
+        crate::browser_input::dispatch(command)
+    }
+    fn flush_chrome(&self) {
+        self.state(|s| {
+            if !s.chrome_dirty {return;}
+            s.refresh_chrome().unwrap_or_else(|_|self.die());s.render();
+            self.host.present_frame(&s.output).unwrap_or_else(|_|self.die());
+            let d=s.chrome.display();
+            // Actual editor snapshots after successful scanout publication.
+            if s.chrome.focused() && d.text=="你好" && d.preedit.is_none() {
+                crate::browser_guest::native_failure(format_args!("url text=你好 presented"));
+            }
+            if s.chrome.focused() && d.text=="https://aluminos.test/browserx" && d.preedit.is_none() {
+                crate::browser_guest::native_failure(format_args!("url latin-edit=browserx presented"));
+            }
+        });
+    }
+    fn service_input(&self) {
+        self.assert_owner();
+        // No NativeSeat/State/Host borrow or mask spans a foreign call. The
+        // delivery stays reserved through all calls, preventing nested reentry.
+        let result=crate::browser_input::drain_commands(
+            || {let _mask=self.irq_mask();self.inputs.borrow().pending.front().copied()},
+            |command|self.dispatch_input(command),
+            |result| {
+                {let _mask=self.irq_mask();self.inputs.borrow_mut().pending.pop_front();}
+                if let crate::browser_input::Dispatch::Rejected(status)=result {
+                    crate::browser_guest::native_failure(format_args!("input rejected status={status}"));
+                }
+            },
+        );
+        if let Err(status)=result {
+            crate::browser_guest::native_failure(format_args!("input status={status}"));self.die()
+        }
+        self.flush_chrome();
+        self.refresh_input_overlay();
+    }
+    pub fn refresh_input_overlay(&self) {
+        self.assert_owner();
+        if self.state(|s|s.chrome.focused()||s.handoff.is_some()) {return;}
+        crate::browser_input::overlay(self).unwrap_or_else(|status| {
+            crate::browser_guest::native_failure(format_args!("overlay status={status}"));self.die()
+        });
+    }
+    pub fn update_preedit(&self,snapshot:&crate::browser_input::Snapshot,bytes:&[u8])->Result<(),u32> {
+        self.state(|s| {
+            if s.update_preedit(snapshot,bytes).map_err(|_|15u32)? {
+                self.host.present_frame(&s.output).map_err(|_|8u32)?;
+                // Finite test-browser observation: acknowledge the complete
+                // authentic C++ snapshot only after actual native presentation.
+                if snapshot.focused!=0 && snapshot.composing!=0 && bytes==b"nihao" {
+                    crate::browser_guest::native_failure(format_args!("preedit=nihao presented"));
+                }
+            }
+            Ok(())
+        })
+    }
+    pub fn clear_preedit(&self) {
+        self.state(|s| {if s.clear_preedit(){self.host.present_frame(&s.output).unwrap_or_else(|_|self.die());}})
+    }
+    fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        self.assert_owner();
+        let _mask = self.irq_mask();
+        let mut s = self.state.try_borrow_mut().unwrap_or_else(|_| self.die());
+        f(&mut s)
+    }
+    fn immortal(&self) -> &'static Self {
+        self.identity.get()
+    }
+    fn enqueue(&self, mut tasks: Vec<BrowserTask>) {
+        // Reverse while masked so pop preserves HTTP wire/event order. Queue
+        // adoption/notify occurs after dropping the service state borrow/mask.
+        {
+            let _mask = self.irq_mask();
+            tasks.reverse();
+        }
+        loop {
+            let task = {
+                let _mask = self.irq_mask();
+                tasks.pop()
+            };
+            let Some(task) = task else { break };
+            unsafe { self.runtime.get().enqueue(task) }
+        }
+        let _mask = self.irq_mask();
+        drop(tasks);
+    }
+    /// Stop producers before quit; cancellation events become queued owner tasks.
+    /// Pump/drain captures before releasing C++ dependencies (owner is immortal).
+    pub fn shutdown(&self) {
+        let tasks = self.state(|s| s.shutdown(self.immortal()));
+        self.enqueue(tasks)
+    }
+}
+unsafe impl NativeServices for BrowserOwner {
+    type Mask<'a> = IrqMask<'a>;
+    fn mask(&self) -> Self::Mask<'_> {
+        self.irq_mask()
+    }
+    fn is_current_context(&self) -> bool {
+        (self.hooks.context)()
+    }
+    fn is_owner_thread(&self) -> bool {
+        self.check();
+        self.scheduler.current_id() == self.owner
+    }
+    fn now_ms(&self) -> u64 {
+        self.check();
+        self.host.now_ns() / 1_000_000
+    }
+    fn poll(&self) {
+        let tasks = self.state(|s| s.poll(self.immortal(), self.now_ms()));
+        self.enqueue(tasks);
+        self.poll_input();
+    }
+    fn wait(&self, epoch: &AtomicU64, observed: u64, deadline_ms: Option<u64>) {
+        self.assert_owner();
+        let deadline = aluminos_browser_services::poll_deadline_ns(self.now_ms(), deadline_ms)
+            .unwrap_or_else(|| self.die());
+        // Thread::wait atomically compares under scheduler IRQ exclusion, publishes
+        // real WaitToken and switches with all service borrows/masks released.
+        self.scheduler.wait(&self.token, Some(deadline), &mut || {
+            epoch.load(Ordering::Acquire) == observed
+        });
+    }
+    fn notify(&self) {
+        self.check();
+        self.scheduler.wake(&self.token, true);
+    }
+    fn fatal(&self) -> ! {
+        self.die()
+    }
+}
+unsafe impl Services for BrowserOwner {
+    unsafe fn start(&self, r: *const Request) -> u32 {
+        self.assert_owner();
+        let _ = self.runtime.get();
+        if r.is_null() {
+            return 8;
+        }
+        self.state(|s| unsafe { s.start(self, &*r, self.now_ms()) })
+    }
+    fn cancel(&self, id: u64) {
+        let tasks = self.state(|s| s.cancel(self.immortal(), id));
+        self.enqueue(tasks)
+    }
+    unsafe fn present(&self, f: Frame) {
+        self.assert_owner();
+        let _ = self.runtime.get();
+        if f.release.is_none() {
+            self.die()
+        }
+        // consume_frame releases after processor returns, including every normal
+        // rejection. No state/Host/IRQ borrow spans the foreign release callback.
+        let _shown = unsafe {
+            aluminos_browser_services::consume_frame(f, |f| {
+                self.state(|s| {
+                    s.present(f)?;
+                    self.host.present_frame(&s.output).map_err(|_| ())
+                })
+            })
+        };
+    }
+}
+
+fn activation_fatal() -> ! {
+    crate::component_runtime::fatal("browser-owner-activation")
+}
+aluminos_browser_runtime::export_browser_runtime!(
+    QUEUE,
+    BrowserOwner,
+    QUEUE_CAPACITY,
+    activation_fatal
+);
+aluminos_browser_services::export_browser_services!(SERVICES, BrowserOwner, activation_fatal);
+
+// SAFETY: same sole authenticated engine owner and real Host mask as the queue.
+// This exclusively borrows the persistent system Interaction, never calls C++,
+// pumps or schedules while the borrow is live.
+unsafe impl aluminos_browser_interaction::NativeServices for BrowserOwner {
+    type Mask=IrqMask<'static>;
+    fn is_owner(&self)->bool {(self.hooks.context)() && self.scheduler.current_id()==self.owner}
+    fn enter_native(&self)->Self::Mask {self.assert_owner();self.immortal().irq_mask()}
+    fn with_interaction<R>(&self,f:impl FnOnce(&mut aluminos_interaction::Interaction)->R)->R {
+        self.assert_owner();
+        f(&mut self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die()))
+    }
+    fn fatal(&self)->! {self.die()}
+}
+aluminos_browser_interaction::export_browser_interaction!(INTERACTION,BrowserOwner,activation_fatal);

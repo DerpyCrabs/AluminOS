@@ -1,0 +1,10 @@
+--- a/OvmfPkg/OvmfPkgX64.fdf
++++ b/OvmfPkg/OvmfPkgX64.fdf
+@@ -342,7 +342,6 @@
+   }
+ !endif
+ !include NetworkPkg/Network.fdf.inc
+-  INF  OvmfPkg/VirtioNetDxe/VirtioNet.inf
+ 
+ #
+ # Usb Support

@@ -1,0 +1,11 @@
+{
+  "source_package": "edk2 2024.02-2ubuntu0.10",
+  "edk2.dsc": "98eb54dcbaab20528fb3392dbf65eeb02283905b6a77f7cfb69f3fd502921d8b",
+  "orig.tar.xz": "3986e42620845cf799ed2cc863fe97603a433e64842e335fe8f4746d9b3b5b21",
+  "debian.tar.xz": "590bbf0244e81e689ce325304c45fe20ac2d5ad9682470e3bc84352e2b1970fd",
+  "patched-source-before.json": "bf5fe2a8d9088b4e3b9e36ae40b2dc555d10bbc8080ad5a6c0d020f2f663e8ec",
+  "patched-source-after.json": "6605087fb3d2c0e2f13bc5e782d6fb65bd753906c3b47cab5f368c07ebcd6bd1",
+  "omit-virtio-net.patch": "e5a346f016426c43533af27f5dd2cdfefde862e3d772dda6d4d59581540cf8be",
+  "OVMF_CODE_4M.no-net.fd": "6e527194bc808337734b2a9aaf2664e509f0668d0a6c29790857a8c0cefc4cb4",
+  "OVMF_VARS_4M.no-net.fd": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"
+}

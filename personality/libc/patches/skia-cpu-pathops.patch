@@ -1,0 +1,16 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1668,11 +1668,13 @@
+ }
+ 
+ skia_component("skia") {
++  # CPU canvas clipping still needs the genuine path boolean operations.
+   public_configs = [ ":skia_public" ]
+   configs = skia_library_configs
+ 
+   public_deps = [
+     ":core",
++    ":pathops",
+     ":gpu",
+     ":graphite",
+     ":jpeg_encode",

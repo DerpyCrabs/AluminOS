@@ -1,0 +1,5 @@
+[
+  "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/llvm-readelf",
+  "-r",
+  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry/entry-closure.o"
+]

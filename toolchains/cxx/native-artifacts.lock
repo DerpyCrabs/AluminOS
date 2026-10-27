@@ -1,0 +1,6 @@
+# SHA256 kind filename HTTPS URL
+92a016ecfe46ad7c18db6425a018c2c6ee126b9d0e5513d6fad989fee6648ffa source cmake-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/cmake-19.1.1.src.tar.xz
+e79c938a743a06185661187d79f94ea5f19dec1f32e90bed117e9da181531670 source runtimes-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/runtimes-19.1.1.src.tar.xz
+15a7c77f9c39444d9dd6756b75b9a70129dcbd1e340724a6e45b3b488f55bc4b source llvm-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/llvm-19.1.1.src.tar.xz
+70aec7c7b4c4afc22e53738ad0bb4e031f457831dc0a0692afbd845a830ce7d3 source simdutf.tar.gz https://codeload.github.com/simdutf/simdutf/tar.gz/7b3f5afcae322391a03736809ef6eea0c2934388
+2d8cbc11a44678d041e8fd7682c6ce79b6d38de85afee8fb6af37a9710e05422 source fastfloat.tar.gz https://codeload.github.com/fastfloat/fast_float/tar.gz/88b1e5321c6918cbe091afd76728296290668403

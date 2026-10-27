@@ -201,3 +201,95 @@ fn transparent_edges_empty_clips_and_extreme_coordinates() {
     CpuRenderer.render(&scene, &mut empty);
     assert!(empty.bytes().is_empty());
 }
+
+#[test]
+fn frozen_image_validates_visible_channels_but_not_padding() {
+    for channel in 0..3 {
+        let mut frame = Frame::new(1, 1, 7).unwrap();
+        frame.bytes_mut()[channel] = 1;
+        assert!(matches!(
+            frame.freeze(),
+            Err(Error::InvalidPremultipliedPixel)
+        ));
+    }
+    let mut frame = Frame::new(1, 1, 7).unwrap();
+    frame
+        .bytes_mut()
+        .copy_from_slice(&[64, 32, 16, 64, 255, 254, 253]);
+    let image = frame.freeze().unwrap();
+    assert_eq!((image.width(), image.height(), image.stride()), (1, 1, 7));
+    assert_eq!(image.format(), PixelFormat::Rgba8Premultiplied);
+    assert_eq!(image.bytes(), &[64, 32, 16, 64, 255, 254, 253]);
+    assert!(
+        Frame::new(0, 2, 0)
+            .unwrap()
+            .freeze()
+            .unwrap()
+            .bytes()
+            .is_empty()
+    );
+    assert!(
+        Frame::new(2, 0, 8)
+            .unwrap()
+            .freeze()
+            .unwrap()
+            .bytes()
+            .is_empty()
+    );
+}
+
+#[test]
+fn retained_image_translates_clips_and_blends_exact_rgba_without_mutating_source() {
+    let mut source = Frame::new(3, 2, 15).unwrap();
+    source.bytes_mut().copy_from_slice(&[
+        255, 0, 0, 255, 0, 0, 0, 0, 0, 64, 0, 64, 250, 251, 252, 10, 20, 30, 255, 128, 0, 0, 128,
+        0, 0, 255, 255, 253, 254, 255,
+    ]);
+    let image = source.freeze().unwrap();
+    let before = image.bytes().to_vec();
+    let mut scene = Scene::new();
+    scene
+        .insert(None, panel(0, 0, 4, 3, Color::rgba(0, 0, 255, 128)))
+        .unwrap();
+    let mut parent = Node::group();
+    parent.position = Point { x: 1, y: 1 };
+    parent.clip = Some(Rect {
+        x: -1,
+        y: -1,
+        width: 3,
+        height: 2,
+    });
+    let parent = scene.insert(None, parent).unwrap();
+    let node = Node {
+        position: Point { x: -1, y: -1 },
+        clip: Some(Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        }),
+        content: Content::Image(image.clone()),
+    };
+    let id = scene.insert(Some(parent), node).unwrap();
+    let mut frame = Frame::new(4, 3, 19).unwrap();
+    CpuRenderer.render(&scene, &mut frame);
+    assert_eq!(pixel(&frame, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 1, 0), [0, 0, 128, 128]);
+    assert_eq!(pixel(&frame, 0, 1), [10, 20, 30, 255]);
+    assert_eq!(pixel(&frame, 1, 1), [128, 0, 64, 192]);
+    assert_eq!(pixel(&frame, 2, 1), [0, 0, 128, 128]);
+    assert_eq!(pixel(&frame, 0, 2), [0, 0, 128, 128]);
+    for row in frame.bytes().chunks_exact(19) {
+        assert_eq!(&row[16..], [0; 3]);
+    }
+    // Screen clipping must advance the source origin, including its padded row stride.
+    let mut moved = scene.get(id).unwrap().clone();
+    moved.position = Point { x: -2, y: -2 };
+    moved.clip = None;
+    scene.update(id, moved).unwrap();
+    CpuRenderer.render(&scene, &mut frame);
+    assert_eq!(pixel(&frame, 0, 0), [128, 0, 64, 192]);
+    assert_eq!(pixel(&frame, 1, 0), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 2, 0), [0, 0, 128, 128]);
+    assert_eq!(image.bytes(), before);
+}

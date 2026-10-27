@@ -1,0 +1,1 @@
+aarch64: 5 native archives, 110 ELF members; 187 required + 2 weak unresolved symbols. Final link FAILED as required (status 1); ABI header/TLS compile passed.

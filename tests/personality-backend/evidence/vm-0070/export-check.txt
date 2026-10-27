@@ -1,0 +1,1 @@
+85 actual Backend exports; opt-in admission/allocation fixture retained. x86 object only; no guest/fault/activation claim.

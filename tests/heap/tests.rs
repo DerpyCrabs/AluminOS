@@ -133,3 +133,164 @@ fn zeroed_and_realloc_preserve_contents() {
         HEAP.dealloc(larger, Layout::from_size_align(200, 64).unwrap());
     }
 }
+
+fn region(bytes: usize) -> heap::Region {
+    let layout = Layout::from_size_align(bytes, 4096).unwrap();
+    // Host RAM is permanently retained, never a fabricated physical owner.
+    let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!pointer.is_null());
+    heap::Region::prepare(pointer, bytes).unwrap()
+}
+
+#[test]
+fn growth_font_sized_allocations_and_recovery() {
+    static HEAP: BootstrapHeap = BootstrapHeap::new();
+    ready(&HEAP);
+    let full = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
+    let font = Layout::from_size_align(19_011_464, 4096).unwrap();
+    unsafe {
+        let bootstrap = HEAP.alloc(full);
+        assert!(!bootstrap.is_null());
+        assert!(HEAP.alloc(font).is_null());
+        HEAP.publish(region(32 * 1024 * 1024)).unwrap();
+        HEAP.publish(region(32 * 1024 * 1024)).unwrap();
+        assert_eq!(HEAP.capacity_bytes(), ARENA_BYTES + 64 * 1024 * 1024);
+        let a = HEAP.alloc(font);
+        let b = HEAP.alloc(font);
+        assert!(!a.is_null() && !b.is_null());
+        assert_ne!(a, b);
+        assert_eq!(a as usize % 4096, 0);
+        a.write_bytes(0x69, font.size());
+        b.write_bytes(0x96, font.size());
+        assert_eq!(a.add(font.size() - 1).read(), 0x69);
+        assert_eq!(b.add(font.size() - 1).read(), 0x96);
+        HEAP.dealloc(a, font);
+        HEAP.dealloc(b, font);
+        HEAP.dealloc(bootstrap, full);
+        assert_eq!(HEAP.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn dynamic_coalescence_alignment_and_exhaustion() {
+    static HEAP: BootstrapHeap = BootstrapHeap::new();
+    ready(&HEAP);
+    unsafe {
+        let full = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
+        let bootstrap = HEAP.alloc(full);
+        HEAP.publish(region(65536)).unwrap();
+        let quarter = Layout::from_size_align(16384, 4096).unwrap();
+        let half = Layout::from_size_align(32768, 4096).unwrap();
+        let blocks = [
+            HEAP.alloc(quarter),
+            HEAP.alloc(quarter),
+            HEAP.alloc(quarter),
+            HEAP.alloc(quarter),
+        ];
+        assert!(blocks.iter().all(|p| !p.is_null()));
+        assert!(HEAP.alloc(Layout::new::<u8>()).is_null());
+        HEAP.dealloc(blocks[2], quarter);
+        HEAP.dealloc(blocks[1], quarter);
+        let joined = HEAP.alloc(half);
+        assert_eq!(joined, blocks[1]);
+        HEAP.dealloc(blocks[0], quarter);
+        HEAP.dealloc(blocks[3], quarter);
+        HEAP.dealloc(joined, half);
+        let aligned = Layout::from_size_align(17, 32768).unwrap();
+        let p = HEAP.alloc_zeroed(aligned);
+        assert!(!p.is_null());
+        assert_eq!(p as usize % 32768, 0);
+        assert!((0..17).all(|i| p.add(i).read() == 0));
+        p.write_bytes(0x55, 17);
+        let q = HEAP.realloc(p, aligned, 100);
+        assert!(!q.is_null());
+        assert!((0..17).all(|i| q.add(i).read() == 0x55));
+        HEAP.dealloc(q, Layout::from_size_align(100, 32768).unwrap());
+        HEAP.dealloc(bootstrap, full);
+        assert_eq!(HEAP.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn growth_rejects_invalid_bounds_overlap_and_capacity() {
+    use heap::GrowError;
+    for (base, bytes) in [
+        (0, 4096),
+        (1, 4096),
+        (4096, 0),
+        (4096, 4095),
+        (usize::MAX - 4095, 4096),
+        (4096, (isize::MAX as usize) + 1),
+    ] {
+        assert!(matches!(
+            heap::Region::prepare(core::ptr::without_provenance_mut(base), bytes),
+            Err(GrowError::InvalidRange)
+        ));
+    }
+    static HEAP: BootstrapHeap = BootstrapHeap::new();
+    unsafe {
+        assert_eq!(HEAP.publish(region(4096)), Err(GrowError::NotReady));
+        ready(&HEAP);
+        let (base, _) = HEAP.arena_virtual_extent();
+        assert_eq!(
+            HEAP.publish(
+                heap::Region::prepare(core::ptr::without_provenance_mut(base as usize), 4096)
+                    .unwrap()
+            ),
+            Err(GrowError::Overlap)
+        );
+        // The rejected duplicate is never dereferenced or published.
+        let owned = region(4096);
+        let base = owned.base();
+        HEAP.publish(owned).unwrap();
+        assert_eq!(
+            HEAP.publish(heap::Region::prepare(base, 4096).unwrap()),
+            Err(GrowError::Overlap)
+        );
+        for _ in 1..heap::MAX_REGIONS {
+            HEAP.publish(region(4096)).unwrap();
+        }
+        assert_eq!(HEAP.publish(region(4096)), Err(GrowError::Capacity));
+        assert_eq!(
+            HEAP.capacity_bytes(),
+            ARENA_BYTES + heap::MAX_REGIONS * 4096
+        );
+    }
+}
+
+#[test]
+fn dynamic_unwind_and_failed_realloc_preserve_baseline() {
+    static HEAP: BootstrapHeap = BootstrapHeap::new();
+    ready(&HEAP);
+    struct Allocation(*mut u8, Layout);
+    impl Drop for Allocation {
+        fn drop(&mut self) {
+            unsafe { HEAP.dealloc(self.0, self.1) };
+        }
+    }
+    unsafe {
+        let full = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
+        let bootstrap = Allocation(HEAP.alloc(full), full);
+        assert!(!bootstrap.0.is_null());
+        HEAP.publish(region(4096)).unwrap();
+        let baseline = HEAP.used_bytes();
+        let caught = std::panic::catch_unwind(|| {
+            let layout = Layout::from_size_align(128, 64).unwrap();
+            let allocation = Allocation(HEAP.alloc(layout), layout);
+            assert!(!allocation.0.is_null());
+            allocation.0.write_bytes(0xA7, 128);
+            assert!(HEAP.realloc(allocation.0, layout, 8192).is_null());
+            assert!((0..128).all(|i| allocation.0.add(i).read() == 0xA7));
+            panic!("component failure");
+        });
+        assert!(caught.is_err());
+        assert_eq!(HEAP.used_bytes(), baseline);
+        let fresh = Layout::from_size_align(4096, 4096).unwrap();
+        let fresh = Allocation(HEAP.alloc(fresh), fresh);
+        assert!(!fresh.0.is_null());
+        drop(fresh);
+        assert_eq!(HEAP.used_bytes(), baseline);
+        drop(bootstrap);
+        assert_eq!(HEAP.used_bytes(), 0);
+    }
+}

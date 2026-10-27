@@ -1,0 +1,27 @@
+--- a/meson.build
++++ b/meson.build
+@@ -258,7 +258,9 @@
+ 
+ # Process sysdeps first, as sysdeps might want to disable unsupported options.
+ provides_bits_syscall_h = false
+-if host_machine.system() == 'linux'
++if host_machine.system() == 'aluminos'
++	subdir('sysdeps/aluminos')
++elif host_machine.system() == 'linux'
+ 	provides_bits_syscall_h = true
+ 	rtld_include_dirs += include_directories('sysdeps/linux/include')
+ 	libc_include_dirs += include_directories('sysdeps/linux/include')
+--- a/options/internal/aarch64-include/mlibc/thread.hpp
++++ b/options/internal/aarch64-include/mlibc/thread.hpp
+@@ -8,7 +8,11 @@
+ inline Tcb *get_current_tcb() {
+ 	// On AArch64, TPIDR_EL0 points to 0x10 bytes before the first TLS block.
+ 	uintptr_t ptr;
++	#if defined(__aluminos__)
++	asm volatile ("mrs %0, tpidr_el1" : "=r"(ptr));
++#else
+ 	asm volatile ("mrs %0, tpidr_el0" : "=r"(ptr));
++#endif
+ 	return reinterpret_cast<Tcb *>(ptr + 0x10 - sizeof(Tcb));
+ }
+ 

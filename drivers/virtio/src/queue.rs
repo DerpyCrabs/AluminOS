@@ -1,0 +1,205 @@
+//! Reusable split ring, one direct descriptor per fixed-size buffer. No indirect,
+//! event-index, packed-ring or in-order features are negotiated by this version.
+use crate::{Error, QueueMemory, Width};
+use core::mem::ManuallyDrop;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub size: u16,
+    pub available: usize,
+    pub used: usize,
+    pub buffers: usize,
+    pub stride: usize,
+    pub bytes: usize,
+}
+impl Layout {
+    pub fn new(size: u16, stride: usize) -> Result<Self, Error> {
+        if size == 0 || !size.is_power_of_two() || size > 32768 {
+            return Err(Error::Queue);
+        }
+        if stride == 0 || stride > u32::MAX as usize || stride % 4 != 0 {
+            return Err(Error::Bounds);
+        }
+        let n = usize::from(size);
+        let available = 16 * n;
+        let used = (available + 6 + 2 * n + 3) & !3;
+        let buffers = (used + 6 + 8 * n + 15) & !15;
+        let bytes = n
+            .checked_mul(stride)
+            .and_then(|s| buffers.checked_add(s))
+            .ok_or(Error::Bounds)?;
+        Ok(Self {
+            size,
+            available,
+            used,
+            buffers,
+            stride,
+            bytes,
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub id: u16,
+    pub len: u32,
+}
+pub struct SplitQueue<M: QueueMemory, const N: usize> {
+    memory: ManuallyDrop<M>,
+    layout: Layout,
+    live: [bool; N],
+    lengths: [u32; N],
+    writable: [bool; N],
+    available: u16,
+    used: u16,
+    outstanding: u16,
+    poisoned: bool,
+}
+impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
+    pub fn new(memory: M, layout: Layout) -> Result<Self, Error> {
+        // Quarantine even malformed allocations: a backend may already have published them.
+        let memory = ManuallyDrop::new(memory);
+        if Layout::new(layout.size, layout.stride)? != layout
+            || usize::from(layout.size) > N
+            || memory.len() < layout.bytes
+            || memory.address() % 16 != 0
+            || memory.address().checked_add(layout.bytes as u64).is_none()
+        {
+            return Err(Error::Bounds);
+        }
+        let mut q = Self {
+            memory,
+            layout,
+            live: [false; N],
+            lengths: [0; N],
+            writable: [false; N],
+            available: 0,
+            used: 0,
+            outstanding: 0,
+            poisoned: false,
+        };
+        // Allocation contract is zero initialized. Suppress interrupts: polling only.
+        q.memory.write(layout.available, Width::U16, 1)?;
+        Ok(q)
+    }
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+    pub fn addresses(&self) -> (u64, u64, u64) {
+        let base = self.memory.address();
+        (
+            base,
+            base + self.layout.available as u64,
+            base + self.layout.used as u64,
+        )
+    }
+    pub fn free_id(&self) -> Option<u16> {
+        (0..self.layout.size).find(|i| !self.live[usize::from(*i)])
+    }
+    fn buffer_offset(&self, id: u16, offset: usize, width: Width) -> Result<usize, Error> {
+        if self.poisoned
+            || id >= self.layout.size
+            || self.live[usize::from(id)]
+            || offset % width.bytes() != 0
+            || offset
+                .checked_add(width.bytes())
+                .is_none_or(|e| e > self.layout.stride)
+        {
+            return Err(Error::Bounds);
+        }
+        Ok(self.layout.buffers + usize::from(id) * self.layout.stride + offset)
+    }
+    pub fn read_buffer(&mut self, id: u16, offset: usize, width: Width) -> Result<u64, Error> {
+        let o = self.buffer_offset(id, offset, width)?;
+        self.memory.read(o, width)
+    }
+    pub fn write_buffer(
+        &mut self,
+        id: u16,
+        offset: usize,
+        width: Width,
+        value: u64,
+    ) -> Result<(), Error> {
+        let o = self.buffer_offset(id, offset, width)?;
+        self.memory.write(o, width, value)
+    }
+    pub fn submit(&mut self, id: u16, len: u32, writable: bool) -> Result<(), Error> {
+        if self.poisoned
+            || id >= self.layout.size
+            || self.live[usize::from(id)]
+            || len == 0
+            || len as usize > self.layout.stride
+        {
+            return Err(Error::Queue);
+        }
+        // Once any publication begins, errors make this queue permanently unusable.
+        self.poisoned = true;
+        let o = usize::from(id) * 16;
+        let addr = self.memory.address()
+            + self.layout.buffers as u64
+            + u64::from(id) * self.layout.stride as u64;
+        self.memory.write(o, Width::U32, addr as u32 as u64)?;
+        self.memory.write(o + 4, Width::U32, addr >> 32)?;
+        self.memory.write(o + 8, Width::U32, u64::from(len))?;
+        self.memory
+            .write(o + 12, Width::U16, if writable { 2 } else { 0 })?;
+        self.memory.write(o + 14, Width::U16, 0)?;
+        let slot = self.layout.available + 4 + usize::from(self.available % self.layout.size) * 2;
+        self.memory.write(slot, Width::U16, u64::from(id))?;
+        self.memory.publish();
+        let next = self.available.wrapping_add(1);
+        self.memory
+            .write(self.layout.available + 2, Width::U16, u64::from(next))?;
+        self.live[usize::from(id)] = true;
+        self.lengths[usize::from(id)] = len;
+        self.writable[usize::from(id)] = writable;
+        self.available = next;
+        self.outstanding += 1;
+        self.poisoned = false;
+        Ok(())
+    }
+    pub fn before_doorbell(&mut self) {
+        self.memory.before_doorbell();
+    }
+    pub fn pop_used(&mut self) -> Result<Option<Completion>, Error> {
+        if self.poisoned {
+            return Err(Error::Queue);
+        }
+        self.poisoned = true;
+        let index = self.memory.read(self.layout.used + 2, Width::U16)? as u16;
+        self.memory.acquire();
+        let pending = index.wrapping_sub(self.used);
+        if pending > self.outstanding {
+            return Err(Error::Queue);
+        }
+        if pending == 0 {
+            self.poisoned = false;
+            return Ok(None);
+        }
+        let o = self.layout.used + 4 + usize::from(self.used % self.layout.size) * 8;
+        let id = self.memory.read(o, Width::U32)? as u32;
+        let len = self.memory.read(o + 4, Width::U32)? as u32;
+        if id >= u32::from(self.layout.size)
+            || !self.live[id as usize]
+            || len
+                > if self.writable[id as usize] {
+                    self.lengths[id as usize]
+                } else {
+                    0
+                }
+        {
+            return Err(Error::Queue);
+        }
+        self.live[id as usize] = false;
+        self.used = self.used.wrapping_add(1);
+        self.outstanding -= 1;
+        self.poisoned = false;
+        Ok(Some(Completion { id: id as u16, len }))
+    }
+    /// # Safety
+    /// The exact requester's whole-device reset must have completed, with status
+    /// read back as zero, and it must remain quiescent until storage is reclaimed.
+    /// Used descriptors alone do not prove ring memory quiescence.
+    pub unsafe fn into_memory_quiesced(self) -> M {
+        ManuallyDrop::into_inner(self.memory)
+    }
+}

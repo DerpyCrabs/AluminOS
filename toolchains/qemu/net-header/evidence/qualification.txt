@@ -1,0 +1,26 @@
+Host: spark-a862 (Spark2), x86_64-softmmu QEMU target.
+Parent diagnostic confirmed before candidate application/build:
+  run.wCw0oR8W
+  run-1793046766250682947-2989410/x86_64-network-1793046783552387724-2989410
+  NET driver diagnostic=[5, 0, 0]; Device(Protocol); TESTFAIL35
+
+Execution order and observed statuses:
+1. python3 ~/qemu-net-header-scripts/rx-header-qtest.py ~/qemu-tsc-deadline-slirp
+   exit 1; two expected modern non-mergeable count failures (42405 != 1).
+   Merge-two and legacy controls pass. Payload, lengths and guards pass.
+2. bash ~/qemu-net-header-scripts/build.sh
+   exit 0; ninja -j8 qemu-system-x86_64, 1626/1626 steps complete.
+3. python3 ~/qemu-net-header-scripts/rx-header-qtest.py ~/qemu-tsc-deadline-net-header
+   exit 0; all four cases pass.
+4. python3 ~/qemu-net-header-scripts/verify.py
+   exit 0; only virtio-net.c source delta, complete old source inventory
+   unchanged, old binary unchanged, candidate copies equal, ROM manifest
+   unchanged, static libslirp hash equal, config-host.h byte-identical,
+   output ldd has no missing libraries and no dynamic libslirp dependency.
+5. Original and diagnostic failure-run before/after inventories compare equal.
+   Exact hashes are in inventory-hashes.txt; full inventories in inventories.tar.gz.
+6. Prior and new configure-args.txt compare equal.
+   Retained dtc revision: b6910bec11614980a21e46fbccc35934b671bd81.
+
+No AluminOS guest acceptance claimed. Parent owns network-only pin/contract
+selection and actual guest execution. No guest driver changes or local tests.

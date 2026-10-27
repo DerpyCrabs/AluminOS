@@ -1,6 +1,5 @@
 //! x86 integration of the shared builder with trusted retained boot resources.
-//! Unsafe-keyword ceiling: 14 (10 existing plus extension, publication, MSR read,
-//! and privileged mapping-state capture).
+//! Unsafe-keyword ceiling: 16 (14 additive plus reserved-window dispatch).
 use super::{
     faults,
     paging::{Format, Snapshot},
@@ -18,12 +17,14 @@ use aluminos_memory::{
 pub enum Error {
     Input(&'static str),
     State(transition::Error),
+    Tables(&'static str, aluminos_memory::tables::TableError, InspectionReport),
 }
 impl core::fmt::Debug for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Input(message) => f.write_str(message),
             Self::State(error) => core::fmt::Debug::fmt(error, f),
+            Self::Tables(stage, error, report) => write!(f, "{stage}: {error:?} (retained-tables={} retained-leaves={} table-capacity={})", report.table_pages, report.leaf_pages, TABLE_PAGES),
         }
     }
 }
@@ -32,7 +33,13 @@ impl From<&'static str> for Error {
         Self::Input(message)
     }
 }
+#[path = "owned_ranges.rs"]
+mod owned_ranges;
+#[path = "mapping_owner.rs"]
+pub mod owned;
+
 pub struct Active {
+    owned_ranges: owned_ranges::Arena<128>,
     display: Option<super::display::Resource>,
     display_claimed: bool,
     _tables: Option<VerifiedTables<Store, Format, TABLE_PAGES, MAP_CAPACITY>>,
@@ -62,10 +69,27 @@ impl Active {
         if self.display_claimed {
             return Err("display already claimed".into());
         }
-        let resource = self.display.ok_or("no owned display")?;
+        self.display.ok_or("no owned display")?;
         self.display_claimed = true;
+        self.borrow_display()
+    }
+
+    /// Present with a scoped exclusive borrow of the retained display mapping.
+    /// Unlike the one-shot external claim, this owner operation may be repeated,
+    /// including after that handle is dropped. No writer escapes the call.
+    pub fn present_display(&mut self, frame: &aluminos_scene::Frame) -> Result<(), Error> {
+        use aluminos_display::DisplayOutput;
+        self.borrow_display()?.present(frame).map_err(|_| "display presentation failed".into())
+    }
+
+    fn borrow_display(&mut self) -> Result<super::display::BootDisplay<'_>, Error> {
+        if self._tables.is_none() {
+            return Err("x86 mapping owner poisoned".into());
+        }
+        let resource = self.display.ok_or("no owned display")?;
         // SAFETY: successful takeover inspected the actual roots and retains their
-        // owner. The one-shot claim and mutable borrow exclude another writer.
+        // nonpoisoned owner. The exclusive mutable borrow excludes another writer
+        // and mapping publication until this handle is dropped.
         Ok(unsafe { super::display::BootDisplay::new(self, resource) })
     }
 
@@ -93,10 +117,19 @@ impl Active {
     /// No SMP/IRQ-enabled use. On publication failure retain backing and fail closed.
     #[inline(never)]
     pub unsafe fn extend_mapping(&mut self, mapping: Mapping) -> Result<InspectionReport, Error> {
+        if owned::overlaps_window(mapping.virtual_range()) {
+            return Err("extension overlaps reserved owned-view window".into());
+        }
+        // SAFETY: same caller contract; the native owned path separately owns
+        // its whole reserved window and calls this private shared implementation.
+        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping) }
+    }
+    #[inline(never)]
+    unsafe fn extend_mapping_inner<const W: usize>(&mut self, mapping: Mapping) -> Result<InspectionReport, Error> {
         if self._tables.is_none() {
             return Err("x86 mapping owner poisoned".into());
         }
-        boot_store::extension_allowed(&self.retained, mapping)?;
+        boot_store::extension_allowed_bounded::<W>(&self.retained, mapping)?;
         self._faults
             .verify_current()
             .map_err(|_| "x86 fault resources changed")?;
@@ -116,8 +149,8 @@ impl Active {
         }
         let tables = self._tables.take().ok_or("x86 mapping owner poisoned")?;
         let allocated = tables.report().table_pages;
-        self.publish_extension(
-            Self::preflight_extension(tables, mapping),
+        self.publish_extension::<W>(
+            Self::preflight_extension::<W>(tables, mapping),
             before,
             allocated,
         )
@@ -125,7 +158,7 @@ impl Active {
     // Keep the generic planner's large temporaries out of the publication
     // caller frame even under LTO; the result is written into the caller slot.
     #[inline(never)]
-    fn preflight_extension(
+    fn preflight_extension<const W: usize>(
         tables: VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
         mapping: Mapping,
     ) -> Result<
@@ -134,17 +167,17 @@ impl Active {
             Format,
             { boot_store::TABLE_PAGES },
             MAP_CAPACITY,
-            { boot_store::EXTENSION_WRITES },
+            W,
         >,
         (
             aluminos_memory::tables::TableError,
             VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
         ),
     > {
-        tables.try_prepare_extension::<{ boot_store::EXTENSION_WRITES }>(mapping)
+        tables.try_prepare_extension::<W>(mapping)
     }
     #[inline(never)]
-    fn publish_extension(
+    fn publish_extension<const W: usize>(
         &mut self,
         prepared: Result<
             aluminos_memory::tables::PreparedExtension<
@@ -152,7 +185,7 @@ impl Active {
                 Format,
                 { boot_store::TABLE_PAGES },
                 MAP_CAPACITY,
-                { boot_store::EXTENSION_WRITES },
+                W,
             >,
             (
                 aluminos_memory::tables::TableError,
@@ -164,9 +197,10 @@ impl Active {
     ) -> Result<InspectionReport, Error> {
         let plan = match prepared {
             Ok(plan) => plan,
-            Err((_, tables)) => {
+            Err((error, tables)) => {
+                let report = tables.report();
                 self._tables = Some(tables);
-                return Err("x86 extension preflight rejected".into());
+                return Err(Error::Tables("x86 extension preflight", error, report));
             }
         };
         let tables = plan.publish(|writes| {
@@ -175,7 +209,7 @@ impl Active {
             // stores. MOV CR3 (same root, no no-flush bit) serializes and flushes
             // non-global TLB/PSC entries. No nomem compiler escape is permitted.
             unsafe {
-                let result = self.publication.publish(writes, allocated);
+                let result = self.publication.publish_bounded::<W>(writes, allocated);
                 core::arch::asm!("mov cr3, {}", in(reg) self.root, options(nostack, preserves_flags));
                 result
             }
@@ -427,6 +461,7 @@ unsafe fn takeover_inner(
     let mapping_snapshot = after.snapshot();
     let mapping_mtrrs = mapping_mtrrs(mapping_snapshot.physical_bits)?;
     Ok(Active {
+        owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::WINDOW_END),
         display: display_resource,
         display_claimed: false,
         _tables: Some(tables),

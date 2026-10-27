@@ -1,0 +1,106 @@
+use crate::native::{Error, NativeServices, PageLease, Result};
+use core::{mem::ManuallyDrop, ptr::NonNull};
+pub const PAGE_BYTES: usize = 4096;
+struct Allocation<P> {
+    lease: ManuallyDrop<P>,
+    requested: usize,
+    pins: usize,
+}
+
+/// Fixed-capacity, allocation-free owner ledger. Dropping it deliberately leaks
+/// outstanding leases: live C pointers must never be reclaimed by Rust teardown.
+/// Reclaim only with an exact free after the caller has stopped using the range.
+pub struct Ledger<P: PageLease, const N: usize> {
+    slots: [Option<Allocation<P>>; N],
+}
+impl<P: PageLease, const N: usize> Default for Ledger<P, N> {
+    fn default() -> Self {
+        Self {
+            slots: core::array::from_fn(|_| None),
+        }
+    }
+}
+impl<P: PageLease, const N: usize> Ledger<P, N> {
+    pub fn allocate<B: NativeServices<Pages = P>>(
+        &mut self,
+        backend: &B,
+        size: usize,
+    ) -> Result<NonNull<u8>> {
+        if size == 0 {
+            return Err(Error::Invalid);
+        }
+        if size > isize::MAX as usize {
+            return Err(Error::Overflow);
+        }
+        let rounded = size.checked_add(PAGE_BYTES - 1).ok_or(Error::Overflow)? / PAGE_BYTES;
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.is_none())
+            .ok_or(Error::Exhausted)?;
+        let lease = backend.allocate_pages(rounded)?;
+        // NativeServices/PageLease are unsafe contracts: validate sizing anyway.
+        if lease.bytes() != rounded * PAGE_BYTES
+            || lease.bytes() % PAGE_BYTES != 0
+            || lease.base().as_ptr() as usize % PAGE_BYTES != 0
+        {
+            return Err(Error::Io);
+        }
+        let pointer = lease.base();
+        *slot = Some(Allocation {
+            lease: ManuallyDrop::new(lease),
+            requested: size,
+            pins: 0,
+        });
+        Ok(pointer)
+    }
+    /// # Safety
+    /// All C/Rust accesses to this range have finished. No futex waiter, suspended
+    /// task, stack, TLS, or other live pointer may still require it.
+    pub unsafe fn free(&mut self, pointer: NonNull<u8>, size: usize) -> Result<()> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| {
+                slot.as_ref()
+                    .is_some_and(|a| a.lease.base() == pointer && a.requested == size)
+            })
+            .ok_or(Error::Invalid)?;
+        if slot.as_ref().is_some_and(|a| a.pins != 0) {
+            return Err(Error::Busy);
+        }
+        if let Some(allocation) = slot.take() {
+            drop(ManuallyDrop::into_inner(allocation.lease));
+        }
+        Ok(())
+    }
+    pub fn pin(&mut self, address: usize, bytes: usize) -> Result<Option<usize>> {
+        let end = address.checked_add(bytes).ok_or(Error::Invalid)?;
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(a) = slot {
+                let base = a.lease.base().as_ptr() as usize;
+                let limit = base.checked_add(a.requested).ok_or(Error::Overflow)?;
+                if address < limit && end > base {
+                    if address < base || end > limit {
+                        return Err(Error::Invalid);
+                    }
+                    a.pins = a.pins.checked_add(1).ok_or(Error::Overflow)?;
+                    return Ok(Some(index));
+                }
+            }
+        }
+        Ok(None) // Image/stack storage remains the trusted caller's lifetime obligation.
+    }
+    pub fn unpin(&mut self, index: usize) -> Result<()> {
+        let a = self
+            .slots
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(Error::Invalid)?;
+        a.pins = a.pins.checked_sub(1).ok_or(Error::Invalid)?;
+        Ok(())
+    }
+    pub fn outstanding(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+}

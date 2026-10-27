@@ -1,0 +1,10 @@
+{
+  "target": "x86_64-unknown-aluminos",
+  "jobs": 1,
+  "rebuilt_objects": [
+    "CoreLoop.cpp.o",
+    "EventLoop.cpp.o"
+  ],
+  "execution_claim": false,
+  "native_queue_exports": 7
+}

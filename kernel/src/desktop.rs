@@ -19,6 +19,15 @@ pub fn draw(output: &mut impl DisplayOutput) -> Result<(), &'static str> {
     if (info.width(), info.height()) != (1024, 768) {
         return Err("unexpected display mode");
     }
+    draw_frames(|frame| output.present(frame).map_err(|_| "presentation"))
+}
+
+/// Reuse the owner's scoped display operation, including after its external
+/// one-shot handle has been dropped. The backend validates actual frame geometry.
+pub fn draw_owned(active: &mut crate::arch::memory::Active) -> Result<(), &'static str> {
+    draw_frames(|frame| active.present_display(frame).map_err(|_| "owned presentation"))
+}
+fn draw_frames(mut present: impl FnMut(&Frame) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let mut scene = Scene::new();
     scene.insert(None, solid(1024, 768, [24, 28, 38])).map_err(|_| "background")?;
     let mut panels = [None, None];
@@ -35,11 +44,11 @@ pub fn draw(output: &mut impl DisplayOutput) -> Result<(), &'static str> {
     }
     let mut frame = Frame::new(1024, 768, 4096).map_err(|_| "frame allocation")?;
     CpuRenderer.render(&scene, &mut frame);
-    output.present(&frame).map_err(|_| "initial presentation")?;
+    present(&frame)?;
     let id = panels[1].ok_or("second panel")?;
-    let mut node = *scene.get(id).map_err(|_| "retained panel")?;
+    let mut node = scene.get(id).map_err(|_| "retained panel")?.clone();
     node.position = Point { x: 448, y: 240 };
     scene.update(id, node).map_err(|_| "retained update")?;
     CpuRenderer.render(&scene, &mut frame);
-    output.present(&frame).map_err(|_| "updated presentation")
+    present(&frame)
 }

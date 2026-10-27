@@ -1,0 +1,2 @@
+C and C++ ABI checks passed; both negative Linux-macro compiles rejected.
+TCB layout read from target ELF. No syscall/svc instruction or ELF loader member found.

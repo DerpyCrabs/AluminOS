@@ -1,0 +1,181 @@
+
+Libraries/LibCore/System.cpp
+153: ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int options)
+154: {
+155:     int fd = -1;
+156: #if defined(AK_OS_LINUX) || defined(AK_OS_FREEBSD)
+157:     // FIXME: Support more options on Linux.
+158:     auto linux_options = ((options & O_CLOEXEC) > 0) ? MFD_CLOEXEC : 0;
+159:     fd = memfd_create("", linux_options);
+160: #elif defined(SHM_ANON)
+161:     fd = shm_open(SHM_ANON, O_RDWR | O_CREAT | options, 0600);
+162: #elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU)
+163:     static size_t shared_memory_id = 0;
+164: 
+165:     auto name = ByteString::formatted("/shm-{}-{}", getpid(), shared_memory_id++);
+166:     fd = shm_open(name.characters(), O_RDWR | O_CREAT | options, 0600);
+167: 
+168:     if (shm_unlink(name.characters()) == -1) {
+169:         auto saved_errno = errno;
+170:         TRY(close(fd));
+171:         return Error::from_errno(saved_errno);
+172:     }
+173: #endif
+174:     if (fd < 0)
+175:         return Error::from_errno(errno);
+176: 
+177:     if (::ftruncate(fd, size) < 0) {
+178:         auto saved_errno = errno;
+179:         TRY(close(fd));
+180:         return Error::from_errno(saved_errno);
+181:     }
+
+Libraries/LibCore/AnonymousBuffer.cpp
+14: 
+15: ErrorOr<AnonymousBuffer> AnonymousBuffer::create_with_size(size_t size)
+16: {
+17:     auto fd = TRY(Core::System::anon_create(size, O_CLOEXEC));
+18:     return create_from_anon_fd(fd, size);
+19: }
+20: 
+21: ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(int fd, size_t size)
+22: {
+23:     auto* data = mmap(nullptr, round_up_to_power_of_two(size, PAGE_SIZE), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+24:     if (data == MAP_FAILED)
+25:         return Error::from_errno(errno);
+26:     return AK::adopt_nonnull_ref_or_enomem(new (nothrow) AnonymousBufferImpl(fd, size, data));
+27: }
+28: 
+29: AnonymousBufferImpl::~AnonymousBufferImpl()
+30: {
+31:     if (m_fd != -1) {
+32:         auto rc = close(m_fd);
+33:         VERIFY(rc == 0);
+34:     }
+35:     auto rc = munmap(m_data, round_up_to_power_of_two(m_size, PAGE_SIZE));
+36:     VERIFY(rc == 0);
+37: }
+38: 
+39: ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_anon_fd(int fd, size_t size)
+40: {
+41:     auto impl = TRY(AnonymousBufferImpl::create(fd, size));
+
+Libraries/LibGfx/SystemTheme.cpp
+33: ErrorOr<Core::AnonymousBuffer> load_system_theme(Core::ConfigFile const& file, Optional<ByteString> const& color_scheme)
+34: {
+35:     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(sizeof(SystemTheme)));
+36: 
+37:     auto* data = buffer.data<SystemTheme>();
+38: 
+39:     if (color_scheme.has_value()) {
+40:         if (color_scheme.value().length() > 255)
+41:             return Error::from_string_literal("Passed an excessively long color scheme pathname");
+42:         if (color_scheme.value() != "Custom"sv)
+43:             memcpy(data->path[(int)PathRole::ColorScheme], color_scheme.value().characters(), color_scheme.value().length());
+44:         else
+45:             memcpy(buffer.data<SystemTheme>(), theme_buffer.data<SystemTheme>(), sizeof(SystemTheme));
+46:     }
+
+Libraries/LibGC/NanBoxedValue.h
+62:     static constexpr FlatPtr extract_pointer_bits(u64 encoded)
+63:     {
+64: #ifdef AK_ARCH_32_BIT
+65:         // For 32-bit system the pointer fully fits so we can just return it directly.
+66:         static_assert(sizeof(void*) == sizeof(u32));
+67:         return static_cast<FlatPtr>(encoded & 0xffff'ffff);
+68: #elif ARCH(X86_64) || ARCH(RISCV64)
+69:         // For x86_64 and riscv64 the top 16 bits should be sign extending the "real" top bit (47th).
+70:         // So first shift the top 16 bits away then using the right shift it sign extends the top 16 bits.
+71:         return static_cast<FlatPtr>((static_cast<i64>(encoded << 16)) >> 16);
+72: #elif ARCH(AARCH64) || ARCH(PPC64) || ARCH(PPC64LE)
+73:         // For AArch64 the top 16 bits of the pointer should be zero.
+74:         // For PPC64: all 64 bits can be used for pointers, however on Linux only
+75:         //            the lower 43 bits are used for user-space addresses, so
+76:         //            masking off the top 16 bits should match the rest of LibGC.
+77:         return static_cast<FlatPtr>(encoded & 0xffff'ffff'ffffULL);
+78: #else
+79: #    error "Unknown architecture. Don't know whether pointers need to be sign-extended."
+80: #endif
+
+Libraries/LibJS/Runtime/Value.h
+465:     {
+466:         if (!ptr) {
+467:             // Make sure all nullptrs are null
+468:             m_value.tag = NULL_TAG;
+469:             return;
+470:         }
+471: 
+472:         ASSERT((tag & 0x8000000000000000ul) == 0x8000000000000000ul);
+473: 
+474:         if constexpr (sizeof(PointerType*) < sizeof(u64)) {
+475:             m_value.encoded = tag | reinterpret_cast<u32>(ptr);
+476:         } else {
+477:             // NOTE: Pointers in x86-64 use just 48 bits however are supposed to be
+478:             //       sign extended up from the 47th bit.
+479:             //       This means that all bits above the 47th should be the same as
+480:             //       the 47th. When storing a pointer we thus drop the top 16 bits as
+481:             //       we can recover it when extracting the pointer again.
+482:             //       See also: NanBoxedValue::extract_pointer.
+483:             m_value.encoded = tag | (reinterpret_cast<u64>(ptr) & 0x0000ffffffffffffULL);
+484:         }
+485:     }
+
+Libraries/LibWeb/HTML/RenderingThread.cpp
+230: RenderingThread::~RenderingThread()
+231: {
+232:     // Note: Promise rejection is expected to signal the thread to exit.
+233:     m_main_thread_exit_promise->reject(Error::from_errno(ECANCELED));
+234:     if (m_thread) {
+235:         (void)m_thread->join();
+236:     }
+237: }
+238: 
+239: void RenderingThread::start(DisplayListPlayerType)
+240: {
+241:     VERIFY(m_thread_data->has_skia_player());
+242:     m_thread = Threading::Thread::construct("Renderer"sv, [thread_data = m_thread_data] {
+243:         thread_data->compositor_loop();
+244:         return static_cast<intptr_t>(0);
+245:     });
+246:     m_thread->start();
+247: }
+248: 
+249: void RenderingThread::set_skia_player(OwnPtr<Painting::DisplayListPlayerSkia>&& player)
+250: {
+251:     m_thread_data->set_skia_player(move(player));
+252: }
+253: 
+254: void RenderingThread::update_display_list(NonnullRefPtr<Painting::DisplayList> display_list, Painting::ScrollStateSnapshotByDisplayList&& scroll_state_snapshot)
+255: {
+256:     m_thread_data->enqueue_command(UpdateDisplayListCommand { move(display_list), move(scroll_state_snapshot) });
+257: }
+258: 
+259: void RenderingThread::update_backing_stores(RefPtr<Gfx::PaintingSurface> front, RefPtr<Gfx::PaintingSurface> back, i32 front_id, i32 back_id)
+260: {
+261:     m_thread_data->enqueue_command(UpdateBackingStoresCommand { move(front), move(back), front_id, back_id });
+262: }
+263: 
+264: void RenderingThread::present_frame(Gfx::IntRect viewport_rect)
+265: {
+266:     m_thread_data->set_needs_present(viewport_rect);
+267: }
+
+Libraries/LibWeb/CSS/StyleComputer.cpp
+138: }
+139: 
+140: Optional<String> StyleComputer::user_agent_style_sheet_source(StringView name)
+141: {
+142:     extern String default_stylesheet_source;
+143:     extern String quirks_mode_stylesheet_source;
+144:     extern String mathml_stylesheet_source;
+145:     extern String svg_stylesheet_source;
+146: 
+147:     if (name == "CSS/Default.css"sv)
+148:         return default_stylesheet_source;
+149:     if (name == "CSS/QuirksMode.css"sv)
+150:         return quirks_mode_stylesheet_source;
+151:     if (name == "MathML/Default.css"sv)
+152:         return mathml_stylesheet_source;
+153:     if (name == "SVG/Default.css"sv)
+154:         return svg_stylesheet_source;
+155:     return {};

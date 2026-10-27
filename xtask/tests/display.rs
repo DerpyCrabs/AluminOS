@@ -7,7 +7,7 @@ use xtask::{
 const SERIAL: &str = "AluminOS: DISPLAY ready width=1024 height=768\nAluminOS: TEST PASS\n";
 #[test]
 fn display_identity_and_device() {
-    assert_eq!(ImageCase::ALL.len(), 10);
+    assert_eq!(ImageCase::ALL.len(), 15);
     assert_eq!(ImageCase::Display.feature(), Some("test-display"));
     assert_eq!(ImageCase::Display.id(), "display");
     for arch in [Arch::Aarch64, Arch::X86_64] {
@@ -20,6 +20,8 @@ fn display_identity_and_device() {
         );
         let pair = |a: &str, b: &str| args.windows(2).any(|p| p == [a, b]);
         assert!(pair("-display", "none"));
+        assert!(pair("-device", "virtio-keyboard-pci,disable-legacy=on,disable-modern=off"));
+        assert!(pair("-device", "virtio-tablet-pci,disable-legacy=on,disable-modern=off"));
         assert!(pair(
             if arch == Arch::Aarch64 {
                 "-device"

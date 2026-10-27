@@ -1,0 +1,26 @@
+[
+  {
+    "path": "personality/libc/browser-entry/archives-quit.lock.json",
+    "sha256": "dc26cb5f529825fb0068aa743fcb653f51702363658c23c275f071136592b70f"
+  },
+  {
+    "path": "personality/libc/browser-entry/resources.lock.json",
+    "sha256": "8bddd931e360a30485e050256cb948c6765b63ca218e66f1fe92067ad03ebc6b"
+  },
+  {
+    "path": "toolchains/cxx/browser-quit/inputs.lock.json",
+    "sha256": "94c88d94738f45f4dde4f1667a1552b3cc1658635b4faaf79d927a9bd3dc8054"
+  },
+  {
+    "path": "toolchains/cxx/browser-quit/sources.lock.json",
+    "sha256": "324a296ef41918511c595e99121220071dca3b80ed43df7b9abd5f69b86dbb01"
+  },
+  {
+    "path": "toolchains/cxx/browser-quit/native-quit.patch",
+    "sha256": "d4c703b9bf309e436949e67236bb209b1630d76f717267be5730f7e0a6e209a1"
+  },
+  {
+    "path": "toolchains/cxx/native-memory/inputs.lock.json",
+    "sha256": "0cc539bd2a23f9a0632f242a69dc0c90243971c008afa1aa3bde3e787375bdcc"
+  }
+]

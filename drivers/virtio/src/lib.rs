@@ -1,0 +1,80 @@
+#![no_std]
+//! Architecture-independent modern virtio PCI transport and split queues.
+pub mod input;
+pub mod net;
+pub mod pci;
+pub mod queue;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Backend,
+    Bounds,
+    Capability,
+    Unsupported,
+    ResetTimeout,
+    Features,
+    Status,
+    Queue,
+    Config,
+    Busy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    U8,
+    U16,
+    U32,
+}
+impl Width {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 4,
+        }
+    }
+}
+
+/// Exclusive owner of an initialized, published coherent DMA allocation.
+///
+/// # Safety
+/// Retain the authentic DeviceBuffer, backing pages and immutable admitted domain
+/// for this requester. `address` must come from DeviceBuffer::address AFTER
+/// CpuBuffer::publish, never a pointer cast, physical number or fabricated mapping.
+/// No aliases or references into device-visible bytes may escape. Scalar accesses
+/// are volatile, bounded and aligned, converting little endian to/from host values.
+/// Each returned allocation is disjoint. Ordering hooks perform the platform's DMA
+/// publication/acquisition/MMIO barriers, not merely compiler fences. Drop must
+/// quarantine live allocations. An error must not release published storage.
+pub unsafe trait QueueMemory {
+    fn len(&self) -> usize;
+    fn address(&self) -> u64;
+    fn read(&mut self, offset: usize, width: Width) -> Result<u64, Error>;
+    fn write(&mut self, offset: usize, width: Width, value: u64) -> Result<(), Error>;
+    fn publish(&mut self);
+    fn acquire(&mut self);
+    fn before_doorbell(&mut self);
+}
+
+/// PCI/DMA adapter boundary. Values are host integers; register wire order is LE.
+///
+/// # Safety
+/// Retain exclusive actual PCI Device, its bounded Bars and admitted DMA Domain;
+/// borrowed backing owners must outlive the driver, including its quarantine.
+/// Backing borrows must refer to permanently retained owners; merely forgetting
+/// a borrowed adapter does not extend its owners' lifetimes. Memory decode must
+/// already be enabled using Device::enable_memory, MSI/MSI-X disabled.
+/// No other actor may reset, reconfigure, submit or access these queues. Config
+/// and BAR methods must use the genuine bounded handles (no reconstructed MMIO).
+/// `allocate` returns zeroed, published storage for this same requester and retains
+/// all allocations even if publication or subsequent allocation fails. `enable_dma`
+/// must enable real admitted bus mastering or return an error, never claim success.
+/// Backend errors must preserve owners. No IRQ success is implied by this trait.
+pub unsafe trait Transport {
+    type Memory: QueueMemory;
+    fn config_read(&mut self, offset: usize, width: Width) -> Result<u64, Error>;
+    fn bar_len(&self, bar: u8) -> Option<u64>;
+    fn bar_read(&mut self, bar: u8, offset: u64, width: Width) -> Result<u64, Error>;
+    fn bar_write(&mut self, bar: u8, offset: u64, width: Width, value: u64) -> Result<(), Error>;
+    fn allocate(&mut self, layout: queue::Layout) -> Result<Self::Memory, Error>;
+    fn enable_dma(&mut self) -> Result<(), Error>;
+}

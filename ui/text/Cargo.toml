@@ -1,0 +1,8 @@
+[package]
+name = "aluminos-text"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[dependencies]
+aluminos-input = { path = "../../drivers/input" }
+aluminos-interaction = { path = "../../services/interaction" }

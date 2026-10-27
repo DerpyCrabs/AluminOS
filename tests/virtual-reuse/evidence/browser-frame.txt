@@ -1,0 +1,25 @@
+
+/home/crab/Projects/AluminOS-runs/run.G8u7N7Hl/target/xtask/logs/run-1793070121873249279-3195701/browser-kernel.elf:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+ffffffff80032a80 <aluminos_kernel::browser_guest::run>:
+ffffffff80032a80:      	pushq	%rbp
+ffffffff80032a81:      	pushq	%r15
+ffffffff80032a83:      	pushq	%r14
+ffffffff80032a85:      	pushq	%r13
+ffffffff80032a87:      	pushq	%r12
+ffffffff80032a89:      	pushq	%rbx
+ffffffff80032a8a:      	subq	$0x1000, %rsp   # imm = 0x1000
+ffffffff80032a91:      	movq	$0x0, (%rsp)
+ffffffff80032a99:      	subq	$0xc18, %rsp    # imm = 0xC18
+ffffffff80032aa0:      	movq	%r9, %r12
+ffffffff80032aa3:      	movq	%r8, %r15
+ffffffff80032aa6:      	movq	%rcx, %rbx
+ffffffff80032aa9:      	movq	%rdx, %r14
+ffffffff80032aac:      	movq	%rsi, 0x68(%rsp)
+ffffffff80032ab1:      	movq	%rdi, (%rsp)
+ffffffff80032ab5:      	callq	0xffffffff8004b790 <<aluminos_kernel::acpi_host::native::BootstrapHost as aluminos_acpi::host::Host>::disable_interrupts>
+ffffffff80032aba:      	movq	%rax, 0xd8(%rsp)
+ffffffff80032ac2:      	movq	%rbx, 0xd0(%rsp)
+ffffffff80032aca:      	movq	0x4020(%rbx), %rbx

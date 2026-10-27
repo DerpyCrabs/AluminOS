@@ -1,0 +1,86 @@
+[
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "exit": 101,
+    "log": "red-whole-range.log"
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "exit": 101,
+    "log": "red-file-zero-tail.log"
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "exit": 101,
+    "log": "red-immutable-upgrade.log"
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "exit": 101,
+    "log": "red-pin.log"
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "exit": 101,
+    "log": "red-quarantine.log"
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "exit": 0,
+    "log": "green-host.log"
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "exit": 0,
+    "log": "green-host-final.log"
+  }
+]

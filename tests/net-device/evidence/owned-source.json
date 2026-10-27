@@ -1,0 +1,8 @@
+{
+  "kernel/src/input_device.rs": "7ad102c1f92cbcfeba2c375c6179c3ec4883095aed618275ee0c0444a374af62",
+  "kernel/src/virtio_device.rs": "8f9c53d2e67c6f278c40e72f75f92e7a5906cd5bc140f908aca19811f67fe006",
+  "kernel/src/net_device.rs": "9f749c1aaa1d3322dc766997e942bd37a33c63109d30ddedc3397cafa4a95769",
+  "kernel/src/input_handoff.rs": "e8e742e086e0c827885cbb2f7bdc8d5613bf021c22541c3617fc93e28d82f32c",
+  "kernel/src/pci_device.rs": "82b2b04759530b5ebba546d19bc91f0717970fb3fe142a8841b7cc16da95f4fe",
+  "kernel/src/acpi_host.rs": "3cd9b28a2762153e34b5142e5267dd2b4becde40836f35293fd421ccbbc244d3"
+}

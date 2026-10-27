@@ -1,0 +1,10 @@
+{
+  "changed_members": [
+    "AnonymousBuffer.cpp.o"
+  ],
+  "original_archive_sha256": "b28b4a18e8fc341274d00099ddeea943d10ab3dd34fa16b471b371c2057b6c0b",
+  "replacement_archive_sha256": "e62e03c987969681b75078a1e913f078b1f27ae7255b14da573f53189b29037c",
+  "original_source_sha256": "97951ceeffc94e5e64c56575bc8bdecc55b66f9b6bf4c448560a090aee854228",
+  "patched_source_sha256": "797f08ddb71e1d30186fb0a182963e7de8520ec0797f385d50cabc497aaf30b0",
+  "header_unchanged": true
+}

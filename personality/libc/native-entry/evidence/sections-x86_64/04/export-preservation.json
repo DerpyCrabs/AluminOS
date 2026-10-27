@@ -1,0 +1,92 @@
+[
+  {
+    "member": "sysdeps_aluminos_sysdeps.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 104
+  },
+  {
+    "member": "sysdeps_aluminos_glue.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 13
+  },
+  {
+    "member": "options_posix_generic_unistd.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 111
+  },
+  {
+    "member": "options_posix_generic_sys-stat.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 16
+  },
+  {
+    "member": "options_posix_generic_pthread.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 137
+  },
+  {
+    "member": "options_internal_generic_threads.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 60
+  },
+  {
+    "member": "options_posix_generic_fcntl.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 6
+  },
+  {
+    "member": "options_ansi_generic_stdio.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 328
+  },
+  {
+    "member": "options_ansi_generic_time.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 83
+  },
+  {
+    "member": "options_posix_generic_posix_stdio.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 37
+  },
+  {
+    "member": "options_ansi_generic_file-io.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 90
+  },
+  {
+    "member": "options_ansi_generic_stdlib.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 86
+  },
+  {
+    "member": "options_posix_generic_termios.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 14
+  },
+  {
+    "member": "options_posix_generic_posix-file-io.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 64
+  },
+  {
+    "member": "Format.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 84
+  },
+  {
+    "member": "Time.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 35
+  },
+  {
+    "member": "Random.cpp.o",
+    "identical_exported_definitions": true,
+    "count": 13
+  },
+  {
+    "member": "putil.ao",
+    "identical_exported_definitions": true,
+    "count": 43
+  }
+]

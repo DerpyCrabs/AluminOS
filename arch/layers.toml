@@ -2,11 +2,11 @@ version = 1
 # Advance this BEFORE beginning the next milestone, never to silence expiry.
 current_milestone = "M1"
 # Explicit host-side tooling only; firmware runtime is not exempt.
-host_paths = ["xtask", "scripts", "kernel/build.rs", "firmware/acpi/build.rs", "toolchains/cxx/probe"]
+host_paths = ["xtask", "scripts", "kernel/build.rs", "kernel/scheduler/build.rs", "firmware/acpi/build.rs", "toolchains/cxx/probe"]
 
 [[layer]]
 path = "kernel"
-allow = ["limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/pci", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "unwinding"]
+allow = ["services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -32,7 +32,7 @@ allow = []
 # Host integration tests may combine contracts without reversing native dependencies.
 [[layer]]
 path = "tests/architecture"
-allow = ["kernel/memory", "kernel/platform", "firmware/acpi", "drivers/display", "drivers/pci", "ui/scene"]
+allow = ["kernel/memory", "kernel/platform", "firmware/acpi", "drivers/display", "drivers/pci", "drivers/virtio", "drivers/input", "ui/desktop", "ui/scene"]
 
 [[layer]]
 path = "services/filesystem"
@@ -60,3 +60,115 @@ allow = []
 [[layer]]
 path = "drivers/pci"
 allow = []
+
+[[layer]]
+path = "drivers/input"
+allow = []
+
+[[layer]]
+path = "drivers/virtio"
+allow = ["drivers/input", "drivers/net"]
+
+[[layer]]
+path = "services/interaction"
+allow = []
+
+[[layer]]
+path = "ui/desktop"
+allow = ["ui/scene", "drivers/input"]
+
+[[layer]]
+path = "ui/text"
+allow = ["drivers/input", "services/interaction"]
+
+[[layer]]
+path = "kernel/scheduler"
+allow = []
+
+[[layer]]
+path = "drivers/net"
+allow = []
+
+[[layer]]
+path = "ui/font"
+allow = ["fontdue", "ui/scene"]
+
+[[layer]]
+path = "tests/text-guest"
+allow = ["drivers/input", "services/interaction", "ui/text", "ui/font", "ui/scene", "ui/desktop"]
+
+[[layer]]
+path = "services/network"
+allow = ["drivers/net", "smoltcp"]
+
+[[layer]]
+path = "services/tls"
+allow = ["rustls", "chacha20poly1305", "sha2", "hmac", "x25519-dalek", "p256", "zeroize", "rcgen", "getrandom"]
+
+[[layer]]
+path = "tests/boot-https"
+allow = []
+
+[[layer]]
+path = "tests/https-guest"
+allow = []
+
+[[layer]]
+path = "personality/libc/runtime"
+allow = ["services/native"]
+[[layer]]
+path = "tests/personality-backend"
+allow = ["services/native", "services/filesystem", "personality/libc/runtime", "kernel/scheduler"]
+[[layer]]
+path = "tests/personality-tls"
+allow = []
+[[layer]]
+path = "tests/foreign-context"
+allow = ["kernel/platform", "firmware/acpi"]
+[[layer]]
+path = "tests/cxx-image"
+allow = ["kernel/memory"]
+
+[[layer]]
+path = "personality/browser-runtime"
+allow = []
+
+[[layer]]
+path = "personality/browser-services"
+allow = ["services/http", "ui/scene"]
+
+[[layer]]
+path = "personality/libc/thread-runtime"
+allow = []
+
+[[layer]]
+path = "services/http"
+allow = ["services/network", "drivers/net", "services/tls", "rustls", "rcgen", "getrandom", "smoltcp"]
+
+[[layer]]
+path = "tests/browser-services"
+allow = ["personality/browser-services", "personality/browser-runtime", "services/http"]
+
+[[layer]]
+path = "tests/personality-threads"
+allow = ["personality/libc/thread-runtime"]
+
+[[layer]]
+path = "personality/browser-interaction"
+allow = ["services/interaction"]
+
+[[layer]]
+path = "tests/browser-input"
+allow = ["drivers/input", "ui/desktop", "ui/scene"]
+
+[[layer]]
+path = "tests/browser-interaction"
+allow = ["personality/browser-interaction", "services/interaction"]
+
+[[layer]]
+path = "services/native"
+allow = []
+
+[[layer]]
+path = "tests/browser-chrome"
+allow = ["ui/text", "services/interaction", "drivers/input", "ui/font", "ui/scene", "ui/desktop"]

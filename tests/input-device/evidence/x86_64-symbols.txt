@@ -1,0 +1,25 @@
+ffffffff80001850 t <aluminos_virtio::pci::Region>::read::<aluminos_kernel::input_device::native::Backend>
+ffffffff80001910 t <aluminos_virtio::pci::Region>::write::<aluminos_kernel::input_device::native::Backend>
+ffffffff80003010 t core::ptr::drop_glue::<aluminos_kernel::input_device::native::Mask>
+ffffffff800051e0 t aluminos_kernel::pci_device::admit_bus_master::<aluminos_kernel::acpi_host::native::NativeConfig>
+ffffffff800052a0 t aluminos_kernel::input_device::interrupts_disabled::<aluminos_kernel::input_device::native::initialize::{closure#3}>
+ffffffff800098f0 t <aluminos_virtio::input::Driver<aluminos_kernel::input_device::native::Backend>>::initialize
+ffffffff8000b2f0 t <aluminos_virtio::input::Driver<aluminos_kernel::input_device::native::Backend>>::event
+ffffffff80010a00 t <aluminos_virtio::pci::Modern<aluminos_kernel::input_device::native::Backend>>::queue_size
+ffffffff80010be0 t <aluminos_virtio::pci::Modern<aluminos_kernel::input_device::native::Backend>>::input_config
+ffffffff80010ff0 t <aluminos_virtio::pci::Modern<aluminos_kernel::input_device::native::Backend>>::configure_queue
+ffffffff80011300 t <aluminos_virtio::pci::Modern<aluminos_kernel::input_device::native::Backend>>::finish
+ffffffff800113e0 t <aluminos_virtio::pci::Modern<aluminos_kernel::input_device::native::Backend>>::status
+ffffffff80011460 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::input_device::native::Memory, 64>>::read_buffer
+ffffffff80011560 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::input_device::native::Memory, 64>>::write_buffer
+ffffffff80011610 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::input_device::native::Memory, 64>>::new
+ffffffff800118c0 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::input_device::native::Memory, 64>>::submit
+ffffffff80011aa0 t <aluminos_virtio::queue::SplitQueue<aluminos_kernel::input_device::native::Memory, 64>>::pop_used
+ffffffff80016e60 t aluminos_kernel::input_device::native::initialize
+ffffffff8001cb50 t <aluminos_kernel::input_device::native::NativeInput as aluminos_input::InputSource>::poll
+ffffffff8001d060 t <aluminos_kernel::input_device::native::NativeInput as aluminos_input::InputSource>::set_led
+ffffffff8001d7d0 t <aluminos_kernel::input_device::native::Backend as aluminos_virtio::Transport>::enable_dma
+ffffffff8001dac0 t <aluminos_kernel::input_device::native::Backend as aluminos_virtio::Transport>::config_read
+ffffffff8001db30 t <aluminos_kernel::input_device::native::Backend as aluminos_virtio::Transport>::allocate
+ffffffff8001df00 t <aluminos_kernel::input_device::native::Backend as aluminos_virtio::Transport>::bar_read
+ffffffff8001df90 t <aluminos_kernel::input_device::native::Backend as aluminos_virtio::Transport>::bar_write

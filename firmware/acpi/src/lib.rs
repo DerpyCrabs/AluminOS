@@ -6,6 +6,7 @@ pub mod interrupts;
 pub mod host;
 mod callbacks;
 pub mod pci;
+pub mod dma;
 mod shared;
 pub use shared::{SharedFirmware,SharedFirmwarePages,shared_firmware_address};
 

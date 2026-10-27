@@ -2,7 +2,7 @@
 xtask = "run --package xtask --"
 
 [target.x86_64-unknown-none]
-rustflags = ["-C", "panic=unwind", "-C", "force-unwind-tables=yes", "-C", "relocation-model=static", "-C", "code-model=kernel"]
+rustflags = ["-C", "panic=unwind", "-C", "force-unwind-tables=yes", "-C", "relocation-model=static", "-C", "code-model=kernel", "--cfg", "poly1305_force_soft", "--cfg", "chacha20_force_soft", "--cfg", 'curve25519_dalek_backend="serial"']
 
 [target.aarch64-unknown-none]
 rustflags = ["-C", "panic=unwind", "-C", "force-unwind-tables=yes", "-C", "relocation-model=static"]

@@ -1,0 +1,16 @@
+
+/home/crab/Projects/AluminOS-cxx-entry/logs/runtime/aarch64/tls-layout-fixture.elf:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+000000000021020c <aluminos_tls_layout_anchor>:
+  21020c: d538d088     	mrs	x8, TPIDR_EL1
+  210210: 91400108     	add	x8, x8, #0x0, lsl #12   // =0x0
+  210214: 91010100     	add	x0, x8, #0x40
+  210218: d65f03c0     	ret
+
+000000000021021c <aluminos_tls_layout_zero>:
+  21021c: d538d088     	mrs	x8, TPIDR_EL1
+  210220: 91400108     	add	x8, x8, #0x0, lsl #12   // =0x0
+  210224: 91010d00     	add	x0, x8, #0x43
+  210228: d65f03c0     	ret

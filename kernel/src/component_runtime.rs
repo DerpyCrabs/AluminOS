@@ -14,6 +14,14 @@ static BOUNDARY: AtomicBool = AtomicBool::new(false);
 static PANICKING: AtomicBool = AtomicBool::new(false);
 static FATAL: AtomicPtr<FatalContext> = AtomicPtr::new(ptr::null_mut());
 
+/// The bootstrap unwind boundary is global, so native task switching must stay
+/// outside it until panic and fatal-sink ownership become task-local.
+pub fn native_threads_allowed() -> bool {
+    !BOUNDARY.load(Ordering::SeqCst)
+        && !PANICKING.load(Ordering::SeqCst)
+        && FATAL.load(Ordering::SeqCst).is_null()
+}
+
 struct FatalContext {
     console: *mut board::Console,
     psci: aluminos_acpi::Psci,

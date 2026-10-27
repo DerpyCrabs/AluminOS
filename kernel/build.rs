@@ -1,5 +1,8 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
+    let cxx = env::var_os("CARGO_FEATURE_TEST_CXX").is_some();
+    let browser = env::var_os("CARGO_FEATURE_TEST_BROWSER").is_some();
+    assert!(!browser || cxx, "browser requires native C++ runtime");
     let cases = [
         ("CAPACITY", "Capacity"),
         ("MALFORMED_TABLE", "MalformedTable"),
@@ -15,6 +18,9 @@ fn main() {
         })
         .collect();
     let component_fatal = env::var_os("CARGO_FEATURE_TEST_COMPONENT_FATAL").is_some();
+    let input = env::var_os("CARGO_FEATURE_TEST_INPUT").is_some();
+    let network = env::var_os("CARGO_FEATURE_TEST_NETWORK").is_some();
+    let threads = env::var_os("CARGO_FEATURE_TEST_THREADS").is_some();
     let display = env::var_os("CARGO_FEATURE_TEST_DISPLAY").is_some();
     let probe_enabled = env::var_os("CARGO_FEATURE_TEST_MEMORY").is_some();
     let deliberate_failure = env::var_os("CARGO_FEATURE_TEST_FAIL").is_some();
@@ -35,6 +41,65 @@ fn main() {
         format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
     });
     let target = env::var("TARGET").unwrap();
+    assert!(!cxx || target == "x86_64-unknown-none", "native C++ integration is x86-only");
+    if cxx {
+        let input_variable = if browser { "ALUMINOS_BROWSER_INPUTS" } else { "ALUMINOS_CXX_INPUTS" };
+        let inputs = PathBuf::from(env::var_os(input_variable)
+            .expect("native image requires frozen archive inputs"));
+        let archive_count = if browser { 76 } else { 12 };
+        let list = inputs.join("link-inputs.txt");
+        let names = fs::read_to_string(&list).expect("native input list");
+        let names: Vec<_> = names.lines().collect();
+        assert_eq!(names.len(), archive_count + 1, "wrong native archive group and allocator bridge count");
+        for name in &names {
+            assert!(!name.is_empty() && !name.contains('/') && !name.contains('\\') && *name != "." && *name != "..", "invalid native input basename");
+            assert!(inputs.join(name).is_file(), "missing native input");
+            println!("cargo:rerun-if-changed={}", inputs.join(name).display());
+        }
+        assert!(names[..archive_count].iter().all(|name| name.ends_with(".a")));
+        assert_eq!(names[archive_count], "allocator-bridge.o");
+        if browser {
+            for symbol in ["aluminos_browser_entry_v1_start", "aluminos_browser_entry_v1_navigate",
+                "aluminos_browser_entry_v1_resize", "aluminos_browser_entry_v1_pump",
+                "aluminos_browser_entry_v1_key", "aluminos_browser_entry_v1_pointer",
+                "aluminos_browser_entry_v1_status", "aluminos_browser_entry_v1_close",
+                "aluminos_libc_thread_enter_v1"] {
+                println!("cargo:rustc-link-arg=--undefined={symbol}");
+            }
+            let resource = inputs.join("resources.tar");
+            let metadata = fs::metadata(&resource).expect("frozen browser resource archive");
+            assert!(metadata.len() > 0 && metadata.len() <= 8 * 1024 * 1024, "browser resource archive bound");
+            let retained = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("browser-resources.tar");
+            // copy preserves the frozen input's read-only mode. Rebuilds replace
+            // our own prior output instead of trying to overwrite that inode.
+            match fs::remove_file(&retained) {
+                Ok(()) => {},
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => panic!("replace retained browser resource: {error}"),
+            }
+            fs::copy(&resource, &retained)
+                .expect("retain browser resources in owned kernel image");
+            println!("cargo:rerun-if-changed={}", resource.display());
+        } else {
+            println!("cargo:rustc-link-arg=--undefined=aluminos_native_entry_v1");
+        }
+        for symbol in ["aluminos_libc_tcb_layout_v1", "aluminos_libc_construct_tcb_v1", "aluminos_libc_publish_initial_tls_v1", "_ZN5mlibc9init_libcEv"] {
+            println!("cargo:rustc-link-arg=--undefined={symbol}");
+        }
+        println!("cargo:rustc-link-arg=--no-undefined");
+        println!("cargo:rustc-link-arg=--start-group");
+        for name in &names[..archive_count] {
+            println!("cargo:rustc-link-arg={}", inputs.join(name).display());
+        }
+        println!("cargo:rustc-link-arg=--end-group");
+        println!("cargo:rustc-link-arg={}", inputs.join(names[archive_count]).display());
+        println!("cargo:rerun-if-changed={}", list.display());
+    }
+    println!("cargo:rerun-if-env-changed=ALUMINOS_CXX_INPUTS");
+    println!("cargo:rerun-if-env-changed=ALUMINOS_BROWSER_INPUTS");
+    assert!(!input || target == "x86_64-unknown-none", "input guest integration currently targets x86-64 only");
+    assert!(!threads || (target == "x86_64-unknown-none" && !input), "thread smoke is a separate x86-64 image");
+    assert!(!network || (target == "x86_64-unknown-none" && (!input || browser) && !threads), "network guest is a separate x86-64 image");
     let (arch, board) = match target.as_str() {
         "aarch64-unknown-none" => ("aarch64", "qemu-virt"),
         "x86_64-unknown-none" => ("x86_64", "qemu-q35"),

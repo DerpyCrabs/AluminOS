@@ -1,6 +1,5 @@
 //! Permanently retained, one-shot table storage. No frame allocator or reclamation.
-//! Unsafe-keyword ceiling: 9 (5 original, retained metadata initialization,
-//! publication contract, checked volatile read and checked volatile write).
+//! Unsafe-keyword ceiling: 12 (9 additive, replacement contract/read/write).
 use aluminos_memory::{
     PhysAddr,
     tables::{TableError, TableId, TableStore},
@@ -177,6 +176,8 @@ impl TableStore for Store {
 /// Maximum non-initialization writes per extension, including new ancestors.
 /// Kept small because both the plan and recoverable owner are stack values.
 pub(crate) const EXTENSION_WRITES: usize = 64;
+/// Larger bounded plans for native owned views; legacy callers remain at 64.
+pub(crate) const OWNED_EXTENSION_WRITES: usize = 256;
 
 /// Numeric admission only. Authentication of Pages / all-RAM exclusion remains
 /// an explicit unsafe architecture caller obligation, not a manifest inference.
@@ -184,9 +185,16 @@ pub(crate) fn extension_allowed(
     retained: &crate::boot_memory::BootManifest,
     mapping: aluminos_memory::Mapping,
 ) -> Result<(), &'static str> {
+    extension_allowed_bounded::<EXTENSION_WRITES>(retained, mapping)
+}
+pub(crate) fn extension_allowed_bounded<const W: usize>(
+    retained: &crate::boot_memory::BootManifest,
+    mapping: aluminos_memory::Mapping,
+) -> Result<(), &'static str> {
     use aluminos_memory::{MemoryKind, Permissions};
-    if mapping.permissions() != Permissions::ReadWrite
-        || mapping.virtual_range().page_count() > EXTENSION_WRITES as u64
+    if W == 0 || W > OWNED_EXTENSION_WRITES
+        || mapping.permissions() != Permissions::ReadWrite
+        || mapping.virtual_range().page_count() > W as u64
     {
         return Err("extension requires bounded RW/NX pages");
     }
@@ -301,7 +309,17 @@ impl Publication {
         writes: &[aluminos_memory::tables::ExtensionWrite],
         allocated: usize,
     ) -> Result<(), TableError> {
-        if writes.len() > EXTENSION_WRITES {
+        // SAFETY: forwards the identical owner contract with the legacy bound.
+        unsafe { self.publish_bounded::<EXTENSION_WRITES>(writes, allocated) }
+    }
+    /// Same safety contract as `publish`; the caller also accounts for the larger
+    /// planner stack. No validation or publication ordering is bypassed.
+    pub(crate) unsafe fn publish_bounded<const W: usize>(
+        &mut self,
+        writes: &[aluminos_memory::tables::ExtensionWrite],
+        allocated: usize,
+    ) -> Result<(), TableError> {
+        if W == 0 || W > OWNED_EXTENSION_WRITES || writes.len() > W {
             return Err(TableError::Capacity);
         }
         // Validate the ENTIRE list before the first publication write.
@@ -327,4 +345,81 @@ impl Publication {
         }
         Ok(())
     }
+}
+
+impl Publication {
+    /// Replace inspected descriptors, preserving caller-specified hardware bits.
+    /// # Safety
+    /// Same permanent owner, sole CPU, interrupts masked and stable controls. `writes` must
+    /// come from its exact change planner. No access to affected memory during
+    /// this call; caller must invalidate even on error and verify actual root
+    /// before releasing any backing. The architecture authenticates descriptor
+    /// format and hardware-updated bits; this storage boundary proves neither.
+    pub(crate) unsafe fn replace(
+        &mut self,
+        writes: &[aluminos_memory::tables::ExtensionWrite],
+        allocated: usize,
+        hardware_bits: u64,
+    ) -> Result<(), TableError> {
+        // SAFETY: forwards the identical owner contract with the legacy bound.
+        unsafe { self.replace_bounded::<EXTENSION_WRITES>(writes, allocated, hardware_bits) }
+    }
+    /// Same safety contract as `replace`; the caller also accounts for the larger
+    /// planner stack. No validation or publication ordering is bypassed.
+    pub(crate) unsafe fn replace_bounded<const W: usize>(
+        &mut self,
+        writes: &[aluminos_memory::tables::ExtensionWrite],
+        allocated: usize,
+        hardware_bits: u64,
+    ) -> Result<(), TableError> {
+        if W == 0 || W > OWNED_EXTENSION_WRITES || writes.len() > W {
+            return Err(TableError::Capacity);
+        }
+        for (i, w) in writes.iter().enumerate() {
+            let offset = replacement_offset(self.physical_start, self.pages, allocated, w)?;
+            if writes[..i]
+                .iter()
+                .any(|p| p.table == w.table && p.slot == w.slot)
+            {
+                return Err(TableError::Descriptor);
+            }
+            // SAFETY: arithmetic and identity checked in the exclusively owned arena.
+            let observed = unsafe { self.pointer.add(offset).read_volatile() };
+            if (observed ^ w.expected) & !hardware_bits != 0 {
+                return Err(TableError::Mismatch);
+            }
+        }
+        for w in writes {
+            let offset = replacement_offset(self.physical_start, self.pages, allocated, w)?;
+            // SAFETY: entire plan checked before publication. Sole CPU cannot
+            // access these owned virtual leaves while executing this boundary.
+            unsafe {
+                let ad = self.pointer.add(offset).read_volatile() & hardware_bits;
+                self.pointer.add(offset).write_volatile(if w.value == 0 {
+                    0
+                } else {
+                    w.value | ad
+                });
+            }
+        }
+        Ok(())
+    }
+}
+fn replacement_offset(
+    physical_start: u64,
+    pages: usize,
+    allocated: usize,
+    w: &aluminos_memory::tables::ExtensionWrite,
+) -> Result<usize, TableError> {
+    // Reuse same-arena index validation independently of additive value policy.
+    let numeric = aluminos_memory::tables::ExtensionWrite {
+        expected: 0,
+        value: 1,
+        ..*w
+    };
+    let offset = publication_offset(physical_start, pages, allocated, &numeric, 0)?;
+    if w.expected == 0 {
+        return Err(TableError::Descriptor);
+    }
+    Ok(offset)
 }

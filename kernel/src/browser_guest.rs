@@ -1,0 +1,438 @@
+//! Genuine Ladybird activation. All image/component owners remain quarantined forever.
+use crate::{acpi_host::BootstrapHost, arch, board, boot_https, frame_owner::Frames,
+    personality_backend::{AssignedComponentId, Backend, Hooks, NativeScheduler, PermissionPolicy},
+    thread_runtime::ClockIrq};
+use alloc::{boxed::Box, vec::Vec};
+use crate::{browser_resources, browser_owner::{BrowserOwner, OwnerRuntime}, net_device::NativeNet, personality_threads};
+use aluminos_acpi::Psci;
+use aluminos_libc_thread_runtime::{NativeServices as ThreadServices, StackInfo};
+use aluminos_scheduler::{Thread, ThreadId};
+use aluminos_acpi::host::{Host, InterruptState};
+use aluminos_libc_native_runtime::activation::{self, Allocator, Config, Principal, Startup, StatPolicy};
+use aluminos_native_services::{self as native, Access, Permissions, Timestamp};
+use aluminos_scheduler::{context, Exit, RunResult, Scheduler, Stack, Task, Tls};
+use core::{cell::UnsafeCell, ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicI32, Ordering}};
+
+type Runtime = activation::Runtime<Backend, 128, 1024, 64>;
+aluminos_libc_thread_runtime::export_threads!(THREADS, personality_threads::Backend, early_thread_fatal);
+aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 128, 1024, 64, early_runtime_fatal);
+
+unsafe extern "C" {
+    static __tls_start: u8;
+    static __tls_file_end: u8;
+    static __tls_end: u8;
+    static __tls_alignment: u8;
+    static __rela_start: u8;
+    static __rela_end: u8;
+    static __preinit_array_start: u8;
+    static __preinit_array_end: u8;
+    static __init_array_start: u8;
+    static __init_array_end: u8;
+    static __fini_array_start: u8;
+    static __fini_array_end: u8;
+}
+/// Copy bounded startup metadata while the authentic Limine file is still mapped.
+pub fn capture(file: &[u8], image: crate::boot_memory::Image, sections: [u64; 5])
+    -> Result<arch::cxx_image::Prepared, arch::cxx_image::Error>
+{
+    use core::hint::black_box as address;
+    arch::cxx_image::prepare(file, image, arch::cxx_image::Symbols {
+        sections,
+        tls: [address(&raw const __tls_start as u64), address(&raw const __tls_file_end as u64),
+            address(&raw const __tls_end as u64), address(&raw const __tls_alignment as u64)],
+        rela: [address(&raw const __rela_start as u64), address(&raw const __rela_end as u64)],
+        callbacks: [[address(&raw const __preinit_array_start as u64), address(&raw const __preinit_array_end as u64)],
+            [address(&raw const __init_array_start as u64), address(&raw const __init_array_end as u64)],
+            [address(&raw const __fini_array_start as u64), address(&raw const __fini_array_end as u64)]],
+    })
+}
+
+struct Services {
+    host: &'static BootstrapHost,
+    stamp: u64,
+    psci: aluminos_acpi::Psci,
+    console: UnsafeCell<board::Console>,
+    console_busy: AtomicBool,
+}
+static SERVICES: AtomicPtr<Services> = AtomicPtr::new(ptr::null_mut());
+fn services() -> Option<&'static Services> {
+    // SAFETY: published only once from Box::leak; never removed or freed.
+    unsafe { SERVICES.load(Ordering::Acquire).as_ref() }
+}
+fn context_ok() -> bool {
+    crate::component_runtime::native_threads_allowed()
+        && !TERMINAL.load(Ordering::Acquire)
+        && arch::interrupt::is_foreground_context()
+        && services().is_some_and(|s| s.host.foreground_available())
+}
+fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
+    let Some(s) = services() else { return false; };
+    if s.console_busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    // SAFETY: sole retained console owner; this atomic excludes every mutable
+    // access. No C++ callback or scheduler operation occurs in these closures.
+    f(unsafe { &mut *s.console.get() });
+    s.console_busy.store(false, Ordering::Release);
+    true
+}
+fn fatal() -> ! {
+    with_console(|c| {
+        writeln!(c, "AluminOS: BROWSER fatal (acceptance unavailable)").ok();
+        writeln!(c, "AluminOS: TEST FAIL").ok();
+        c.drain().ok();
+    });
+    match services() { Some(s) => board::exit(false, s.psci), None => arch::halt() }
+}
+fn boundary_fatal(name: &str) -> ! {
+    // No Host/context/scheduler access: this also works after Host poison.
+    with_console(|c| { writeln!(c, "AluminOS: browser-fatal boundary={name}").ok(); });
+    fatal()
+}
+pub(crate) fn native_failure(args: core::fmt::Arguments<'_>) {
+    // Diagnostic only. In particular, do not query Host health or task state.
+    with_console(|c| { writeln!(c, "AluminOS: browser-native {args}").ok(); });
+}
+extern "C" fn early_thread_fatal() -> ! { boundary_fatal("thread-exports") }
+extern "C" fn early_runtime_fatal() -> ! { boundary_fatal("libc-exports") }
+fn backend_fatal() -> ! { boundary_fatal("native-services") }
+fn thread_fatal() -> ! { boundary_fatal("native-threads") }
+fn owner_fatal() -> ! { boundary_fatal("browser-owner") }
+fn output(bytes: &[u8]) {
+    if !context_ok() { fatal(); }
+    let mut failed = false;
+    if !with_console(|c| {
+        for &b in bytes {
+            if b == b'\n' && c.put(b'\r').is_err() { failed = true; break; }
+            if c.put(b).is_err() { failed = true; break; }
+        }
+    }) || failed { fatal(); }
+}
+pub(crate) fn response_diagnostic(completion: &aluminos_browser_services::Completion) {
+    use aluminos_browser_services::Completion;
+    with_console(|c| {
+        match completion {
+            Completion::Headers { cpp, status, fields, .. } => {
+                writeln!(c, "AluminOS: browser-response id={cpp} headers={status} fields={}", fields.len()).ok();
+            }
+            Completion::Body { cpp, bytes } => {
+                writeln!(c, "AluminOS: browser-response id={cpp} bytes={}", bytes.len()).ok();
+            }
+            Completion::Finish { cpp, error } => {
+                writeln!(c, "AluminOS: browser-response id={cpp} finish={error}").ok();
+            }
+        }
+    });
+}
+fn stage(name: &str) {
+    if !with_console(|c| { writeln!(c, "AluminOS: browser-startup stage={name}").ok(); }) { fatal(); }
+}
+fn entropy(out: &mut [u8]) -> native::Result<()> {
+    if !context_ok() { return Err(native::Error::Denied); }
+    arch::entropy::fill(out).map_err(|_| native::Error::Io)
+}
+fn wall() -> native::Result<Timestamp> {
+    if !context_ok() { return Err(native::Error::Denied); }
+    let s = services().ok_or(native::Error::Denied)?;
+    let ns = board::network::elapsed_ns(s.host.now_ns()).ok_or(native::Error::TimedOut)?;
+    let seconds = s.stamp.checked_add(ns / 1_000_000_000).ok_or(native::Error::Overflow)?;
+    Ok(Timestamp { seconds: i64::try_from(seconds).map_err(|_| native::Error::Overflow)?, nanos: (ns % 1_000_000_000) as u32 })
+}
+struct Mask(&'static BootstrapHost, Option<InterruptState>);
+impl Mask { fn new(host: &'static BootstrapHost) -> Self { Self(host, Some(host.disable_interrupts())) } }
+impl Drop for Mask {
+    fn drop(&mut self) { if let Some(token) = self.1.take() { self.0.restore_interrupts(token); } }
+}
+struct RetainedStack(&'static arch::memory::owned::OwnedMapping);
+// SAFETY: one exclusive owned RW/NX view, with absent pages at both ends, leaked
+// permanently. No other stack consumer or backing view receives its bounds.
+unsafe impl Stack for RetainedStack {
+    fn bounds(&self) -> (usize, usize) {
+        (self.0.address() as usize, (self.0.address() + self.0.bytes()) as usize)
+    }
+}
+struct RetainedTls(&'static arch::personality_tls::Owner<'static>);
+// SAFETY: the genuine TCB owner and all its backing are permanently retained.
+unsafe impl Tls for RetainedTls { fn thread_pointer(&self) -> usize { self.0.thread_pointer() } }
+
+unsafe extern "C" {
+    static aluminos_libc_tcb_layout_v1: arch::personality_tls::TcbLayoutV1;
+    fn aluminos_libc_publish_initial_tls_v1(tcb: *mut c_void, canary: usize) -> i32;
+    fn aluminos_browser_entry_v1_start(url: *const u8, length: usize, width: u32, height: u32, view_id: u64) -> u32;
+    fn aluminos_browser_entry_v1_pump(count: u32) -> u32;
+    fn aluminos_browser_v1_response_headers(id: u64, status: u32, headers: *const aluminos_browser_services::Header, length: usize);
+    fn aluminos_browser_v1_response_chunk(id: u64, bytes: aluminos_browser_services::Bytes);
+    fn aluminos_browser_v1_response_finish(id: u64, error: u32);
+    fn aluminos_personality_path_allocate(bytes: usize) -> *mut c_void;
+    fn aluminos_personality_path_free(pointer: *mut c_void);
+}
+#[track_caller]
+fn require<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result { Ok(value) => value, Err(error) => {
+        let location = core::panic::Location::caller();
+        with_console(|c| { writeln!(c, "AluminOS: browser-required error={error:?} at={location}").ok(); });
+        fatal()
+    } }
+}
+
+
+const MAX_RESOURCE_FILE:usize = 2*1024*1024;
+// Declared personality sysconf(_SC_CLK_TCK) units, not hardware IRQ frequency.
+const CLOCK_TICKS_PER_SECOND:u64 = 100;
+
+
+static TERMINAL: AtomicBool = AtomicBool::new(false);
+static STATUS: AtomicI32 = AtomicI32::new(0);
+static INITIAL: AtomicPtr<Initial> = AtomicPtr::new(ptr::null_mut());
+static CHILDREN: AtomicPtr<personality_threads::Backend> = AtomicPtr::new(ptr::null_mut());
+struct Initial {
+    scheduler: &'static NativeScheduler,
+    id: ThreadId,
+    dispatcher: ThreadId,
+    stack: &'static arch::memory::owned::OwnedMapping,
+    tls: &'static arch::personality_tls::Owner<'static>,
+}
+fn initial() -> &'static Initial {
+    // Immutable publication precedes any dispatch and remains resident forever.
+    unsafe { INITIAL.load(Ordering::Acquire).as_ref() }.unwrap_or_else(|| fatal())
+}
+fn mapping_stack() -> Option<StackInfo> {
+    if !context_ok() { return None; }
+    let i = initial();
+    let id = i.scheduler.current_id();
+    let tp = unsafe { context::thread_pointer() };
+    if id == i.dispatcher { return None; }
+    if id == i.id && tp == i.tls.thread_pointer() {
+        return Some(StackInfo {base:i.stack.address() as usize, size:i.stack.bytes() as usize});
+    }
+    // No registry borrow survives this call. Unknown FS/identity is denied.
+    let children = unsafe { CHILDREN.load(Ordering::Acquire).as_ref() }?;
+    children.current_stack().ok()
+}
+fn current_stack_admitted() -> bool {
+    let Some(stack) = mapping_stack() else {return false;};
+    let sp = context::stack_pointer();
+    stack.size >= 1024*1024 && stack.contains(sp, 1)
+        && sp.checked_sub(stack.base).is_some_and(|remaining| remaining >= 768*1024)
+}
+unsafe fn register_tcb(tcb:*mut c_void, task:native::TaskId) -> native::Result<()> {
+    unsafe { RUNTIME.get().register_tcb(tcb, task) }
+}
+unsafe fn unregister_tcb(tcb:*mut c_void) -> native::Result<()> {
+    unsafe { RUNTIME.get().unregister_tcb(tcb) }
+}
+fn terminate_component(status:i32) -> ! {
+    // Called only from a registered foreign task, with no guard or owned local.
+    // run(1) ensures no second component task executes after this switch.
+    STATUS.store(status, Ordering::Relaxed);
+    TERMINAL.store(true, Ordering::Release);
+    unsafe { initial().scheduler.exit(Exit(status as usize)) }
+}
+#[derive(Debug)]
+struct TlsClock;
+impl aluminos_tls::TimeSource for TlsClock {
+    fn unix_time(&self) -> Option<u64> { wall().ok().and_then(|t| u64::try_from(t.seconds).ok()) }
+}
+#[derive(Debug)]
+struct TlsEntropy;
+impl aluminos_tls::Entropy for TlsEntropy {
+    fn fill(&self, bytes:&mut [u8]) -> Result<(),aluminos_tls::EntropyError> {
+        entropy(bytes).map_err(|_|aluminos_tls::EntropyError)
+    }
+}
+static TLS_CLOCK:TlsClock = TlsClock;
+static TLS_ENTROPY:TlsEntropy = TlsEntropy;
+static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
+
+struct Boot {
+    host: &'static BootstrapHost, frames: &'static Frames,
+    prepared: &'static arch::cxx_image::Prepared,
+    resources: &'static [u8], roots: Vec<Vec<u8>>,
+    device: NativeNet, inputs:[crate::input_device::NativeInput;2], route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
+    physical_pages:u64,
+}
+struct Entry { boot: Option<Boot> }
+struct Started {
+    runtime: &'static Runtime,
+    preinit: &'static [unsafe extern "C" fn()],
+    init: &'static [unsafe extern "C" fn()],
+    owner: &'static BrowserOwner,
+}
+// All allocations, temporary vectors and device moves finish here, under mask,
+// before any foreign callback or abandonable execution starts.
+fn setup(boot: Boot) -> Started {
+    let Boot {host,frames,prepared,resources,roots,mut device,inputs,route,endpoint,physical_pages} = boot;
+    let _mask = Mask::new(host);
+    if !current_stack_admitted() {fatal();}
+    stage("resources");
+    let permissions = Permissions {read:true,write:true,execute:true};
+    let mut backend = require(unsafe {Backend::new(host,frames,initial().scheduler,
+        require(AssignedComponentId::new(1)), PermissionPolicy {root:permissions,
+            maximum_created:permissions,allow_create:true},MAX_RESOURCE_FILE,
+        Hooks {is_current_context:context_ok,entropy,wall,output,diagnostic:output,fatal:backend_fatal})});
+    require(unsafe {backend.configure_vm(crate::personality_backend::VmAdmission {
+        current_stack:current_stack_admitted, anonymous:true})});
+    let entries = require(aluminos_filesystem::archive::parse(resources,96,MAX_RESOURCE_FILE));
+    let files:Vec<_> = entries.iter().map(|file| crate::personality_backend::ResourceFile {path:file.path().as_bytes(),data:file.bytes()}).collect();
+    require(backend.install_resources(&files));
+    drop(files); drop(entries);
+    let backend: &'static Backend = Box::leak(Box::new(backend));
+    let (preinit,init,fini) = unsafe {(require(prepared.preinit()),require(prepared.init()),require(prepared.fini()))};
+    let argument = Box::leak(Box::new(*b"/bin/Ladybird\0"));
+    let argv = Box::leak(Box::new([argument.as_mut_ptr().cast::<c_char>(),ptr::null_mut()]));
+    let envp = Box::leak(Box::new([ptr::null_mut::<c_char>()]));
+    let streams = [Some((require(backend.empty_input()),Access::Read)),
+        Some((require(backend.diagnostic_sink()),Access::Write)),
+        Some((require(backend.diagnostic_sink()),Access::Write))];
+    let runtime: &'static Runtime = Box::leak(Box::new(require(unsafe {Runtime::new(backend,Config {
+        startup:Startup {argc:1,argv:argv.as_mut_ptr(),envc:0,envp:envp.as_mut_ptr()},cwd:b"/",fini,
+        allocator:Allocator {allocate:aluminos_personality_path_allocate,free:aluminos_personality_path_free},
+        stat:StatPolicy {storage:0,device:1,principal:Principal {uid:0,gid:0},block_size:4096,
+            read_mode:0o400,write_mode:0o200,execute_mode:0o100,diagnostic_device:2},
+    },streams)})));
+    require(runtime.configure_browser(aluminos_libc_native_runtime::browser::BrowserConfig {
+        executable_path:b"/bin/Ladybird",hostname:b"aluminos",clock_ticks_per_second:CLOCK_TICKS_PER_SECOND,physical_pages}));
+    require(RUNTIME.install(runtime));
+    // Initial task is already executing, but cannot invoke libc until registry
+    // publication completes here; parent owns its actual identity and owners.
+    let assigned = require(unsafe {backend.register_task(initial().id,b"Ladybird",true)});
+    require(unsafe {runtime.register_tcb(initial().tls.tcb_pointer() as *mut c_void,assigned)});
+    let children: &'static personality_threads::Backend = Box::leak(Box::new(require(unsafe {
+        personality_threads::Backend::new(host,frames,initial().scheduler,backend,prepared.tls,
+            prepared.initialized(),&aluminos_libc_tcb_layout_v1,personality_threads::Hooks {
+                is_current_context:context_ok, entropy, register_tcb, unregister_tcb,
+                mapping_stack,terminate_component,fatal:thread_fatal})
+    })));
+    require(unsafe {children.register_initial(initial().id,initial().stack,initial().tls)});
+    if CHILDREN.compare_exchange(ptr::null_mut(),children as *const _ as *mut _,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
+    require(THREADS.install(children));
+    stage("browser-owner");
+    let network = require(aluminos_network::Network::new(route,&mut device,host.now_ns()/1_000_000));
+    let mut desktop = require(aluminos_desktop::Desktop::new(1024,768));
+    let window = require(desktop.add_window(aluminos_scene::Rect {x:32,y:32,width:960,height:704},
+        aluminos_scene::Color::rgba(240,240,240,255)));
+    require(desktop.set_resizable(window,true));
+    let output = require(aluminos_scene::Frame::new(1024,768,4096));
+    let owner: &'static BrowserOwner = Box::leak(Box::new(unsafe {BrowserOwner::new(host,
+        initial().scheduler,initial().id,crate::browser_owner::Hooks {context:context_ok,fatal:owner_fatal}, inputs,
+        crate::browser_services::Inputs {network,device,
+            route:aluminos_http::client::Route {server_name:"aluminos.test".into(),authority:b"aluminos.test".to_vec(),endpoint},
+            roots,time:&TLS_CLOCK,entropy:&TLS_RUNTIME,
+            limits:aluminos_http::client::Limits {timeout_ms:60_000,max_polls:1_200_000,max_body:aluminos_http::BODY_LIMIT},
+            desktop,window,view_id:1,output,callbacks:crate::browser_services::Callbacks {
+                headers:aluminos_browser_v1_response_headers,chunk:aluminos_browser_v1_response_chunk,
+                finish:aluminos_browser_v1_response_finish}})}));
+    let queue = Box::leak(Box::new(OwnerRuntime::new(owner)));
+    unsafe {owner.activate(queue)};
+    Started {runtime,preinit,init,owner}
+}
+unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
+    // Move all owned startup inputs out of scheduler-retained storage. setup
+    // consumes/drops every temporary before returning; only immortal refs remain.
+    let started = setup(unsafe {(*pointer).boot.take()}.unwrap_or_else(||fatal()));
+    stage("publish-tls");
+    let tls = initial().tls;
+    if unsafe {context::thread_pointer()} != tls.thread_pointer()
+        || unsafe {aluminos_libc_publish_initial_tls_v1(tls.tcb_pointer() as *mut c_void,tls.canary())} != 0 {fatal();}
+    stage("constructors");
+    require(unsafe {started.runtime.initialize(started.preinit,started.init)});
+    stage("entry");
+    let url = b"https://aluminos.test/browser";
+    let result = unsafe {aluminos_browser_entry_v1_start(url.as_ptr(),url.len(),960,668,1)};
+    with_console(|c| {writeln!(c,"AluminOS: BROWSER entry-result={result} startup=ready").ok();});
+    if result != 0 {terminate_component(result as i32);}
+    stage("pump");
+    loop {
+        // Reap off departed child stacks, on the authentic initial owner stack.
+        require(THREADS.get().reap());
+        let result = unsafe {aluminos_browser_entry_v1_pump(1)};
+        if result != 0 {
+            with_console(|c| {writeln!(c,"AluminOS: BROWSER pump-result={result}").ok();});
+            terminate_component(result as i32);
+        }
+        started.owner.refresh_input_overlay();
+        initial().scheduler.yield_now();
+    }
+}
+
+/// # Safety
+/// Sole foreground CPU, initialized FP and completed unwind smoke; authenticated
+/// boot/image/resources/route/time and fresh NativeNet. No outer IRQ mask, catch
+/// scope or prior libc/TLS initialization. Initial mapping uses the established
+/// boot mapping path; VM and thread mappings require actual guarded task stacks.
+/// This function quarantines the entire component on Exit;
+/// it neither unloads nor calls fini with live children nor permits restart.
+pub unsafe fn run(
+    host:&'static BootstrapHost,frames:&'static Frames,prepared:arch::cxx_image::Prepared,
+    config:&boot_https::Config,resources:&browser_resources::Verified,device:NativeNet,inputs:[crate::input_device::NativeInput;2],
+    route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
+    console:board::Console,psci:Psci,
+) -> ! {
+    let setup_mask = Mask::new(host);
+    let services = Box::leak(Box::new(Services {host,stamp:require(config.unix_seconds(0)),psci,
+        console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
+    if SERVICES.compare_exchange(ptr::null_mut(),services,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
+    if !context_ok() {fatal();}
+    let prepared = Box::leak(Box::new(prepared));
+    // Bootstrap has the authenticated 1 MiB mapping stack and owns the mask.
+    // No foreign pointers or running task can retain these temporary views.
+    let mut previous = None;
+    for cycle in 0..16u8 {
+        let mut pages = require(frames.allocate(2, 1));
+        pages.as_bytes_mut()[0] = cycle;
+        let view = require(host.map_owned(pages, arch::memory::owned::Layout::Guarded));
+        if previous.is_some_and(|address| address != view.address()) { fatal(); }
+        previous = Some(view.address());
+        let pages = require(host.unmap_owned(view));
+        if pages.as_bytes()[0] != cycle { fatal(); }
+        drop(pages);
+    }
+    with_console(|c| { writeln!(c, "AluminOS: OWNED-VA cycles=16 address-reuse=verified guards=inspected").ok(); });
+    stage("relocations");
+    require(unsafe {prepared.resolve_once()});
+    let scheduler = require(unsafe {Scheduler::new(ClockIrq(host),64)});
+    let scheduler: &'static NativeScheduler = Box::leak(unsafe {Pin::into_inner_unchecked(scheduler)});
+    let identity = require(scheduler.prepare_thread());
+    let stack = Box::leak(Box::new(require(host.map_owned(require(frames.allocate(1024,1)),arch::memory::owned::Layout::Guarded))));
+    let (bottom,top) = RetainedStack(stack).bounds();
+    let mut random=[0u8;8];require(entropy(&mut random));
+    let thread = require(arch::personality_tls::InitialThread::new(require(i32::try_from(identity.id().get())),bottom,top,4096,usize::from_le_bytes(random)));
+    let tls = Box::leak(Box::new(require(unsafe {arch::personality_tls::Owner::construct(frames,
+        prepared.tls,prepared.initialized(),&aluminos_libc_tcb_layout_v1,thread)})));
+    let initial = Box::leak(Box::new(Initial {scheduler,id:identity.id(),dispatcher:scheduler.current_id(),
+        stack,tls}));
+    if INITIAL.compare_exchange(ptr::null_mut(),initial,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
+    let boot = Boot {host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
+        device,inputs,route,endpoint,physical_pages};
+    let task = unsafe {Task::foreign(Entry {boot:Some(boot)},enter)};
+    // Retain initial handle; terminal Exit never joins/drops its task or owners.
+    let mut handle = require(scheduler.spawn_prepared(identity,Box::new(RetainedStack(stack)),Box::new(RetainedTls(tls)),task));
+    drop(setup_mask);
+    stage("dispatch");
+    loop {
+        // Exactly one switch: Exit cannot be followed by another child in the
+        // same scheduler batch. Terminal branch uses no Host/reap/fini calls.
+        let result = require(scheduler.run(1));
+        if TERMINAL.load(Ordering::Acquire) {
+            with_console(|c| {writeln!(c,"AluminOS: BROWSER terminal status={} owners=quarantined",STATUS.load(Ordering::Relaxed)).ok();c.drain().ok();});
+            arch::halt();
+        }
+        // Unexpected initial ThreadExit is observable through its genuine join.
+        // These wrappers retain immortal stack/TLS mappings and have no unmap
+        // destructor; scheduler frees only its metadata under its own mask.
+        // This is not child reap and does not require dispatcher mapper admission.
+        if let Some(exit) = require(scheduler.try_join(&mut handle)) {
+            TERMINAL.store(true,Ordering::Release);
+            with_console(|c| {writeln!(c,"AluminOS: BROWSER unexpected-owner-exit={} owners=quarantined",exit.0).ok();c.drain().ok();});
+            arch::halt();
+        }
+        require(host.dispatch());
+        if let RunResult::Idle {next_deadline} = result {
+            // Host stall services clock/IRQ; repeat bounded intervals so native
+            // event delivery stays live even without a scheduler deadline.
+            let now=host.now_ns();
+            if next_deadline.is_none_or(|deadline|deadline>now) {host.stall_us(50);}
+        }
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "elf": "/home/crab/Projects/AluminOS-runs/cxx-link.3KFqdNDx/target/x86_64-unknown-none/release/aluminos-kernel",
+  "sha256": "492feed11f4119305b008ba85933fb674d3ffc567a4b74a108b79600c1c6be61",
+  "runner": "spark-a862",
+  "target": "x86_64-unknown-none",
+  "jobs": 8
+}

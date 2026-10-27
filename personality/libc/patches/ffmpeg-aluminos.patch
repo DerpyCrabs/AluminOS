@@ -1,0 +1,71 @@
+--- a/configure
++++ b/configure
+@@ -1358,12 +1358,29 @@
+         enable $name && eval ${name}_extralibs='"-framework $framework"'
+ }
+ 
++# AluminOS has a real static libc, whose personality adapters are not linked yet.
++# Check declared function availability by native archive definitions plus actual
++# target compilation. This does not suppress unresolved symbols in target links.
++check_aluminos_or_link(){
++    functions=$1
++    shift
++    if test "$target_os" = aluminos; then
++        test -r "$ALUMINOS_LIBC_SYMBOLS" || die "Missing verified AluminOS libc symbol inventory"
++        for function in $functions; do
++            grep -Fxq "$function" "$ALUMINOS_LIBC_SYMBOLS" || return 1
++        done
++        test_cc "$@"
++    else
++        test_ld cc "$@"
++    fi
++}
++
+ check_func(){
+     log check_func "$@"
+     func=$1
+     shift
+     disable $func
+-    test_ld "cc" "$@" <<EOF && enable $func
++    check_aluminos_or_link "$func" "$@" <<EOF && enable $func
+ extern int $func();
+ int main(void){ $func(); }
+ EOF
+@@ -1376,7 +1393,7 @@
+     shift 2
+     test $narg = 2 && args="f, g" || args="f"
+     disable $func
+-    test_ld "cc" "$@" <<EOF && enable $func
++    check_aluminos_or_link "$func" "$@" <<EOF && enable $func
+ #include <math.h>
+ float foo(float f, float g) { return $func($args); }
+ int main(void){ return (int) foo; }
+@@ -1402,7 +1419,7 @@
+             echo " ret |= ((intptr_t)check_$func) & 0xFFFF;"
+         done
+         echo "return ret; }"
+-    } | test_ld "cc" "$@" && enable $funcs && enable_sanitized $headers
++    } | check_aluminos_or_link "$funcs" "$@" && enable $funcs && enable_sanitized $headers
+ }
+ 
+ check_class_headers_cpp(){
+@@ -5970,7 +5987,7 @@
+         ;;
+     minix)
+         ;;
+-    none)
++    aluminos|none)
+         ;;
+     *)
+         die "Unknown OS '$target_os'."
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -108,7 +108,7 @@
+                                           h2645data.o h2645_parse.o h2645_vui.o
+ OBJS-$(CONFIG_H264PRED)                += h264pred.o
+ OBJS-$(CONFIG_H264QPEL)                += h264qpel.o
+-OBJS-$(CONFIG_H264_SEI)                += h264_sei.o h2645_sei.o
++OBJS-$(CONFIG_H264_SEI)                += h264_sei.o h2645_sei.o aom_film_grain.o
+ OBJS-$(CONFIG_HEVCPARSE)               += h2645data.o h2645_parse.o h2645_vui.o
+ OBJS-$(CONFIG_HEVC_SEI)                += h2645_sei.o aom_film_grain.o \
+                                           dynamic_hdr_vivid.o

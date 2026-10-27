@@ -1,0 +1,272 @@
+
+target/x86_64-unknown-none/release/aluminos-kernel:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+ffffffff800296b0 <aluminos_libc_v1_AnonAllocate>:
+ffffffff800296b0:      	pushq	%rbp
+ffffffff800296b1:      	pushq	%r15
+ffffffff800296b3:      	pushq	%r14
+ffffffff800296b5:      	pushq	%r13
+ffffffff800296b7:      	pushq	%r12
+ffffffff800296b9:      	pushq	%rbx
+ffffffff800296ba:      	subq	$0xa8, %rsp
+ffffffff800296c1:      	movq	0x223c948(%rip), %rbp # 0xffffffff82266010 <_RNvCsM3oy2jNE6E_15aluminos_kernel27PERSONALITY_BACKEND_FIXTURE+0x8>
+ffffffff800296c8:      	testq	%rbp, %rbp
+ffffffff800296cb:      	je	0xffffffff80029a7a <aluminos_libc_v1_AnonAllocate+0x3ca>
+ffffffff800296d1:      	movq	%rsi, %rbx
+ffffffff800296d4:      	movq	%rdi, %r12
+ffffffff800296d7:      	movq	(%rbp), %rax
+ffffffff800296db:      	callq	*0x18(%rax)
+ffffffff800296de:      	testb	%al, %al
+ffffffff800296e0:      	je	0xffffffff80029a70 <aluminos_libc_v1_AnonAllocate+0x3c0>
+ffffffff800296e6:      	movzbl	0x7a98(%rbp), %eax
+ffffffff800296ed:      	testb	%al, %al
+ffffffff800296ef:      	jne	0xffffffff80029a70 <aluminos_libc_v1_AnonAllocate+0x3c0>
+ffffffff800296f5:      	movq	(%rbp), %rax
+ffffffff800296f9:      	callq	*0x18(%rax)
+ffffffff800296fc:      	testb	%al, %al
+ffffffff800296fe:      	je	0xffffffff80029a70 <aluminos_libc_v1_AnonAllocate+0x3c0>
+ffffffff80029704:      	movzbl	0x7a98(%rbp), %eax
+ffffffff8002970b:      	testb	%al, %al
+ffffffff8002970d:      	jne	0xffffffff80029a70 <aluminos_libc_v1_AnonAllocate+0x3c0>
+ffffffff80029713:      	movl	$0x16, %eax
+ffffffff80029718:      	testq	%rbx, %rbx
+ffffffff8002971b:      	je	0xffffffff800299f9 <aluminos_libc_v1_AnonAllocate+0x349>
+ffffffff80029721:      	testb	$0x7, %bl
+ffffffff80029724:      	setne	%cl
+ffffffff80029727:      	cmpq	$-0x8, %rbx
+ffffffff8002972b:      	setae	%dl
+ffffffff8002972e:      	orb	%cl, %dl
+ffffffff80029730:      	jne	0xffffffff800299f9 <aluminos_libc_v1_AnonAllocate+0x349>
+ffffffff80029736:      	movq	(%rbp), %r15
+ffffffff8002973a:      	callq	*0x18(%r15)
+ffffffff8002973e:      	testb	%al, %al
+ffffffff80029740:      	je	0xffffffff80029a70 <aluminos_libc_v1_AnonAllocate+0x3c0>
+ffffffff80029746:      	movzbl	0x7a98(%rbp), %eax
+ffffffff8002974d:      	testb	%al, %al
+ffffffff8002974f:      	jne	0xffffffff80029a70 <aluminos_libc_v1_AnonAllocate+0x3c0>
+ffffffff80029755:      	movq	(%rbp), %r14
+ffffffff80029759:      	callq	*0x18(%r14)
+ffffffff8002975d:      	testb	%al, %al
+ffffffff8002975f:      	je	0xffffffff80029a74 <aluminos_libc_v1_AnonAllocate+0x3c4>
+ffffffff80029765:      	movq	(%r14), %rdi
+ffffffff80029768:      	movq	%rdi, 0x60(%rsp)
+ffffffff8002976d:      	callq	0xffffffff80024b70 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18disable_interrupts>
+ffffffff80029772:      	movq	%rax, 0x68(%rsp)
+ffffffff80029777:      	movb	$0x1, %al
+ffffffff80029779:      	movq	%rax, 0x70(%rsp)
+ffffffff8002977e:      	movb	$0x1, %al
+ffffffff80029780:      	xchgb	%al, 0x7a98(%rbp)
+ffffffff80029786:      	testb	%al, %al
+ffffffff80029788:      	jne	0xffffffff80029a80 <aluminos_libc_v1_AnonAllocate+0x3d0>
+ffffffff8002978e:      	leaq	0x2890(%rbp), %rax
+ffffffff80029795:      	testq	%r12, %r12
+ffffffff80029798:      	je	0xffffffff80029806 <aluminos_libc_v1_AnonAllocate+0x156>
+ffffffff8002979a:      	js	0xffffffff8002980e <aluminos_libc_v1_AnonAllocate+0x15e>
+ffffffff8002979c:      	leaq	0xfff(%r12), %rdi
+ffffffff800297a4:      	leaq	0x2750(%rbp), %rcx
+ffffffff800297ab:      	xorl	%esi, %esi
+ffffffff800297ad:      	nopl	(%rax)
+ffffffff800297b0:      	cmpq	$0x5000, %rsi   # imm = 0x5000
+ffffffff800297b7:      	je	0xffffffff80029819 <aluminos_libc_v1_AnonAllocate+0x169>
+ffffffff800297b9:      	movq	%rsi, %rdx
+ffffffff800297bc:      	movq	%rdi, %r14
+ffffffff800297bf:      	cmpq	$0x0, (%rax,%rsi)
+ffffffff800297c4:      	je	0xffffffff80029824 <aluminos_libc_v1_AnonAllocate+0x174>
+ffffffff800297c6:      	leaq	(%rax,%rdx), %r13
+ffffffff800297ca:      	cmpq	$0x0, 0x50(%rax,%rdx)
+ffffffff800297d0:      	je	0xffffffff8002982c <aluminos_libc_v1_AnonAllocate+0x17c>
+ffffffff800297d2:      	cmpq	$0x0, 0xa0(%rax,%rdx)
+ffffffff800297db:      	je	0xffffffff80029832 <aluminos_libc_v1_AnonAllocate+0x182>
+ffffffff800297dd:      	leaq	0x140(%rdx), %rsi
+ffffffff800297e4:      	cmpq	$0x0, 0xf0(%rax,%rdx)
+ffffffff800297ed:      	movq	%r14, %rdi
+ffffffff800297f0:      	jne	0xffffffff800297b0 <aluminos_libc_v1_AnonAllocate+0x100>
+ffffffff800297f2:      	leaq	(%rcx,%rdx), %r13
+ffffffff800297f6:      	addq	$0x140, %r13    # imm = 0x140
+ffffffff800297fd:      	addq	$0xf0, %r13
+ffffffff80029804:      	jmp	0xffffffff80029839 <aluminos_libc_v1_AnonAllocate+0x189>
+ffffffff80029806:      	xorl	%r15d, %r15d
+ffffffff80029809:      	jmp	0xffffffff80029997 <aluminos_libc_v1_AnonAllocate+0x2e7>
+ffffffff8002980e:      	movl	$0x10, %r15d
+ffffffff80029814:      	jmp	0xffffffff80029997 <aluminos_libc_v1_AnonAllocate+0x2e7>
+ffffffff80029819:      	movl	$0x3, %r15d
+ffffffff8002981f:      	jmp	0xffffffff80029997 <aluminos_libc_v1_AnonAllocate+0x2e7>
+ffffffff80029824:      	addq	%rdx, %rax
+ffffffff80029827:      	movq	%rax, %r13
+ffffffff8002982a:      	jmp	0xffffffff80029839 <aluminos_libc_v1_AnonAllocate+0x189>
+ffffffff8002982c:      	addq	$0x50, %r13
+ffffffff80029830:      	jmp	0xffffffff80029839 <aluminos_libc_v1_AnonAllocate+0x189>
+ffffffff80029832:      	addq	$0xa0, %r13
+ffffffff80029839:      	callq	*0x18(%r15)
+ffffffff8002983d:      	testb	%al, %al
+ffffffff8002983f:      	je	0xffffffff80029a89 <aluminos_libc_v1_AnonAllocate+0x3d9>
+ffffffff80029845:      	movq	(%r15), %rdi
+ffffffff80029848:      	movq	%rdi, 0x10(%rsp)
+ffffffff8002984d:      	callq	0xffffffff80024b70 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18disable_interrupts>
+ffffffff80029852:      	cmpq	$0x1000, %r14   # imm = 0x1000
+ffffffff80029859:      	jl	0xffffffff80029999 <aluminos_libc_v1_AnonAllocate+0x2e9>
+ffffffff8002985f:      	movq	%r14, %rdx
+ffffffff80029862:      	movq	%rax, 0x8(%rsp)
+ffffffff80029867:      	shrq	$0xc, %rdx
+ffffffff8002986b:      	movq	0x8(%r15), %rsi
+ffffffff8002986f:      	leaq	0x18(%rsp), %rdi
+ffffffff80029874:      	movl	$0x1, %ecx
+ffffffff80029879:      	callq	0xffffffff800112b0 <_RNvMs_NtNtCsM3oy2jNE6E_15aluminos_kernel11frame_owner5ownedNtB4_6Frames8allocate>
+ffffffff8002987e:      	movq	0x18(%rsp), %rdx
+ffffffff80029883:      	testq	%rdx, %rdx
+ffffffff80029886:      	je	0xffffffff8002999e <aluminos_libc_v1_AnonAllocate+0x2ee>
+ffffffff8002988c:      	movzbl	0x20(%rsp), %eax
+ffffffff80029891:      	movq	0x31(%rsp), %rcx
+ffffffff80029896:      	movq	%rcx, 0x91(%rsp)
+ffffffff8002989e:      	movq	0x29(%rsp), %rcx
+ffffffff800298a3:      	movq	%rcx, 0x89(%rsp)
+ffffffff800298ab:      	movq	0x21(%rsp), %rcx
+ffffffff800298b0:      	movq	%rcx, 0x81(%rsp)
+ffffffff800298b8:      	movq	0x38(%rsp), %rcx
+ffffffff800298bd:      	movq	%rcx, 0x98(%rsp)
+ffffffff800298c5:      	movq	%rdx, 0x78(%rsp)
+ffffffff800298ca:      	movb	%al, 0x80(%rsp)
+ffffffff800298d1:      	movq	0x90(%rsp), %rax
+ffffffff800298d9:      	testq	%rax, %rax
+ffffffff800298dc:      	je	0xffffffff800299a6 <aluminos_libc_v1_AnonAllocate+0x2f6>
+ffffffff800298e2:      	movq	%rdx, 0xa0(%rsp)
+ffffffff800298ea:      	movq	%rax, 0x58(%rsp)
+ffffffff800298ef:      	movq	(%r15), %r15
+ffffffff800298f2:      	movq	0x98(%rsp), %rax
+ffffffff800298fa:      	movq	%rax, 0x40(%rsp)
+ffffffff800298ff:      	movq	0x91(%rsp), %rax
+ffffffff80029907:      	movq	%rax, 0x39(%rsp)
+ffffffff8002990c:      	movq	0x89(%rsp), %rax
+ffffffff80029914:      	movq	%rax, 0x31(%rsp)
+ffffffff80029919:      	movq	0x79(%rsp), %rax
+ffffffff8002991e:      	movq	0x81(%rsp), %rcx
+ffffffff80029926:      	movq	%rcx, 0x29(%rsp)
+ffffffff8002992b:      	movq	%rax, 0x21(%rsp)
+ffffffff80029930:      	movq	0x10(%rsp), %rdi
+ffffffff80029935:      	movq	0x8(%rsp), %rsi
+ffffffff8002993a:      	callq	0xffffffff80024c80 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18restore_interrupts>
+ffffffff8002993f:      	andq	$-0x1000, %r14  # imm = 0xF000
+ffffffff80029946:      	movq	%r15, 0x18(%rsp)
+ffffffff8002994b:      	movq	0xa0(%rsp), %rax
+ffffffff80029953:      	movb	%al, 0x20(%rsp)
+ffffffff80029957:      	movq	0x58(%rsp), %rax
+ffffffff8002995c:      	movq	%rax, 0x48(%rsp)
+ffffffff80029961:      	movq	%r14, 0x50(%rsp)
+ffffffff80029966:      	testl	$0xfff, %eax    # imm = 0xFFF
+ffffffff8002996b:      	je	0xffffffff80029a0b <aluminos_libc_v1_AnonAllocate+0x35b>
+ffffffff80029971:      	movq	%r15, %rdi
+ffffffff80029974:      	callq	0xffffffff80024b70 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18disable_interrupts>
+ffffffff80029979:      	movq	%rax, %r12
+ffffffff8002997c:      	leaq	0x20(%rsp), %rdi
+ffffffff80029981:      	callq	0xffffffff800021e0 <_RINvNtCs8C2ttgp63x1_4core3ptr9drop_glueINtNtCsaEIlFPvbCDN_15aluminos_memory6frames10FrameLeaseKj200_EECsM3oy2jNE6E_15aluminos_kernel>
+ffffffff80029986:      	movq	%r15, %rdi
+ffffffff80029989:      	movq	%r12, %rsi
+ffffffff8002998c:      	callq	0xffffffff80024c80 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18restore_interrupts>
+ffffffff80029991:      	movl	$0x11, %r15d
+ffffffff80029997:      	jmp	0xffffffff800299c8 <aluminos_libc_v1_AnonAllocate+0x318>
+ffffffff80029999:      	xorl	%r15d, %r15d
+ffffffff8002999c:      	jmp	0xffffffff800299bb <aluminos_libc_v1_AnonAllocate+0x30b>
+ffffffff8002999e:      	movl	$0x3, %r15d
+ffffffff800299a4:      	jmp	0xffffffff800299b6 <aluminos_libc_v1_AnonAllocate+0x306>
+ffffffff800299a6:      	movl	$0x11, %r15d
+ffffffff800299ac:      	leaq	0x78(%rsp), %rdi
+ffffffff800299b1:      	callq	0xffffffff800021e0 <_RINvNtCs8C2ttgp63x1_4core3ptr9drop_glueINtNtCsaEIlFPvbCDN_15aluminos_memory6frames10FrameLeaseKj200_EECsM3oy2jNE6E_15aluminos_kernel>
+ffffffff800299b6:      	movq	0x8(%rsp), %rax
+ffffffff800299bb:      	movq	0x10(%rsp), %rdi
+ffffffff800299c0:      	movq	%rax, %rsi
+ffffffff800299c3:      	callq	0xffffffff80024c80 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18restore_interrupts>
+ffffffff800299c8:      	movb	$0x0, 0x7a98(%rbp)
+ffffffff800299cf:      	movq	0x60(%rsp), %rdi
+ffffffff800299d4:      	movq	0x68(%rsp), %rsi
+ffffffff800299d9:      	callq	0xffffffff80024c80 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18restore_interrupts>
+ffffffff800299de:      	cmpb	$0x0, 0x70(%rsp)
+ffffffff800299e3:      	movq	0x58(%rsp), %rax
+ffffffff800299e8:      	je	0xffffffff800299f4 <aluminos_libc_v1_AnonAllocate+0x344>
+ffffffff800299ea:      	movzbl	-0x7fe18f0f(%r15), %eax
+ffffffff800299f2:      	jmp	0xffffffff800299f9 <aluminos_libc_v1_AnonAllocate+0x349>
+ffffffff800299f4:      	movq	%rax, (%rbx)
+ffffffff800299f7:      	xorl	%eax, %eax
+ffffffff800299f9:      	addq	$0xa8, %rsp
+ffffffff80029a00:      	popq	%rbx
+ffffffff80029a01:      	popq	%r12
+ffffffff80029a03:      	popq	%r13
+ffffffff80029a05:      	popq	%r14
+ffffffff80029a07:      	popq	%r15
+ffffffff80029a09:      	popq	%rbp
+ffffffff80029a0a:      	retq
+ffffffff80029a0b:      	movq	0x50(%rsp), %rax
+ffffffff80029a10:      	movq	%rax, 0x38(%r13)
+ffffffff80029a14:      	movq	0x48(%rsp), %rax
+ffffffff80029a19:      	movq	%rax, 0x30(%r13)
+ffffffff80029a1d:      	movq	0x40(%rsp), %rax
+ffffffff80029a22:      	movq	%rax, 0x28(%r13)
+ffffffff80029a26:      	movq	0x38(%rsp), %rax
+ffffffff80029a2b:      	movq	%rax, 0x20(%r13)
+ffffffff80029a2f:      	movq	0x30(%rsp), %rax
+ffffffff80029a34:      	movq	%rax, 0x18(%r13)
+ffffffff80029a38:      	movq	0x28(%rsp), %rax
+ffffffff80029a3d:      	movq	%rax, 0x10(%r13)
+ffffffff80029a41:      	movq	0x18(%rsp), %rax
+ffffffff80029a46:      	movq	0x20(%rsp), %rcx
+ffffffff80029a4b:      	movq	%rcx, 0x8(%r13)
+ffffffff80029a4f:      	movq	%rax, (%r13)
+ffffffff80029a53:      	movq	%r12, 0x40(%r13)
+ffffffff80029a57:      	movq	$0x0, 0x48(%r13)
+ffffffff80029a5f:      	xorl	%r15d, %r15d
+ffffffff80029a62:      	movq	$0x0, 0x70(%rsp)
+ffffffff80029a6b:      	jmp	0xffffffff800299c8 <aluminos_libc_v1_AnonAllocate+0x318>
+ffffffff80029a70:      	movq	(%rbp), %r14
+ffffffff80029a74:      	callq	*0x40(%r14)
+ffffffff80029a78:      	jmp	0xffffffff80029a8d <aluminos_libc_v1_AnonAllocate+0x3dd>
+ffffffff80029a7a:      	callq	*0x223c588(%rip) # 0xffffffff82266008 <_RNvCsM3oy2jNE6E_15aluminos_kernel27PERSONALITY_BACKEND_FIXTURE>
+ffffffff80029a80:      	movq	(%rbp), %rax
+ffffffff80029a84:      	callq	*0x40(%rax)
+ffffffff80029a87:      	jmp	0xffffffff80029a8d <aluminos_libc_v1_AnonAllocate+0x3dd>
+ffffffff80029a89:      	callq	*0x40(%r15)
+ffffffff80029a8d:      	ud2
+ffffffff80029a8f:      	movq	%r15, %rdi
+ffffffff80029a92:      	movq	%r12, %rsi
+ffffffff80029a95:      	callq	0xffffffff80024c80 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18restore_interrupts>
+ffffffff80029a9a:      	jmp	0xffffffff80029ab9 <aluminos_libc_v1_AnonAllocate+0x409>
+ffffffff80029a9c:      	callq	0xffffffff8004729a <_RNvNtCs8C2ttgp63x1_4core9panicking16panic_in_cleanup>
+ffffffff80029aa1:      	movq	0x10(%rsp), %rdi
+ffffffff80029aa6:      	movq	0x8(%rsp), %rsi
+ffffffff80029aab:      	callq	0xffffffff80024c80 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18restore_interrupts>
+ffffffff80029ab0:      	jmp	0xffffffff80029ab9 <aluminos_libc_v1_AnonAllocate+0x409>
+ffffffff80029ab2:      	callq	0xffffffff8004729a <_RNvNtCs8C2ttgp63x1_4core9panicking16panic_in_cleanup>
+ffffffff80029ab7:      	jmp	0xffffffff80029ac0 <aluminos_libc_v1_AnonAllocate+0x410>
+ffffffff80029ab9:      	movb	$0x0, 0x7a98(%rbp)
+ffffffff80029ac0:      	movq	0x60(%rsp), %rdi
+ffffffff80029ac5:      	movq	0x68(%rsp), %rsi
+ffffffff80029aca:      	callq	0xffffffff80024c80 <_RNvXs4_NtNtCsM3oy2jNE6E_15aluminos_kernel9acpi_host6nativeNtB5_13BootstrapHostNtNtCsakcM3C4fYgz_13aluminos_acpi4host4Host18restore_interrupts>
+ffffffff80029acf:      	jmp	0xffffffff80029ad6 <aluminos_libc_v1_AnonAllocate+0x426>
+ffffffff80029ad1:      	callq	0xffffffff8004729a <_RNvNtCs8C2ttgp63x1_4core9panicking16panic_in_cleanup>
+ffffffff80029ad6:      	callq	0xffffffff80047294 <_RNvNtCs8C2ttgp63x1_4core9panicking19panic_cannot_unwind>
+ffffffff80029adb:      	int3
+ffffffff80029adc:      	int3
+ffffffff80029add:      	int3
+ffffffff80029ade:      	int3
+ffffffff80029adf:      	int3
+
+ffffffff80038880 <personality_link_install>:
+ffffffff80038880:      	pushq	%rbx
+ffffffff80038881:      	movq	%rdi, %rbx
+ffffffff80038884:      	movq	(%rdi), %rax
+ffffffff80038887:      	callq	*0x18(%rax)
+ffffffff8003888a:      	testb	%al, %al
+ffffffff8003888c:      	je	0xffffffff800388ad <personality_link_install+0x2d>
+ffffffff8003888e:      	movzbl	0x7a98(%rbx), %eax
+ffffffff80038895:      	testb	%al, %al
+ffffffff80038897:      	jne	0xffffffff800388ad <personality_link_install+0x2d>
+ffffffff80038899:      	xorl	%eax, %eax
+ffffffff8003889b:      	lock
+ffffffff8003889c:      	cmpxchgq	%rbx, 0x222d76c(%rip) # 0xffffffff82266010 <_RNvCsM3oy2jNE6E_15aluminos_kernel27PERSONALITY_BACKEND_FIXTURE+0x8>
+ffffffff800388a4:      	sete	%al
+ffffffff800388a7:      	negb	%al
+ffffffff800388a9:      	orb	$0x5, %al
+ffffffff800388ab:      	popq	%rbx
+ffffffff800388ac:      	retq
+ffffffff800388ad:      	movq	(%rbx), %rax
+ffffffff800388b0:      	callq	*0x40(%rax)

@@ -1,0 +1,511 @@
+//! Finite browser filesystem and platform personality. No socket/process service.
+use crate::{
+    abi,
+    activation::{PATH_MAX, Runtime},
+    boundary::{absolute, code, output, string, valid},
+    native::*,
+};
+use core::ffi::{c_char, c_void};
+#[derive(Clone, Copy)]
+pub struct BrowserConfig {
+    pub executable_path: &'static [u8],
+    pub hostname: &'static [u8],
+    /// Declared tick units used for this component's platform reporting.
+    pub clock_ticks_per_second: u64,
+    /// Actual boot-supplied physical page count, never guessed from heap size.
+    pub physical_pages: u64,
+}
+fn directory_options() -> OpenOptions {
+    OpenOptions {
+        access: Access::Read,
+        create: false,
+        exclusive: false,
+        truncate: false,
+        directory: true,
+        follow_links: true,
+        permissions: Permissions {
+            read: false,
+            write: false,
+            execute: false,
+        },
+    }
+}
+impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<B, F, M, T> {
+    /// Once, before initialize. Caller attests this image's actual resource path,
+    /// node name, tick units and boot physical memory count. No default executable.
+    pub fn configure_browser(&self, config: BrowserConfig) -> Result<()> {
+        self.check();
+        if config.executable_path.first() != Some(&b'/')
+            || config.executable_path.len() >= PATH_MAX
+            || config.executable_path.contains(&0)
+            || config.hostname.is_empty()
+            || config.hostname.len() > 255
+            || config.hostname.contains(&0)
+            || config.clock_ticks_per_second == 0
+            || config.clock_ticks_per_second > i64::MAX as u64
+            || config.physical_pages == 0
+            || config.physical_pages > i64::MAX as u64
+        {
+            return Err(Error::Invalid);
+        }
+        self.state(|s| {
+            if s.browser.is_some() || s.lifecycle.state() != crate::lifecycle::State::Cold {
+                return Err(Error::Busy);
+            }
+            let cwd = self
+                .backend
+                .open(&s.cwd_path[..s.cwd_len], directory_options())?;
+            let metadata = self.backend.metadata(&cwd)?;
+            if metadata.kind != FileKind::Directory {
+                return Err(Error::NotDirectory);
+            }
+            if !metadata.permissions.execute {
+                return Err(Error::Denied);
+            }
+            // Stage the authentic capability's canonical path before publication,
+            // exactly as Chdir does. A failed lookup leaves configuration intact.
+            let mut bytes = [0; PATH_MAX];
+            let n = self.backend.file_path(&cwd, &mut bytes)?;
+            if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) {
+                return Err(Error::Io);
+            }
+            s.cwd = Some(cwd);
+            s.cwd_path = bytes;
+            s.cwd_len = n;
+            s.browser = Some(config);
+            Ok(())
+        })
+    }
+    pub(crate) fn metadata_at(&self, fd: i32, path: &[u8], follow: bool) -> Result<Metadata> {
+        self.state(|s| {
+            if path.first() == Some(&b'/') {
+                return self.backend.path_metadata(path, follow);
+            }
+            if fd == -100 {
+                if let Some(cwd) = &s.cwd {
+                    if path.is_empty() {
+                        self.backend.metadata(cwd)
+                    } else {
+                        self.backend.relative_metadata(cwd, path, follow)
+                    }
+                } else {
+                    let mut scratch = [0; PATH_MAX];
+                    let full = if path.is_empty() {
+                        &s.cwd_path[..s.cwd_len]
+                    } else {
+                        absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?
+                    };
+                    self.backend.path_metadata(full, follow)
+                }
+            } else if path.is_empty() {
+                s.fds.metadata(self.backend, fd)
+            } else {
+                s.fds.relative_metadata(self.backend, fd, path, follow)
+            }
+        })
+    }
+    fn open_file(&self, fd: i32, path: &[u8], flags: i32, mode: u32) -> Result<i32> {
+        if path.is_empty() {
+            return Err(Error::Missing);
+        }
+        self.state(|s| {
+            let options = abi::open(flags, mode & !s.umask)?;
+            s.fds.next_fd(0)?; // No create/truncate before personality capacity check.
+            let file = if path[0] == b'/' {
+                self.backend.open(path, options.native)?
+            } else if fd == -100 {
+                if let Some(cwd) = &s.cwd {
+                    self.backend.relative_open(cwd, path, options.native)?
+                } else {
+                    let mut scratch = [0; PATH_MAX];
+                    self.backend.open(
+                        absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?,
+                        options.native,
+                    )?
+                }
+            } else {
+                self.backend
+                    .relative_open(s.fds.file(fd)?, path, options.native)?
+            };
+            s.fds.insert(
+                file,
+                options.native.access,
+                options.append,
+                options.close_on_exec,
+            )
+        })
+    }
+    pub unsafe fn openat(
+        &self,
+        fd: i32,
+        path: *const c_char,
+        flags: i32,
+        mode: u32,
+        out: *mut i32,
+    ) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let path = unsafe { string(path, PATH_MAX) }?;
+            let value = self.open_file(fd, path, flags, mode)?;
+            unsafe { out.write(value) };
+            Ok(())
+        })())
+    }
+    pub unsafe fn open_dir(&self, path: *const c_char, out: *mut i32) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let path = unsafe { string(path, PATH_MAX) }?;
+            let fd = self.open_file(-100, path, 0o200000 | abi::O_CLOEXEC, 0)?;
+            if let Err(e) = self.state(|s| s.fds.prepare_directory(self.backend, fd)) {
+                self.state(|s| s.fds.close(fd)).ok();
+                return Err(e);
+            }
+            unsafe { out.write(fd) };
+            Ok(())
+        })())
+    }
+    pub unsafe fn read_entries(
+        &self,
+        fd: i32,
+        buffer: *mut c_void,
+        capacity: usize,
+        out: *mut usize,
+    ) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let bytes = unsafe { output(buffer, capacity) }?;
+            let n = self.state(|s| s.fds.read_entries(self.backend, fd, bytes))?;
+            unsafe { out.write(n) };
+            Ok(())
+        })())
+    }
+    pub unsafe fn pread(
+        &self,
+        fd: i32,
+        buffer: *mut c_void,
+        count: usize,
+        offset: i64,
+        out: *mut isize,
+    ) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let bytes = unsafe { output(buffer, count) }?;
+            let n = self.state(|s| s.fds.pread(self.backend, fd, offset, bytes))?;
+            unsafe { out.write(n as isize) };
+            Ok(())
+        })())
+    }
+    pub unsafe fn access(&self, path: *const c_char, mode: i32) -> i32 {
+        unsafe { self.faccessat(-100, path, mode, 0) }
+    }
+    pub unsafe fn faccessat(&self, fd: i32, path: *const c_char, mode: i32, flags: i32) -> i32 {
+        self.check();
+        code((|| {
+            if mode & !7 != 0 || flags & !(0x100 | 0x200 | 0x1000) != 0 {
+                return Err(Error::Invalid);
+            }
+            let path = unsafe { string(path, PATH_MAX) }?;
+            if path.is_empty() && flags & 0x1000 == 0 {
+                return Err(Error::Missing);
+            }
+            let m = self.metadata_at(fd, path, flags & 0x100 == 0)?;
+            // Single configured principal: real and effective access are identical.
+            if (mode & 4 != 0 && !m.permissions.read)
+                || (mode & 2 != 0 && !m.permissions.write)
+                || (mode & 1 != 0 && !m.permissions.execute)
+            {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        })())
+    }
+    pub unsafe fn getcwd(&self, out: *mut c_char, size: usize) -> i32 {
+        self.check();
+        let result = (|| {
+            valid(out, size)?;
+            self.state(|s| {
+                if size <= s.cwd_len {
+                    return Err(Error::NameTooLong);
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(s.cwd_path.as_ptr(), out.cast(), s.cwd_len);
+                    out.add(s.cwd_len).write(0);
+                }
+                Ok(())
+            })
+        })();
+        match result {
+            Err(Error::NameTooLong) => 34,
+            other => code(other),
+        }
+    }
+    pub unsafe fn chdir(&self, path: *const c_char) -> i32 {
+        self.check();
+        code((|| {
+            let path = unsafe { string(path, PATH_MAX) }?;
+            if path.is_empty() {
+                return Err(Error::Missing);
+            }
+            self.state(|s| {
+                let cwd = if path[0] == b'/' {
+                    self.backend.open(path, directory_options())?
+                } else if let Some(cwd) = &s.cwd {
+                    self.backend.relative_open(cwd, path, directory_options())?
+                } else {
+                    let mut scratch = [0; PATH_MAX];
+                    self.backend.open(
+                        absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?,
+                        directory_options(),
+                    )?
+                };
+                let m = self.backend.metadata(&cwd)?;
+                if m.kind != FileKind::Directory {
+                    return Err(Error::NotDirectory);
+                }
+                if !m.permissions.execute {
+                    return Err(Error::Denied);
+                }
+                let mut bytes = [0; PATH_MAX];
+                let n = self.backend.file_path(&cwd, &mut bytes)?;
+                if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) {
+                    return Err(Error::Io);
+                }
+                s.cwd = Some(cwd);
+                s.cwd_path = bytes;
+                s.cwd_len = n;
+                Ok(())
+            })
+        })())
+    }
+    pub unsafe fn duplicate(&self, fd: i32, flags: i32, out: *mut i32) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let cloexec = abi::dup_flags(flags)?;
+            let n = self.state(|s| s.fds.duplicate(fd, 0, cloexec))?;
+            unsafe { out.write(n) };
+            Ok(())
+        })())
+    }
+    pub unsafe fn fcntl(&self, fd: i32, command: i32, arg: usize, out: *mut i32) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let value = self.state(|s| match command {
+                0 | 1030 => {
+                    let minimum = i32::try_from(arg).map_err(|_| Error::Invalid)?;
+                    s.fds.duplicate(fd, minimum, command == 1030)
+                }
+                1 => s.fds.close_on_exec(fd).map(i32::from),
+                2 => {
+                    if arg & !1 != 0 {
+                        return Err(Error::Invalid);
+                    }
+                    s.fds.set_cloexec(fd, arg != 0)?;
+                    Ok(0)
+                }
+                3 => s.fds.flags(fd),
+                4 => {
+                    let flags = i32::try_from(arg).map_err(|_| Error::Invalid)?;
+                    s.fds.set_flags(fd, flags)?;
+                    Ok(0)
+                }
+                // Advisory locks/ownership/signals have no native service.
+                5..=9 => {
+                    s.fds.file(fd)?;
+                    Err(Error::Unsupported)
+                }
+                _ => Err(Error::Invalid),
+            })?;
+            unsafe { out.write(value) };
+            Ok(())
+        })())
+    }
+    pub fn uid(&self) -> u32 {
+        self.check();
+        self.config.stat.principal.uid
+    }
+    pub fn gid(&self) -> u32 {
+        self.check();
+        self.config.stat.principal.gid
+    }
+    pub unsafe fn executable_path(&self, out: *mut c_char, size: usize) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, size)?;
+            let config = self.state(|s| s.browser.ok_or(Error::Unsupported))?;
+            if size <= config.executable_path.len() {
+                return Err(Error::NameTooLong);
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    config.executable_path.as_ptr(),
+                    out.cast(),
+                    config.executable_path.len(),
+                );
+                out.add(config.executable_path.len()).write(0);
+            }
+            Ok(())
+        })())
+    }
+    pub unsafe fn hostname(&self, out: *mut c_char, size: usize) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, size)?;
+            let config = self.state(|s| s.browser.ok_or(Error::Unsupported))?;
+            if size <= config.hostname.len() {
+                return Err(Error::NameTooLong);
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    config.hostname.as_ptr(),
+                    out.cast(),
+                    config.hostname.len(),
+                );
+                out.add(config.hostname.len()).write(0);
+            }
+            Ok(())
+        })())
+    }
+    pub unsafe fn sysconf(&self, key: i32, out: *mut i64) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let n = match key {
+                30 => 4096,
+                4 => i64::try_from(F).map_err(|_| Error::Overflow)?,
+                83 | 84 => 1, // eligible sole CPU
+                2 | 85 => {
+                    let c = self.state(|s| s.browser.ok_or(Error::Unsupported))?;
+                    if key == 2 {
+                        c.clock_ticks_per_second as i64
+                    } else {
+                        c.physical_pages as i64
+                    }
+                }
+                // Explicitly unavailable interfaces: do not fall through to mlibc's
+                // generic static POSIX defaults and accidentally advertise them.
+                7..=28
+                | 67
+                | 76..=82
+                | 86
+                | 91
+                | 94
+                | 132
+                | 138
+                | 139
+                | 157
+                | 159
+                | 164
+                | 235
+                | 236 => return Err(Error::Unsupported),
+                _ => return Err(Error::Invalid), // mlibc may supply its own libc constants.
+            };
+            unsafe { out.write(n) };
+            Ok(())
+        })())
+    }
+    pub unsafe fn umask(&self, mode: u32, out: *mut u32) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            if mode & !0o777 != 0 {
+                return Err(Error::Invalid);
+            }
+            let old = self.state(|s| {
+                let old = s.umask;
+                s.umask = mode;
+                old
+            });
+            unsafe { out.write(old) };
+            Ok(())
+        })())
+    }
+    /// No libc socket service is attached; native networking is a separate API.
+    pub unsafe fn inet_configured(&self, ipv4: *mut bool, ipv6: *mut bool) -> i32 {
+        self.check();
+        code((|| {
+            valid(ipv4, 1)?;
+            valid(ipv6, 1)?;
+            if ipv4 == ipv6 {
+                return Err(Error::Invalid);
+            }
+            unsafe {
+                ipv4.write(false);
+                ipv6.write(false);
+            }
+            Ok(())
+        })())
+    }
+    pub fn unsupported(&self) -> i32 {
+        self.check();
+        95
+    }
+}
+impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<B, F, M, T> {
+    pub unsafe fn sleep(&self, seconds: *mut i64, nanos: *mut i64) -> i32 {
+        self.check();
+        code((|| {
+            valid(seconds, 1)?;
+            valid(nanos, 1)?;
+            if seconds == nanos {
+                return Err(Error::Invalid);
+            }
+            let requested = abi::timeout(abi::Timespec {
+                seconds: unsafe { seconds.read() },
+                nanos: unsafe { nanos.read() },
+            })?;
+            let duration = (requested.seconds as u128) * 1_000_000_000 + requested.nanos as u128;
+            let stamp = |t: Timestamp| -> Result<u128> {
+                if t.seconds < 0 || t.nanos >= 1_000_000_000 {
+                    return Err(Error::Io);
+                }
+                Ok(t.seconds as u128 * 1_000_000_000 + t.nanos as u128)
+            };
+            let deadline = stamp(self.backend.clock(Clock::Monotonic)?)?
+                .checked_add(duration)
+                .ok_or(Error::Overflow)?;
+            let word = core::sync::atomic::AtomicI32::new(0);
+            loop {
+                let now = stamp(self.backend.clock(Clock::Monotonic)?)?;
+                if now >= deadline {
+                    unsafe {
+                        seconds.write(0);
+                        nanos.write(0);
+                    }
+                    return Ok(());
+                }
+                let remaining = deadline - now;
+                let wait = Duration {
+                    seconds: u64::try_from(remaining / 1_000_000_000)
+                        .map_err(|_| Error::Overflow)?,
+                    nanos: (remaining % 1_000_000_000) as u32,
+                };
+                match self.backend.compare_park(&word, 0, Some(wait)) {
+                    Ok(()) => continue,
+                    Err(Error::TimedOut) => {
+                        unsafe {
+                            seconds.write(0);
+                            nanos.write(0);
+                        }
+                        return Ok(());
+                    }
+                    Err(Error::Interrupted) => {
+                        let left =
+                            deadline.saturating_sub(stamp(self.backend.clock(Clock::Monotonic)?)?);
+                        unsafe {
+                            seconds.write((left / 1_000_000_000) as i64);
+                            nanos.write((left % 1_000_000_000) as i64);
+                        }
+                        return Err(Error::Interrupted);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })())
+    }
+}

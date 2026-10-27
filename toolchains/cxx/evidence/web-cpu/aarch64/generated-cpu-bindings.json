@@ -1,0 +1,18 @@
+[
+  {
+    "path": "Libraries/LibWeb/Bindings/HTMLCanvasElementPrototype.cpp",
+    "sha256": "ad350ad33eb697dd033132f499cc79adf28c8a1c9253931c663b7f6b580c7dca"
+  },
+  {
+    "path": "Libraries/LibWeb/Bindings/OffscreenCanvasPrototype.cpp",
+    "sha256": "317de355fe40bdcb9559a911ce338489f6f11968754ad40690c9bdfbb0341ec5"
+  },
+  {
+    "path": "Libraries/LibWeb/Bindings/WindowExposedInterfaces.cpp",
+    "sha256": "d26eca3d29f5bac60487c4c7f0f7ac148e8894eab808b6f23e4f86dd681a239b"
+  },
+  {
+    "path": "Libraries/LibWeb/Bindings/IntrinsicDefinitions.cpp",
+    "sha256": "5acc62887e51d9f0e1fd0cdda8f942ad4429127de59defcedc3e3760c0042759"
+  }
+]

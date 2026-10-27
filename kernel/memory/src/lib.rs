@@ -1,5 +1,5 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Architecture-independent address domains and 4 KiB mapping geometry.
 //! Addresses identify locations; they are not allocation or ownership capabilities.
 //!
@@ -39,10 +39,19 @@ macro_rules! address {
 address!(PhysAddr);
 address!(VirtAddr);
 
-/// Opaque DMA domain. There is deliberately no constructor or conversion yet.
+/// Device-visible address minted only by an admitted native DMA mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaAddr(u64);
 impl DmaAddr {
+    /// # Safety
+    /// Only an admitted native mapper may mint this address after validating
+    /// the complete owned extent, domain, translation and device address mask.
+    /// The mapper must retain backing ownership through device use; this number
+    /// alone grants no CPU access, mapping or transfer authority.
+    #[allow(unsafe_code)]
+    pub unsafe fn from_admitted_mapping(address: u64) -> Self {
+        Self(address)
+    }
     pub const fn get(self) -> u64 {
         self.0
     }

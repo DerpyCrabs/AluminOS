@@ -1,0 +1,6 @@
+5b1d83cc6520f9bc6319166e3749a8eac1286176f686bd055c745136ed82f281  toolchains/qemu/net-header/build.sh
+dc5bc3b86d03a13b88f73c1962d56f3ce1394b9098c5b1e27e1818142c360599  toolchains/qemu/net-header/rx-header-qtest.py
+1ed2a740f5a032df3259ef58a5531c5401d34d7e9f064ec3850f3866713fcca8  toolchains/qemu/net-header/verify.py
+a23732d1f8c8826590a05615324d5ffc00c50547ba13f4fe4b89cbe505d6735e  toolchains/qemu/net-header/0004-modern-rx-num-buffers.patch
+f6c50070745c984264843fe5c6440046ab3ee061a92c1a3a56845428a8104ad7  toolchains/qemu/net-header/inventory.py
+82e06a313e2babd30187ac211381f96f27ee8ad7f70cff82811b63ee7d1d06f0  toolchains/qemu/net-header/rom-snapshot.py

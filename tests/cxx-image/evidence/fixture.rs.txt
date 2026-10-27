@@ -1,0 +1,16 @@
+
+#[path = "../../arch/x86_64/personality_tls.rs"]
+mod personality_tls;
+
+#[path = "../../arch/x86_64/cxx_image.rs"]
+mod cxx_image_fixture;
+#[unsafe(no_mangle)]
+pub fn cxx_image_compile_prepare(file: &[u8], image: boot_memory::Image, symbols: cxx_image_fixture::Symbols) {
+    let _ = cxx_image_fixture::prepare(file, image, symbols);
+    let _resolve = cxx_image_fixture::Prepared::resolve_once;
+}
+// Compile only: never called; no fabricated Image/Frames/Host authority.
+#[unsafe(no_mangle)]
+pub unsafe fn cxx_image_compile_resolve(p: &cxx_image_fixture::Prepared) -> Result<usize, cxx_image_fixture::Error> {
+    unsafe { p.preinit()?; p.init()?; p.fini()?; p.resolve_once() }
+}

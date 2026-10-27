@@ -1,0 +1,8 @@
+[package]
+name = "aluminos-browser-services"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+aluminos-http = { path = "../../services/http" }
+aluminos-scene = { path = "../../ui/scene" }

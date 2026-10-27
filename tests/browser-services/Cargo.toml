@@ -1,0 +1,9 @@
+[package]
+name = "browser-services-tests"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+aluminos-browser-services = { path = "../../personality/browser-services" }
+aluminos-browser-runtime = {path = "../../personality/browser-runtime"}
+aluminos-http = {path = "../../services/http"}

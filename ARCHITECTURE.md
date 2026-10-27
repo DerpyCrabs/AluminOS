@@ -9,7 +9,22 @@ All four bootstrap exceptions are retired. This does
 not establish any later milestone or the desktop/Ladybird goal. A passing source
 lint alone is never a milestone acceptance.
 
-## Implemented boundary
+## Current execution and evidence
+
+Current target work is x86-only by user instruction; Spark1 QEMU use is now
+permitted. Preserve ARM source and prior both-target evidence without treating
+new x86 results as dual-target acceptance. `ROADMAP.md` records the later finite
+tranches: real ACPI/PCI/DMA, cooperative native tasks, owned virtual views, native
+TCP/TLS, libc/C++ startup, retained browser presentation and system Interaction.
+The fresh ADR0082/ADR0083 x86 commands pass real HTTPS rendering, composition,
+clipboard and acknowledged teardown. Its five captures were visually inspected;
+the evidence report records exact source/ELF identities and earlier failures. This does not establish general component recovery,
+SMP, multiple device implementations or Linux-relative performance.
+
+## Bootstrap acceptance baseline (2026-10-26)
+
+The following baseline describes the earlier accepted bootstrap tranche; later
+features and their narrower source/runtime audits are tracked in ROADMAP.md.
 
 The present code contains Limine entry paths for aarch64 and x86_64, a no_std Rust
 bootstrap, pinned uACPI barebones table discovery behind Rust/C FFI, firmware-table
@@ -39,7 +54,7 @@ library boundary; it is not permission to implement native system services in C.
 Architecture-specific runtime code is confined to arch/aarch64, arch/x86_64 and
 board/. Host tooling may select targets; cfg(test) is allowed. Limine and uACPI
 are required on both platforms. Primary: aarch64 QEMU virt, KVM, spark-3.
-Secondary: x86_64 q35, TCG, spark-2. Never use spark-1. See GOAL.md's current scope
+Secondary: x86_64 q35, TCG, spark-2. See GOAL.md's current scope
 override for precedence over older platform assumptions.
 
 Strictly 4KiB pages are required and verified after owned-table takeover on both
@@ -51,18 +66,22 @@ assumptions may not be reused for runtime drivers or components.
 
 | Invariant | Current evidence / automated scope | Pending acceptance |
 | --- | --- | --- |
-| I1: one address space, direct calls | Bootstrap calls Rust functions; assembly-location lint | Native component interface and trap audit, call benchmark; no semantic syscall detector |
-| I2: typed ownership | Serial trait and typed ACPI results; declared Cargo dependency allowlists and common serialization-dependency rejection | Runtime ownership/exchange design, zero-copy instrumentation; lint cannot prove no byte protocols |
-| I3: restartability | Both targets catch owned filesystem panics, reclaim allocations, restart twice and terminate recursive cleanup panic | General component lifecycle, concurrent ownership and kill/restart tests for each component |
-| I4: device-class traits | Initial serial abstraction; dependency allowlists | Required block/net/input/display/audio traits and conformance tests across implementations |
-| I5: address/DMA types | Distinct address types, owned 4KiB tables and actual-root inspection | Runtime mapping/reclamation and DMA mapper; no cast/MMIO semantic lint |
-| I6: platform isolation | Board exits/SPCR injection, architecture/assembly location lint | Review hardcoded hardware facts and firmware discovery; no comprehensive QEMU-ism detector |
-| I7: retained scene graph | Safe retained geometry, CPU renderer and actual framebuffer captures on both targets | App ownership, interactive window policy, text and multi-output integration |
-| I8: directly called services | Native filesystem interface and guest CRUD; serialization dependencies rejected | Runtime services, IME/clipboard/session; no sockets or buses |
-| I9: specification-driven drivers | Serial SPEC.md and register interface exist | Per-driver specification/conformance/fence review; checker does not prove MMIO access correctness |
-| I10: personality-only POSIX | Kernel/UI/system identifier lint plus explicit dependency allowlists | Personality and ports; semantic API audit beyond errno/ioctl/fd/fork tokens |
-| I11: bounded unsafe | Reviewed trusted modules with exact ceilings; ordinary native crates forbid unsafe | Apply the same boundary and review rule to new components |
-| I12: measured performance | No benchmarks, no performance result | Same-configuration Linux comparisons, thresholds and measured call/copy/latency evidence |
+| I1: one address space, direct calls | Native service traits and genuine x86 browser/C++ execution use direct calls; no process transport was added | Whole-image trap audit and call benchmark; no ≤20 ns claim |
+| I2: typed ownership | Owned frames/mappings, device/DMA leases, HTTP events, browser task captures and Interaction batches | End-to-end copy accounting and general exchange lifetime proof; current network/presentation paths copy |
+| I3: restartability | Accepted owned filesystem panic cleanup and two restarts; native thread join/reclamation | Browser Exit quarantines the component and halts; application kill/reload and general restart remain absent |
+| I4: device-class traits | Serial pair; input/net/display interfaces and genuine x86 virtio input/net plus framebuffer use | Block/audio classes and second input/net/display implementations with conformance suites |
+| I5: address/DMA types | Distinct address domains; actual-root inspection; device-bound DMA; x86 owned map/protect/unmap and retired reservation reuse | Broader DMA platforms, mapping fault probes and general runtime acceptance; finite capacities remain |
+| I6: platform isolation | Board-specific launch attestation, ACPI/PCI inventory and architecture backends have scoped reviews | Whole-current-tree audit of platform assumptions and removal/replacement of QEMU board |
+| I7: retained scene graph | Geometry/images/clips and CPU renderer; genuine browser surface and system preedit in actual QMP captures | System and genuine browser resizing have x86 guest proof; launcher, broader node/output coverage and alternate renderer acceptance |
+| I8: directly called services | Native filesystem, network/HTTP and system IME/clipboard use typed calls and owned results | General session/capture services and cross-application interaction |
+| I9: specification-driven drivers | Serial SPEC and architecture SPECs; later drivers have normative ADR references and scoped reviews | Per-driver SPEC.md coverage and complete conformance/fence audit |
+| I10: personality-only POSIX | POSIX encoding resides in personality adapters; native backend contract uses typed capabilities | Native contract extracted inward in ADR0084; kernel image still explicitly composes personality crates and needs a separate enforced boundary |
+| I11: bounded unsafe | Exact source ceilings and scoped audits; latest x86 command passes source policy | Independent review of ADR0083 retirement change and whole-current-tree review; lexical count does not prove safety |
+| I12: measured performance | Allocator/font measurements diagnose one bottleneck | No Linux-relative benchmark suite, thresholds or hot-path performance acceptance |
+
+This table records current evidence, not milestone acceptance. The detailed
+[completion-gap inventory](audits/2026-10-27-goal-gap-inventory.md) distinguishes
+the passing finite x86 demo from the original larger acceptance contract.
 
 ## Executable source policy
 
@@ -86,8 +105,14 @@ allowed aliases and paths, until workspace inheritance has explicit policy suppo
 Unused declarations in a virtual workspace manifest are not resolved or checked.
 This is not a resolved Cargo graph or transitive
 supply-chain audit. Native serialization crate names are a narrow warning fence,
-not a proof of owned communication. Personality may depend inward; no existing
-native allowlist permits a dependency outward to personality.
+not a proof of owned communication. The current `kernel` image crate explicitly
+allows personality dependencies and instantiates their adapters. The reusable
+memory/platform/scheduler cores do not have those dependencies, but that alone
+does not satisfy the original blanket inward-dependency rule. ADR0084 now owns `NativeServices` in dependency-free `services/native`; the libc
+runtime re-exports it and the native backend imports it directly. Its API is
+typed and has no native fd/errno dispatch. A separate image composition boundary
+still requires a structural change and review. The present allowlist pass must
+not be reported as proof that I10 is complete.
 
 unsafe_budget.toml records exact initial numeric ceilings per source file, a finer
 subdivision of each crate's budget. It counts `unsafe` tokens in declarations,
@@ -128,8 +153,11 @@ bootstrap panic policy. See adr/0001-single-address-space.md,
 adr/0002-component-model.md, adr/0003-firmware-and-platforms.md and
 adr/0004-bootstrap-memory.md. Independent acceptance is recorded in `audits/2026-10-26-bootstrap-final.md`.
 ADR-0006 is accepted for the verified owned-memory bootstrap. ADRs 0007/0008
-cover the RAM filesystem and bounded heap. Later runtime-component claims remain
-unproven; BOOT-ABORT must be resolved before their acceptance.
+cover the RAM filesystem and bounded heap. ADR-0009 and the component unwind
+acceptance audit resolved BOOT-ABORT for owned filesystem cleanup and restart.
+Later thread-aware application recovery remains unproven. Native browser
+execution now has the finite x86 evidence above; the earlier scoped retirement
+does not establish browser recovery.
 
 ## Policy verification record — 2026-10-26
 

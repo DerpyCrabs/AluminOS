@@ -1,0 +1,16 @@
+
+#[path = "../../arch/x86_64/personality_tls.rs"]
+mod personality_tls_fixture;
+#[allow(dead_code)]
+fn personality_tls_owner_boundary<'a>(
+    frames: &'a frame_owner::Frames,
+    image: personality_tls_fixture::TlsMetadata,
+    bytes: &[u8],
+    descriptor: &personality_tls_fixture::TcbLayoutV1,
+    thread: personality_tls_fixture::InitialThread,
+) {
+    // Type-check only: no invocation, no fake backing and no activation proof.
+    let _constructor: unsafe fn(_, _, _, _, _) -> Result<personality_tls_fixture::Owner<'a>, personality_tls_fixture::Error>
+        = personality_tls_fixture::Owner::construct;
+    let _ = (frames, image, bytes, descriptor, thread);
+}

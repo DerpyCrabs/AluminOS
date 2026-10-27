@@ -177,3 +177,26 @@ low-VA page writes, duplicate rejection followed by successful extension, ACPI
 retention and unchanged final screenshots. Original aggregate failures and the
 subsequent host-only wrapper correction are recorded explicitly. No unmapping,
 permission changes, reclamation or general post-IRQ mapping support is claimed.
+
+## Native PCI Host stack bound, 2026-10-26
+
+The expanded owned PCI claim ledger and authenticated namespace records exceed
+the previous 512 KiB bootstrap call-chain allowance on x86. The launch-only
+image timed out after its launch marker; retained ELF main frame is 0x321b8
+plus pushes and acpi_guest::start 0x40308 plus pushes, before nested firmware
+callbacks and the roughly 192 KiB additive mapper. These exceed 512 KiB.
+Splitting noninline Host construction from interpreter execution reduces live
+frames, but the linked main 0x321d8 plus interpreter 0x1efe8 plus mapper still
+leaves insufficient space. The construction-only frame is now 0x29048.
+
+Request 1 MiB on both targets for this measured finite bootstrap chain. This
+uses retained 4 KiB-backed bootloader stack RAM; no geometry, alias or ownership
+rule is relaxed. It is an allocation sizing decision, not a new exception.
+Scheduler-owned component stacks remain later work and must use their own
+measured bounds. Both earlier timeouts remain failures; corrected guest proof
+is pending. Do not claim stack exhaustion as independently trapped evidence:
+the ELF proves the bound violation and the guest location is consistent with it.
+
+The 1 MiB derivatives pass on both targets (host-stack.TzByQfCB on Spark3 and
+host-stack.RtrBOyW4 on Spark2; full paths in ADR0032). The split-only derivative
+remains a recorded x86 timeout. No timeout relaxation was used.

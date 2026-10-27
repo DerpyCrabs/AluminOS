@@ -1,0 +1,14 @@
+{
+  "arch/x86_64/linker.ld": {
+    "before": "041fa3de045f9cc76972c362847702d0924e5ae2a499c7ec398dd474beb6581c",
+    "after": "6a3d1d9d886b694a951303baa56e2effdf40b755e96112ef445899d0506209c2"
+  },
+  "scripts/test-kernel-layout.py": {
+    "before": "14659dfb4ff9f1f0e2150ce4cc9425c86f4c976bd1e4be46bfa55fb2da7dcc40",
+    "after": "0f53a8a0841f3c279693eb24483e434077e6639bc0627ba590fa7203e252eec6"
+  },
+  "tests/cxx-layout/check.py": {
+    "before": "7e1c802551a00d351e71cbe8695cd9d084d9a2d9599f787a893e216f2faeb116",
+    "after": "3a076e64391d01fb5b7acd8a59316478ffbcfa4797de776df976151847079386"
+  }
+}

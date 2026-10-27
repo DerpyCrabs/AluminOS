@@ -1,0 +1,17 @@
+[package]
+name = "aluminos-http"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[dependencies]
+aluminos-network = { path = "../network" }
+aluminos-net = { path = "../../drivers/net" }
+aluminos-tls = { path = "../tls" }
+
+[dev-dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
+rcgen = "=0.14.5"
+getrandom = "=0.2.16"
+smoltcp = { version = "=0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+
+[workspace]

@@ -1,0 +1,27 @@
+{
+  "checkout": "spark-2:/home/crab/Projects/AluminOS-runs/run.FZrc1CMt",
+  "invocation": "run-1793073389705858736-3791673",
+  "guest": "x86_64-browser-1793073412371924166-3791673",
+  "command": "./scripts/remote.sh demo",
+  "wrapper_exit": 0,
+  "kernel_sha256": "1fd68a2d8e80e98b6669fddd18fefc5f9333518b5263dbc3701b017598c4f78a",
+  "source_manifest_sha256": "d42cc1f4d24aab91d326dc7e7dbe8f152c6352bc25989b0b1713deb77bc0ebbf",
+  "changed_code_matches_snapshot": {
+    "xtask/src/main.rs": "663eca0306e412ef3f0e2ca42be20c68cd0cce74a03912befcbf7c7a9f38e9ae",
+    "scripts/remote.sh": "fe8c847cb347a56b5e541664a91720bd3002bb81d15c203df8daaf613128a566",
+    "xtask/test_remote_display.py": "38781abbbb55cb8ca34014e5012d2c62542de6c8d8134cef9c0bafb9dcb5b505"
+  },
+  "captures_sha256": {
+    "browser-baseline.ppm": "c078958439a243a097c6e41260b45a7cff4f6755ec8884d9cc9fda2367c797fc",
+    "browser-focus.ppm": "28be295672301ed0824615c60c6654804b46acfd9022eccd2892175bcd118ea0",
+    "browser-preedit.ppm": "4d376836ea259650890e40621bce574425b926fbacf3b8322a6224d08d2af8f7",
+    "browser-resized.ppm": "858292235061e4e9aa3e0fe8dceb6494f6dce91d9a026ddc523118c436d7864a",
+    "browser-source-focus.ppm": "c23784a364326a04b241ff322fb8a950a52e7bce81b934fa3cc118678b85f2e5",
+    "display.ppm": "24376297827d783420bad8a53c7d7ea58c4d94aac2eecf08a4325ecaae5908a4"
+  },
+  "visually_inspected": [
+    "browser-preedit.ppm",
+    "browser-resized.ppm",
+    "display.ppm"
+  ]
+}

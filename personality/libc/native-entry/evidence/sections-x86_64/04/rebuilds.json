@@ -1,0 +1,254 @@
+[
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "sysdeps_aluminos_sysdeps.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/sysdeps_aluminos_sysdeps.cpp.o -MF libc.a.p/sysdeps_aluminos_sysdeps.cpp.o.d -o libc.a.p/sysdeps_aluminos_sysdeps.cpp.o -c ../../native-source/mlibc/sysdeps/aluminos/sysdeps.cpp",
+      "file": "../../native-source/mlibc/sysdeps/aluminos/sysdeps.cpp",
+      "output": "libc.a.p/sysdeps_aluminos_sysdeps.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/sysdeps/aluminos/sysdeps.cpp",
+    "source_sha256": "84b7d99f7ffa4f5bfb62804dc95b275b05d575f6ab2bbd43bf7c59d6cc243a93",
+    "original_sha256": "817784acc7256133436cc9f11705fb53c9bbe8dc4c83dd23eca6d46d47356536",
+    "rebuilt_sha256": "360d206398a00013bfd2ad34ede92638a74bce47fbdcdcff8b13257fc286b9a6"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "sysdeps_aluminos_glue.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/sysdeps_aluminos_glue.cpp.o -MF libc.a.p/sysdeps_aluminos_glue.cpp.o.d -o libc.a.p/sysdeps_aluminos_glue.cpp.o -c ../../native-source/mlibc/sysdeps/aluminos/glue.cpp",
+      "file": "../../native-source/mlibc/sysdeps/aluminos/glue.cpp",
+      "output": "libc.a.p/sysdeps_aluminos_glue.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/sysdeps/aluminos/glue.cpp",
+    "source_sha256": "b2fc7a64ca538614d1c7e900b00ba11972675f186309631040079bf64aaa0e06",
+    "original_sha256": "e56f2f2de7012c5def97c9cd11da973313693822809dbdc8dafe963330696cef",
+    "rebuilt_sha256": "71119d87100abb3eaff51ab0c78bbdce348d5cd467f94a46de5406877cd66d3d"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_unistd.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_posix_generic_unistd.cpp.o -MF libc.a.p/options_posix_generic_unistd.cpp.o.d -o libc.a.p/options_posix_generic_unistd.cpp.o -c ../../native-source/mlibc/options/posix/generic/unistd.cpp",
+      "file": "../../native-source/mlibc/options/posix/generic/unistd.cpp",
+      "output": "libc.a.p/options_posix_generic_unistd.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/posix/generic/unistd.cpp",
+    "source_sha256": "f0768fbde647188c88c84b45986ce11758ae67210a3414c798467f8b6b94cf79",
+    "original_sha256": "d516cf4a8e5b039956e554a4b044991794fd7b16529ee3b7dd774f9d08c444c5",
+    "rebuilt_sha256": "f689e0ba389fd1d1d524d605b1e4899b7bc76b07a4867aae259b5b795ff0d7b3"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_sys-stat.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_posix_generic_sys-stat.cpp.o -MF libc.a.p/options_posix_generic_sys-stat.cpp.o.d -o libc.a.p/options_posix_generic_sys-stat.cpp.o -c ../../native-source/mlibc/options/posix/generic/sys-stat.cpp",
+      "file": "../../native-source/mlibc/options/posix/generic/sys-stat.cpp",
+      "output": "libc.a.p/options_posix_generic_sys-stat.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/posix/generic/sys-stat.cpp",
+    "source_sha256": "5ece1dbd13d728fb2a74c73caa065e52299bab3e18a12f564c6d712df473eef3",
+    "original_sha256": "bcb17565b6d87497766d34560d90df1d95152994878ec83f2c2062a132e42cf3",
+    "rebuilt_sha256": "0ab171602400cba500bfb3e90dd91cb96e3dc9e216edf4085aba9170a209eab6"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_pthread.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_posix_generic_pthread.cpp.o -MF libc.a.p/options_posix_generic_pthread.cpp.o.d -o libc.a.p/options_posix_generic_pthread.cpp.o -c ../../native-source/mlibc/options/posix/generic/pthread.cpp",
+      "file": "../../native-source/mlibc/options/posix/generic/pthread.cpp",
+      "output": "libc.a.p/options_posix_generic_pthread.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/posix/generic/pthread.cpp",
+    "source_sha256": "ed077ae6640d6815744527d7b9e4f87ffd4ce58116bdc9695b40341815607065",
+    "original_sha256": "34b51bee190aeee0a9812c104dc576ee3ba124b806ee9daa4f1ef061ab683579",
+    "rebuilt_sha256": "709416e30457d80c654c2d24e874c873ffe7e2a1ac3f24ae65ce1c11c2a57538"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_threads.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_internal_generic_threads.cpp.o -MF libc.a.p/options_internal_generic_threads.cpp.o.d -o libc.a.p/options_internal_generic_threads.cpp.o -c ../../native-source/mlibc/options/internal/generic/threads.cpp",
+      "file": "../../native-source/mlibc/options/internal/generic/threads.cpp",
+      "output": "libc.a.p/options_internal_generic_threads.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/internal/generic/threads.cpp",
+    "source_sha256": "a7497b58bd8d89a24e8831347e62d282acc80ef73979c602e852de2e93725e40",
+    "original_sha256": "6dc072c84a60c3340aca2fcf7dc79d421ded19c7d77f7c13d816564ab36b332d",
+    "rebuilt_sha256": "2f646654247c0b41cff8f1ac390f35bb2b81ca2e263916ceee67f3a7336db21a"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_fcntl.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_posix_generic_fcntl.cpp.o -MF libc.a.p/options_posix_generic_fcntl.cpp.o.d -o libc.a.p/options_posix_generic_fcntl.cpp.o -c ../../native-source/mlibc/options/posix/generic/fcntl.cpp",
+      "file": "../../native-source/mlibc/options/posix/generic/fcntl.cpp",
+      "output": "libc.a.p/options_posix_generic_fcntl.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/posix/generic/fcntl.cpp",
+    "source_sha256": "ab96f52b88e1681e310a46535f2e107a3c8a5b03449966fca51123d3d60772d0",
+    "original_sha256": "1a4441f6f1b3331ff0ff8fb97ca97bc10e45e6faac529db7a76fb32d7e70942d",
+    "rebuilt_sha256": "f5796b69361b5b54304e6d5f04a2f2989a7fd770a2d096d7904e592d17ec3c27"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_stdio.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_ansi_generic_stdio.cpp.o -MF libc.a.p/options_ansi_generic_stdio.cpp.o.d -o libc.a.p/options_ansi_generic_stdio.cpp.o -c ../../native-source/mlibc/options/ansi/generic/stdio.cpp",
+      "file": "../../native-source/mlibc/options/ansi/generic/stdio.cpp",
+      "output": "libc.a.p/options_ansi_generic_stdio.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/ansi/generic/stdio.cpp",
+    "source_sha256": "983f79fbf44613174bd582d34bf4d1ac131db3cf119b0d26f67f48554691b528",
+    "original_sha256": "bb9225a4376ce91dcf53353944c9b2730d3f8c5789d23b58ee8515fe98febc3f",
+    "rebuilt_sha256": "2307902bdbb931dfd192e7a356705d46792b8759de057a5be6bf7d3435d46cf1"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_time.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_ansi_generic_time.cpp.o -MF libc.a.p/options_ansi_generic_time.cpp.o.d -o libc.a.p/options_ansi_generic_time.cpp.o -c ../../native-source/mlibc/options/ansi/generic/time.cpp",
+      "file": "../../native-source/mlibc/options/ansi/generic/time.cpp",
+      "output": "libc.a.p/options_ansi_generic_time.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/ansi/generic/time.cpp",
+    "source_sha256": "1520303a1219ce596ef1657057f6f9349ddca47887381104e4b87adb148cd63c",
+    "original_sha256": "43684ff8e687186952768b2d5ff5263918a6868986997c832aac88f8827a0e9f",
+    "rebuilt_sha256": "314e44f5cd94d37709a7abf385f429d643470d135a430784363af784f1aa7e10"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_posix_stdio.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_posix_generic_posix_stdio.cpp.o -MF libc.a.p/options_posix_generic_posix_stdio.cpp.o.d -o libc.a.p/options_posix_generic_posix_stdio.cpp.o -c ../../native-source/mlibc/options/posix/generic/posix_stdio.cpp",
+      "file": "../../native-source/mlibc/options/posix/generic/posix_stdio.cpp",
+      "output": "libc.a.p/options_posix_generic_posix_stdio.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/posix/generic/posix_stdio.cpp",
+    "source_sha256": "f5b29eadbeba281695b3771c5b440bf65c05fd87a05560282f905809f88bc684",
+    "original_sha256": "839d8d63aa85972a3929e31194df3bd5a8a58b474c6fe9ce417dc0eec4c1e6ae",
+    "rebuilt_sha256": "013d04df8b1fdb3ee4c314f13303c88fcc0a202d22795eec877535bc0b1a03fc"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_file-io.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_ansi_generic_file-io.cpp.o -MF libc.a.p/options_ansi_generic_file-io.cpp.o.d -o libc.a.p/options_ansi_generic_file-io.cpp.o -c ../../native-source/mlibc/options/ansi/generic/file-io.cpp",
+      "file": "../../native-source/mlibc/options/ansi/generic/file-io.cpp",
+      "output": "libc.a.p/options_ansi_generic_file-io.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/ansi/generic/file-io.cpp",
+    "source_sha256": "83b7250ba9a3bc5002fb3a1aeba20780610faeadfede3bf4f48e46c1a7e78d3a",
+    "original_sha256": "be20a2dd1f5e2ec12069bd209b4199b625481bc7c5cb1aaf8fdf26dbef55640f",
+    "rebuilt_sha256": "7b4bb6a58b684a0f156bac9b4b38b96504474f1b6c21113b58e7243bafedd6db"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_stdlib.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_ansi_generic_stdlib.cpp.o -MF libc.a.p/options_ansi_generic_stdlib.cpp.o.d -o libc.a.p/options_ansi_generic_stdlib.cpp.o -c ../../native-source/mlibc/options/ansi/generic/stdlib.cpp",
+      "file": "../../native-source/mlibc/options/ansi/generic/stdlib.cpp",
+      "output": "libc.a.p/options_ansi_generic_stdlib.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/ansi/generic/stdlib.cpp",
+    "source_sha256": "a52e4382442876a60975860474abc1f81d5eb7cd3456a7dcd85fcf8f56438bff",
+    "original_sha256": "39d7f2e6fcba13b356259ddbd929420920a759289472e11aa6501f5c2d8c21ab",
+    "rebuilt_sha256": "d91a09ea2d5d3a68fa11076982ebc7669f818f6ffe8577d39017a6d6e8fa3c91"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_termios.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_posix_generic_termios.cpp.o -MF libc.a.p/options_posix_generic_termios.cpp.o.d -o libc.a.p/options_posix_generic_termios.cpp.o -c ../../native-source/mlibc/options/posix/generic/termios.cpp",
+      "file": "../../native-source/mlibc/options/posix/generic/termios.cpp",
+      "output": "libc.a.p/options_posix_generic_termios.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/posix/generic/termios.cpp",
+    "source_sha256": "512353f8ad727cc942322b9dec19d0f3a9785c8f6db5f668dd636dd677072e66",
+    "original_sha256": "da837c2e9b24cd894e8be7def29da35203963cddde2adeb5bb9dd1ac503ff0bf",
+    "rebuilt_sha256": "3ac60571d59fa0cddc3c10d9482e087b899a5779cc08232aad8e00ad1fb86cf2"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_posix-file-io.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos -Ilibc.a.p -I. -I../../native-source/mlibc -I../../native-source/mlibc/options/internal/include -I../../native-source/mlibc/options/elf/include -I../../native-source/mlibc/options/lsb/include -I../../native-source/mlibc/options/rtld/include -I../../native-source/mlibc/options/rtld/x86_64 -I../../native-source/mlibc/options/internal/x86_64-include -I../../native-source/mlibc/sysdeps/generic-helpers/include -I../../native-source/mlibc/sysdeps/aluminos/include -I../../native-source/mlibc/options/ansi/include -I../../native-source/mlibc/options/posix/include -I../../native-source/mlibc/options/glibc/include -I../../native-source/mlibc/options/bsd/include -I../../native-source/mlibc/subprojects/frigg/include -I../../native-source/mlibc/subprojects/libsmarter/include -fdiagnostics-color=always -D_GLIBCXX_ASSERTIONS=1 -D_FILE_OFFSET_BITS=64 -Wall -Winvalid-pch -Wextra -std=c++23 -O2 -g -Werror=misleading-indentation -fno-rtti -fno-exceptions -D__MLIBC_DEBUG --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -nostdinc++ -D__aluminos__=1 -D_GNU_SOURCE=1 -mno-red-zone -mcmodel=kernel -march=x86-64 -idirafter/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/subprojects/freestnd-c-hdrs/x86_64/include -isystem../../native-source/mlibc/subprojects/freestnd-cxx-hdrs/x86_64/include -DMLIBC_STATIC_BUILD -fno-stack-protector -DMLIBC_ARCH_HAS_STRCMP=1 -DMLIBC_ARCH_HAS_STRLEN=1 -Wno-unknown-pragmas -DFRG_HAVE_LIBC -Wno-unused-function -D__MLIBC_BUILDING_MLIBC -fno-builtin -ffreestanding -fno-sanitize=function -Wno-vla-cxx-extension -U_GLIBCXX_ASSERTIONS -D_GLIBCXX_NO_ASSERTIONS -MD -MQ libc.a.p/options_posix_generic_posix-file-io.cpp.o -MF libc.a.p/options_posix_generic_posix-file-io.cpp.o.d -o libc.a.p/options_posix_generic_posix-file-io.cpp.o -c ../../native-source/mlibc/options/posix/generic/posix-file-io.cpp",
+      "file": "../../native-source/mlibc/options/posix/generic/posix-file-io.cpp",
+      "output": "libc.a.p/options_posix_generic_posix-file-io.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/posix/generic/posix-file-io.cpp",
+    "source_sha256": "6230e00f8c8e5c2a731041ae169f247bacef577b5cd610385b93dfb609a001e6",
+    "original_sha256": "e2d5aa350b497b179458f5c8aa77d36348e9f202d9419efbac54daeae60811ee",
+    "rebuilt_sha256": "36c7944284244e53b9a63216930984f42b26142e965b31590068833e282f61ff"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Format.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -DENABLE_COMPILETIME_FORMAT_CHECK -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../.. -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../../Libraries -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../../Services -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/Libraries -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/Services -nostdinc++ -isystem /home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include/c++/v1 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -funwind-tables -ftls-model=local-exec -D__aluminos__=1 -D_GNU_SOURCE=1 -nostdinc -isystem /home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include -isystem /home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/lib/clang/19/include -mno-red-zone -mcmodel=kernel -march=x86-64 -fno-exceptions -O3 -DNDEBUG -std=c++23 -fcolor-diagnostics -Wall -Wextra -fno-exceptions -ffp-contract=off -Wcast-qual -Wformat=2 -Wimplicit-fallthrough -Wlogical-op -Wmissing-declarations -Wmissing-field-initializers -Wsuggest-override -Wno-invalid-offsetof -Wno-unknown-warning-option -Wno-unused-command-line-argument -Wpadded-bitfield -Werror -fconstexpr-steps=16777216 -Wmissing-prototypes -Wno-implicit-const-int-float-conversion -Wno-user-defined-literals -Wno-unqualified-std-cast-call -Wno-c23-extensions -fno-semantic-interposition -fvisibility-inlines-hidden -fstack-protector-strong -fstrict-flex-arrays=2 -Wno-maybe-uninitialized -Wno-shorten-64-to-32 -fsigned-char -ggnu-pubnames -O3 -o AK/CMakeFiles/AK.dir/Format.cpp.o -c /home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Format.cpp",
+      "file": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Format.cpp",
+      "output": "AK/CMakeFiles/AK.dir/Format.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Format.cpp",
+    "source_sha256": "eb7f85a5f024519ded1ce44cd08ab9445fbe9b74f78ace332a43a3a152226fee",
+    "original_sha256": "225e95a5618b72406b617f88d7b360a6a42388ca3b07b42ee398256063c2243c",
+    "rebuilt_sha256": "1723607d4c2ea277794ce3646260ca9cdd2448d19461a00ad04c920acf62af78"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Time.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -DENABLE_COMPILETIME_FORMAT_CHECK -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../.. -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../../Libraries -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../../Services -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/Libraries -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/Services -nostdinc++ -isystem /home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include/c++/v1 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -funwind-tables -ftls-model=local-exec -D__aluminos__=1 -D_GNU_SOURCE=1 -nostdinc -isystem /home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include -isystem /home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/lib/clang/19/include -mno-red-zone -mcmodel=kernel -march=x86-64 -fno-exceptions -O3 -DNDEBUG -std=c++23 -fcolor-diagnostics -Wall -Wextra -fno-exceptions -ffp-contract=off -Wcast-qual -Wformat=2 -Wimplicit-fallthrough -Wlogical-op -Wmissing-declarations -Wmissing-field-initializers -Wsuggest-override -Wno-invalid-offsetof -Wno-unknown-warning-option -Wno-unused-command-line-argument -Wpadded-bitfield -Werror -fconstexpr-steps=16777216 -Wmissing-prototypes -Wno-implicit-const-int-float-conversion -Wno-user-defined-literals -Wno-unqualified-std-cast-call -Wno-c23-extensions -fno-semantic-interposition -fvisibility-inlines-hidden -fstack-protector-strong -fstrict-flex-arrays=2 -Wno-maybe-uninitialized -Wno-shorten-64-to-32 -fsigned-char -ggnu-pubnames -O3 -o AK/CMakeFiles/AK.dir/Time.cpp.o -c /home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Time.cpp",
+      "file": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Time.cpp",
+      "output": "AK/CMakeFiles/AK.dir/Time.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Time.cpp",
+    "source_sha256": "7da2ace319ee326f74f8370c1c4793cfa634f72ce204b077c39fe0f60a0ed872",
+    "original_sha256": "5f46b717ef092a1ec2f2fa39c8fd95fb6cac5e3de776c347296078f64b37c635",
+    "rebuilt_sha256": "a137329e0b29b5447c6720ba0ae53764afb331377f05219854ee5db7524e63a5"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Random.cpp.o",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ --target=x86_64-unknown-aluminos --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -DENABLE_COMPILETIME_FORMAT_CHECK -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../.. -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../../Libraries -I/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Meta/Lagom/../../Services -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/Libraries -I/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/Services -nostdinc++ -isystem /home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include/c++/v1 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -funwind-tables -ftls-model=local-exec -D__aluminos__=1 -D_GNU_SOURCE=1 -nostdinc -isystem /home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include -isystem /home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/lib/clang/19/include -mno-red-zone -mcmodel=kernel -march=x86-64 -fno-exceptions -O3 -DNDEBUG -std=c++23 -fcolor-diagnostics -Wall -Wextra -fno-exceptions -ffp-contract=off -Wcast-qual -Wformat=2 -Wimplicit-fallthrough -Wlogical-op -Wmissing-declarations -Wmissing-field-initializers -Wsuggest-override -Wno-invalid-offsetof -Wno-unknown-warning-option -Wno-unused-command-line-argument -Wpadded-bitfield -Werror -fconstexpr-steps=16777216 -Wmissing-prototypes -Wno-implicit-const-int-float-conversion -Wno-user-defined-literals -Wno-unqualified-std-cast-call -Wno-c23-extensions -fno-semantic-interposition -fvisibility-inlines-hidden -fstack-protector-strong -fstrict-flex-arrays=2 -Wno-maybe-uninitialized -Wno-shorten-64-to-32 -fsigned-char -ggnu-pubnames -O3 -o AK/CMakeFiles/AK.dir/Random.cpp.o -c /home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Random.cpp",
+      "file": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Random.cpp",
+      "output": "AK/CMakeFiles/AK.dir/Random.cpp.o"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/Random.cpp",
+    "source_sha256": "9abf79cd7976bd677ed1138e5d0e2401b02f1788fa844df440c897b2c7042f68",
+    "original_sha256": "7a4c853b3607dbfadd9716a345c9166d076b63f428af68dc113689c6d0e06fc8",
+    "rebuilt_sha256": "80038ce784a69b32349b069927c76e52564fd46f7a8a7a932d1d38c7d1be5675"
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "putil.ao",
+    "original_command": {
+      "directory": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-icu/common",
+      "command": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++ -nostdinc++ -isystem /home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include/c++/v1 --target=x86_64-unknown-aluminos --sysroot=/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64 -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -D__aluminos__=1 -D_GNU_SOURCE=1 -nostdinc -isystem /home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include -isystem /home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/lib/clang/19/include -mno-red-zone -mcmodel=kernel -march=x86-64 -fno-exceptions -D_REENTRANT -DU_HAVE_ELF_H=1 -DHAVE_DLOPEN=0 -DU_HAVE_POPEN=0 -I/home/crab/Projects/AluminOS-cxx-entry/native-source/icu/source/common \"-DDEFAULT_ICU_PLUGINS=\\\"/usr/lib/icu\\\" \" -DU_ALL_IMPLEMENTATION -DU_ATTRIBUTE_DEPRECATED= -DU_COMMON_IMPLEMENTATION -O2 -W -Wall -pedantic -Wpointer-arith -Wwrite-strings -Wno-long-long -std=c++17 -c -o putil.ao /home/crab/Projects/AluminOS-cxx-entry/native-source/icu/source/common/putil.cpp",
+      "file": "/home/crab/Projects/AluminOS-cxx-entry/native-source/icu/source/common/putil.cpp",
+      "output": "putil.ao"
+    },
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/icu/source/common/putil.cpp",
+    "source_sha256": "273b2d51249908744815a91004751ab81ac852eeadbdaee0de59c29cf14cb032",
+    "original_sha256": "af73f7db91a21a189e40d5ee9e3a46448a58207274988a521cad540c3fe0d2c1",
+    "rebuilt_sha256": "968a401e67ea9ca924abc125589f02cb500e94ac3eaf39fc85af4e49a4b85411"
+  }
+]

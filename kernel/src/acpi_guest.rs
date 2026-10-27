@@ -5,8 +5,8 @@ use aluminos_memory::{VirtAddr,VirtRange};
 use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resources,Space},
     arch::{memory::Active,runtime::Runtime}, boot_memory::Image,heap::BootstrapHeap};
 #[derive(Debug)]
-pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error) }
-pub struct Evidence {pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary}
+pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error) }
+pub struct Evidence {#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<[crate::input_device::NativeInput;2]>}
 fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err(Error::Native)}
 /// # Safety
 /// Permanent unique owners, authentic complete boot entries and firmware/image
@@ -15,12 +15,13 @@ fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err
 /// runtime controller/PIC, serial and optional boot framebuffer. Reserve the
 /// unused [0x60000000,0x70000000) VA interval permanently for this Host. Stop and
 /// retain all resources on error; never retry installation or reclaim backing.
-pub unsafe fn start(
+#[inline(never)]
+unsafe fn install_host(
     heap:&'static BootstrapHeap,active:&'static mut Active,runtime:&'static mut Runtime,
     acpi:&mut Acpi,shared:Option<SharedFirmware>,image:Image,
     entries:&'static [&'static limine::memmap::Entry],
     display:Option<aluminos_display::ValidatedBootDisplay>,
-)->Result<(&'static BootstrapHost,Evidence),Error> {
+)->Result<&'static BootstrapHost,Error> {
     let mut mmio=Vec::new(); let mut ports=Vec::new();
     for request in fixed_resources(acpi.fadt()).map_err(|_|Error::Resources)?.into_iter().flatten() {
         let value=span(request.start,request.bytes)?;
@@ -55,10 +56,39 @@ pub unsafe fn start(
         let host=Box::leak(Box::new(BootstrapHost::new(heap,active,runtime,acpi,config).map_err(Error::Host)?));
         aluminos_acpi::host::install(host).map_err(Error::Native)?;
         host.enable_interrupts().map_err(Error::Native)?;
+        Ok(host)
+    }
+}
+
+/// # Safety
+/// Same permanent ownership, sole-CPU and reserved-aperture contract as
+/// install_host above. Stop and retain all resources on any error.
+#[inline(never)]
+pub unsafe fn start(
+    heap:&'static BootstrapHeap,active:&'static mut Active,runtime:&'static mut Runtime,
+    acpi:&'static mut Acpi,shared:Option<SharedFirmware>,image:Image,
+    entries:&'static [&'static limine::memmap::Entry],
+    display:Option<aluminos_display::ValidatedBootDisplay>,
+    frames:&'static crate::frame_owner::Frames,launch:&crate::boot_launch::Verified,probe_devices:bool,
+    handoff:Option<&crate::boot_launch::VerifiedInputHandoff>,
+)->Result<(&'static BootstrapHost,Evidence),Error> {
+    // SAFETY: same permanent boot ownership contract as this entry. Keep the
+    // large construction frame out of the interpreter/mapping call chain.
+    let host=unsafe {install_host(heap,active,runtime,acpi,shared,image,entries,display)?};
+    unsafe {
         let mut interpreter=acpi.start_interpreter().map_err(|error| Error::Start(error, host.allocation_failure()))?;
         let roots=interpreter.pci_roots().map_err(|error| Error::Roots(error, host.allocation_failure()))?;
-        let mut evidence=Evidence {roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default()};
+        // The interpreter is a permanent system service; Domain borrows must
+        // retain actual firmware storage, never lifetime-cast a stack view.
+        let irq=host.disable_interrupts();
+        let interpreter:&'static aluminos_acpi::pci::Interpreter<'static>=Box::leak(Box::new(interpreter));
+        host.restore_interrupts(irq);
+        let mut evidence=Evidence {#[cfg(feature="test-network")] network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, #[cfg(feature="test-input")] inputs:None};
         for root in roots.iter() {
+            let dma=root.namespace_dma();
+            evidence.dma_nodes+=dma.examined_nodes();
+            evidence.dma_definitions+=dma.dma_definitions();
+            evidence.dma_coherent+=usize::from(dma.coherent()==Some(true));
             let mut memory=0; let mut buses=0;
             for window in root.windows() {match window.kind {ResourceKind::Memory=>memory+=1,ResourceKind::Bus=>buses+=1,ResourceKind::Io=>{}}}
             if memory==0 || buses==0 {return Err(Error::EmptyRoot);}
@@ -76,6 +106,51 @@ pub unsafe fn start(
         let inventory=crate::pci_guest::run(host,interpreter.acpi(),&roots).map_err(Error::Inventory)?;
         evidence.inventory=inventory.summary();
         if inventory.functions().is_empty() {return Err(Error::MissingDevice);}
+        evidence.input_functions=inventory.functions().iter().filter(|f| {
+            if f.vendor_id!=0x1af4 || f.device_id!=0x1052 {return false;}
+            let mut regions=0u8;
+            for capability in f.capabilities() {
+                if let aluminos_pci::CapabilityKind::Virtio(v)=capability.kind {
+                    if (1..=4).contains(&v.cfg_type) && v.length>0 {regions |= 1 << (v.cfg_type-1);}
+                }
+            }
+            regions==15
+        }).count();
+        if probe_devices && !cfg!(feature="test-input") {
+            evidence.devices=crate::device_smoke::run(host,interpreter,&roots,&inventory,frames,launch,handoff).map_err(Error::Device)?;
+        }
+        #[cfg(feature="test-input")]
+        {
+            let proof=handoff.ok_or(Error::Native(HostError::Denied))?;
+            let mut devices=[None,None]; let mut count=0;
+            for (index,function) in inventory.functions().iter().enumerate() {
+                if function.vendor_id!=0x1af4 || function.device_id!=0x1052 {continue;}
+                if count==2 {return Err(Error::MissingDevice);}
+                let root=roots.iter().find(|r|r.segment()==function.address.segment && r.base_bus()==function.address.bus).ok_or(Error::EmptyRoot)?;
+                let mut stage=crate::pci_device::ClaimStage::Inventory;
+                let device=crate::input_handoff::claim(host,root,&inventory,index,proof,&mut stage)
+                    .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
+                devices[count]=Some(crate::input_device::initialize(host,device,frames,interpreter,launch).map_err(Error::Input)?);
+                count+=1;
+            }
+            let [a,b]=devices;
+            evidence.inputs=Some([a.ok_or(Error::MissingDevice)?,b.ok_or(Error::MissingDevice)?]);
+            evidence.devices=count;
+        }
+        #[cfg(feature="test-network")]
+        {
+            let proof=launch.network_handoff();
+            for (index,function) in inventory.functions().iter().enumerate() {
+                if function.vendor_id!=0x1af4 || function.device_id!=0x1041 {continue;}
+                if evidence.network.is_some() {return Err(Error::MissingDevice);}
+                let root=roots.iter().find(|r|r.segment()==function.address.segment && r.base_bus()==function.address.bus).ok_or(Error::EmptyRoot)?;
+                let mut stage=crate::pci_device::ClaimStage::Inventory;
+                let device=crate::input_handoff::claim_network(host,root,&inventory,index,&proof,&mut stage)
+                    .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
+                evidence.network=Some(crate::net_device::initialize(host,device,frames,interpreter,launch).map_err(Error::Input)?);
+            }
+            if evidence.network.is_none() {return Err(Error::MissingDevice);}
+        }
         drop(inventory);
         host.dispatch().map_err(Error::Native)?;
         Ok((host,evidence))

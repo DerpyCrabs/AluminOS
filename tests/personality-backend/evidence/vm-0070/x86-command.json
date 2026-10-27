@@ -1,0 +1,26 @@
+{
+  "argv": [
+    "/home/crab/.cargo/bin/cargo",
+    "+nightly-2026-10-26",
+    "rustc",
+    "-j8",
+    "-Zbuild-std=core,alloc",
+    "-Zbuild-std-features=",
+    "-p",
+    "aluminos-kernel",
+    "--release",
+    "--target",
+    "x86_64-unknown-none",
+    "--features",
+    "test-cxx",
+    "--",
+    "--emit=obj"
+  ],
+  "env": {
+    "ALUMINOS_CXX_INPUTS": "/home/crab/Projects/AluminOS-runs/owned-vm-guest.P0BpY4a2/target/xtask/logs/run-1793052156787533502-4045374/cxx-inputs",
+    "CARGO_BUILD_JOBS": "8"
+  },
+  "exit": 0,
+  "main_sha256": "0e6474ec953b00b674410b3c4a3ec32277c83acdc0bb7538d9ade8c562ad431c",
+  "fixture_sha256": "b7a80c7535a5de5dbf2f18cfd8d4fc728f716b0fb3f47c8c56a3a3141bfcd323"
+}

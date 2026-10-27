@@ -1,3 +1,5 @@
+#[cfg(not(feature = "test-memory"))]
+pub mod dma;
 use aluminos_acpi::{AddressSpace, Psci, SerialKind, SerialPort};
 pub type Console = aluminos_serial::Serial<crate::arch::Mmio>;
 /// Safety: called once before SMP, firmware descriptors validated by uACPI.
@@ -29,3 +31,5 @@ pub fn exit(_passed: bool, psci: Psci) -> ! {
     }
     unsafe { crate::arch::power_off(psci.use_hvc) }
 }
+
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");

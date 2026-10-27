@@ -1,0 +1,4 @@
+x86_64 gfx strict link exit 1 personality 108 other 11
+x86_64 http strict link exit 1 personality 108 other 2
+x86_64 media strict link exit 1 personality 108 other 6
+x86_64 22 engine archives; 49 dependency archives; native ELF, command and no-shared-object checks passed

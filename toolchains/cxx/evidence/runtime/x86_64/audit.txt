@@ -1,0 +1,2 @@
+x86_64: 7 native archives, 702 ELF members; 128 required + 1 weak unresolved symbols. Final link FAILED as required (status 1); ABI header/TLS compile passed.
+LLD confirms 108 native imports and 0 other unresolved symbols.

@@ -1,0 +1,81 @@
+--- a/Meta/Lagom/CMakeLists.txt
++++ b/Meta/Lagom/CMakeLists.txt
+@@ -215,6 +215,26 @@
+ endif()
+ 
+ if (LAGOM_TOOLS_ONLY)
++    return()
++endif()
++
++# Native engine archive stage excludes serialized IPC and service frontends.
++set(ALUMINOS_ENGINE_STAGE "" CACHE STRING "Native closure stage")
++if(ALUMINOS_ENGINE_STAGE)
++    if(NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS" OR NOT ALUMINOS_ENGINE_STAGE STREQUAL "JS")
++        message(FATAL_ERROR "Only AluminOS JS stage is currently supported")
++    endif()
++    foreach(lib LibUnicode LibTextCodec LibRegex LibURL LibCrypto LibSyntax LibGC LibJS)
++        add_ladybird_subdirectory(Libraries/${lib})
++    endforeach()
++    if(ALUMINOS_WEB_PREREQUISITES)
++        foreach(lib LibCompress LibTLS LibDNS LibThreading LibWasm LibXML LibDatabase)
++            add_ladybird_subdirectory(Libraries/${lib})
++        endforeach()
++    endif()
++    if(ALUMINOS_WEB_SYNTAX_ONLY OR ALUMINOS_WEB_FULL_PROBE)
++        add_ladybird_subdirectory(Libraries/LibWeb)
++    endif()
+     return()
+ endif()
+ 
+--- a/Libraries/LibWeb/CMakeLists.txt
++++ b/Libraries/LibWeb/CMakeLists.txt
+@@ -1,3 +1,33 @@
++# Honest object-only progress target; not a replacement or partial LibWeb archive.
++if(ALUMINOS_WEB_SYNTAX_ONLY)
++    include(libweb_generators)
++    generate_html_implementation()
++    set(SOURCES
++        CSS/Number.cpp
++        CSS/Parser/Token.cpp
++        CSS/Parser/Tokenizer.cpp
++        HTML/Parser/HTMLToken.cpp
++        HTML/Parser/Entities.cpp
++        Infra/ByteSequences.cpp
++        Infra/Strings.cpp
++        HTML/Parser/NamedCharacterReferences.cpp
++    )
++    set(GENERATED_SOURCES "")
++    ladybird_lib(AluminOSWebSyntax web TYPE OBJECT EXPLICIT_SYMBOL_EXPORT)
++    target_link_libraries(AluminOSWebSyntax PRIVATE LibJS LibTextCodec LibUnicode)
++    # Generate the real complete header graph, but compile only this explicit
++    # encoding probe. No partial library is advertised as LibWeb.
++    generate_css_implementation()
++    add_library(AluminOSWebGeneratedBindings OBJECT EXCLUDE_FROM_ALL)
++    generate_js_bindings(AluminOSWebGeneratedBindings)
++    add_library(AluminOSWebBindings OBJECT Encoding/TextEncoder.cpp
++        ${CMAKE_CURRENT_BINARY_DIR}/Bindings/TextEncoderConstructor.cpp
++        ${CMAKE_CURRENT_BINARY_DIR}/Bindings/TextEncoderPrototype.cpp)
++    target_link_libraries(AluminOSWebBindings PRIVATE LibJS LibTextCodec LibUnicode)
++    add_dependencies(AluminOSWebBindings AluminOSWebSyntax ladybird_codegen_accumulator)
++    return()
++endif()
++
+ include(libweb_generators)
+ include(vulkan)
+ include(skia)
+--- a/Meta/CMake/skia.cmake
++++ b/Meta/CMake/skia.cmake
+@@ -1,6 +1,13 @@
+ include_guard()
+ 
+ include(fontconfig)
++
++if(CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    find_package(AluminOSSkia CONFIG REQUIRED)
++    swizzle_target_properties_for_swift(AluminOS::Skia)
++    add_library(skia ALIAS AluminOS::Skia)
++    return()
++endif()
+ 
+ find_package(unofficial-skia CONFIG)
+ if(unofficial-skia_FOUND)

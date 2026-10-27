@@ -1,0 +1,9 @@
+{
+  "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-libc/libc.a",
+  "sha256": "172d2c64f78f56ab3f19d16e8db5710cb78d1e976647bc3e6bb73de3f3a9961b",
+  "command": [
+    "llvm-nm",
+    "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-libc/libc.a"
+  ],
+  "ifunc_definitions": []
+}

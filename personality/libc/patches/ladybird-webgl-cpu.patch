@@ -1,0 +1,562 @@
+--- a/Libraries/LibGfx/CMakeLists.txt
++++ b/Libraries/LibGfx/CMakeLists.txt
+@@ -116,7 +116,12 @@
+ pkg_check_modules(WOFF2 REQUIRED IMPORTED_TARGET libwoff2dec)
+ find_package(JPEG REQUIRED)
+ find_package(PNG REQUIRED)
+-find_package(LIBAVIF REQUIRED)
++if(CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    pkg_check_modules(AVIF REQUIRED IMPORTED_TARGET libavif)
++    add_library(avif ALIAS PkgConfig::AVIF)
++else()
++    find_package(LIBAVIF REQUIRED)
++endif()
+ find_package(WebP REQUIRED)
+ find_package(harfbuzz REQUIRED)
+ 
+--- a/Libraries/LibGfx/ImmutableBitmap.cpp
++++ b/Libraries/LibGfx/ImmutableBitmap.cpp
+@@ -211,6 +211,7 @@
+     return adopt_ref(*new ImmutableBitmap(make<ImmutableBitmapImpl>(move(impl))));
+ }
+ 
++#ifdef SK_GANESH
+ static sk_sp<SkColorSpace> color_space_from_cicp(Media::CodingIndependentCodePoints const& cicp)
+ {
+     auto gamut = [&] {
+@@ -297,8 +298,16 @@
+     return SkColorSpace::MakeRGB(transfer_function, gamut);
+ }
+ 
++#endif
++
+ bool ImmutableBitmap::ensure_sk_image(SkiaBackendContext& context) const
+ {
++#ifndef SK_GANESH
++    // Same no-GPU semantics as below: existing raster pixels are usable;
++    // GPU-only YUV conversion is unavailable. No texture is fabricated.
++    (void)context;
++    return !!m_impl->sk_image;
++#else
+     if (m_impl->context) {
+         VERIFY(m_impl->context.ptr() == &context);
+         return true;
+@@ -345,6 +354,7 @@
+     m_impl->context = context;
+     m_impl->sk_image = move(sk_image);
+     return true;
++#endif
+ }
+ 
+ Color ImmutableBitmap::get_pixel(int x, int y) const
+--- a/Libraries/LibGfx/PaintingSurface.cpp
++++ b/Libraries/LibGfx/PaintingSurface.cpp
+@@ -100,6 +100,9 @@
+     auto sk_alpha_type = to_skia_alpha_type(color_type, alpha_type);
+     auto image_info = SkImageInfo::Make(size.width(), size.height(), sk_color_type, sk_alpha_type, SkColorSpace::MakeSRGB());
+ 
++#ifndef SK_GANESH
++    VERIFY(!context); // CPU configuration cannot accept a GPU backend.
++#endif
+     if (!context) {
+         auto bitmap = Bitmap::create(color_type, alpha_type, size).value();
+         auto surface = SkSurfaces::WrapPixels(image_info, bitmap->begin(), bitmap->pitch());
+@@ -107,11 +110,16 @@
+         return adopt_ref(*new PaintingSurface(make<Impl>(context, size, surface, bitmap)));
+     }
+ 
++
++#ifdef SK_GANESH
+     context->lock();
+     auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info);
+     VERIFY(surface);
+     context->unlock();
+     return adopt_ref(*new PaintingSurface(make<Impl>(context, size, surface, nullptr)));
++#else
++    VERIFY_NOT_REACHED();
++#endif
+ }
+ 
+ NonnullRefPtr<PaintingSurface> PaintingSurface::wrap_bitmap(Bitmap& bitmap)
+--- a/Libraries/LibWeb/CMakeLists.txt
++++ b/Libraries/LibWeb/CMakeLists.txt
+@@ -1,6 +1,20 @@
++# CPU AluminOS has no EGL/GPU service. This is feature absence, not a renderer.
++if(CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    option(ENABLE_WEBGL "Build WebGL and ANGLE support" OFF)
++    if(ENABLE_WEBGL)
++        message(FATAL_ERROR "AluminOS has no WebGL backend")
++    endif()
++else()
++    option(ENABLE_WEBGL "Build WebGL and ANGLE support" ON)
++endif()
++if(NOT ENABLE_WEBGL)
++    add_compile_definitions(LADYBIRD_NO_WEBGL=1)
++endif()
++
+ # Honest object-only progress target; not a replacement or partial LibWeb archive.
+ if(ALUMINOS_WEB_SYNTAX_ONLY)
+     include(libweb_generators)
++    include(skia)
+     generate_html_implementation()
+     set(SOURCES
+         CSS/Number.cpp
+@@ -25,6 +39,13 @@
+         ${CMAKE_CURRENT_BINARY_DIR}/Bindings/TextEncoderPrototype.cpp)
+     target_link_libraries(AluminOSWebBindings PRIVATE LibJS LibTextCodec LibUnicode)
+     add_dependencies(AluminOSWebBindings AluminOSWebSyntax ladybird_codegen_accumulator)
++    if(NOT ENABLE_WEBGL)
++        add_library(AluminOSWebCanvas OBJECT HTML/HTMLCanvasElement.cpp HTML/OffscreenCanvas.cpp
++            ${CMAKE_CURRENT_BINARY_DIR}/Bindings/HTMLCanvasElementPrototype.cpp
++            ${CMAKE_CURRENT_BINARY_DIR}/Bindings/OffscreenCanvasPrototype.cpp)
++        target_link_libraries(AluminOSWebCanvas PRIVATE LibJS LibTextCodec LibUnicode skia)
++        add_dependencies(AluminOSWebCanvas ladybird_codegen_accumulator)
++    endif()
+     return()
+ endif()
+ 
+@@ -33,6 +54,7 @@
+ include(skia)
+ include(SDL3)
+ 
++if(ENABLE_WEBGL)
+ find_package(unofficial-angle CONFIG)
+ if(unofficial-angle_FOUND)
+     set(ANGLE_TARGETS unofficial::angle::libEGL unofficial::angle::libGLESv2)
+@@ -40,6 +62,7 @@
+     find_package(PkgConfig)
+     pkg_check_modules(angle REQUIRED IMPORTED_TARGET angle)
+     set(ANGLE_TARGETS PkgConfig::angle)
++endif()
+ endif()
+ 
+ set(SOURCES
+@@ -1212,6 +1235,9 @@
+     HTML/Parser/NamedCharacterReferences.cpp
+ )
+ 
++if(NOT ENABLE_WEBGL)
++    list(FILTER SOURCES EXCLUDE REGEX "^WebGL/")
++endif()
+ ladybird_lib(LibWeb web EXPLICIT_SYMBOL_EXPORT)
+ 
+ find_package(LibXml2 REQUIRED)
+--- a/Libraries/LibWeb/HTML/HTMLCanvasElement.cpp
++++ b/Libraries/LibWeb/HTML/HTMLCanvasElement.cpp
+@@ -25,8 +25,10 @@
+ #include <LibWeb/HTML/TraversableNavigable.h>
+ #include <LibWeb/Layout/CanvasBox.h>
+ #include <LibWeb/Platform/EventLoopPlugin.h>
++#ifndef LADYBIRD_NO_WEBGL
+ #include <LibWeb/WebGL/WebGL2RenderingContext.h>
+ #include <LibWeb/WebGL/WebGLRenderingContext.h>
++#endif
+ #include <LibWeb/WebIDL/AbstractOperations.h>
+ 
+ namespace Web::HTML {
+@@ -55,12 +57,16 @@
+         [&](GC::Ref<CanvasRenderingContext2D>& context) {
+             visitor.visit(context);
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGLRenderingContext>& context) {
+             visitor.visit(context);
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGL2RenderingContext>& context) {
+             visitor.visit(context);
+         },
++#endif
+         [](Empty) {
+         });
+ }
+@@ -135,12 +141,16 @@
+         [](GC::Ref<CanvasRenderingContext2D>& context) {
+             context->reset_to_default_state();
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [](GC::Ref<WebGL::WebGLRenderingContext>& context) {
+             context->reset_to_default_state();
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [](GC::Ref<WebGL::WebGL2RenderingContext>& context) {
+             context->reset_to_default_state();
+         },
++#endif
+         [](Empty) {
+             // Do nothing.
+         });
+@@ -152,12 +162,16 @@
+         [&](GC::Ref<CanvasRenderingContext2D>& context) {
+             context->set_size(bitmap_size_for_canvas());
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGLRenderingContext>& context) {
+             context->set_size(bitmap_size_for_canvas());
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGL2RenderingContext>& context) {
+             context->set_size(bitmap_size_for_canvas());
+         },
++#endif
+         [](Empty) {
+             // Do nothing.
+         });
+@@ -216,6 +230,7 @@
+     return HasOrCreatedContext::Yes;
+ }
+ 
++#ifndef LADYBIRD_NO_WEBGL
+ template<typename ContextType>
+ JS::ThrowCompletionOr<HTMLCanvasElement::HasOrCreatedContext> HTMLCanvasElement::create_webgl_context(JS::Value options)
+ {
+@@ -229,6 +244,8 @@
+     m_context = GC::Ref<ContextType>(*maybe_context);
+     return HasOrCreatedContext::Yes;
+ }
++
++#endif
+ 
+ // https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-getcontext
+ JS::ThrowCompletionOr<HTMLCanvasElement::RenderingContext> HTMLCanvasElement::get_context(String const& type, JS::Value options)
+@@ -246,25 +263,45 @@
+         if (TRY(create_2d_context(options)) == HasOrCreatedContext::Yes)
+             return GC::make_root(*m_context.get<GC::Ref<HTML::CanvasRenderingContext2D>>());
+ 
++#ifdef LADYBIRD_NO_WEBGL
++        return RenderingContext {};
++#else
+         return Empty {};
+-    }
+-
++#endif
++    }
++
++#ifndef LADYBIRD_NO_WEBGL
+     // NOTE: The WebGL spec says "experimental-webgl" is also acceptable and must be equivalent to "webgl". Other engines accept this, so we do too.
+     if (type.is_one_of("webgl"sv, "experimental-webgl"sv)) {
+         if (TRY(create_webgl_context<WebGL::WebGLRenderingContext>(options)) == HasOrCreatedContext::Yes)
+             return GC::make_root(*m_context.get<GC::Ref<WebGL::WebGLRenderingContext>>());
+ 
++#ifdef LADYBIRD_NO_WEBGL
++        return RenderingContext {};
++#else
+         return Empty {};
++#endif
+     }
+ 
+     if (type == "webgl2"sv) {
+         if (TRY(create_webgl_context<WebGL::WebGL2RenderingContext>(options)) == HasOrCreatedContext::Yes)
+             return GC::make_root(*m_context.get<GC::Ref<WebGL::WebGL2RenderingContext>>());
+ 
++#ifdef LADYBIRD_NO_WEBGL
++        return RenderingContext {};
++#else
+         return Empty {};
+-    }
+-
++#endif
++    }
++
++#endif
++
++#ifdef LADYBIRD_NO_WEBGL
++    // Unsupported context IDs leave the context mode unchanged and bind to JS null.
++    return RenderingContext {};
++#else
+     return Empty {};
++#endif
+ }
+ 
+ Gfx::IntSize HTMLCanvasElement::bitmap_size_for_canvas(size_t minimum_width, size_t minimum_height) const
+@@ -396,12 +433,16 @@
+         [](GC::Ref<CanvasRenderingContext2D>&) {
+             // Do nothing, CRC2D writes directly to the canvas bitmap.
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [](GC::Ref<WebGL::WebGLRenderingContext>& context) {
+             context->present();
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [](GC::Ref<WebGL::WebGL2RenderingContext>& context) {
+             context->present();
+         },
++#endif
+         [](Empty) {
+             // Do nothing.
+         });
+@@ -413,12 +454,16 @@
+         [&](GC::Ref<CanvasRenderingContext2D> const& context) {
+             return context->surface();
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGLRenderingContext> const& context) -> RefPtr<Gfx::PaintingSurface> {
+             return context->surface();
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGL2RenderingContext> const& context) -> RefPtr<Gfx::PaintingSurface> {
+             return context->surface();
+         },
++#endif
+         [](Empty) -> RefPtr<Gfx::PaintingSurface> {
+             return {};
+         });
+@@ -430,12 +475,16 @@
+         [&](GC::Ref<CanvasRenderingContext2D>& context) {
+             context->allocate_painting_surface_if_needed();
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGLRenderingContext>& context) {
+             context->allocate_painting_surface_if_needed();
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGL2RenderingContext>& context) {
+             context->allocate_painting_surface_if_needed();
+         },
++#endif
+         [](Empty) {
+             // Do nothing.
+         });
+--- a/Libraries/LibWeb/HTML/HTMLCanvasElement.h
++++ b/Libraries/LibWeb/HTML/HTMLCanvasElement.h
+@@ -18,7 +18,11 @@
+     GC_DECLARE_ALLOCATOR(HTMLCanvasElement);
+ 
+ public:
++#ifdef LADYBIRD_NO_WEBGL
++    using RenderingContext = GC::Root<CanvasRenderingContext2D>;
++#else
+     using RenderingContext = Variant<GC::Root<CanvasRenderingContext2D>, GC::Root<WebGL::WebGLRenderingContext>, GC::Root<WebGL::WebGL2RenderingContext>, Empty>;
++#endif
+ 
+     virtual ~HTMLCanvasElement() override;
+ 
+@@ -60,12 +64,18 @@
+     virtual GC::Ptr<Layout::Node> create_layout_node(GC::Ref<CSS::ComputedProperties>) override;
+     virtual void adjust_computed_style(CSS::ComputedProperties&) override;
+ 
++#ifndef LADYBIRD_NO_WEBGL
+     template<typename ContextType>
+     JS::ThrowCompletionOr<HasOrCreatedContext> create_webgl_context(JS::Value options);
++#endif
+     void reset_context_to_default_state();
+     void notify_context_about_canvas_size_change();
+ 
++#ifdef LADYBIRD_NO_WEBGL
++    Variant<GC::Ref<HTML::CanvasRenderingContext2D>, Empty> m_context;
++#else
+     Variant<GC::Ref<HTML::CanvasRenderingContext2D>, GC::Ref<WebGL::WebGLRenderingContext>, GC::Ref<WebGL::WebGL2RenderingContext>, Empty> m_context;
++#endif
+ };
+ 
+ }
+--- a/Libraries/LibWeb/HTML/OffscreenCanvas.cpp
++++ b/Libraries/LibWeb/HTML/OffscreenCanvas.cpp
+@@ -14,8 +14,10 @@
+ #include <LibWeb/HTML/Window.h>
+ #include <LibWeb/HTML/WorkerGlobalScope.h>
+ #include <LibWeb/Platform/EventLoopPlugin.h>
++#ifndef LADYBIRD_NO_WEBGL
+ #include <LibWeb/WebGL/WebGL2RenderingContext.h>
+ #include <LibWeb/WebGL/WebGLRenderingContext.h>
++#endif
+ 
+ namespace Web::HTML {
+ 
+@@ -125,12 +127,16 @@
+         [](GC::Ref<OffscreenCanvasRenderingContext2D>& context) {
+             context->reset_to_default_state();
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [](GC::Ref<WebGL::WebGLRenderingContext>& context) {
+             context->reset_to_default_state();
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [](GC::Ref<WebGL::WebGL2RenderingContext>& context) {
+             context->reset_to_default_state();
+         },
++#endif
+         [](Empty) {
+             // Do nothing.
+         });
+@@ -154,12 +160,16 @@
+         [&](GC::Ref<OffscreenCanvasRenderingContext2D>& context) {
+             context->set_size(new_size);
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGLRenderingContext>& context) {
+             context->set_size(new_size);
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGL2RenderingContext>& context) {
+             context->set_size(new_size);
+         },
++#endif
+         [](Empty) {
+             // Do nothing.
+         });
+@@ -213,22 +223,42 @@
+         if (TRY(create_2d_context(options)) == HasOrCreatedContext::Yes)
+             return GC::make_root(*m_context.get<GC::Ref<HTML::OffscreenCanvasRenderingContext2D>>());
+ 
++#ifdef LADYBIRD_NO_WEBGL
++        return OffscreenRenderingContext {};
++#else
+         return Empty {};
+-    }
+-
++#endif
++    }
++
++#ifndef LADYBIRD_NO_WEBGL
+     if (contextId == Bindings::OffscreenRenderingContextId::Webgl) {
+         dbgln("(STUBBED) OffscreenCanvas::get_context(Webgl)");
+ 
++#ifdef LADYBIRD_NO_WEBGL
++        return OffscreenRenderingContext {};
++#else
+         return Empty {};
++#endif
+     }
+ 
+     if (contextId == Bindings::OffscreenRenderingContextId::Webgl2) {
+         dbgln("(STUBBED) OffscreenCanvas::get_context(Webgl2)");
+ 
++#ifdef LADYBIRD_NO_WEBGL
++        return OffscreenRenderingContext {};
++#else
+         return Empty {};
+-    }
+-
++#endif
++    }
++
++#endif
++
++#ifdef LADYBIRD_NO_WEBGL
++    // Unsupported context IDs leave the context mode unchanged and bind to JS null.
++    return OffscreenRenderingContext {};
++#else
+     return Empty {};
++#endif
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/canvas.html#dom-offscreencanvas-transfertoimagebitmap
+@@ -359,12 +389,16 @@
+         [&](GC::Ref<OffscreenCanvasRenderingContext2D>& context) {
+             visitor.visit(context);
+         },
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGLRenderingContext>& context) {
+             visitor.visit(context);
+         },
++#endif
++#ifndef LADYBIRD_NO_WEBGL
+         [&](GC::Ref<WebGL::WebGL2RenderingContext>& context) {
+             visitor.visit(context);
+         },
++#endif
+         [](Empty) {
+         });
+ }
+--- a/Libraries/LibWeb/HTML/OffscreenCanvas.h
++++ b/Libraries/LibWeb/HTML/OffscreenCanvas.h
+@@ -17,7 +17,11 @@
+ 
+ // https://html.spec.whatwg.org/multipage/canvas.html#offscreenrenderingcontext
+ // NOTE: This is the Variant created by the IDL wrapper generator, and needs to be updated accordingly.
++#ifdef LADYBIRD_NO_WEBGL
++using OffscreenRenderingContext = GC::Root<OffscreenCanvasRenderingContext2D>;
++#else
+ using OffscreenRenderingContext = Variant<GC::Root<OffscreenCanvasRenderingContext2D>, GC::Root<WebGL::WebGLRenderingContext>, GC::Root<WebGL::WebGL2RenderingContext>, Empty>;
++#endif
+ 
+ // https://html.spec.whatwg.org/multipage/canvas.html#imageencodeoptions
+ struct ImageEncodeOptions {
+@@ -82,7 +86,11 @@
+     void reset_context_to_default_state();
+     WebIDL::ExceptionOr<void> set_new_bitmap_size(Gfx::IntSize new_size);
+ 
++#ifdef LADYBIRD_NO_WEBGL
++    Variant<GC::Ref<HTML::OffscreenCanvasRenderingContext2D>, Empty> m_context;
++#else
+     Variant<GC::Ref<HTML::OffscreenCanvasRenderingContext2D>, GC::Ref<WebGL::WebGLRenderingContext>, GC::Ref<WebGL::WebGL2RenderingContext>, Empty> m_context;
++#endif
+ 
+     RefPtr<Gfx::Bitmap> m_bitmap;
+ };
+--- a/Meta/CMake/code_generators.cmake
++++ b/Meta/CMake/code_generators.cmake
+@@ -58,6 +58,9 @@
+ endfunction()
+ 
+ function(compile_ipc source output)
++    if(CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++        message(FATAL_ERROR "Native typed owned-call binding required for ${source}; serialized IPCCompiler is not an AluminOS service transport")
++    endif()
+     if (NOT IS_ABSOLUTE ${source})
+         set(source ${CMAKE_CURRENT_SOURCE_DIR}/${source})
+     endif()
+--- a/Meta/CMake/libweb_generators.cmake
++++ b/Meta/CMake/libweb_generators.cmake
+@@ -211,9 +211,27 @@
+ 
+ function (generate_js_bindings target)
+     set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
++    if(NOT ENABLE_WEBGL)
++        # Preserve the IDL directory structure and imports for the genuine generators.
++        # configure_file tracks upstream input changes; only context result types vary.
++        set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_BINARY_DIR}/cpu-idl/LibWeb")
++        file(GLOB_RECURSE input_idls RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/*.idl")
++        foreach(idl IN LISTS input_idls)
++            configure_file("${CMAKE_CURRENT_SOURCE_DIR}/${idl}" "${LIBWEB_INPUT_FOLDER}/${idl}" COPYONLY)
++        endforeach()
++        file(READ "${LIBWEB_INPUT_FOLDER}/HTML/HTMLCanvasElement.idl" canvas_idl)
++        string(REGEX REPLACE "#import <WebGL/[^\n]+\n" "" canvas_idl "${canvas_idl}")
++        string(REPLACE "(CanvasRenderingContext2D or WebGLRenderingContext or WebGL2RenderingContext)" "CanvasRenderingContext2D" canvas_idl "${canvas_idl}")
++        file(WRITE "${LIBWEB_INPUT_FOLDER}/HTML/HTMLCanvasElement.idl" "${canvas_idl}")
++        file(WRITE "${LIBWEB_INPUT_FOLDER}/HTML/Canvas/OffscreenCanvasBase.idl"
++            "#import <DOM/EventTarget.idl>\n\ntypedef OffscreenCanvasRenderingContext2D OffscreenRenderingContext;\n")
++    endif()
+     set(generated_idl_targets ${LIBWEB_ALL_GENERATED_IDL})
+     list(TRANSFORM generated_idl_targets PREPEND "generate_")
+     function(libweb_js_bindings class)
++        if(NOT ENABLE_WEBGL AND class MATCHES "^WebGL/")
++            return()
++        endif()
+         cmake_parse_arguments(PARSE_ARGV 1 LIBWEB_BINDINGS "NAMESPACE;ITERABLE;ASYNC_ITERABLE;GLOBAL" "" "")
+         get_filename_component(basename "${class}" NAME)
+ 
+@@ -268,7 +286,7 @@
+ 
+         add_custom_command(
+             OUTPUT ${BINDINGS_SOURCES}
+-            COMMAND "$<TARGET_FILE:Lagom::BindingsGenerator>" -o "Bindings" --depfile "Bindings/${basename}.d"
++            COMMAND "$<TARGET_FILE:Lagom::BindingsGenerator>" -i "${CMAKE_CURRENT_BINARY_DIR}/cpu-idl" -o "Bindings" --depfile "Bindings/${basename}.d"
+                     ${depfile_prefix_arg} "${LIBWEB_INPUT_FOLDER}/${class}.idl" "${LIBWEB_INPUT_FOLDER}" "${CMAKE_CURRENT_BINARY_DIR}"
+             VERBATIM
+             COMMENT "Generating Bindings for ${class}"
+--- a/Meta/Lagom/CMakeLists.txt
++++ b/Meta/Lagom/CMakeLists.txt
+@@ -231,6 +231,13 @@
+         foreach(lib LibCompress LibTLS LibDNS LibThreading LibWasm LibXML LibDatabase)
+             add_ladybird_subdirectory(Libraries/${lib})
+         endforeach()
++    endif()
++    if(ALUMINOS_GFX OR ALUMINOS_MEDIA)
++        add_ladybird_subdirectory(Libraries/LibGfx)
++    endif()
++    if(ALUMINOS_MEDIA)
++        add_ladybird_subdirectory(Libraries/LibHTTP)
++        add_ladybird_subdirectory(Libraries/LibMedia)
+     endif()
+     if(ALUMINOS_WEB_SYNTAX_ONLY OR ALUMINOS_WEB_FULL_PROBE)
+         add_ladybird_subdirectory(Libraries/LibWeb)

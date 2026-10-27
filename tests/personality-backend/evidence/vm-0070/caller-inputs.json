@@ -1,0 +1,30 @@
+[
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/internal/generic/allocator.cpp",
+    "sha256": "36fd5979138fdba36c0860523ef1004f92535746f951d8bcb9b115a1d8a92416"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc/internal-config.h",
+    "sha256": "c64ad177be445df68c55de42e51b881a2807d06c6a15e0f1db6d522fbca997eb"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibGC/BlockAllocator.cpp",
+    "sha256": "f7713d76e332155f4265b20af069cc47cbc48fc34cca72876610e8be8b673749"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibGC/WeakBlock.cpp",
+    "sha256": "099f549514a7757459245fac882162d5cf8d36d2d776feac5db2587f32fa5497"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibCore/MappedFile.cpp",
+    "sha256": "063ee1848e7fbb80ff2631c4d13c2a1520a388e9f0b3c3debe0f4cf991c31e26"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibCore/System.cpp",
+    "sha256": "b17d37f1dfdcb5d149d1966f693630e15815f1a6c838e4734766c69efcdfba05"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/fontconfig/src/fccache.c",
+    "sha256": "03c0ca680c44d47c15325670432bf27f2d1566fcf5769629174dac9c5a659061"
+  }
+]

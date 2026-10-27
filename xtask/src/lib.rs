@@ -1,7 +1,12 @@
+pub mod browser;
+pub mod network;
+pub mod launch;
 pub mod display;
 pub mod memory_probe;
 pub use memory_probe::{classify_memory_probe, ImageCase, MemoryCase};
 pub mod qmp;
+pub mod input;
+pub mod text;
 #[derive(Debug, Default)]
 pub struct Lifecycle {
     pub shutdowns: Vec<String>,
@@ -370,7 +375,7 @@ mod tests {
     }
 }
 
-/// Only the display image changes graphics devices; all existing board options survive.
+/// The desktop image has graphics and modern PCI input devices on both boards.
 pub fn qemu_args_for_case(
     arch: Arch,
     fat: &Path,
@@ -379,12 +384,20 @@ pub fn qemu_args_for_case(
     case: ImageCase,
 ) -> Vec<String> {
     let mut args = qemu_args(arch, fat, code, vars);
-    if case == ImageCase::Display {
+    if case.uses_display() {
         let graphics = match arch {
             Arch::Aarch64 => ["-device", "ramfb"],
             Arch::X86_64 => ["-vga", "std"],
         };
         args.extend(graphics.map(str::to_owned));
+        args.extend(["-device", "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
+            "-device", "virtio-tablet-pci,disable-legacy=on,disable-modern=off"].map(str::to_owned));
+    }
+    if case.uses_network() {
+        assert_eq!(arch, Arch::X86_64, "network image requires x86_64");
+        let cpu = args.iter().position(|a| a == "-cpu").unwrap();
+        args[cpu + 1] = network::CPU.into();
+        args.extend(["-netdev", "user,id=net0", "-device", network::DEVICE].map(str::to_owned));
     }
     args
 }

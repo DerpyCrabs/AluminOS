@@ -1,0 +1,11 @@
+{
+  "ac_cv_func_gettimeofday": "gettimeofday",
+  "ac_cv_func_nl_langinfo": "nl_langinfo",
+  "ac_cv_func_mmap_ok": "mmap",
+  "ac_cv_func_tzset": "tzset",
+  "ac_cv_var_tzname": "tzname",
+  "ac_cv_var_timezone": "timezone",
+  "ac_cv_func_pthread_mutex_lock": "pthread_mutex_lock",
+  "ac_cv_search_pthread_mutex_destroy": "pthread_mutex_destroy",
+  "ac_cv_search_wcscpy": "wcscpy"
+}

@@ -13,3 +13,19 @@ aluminos-scene = { path = "../../ui/scene" }
 aluminos-platform = { path = "../../kernel/platform" }
 
 aluminos-pci = { path = "../../drivers/pci" }
+
+aluminos-virtio = { path = "../../drivers/virtio" }
+aluminos-input = { path = "../../drivers/input" }
+aluminos-desktop = { path = "../../ui/desktop" }
+
+[[test]]
+name = "input_adapter"
+path = "../input-device/queue_adapter.rs"
+
+[[test]]
+name = "input_admission"
+path = "../input-device/admission.rs"
+
+[[test]]
+name = "input_desktop"
+path = "../input-device/desktop_guest.rs"

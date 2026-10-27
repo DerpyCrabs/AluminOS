@@ -1,0 +1,18 @@
+--- a/kernel/src/acpi_host.rs
++++ b/kernel/src/acpi_host.rs
+@@ -580,6 +580,15 @@
+                     poisoned: false,
+                 }),
+             })
++        }
++        /// Present a caller-owned frame under exclusive Host state admission.
++        /// No rendering, allocation, callback, or display writer escapes this call.
++        #[cfg(target_arch = "x86_64")]
++        pub fn present_frame(
++            &self,
++            frame: &aluminos_scene::Frame,
++        ) -> core::result::Result<(), crate::arch::memory::Error> {
++            self.with(|s| s.active.present_display(frame))
+         }
+         /// Snapshot under Host admission; no allocation and no borrowed state escapes.
+         pub fn allocation_failure(&self) -> Option<AllocationFailure> {

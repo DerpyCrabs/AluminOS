@@ -1,0 +1,464 @@
+[
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/fonts/NotoEmoji.ttf",
+    "destination": "/res/fonts/NotoEmoji.ttf",
+    "bytes": 1997612,
+    "sha256": "2a9f7623ab96cd6e82f90257ccd1bd4fe66ea982a0acf70d0d7aa1166e2c0885"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/fonts/SerenitySans-Regular.ttf",
+    "destination": "/res/fonts/SerenitySans-Regular.ttf",
+    "bytes": 11904,
+    "sha256": "dd01b8dfb247ea6656d981eb9ecc7a277f7a821075cb9cf031e322789cf00352"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/128x128/app-browser-dark.png",
+    "destination": "/res/icons/128x128/app-browser-dark.png",
+    "bytes": 12298,
+    "sha256": "01efa8e011ab1ba95ce24404dc2fa4185da5e0ce72d30dc5d48519dc172f3465"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/128x128/app-browser.png",
+    "destination": "/res/icons/128x128/app-browser.png",
+    "bytes": 17516,
+    "sha256": "684b674a17946e96aa5ae7e47abe31cf62c6559fb97b93d1c55b68018b17cbba"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/app-system-monitor.png",
+    "destination": "/res/icons/16x16/app-system-monitor.png",
+    "bytes": 222,
+    "sha256": "22d86b7ad3e9969ebe63050eb6b61a2024c22331875da1a0e85e35de95e5f331"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/audio-volume-high.png",
+    "destination": "/res/icons/16x16/audio-volume-high.png",
+    "bytes": 5544,
+    "sha256": "ec7dd773d27d56459b2980e15bd82bdabd971a799e6efbd821e3713d20060e99"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/audio-volume-muted.png",
+    "destination": "/res/icons/16x16/audio-volume-muted.png",
+    "bytes": 5780,
+    "sha256": "c6045401346af74cf660d99bef4c72cd51d18b5c48f3dc4605257a896f6c0f9f"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/box.png",
+    "destination": "/res/icons/16x16/box.png",
+    "bytes": 1489,
+    "sha256": "c34cde1af479464c8a26c2e644bc70e4b95d051fba5b6dfc96e1d2c5bbbe2320"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/close-tab.png",
+    "destination": "/res/icons/16x16/close-tab.png",
+    "bytes": 2996,
+    "sha256": "4b59b937d96a99f7a487b8910224a9c159da8f8d0beffa27b00b9b8e4163cc46"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/download.png",
+    "destination": "/res/icons/16x16/download.png",
+    "bytes": 778,
+    "sha256": "21e4cd70580f0647e750ec2c68209f0df8b0cabbcb013e4acacff84d3ba8d296"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/edit-copy.png",
+    "destination": "/res/icons/16x16/edit-copy.png",
+    "bytes": 322,
+    "sha256": "b5205b160a06e9362cfcde297751cb951f59036e50288aafcc3c155b3e892061"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/error.png",
+    "destination": "/res/icons/16x16/error.png",
+    "bytes": 278,
+    "sha256": "1cb4377412e056db187c611ed7419759daa6ba860c855b3a6c65f9c8842e1667"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/filetype-css.png",
+    "destination": "/res/icons/16x16/filetype-css.png",
+    "bytes": 4493,
+    "sha256": "336967f3962f649a7270391f25a0d50576795674b5069944ff4b1a6328b3592c"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/filetype-folder-open.png",
+    "destination": "/res/icons/16x16/filetype-folder-open.png",
+    "bytes": 371,
+    "sha256": "3e1f63af05c7c3203a5dfe3545c8608c1821e99802dc9aff4c9818a81e77b095"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/filetype-html.png",
+    "destination": "/res/icons/16x16/filetype-html.png",
+    "bytes": 379,
+    "sha256": "a681bf7a312f962cfabf861d0c4810e5090a7d2c4122ba7078b0f280a48f05cc"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/filetype-image.png",
+    "destination": "/res/icons/16x16/filetype-image.png",
+    "bytes": 180,
+    "sha256": "808c97e57a2361dac907da9c26877e9912cc4f14dbf87cab7563475d8b176893"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/filetype-sound.png",
+    "destination": "/res/icons/16x16/filetype-sound.png",
+    "bytes": 257,
+    "sha256": "a7a426f503922e64d9bdab95ebf226a8b9cdabd1beaa605c858b3c06e0a7dfbb"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/filetype-video.png",
+    "destination": "/res/icons/16x16/filetype-video.png",
+    "bytes": 165,
+    "sha256": "30b27676eae4c43f69512e20fa428a679948d2a21a4b88af3a1b971dc75a6048"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/find.png",
+    "destination": "/res/icons/16x16/find.png",
+    "bytes": 290,
+    "sha256": "f4f40c9b2a69be40452d5e309c1209c6bf570646d2a38860bc94ab4194f5cc7e"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/go-forward.png",
+    "destination": "/res/icons/16x16/go-forward.png",
+    "bytes": 166,
+    "sha256": "1efd34c9b5c4696de27d10785568cb8f37e425d083d5b84369225abd54ebfb0b"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/history.png",
+    "destination": "/res/icons/16x16/history.png",
+    "bytes": 3326,
+    "sha256": "86dadcca79c889c4cf7ca6bafd185ed4a47adf33d7c1f163b83f9456e014362a"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/layers.png",
+    "destination": "/res/icons/16x16/layers.png",
+    "bytes": 3044,
+    "sha256": "887783b4f44bdc7b07be6738d3096a911f4c315038b0265ae6f8db3f29b8ea91"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/layout.png",
+    "destination": "/res/icons/16x16/layout.png",
+    "bytes": 158,
+    "sha256": "a10572a94630fe4d73bb640a20fddedbc44a264b649cca200d6d463a6384f18c"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/network.png",
+    "destination": "/res/icons/16x16/network.png",
+    "bytes": 454,
+    "sha256": "5c53ba95cddbb13a5305e25ffed1ef724fb57698f2553f43c2d943a5388947a8"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/new-tab.png",
+    "destination": "/res/icons/16x16/new-tab.png",
+    "bytes": 2906,
+    "sha256": "45de014a220ee1408a7b632b2182cb35330359524b1311c43b663afd164f147a"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/open-parent-directory.png",
+    "destination": "/res/icons/16x16/open-parent-directory.png",
+    "bytes": 485,
+    "sha256": "c554da94c906f8c6e2d857c74298b03bcb713459767d695538fae43c6c9fc34c"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/paste.png",
+    "destination": "/res/icons/16x16/paste.png",
+    "bytes": 1921,
+    "sha256": "e89eea6f570a040272969bce361e5caa8299baee9da8c3fc16ef8d941f1b2eb9"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/pause.png",
+    "destination": "/res/icons/16x16/pause.png",
+    "bytes": 4955,
+    "sha256": "b5d2da5ba68f557e885bdbb5141da015048ce003c3fd11d7c8865dfb9956c490"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/play.png",
+    "destination": "/res/icons/16x16/play.png",
+    "bytes": 153,
+    "sha256": "82250a842c0b0d31ce887c84b2afdd67ba66ca3b5694af44d63e8b3b15a886bb"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/select-all.png",
+    "destination": "/res/icons/16x16/select-all.png",
+    "bytes": 1311,
+    "sha256": "b33ce10f227e3e756d9e7794c75947ae29197e54da24011cd9a64e06b0ce3274"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/settings.png",
+    "destination": "/res/icons/16x16/settings.png",
+    "bytes": 259,
+    "sha256": "d90f29dfcad172e361e4161370a61b3d7abbff00101f44bc81cc479790bc3545"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/spoof.png",
+    "destination": "/res/icons/16x16/spoof.png",
+    "bytes": 3065,
+    "sha256": "39d4199cdefd48d2f234d8b86e9416c1553f37a85deb3362258fad649926955b"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/trash-can.png",
+    "destination": "/res/icons/16x16/trash-can.png",
+    "bytes": 3186,
+    "sha256": "c6532c056e57dbff10e292adb2355bac61dff08dce8aa7e64acf1c6ab18996d6"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/zoom-in.png",
+    "destination": "/res/icons/16x16/zoom-in.png",
+    "bytes": 344,
+    "sha256": "2fde0e4b476a54129963962fbba7bc7e3b7409dbd3c4d5304ac5acc7d7960c5b"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/zoom-out.png",
+    "destination": "/res/icons/16x16/zoom-out.png",
+    "bytes": 333,
+    "sha256": "cbee033c71f4a0015658c896f39c0a25edb1e0a00a5f364a7081489a3be27861"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/16x16/zoom-reset.png",
+    "destination": "/res/icons/16x16/zoom-reset.png",
+    "bytes": 2980,
+    "sha256": "35ac1e9704b9fe3fb02346ae3d81a695eee4a698969fd1abb28c82d438d78e6e"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/32x32/app-system-monitor.png",
+    "destination": "/res/icons/32x32/app-system-monitor.png",
+    "bytes": 475,
+    "sha256": "34a474a1809814294cdc0797d2f6d62ee9f928465f06c0fff23e4289d00b7706"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/32x32/filetype-folder.png",
+    "destination": "/res/icons/32x32/filetype-folder.png",
+    "bytes": 781,
+    "sha256": "48d5224b2299bb5811f5564144720a893fe5aff15197647434f8ecb0faeb526b"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/32x32/filetype-unknown.png",
+    "destination": "/res/icons/32x32/filetype-unknown.png",
+    "bytes": 231,
+    "sha256": "69e8308a8ec7cdc90e29bfc61abbca68550cec90e33b2ff1221b66caec63739c"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/48x48/app-browser.png",
+    "destination": "/res/icons/48x48/app-browser.png",
+    "bytes": 7871,
+    "sha256": "fe31d9cd7c0a8065db4200840d52d663620ef04d1a974dd476cc151be6721a2f"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/browser/cookie.png",
+    "destination": "/res/icons/browser/cookie.png",
+    "bytes": 2904,
+    "sha256": "a8f8579eeb1cc253d4c7cdeccb1c372d9a2e55cab773d820be0c1f66bb1ca952"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/browser/dom-tree.png",
+    "destination": "/res/icons/browser/dom-tree.png",
+    "bytes": 2911,
+    "sha256": "c88e9fb8acca5939a7d902d0d60941d728466fe9324d8c95522ebd4efab4e570"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/icons/browser/local-storage.png",
+    "destination": "/res/icons/browser/local-storage.png",
+    "bytes": 3094,
+    "sha256": "bab3d41438fa7f25ed00d0672ec3e8fd7c8ab705f7d0ef7005718b49f51614d6"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/about.html",
+    "destination": "/res/ladybird/about-pages/about.html",
+    "bytes": 590,
+    "sha256": "d02bbacf10b5165e090f0156b14ee17b2480903c4af44cbd229ebd7bdfeec2cb"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/newtab.html",
+    "destination": "/res/ladybird/about-pages/newtab.html",
+    "bytes": 236,
+    "sha256": "15247dc80be8d678503ed467beea128bd8efa39977a9e8cab6d2d48aae90091d"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/processes.html",
+    "destination": "/res/ladybird/about-pages/processes.html",
+    "bytes": 5981,
+    "sha256": "25ced16218fee6a492a8792f2c3399a65de7360c422b281e5a78c07d9de0f295"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/settings/default-zoom-level.js",
+    "destination": "/res/ladybird/about-pages/settings/default-zoom-level.js",
+    "bytes": 1722,
+    "sha256": "784862ab5e308f09c56ba6d48e2207099fedada8303326a6893dc7fe3ae9c3fa"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/settings/languages.js",
+    "destination": "/res/ladybird/about-pages/settings/languages.js",
+    "bytes": 8911,
+    "sha256": "9fd0aa74bfe4a54185b1b3dd3ea2c72c021d66d8df8632472d617176826fbea2"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/settings/network.js",
+    "destination": "/res/ladybird/about-pages/settings/network.js",
+    "bytes": 2916,
+    "sha256": "ec4565793f57a103deca0f13b800ac7c495f83497c1bdce4193dd2434db62072"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/settings/new-tab-page.js",
+    "destination": "/res/ladybird/about-pages/settings/new-tab-page.js",
+    "bytes": 814,
+    "sha256": "fccfcdead23d9381d82f268cce54ec77ddaa306a8d3a166ca27b4aaec7b584f0"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/settings/permissions.js",
+    "destination": "/res/ladybird/about-pages/settings/permissions.js",
+    "bytes": 4389,
+    "sha256": "294956456613b1682311fa55778795740b84648f1c0b6cf8504738dd04620457"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/settings/privacy.js",
+    "destination": "/res/ladybird/about-pages/settings/privacy.js",
+    "bytes": 3999,
+    "sha256": "c4aa6c5ac7f9a7e619c6b57a7a666962062fad2757b9ab8c269f9dff3c12e9a3"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/settings/search.js",
+    "destination": "/res/ladybird/about-pages/settings/search.js",
+    "bytes": 6373,
+    "sha256": "48995d4bb770592eecb9e97b8aab4eb0bfdb7ea8b4c1182094e859a49a9a860e"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/about-pages/settings.html",
+    "destination": "/res/ladybird/about-pages/settings.html",
+    "bytes": 21774,
+    "sha256": "6c228e91693500350e9dffd08ce0319b87ba733c424e8ae1a330592b2bd960f5"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/default-config/BrowserContentFilters.txt",
+    "destination": "/res/ladybird/default-config/BrowserContentFilters.txt",
+    "bytes": 13271,
+    "sha256": "cad7305e9ba743d9db32f7d467c0ccf1d2af9ec550c22d575a72c5e53aeb3bdb"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/ladybird.css",
+    "destination": "/res/ladybird/ladybird.css",
+    "bytes": 3586,
+    "sha256": "196e99b2fe389007460b0f65e4cee4e2a3b3c097a4a274ece16fe83ea0ca331d"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/templates/directory.html",
+    "destination": "/res/ladybird/templates/directory.html",
+    "bytes": 1590,
+    "sha256": "f83ee0f76f7ad8c5b53629349a53cfff537a8444dc3904dda6f0a1374ac41db0"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/templates/error.html",
+    "destination": "/res/ladybird/templates/error.html",
+    "bytes": 1750,
+    "sha256": "f087dfa1320f945744193319270f9b290d2cc29e33511c3e4a3c7cb71c9318e0"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/templates/version.html",
+    "destination": "/res/ladybird/templates/version.html",
+    "bytes": 1553,
+    "sha256": "c087c3050c430156cbe51a3f9c6f0e47dba7b6da9d772c7aa678aa86f061b271"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/ladybird/utils.js",
+    "destination": "/res/ladybird/utils.js",
+    "bytes": 996,
+    "sha256": "b3cafbc58a41981690329ae8c2ccd3a5197ecf1bf25ef071960f25704e904803"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/themes/Dark.ini",
+    "destination": "/res/themes/Dark.ini",
+    "bytes": 1618,
+    "sha256": "d9faa271e4998744145843779c7780128616ca824c7b5665b52d204b8734094e"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Base/res/themes/Default.ini",
+    "destination": "/res/themes/Default.ini",
+    "bytes": 2428,
+    "sha256": "f5ceca09ef00583d98130e10641b713d850a7916efa70dcc61d49be7ac6c13c0"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+    "destination": "/res/fonts/LiberationMono-Bold.ttf",
+    "bytes": 308068,
+    "sha256": "626655e94dd82f3f42549daf995c921b0915fa8ab1f4b839559e8892ea41d240"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationMono-BoldItalic.ttf",
+    "destination": "/res/fonts/LiberationMono-BoldItalic.ttf",
+    "bytes": 284184,
+    "sha256": "15eb161953e3ecc7fc05a3fec8a59e0f4e0a54a4e375736adf8e98d65981f813"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf",
+    "destination": "/res/fonts/LiberationMono-Italic.ttf",
+    "bytes": 281608,
+    "sha256": "a71b2c25c89da05cf0e7c4dbba8d473fdead0b181ae56165217747d2c1f39215"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "destination": "/res/fonts/LiberationMono-Regular.ttf",
+    "bytes": 319624,
+    "sha256": "395fa5ab8d40c8eba390ced528744ea75a7f69aabf3e68b6f925ca0e39a27370"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "destination": "/res/fonts/LiberationSans-Bold.ttf",
+    "bytes": 414568,
+    "sha256": "3973aa5054fb467dd5627245d3dc82e37bf16fe075756156a570455871351582"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+    "destination": "/res/fonts/LiberationSans-BoldItalic.ttf",
+    "bytes": 409108,
+    "sha256": "c80fa7f2ffa0e01d4d8dcd6a6d1e43eda665222d1b4db597dde1174c456006cf"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+    "destination": "/res/fonts/LiberationSans-Italic.ttf",
+    "bytes": 415920,
+    "sha256": "830c5fa600505fb4c1a271b4271c53c44bae43f492b2a240d0e98a3a7a380121"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "destination": "/res/fonts/LiberationSans-Regular.ttf",
+    "bytes": 410820,
+    "sha256": "4659bc0c58c5028dd488ec928d41d9265db43d9b669fc14ca8b0832daca7b144"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+    "destination": "/res/fonts/LiberationSerif-Bold.ttf",
+    "bytes": 370196,
+    "sha256": "9e66c25e20868756bf12eb24a520a4552727c9cd108f577f7ae33e3c0110e39c"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+    "destination": "/res/fonts/LiberationSerif-BoldItalic.ttf",
+    "bytes": 376892,
+    "sha256": "379010e87421a883f7bbfa7936d23dfe0257a54ce850819b74556e9f2c615a8a"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+    "destination": "/res/fonts/LiberationSerif-Italic.ttf",
+    "bytes": 375760,
+    "sha256": "eaeaf7f2b12544ecde64290c1fa7ec403ff70fd58b313637b265400b20249242"
+  },
+  {
+    "source": "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+    "destination": "/res/fonts/LiberationSerif-Regular.ttf",
+    "bytes": 393692,
+    "sha256": "705903ae1382f0150f115d6f10a30f5b2f3d6ade649c474afe6366c39174fb65"
+  },
+  {
+    "source": "/usr/share/doc/fonts-liberation/copyright",
+    "destination": "/licenses/fonts-liberation.copyright",
+    "bytes": 5756,
+    "sha256": "f32df582a2aab128c07b2f7e36e7b928dc5f6bd82657b905c04f91459f9e5cf9"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/LICENSE",
+    "destination": "/licenses/ladybird.LICENSE",
+    "bytes": 1339,
+    "sha256": "e8cc3673d744862bbcd707c0667ca4243221bb504a6f379bb5e16445d42424b2"
+  },
+  {
+    "source": "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/browser-entry/fonts.conf",
+    "destination": "/res/fonts.conf",
+    "bytes": 589,
+    "sha256": "9424d5e12ac8142eee4878044d8a36765156520112a0d2f0bac3fcabfe14f1c6"
+  }
+]

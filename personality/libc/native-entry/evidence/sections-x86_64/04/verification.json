@@ -1,0 +1,8 @@
+{
+  "archive_preservation": true,
+  "export_preservation": true,
+  "original_and_replacement_hashes_match": true,
+  "undefined_are_only_personality_imports": true,
+  "undefined_count": 24,
+  "target_code_executed": false
+}

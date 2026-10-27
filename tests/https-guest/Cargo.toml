@@ -1,0 +1,7 @@
+[package]
+name = "aluminos-https-guest-tests"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[features]
+test-network = []

@@ -1,0 +1,18 @@
+spark-acb5
+rustc 1.101.0-nightly (76456a688 2026-10-25)
+binary: rustc
+commit-hash: 76456a688bc0ed897fa23a677d4ddb5b3fdb575a
+commit-date: 2026-10-25
+host: aarch64-unknown-linux-gnu
+release: 1.101.0-nightly
+LLVM version: 23.1.4
+3ab9ee24fee5bf43f142641cb526f73c78aa1cce408b117509a972d42ffb64a1  virtio/Cargo.toml
+54f872ba2a74c7c97fac39479398f532df5dd1f29d4f3a0b7c4f43987382061d  virtio/src/input.rs
+6e9ec1dba4db6586c60e7b4261475553ab2f7618602269eb8a885abc66e0e664  virtio/src/lib.rs
+6694d3665b86062b2ab9bd4f2dcc04ab053aff4c24253a05190f0f7fd74bb411  virtio/src/pci.rs
+afe5ab4ff456cb395bf1dc0bbed33e7ae3e3e5d26d17fae26b2fd7387cc91bc6  virtio/src/queue.rs
+a402b74909f526a0054ec3cdc1224e40050e2d2ab651bdd3f91ec6264951b232  virtio/tests/device.rs
+1b60297a0a6412607cd98009b3d9fcc311542dc1cebe9ef33b35d0704993a72a  virtio/tests/queue.rs
+856f653315449061fbd089d3115c008cd9fc11ff7d2633249e8da312a609bf81  virtio/tests/support/mod.rs
+95740443dbb9470fde070f035d27638269b2228c37a76bb21e30c40a5ffbdead  input/Cargo.toml
+e8bf11cee377e0d83759aea1a65cfd64655f50509c1fd7030862854636e2b5e5  input/src/lib.rs

@@ -1,0 +1,27 @@
+{
+  "base": "/tmp/aluminos-browser-refresh-01/inputs",
+  "interaction": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction",
+  "changed_webview_members": [
+    "Engine.cpp.o",
+    "NativeView.cpp.o"
+  ],
+  "source": {
+    "source/Libraries/AluminOSBrowser/NativeView.h": "c6affe9560248cbbeffc49eecf35caa6f9acad580cf806b389acb99c5d017836",
+    "source/Libraries/AluminOSBrowser/NativeView.cpp": "71d8f69f805181ddcc6fdb6ba5ea5e199d87a3f3984b2ad9cb6fbf1a4c41d5d0",
+    "source/Libraries/AluminOSBrowser/include/aluminos/interaction-v1.h": "36e0f8b4e91be6bded5aa35e05ae083e30a10dd654d8164de34f5b242232c83c"
+  },
+  "replacements": {
+    "liblagom-webview.a": {
+      "source": "/tmp/aluminos-browser-interaction-render-01/liblagom-webview.a",
+      "sha256": "b8aadb1d58dc0cb60fe23cd203c8c1ac635e0220dee1c2fb040b8a059b95461a"
+    },
+    "liblagom-web.a": {
+      "source": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/liblagom-web.a",
+      "sha256": "35293f5fc4242ed2e38b81c0a08eb06253fa42ca05901c86f7bd41b9d81c6dcb"
+    },
+    "libaluminos-browser-entry.a": {
+      "source": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/libaluminos-browser-interaction-entry.a",
+      "sha256": "6b5c923d1c104bc5751403a3a15d593dab954bdfadd845e0622647f3c3b9c02b"
+    }
+  }
+}

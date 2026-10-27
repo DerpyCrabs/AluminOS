@@ -1,0 +1,108 @@
+ffffffff80004b80 <<aluminos_kernel::arch::memory::Active>::change_owned::{closure#1}>:
+ffffffff80004b80: 55                   	pushq	%rbp
+ffffffff80004b81: 41 57                	pushq	%r15
+ffffffff80004b83: 41 56                	pushq	%r14
+ffffffff80004b85: 41 55                	pushq	%r13
+ffffffff80004b87: 41 54                	pushq	%r12
+ffffffff80004b89: 53                   	pushq	%rbx
+ffffffff80004b8a: 48 83 ec 20          	subq	$0x20, %rsp
+ffffffff80004b8e: 49 be ff ff ff ff ff ff 0f 00	movabsq	$0xfffffffffffff, %r14 # imm = 0xFFFFFFFFFFFFF
+ffffffff80004b98: 48 8b 07             	movq	(%rdi), %rax
+ffffffff80004b9b: 48 8b 4f 10          	movq	0x10(%rdi), %rcx
+ffffffff80004b9f: 4c 8b 01             	movq	(%rcx), %r8
+ffffffff80004ba2: 48 8d 0c 92          	leaq	(%rdx,%rdx,4), %rcx
+ffffffff80004ba6: 4c 8d 1c ce          	leaq	(%rsi,%rcx,8), %r11
+ffffffff80004baa: 4c 8b 08             	movq	(%rax), %r9
+ffffffff80004bad: 4c 8b 60 08          	movq	0x8(%rax), %r12
+ffffffff80004bb1: 4c 8b 50 10          	movq	0x10(%rax), %r10
+ffffffff80004bb5: 45 31 ff             	xorl	%r15d, %r15d
+ffffffff80004bb8: 4c 89 cb             	movq	%r9, %rbx
+ffffffff80004bbb: 48 c1 e3 34          	shlq	$0x34, %rbx
+ffffffff80004bbf: 48 c7 04 24 00 00 00 00      	movq	$0x0, (%rsp)
+ffffffff80004bc7: 49 89 f5             	movq	%rsi, %r13
+ffffffff80004bca: 4d 39 dd             	cmpq	%r11, %r13
+ffffffff80004bcd: 0f 84 05 01 00 00    	je	0xffffffff80004cd8 <<aluminos_kernel::arch::memory::Active>::change_owned::{closure#1}+0x158>
+... store and invalidation tail ...
+ffffffff80004d36: 49 8d 14 d4          	leaq	(%r12,%rdx,8), %rdx
+ffffffff80004d3a: 4c 8b 0c 11          	movq	(%rcx,%rdx), %r9
+ffffffff80004d3e: 4c 8b 5e 20          	movq	0x20(%rsi), %r11
+ffffffff80004d42: 41 83 e1 60          	andl	$0x60, %r9d
+ffffffff80004d46: 4d 09 d9             	orq	%r11, %r9
+ffffffff80004d49: 4d 85 db             	testq	%r11, %r11
+ffffffff80004d4c: 4d 0f 44 cb          	cmoveq	%r11, %r9
+ffffffff80004d50: 4c 89 0c 11          	movq	%r9, (%rcx,%rdx)
+ffffffff80004d54: 48 83 c6 28          	addq	$0x28, %rsi
+ffffffff80004d58: 49 89 fb             	movq	%rdi, %r11
+ffffffff80004d5b: 48 39 fe             	cmpq	%rdi, %rsi
+ffffffff80004d5e: 4c 89 d7             	movq	%r10, %rdi
+ffffffff80004d61: 4d 89 c1             	movq	%r8, %r9
+ffffffff80004d64: 4d 89 f8             	movq	%r15, %r8
+ffffffff80004d67: 75 86                	jne	0xffffffff80004cef <<aluminos_kernel::arch::memory::Active>::change_owned::{closure#1}+0x16f>
+ffffffff80004d69: eb 05                	jmp	0xffffffff80004d70 <<aluminos_kernel::arch::memory::Active>::change_owned::{closure#1}+0x1f0>
+ffffffff80004d6b: b0 0b                	movb	$0xb, %al
+ffffffff80004d6d: 4c 89 d7             	movq	%r10, %rdi
+ffffffff80004d70: 48 8b 4f 08          	movq	0x8(%rdi), %rcx
+ffffffff80004d74: 48 8b 09             	movq	(%rcx), %rcx
+ffffffff80004d77: 0f 22 d9             	movq	%rcx, %cr3
+ffffffff80004d7a: 48 83 c4 20          	addq	$0x20, %rsp
+ffffffff80004d7e: 5b                   	popq	%rbx
+ffffffff80004d7f: 41 5c                	popq	%r12
+ffffffff80004d81: 41 5d                	popq	%r13
+ffffffff80004d83: 41 5e                	popq	%r14
+ffffffff80004d85: 41 5f                	popq	%r15
+ffffffff80004d87: 5d                   	popq	%rbp
+ffffffff80004d88: c3                   	retq
+ffffffff80004d89: b0 0a                	movb	$0xa, %al
+ffffffff80004d8b: eb e0                	jmp	0xffffffff80004d6d <<aluminos_kernel::arch::memory::Active>::change_owned::{closure#1}+0x1ed>
+ffffffff80004d8d: cc                   	int3
+ffffffff80004d8e: cc                   	int3
+ffffffff80004d8f: cc                   	int3
+
+ffffffff80007ab0 <<aluminos_kernel::arch::memory::Active>::change_owned>:
+ffffffff80007ab0: 55                   	pushq	%rbp
+ffffffff80007ab1: 41 57                	pushq	%r15
+ffffffff80007ab3: 41 56                	pushq	%r14
+ffffffff80007ab5: 41 55                	pushq	%r13
+ffffffff80007ab7: 41 54                	pushq	%r12
+ffffffff80007ab9: 53                   	pushq	%rbx
+ffffffff80007aba: 49 89 e3             	movq	%rsp, %r11
+ffffffff80007abd: 49 81 eb 00 00 03 00 	subq	$0x30000, %r11          # imm = 0x30000
+ffffffff80007ac4: 48 81 ec 00 10 00 00 	subq	$0x1000, %rsp           # imm = 0x1000
+ffffffff80007acb: 48 c7 04 24 00 00 00 00      	movq	$0x0, (%rsp)
+ffffffff80007ad3: 4c 39 dc             	cmpq	%r11, %rsp
+ffffffff80007ad6: 75 ec                	jne	0xffffffff80007ac4 <<aluminos_kernel::arch::memory::Active>::change_owned+0x14>
+ffffffff80007ad8: 48 81 ec 78 03 00 00 	subq	$0x378, %rsp            # imm = 0x378
+ffffffff80007adf: 49 89 d6             	movq	%rdx, %r14
+ffffffff80007ae2: 66 c7 84 24 20 ae 00 00 00 00	movw	$0x0, 0xae20(%rsp)
+ffffffff80007aec: 48 c7 84 24 22 ae 00 00 00 00 00 00  	movq	$0x0, 0xae22(%rsp)
+ffffffff80007af8: 66 c7 84 24 b0 38 02 00 00 00	movw	$0x0, 0x238b0(%rsp)
+ffffffff80007b02: 48 c7 84 24 b2 38 02 00 00 00 00 00  	movq	$0x0, 0x238b2(%rsp)
+ffffffff80007b0e: 4c 8d bc 24 20 ae 00 00      	leaq	0xae20(%rsp), %r15
+ffffffff80007b16: 4c 8d a4 24 b0 38 02 00      	leaq	0x238b0(%rsp), %r12
+ffffffff80007b1e: 41 0f 01 07          	sgdtq	(%r15)
+ffffffff80007b22: 41 0f 01 0c 24       	sidtq	(%r12)
+ffffffff80007b27: 8c cd                	movl	%cs, %ebp
+ffffffff80028f80 <owned_vm_compile_probe>:
+ffffffff80028f80: 55                   	pushq	%rbp
+ffffffff80028f81: 41 57                	pushq	%r15
+ffffffff80028f83: 41 56                	pushq	%r14
+ffffffff80028f85: 41 55                	pushq	%r13
+ffffffff80028f87: 41 54                	pushq	%r12
+ffffffff80028f89: 53                   	pushq	%rbx
+ffffffff80028f8a: 48 81 ec b8 00 00 00 	subq	$0xb8, %rsp
+ffffffff80028f91: 48 89 d5             	movq	%rdx, %rbp
+ffffffff80028f94: 49 89 f4             	movq	%rsi, %r12
+ffffffff80028f97: 48 89 fb             	movq	%rdi, %rbx
+ffffffff80028f9a: 48 8d 7c 24 18       	leaq	0x18(%rsp), %rdi
+ffffffff80028f9f: 48 89 de             	movq	%rbx, %rsi
+ffffffff80028fa2: e8 e9 dd fd ff       	callq	0xffffffff80006d90 <<aluminos_kernel::arch::runtime::hardware::Runtime>::check>
+ffffffff80028fa7: 80 7c 24 18 ff       	cmpb	$-0x1, 0x18(%rsp)
+ffffffff80028fac: 75 20                	jne	0xffffffff80028fce <owned_vm_compile_probe+0x4e>
+ffffffff80028fae: 48 8d b3 a0 01 00 00 	leaq	0x1a0(%rbx), %rsi
+ffffffff80028fb5: 49 8b 94 24 18 52 00 00      	movq	0x5218(%r12), %rdx
+ffffffff80028fbd: 48 8d 7c 24 18       	leaq	0x18(%rsp), %rdi
+ffffffff80028fc2: e8 e9 30 fe ff       	callq	0xffffffff8000c0b0 <<aluminos_kernel::arch::runtime::hardware::MappingGuard>::enter>
+ffffffff80028fc7: 80 7c 24 18 ff       	cmpb	$-0x1, 0x18(%rsp)
+ffffffff80028fcc: 74 19                	je	0xffffffff80028fe7 <owned_vm_compile_probe+0x67>
+ffffffff80028fce: 48 89 ef             	movq	%rbp, %rdi
+ffffffff80028fd1: 48 81 c4 b8 00 00 00 	addq	$0xb8, %rsp

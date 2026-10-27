@@ -1,0 +1,16 @@
+{
+  "kernel/src/personality_backend.rs": 14,
+  "personality/libc/runtime/src/abi.rs": 0,
+  "personality/libc/runtime/src/activation.rs": 16,
+  "personality/libc/runtime/src/boundary.rs": 42,
+  "personality/libc/runtime/src/browser.rs": 40,
+  "personality/libc/runtime/src/descriptors.rs": 0,
+  "personality/libc/runtime/src/directory.rs": 0,
+  "personality/libc/runtime/src/exports.rs": 217,
+  "personality/libc/runtime/src/lib.rs": 0,
+  "personality/libc/runtime/src/lifecycle.rs": 0,
+  "personality/libc/runtime/src/memory.rs": 1,
+  "personality/libc/runtime/src/native.rs": 4,
+  "personality/libc/runtime/src/services.rs": 0,
+  "personality/libc/runtime/src/vm.rs": 4
+}

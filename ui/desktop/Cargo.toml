@@ -1,0 +1,7 @@
+[package]
+name = "aluminos-desktop"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+aluminos-scene = { path = "../scene" }
+aluminos-input = { path = "../../drivers/input" }

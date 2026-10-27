@@ -1,0 +1,36 @@
+{
+  "checkout": "spark-2:/home/crab/Projects/AluminOS-runs/run.miRcGrHi",
+  "invocation": "run-1793072612763673082-3648726",
+  "guest": "x86_64-browser-1793072634220538614-3648726",
+  "wrapper_exit": 0,
+  "kernel_sha256": "48338a8ddf70381275295b40bb14cb9422d0e08eb7721ef86a3bcc887a4a290d",
+  "source_manifest_sha256": "9f7f213eabf1cb5fa7d09b77d8667d60fef74f1154032c9400d935a12871c87a",
+  "relevant_sources_match": {
+    "ui/desktop/src/lib.rs": "923a1b9ecc272a17918946b0f235951d10a00acfccb57e16c1064b300b57d8ba",
+    "kernel/src/browser_input.rs": "30846d984103423b6780e68799c6f40e6b8b8a27bb6374a7235a323088c527c2",
+    "kernel/src/browser_services.rs": "121604a2a681bc4088bb8b70069416503208c92b45ce124745347a890947b93a",
+    "kernel/src/browser_guest.rs": "4ed9dc491dfc51a1d9db0497278360e48784dbc681a60990c4f0600aeac7ca8d",
+    "tests/browser-input/src/lib.rs": "1a96de2a42e6f2f754634aac12c196889a8915b9416e009e76e41b5a9869bd4c",
+    "xtask/src/browser.rs": "076bc03fdbdbc62b5e1b9ea966c0e5874426640033e51cf53dcd5fe16adbb7de",
+    "xtask/src/qmp.rs": "635a7962c52550e2f137168a46f985ac39f1247ba954a8455519626392895378",
+    "xtask/src/main.rs": "8e869baf2dfed9c58a0ad90adcf262fc24688a145b09a4e4299fd900a06133f7",
+    "xtask/tests/browser.rs": "eabc7e7d55e5e0ed8828ae6ed1f8a7ecdeb9a1d5e334d21bf59bfa8d58ae938f",
+    "xtask/https_fixture.py": "a849a451b7506817870306a73685bd0a69fc79440377d31bedafcb14c71c6e6a",
+    "scripts/test-browser.py": "cd00bd86612fecadf5294835d6f79c5b8f728a0f3abcfe12a6b4ae39f84d36d1",
+    "tests/browser-page/test_fixture.py": "282ec49a20a5845af9f1ac4c28c55646554dee74f3ea265194d018b44f6d6a29"
+  },
+  "original_captures_sha256": {
+    "browser-baseline.ppm": "983127f255333161c8c7ee1654af86bc3172b87419c943678f98a8085b330634",
+    "browser-source-focus.ppm": "feb0183d9a690ebe05afc8b56fe85afb8f3e0f680654f97e2b22e108b3192b67",
+    "browser-preedit.ppm": "d635d57b8f8715cf853862ed5aa06995177568b04f72570d7fea42935cacd57b",
+    "browser-focus.ppm": "a224716096b0475287a5bfc08348a48913d669ec2c5872a8e3e4cc1941fb3cb6",
+    "browser-resized.ppm": "5ea018a8b04ccf4bcaa1e48bf59625bfbb41284b4873153d5cb9db67279145b0",
+    "display.ppm": "6fbd0162ee584ca054ecc3e9ccf983abd44fb0ea19e015aa41e1e546c7eadeb3"
+  },
+  "parent_visually_inspected": [
+    "browser-preedit.ppm",
+    "browser-resized.ppm",
+    "display.ppm"
+  ],
+  "scope": "Actual x86 HTTPS/IME/clipboard plus physical resize and restoration; no independent review or ARM claim"
+}

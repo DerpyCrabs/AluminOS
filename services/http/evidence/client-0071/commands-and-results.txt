@@ -1,0 +1,106 @@
+RETENTION NOTE
+Retained after execution from the implementation thread's existing tool results.
+These are command records and selected output excerpts, NOT contemporaneous full
+stdout/stderr capture. No tests/builds were rerun to create this evidence.
+Thread: thread:delegated-task:command%3Amcp%3A17e03884-0cbb-438c-9669-39412c632f2b%3Adelegate-task%3Aaluminos-browser-https-owner-01
+Runner: spark-3
+Tree: /home/crab/Projects/AluminOS-runs/http-client-0071
+All commands exported PATH="$HOME/.cargo/bin:$PATH" and CARGO_BUILD_JOBS=8.
+Toolchain: +nightly-2026-10-26
+
+1. RED (before client module implemented)
+Directory: TREE/services/http
+Command: cargo +nightly-2026-10-26 test --test client
+Tool session 71524, final output chunk abd10e, exit 101.
+error[E0432]: unresolved import `aluminos_http::client`
+ --> tests/client.rs:3:20
+  |
+3 | use aluminos_http::client::{Manager, Route, Request, Limits, Event};
+  |                    ^^^^^^ could not find `client` in `aluminos_http`
+error: could not compile `aluminos-http` (test "client") due to 1 previous error
+
+2. FIRST IMPLEMENTATION RUN
+Directory: TREE/services/http
+Command: cargo +nightly-2026-10-26 test
+Tool session 42766, final output chunk dca11a, exit 101.
+Six client tests: four passed, two failed.
+Device-failure test expected failure without a transmit attempt; model device
+poll was corrected to return its injected fault as well.
+Large-request peer discarded unread bytes after short rustls read_tls; peer
+corrected to consume the entire cursor with process_new_packets between reads.
+Intermediate diagnostic runs: session 6911/chunk b51edb, session 88590/chunk
+8882ed; each exit 101 with five passed and large-request failure remaining.
+No production behavior changed to make these test model fixes pass.
+
+3. GREEN INITIAL CLIENT SUITE + UNCHANGED CODEC
+Directory: TREE/services/http
+Command: cargo +nightly-2026-10-26 test
+Tool session 61454, final output chunk e7454c, exit 0.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.56s
+running 6 tests
+test manager_starts_empty ... ok
+test rejects_unbound_authority_and_accepts_attested_port_translation ... ok
+test timeout_stalled_clock_backward_clock_and_device_failure_finish_once ... ok
+test cancellation_capacity_nonreuse_and_shutdown ... ok
+test real_tcp_tls_status_headers_body_and_large_owned_request_under_backpressure ... ok
+test real_tls_rejects_wrong_identity_and_codec_unsupported_or_truncated_response ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+running 4 tests
+test requests_own_exact_body_and_reject_header_injection ... ok
+test status_and_head_semantics_are_not_fabricated_success ... ok
+test real_content_headers_and_body_survive_every_split ... ok
+test framing_and_resource_failures_are_terminal ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+4. ADDED SEQUENTIAL REQUEST COVERAGE
+Directory: TREE/services/http
+Command: cargo +nightly-2026-10-26 test --test client six_real
+Tool session 6409, final output chunk af8111, exit 0.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.58s
+running 1 test
+test six_real_exchanges_reuse_one_owner_after_completion_and_cancel ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.07s
+
+5. X86 FREESTANDING PRODUCTION LIBRARY BUILD
+Directory: TREE
+Command: cargo +nightly-2026-10-26 build --manifest-path services/http/Cargo.toml --lib --target x86_64-unknown-none
+Tool session 22916, final output chunk 708c50, exit 0.
+Selected actual dependency compilation lines:
+   Compiling aluminos-net v0.1.0 (/home/crab/Projects/AluminOS-runs/http-client-0071/drivers/net)
+   Compiling aluminos-network v0.1.0 (/home/crab/Projects/AluminOS-runs/http-client-0071/services/network)
+   Compiling aluminos-tls v0.1.0 (/home/crab/Projects/AluminOS-runs/http-client-0071/services/tls)
+   Compiling aluminos-http v0.1.0 (/home/crab/Projects/AluminOS-runs/http-client-0071/services/http)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.65s
+Existing .cargo/config.toml copied to remote TREE/.cargo before this command.
+
+6. NETWORK SUITE WITH RELEASE TEST
+Directory: TREE
+Command: cargo +nightly-2026-10-26 test --manifest-path services/network/Cargo.toml --test tcp
+Tool session 4140, final output chunk 3f4118, exit 0.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.15s
+running 4 tests
+test bounded_capacity_timeout_stale_handles_and_driver_error ... ok
+test release_invalidates_handle_and_reclaims_connecting_slots ... ok
+test actual_peer_reset_is_failure ... ok
+test actual_arp_tcp_handshake_bytes_backpressure_and_close ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+7. ADDED MID-TRANSFER CANCELLATION COVERAGE
+Directory: TREE/services/http
+Command: cargo +nightly-2026-10-26 test --test client cancel_destroys
+Tool session 70930, final output chunk 9d234e, exit 0.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.58s
+running 1 test
+test cancel_destroys_live_tls_and_pending_multirecord_request ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.03s
+
+SOURCE TIMING
+Production client and Network release sources were unchanged between initial
+green suite, x86 build, sequential and cancellation runs. Tests/client.rs gained
+the two targeted cases; exchange helper was wrapped with a cancel flag defaulting
+to false for existing cases. Eight passed means six plus two targeted additions,
+not a single final eight-case suite execution. ADR verification prose updated
+last. source.sha256 records current final local source, remote-source.sha256
+records independently read retained runner source. No hashes were captured at
+original execution time; matching retained runner hashes establish current tree
+agreement, not cryptographically attested execution provenance.

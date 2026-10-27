@@ -43,6 +43,7 @@ mod hardware {
     #[derive(Debug)]
     pub enum Error {
         Boot(irq_boot::Error),
+        OwnedMemory(super::super::memory::Error),
         Interrupt(aluminos_platform::Error),
         Clock(aluminos_platform::Error),
         ChangedState,
@@ -256,6 +257,48 @@ mod hardware {
             }
             result
         }
+        /// Consume authentic initialized Pages into a bounded, exclusive virtual
+        /// view. File copying/anonymous policy belongs to the personality. Guards
+        /// are reserved absent pages; backing never escapes via a direct-map view.
+        pub fn map_owned(&mut self, active: &mut Active, pages: crate::frame_owner::Pages<'static>,
+            layout: super::super::memory::owned::Layout,
+        ) -> Result<super::super::memory::owned::OwnedMapping, Error> {
+            self.check()?;
+            let guard=MappingGuard::enter(&self.boundary,active)?;
+            // SAFETY: guard owns CPU mask/vectors; private Active authenticates
+            // backing and reserves a vacant range without caller numeric authority.
+            let result=unsafe { active.map_owned_inner(pages,layout) }.map_err(Error::OwnedMemory);
+            drop(guard);
+            if result.is_err() { self.poisoned=true; }
+            result
+        }
+        /// Whole owned view only. RO/NX does not imply physical immutability:
+        /// retained internal HHDM is RW/NX, with all exposed access relinquished.
+        pub fn protect_owned(&mut self, active:&mut Active,
+            owner:&mut super::super::memory::owned::OwnedMapping,
+            access:super::super::memory::owned::Access,
+        ) -> Result<(),Error> {
+            self.check()?;
+            let guard=MappingGuard::enter(&self.boundary,active)?;
+            // SAFETY: same permanent owner and exclusive vector/mask boundary.
+            let result=unsafe { active.protect_owned_inner(owner,access) }.map_err(Error::OwnedMemory);
+            drop(guard);
+            if result.is_err() { self.poisoned=true; }
+            result
+        }
+        /// Returns backing only after verified removal and real CR3 invalidation.
+        /// Errors consume and quarantine the capability; dropping it never frees.
+        pub fn unmap_owned(&mut self, active:&mut Active,
+            owner:super::super::memory::owned::OwnedMapping,
+        ) -> Result<crate::frame_owner::Pages<'static>,Error> {
+            self.check()?;
+            let guard=MappingGuard::enter(&self.boundary,active)?;
+            // SAFETY: same permanent owner and exclusive vector/mask boundary.
+            let result=unsafe { active.unmap_owned_inner(owner) }.map_err(Error::OwnedMemory);
+            drop(guard);
+            if result.is_err() { self.poisoned=true; }
+            result
+        }
         /// # Safety
         /// Owner authenticates an exclusive, live native port resource and permits
         /// the requested access widths/side effects. Exclude PIC, serial, PCI config
@@ -449,6 +492,7 @@ mod hardware {
             Error::Boot(match e {
                 super::super::memory::Error::Input(message) => irq_boot::Error::Mapping(message),
                 super::super::memory::Error::State(cause) => irq_boot::Error::MappingState(cause),
+                super::super::memory::Error::Tables(stage, cause, report) => irq_boot::Error::MappingTables(stage, cause, report),
             })
         })
     }

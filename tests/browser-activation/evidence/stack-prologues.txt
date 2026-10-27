@@ -1,0 +1,130 @@
+0000000000000000 <aluminos_kernel::browser_guest::mapping_stack>:
+       0: 41 56                        	pushq	%r14
+       2: 53                           	pushq	%rbx
+       3: 48 83 ec 18                  	subq	$0x18, %rsp
+       7: 48 89 f8                     	movq	%rdi, %rax
+       a: 0f b6 0d 00 00 00 00         	movzbl	(%rip), %ecx            # 0x11 <aluminos_kernel::browser_guest::mapping_stack+0x11>
+      11: 84 c9                        	testb	%cl, %cl
+      13: 75 22                        	jne	0x37 <aluminos_kernel::browser_guest::mapping_stack+0x37>
+      15: 0f b6 0d 00 00 00 00         	movzbl	(%rip), %ecx            # 0x1c <aluminos_kernel::browser_guest::mapping_stack+0x1c>
+      1c: 84 c9                        	testb	%cl, %cl
+      1e: 75 17                        	jne	0x37 <aluminos_kernel::browser_guest::mapping_stack+0x37>
+      20: 48 8b 0d 00 00 00 00         	movq	(%rip), %rcx            # 0x27 <aluminos_kernel::browser_guest::mapping_stack+0x27>
+      27: 48 85 c9                     	testq	%rcx, %rcx
+      2a: 75 0b                        	jne	0x37 <aluminos_kernel::browser_guest::mapping_stack+0x37>
+      2c: 0f b6 0d 00 00 00 00         	movzbl	(%rip), %ecx            # 0x33 <aluminos_kernel::browser_guest::mapping_stack+0x33>
+      33: 84 c9                        	testb	%cl, %cl
+      35: 74 0f                        	je	0x46 <aluminos_kernel::browser_guest::mapping_stack+0x46>
+      37: 48 c7 00 00 00 00 00         	movq	$0x0, (%rax)
+      3e: 48 83 c4 18                  	addq	$0x18, %rsp
+      42: 5b                           	popq	%rbx
+      43: 41 5e                        	popq	%r14
+      45: c3                           	retq
+      46: 48 8b 35 00 00 00 00         	movq	(%rip), %rsi            # 0x4d <aluminos_kernel::browser_guest::mapping_stack+0x4d>
+      4d: 48 89 c3                     	movq	%rax, %rbx
+      50: b8 01 00 00 00               	movl	$0x1, %eax
+
+0000000000000000 <aluminos_kernel::browser_guest::current_stack_admitted>:
+       0: 48 83 ec 18                  	subq	$0x18, %rsp
+       4: 48 89 e7                     	movq	%rsp, %rdi
+       7: e8 00 00 00 00               	callq	0xc <aluminos_kernel::browser_guest::current_stack_admitted+0xc>
+       c: 83 3c 24 01                  	cmpl	$0x1, (%rsp)
+      10: 75 37                        	jne	0x49 <aluminos_kernel::browser_guest::current_stack_admitted+0x49>
+      12: 48 8b 4c 24 08               	movq	0x8(%rsp), %rcx
+      17: 48 8b 54 24 10               	movq	0x10(%rsp), %rdx
+      1c: 48 89 e6                     	movq	%rsp, %rsi
+      1f: 31 c0                        	xorl	%eax, %eax
+      21: 48 81 fa 00 00 10 00         	cmpq	$0x100000, %rdx         # imm = 0x100000
+      28: 72 1a                        	jb	0x44 <aluminos_kernel::browser_guest::current_stack_admitted+0x44>
+      2a: 48 89 f7                     	movq	%rsi, %rdi
+      2d: 48 29 cf                     	subq	%rcx, %rdi
+      30: 72 12                        	jb	0x44 <aluminos_kernel::browser_guest::current_stack_admitted+0x44>
+      32: 48 01 ca                     	addq	%rcx, %rdx
+      35: 48 39 d6                     	cmpq	%rdx, %rsi
+      38: 73 0a                        	jae	0x44 <aluminos_kernel::browser_guest::current_stack_admitted+0x44>
+      3a: 48 81 ff 00 00 0c 00         	cmpq	$0xc0000, %rdi          # imm = 0xC0000
+      41: 0f 93 c0                     	setae	%al
+      44: 48 83 c4 18                  	addq	$0x18, %rsp
+      48: c3                           	retq
+      49: 31 c0                        	xorl	%eax, %eax
+      4b: 48 83 c4 18                  	addq	$0x18, %rsp
+      4f: c3                           	retq
+
+0000000000000000 <aluminos_kernel::browser_guest::run>:
+       0: 55                           	pushq	%rbp
+       1: 41 57                        	pushq	%r15
+       3: 41 56                        	pushq	%r14
+       5: 41 55                        	pushq	%r13
+       7: 41 54                        	pushq	%r12
+       9: 53                           	pushq	%rbx
+       a: 48 81 ec 28 07 00 00         	subq	$0x728, %rsp            # imm = 0x728
+      11: 4c 89 8c 24 98 00 00 00      	movq	%r9, 0x98(%rsp)
+      19: 4c 89 84 24 90 00 00 00      	movq	%r8, 0x90(%rsp)
+      21: 48 89 cb                     	movq	%rcx, %rbx
+      24: 49 89 d6                     	movq	%rdx, %r14
+      27: 48 89 74 24 68               	movq	%rsi, 0x68(%rsp)
+      2c: 48 89 3c 24                  	movq	%rdi, (%rsp)
+      30: e8 00 00 00 00               	callq	0x35 <aluminos_kernel::browser_guest::run+0x35>
+      35: 48 89 44 24 60               	movq	%rax, 0x60(%rsp)
+      3a: 48 89 5c 24 70               	movq	%rbx, 0x70(%rsp)
+      3f: 4c 8b bb 20 40 00 00         	movq	0x4020(%rbx), %r15
+      46: 4c 89 f8                     	movq	%r15, %rax
+      49: 48 c1 e8 07                  	shrq	$0x7, %rax
+      4d: 48 3d 82 e8 ff 75            	cmpq	$0x75ffe882, %rax       # imm = 0x75FFE882
+      53: 0f 87 d3 03 00 00            	ja	0x42c <aluminos_kernel::browser_guest::run+0x42c>
+      59: b1 01                        	movb	$0x1, %cl
+      5b: 0f 1f 44 00 00               	nopl	(%rax,%rax)
+      60: 31 c0                        	xorl	%eax, %eax
+
+0000000000000000 <aluminos_kernel::browser_guest::enter>:
+       0: 55                           	pushq	%rbp
+       1: 41 57                        	pushq	%r15
+       3: 41 56                        	pushq	%r14
+       5: 41 55                        	pushq	%r13
+       7: 41 54                        	pushq	%r12
+       9: 53                           	pushq	%rbx
+       a: 48 81 ec 68 07 00 00         	subq	$0x768, %rsp            # imm = 0x768
+      11: 48 8b 07                     	movq	(%rdi), %rax
+      14: 48 c7 07 ff ff ff ff         	movq	$-0x1, (%rdi)
+      1b: 48 83 f8 ff                  	cmpq	$-0x1, %rax
+      1f: 0f 84 62 01 00 00            	je	0x187 <aluminos_kernel::browser_guest::enter+0x187>
+      25: 48 89 fe                     	movq	%rdi, %rsi
+      28: 48 83 c6 08                  	addq	$0x8, %rsi
+      2c: 48 89 84 24 40 01 00 00      	movq	%rax, 0x140(%rsp)
+      34: 48 8d bc 24 48 01 00 00      	leaq	0x148(%rsp), %rdi
+      3c: ba 20 06 00 00               	movl	$0x620, %edx            # imm = 0x620
+      41: ff 15 00 00 00 00            	callq	*(%rip)                 # 0x47 <aluminos_kernel::browser_guest::enter+0x47>
+      47: 48 8d 7c 24 28               	leaq	0x28(%rsp), %rdi
+      4c: 48 8d b4 24 40 01 00 00      	leaq	0x140(%rsp), %rsi
+      54: e8 00 00 00 00               	callq	0x59 <aluminos_kernel::browser_guest::enter+0x59>
+      59: 48 c7 44 24 50 00 00 00 00   	movq	$0x0, 0x50(%rsp)
+      62: 48 c7 44 24 58 0b 00 00 00   	movq	$0xb, 0x58(%rsp)
+      6b: 48 8b 1d 00 00 00 00         	movq	(%rip), %rbx            # 0x72 <aluminos_kernel::browser_guest::enter+0x72>
+      72: 48 85 db                     	testq	%rbx, %rbx
+
+0000000000000000 <aluminos_kernel::browser_guest::setup>:
+       0: 55                           	pushq	%rbp
+       1: 41 57                        	pushq	%r15
+       3: 41 56                        	pushq	%r14
+       5: 41 55                        	pushq	%r13
+       7: 41 54                        	pushq	%r12
+       9: 53                           	pushq	%rbx
+       a: 49 89 e3                     	movq	%rsp, %r11
+       d: 49 81 eb 00 70 0a 00         	subq	$0xa7000, %r11          # imm = 0xA7000
+      14: 48 81 ec 00 10 00 00         	subq	$0x1000, %rsp           # imm = 0x1000
+      1b: 48 c7 04 24 00 00 00 00      	movq	$0x0, (%rsp)
+      23: 4c 39 dc                     	cmpq	%r11, %rsp
+      26: 75 ec                        	jne	0x14 <aluminos_kernel::browser_guest::setup+0x14>
+      28: 48 81 ec 38 0e 00 00         	subq	$0xe38, %rsp            # imm = 0xE38
+      2f: 48 89 f3                     	movq	%rsi, %rbx
+      32: 48 89 bc 24 10 01 00 00      	movq	%rdi, 0x110(%rsp)
+      3a: 4c 8b b6 f0 05 00 00         	movq	0x5f0(%rsi), %r14
+      41: 48 8b 86 f8 05 00 00         	movq	0x5f8(%rsi), %rax
+      48: 48 89 84 24 80 00 00 00      	movq	%rax, 0x80(%rsp)
+      50: 48 8b 86 00 06 00 00         	movq	0x600(%rsi), %rax
+      57: 48 89 44 24 30               	movq	%rax, 0x30(%rsp)
+      5c: 48 8b ae 08 06 00 00         	movq	0x608(%rsi), %rbp
+      63: 48 8b 86 10 06 00 00         	movq	0x610(%rsi), %rax
+      6a: 48 89 44 24 68               	movq	%rax, 0x68(%rsp)
+      6f: 48 83 c6 18                  	addq	$0x18, %rsi
+

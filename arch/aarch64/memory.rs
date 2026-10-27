@@ -1,7 +1,7 @@
 //! One-shot EL1 takeover. No safe activation authority or mutable store escapes.
 //!
-//! Unsafe-keyword ceiling: 12: prior takeover/capture/display sites plus
-//! extension contract and ordered additive publication block.
+//! Owned extension wrapper adds two unsafe sites to the prior 12; proposed
+//! total 14 awaits scoped policy review. Owned leaf changes live in mapping_owner.
 //! Architectural basis: Arm DDI 0595 (2021-09-30), MMFR0, SCTLR, TCR and
 //! TTBR0/1 entries; Cortex-X925 TRM 102807_0001_05, A.5.17 (MMFR3).
 //! https://documentation-service.arm.com/static/6166bfbaac265639eac59049
@@ -25,6 +25,13 @@ use aluminos_memory::{
 };
 use core::arch::asm;
 
+#[path = "mapping_owner.rs"]
+pub mod owned;
+#[path = "owned_ranges.rs"]
+mod owned_ranges;
+
+pub type Error = &'static str;
+
 const DEVICE_VA: u64 = 0x1000_0000;
 const TRANSITION_VA: u64 = 0x2000_0000;
 const SCTLR_BASELINE: u64 = 0x30d0_199d;
@@ -32,6 +39,7 @@ type FinalTables = VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MA
 type TransitionTables = VerifiedTables<Store, Format, 8, 1>;
 
 pub struct Active {
+    owned_ranges: owned_ranges::Arena<128>,
     display: Option<super::display::Resource>,
     display_claimed: bool,
     _final_tables: Option<FinalTables>,
@@ -64,10 +72,21 @@ impl Active {
         if self.display_claimed {
             return Err("display already claimed".into());
         }
-        let resource = self.display.ok_or("no owned display")?;
+        self.display.ok_or("no owned display")?;
         self.display_claimed = true;
-        // SAFETY: successful takeover inspected the actual roots and retains their
-        // owner. The one-shot claim and mutable borrow exclude another writer.
+        self.borrow_display()
+    }
+    /// Scoped exclusive presentation through the retained mapping. This remains
+    /// usable after the one-shot external handle is dropped; no writer escapes.
+    pub fn present_display(&mut self, frame: &aluminos_scene::Frame) -> Result<(), Error> {
+        use aluminos_display::DisplayOutput;
+        self.borrow_display()?.present(frame).map_err(|_| "display presentation failed")
+    }
+    fn borrow_display(&mut self) -> Result<super::display::BootDisplay<'_>, Error> {
+        if self._final_tables.is_none() { return Err("ARM mapping owner poisoned"); }
+        let resource = self.display.ok_or("no owned display")?;
+        // SAFETY: inspected retained mappings and exclusive mutable Active borrow
+        // exclude all other writers/publication for the handle's entire lifetime.
         Ok(unsafe { super::display::BootDisplay::new(self, resource) })
     }
 
@@ -102,10 +121,21 @@ impl Active {
         &mut self,
         mapping: Mapping,
     ) -> Result<InspectionReport, &'static str> {
+        if owned::overlaps_window(mapping.virtual_range()) {
+            return Err("extension overlaps reserved owned-view window");
+        }
+        // SAFETY: identical caller contract; only the affine owned path may use
+        // the separately reserved virtual window.
+        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping) }
+    }
+    #[inline(never)]
+    unsafe fn extend_mapping_inner<const W: usize>(
+        &mut self, mapping: Mapping,
+    ) -> Result<InspectionReport, &'static str> {
         if self._final_tables.is_none() {
             return Err("ARM mapping owner poisoned");
         }
-        boot_store::extension_allowed(&self.retained, mapping)?;
+        boot_store::extension_allowed_bounded::<W>(&self.retained, mapping)?;
         let before = capture();
         if !before.same_controls(self.mapping_state) || before.daif != 0x3c0 {
             return Err("ARM extension controls/root changed");
@@ -116,8 +146,8 @@ impl Active {
             .take()
             .ok_or("ARM mapping owner poisoned")?;
         let allocated = tables.report().table_pages;
-        self.publish_extension(
-            Self::preflight_extension(tables, mapping),
+        self.publish_extension::<W>(
+            Self::preflight_extension::<W>(tables, mapping),
             before,
             allocated,
         )
@@ -125,7 +155,7 @@ impl Active {
     // Keep the generic planner's large temporaries out of the publication
     // caller frame even under LTO; the result is written into the caller slot.
     #[inline(never)]
-    fn preflight_extension(
+    fn preflight_extension<const W: usize>(
         tables: VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
         mapping: Mapping,
     ) -> Result<
@@ -134,17 +164,17 @@ impl Active {
             Format,
             { boot_store::TABLE_PAGES },
             MAP_CAPACITY,
-            { boot_store::EXTENSION_WRITES },
+            W,
         >,
         (
             aluminos_memory::tables::TableError,
             VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
         ),
     > {
-        tables.try_prepare_extension::<{ boot_store::EXTENSION_WRITES }>(mapping)
+        tables.try_prepare_extension::<W>(mapping)
     }
     #[inline(never)]
-    fn publish_extension(
+    fn publish_extension<const W: usize>(
         &mut self,
         prepared: Result<
             aluminos_memory::tables::PreparedExtension<
@@ -152,7 +182,7 @@ impl Active {
                 Format,
                 { boot_store::TABLE_PAGES },
                 MAP_CAPACITY,
-                { boot_store::EXTENSION_WRITES },
+                W,
             >,
             (
                 aluminos_memory::tables::TableError,
@@ -177,7 +207,7 @@ impl Active {
                 // No nomem: compiler ordering includes all staging/publication writes.
                 unsafe {
                     asm!("dsb ishst", options(nostack, preserves_flags));
-                    let result = self.publication.publish(writes, allocated);
+                    let result = self.publication.publish_bounded::<W>(writes, allocated);
                     asm!(
                         "dsb ishst",
                         "tlbi vmalle1is",
@@ -689,6 +719,7 @@ unsafe fn takeover_inner(
         .inspect_roots(&after.roots.map(PhysAddr::new))
         .map_err(|_| "ARM post-switch actual-root inspection")?;
     Ok(Active {
+        owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::WINDOW_END),
         display: display_resource,
         display_claimed: false,
         _final_tables: Some(final_tables),

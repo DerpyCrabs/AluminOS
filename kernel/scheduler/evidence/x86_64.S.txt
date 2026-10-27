@@ -1,0 +1,42 @@
+.intel_syntax noprefix
+
+.text
+.global aluminos_context_switch_x86
+.type aluminos_context_switch_x86,@function
+aluminos_context_switch_x86:
+    mov [rdi], rsp
+    mov [rdi+8], rbx
+    mov [rdi+16], rbp
+    mov [rdi+24], r12
+    mov [rdi+32], r13
+    mov [rdi+40], r14
+    mov [rdi+48], r15
+    stmxcsr [rdi+64]
+    fnstcw [rdi+68]
+    mov ecx, 0xc0000100
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    mov [rdi+56], rax
+    mov rax, [rsi+56]
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr
+    ldmxcsr [rsi+64]
+    fldcw [rsi+68]
+    mov rsp, [rsi]
+    mov rbx, [rsi+8]
+    mov rbp, [rsi+16]
+    mov r12, [rsi+24]
+    mov r13, [rsi+32]
+    mov r14, [rsi+40]
+    mov r15, [rsi+48]
+    ret
+.size aluminos_context_switch_x86, .-aluminos_context_switch_x86
+.global aluminos_thread_start_x86
+.type aluminos_thread_start_x86,@function
+aluminos_thread_start_x86:
+    mov rdi, r12
+    call r13
+    ud2
+.size aluminos_thread_start_x86, .-aluminos_thread_start_x86

@@ -1,0 +1,8 @@
+[package]
+name = "aluminos-virtio"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aluminos-input = { path = "../input" }
+aluminos-net = { path = "../net" }

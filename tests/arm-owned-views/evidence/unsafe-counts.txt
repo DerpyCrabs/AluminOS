@@ -1,0 +1,6 @@
+arch/aarch64/memory.rs 14
+arch/aarch64/runtime.rs 17
+arch/aarch64/mapping_owner.rs 8
+arch/aarch64/owned_ranges.rs 0
+kernel/src/owned_view_smoke.rs 3
+kernel/src/main.rs 34

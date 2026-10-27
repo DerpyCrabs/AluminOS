@@ -1,0 +1,95 @@
+
+File: /home/crab/Projects/AluminOS-cxx-entry/logs/runtime/aarch64/tls-layout-fixture.elf
+Format: elf64-littleaarch64
+Arch: aarch64
+AddressSize: 64bit
+LoadName: <Not found>
+ProgramHeaders [
+  ProgramHeader {
+    Type: PT_PHDR (0x6)
+    Offset: 0x40
+    VirtualAddress: 0x200040
+    PhysicalAddress: 0x200040
+    FileSize: 392
+    MemSize: 392
+    Flags [ (0x4)
+      PF_R (0x4)
+    ]
+    Alignment: 8
+  }
+  ProgramHeader {
+    Type: PT_LOAD (0x1)
+    Offset: 0x0
+    VirtualAddress: 0x200000
+    PhysicalAddress: 0x200000
+    FileSize: 524
+    MemSize: 524
+    Flags [ (0x4)
+      PF_R (0x4)
+    ]
+    Alignment: 65536
+  }
+  ProgramHeader {
+    Type: PT_LOAD (0x1)
+    Offset: 0x20C
+    VirtualAddress: 0x21020C
+    PhysicalAddress: 0x21020C
+    FileSize: 32
+    MemSize: 32
+    Flags [ (0x5)
+      PF_R (0x4)
+      PF_X (0x1)
+    ]
+    Alignment: 65536
+  }
+  ProgramHeader {
+    Type: PT_LOAD (0x1)
+    Offset: 0x240
+    VirtualAddress: 0x220240
+    PhysicalAddress: 0x220240
+    FileSize: 3
+    MemSize: 3520
+    Flags [ (0x6)
+      PF_R (0x4)
+      PF_W (0x2)
+    ]
+    Alignment: 65536
+  }
+  ProgramHeader {
+    Type: PT_TLS (0x7)
+    Offset: 0x240
+    VirtualAddress: 0x220240
+    PhysicalAddress: 0x220240
+    FileSize: 3
+    MemSize: 8
+    Flags [ (0x4)
+      PF_R (0x4)
+    ]
+    Alignment: 64
+  }
+  ProgramHeader {
+    Type: PT_GNU_RELRO (0x6474E552)
+    Offset: 0x240
+    VirtualAddress: 0x220240
+    PhysicalAddress: 0x220240
+    FileSize: 3
+    MemSize: 3520
+    Flags [ (0x4)
+      PF_R (0x4)
+    ]
+    Alignment: 1
+  }
+  ProgramHeader {
+    Type: PT_GNU_STACK (0x6474E551)
+    Offset: 0x0
+    VirtualAddress: 0x0
+    PhysicalAddress: 0x0
+    FileSize: 0
+    MemSize: 0
+    Flags [ (0x6)
+      PF_R (0x4)
+      PF_W (0x2)
+    ]
+    Alignment: 0
+  }
+]

@@ -1,0 +1,22 @@
+[
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/liblagom-web.a",
+    "bytes": 157972188,
+    "sha256": "35293f5fc4242ed2e38b81c0a08eb06253fa42ca05901c86f7bd41b9d81c6dcb"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/liblagom-webview.a",
+    "bytes": 499972,
+    "sha256": "02f3233134e6bae369a45a53e397fce535df4b1e557525035fe5ca667838131e"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/libaluminos-browser-interaction-entry.a",
+    "bytes": 55592,
+    "sha256": "6b5c923d1c104bc5751403a3a15d593dab954bdfadd845e0622647f3c3b9c02b"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/interaction-closure.o",
+    "bytes": 217621952,
+    "sha256": "56e8ae92112dcabd8fc1bdd534ebc38a2df0d6ed47cc7ffbc01fa30629f1ea0c"
+  }
+]

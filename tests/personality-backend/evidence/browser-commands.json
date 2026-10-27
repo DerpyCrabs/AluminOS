@@ -1,0 +1,71 @@
+[
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "red-browser-dirent.log",
+    "exit": 101
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "red-browser-pread.log",
+    "exit": 101
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "red-browser-capability.log",
+    "exit": 101
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "red-browser-readonly.log",
+    "exit": 101
+  },
+  {
+    "argv": [
+      "/home/crab/.cargo/bin/cargo",
+      "+nightly-2026-10-26",
+      "test",
+      "--manifest-path",
+      "tests/personality-backend/Cargo.toml",
+      "-j8"
+    ],
+    "log": "green-browser.log",
+    "exit": 0
+  },
+  {
+    "argv": [
+      "python3",
+      "tests/personality-backend/verify-spark.py",
+      "--x86-only"
+    ],
+    "log": "browser-x86-driver.log",
+    "exit": 0
+  }
+]

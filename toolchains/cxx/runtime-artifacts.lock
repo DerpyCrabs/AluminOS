@@ -1,0 +1,5 @@
+# SHA256 filename URL; revisions match the pinned mlibc wrap files.
+d252a2a2ed56f5d256cf4c91f8fc3bc7b64dfaebf05cdb6cb227f3668d887b35 frigg.tar.gz https://codeload.github.com/managarm/frigg/tar.gz/b9ce1199489f25add06d66c5cc355e2c17dbe027
+1426e24f3c3c2a08983fad71d461faa415f0ccc1ca432dd80bebe1dac9cc7bce libsmarter.tar.gz https://codeload.github.com/managarm/libsmarter/tar.gz/f7d061bc37d485418344452c7ceb28d5df3ba85d
+d3f0c1e0720dec9da97175eebdc51ac4b9bdd776b5687b2a1ccd97f6e861498e freestnd-c-hdrs.tar.gz https://codeload.github.com/osdev0/freestnd-c-hdrs/tar.gz/d33711241b46ecb8f2ad33927fcefdcb3ac0162e
+dc4a44daef5d50a6f9aea0cb7bd2164c208f159d273c51f3ff8334b5bd65ef95 freestnd-cxx-hdrs.tar.gz https://codeload.github.com/osdev0/freestnd-cxx-hdrs/tar.gz/a6b351e0ab3e74e5789b01fa1447e4cd62373da7

@@ -1,0 +1,428 @@
+[
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-ak.a",
+    "sha256": "94ddc61ad1aafb05e54b321f3d4ed348e54185c15b7204dfceff07da8a771486",
+    "bytes": 1207940,
+    "members": 38
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-compress.a",
+    "sha256": "71763f044ffd65dedc8e3b4396e99f65edef3e82c1bf9d8d9b73e38f07a2103e",
+    "bytes": 120460,
+    "members": 5
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-core.a",
+    "sha256": "352a227f46761346954ecf596e7c1587e590f7f315852c63fd3d0420b27aaf33",
+    "bytes": 737060,
+    "members": 24
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-coreminimal.a",
+    "sha256": "a5d25c3f540def65b086a37c71feb37183ce4e4977fc70302d0c1b6f91e08f92",
+    "bytes": 352072,
+    "members": 12
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-crypto.a",
+    "sha256": "9fd3c8c33c48096684b72bb5ddbd79615027fc03fc3cd5e26f6019edd6466670",
+    "bytes": 1307760,
+    "members": 26
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-database.a",
+    "sha256": "8be20b6033733236dab292dbb0a276608658a164b6aa29e3f567ab2067e1d0fd",
+    "bytes": 49446,
+    "members": 1
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-dns.a",
+    "sha256": "7bd07a2ed24357e3c17e430c2fc83868d4cbf69cef1b4a3d0373dcb8f2ee63e6",
+    "bytes": 303526,
+    "members": 1
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-filesystem.a",
+    "sha256": "eb9116b88317f1f7ba12486580ed76552bcf34c5eaaaf0b42978ebc959352c79",
+    "bytes": 45632,
+    "members": 2
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-gc.a",
+    "sha256": "96b6196d1c028d96272d2a871cc2479f7c95faa4a60424e7f81010b683a6a629",
+    "bytes": 183966,
+    "members": 12
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-gfx.a",
+    "sha256": "1a2b7ed2f4ee18b6b6f490827d5d6bf3421d60363ee8f03a89a5e8ab2f17885b",
+    "bytes": 2137334,
+    "members": 59
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-http.a",
+    "sha256": "af174595c10672fe46a1993c8a0d23c206db10a51490d987665b71e7678dc369",
+    "bytes": 592818,
+    "members": 10
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-js.a",
+    "sha256": "32deca2cc7425fa369c8734f0fc3cfdec959344e55079681b5f44eb0eace6827",
+    "bytes": 22234068,
+    "members": 269
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-media.a",
+    "sha256": "e1ee36958bf69be46ea08f95b355bbb400c2379ca9bb0895395b2f3a90859d50",
+    "bytes": 1291196,
+    "members": 21
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-regex.a",
+    "sha256": "af2f7ece2353d59d492a9ef4280f765e5b2feaf35bc8a5c64eb7f5582ba72936",
+    "bytes": 2190878,
+    "members": 5
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-syntax.a",
+    "sha256": "d9fc26b691f908939f8854b36fb8fae6aa020aa7c8063c3153f9f3ffecf79e4f",
+    "bytes": 97518,
+    "members": 3
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-textcodec.a",
+    "sha256": "d38bc96599c9feb078ba4d8b16c0e70714c5906c9a6e19d9604606d7cf620491",
+    "bytes": 515012,
+    "members": 3
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-threading.a",
+    "sha256": "3344f22cb6f4a11378b9965a7b13ba34ce5ca435bdeb943fc2a0335de1b8359d",
+    "bytes": 62638,
+    "members": 2
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-tls.a",
+    "sha256": "278d7c64aabe8703b49485acb571b035d1c4ea8b0a68728df7e1fc9d8fc38032",
+    "bytes": 36290,
+    "members": 1
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-unicode.a",
+    "sha256": "6d37a10f4e09b3952366d9f4bbe1ba055cc6da426fe347190355c13fc0eb1a9f",
+    "bytes": 682904,
+    "members": 19
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-url.a",
+    "sha256": "7d1de7e90f7e15748c8a1d6d4c9b6238aa97f18d44a00cfee8e2fbfc4a990855",
+    "bytes": 1130736,
+    "members": 16
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-wasm.a",
+    "sha256": "2dafeeeaab0dd414ecaa0c424c026e7f4d89ca55e48e634432c06fc5eacc7884",
+    "bytes": 3634490,
+    "members": 7
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/aarch64-browser/lib/liblagom-xml.a",
+    "sha256": "efc0887870647bcbaf5c22d21ac16103701376f740beacb54c9860491762695d",
+    "bytes": 137578,
+    "members": 2
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/aluminos/libclang_rt.builtins-aarch64.a",
+    "sha256": "135b8a2324b7c8f867952092dd003f3366b4183b975ed9cc9bf98c8c989d0544",
+    "bytes": 363012,
+    "members": 281
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/aluminos/libskia-raster-fonts.a",
+    "sha256": "090a33f6f541b9ae4f2b64a2cc12ad87e13efd9a0f5dc09f099a7d3fb848d014",
+    "bytes": 8974572,
+    "members": 509
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/aluminos/libskshaper.a",
+    "sha256": "e9e79975dbaef6d07edd79a8d4a4c6037b25f961ea31c107c4e41136f1def664",
+    "bytes": 112794,
+    "members": 5
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/aluminos/libskunicode_core.a",
+    "sha256": "856591339ec02927875ab28878708d35d43ed13002ea8715888c42c5f7d7c716",
+    "bytes": 12394,
+    "members": 2
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/aluminos/libskunicode_icu.a",
+    "sha256": "69a799a052f6c5f4ecd1934f927334fe3050c3cffb8ac0c7812603a711716a27",
+    "bytes": 102336,
+    "members": 4
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libSDL3.a",
+    "sha256": "b6b4a9c5db0b448d12201f3463834f245df0c8222175f1770c0f51d420d13d4c",
+    "bytes": 2646964,
+    "members": 212
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libavcodec.a",
+    "sha256": "85833c2c76370bba45ce1a9144ce6388999e681b9f2d6462cf9f158218c51c9c",
+    "bytes": 17762070,
+    "members": 152
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libavformat.a",
+    "sha256": "5fac370ef1303afe72851af5f502ad57298640cde2f2f366f84da3f4418680e4",
+    "bytes": 5514030,
+    "members": 59
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libavif.a",
+    "sha256": "11c13f166b65ede15b4cb391351c0ae17e576965b15eff1aaf3dd589042a104e",
+    "bytes": 356064,
+    "members": 26
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libavutil.a",
+    "sha256": "312216fd5adf42b95ed67ec53f2324f966bb897d3ec4bca2f1a8d33469779840",
+    "bytes": 3184840,
+    "members": 87
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libbrotlicommon.a",
+    "sha256": "080f5cf22eca740a9ee8256bd92827fa48ebd3bf0061640c64b8de66aab4f6ed",
+    "bytes": 145640,
+    "members": 6
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libbrotlidec.a",
+    "sha256": "e49f4ed55dadd4e1e764714a18a254631e8b3d4eb9f73aac9857cb61e374e82d",
+    "bytes": 64774,
+    "members": 6
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libbrotlienc.a",
+    "sha256": "2dc8f843614d34edbc6953422f707cbbe4beb17239972719512d833b854cfe8c",
+    "bytes": 970418,
+    "members": 23
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libc++.a",
+    "sha256": "2050bb3aa4e0b418a09fb4d3b2e17ccd6b3fb55a860300e06abdc9d0bbcea5f1",
+    "bytes": 1928450,
+    "members": 50
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libc++abi.a",
+    "sha256": "488ad881eaa465208cbc1704477b9cd8ab40554aab42dc30709a68839dd6c953",
+    "bytes": 740374,
+    "members": 17
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libc.a",
+    "sha256": "172d2c64f78f56ab3f19d16e8db5710cb78d1e976647bc3e6bb73de3f3a9961b",
+    "bytes": 23815622,
+    "members": 423
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libcrypto.a",
+    "sha256": "36fdafd8d285903d1a5f749b6a521a5331e45da0b9de2cc65e7436140060c07d",
+    "bytes": 9287402,
+    "members": 1012
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libdav1d.a",
+    "sha256": "c5795256af1ff78bc0023dbfeb8fd2629160e2bcd403295d5bec3275e0891e96",
+    "bytes": 765962,
+    "members": 51
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libexpat.a",
+    "sha256": "06c1362dbfd6c36c4babbff16e4c0f6829c12e777200653f14a1c6625fda76e1",
+    "bytes": 223516,
+    "members": 3
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libfontconfig.a",
+    "sha256": "e8f00e06c1072a14ef298ef133f86940e7530deac31f9f090776478ebece73b6",
+    "bytes": 1619448,
+    "members": 28
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libfreetype.a",
+    "sha256": "e5d714ffe5bc742f8ff9352706805207cd5897b149929620eb7c5925d3e24ec5",
+    "bytes": 1058050,
+    "members": 42
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libharfbuzz-icu.a",
+    "sha256": "8a7fbfd9641311d3ce3fbed34179e4848b4e4f941ec3e22661644c9b42b13cc8",
+    "bytes": 103734,
+    "members": 1
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libharfbuzz-subset.a",
+    "sha256": "2ce5c795f3a2bc5c4d397616fd670311d1272c86c23686bc95a1c773cee9c108",
+    "bytes": 35658334,
+    "members": 14
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libharfbuzz.a",
+    "sha256": "e6c3daad744de3cd272404fe1d0793f44ada7c804958ea1d3a1797a9953b999a",
+    "bytes": 41452316,
+    "members": 55
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libhwy.a",
+    "sha256": "7560ce8df8cd9e2fba460f0f33df59a0fdccf5f2e75cde206ef753503d4b112a",
+    "bytes": 87820,
+    "members": 9
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libicudata.a",
+    "sha256": "66df08f4af16541a55c4b648943e304eaf9ef62a23e211fca683ca512c8be767",
+    "bytes": 33108132,
+    "members": 1
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libicui18n.a",
+    "sha256": "8f1e7eb46fc59e9ec058970fb9417597e2591e30a3a6cd50e6e4b135dad3f188",
+    "bytes": 6077684,
+    "members": 254
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libicuuc.a",
+    "sha256": "0114bee7dadef945e66a5b327de35ee0d8505125b46305df15eda8bd43ac0302",
+    "bytes": 3183910,
+    "members": 202
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libjpeg.a",
+    "sha256": "72f4f1f515c2252903bf302d0912014f9cb6ed30384434cea3aa9620f41a7c24",
+    "bytes": 871408,
+    "members": 101
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libjxl.a",
+    "sha256": "003a494f0e9f30d54564251955d0fedce72d5047bcace9d4fd5d276a28f2565a",
+    "bytes": 4751418,
+    "members": 129
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libjxl_cms.a",
+    "sha256": "97de56e9adab5a3b672aa865be052bca22fbaeeb8ef67fe0ecee3aa10c139cdd",
+    "bytes": 205924,
+    "members": 2
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libjxl_threads.a",
+    "sha256": "1aac520f1f9479494713ee325e6cfadbbad8da97f05a959233f02339817f1357",
+    "bytes": 24500,
+    "members": 3
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libpng16.a",
+    "sha256": "3d070b67fdd52b1d00d05a6acf6fad0790f4f19fc1354f289dc13e87bc1240bf",
+    "bytes": 369540,
+    "members": 15
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libsharpyuv.a",
+    "sha256": "51bea2259d272ffd67d7097d8ef372f8d4a54b6148b8bdab5252fc1671b974ec",
+    "bytes": 38348,
+    "members": 7
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libsimdjson.a",
+    "sha256": "81188e7771fa61fd92d6d5cf197c5cdfad79dee5ee38b0642cda7291d9d6a243",
+    "bytes": 116842,
+    "members": 1
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libsimdutf.a",
+    "sha256": "c05ab6b631f0079a91ff22e97e36d1b7fbfb334832408b91c04a3ea25184cc69",
+    "bytes": 471684,
+    "members": 1
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libsqlite3.a",
+    "sha256": "71c6a7733df0aeaa928f063a502464b4fa2fd28f851cfa09c6ab110be35e1abb",
+    "bytes": 1704724,
+    "members": 1
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libssl.a",
+    "sha256": "6486534f0ba06c072290eca703a3c97073f392d2ba4d3e9d816519f7526fe57d",
+    "bytes": 1783648,
+    "members": 94
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libswresample.a",
+    "sha256": "7dbc416804ec8026775d646dca237e47f49b22fa2f596459451bd0cc0f2aa9f7",
+    "bytes": 427346,
+    "members": 9
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libtommath.a",
+    "sha256": "2f5c711eab2aa99859e0757fe36eb64e3a67bd7bf6f0fb838f322f2096c53279",
+    "bytes": 302900,
+    "members": 154
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libwebp.a",
+    "sha256": "f4c86559f5b7bbc8c67baf9826aa0947520ebf43f435123ac5eac88e6b0ce56c",
+    "bytes": 945968,
+    "members": 112
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libwebpdecoder.a",
+    "sha256": "8068abb74872f52be286a40900f817da9525279580158994bcb21ab7ba13e98b",
+    "bytes": 514824,
+    "members": 64
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libwebpdemux.a",
+    "sha256": "9cbefdbc3ca83204ec7aa028b98f7fe9c41cf3b922215e2b73e95908d98b3bf3",
+    "bytes": 17114,
+    "members": 2
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libwebpmux.a",
+    "sha256": "8bf003e5c4d5a088846e97ec4ce60fc2d03159119c460a8e728b34959583a42b",
+    "bytes": 60720,
+    "members": 4
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libwoff2common.a",
+    "sha256": "6b4c1c191cf8422aee240bcacaea5b3d5fe36934e32f754c608cdbba6f9d4992",
+    "bytes": 10660,
+    "members": 3
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libwoff2dec.a",
+    "sha256": "87454935771a96bfce42e3a4cb4646e9982051bf88098acf5a0dc7f2e64d254a",
+    "bytes": 59494,
+    "members": 2
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libwoff2enc.a",
+    "sha256": "c5e2eadb5dc469cd69c686b55b5c48c58620f332e69d507cc0e619118ce42198",
+    "bytes": 96632,
+    "members": 5
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libxml2.a",
+    "sha256": "acf4a8046b7f7b61d82a9e4e28e1dbc78dc39d52baf2eb7b0e4214724ab59be9",
+    "bytes": 2255662,
+    "members": 44
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/aarch64/usr/lib/libz.a",
+    "sha256": "c743306c8a4f141bb85e077cd0d3526caac29ca6e7f76b02c615bfe35be76029",
+    "bytes": 141996,
+    "members": 15
+  }
+]

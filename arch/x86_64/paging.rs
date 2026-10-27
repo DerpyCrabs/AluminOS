@@ -130,8 +130,9 @@ impl TableEncoder for Format {
         self.validate_physical(pa)?;
         let slot = match k {
             MemoryKind::Normal => self.normal,
-            MemoryKind::BootFramebuffer if !p.executable() =>
-                self.framebuffer.ok_or(TableError::Descriptor)?,
+            MemoryKind::BootFramebuffer if !p.executable() => {
+                self.framebuffer.ok_or(TableError::Descriptor)?
+            }
             MemoryKind::Device if !p.executable() => self.device,
             _ => return Err(TableError::Descriptor),
         };
@@ -171,7 +172,9 @@ impl TableEncoder for Format {
             MemoryKind::Normal
         } else if Some(slot) == self.framebuffer {
             // Even a restrictive ancestor cannot excuse an executable scanout leaf.
-            if raw & (1 << 63) == 0 { return Err(TableError::Descriptor); }
+            if raw & (1 << 63) == 0 {
+                return Err(TableError::Descriptor);
+            }
             MemoryKind::BootFramebuffer
         } else if slot == self.device {
             MemoryKind::Device

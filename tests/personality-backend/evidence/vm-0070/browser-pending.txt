@@ -1,0 +1,5 @@
+aluminos_libc_v1_AllocateTcb
+aluminos_libc_v1_Clone
+aluminos_libc_v1_Exit
+aluminos_libc_v1_GetCurrentStackInfo
+aluminos_libc_v1_PrepareStack

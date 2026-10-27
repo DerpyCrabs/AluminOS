@@ -1,0 +1,24 @@
+{
+  "argv": [
+    "/usr/bin/clang",
+    "--target=x86_64-unknown-none",
+    "-std=c11",
+    "-D_GNU_SOURCE=1",
+    "-ffreestanding",
+    "-nostdinc",
+    "-isystem",
+    "/usr/lib/llvm-18/lib/clang/18/include",
+    "-isystem",
+    "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/include",
+    "-I",
+    "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/include",
+    "-MD",
+    "-MF",
+    "/home/crab/Projects/AluminOS-runs/personality-vm-0070/source/personality/libc/runtime/evidence/target-abi.d",
+    "-c",
+    "/home/crab/Projects/AluminOS-runs/personality-vm-0070/source/personality/libc/runtime/abi/target.c",
+    "-o",
+    "/home/crab/Projects/AluminOS-runs/personality-vm-0070/source/personality/libc/runtime/evidence/target-abi.o"
+  ],
+  "returncode": 0
+}

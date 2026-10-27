@@ -1,4 +1,10 @@
 //! x86-64 bootstrap. Architectural port access stays here.
+#[cfg(feature = "test-cxx")]
+pub mod cxx_image;
+#[cfg(feature = "test-cxx")]
+pub mod personality_tls;
+#[cfg(not(feature = "test-memory"))]
+pub mod dma;
 pub mod boot_state;
 use core::arch::{asm, global_asm};
 global_asm!(
@@ -72,3 +78,6 @@ pub mod interrupt;
 pub mod time;
 pub mod irq_boot;
 pub mod runtime;
+
+#[cfg(feature = "test-network")]
+pub mod entropy;

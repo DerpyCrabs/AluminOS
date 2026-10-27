@@ -1,0 +1,85 @@
+//! Permanent Host adapter: no access to or mutation of its private Runtime.
+use crate::{
+    acpi_host::BootstrapHost,
+    frame_owner::{Frames, Pages},
+};
+use aluminos_acpi::host::{Host as AcpiHost, InterruptState};
+use aluminos_scheduler::{Host, Stack};
+
+pub struct ClockIrq<'a>(pub &'a BootstrapHost);
+// SAFETY: BootstrapHost owns the real monotonic clock and same-CPU LIFO masks.
+// Scheduler's unsafe acquisition restricts it to the sole foreground CPU.
+unsafe impl Host for ClockIrq<'_> {
+    type Mask = InterruptState;
+    fn disable(&self) -> Self::Mask {
+        if !crate::component_runtime::native_threads_allowed() {
+            crate::component_runtime::fatal("thread-panic-boundary");
+        }
+        self.0.disable_interrupts()
+    }
+    fn restore(&self, mask: Self::Mask) {
+        self.0.restore_interrupts(mask);
+    }
+    fn now_ns(&self) -> u64 {
+        self.0.now_ns()
+    }
+}
+/// Authentic RAM lease; no numeric-to-stack constructor and no fabricated guard.
+/// Current Frames mappings have no guard-page facility. Parent must supply a
+/// guarded Stack implementation before advertising guarded personality stacks.
+pub struct PageStack<'a> {
+    _pages: Pages<'a>,
+    bottom: usize,
+    top: usize,
+}
+impl<'a> PageStack<'a> {
+    pub fn allocate(frames: &'a Frames, pages: u64) -> Result<Self, crate::frame_owner::Error> {
+        if pages == 0 {
+            return Err(crate::frame_owner::Error::InvalidRange);
+        }
+        let mut pages = frames.allocate(pages, 1)?;
+        let bytes = pages.as_bytes_mut();
+        let bottom = bytes.as_mut_ptr() as usize;
+        let top = bottom
+            .checked_add(bytes.len())
+            .ok_or(crate::frame_owner::Error::InvalidBacking)?;
+        Ok(Self {
+            _pages: pages,
+            bottom,
+            top,
+        })
+    }
+    pub fn byte_len(&self) -> usize {
+        self.top - self.bottom
+    }
+}
+// SAFETY: authentic exclusive Pages lease retained until this owner is dropped;
+// stable Normal RW/NX backing; no slice or raw pointer is exposed to callers.
+unsafe impl Stack for PageStack<'_> {
+    fn bounds(&self) -> (usize, usize) {
+        (self.bottom, self.top)
+    }
+}
+
+/// Native smoke TLS only: one owned initialized word at TP. Not an mlibc TCB,
+/// PT_TLS image, DTV, canary, errno slot or thread-local panic state.
+pub struct ProbeTls<'a> {
+    _pages: Pages<'a>,
+    pointer: usize,
+}
+impl<'a> ProbeTls<'a> {
+    pub fn allocate(frames: &'a Frames, word: usize) -> Result<Self, crate::frame_owner::Error> {
+        let mut pages = frames.allocate(1, 1)?;
+        let bytes = pages.as_bytes_mut();
+        bytes[..core::mem::size_of::<usize>()].copy_from_slice(&word.to_ne_bytes());
+        let pointer = bytes.as_mut_ptr() as usize;
+        Ok(Self { _pages: pages, pointer })
+    }
+}
+// SAFETY: owns exclusive stable RW/NX backing until join; native smoke code
+// requires only its initialized first word. No personality code may use this TP.
+unsafe impl aluminos_scheduler::Tls for ProbeTls<'_> {
+    fn thread_pointer(&self) -> usize {
+        self.pointer
+    }
+}

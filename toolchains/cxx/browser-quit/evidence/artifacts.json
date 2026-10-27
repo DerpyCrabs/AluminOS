@@ -1,0 +1,17 @@
+[
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-quit/liblagom-webview.a",
+    "bytes": 438114,
+    "sha256": "e53e29a6b97dea7e1a54d1480c7642a5c9a76d9fa153c1c3f23356e46a0676d1"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-quit/CoreLoop.cpp.o",
+    "bytes": 45720,
+    "sha256": "b39c397a3ae3f2350406b9bbc0069bc45c578dee0b61f9d4fcae8963620d9136"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-quit/EventLoop.cpp.o",
+    "bytes": 25888,
+    "sha256": "b28469696979c7d130488b7b39fd5f92482363e4adeb1f4b26971d2f14e2d165"
+  }
+]

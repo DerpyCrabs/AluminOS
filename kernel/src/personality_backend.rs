@@ -1,0 +1,787 @@
+//! Native capabilities for one immortal, sole-CPU foreign component. No POSIX ABI.
+extern crate alloc;
+use alloc::{rc::Rc, string::String, vec::Vec};
+use aluminos_filesystem::{Filesystem, RamFilesystem, NodeKind};
+use aluminos_native_services::*;
+use aluminos_scheduler::WaitToken;
+
+// Fatal-only diagnostics use the retained browser console directly; never Host.
+macro_rules! backend_failure {
+    ($fatal:expr) => {{
+        #[cfg(feature="test-browser")]
+        crate::browser_guest::native_failure(format_args!("backend line={}", line!()));
+        ($fatal)()
+    }};
+}
+
+const FILE_LIMIT: usize = 128;
+const WAIT_LIMIT: usize = 64;
+const TASK_LIMIT: usize = 64;
+const PATH_LIMIT: usize = 4096;
+
+// Pure admission/population helpers shared by real backend and focused host tests.
+fn file_view_plan(m:Metadata,offset:u64,length:usize,access:MappingAccess,view:FileView)->Result<(usize,usize)>{
+    if m.kind!=FileKind::Regular{return Err(Error::Unsupported);}
+    if !m.permissions.read{return Err(Error::Denied);}
+    if view==FileView::Immutable && (m.permissions.write || access!=MappingAccess::ReadOnly){return Err(Error::Unsupported);}
+    if length==0 || offset%4096!=0{return Err(Error::Invalid);}
+    let bytes=length.checked_add(4095).ok_or(Error::Overflow)? & !4095;
+    if bytes/4096>7168{return Err(Error::Exhausted);}
+    let remaining=m.length.checked_sub(offset).filter(|n|*n!=0).ok_or(Error::Unsupported)?;
+    let available=remaining.checked_add(4095).ok_or(Error::Overflow)? & !4095;
+    if bytes as u64>available{return Err(Error::Unsupported);}
+    // Copy the entire file-backed portion of the last page, not just length.
+    // mmap exposes whole pages; the final partial file page is zero padded.
+    Ok((bytes/4096,remaining.min(bytes as u64) as usize))
+}
+fn populate_view(bytes:&mut[u8],copy:usize,offset:u64,mut read:impl FnMut(u64,&mut[u8])->Result<usize>)->Result<()>{
+    if copy>bytes.len(){return Err(Error::Invalid);}
+    bytes.fill(0);let mut done=0;
+    while done<copy{
+        let n=read(offset.checked_add(done as u64).ok_or(Error::Overflow)?,&mut bytes[done..copy])?;
+        if n==0 || n>copy-done{return Err(Error::Io);}done+=n;
+    }Ok(())
+}
+
+fn fs_error(e: aluminos_filesystem::Error) -> Error {
+    use aluminos_filesystem::Error as F;
+    match e {
+        F::InvalidPath => Error::Invalid, F::NotFound => Error::Missing,
+        F::AlreadyExists => Error::AlreadyExists, F::NotDirectory => Error::NotDirectory,
+        F::IsDirectory => Error::IsDirectory, F::DirectoryNotEmpty => Error::Busy,
+        F::RootRemoval => Error::Denied, F::FileTooLarge => Error::Overflow,
+        F::NoSpace => Error::Exhausted, F::ReadOnly => Error::ReadOnly, F::Io => Error::Io,
+    }
+}
+fn valid_time(t: Timestamp) -> Result<Timestamp> {
+    if t.nanos >= 1_000_000_000 { Err(Error::Invalid) } else { Ok(t) }
+}
+fn path(bytes: &[u8]) -> Result<&str> {
+    if bytes.len() > PATH_LIMIT { return Err(Error::NameTooLong); }
+    let s = core::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+    if s != "/" && (!s.starts_with('/') || s[1..].split('/').any(|c| c.is_empty() || c == "." || c == "..")) {
+        return Err(Error::Invalid);
+    }
+    if s.contains('\0') { return Err(Error::Invalid); }
+    Ok(s)
+}
+fn copy_output(input: &[u8], out: &mut [u8]) -> Result<usize> {
+    if out.len() < input.len() { return Err(Error::Overflow); }
+    out[..input.len()].copy_from_slice(input);
+    Ok(input.len())
+}
+fn staged_entropy(out: &mut [u8], fill: fn(&mut [u8]) -> Result<()>) -> Result<()> {
+    let mut staging = Vec::new();
+    staging.try_reserve_exact(out.len()).map_err(|_| Error::Exhausted)?;
+    staging.resize(out.len(), 0);
+    fill(&mut staging)?;
+    out.copy_from_slice(&staging);
+    Ok(())
+}
+fn exclusive<T>(owner: &mut Rc<T>) -> Result<&mut T> {
+    Rc::get_mut(owner).ok_or(Error::Busy)
+}
+fn permits(policy: Permissions, requested: Permissions) -> bool {
+    (!requested.read || policy.read) && (!requested.write || policy.write) && (!requested.execute || policy.execute)
+}
+
+/// Native maximum grants. No uid/gid, umask, group or POSIX mode interpretation.
+#[derive(Clone, Copy)]
+pub struct PermissionPolicy {
+    pub root: Permissions,
+    pub maximum_created: Permissions,
+    pub allow_create: bool,
+}
+/// Borrowed bootstrap input. Bytes and canonical absolute UTF-8 path are copied
+/// into private owned RAM; authentication and bundle decoding belong to caller.
+pub struct ResourceFile<'a> {
+    pub path: &'a [u8],
+    pub data: &'a [u8],
+}
+struct SnapshotEntry { object:u64, kind:FileKind, name:String }
+struct DirectoryData { entries:Vec<SnapshotEntry> }
+impl DirectorySnapshot for DirectoryData {
+    fn len(&self)->usize{self.entries.len()}
+    fn entry(&self,index:usize)->Option<DirectoryEntry<'_>>{self.entries.get(index).map(|e|DirectoryEntry{object:e.object,kind:e.kind,name:e.name.as_bytes()})}
+}
+struct Object { path: String, metadata: Metadata }
+/// Only this module can reach the filesystem. There is deliberately no unlink,
+/// rename, replacement or external mutable-filesystem capability.
+struct FileStore { fs: RamFilesystem, objects: Vec<Object>, policy: PermissionPolicy, max_file_len: usize, imported: bool }
+impl FileStore {
+    fn new(max_file_len: usize, policy: PermissionPolicy, now: Timestamp) -> Result<Self> {
+        valid_time(now)?;
+        let mut objects = Vec::new();
+        objects.try_reserve_exact(FILE_LIMIT).map_err(|_| Error::Exhausted)?;
+        objects.push(Object { path: String::from("/"), metadata: metadata(1, FileKind::Directory, policy.root, now) });
+        Ok(Self { fs: RamFilesystem::new(max_file_len), objects, policy, max_file_len, imported: false })
+    }
+    /// Build a wholly private candidate; no mutation of self until every native
+    /// creation/write succeeds. Caller masks allocations and candidate disposal.
+    fn install_resources(&mut self, files: &[ResourceFile<'_>], now: Timestamp) -> Result<()> {
+        if self.imported || self.objects.len() != 1 { return Err(Error::Busy); }
+        valid_time(now)?;
+        if files.len() >= FILE_LIMIT { return Err(Error::Exhausted); }
+        // Plan files first, so ancestor conflicts are independent of input order.
+        let mut plan: Vec<(&str, Option<&[u8]>)> = Vec::new();
+        plan.try_reserve_exact(FILE_LIMIT - 1).map_err(|_| Error::Exhausted)?;
+        let mut total = 0usize;
+        for file in files {
+            let p = path(file.path)?;
+            if p == "/" { return Err(Error::IsDirectory); }
+            if file.data.len() > self.max_file_len || file.data.len() > isize::MAX as usize { return Err(Error::Overflow); }
+            total = total.checked_add(file.data.len()).filter(|n| *n <= isize::MAX as usize).ok_or(Error::Overflow)?;
+            if plan.iter().any(|(prior, _)| *prior == p) { return Err(Error::AlreadyExists); }
+            plan.push((p, Some(file.data)));
+        }
+        for file in files {
+            let p = path(file.path)?;
+            for (end, _) in p.match_indices('/').skip(1) {
+                let ancestor = &p[..end];
+                match plan.iter().find(|(prior, _)| *prior == ancestor) {
+                    Some((_, Some(_))) => return Err(Error::NotDirectory),
+                    Some((_, None)) => {},
+                    None => {
+                        if plan.len() + 1 >= FILE_LIMIT { return Err(Error::Exhausted); }
+                        plan.push((ancestor, None));
+                    }
+                }
+            }
+        }
+        // Canonical path prefixes sort before descendants, creating parents first.
+        plan.sort_unstable_by_key(|(p, _)| *p);
+        let mut candidate = Self::new(self.max_file_len, self.policy, now)?;
+        candidate.objects[0].metadata = self.objects[0].metadata;
+        for (p, data) in plan {
+            let kind = if let Some(bytes) = data {
+                candidate.fs.create_file(p).map_err(fs_error)?;
+                if candidate.fs.write(p, 0, bytes).map_err(fs_error)? != bytes.len() { return Err(Error::Io); }
+                FileKind::Regular
+            } else {
+                candidate.fs.create_dir(p).map_err(fs_error)?;
+                FileKind::Directory
+            };
+            let permissions = Permissions { read: true, write: false, execute: kind == FileKind::Directory };
+            candidate.objects.push(Object { path: String::from(p), metadata: metadata(candidate.objects.len() as u64 + 1, kind, permissions, now) });
+        }
+        candidate.imported = true;
+        *self = candidate;
+        Ok(())
+    }
+    fn traverse(&self, p: &str) -> Result<()> {
+        if p != "/" && !self.policy.root.execute { return Err(Error::Denied); }
+        for (end, _) in p.match_indices('/').skip(1) {
+            if let Some(parent) = self.objects.iter().find(|o| o.path == p[..end]) {
+                if parent.metadata.kind == FileKind::Directory && !parent.metadata.permissions.execute { return Err(Error::Denied); }
+            }
+        }
+        Ok(())
+    }
+    fn index(&self, p: &str) -> Result<usize> {
+        self.traverse(p)?;
+        self.objects.iter().position(|o| o.path == p).ok_or(Error::Missing)
+    }
+    fn open(&mut self, p: &str, o: OpenOptions, now: Timestamp) -> Result<usize> {
+        path(p.as_bytes())?;
+        self.traverse(p)?;
+        valid_time(now)?;
+        if o.truncate && !o.access.writable() { return Err(Error::Denied); }
+        let existing = self.fs.metadata(p);
+        let index = match existing {
+            Ok(m) => {
+                if o.create && o.exclusive { return Err(Error::AlreadyExists); }
+                if o.directory && m.kind != NodeKind::Directory { return Err(Error::NotDirectory); }
+                let i = self.index(p)?;
+                let permissions = self.objects[i].metadata.permissions;
+                if (o.access.readable() && !permissions.read) || (o.access.writable() && !permissions.write) { return Err(Error::Denied); }
+                if m.kind == NodeKind::Directory && (o.access.writable() || o.truncate) { return Err(Error::IsDirectory); }
+                i
+            }
+            Err(aluminos_filesystem::Error::NotFound) if o.create => {
+                if o.directory { return Err(Error::NotDirectory); }
+                if !self.policy.allow_create || !permits(self.policy.maximum_created, o.permissions) { return Err(Error::Denied); }
+                if (o.access.readable() && !o.permissions.read) || (o.access.writable() && !o.permissions.write) { return Err(Error::Denied); }
+                if self.objects.len() == FILE_LIMIT { return Err(Error::Exhausted); }
+                let parent = p.rsplit_once('/').ok_or(Error::Invalid)?.0;
+                let parent = if parent.is_empty() { "/" } else { parent };
+                let parent_index = self.index(parent)?;
+                let grant = self.objects[parent_index].metadata.permissions;
+                if !grant.write || !grant.execute { return Err(Error::Denied); }
+                let owned = String::from(p);
+                self.fs.create_file(p).map_err(fs_error)?;
+                let i = self.objects.len();
+                self.objects.push(Object { path: owned, metadata: metadata(i as u64 + 1, FileKind::Regular, o.permissions, now) });
+                i
+            }
+            Err(e) => return Err(fs_error(e)),
+        };
+        if o.truncate {
+            self.fs.truncate(p, 0).map_err(fs_error)?;
+            self.objects[index].metadata.modified = now;
+            self.objects[index].metadata.changed = now;
+        }
+        Ok(index)
+    }
+    fn metadata(&mut self, i: usize) -> Result<Metadata> {
+        let object = self.objects.get(i).ok_or(Error::BadHandle)?;
+        let mut m = object.metadata;
+        m.length = self.fs.metadata(&object.path).map_err(fs_error)?.len;
+        Ok(m)
+    }
+    fn read(&mut self, i: usize, offset: u64, output: &mut [u8], now: Timestamp) -> Result<usize> {
+        valid_time(now)?;
+        let object = self.objects.get_mut(i).ok_or(Error::BadHandle)?;
+        let n = self.fs.read(&object.path, offset, output).map_err(fs_error)?;
+        object.metadata.accessed = now;
+        Ok(n)
+    }
+    fn write(&mut self, i: usize, position: WritePosition, input: &[u8], now: Timestamp) -> Result<WriteResult> {
+        valid_time(now)?;
+        let object = self.objects.get_mut(i).ok_or(Error::BadHandle)?;
+        if !object.metadata.permissions.write { return Err(Error::Denied); }
+        let offset = match position { WritePosition::At(n) => n, WritePosition::Append => self.fs.metadata(&object.path).map_err(fs_error)?.len };
+        offset.checked_add(input.len() as u64).ok_or(Error::Overflow)?;
+        let n = self.fs.write(&object.path, offset, input).map_err(fs_error)?;
+        if n != 0 { object.metadata.modified = now; object.metadata.changed = now; }
+        Ok(WriteResult { bytes: n, next: offset + n as u64 })
+    }
+    /// Resolve the finite no-symlink namespace component by component. Check each
+    /// traversed directory before . or .., so file/.. cannot bypass NotDirectory.
+    fn resolve(&self,base:&str,bytes:&[u8])->Result<String>{
+        if bytes.is_empty(){return Err(Error::Missing);}
+        let raw=core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?;
+        if raw.contains('\0') || raw.len()>PATH_LIMIT{return Err(Error::Invalid);}
+        let mut current=String::from(if raw.starts_with('/') {"/"}else{base});
+        for segment in raw.split('/') {
+            let index=self.index(&current)?;let m=self.objects[index].metadata;
+            if m.kind!=FileKind::Directory{return Err(Error::NotDirectory);}
+            if !m.permissions.execute{return Err(Error::Denied);}
+            match segment{
+                ""|"."=>{},
+                ".."=>{if current!="/"{let end=current.rfind('/').ok_or(Error::Invalid)?;current.truncate(if end==0{1}else{end});}},
+                name=>{if current!="/"{current.push('/');}current.push_str(name);},
+            }
+            if current.len()>PATH_LIMIT{return Err(Error::NameTooLong);}
+        }
+        Ok(current)
+    }
+    fn directory_path(&self, i:usize, relative:&[u8])->Result<String>{
+        let object=self.objects.get(i).ok_or(Error::BadHandle)?;
+        if object.metadata.kind!=FileKind::Directory{return Err(Error::NotDirectory);}
+        if !object.metadata.permissions.execute{return Err(Error::Denied);}
+        if relative.is_empty() || relative.starts_with(b"/"){return Err(Error::Invalid);}
+        self.resolve(&object.path,relative)
+    }
+    fn relative_open(&mut self,i:usize,bytes:&[u8],options:OpenOptions,now:Timestamp)->Result<usize>{
+        let p=self.directory_path(i,bytes)?;self.open(&p,options,now)
+    }
+    fn snapshot(&mut self,i:usize)->Result<DirectoryData>{
+        let object=self.objects.get(i).ok_or(Error::BadHandle)?;
+        if object.metadata.kind!=FileKind::Directory{return Err(Error::NotDirectory);}
+        if !object.metadata.permissions.read || !object.metadata.permissions.execute{return Err(Error::Denied);}
+        let directory=object.path.clone();
+        let listing=self.fs.read_dir(&directory).map_err(fs_error)?;
+        let mut entries=Vec::new();entries.try_reserve_exact(listing.len()+2).map_err(|_|Error::Exhausted)?;
+        let parent=directory.rsplit_once('/').map(|(p,_)|if p.is_empty(){"/"}else{p}).unwrap_or("/");
+        for (name,index) in [(".",i),("..",self.index(parent)?)]{
+            entries.push(SnapshotEntry{object:self.objects[index].metadata.object,kind:FileKind::Directory,name:String::from(name)});
+        }
+        for child in listing{
+            if child.name.len()>255{return Err(Error::NameTooLong);}
+            let mut full=directory.clone();if full!="/"{full.push('/');}full.push_str(&child.name);
+            let index=self.index(&full)?;let m=self.objects[index].metadata;
+            entries.push(SnapshotEntry{object:m.object,kind:m.kind,name:child.name});
+        }
+        Ok(DirectoryData{entries})
+    }
+    fn relative(&mut self, i:usize, relative:&[u8])->Result<Metadata>{
+        let p=self.directory_path(i,relative)?;
+        self.fs.metadata(&p).map_err(fs_error)?;
+        let index=self.index(&p)?;self.metadata(index)
+
+    }
+}
+fn metadata(object: u64, kind: FileKind, permissions: Permissions, now: Timestamp) -> Metadata {
+    Metadata { object, storage: 0, kind, length: 0, links: 1, permissions, accessed: now, modified: now, changed: now }
+}
+
+struct WaitEntry { address: usize, token: Rc<WaitToken>, users: usize }
+struct WaitRegistry { entries: [Option<WaitEntry>; WAIT_LIMIT] }
+impl WaitRegistry {
+    fn new() -> Self { Self { entries: core::array::from_fn(|_| None) } }
+    fn acquire(&mut self, address: usize) -> Result<Rc<WaitToken>> {
+        if let Some(e) = self.entries.iter_mut().flatten().find(|e| e.address == address) {
+            e.users = e.users.checked_add(1).ok_or(Error::Exhausted)?;
+            return Ok(Rc::clone(&e.token));
+        }
+        let slot = self.entries.iter_mut().find(|e| e.is_none()).ok_or(Error::Exhausted)?;
+        let token = Rc::new(WaitToken::new().map_err(|_| Error::Exhausted)?);
+        *slot = Some(WaitEntry { address, token: Rc::clone(&token), users: 1 });
+        Ok(token)
+    }
+    fn find(&self, address: usize) -> Option<Rc<WaitToken>> {
+        self.entries.iter().flatten().find(|e| e.address == address).map(|e| Rc::clone(&e.token))
+    }
+    fn release(&mut self, address: usize) {
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.address == address)) {
+            if let Some(e) = slot.as_mut() { e.users -= 1; if e.users == 0 { *slot = None; } }
+        }
+    }
+}
+
+#[cfg(not(test))]
+pub use production::*;
+#[cfg(not(test))]
+mod production {
+    use super::*;
+    use crate::arch;
+    use crate::{acpi_host::BootstrapHost, frame_owner::{Frames, Pages}, thread_runtime::ClockIrq};
+    use aluminos_acpi::host::{Host, InterruptState};
+    use aluminos_scheduler::{Scheduler, Thread, ThreadId, WaitResult, Exit};
+    use core::{cell::RefCell, mem::ManuallyDrop, ptr::NonNull, sync::atomic::{AtomicI32, Ordering, fence}};
+
+    pub type NativeScheduler = Scheduler<'static, ClockIrq<'static>>;
+    pub struct IrqMask<'a> { host: &'a BootstrapHost, saved: Option<InterruptState> }
+    impl<'a> IrqMask<'a> {
+        fn new(host: &'a BootstrapHost) -> Self { Self { host, saved: Some(host.disable_interrupts()) } }
+    }
+    impl Drop for IrqMask<'_> {
+        fn drop(&mut self) { if let Some(saved) = self.saved.take() { self.host.restore_interrupts(saved); } }
+    }
+    /// Non-cloneable assignment authority, consumed by the component backend.
+    pub struct AssignedComponentId(ComponentId);
+    impl AssignedComponentId {
+        /// # Safety
+        /// Caller assigned this unique ID to this component and retains no other
+        /// assignment with this value while the component is live.
+        pub unsafe fn new(value: u32) -> Result<Self> { ComponentId::assigned(value).map(Self) }
+    }
+    pub struct Hooks {
+        pub is_current_context: fn() -> bool,
+        pub entropy: fn(&mut [u8]) -> Result<()>,
+        pub wall: fn() -> Result<Timestamp>,
+        pub output: fn(&[u8]),
+        pub diagnostic: fn(&[u8]),
+        /// Terminal even after Host poisoning: no Host calls, scheduling, or
+        /// unwinding. Native owner failure may leave IRQ masks intentionally held.
+        pub fatal: fn() -> !,
+    }
+    /// Per-call proof supplied by the parent using authentic stack-owner bounds.
+    #[derive(Clone,Copy)]
+    pub struct VmAdmission { pub current_stack: fn()->bool, pub anonymous: bool }
+    enum PageBacking {
+        Frames(ManuallyDrop<Pages<'static>>),
+        #[cfg(feature="test-cxx")]
+        Owned(ManuallyDrop<arch::memory::owned::OwnedMapping>, VmAdmission, fn()->!),
+    }
+    #[cfg(feature="test-cxx")]
+    pub struct NativeMapping { owner: ManuallyDrop<arch::memory::owned::OwnedMapping>, base: NonNull<u8> }
+    #[cfg(not(feature="test-cxx"))]
+    pub type NativeMapping = UnavailableMapping;
+    #[cfg(feature="test-cxx")]
+    unsafe impl MappingLease for NativeMapping {
+        fn base(&self)->NonNull<u8>{self.base}
+        fn bytes(&self)->usize{self.owner.bytes() as usize}
+        fn access(&self)->MappingAccess{match self.owner.access(){arch::memory::owned::Access::ReadOnly=>MappingAccess::ReadOnly,arch::memory::owned::Access::ReadWrite=>MappingAccess::ReadWrite}}
+    }
+    pub struct NativePages { host: &'static BootstrapHost, backing: PageBacking, base: NonNull<u8>, bytes: usize }
+    // SAFETY: exclusive real Frames lease, initialized once; no slices retained
+    // or reconstructed while foreign code owns bytes. Pointer survives moves.
+    unsafe impl PageLease for NativePages {
+        fn base(&self) -> NonNull<u8> { self.base }
+        fn bytes(&self) -> usize { self.bytes }
+    }
+    impl Drop for NativePages {
+        fn drop(&mut self) {
+            let _mask = IrqMask::new(self.host);
+            match &mut self.backing {
+                PageBacking::Frames(pages)=>unsafe { ManuallyDrop::drop(pages); },
+                #[cfg(feature="test-cxx")]
+                PageBacking::Owned(owner,admission,fatal)=>{
+                    if !(admission.current_stack)(){backend_failure!(fatal);}
+                    // Exact owned view is consumed only after foreign quiescence.
+                    let owner=unsafe{ManuallyDrop::take(owner)};
+                    match self.host.unmap_owned(owner){Ok(pages)=>drop(pages),Err(_)=>backend_failure!(fatal)}
+                }
+            }
+        }
+    }
+    struct SharedFiles { store: RefCell<FileStore> }
+    enum Resource { File(usize), EmptyInput(Metadata), Diagnostic(Metadata) }
+    /// An owned reference to the private store, not a descriptor or a public path.
+    pub struct OwnedFile {
+        host: &'static BootstrapHost,
+        store: ManuallyDrop<Rc<SharedFiles>>,
+        resource: Resource,
+        access: Access,
+    }
+    impl Drop for OwnedFile {
+        fn drop(&mut self) { let _mask = IrqMask::new(self.host); unsafe { ManuallyDrop::drop(&mut self.store); } }
+    }
+    pub struct OwnedDirectory { host:&'static BootstrapHost, data:ManuallyDrop<DirectoryData> }
+    impl DirectorySnapshot for OwnedDirectory {
+        fn len(&self)->usize{self.data.len()}
+        fn entry(&self,index:usize)->Option<DirectoryEntry<'_>>{self.data.entry(index)}
+    }
+    impl Drop for OwnedDirectory {fn drop(&mut self){let _mask=IrqMask::new(self.host);unsafe{ManuallyDrop::drop(&mut self.data);}}}
+    struct TaskName { id: TaskId, native: ThreadId, name: [u8; 64], length: usize, foreign: bool }
+    pub struct Backend {
+        host: &'static BootstrapHost,
+        frames: &'static Frames,
+        scheduler: &'static NativeScheduler,
+        component: AssignedComponentId,
+        hooks: Hooks,
+        vm: Option<VmAdmission>,
+        files: ManuallyDrop<Rc<SharedFiles>>,
+        waits: RefCell<WaitRegistry>,
+        tasks: RefCell<[Option<TaskName>; TASK_LIMIT]>,
+    }
+    impl Backend {
+        /// # Safety
+        /// This component is immortal once published. Sole designated CPU only;
+        /// no IRQ entry, migration or concurrent calls. Callbacks are retained
+        /// native services, never libc/C++, never scheduling/reentrant/panicking.
+        /// Context callback checks actual CPU and IRQ context without touching
+        /// component state. Wall time is caller-qualified; entropy is secure
+        /// native hardware entropy (x86 RDRAND), never a deterministic substitute.
+        /// Parent owns console behind output/diagnostic and retains it forever.
+        /// Output consumes every supplied byte or terminates through native fatal;
+        /// it must not silently discard output or report partial writes as success.
+        /// Only registered scheduled tasks invoke park/yield/exit; dispatcher
+        /// drives Scheduler::run and BootstrapHost::dispatch outside this backend.
+        /// Allocation failure terminates; unwinding through this backend forbidden.
+        /// Caller pins each futex mapping through every wait and wake invocation.
+        /// Foreign exit callers completed upstream TLS/stack cleanup and have no
+        /// owned Rust resources or borrows on the stack being abandoned.
+        pub unsafe fn new(host: &'static BootstrapHost, frames: &'static Frames, scheduler: &'static NativeScheduler,
+            component: AssignedComponentId, policy: PermissionPolicy, max_file_len: usize, hooks: Hooks) -> Result<Self> {
+            if !(hooks.is_current_context)() { return Err(Error::Denied); }
+            let _mask = IrqMask::new(host);
+            let now = valid_time((hooks.wall)()?)?;
+            Ok(Self { host, frames, scheduler, component, hooks, vm: None,
+                files: ManuallyDrop::new(Rc::new(SharedFiles { store: RefCell::new(FileStore::new(max_file_len, policy, now)?) })),
+                waits: RefCell::new(WaitRegistry::new()), tasks: RefCell::new(core::array::from_fn(|_| None)) })
+        }
+        /// Atomically copy trusted startup resources into the private filesystem.
+        /// Call before publishing Backend or creating file/stdio capabilities.
+        /// Existing live capabilities (including root/streams) return Busy. A
+        /// successful import is one-shot, even for an empty batch. Root policy
+        /// remains unchanged; imported directories are r-x and files r--.
+        /// All temporary storage, failed candidates and replaced storage are
+        /// destroyed under the same real IRQ mask. No scheduling or callbacks
+        /// occur except the constructor-qualified timestamp/context services.
+        pub fn install_resources(&mut self, files: &[ResourceFile<'_>]) -> Result<()> {
+            self.check();
+            let _mask = IrqMask::new(self.host);
+            let now = self.time()?;
+            let shared = exclusive(&mut self.files)?;
+            shared.store.get_mut().install_resources(files, now)
+        }
+        /// # Safety
+        /// Before publication/foreign allocation. The nonpanicking callback
+        /// authenticates current stack owner and at least 1 MiB usable stack on
+        /// every invoking task/bootstrap context, with room for mapping inspectors.
+        /// It must not schedule, allocate, or call foreign code. Bounded nested
+        /// Host IRQ masking is permitted: every admission call occurs outside
+        /// Host::with, even when an outer IRQ mask token is held. The callback
+        /// must finish all Host/registry borrows before returning. Never invoke
+        /// admission from inside Host::with or a mapping-owner callback.
+        /// Before initial task/FS publication, parent separately authenticates
+        /// the retained bootstrap stack; a missing task registry is not success.
+        pub unsafe fn configure_vm(&mut self, admission:VmAdmission)->Result<()> {
+            self.check();
+            if self.vm.is_some(){return Err(Error::Busy);}
+            if !(admission.current_stack)(){return Err(Error::Denied);}
+            #[cfg(not(feature="test-cxx"))]
+            {let _=admission;return Err(Error::Unsupported);}
+            #[cfg(feature="test-cxx")]
+            {self.vm=Some(admission);Ok(())}
+        }
+        #[cfg(feature="test-cxx")]
+        fn vm_admitted(&self)->Result<VmAdmission>{
+            self.check();let admission=self.vm.ok_or(Error::Unsupported)?;
+            if !(admission.current_stack)(){return Err(Error::Denied);}Ok(admission)
+        }
+        #[cfg(feature="test-cxx")]
+        fn publish_view(&self,pages:Pages<'static>,access:MappingAccess)->Result<NativeMapping>{
+            // All initialization ended before transfer; no HHDM access follows.
+            let mut owner=self.host.map_owned(pages,arch::memory::owned::Layout::Plain).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
+            if access==MappingAccess::ReadOnly{
+                self.host.protect_owned(&mut owner,arch::memory::owned::Access::ReadOnly).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
+            }
+            let base=NonNull::new(owner.address() as *mut u8).unwrap_or_else(||backend_failure!(self.hooks.fatal));
+            Ok(NativeMapping{owner:ManuallyDrop::new(owner),base})
+        }
+        fn check(&self) { if !(self.hooks.is_current_context)() { backend_failure!(self.hooks.fatal); } }
+        fn time(&self) -> Result<Timestamp> { valid_time((self.hooks.wall)()?) }
+        fn with_files<T>(&self, f: impl FnOnce(&mut FileStore) -> Result<T>) -> Result<T> {
+            self.check();
+            let _mask = IrqMask::new(self.host);
+            let mut store = self.files.store.try_borrow_mut().map_err(|_| Error::Busy)?;
+            f(&mut store)
+        }
+        fn validate(&self, file: &OwnedFile) -> Result<()> {
+            if Rc::ptr_eq(&self.files, &file.store) { Ok(()) } else { Err(Error::BadHandle) }
+        }
+        /// Register only an authentic task belonging to this scheduler, before it
+        /// starts; foreign=true only for Task::foreign with the exit contract.
+        /// # Safety
+        /// Caller proves that the live ThreadId belongs to this Scheduler and
+        /// that foreign accurately describes the scheduled task entry.
+        pub unsafe fn register_task(&self, native: ThreadId, name: &[u8], foreign: bool) -> Result<TaskId> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            if name.len() > 64 || name.contains(&0) { return Err(Error::NameTooLong); }
+            let id = TaskId::assigned(u32::try_from(native.get()).map_err(|_| Error::Overflow)?)?;
+            let mut tasks = self.tasks.try_borrow_mut().map_err(|_| Error::Busy)?;
+            if tasks.iter().flatten().any(|t| t.id == id) { return Err(Error::AlreadyExists); }
+            let slot = tasks.iter_mut().find(|t| t.is_none()).ok_or(Error::Exhausted)?;
+            let mut bytes = [0; 64]; bytes[..name.len()].copy_from_slice(name);
+            *slot = Some(TaskName { id, native, name: bytes, length: name.len(), foreign });
+            Ok(id)
+        }
+        /// # Safety
+        /// Parent has joined this task off-stack and removed its TCB registry.
+        pub unsafe fn unregister_joined_task(&self, native: ThreadId) -> Result<()> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            let mut tasks = self.tasks.try_borrow_mut().map_err(|_| Error::Busy)?;
+            let slot = tasks.iter_mut().find(|t| t.as_ref().is_some_and(|t| t.native == native)).ok_or(Error::Missing)?;
+            *slot = None; Ok(())
+        }
+        fn stream(&self, diagnostic: bool) -> Result<OwnedFile> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            let now = self.time()?;
+            // IDs outside the bounded filesystem object range, within this store.
+            let m = metadata(if diagnostic { u64::MAX } else { u64::MAX - 1 }, FileKind::Diagnostic,
+                Permissions { read: !diagnostic, write: diagnostic, execute: false }, now);
+            Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Rc::clone(&self.files)),
+                resource: if diagnostic { Resource::Diagnostic(m) } else { Resource::EmptyInput(m) },
+                access: if diagnostic { Access::Write } else { Access::Read } })
+        }
+        pub fn diagnostic_sink(&self) -> Result<OwnedFile> { self.stream(true) }
+        /// A finite zero-byte native input stream: reads genuinely reach EOF.
+        pub fn empty_input(&self) -> Result<OwnedFile> { self.stream(false) }
+    }
+    impl Drop for Backend {
+        fn drop(&mut self) {
+            let _mask = IrqMask::new(self.host);
+            // Pre-publication disposal only (constructor safety contract).
+            unsafe { ManuallyDrop::drop(&mut self.files); }
+            for slot in self.waits.get_mut().entries.iter_mut() { *slot = None; }
+        }
+    }
+    // SAFETY: resources and mutation are masked; only scheduler calls switch,
+    // with all table borrows/masks gone. Callback and lifetime obligations are
+    // explicit in unsafe construction/registration, not fabricated authorities.
+    unsafe impl NativeServices for Backend {
+        type Pages = NativePages;
+        type Mapping = NativeMapping;
+        fn map_zeroed(&self,count:usize,access:MappingAccess)->Result<NativeMapping>{
+            #[cfg(not(feature="test-cxx"))]
+            {let _=(count,access);Err(Error::Unsupported)}
+            #[cfg(feature="test-cxx")]
+            {
+                self.vm_admitted()?;let _mask=IrqMask::new(self.host);
+                if count==0 || count>7168{return Err(Error::Invalid);}
+                let mut pages=self.frames.allocate(count as u64,1).map_err(|_|Error::Exhausted)?;
+                pages.as_bytes_mut().fill(0);
+                self.publish_view(pages,access)
+            }
+        }
+        fn map_file(&self,file:&OwnedFile,offset:u64,length:usize,access:MappingAccess,view:FileView)->Result<NativeMapping>{
+            #[cfg(not(feature="test-cxx"))]
+            {let _=(file,offset,length,access,view);Err(Error::Unsupported)}
+            #[cfg(feature="test-cxx")]
+            {
+                self.vm_admitted()?;let _mask=IrqMask::new(self.host);self.validate(file)?;
+                if !file.access.readable(){return Err(Error::Denied);}
+                let index=match file.resource{Resource::File(i)=>i,_=>return Err(Error::Unsupported)};
+                let now=self.time()?;
+                // Private store has no removal/replacement/chmod interface.
+                // Imported read-only files cannot be written through ANY cap.
+                let pages=self.with_files(|s|{
+                    let m=s.metadata(index)?;
+                    let (count,copy)=file_view_plan(m,offset,length,access,view)?;
+                    let mut pages=self.frames.allocate(count as u64,1).map_err(|_|Error::Exhausted)?;
+                    populate_view(pages.as_bytes_mut(),copy,offset,|at,out|s.read(index,at,out,now))?;
+                    Ok(pages)
+                })?;
+                // No file reference or mutable slice survives ownership transfer.
+                self.publish_view(pages,access)
+            }
+        }
+        fn protect_mapping(&self,mapping:&mut NativeMapping,access:MappingAccess)->Result<()>{
+            #[cfg(not(feature="test-cxx"))]
+            {let _=(mapping,access);Err(Error::Unsupported)}
+            #[cfg(feature="test-cxx")]
+            {
+                self.vm_admitted()?;let _mask=IrqMask::new(self.host);
+                self.host.protect_owned(&mut mapping.owner,match access{MappingAccess::ReadOnly=>arch::memory::owned::Access::ReadOnly,MappingAccess::ReadWrite=>arch::memory::owned::Access::ReadWrite}).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));Ok(())
+            }
+        }
+        fn release_mapping(&self,mapping:NativeMapping)->Result<()>{
+            #[cfg(not(feature="test-cxx"))]
+            {match mapping{}}
+            #[cfg(feature="test-cxx")]
+            {
+                self.vm_admitted()?;let _mask=IrqMask::new(self.host);
+                let owner=ManuallyDrop::into_inner(mapping.owner);
+                let pages=self.host.unmap_owned(owner).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
+                drop(pages);Ok(())
+            }
+        }
+        type OwnedFile = OwnedFile;
+        type Directory = OwnedDirectory;
+        fn relative_open(&self,directory:&OwnedFile,bytes:&[u8],options:OpenOptions)->Result<OwnedFile>{
+            self.check();let _mask=IrqMask::new(self.host);self.validate(directory)?;
+            let now=self.time()?;
+            let i=match directory.resource{Resource::File(i)=>self.with_files(|s|s.relative_open(i,bytes,options,now))?,_=>return Err(Error::NotDirectory)};
+            Ok(OwnedFile{host:self.host,store:ManuallyDrop::new(Rc::clone(&self.files)),resource:Resource::File(i),access:options.access})
+        }
+        fn snapshot_directory(&self,directory:&OwnedFile)->Result<OwnedDirectory>{
+            self.check();let _mask=IrqMask::new(self.host);self.validate(directory)?;
+            if !directory.access.readable(){return Err(Error::Denied);}
+            let data=match directory.resource{Resource::File(i)=>self.with_files(|s|s.snapshot(i))?,_=>return Err(Error::NotDirectory)};
+            Ok(OwnedDirectory{host:self.host,data:ManuallyDrop::new(data)})
+        }
+        type Mask<'a> = IrqMask<'a>;
+        fn mask(&self) -> Self::Mask<'_> { self.check(); IrqMask::new(self.host) }
+        fn is_current_context(&self) -> bool { (self.hooks.is_current_context)() }
+        fn allocate_pages(&self, count: usize) -> Result<NativePages> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            let bytes = count.checked_mul(4096).filter(|n| *n != 0 && *n <= isize::MAX as usize).ok_or(Error::Invalid)?;
+            #[cfg(feature="test-cxx")]
+            if self.vm.is_some_and(|v|v.anonymous){
+                let admission=self.vm_admitted()?;
+                let mapping=self.map_zeroed(count,MappingAccess::ReadWrite)?;
+                let base=mapping.base();
+                return Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),base,bytes});
+            }
+            let mut pages = self.frames.allocate(count as u64, 1).map_err(|_| Error::Exhausted)?;
+            let base = NonNull::new(pages.as_bytes_mut().as_mut_ptr()).ok_or(Error::Io)?;
+            Ok(NativePages { host: self.host, backing: PageBacking::Frames(ManuallyDrop::new(pages)), base, bytes })
+        }
+        fn open(&self, bytes: &[u8], options: OpenOptions) -> Result<OwnedFile> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            let now = self.time()?;
+            let i = self.with_files(|s| {let p=s.resolve("/",bytes)?;s.open(&p, options, now)})?;
+            Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Rc::clone(&self.files)), resource: Resource::File(i), access: options.access })
+        }
+        fn read_at(&self, file: &OwnedFile, offset: u64, out: &mut [u8]) -> Result<usize> {
+            self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
+            if !file.access.readable() { return Err(Error::Denied); }
+            match file.resource {
+                Resource::File(i) => { let now = self.time()?; self.with_files(|s| s.read(i, offset, out, now)) }
+                Resource::EmptyInput(_) => Ok(0), Resource::Diagnostic(_) => Err(Error::Denied),
+            }
+        }
+        fn write(&self, file: &OwnedFile, position: WritePosition, input: &[u8]) -> Result<WriteResult> {
+            self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
+            if !file.access.writable() { return Err(Error::Denied); }
+            match file.resource {
+                Resource::File(i) => { let now = self.time()?; self.with_files(|s| s.write(i, position, input, now)) }
+                Resource::Diagnostic(_) => {
+                    let offset = match position { WritePosition::At(n) => n, WritePosition::Append => 0 };
+                    let next = offset.checked_add(input.len() as u64).ok_or(Error::Overflow)?;
+                    (self.hooks.output)(input); Ok(WriteResult { bytes: input.len(), next })
+                }
+                Resource::EmptyInput(_) => Err(Error::Denied),
+            }
+        }
+        fn metadata(&self, file: &OwnedFile) -> Result<Metadata> {
+            self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
+            match file.resource { Resource::File(i) => self.with_files(|s| s.metadata(i)), Resource::EmptyInput(m) | Resource::Diagnostic(m) => Ok(m) }
+        }
+        fn path_metadata(&self, bytes: &[u8], _follow: bool) -> Result<Metadata> {
+            self.with_files(|s| { let p = s.resolve("/",bytes)?; s.fs.metadata(&p).map_err(fs_error)?; let i = s.index(&p)?; s.metadata(i) })
+        }
+        fn relative_metadata(&self, directory: &OwnedFile, bytes: &[u8], _follow: bool) -> Result<Metadata> {
+            self.check(); let _mask = IrqMask::new(self.host); self.validate(directory)?;
+            match directory.resource { Resource::File(i) => self.with_files(|s| s.relative(i, bytes)), _ => Err(Error::NotDirectory) }
+        }
+        fn file_path(&self, file: &OwnedFile, out: &mut [u8]) -> Result<usize> {
+            self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
+            match file.resource { Resource::File(i) => self.with_files(|s| copy_output(s.objects.get(i).ok_or(Error::BadHandle)?.path.as_bytes(), out)), _ => Err(Error::Missing) }
+        }
+        fn is_terminal(&self, file: &OwnedFile) -> Result<bool> {
+            self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
+            // Output is a diagnostic byte sink, not a line-disciplined terminal.
+            Ok(false)
+        }
+        fn clock(&self, clock: Clock) -> Result<Timestamp> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            match clock { Clock::Wall => self.time(), Clock::Monotonic => {
+                let ns = self.host.now_ns(); Ok(Timestamp { seconds: (ns / 1_000_000_000) as i64, nanos: (ns % 1_000_000_000) as u32 })
+            } }
+        }
+        fn entropy(&self, out: &mut [u8]) -> Result<()> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            staged_entropy(out, self.hooks.entropy)
+        }
+        fn component_id(&self) -> ComponentId { self.check(); self.component.0 }
+        fn task_id(&self) -> TaskId {
+            self.check(); let _mask = IrqMask::new(self.host);
+            let native = self.scheduler.current_id();
+            let tasks = self.tasks.try_borrow().unwrap_or_else(|_| backend_failure!(self.hooks.fatal));
+            tasks.iter().flatten().find(|t| t.native == native).map(|t| t.id).unwrap_or_else(|| backend_failure!(self.hooks.fatal))
+        }
+        fn task_name(&self, task: TaskId, out: &mut [u8]) -> Result<usize> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            let tasks = self.tasks.try_borrow().map_err(|_| Error::Busy)?;
+            let t = tasks.iter().flatten().find(|t| t.id == task).ok_or(Error::Missing)?;
+            copy_output(&t.name[..t.length], out)
+        }
+        fn diagnostic(&self, message: &[u8]) { self.check(); let _mask = IrqMask::new(self.host); (self.hooks.diagnostic)(message); }
+        fn fatal(&self) -> ! { backend_failure!(self.hooks.fatal) }
+        fn compare_park(&self, word: &AtomicI32, expected: i32, timeout: Option<Duration>) -> Result<()> {
+            self.check();
+            let _task = self.task_id();
+            let deadline = match timeout {
+                None => None,
+                Some(t) => { if t.nanos >= 1_000_000_000 { return Err(Error::Invalid); }
+                    let delta = t.seconds.checked_mul(1_000_000_000).and_then(|n| n.checked_add(t.nanos as u64)).ok_or(Error::Overflow)?;
+                    Some(self.host.now_ns().checked_add(delta).ok_or(Error::Overflow)?) }
+            };
+            let address = word as *const AtomicI32 as usize;
+            let token = {
+                let _mask = IrqMask::new(self.host);
+                self.waits.try_borrow_mut().map_err(|_| Error::Busy)?.acquire(address)?
+            };
+            // Rc pins token outside registry borrow; C caller pins word mapping.
+            // Single CPU cooperative execution: no task runs in the gap; IRQ
+            // callbacks cannot enter the backend. Scheduler performs atomic
+            // compare + registration + switch under its own transferred mask.
+            let result = self.scheduler.wait(&token, deadline, &mut || word.load(Ordering::Acquire) == expected);
+            {
+                let _mask = IrqMask::new(self.host);
+                self.waits.try_borrow_mut().unwrap_or_else(|_| backend_failure!(self.hooks.fatal)).release(address);
+                drop(token);
+            }
+            fence(Ordering::Acquire);
+            match result { WaitResult::Changed => Err(Error::CompareMismatch), WaitResult::Woken => Ok(()), WaitResult::TimedOut => Err(Error::TimedOut) }
+        }
+        fn wake(&self, word: &AtomicI32, wake: Wake) -> Result<()> {
+            self.check(); let _mask = IrqMask::new(self.host);
+            let token = self.waits.try_borrow().map_err(|_| Error::Busy)?.find(word as *const AtomicI32 as usize);
+            fence(Ordering::Release);
+            if let Some(token) = token { self.scheduler.wake(&token, wake == Wake::All); }
+            Ok(())
+        }
+        fn yield_now(&self) { let _task = self.task_id(); self.scheduler.yield_now(); }
+        fn exit_task(&self) -> ! {
+            self.check();
+            let allowed = {
+                let _mask = IrqMask::new(self.host);
+                let native = self.scheduler.current_id();
+                self.tasks.try_borrow().unwrap_or_else(|_| backend_failure!(self.hooks.fatal)).iter().flatten().any(|t| t.native == native && t.foreign)
+            };
+            if !allowed { backend_failure!(self.hooks.fatal); }
+            // All backend locals here are Copy; no guard or reference to registry
+            // survives. Caller guarantees upstream cleanup and foreign entry.
+            unsafe { self.scheduler.exit(Exit(0)) }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/personality-backend/helpers.rs"]
+mod tests;

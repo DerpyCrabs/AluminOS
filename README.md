@@ -13,11 +13,26 @@ HTTPS page, with system IME and clipboard, verified by one command on each targe
 | aarch64 | QEMU virt | spark-3 | KVM |
 | x86-64 | QEMU q35 | spark-2 | TCG |
 
-**Current implementation renders retained desktop panels on both targets.**
-Boot checks also exercise owned 4 KiB mappings, physical RAM allocation/reuse,
-RAM filesystem operations, component panic cleanup and fresh restarts. Interactive
-input, native Ladybird, networking, IME and clipboard remain unfinished; see
-[the live roadmap](ROADMAP.md).
+**Current development and testing is x86-only by user instruction.** Native
+Ladybird now renders the real host HTTPS page in a desktop window. The fresh
+one-command x86 demo passes: real HTTPS, visible system acute composition and
+clipboard transfer of café between two browser textareas, then clean QMP quit.
+This is a finite demo, not general browser or whole-goal acceptance; see
+[the live roadmap](ROADMAP.md) and [the browser verifier contract](adr/0082-browser-end-to-end-verifier.md).
+
+Run the demo from this checkout with the documented SSH aliases:
+
+```sh
+./scripts/remote.sh demo
+```
+
+On the provisioned Spark2 checkout, the equivalent command is `cargo xtask demo`.
+Both default to the complete x86 browser verification pipeline (290-second guest
+deadline), including HTTPS, system composition/clipboard, viewport resize and
+restoration, screenshots and clean teardown. They reject ARM/all and any other
+image case; ARM demo work remains suspended. The explicit
+`test --target x86_64 --case browser --timeout 290` route remains available.
+
 No Linux guest performance comparison has been implemented or claimed.
 
 From this checkout, with the documented SSH aliases:
@@ -29,14 +44,13 @@ From this checkout, with the documented SSH aliases:
 ```
 
 The scripts use dedicated runner directories, retain evidence and retrieve logs
-under `target/remote-evidence`. They never use spark-1. Local runner invocation
+under `target/remote-evidence`. The wrapper uses Spark2/3; Spark1 QEMU use is authorized but is not selected by this wrapper. Local runner invocation
 is `cargo xtask test --target aarch64` on spark-3, or `--target x86_64` on spark-2.
 The pinned toolchain and runner packages must already be installed. x86 now uses
 the private, hash-pinned [deadline-capable QEMU build](board/qemu-q35/qemu-patches/README.md)
 at `$HOME/qemu-tsc-deadline-invtsc` on the runner. Its executable and ROM directory are
 copied, verified and retained per run; there is no fallback to distro TCG without
-deadline support. ARM continues to use its installed QEMU/KVM. Unimplemented
-`demo` and `bench` commands fail explicitly.
+deadline support. ARM continues to use its installed QEMU/KVM. The `bench` command remains unimplemented and fails explicitly.
 
 - [Goal and acceptance criteria](GOAL.md)
 - [Architecture and implementation scope](ARCHITECTURE.md)

@@ -1,0 +1,20 @@
+{
+  "run": "run.V8S2ay3t",
+  "invocation": "run-1793068749454244473-2943182",
+  "guest": "x86_64-browser-1793068771251664708-2943182",
+  "artifacts": {
+    "browser-baseline.ppm": "79e1e69cbdd8223bfcf78a14f28808a80486ddf292e64157e37400a7b7860361",
+    "browser-source-focus.ppm": "55c4cd46e6c3efe859cddf593a21daa1473265533339d2acacce1eaab0db4008",
+    "browser-preedit.ppm": "3d1b06976b0805879f01f3c8f5d1c9228d712dc271a58ad03f2edd6adee56215",
+    "browser-focus.ppm": "c432d10e57ca7d7ebe073b0d05d5feb67119a94297575ec43ebb1c07dbc446cd",
+    "display.ppm": "da782bddc7a69098aaf0cbb73c1eefbde479ba045e80e933b137551b55cc9645",
+    "browser-kernel.elf": "f595580c5d95a081f5e54bcb218c5c565e8c6fd69820fece21e91aebcb18c765",
+    "source-manifest.json": "1317c1ea4be6a235c3bdca5cc46ca1dd1d2ed56adfb8c4d0d71780acb1f33b26",
+    "serial.log": "0308d2abc4e732b41e460cda61bd0f270c22b244e14d449404e22f13aedf6912",
+    "qmp.jsonl": "904f814ae4476cf8d46abad9d2d3e299a5f9d5cd12651f44c5219900bc78e9bc",
+    "result.txt": "c3fa25d24f564db35239098c19149773539aff02bcd3b98318149c809785c94a",
+    "clock-finish.txt": "7680512efe25af416b3f014e25d796c00027cba4741207f3ade932a10a14700c"
+  },
+  "source_files_checked": 609,
+  "source_differences": []
+}

@@ -1,0 +1,9 @@
+[package]
+name = "aluminos-font"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+aluminos-scene = { path = "../scene" }
+fontdue = { version = "=0.9.5", default-features = false, features = ["hashbrown"] }

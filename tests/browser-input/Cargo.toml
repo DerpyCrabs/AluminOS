@@ -1,0 +1,9 @@
+[package]
+name = "aluminos-browser-input-tests"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+aluminos-input = { path = "../../drivers/input" }
+aluminos-desktop = { path = "../../ui/desktop" }
+aluminos-scene = { path = "../../ui/scene" }

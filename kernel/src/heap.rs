@@ -1,5 +1,7 @@
-//! Permanently image-backed bootstrap heap. No IRQ/reentrant allocation or SMP
+//! Bootstrap heap with permanently owned, explicitly published growth regions. No IRQ/reentrant allocation or SMP
 //! consumers until their execution/ownership contracts have been reviewed.
+extern crate alloc;
+use self::alloc::vec::Vec;
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
@@ -7,6 +9,9 @@ use core::{
 };
 
 pub const ARENA_BYTES: usize = 8 * 1024 * 1024;
+/// Explicit descriptor capacity, excluding the bootstrap arena.
+pub const MAX_REGIONS: usize = 64;
+const PAGE: usize = 4096;
 const UNIT: usize = 16;
 const UNITS: usize = ARENA_BYTES / UNIT;
 const WORD_BITS: usize = usize::BITS as usize;
@@ -18,6 +23,8 @@ struct State {
     attempted: bool,
     ready: bool,
     used: [usize; WORDS],
+    regions: [Option<Region>; MAX_REGIONS],
+    capacity: usize,
 }
 
 /// Declare as a static with `#[global_allocator]`; initialize after takeover.
@@ -46,6 +53,8 @@ impl BootstrapHeap {
                 attempted: false,
                 ready: false,
                 used: [0; WORDS],
+                regions: [const { None }; MAX_REGIONS],
+                capacity: ARENA_BYTES,
             }),
         }
     }
@@ -87,15 +96,70 @@ impl BootstrapHeap {
         })
     }
 
-    /// Live rounded allocation bytes, including allocator padding.
+    /// Live rounded client bytes plus permanent growth bookkeeping allocated
+    /// through this heap. Compare recovery baselines after growth preparation.
     pub fn used_bytes(&self) -> usize {
         self.with_state(|state| {
-            state
-                .used
-                .iter()
-                .map(|word| word.count_ones() as usize)
-                .sum::<usize>()
-                * UNIT
+            occupied_bytes(&state.used)
+                + state
+                    .regions
+                    .iter()
+                    .flatten()
+                    .map(|r| occupied_bytes(&r.used))
+                    .sum::<usize>()
+        })
+    }
+
+    /// Total published storage; zero before successful bootstrap initialization.
+    pub fn capacity_bytes(&self) -> usize {
+        self.with_state(|state| if state.ready { state.capacity } else { 0 })
+    }
+
+    /// Publish prepared metadata atomically without allocating under the lock.
+    /// On rejection metadata is released only AFTER the lock has been released.
+    ///
+    /// # Safety
+    /// On success the caller must permanently retain the authentic exclusive
+    /// backing owner. The pointer must originate from that owner, whose normal
+    /// WB RW/NX bytes remain mapped, initialized and free of external aliases.
+    /// On rejection no backing is accessed, and the owner may be released.
+    /// The bootstrap init execution contract still applies: masked interrupts,
+    /// sole CPU, no ISR/fault allocation, no concurrent growth or reentrancy.
+    pub(crate) unsafe fn publish(&'static self, region: Region) -> Result<(), GrowError> {
+        let mut pending = Some(region);
+        self.with_state(|state| {
+            if !state.ready {
+                return Err(GrowError::NotReady);
+            }
+            let region = pending.as_ref().ok_or(GrowError::InvalidRange)?;
+            let start = region.base as usize;
+            let end = start + region.bytes; // checked by prepare
+            // Reject the entire static, including metadata, not only its arena.
+            let image_start = self as *const Self as usize;
+            let image_end = image_start
+                .checked_add(core::mem::size_of::<Self>())
+                .ok_or(GrowError::InvalidRange)?;
+            if overlaps(start, end, image_start, image_end)
+                || state
+                    .regions
+                    .iter()
+                    .flatten()
+                    .any(|r| overlaps(start, end, r.base as usize, r.base as usize + r.bytes))
+            {
+                return Err(GrowError::Overlap);
+            }
+            let capacity = state
+                .capacity
+                .checked_add(region.bytes)
+                .ok_or(GrowError::Capacity)?;
+            let slot = state
+                .regions
+                .iter_mut()
+                .find(|slot| slot.is_none())
+                .ok_or(GrowError::Capacity)?;
+            *slot = pending.take();
+            state.capacity = capacity;
+            Ok(())
         })
     }
 
@@ -119,52 +183,111 @@ impl BootstrapHeap {
     }
 }
 
-fn units(layout: Layout) -> Option<usize> {
-    let size = layout.size().max(1).checked_add(UNIT - 1)? / UNIT;
-    (size <= UNITS).then_some(size)
+#[derive(Debug, PartialEq, Eq)]
+pub enum GrowError {
+    NotReady,
+    InvalidRange,
+    Overlap,
+    Capacity,
+    Metadata,
 }
 
-impl State {
-    fn occupied(&self, index: usize) -> bool {
-        self.used[index / WORD_BITS] & (1usize << (index % WORD_BITS)) != 0
-    }
-    fn mark(&mut self, start: usize, count: usize, occupied: bool) {
-        for index in start..start + count {
-            let bit = 1usize << (index % WORD_BITS);
-            if occupied {
-                self.used[index / WORD_BITS] |= bit;
-            } else {
-                self.used[index / WORD_BITS] &= !bit;
-            }
+/// Prepared numeric metadata; construction alone grants no memory authority.
+/// Fields stay private so a published bitmap cannot be resized or replaced.
+pub(crate) struct Region {
+    base: *mut u8,
+    bytes: usize,
+    used: Vec<usize>,
+}
+impl Region {
+    pub(crate) fn prepare(base: *mut u8, bytes: usize) -> Result<Self, GrowError> {
+        if base.is_null()
+            || base as usize % PAGE != 0
+            || bytes == 0
+            || bytes % PAGE != 0
+            || bytes > isize::MAX as usize
+            || (base as usize).checked_add(bytes).is_none()
+        {
+            return Err(GrowError::InvalidRange);
         }
+        let words = (bytes / UNIT).div_ceil(WORD_BITS);
+        let mut used = Vec::new();
+        used.try_reserve_exact(words)
+            .map_err(|_| GrowError::Metadata)?;
+        used.resize(words, 0);
+        Ok(Self { base, bytes, used })
     }
-    fn reserve(&mut self, base: usize, layout: Layout) -> Option<usize> {
-        if !self.ready {
+
+    #[cfg(test)]
+    pub(crate) fn base(&self) -> *mut u8 {
+        self.base
+    }
+}
+
+fn overlaps(a: usize, end_a: usize, b: usize, end_b: usize) -> bool {
+    a < end_b && b < end_a
+}
+fn occupied_bytes(used: &[usize]) -> usize {
+    used.iter()
+        .map(|word| word.count_ones() as usize)
+        .sum::<usize>()
+        * UNIT
+}
+fn units(layout: Layout) -> Option<usize> {
+    Some(layout.size().max(1).checked_add(UNIT - 1)? / UNIT)
+}
+/// Find the first matching bit in [start, end), skipping whole bitmap words.
+fn next_bit(used: &[usize], mut start: usize, end: usize, occupied: bool) -> Option<usize> {
+    while start < end {
+        let word = used[start / WORD_BITS];
+        let matches = if occupied { word } else { !word };
+        let matches = matches & (usize::MAX << (start % WORD_BITS));
+        if matches != 0 {
+            let index = start / WORD_BITS * WORD_BITS + matches.trailing_zeros() as usize;
+            return (index < end).then_some(index);
+        }
+        start += WORD_BITS - start % WORD_BITS;
+    }
+    None
+}
+fn mark(used: &mut [usize], mut start: usize, count: usize, occupied: bool) {
+    let end = start + count;
+    while start < end {
+        let shift = start % WORD_BITS;
+        let take = (WORD_BITS - shift).min(end - start);
+        let mask = (usize::MAX >> (WORD_BITS - take)) << shift;
+        if occupied {
+            used[start / WORD_BITS] |= mask;
+        } else {
+            used[start / WORD_BITS] &= !mask;
+        }
+        start += take;
+    }
+}
+fn reserve(used: &mut [usize], capacity: usize, base: usize, layout: Layout) -> Option<usize> {
+    let count = units(layout)?;
+    let last = capacity.checked_sub(count)?;
+    let align = layout.align().max(UNIT);
+    let mut candidate = 0usize;
+    while candidate <= last {
+        // Occupied units cannot start a fit. Skip them without changing the
+        // first-fit order, then apply the original absolute-address alignment.
+        candidate = next_bit(used, candidate, last + 1, false)?;
+        let address = base.checked_add(candidate.checked_mul(UNIT)?)?;
+        let aligned = address.checked_add(align - 1)? & !(align - 1);
+        candidate = aligned.checked_sub(base)? / UNIT;
+        if candidate > last {
             return None;
         }
-        let count = units(layout)?;
-        let align = layout.align().max(UNIT);
-        let mut candidate = 0usize;
-        while candidate <= UNITS - count {
-            let address = base.checked_add(candidate * UNIT)?;
-            let aligned = address.checked_add(align - 1)? & !(align - 1);
-            candidate = aligned.checked_sub(base)? / UNIT;
-            if candidate > UNITS - count {
-                return None;
-            }
-            let mut end = candidate;
-            while end < candidate + count && !self.occupied(end) {
-                end += 1;
-            }
-            if end == candidate + count {
-                self.mark(candidate, count, true);
-                return Some(candidate * UNIT);
-            }
-            // Skip the occupied unit: no allocation spanning it can succeed.
-            candidate = end + 1;
+        let end = next_bit(used, candidate, candidate + count, true)
+            .unwrap_or(candidate + count);
+        if end == candidate + count {
+            mark(used, candidate, count, true);
+            return Some(candidate * UNIT);
         }
-        None
+        candidate = end + 1;
     }
+    None
 }
 
 // SAFETY: reservation tracks disjoint aligned runs, with checked capacity and
@@ -174,17 +297,46 @@ impl State {
 unsafe impl GlobalAlloc for BootstrapHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let base = self.arena.0.get().cast::<u8>();
-        self.with_state(|state| state.reserve(base as usize, layout))
-            .map_or(core::ptr::null_mut(), |offset| base.wrapping_add(offset))
+        self.with_state(|state| {
+            if !state.ready {
+                return core::ptr::null_mut();
+            }
+            if let Some(offset) = reserve(&mut state.used, UNITS, base as usize, layout) {
+                return base.wrapping_add(offset);
+            }
+            for region in state.regions.iter_mut().flatten() {
+                if let Some(offset) = reserve(
+                    &mut region.used,
+                    region.bytes / UNIT,
+                    region.base as usize,
+                    layout,
+                ) {
+                    return region.base.wrapping_add(offset);
+                }
+            }
+            core::ptr::null_mut()
+        })
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         // GlobalAlloc requires a live allocation from this instance with its
         // original layout. No references to client bytes are formed here.
         let base = self.arena.0.get() as usize;
-        let start = (pointer as usize - base) / UNIT;
+        let address = pointer as usize;
         if let Some(count) = units(layout) {
-            self.with_state(|state| state.mark(start, count, false));
+            self.with_state(|state| {
+                if address >= base && address - base < ARENA_BYTES {
+                    mark(&mut state.used, (address - base) / UNIT, count, false);
+                    return;
+                }
+                for region in state.regions.iter_mut().flatten() {
+                    let base = region.base as usize;
+                    if address >= base && address - base < region.bytes {
+                        mark(&mut region.used, (address - base) / UNIT, count, false);
+                        return;
+                    }
+                }
+            });
         }
     }
 }

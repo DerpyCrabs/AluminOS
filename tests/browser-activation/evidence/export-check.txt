@@ -1,0 +1,1 @@
+Actual Browser object: 85 libc + 6 thread + 7 queue + 3 browser service definitions. Genuine entry/response/thread helper unresolved dependencies; no small Cxx entry dependency. Object evidence only, final archive resolution and guest acceptance remain parent-owned.

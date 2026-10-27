@@ -1,0 +1,98 @@
+
+/home/crab/Projects/AluminOS-runs/cxx-link.3KFqdNDx/target/x86_64-unknown-none/release/aluminos-kernel:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+ffffffff801a2a70 <__mlibc_resolve_strcmp>:
+ffffffff801a2a70: 0f b6 05 ed 50 b3 02 	movzbl	0x2b350ed(%rip), %eax   # 0xffffffff82cd7b64 <_ZN7detail_6cache_E+0x4>
+ffffffff801a2a77: 48 c7 c6 b0 29 1a 80 	movq	$-0x7fe5d650, %rsi      # imm = 0x801A29B0
+ffffffff801a2a7e: 3c 02                	cmpb	$0x2, %al
+ffffffff801a2a80: 0f 84 f8 00 00 00    	je	0xffffffff801a2b7e <strcmp+0x10e>
+ffffffff801a2a86: 55                   	pushq	%rbp
+ffffffff801a2a87: 48 89 e5             	movq	%rsp, %rbp
+ffffffff801a2a8a: 53                   	pushq	%rbx
+ffffffff801a2a8b: 0f b6 c0             	movzbl	%al, %eax
+ffffffff801a2a8e: 85 c0                	testl	%eax, %eax
+ffffffff801a2a90: 75 51                	jne	0xffffffff801a2ae3 <strcmp+0x73>
+ffffffff801a2a92: 31 c0                	xorl	%eax, %eax
+ffffffff801a2a94: 31 c9                	xorl	%ecx, %ecx
+ffffffff801a2a96: 0f a2                	cpuid
+ffffffff801a2a98: 83 f8 07             	cmpl	$0x7, %eax
+ffffffff801a2a9b: 72 3f                	jb	0xffffffff801a2adc <strcmp+0x6c>
+ffffffff801a2a9d: b8 01 00 00 00       	movl	$0x1, %eax
+ffffffff801a2aa2: 31 c9                	xorl	%ecx, %ecx
+ffffffff801a2aa4: 0f a2                	cpuid
+ffffffff801a2aa6: f7 c1 00 00 00 08    	testl	$0x8000000, %ecx        # imm = 0x8000000
+ffffffff801a2aac: 74 2e                	je	0xffffffff801a2adc <strcmp+0x6c>
+ffffffff801a2aae: 31 c9                	xorl	%ecx, %ecx
+ffffffff801a2ab0: 0f 01 d0             	xgetbv
+ffffffff801a2ab3: f7 d0                	notl	%eax
+ffffffff801a2ab5: a8 06                	testb	$0x6, %al
+ffffffff801a2ab7: 75 23                	jne	0xffffffff801a2adc <strcmp+0x6c>
+ffffffff801a2ab9: b8 07 00 00 00       	movl	$0x7, %eax
+ffffffff801a2abe: 31 c9                	xorl	%ecx, %ecx
+ffffffff801a2ac0: 0f a2                	cpuid
+ffffffff801a2ac2: f6 c3 20             	testb	$0x20, %bl
+ffffffff801a2ac5: 0f 94 c0             	sete	%al
+ffffffff801a2ac8: b1 02                	movb	$0x2, %cl
+ffffffff801a2aca: 28 c1                	subb	%al, %cl
+ffffffff801a2acc: 88 0d 92 50 b3 02    	movb	%cl, 0x2b35092(%rip)    # 0xffffffff82cd7b64 <_ZN7detail_6cache_E+0x4>
+ffffffff801a2ad2: f6 c3 20             	testb	$0x20, %bl
+ffffffff801a2ad5: 74 0c                	je	0xffffffff801a2ae3 <strcmp+0x73>
+ffffffff801a2ad7: e9 a0 00 00 00       	jmp	0xffffffff801a2b7c <strcmp+0x10c>
+ffffffff801a2adc: c6 05 81 50 b3 02 01 	movb	$0x1, 0x2b35081(%rip)   # 0xffffffff82cd7b64 <_ZN7detail_6cache_E+0x4>
+ffffffff801a2ae3: 0f b6 05 79 50 b3 02 	movzbl	0x2b35079(%rip), %eax   # 0xffffffff82cd7b63 <_ZN7detail_6cache_E+0x3>
+ffffffff801a2aea: 48 c7 c6 00 29 1a 80 	movq	$-0x7fe5d700, %rsi      # imm = 0x801A2900
+ffffffff801a2af1: 3c 02                	cmpb	$0x2, %al
+ffffffff801a2af3: 0f 84 83 00 00 00    	je	0xffffffff801a2b7c <strcmp+0x10c>
+ffffffff801a2af9: 0f b6 c0             	movzbl	%al, %eax
+ffffffff801a2afc: 85 c0                	testl	%eax, %eax
+ffffffff801a2afe: 75 2e                	jne	0xffffffff801a2b2e <strcmp+0xbe>
+ffffffff801a2b00: 31 c0                	xorl	%eax, %eax
+ffffffff801a2b02: 31 c9                	xorl	%ecx, %ecx
+ffffffff801a2b04: 0f a2                	cpuid
+ffffffff801a2b06: 85 c0                	testl	%eax, %eax
+ffffffff801a2b08: 74 78                	je	0xffffffff801a2b82 <strcmp+0x112>
+ffffffff801a2b0a: b8 01 00 00 00       	movl	$0x1, %eax
+ffffffff801a2b0f: 31 c9                	xorl	%ecx, %ecx
+ffffffff801a2b11: 0f a2                	cpuid
+ffffffff801a2b13: f7 c1 00 00 10 00    	testl	$0x100000, %ecx         # imm = 0x100000
+ffffffff801a2b19: 0f 94 c0             	sete	%al
+ffffffff801a2b1c: b2 02                	movb	$0x2, %dl
+ffffffff801a2b1e: 28 c2                	subb	%al, %dl
+ffffffff801a2b20: 88 15 3d 50 b3 02    	movb	%dl, 0x2b3503d(%rip)    # 0xffffffff82cd7b63 <_ZN7detail_6cache_E+0x3>
+ffffffff801a2b26: f7 c1 00 00 10 00    	testl	$0x100000, %ecx         # imm = 0x100000
+ffffffff801a2b2c: 75 4e                	jne	0xffffffff801a2b7c <strcmp+0x10c>
+ffffffff801a2b2e: 0f b6 05 2c 50 b3 02 	movzbl	0x2b3502c(%rip), %eax   # 0xffffffff82cd7b61 <_ZN7detail_6cache_E+0x1>
+ffffffff801a2b35: 84 c0                	testb	%al, %al
+ffffffff801a2b37: 74 08                	je	0xffffffff801a2b41 <strcmp+0xd1>
+ffffffff801a2b39: 3c 02                	cmpb	$0x2, %al
+ffffffff801a2b3b: 40 0f 94 c7          	sete	%dil
+ffffffff801a2b3f: eb 26                	jmp	0xffffffff801a2b67 <strcmp+0xf7>
+ffffffff801a2b41: 31 ff                	xorl	%edi, %edi
+ffffffff801a2b43: 31 c0                	xorl	%eax, %eax
+ffffffff801a2b45: 31 c9                	xorl	%ecx, %ecx
+ffffffff801a2b47: 0f a2                	cpuid
+ffffffff801a2b49: 85 c0                	testl	%eax, %eax
+ffffffff801a2b4b: 74 3e                	je	0xffffffff801a2b8b <strcmp+0x11b>
+ffffffff801a2b4d: b8 01 00 00 00       	movl	$0x1, %eax
+ffffffff801a2b52: 31 c9                	xorl	%ecx, %ecx
+ffffffff801a2b54: 0f a2                	cpuid
+ffffffff801a2b56: 89 d7                	movl	%edx, %edi
+ffffffff801a2b58: c1 ef 1a             	shrl	$0x1a, %edi
+ffffffff801a2b5b: 83 e7 01             	andl	$0x1, %edi
+ffffffff801a2b5e: 8d 47 01             	leal	0x1(%rdi), %eax
+ffffffff801a2b61: 88 05 fa 4f b3 02    	movb	%al, 0x2b34ffa(%rip)    # 0xffffffff82cd7b61 <_ZN7detail_6cache_E+0x1>
+ffffffff801a2b67: 48 c7 c0 40 28 1a 80 	movq	$-0x7fe5d7c0, %rax      # imm = 0x801A2840
+ffffffff801a2b6e: 48 c7 c6 d0 d1 19 80 	movq	$-0x7fe62e30, %rsi      # imm = 0x8019D1D0
+ffffffff801a2b75: 40 84 ff             	testb	%dil, %dil
+ffffffff801a2b78: 48 0f 45 f0          	cmovneq	%rax, %rsi
+ffffffff801a2b7c: 5b                   	popq	%rbx
+ffffffff801a2b7d: 5d                   	popq	%rbp
+ffffffff801a2b7e: 48 89 f0             	movq	%rsi, %rax
+ffffffff801a2b81: c3                   	retq
+ffffffff801a2b82: c6 05 da 4f b3 02 01 	movb	$0x1, 0x2b34fda(%rip)   # 0xffffffff82cd7b63 <_ZN7detail_6cache_E+0x3>
+ffffffff801a2b89: eb a3                	jmp	0xffffffff801a2b2e <strcmp+0xbe>
+ffffffff801a2b8b: b0 01                	movb	$0x1, %al
+ffffffff801a2b8d: eb d2                	jmp	0xffffffff801a2b61 <strcmp+0xf1>
+ffffffff801a2b8f: cc                   	int3

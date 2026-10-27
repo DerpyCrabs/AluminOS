@@ -1,0 +1,50 @@
+--- a/src/dynapi/SDL_dynapi.h
++++ b/src/dynapi/SDL_dynapi.h
+@@ -43,7 +43,9 @@
+ #include "TargetConditionals.h"
+ #endif
+ 
+-#if defined(SDL_PLATFORM_PRIVATE) // probably not useful on private platforms.
++#if defined(SDL_PLATFORM_ALUMINOS)
++#define SDL_DYNAMIC_API 0 // Native static image: no library replacement/loader.
++#elif defined(SDL_PLATFORM_PRIVATE) // probably not useful on private platforms.
+ #define SDL_DYNAMIC_API 0
+ #elif defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE // probably not useful on iOS.
+ #define SDL_DYNAMIC_API 0
+--- a/include/SDL3/SDL_platform_defines.h
++++ b/include/SDL3/SDL_platform_defines.h
+@@ -473,4 +473,8 @@
+ #define SDL_PLATFORM_3DS 1
+ #endif
+ 
++#if defined(__aluminos__)
++#define SDL_PLATFORM_ALUMINOS 1
++#endif
++
+ #endif /* SDL_platform_defines_h_ */
+--- a/src/SDL.c
++++ b/src/SDL.c
+@@ -702,7 +702,9 @@
+ // Get the name of the platform
+ const char *SDL_GetPlatform(void)
+ {
+-#if defined(SDL_PLATFORM_PRIVATE)
++#if defined(SDL_PLATFORM_ALUMINOS)
++    return "AluminOS";
++#elif defined(SDL_PLATFORM_PRIVATE)
+     return SDL_PLATFORM_PRIVATE_NAME;
+ #elif defined(SDL_PLATFORM_AIX)
+     return "AIX";
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1275,7 +1275,9 @@
+   #endif()
+ endif()
+ 
+-if(UNIX OR APPLE)
++if(CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++  set(HAVE_DLOPEN FALSE) # Native static components have no ELF loader.
++elseif(UNIX OR APPLE)
+   # Relevant for Unix/Darwin only
+   set(DYNAPI_NEEDS_DLOPEN 1)
+   CheckDLOPEN()

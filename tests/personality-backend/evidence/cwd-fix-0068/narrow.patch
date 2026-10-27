@@ -1,0 +1,51 @@
+--- frozen/personality/libc/runtime/src/browser.rs
++++ fixed/personality/libc/runtime/src/browser.rs
+@@ -55,10 +55,23 @@
+             let cwd = self
+                 .backend
+                 .open(&s.cwd_path[..s.cwd_len], directory_options())?;
+-            if self.backend.metadata(&cwd)?.kind != FileKind::Directory {
++            let metadata = self.backend.metadata(&cwd)?;
++            if metadata.kind != FileKind::Directory {
+                 return Err(Error::NotDirectory);
+             }
++            if !metadata.permissions.execute {
++                return Err(Error::Denied);
++            }
++            // Stage the authentic capability's canonical path before publication,
++            // exactly as Chdir does. A failed lookup leaves configuration intact.
++            let mut bytes = [0; PATH_MAX];
++            let n = self.backend.file_path(&cwd, &mut bytes)?;
++            if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) {
++                return Err(Error::Io);
++            }
+             s.cwd = Some(cwd);
++            s.cwd_path = bytes;
++            s.cwd_len = n;
+             s.browser = Some(config);
+             Ok(())
+         })
+--- frozen/tests/personality-backend/browser_calls.rs
++++ fixed/tests/personality-backend/browser_calls.rs
+@@ -44,8 +44,9 @@
+     let mut store=store();store.install_resources(&[ResourceFile{path:b"/res/fonts/a.ttf",data:b"font bytes"},ResourceFile{path:b"/res/fonts/b.ttf",data:b"other"},ResourceFile{path:b"/res/fonts.conf",data:b"config"}],now(2)).unwrap();
+     let model=Box::leak(Box::new(Model{store:Rc::new(RefCell::new(store)),relative_calls:std::cell::Cell::new(0),waits:std::cell::Cell::new(0)}));
+     let arg=*b"browser\0";let arg=Box::leak(Box::new(arg));let argv=Box::leak(Box::new([arg.as_mut_ptr().cast::<c_char>(),ptr::null_mut()]));let env=Box::leak(Box::new([ptr::null_mut::<c_char>()]));
+-    let runtime=Box::leak(Box::new(Runtime::<_,16,8,8>::new(model,Config{startup:Startup{argc:1,argv:argv.as_mut_ptr(),envc:0,envp:env.as_mut_ptr()},cwd:b"/",fini:&[],allocator:Allocator{allocate,free},stat:StatPolicy{storage:0,device:17,principal:Principal{uid:1000,gid:2000},block_size:4096,read_mode:0o400,write_mode:0o200,execute_mode:0o100,diagnostic_device:18}},[None,None,None]).unwrap()));
++    let runtime=Box::leak(Box::new(Runtime::<_,16,8,8>::new(model,Config{startup:Startup{argc:1,argv:argv.as_mut_ptr(),envc:0,envp:env.as_mut_ptr()},cwd:b"/res/fonts/..",fini:&[],allocator:Allocator{allocate,free},stat:StatPolicy{storage:0,device:17,principal:Principal{uid:1000,gid:2000},block_size:4096,read_mode:0o400,write_mode:0o200,execute_mode:0o100,diagnostic_device:18}},[None,None,None]).unwrap()));
+     runtime.configure_browser(BrowserConfig{executable_path:b"/components/browser",hostname:b"actual-fixture-host",clock_ticks_per_second:1_000_000_000,physical_pages:16384}).unwrap();BROWSER.install(runtime).unwrap();
++    let mut initial_cwd=[0x44u8;128];assert_eq!(aluminos_libc_v1_GetCwd(initial_cwd.as_mut_ptr().cast(),128),0);assert_eq!(CStr::from_ptr(initial_cwd.as_ptr().cast()).to_bytes(),b"/res");
+     assert_eq!(aluminos_libc_v1_GetUid(),1000);assert_eq!(aluminos_libc_v1_GetEuid(),1000);assert_eq!(aluminos_libc_v1_GetGid(),2000);assert_eq!(aluminos_libc_v1_GetEgid(),2000);
+     let mut text=[0u8;128];assert_eq!(aluminos_libc_executable_path(text.as_mut_ptr().cast(),text.len()),0);assert_eq!(CStr::from_ptr(text.as_ptr().cast()).to_bytes(),b"/components/browser");text.fill(0x44);assert_eq!(aluminos_libc_executable_path(text.as_mut_ptr().cast(),2),36);assert_eq!(text,[0x44;128]);
+     let mut value=-77;assert_eq!(aluminos_libc_v1_Sysconf(30,&mut value),0);assert_eq!(value,4096);assert_eq!(aluminos_libc_v1_Sysconf(85,&mut value),0);assert_eq!(value,16384);assert_eq!(aluminos_libc_v1_Sysconf(4,&mut value),0);assert_eq!(value,16);assert_eq!(aluminos_libc_v1_Sysconf(16,&mut value),95);assert_eq!(value,16);
+--- frozen/adr/0068-browser-libc-capabilities.md
++++ fixed/adr/0068-browser-libc-capabilities.md
+@@ -21,7 +21,7 @@
+ `relative_open(&OwnedFile, path, OpenOptions)`. Ordinary handles remain owned native
+ capabilities; all descriptor numbers, C modes, errno, dirent bytes and cursors stay
+ inside personality/libc/runtime. The backend's real Host/Frames/Scheduler hooks,
+-ResourceFile input and install_resources API remain unchanged. The import baseline
++ResourceFile input and install_resources API remain unchanged. The backend source after resource import (not the browser undefined-symbol list)
+ was SHA256 10507b22d720f40d466bb66ea8ba1756dd06d0c5bf1be3c2424f117375e0790f.
+ 
+ ## Actual filesystem behavior

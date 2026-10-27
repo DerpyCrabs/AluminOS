@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fresh dedicated tree per invocation. Never rsync --delete or touch spark-1.
+# Fresh dedicated tree per invocation; this wrapper uses the configured build runners.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 action=${1:-test}
@@ -7,6 +7,11 @@ if (($#)); then shift; fi
 target=all
 timeout=120
 image_case=
+if [[ "$action" == demo ]]; then
+    target=x86_64
+    timeout=440
+    image_case=browser
+fi
 while (($#)); do
     case "$1" in
         --target) target=${2:?missing target}; shift 2 ;;
@@ -15,10 +20,19 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
-case "$action" in build|test|host-test|arch-check) ;; *) echo 'Use build, test, host-test or arch-check' >&2; exit 2 ;; esac
+case "$action" in demo|build|run|test|host-test|arch-check) ;; *) echo 'Use demo, build, run, test, host-test or arch-check' >&2; exit 2 ;; esac
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
-case "$image_case" in ""|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
+if [[ "$action" == demo && ( "$target" != x86_64 || "$image_case" != browser ) ]]; then
+    echo 'demo requires x86_64 and the complete browser image' >&2; exit 2
+fi
+if [[ ( "$image_case" == cxx || "$image_case" == browser ) && "$target" != x86_64 ]]; then
+    echo "$image_case requires explicit --target x86_64" >&2; exit 2
+fi
+if [[ "$action" == run && ( "$target" == all || -z "$image_case" ) ]]; then
+    echo 'run requires one explicit --target and --case; skips host suites' >&2; exit 2
+fi
 run_one() {
     local arch=$1 runner remote status=0 evidence
     case "$arch" in aarch64) runner=spark-3 ;; x86_64) runner=spark-2 ;; esac
@@ -26,6 +40,9 @@ run_one() {
     [[ "$remote" =~ ^/home/crab/Projects/AluminOS-runs/run\.[a-zA-Z0-9]+$ ]] || { echo 'Unexpected remote directory' >&2; return 1; }
     echo "Runner: $runner; checkout: $remote"
     rsync -a --exclude=/.git --exclude=/target --exclude=/.venv --exclude=/__pycache__ --exclude='*.pyc' "$root/" "$runner:$remote/" || return $?
+    if [[ -n "${ALUMINOS_NETWORK_CODE:-}" ]]; then
+        rsync -a --protect-args -- "$ALUMINOS_NETWORK_CODE" "$runner:$remote/network-firmware.fd" || return $?
+    fi
     evidence="$root/target/remote-evidence/$runner/$(basename "$remote")"
     mkdir -p "$evidence" || return $?
     # Values interpolated below are all allowlisted above or validated remote paths.
@@ -33,6 +50,8 @@ run_one() {
 set -euo pipefail
 cd "$1"
 export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_BUILD_JOBS=8
+if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 # Installation is intentionally explicit, not performed by the harness.
 cargo +nightly-2026-10-26 --version
 case_args=()

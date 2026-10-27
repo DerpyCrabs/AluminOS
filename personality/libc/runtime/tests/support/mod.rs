@@ -1,0 +1,296 @@
+#![allow(unused_imports, dead_code)]
+use aluminos_libc_native_runtime::{abi, descriptors::*, lifecycle::*, memory::*, native::*};
+use std::{
+    alloc::{Layout, alloc_zeroed, dealloc},
+    cell::{Cell, RefCell},
+    ptr::NonNull,
+    rc::Rc,
+    sync::atomic::AtomicI32,
+};
+pub struct Pages {
+    ptr: NonNull<u8>,
+    size: usize,
+    dropped: Rc<Cell<usize>>,
+}
+unsafe impl PageLease for Pages {
+    fn base(&self) -> NonNull<u8> {
+        self.ptr
+    }
+    fn bytes(&self) -> usize {
+        self.size
+    }
+}
+impl Drop for Pages {
+    fn drop(&mut self) {
+        self.dropped.set(self.dropped.get() + 1);
+        unsafe {
+            dealloc(
+                self.ptr.as_ptr(),
+                Layout::from_size_align(self.size, 4096).unwrap(),
+            );
+        }
+    }
+}
+pub struct File {
+    kind: FileKind,
+    path: Vec<u8>,
+    dropped: Rc<Cell<usize>>,
+}
+impl Drop for File {
+    fn drop(&mut self) {
+        self.dropped.set(self.dropped.get() + 1);
+    }
+}
+pub struct Backend {
+    pub depth: Cell<usize>,
+    pub context: Cell<bool>,
+    pub hook: Cell<Option<fn()>>,
+    pub time: Cell<Option<Timestamp>>,
+    pub entropy_ok: Cell<bool>,
+    pub panic_log: Cell<bool>,
+    pub reenter_read: Cell<bool>,
+    pub messages: RefCell<Vec<Vec<u8>>>,
+    pub pages: Rc<Cell<usize>>,
+    pub files: Rc<Cell<usize>>,
+    pub opens: Cell<usize>,
+    pub data: RefCell<Vec<u8>>,
+    pub fail: Cell<bool>,
+    pub waits: Cell<usize>,
+    pub yields: Cell<usize>,
+}
+impl Backend {
+    pub fn new() -> Self {
+        Self {
+            depth: Cell::new(0),
+            context: Cell::new(true),
+            hook: Cell::new(None),
+            time: Cell::new(None),
+            entropy_ok: Cell::new(false),
+            panic_log: Cell::new(false),
+            reenter_read: Cell::new(false),
+            messages: RefCell::new(Vec::new()),
+            pages: Rc::new(Cell::new(0)),
+            files: Rc::new(Cell::new(0)),
+            opens: Cell::new(0),
+            data: RefCell::new(b"abcdef".to_vec()),
+            fail: Cell::new(false),
+            waits: Cell::new(0),
+            yields: Cell::new(0),
+        }
+    }
+}
+// Test-only in-memory service: never linked as a target provider. Scheduling is
+// modeled separately; this backend is not evidence of native service readiness.
+unsafe impl NativeServices for Backend {
+    type Mask<'a> = Mask<'a>;
+    fn mask(&self) -> Mask<'_> {
+        self.depth.set(self.depth.get() + 1);
+        Mask(&self.depth)
+    }
+    fn is_current_context(&self) -> bool {
+        self.context.get()
+    }
+    type Pages = Pages;
+    type Mapping = UnavailableMapping;
+    fn map_zeroed(&self,_:usize,_:MappingAccess)->Result<Self::Mapping>{Err(Error::Unsupported)}
+    fn map_file(&self,_:&Self::OwnedFile,_:u64,_:usize,_:MappingAccess,_:FileView)->Result<Self::Mapping>{Err(Error::Unsupported)}
+    fn protect_mapping(&self,_:&mut Self::Mapping,_:MappingAccess)->Result<()>{Err(Error::Unsupported)}
+    fn release_mapping(&self,_:Self::Mapping)->Result<()>{Err(Error::Unsupported)}
+
+    type OwnedFile = File;
+    type Directory = ();
+    fn relative_open(&self, dir: &File, path: &[u8], options: OpenOptions) -> Result<File> {
+        if dir.kind != FileKind::Directory {
+            return Err(Error::NotDirectory);
+        }
+        let mut full = dir.path.clone();
+        if full != b"/" {
+            full.push(b'/');
+        }
+        full.extend_from_slice(path);
+        self.open(&full, options)
+    }
+    fn snapshot_directory(&self, dir: &File) -> Result<()> {
+        if dir.kind != FileKind::Directory {
+            return Err(Error::NotDirectory);
+        }
+        Ok(())
+    }
+    fn allocate_pages(&self, count: usize) -> Result<Pages> {
+        if self.fail.get() {
+            return Err(Error::Exhausted);
+        }
+        let size = count.checked_mul(4096).ok_or(Error::Overflow)?;
+        let layout = Layout::from_size_align(size, 4096).map_err(|_| Error::Overflow)?;
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(Error::Exhausted)?;
+        Ok(Pages {
+            ptr,
+            size,
+            dropped: self.pages.clone(),
+        })
+    }
+    fn open(&self, path: &[u8], _: OpenOptions) -> Result<File> {
+        if self.fail.get() {
+            return Err(Error::Missing);
+        }
+        self.opens.set(self.opens.get() + 1);
+        Ok(File {
+            kind: if path == b"/dir" {
+                FileKind::Directory
+            } else if path == b"/console" {
+                FileKind::Diagnostic
+            } else {
+                FileKind::Regular
+            },
+            path: path.to_vec(),
+            dropped: self.files.clone(),
+        })
+    }
+    fn read_at(&self, _: &File, offset: u64, out: &mut [u8]) -> Result<usize> {
+        if self.reenter_read.get() {
+            if let Some(hook) = self.hook.get() {
+                hook();
+            }
+        }
+        if self.fail.get() {
+            return Err(Error::Io);
+        }
+        let data = self.data.borrow();
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let count = (data.len() - start).min(out.len());
+        out[..count].copy_from_slice(&data[start..start + count]);
+        Ok(count)
+    }
+    fn write(&self, _: &File, position: WritePosition, input: &[u8]) -> Result<WriteResult> {
+        if self.fail.get() {
+            return Err(Error::ReadOnly);
+        }
+        let mut data = self.data.borrow_mut();
+        let start = match position {
+            WritePosition::At(n) => usize::try_from(n).map_err(|_| Error::Overflow)?,
+            WritePosition::Append => data.len(),
+        };
+        let end = start.checked_add(input.len()).ok_or(Error::Overflow)?;
+        let length = end.max(data.len());
+        data.resize(length, 0);
+        data[start..end].copy_from_slice(input);
+        Ok(WriteResult {
+            bytes: input.len(),
+            next: end as u64,
+        })
+    }
+    fn metadata(&self, file: &File) -> Result<Metadata> {
+        let mut m = self.path_metadata(&file.path, true)?;
+        m.kind = file.kind;
+        Ok(m)
+    }
+    fn path_metadata(&self, _: &[u8], _: bool) -> Result<Metadata> {
+        Ok(Metadata {
+            object: 7,
+            storage: 2,
+            kind: FileKind::Regular,
+            length: self.data.borrow().len() as u64,
+            links: 1,
+            permissions: Permissions {
+                read: true,
+                write: true,
+                execute: false,
+            },
+            accessed: Timestamp {
+                seconds: 42,
+                nanos: 0,
+            },
+            modified: Timestamp {
+                seconds: 42,
+                nanos: 0,
+            },
+            changed: Timestamp {
+                seconds: 42,
+                nanos: 0,
+            },
+        })
+    }
+    fn relative_metadata(&self, file: &File, path: &[u8], follow: bool) -> Result<Metadata> {
+        if file.kind != FileKind::Directory {
+            return Err(Error::NotDirectory);
+        }
+        self.path_metadata(path, follow)
+    }
+    fn file_path(&self, _: &File, out: &mut [u8]) -> Result<usize> {
+        if out.len() < 5 {
+            return Err(Error::NameTooLong);
+        }
+        out[..5].copy_from_slice(b"/file");
+        Ok(5)
+    }
+    fn is_terminal(&self, file: &File) -> Result<bool> {
+        Ok(file.kind == FileKind::Diagnostic)
+    }
+    fn clock(&self, _: Clock) -> Result<Timestamp> {
+        self.time.get().ok_or(Error::Unsupported)
+    }
+    fn entropy(&self, out: &mut [u8]) -> Result<()> {
+        if self.entropy_ok.get() {
+            out.fill(0xa5);
+            Ok(())
+        } else {
+            Err(Error::Unsupported)
+        }
+    }
+    fn component_id(&self) -> ComponentId {
+        ComponentId::assigned(19).unwrap()
+    }
+    fn task_id(&self) -> TaskId {
+        TaskId::assigned(23).unwrap()
+    }
+    fn task_name(&self, task: TaskId, out: &mut [u8]) -> Result<usize> {
+        if task.get() != 23 {
+            return Err(Error::Missing);
+        }
+        if out.len() < 4 {
+            return Err(Error::NameTooLong);
+        }
+        out[..4].copy_from_slice(b"task");
+        Ok(4)
+    }
+    fn diagnostic(&self, text: &[u8]) {
+        assert!(!self.panic_log.get(), "injected backend panic");
+        self.messages.borrow_mut().push(text.to_vec());
+    }
+    fn fatal(&self) -> ! {
+        std::process::exit(86)
+    }
+    fn compare_park(&self, word: &AtomicI32, expected: i32, _: Option<Duration>) -> Result<()> {
+        assert_eq!(self.depth.get(), 0);
+        if let Some(hook) = self.hook.get() {
+            hook();
+        }
+        if word.load(std::sync::atomic::Ordering::Acquire) != expected {
+            return Err(Error::CompareMismatch);
+        }
+        self.waits.set(self.waits.get() + 1);
+        Err(Error::TimedOut)
+    }
+    fn wake(&self, _: &AtomicI32, _: Wake) -> Result<()> {
+        Err(Error::Missing)
+    }
+    fn yield_now(&self) {
+        assert_eq!(self.depth.get(), 0);
+        if let Some(hook) = self.hook.get() {
+            hook();
+        }
+        self.yields.set(self.yields.get() + 1)
+    }
+    fn exit_task(&self) -> ! {
+        std::process::exit(87)
+    }
+}
+
+pub struct Mask<'a>(&'a Cell<usize>);
+impl Drop for Mask<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}

@@ -1,0 +1,3 @@
+# The initial x86 guest contract does not include SIMD/FPU context ownership.
+[target.x86_64-unknown-none]
+rustflags = ['--cfg', 'poly1305_force_soft', '--cfg', 'chacha20_force_soft', '--cfg', 'curve25519_dalek_backend="serial"']

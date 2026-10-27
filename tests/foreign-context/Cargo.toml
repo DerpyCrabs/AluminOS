@@ -1,0 +1,9 @@
+[package]
+name = "aluminos-foreign-context-tests"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+aluminos-platform = { path = "../../kernel/platform" }
+[dev-dependencies]
+aluminos-acpi = { path = "../../firmware/acpi" }

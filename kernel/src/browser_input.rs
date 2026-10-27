@@ -1,0 +1,241 @@
+//! Native seat routing. Commands are owned scalars; callers dispatch them only
+//! after releasing the desktop/service borrow and the allocator mask.
+use alloc::{collections::VecDeque, vec::Vec};
+use aluminos_desktop::{Desktop, WindowId};
+use aluminos_input::{Button, Event, InputSink, Key, KeyState};
+
+/// Desktop ignores key events; browser paints and preedit updates publish their
+/// own changed frames. Pointer/focus/resize/loss reports retain shell redraws.
+pub fn shell_redraw(events: &[Event]) -> bool {
+    events.iter().any(|event| !matches!(event, Event::Key { .. }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    AddressFocus,
+    Focus(bool),
+    Resize { width:u32, height:u32 },
+    Pointer { kind:u32, x:i32, y:i32, button:u32, buttons:u32, modifiers:u32 },
+    Key { key:Key, state:KeyState, modifiers:u32 },
+}
+#[derive(Default)]
+pub struct Seat {
+    held:u16, caps:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
+}
+impl Seat {
+    pub fn new()->Self {Self {focused:true,..Self::default()}}
+    fn modifiers(&self)->u32 {
+        u32::from(self.held&3!=0) | (u32::from(self.caps)<<1)
+            | (u32::from(self.held&12!=0)<<2) | (u32::from(self.held&48!=0)<<3)
+            | (u32::from(self.held&192!=0)<<4)
+    }
+    fn key(&mut self,key:Key,state:KeyState) {
+        let bit=match key {Key::LeftShift=>1,Key::RightShift=>2,Key::LeftControl=>4,
+            Key::RightControl=>8,Key::LeftAlt=>16,Key::RightAlt=>32,
+            Key::LeftMeta=>64,Key::RightMeta=>128,_=>0};
+        if state==KeyState::Released {self.held&=!bit;}else{self.held|=bit;}
+        if key==Key::CapsLock && state==KeyState::Pressed {self.caps=!self.caps;}
+    }
+    fn pointer(&mut self,desktop:&Desktop,window:WindowId,button:Option<(Button,bool)>,out:&mut VecDeque<Command>) {
+        let Some(p)=desktop.pointer() else{return;};
+        let Some(w)=desktop.bounds(window) else{return;};
+        let (x,y)=(p.x-w.x,p.y-w.y-36);
+        if self.system_primary && (button.is_none() || matches!(button,Some((Button::Primary,_)))) {
+            if self.inside {out.push_back(Command::Pointer{kind:3,x,y,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});}
+            self.inside=false;
+            return;
+        }
+        let inside=!self.system_primary && x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height.saturating_sub(36);
+        if let Some((button,down))=button {
+            let bit=match button {Button::Primary=>1,Button::Secondary=>2,Button::Middle=>4,Button::Back=>8,Button::Forward=>16,Button::Contact=>return};
+            if down && inside {self.buttons|=bit;}
+            else if down || self.buttons&bit==0 {return;}
+            else {self.buttons&=!bit;}
+            out.push_back(Command::Pointer{kind:if down{0}else{1},x,y,button:bit,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});
+        }else if inside || self.buttons!=0 {
+            out.push_back(Command::Pointer{kind:2,x,y,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});
+        }else if self.inside {
+            out.push_back(Command::Pointer{kind:3,x,y,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});
+        }
+        self.inside=inside;
+    }
+    fn apply(&mut self,desktop:&mut Desktop,window:WindowId,events:&[Event],out:&mut VecDeque<Command>) {
+        let before=desktop.bounds(window);
+        desktop.batch(events);
+        if let (Some(before),Some(after))=(before,desktop.bounds(window)) {
+            if (before.width,before.height)!=(after.width,after.height) {
+                out.push_back(Command::Resize{width:after.width,height:after.height.saturating_sub(36)});
+            }
+        }
+    }
+    pub fn batch(&mut self,desktop:&mut Desktop,window:WindowId,events:&[Event],out:&mut VecDeque<Command>)->Result<(),()> {
+        if events.iter().any(|e|matches!(e,Event::Resynchronize)){return Err(());}
+        let mut start=0;
+        for (i,event) in events.iter().enumerate() {
+            if matches!(event,Event::Absolute{..}) {continue;}
+            if start<i {self.apply(desktop,window,&events[start..i],out);self.pointer(desktop,window,None,out);}
+            desktop.batch(core::slice::from_ref(event));
+            match *event {
+                Event::Button{button,pressed}=>{
+                    if button==Button::Primary && pressed {self.system_primary=desktop.pointer_capture()==Some(window);}
+                    let focused=desktop.focused()==Some(window);
+                    if focused!=self.focused {out.push_back(Command::Focus(focused));self.focused=focused;}
+                    self.pointer(desktop,window,Some((button,pressed)),out);
+                    if button==Button::Primary && !pressed {self.system_primary=false;}
+                }
+                Event::Key{key,state}=>{self.key(key,state);if self.focused {
+                    if key==Key::Us('l') && state==KeyState::Pressed && self.modifiers()&(4|8|16)==4 {out.push_back(Command::AddressFocus);}
+                    else {out.push_back(Command::Key{key,state,modifiers:self.modifiers()});}
+                }}
+                _=>{}
+            }
+            start=i+1;
+        }
+        if start<events.len(){self.apply(desktop,window,&events[start..],out);self.pointer(desktop,window,None,out);}
+        if out.len()>1024 {return Err(());} Ok(())
+    }
+}
+pub fn browser_modifiers(system:u32)->u32 {
+    ((system>>3)&1) | ((system>>1)&2) | ((system&1)<<2) | ((system>>1)&8)
+}
+pub fn system_key(key:Key)->(u32,u32) {
+    match key {Key::Us(c)=>(1,c as u32),Key::Backspace=>(3,0),Key::Escape=>(4,0),Key::Enter=>(5,0),Key::Tab=>(6,0),_=>(7,0)}
+}
+/// Pinned LibWeb/UIEvents/KeyCode.h values. Text insertion always uses Interaction.
+pub fn browser_key(key:Key)->u32 {
+    match key {
+        Key::Us(c @ 'a'..='z')=>c.to_ascii_uppercase() as u32,
+        Key::Us(c @ '0'..='9')=>c as u32,Key::Us(' ')=>0x20,
+        Key::Us('\'')=>0x7d,Key::Backspace=>8,Key::Tab=>9,Key::Enter=>13,
+        Key::LeftShift=>0x10,Key::RightShift=>0xb0,Key::LeftControl=>0x11,Key::RightControl=>0xb1,
+        Key::LeftAlt=>0x12,Key::RightAlt=>0xb2,Key::CapsLock=>0x14,Key::Escape=>0x1b,
+        Key::PageUp=>0x21,Key::PageDown=>0x22,Key::End=>0x23,Key::Home=>0x24,
+        Key::Left=>0x25,Key::Up=>0x26,Key::Right=>0x27,Key::Down=>0x28,Key::Delete=>0x2e,
+        Key::Insert=>0x7e,Key::Function(n @ 1..=12)=>0x6f+u32::from(n),_=>0,
+    }
+}
+/// Completed user rejection is not a successful DOM mutation, nor permission
+/// to retry/fall back. BUSY occurs before the frontend performs the operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch { Completed, Rejected(u32), Busy }
+/// One queued/running owner delivery. Nested polling cannot schedule another
+/// frontend call until the runtime retires the first capture, including cancel.
+#[derive(Default)]
+pub struct Delivery { outstanding:bool }
+impl Delivery {
+    pub fn reserve(&mut self,has_work:bool)->bool {
+        if !has_work || self.outstanding {return false;}
+        self.outstanding=true;true
+    }
+    pub fn retire(&mut self)->bool {core::mem::replace(&mut self.outstanding,false)}
+}
+pub fn disposition(status:u32)->Result<Dispatch,u32> {
+    match status {
+        0=>Ok(Dispatch::Completed),
+        1|4|13=>Ok(Dispatch::Rejected(status)),
+        12=>Ok(Dispatch::Busy),
+        other=>Err(other),
+    }
+}
+/// Drain at most eight synchronous frontend calls. Each closure must end its
+/// own borrow/mask before returning; BUSY and errors retain the current command.
+/// The caller refreshes the authoritative frontend snapshot once after draining.
+pub fn drain_commands(
+    mut next: impl FnMut() -> Option<Command>,
+    mut dispatch: impl FnMut(Command) -> Result<Dispatch,u32>,
+    mut retire: impl FnMut(Dispatch),
+) -> Result<(),u32> {
+    for _ in 0..8 {
+        let Some(command)=next() else {break;};
+        match dispatch(command)? {
+            Dispatch::Busy=>break,
+            result=>retire(result),
+        }
+    }
+    Ok(())
+}
+#[derive(Default)]
+pub struct Batches(pub Vec<Vec<Event>>);
+impl InputSink for Batches {fn batch(&mut self,events:&[Event]) {self.0.push(events.to_vec());}}
+
+#[cfg(not(test))]
+mod native {
+    use super::*;
+    use crate::browser_owner::BrowserOwner;
+    use aluminos_browser_interaction::{KeyEvent,OwnedText,Session};
+    use core::{ffi::c_void,ptr};
+    #[repr(C)]
+    pub struct Snapshot {
+        pub focused:u32,pub editable:u32,pub caret_valid:u32,pub composing:u32,
+        pub view_id:u64,pub editor_id:u64,pub session:Session,
+        pub x:i32,pub y:i32,pub width:i32,pub height:i32,
+        pub selection_start:u32,pub selection_end:u32,pub preedit:OwnedText,
+    }
+    const _: () = {
+        assert!(core::mem::size_of::<Snapshot>()==104);
+        assert!(core::mem::offset_of!(Snapshot,session)==32);
+        assert!(core::mem::offset_of!(Snapshot,x)==48);
+        assert!(core::mem::offset_of!(Snapshot,preedit)==72);
+    };
+    impl Snapshot {
+        fn empty()->Self {Self {focused:0,editable:0,caret_valid:0,composing:0,view_id:0,editor_id:0,
+            session:Session::default(),x:0,y:0,width:0,height:0,selection_start:0,selection_end:0,
+            preedit:OwnedText {data:ptr::null(),size:0,owner:ptr::null_mut(),release:None}}}
+    }
+    unsafe extern "C" {
+        fn aluminos_browser_entry_v1_resize(width:u32,height:u32)->u32;
+        fn aluminos_browser_entry_v1_navigate(url:*const u8,length:usize)->u32;
+        fn aluminos_browser_entry_v1_interaction_focus(active:u32)->u32;
+        fn aluminos_browser_entry_v1_interaction_key(event:KeyEvent)->u32;
+        fn aluminos_browser_entry_v1_key(down:u32,key:u32,modifiers:u32,scalar:u32,repeat:u32)->u32;
+        fn aluminos_browser_entry_v1_pointer(kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32)->u32;
+        fn aluminos_browser_entry_v1_interaction_snapshot(out:*mut Snapshot)->u32;
+    }
+    /// One command per outer pump. BUSY keeps the command for the next pump.
+    pub fn dispatch(command:Command)->Result<Dispatch,u32> {
+        // SAFETY: sole authenticated owner calls outside masks/borrows after
+        // entry initialization. All arguments are bounded native scalars.
+        let status=unsafe {match command {
+            Command::AddressFocus=>return Err(1),
+            Command::Resize{width,height}=>aluminos_browser_entry_v1_resize(width,height),
+            Command::Focus(active)=>aluminos_browser_entry_v1_interaction_focus(u32::from(active)),
+            Command::Pointer{kind,x,y,button,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(kind,x,y,button,buttons,modifiers,0,0),
+            Command::Key{key,state,modifiers}=>{
+                let (kind,label)=system_key(key);
+                let status=aluminos_browser_entry_v1_interaction_key(KeyEvent{key:kind,us_label:label,pressed:u32::from(state!=KeyState::Released),modifiers});
+                if matches!(status,10|11|14) {
+                    aluminos_browser_entry_v1_key(u32::from(state!=KeyState::Released),browser_key(key),browser_modifiers(modifiers),0,u32::from(state==KeyState::Repeat))
+                }else{status}
+            }
+        }};
+        // Resize is a geometry contract, not an ordinary rejected edit.
+        // Never silently keep native and foreign viewport dimensions different.
+        if matches!(command,Command::Resize{..}) && status!=0 {return Err(status);}
+        disposition(status)
+    }
+    pub fn navigate(url:&str)->Result<Dispatch,u32> {
+        // SAFETY: actual initialized owner calls outside every native borrow/mask.
+        // The immutable owned UTF-8 allocation remains live through this call.
+        let status=unsafe{aluminos_browser_entry_v1_navigate(url.as_ptr(),url.len())};
+        match status {0=>Ok(Dispatch::Completed),1=>Ok(Dispatch::Rejected(1)),other=>Err(other)}
+    }
+    pub fn overlay(owner:&BrowserOwner)->Result<(),u32> {
+        let mut snapshot=Snapshot::empty();
+        // SAFETY: exact C layout, writable call-local output, live owner frontend.
+        let status=unsafe{aluminos_browser_entry_v1_interaction_snapshot(&mut snapshot)};
+        let result=if status==12 {Ok(())}else if status==0 {
+            if snapshot.preedit.size>4096 || (snapshot.preedit.size!=0&&snapshot.preedit.data.is_null()) {Err(15)}else{
+                // SAFETY: trusted frontend snapshot owns this immutable range
+                // until the release below. Native copying does not pump/reenter.
+                let bytes=if snapshot.preedit.size==0 {&[]}else{unsafe{core::slice::from_raw_parts(snapshot.preedit.data,snapshot.preedit.size)}};
+                owner.update_preedit(&snapshot,bytes)
+            }
+        }else if matches!(status,11|14) {owner.clear_preedit();Ok(())}else{Err(status)};
+        // SAFETY: exact transferred callback/owner from genuine frontend, called
+        // once outside every native mask/borrow, including rejected snapshots.
+        if let Some(release)=snapshot.preedit.release {unsafe{release(snapshot.preedit.owner as *mut c_void)};}
+        result
+    }
+}
+#[cfg(not(test))]
+pub use native::{dispatch,navigate,overlay,Snapshot};

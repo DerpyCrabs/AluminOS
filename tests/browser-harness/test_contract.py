@@ -1,0 +1,65 @@
+"""Focused harness contract checks; run only on an isolated Spark checkout."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+class Contract(unittest.TestCase):
+    def test_build_environment_and_provision_order(self):
+        source = (ROOT / 'xtask/src/main.rs').read_text()
+        self.assertIn('cmd.env("ALUMINOS_BROWSER_INPUTS", invocation.join("browser-inputs"))', source)
+        self.assertIn('source.join("toolchains/cxx/browser-inputs.py")', source)
+        self.assertLess(source.index('source.join("toolchains/cxx/browser-inputs.py")'), source.index('let fat = build(&source'))
+        self.assertIn('invocation.join("browser-kernel.elf")', source)
+        self.assertIn('image_files.push(fat.join("browser-resources.tar"))', source)
+
+    def test_bootstrap_records_use_explicit_browser_boundary(self):
+        valid = ("AluminOS: BOOT-STATE v1 arch=x86_64 phase=before-console\n"
+                 "sp-sample=0x1000 extent=unknown CR0=0x1 CR3=0x2 CR4=0x3 EFER=0x4 PAT=0x5\n"
+                 "CPUID pa-bits=40 nx=true pat=true MTRR present\n"
+                 "AluminOS: BOOT-STATE end support=unvalidated\n"
+                 "image-physical=0x1000 hhdm=0xffff800000000000\n"
+                 "AluminOS: OWNED-MEMORY roots=1 tables=2 leaves=1 page-size=4096\n"
+                 "AluminOS: ACPI reread checksum=ok\n"
+                 "AluminOS: BROWSER entry-result=0 startup=ready\n")
+        marker = 'AluminOS: BROWSER entry-result=0 startup=ready\n'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'serial'
+            for script in ('test-boot-state.py', 'test-memory-takeover.py'):
+                def run(text, browser=True):
+                    path.write_text(text)
+                    return subprocess.run(['python3', str(ROOT/'scripts'/script)] +
+                        (['--browser'] if browser else []) + ['x86_64', str(path)], capture_output=True).returncode
+                self.assertEqual(run(valid), 0)
+                for bad in (valid.replace(marker, ''), valid+marker,
+                            valid.replace('entry-result=0', 'entry-result=1'),
+                            marker+valid.replace(marker, ''), valid+'AluminOS: TEST FAIL\n'):
+                    self.assertNotEqual(run(bad), 0)
+                self.assertNotEqual(run(valid, False), 0)
+                self.assertEqual(run(valid+'AluminOS: TEST PASS\n', False), 0)
+
+    def test_remote_forwarding_and_target_rejection(self):
+        source = (ROOT / 'scripts/remote.sh').read_text()
+        self.assertIn('|browser)', source)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / 'bin'
+            binary.mkdir()
+            cargo = binary / 'cargo'
+            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n')
+            cargo.chmod(0o755)
+            env = dict(os.environ, HOME=str(root), PATH=str(binary)+':'+os.environ['PATH'], CALLS=str(root/'calls'))
+            body = source.split("<<'REMOTE'", 1)[1].split('\n', 1)[1].split('\nREMOTE', 1)[0]
+            result = subprocess.run(['bash', '-s', '--', str(root), 'build', 'x86_64', '120', 'browser'], input=body, text=True, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('xtask build --target x86_64 --timeout 120 --case browser', (root/'calls').read_text())
+            for target in ('all', 'aarch64'):
+                result = subprocess.run(['bash', str(ROOT/'scripts/remote.sh'), 'build', '--target', target, '--case', 'browser'], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('browser requires explicit --target x86_64', result.stderr)
+
+if __name__ == '__main__':
+    unittest.main()

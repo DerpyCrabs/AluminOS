@@ -1,0 +1,10 @@
+{
+  "original_source": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/AluminOSBrowser/NativeView.cpp",
+  "original_source_sha256": "a9b1260e13b6f625a04df244f7551eb5a0c62049de76e29c2ddf6e246690eb17",
+  "source_sha256": "9037ef09903a42bb3cb72ffe9a5de22e9ae97031e4cead835ab4331607f044e9",
+  "original_archive_sha256": "e53e29a6b97dea7e1a54d1480c7642a5c9a76d9fa153c1c3f23356e46a0676d1",
+  "archive_sha256": "60189444a0e59c9cc3998454bd20854d40b27f7eb99d67c5deb65f88d14aa139",
+  "changed_members": [
+    "NativeView.cpp.o"
+  ]
+}

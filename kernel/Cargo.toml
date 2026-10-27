@@ -13,6 +13,12 @@ bench = false
 test-fail = []
 test-component-fatal = []
 test-display = []
+test-input = ["test-display"]
+test-threads = ["test-display", "dep:aluminos-scheduler"]
+test-text = ["test-input", "dep:aluminos-font"]
+test-network = ["test-display", "dep:aluminos-network", "dep:aluminos-tls"]
+test-cxx = ["test-network", "dep:aluminos-native-services", "dep:aluminos-scheduler", "dep:aluminos-libc-native-runtime"]
+test-browser = ["test-cxx", "test-input", "dep:aluminos-font", "dep:aluminos-browser-interaction", "dep:aluminos-libc-thread-runtime", "dep:aluminos-browser-runtime", "dep:aluminos-browser-services", "dep:aluminos-http", "dep:rustls"]
 test-memory = []
 test-memory-capacity = ["test-memory"]
 test-memory-malformed-table = ["test-memory"]
@@ -22,6 +28,10 @@ test-memory-execute-data = ["test-memory"]
 test-memory-retired-alias = ["test-memory"]
 
 [dependencies]
+aluminos-native-services = { path = "../services/native", optional = true }
+aluminos-scheduler = { path = "scheduler", optional = true }
+aluminos-libc-native-runtime = { path = "../personality/libc/runtime", optional = true }
+aluminos-font = { path = "../ui/font", optional = true }
 limine = "=0.6.5"
 aluminos-acpi = { path = "../firmware/acpi" }
 aluminos-serial = { path = "../drivers/serial" }
@@ -34,3 +44,23 @@ unwinding = { version = "=0.2.10", default-features = false, features = ["unwind
 aluminos-platform = { path = "platform" }
 
 aluminos-pci = { path = "../drivers/pci" }
+
+aluminos-input = { path = "../drivers/input" }
+aluminos-virtio = { path = "../drivers/virtio" }
+aluminos-interaction = { path = "../services/interaction" }
+aluminos-desktop = { path = "../ui/desktop" }
+
+aluminos-text = { path = "../ui/text" }
+
+aluminos-net = { path = "../drivers/net" }
+
+aluminos-network = { path = "../services/network", optional = true }
+aluminos-tls = { path = "../services/tls", optional = true }
+
+aluminos-libc-thread-runtime = { path = "../personality/libc/thread-runtime", optional = true }
+aluminos-browser-runtime = { path = "../personality/browser-runtime", optional = true }
+aluminos-browser-services = { path = "../personality/browser-services", optional = true }
+aluminos-http = { path = "../services/http", optional = true }
+rustls = { version = "=0.23.46", default-features = false, optional = true }
+
+aluminos-browser-interaction = { path = "../personality/browser-interaction", optional = true }

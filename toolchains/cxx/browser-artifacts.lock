@@ -1,0 +1,17 @@
+# SHA256 filename URL; upstream versions match the provisional Ladybird manifest.
+6217f58ca39b23127605cfc6c7e0d3475fe4b0d63157011383d716cb41617886 icu-78.1.tar.gz https://github.com/unicode-org/icu/releases/download/release-78.1/icu4c-78.1-sources.tgz
+6f942d018561a6c30838651a386a17e6e4abbfc396afd0f62740dea1810dedea simdjson-4.2.4.tar.gz https://codeload.github.com/simdjson/simdjson/tar.gz/refs/tags/v4.2.4
+6d099e93ff00fa9b18346f4bcd97dcc48c3e91286f7e16c4ac5515a7171c3149 libtommath-1.3.0.tar.gz https://codeload.github.com/libtom/libtommath/tar.gz/refs/tags/v1.3.0
+073f7c905a676586c334e6ae420c7ac4f4082ccb2104e8a369308d10b35ba973 openssl-3.5.3.tar.gz https://codeload.github.com/openssl/openssl/tar.gz/refs/tags/openssl-3.5.3
+f3604fee29f4a2234547ca068da1e4c6a1c480418f1c418d4b4040633be501b4 publicsuffix.dat https://raw.githubusercontent.com/publicsuffix/list/b3b679163072581b2c8afcc8b94c79772fa5c679/public_suffix_list.dat
+9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 zlib-1.3.1.tar.gz https://zlib.net/fossils/zlib-1.3.1.tar.gz
+f33a6353a80ccdb483abc3f895d4283f799b8ee9fae778da7a97b73604929138 libxml2-2.13.8.tar.gz https://codeload.github.com/GNOME/libxml2/tar.gz/refs/tags/v2.13.8
+a3db587a1b92ee5ddac2f66b3edb41b26f9c867275782d46c3a088977d6a5b18 sqlite-3500400.tar.gz https://www.sqlite.org/2025/sqlite-autoconf-3500400.tar.gz
+8ff4c6b0a592ee8013d697c074d3c1989b581e9e22152d2839a12db1726bfce2 skia-144.tar.gz https://codeload.github.com/google/skia/tar.gz/ee20d565acb08dece4a32e3f209cdd41119015ca
+0ae447ee76b271287e4e60d893fbe38519ef13d5bde8d7bb1d1f738f69a3e03c gn-9380878.tar.gz https://gn.googlesource.com/gn/+archive/938087829fcbcc8fd87835ee301dd522c7637685.tar.gz
+0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289 freetype-2.13.3.tar.xz https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz
+63a0658d0e06e0fa886106452b58ef04f21f58202ea02a94c39de0d3335d7c0e fontconfig-2.15.0.tar.xz https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.15.0.tar.xz
+7c853a76f7c2a562c3edfd84ca47e487d9eff3966786191dfb60cc441daf82d6 expat-2.7.3.tar.gz https://codeload.github.com/libexpat/libexpat/tar.gz/refs/tags/R_2_7_3
+620e3468faec2ea8685d32c46a58469b850ef63040b3565cde05959825b48227 harfbuzz-10.2.0.tar.xz https://github.com/harfbuzz/harfbuzz/releases/download/10.2.0/harfbuzz-10.2.0.tar.xz
+588546b945bba4b70b6a3a616e80b4ab466e3f33024a352fc2198112cdbb3ae2 gperf-3.1.tar.gz https://ftp.gnu.org/gnu/gperf/gperf-3.1.tar.gz
+5c908f07a93087037d3319bc5d820ba8df14ac98bdbdf24af9084ef460ce01b1 sdl-3.2.28.tar.gz https://codeload.github.com/libsdl-org/SDL/tar.gz/refs/tags/release-3.2.28

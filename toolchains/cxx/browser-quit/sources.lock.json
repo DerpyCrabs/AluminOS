@@ -1,0 +1,17 @@
+[
+  {
+    "path": "Libraries/AluminOSBrowser/CoreLoop.cpp",
+    "before": "5cdaa299f31c6528888e43975077caf0656c406f6a007f8bc03ff645466462dd",
+    "after": "2f11c72e9b655236e4ebb17f1f8aead23a830f2a19d356ce5dd4b4673153dedc"
+  },
+  {
+    "path": "Libraries/AluminOSBrowser/EventLoop.cpp",
+    "before": "3fb69df84bf19b7f59b74d65068a86b21f1d25a3a4adb242717e9b36b167f2e2",
+    "after": "8b0e36e6d6b2b491444fb23361c49865b1ecb5812c763d9d3c04d00201211fb7"
+  },
+  {
+    "path": "Libraries/AluminOSBrowser/include/aluminos/browser-v1.h",
+    "before": "5a6a41458eb88dea0e7c854efabc897fcf3b25e4e26f7deabf410fc5fab2d717",
+    "after": "77a0b4c2cba322614aea89d69daaa2720397b4a4e84a5e8da72b392fe32725a3"
+  }
+]

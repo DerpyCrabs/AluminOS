@@ -1,0 +1,90 @@
+[
+  {
+    "name": "red-cancel",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "owner",
+      "safe_queue_order_capacity_and_cancel"
+    ],
+    "returncode": 101
+  },
+  {
+    "name": "red-deadline",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "owner",
+      "producer_transfer_and_real_wait"
+    ],
+    "returncode": 101
+  },
+  {
+    "name": "red-ordinary-quit-stack",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "owner",
+      "quit_preserves_caller_and_destructors"
+    ],
+    "returncode": 73
+  },
+  {
+    "name": "red-quit-retirement",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "owner",
+      "quit_preserves_caller_and_destructors"
+    ],
+    "returncode": 101
+  },
+  {
+    "name": "green-host",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8"
+    ],
+    "returncode": 0
+  },
+  {
+    "name": "x86-freestanding",
+    "argv": [
+      "cargo",
+      "build",
+      "--release",
+      "-j",
+      "8",
+      "--target",
+      "x86_64-unknown-none"
+    ],
+    "returncode": 0
+  },
+  {
+    "name": "rustc",
+    "argv": [
+      "rustc",
+      "-Vv"
+    ],
+    "returncode": 0
+  }
+]

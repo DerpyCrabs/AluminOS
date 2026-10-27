@@ -1,0 +1,181 @@
+{
+  "ladybird_commit": "197c851802f23cf956800d8dfe5083e18a424490",
+  "llvm": "19.1.1",
+  "host": "spark-a862",
+  "max_jobs": 8,
+  "downloads_added": 0,
+  "recipe": [
+    {
+      "path": "recipe/personality/libc/browser/CloneCodec/Forward.h",
+      "bytes": 289,
+      "sha256": "cc019a82fa619d2be5ce2e447fb101254c7b6b28dd4f5102898138921d7a2638"
+    },
+    {
+      "path": "recipe/personality/libc/browser/CloneCodec/Message.h",
+      "bytes": 1047,
+      "sha256": "9f8065f61ea3639902a10c2b32f65840375ec2cb4af700dfa9ca3f3b1757c80a"
+    },
+    {
+      "path": "recipe/personality/libc/browser/CoreLoop.cpp",
+      "bytes": 5136,
+      "sha256": "5cdaa299f31c6528888e43975077caf0656c406f6a007f8bc03ff645466462dd"
+    },
+    {
+      "path": "recipe/personality/libc/browser/CoreLoop.h",
+      "bytes": 69,
+      "sha256": "8c47ae32cffd3769ce3875f66cb80010befae4043ca1c49e679b66594c9b2dfc"
+    },
+    {
+      "path": "recipe/personality/libc/browser/Engine.cpp",
+      "bytes": 1468,
+      "sha256": "2e38325f415fb7c0a6e9c7ab572b2f09e8ef663525547867363a7f631bd6ea5c"
+    },
+    {
+      "path": "recipe/personality/libc/browser/Engine.h",
+      "bytes": 511,
+      "sha256": "535acd8fb567d26ab0a15b5b2fc495bf1022ee7af83ca613f8ae462043e3cb9b"
+    },
+    {
+      "path": "recipe/personality/libc/browser/EventLoop.cpp",
+      "bytes": 3911,
+      "sha256": "3fb69df84bf19b7f59b74d65068a86b21f1d25a3a4adb242717e9b36b167f2e2"
+    },
+    {
+      "path": "recipe/personality/libc/browser/EventLoop.h",
+      "bytes": 418,
+      "sha256": "3e0d9f8778c3bcd66d4c3499b32fca3c0353e0431a730ff0759e02624d0188fb"
+    },
+    {
+      "path": "recipe/personality/libc/browser/ImageCodec.cpp",
+      "bytes": 1646,
+      "sha256": "abc5705329ec85744f05cb77df04af617cbe30059b26972943cc8dc39221599a"
+    },
+    {
+      "path": "recipe/personality/libc/browser/ImageCodec.h",
+      "bytes": 361,
+      "sha256": "3a6435d5970ec1095d817083001521088d5d412dcc792e291ab014d63086342e"
+    },
+    {
+      "path": "recipe/personality/libc/browser/NativePort.h",
+      "bytes": 786,
+      "sha256": "170b6edc5018e693991e0ffee02bacf4037c45d406041d51fb7620601112f362"
+    },
+    {
+      "path": "recipe/personality/libc/browser/NativeView.cpp",
+      "bytes": 4120,
+      "sha256": "a9b1260e13b6f625a04df244f7551eb5a0c62049de76e29c2ddf6e246690eb17"
+    },
+    {
+      "path": "recipe/personality/libc/browser/NativeView.h",
+      "bytes": 4767,
+      "sha256": "ac2a906eff7e4cf7734e48797897d8b98a6ec4109fea861aa2b7ae9fc81efca7"
+    },
+    {
+      "path": "recipe/personality/libc/browser/OwnedTask.h",
+      "bytes": 342,
+      "sha256": "1ba2e46d69044a6bb3ace60ac5c1e2219b82ae78fbd61ebe11131f9b8486febd"
+    },
+    {
+      "path": "recipe/personality/libc/browser/Requests/Request.cpp",
+      "bytes": 2127,
+      "sha256": "1549d23e494677e43a70f817d92164bd6e7ce586eb2f02cb90992a07ed3527d1"
+    },
+    {
+      "path": "recipe/personality/libc/browser/Requests/Request.h",
+      "bytes": 1766,
+      "sha256": "09d846f960efee82b73c25493b257847ac6b6d70cd6b8dca73a6954bddd3335b"
+    },
+    {
+      "path": "recipe/personality/libc/browser/Requests/RequestClient.cpp",
+      "bytes": 4590,
+      "sha256": "33eaf8836f5984f047c1dad977c7b96527acba3fe3644c0bd1953c7e2a32a554"
+    },
+    {
+      "path": "recipe/personality/libc/browser/Requests/RequestClient.h",
+      "bytes": 1045,
+      "sha256": "1735776abdecf299d7b17736f17df996c52c735d5cc54137e62197ce557612cb"
+    },
+    {
+      "path": "recipe/personality/libc/browser/include/aluminos/browser-v1.h",
+      "bytes": 4041,
+      "sha256": "5a6a41458eb88dea0e7c854efabc897fcf3b25e4e26f7deabf410fc5fab2d717"
+    },
+    {
+      "path": "recipe/personality/libc/browser/include/aluminos/interaction-v1.h",
+      "bytes": 5358,
+      "sha256": "ca20df39ead222e915224aef08d33f07d6d220c3b585b4c39a5ea28678690704"
+    },
+    {
+      "path": "recipe/personality/libc/patches/ladybird-native-bindings.patch",
+      "bytes": 61980,
+      "sha256": "31b1709eece5be4b30e2dc2467f718cbfac19a9704e1c576b2ffd2081a12974b"
+    },
+    {
+      "path": "recipe/toolchains/cxx/artifacts.lock",
+      "bytes": 3129,
+      "sha256": "e9d5eb8d20b54260013805e8f93cc50a7aa2c0f22f04fc6ec8cf9eb65a4819a8"
+    },
+    {
+      "path": "recipe/toolchains/cxx/browser-artifacts.lock",
+      "bytes": 2642,
+      "sha256": "9b42ee3c6e74cad1eb0bb3c4f09145475177d51bed8542d3be604f256ee97a4d"
+    },
+    {
+      "path": "recipe/toolchains/cxx/clone-codec.py",
+      "bytes": 2853,
+      "sha256": "da861ba0d7c40729fd0499b70f14e5da3a74aeffd347952a48bdac65a8a6c8f4"
+    },
+    {
+      "path": "recipe/toolchains/cxx/native-artifacts.lock",
+      "bytes": 972,
+      "sha256": "63053751cf3cfa5be8b2e56f4cb943e52ee0d6c582e685bb3daed22e35d9be1c"
+    },
+    {
+      "path": "recipe/toolchains/cxx/runtime-artifacts.lock",
+      "bytes": 794,
+      "sha256": "e12181c19a1ef6a09c143679a113266af9d3a53b50bb13b95af7ea8aae6ee26c"
+    },
+    {
+      "path": "recipe/toolchains/cxx/web-cpu-artifacts.lock",
+      "bytes": 1752,
+      "sha256": "7a20e5a5f6fd8df1e7cb6f9156735cc5d09625b5bfaedcdd49e899bb9b2e12c1"
+    }
+  ],
+  "clone_codec": [
+    {
+      "path": "native-source/ladybird/Libraries/AluminOSBrowser/CloneCodec/Concepts.h",
+      "bytes": 2057,
+      "sha256": "e3f2ecf6e391a3a20de75bd650bface32b9e46678d9bab1c77376090073d1db2"
+    },
+    {
+      "path": "native-source/ladybird/Libraries/AluminOSBrowser/CloneCodec/Decoder.cpp",
+      "bytes": 4530,
+      "sha256": "562676c8a2c3e2393cc4e6baeab7408320d065bc24fc74721277e4384094f7df"
+    },
+    {
+      "path": "native-source/ladybird/Libraries/AluminOSBrowser/CloneCodec/Decoder.h",
+      "bytes": 5535,
+      "sha256": "625ae8900fbe6a4f9a5d76ef870e6098872f3e77a35286a481d5e4b1e118378c"
+    },
+    {
+      "path": "native-source/ladybird/Libraries/AluminOSBrowser/CloneCodec/Encoder.cpp",
+      "bytes": 4512,
+      "sha256": "18ff31074f28a9ed889c6eefc9aa6108595e9b1dcfdda914fa1154086e86efa1"
+    },
+    {
+      "path": "native-source/ladybird/Libraries/AluminOSBrowser/CloneCodec/Encoder.h",
+      "bytes": 4806,
+      "sha256": "64364e749e5019621a08141f5ffacdc876441e39c9bb39c80dd8fce23d305955"
+    },
+    {
+      "path": "native-source/ladybird/Libraries/AluminOSBrowser/CloneCodec/Forward.h",
+      "bytes": 289,
+      "sha256": "cc019a82fa619d2be5ce2e447fb101254c7b6b28dd4f5102898138921d7a2638"
+    },
+    {
+      "path": "native-source/ladybird/Libraries/AluminOSBrowser/CloneCodec/Message.h",
+      "bytes": 1047,
+      "sha256": "9f8065f61ea3639902a10c2b32f65840375ec2cb4af700dfa9ca3f3b1757c80a"
+    }
+  ]
+}

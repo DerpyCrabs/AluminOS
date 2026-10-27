@@ -1,0 +1,11 @@
+
+mod thread_runtime;
+mod browser_owner;
+mod browser_services;
+// Compile real constructor and activation; never fabricate a device/Host/ID.
+#[unsafe(no_mangle)]
+pub unsafe fn browser_binding_construct(host:&'static acpi_host::BootstrapHost,
+    scheduler:&'static browser_owner::NativeScheduler, owner:aluminos_scheduler::ThreadId,
+    hooks:browser_owner::Hooks, inputs:browser_services::Inputs)->browser_owner::BrowserOwner {
+    unsafe {browser_owner::BrowserOwner::new(host,scheduler,owner,hooks,inputs)}
+}

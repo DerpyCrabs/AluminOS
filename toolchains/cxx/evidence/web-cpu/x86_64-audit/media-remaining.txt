@@ -1,0 +1,6 @@
+AK::ErrorOr<IPC::File, AK::Error> IPC::decode<IPC::File>(IPC::Decoder&)
+AK::ErrorOr<void, AK::Error> IPC::encode<IPC::File>(IPC::Encoder&, IPC::File const&)
+IPC::File::File(IPC::File&&)
+IPC::File::clone_fd(int)
+IPC::File::~File()
+IPC::MessageBuffer::append_data(unsigned char const*, unsigned long)

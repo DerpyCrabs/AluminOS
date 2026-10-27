@@ -1,0 +1,39 @@
+
+/home/crab/Projects/AluminOS-scheduler-0034/kernel/scheduler/evidence/x86_64.elf:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000201120 <aluminos_context_switch_x86>:
+  201120: 48 89 27                     	movq	%rsp, (%rdi)
+  201123: 48 89 5f 08                  	movq	%rbx, 0x8(%rdi)
+  201127: 48 89 6f 10                  	movq	%rbp, 0x10(%rdi)
+  20112b: 4c 89 67 18                  	movq	%r12, 0x18(%rdi)
+  20112f: 4c 89 6f 20                  	movq	%r13, 0x20(%rdi)
+  201133: 4c 89 77 28                  	movq	%r14, 0x28(%rdi)
+  201137: 4c 89 7f 30                  	movq	%r15, 0x30(%rdi)
+  20113b: 0f ae 5f 40                  	stmxcsr	0x40(%rdi)
+  20113f: d9 7f 44                     	fnstcw	0x44(%rdi)
+  201142: b9 00 01 00 c0               	movl	$0xc0000100, %ecx       # imm = 0xC0000100
+  201147: 0f 32                        	rdmsr
+  201149: 48 c1 e2 20                  	shlq	$0x20, %rdx
+  20114d: 48 09 d0                     	orq	%rdx, %rax
+  201150: 48 89 47 38                  	movq	%rax, 0x38(%rdi)
+  201154: 48 8b 46 38                  	movq	0x38(%rsi), %rax
+  201158: 48 89 c2                     	movq	%rax, %rdx
+  20115b: 48 c1 ea 20                  	shrq	$0x20, %rdx
+  20115f: 0f 30                        	wrmsr
+  201161: 0f ae 56 40                  	ldmxcsr	0x40(%rsi)
+  201165: d9 6e 44                     	fldcw	0x44(%rsi)
+  201168: 48 8b 26                     	movq	(%rsi), %rsp
+  20116b: 48 8b 5e 08                  	movq	0x8(%rsi), %rbx
+  20116f: 48 8b 6e 10                  	movq	0x10(%rsi), %rbp
+  201173: 4c 8b 66 18                  	movq	0x18(%rsi), %r12
+  201177: 4c 8b 6e 20                  	movq	0x20(%rsi), %r13
+  20117b: 4c 8b 76 28                  	movq	0x28(%rsi), %r14
+  20117f: 4c 8b 7e 30                  	movq	0x30(%rsi), %r15
+  201183: c3                           	retq
+
+0000000000201184 <aluminos_thread_start_x86>:
+  201184: 4c 89 e7                     	movq	%r12, %rdi
+  201187: 41 ff d5                     	callq	*%r13
+  20118a: 0f 0b                        	ud2

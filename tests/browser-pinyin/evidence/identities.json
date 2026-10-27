@@ -1,0 +1,57 @@
+{
+  "run": "run.WV2xCSFs",
+  "invocation": "run-1793076559326803326-169301",
+  "guest": "x86_64-browser-1793076582133930587-169301",
+  "source_manifest_sha256": "708fa20f9b235a494e4a81c5b8e5faa45aa4131ec9c81c69a7c95729f504cd3a",
+  "sources": {
+    "personality/browser-interaction/src/lib.rs": {
+      "current": "21260d3600bb42aa4ac33169768719b32ef48f86a5bae18a5d1f10eb2309d759",
+      "guest": "21260d3600bb42aa4ac33169768719b32ef48f86a5bae18a5d1f10eb2309d759"
+    },
+    "tests/browser-interaction/src/lib.rs": {
+      "current": "bf1b5290d99d347326eed060d595c1027ea57650333138522e0d6ceef666536f",
+      "guest": "bf1b5290d99d347326eed060d595c1027ea57650333138522e0d6ceef666536f"
+    },
+    "kernel/src/browser_input.rs": {
+      "current": "074b87b1cfce703fd4313a4f52c5aff24bc436c404be590e3a70227e4b0fa894",
+      "guest": "074b87b1cfce703fd4313a4f52c5aff24bc436c404be590e3a70227e4b0fa894"
+    },
+    "kernel/src/browser_owner.rs": {
+      "current": "f9dcc1a463cf6ef7922b9ea13776f0b8ec0c772417b87a3adbb10fa82577c139",
+      "guest": "f9dcc1a463cf6ef7922b9ea13776f0b8ec0c772417b87a3adbb10fa82577c139"
+    },
+    "tests/browser-input/src/lib.rs": {
+      "current": "e26a8b0aa980119dfe66b95b61e67f77e2c1c5b6e80290f0aa0b2d72163b0c60",
+      "guest": "e26a8b0aa980119dfe66b95b61e67f77e2c1c5b6e80290f0aa0b2d72163b0c60"
+    },
+    "xtask/src/browser.rs": {
+      "current": "171bd2e63ab28ffef6b59760a70f9a8a438374afc742934279f68956aeef6e33",
+      "guest": "171bd2e63ab28ffef6b59760a70f9a8a438374afc742934279f68956aeef6e33"
+    },
+    "xtask/src/qmp.rs": {
+      "current": "28c1368f2f4e9b05e8bff2dbe2931cd83484dc9753429a246044b4125faec2d1",
+      "guest": "28c1368f2f4e9b05e8bff2dbe2931cd83484dc9753429a246044b4125faec2d1"
+    },
+    "xtask/src/main.rs": {
+      "current": "fa8ac47dc7af98116bd2d5bdaa8cf0a334f518a827efb4e738a3495e7eda7935",
+      "guest": "fa8ac47dc7af98116bd2d5bdaa8cf0a334f518a827efb4e738a3495e7eda7935"
+    },
+    "xtask/tests/browser.rs": {
+      "current": "2e05bb8e1a7f0a04dbc33fc7eed36368ca6d47dc0d17e6d2bf78a2cfd3a6d53a",
+      "guest": "2e05bb8e1a7f0a04dbc33fc7eed36368ca6d47dc0d17e6d2bf78a2cfd3a6d53a"
+    },
+    "scripts/test-browser.py": {
+      "current": "89651671473cd01b1a8558cfaa58a7415cd62f8972508d40bd23afef5bbd5976",
+      "guest": "89651671473cd01b1a8558cfaa58a7415cd62f8972508d40bd23afef5bbd5976"
+    }
+  },
+  "captures": {
+    "browser-baseline.ppm": "3418c67e5ca0870dc8bdd0b9cc9a14f1ba7625f211890d08dc4bf0b3f3fa4d3f",
+    "browser-source-focus.ppm": "8f39b80f92c6042c8a2a1c9d1deb4634e5f7a5baa12f4d14cfb04ea7a4bbe504",
+    "browser-pinyin.ppm": "dde32b91e7dde9817157e599d0b6cc8d18100518eb2acce6b41210365477ce64",
+    "browser-preedit.ppm": "a76182b26e27b79a1531a5251b75c2a3402d9d1bbef41fa93cef83608a654c56",
+    "browser-focus.ppm": "12552fdbb4bb49f071a78f5dd7c0910b964344f146dd348d853170fb927d42da",
+    "browser-resized.ppm": "891ec38ab861eebc5fdef96a53e504737afc121996d60b6c1b4b370ea6e9de5b",
+    "display.ppm": "3a2fdea609e817f73da33cc23daa80a3e9ff7dcb844d26d7e4b3769c8fc5b936"
+  }
+}

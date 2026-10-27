@@ -1,0 +1,1 @@
+native input scanout: entire RGB raster verified

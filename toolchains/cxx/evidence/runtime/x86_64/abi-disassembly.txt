@@ -1,0 +1,13 @@
+
+/home/crab/Projects/AluminOS-cxx-entry/logs/runtime/x86_64/abi-contract.o:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000000000 <aluminos_personality_tls_address>:
+       0: 55                           	pushq	%rbp
+       1: 48 89 e5                     	movq	%rsp, %rbp
+       4: 64 48 8b 04 25 00 00 00 00   	movq	%fs:0x0, %rax
+       d: 48 8d 80 00 00 00 00         	leaq	(%rax), %rax
+		0000000000000010:  R_X86_64_TPOFF32	aluminos_personality_tls_probe
+      14: 5d                           	popq	%rbp
+      15: c3                           	retq

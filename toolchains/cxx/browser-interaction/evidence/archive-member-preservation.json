@@ -1,0 +1,22 @@
+[
+  {
+    "archive": "liblagom-web.a",
+    "base_sha256": "48856177605ce85e3a10d92ce6364b5eb390b5c53e6069849439298e5397bec1",
+    "derivative_sha256": "35293f5fc4242ed2e38b81c0a08eb06253fa42ca05901c86f7bd41b9d81c6dcb",
+    "member_count": 2139,
+    "changed_members": [
+      "Document.cpp.o",
+      "FormAssociatedElement.cpp.o"
+    ]
+  },
+  {
+    "archive": "liblagom-webview.a",
+    "base_sha256": "e53e29a6b97dea7e1a54d1480c7642a5c9a76d9fa153c1c3f23356e46a0676d1",
+    "derivative_sha256": "02f3233134e6bae369a45a53e397fce535df4b1e557525035fe5ca667838131e",
+    "member_count": 8,
+    "changed_members": [
+      "Engine.cpp.o",
+      "NativeView.cpp.o"
+    ]
+  }
+]

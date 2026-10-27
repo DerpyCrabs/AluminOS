@@ -1,0 +1,54 @@
+--- a/meson.build
++++ b/meson.build
+@@ -649,6 +649,9 @@
+ 	static_cpp_args += [
+ 		'-DMLIBC_STATIC_BUILD',
+ 	]
++	# Native components supply startup/TLS; never merge the ELF loader.
++	ld_static_lib = []
++	if host_machine.system() != 'aluminos'
+ 	ld_static_lib = static_library(ld_library_name, rtld_sources,
+ 		name_prefix: '',
+ 		cpp_args: mlibc_c_args + ld_cpp_args + static_cpp_args,
+@@ -657,6 +660,7 @@
+ 		dependencies: rtld_deps + rtlib_deps,
+ 		install: false
+ 	)
++	endif
+ 	libc_static = static_library('c', libc_all_sources,
+ 		c_args: mlibc_c_args,
+ 		cpp_args: static_cpp_args + ['-fno-stack-protector', libc_cpp_args],
+--- a/options/internal/generic/threads.cpp
++++ b/options/internal/generic/threads.cpp
+@@ -129,7 +129,8 @@
+ 	new_tcb->returnValueType = (returns_int) ? TcbThreadReturnValue::Integer : TcbThreadReturnValue::Pointer;
+ 	new_tcb->isJoinable = (attr.__detachstate == __MLIBC_THREAD_CREATE_JOINABLE);
+ 	__atomic_store_n(&new_tcb->cancelBits, 0, __ATOMIC_RELAXED);
+-	sysdep_or_panic<Clone>(new_tcb, &tid, stack);
++	if (int error = sysdep_or_panic<Clone>(new_tcb, &tid, stack); error)
++		return error;
+ 	*thread = reinterpret_cast<struct __mlibc_thread_data *>(new_tcb);
+ 
+ 	__atomic_store_n(&new_tcb->tid, tid, __ATOMIC_RELAXED);
+--- a/options/elf/generic/startup.cpp
++++ b/options/elf/generic/startup.cpp
+@@ -1,4 +1,7 @@
+ 
++#if defined(__aluminos__)
++#include <aluminos/runtime-v1.h>
++#endif
+ #include <errno.h>
+ #include <string.h>
+ #include <stdint.h>
+@@ -34,7 +37,11 @@
+ 
+ [[gnu::constructor(MLIBC_INIT_PRIORITY_STARTUP)]]
+ void init_libc() {
++#if defined(__aluminos__)
++	aluminos_libc_v1_Startup(&entry_stack.argc, &entry_stack.argv, &entry_stack.envp);
++#else
+ 	mlibc::parse_exec_stack(__dlapi_entrystack(), &entry_stack);
++#endif
+ 	mlibc::set_startup_data(entry_stack.argc, entry_stack.argv, entry_stack.envp);
+ }
+ 

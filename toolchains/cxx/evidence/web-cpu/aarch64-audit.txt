@@ -1,0 +1,4 @@
+aarch64 gfx strict link exit 1 personality 108 other 11
+aarch64 http strict link exit 1 personality 108 other 2
+aarch64 media strict link exit 1 personality 108 other 6
+aarch64 22 engine archives; 49 dependency archives; native ELF, command and no-shared-object checks passed

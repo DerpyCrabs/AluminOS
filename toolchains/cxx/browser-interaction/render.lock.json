@@ -1,0 +1,30 @@
+{
+  "replacements": [
+    {
+      "name": "libaluminos-browser-entry.a",
+      "path": "build/x86_64-browser-system-input-02/libaluminos-browser-interaction-entry.a",
+      "sha256": "ba82485e8bdf5350cf54a69ba7c2192e91becd19f331744bdf6845d9e159b136",
+      "base_sha256": "f9536753693cc3aaf5c781aaed62374ac038ee35c2e9b030abc4b9849739ac3b"
+    },
+    {
+      "name": "liblagom-web.a",
+      "path": "build/x86_64-browser-interaction/liblagom-web.a",
+      "sha256": "35293f5fc4242ed2e38b81c0a08eb06253fa42ca05901c86f7bd41b9d81c6dcb",
+      "base_sha256": "48856177605ce85e3a10d92ce6364b5eb390b5c53e6069849439298e5397bec1"
+    },
+    {
+      "name": "liblagom-webview.a",
+      "path": "build/x86_64-browser-system-input-02/liblagom-webview.a",
+      "sha256": "59fab8358146d18a2422eea34baf8e8ced1e212b74f59d5252a81395aa381546",
+      "base_sha256": "e53e29a6b97dea7e1a54d1480c7642a5c9a76d9fa153c1c3f23356e46a0676d1"
+    }
+  ],
+  "sources": {
+    "personality/libc/browser/NativeView.cpp": "71d8f69f805181ddcc6fdb6ba5ea5e199d87a3f3984b2ad9cb6fbf1a4c41d5d0",
+    "personality/libc/browser/NativeView.h": "c6affe9560248cbbeffc49eecf35caa6f9acad580cf806b389acb99c5d017836",
+    "personality/libc/browser/include/aluminos/interaction-v1.h": "36e0f8b4e91be6bded5aa35e05ae083e30a10dd654d8164de34f5b242232c83c",
+    "personality/libc/browser-entry/entry.cpp": "9651386c5ffd5714f85801326fefb6947188f63d597e805f4903b685155dca7b",
+    "personality/libc/browser-entry/entry.h": "65a9c6e2d257f4fe68a0715be10c63924a5964d391ece4e0cdda0f65dfa055c2",
+    "toolchains/cxx/browser-interaction/combine-render.py": "aad3b5ff0a264bf5fafe8c24c235015991d4e881fca342b345077c25e6622faf"
+  }
+}

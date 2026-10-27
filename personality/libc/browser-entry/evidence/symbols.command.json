@@ -1,0 +1,5 @@
+[
+  "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/llvm-nm",
+  "--undefined-only",
+  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-entry/browser-closure.o"
+]

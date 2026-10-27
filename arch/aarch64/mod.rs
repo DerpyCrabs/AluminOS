@@ -1,4 +1,6 @@
 //! AArch64 bootstrap. Architectural registers never escape this module.
+#[cfg(not(feature = "test-memory"))]
+pub mod dma;
 pub mod boot_state;
 use core::arch::{asm, global_asm};
 
@@ -131,3 +133,9 @@ pub mod interrupt;
 pub mod time;
 pub mod irq_boot;
 pub mod runtime;
+
+#[cfg(not(feature = "test-memory"))]
+pub mod personality_tls;
+
+#[cfg(not(feature = "test-memory"))]
+pub mod cxx_image;

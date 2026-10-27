@@ -1,0 +1,235 @@
+//! Native whole-allocation virtual views. No POSIX flags or numeric authority.
+//! Pages' RW HHDM stays mapped but is inaccessible through this owner. RO is a
+//! property of the virtual view, not global physical immutability. Never execute.
+use super::*;
+use crate::frame_owner::Pages;
+use aluminos_memory::{PAGE_SIZE, PhysRange, VirtAddr, VirtRange};
+use core::mem::ManuallyDrop;
+
+pub(super) const WINDOW_START: u64 = 0x0000_0400_0000_0000;
+pub(super) const WINDOW_END: u64 = 0x0000_0500_0000_0000;
+pub(super) fn overlaps_window(range: VirtRange) -> bool {
+    range.start().get() < WINDOW_END && WINDOW_START < range.end().get()
+}
+// Leave eight entries for ancestors across page-table boundaries. Larger
+// bounded chunks avoid exhausting intentions merely by splitting one owner.
+const CHUNK_PAGES: u64 = boot_store::OWNED_EXTENSION_WRITES as u64 - 8;
+// The admitted whole-allocation size remains 28 MiB.
+pub const MAX_PAGES: u64 = 7168;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    ReadOnly,
+    ReadWrite,
+}
+impl Access {
+    fn permissions(self) -> Permissions {
+        match self {
+            Self::ReadOnly => Permissions::ReadOnly,
+            Self::ReadWrite => Permissions::ReadWrite,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Plain,
+    Guarded,
+}
+/// Non-cloneable capability. Dropping leaks the lease deliberately: only verified
+/// unmap may return it to Frames. No HHDM slice, pointer or Pages accessor exists.
+pub struct OwnedMapping {
+    pages: ManuallyDrop<Pages<'static>>,
+    reservation: owned_ranges::Span,
+    start: u64,
+    length: u64,
+    roots: [u64; 2],
+    access: Access,
+    healthy: bool,
+}
+impl OwnedMapping {
+    /// Numeric foreign-call address; dereference remains an unsafe caller act.
+    pub fn address(&self) -> u64 {
+        self.start
+    }
+    pub fn bytes(&self) -> u64 {
+        self.length
+    }
+    pub fn access(&self) -> Access {
+        self.access
+    }
+    fn mapping(&self, offset: u64, access: Access) -> Result<Mapping, &'static str> {
+        let bytes = (self.length - offset).min(CHUNK_PAGES * PAGE_SIZE);
+        Mapping::new(
+            VirtRange::new(VirtAddr::new(self.start + offset), bytes)
+                .map_err(|_| "owned virtual range")?,
+            PhysRange::new(
+                PhysAddr::new(self.pages.range().start().get() + offset),
+                bytes,
+            )
+            .map_err(|_| "owned backing range")?,
+            access.permissions(),
+            MemoryKind::Normal,
+        )
+        .map_err(|_| "owned mapping geometry".into())
+    }
+    fn check(&self, active: &Active) -> Result<(), &'static str> {
+        if !self.healthy || self.roots != active.roots || active._final_tables.is_none() {
+            return Err("owned mapping poisoned or wrong root".into());
+        }
+        Ok(())
+    }
+}
+impl Active {
+    /// Called only inside Runtime's same-owner vector/mask guard.
+    pub(crate) unsafe fn map_owned_inner(
+        &mut self,
+        pages: Pages<'static>,
+        layout: Layout,
+    ) -> Result<OwnedMapping, &'static str> {
+        let length = pages.range().page_count() * PAGE_SIZE;
+        if length == 0 || length / PAGE_SIZE > MAX_PAGES {
+            return Err("owned allocation exceeds bound".into());
+        }
+        let guard = if layout == Layout::Guarded {
+            PAGE_SIZE
+        } else {
+            0
+        };
+        let bytes = length.checked_add(guard * 2).ok_or("owned window overflow")?;
+        let span = self.owned_ranges.reserve(bytes)?;
+        let reservation = VirtRange::new(VirtAddr::new(span.start()), span.end() - span.start())
+            .map_err(|_| "owned reservation")?;
+        let tables = self._final_tables.as_ref().ok_or("ARM mapping owner poisoned")?;
+        if !tables
+            .vacant(reservation)
+            .map_err(|_| "owned reservation inspection")?
+        {
+            return Err("owned virtual reservation overlaps mapping".into());
+        }
+        let start = span.start() + guard;
+        // Only successfully unmapped owners return reservations. Failed maps
+        // and dropped handles remain quarantined. Recheck guards before reuse.
+        let mut owner = OwnedMapping {
+            pages: ManuallyDrop::new(pages),
+            reservation: span,
+            start,
+            length,
+            roots: self.roots,
+            access: Access::ReadWrite,
+            healthy: false,
+        };
+        for offset in (0..length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
+            // SAFETY: genuine consumed Pages; no alias access escapes. Entire
+            // exclusive reservation was vacant; Runtime owns execution boundary.
+            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?) }?;
+        }
+        owner.healthy = true;
+        Ok(owner)
+    }
+    pub(crate) unsafe fn protect_owned_inner(
+        &mut self,
+        owner: &mut OwnedMapping,
+        access: Access,
+    ) -> Result<(), &'static str> {
+        owner.check(self)?;
+        owner.healthy = false;
+        for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
+            // SAFETY: exact privately recorded chunks of this authentic owner.
+            unsafe {
+                self.change_owned(
+                    owner.mapping(offset, owner.access)?,
+                    Some(access.permissions()),
+                )
+            }?;
+        }
+        owner.access = access;
+        owner.healthy = true;
+        Ok(())
+    }
+    pub(crate) unsafe fn unmap_owned_inner(
+        &mut self,
+        mut owner: OwnedMapping,
+    ) -> Result<Pages<'static>, &'static str> {
+        owner.check(self)?;
+        owner.healthy = false;
+        for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
+            // SAFETY: no safe access views exist; successful change includes completed ARM BBM
+            // invalidation and actual-root verification before the next chunk/release.
+            unsafe { self.change_owned(owner.mapping(offset, owner.access)?, None) }?;
+        }
+        // Every chunk completed ARM invalidation and actual-root inspection.
+        // Check the entire reservation, including guards, before making any VA
+        // reusable. The consumed affine owner proves sole retirement; Runtime
+        // retains its mask and the caller has ended all foreign/stack accesses.
+        let range = VirtRange::new(VirtAddr::new(owner.reservation.start()),
+            owner.reservation.end() - owner.reservation.start()).map_err(|_| "owned retirement range")?;
+        if !self._final_tables.as_ref().ok_or("owned retirement poisoned")?.vacant(range)
+            .map_err(|_| "owned retirement inspection")? {
+            return Err("owned retirement not vacant".into());
+        }
+        // Full free metadata safely forgets only this vacant hole. It never
+        // releases live reservations or weakens the physical lease contract.
+        let _remembered = self.owned_ranges.release(owner.reservation)?;
+        Ok(ManuallyDrop::into_inner(owner.pages))
+    }
+    #[inline(never)]
+    unsafe fn change_owned(
+        &mut self,
+        original: Mapping,
+        access: Option<Permissions>,
+    ) -> Result<(), &'static str> {
+        // This entry is private to authentic OwnedMapping methods: no safe
+        // numeric caller can request removal/protection of kernel mappings.
+        let before = capture();
+        if !before.same_controls(self.mapping_state) || before.daif != 0x3c0 {
+            return Err("ARM owned change controls/root changed");
+        }
+        format_display(before, self.display.is_some())?;
+        let tables = self._final_tables.take().ok_or("ARM mapping owner poisoned")?;
+        let allocated = tables.report().table_pages;
+        let plan = match tables.try_prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access) {
+            Ok(plan) => plan,
+            Err((_, tables)) => {
+                self._final_tables = Some(tables);
+                return Err("ARM owned change preflight rejected");
+            }
+        };
+        let tables = plan.publish(|writes| {
+            use aluminos_memory::tables::{ExtensionWrite, TableError};
+            const W: usize = boot_store::OWNED_EXTENSION_WRITES;
+            if writes.len() > W { return Err(TableError::Capacity); }
+            let mut phase = [ExtensionWrite { table: aluminos_memory::tables::TableId(0), table_address: PhysAddr::new(0), slot: 0, expected: 0, value: 0 }; W];
+            for (dst, src) in phase.iter_mut().zip(writes) {
+                *dst = ExtensionWrite { value: 0, ..*src };
+            }
+            // SAFETY: same sole masked PE and roots; exact owned leaves only.
+            // HA/HD are disabled by Format. Break all old descriptors, complete
+            // invalidation even on failure, and only then publish replacements.
+            // Execution, stack, vectors and arena remain in unchanged high RAM.
+            unsafe {
+                let broken = self.publication.replace_bounded::<W>(&phase[..writes.len()], allocated, 0);
+                asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags));
+                broken?;
+                let mut count = 0;
+                for src in writes {
+                    if src.value != 0 {
+                        phase[count] = ExtensionWrite { expected: 0, ..*src };
+                        count += 1;
+                    }
+                }
+                let made = self.publication.publish_bounded::<W>(&phase[..count], allocated);
+                asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags));
+                made
+            }
+        }).map_err(|_| "ARM owned publication failed; quarantined")?;
+        let after = capture();
+        if !after.same_controls(before) || after.roots != self.roots {
+            return Err("ARM owned change controls/root changed; quarantined");
+        }
+        format_display(after, self.display.is_some())?;
+        let report = tables.inspect_roots(&after.roots.map(PhysAddr::new))
+            .map_err(|_| "ARM owned readback failed; quarantined")?;
+        self._final_tables = Some(tables);
+        self.report = report;
+        Ok(())
+    }
+}

@@ -1,0 +1,24 @@
+--- before/services/tls/src/lib.rs
++++ after/services/tls/src/lib.rs
+@@ -181,14 +181,13 @@
+         let mut received = Vec::new();
+         let mut scratch = vec![0; MAX_INPUT];
+         for _ in 0..MAX_STEPS {
+-            // A write never feeds buffered partial network input into the parser.
+-            // advance has already drained complete records and their plaintext.
+-            let input = if plaintext.is_some() || close {
+-                &mut [][..]
+-            } else {
+-                self.incoming.as_mut_slice()
+-            };
+-            let status = self.connection.process_tls_records(input);
++            // Rustls can retain offsets into incoming for a handshake message
++            // fragmented across complete TLS records, even at WriteTraffic.
++            // Every call, including write/close, must preserve that same buffer
++            // and apply only Rustls's discard count. advance drains all available
++            // plaintext before returning; write/close append no new input, so
++            // revisiting its incomplete tail cannot reveal new plaintext.
++            let status = self.connection.process_tls_records(&mut self.incoming);
+             let mut discard = status.discard;
+             let mut stop = false;
+             match status.state.map_err(Error::Tls)? {

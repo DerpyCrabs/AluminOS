@@ -1,0 +1,36 @@
+
+/tmp/aluminos-foreign-native/target/x86_64-unknown-none/release/aluminos-kernel:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+ffffffff80001767 <aluminos_irq_common>:
+ffffffff80001767:      	lock
+ffffffff80001768:      	incq	0xac4891(%rip)  # 0xffffffff80ac6000 <ALUMINOS_IRQ_DEPTH>
+ffffffff8000176f:      	pushq	%rax
+ffffffff80001770:      	pushq	%rcx
+ffffffff80001771:      	pushq	%rdx
+ffffffff80001772:      	movl	0x18(%rsp), %eax
+ffffffff80001776:      	cmpl	$0xff, %eax
+ffffffff8000177b:      	je	0xffffffff800017bf <aluminos_irq_common+0x58>
+ffffffff8000177d:      	leaq	0xacb8c4(%rip), %rcx # 0xffffffff80acd048 <IRQ_COUNTS>
+ffffffff80001784:      	lock
+ffffffff80001785:      	incq	(%rcx,%rax,8)
+ffffffff80001789:      	subl	$0x20, %eax
+ffffffff8000178c:      	cmpq	0xac487d(%rip), %rax # 0xffffffff80ac6010 <IRQ_IOAPIC_PINS>
+ffffffff80001793:      	jae	0xffffffff800017ae <aluminos_irq_common+0x47>
+ffffffff80001795:      	shll	%eax
+ffffffff80001797:      	addl	$0x10, %eax
+ffffffff8000179a:      	movq	0xac4867(%rip), %rdx # 0xffffffff80ac6008 <IRQ_IOAPIC>
+ffffffff800017a1:      	movl	%eax, (%rdx)
+ffffffff800017a3:      	movl	0x10(%rdx), %eax
+ffffffff800017a6:      	orl	$0x10000, %eax  # imm = 0x10000
+ffffffff800017ab:      	movl	%eax, 0x10(%rdx)
+ffffffff800017ae:      	movq	0xac4863(%rip), %rdx # 0xffffffff80ac6018 <IRQ_LAPIC>
+ffffffff800017b5:      	movl	$0x0, 0xb0(%rdx)
+ffffffff800017bf:      	popq	%rdx
+ffffffff800017c0:      	popq	%rcx
+ffffffff800017c1:      	popq	%rax
+ffffffff800017c2:      	addq	$0x8, %rsp
+ffffffff800017c6:      	lock
+ffffffff800017c7:      	decq	0xac4832(%rip)  # 0xffffffff80ac6000 <ALUMINOS_IRQ_DEPTH>
+ffffffff800017ce:      	iretq

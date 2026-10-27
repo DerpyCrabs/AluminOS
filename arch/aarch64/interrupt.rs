@@ -13,6 +13,21 @@ pub(crate) static ARM_TIMER_INTID: AtomicU32 = AtomicU32::new(u32::MAX);
 static IRQ_GICD: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static IRQ_GICR: AtomicUsize = AtomicUsize::new(0);
+static FOREGROUND_AFFINITY: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[unsafe(no_mangle)]
+static ALUMINOS_ARM_IRQ_DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// Only the successfully installed bootstrap PE, outside its actual IRQ entry.
+/// Fatal exceptions never return to foreground callers.
+pub fn is_foreground_context() -> bool {
+    let installed = FOREGROUND_AFFINITY.load(Ordering::Acquire);
+    if installed == usize::MAX { return false; }
+    let mpidr: u64;
+    // SAFETY: successful controller installation established nontrapping EL1;
+    // this read-only observation neither grants nor changes CPU ownership.
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nostack, preserves_flags)); }
+    installed == (mpidr & 0xff00_ffffff) as usize
+        && ALUMINOS_ARM_IRQ_DEPTH.load(Ordering::Acquire) == 0
+}
 const LIMIT: usize = 1_000_000;
 #[repr(C, align(4096))]
 struct ExceptionStack([u8; 16384]);
@@ -68,6 +83,11 @@ aluminos_arm_irq:
     stp x0,x1,[sp]
     stp x2,x3,[sp,#16]
     stp x4,x5,[sp,#32]
+    adrp x1,ALUMINOS_ARM_IRQ_DEPTH
+    add x1,x1,:lo12:ALUMINOS_ARM_IRQ_DEPTH
+    ldar x2,[x1]
+    add x2,x2,#1
+    stlr x2,[x1]
     mrs x0,icc_iar1_el1
     isb
     cmp x0,#1020
@@ -123,7 +143,12 @@ aluminos_arm_irq:
     dsb sy
     msr icc_eoir1_el1,x0
     isb
-4:  ldp x4,x5,[sp,#32]
+4:  adrp x1,ALUMINOS_ARM_IRQ_DEPTH
+    add x1,x1,:lo12:ALUMINOS_ARM_IRQ_DEPTH
+    ldar x2,[x1]
+    sub x2,x2,#1
+    stlr x2,[x1]
+    ldp x4,x5,[sp,#32]
     ldp x2,x3,[sp,#16]
     ldp x0,x1,[sp]
     add sp,sp,#48
@@ -229,6 +254,7 @@ impl<D, R> Controller<D, R> {
             s.dist.write32(0, ds | (1 << 4) | 2);
             s.wait_dist()?;
         }
+        FOREGROUND_AFFINITY.store(s.affinity as usize, Ordering::Release);
         Ok(s)
     }
     fn wait_dist(&self) -> Result<(), Error> {

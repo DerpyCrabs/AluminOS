@@ -1,0 +1,1 @@
+Six pinned thread exports defined; genuine upstream thread_enter_v1 is an unresolved link dependency. Actual native adapter object only, no C++ final link or guest claim.

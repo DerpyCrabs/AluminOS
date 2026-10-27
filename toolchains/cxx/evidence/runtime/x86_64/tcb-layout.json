@@ -1,0 +1,20 @@
+{
+  "abi_version": 1,
+  "size": 152,
+  "alignment": 8,
+  "upstream_tp_tcb_offset": 0,
+  "self_pointer": 0,
+  "dtv_size": 8,
+  "dtv_pointers": 16,
+  "tid": 24,
+  "did_exit": 28,
+  "stack_canary": 40,
+  "cancel_bits": 48,
+  "local_keys": 112,
+  "stack_size": 120,
+  "stack_address": 128,
+  "guard_size": 136,
+  "cxa_thread_exit_handlers": 144,
+  "local_key_size": 16,
+  "local_key_count": 1024
+}

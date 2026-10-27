@@ -1,0 +1,11 @@
+[package]
+name = "aluminos-personality-backend-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[workspace]
+[dependencies]
+aluminos-native-services = { path = "../../services/native" }
+aluminos-filesystem = { path = "../../services/filesystem" }
+aluminos-libc-native-runtime = { path = "../../personality/libc/runtime" }
+aluminos-scheduler = { path = "../../kernel/scheduler" }

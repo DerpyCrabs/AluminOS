@@ -1,0 +1,107 @@
+[
+  {
+    "name": "red-exact-free",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "core",
+      "exact_free_and_zero_fill"
+    ],
+    "returncode": 101
+  },
+  {
+    "name": "red-shared-cursor",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "core",
+      "dup_shares_cursor_and_last_close_owns_file"
+    ],
+    "returncode": 101
+  },
+  {
+    "name": "red-lifecycle-reentry",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "core",
+      "lifecycle_reentry_and_once_only"
+    ],
+    "returncode": 101
+  },
+  {
+    "name": "red-stat-principal",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "boundary",
+      "c_boundary_semantics"
+    ],
+    "returncode": 101
+  },
+  {
+    "name": "red-activation-context",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8",
+      "--test",
+      "boundary",
+      "fatal_and_unwind_never_cross_c"
+    ],
+    "returncode": 101
+  },
+  {
+    "name": "green-host",
+    "argv": [
+      "cargo",
+      "test",
+      "--release",
+      "-j",
+      "8"
+    ],
+    "returncode": 0
+  },
+  {
+    "name": "x86-freestanding",
+    "argv": [
+      "cargo",
+      "rustc",
+      "--release",
+      "-j",
+      "8",
+      "--target",
+      "x86_64-unknown-none",
+      "--",
+      "-C",
+      "panic=unwind"
+    ],
+    "returncode": 0
+  },
+  {
+    "name": "rustc",
+    "argv": [
+      "rustc",
+      "-Vv"
+    ],
+    "returncode": 0
+  }
+]

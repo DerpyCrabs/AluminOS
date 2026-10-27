@@ -1,0 +1,4 @@
+66c58fc5eb3adf430f2d68142f6d333e6018d886b0af6e2c3a7a0d4b0a243b65  services/interaction/src/lib.rs
+3314c99ac8f794a13277df934f4a2996164b63ab22894e0c81357b00d676e442  services/interaction/tests/interaction.rs
+2a2b7a6c0d862ac05eb51416cc0758008ea6a6a2debee5d402f58d0afe5777b7  ui/text/src/lib.rs
+109865feefcba2e3d1f23b5ecf71dbf3a932d0a2952a95e95857f713f4773717  ui/text/tests/editor.rs

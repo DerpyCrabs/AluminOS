@@ -1,0 +1,11 @@
+// Compile-only retained function. Never invoked; no synthetic Frames or helper.
+#[unsafe(no_mangle)]
+unsafe fn arm_tls_owner_compile<'a>(
+    frames: &'a frame_owner::Frames,
+    image: arch::personality_tls::TlsMetadata,
+    bytes: &[u8],
+    descriptor: &arch::personality_tls::TcbLayoutV1,
+    thread: arch::personality_tls::InitialThread,
+) -> Result<arch::personality_tls::Owner<'a>, arch::personality_tls::Error> {
+    unsafe { arch::personality_tls::Owner::construct(frames,image,bytes,descriptor,thread) }
+}

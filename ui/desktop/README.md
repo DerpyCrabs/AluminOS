@@ -1,0 +1,58 @@
+# Native window policy
+
+`Desktop` owns its retained `Scene`, finite window list, focus, pointer state and
+capture. Drivers call the ordinary `InputSink` boundary with complete native
+batches; no events travel through sockets or serialized protocols. The owner
+serializes calls. Keyboard events are deliberately left for system interaction
+and the focused frontend; this crate does not compose text or own a clipboard.
+
+`add_window` creates a clipped body and title; IDs are scene-local and never
+reused. Clicking raises the hit window and retains its subtree identity. A primary press on a title starts movement capture; an opted-in bottom-right
+corner starts resize capture. Releases or lost input cancel capture;
+loss hides the pointer until both absolute coordinates are known again. Motion
+updates the retained node; `render` uses the shared renderer and caller-owned
+frame. Pointer coordinates scale to the output's inclusive pixel endpoints.
+
+Initial policy keeps a dragged title on screen and clamps horizontal position.
+Windows begin within the output; content may extend below it and is clipped by
+the renderer. Opt-in resizing requires fully visible initial bounds and keeps the complete
+window visible while moving. There is no app authorization boundary, decoration
+text, general keyboard focus delivery or multi-output policy yet.
+
+## Resizing
+
+`set_resizable(id, true)` adds a visible corner handle. Drag its 12-pixel hit area
+to change width/height while retaining the origin, application image and scene IDs.
+`bounds(id)` supplies the current outer geometry (body height excludes the 36-pixel
+title). The caller opts in only when it can handle a changed body size; existing
+windows remain fixed-size. Root/title/body clip/handle update together. Resize
+motion allocates nothing; enabling/disabling uses the caller's normal scene mask.
+Releases, report loss, removal and disabling cancel resize capture.
+
+The actual x86 input guest now passes title drag, corner resize, ordered keys and
+independent whole-raster verification. [ADR0085 and evidence](../../tests/window-resize/README.md).
+Browser viewport negotiation now uses this capability through its owner queue;
+[ADR0086](../../adr/0086-browser-viewport-resize.md) records the genuine x86 proof.
+
+## Historical evidence
+
+Spark3 isolated snapshot:
+`/home/crab/Projects/AluminOS-runs/input-workspace.mtWXVX09`.
+`desktop-red.log` fails with the missing Desktop API. `desktop-green.log` passes
+three interaction/rendering tests plus the five existing scene tests after
+adding subtree raise. `desktop-final.log` passes the three focused tests after
+bounding initial positions. `desktop-arm.log` and `desktop-x86.log` prove both
+freestanding library builds. Tests inspect actual rendered overlap pixels after
+raising and dragging. This is not evidence of guest pointer input or scanout;
+those remain parent integration gates. All compilation and tests ran on Spark3.
+The initial-position check rejects negative origins and origins outside the
+output, preventing unbounded drag offsets. This is a window policy restriction,
+not a claim that arbitrary application coordinates are safe to adopt unchecked.
+
+The native guest scenario in `kernel/src/input_guest.rs` now consumes real native
+batches into this same scene, requiring focused `a`/`b` presses and releases plus
+an actual title drag before its completion predicate holds. Two focused host tests
+pass in Spark3 `input-integration.z80duxf6/desktop-guest-green.log`; the missing
+source baseline fails in `desktop-guest-red.log`. Tests inspect final frame pixels
+and reject key-only, missing-release and lost-report scenarios. Device polling,
+QMP injection and scanout are still pending; these are not simulated guest results.

@@ -1,0 +1,32 @@
+
+/home/crab/Projects/AluminOS-runs/run.G8u7N7Hl/target/xtask/logs/run-1793070121873249279-3195701/browser-kernel.elf:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+ffffffff800075c0 <<aluminos_kernel::arch::memory::Active>::extend_mapping_inner::<256>>:
+ffffffff800075c0:      	pushq	%rbp
+ffffffff800075c1:      	pushq	%r15
+ffffffff800075c3:      	pushq	%r14
+ffffffff800075c5:      	pushq	%r13
+ffffffff800075c7:      	pushq	%r12
+ffffffff800075c9:      	pushq	%rbx
+ffffffff800075ca:      	movq	%rsp, %r11
+ffffffff800075cd:      	subq	$0x13000, %r11  # imm = 0x13000
+ffffffff800075d4:      	subq	$0x1000, %rsp   # imm = 0x1000
+ffffffff800075db:      	movq	$0x0, (%rsp)
+ffffffff800075e3:      	cmpq	%r11, %rsp
+ffffffff800075e6:      	jne	0xffffffff800075d4 <<aluminos_kernel::arch::memory::Active>::extend_mapping_inner::<256>+0x14>
+ffffffff800075e8:      	subq	$0xf98, %rsp    # imm = 0xF98
+ffffffff800075ef:      	cmpb	$0x2, 0x5cb2(%rsi)
+ffffffff800075f6:      	jne	0xffffffff80007610 <<aluminos_kernel::arch::memory::Active>::extend_mapping_inner::<256>+0x50>
+ffffffff800075f8:      	movb	$0x0, (%rdi)
+ffffffff800075fb:      	movq	$-0x7ce22f04, 0x8(%rdi) # imm = 0x831DD0FC
+ffffffff80007603:      	movq	$0x1a, 0x10(%rdi)
+ffffffff8000760b:      	jmp	0xffffffff80007a66 <<aluminos_kernel::arch::memory::Active>::extend_mapping_inner::<256>+0x4a6>
+ffffffff80007610:      	cmpb	$0x1, 0x20(%rdx)
+ffffffff80007614:      	movq	$-0x7ce229fc, %r10 # imm = 0x831DD604
+ffffffff8000761b:      	movl	$0x26, %r11d
+ffffffff80007621:      	jne	0xffffffff800076dc <<aluminos_kernel::arch::memory::Active>::extend_mapping_inner::<256>+0x11c>
+ffffffff80007627:      	movq	0x8(%rdx), %rax
+ffffffff8000762b:      	subq	(%rdx), %rax
+ffffffff8000762e:      	cmpq	$0x100fff, %rax # imm = 0x100FFF

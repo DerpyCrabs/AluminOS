@@ -1,0 +1,2689 @@
+[
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Assertions.cpp.o",
+    "bytes": 3008,
+    "sha256": "5fce2201ea3eac0431ff006c16a6bbed4ae4abed71cfbb8301069a61a5ca79c8",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "ByteString.cpp.o",
+    "bytes": 38736,
+    "sha256": "436f04c941b8a03d9b5b572481868afcb3802c3fde2a1c92e7be05a7234432f2",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0x5e8",
+      ".eh_frame+0x6e8",
+      ".rodata",
+      ".rodata._ZNK2AK8FunctionIFbcEEclEc",
+      ".rodata._ZTIN2AK8FunctionIFbcEE19CallableWrapperBaseE",
+      ".rodata._ZTSN2AK8FunctionIFbcEE19CallableWrapperBaseE",
+      ".text",
+      ".text._ZN2AK6Detail10ByteBufferILm32EE20create_uninitializedEm",
+      ".text._ZN2AK6Detail10ByteBufferILm32EE4copyEPKvm",
+      ".text._ZN2AK6VectorINS_10StringViewELm0ELNS_14FastLastAccessE0EE10try_appendEOS1_",
+      ".text._ZN2AK6warnlnIJA80_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZNK2AK8FunctionIFbcEEclEc"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "ByteStringImpl.cpp.o",
+    "bytes": 5160,
+    "sha256": "e2622863ddd4ed86eefac46d5e47251f3b8a4039477a44c20dab91fa5681f596",
+    "retained_sections": [
+      ".data",
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "FlyString.cpp.o",
+    "bytes": 35368,
+    "sha256": "664bdeb462c36df688e374a7e0cb1780a8ffa53dd9017d0bd7c8d10f1a782c88",
+    "retained_sections": [
+      ".bss",
+      ".eh_frame+0x18",
+      ".eh_frame+0x468",
+      ".eh_frame+0x4e8",
+      ".eh_frame+0x574",
+      ".eh_frame+0x650",
+      ".text",
+      ".text._ZN2AK6VectorIhLm0ELNS_14FastLastAccessE0EE15ensure_capacityEm",
+      ".text._ZN2AK6warnlnIJA94_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK7ErrorOrINS_13HashSetResultENS_5ErrorEE13release_errorEv",
+      ".text._ZN2AK9HashTableIPKNS_6Detail10StringDataENS_24FlyStringTableHashTraitsELb0EE10try_rehashEm",
+      ".text._ZN2AK9HashTableIPKNS_6Detail10StringDataENS_24FlyStringTableHashTraitsELb0EE13delete_bucketINS6_6BucketEEEvRT_",
+      ".text._ZN2AK9HashTableIPKNS_6Detail10StringDataENS_24FlyStringTableHashTraitsELb0EE18lookup_for_writingIRKS4_ZNS6_11write_valueIS9_EENS_13HashSetResultEOT_NS_28HashSetExistingEntryBehaviorEEUlRSC_E_EENS6_22LookupForWritingResultEjT0_SE_",
+      ".text._ZN2AK9HashTableIPKNS_6Detail10StringDataENS_24FlyStringTableHashTraitsELb0EE18lookup_for_writingIS4_ZNS6_11write_valueIS4_EENS_13HashSetResultEOT_NS_28HashSetExistingEntryBehaviorEEUlRSA_E_EENS6_22LookupForWritingResultEjT0_SC_",
+      ".text._ZN2AK9HashTableIPKNS_6Detail10StringDataENS_24FlyStringTableHashTraitsELb0EE3setIRKS4_EENS_13HashSetResultEOT_NS_28HashSetExistingEntryBehaviorE",
+      ".text._ZN2AK9HashTableIPKNS_6Detail10StringDataENS_24FlyStringTableHashTraitsELb0EE7try_setIRKS4_EENS_7ErrorOrINS_13HashSetResultENS_5ErrorEEEOT_NS_28HashSetExistingEntryBehaviorE",
+      ".text._ZNK2AK9HashTableIPKNS_6Detail10StringDataENS_24FlyStringTableHashTraitsELb0EE16lookup_with_hashIZNS6_4findERKS4_EUlRT_E_EEPNS6_6BucketEjSA_",
+      ".text._ZNK2AK9HashTableIPKNS_6Detail10StringDataENS_24FlyStringTableHashTraitsELb0EE24used_bucket_probe_lengthERKNS6_6BucketE"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Format.cpp.o",
+    "bytes": 116176,
+    "sha256": "225e95a5618b72406b617f88d7b360a6a42388ca3b07b42ee398256063c2243c",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".eh_frame+0x18",
+      ".eh_frame+0x3dc",
+      ".eh_frame+0x47c",
+      ".eh_frame+0x4fc",
+      ".eh_frame+0x64",
+      ".eh_frame+0x9cc",
+      ".eh_frame+0xbb8",
+      ".eh_frame+0xc5c",
+      ".eh_frame+0xcac",
+      ".init_array",
+      ".rodata",
+      ".rodata._ZN2AK9FormatterIavE6formatERNS_13FormatBuilderEa",
+      ".rodata._ZN2AK9FormatterIhvE6formatERNS_13FormatBuilderEh",
+      ".rodata._ZN2AK9FormatterIjvE6formatERNS_13FormatBuilderEj",
+      ".rodata._ZN2AK9FormatterIlvE6formatERNS_13FormatBuilderEl",
+      ".rodata._ZN2AK9FormatterImvE6formatERNS_13FormatBuilderEm",
+      ".rodata._ZN2AK9FormatterItvE6formatERNS_13FormatBuilderEt",
+      ".rodata._ZNK2AK19TypeErasedParameter5visitIZNKS0_7to_sizeEvEUlTyT_E_EEDaOS2_",
+      ".text",
+      ".text._ZN2AK13FormatBuilder14put_f32_or_f64ITkNS_8Concepts5OneOfIfdEEdEENS_7ErrorOrIvNS_5ErrorEEET_hbbbNS0_5AlignEmNS_8OptionalImEEcNS0_8SignModeENS0_21RealNumberDisplayModeE",
+      ".text._ZN2AK13FormatBuilder14put_f32_or_f64ITkNS_8Concepts5OneOfIfdEEfEENS_7ErrorOrIvNS_5ErrorEEET_hbbbNS0_5AlignEmNS_8OptionalImEEcNS0_8SignModeENS0_21RealNumberDisplayModeE",
+      ".text._ZN2AK13StringBuilder8appendffIJA16_cEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS8_",
+      ".text._ZN2AK13StringBuilder8appendffIJiEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK13StringBuilder8appendffIJllNS_10StringViewEEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS8_",
+      ".text._ZN2AK13StringBuilder8appendffIJmEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK14__format_valueIPcEENS_7ErrorOrIvNS_5ErrorEEERNS_22TypeErasedFormatParamsERNS_13FormatBuilderERNS_12FormatParserEPKv",
+      ".text._ZN2AK6Detail10ByteBufferILm256EE25shrink_into_inline_bufferEmb",
+      ".text._ZN2AK6Detail10ByteBufferILm256EE28try_ensure_capacity_slowpathEm",
+      ".text._ZN2AK6Detail10ByteBufferILm256EEaSERKS2_",
+      ".text._ZN2AK6warnlnIJA76_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK9FormatterIavE6formatERNS_13FormatBuilderEa",
+      ".text._ZN2AK9FormatterIavEC2ENS_17StandardFormatterE",
+      ".text._ZN2AK9FormatterIhvE6formatERNS_13FormatBuilderEh",
+      ".text._ZN2AK9FormatterIhvEC2ENS_17StandardFormatterE",
+      ".text._ZN2AK9FormatterIjvE6formatERNS_13FormatBuilderEj",
+      ".text._ZN2AK9FormatterIjvEC2ENS_17StandardFormatterE",
+      ".text._ZN2AK9FormatterIlvE6formatERNS_13FormatBuilderEl",
+      ".text._ZN2AK9FormatterImvE6formatERNS_13FormatBuilderEm",
+      ".text._ZN2AK9FormatterImvEC2ENS_17StandardFormatterE",
+      ".text._ZN2AK9FormatterItvE6formatERNS_13FormatBuilderEt",
+      ".text._ZN2AK9FormatterItvEC2ENS_17StandardFormatterE",
+      ".text._ZNK2AK10StringView14substring_viewEm",
+      ".text._ZNK2AK10StringView14substring_viewEmm",
+      ".text._ZNK2AK19TypeErasedParameter5visitIZNKS0_7to_sizeEvEUlTyT_E_EEDaOS2_",
+      ".text._ZZN2AK13FormatBuilder14put_f32_or_f64ITkNS_8Concepts5OneOfIfdEEdEENS_7ErrorOrIvNS_5ErrorEEET_hbbbNS0_5AlignEmNS_8OptionalImEEcNS0_8SignModeENS0_21RealNumberDisplayModeEENKUlS7_RT0_E_clImNS_5ArrayIhLm20EEEEEmS7_SE_",
+      ".text._ZZN2AK13FormatBuilder14put_f32_or_f64ITkNS_8Concepts5OneOfIfdEEfEENS_7ErrorOrIvNS_5ErrorEEET_hbbbNS0_5AlignEmNS_8OptionalImEEcNS0_8SignModeENS0_21RealNumberDisplayModeEENKUlS7_RT0_E_clImNS_5ArrayIhLm20EEEEEmS7_SE_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "LexicalPath.cpp.o",
+    "bytes": 31056,
+    "sha256": "f2965d577f31c78981f69af5ec44b1ac703091308c1d3d3305fdf137a5d5ad12",
+    "retained_sections": [
+      ".data",
+      ".eh_frame+0x13c",
+      ".eh_frame+0x18",
+      ".eh_frame+0x3d4",
+      ".eh_frame+0x428",
+      ".eh_frame+0xa4",
+      ".text",
+      ".text._ZN2AK11LexicalPath4joinIJRKNS_10ByteStringEEEES0_NS_10StringViewEDpOT_",
+      ".text._ZN2AK11LexicalPath4joinIJRNS_10ByteStringEEEES0_NS_10StringViewEDpOT_",
+      ".text._ZN2AK11LexicalPath4joinIJRNS_10StringViewEEEES0_S2_DpOT_",
+      ".text._ZN2AK13StringBuilder4joinIcNS_6VectorINS_10ByteStringELm0ELNS_14FastLastAccessE0EEEEEvRKT_RKT0_NS_10StringViewE",
+      ".text._ZN2AK13StringBuilder8try_joinIcNS_6VectorINS_10ByteStringELm0ELNS_14FastLastAccessE0EEEEENS_7ErrorOrIvNS_5ErrorEEERKT_RKT0_NS_10StringViewE",
+      ".text._ZN2AK14__format_valueINS_10ByteStringEEENS_7ErrorOrIvNS_5ErrorEEERNS_22TypeErasedFormatParamsERNS_13FormatBuilderERNS_12FormatParserEPKv"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Random.cpp.o",
+    "bytes": 8544,
+    "sha256": "7a4c853b3607dbfadd9716a345c9166d076b63f428af68dc113689c6d0e06fc8",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0xa0",
+      ".text",
+      ".text._ZN2AK6Detail16div_mod_internalILm128ELm64ELb1EEEvRKNS0_13StaticStorageILb0EXT_EEERKNS2_ILb0EXT0_EEERS3_RS6_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "String.cpp.o",
+    "bytes": 65712,
+    "sha256": "fc9ff89fa39abe5485f2e75da9265e9c8d118119e066912e2c45d999c052b4b2",
+    "retained_sections": [
+      ".eh_frame+0x1d0",
+      ".eh_frame+0x290",
+      ".eh_frame+0x4e4",
+      ".eh_frame+0xa70",
+      ".eh_frame+0xb64",
+      ".eh_frame+0xb8",
+      ".eh_frame+0xbb4",
+      ".text",
+      ".text._ZN2AK12UnicodeUtils18code_point_to_utf8IZZNS_6String15from_code_pointEjENKUlNS_4SpanIhEEE_clES4_EUlT_E_EEijS6_",
+      ".text._ZN2AK6String6numberITkNS_8Concepts8IntegralEtEES0_T_",
+      ".text._ZN2AK6VectorIDsLm0ELNS_14FastLastAccessE0EE10try_resizeEmbQntL_ZNS_6Vector18contains_referenceEE",
+      ".text._ZN2AK6VectorIDsLm0ELNS_14FastLastAccessE0EE6resizeEmbQntL_ZNS_6Vector18contains_referenceEE",
+      ".text._ZN2AK6VectorIiLm64ELNS_14FastLastAccessE0EE10try_resizeEmbQntL_ZNS_6Vector18contains_referenceEE",
+      ".text._ZN2AK6VectorIiLm64ELNS_14FastLastAccessE0EE6resizeEmbQntL_ZNS_6Vector18contains_referenceEE",
+      ".text._ZN2AK6memmemINS_14SimpleIteratorINS_5ArrayINS_4SpanIKhEELm1EEES5_EEEENS_8OptionalImEERKT_SC_S5_QrqXcldtdefp_4dataEXcldtdefp_4sizeEE",
+      ".text._ZZN2AK6memmemINS_14SimpleIteratorINS_5ArrayINS_4SpanIKhEELm1EEES5_EEEENS_8OptionalImEERKT_SC_S5_QrqXcldtdefL0p_4dataEXcldtdefL0p_4sizeEEENKUlvE_clEv"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "StringBase.cpp.o",
+    "bytes": 6960,
+    "sha256": "62ee83d6ed530f655950b563b12357f63ac49c109202bc4ca242b56eca9b02ab",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "StringBuilder.cpp.o",
+    "bytes": 50192,
+    "sha256": "3188b193c75b7442a2dbe23b75d6fd59b070fafc719de2cfbc54cf80d15a3286",
+    "retained_sections": [
+      ".eh_frame+0x144",
+      ".eh_frame+0x18",
+      ".eh_frame+0x28c",
+      ".eh_frame+0x544",
+      ".rodata",
+      ".text",
+      ".text._ZN2AK6Detail10ByteBufferILm256EE10try_appendEPKvm",
+      ".text._ZN2AK6warnlnIJA83_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "StringConversions.cpp.o",
+    "bytes": 151488,
+    "sha256": "b09336a10c604683a4a09d3e19de519e9d8a3c4d28ec40480db9889f860cd7fa",
+    "retained_sections": [
+      ".eh_frame+0x540",
+      ".eh_frame+0xc88",
+      ".rodata._ZN10fast_float8int_lutsIvE12min_safe_u64E",
+      ".rodata._ZN10fast_float8int_lutsIvE13maxdigits_u64E",
+      ".rodata._ZN10fast_float8int_lutsIvE7chdigitE",
+      ".rodata._ZN10fast_float9space_lutIvE5valueE",
+      ".text._ZN10fast_float23from_chars_int_advancedIjcEENS_19from_chars_result_tIT0_EEPKS2_S5_RT_NS_15parse_options_tIS2_EE",
+      ".text._ZN10fast_float23from_chars_int_advancedItcEENS_19from_chars_result_tIT0_EEPKS2_S5_RT_NS_15parse_options_tIS2_EE",
+      ".text._ZN2AK12parse_numberITkNS_8Concepts10ArithmeticEjEENS_8OptionalIT_EENS_10StringViewENS_14TrimWhitespaceEi",
+      ".text._ZN2AK12parse_numberITkNS_8Concepts10ArithmeticEtEENS_8OptionalIT_EENS_10StringViewENS_14TrimWhitespaceEi"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "StringFloatingPointConversions.cpp.o",
+    "bytes": 18304,
+    "sha256": "bc391d246a8ec6d8c355be3166ddfe7034c6362505d5f4e032869f0d446db4e5",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "StringUtils.cpp.o",
+    "bytes": 30584,
+    "sha256": "83aa95b83c67c24e5fbd65faca29ea4f40d84af20635ad679b8ebafb9813e421",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0x390",
+      ".text",
+      ".text._ZN2AK6VectorINS_8MaskSpanELm0ELNS_14FastLastAccessE0EE10try_appendEOS1_",
+      ".text._ZN2AK6memmemEPKvmS1_m",
+      ".text._ZN2AK6warnlnIJA81_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "StringView.cpp.o",
+    "bytes": 27048,
+    "sha256": "9376bdb2e52a1d62c897f370e4bcad695beaa7cdce0b99d9a9ddef28551b9d79",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0x364",
+      ".eh_frame+0x548",
+      ".eh_frame+0x5c4",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Time.cpp.o",
+    "bytes": 45408,
+    "sha256": "5f46b717ef092a1ec2f2fa39c8fd95fb6cac5e3de776c347296078f64b37c635",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0x2a8",
+      ".eh_frame+0x450",
+      ".rodata",
+      ".text",
+      ".text._ZN2AK6Detail12GenericLexerIcE23consume_decimal_integerITkNS_8Concepts8IntegralEiEENS_7ErrorOrIT_NS_5ErrorEEEv",
+      ".text._ZN2AK6warnlnIJA74_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Utf16FlyString.cpp.o",
+    "bytes": 27552,
+    "sha256": "2fab175178a8c534cd76edfc3e7855f6532a92b8c90d5e2b75dbc444a560a0d2",
+    "retained_sections": [
+      ".bss",
+      ".eh_frame+0x18",
+      ".rodata._ZN2AK8OptionalINS_14Utf16FlyStringEE11empty_valueE",
+      ".text",
+      ".text._ZN2AK14Utf16FlyString28create_fly_string_from_cacheINS_10StringViewEEENS_8OptionalIS0_EERKT_",
+      ".text._ZN2AK14Utf16FlyString28create_fly_string_from_cacheINS_9Utf16ViewEEENS_8OptionalIS0_EERKT_",
+      ".text._ZN2AK14Utf16FlyStringaSERKS0_",
+      ".text._ZN2AK29Utf16FlyStringTableHashTraits6equalsEPKNS_6Detail15Utf16StringDataES4_",
+      ".text._ZN2AK6Detail15Utf16StringDataD2Ev",
+      ".text._ZN2AK9HashTableIPKNS_6Detail15Utf16StringDataENS_29Utf16FlyStringTableHashTraitsELb0EE10try_rehashEm",
+      ".text._ZN2AK9HashTableIPKNS_6Detail15Utf16StringDataENS_29Utf16FlyStringTableHashTraitsELb0EE13delete_bucketINS6_6BucketEEEvRT_",
+      ".text._ZN2AK9HashTableIPKNS_6Detail15Utf16StringDataENS_29Utf16FlyStringTableHashTraitsELb0EE18lookup_for_writingIRS4_ZNS6_11write_valueIS8_EENS_13HashSetResultEOT_NS_28HashSetExistingEntryBehaviorEEUlRSB_E_EENS6_22LookupForWritingResultEjT0_SD_",
+      ".text._ZN2AK9HashTableIPKNS_6Detail15Utf16StringDataENS_29Utf16FlyStringTableHashTraitsELb0EE18lookup_for_writingIS4_ZNS6_11write_valueIS4_EENS_13HashSetResultEOT_NS_28HashSetExistingEntryBehaviorEEUlRSA_E_EENS6_22LookupForWritingResultEjT0_SC_",
+      ".text._ZN2AK9HashTableIPKNS_6Detail15Utf16StringDataENS_29Utf16FlyStringTableHashTraitsELb0EE4findERKS4_",
+      ".text._ZN2AK9HashTableIPKNS_6Detail15Utf16StringDataENS_29Utf16FlyStringTableHashTraitsELb0EE7try_setIRS4_EENS_7ErrorOrINS_13HashSetResultENS_5ErrorEEEOT_NS_28HashSetExistingEntryBehaviorE",
+      ".text._ZNK2AK9HashTableIPKNS_6Detail15Utf16StringDataENS_29Utf16FlyStringTableHashTraitsELb0EE16lookup_with_hashIZNS_14Utf16FlyString28create_fly_string_from_cacheINS_10StringViewEEENS_8OptionalIS8_EERKT_EUlSF_E_EEPNS6_6BucketEjSD_",
+      ".text._ZNK2AK9HashTableIPKNS_6Detail15Utf16StringDataENS_29Utf16FlyStringTableHashTraitsELb0EE24used_bucket_probe_lengthERKNS6_6BucketE",
+      ".text._ZNK2AK9Utf16VieweqERKS0_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Utf16String.cpp.o",
+    "bytes": 28080,
+    "sha256": "c4ea9fbade672b5c44285ab33b4ef94597c91d774af5f34d11f45138ef71e1a6",
+    "retained_sections": [
+      ".eh_frame+0x1d0",
+      ".eh_frame+0x3e0",
+      ".text",
+      ".text._ZN2AK6warnlnIJA100_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Utf16StringData.cpp.o",
+    "bytes": 16488,
+    "sha256": "028e5ab26dc51d957dc6aa131cc62563fc50d464f8639c3201b6417b9c769ad9",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text",
+      ".text._ZN2AK6Detail15Utf16StringData31create_from_code_point_iterableINS_8Utf8ViewEEENS_13NonnullRefPtrIS1_EERKT_",
+      ".text._ZN2AK6Detail15Utf16StringData31create_from_code_point_iterableINS_9Utf32ViewEEENS_13NonnullRefPtrIS1_EERKT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Utf16View.cpp.o",
+    "bytes": 28280,
+    "sha256": "70dd70a9d2beff0eb2ea0eac771d685cbe6902d717a1bc29633976f141d7ec13",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0x47c",
+      ".eh_frame+0xc8",
+      ".rodata",
+      ".text",
+      ".text._ZN2AK22Utf16CodePointIteratorppEv",
+      ".text._ZN2AK6VectorINS_9Utf16ViewELm0ELNS_14FastLastAccessE0EE10try_appendEOS1_",
+      ".text._ZNK2AK22Utf16CodePointIteratordeEv",
+      ".text._ZNK2AK9Utf16View21find_code_unit_offsetERKS0_m"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "member": "Utf8View.cpp.o",
+    "bytes": 17096,
+    "sha256": "8094f59c1590d0298d9c85fb8355a71b3a2ce2c5fede529f1e272a966aa8f445",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text",
+      ".text._ZN2AK8Utf8View19decode_leading_byteEh"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a",
+    "member": "Decoder.cpp.o",
+    "bytes": 97216,
+    "sha256": "69cd049de6943f77e376c90c9d151097f33d8f9522724a2beb31d5b3d4fc9730",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".eh_frame+0x18",
+      ".init_array",
+      ".rodata",
+      ".rodata._ZNK2AK8FunctionIFNS_7ErrorOrIvNS_5ErrorEEEjEEclEj",
+      ".rodata._ZTIN9TextCodec17SingleByteDecoderItEE",
+      ".rodata._ZTSN9TextCodec17SingleByteDecoderItEE",
+      ".rodata._ZTVN9TextCodec17SingleByteDecoderItEE",
+      ".text",
+      ".text._ZN9TextCodec11Big5DecoderD0Ev",
+      ".text._ZN9TextCodec11UTF8DecoderD0Ev",
+      ".text._ZN9TextCodec12EUCJPDecoderD0Ev",
+      ".text._ZN9TextCodec12EUCKRDecoderD0Ev",
+      ".text._ZN9TextCodec13Latin1Decoder8validateEN2AK10StringViewE",
+      ".text._ZN9TextCodec13Latin1DecoderD0Ev",
+      ".text._ZN9TextCodec14GB18030DecoderD0Ev",
+      ".text._ZN9TextCodec14UTF16BEDecoder7processEN2AK10StringViewENS1_8FunctionIFNS1_7ErrorOrIvNS1_5ErrorEEEjEEE",
+      ".text._ZN9TextCodec14UTF16BEDecoderD0Ev",
+      ".text._ZN9TextCodec14UTF16LEDecoder7processEN2AK10StringViewENS1_8FunctionIFNS1_7ErrorOrIvNS1_5ErrorEEEjEEE",
+      ".text._ZN9TextCodec14UTF16LEDecoderD0Ev",
+      ".text._ZN9TextCodec15ShiftJISDecoderD0Ev",
+      ".text._ZN9TextCodec16ISO2022JPDecoderD0Ev",
+      ".text._ZN9TextCodec17SingleByteDecoderItE7processEN2AK10StringViewENS2_8FunctionIFNS2_7ErrorOrIvNS2_5ErrorEEEjEEE",
+      ".text._ZN9TextCodec17SingleByteDecoderItED0Ev",
+      ".text._ZN9TextCodec18ReplacementDecoder8validateEN2AK10StringViewE",
+      ".text._ZN9TextCodec18ReplacementDecoderD0Ev",
+      ".text._ZN9TextCodec19XUserDefinedDecoder8validateEN2AK10StringViewE",
+      ".text._ZN9TextCodec19XUserDefinedDecoderD0Ev",
+      ".text._ZN9TextCodec21PDFDocEncodingDecoder8validateEN2AK10StringViewE",
+      ".text._ZN9TextCodec21PDFDocEncodingDecoderD0Ev",
+      ".text._ZN9TextCodec7DecoderD0Ev",
+      ".text._ZN9TextCodec7DecoderD2Ev",
+      ".text._ZNK2AK8FunctionIFNS_7ErrorOrIvNS_5ErrorEEEjEEclEj"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a",
+    "member": "Encoder.cpp.o",
+    "bytes": 152360,
+    "sha256": "3d05d40ed44a0e9620d9a1c6a0e3f373a8b3ee14bbf359f11dc2aff3aa7ad2b5",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".eh_frame+0x110",
+      ".eh_frame+0x18",
+      ".init_array",
+      ".rodata",
+      ".rodata._ZNK2AK8FunctionIFNS_7ErrorOrIvNS_5ErrorEEEhEEclEh",
+      ".rodata._ZTIN9TextCodec17SingleByteEncoderItEE",
+      ".rodata._ZTIN9TextCodec7EncoderE",
+      ".rodata._ZTSN9TextCodec17SingleByteEncoderItEE",
+      ".rodata._ZTSN9TextCodec7EncoderE",
+      ".rodata._ZTVN9TextCodec17SingleByteEncoderItEE",
+      ".text",
+      ".text._ZN9TextCodec11Big5EncoderD0Ev",
+      ".text._ZN9TextCodec11UTF8EncoderD0Ev",
+      ".text._ZN9TextCodec12EUCJPEncoderD0Ev",
+      ".text._ZN9TextCodec12EUCKREncoderD0Ev",
+      ".text._ZN9TextCodec14GB18030EncoderD0Ev",
+      ".text._ZN9TextCodec15ShiftJISEncoderD0Ev",
+      ".text._ZN9TextCodec16ISO2022JPEncoderD0Ev",
+      ".text._ZN9TextCodec17SingleByteEncoderItE7processEN2AK8Utf8ViewENS2_8FunctionIFNS2_7ErrorOrIvNS2_5ErrorEEEhEEENS4_IFS7_jEEE",
+      ".text._ZN9TextCodec17SingleByteEncoderItED0Ev",
+      ".text._ZN9TextCodec7EncoderD2Ev",
+      ".text._ZNK2AK8FunctionIFNS_7ErrorOrIvNS_5ErrorEEEhEEclEh"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a",
+    "member": "LookupTables.cpp.o",
+    "bytes": 238208,
+    "sha256": "829cb5b7c6823ef228e376e49751c9cee0d942a32be0e67bc885d8cb5d283b82",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-unicode.a",
+    "member": "IDNA.cpp.o",
+    "bytes": 5560,
+    "sha256": "a311bcbbeb8cb64330ca08cd4dfb77f666277d7fd8ec6114ee8a1bafa57b520c",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".rodata._ZTIN6icu_7814StringByteSinkIN2AK13StringBuilderEEE",
+      ".rodata._ZTSN6icu_7814StringByteSinkIN2AK13StringBuilderEEE",
+      ".rodata._ZTVN6icu_7814StringByteSinkIN2AK13StringBuilderEEE",
+      ".text",
+      ".text._ZN6icu_7814StringByteSinkIN2AK13StringBuilderEE6AppendEPKci",
+      ".text._ZN6icu_7814StringByteSinkIN2AK13StringBuilderEED0Ev"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a",
+    "member": "Host.cpp.o",
+    "bytes": 25576,
+    "sha256": "5795fde217af9c5e7acade70f7d33551c8c8e095fdfdd60f478d947cfb0edca8",
+    "retained_sections": [
+      ".bss._ZZN3URL16PublicSuffixData3theEvE5s_the",
+      ".eh_frame+0x170",
+      ".eh_frame+0x18",
+      ".eh_frame+0x2ac",
+      ".text",
+      ".text._ZN2AK13StringBuilder8appendffIJtEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK14__format_valueINS_6StringEEENS_7ErrorOrIvNS_5ErrorEEERNS_22TypeErasedFormatParamsERNS_13FormatBuilderERNS_12FormatParserEPKv",
+      ".text._ZN2AK14__format_valueINS_8OptionalINS_6StringEEEEENS_7ErrorOrIvNS_5ErrorEEERNS_22TypeErasedFormatParamsERNS_13FormatBuilderERNS_12FormatParserEPKv",
+      ".text._ZN2AK6warnlnIJA88_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a",
+    "member": "Origin.cpp.o",
+    "bytes": 9832,
+    "sha256": "dc48ff9e427c1c99183ba7698761b386c0c3c264e6af185300ff13d7a509b6bc",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a",
+    "member": "Parser.cpp.o",
+    "bytes": 84808,
+    "sha256": "6cf69e42265131dc79c7f774794e695941b8acbb620aa9930eaf7e2cb258cb5d",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0x2b8",
+      ".eh_frame+0x330",
+      ".rodata",
+      ".rodata._ZN2AK8Utf8View22utf8_encoded_byte_dataE",
+      ".rodata._ZTIN2AK8FunctionIFNS_7ErrorOrIvNS_5ErrorEEEhEE19CallableWrapperBaseE",
+      ".rodata._ZTIN2AK8FunctionIFNS_7ErrorOrIvNS_5ErrorEEEjEE19CallableWrapperBaseE",
+      ".rodata._ZTSN2AK8FunctionIFNS_7ErrorOrIvNS_5ErrorEEEhEE19CallableWrapperBaseE",
+      ".rodata._ZTSN2AK8FunctionIFNS_7ErrorOrIvNS_5ErrorEEEjEE19CallableWrapperBaseE",
+      ".text",
+      ".text._ZN2AK11CopyOnWriteIN3URL3URL4DataEE13mutable_valueEv",
+      ".text._ZN2AK13StringBuilder8appendffIJhEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK13StringBuilder8appendffIJjEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK13TypedTransferINS_6StringEE4copyEPS1_PKS1_m",
+      ".text._ZN2AK14__format_valueINS_5ErrorEEENS_7ErrorOrIvS1_EERNS_22TypeErasedFormatParamsERNS_13FormatBuilderERNS_12FormatParserEPKv",
+      ".text._ZN2AK21Utf8CodePointIteratorppEv",
+      ".text._ZN2AK4warnIJNS_5ErrorEEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK6Detail10ByteBufferILm32EE28try_ensure_capacity_slowpathEm",
+      ".text._ZN2AK6Detail10ByteBufferILm32EEC2ERKS2_",
+      ".text._ZN2AK6VectorINS_6StringELm0ELNS_14FastLastAccessE0EE15ensure_capacityEm",
+      ".text._ZN2AK6VectorINS_6StringELm0ELNS_14FastLastAccessE0EE19try_ensure_capacityEm",
+      ".text._ZN2AK6VectorINS_6StringELm0ELNS_14FastLastAccessE0EE5clearEv",
+      ".text._ZN2AK6VectorINS_6StringELm0ELNS_14FastLastAccessE0EEaSERKS3_",
+      ".text._ZN2AK6VectorIjLm0ELNS_14FastLastAccessE0EE15ensure_capacityEm",
+      ".text._ZN2AK6warnlnIJA90_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK6warnlnIJA91_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK6warnlnIJA95_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK6warnlnIJA98_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK7ErrorOrINS_5EmptyENS_5ErrorEE13release_errorEv",
+      ".text._ZN2AK7ErrorOrINS_6StringENS_5ErrorEE13release_errorEv",
+      ".text._ZN3URL3URL12append_slashEv",
+      ".text._ZN3URL6Origin5TupleC2ERKS1_",
+      ".text._ZNK3URL3URL10is_specialEv",
+      ".text._ZNK3URL3URL4Data5cloneEv",
+      ".text._ZNSt3__112construct_atB8nn190101IN3URL12BlobURLEntryEJRKS2_EPS2_EEPT_S7_DpOT0_",
+      ".text._ZNSt3__112construct_atB8nn190101IN3URL3URLEJRS2_EPS2_EEPT_S6_DpOT0_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a",
+    "member": "PublicSuffixData.cpp.o",
+    "bytes": 557104,
+    "sha256": "f2c0948c0af26138aa6f4b858b8518261fc2f71853307422c6ab9a5d24e439f4",
+    "retained_sections": [
+      ".eh_frame+0x124",
+      ".eh_frame+0x18",
+      ".rodata",
+      ".text",
+      ".text._ZN2AK13StringBuilder4joinIcNS_6VectorINS_10StringViewELm0ELNS_14FastLastAccessE0EEEEEvRKT_RKT0_S3_",
+      ".text._ZN2AK13StringBuilder8try_joinIcNS_6VectorINS_10StringViewELm0ELNS_14FastLastAccessE0EEEEENS_7ErrorOrIvNS_5ErrorEEERKT_RKT0_S3_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a",
+    "member": "Site.cpp.o",
+    "bytes": 8664,
+    "sha256": "285cdf4778c903b9e3d4d0eef98a10e6f91d2eba08449b0ab5f56cde6d863e84",
+    "retained_sections": [
+      ".eh_frame+0x16c",
+      ".eh_frame+0x18",
+      ".text",
+      ".text._ZNK2AK11IPv6AddresseqERKS0_",
+      ".text._ZNK2AK6StringeqERKS0_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a",
+    "member": "URL.cpp.o",
+    "bytes": 64416,
+    "sha256": "5b8eaec81329b52a82ab86f6e90b82c048fa38290512f6a722910a43a6a490e5",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0x250",
+      ".eh_frame+0x448",
+      ".eh_frame+0x53c",
+      ".eh_frame+0x648",
+      ".eh_frame+0x924",
+      ".rodata",
+      ".text",
+      ".text._ZN2AK10ByteStringC2EOS0_",
+      ".text._ZN2AK13StringBuilder8appendffIJjjEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK13StringBuilder8appendffIJjjjEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK13StringBuilder8appendffIJjjjjEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN2AK6VectorINS_10ByteStringELm0ELNS_14FastLastAccessE0EE15ensure_capacityEm",
+      ".text._ZN2AK6VectorINS_10ByteStringELm0ELNS_14FastLastAccessE0EE19try_ensure_capacityEm",
+      ".text._ZN2AK6warnlnIJA87_ciEEEvONS_6Format6Detail19CheckedFormatStringIJDpNS_6Detail14__IdentityTypeIT_E4TypeEEEEDpRKS7_",
+      ".text._ZN3URL6OriginC2ERKN2AK8OptionalINS1_6StringEEERKNS_4HostENS2_ItEES4_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry/libaluminos-native-entry.a",
+    "member": "entry.o",
+    "bytes": 6920,
+    "sha256": "378328008b97b2004e5d1df28124d8ec289b8634114b3b3659155bed952ef22f",
+    "retained_sections": [
+      ".eh_frame+0x0",
+      ".text._ZN3URL12BlobURLEntryD2Ev",
+      ".text._ZN3URL3URL4DataD2Ev",
+      ".text._ZNK2AK10RefCountedINS_6Detail10StringDataEE5unrefEv",
+      ".text._ZNK2AK6Detail10StringData5bytesEv",
+      ".text.aluminos_native_entry_v1"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/aluminos/libclang_rt.builtins-x86_64.a",
+    "member": "extendhfsf2.c.o",
+    "bytes": 1272,
+    "sha256": "d02319935131411ea544ad8105a46a70393b008a6bbe3fbc6e712315c055b9fa",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/aluminos/libclang_rt.builtins-x86_64.a",
+    "member": "udivmodti4.c.o",
+    "bytes": 1248,
+    "sha256": "8584b70c77521e6c2c1d41020a617d496fe393a67e90d9c72c13e69f8aa24e72",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/aluminos/libclang_rt.builtins-x86_64.a",
+    "member": "udivti3.c.o",
+    "bytes": 1096,
+    "sha256": "3df8da45fa5d4c3d785b8542e0792b1c23bebd987b3fa579be43c96b906f5dd1",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "member": "call_once.cpp.o",
+    "bytes": 2216,
+    "sha256": "9d0b4ca15c5d06cd29742e0f9ec046276b54b902d3ec4387545253186dfb1813",
+    "retained_sections": [
+      ".bss._ZNSt3__1L2cvE",
+      ".bss._ZNSt3__1L3mutE",
+      ".eh_frame+0x18",
+      ".text._ZNSt3__111__call_onceERVmPvPFvS2_E"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "member": "condition_variable.cpp.o",
+    "bytes": 4280,
+    "sha256": "08fb01240e92764bb4082a83c63e0665a91667fa927d35c59650b0cb34b714a6",
+    "retained_sections": [
+      ".eh_frame+0x38",
+      ".text._ZNSt3__118condition_variable10notify_allEv",
+      ".text._ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "member": "condition_variable_destructor.cpp.o",
+    "bytes": 1376,
+    "sha256": "ac3f67220be3b4efcb2ac0ffe8311d79de46e30610450112fd5edea0789c69a7",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text._ZNSt3__118condition_variableD2Ev"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "member": "mutex.cpp.o",
+    "bytes": 9912,
+    "sha256": "e4aee545b22d06f20368921ec31d53e03b974c59a43b9abe422c892dc8bdbf7c",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".eh_frame+0x5c",
+      ".text._ZNSt3__15mutex4lockEv",
+      ".text._ZNSt3__15mutex6unlockEv"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "member": "mutex_destructor.cpp.o",
+    "bytes": 1336,
+    "sha256": "cac034dde2a05f94c223aed2d24178bb39cdb0ed2b89b60e8188a51317de11ed",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text._ZNSt3__15mutexD2Ev"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "member": "system_error.cpp.o",
+    "bytes": 20768,
+    "sha256": "71da799efb7dcb9c8a66282a74994558fb3709dc8c2c4941e92ca7f22874a4c5",
+    "retained_sections": [
+      ".eh_frame+0x30c",
+      ".text._ZNSt3__120__throw_system_errorEiPKc"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "member": "verbose_abort.cpp.o",
+    "bytes": 1536,
+    "sha256": "ec91d08ba7a34444ba89001762b85dc9d305bbaadd7f77634a3b464d75c2ea73",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text._ZNSt3__122__libcpp_verbose_abortEPKcz"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "member": "abort_message.cpp.o",
+    "bytes": 1840,
+    "sha256": "1094dc0d24ba457c7d151a3bdea0df0304dcff5752729ec3ebbbac47a2eda13e",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text.abort_message"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "member": "cxa_default_handlers.cpp.o",
+    "bytes": 3376,
+    "sha256": "67b1bddd172d5d16b3ec2842df76d98f3e1503650686a7ea6be7dbb2b55ad91b",
+    "retained_sections": [
+      ".bss.__cxa_new_handler"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "member": "cxa_guard.cpp.o",
+    "bytes": 3784,
+    "sha256": "defca772493ecb194e4abe0c7164bed3d8a75d5297f4cf816209941ecdab6f20",
+    "retained_sections": [
+      ".bss._ZN10__cxxabiv112_GLOBAL__N_112GlobalStaticINS0_11LibcppMutexEE8instanceE",
+      ".bss._ZN10__cxxabiv112_GLOBAL__N_112GlobalStaticINS0_13LibcppCondVarEE8instanceE",
+      ".eh_frame+0x18",
+      ".text.unlikely.__cxa_guard_acquire",
+      ".text.unlikely.__cxa_guard_release"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "member": "cxa_handlers.cpp.o",
+    "bytes": 3536,
+    "sha256": "6f55b6b351933a60672eb19e65e56121a3fae3d6e528f4e07a28c4854ab1677f",
+    "retained_sections": [
+      ".eh_frame+0xc8",
+      ".text._ZSt15get_new_handlerv"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "member": "cxa_virtual.cpp.o",
+    "bytes": 1816,
+    "sha256": "1ca2817e64db23521f9e9336403abc1371da010d053e226733127486d5a5d3ce",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text.__cxa_pure_virtual"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "member": "private_typeinfo.cpp.o",
+    "bytes": 65976,
+    "sha256": "453344172183dba7ce2128ce94f0c07ff753b4f41a6725f471fb8b80c35adb41",
+    "retained_sections": [
+      ".eh_frame+0x114",
+      ".eh_frame+0x18",
+      ".eh_frame+0x1f4",
+      ".eh_frame+0x274",
+      ".eh_frame+0x34c",
+      ".eh_frame+0x3dc",
+      ".eh_frame+0x514",
+      ".eh_frame+0x54",
+      ".eh_frame+0x5fc",
+      ".eh_frame+0x668",
+      ".rodata._ZTIN10__cxxabiv116__shim_type_infoE",
+      ".rodata._ZTIN10__cxxabiv117__class_type_infoE",
+      ".rodata._ZTIN10__cxxabiv120__si_class_type_infoE",
+      ".rodata._ZTIN10__cxxabiv121__vmi_class_type_infoE",
+      ".rodata._ZTSN10__cxxabiv116__shim_type_infoE",
+      ".rodata._ZTSN10__cxxabiv117__class_type_infoE",
+      ".rodata._ZTSN10__cxxabiv120__si_class_type_infoE",
+      ".rodata._ZTSN10__cxxabiv121__vmi_class_type_infoE",
+      ".rodata._ZTVN10__cxxabiv117__class_type_infoE",
+      ".rodata._ZTVN10__cxxabiv120__si_class_type_infoE",
+      ".rodata._ZTVN10__cxxabiv121__vmi_class_type_infoE",
+      ".text._ZL8is_equalPKSt9type_infoS1_b",
+      ".text._ZN10__cxxabiv112_GLOBAL__N_113dyn_cast_slowEPKvS2_PKNS_17__class_type_infoES5_S5_l",
+      ".text._ZN10__cxxabiv112_GLOBAL__N_119dyn_cast_to_derivedEPKvS2_PKNS_17__class_type_infoES5_ll",
+      ".text._ZN10__cxxabiv112_GLOBAL__N_121dyn_cast_try_downcastEPKvS2_PKNS_17__class_type_infoES5_l",
+      ".text._ZN10__cxxabiv112_GLOBAL__N_125dyn_cast_get_derived_infoEPNS0_19derived_object_infoEPKv",
+      ".text._ZN10__cxxabiv116__shim_type_infoD2Ev",
+      ".text._ZN10__cxxabiv117__class_type_infoD0Ev",
+      ".text._ZN10__cxxabiv120__si_class_type_infoD0Ev",
+      ".text._ZN10__cxxabiv121__vmi_class_type_infoD0Ev",
+      ".text._ZNK10__cxxabiv116__shim_type_info5noop1Ev",
+      ".text._ZNK10__cxxabiv116__shim_type_info5noop2Ev",
+      ".text._ZNK10__cxxabiv117__class_type_info16search_above_dstEPNS_19__dynamic_cast_infoEPKvS4_ib",
+      ".text._ZNK10__cxxabiv117__class_type_info16search_below_dstEPNS_19__dynamic_cast_infoEPKvib",
+      ".text._ZNK10__cxxabiv117__class_type_info27has_unambiguous_public_baseEPNS_19__dynamic_cast_infoEPvi",
+      ".text._ZNK10__cxxabiv117__class_type_info9can_catchEPKNS_16__shim_type_infoERPv",
+      ".text._ZNK10__cxxabiv120__si_class_type_info16search_above_dstEPNS_19__dynamic_cast_infoEPKvS4_ib",
+      ".text._ZNK10__cxxabiv120__si_class_type_info16search_below_dstEPNS_19__dynamic_cast_infoEPKvib",
+      ".text._ZNK10__cxxabiv120__si_class_type_info27has_unambiguous_public_baseEPNS_19__dynamic_cast_infoEPvi",
+      ".text._ZNK10__cxxabiv121__vmi_class_type_info16search_above_dstEPNS_19__dynamic_cast_infoEPKvS4_ib",
+      ".text._ZNK10__cxxabiv121__vmi_class_type_info16search_below_dstEPNS_19__dynamic_cast_infoEPKvib",
+      ".text._ZNK10__cxxabiv121__vmi_class_type_info27has_unambiguous_public_baseEPNS_19__dynamic_cast_infoEPvi",
+      ".text.__dynamic_cast"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "member": "stdlib_new_delete.cpp.o",
+    "bytes": 10680,
+    "sha256": "f9d767e14649cc25e66a42288e690f6692d2947dfe1f39793fe1501f6870f310",
+    "retained_sections": [
+      ".eh_frame+0x17c",
+      ".eh_frame+0x18",
+      ".eh_frame+0x1cc",
+      ".eh_frame+0x6c",
+      ".eh_frame+0xbc",
+      ".eh_frame+0xfc",
+      ".text._ZdlPv",
+      ".text._ZdlPvm",
+      "__lcxx_override"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "member": "stdlib_typeinfo.cpp.o",
+    "bytes": 6728,
+    "sha256": "bf4c220c6e8976dffa039c36ed17381c2d4d679f8c4fb388b828c00d600818aa",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".rodata._ZTISt9type_info",
+      ".rodata._ZTSSt9type_info",
+      ".text._ZNSt9type_infoD2Ev"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math___fpclassify.c.o",
+    "bytes": 3944,
+    "sha256": "2dd2f8364e662368bbe70da2aca95b2bed633a6287f2d86842b56e92f60a07da",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_ceil.c.o",
+    "bytes": 4976,
+    "sha256": "93c8c49b3820be360c03dd6d5de8876550a0fbb3dcb42f5ca8b3a43cad524232",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_fabs.c.o",
+    "bytes": 3896,
+    "sha256": "d84bd8ca8e21da1a99e912ac601a5fe1feb67fb10dd36104e7ef9cefa3e26ac0",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_floor.c.o",
+    "bytes": 4808,
+    "sha256": "c66f19cb55aeef964761b63c4453f146d1cfd84fa9faf53c8741fe5a90ce58c2",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_fmod.c.o",
+    "bytes": 5568,
+    "sha256": "f5dee9274e2e7682065967efd5ad9ae003bb26764f08eddc1108358d9f2887af",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_frexp.c.o",
+    "bytes": 4392,
+    "sha256": "96d6b17183bb952b06003b1d96a40c57b0790fab82355e4b518a6873c0f78a85",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_log.c.o",
+    "bytes": 6824,
+    "sha256": "928512bdcb33eb492f45c4aeb76032f0c0cb3cde7e43482ff9af4b16647a1fd9",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_log10.c.o",
+    "bytes": 7512,
+    "sha256": "5b0756c94a9fbeed44c2f1c5b50e80a0ce22588a0be8f00cdcb9fb7d8160f138",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_modf.c.o",
+    "bytes": 4232,
+    "sha256": "f48279372678b286595885d037d3581f8d099c7afe145200a58fa534ad3fec1d",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_pow.c.o",
+    "bytes": 16616,
+    "sha256": "9431686d517cf1dde7ac391f39321947fefcd5d76ffd5de136141fd07c89a18e",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_rint.c.o",
+    "bytes": 4760,
+    "sha256": "2d571c1d5d49310f6c7d6ac75cf4687945b5d05fc502f778017d2fd021d8f45a",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_scalbn.c.o",
+    "bytes": 4640,
+    "sha256": "e17e4afde9232afbda5294768dd2712bf0849962ed0c42af421308a644d4c3cf",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "musl-generic-math_sqrt.c.o",
+    "bytes": 6208,
+    "sha256": "649e31f53011b79bdca92b072c50a047f0256ee1f96a76f136a27ac3ddb41163",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_assert.cpp.o",
+    "bytes": 4800,
+    "sha256": "bdf007f88ffeccd73edf227dfbe808d210894a77f5ca28440bdccfb6f5fe2d33",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_ctype.cpp.o",
+    "bytes": 93952,
+    "sha256": "62151733753add70a41275ed73c13951a801368f63968bc19d88055ce2ddcb4e",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_environment.cpp.o",
+    "bytes": 255624,
+    "sha256": "49b6cb1529eeb9fc0bc4abc5ea5ad503d743e1428ea22389a7367268fa907d48",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".rodata._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvNS_10escape_fmtENS_14format_optionsERT_",
+      ".text",
+      ".text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvNS_10escape_fmtENS_14format_optionsERT_",
+      ".text._ZN3frg6vectorIPc15MemoryAllocatorE4pushERKS1_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_errno.cpp.o",
+    "bytes": 3880,
+    "sha256": "d4b3ea458b0af6f6e43e0ab8622a7991479d97fa4694cfeb10eecebed4f4b3d2",
+    "retained_sections": [
+      ".bss",
+      ".tbss"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_file-io.cpp.o",
+    "bytes": 363888,
+    "sha256": "be20a2dd1f5e2ec12069bd209b4199b625481bc7c5cb1aaf8fdf26dbef55640f",
+    "retained_sections": [
+      ".bss",
+      ".init_array.51",
+      ".rodata",
+      ".text",
+      ".text._ZN13FutexLockImplILb1EE4lockEv",
+      ".text._ZN13FutexLockImplILb1EE6unlockEv",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEccEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEhcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics14format_integerIcTkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvT_NS_14format_optionsERT0_",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRA21_KcEERS4_OT_",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRiEERS4_OT_",
+      ".text._ZN3frg5_list14intrusive_listIN5mlibc13abstract_fileENS_13locate_memberIS3_NS0_19intrusive_list_hookIPS3_S6_EEXadL_ZNS3_10_list_hookEEEEEE5eraseENS9_8iteratorE",
+      ".text._ZN5mlibc7fd_fileD0Ev",
+      ".text._ZNH5mlibc12lazy_eternalIN3frg5_list14intrusive_listINS_13abstract_fileENS1_13locate_memberIS4_NS2_19intrusive_list_hookIPS4_S7_EEXadL_ZNS4_10_list_hookEEEEEEEE3getISB_EERDaRT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_locale.cpp.o",
+    "bytes": 76440,
+    "sha256": "cfc2d84c4e8fc7fda489f17414c97c901ef80cebb8d522534292956f6b2ea8f3",
+    "retained_sections": [
+      ".bss",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_signal.cpp.o",
+    "bytes": 10568,
+    "sha256": "612e97430e30395643d50d9dd9e018f2ce4fc942171b53c8cb65cc883c367342",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_stdio.cpp.o",
+    "bytes": 2192360,
+    "sha256": "bb9225a4376ce91dcf53353944c9b2730d3f8c5789d23b58ee8515fe98febc3f",
+    "retained_sections": [
+      ".rodata",
+      ".rodata._ZN11PrintfAgentIc13BufferPrinterIcEE11format_typeEcN3frg15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIc13BufferPrinterIcEEclEcN3frg14format_optionsENS3_15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIc13ResizePrinterE11format_typeEcN3frg15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIc13ResizePrinterEclEcN3frg14format_optionsENS2_15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIc13StreamPrinterIcEE11format_typeEcN3frg15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIc13StreamPrinterIcEEclEcN3frg14format_optionsENS3_15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIc14LimitedPrinterIcEE11format_typeEcN3frg15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIc14LimitedPrinterIcEEclEcN3frg14format_optionsENS3_15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIw13StreamPrinterIwEE11format_typeEwN3frg15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIw13StreamPrinterIwEEclEwN3frg14format_optionsENS3_15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIw14LimitedPrinterIwEE11format_typeEwN3frg15printf_size_modE",
+      ".rodata._ZN11PrintfAgentIw14LimitedPrinterIwEEclEwN3frg14format_optionsENS3_15printf_size_modE",
+      ".rodata._ZN3frg12basic_stringIw15MemoryAllocatorE12empty_stringE",
+      ".rodata._ZN3frg13printf_formatIcLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIc13BufferPrinterIcEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".rodata._ZN3frg13printf_formatIcLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIc13ResizePrinterEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".rodata._ZN3frg13printf_formatIcLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIc13StreamPrinterIcEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".rodata._ZN3frg13printf_formatIcLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIc14LimitedPrinterIcEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".rodata._ZN3frg13printf_formatIwLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIw13StreamPrinterIwEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".rodata._ZN3frg13printf_formatIwLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIw14LimitedPrinterIwEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".rodata._ZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".rodata._ZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EE",
+      ".rodata._ZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".rodata._ZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".rodata._ZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".rodata._ZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".rodata._ZN3frg15do_printf_charsIcTkNS_7SinkForIT_EE13BufferPrinterIcEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".rodata._ZN3frg15do_printf_charsIcTkNS_7SinkForIT_EE13ResizePrinterEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".rodata._ZN3frg15do_printf_charsIcTkNS_7SinkForIT_EE13StreamPrinterIcEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".rodata._ZN3frg15do_printf_charsIcTkNS_7SinkForIT_EE14LimitedPrinterIcEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".rodata._ZN3frg15do_printf_charsIwTkNS_7SinkForIT_EE13StreamPrinterIwEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".rodata._ZN3frg15do_printf_charsIwTkNS_7SinkForIT_EE14LimitedPrinterIwEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".tbss",
+      ".text",
+      ".text._ZN11PrintfAgentIc13BufferPrinterIcEE11format_typeEcN3frg15printf_size_modE",
+      ".text._ZN11PrintfAgentIc13BufferPrinterIcEEclEcN3frg14format_optionsENS3_15printf_size_modE",
+      ".text._ZN11PrintfAgentIc13ResizePrinterE11format_typeEcN3frg15printf_size_modE",
+      ".text._ZN11PrintfAgentIc13ResizePrinterEclEcN3frg14format_optionsENS2_15printf_size_modE",
+      ".text._ZN11PrintfAgentIc13StreamPrinterIcEE11format_typeEcN3frg15printf_size_modE",
+      ".text._ZN11PrintfAgentIc13StreamPrinterIcEEclEcN3frg14format_optionsENS3_15printf_size_modE",
+      ".text._ZN11PrintfAgentIc14LimitedPrinterIcEE11format_typeEcN3frg15printf_size_modE",
+      ".text._ZN11PrintfAgentIc14LimitedPrinterIcEEclEcN3frg14format_optionsENS3_15printf_size_modE",
+      ".text._ZN11PrintfAgentIw13StreamPrinterIwEE11format_typeEwN3frg15printf_size_modE",
+      ".text._ZN11PrintfAgentIw13StreamPrinterIwEEclEwN3frg14format_optionsENS3_15printf_size_modE",
+      ".text._ZN11PrintfAgentIw14LimitedPrinterIwEE11format_typeEwN3frg15printf_size_modE",
+      ".text._ZN11PrintfAgentIw14LimitedPrinterIwEEclEwN3frg14format_optionsENS3_15printf_size_modE",
+      ".text._ZN13BufferPrinterIcE6appendIcEEvPKT_m",
+      ".text._ZN13ResizePrinter6appendEPKcm",
+      ".text._ZN13ResizePrinter6expandEv",
+      ".text._ZN13StreamPrinterIcE6appendEPKcm",
+      ".text._ZN13StreamPrinterIcE6appendIwEEvPKT_mQntsr3stdE9is_same_vIS2_TL0__E",
+      ".text._ZN13StreamPrinterIcE6appendIwEEvPKT_mmQntsr3stdE9is_same_vIS2_TL0__E",
+      ".text._ZN13StreamPrinterIwE6appendIcEEvPKT_mQntsr3stdE9is_same_vIS2_TL0__E",
+      ".text._ZN14LimitedPrinterIcE6appendIcEEvPKT_m",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE13BufferPrinterIcEdcQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE13BufferPrinterIcEecQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE13ResizePrinterdcQsr3stdE19is_floating_point_vIT0_EEEvRT_S3_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS8_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE13ResizePrinterecQsr3stdE19is_floating_point_vIT0_EEEvRT_S3_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS8_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE13StreamPrinterIcEdcQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE13StreamPrinterIcEecQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE13StreamPrinterIwEdwQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE13StreamPrinterIwEewQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE14LimitedPrinterIcEdcQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE14LimitedPrinterIcEecQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE14LimitedPrinterIwEdwQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics11print_floatITkNS_4SinkE14LimitedPrinterIwEewQsr3stdE19is_floating_point_vIT0_EEEvRT_S4_iNS_8optionalIiEET1_bbbbbbbbNS_14locale_optionsIS9_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13BufferPrinterIcEhcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13BufferPrinterIcEicEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13BufferPrinterIcEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13BufferPrinterIcElcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13BufferPrinterIcEmcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13BufferPrinterIcEtcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13BufferPrinterIcEycEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13ResizePrinterhcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13ResizePrintericEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13ResizePrinterjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13ResizePrinterlcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13ResizePrintermcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13ResizePrintertcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13ResizePrinterycEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIcEhcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIcEicEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIcEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIcElcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIcEmcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIcEtcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIcEycEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIwEhwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIwEiwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIwEjwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIwElwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIwEmwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIwEtwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE13StreamPrinterIwEywEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIcEhcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIcEicEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIcEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIcElcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIcEmcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIcEtcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIcEycEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIwEhwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIwEiwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIwEjwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIwElwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIwEmwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIwEtwEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkE14LimitedPrinterIwEywEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg12basic_stringIw15MemoryAllocatorEpLEw",
+      ".text._ZN3frg13printf_formatIcLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIc13BufferPrinterIcEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".text._ZN3frg13printf_formatIcLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIc13ResizePrinterEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".text._ZN3frg13printf_formatIcLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIc13StreamPrinterIcEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".text._ZN3frg13printf_formatIcLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIc14LimitedPrinterIcEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".text._ZN3frg13printf_formatIwLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIw13StreamPrinterIwEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".text._ZN3frg13printf_formatIwLm9ETkNS_17PrintfFormatAgentIT_EE11PrintfAgentIw14LimitedPrinterIwEEQgeT0_Li9EEENS_8expectedINS_12format_errorEvEET1_PKS2_PNS_9va_structE",
+      ".text._ZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EE",
+      ".text._ZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg15do_printf_charsIcTkNS_7SinkForIT_EE13BufferPrinterIcEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".text._ZN3frg15do_printf_charsIcTkNS_7SinkForIT_EE13ResizePrinterEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".text._ZN3frg15do_printf_charsIcTkNS_7SinkForIT_EE13StreamPrinterIcEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".text._ZN3frg15do_printf_charsIcTkNS_7SinkForIT_EE14LimitedPrinterIcEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".text._ZN3frg15do_printf_charsIwTkNS_7SinkForIT_EE13StreamPrinterIwEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".text._ZN3frg15do_printf_charsIwTkNS_7SinkForIT_EE14LimitedPrinterIwEEEvRT0_S2_NS_14format_optionsENS_15printf_size_modEPNS_9va_structE",
+      ".text._ZN3frg16do_printf_floatsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg16do_printf_floatsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EE",
+      ".text._ZN3frg16do_printf_floatsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg16do_printf_floatsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg16do_printf_floatsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg16do_printf_floatsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EE",
+      ".text._ZN3frg7pop_argIPaEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIPiEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIPlEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIPsEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIPvEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIPxEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIaEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIcEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIdEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIhEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIiEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIjEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIlEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argImEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIsEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argItEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIxEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZN3frg7pop_argIyEET_PNS_9va_structEPNS_14format_optionsE",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13BufferPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E0_clIhEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E0_clIjEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E0_clImEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E0_clItEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E0_clIyEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E1_clIhEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E1_clIjEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E1_clImEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E1_clItEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E1_clIyEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E2_clIhEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E2_clIjEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E2_clImEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E2_clItEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E2_clIyEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E_clIhEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E_clIjEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E_clImEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E_clItEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13ResizePrinterEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS4_EEENKUlS4_E_clIyEEDaS4_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE13StreamPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlvE_clEv",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIcTkNS_4SinkE14LimitedPrinterIcEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE13StreamPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E0_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E1_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E2_clIyEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clIhEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clIjEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clImEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clItEEDaS5_",
+      ".text._ZZN3frg14do_printf_intsIwTkNS_4SinkE14LimitedPrinterIwEEEvRT0_T_NS_14format_optionsENS_15printf_size_modEPNS_9va_structENS_14locale_optionsIS5_EEENKUlS5_E_clIyEEDaS5_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_stdlib.cpp.o",
+    "bytes": 408280,
+    "sha256": "39d7f2e6fcba13b356259ddbd929420920a759289472e11aa6501f5c2d8c21ab",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".rodata",
+      ".rodata._ZN5mlibc15stringToIntegerIlcEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".rodata._ZN5mlibc15stringToIntegerImcEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".rodata._ZN5mlibc15stringToIntegerIxcEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".rodata._ZN5mlibc15stringToIntegerIycEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".tbss",
+      ".text",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEmcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE10reallocateEPvm",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE20overaligned_allocateEmmQL_ZNS0_4pool20supports_overalignedEE",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE20overaligned_capacityEPvQL_ZNS0_4pool20supports_overalignedEE",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE8allocateEmm",
+      ".text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvPKvNS_14format_optionsERT_",
+      ".text._ZN3frg7mt19937clEv",
+      ".text._ZN3frg9_redblack11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS3_4hookEEENS2_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEE6insertEPS3_",
+      ".text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E10fix_insertEPS4_",
+      ".text._ZN5mlibc15stringToIntegerIlcEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text._ZN5mlibc15stringToIntegerImcEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text._ZN5mlibc15stringToIntegerIxcEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text._ZN5mlibc15stringToIntegerIycEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text._ZN5mlibc7strtofpIdcEET_PKT0_PPS2_PNS_10localeinfoE",
+      ".text._ZN5mlibc7strtofpIecEET_PKT0_PPS2_PNS_10localeinfoE",
+      ".text._ZN5mlibc7strtofpIfcEET_PKT0_PPS2_PNS_10localeinfoE"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_string.cpp.o",
+    "bytes": 604208,
+    "sha256": "08a604116209c11740ce6c89dd1a545ee16cdb64aeb4a3caaadf858790ba0a84",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".rodata._ZN5mlibc15stringToIntegerIlwEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".rodata._ZN5mlibc15stringToIntegerImwEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".rodata._ZN5mlibc15stringToIntegerIxwEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".rodata._ZN5mlibc15stringToIntegerIywEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text",
+      ".text._ZN5mlibc12coll_contextIcE15from_localeinfoEPKNS_10localeinfoE",
+      ".text._ZN5mlibc13StrToFpPolicyIwE8is_digitEiPNS_10localeinfoE",
+      ".text._ZN5mlibc15stringToIntegerIlwEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text._ZN5mlibc15stringToIntegerImwEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text._ZN5mlibc15stringToIntegerIxwEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text._ZN5mlibc15stringToIntegerIywEET_PKT0_PPS2_iPNS_10localeinfoE",
+      ".text._ZN5mlibc7do_xfrmIcEEmPKNS_15CollationPolicyIT_E9UCharTypeEPNS3_10StringTypeEmRKNS_12coll_contextIS2_EE",
+      ".text._ZN5mlibc7strcollIcEEiPKT_S3_PKNS_10localeinfoE",
+      ".text._ZN5mlibc7strtofpIdwEET_PKT0_PPS2_PNS_10localeinfoE",
+      ".text._ZN5mlibc7strtofpIewEET_PKT0_PPS2_PNS_10localeinfoE",
+      ".text._ZN5mlibc7strtofpIfwEET_PKT0_PPS2_PNS_10localeinfoE",
+      ".text._ZN5mlibc8coll_seqIcE4nextERKNS_12coll_contextIcEEm",
+      ".text._ZN5mlibc8coll_seqIcE7compareERS1_b",
+      ".text._ZNK5mlibc12coll_contextIcE17extra_table_entryssEN3frg4spanIKhEE",
+      ".text._ZNK5mlibc12coll_contextIcE9get_indexERPKh"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_time.cpp.o",
+    "bytes": 835480,
+    "sha256": "43684ff8e687186952768b2d5ff5263918a6868986997c832aac88f8827a0e9f",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".init_array",
+      ".rodata",
+      ".rodata._ZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoE",
+      ".rodata._ZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoE",
+      ".tbss",
+      ".text",
+      ".text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvPKvNS_14format_optionsERT_",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRA42_KcEERS4_OT_",
+      ".text._ZN5mlibc8era_view8iterator13parse_currentEv",
+      ".text._ZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoE",
+      ".text._ZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoE",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlPcmPKczE_clESA_mSC_z",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlS7_E_clES7_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi12EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi23EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi31EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi53EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi59EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi60EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi6EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi7EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIcEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKcE_clIiLi99EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlPwmPKwzE_clESA_mSC_z",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlS7_E_clES7_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi12EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi23EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi31EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi53EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi59EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi60EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi6EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi7EEEDaS1_SB_",
+      ".text._ZZN5mlibc8strftimeIwEEmPT_mPKS1_PK2tmPNS_10localeinfoEENKUlTkSt8integralTnS1_S1_PKwE_clIiLi99EEEDaS1_SB_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_generic_wchar.cpp.o",
+    "bytes": 25816,
+    "sha256": "0d0b3a09cf2795cfbe92f1f3c877d24efc737e784bddb8cf8a8eca902eee00bf",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_x86_64_strcmp.cpp.o",
+    "bytes": 21128,
+    "sha256": "7d425d06d99011a19ce2e6d0ca36d60749ad5a10e7775620ae949f6bac1dc9ce",
+    "retained_sections": [
+      ".bss._ZN7detail_6cache_E",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_x86_64_strlen-avx2.S.o",
+    "bytes": 2528,
+    "sha256": "3a5de90d79782ec72c3c894af93f6753995fb0820f341d369927343f14a3c0d9",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_x86_64_strlen-sse2.S.o",
+    "bytes": 2528,
+    "sha256": "240a235fd519113e21b45353a70520741fdafaa9c7fccf4a3d07568ab335891d",
+    "retained_sections": [
+      ".eh_frame+0x18",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_ansi_x86_64_strlen.cpp.o",
+    "bytes": 15600,
+    "sha256": "83c8a3ada121e810834f83c5f84291743f55cbc3d073b2ab766bec08367484ba",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_bsd_generic_getopt.cpp.o",
+    "bytes": 2704,
+    "sha256": "015def9ac6418969fafe13e8acd255c4f9343a981b6a67266510a6bc610e85eb",
+    "retained_sections": [
+      ".bss"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_elf_generic_startup.cpp.o",
+    "bytes": 54496,
+    "sha256": "3c7dfe642d10e91c3eb7b20c1a43b2486a72cc2f969e80924dd4eac991ad9d89",
+    "retained_sections": [
+      ".bss",
+      ".init_array.50",
+      ".rodata",
+      ".rodata._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvNS_10escape_fmtENS_14format_optionsERT_",
+      ".text",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvNS_10escape_fmtENS_14format_optionsERT_",
+      ".text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvjNS_14format_optionsERT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_gcc_stack_protector.cpp.o",
+    "bytes": 17736,
+    "sha256": "d57a3c514de28729cd08eb3a79249f9d3e635ddf2e02687eff2fb92daf23406b",
+    "retained_sections": [
+      ".bss",
+      ".text",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemlsENS_8endlog_tE",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemlsIRA25_KcEERS4_OT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_allocator.cpp.o",
+    "bytes": 115352,
+    "sha256": "86632ea15663910ae257fa7edbbf757a1f0576beef757345b77fe6b07f5d3b88",
+    "retained_sections": [
+      ".bss",
+      ".tbss",
+      ".text",
+      ".text._ZN3frg10manual_boxI17MemoryPoolPackageE10initializeIJEEEvDpOT_",
+      ".text._ZNH5mlibc12lazy_eternalI15MemoryAllocatorE3getIS2_EERDaRT_",
+      ".text._ZNH5mlibc12lazy_eternalI17MemoryPoolPackageE3getIS2_EERDaRT_",
+      ".text._ZNH5mlibc12lazy_eternalIN3frg12sharded_slab6domainI17ShardedSlabPolicyEEE3getIS6_EERDaRT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_c-locale-defaults.cpp.o",
+    "bytes": 31168,
+    "sha256": "27e6d22b4832f94be90a27f940dec40487f0d82aafdc1449b21ab7d336ce91b7",
+    "retained_sections": [
+      ".data"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_charcode.cpp.o",
+    "bytes": 168432,
+    "sha256": "a92092fb5bbc4e1a27dd67035a37455d1cf274a4bbcfda73a7e6aa79030f2dee",
+    "retained_sections": [
+      ".bss",
+      ".rodata._ZTVN5mlibc28polymorphic_charcode_adapterINS_13utf8_charcodeEEE",
+      ".rodata._ZTVN5mlibc28polymorphic_charcode_adapterINS_14ascii_charcodeEEE",
+      ".text",
+      ".text._ZN5mlibc13utf8_charcode12decode_stateclERNS_8code_seqIKcEE",
+      ".text._ZN5mlibc13utf8_charcode12encode_stateclERNS_8code_seqIcEERNS2_IKjEE",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_13utf8_charcodeEE17decode_wtranscodeERNS_8code_seqIKcEERNS3_IwEER15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_13utf8_charcodeEE17encode_wtranscodeERNS_8code_seqIcEERNS3_IKwEER15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_13utf8_charcodeEE24decode_wtranscode_lengthERNS_8code_seqIKcEEPmR15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_13utf8_charcodeEE24encode_wtranscode_lengthERNS_8code_seqIKwEEPmR15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_13utf8_charcodeEE6decodeERNS_8code_seqIKcEERNS3_IjEER15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_13utf8_charcodeEED0Ev",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_14ascii_charcodeEE17decode_wtranscodeERNS_8code_seqIKcEERNS3_IwEER15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_14ascii_charcodeEE17encode_wtranscodeERNS_8code_seqIcEERNS3_IKwEER15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_14ascii_charcodeEE24decode_wtranscode_lengthERNS_8code_seqIKcEEPmR15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_14ascii_charcodeEE24encode_wtranscode_lengthERNS_8code_seqIKwEEPmR15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_14ascii_charcodeEE6decodeERNS_8code_seqIKcEERNS3_IjEER15__mlibc_mbstate",
+      ".text._ZN5mlibc28polymorphic_charcode_adapterINS_14ascii_charcodeEED0Ev",
+      ".text._ZNH5mlibc12lazy_eternalINS_28polymorphic_charcode_adapterINS_13utf8_charcodeEEEE3getIS4_EERDaRT_",
+      ".text._ZNH5mlibc12lazy_eternalINS_28polymorphic_charcode_adapterINS_14ascii_charcodeEEEE3getIS4_EERDaRT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_charset.cpp.o",
+    "bytes": 84864,
+    "sha256": "78278bde3dbb7fcb030a811c01b3769649c7778fb5641f39fe9dc505beb2e067",
+    "retained_sections": [
+      ".bss",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_ctype.cpp.o",
+    "bytes": 22912,
+    "sha256": "3db64d43409025f499bc32a8d6d6cd3dc3f5ac056878057ed7cc944cb78a1545",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_debug.cpp.o",
+    "bytes": 10312,
+    "sha256": "adf03e1e45f2304ab949c2fa20ced5090873fb10f301d7614a2b041029bf51cb",
+    "retained_sections": [
+      ".bss",
+      ".text",
+      ".text._ZN5mlibc6sysdepI7LibcLogJRPKcEQaa13IsImplementedIT_Ent10IsNoReturnIS5_EEENSt13invoke_resultINS_10SysdepImplIS5_EEJDpT0_EE4typeEDpOS9_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_ensure.cpp.o",
+    "bytes": 63264,
+    "sha256": "346f4cac749dd1b0d75bfcbf35de83520e4b2f4818b0d848ca4e4018c36e14d7",
+    "retained_sections": [
+      ".rodata",
+      ".text",
+      ".text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvjNS_14format_optionsERT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_essential.cpp.o",
+    "bytes": 13776,
+    "sha256": "45c31664fb5ceeff471de280c6df2e10b73d46043eedc4918f7c214521df2f6a",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_exiting.cpp.o",
+    "bytes": 12168,
+    "sha256": "dee8e5b5018cfaace70c8b235f7c5f20293a19d761d0de5fe0c86e31b80510bb",
+    "retained_sections": [
+      ".bss"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_getopt.cpp.o",
+    "bytes": 40952,
+    "sha256": "34512a6fcd825a7eae80f16d083a1ae900d2aa7d8b3d6c759d968d99fc4a506a",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_global-config.cpp.o",
+    "bytes": 69544,
+    "sha256": "c44842af3870e2c472ff5fc57716b7b969f9c71325f9f5a8dbf4fee35de059fc",
+    "retained_sections": [
+      ".bss",
+      ".init_array",
+      ".text",
+      ".text._ZNH5mlibc12lazy_eternalINS_12GlobalConfigEE3getIS2_EERDaRT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_locale-defaults.cpp.o",
+    "bytes": 284160,
+    "sha256": "8b91f7d2641f9815e53eb1044d9a301ce889502c2c01f0c3410b7f29a306c156",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_locale.cpp.o",
+    "bytes": 7573168,
+    "sha256": "fb2f57f0a526f898a632c0dce21726bf158e950a9bce58e6c659ebaea7798e93",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".init_array",
+      ".rodata",
+      ".rodata._ZN3frg12basic_stringIc15MemoryAllocatorE12empty_stringE",
+      ".rodata._ZNK3frg7detail_8fmt_implIJRNS_12basic_stringIc15MemoryAllocatorEEEE14parse_fmt_specENS_17basic_string_viewIcEERmRNS_14format_optionsE",
+      ".tbss",
+      ".text",
+      ".text._Z16parse_stringlistILm0ELm100EEN3frg17basic_string_viewIcEENS0_4spanIKhEE",
+      ".text._Z16parse_stringlistILm10ELm32EEN3frg17basic_string_viewIcEENS0_4spanIKhEE",
+      ".text._Z16parse_stringlistILm2ELm32EEN3frg17basic_string_viewIcEENS0_4spanIKhEE",
+      ".text._Z17assign_if_presentISt5arrayIN5mlibc13category_itemELm159EESt5tupleIJSt8optionalIN3frg17basic_string_viewIcEEES9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S5_IjES5_INS6_4spanIKhEEES5_INS7_IwEEESG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SE_SA_SE_SE_SE_SE_S9_S9_SG_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_EEJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18ELm19ELm20ELm21ELm22ELm23ELm24ELm25ELm26ELm27ELm28ELm29ELm30ELm31ELm32ELm33ELm34ELm35ELm36ELm37ELm38ELm39ELm40ELm41ELm42ELm43ELm44ELm45ELm46ELm47ELm48ELm49ELm50ELm51ELm52ELm53ELm54ELm55ELm56ELm57ELm58ELm59ELm60ELm61ELm62ELm63ELm64ELm65ELm66ELm67ELm68ELm69ELm70ELm71ELm72ELm73ELm74ELm75ELm76ELm77ELm78ELm79ELm80ELm81ELm82ELm83ELm84ELm85ELm86ELm87ELm88ELm89ELm90ELm91ELm92ELm93ELm94ELm95ELm96ELm97ELm98ELm99ELm100ELm101ELm102ELm103ELm104ELm105ELm106ELm107ELm108ELm109ELm110ELm111ELm112ELm113ELm114ELm115ELm116ELm117ELm118ELm119ELm120ELm121ELm122ELm123ELm124ELm125ELm126ELm127ELm128ELm129ELm130ELm131ELm132ELm133ELm134ELm135ELm136ELm137ELm138ELm139ELm140ELm141ELm142ELm143ELm144ELm145ELm146ELm147ELm148ELm149ELm150ELm151ELm152ELm153ELm154ELm155ELm156ELm157ELm158EEEvRT_RKT0_St16integer_sequenceImJXspT1_EEE",
+      ".text._Z17assign_if_presentISt5arrayIN5mlibc13category_itemELm16EESt5tupleIJSt8optionalIN3frg17basic_string_viewIcEEES9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_S9_EEJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15EEEvRT_RKT0_St16integer_sequenceImJXspT1_EEE",
+      ".text._Z17assign_if_presentISt5arrayIN5mlibc13category_itemELm19EESt5tupleIJSt8optionalIjES5_IN3frg4spanIKhEEESB_SB_SB_SB_St9nullopt_tSC_SC_SB_SB_SB_SB_S6_S5_INS7_17basic_string_viewIcEEESF_SF_SF_SF_EEJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18EEEvRT_RKT0_St16integer_sequenceImJXspT1_EEE",
+      ".text._Z17assign_if_presentISt5arrayIN5mlibc13category_itemELm46EESt5tupleIJSt8optionalIN3frg17basic_string_viewIcEEES9_S9_S9_S5_INS6_4spanIKhEEES9_S9_S5_IcESE_SE_SE_SE_SE_SE_SE_S9_SE_SE_SE_SE_SE_SE_EEJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18ELm19ELm20ELm21EEEvRT_RKT0_St16integer_sequenceImJXspT1_EEE",
+      ".text._Z17assign_if_presentISt5arrayIN5mlibc13category_itemELm86EESt5tupleIJSt8optionalIN3frg4spanIKhEEES5_INS7_IKjEEESt9nullopt_tSD_SE_SA_SE_SE_SE_SE_S5_INS6_17basic_string_viewIcEEESH_SA_S5_IjESH_SA_SA_SI_SI_SI_SH_SH_SH_SH_SH_SH_SH_SH_SH_SH_SI_S5_INSF_IwEEESK_SK_SK_SK_SK_SK_SK_SK_SK_SH_SH_SH_SH_SH_SH_SH_SH_SH_SH_SI_SI_SI_SI_SI_SI_SI_SI_SI_SI_SI_SA_SA_SA_SA_SI_SK_SI_SI_SI_SI_SA_SA_SA_SA_SA_SA_SA_SA_SA_SA_SA_SA_SA_SA_SA_SA_EEJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18ELm19ELm20ELm21ELm22ELm23ELm24ELm25ELm26ELm27ELm28ELm29ELm30ELm31ELm32ELm33ELm34ELm35ELm36ELm37ELm38ELm39ELm40ELm41ELm42ELm43ELm44ELm45ELm46ELm47ELm48ELm49ELm50ELm51ELm52ELm53ELm54ELm55ELm56ELm57ELm58ELm59ELm60ELm61ELm62ELm63ELm64ELm65ELm66ELm67ELm68ELm69ELm70ELm71ELm72ELm73ELm74ELm75ELm76ELm77ELm78ELm79ELm80ELm81ELm82ELm83ELm84ELm85EEEvRT_RKT0_St16integer_sequenceImJXspT1_EEE",
+      ".text._Z17parse_uint32arrayILm384EEN3frg4spanIKjEENS1_IKhEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_PFS6_S6_EPFwS6_ESC_S8_EELm6EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S6_NS4_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_PFS6_S6_ES8_S8_PFcS6_ESC_SC_SC_SC_SC_SC_SC_S8_SC_SC_SC_SC_SC_SC_EELm46EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S6_NS4_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_EELm5EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S6_NS4_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_S8_PFjS6_ES8_S8_S8_S8_S8_S8_EELm13EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S6_NS4_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_S8_S8_EELm7EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S6_NS4_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_EELm16EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S6_NS4_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_PFjS6_EPFS6_S6_EPFNS2_IwEES6_ESF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SC_SA_SC_SC_SC_SC_S8_S8_SF_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_EELm159EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S6_NS4_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFN3frg4spanIKhEES4_EPFNS2_IKjEES4_EPFvS4_ESA_SC_S6_SC_SC_SC_SC_PFNS1_17basic_string_viewIcEES4_ESG_S6_PFjS4_ESG_S6_S6_SI_SI_SI_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SI_PFNSD_IwEES4_ESL_SL_SL_SL_SL_SL_SL_SL_SL_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SI_SI_SI_SI_SI_SI_SI_SI_SI_SI_SI_S6_S6_S6_S6_SI_SL_SI_SI_SI_SI_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_EELm86EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S4_S8_",
+      ".text._Z20parse_category_arrayI8categoryIJPFhN3frg4spanIKhEEEPFNS1_17basic_string_viewIcEES4_EEELm2EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S4_NS2_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFjN3frg4spanIKhEEEPFS4_S4_ES8_S8_S8_S8_PFvS4_ESA_SA_S8_S8_S8_S8_S6_PFNS1_17basic_string_viewIcEES4_ESE_SE_SE_SE_EELm19EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S4_NS2_IKjEE",
+      ".text._Z20parse_category_arrayI8categoryIJPFjN3frg4spanIKhEEES6_PFNS1_17basic_string_viewIcEES4_EEELm3EEvRSt5arrayIN5mlibc13category_itemEXT0_EERKT_S4_NS2_IKjEE",
+      ".text._Z5parseIhQsr3stdE23is_trivially_copyable_vIT_EES0_N3frg4spanIKhEE",
+      ".text._Z5parseIjQsr3stdE23is_trivially_copyable_vIT_EES0_N3frg4spanIKhEE",
+      ".text._Z5parseIwQsr3stdE23is_trivially_copyable_vIT_EES0_N3frg4spanIKhEE",
+      ".text._ZN11file_windowC2EPKc",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEmcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg12basic_stringIc15MemoryAllocatorEC2ERKS2_",
+      ".text._ZN3frg12basic_stringIc15MemoryAllocatorEC2ES1_RKNS_17basic_string_viewIcEE",
+      ".text._ZN3frg12basic_stringIc15MemoryAllocatorED2Ev",
+      ".text._ZN3frg12basic_stringIc15MemoryAllocatorEpLERKNS_17basic_string_viewIcEE",
+      ".text._ZN3frg12basic_stringIc15MemoryAllocatorEpLEc",
+      ".text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvmNS_14format_optionsERT_",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsENS_8endlog_tE",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRA10_KcEERS4_OT_",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRA17_KcEERS4_OT_",
+      ".text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRPKcEERS4_OT_",
+      ".text._ZN3frg5tupleIJKNS_12basic_stringIc15MemoryAllocatorEEN7smarter10shared_ptrI11file_windowNS5_17default_rc_policyEEEEEC2ES3_S9_",
+      ".text._ZN3frg6vectorINS_12basic_stringIc15MemoryAllocatorEES2_E16_ensure_capacityEm",
+      ".text._ZN3frg6vectorINS_12basic_stringIc15MemoryAllocatorEES2_ED2Ev",
+      ".text._ZN3frg7detail_13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvRKNS0_8fmt_implIJRNS_12basic_stringIc15MemoryAllocatorEEEEENS_14format_optionsERT_",
+      ".text._ZN3frg8destructINS_8hash_mapINS_12basic_stringIc15MemoryAllocatorEEN7smarter10shared_ptrI11file_windowNS5_17default_rc_policyEEENS_4hashIS4_EES3_E5chainES3_EEvRT0_PT_",
+      ".text._ZN3frg8hash_mapINS_12basic_stringIc15MemoryAllocatorEEN7smarter10shared_ptrI11file_windowNS4_17default_rc_policyEEENS_4hashIS3_EES2_E5chainC2ERKS3_RKS8_",
+      ".text._ZN3frg8hash_mapINS_12basic_stringIc15MemoryAllocatorEEN7smarter10shared_ptrI11file_windowNS4_17default_rc_policyEEENS_4hashIS3_EES2_E6insertERKS3_RKS8_",
+      ".text._ZN3frg8hash_mapINS_12basic_stringIc15MemoryAllocatorEEN7smarter10shared_ptrI11file_windowNS4_17default_rc_policyEEENS_4hashIS3_EES2_E6rehashEv",
+      ".text._ZN3frg8hash_mapINS_12basic_stringIc15MemoryAllocatorEEN7smarter10shared_ptrI11file_windowNS4_17default_rc_policyEEENS_4hashIS3_EES2_ED2Ev",
+      ".text._ZN5mlibc10localeinfoC2Ev",
+      ".text._ZN5mlibc10localeinfoD2Ev",
+      ".text._ZN7smarter10shared_ptrI11file_windowNS_17default_rc_policyEED2Ev",
+      ".text._ZN7smarter11meta_objectI11file_windowNS_21allocator_deallocatorI15MemoryAllocatorEEE14finalize_weak_EPNS_16meta_object_baseE",
+      ".text._ZN7smarter11meta_objectI11file_windowNS_21allocator_deallocatorI15MemoryAllocatorEEE9finalize_EPNS_16meta_object_baseE",
+      ".text._ZNK3frg7detail_8fmt_implIJRNS_12basic_stringIc15MemoryAllocatorEEEE14parse_fmt_specENS_17basic_string_viewIcEERmRNS_14format_optionsE",
+      ".text._ZZ13apply_parsersI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_PFS6_S6_EPFwS6_ESC_S8_EEEDaRKT_S6_NS4_IKjEEENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4ELm5EEEEDaSK_",
+      ".text._ZZ13apply_parsersI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_PFS6_S6_ES8_S8_PFcS6_ESC_SC_SC_SC_SC_SC_SC_S8_SC_SC_SC_SC_SC_SC_EEEDaRKT_S6_NS4_IKjEEENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18ELm19ELm20ELm21EEEEDaSK_",
+      ".text._ZZ13apply_parsersI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_EEEDaRKT_S6_NS4_IKjEEENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4EEEEDaSG_",
+      ".text._ZZ13apply_parsersI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_S8_PFjS6_ES8_S8_S8_S8_S8_S8_EEEDaRKT_S6_NS4_IKjEEENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12EEEEDaSI_",
+      ".text._ZZ13apply_parsersI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_S8_S8_EEEDaRKT_S6_NS4_IKjEEENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4ELm5ELm6EEEEDaSG_",
+      ".text._ZZ13apply_parsersI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_EEEDaRKT_S6_NS4_IKjEEENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15EEEEDaSG_",
+      ".text._ZZ13apply_parsersI8categoryIJPFN3frg17basic_string_viewIcEENS1_4spanIKhEEES8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_PFjS6_EPFS6_S6_EPFNS2_IwEES6_ESF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SC_SA_SC_SC_SC_SC_S8_S8_SF_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_S8_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_SF_EEEDaRKT_S6_NS4_IKjEEENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18ELm19ELm20ELm21ELm22ELm23ELm24ELm25ELm26ELm27ELm28ELm29ELm30ELm31ELm32ELm33ELm34ELm35ELm36ELm37ELm38ELm39ELm40ELm41ELm42ELm43ELm44ELm45ELm46ELm47ELm48ELm49ELm50ELm51ELm52ELm53ELm54ELm55ELm56ELm57ELm58ELm59ELm60ELm61ELm62ELm63ELm64ELm65ELm66ELm67ELm68ELm69ELm70ELm71ELm72ELm73ELm74ELm75ELm76ELm77ELm78ELm79ELm80ELm81ELm82ELm83ELm84ELm85ELm86ELm87ELm88ELm89ELm90ELm91ELm92ELm93ELm94ELm95ELm96ELm97ELm98ELm99ELm100ELm101ELm102ELm103ELm104ELm105ELm106ELm107ELm108ELm109ELm110ELm111ELm112ELm113ELm114ELm115ELm116ELm117ELm118ELm119ELm120ELm121ELm122ELm123ELm124ELm125ELm126ELm127ELm128ELm129ELm130ELm131ELm132ELm133ELm134ELm135ELm136ELm137ELm138ELm139ELm140ELm141ELm142ELm143ELm144ELm145ELm146ELm147ELm148ELm149ELm150ELm151ELm152ELm153ELm154ELm155ELm156ELm157ELm158EEEEDaSN_",
+      ".text._ZZ13apply_parsersI8categoryIJPFN3frg4spanIKhEES4_EPFNS2_IKjEES4_EPFvS4_ESA_SC_S6_SC_SC_SC_SC_PFNS1_17basic_string_viewIcEES4_ESG_S6_PFjS4_ESG_S6_S6_SI_SI_SI_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SI_PFNSD_IwEES4_ESL_SL_SL_SL_SL_SL_SL_SL_SL_SG_SG_SG_SG_SG_SG_SG_SG_SG_SG_SI_SI_SI_SI_SI_SI_SI_SI_SI_SI_SI_S6_S6_S6_S6_SI_SL_SI_SI_SI_SI_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_S6_EEEDaRKT_S4_S8_ENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18ELm19ELm20ELm21ELm22ELm23ELm24ELm25ELm26ELm27ELm28ELm29ELm30ELm31ELm32ELm33ELm34ELm35ELm36ELm37ELm38ELm39ELm40ELm41ELm42ELm43ELm44ELm45ELm46ELm47ELm48ELm49ELm50ELm51ELm52ELm53ELm54ELm55ELm56ELm57ELm58ELm59ELm60ELm61ELm62ELm63ELm64ELm65ELm66ELm67ELm68ELm69ELm70ELm71ELm72ELm73ELm74ELm75ELm76ELm77ELm78ELm79ELm80ELm81ELm82ELm83ELm84ELm85ELm86ELm87EEEEDaSR_",
+      ".text._ZZ13apply_parsersI8categoryIJPFjN3frg4spanIKhEEEPFS4_S4_ES8_S8_S8_S8_PFvS4_ESA_SA_S8_S8_S8_S8_S6_PFNS1_17basic_string_viewIcEES4_ESE_SE_SE_SE_EEEDaRKT_S4_NS2_IKjEEENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18EEEEDaSM_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_sigset.cpp.o",
+    "bytes": 6760,
+    "sha256": "e3f7e7ef3ae937fcabd9e02244f2eb7b37603b42bd8ba921f825c49601c967e6",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_stdlib.cpp.o",
+    "bytes": 7672,
+    "sha256": "a890e24e9cf7a5a0ef36a3010e665cda2791de4660357dfb72c8d9b5810e0342",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_strings.cpp.o",
+    "bytes": 9328,
+    "sha256": "666c46704a1aad24aa8035e23c653b0c146faae775ff61a7ff52af5a62e32b1a",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_threads.cpp.o",
+    "bytes": 297520,
+    "sha256": "6dc072c84a60c3340aca2fcf7dc79d421ded19c7d77f7c13d816564ab36b332d",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text",
+      ".text._ZN5mlibc15sysdep_or_panicI10ThreadExitJEEENSt13invoke_resultINS_10SysdepImplIT_EEJDpT0_EE4typeEDpOS6_",
+      ".text._ZN5mlibc6sysdepI9FutexWakeJPibEQaa13IsImplementedIT_Ent10IsNoReturnIS3_EEENSt13invoke_resultINS_10SysdepImplIS3_EEJDpT0_EE4typeEDpOS7_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_generic_wide.cpp.o",
+    "bytes": 59648,
+    "sha256": "089332cb058137fb738f23c4e334d77b6da4d0de4bf6c1326bff86b43a1aa5c3",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_internal_x86_64_setjmp.S.o",
+    "bytes": 2584,
+    "sha256": "cec0e2024440b00a780190155fa5f4cf7dee6ee5ebe17f3b841ef67cf9e94d56",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_lsb_generic_dso_exit.cpp.o",
+    "bytes": 208840,
+    "sha256": "fc76aca5e4318d0bb6a74e435149fe6e2ba7d63e24c2f612c332b295ea1a44a6",
+    "retained_sections": [
+      ".bss",
+      ".fini_array",
+      ".text",
+      ".text._ZN3frg6vectorI11ExitHandler15MemoryAllocatorE4pushERKS1_",
+      ".text._ZNH5mlibc12lazy_eternalI16ExitQueueWrapperE3getIS2_EERDaRT_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_fcntl.cpp.o",
+    "bytes": 13760,
+    "sha256": "1a4441f6f1b3331ff0ff8fb97ca97bc10e45e6faac529db7a76fb32d7e70942d",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_langinfo.cpp.o",
+    "bytes": 5704,
+    "sha256": "fd00a698ae8191c3e1599112738d292d71477d9e65f5fa0d505c1908d8946637",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_posix-file-io.cpp.o",
+    "bytes": 238312,
+    "sha256": "e2d5aa350b497b179458f5c8aa77d36348e9f202d9419efbac54daeae60811ee",
+    "retained_sections": [
+      ".rodata",
+      ".text",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE14large_allocateEmm",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE8allocateEm",
+      ".text._ZN3frg6vectorIc15MemoryAllocatorE6resizeIJcEEEvmDpOT_",
+      ".text._ZN5mlibc11cookie_fileD0Ev",
+      ".text._ZN5mlibc15file_dispose_cbINS_7fd_fileEEEvPNS_13abstract_fileE",
+      ".text._ZN5mlibc17fmemopen_mem_file7_bufferEv",
+      ".text._ZN5mlibc17fmemopen_mem_fileD0Ev",
+      ".text._ZN5mlibc18memstream_mem_file7_bufferEv",
+      ".text._ZN5mlibc18memstream_mem_fileD0Ev",
+      ".text._ZN5mlibc18memstream_mem_fileD2Ev",
+      ".text._ZN5mlibc8mem_fileD0Ev",
+      ".text._ZNK5mlibc17fmemopen_mem_file12_buffer_sizeEv",
+      ".text._ZNK5mlibc18memstream_mem_file12_buffer_sizeEv"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_posix_ctype.cpp.o",
+    "bytes": 47800,
+    "sha256": "6512eab17f9dbd90d051941ade88e023f1b3d75cbd39e738f3650239842aad44",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_posix_stdio.cpp.o",
+    "bytes": 213352,
+    "sha256": "839d8d63aa85972a3929e31194df3bd5a8a58b474c6fe9ce417dc0eec4c1e6ae",
+    "retained_sections": [
+      ".rodata",
+      ".text",
+      ".text._ZN5mlibc15file_dispose_cbINS_11cookie_fileEEEvPNS_13abstract_fileE",
+      ".text._ZN5mlibc15file_dispose_cbINS_17fmemopen_mem_fileEEEvPNS_13abstract_fileE",
+      ".text._ZN5mlibc15file_dispose_cbINS_18memstream_mem_fileEEEvPNS_13abstract_fileE"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_posix_string.cpp.o",
+    "bytes": 395336,
+    "sha256": "2fa873040759cde005d9d33cf42d5b06cb87d090f56c2a1c9376adf04e3a266a",
+    "retained_sections": [
+      ".rodata",
+      ".text",
+      ".text._ZN3frg12small_vectorIiLm32E15MemoryAllocatorE6resizeIJEEEvmDpOT_",
+      ".text._ZN5mlibc12coll_contextIwE15from_localeinfoEPKNS_10localeinfoE",
+      ".text._ZN5mlibc7do_xfrmIwEEmPKNS_15CollationPolicyIT_E9UCharTypeEPNS3_10StringTypeEmRKNS_12coll_contextIS2_EE",
+      ".text._ZN5mlibc7strcollIwEEiPKT_S3_PKNS_10localeinfoE",
+      ".text._ZN5mlibc8coll_seqIwE4nextERKNS_12coll_contextIwEEm",
+      ".text._ZN5mlibc8coll_seqIwE7compareERS1_b",
+      ".text._ZNK5mlibc12coll_contextIwE17extra_table_entryssEN3frg4spanIKiEE",
+      ".text._ZNK5mlibc12coll_contextIwE9get_indexERPKi"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_pthread.cpp.o",
+    "bytes": 363760,
+    "sha256": "34b51bee190aeee0a9812c104dc576ee3ba124b806ee9daa4f1ef061ab683579",
+    "retained_sections": [
+      ".rodata",
+      ".rodata._ZNK3frg7detail_8fmt_implIJPKcjS3_EE14parse_fmt_specENS_17basic_string_viewIcEERmRNS_14format_optionsE",
+      ".text",
+      ".text._ZN10ScopeTraceC2EPKciS1_",
+      ".text._ZN10ScopeTraceD2Ev",
+      ".text._ZN13FutexLockImplILb0EE4lockEv",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEicEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEicEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+      ".text._ZN3frg11_fmt_basics14format_integerIiTkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvT_NS_14format_optionsERT0_",
+      ".text._ZN3frg11_fmt_basics14format_integerIiTkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvT_NS_14format_optionsERT0_",
+      ".text._ZN3frg11unique_lockI13FutexLockImplILb0EEE6unlockEv",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE10deallocateEPv",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE13slab_allocateEPNS3_6bucketEm",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE16overaligned_freeEPvQL_ZNS0_4pool20supports_overalignedEE",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE17slab_chunk_createEPNS3_6bucketE",
+      ".text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE18slab_chunk_refreshEPNS3_6bucketE",
+      ".text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEEEvjNS_14format_optionsERT_",
+      ".text._ZN3frg5_list14intrusive_listIN3Tcb14CleanupHandlerENS_13locate_memberIS3_NS0_19intrusive_list_hookIPS3_S6_EEXadL_ZNS3_5hook_EEEEEE5eraseENS9_8iteratorE",
+      ".text._ZN3frg7detail_13format_objectITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEEEvRKNS0_8fmt_implIJPKcjS8_EEENS_14format_optionsERT_",
+      ".text._ZN3frg8expectedINS_12sharded_slab5errorENS1_4poolI17ShardedSlabPolicyE15aligned_mappingEE5valueESt15source_location",
+      ".text._ZN3frg8expectedINS_12sharded_slab5errorEPvE5valueESt15source_location",
+      ".text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E10fix_removeEPS4_",
+      ".text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E16remove_half_leafEPS4_SC_",
+      ".text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E6removeEPS4_",
+      ".text._ZN5mlibc25time_absolute_to_relativeEiPK8timespecPS0_",
+      ".text._ZNK3frg7detail_8fmt_implIJPKcjS3_EE14parse_fmt_specENS_17basic_string_viewIcEERmRNS_14format_optionsE",
+      ".text._ZNK3frg8expectedINS_12sharded_slab5errorENS1_4poolI17ShardedSlabPolicyE15aligned_mappingEE5errorESt15source_location",
+      ".text._ZNK3frg8expectedINS_12sharded_slab5errorEvE5errorESt15source_location",
+      ".text._ZZNK3frg7detail_8fmt_implIJPKcjS3_EE10format_nthINS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEQgtsZT_Li0EEEbmNS_14format_optionsERT_ENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2EEEEbSE_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_sched.cpp.o",
+    "bytes": 14584,
+    "sha256": "94ad42a9f964ba87af90b08cf33a0503ab010da0a72a7590ff45da35be78f30f",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_strings.cpp.o",
+    "bytes": 12200,
+    "sha256": "d9972925b6b0b37dbecabf38312422b1291c7f38dffb932f6405a3dff2ead7ab",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_sys-stat.cpp.o",
+    "bytes": 24384,
+    "sha256": "bcb17565b6d87497766d34560d90df1d95152994878ec83f2c2062a132e42cf3",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_sys-time.cpp.o",
+    "bytes": 20912,
+    "sha256": "32c7334017b4f61c3fb9a377eda334483e80f777878a150bfae124c64dbfc101",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_termios.cpp.o",
+    "bytes": 18576,
+    "sha256": "da837c2e9b24cd894e8be7def29da35203963cddde2adeb5bb9dd1ac503ff0bf",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_unistd.cpp.o",
+    "bytes": 208304,
+    "sha256": "d516cf4a8e5b039956e554a4b044991794fd7b16529ee3b7dd774f9d08c444c5",
+    "retained_sections": [
+      ".bss",
+      ".data",
+      ".rodata",
+      ".text",
+      ".text._ZN5mlibc6sysdepI4ExitJRiEQaa13IsImplementedIT_E10IsNoReturnIS3_EEEvDpOT0_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "options_posix_generic_wchar.cpp.o",
+    "bytes": 20696,
+    "sha256": "189c60b1f3b811293646db69c91c060337ef0cdf18080ab763bfb35ef8c3f711",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "sysdeps_aluminos_glue.cpp.o",
+    "bytes": 29312,
+    "sha256": "e56f2f2de7012c5def97c9cd11da973313693822809dbdc8dafe963330696cef",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text",
+      ".text._ZN3Tcb16invokeThreadFuncEPvS0_",
+      ".text._ZN5mlibc6sysdepI9LibcPanicJEQaa13IsImplementedIT_E10IsNoReturnIS2_EEEvDpOT0_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "member": "sysdeps_aluminos_sysdeps.cpp.o",
+    "bytes": 80424,
+    "sha256": "817784acc7256133436cc9f11705fb53c9bbe8dc4c83dd23eca6d46d47356536",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicudata.a",
+    "member": "icudt78l_dat.o",
+    "bytes": 33107984,
+    "sha256": "3909fc62e3ddeb6f573fd4942492298951057d1bca9108de02d7aeb74066bec7",
+    "retained_sections": [
+      ".rodata"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "appendable.ao",
+    "bytes": 2504,
+    "sha256": "3f87f8d32990f47ec8fa2ed4138cf588f3693c0d9dc6aa10fdd53028ebc0564b",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "bmpset.ao",
+    "bytes": 13176,
+    "sha256": "69f9a470c605062adcf8f17a4e41e1560801d9b99817e6b163167b710e513e65",
+    "retained_sections": [
+      ".rodata",
+      ".text",
+      ".text._ZNK6icu_786BMPSet12containsSlowEiii"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "bytesinkutil.ao",
+    "bytes": 4648,
+    "sha256": "789e8218978a790c85aba82264357dacedec6b819eba6aa6368f17f06e56064b",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "bytestream.ao",
+    "bytes": 3952,
+    "sha256": "55181d1079ff1e8b96ba97ceff54680a287c2f0c5248a23d0aa3ff11d9baa97c",
+    "retained_sections": [
+      ".rodata",
+      ".rodata._ZTIN6icu_787UMemoryE",
+      ".rodata._ZTSN6icu_787UMemoryE",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "charstr.ao",
+    "bytes": 6744,
+    "sha256": "f1599da76677788e19caa5502723bfc024365e0a28be5a9df910099fd5856288",
+    "retained_sections": [
+      ".text",
+      ".text._ZN6icu_7810CharString6appendERKS0_R10UErrorCode",
+      ".text._ZN6icu_7810CharStringC2EPKciR10UErrorCode"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "cmemory.ao",
+    "bytes": 2800,
+    "sha256": "5feaa78d5677a04b43b5e19bc4ac980ccaa294c8e8b402812169abd75f1f4d1e",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "cstring.ao",
+    "bytes": 2824,
+    "sha256": "8006c587471237987d1a57d4828e22c6fbb03a1e84af560b5df9373f008020b7",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "edits.ao",
+    "bytes": 11456,
+    "sha256": "01bd58c6ce291c5517fd10bb0f86b23404cc352f16483eba0b50f69b3e47c82c",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "loadednormalizer2impl.ao",
+    "bytes": 16616,
+    "sha256": "718255054483672bac1dbd475c556ed50f237a556be1c23df7d8378b24e1ce30",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text",
+      ".text._ZN6icu_7812LocalPointerINS_13Norm2AllModesEED2Ev"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "normalizer2.ao",
+    "bytes": 82072,
+    "sha256": "2551033fec2c04df014fb20ed70cf077e53c75caa6675ebe7968bac38e5496de",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text",
+      ".text._ZNK6icu_7814FCDNormalizer216hasBoundaryAfterEi",
+      ".text._ZNK6icu_7814FCDNormalizer217hasBoundaryBeforeEi",
+      ".text._ZNK6icu_7814FCDNormalizer217spanQuickCheckYesEPKDsS2_R10UErrorCode",
+      ".text._ZNK6icu_7814FCDNormalizer218normalizeAndAppendEPKDsS2_aRNS_13UnicodeStringERNS_16ReorderingBufferER10UErrorCode",
+      ".text._ZNK6icu_7814FCDNormalizer27isInertEi",
+      ".text._ZNK6icu_7814FCDNormalizer29normalizeEPKDsS2_RNS_16ReorderingBufferER10UErrorCode",
+      ".text._ZNK6icu_7815NoopNormalizer210quickCheckERKNS_13UnicodeStringER10UErrorCode",
+      ".text._ZNK6icu_7815NoopNormalizer212isNormalizedERKNS_13UnicodeStringER10UErrorCode",
+      ".text._ZNK6icu_7815NoopNormalizer213normalizeUTF8EjNS_11StringPieceERNS_8ByteSinkEPNS_5EditsER10UErrorCode",
+      ".text._ZNK6icu_7815NoopNormalizer216getDecompositionEiRNS_13UnicodeStringE",
+      ".text._ZNK6icu_7815NoopNormalizer216hasBoundaryAfterEi",
+      ".text._ZNK6icu_7815NoopNormalizer216isNormalizedUTF8ENS_11StringPieceER10UErrorCode",
+      ".text._ZNK6icu_7815NoopNormalizer217hasBoundaryBeforeEi",
+      ".text._ZNK6icu_7815NoopNormalizer217spanQuickCheckYesERKNS_13UnicodeStringER10UErrorCode",
+      ".text._ZNK6icu_7815NoopNormalizer224normalizeSecondAndAppendERNS_13UnicodeStringERKS1_R10UErrorCode",
+      ".text._ZNK6icu_7815NoopNormalizer26appendERNS_13UnicodeStringERKS1_R10UErrorCode",
+      ".text._ZNK6icu_7815NoopNormalizer27isInertEi",
+      ".text._ZNK6icu_7815NoopNormalizer29normalizeERKNS_13UnicodeStringERS1_R10UErrorCode",
+      ".text._ZNK6icu_7818ComposeNormalizer210quickCheckERKNS_13UnicodeStringER10UErrorCode",
+      ".text._ZNK6icu_7818ComposeNormalizer212isNormalizedERKNS_13UnicodeStringER10UErrorCode",
+      ".text._ZNK6icu_7818ComposeNormalizer213getQuickCheckEi",
+      ".text._ZNK6icu_7818ComposeNormalizer213normalizeUTF8EjNS_11StringPieceERNS_8ByteSinkEPNS_5EditsER10UErrorCode",
+      ".text._ZNK6icu_7818ComposeNormalizer216hasBoundaryAfterEi",
+      ".text._ZNK6icu_7818ComposeNormalizer216isNormalizedUTF8ENS_11StringPieceER10UErrorCode",
+      ".text._ZNK6icu_7818ComposeNormalizer217hasBoundaryBeforeEi",
+      ".text._ZNK6icu_7818ComposeNormalizer217spanQuickCheckYesEPKDsS2_R10UErrorCode",
+      ".text._ZNK6icu_7818ComposeNormalizer218normalizeAndAppendEPKDsS2_aRNS_13UnicodeStringERNS_16ReorderingBufferER10UErrorCode",
+      ".text._ZNK6icu_7818ComposeNormalizer27isInertEi",
+      ".text._ZNK6icu_7818ComposeNormalizer29normalizeEPKDsS2_RNS_16ReorderingBufferER10UErrorCode",
+      ".text._ZNK6icu_7819Normalizer2WithImpl10quickCheckERKNS_13UnicodeStringER10UErrorCode",
+      ".text._ZNK6icu_7819Normalizer2WithImpl11composePairEii",
+      ".text._ZNK6icu_7819Normalizer2WithImpl12isNormalizedERKNS_13UnicodeStringER10UErrorCode",
+      ".text._ZNK6icu_7819Normalizer2WithImpl13getQuickCheckEi",
+      ".text._ZNK6icu_7819Normalizer2WithImpl16getDecompositionEiRNS_13UnicodeStringE",
+      ".text._ZNK6icu_7819Normalizer2WithImpl17getCombiningClassEi",
+      ".text._ZNK6icu_7819Normalizer2WithImpl17spanQuickCheckYesERKNS_13UnicodeStringER10UErrorCode",
+      ".text._ZNK6icu_7819Normalizer2WithImpl19getRawDecompositionEiRNS_13UnicodeStringE",
+      ".text._ZNK6icu_7819Normalizer2WithImpl24normalizeSecondAndAppendERNS_13UnicodeStringERKS1_R10UErrorCode",
+      ".text._ZNK6icu_7819Normalizer2WithImpl24normalizeSecondAndAppendERNS_13UnicodeStringERKS1_aR10UErrorCode",
+      ".text._ZNK6icu_7819Normalizer2WithImpl6appendERNS_13UnicodeStringERKS1_R10UErrorCode",
+      ".text._ZNK6icu_7819Normalizer2WithImpl9normalizeERKNS_13UnicodeStringERS1_R10UErrorCode",
+      ".text._ZNK6icu_7820DecomposeNormalizer213getQuickCheckEi",
+      ".text._ZNK6icu_7820DecomposeNormalizer213normalizeUTF8EjNS_11StringPieceERNS_8ByteSinkEPNS_5EditsER10UErrorCode",
+      ".text._ZNK6icu_7820DecomposeNormalizer216hasBoundaryAfterEi",
+      ".text._ZNK6icu_7820DecomposeNormalizer216isNormalizedUTF8ENS_11StringPieceER10UErrorCode",
+      ".text._ZNK6icu_7820DecomposeNormalizer217hasBoundaryBeforeEi",
+      ".text._ZNK6icu_7820DecomposeNormalizer217spanQuickCheckYesEPKDsS2_R10UErrorCode",
+      ".text._ZNK6icu_7820DecomposeNormalizer218normalizeAndAppendEPKDsS2_aRNS_13UnicodeStringERNS_16ReorderingBufferER10UErrorCode",
+      ".text._ZNK6icu_7820DecomposeNormalizer27isInertEi",
+      ".text._ZNK6icu_7820DecomposeNormalizer29normalizeEPKDsS2_RNS_16ReorderingBufferER10UErrorCode"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "normalizer2impl.ao",
+    "bytes": 55456,
+    "sha256": "27012338067f164eefdd50779fb90f85f74c4e7ab9a5efc05b30610e12135fb9",
+    "retained_sections": [
+      ".rodata",
+      ".text",
+      ".text._ZN6icu_7816ReorderingBuffer9appendBMPEDshR10UErrorCode",
+      ".text._ZNK6icu_7815Normalizer2Impl20hasCompBoundaryAfterEia"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "patternprops.ao",
+    "bytes": 3824,
+    "sha256": "9acf284cffe9934a4426fab31c6b2c229d6c363cf97927ba642fb4e695b4edf2",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "punycode.ao",
+    "bytes": 4008,
+    "sha256": "994ce5f5f77e0559e75ecdb305c2029b6d3d8242cb3afdeb67b614793236f051",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "putil.ao",
+    "bytes": 15544,
+    "sha256": "af73f7db91a21a189e40d5ee9e3a46448a58207274988a521cad540c3fe0d2c1",
+    "retained_sections": [
+      ".bss",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "stringpiece.ao",
+    "bytes": 2088,
+    "sha256": "05786a86d0e01fbbebb06b7d1295e4c094edfa38abebf1706b7cd12988f357ca",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "uarrsort.ao",
+    "bytes": 3720,
+    "sha256": "cf481761d02801f2ba070b78bf19c20ee5f80717ee92d623fe93a04f2753bd6e",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "ubidi_props.ao",
+    "bytes": 35296,
+    "sha256": "95f291d2a4f51d5b76a178442e12f1ddd5cd54a96dfa4c2db29ea93f3696f33a",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "uchar.ao",
+    "bytes": 186320,
+    "sha256": "52028540581870a5d7e8f2c8ec223ba73a643849d0c8525751b3f3599c10faa0",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "ucln_cmn.ao",
+    "bytes": 3184,
+    "sha256": "0002eadbf783cbfd70ef10eaeed74ee07dffc9f586e195de67db45e501bc3f5f",
+    "retained_sections": [
+      ".bss",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "ucmndata.ao",
+    "bytes": 2848,
+    "sha256": "0b9095be9adc4d5da7fdc502ffdef3ab86cfa4894f30a570024f044e5c6ce015",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "ucptrie.ao",
+    "bytes": 5768,
+    "sha256": "512367a77513df775b333f7e5206fc813e16dd9533783aaa13af13d7362ec6c4",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "udata.ao",
+    "bytes": 18392,
+    "sha256": "cd05db016f0389aba8569ba95971de93a2e8a60fdcadbd0882dc3943ec61b1ac",
+    "retained_sections": [
+      ".bss",
+      ".text",
+      ".text._ZN6icu_7817UDataPathIteratorD2Ev"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "udatamem.ao",
+    "bytes": 2200,
+    "sha256": "91160344db4ef4cfccff44243412d0d7e0efef47c2e93a6325902eddeaac6e77",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "udataswp.ao",
+    "bytes": 6464,
+    "sha256": "6beab309b061c82b867229d8423c22b9d9004f5b61f68ee555cc3ac1579dfaad",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "uhash.ao",
+    "bytes": 12888,
+    "sha256": "e34783fc1a14e5d2efd0f092d23b480333a87c96a0ecce257ed520d27a4b174e",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "uinvchar.ao",
+    "bytes": 7032,
+    "sha256": "e27449f2d5c3305ba3eb70acf2dac0e18fdd7f76dafd9b96cc2d6dda9a687e76",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "umapfile.ao",
+    "bytes": 1928,
+    "sha256": "42df18263b078c37b8897897e505b88e2210fe047fbe3d4cc351246ff2a13d4c",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "umath.ao",
+    "bytes": 784,
+    "sha256": "28fc5a40c0b866cf9a86e86a832aa7ac7b3cba1028cde222aacc79c6e8950d37",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "umutablecptrie.ao",
+    "bytes": 22120,
+    "sha256": "62fa3c618128f75593f72ac0ccdb6d96748205e950f7364f056494b2aaf558b0",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "umutex.ao",
+    "bytes": 5504,
+    "sha256": "50cd82b6ea4570c7834940459639c8bda45e4c9b5e637a659c6436722ab627a4",
+    "retained_sections": [
+      ".bss",
+      ".text",
+      ".text._ZN6icu_786UMutex4lockEv",
+      ".text._ZNSt3__117__call_once_proxyB8nn190101INS_5tupleIJRFvvEEEEEEvPv"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "unifilt.ao",
+    "bytes": 4296,
+    "sha256": "42da968c1a2292d87819489888e9dd19d1e548901a3560e5b0e9ae21eb9fd0d6",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "unifunct.ao",
+    "bytes": 2320,
+    "sha256": "c2dfb0bd939fbfa32248d3c40d49da007981c9d283821dc8ad7ab7cd409c0b7d",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "uniset.ao",
+    "bytes": 44256,
+    "sha256": "fb162166f2c27ae7bf8e56524a46da9b61d5b67a9a6f35b65534e47f8a86da16",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "unisetspan.ao",
+    "bytes": 17024,
+    "sha256": "3aa09ec42ce3b178ddd4b3b6e395d0bfa7a333dd76b2593b041aa78f9f2201cb",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "unistr.ao",
+    "bytes": 36600,
+    "sha256": "fd650912ff9ac34046a4a4de3094691f7c77871a1aabe02c72f6c3f38a28a89f",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "uobject.ao",
+    "bytes": 2784,
+    "sha256": "7c4a5ec818dae2ebb8d5ed533639204301e6e55305d2c71f935cb9269a715b7d",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "ustring.ao",
+    "bytes": 12624,
+    "sha256": "32c39f73a824890a69317feb0b3f817f09e3013573bbe9cf243d138b99909316",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "ustrtrns.ao",
+    "bytes": 12576,
+    "sha256": "9e283940d01f3ac0e0c772b47bfc6a0f049f027415c8a124d8c6a408c152152b",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "utf_impl.ao",
+    "bytes": 3720,
+    "sha256": "94f0caa15992da9e9d88ae82f0304279ee868dc4b3e4a599bb0f041cce5e7ece",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "util.ao",
+    "bytes": 7080,
+    "sha256": "68493f06f2d0f12e3bd1380cf8007ec0ba8895e52e60958111e4681bb53badb5",
+    "retained_sections": [
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "utrace.ao",
+    "bytes": 32040,
+    "sha256": "3bb2fa9dc546bf95686c718ae45036689f2fc3eba38ce223fe7baab467aeb441",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "utrie2.ao",
+    "bytes": 6712,
+    "sha256": "8c2f1a7e6477aa4982bc13b64aba4ef701e989e261138e216d469fba279f4059",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "utrie_swap.ao",
+    "bytes": 2800,
+    "sha256": "2d13e2f43a03287e6784c8cf4146d9cfa436e9045c0fc3063be078f3f681c06d",
+    "retained_sections": [
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "uts46.ao",
+    "bytes": 25024,
+    "sha256": "b3fe0758641dc8b789e94f485b090b0b23e55a1e2d6afbf53b1258dac6925ab4",
+    "retained_sections": [
+      ".rodata",
+      ".text",
+      ".text._ZNK6icu_7813UnicodeString10startsWithERKS0_"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "member": "uvector.ao",
+    "bytes": 12096,
+    "sha256": "97710e8c208b6a2d293cf25f519a498bf27a94fdc85110e3c3ef50a0ae20e57b",
+    "retained_sections": [
+      ".bss",
+      ".rodata",
+      ".text"
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libsimdutf.a",
+    "member": "simdutf.cpp.o",
+    "bytes": 916816,
+    "sha256": "73ea81e485cbe3f064b055ae7adac88a6eb1e9ab34e463bbb115a4806bada8ff",
+    "retained_sections": [
+      ".bss",
+      ".eh_frame+0x18",
+      ".rodata",
+      ".rodata._ZTIN7simdutf8internal26unsupported_implementationE",
+      ".rodata._ZTIN7simdutf8internal49detect_best_supported_implementation_on_first_useE",
+      ".rodata._ZTSN7simdutf8internal26unsupported_implementationE",
+      ".rodata._ZTSN7simdutf8internal49detect_best_supported_implementation_on_first_useE",
+      ".rodata._ZTVN7simdutf8internal26unsupported_implementationE",
+      ".rodata._ZTVN7simdutf8internal49detect_best_supported_implementation_on_first_useE",
+      ".text",
+      ".text._ZN7simdutf26base64_to_binary_safe_implIDsEENS_6resultEPKT_mPcRmNS_14base64_optionsENS_27last_chunk_handling_optionsEb",
+      ".text._ZN7simdutf26base64_to_binary_safe_implIcEENS_6resultEPKT_mPcRmNS_14base64_optionsENS_27last_chunk_handling_optionsEb",
+      ".text._ZN7simdutf31slow_base64_to_binary_safe_implIDsEENS_6resultEPKT_mPcRmNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZN7simdutf31slow_base64_to_binary_safe_implIcEENS_6resultEPKT_mPcRmNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf14implementation11descriptionEv",
+      ".text._ZNK7simdutf14implementation24latin1_length_from_utf16Em",
+      ".text._ZNK7simdutf14implementation24latin1_length_from_utf32Em",
+      ".text._ZNK7simdutf14implementation24utf16_length_from_latin1Em",
+      ".text._ZNK7simdutf14implementation24utf32_length_from_latin1Em",
+      ".text._ZNK7simdutf14implementation25required_instruction_setsEv",
+      ".text._ZNK7simdutf14implementation4nameEv",
+      ".text._ZNK7simdutf8internal26unsupported_implementation10count_utf8EPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation13count_utf16beEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation13count_utf16leEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation13validate_utf8EPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation14validate_asciiEPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation14validate_utf32EPKDim",
+      ".text._ZNK7simdutf8internal26unsupported_implementation16base64_to_binaryEPKDsmPcNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf8internal26unsupported_implementation16base64_to_binaryEPKcmPcNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf8internal26unsupported_implementation16binary_to_base64EPKcmPcNS_14base64_optionsE",
+      ".text._ZNK7simdutf8internal26unsupported_implementation16detect_encodingsEPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation16validate_utf16beEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation16validate_utf16leEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation21convert_utf32_to_utf8EPKDimPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation21convert_utf8_to_utf32EPKcmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation22convert_latin1_to_utf8EPKcmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation22convert_utf8_to_latin1EPKcmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation22to_well_formed_utf16beEPKDsmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation22to_well_formed_utf16leEPKDsmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation22utf16_length_from_utf8EPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation22utf32_length_from_utf8EPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation22utf8_length_from_utf32EPKDim",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23change_endianness_utf16EPKDsmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23convert_latin1_to_utf32EPKcmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23convert_utf16be_to_utf8EPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23convert_utf16le_to_utf8EPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23convert_utf32_to_latin1EPKDimPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23convert_utf8_to_utf16beEPKcmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23convert_utf8_to_utf16leEPKcmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23latin1_length_from_utf8EPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23utf16_length_from_utf32EPKDim",
+      ".text._ZNK7simdutf8internal26unsupported_implementation23utf8_length_from_latin1EPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation24base64_to_binary_detailsEPKDsmPcNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf8internal26unsupported_implementation24base64_to_binary_detailsEPKcmPcNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf8internal26unsupported_implementation24convert_utf16be_to_utf32EPKDsmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation24convert_utf16le_to_utf32EPKDsmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation24convert_utf32_to_utf16beEPKDimPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation24convert_utf32_to_utf16leEPKDimPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation24utf8_length_from_utf16beEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation24utf8_length_from_utf16leEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25convert_latin1_to_utf16beEPKcmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25convert_latin1_to_utf16leEPKcmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25convert_utf16be_to_latin1EPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25convert_utf16le_to_latin1EPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25utf32_length_from_utf16beEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25utf32_length_from_utf16leEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25validate_utf16be_as_asciiEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25validate_utf16le_as_asciiEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation25validate_utf8_with_errorsEPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation26validate_ascii_with_errorsEPKcm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation26validate_utf32_with_errorsEPKDim",
+      ".text._ZNK7simdutf8internal26unsupported_implementation27convert_valid_utf32_to_utf8EPKDimPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation27convert_valid_utf8_to_utf32EPKcmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation28convert_valid_utf8_to_latin1EPKcmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation28validate_utf16be_with_errorsEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation28validate_utf16le_with_errorsEPKDsm",
+      ".text._ZNK7simdutf8internal26unsupported_implementation29convert_valid_utf16be_to_utf8EPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation29convert_valid_utf16le_to_utf8EPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation29convert_valid_utf32_to_latin1EPKDimPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation29convert_valid_utf8_to_utf16beEPKcmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation29convert_valid_utf8_to_utf16leEPKcmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation30convert_valid_utf16be_to_utf32EPKDsmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation30convert_valid_utf16le_to_utf32EPKDsmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation30convert_valid_utf32_to_utf16beEPKDimPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation30convert_valid_utf32_to_utf16leEPKDimPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation31convert_valid_utf16be_to_latin1EPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation31convert_valid_utf16le_to_latin1EPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation33convert_utf32_to_utf8_with_errorsEPKDimPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation33convert_utf8_to_utf32_with_errorsEPKcmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation34convert_utf8_to_latin1_with_errorsEPKcmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation35convert_utf16be_to_utf8_with_errorsEPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation35convert_utf16le_to_utf8_with_errorsEPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation35convert_utf32_to_latin1_with_errorsEPKDimPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation35convert_utf8_to_utf16be_with_errorsEPKcmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation35convert_utf8_to_utf16le_with_errorsEPKcmPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation36convert_utf16be_to_utf32_with_errorsEPKDsmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation36convert_utf16le_to_utf32_with_errorsEPKDsmPDi",
+      ".text._ZNK7simdutf8internal26unsupported_implementation36convert_utf32_to_utf16be_with_errorsEPKDimPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation36convert_utf32_to_utf16le_with_errorsEPKDimPDs",
+      ".text._ZNK7simdutf8internal26unsupported_implementation37convert_utf16be_to_latin1_with_errorsEPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation37convert_utf16le_to_latin1_with_errorsEPKDsmPc",
+      ".text._ZNK7simdutf8internal26unsupported_implementation4findEPKDsS3_Ds",
+      ".text._ZNK7simdutf8internal26unsupported_implementation4findEPKcS3_c",
+      ".text._ZNK7simdutf8internal29available_implementation_listixERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use10count_utf8EPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use11descriptionEv",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use13count_utf16beEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use13count_utf16leEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use13validate_utf8EPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use14validate_asciiEPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use14validate_utf32EPKDim",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use16base64_to_binaryEPKDsmPcNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use16base64_to_binaryEPKcmPcNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use16binary_to_base64EPKcmPcNS_14base64_optionsE",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use16detect_encodingsEPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use16validate_utf16beEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use16validate_utf16leEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use21convert_utf32_to_utf8EPKDimPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use21convert_utf8_to_utf32EPKcmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use22convert_latin1_to_utf8EPKcmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use22convert_utf8_to_latin1EPKcmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use22to_well_formed_utf16beEPKDsmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use22to_well_formed_utf16leEPKDsmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use22utf16_length_from_utf8EPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use22utf32_length_from_utf8EPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use22utf8_length_from_utf32EPKDim",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23change_endianness_utf16EPKDsmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23convert_latin1_to_utf32EPKcmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23convert_utf16be_to_utf8EPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23convert_utf16le_to_utf8EPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23convert_utf32_to_latin1EPKDimPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23convert_utf8_to_utf16beEPKcmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23convert_utf8_to_utf16leEPKcmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23latin1_length_from_utf8EPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23utf16_length_from_utf32EPKDim",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use23utf8_length_from_latin1EPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use24base64_to_binary_detailsEPKDsmPcNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use24base64_to_binary_detailsEPKcmPcNS_14base64_optionsENS_27last_chunk_handling_optionsE",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use24convert_utf16be_to_utf32EPKDsmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use24convert_utf16le_to_utf32EPKDsmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use24convert_utf32_to_utf16beEPKDimPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use24convert_utf32_to_utf16leEPKDimPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use24utf8_length_from_utf16beEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use24utf8_length_from_utf16leEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25convert_latin1_to_utf16beEPKcmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25convert_latin1_to_utf16leEPKcmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25convert_utf16be_to_latin1EPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25convert_utf16le_to_latin1EPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25required_instruction_setsEv",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25utf32_length_from_utf16beEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25utf32_length_from_utf16leEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25validate_utf16be_as_asciiEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25validate_utf16le_as_asciiEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use25validate_utf8_with_errorsEPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use26validate_ascii_with_errorsEPKcm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use26validate_utf32_with_errorsEPKDim",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use27convert_valid_utf32_to_utf8EPKDimPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use27convert_valid_utf8_to_utf32EPKcmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use28convert_valid_utf8_to_latin1EPKcmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use28validate_utf16be_with_errorsEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use28validate_utf16le_with_errorsEPKDsm",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use29convert_valid_utf16be_to_utf8EPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use29convert_valid_utf16le_to_utf8EPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use29convert_valid_utf32_to_latin1EPKDimPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use29convert_valid_utf8_to_utf16beEPKcmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use29convert_valid_utf8_to_utf16leEPKcmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use30convert_valid_utf16be_to_utf32EPKDsmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use30convert_valid_utf16le_to_utf32EPKDsmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use30convert_valid_utf32_to_utf16beEPKDimPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use30convert_valid_utf32_to_utf16leEPKDimPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use31convert_valid_utf16be_to_latin1EPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use31convert_valid_utf16le_to_latin1EPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use33convert_utf32_to_utf8_with_errorsEPKDimPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use33convert_utf8_to_utf32_with_errorsEPKcmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use34convert_utf8_to_latin1_with_errorsEPKcmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use35convert_utf16be_to_utf8_with_errorsEPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use35convert_utf16le_to_utf8_with_errorsEPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use35convert_utf32_to_latin1_with_errorsEPKDimPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use35convert_utf8_to_utf16be_with_errorsEPKcmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use35convert_utf8_to_utf16le_with_errorsEPKcmPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use36convert_utf16be_to_utf32_with_errorsEPKDsmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use36convert_utf16le_to_utf32_with_errorsEPKDsmPDi",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use36convert_utf32_to_utf16be_with_errorsEPKDimPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use36convert_utf32_to_utf16le_with_errorsEPKDimPDs",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use37convert_utf16be_to_latin1_with_errorsEPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use37convert_utf16le_to_latin1_with_errorsEPKDsmPc",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use4findEPKDsS3_Ds",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use4findEPKcS3_c",
+      ".text._ZNK7simdutf8internal49detect_best_supported_implementation_on_first_use4nameEv",
+      ".text._ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE20__throw_length_errorB8nn190101Ev",
+      ".text._ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2B8nn190101ILi0EEEPKc",
+      ".text._ZNSt3__120__throw_length_errorB8nn190101EPKc"
+    ]
+  }
+]

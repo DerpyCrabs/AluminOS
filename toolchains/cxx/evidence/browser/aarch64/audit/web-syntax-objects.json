@@ -1,0 +1,10 @@
+[
+  "Libraries/LibWeb/CMakeFiles/AluminOSWebSyntax.dir/CSS/Number.cpp.o",
+  "Libraries/LibWeb/CMakeFiles/AluminOSWebSyntax.dir/CSS/Parser/Token.cpp.o",
+  "Libraries/LibWeb/CMakeFiles/AluminOSWebSyntax.dir/CSS/Parser/Tokenizer.cpp.o",
+  "Libraries/LibWeb/CMakeFiles/AluminOSWebSyntax.dir/HTML/Parser/Entities.cpp.o",
+  "Libraries/LibWeb/CMakeFiles/AluminOSWebSyntax.dir/HTML/Parser/HTMLToken.cpp.o",
+  "Libraries/LibWeb/CMakeFiles/AluminOSWebSyntax.dir/HTML/Parser/NamedCharacterReferences.cpp.o",
+  "Libraries/LibWeb/CMakeFiles/AluminOSWebSyntax.dir/Infra/ByteSequences.cpp.o",
+  "Libraries/LibWeb/CMakeFiles/AluminOSWebSyntax.dir/Infra/Strings.cpp.o"
+]

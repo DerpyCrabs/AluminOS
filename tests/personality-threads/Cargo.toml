@@ -1,0 +1,7 @@
+[package]
+name = "aluminos-personality-thread-tests"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+aluminos-libc-thread-runtime = { path = "../../personality/libc/thread-runtime" }

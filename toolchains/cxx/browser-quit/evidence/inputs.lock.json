@@ -1,0 +1,66 @@
+[
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-webview.a",
+    "sha256": "1c4d88c4e3651bee626c3161c23b6746672a3ed8b101502de9e627c981bdcac6"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/compile_commands.json",
+    "sha256": "618b8a2fed59a45cb8dea27a8329104615532868b4713c422d7e36c5229c60c1"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/toolchains/cxx/browser-quit/build.py",
+    "sha256": "956282785245adbce4bb1199f5829d59cc16cfdd5fc15b1527ff3e2161ab3887"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/toolchains/cxx/browser-quit/apply.py",
+    "sha256": "520b18c7170e1c19b250ecdcb7c168ff27b098dbbd3c8360528af7478ee17346"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/toolchains/cxx/browser-quit/sources.lock.json",
+    "sha256": "324a296ef41918511c595e99121220071dca3b80ed43df7b9abd5f69b86dbb01"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/toolchains/cxx/browser-quit/native-quit.patch",
+    "sha256": "d4c703b9bf309e436949e67236bb209b1630d76f717267be5730f7e0a6e209a1"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/AluminOSBrowser/CoreLoop.cpp",
+    "sha256": "5cdaa299f31c6528888e43975077caf0656c406f6a007f8bc03ff645466462dd"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/AluminOSBrowser/EventLoop.cpp",
+    "sha256": "3fb69df84bf19b7f59b74d65068a86b21f1d25a3a4adb242717e9b36b167f2e2"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/AluminOSBrowser/include/aluminos/browser-v1.h",
+    "sha256": "5a6a41458eb88dea0e7c854efabc897fcf3b25e4e26f7deabf410fc5fab2d717"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/browser/CoreLoop.cpp",
+    "sha256": "2f11c72e9b655236e4ebb17f1f8aead23a830f2a19d356ce5dd4b4673153dedc"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/browser/EventLoop.cpp",
+    "sha256": "8b0e36e6d6b2b491444fb23361c49865b1ecb5812c763d9d3c04d00201211fb7"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/browser/include/aluminos/browser-v1.h",
+    "sha256": "77a0b4c2cba322614aea89d69daaa2720397b4a4e84a5e8da72b392fe32725a3"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++",
+    "sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/llvm-ar",
+    "sha256": "facf5c7b3ec9d3d7da68c75901e1bf70a22ce7293263623394caff366d284b59"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/llvm-nm",
+    "sha256": "665dafdb6100bcb2a2c7607d7f8be98f64decc21889f67c96978ab2b7caa9251"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/ld.lld",
+    "sha256": "450e6d6733bcabacc2c8b9687d2c1b1f9ad55371ac4a3729d2283f7de0624aa6"
+  }
+]

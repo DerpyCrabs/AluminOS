@@ -1,0 +1,377 @@
+[
+  {
+    "path": "build/x86_64-native-entry-sections-04/liblagom-ak.a",
+    "bytes": 1169676,
+    "sha256": "e11dde3b6a0903467eb1883930aeb527ab3a4c9818676fcbc72386947283826e"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-compress.a",
+    "bytes": 103852,
+    "sha256": "c5e4f953fccf44137ef3ee3b46aa6580f27dd9161f466d1b6d22cbe4e24785c6"
+  },
+  {
+    "path": "build/x86_64-native-memory/liblagom-core.a",
+    "bytes": 704130,
+    "sha256": "e62e03c987969681b75078a1e913f078b1f27ae7255b14da573f53189b29037c"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-coreminimal.a",
+    "bytes": 316806,
+    "sha256": "9478b226e8977f577746ce4782286bfe3099e9211eee210f07937ce51c3635a0"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-crypto.a",
+    "bytes": 1207108,
+    "sha256": "26b02a263e4a47b7ff4baaa9a0d0672061b9046460fd6acc43d17dd0690e40ab"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-database.a",
+    "bytes": 43740,
+    "sha256": "f82a734ba07cc493b6488e660703554958a2a7665bd68f0b58d95c49f113063e"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-dns.a",
+    "bytes": 286872,
+    "sha256": "6b037a157ed1d69d19ec053cc22ad6c8daf638d847b0047f12a3ee1c67d54b07"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-filesystem.a",
+    "bytes": 42848,
+    "sha256": "72d0d98466eb1332751be817780466850c52adee297b24994f077ef36fa2d378"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-gc.a",
+    "bytes": 173192,
+    "sha256": "b64fa9377153704fee282374e580dc29bf8b4bbca5099345be85b38696bdf941"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-gfx.a",
+    "bytes": 1889186,
+    "sha256": "e0d300d0f529b6371bac3468d8d401336f898d82449aae9714e7ed02fa85a5ab"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-http.a",
+    "bytes": 546308,
+    "sha256": "d2d1a59961fd0915a7837f53607b973c22e13441a0bff54c1357688c70492d25"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-idl.a",
+    "bytes": 537358,
+    "sha256": "e22d7365a77014a4065d99c32c113ca3deec07c9eee1cc4786cc3e81dc631f5f"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-js.a",
+    "bytes": 21217386,
+    "sha256": "0d506b6c55026a4f6beeb4e129b49031e520ab453bd76932e87adcebe91e6b4d"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-media.a",
+    "bytes": 1217774,
+    "sha256": "ce532c6a8649fb7322cb93458fe831d432d299a3b90ca76552df04c4bad4b48d"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-regex.a",
+    "bytes": 2108222,
+    "sha256": "0c426728cb73d5c0a3068e1ac3e42c948c2b1009e977cfced286a8a79094a9cc"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-requests.a",
+    "bytes": 98324,
+    "sha256": "fc035a2e5c7a52ad526077182a924b6b4b3898cce50d1019f1f057169a61f23c"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-syntax.a",
+    "bytes": 91624,
+    "sha256": "e24e91494f9b66427f997470bcdd73b4a2c79177310400859e52b698dafa9ac1"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-textcodec.a",
+    "bytes": 499328,
+    "sha256": "9a728dbf8b546d32012bcf232ca51919367d559ae690dccfccae157581c3fc4d"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-threading.a",
+    "bytes": 59314,
+    "sha256": "0de8a6276ab105920e65acacb349a9d853c144966f7dfe9dc76f47563f952fdf"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-tls.a",
+    "bytes": 33662,
+    "sha256": "f4344332bcf009a8befdda214861cdb39b26b024713caac17351f2079809036b"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-unicode.a",
+    "bytes": 626654,
+    "sha256": "bbc09b60b092523d379f9272f787c55fe4ed87ba40c1c3748eb26973172feeba"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-url.a",
+    "bytes": 1088120,
+    "sha256": "15d973e60479390092fdb32273e2892d8e2fb8762cabf29af79ba40d9c3efd39"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-wasm.a",
+    "bytes": 3583062,
+    "sha256": "73a9920184e6df1d636680f3d88fc69f9f96de8d32622148060694457d5f756c"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-web.a",
+    "bytes": 157840684,
+    "sha256": "48856177605ce85e3a10d92ce6364b5eb390b5c53e6069849439298e5397bec1"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-webview.a",
+    "bytes": 435514,
+    "sha256": "1c4d88c4e3651bee626c3161c23b6746672a3ed8b101502de9e627c981bdcac6"
+  },
+  {
+    "path": "build/x86_64-browser/lib/liblagom-xml.a",
+    "bytes": 130760,
+    "sha256": "e57f06872887f3def4d9701ddd50157a3f688caf786761665850e79f0a1d0bba"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/aluminos/libclang_rt.builtins-x86_64.a",
+    "bytes": 219852,
+    "sha256": "58b9d4fda80d8c65053b06ad10bf1d8faf4baab66ebd92bab20b43cd6eaf0e6f"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/aluminos/libskia-raster-fonts.a",
+    "bytes": 11462468,
+    "sha256": "42bfa4c48280de1c4e6fa29f72fc253f9f6ea61f5fc323063761631352dafbcb"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/aluminos/libskshaper.a",
+    "bytes": 108480,
+    "sha256": "a8cdeb3f81334660ff216fa6e3e0c2d73dffcb6338a6242fc0d3f293c15296e6"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/aluminos/libskunicode_core.a",
+    "bytes": 11410,
+    "sha256": "02e4455db2ae7ad63a12756b58521ac1f6810b2741c837219a3aa080649342a4"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/aluminos/libskunicode_icu.a",
+    "bytes": 93016,
+    "sha256": "6a3390b5c50bfed7062ce9de4fa76ddb850a5041e66862173eec0efb0fff523c"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libSDL3.a",
+    "bytes": 2773454,
+    "sha256": "a629e93f15022a2c47d316990cf641a18fb0eee8f33bc107dea7f59c7351fc9b"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libavcodec.a",
+    "bytes": 17060206,
+    "sha256": "6a6e3e25db8afed2c8b78129cf35832dd76ac9d9f29ba6ae4915877c0bd8035c"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libavformat.a",
+    "bytes": 5516422,
+    "sha256": "a508f8db6e9a0f413926b93fb5b6221512824aa06c455c79e1fb933ab73095f3"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libavif.a",
+    "bytes": 383800,
+    "sha256": "efaf0b0936200fdbcb6a5731f67bbf2dd6ff45ada176de2e03d6ba18fdd74b2b"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libavutil.a",
+    "bytes": 3149920,
+    "sha256": "5c4d6ce5604223445e3469d247880224da8dd57fcc9ba367c5f85639f2c9ac28"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libbrotlicommon.a",
+    "bytes": 137456,
+    "sha256": "93b3d4e1c66c9413768f234b51f3aff0f3daa565f6709d156fc8ee0717bcd718"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libbrotlidec.a",
+    "bytes": 63062,
+    "sha256": "ac61a3901dd32172bfc0b37b97d5ed0e05ce9147c3a7457d0028b64aad244ade"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libbrotlienc.a",
+    "bytes": 989410,
+    "sha256": "727da0e7610c8166b8749dba6005f794dae963d2a1a80f34b363a0e43ef43c42"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libc++.a",
+    "bytes": 1850376,
+    "sha256": "fc6890d7d81df742f4d62ad90b526a3881da4a4d7e9df8ccb161052e2b2765d9"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libc++abi.a",
+    "bytes": 695030,
+    "sha256": "cd9759f4498f760a630453f0a3f305973d1656677cc6ae8b6c34c25adb232159"
+  },
+  {
+    "path": "build/x86_64-native-entry-sections-04/libc.a",
+    "bytes": 23724396,
+    "sha256": "50ed7a27755b12dcfe260539a446aa77bb8ea4d194006cb401ef6f925af15b93"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libcrypto.a",
+    "bytes": 8885112,
+    "sha256": "1142a3f3af3ec77a8f23422f1e4164f158d71c9b1a88e85539508155ee1c8f93"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libdav1d.a",
+    "bytes": 773610,
+    "sha256": "2dee11cf445b19203acb517396a7be2da0c289494662aee7ae76e8af8abfbbde"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libexpat.a",
+    "bytes": 327732,
+    "sha256": "63c126ffa1535556b6659ae33fb42b58f454d1368b476c73be0f623a50fa522b"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libfontconfig.a",
+    "bytes": 1652128,
+    "sha256": "e1c0de4f525ccdd6eaeffce736f8881d45ac299d3f60a70dcf8fee8d0a83d85e"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libfreetype.a",
+    "bytes": 1110626,
+    "sha256": "f0947ef66ab814c30550b19a7bd10b24ab01454b012c3c9c82b51b6486d874cd"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libharfbuzz-icu.a",
+    "bytes": 103062,
+    "sha256": "db57a24effbefcf37ac0efbb958b8500d9e86390c95983b8b5a6769e54f5fe06"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libharfbuzz-subset.a",
+    "bytes": 35513456,
+    "sha256": "8c129393ee07a6da8a59f8b1706f77e99ba76b575030cc929f3c35e62a6ee3e1"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libharfbuzz.a",
+    "bytes": 41143590,
+    "sha256": "af95c5824632ea15068b848ac6381672601cf0baff2200f4619ee1beabd8bcfc"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libhwy.a",
+    "bytes": 99268,
+    "sha256": "b2bd4f9a4b004b44f4220b95ec062672cbf11eff77ada3bece6912fcf7c09fd3"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libicudata.a",
+    "bytes": 33108132,
+    "sha256": "5b8f37bedcd5f8cd1efda3fae803af00282dabf0053315df3f9005ca09a780de"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libicui18n.a",
+    "bytes": 6005016,
+    "sha256": "b8e49f1801ce5f774103f931e30d3a60ff77c82b948e93ffee5d3933e9d81139"
+  },
+  {
+    "path": "build/x86_64-native-entry-sections-04/libicuuc.a",
+    "bytes": 3097904,
+    "sha256": "cf3d3d541ba7d2522a0efe6a92e4fe8b2ac0ac2fc53004ba89fa73be81b73672"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libjpeg.a",
+    "bytes": 889926,
+    "sha256": "2a2d0c6e3616467e35c35c77c7c3ee0c59a3d63386908bfcc6c0a458f95b3120"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libjxl.a",
+    "bytes": 9865522,
+    "sha256": "9ca4dfb88dc70fd8adbfcc55f5a6c6796428b82263e313d0648bbbd46ac34ee1"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libjxl_cms.a",
+    "bytes": 682304,
+    "sha256": "890b1182c0bb7c4a27e8d0f77782df897c0e4e9d552e2f363d607cd842ade93c"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libjxl_threads.a",
+    "bytes": 24732,
+    "sha256": "067aa561bafbad478a0c2b57a5501d4d9e49354de84355029a1b28b6fa16b82d"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libpng16.a",
+    "bytes": 345932,
+    "sha256": "cc7ac328d86f63fba2e257ac5c6fdb306686f5b089be45279e9cc5ef10763998"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libsharpyuv.a",
+    "bytes": 46844,
+    "sha256": "05a58e46a53ebb0e2b4f9c3a9c76a21a251b0305d5e612ffc25ae69b1263289e"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libsimdjson.a",
+    "bytes": 324704,
+    "sha256": "b30bc40867751d98af28fd65a4571e5c5836994d7c3e1b91c3c388d88f8f9521"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libsimdutf.a",
+    "bytes": 969770,
+    "sha256": "7e4afe46ebe57de59712755f2c2370dc16b78e83456b2c44bb88dd6783e6c819"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libsqlite3.a",
+    "bytes": 1755060,
+    "sha256": "80fbb9c713c7c0c9d15c95c97af7d7a33dafbbb13a34eac34c69bb128d0e86c6"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libssl.a",
+    "bytes": 1791376,
+    "sha256": "fa451f4363b318a81b55d368ff2360bdb5528583c87b443f1804f2a51fe935cb"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libswresample.a",
+    "bytes": 444610,
+    "sha256": "7744e3021060475357f33bb504094520efac8f987b2c31e662aedde5e0c074c5"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libtommath.a",
+    "bytes": 295708,
+    "sha256": "cc83a47a330150da097e68e7de6dfe3e9e6691ffc166a3ea2b5a34c3e272e1d4"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libwebp.a",
+    "bytes": 1042740,
+    "sha256": "4656d9d068135ceff892d27a8477919314161139fbe071f1549ac94f0cb6e56f"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libwebpdecoder.a",
+    "bytes": 560276,
+    "sha256": "733d7b14fd4364629bb5574d3da35114a088f54e287b557059947c7123ae4838"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libwebpdemux.a",
+    "bytes": 17090,
+    "sha256": "09cb6b6d0d057b50f09ce3176658d5fa3937259a4fd3f5a5bbd97777cf850e2d"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libwebpmux.a",
+    "bytes": 62416,
+    "sha256": "500f89c619aae2aefd1818077e700126acb48207682aaa129d0272ab2020d7df"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libwoff2common.a",
+    "bytes": 10228,
+    "sha256": "8a7477fbfc26e285d083d28a84f130d8af1880a65b72d610aa54a597e83d6b73"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libwoff2dec.a",
+    "bytes": 55694,
+    "sha256": "d0ebba30ba3fbbe3415ae76c9616e537aee14ce286d6ac21d86555894e5a2d86"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libwoff2enc.a",
+    "bytes": 94056,
+    "sha256": "a3ba2978820a9dc4a3214f29a83d331a0a041adfb34a6c05a1dc759fab6f26b1"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libxml2.a",
+    "bytes": 2296110,
+    "sha256": "55f48d52737da3aecbf0f1edca2690ac41f64c46b835596497b7cc2e9a29e056"
+  },
+  {
+    "path": "sysroots/x86_64/usr/lib/libz.a",
+    "bytes": 136636,
+    "sha256": "193d771d6252326db49ebe26a430d98cbdf2c737fa797394a417a2c426b4a99a"
+  }
+]

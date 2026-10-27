@@ -1,0 +1,152 @@
+[
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry/libaluminos-native-entry.a",
+    "bytes": 7232,
+    "sha256": "bf42b6cb23ceb626b846d52ce83fc32d29e1e1b51f28df8479941ec18d0ce946"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-url.a",
+    "bytes": 1088120,
+    "sha256": "15d973e60479390092fdb32273e2892d8e2fb8762cabf29af79ba40d9c3efd39"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a",
+    "bytes": 499328,
+    "sha256": "9a728dbf8b546d32012bcf232ca51919367d559ae690dccfccae157581c3fc4d"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-unicode.a",
+    "bytes": 626654,
+    "sha256": "bbc09b60b092523d379f9272f787c55fe4ed87ba40c1c3748eb26973172feeba"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-ak.a",
+    "bytes": 1153820,
+    "sha256": "548b4a5c18031cc70f6e6582ac7cbe2147080c2fb9d71d8b249884067a3e18b7"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicuuc.a",
+    "bytes": 3083176,
+    "sha256": "47a922dcb7aef42b60b77c4197a8ffd1086c59a57aa6395de4cb2cce2f448af9"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libicudata.a",
+    "bytes": 33108132,
+    "sha256": "5b8f37bedcd5f8cd1efda3fae803af00282dabf0053315df3f9005ca09a780de"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libsimdutf.a",
+    "bytes": 969770,
+    "sha256": "7e4afe46ebe57de59712755f2c2370dc16b78e83456b2c44bb88dd6783e6c819"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++.a",
+    "bytes": 1850376,
+    "sha256": "fc6890d7d81df742f4d62ad90b526a3881da4a4d7e9df8ccb161052e2b2765d9"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc++abi.a",
+    "bytes": 695030,
+    "sha256": "cd9759f4498f760a630453f0a3f305973d1656677cc6ae8b6c34c25adb232159"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/libc.a",
+    "bytes": 23591420,
+    "sha256": "946e228acea098dcbe319a9d8af9ef6b9bc3c5565404797b6341c1ec4eb2b12a"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/sysroots/x86_64/usr/lib/aluminos/libclang_rt.builtins-x86_64.a",
+    "bytes": 219852,
+    "sha256": "58b9d4fda80d8c65053b06ad10bf1d8faf4baab66ebd92bab20b43cd6eaf0e6f"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/native-entry/entry.cpp",
+    "bytes": 982,
+    "sha256": "fa7ca02fdd4e4de8218a0163ce5c694171cace9f50d93bc0650f3c7a1afe60aa"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/native-entry/entry.h",
+    "bytes": 453,
+    "sha256": "73fe0f71bda9b8c00e489bad0c739ba82a70d8255032f029e4fdbea8a9c3b6bc"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/native-entry/image.ld",
+    "bytes": 1032,
+    "sha256": "028b3303819623059a21c6fbc789ea05548f77a68d0ce6883dff492976dc9aa5"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/recipe/personality/libc/native-entry/build.py",
+    "bytes": 6945,
+    "sha256": "26c25c9bdde0c7590e133168fa2dabac561ef887b234e4e901dfc28e5c87fee8"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/clang++",
+    "bytes": 136400,
+    "sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/ld.lld",
+    "bytes": 5449712,
+    "sha256": "450e6d6733bcabacc2c8b9687d2c1b1f9ad55371ac4a3729d2283f7de0624aa6"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/llvm-ar",
+    "bytes": 134736,
+    "sha256": "facf5c7b3ec9d3d7da68c75901e1bf70a22ce7293263623394caff366d284b59"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry/entry.o",
+    "bytes": 6920,
+    "sha256": "378328008b97b2004e5d1df28124d8ec289b8634114b3b3659155bed952ef22f"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry/entry-closure.o",
+    "bytes": 50452368,
+    "sha256": "f785e7fc7fbc89fd6645097459b1c99d93fb00f6c55edf317aa3283f9deb203a"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/AK/String.cpp",
+    "bytes": 18360,
+    "sha256": "bbd166f8614e221012b5fe7c07d967a508d28ed6c8f226084006c8cbeedb994c"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibURL/Parser.cpp",
+    "bytes": 74962,
+    "sha256": "807d3e4e0fb83454508e48a33ab302ef15044ee8e9fbc33a5904c0e34be4a78c"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibGC/NanBoxedValue.h",
+    "bytes": 4894,
+    "sha256": "2267f01560282de37b0e25c94c291629ce648703c58152f6edde6f6021721c24"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibGC/Heap.cpp",
+    "bytes": 24772,
+    "sha256": "6b07815f2ed65046a2904d3cb73d3f82eb65e17f306728ce31e399b38a93fa35"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibJS/Script.h",
+    "bytes": 2087,
+    "sha256": "485f6bc6737e7a2337b9277c230fa99f9175302561bb250b1701472ec6543418"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibJS/Runtime/VM.h",
+    "bytes": 14266,
+    "sha256": "03dc278e55c0fe0ccf63e1a10149b451ae0c5dda7aadafcd59b2097c2ae3ed93"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/sysdeps/aluminos/glue.cpp",
+    "bytes": 5165,
+    "sha256": "b2fc7a64ca538614d1c7e900b00ba11972675f186309631040079bf64aaa0e06"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/sysdeps/aluminos/sysdeps.cpp",
+    "bytes": 14234,
+    "sha256": "84b7d99f7ffa4f5bfb62804dc95b275b05d575f6ab2bbd43bf7c59d6cc243a93"
+  },
+  {
+    "path": "/home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/elf/generic/startup.cpp",
+    "bytes": 2620,
+    "sha256": "287109e5127032ce4e66102d8cc5dfedaeff0705b36ce7732ccc3dd9eb4e54db"
+  }
+]

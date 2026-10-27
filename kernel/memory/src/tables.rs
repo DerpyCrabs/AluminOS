@@ -1,4 +1,4 @@
-//! Bounded four-level, 512-slot, 4 KiB tables and additive plans. No activation API.
+//! Bounded four-level, 512-slot, 4 KiB tables and verified plans. No activation API.
 //!
 //! These public safe traits describe numeric storage and semantics, not physical
 //! ownership. Arbitrary implementations may lie, share interior mutable backing,
@@ -114,7 +114,8 @@ pub struct InactiveTables<S, E, const P: usize, const N: usize> {
     allocated: usize,
 }
 /// A semantic inspection result, NOT a hardware activation capability.
-/// No store, encoder, or activation API is exposed. Extensions are additive only.
+/// No store, encoder, or activation API is exposed. Exact change plans are
+/// numeric protocols; only an external trusted owner may publish them live.
 pub struct VerifiedTables<S, E, const P: usize, const N: usize> {
     tables: InactiveTables<S, E, P, N>,
     report: InspectionReport,
@@ -165,7 +166,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
                 return Err(TableError::Mismatch);
             }
         }
-        inspect::<S, E, P, N>(
+        inspect_retained::<S, E, P, N>(
             &self.tables.store,
             &self.tables.encoder,
             self.roots(),
@@ -417,6 +418,25 @@ pub fn inspect<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
     allocated: usize,
     manifest: &Manifest<N>,
 ) -> Result<InspectionReport, TableError> {
+    inspect_tree::<S, E, P, N>(store, encoder, roots, allocated, manifest, false)
+}
+fn inspect_retained<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
+    store: &S,
+    encoder: &E,
+    roots: &[TableId],
+    allocated: usize,
+    manifest: &Manifest<N>,
+) -> Result<InspectionReport, TableError> {
+    inspect_tree::<S, E, P, N>(store, encoder, roots, allocated, manifest, true)
+}
+fn inspect_tree<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
+    store: &S,
+    encoder: &E,
+    roots: &[TableId],
+    allocated: usize,
+    manifest: &Manifest<N>,
+    retain_empty: bool,
+) -> Result<InspectionReport, TableError> {
     let root_count = root_count(encoder)?;
     if roots.len() != root_count {
         return Err(TableError::Geometry);
@@ -436,10 +456,11 @@ pub fn inspect<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
     let mut walker = Walker {
         store,
         encoder,
-        manifest,
+        lookup: ManifestLookup::new(manifest),
         addresses,
         allocated,
         seen: [false; P],
+        retain_empty,
         report: InspectionReport {
             table_pages: 0,
             leaf_pages: 0,
@@ -457,13 +478,37 @@ pub fn inspect<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
     }
     Ok(walker.report)
 }
+// Each immutable inspection has its own cache. Manifest insertion forbids VA
+// overlap, so a containing cached entry is exactly the unique lookup result.
+// This avoids rescanning the manifest for every page in a large RAM interval;
+// every leaf still receives all descriptor, address and permission checks.
+struct ManifestLookup<'a, const N: usize> {
+    manifest: &'a Manifest<N>,
+    previous: Option<&'a crate::Mapping>,
+    #[cfg(test)]
+    scans: usize,
+}
+impl<'a, const N: usize> ManifestLookup<'a, N> {
+    fn new(manifest: &'a Manifest<N>) -> Self {
+        Self { manifest, previous: None, #[cfg(test)] scans: 0 }
+    }
+    fn get(&mut self, address: VirtAddr) -> Option<&'a crate::Mapping> {
+        if let Some(mapping) = self.previous {
+            if mapping.virtual_range().contains(address) { return Some(mapping); }
+        }
+        #[cfg(test)] { self.scans += 1; }
+        self.previous = self.manifest.iter().find(|m| m.virtual_range().contains(address));
+        self.previous
+    }
+}
 struct Walker<'a, S, E: TableEncoder, const P: usize, const N: usize> {
     store: &'a S,
     encoder: &'a E,
-    manifest: &'a Manifest<N>,
+    lookup: ManifestLookup<'a, N>,
     addresses: [Option<PhysAddr>; P],
     allocated: usize,
     seen: [bool; P],
+    retain_empty: bool,
     report: InspectionReport,
 }
 impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> Walker<'_, S, E, P, N> {
@@ -517,11 +562,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> Walker<'_, 
                     if loc.root != root || actual_offset != offset {
                         return Err(TableError::Geometry);
                     }
-                    let m = self
-                        .manifest
-                        .iter()
-                        .find(|m| m.virtual_range().contains(va))
-                        .ok_or(TableError::Mismatch)?;
+                    let m = self.lookup.get(va).ok_or(TableError::Mismatch)?;
                     let page = (va.get() - m.virtual_range().start().get()) / PAGE_SIZE;
                     if m.physical_range().page(page) != Some(address)
                         || m.kind() != kind
@@ -536,7 +577,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> Walker<'_, 
                 }
             }
         }
-        if level != 0 && self.report.leaf_pages == leaves_before {
+        if !self.retain_empty && level != 0 && self.report.leaf_pages == leaves_before {
             return Err(TableError::Mismatch);
         }
         Ok(())
@@ -544,7 +585,8 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> Walker<'_, 
 }
 
 /// A numeric descriptor write, not permission to access physical memory.
-/// Publication writes name previously invalid entries in existing tables.
+/// Additive writes name invalid entries; exact change writes name inspected
+/// leaves. Neither form confers permission to publish into live page tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtensionWrite {
     pub table: TableId,
@@ -562,7 +604,8 @@ const EMPTY_WRITE: ExtensionWrite = ExtensionWrite {
 };
 
 /// Consumes the old wrapper and holds a completely inspected prospective tree.
-/// W bounds descriptor writes (excluding initialization of new pages to invalid).
+/// Used by both additive and exact change preparation. W bounds descriptor
+/// writes (excluding initialization of new pages to invalid).
 /// Dropping this plan before publish performs no writes. No mutable store escapes.
 pub struct PreparedExtension<S, E, const P: usize, const N: usize, const W: usize> {
     old: VerifiedTables<S, E, P, N>,
@@ -624,15 +667,28 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
         requested: crate::Mapping,
     ) -> Result<ExtensionPlan<P, N, W>, TableError> {
         let t = &self.tables;
-        inspect::<S, E, P, N>(&t.store, &t.encoder, self.roots(), t.allocated, &t.manifest)?;
+        inspect_retained::<S, E, P, N>(
+            &t.store,
+            &t.encoder,
+            self.roots(),
+            t.allocated,
+            &t.manifest,
+        )?;
         let mut manifest = Manifest::new();
         for m in t.manifest.iter() {
-            manifest.insert(*m).map_err(TableError::Manifest)?;
+            copy_intention(&mut manifest, *m)?;
         }
         manifest.insert(requested).map_err(TableError::Manifest)?;
         intentions::<E, P, N>(&t.encoder, &manifest, t.root_count)?;
-        let (addresses, needed) =
-            preflight::<S, E, P, N>(&t.store, &t.encoder, &manifest, t.root_count)?;
+        let mut addresses = [None; P];
+        let capacity = P.min(t.store.capacity());
+        for id in 0..capacity {
+            let pa = physical(&t.store, &t.encoder, TableId(id))?;
+            if addresses[..id].contains(&Some(pa)) {
+                return Err(TableError::Allocation);
+            }
+            addresses[id] = Some(pa);
+        }
         let mut overlay = ExtensionOverlay {
             store: &t.store,
             addresses: &addresses,
@@ -640,6 +696,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
             invalid: t.encoder.invalid(),
             writes: [EMPTY_WRITE; W],
             count: 0,
+            touched: [false; P],
         };
         let mut allocated = t.allocated;
         for page in 0..requested.virtual_range().page_count() {
@@ -674,7 +731,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
                 } else {
                     let (child, next) = match decoded {
                         Decoded::Invalid => {
-                            if allocated >= needed {
+                            if allocated >= capacity {
                                 return Err(TableError::Capacity);
                             }
                             let child = TableId(allocated);
@@ -699,10 +756,8 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
                 }
             }
         }
-        if allocated != needed {
-            return Err(TableError::Allocation);
-        }
-        inspect::<_, E, P, N>(&overlay, &t.encoder, self.roots(), needed, &manifest)?;
+        let needed = allocated;
+        inspect_retained::<_, E, P, N>(&overlay, &t.encoder, self.roots(), needed, &manifest)?;
         let count = overlay.count;
         let mut writes = overlay.writes;
         writes[..count].sort_unstable_by_key(|w| w.table.0 >= t.allocated);
@@ -736,14 +791,14 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize, const W: us
         &self.writes[self.publication_count..self.count]
     }
     /// Initialize unreachable pages, then let a caller publish only the listed
-    /// invalid entries. The callback must perform the writes; there is no generic
+    /// entries (invalid for additive plans; exact leaves for change plans). The callback must perform the writes; there is no generic
     /// live-store mutation API. Commit intentions only after callback success AND
     /// independent whole-tree readback. A no-op callback cannot certify success.
     ///
     /// This is a SAFE NUMERIC protocol, NOT a hardware publication capability.
     /// A trusted architecture caller must establish stable/exclusive ownership of
     /// the entire arena (including unused slots), serialize all access, preserve
-    /// existing mappings and permanent RAM coverage, check invalid destinations,
+    /// all unaffected mappings and permanent RAM coverage, check destinations,
     /// and provide architecture-specific atomic writes, barriers, cache/TLB
     /// maintenance and hardware-updated-bit handling. New pages must remain
     /// unreachable until fully initialized and visible. The callback must finish
@@ -752,7 +807,8 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize, const W: us
     /// and prevent existing slice access before lending access through a new
     /// alias. For MMIO it must reject overlaps with ALL RAM, including RAM not
     /// present in this manifest. Numeric alias checks confer neither authority.
-    /// Active mappings and FrameOwner immutable coverage must remain unchanged.
+    /// FrameOwner immutable coverage must remain unchanged. Native change callers
+    /// must authenticate an exact dynamic owned view, never arbitrary mappings.
     ///
     /// Errors after staging/publication are NOT rollback: writes may remain and
     /// the wrapper is consumed. A live caller must retain permanent ownership and
@@ -764,7 +820,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize, const W: us
         let t = &mut self.old.tables;
         // Repeat semantic preflight before the first write, catching changed
         // backing/identities. Safe lying or racing implementations remain numeric.
-        inspect::<S, E, P, N>(
+        inspect_retained::<S, E, P, N>(
             &t.store,
             &t.encoder,
             &t.roots[..t.root_count],
@@ -781,6 +837,10 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize, const W: us
                 return Err(TableError::Mismatch);
             }
         }
+        let mut touched = [false; P];
+        for write in &self.writes[..self.count] {
+            *touched.get_mut(write.table.0).ok_or(TableError::Allocation)? = true;
+        }
         let overlay = ExtensionOverlay {
             store: &t.store,
             addresses: &self.addresses,
@@ -788,8 +848,9 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize, const W: us
             invalid: t.encoder.invalid(),
             writes: self.writes,
             count: self.count,
+            touched,
         };
-        inspect::<_, E, P, N>(
+        inspect_retained::<_, E, P, N>(
             &overlay,
             &t.encoder,
             &t.roots[..t.root_count],
@@ -805,7 +866,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize, const W: us
             t.store.write(w.table, w.slot, w.value)?;
         }
         publish(&self.writes[..self.publication_count])?;
-        let report = inspect::<S, E, P, N>(
+        let report = inspect_retained::<S, E, P, N>(
             &t.store,
             &t.encoder,
             &t.roots[..t.root_count],
@@ -827,6 +888,8 @@ struct ExtensionOverlay<'a, S, const P: usize, const W: usize> {
     invalid: u64,
     writes: [ExtensionWrite; W],
     count: usize,
+    // Exact table membership of this private write plan, not a validity cache.
+    touched: [bool; P],
 }
 impl<S: TableStore, const P: usize, const W: usize> TableStore for ExtensionOverlay<'_, S, P, W> {
     fn capacity(&self) -> usize {
@@ -844,11 +907,13 @@ impl<S: TableStore, const P: usize, const W: usize> TableStore for ExtensionOver
         if slot >= SLOTS {
             return Err(TableError::Storage);
         }
-        if let Some(w) = self.writes[..self.count]
-            .iter()
-            .find(|w| w.table == table && w.slot == slot)
-        {
-            return Ok(w.value);
+        if self.touched[table.0] {
+            if let Some(w) = self.writes[..self.count]
+                .iter()
+                .find(|w| w.table == table && w.slot == slot)
+            {
+                return Ok(w.value);
+            }
         }
         if table.0 < self.old_count {
             self.store.read(table, slot)
@@ -874,7 +939,194 @@ impl<S: TableStore, const P: usize, const W: usize> TableStore for ExtensionOver
             expected,
             value,
         };
+        self.touched[table.0] = true;
         self.count += 1;
         Ok(())
+    }
+}
+
+// Preserve the alias policy of already verified intentions when rebuilding the
+// bounded list. Executable intentions still use the strict insertion path.
+fn copy_intention<const N: usize>(
+    manifest: &mut Manifest<N>,
+    m: crate::Mapping,
+) -> Result<(), TableError> {
+    if m.permissions().executable() {
+        manifest.insert(m)
+    } else {
+        manifest.insert_owned_alias(m)
+    }
+    .map_err(TableError::Manifest)
+}
+impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
+    /// Numeric vacancy evidence only; does not reserve virtual memory.
+    pub fn vacant(&self, range: crate::VirtRange) -> Result<bool, TableError> {
+        let t = &self.tables;
+        inspect_retained::<S, E, P, N>(
+            &t.store,
+            &t.encoder,
+            self.roots(),
+            t.allocated,
+            &t.manifest,
+        )?;
+        location(&t.encoder, range.start(), t.root_count)?;
+        location(
+            &t.encoder,
+            range
+                .page(range.page_count() - 1)
+                .ok_or(TableError::Geometry)?,
+            t.root_count,
+        )?;
+        Ok(!t.manifest.iter().any(|m| m.virtual_range().overlaps(range)))
+    }
+    /// Exact whole-intention replacement/removal; never splits a mapping or
+    /// changes its physical identity. `None` removes all leaves. NX permissions
+    /// only. This remains a numeric plan, never native mutation authority.
+    /// Empty ancestors stay reachable and permanently allocated for reuse.
+    pub fn try_prepare_change<const W: usize>(
+        self,
+        original: crate::Mapping,
+        permissions: Option<Permissions>,
+    ) -> Result<PreparedExtension<S, E, P, N, W>, (TableError, Self)> {
+        match self.plan_change::<W>(original, permissions) {
+            Ok(plan) => Ok(PreparedExtension {
+                old: self,
+                manifest: plan.manifest,
+                addresses: plan.addresses,
+                writes: plan.writes,
+                count: plan.count,
+                publication_count: plan.publication_count,
+                needed: plan.needed,
+            }),
+            Err(error) => Err((error, self)),
+        }
+    }
+    fn plan_change<const W: usize>(
+        &self,
+        original: crate::Mapping,
+        permissions: Option<Permissions>,
+    ) -> Result<ExtensionPlan<P, N, W>, TableError> {
+        let t = &self.tables;
+        inspect_retained::<S, E, P, N>(
+            &t.store,
+            &t.encoder,
+            self.roots(),
+            t.allocated,
+            &t.manifest,
+        )?;
+        if original.permissions().executable()
+            || permissions.is_some_and(|p| p.executable())
+            || original.kind() != MemoryKind::Normal
+            || !t.manifest.iter().any(|m| *m == original)
+        {
+            return Err(TableError::Mismatch);
+        }
+        let mut manifest = Manifest::new();
+        for m in t.manifest.iter().filter(|m| **m != original) {
+            copy_intention(&mut manifest, *m)?;
+        }
+        if let Some(p) = permissions {
+            manifest
+                .insert_owned_alias(
+                    crate::Mapping::new(
+                        original.virtual_range(),
+                        original.physical_range(),
+                        p,
+                        original.kind(),
+                    )
+                    .map_err(TableError::Manifest)?,
+                )
+                .map_err(TableError::Manifest)?;
+        }
+        let mut addresses = [None; P];
+        for id in 0..t.allocated {
+            addresses[id] = Some(physical(&t.store, &t.encoder, TableId(id))?);
+        }
+        let mut overlay = ExtensionOverlay {
+            store: &t.store,
+            addresses: &addresses,
+            old_count: t.allocated,
+            invalid: t.encoder.invalid(),
+            writes: [EMPTY_WRITE; W],
+            count: 0,
+            touched: [false; P],
+        };
+        for page in 0..original.virtual_range().page_count() {
+            let loc = location(
+                &t.encoder,
+                original
+                    .virtual_range()
+                    .page(page)
+                    .ok_or(TableError::Geometry)?,
+                t.root_count,
+            )?;
+            let mut table = t.roots[loc.root];
+            let mut context = t.encoder.root_context(loc.root);
+            for level in 0..LEVELS {
+                let slot = loc.indices[level];
+                let raw = overlay.read(table, slot)?;
+                match t.encoder.decode(level, raw, context)? {
+                    Decoded::Table {
+                        address,
+                        context: next,
+                    } if level < 3 => {
+                        table = resolve(&addresses, t.allocated, address)?;
+                        context = next;
+                    }
+                    Decoded::Leaf { .. } if level == 3 => {
+                        let value = match permissions {
+                            Some(p) => t.encoder.encode_leaf(
+                                original
+                                    .physical_range()
+                                    .page(page)
+                                    .ok_or(TableError::Geometry)?,
+                                p,
+                                original.kind(),
+                            )?,
+                            None => t.encoder.invalid(),
+                        };
+                        overlay.write(table, slot, value)?;
+                    }
+                    _ => return Err(TableError::Descriptor),
+                }
+            }
+        }
+        inspect_retained::<_, E, P, N>(&overlay, &t.encoder, self.roots(), t.allocated, &manifest)?;
+        Ok(ExtensionPlan {
+            manifest,
+            addresses,
+            writes: overlay.writes,
+            count: overlay.count,
+            publication_count: overlay.count,
+            needed: t.allocated,
+        })
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use crate::{Mapping, PhysRange, VirtRange};
+    #[test]
+    fn lookup_cache_preserves_holes_boundaries_and_unordered_ranges() {
+        let mapping = |va, pa, bytes| Mapping::new(
+            VirtRange::new(VirtAddr::new(va), bytes).unwrap(),
+            PhysRange::new(PhysAddr::new(pa), bytes).unwrap(),
+            Permissions::ReadWrite, MemoryKind::Normal).unwrap();
+        let mut manifest = Manifest::<3>::new();
+        manifest.insert(mapping(0x100000, 0x200000, 0x4000)).unwrap();
+        manifest.insert(mapping(0x1000, 0x10000, 0x80000)).unwrap();
+        manifest.insert(mapping(0x104000, 0x300000, 0x1000)).unwrap();
+        let mut lookup = ManifestLookup::new(&manifest);
+        for va in (0x1000..0x81000).step_by(4096) {
+            assert_eq!(lookup.get(VirtAddr::new(va)), manifest.iter().find(|m|m.virtual_range().contains(VirtAddr::new(va))));
+        }
+        assert_eq!(lookup.scans, 1, "one manifest scan for the complete contiguous range");
+        for va in [0x81000,0xfffff,0x100000,0x103fff,0x104000,0x104fff,0x105000,0x1000] {
+            assert_eq!(lookup.get(VirtAddr::new(va)), manifest.iter().find(|m|m.virtual_range().contains(VirtAddr::new(va))));
+        }
+        // A new inspection owns a new cache; no mapping survives mutation/commit.
+        let empty = Manifest::<0>::new();
+        assert_eq!(ManifestLookup::new(&empty).get(VirtAddr::new(0x1000)), None);
     }
 }

@@ -1,0 +1,31 @@
+diagnostic-registers-0 RIP=ffffffff80016150
+<aluminos_memory::tables::Walker<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 512, 512>>::walk
+aluminos_kernel.629fc8d2dc6d6ced-cgu.0:0
+
+diagnostic-registers-1 RIP=ffffffff80015f50
+<aluminos_memory::tables::Walker<aluminos_memory::tables::ExtensionOverlay<aluminos_kernel::boot_store::Store, 512, 64>, aluminos_kernel::arch::paging::Format, 512, 512>>::walk
+aluminos_kernel.629fc8d2dc6d6ced-cgu.0:0
+
+diagnostic-registers-2 RIP=ffffffff80016420
+<aluminos_memory::tables::Walker<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 512, 512>>::walk
+aluminos_kernel.629fc8d2dc6d6ced-cgu.0:0
+
+diagnostic-registers-3 RIP=ffffffff8001640e
+<aluminos_memory::tables::Walker<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 512, 512>>::walk
+aluminos_kernel.629fc8d2dc6d6ced-cgu.0:0
+
+diagnostic-registers-4 RIP=ffffffff8000913e
+aluminos_memory::tables::intentions::<aluminos_kernel::arch::paging::Format, 512, 512>
+aluminos_kernel.629fc8d2dc6d6ced-cgu.0:0
+
+diagnostic-registers-5 RIP=ffffffff80016418
+<aluminos_memory::tables::Walker<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 512, 512>>::walk
+aluminos_kernel.629fc8d2dc6d6ced-cgu.0:0
+
+diagnostic-registers-6 RIP=ffffffff80016418
+<aluminos_memory::tables::Walker<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 512, 512>>::walk
+aluminos_kernel.629fc8d2dc6d6ced-cgu.0:0
+
+diagnostic-registers-7 RIP=ffffffff80016418
+<aluminos_memory::tables::Walker<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 512, 512>>::walk
+aluminos_kernel.629fc8d2dc6d6ced-cgu.0:0

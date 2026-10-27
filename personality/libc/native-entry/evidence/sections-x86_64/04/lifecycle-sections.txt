@@ -1,0 +1,16 @@
+ffffffff821cf7f0 ffffffff821cf7f0        0     1 .preinit_array
+ffffffff821cf7f0 ffffffff821cf7f0       40     8 .init_array
+ffffffff821cf7f0 ffffffff821cf7f0        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_elf_generic_startup.cpp.o):(.init_array.50)
+ffffffff821cf7f8 ffffffff821cf7f8        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_ansi_generic_file-io.cpp.o):(.init_array.51)
+ffffffff821cf800 ffffffff821cf800        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a(Decoder.cpp.o):(.init_array)
+ffffffff821cf808 ffffffff821cf808        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a(Encoder.cpp.o):(.init_array)
+ffffffff821cf810 ffffffff821cf810        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/liblagom-ak.a(Format.cpp.o):(.init_array)
+ffffffff821cf818 ffffffff821cf818        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_internal_generic_global-config.cpp.o):(.init_array)
+ffffffff821cf820 ffffffff821cf820        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_internal_generic_locale.cpp.o):(.init_array)
+ffffffff821cf828 ffffffff821cf828        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_ansi_generic_time.cpp.o):(.init_array)
+ffffffff821cf830 ffffffff821cf830        8     8 .fini_array
+ffffffff821cf830 ffffffff821cf830        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_lsb_generic_dso_exit.cpp.o):(.fini_array)
+ffffffff821d2060 ffffffff821d2060      23c     8 .tbss
+ffffffff821d2060 ffffffff821d2060      230     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_internal_generic_allocator.cpp.o):(.tbss)
+ffffffff821d2290 ffffffff821d2290        8     8         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_internal_generic_locale.cpp.o):(.tbss)
+ffffffff821d2298 ffffffff821d2298        4     4         /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a(options_ansi_generic_errno.cpp.o):(.tbss)

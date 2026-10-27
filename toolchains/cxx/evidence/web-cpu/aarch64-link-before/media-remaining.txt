@@ -1,0 +1,11 @@
+AK::ErrorOr<IPC::File, AK::Error> IPC::decode<IPC::File>(IPC::Decoder&)
+AK::ErrorOr<void, AK::Error> IPC::encode<IPC::File>(IPC::Encoder&, IPC::File const&)
+IPC::File::File(IPC::File&&)
+IPC::File::clone_fd(int)
+IPC::File::~File()
+IPC::MessageBuffer::append_data(unsigned char const*, unsigned long)
+SkImages::TextureFromImage(GrDirectContext*, SkImage const*, skgpu::Mipmapped, skgpu::Budgeted)
+SkImages::TextureFromYUVAPixmaps(GrRecordingContext*, SkYUVAPixmaps const&, skgpu::Mipmapped, bool, sk_sp<SkColorSpace>)
+SkSurfaces::RenderTarget(GrRecordingContext*, skgpu::Budgeted, SkImageInfo const&, int, GrSurfaceOrigin, SkSurfaceProps const*, bool, bool)
+__dlapi_entrystack
+ff_aom_uninit_film_grain_params

@@ -1,0 +1,47 @@
+{
+  "ui/text/src/lib.rs": {
+    "current": "c28294c54ef55571da6826e2020a31b137446fe8c28dd18a7a09496e66666f3d",
+    "guest": "c28294c54ef55571da6826e2020a31b137446fe8c28dd18a7a09496e66666f3d",
+    "match": true
+  },
+  "ui/text/tests/editor.rs": {
+    "current": "6536f7d99a8f57b4dbfceaf83454a0e9afb701399d2e4d2bd28baca01b8b809b",
+    "guest": "6536f7d99a8f57b4dbfceaf83454a0e9afb701399d2e4d2bd28baca01b8b809b",
+    "match": true
+  },
+  "kernel/src/text_guest.rs": {
+    "current": "c0346c03bdda025974de0dcbb5c45354ec4469534ac538ac6bca27db3e4b28bf",
+    "guest": "c0346c03bdda025974de0dcbb5c45354ec4469534ac538ac6bca27db3e4b28bf",
+    "match": true
+  },
+  "tests/text-guest/src/lib.rs": {
+    "current": "61bd31e20159bc3a85271dd79961cffb1d6c0db11728158c5b14a9932d92d308",
+    "guest": "61bd31e20159bc3a85271dd79961cffb1d6c0db11728158c5b14a9932d92d308",
+    "match": true
+  },
+  "xtask/src/text.rs": {
+    "current": "3ae05dca62c2ec98415cbb242caae04ffcdb7c19bea69e1f8bfd9d2f37914daf",
+    "guest": "3ae05dca62c2ec98415cbb242caae04ffcdb7c19bea69e1f8bfd9d2f37914daf",
+    "match": true
+  },
+  "xtask/src/qmp.rs": {
+    "current": "89a543e5ba8794841bff71f6eba35a728840dbf72ae9b82c0d3b66b8afad13ea",
+    "guest": "89a543e5ba8794841bff71f6eba35a728840dbf72ae9b82c0d3b66b8afad13ea",
+    "match": true
+  },
+  "xtask/src/main.rs": {
+    "current": "74f0583709cac9d8cb275424fbba3af7a23846c8d8785b8b7d69caa77450e276",
+    "guest": "74f0583709cac9d8cb275424fbba3af7a23846c8d8785b8b7d69caa77450e276",
+    "match": true
+  },
+  "xtask/tests/text.rs": {
+    "current": "d9a11662706f8bf016e19b3b8e13e65e17817c1b69bcfada3dd2e54916be403e",
+    "guest": "d9a11662706f8bf016e19b3b8e13e65e17817c1b69bcfada3dd2e54916be403e",
+    "match": true
+  },
+  "scripts/test-text.py": {
+    "current": "2b03f109b55f3002a544556ce0b2c93e1c22eef4449ae2cdf0fbb6ed87446a16",
+    "guest": "2b03f109b55f3002a544556ce0b2c93e1c22eef4449ae2cdf0fbb6ed87446a16",
+    "match": true
+  }
+}

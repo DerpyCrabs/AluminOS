@@ -1,0 +1,51 @@
+--- a/kernel/src/acpi_host.rs
++++ b/kernel/src/acpi_host.rs
+@@ -610,6 +610,48 @@
+             frame: &aluminos_scene::Frame,
+         ) -> core::result::Result<(), crate::arch::memory::Error> {
+             self.with(|s| s.active.present_display(frame))
++        }
++        /// Native whole-allocation virtual view; all POSIX policy stays outside Host.
++        #[cfg(feature = "test-cxx")]
++        pub fn map_owned(&self, pages: crate::frame_owner::Pages<'static>,
++            layout: crate::arch::memory::owned::Layout,
++        ) -> Result<crate::arch::memory::owned::OwnedMapping> {
++            self.with(|s| {
++                if !foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth) {
++                    return Err(HostError::Denied);
++                }
++                s.runtime.map_owned(s.active, pages, layout).map_err(|_| {
++                    s.poisoned = true;
++                    HostError::Denied
++                })
++            })
++        }
++        #[cfg(feature = "test-cxx")]
++        pub fn protect_owned(&self, owner: &mut crate::arch::memory::owned::OwnedMapping,
++            access: crate::arch::memory::owned::Access,
++        ) -> Result<()> {
++            self.with(|s| {
++                if !foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth) {
++                    return Err(HostError::Denied);
++                }
++                s.runtime.protect_owned(s.active, owner, access).map_err(|_| {
++                    s.poisoned = true;
++                    HostError::Denied
++                })
++            })
++        }
++        #[cfg(feature = "test-cxx")]
++        pub fn unmap_owned(&self, owner: crate::arch::memory::owned::OwnedMapping,
++        ) -> Result<crate::frame_owner::Pages<'static>> {
++            self.with(|s| {
++                if !foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth) {
++                    return Err(HostError::Denied);
++                }
++                s.runtime.unmap_owned(s.active, owner).map_err(|_| {
++                    s.poisoned = true;
++                    HostError::Denied
++                })
++            })
+         }
+         /// Snapshot under Host admission; no allocation and no borrowed state escapes.
+         pub fn allocation_failure(&self) -> Option<AllocationFailure> {

@@ -1,0 +1,9 @@
+458db9a9024bfba892107b688a460c15e89188fa383caf87ba7d48578c376770  0001-system-tcg-tsc-deadline.patch
+23cde762bf1d02d834fae7f1ad84ece71936324bffa095f218606f1d4c6504b1  0002-tsc-deadline-tests.patch
+5f60d041e065fda464cd06f74261d6afef1f3ae7630f267ef7d075b8d4438031  0003-opt-in-invariant-tsc.patch
+17d9124ffad38f5bbb6b198a8de5ecc55ebcd164d35a1d9dae06b8de0605a252  meson-1.2.3-py3-none-any.whl
+d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622  ninja-1.13.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
+847346c1b82c1a54b2c38f6edbd85549edeb17430b7d4d3da12620e2962bc4f3  qemu-8.2.2.tar.xz
+b943e43170f01f21f264b52a6f9c240c24f0eb4ffdb7e939f7f126813bfeee34  glib-dev.deb
+7a7701e6c1224666b7fbd4cacface20ad80dd9c3345ccdcf7ee56fb0babe9ffe  pcre-dev.deb
+019acc35083e9e3fde9fe69710bdebbec8927dc2c4870b812ec5194550da7634  pixman-dev.deb

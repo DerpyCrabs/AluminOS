@@ -1,0 +1,14 @@
+[package]
+name = "aluminos-text-guest-tests"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[features]
+test-text = []
+[dependencies]
+aluminos-input = { path = "../../drivers/input" }
+aluminos-interaction = { path = "../../services/interaction" }
+aluminos-text = { path = "../../ui/text" }
+aluminos-font = { path = "../../ui/font" }
+aluminos-scene = { path = "../../ui/scene" }
+aluminos-desktop = { path = "../../ui/desktop" }

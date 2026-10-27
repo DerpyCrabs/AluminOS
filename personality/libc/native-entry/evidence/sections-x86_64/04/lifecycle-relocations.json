@@ -1,0 +1,92 @@
+[
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a",
+    "member": "Decoder.cpp.o",
+    "relocations": [
+      {
+        "section": ".init_array",
+        "relocation": "0000000000000000 R_X86_64_64              .text+0x4900"
+      }
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/lib/liblagom-textcodec.a",
+    "member": "Encoder.cpp.o",
+    "relocations": [
+      {
+        "section": ".init_array",
+        "relocation": "0000000000000000 R_X86_64_64              .text+0x2910"
+      }
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a",
+    "member": "options_ansi_generic_file-io.cpp.o",
+    "relocations": [
+      {
+        "section": ".init_array.51",
+        "relocation": "0000000000000000 R_X86_64_64              .text._ZN12_GLOBAL__N_110init_stdioEv"
+      }
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a",
+    "member": "options_ansi_generic_time.cpp.o",
+    "relocations": [
+      {
+        "section": ".init_array",
+        "relocation": "0000000000000000 R_X86_64_64              .text._GLOBAL__sub_I_time.cpp"
+      }
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a",
+    "member": "options_elf_generic_startup.cpp.o",
+    "relocations": [
+      {
+        "section": ".init_array.50",
+        "relocation": "0000000000000000 R_X86_64_64              mlibc::init_libc()"
+      }
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a",
+    "member": "options_internal_generic_global-config.cpp.o",
+    "relocations": [
+      {
+        "section": ".init_array",
+        "relocation": "0000000000000000 R_X86_64_64              .text+0x140"
+      }
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a",
+    "member": "options_internal_generic_locale.cpp.o",
+    "relocations": [
+      {
+        "section": ".init_array",
+        "relocation": "0000000000000000 R_X86_64_64              .text+0x55e0"
+      }
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/libc.a",
+    "member": "options_lsb_generic_dso_exit.cpp.o",
+    "relocations": [
+      {
+        "section": ".fini_array",
+        "relocation": "0000000000000000 R_X86_64_64              __mlibc_do_destructors()"
+      }
+    ]
+  },
+  {
+    "archive": "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-entry-sections-04/liblagom-ak.a",
+    "member": "Format.cpp.o",
+    "relocations": [
+      {
+        "section": ".init_array",
+        "relocation": "0000000000000000 R_X86_64_64              .text._GLOBAL__sub_I_Format.cpp"
+      }
+    ]
+  }
+]

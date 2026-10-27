@@ -1,0 +1,111 @@
+//! Minimal RustCrypto provider. AEAD/hash/HMAC adapted from rustls v0.23.35
+//! provider-example (MIT license included). This is not an audited provider.
+mod aead;
+mod hash;
+mod hmac;
+mod verify;
+use alloc::{boxed::Box, sync::Arc, vec};
+use rustls::{
+    crypto::{self, SupportedKxGroup},
+    pki_types::PrivateKeyDer,
+};
+use zeroize::Zeroize;
+
+/// Failure to obtain cryptographically secure random bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntropyError;
+/// Caller-owned, synchronized cryptographic entropy source. Every successful call
+/// must fill every byte with fresh cryptographically secure randomness. Fail closed
+/// when the source is unavailable; never substitute a fixed seed or timestamp.
+pub trait Entropy: core::fmt::Debug + Send + Sync {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError>;
+}
+/// Long-lived provider context. Create once in platform-owned static storage (or
+/// a boot-lifetime allocation). No process default provider or global RNG is set.
+#[derive(Debug)]
+pub struct Runtime {
+    entropy: &'static dyn Entropy,
+}
+impl Runtime {
+    pub const fn new(entropy: &'static dyn Entropy) -> Self {
+        Self { entropy }
+    }
+    pub(crate) fn provider(&'static self) -> crypto::CryptoProvider {
+        crypto::CryptoProvider {
+            cipher_suites: vec![SUITE],
+            kx_groups: vec![self],
+            signature_verification_algorithms: verify::ALGORITHMS,
+            secure_random: self,
+            key_provider: self,
+        }
+    }
+}
+impl crypto::SecureRandom for Runtime {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), crypto::GetRandomFailed> {
+        self.entropy
+            .fill(bytes)
+            .map_err(|_| crypto::GetRandomFailed)
+    }
+}
+impl crypto::KeyProvider for Runtime {
+    fn load_private_key(
+        &self,
+        _: PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+        Err(rustls::Error::General(
+            "client authentication unsupported".into(),
+        ))
+    }
+}
+impl SupportedKxGroup for Runtime {
+    fn start(&self) -> Result<Box<dyn crypto::ActiveKeyExchange>, rustls::Error> {
+        let mut seed = [0u8; 32];
+        if self.entropy.fill(&mut seed).is_err() {
+            seed.zeroize();
+            return Err(rustls::Error::FailedToGetRandomBytes);
+        }
+        let secret = x25519_dalek::StaticSecret::from(seed);
+        seed.zeroize();
+        let public = x25519_dalek::PublicKey::from(&secret);
+        Ok(Box::new(Exchange { secret, public }))
+    }
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::X25519
+    }
+}
+struct Exchange {
+    secret: x25519_dalek::StaticSecret,
+    public: x25519_dalek::PublicKey,
+}
+impl crypto::ActiveKeyExchange for Exchange {
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<crypto::SharedSecret, rustls::Error> {
+        let peer: [u8; 32] = peer
+            .try_into()
+            .map_err(|_| rustls::PeerMisbehaved::InvalidKeyShare)?;
+        let shared = self
+            .secret
+            .diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+        // RFC 7748: reject non-contributory/low-order peer keys.
+        if !shared.was_contributory() {
+            return Err(rustls::PeerMisbehaved::InvalidKeyShare.into());
+        }
+        Ok(crypto::SharedSecret::from(shared.as_bytes().as_slice()))
+    }
+    fn pub_key(&self) -> &[u8] {
+        self.public.as_bytes()
+    }
+    fn group(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::X25519
+    }
+}
+static SUITE: rustls::SupportedCipherSuite =
+    rustls::SupportedCipherSuite::Tls13(&rustls::Tls13CipherSuite {
+        common: crypto::CipherSuiteCommon {
+            suite: rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            hash_provider: &hash::Sha256,
+            confidentiality_limit: u64::MAX,
+        },
+        hkdf_provider: &crypto::tls13::HkdfUsingHmac(&hmac::Sha256Hmac),
+        aead_alg: &aead::Chacha20Poly1305,
+        quic: None,
+    });

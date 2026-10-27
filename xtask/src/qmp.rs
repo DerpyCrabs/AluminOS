@@ -1,8 +1,11 @@
 //! Synchronous nonblocking QMP pump. QEMU starts stopped so no guest event can
 //! precede capability negotiation; the same loop owns events and the deadline.
 use crate::{
+    browser::{self, Action as BrowserAction},
     display::{self, DisplayEvidence},
-    Completion, Lifecycle,
+    input::{self, InputEvidence},
+    text::{self, TextEvidence},
+    Arch, Completion, Lifecycle,
 };
 use serde_json::{json, Value};
 use std::{
@@ -23,6 +26,7 @@ struct Protocol {
     evidence: DisplayEvidence,
     pending: Option<String>,
     shot_done: bool,
+    input_ack: Option<String>,
 }
 impl Protocol {
     fn message(&mut self, value: Value) -> io::Result<Option<Value>> {
@@ -59,6 +63,8 @@ impl Protocol {
             let id = self.pending.take().unwrap();
             if id == "display-quit" {
                 self.evidence.quit_acknowledged = true;
+            } else if id.starts_with("input-") || id.starts_with("text-") || id.starts_with("browser-") {
+                self.input_ack = Some(id);
             } else {
                 self.shot_done = true;
             }
@@ -146,8 +152,8 @@ pub fn run_qmp(
     timeout: Duration,
     log_path: &Path,
 ) -> io::Result<(Completion, Lifecycle)> {
-    run_inner(cmd, timeout, log_path, None)
-        .map(|(completion, lifecycle, _)| (completion, lifecycle))
+    run_inner(cmd, timeout, log_path, None, None, None, false)
+        .map(|(completion, lifecycle, _, _, _)| (completion, lifecycle))
 }
 
 pub fn run_display_qmp(
@@ -157,7 +163,134 @@ pub fn run_display_qmp(
     serial: &Path,
     screenshot: &Path,
 ) -> io::Result<(Completion, Lifecycle, DisplayEvidence)> {
-    run_inner(cmd, timeout, log_path, Some((serial, screenshot)))
+    run_inner(
+        cmd,
+        timeout,
+        log_path,
+        Some((serial, screenshot)),
+        None,
+        None,
+        false,
+    )
+    .map(|(completion, lifecycle, display, _, _)| (completion, lifecycle, display))
+}
+
+/// x86-only native input acceptance, sharing the display/lifecycle QMP pump.
+/// Baseline and final must be distinct artifact paths.
+pub fn run_input_qmp(
+    arch: Arch,
+    cmd: &mut Command,
+    timeout: Duration,
+    log_path: &Path,
+    serial: &Path,
+    baseline: &Path,
+    screenshot: &Path,
+) -> io::Result<(Completion, Lifecycle, DisplayEvidence, InputEvidence)> {
+    if arch != Arch::X86_64 || baseline == screenshot {
+        return Err(io::Error::other(
+            "input requires x86 and distinct baseline/final paths",
+        ));
+    }
+    run_inner(
+        cmd,
+        timeout,
+        log_path,
+        Some((serial, screenshot)),
+        Some(baseline),
+        None,
+        false,
+    )
+    .map(|(completion, lifecycle, display, input, _)| (completion, lifecycle, display, input))
+}
+
+/// Text acceptance uses the same reader, lifecycle and deadline as input/display.
+pub fn run_text_qmp(
+    arch: Arch,
+    cmd: &mut Command,
+    timeout: Duration,
+    log_path: &Path,
+    serial: &Path,
+    baseline: &Path,
+    preedit: &Path,
+    screenshot: &Path,
+) -> io::Result<(Completion, Lifecycle, DisplayEvidence, TextEvidence)> {
+    if arch != Arch::X86_64
+        || baseline == preedit
+        || baseline == screenshot
+        || preedit == screenshot
+    {
+        return Err(io::Error::other(
+            "text requires x86 and distinct baseline/preedit/final paths",
+        ));
+    }
+    run_inner(
+        cmd,
+        timeout,
+        log_path,
+        Some((serial, screenshot)),
+        Some(baseline),
+        Some(preedit),
+        false,
+    )
+    .map(|(completion, lifecycle, display, _, text)| (completion, lifecycle, display, text))
+}
+
+/// Actual native browser scenario, using the same sole QMP reader and teardown.
+pub fn run_browser_qmp(arch:Arch, cmd:&mut Command, timeout:Duration,
+    log_path:&Path, serial:&Path, baseline:&Path, preedit:&Path, screenshot:&Path)
+    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
+    if arch!=Arch::X86_64 || baseline==preedit || baseline==screenshot || preedit==screenshot {
+        return Err(io::Error::other("browser requires x86 and distinct capture paths"));
+    }
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),Some(baseline),Some(preedit),true)
+        .map(|(c,l,d,_,t)|(c,l,d,t))
+}
+fn check_browser(path:&Path, phase:&str, log_path:&Path, timeout:Duration)->io::Result<bool> {
+    let log=fs::File::create(log_path.with_file_name(format!("browser-{phase}-check.txt")))?;
+    let source=format!("ns={{'__name__':'ppm_parser'}}\nexec({},ns)\nparse=ns['parse']\npixel=ns['pixel']\n{}",
+        serde_json::to_string(include_str!("../../scripts/test-display.py"))?,
+        include_str!("../../scripts/test-browser.py"));
+    let completion=crate::run_bounded(Command::new("python3").args(["-c",&source])
+        .arg(path).arg(phase).stdout(log.try_clone()?).stderr(log),timeout)?;
+    Ok(!completion.timed_out && completion.status.success())
+}
+
+fn check_text(path: &Path, phase: &str, log_path: &Path, timeout: Duration) -> io::Result<bool> {
+    let log = fs::File::create(log_path.with_file_name(format!("text-{phase}-check.txt")))?;
+    let source = format!(
+        "ns={{'__name__':'ppm_parser'}}\nexec({}, ns)\nparse=ns['parse']\n{}",
+        serde_json::to_string(include_str!("../../scripts/test-display.py"))?,
+        include_str!("../../scripts/test-text.py"),
+    );
+    let completion = crate::run_bounded(
+        Command::new("python3")
+            .args(["-c", &source])
+            .arg(path)
+            .arg(phase)
+            .stdout(log.try_clone()?)
+            .stderr(log),
+        timeout,
+    )?;
+    Ok(!completion.timed_out && completion.status.success())
+}
+
+fn check_input(path: &Path, phase: &str, log_path: &Path, timeout: Duration) -> io::Result<bool> {
+    let log = fs::File::create(log_path.with_file_name(format!("input-{phase}-check.txt")))?;
+    let source = format!(
+        "ns={{'__name__':'ppm_parser'}}\nexec({}, ns)\nparse=ns['parse']\n{}",
+        serde_json::to_string(include_str!("../../scripts/test-display.py"))?,
+        include_str!("../../scripts/test-input.py"),
+    );
+    let completion = crate::run_bounded(
+        Command::new("python3")
+            .args(["-c", &source])
+            .arg(path)
+            .arg(phase)
+            .stdout(log.try_clone()?)
+            .stderr(log),
+        timeout,
+    )?;
+    Ok(!completion.timed_out && completion.status.success())
 }
 
 fn run_inner(
@@ -165,7 +298,16 @@ fn run_inner(
     timeout: Duration,
     log_path: &Path,
     display_paths: Option<(&Path, &Path)>,
-) -> io::Result<(Completion, Lifecycle, DisplayEvidence)> {
+    baseline: Option<&Path>,
+    preedit: Option<&Path>,
+    browser_mode: bool,
+) -> io::Result<(
+    Completion,
+    Lifecycle,
+    DisplayEvidence,
+    InputEvidence,
+    TextEvidence,
+)> {
     // Keep Unix socket paths below sockaddr_un's limit, regardless of checkout path.
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -194,6 +336,10 @@ fn run_inner(
         display: display_paths.is_some(),
         ..Protocol::default()
     };
+    let mut input_evidence = InputEvidence::default();
+    let mut text_evidence = TextEvidence::default();
+    let mut browser_sequence=browser::Sequence::default();
+    let mut input_sent = 0u8;
     let mut shots = 0u64;
     let mut next_shot = Instant::now();
     let result = (|| {
@@ -228,6 +374,8 @@ fn run_inner(
                     },
                     std::mem::take(&mut protocol.lifecycle),
                     protocol.evidence,
+                    input_evidence,
+                    text_evidence,
                 ));
             }
             if started.elapsed() >= timeout {
@@ -240,6 +388,8 @@ fn run_inner(
                     },
                     std::mem::take(&mut protocol.lifecycle),
                     protocol.evidence,
+                    input_evidence,
+                    text_evidence,
                 ));
             }
             if let (Some((serial_path, screenshot)), Some(connection)) =
@@ -249,53 +399,309 @@ fn run_inner(
                     && protocol.pending.is_none()
                     && !protocol.evidence.quit_requested
                 {
-                    if protocol.shot_done {
-                        protocol.shot_done = false;
-                        let check_log =
-                            fs::File::create(log_path.with_file_name("display-check.txt"))?;
-                        let mut check = Command::new("python3");
-                        check
-                            .args(["-c", include_str!("../../scripts/test-display.py")])
-                            .arg(screenshot)
-                            .stdout(check_log.try_clone()?)
-                            .stderr(check_log);
-                        let completion = crate::run_bounded(
-                            &mut check,
-                            timeout.saturating_sub(started.elapsed()),
-                        )?;
-                        protocol.evidence.screenshot_checked =
-                            !completion.timed_out && completion.status.success();
-                        next_shot = Instant::now() + Duration::from_millis(50);
-                    }
-                    let serial = fs::read_to_string(serial_path)?;
-                    if display::ready(&serial)
-                        && !protocol.lifecycle.rejected_event
-                        && protocol.lifecycle.shutdowns.is_empty()
-                        && started.elapsed() < timeout
-                    {
-                        if protocol.evidence.screenshot_checked {
-                            protocol.evidence.quit_requested = true;
-                            protocol.pending = Some("display-quit".into());
-                            Protocol::send(
-                                connection,
-                                &mut log,
-                                &json!({"execute":"quit", "id":"display-quit"}),
-                            )?;
-                        } else if Instant::now() >= next_shot {
-                            // Never accept a file left behind by an earlier command/run.
-                            match fs::remove_file(screenshot) {
+                    if browser_mode {
+                        let baseline=baseline.expect("browser baseline");
+                        let preedit=preedit.expect("browser preedit");
+                        let serial=fs::read_to_string(serial_path)?;
+                        let ready=browser::ready(&serial).map_err(io::Error::other)?;
+                        if let Some(id)=protocol.input_ack.take() {
+                            let checked=match id.as_str() {
+                                "browser-baseline"=>check_browser(baseline,"baseline",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                "browser-pinyin"=>check_browser(&log_path.with_file_name("browser-pinyin.ppm"),"pinyin",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                "browser-preedit"=>check_browser(preedit,"preedit",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                "browser-source-focus"=>check_browser(&log_path.with_file_name("browser-source-focus.ppm"),"source-focus",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                "browser-focus"=>check_browser(&log_path.with_file_name("browser-focus.ppm"),"focus",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                "browser-resized"=>check_browser(&log_path.with_file_name("browser-resized.ppm"),"resized",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                "browser-edited"=>check_browser(&log_path.with_file_name("browser-edited.ppm"),"edited",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                "browser-chrome"=>check_browser(&log_path.with_file_name("browser-chrome.ppm"),"chrome",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                "browser-final"=>check_browser(screenshot,"final",log_path,timeout.saturating_sub(started.elapsed()))?,
+                                _=>false,
+                            };
+                            browser_sequence.acknowledge(&id,checked).map_err(io::Error::other)?;
+                            text_evidence=browser_sequence.evidence;
+                            protocol.evidence.screenshot_checked=text_evidence.input.final_checked;
+                            // Ordered ACKs remain mandatory; semantic capture barriers govern
+                            // delivery progress. Do not idle 250 ms after every physical edge.
+                            next_shot=Instant::now()+Duration::from_millis(if id.starts_with("browser-action-"){50}else{250});
+                        }
+                        if ready && !protocol.lifecycle.rejected_event && protocol.lifecycle.shutdowns.is_empty()
+                            && browser::advance(&serial,browser_sequence.evidence.input.commands_acknowledged)
+                            && (!browser_sequence.evidence.input.final_checked || browser::navigated(&serial))
+                            && started.elapsed()<timeout && Instant::now()>=next_shot {
+                            let action=browser_sequence.next().map_err(io::Error::other)?;
+                            let command=match action {
+                                BrowserAction::Input(index)=>browser::command(index).expect("bounded browser action"),
+                                BrowserAction::Capture(phase)=>{
+                                    let focus=log_path.with_file_name("browser-focus.ppm");
+                                    let source_focus=log_path.with_file_name("browser-source-focus.ppm");
+                                    let resized=log_path.with_file_name("browser-resized.ppm");
+                                    let pinyin=log_path.with_file_name("browser-pinyin.ppm");
+                                    let edited=log_path.with_file_name("browser-edited.ppm");
+                                    let chrome=log_path.with_file_name("browser-chrome.ppm");
+                                    let path=match phase {"edited"=>edited.as_path(),"chrome"=>chrome.as_path(),"baseline"=>baseline,"preedit"=>preedit,"focus"=>focus.as_path(),"source-focus"=>source_focus.as_path(),"resized"=>resized.as_path(),"pinyin"=>pinyin.as_path(),_=>screenshot};
+                                    match fs::remove_file(path) {Ok(())=>(),Err(e) if e.kind()==io::ErrorKind::NotFound=>(),Err(e)=>return Err(e)}
+                                    json!({"execute":"screendump","arguments":{"filename":path},"id":action.id()})
+                                },
+                                BrowserAction::Quit=>{
+                                    protocol.evidence.quit_requested=true;
+                                    json!({"execute":"quit","id":action.id()})
+                                },
+                            };
+                            protocol.pending=Some(action.id());
+                            Protocol::send(connection,&mut log,&command)?;
+                        }
+                    } else if let Some(preedit) = preedit {
+                        let baseline = baseline.expect("text baseline");
+                        let pinyin = log_path.with_file_name("text-pinyin.ppm");
+                        let serial = fs::read_to_string(serial_path)?;
+                        let stage = text::progress(&serial).map_err(io::Error::other)?;
+                        // Serial may arrive before the ACK for its triggering action,
+                        // but never before the host has sent that action.
+                        if (stage >= 2 && input_sent < 11)
+                            || (stage >= 3 && (input_sent < 30 || !text_evidence.preedit_checked))
+                            || (stage >= 4
+                                && (input_sent < text::COMMAND_COUNT
+                                    || !text_evidence.pinyin_checked))
+                        {
+                            return Err(io::Error::other("text marker preceded host sequence"));
+                        }
+                        if let Some(id) = protocol.input_ack.take() {
+                            if id.starts_with("text-action-") {
+                                text_evidence.input.commands_acknowledged += 1;
+                            } else {
+                                let (path, phase) = match id.as_str() {
+                                    "text-baseline" => (baseline, "baseline"),
+                                    "text-preedit" => (preedit, "preedit"),
+                                    "text-pinyin" => (pinyin.as_path(), "pinyin"),
+                                    "text-final" => (screenshot, "final"),
+                                    _ => {
+                                        return Err(io::Error::other(
+                                            "unexpected text acknowledgement",
+                                        ))
+                                    }
+                                };
+                                if !check_text(
+                                    path,
+                                    phase,
+                                    log_path,
+                                    timeout.saturating_sub(started.elapsed()),
+                                )? {
+                                    return Err(io::Error::other(format!(
+                                        "text {phase} scanout rejected"
+                                    )));
+                                }
+                                match phase {
+                                    "baseline" => text_evidence.input.baseline_checked = true,
+                                    "preedit" => text_evidence.preedit_checked = true,
+                                    "pinyin" => text_evidence.pinyin_checked = true,
+                                    _ => {
+                                        text_evidence.input.final_checked = true;
+                                        protocol.evidence.screenshot_checked = true;
+                                    }
+                                }
+                            }
+                            next_shot = Instant::now() + Duration::from_millis(50);
+                        }
+                        if protocol.lifecycle.rejected_event
+                            || !protocol.lifecycle.shutdowns.is_empty()
+                            || started.elapsed() >= timeout
+                            || Instant::now() < next_shot
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        let shot = if !text_evidence.input.baseline_checked && text::ready(&serial)
+                        {
+                            Some((baseline, "text-baseline"))
+                        } else if text_evidence.input.baseline_checked
+                            && input_sent == text::PREEDIT_COMMAND_COUNT
+                            && !text_evidence.preedit_checked
+                        {
+                            if stage == 2
+                                && serial.ends_with('\n')
+                                && text_evidence.input.commands_acknowledged
+                                    == text::PREEDIT_COMMAND_COUNT
+                            {
+                                Some((preedit, "text-preedit"))
+                            } else {
+                                None
+                            }
+                        } else if text_evidence.preedit_checked
+                            && input_sent == text::PINYIN_COMMAND_COUNT && !text_evidence.pinyin_checked
+                        {
+                            if stage == 3 && serial.ends_with('\n')
+                                && text_evidence.input.commands_acknowledged == text::PINYIN_COMMAND_COUNT
+                            { Some((pinyin.as_path(), "text-pinyin")) } else { None }
+                        } else if text_evidence.input.baseline_checked
+                            && input_sent < text::COMMAND_COUNT
+                        {
+                            let command = text::command(input_sent).unwrap();
+                            protocol.pending = command["id"].as_str().map(str::to_owned);
+                            Protocol::send(connection, &mut log, &command)?;
+                            input_sent += 1;
+                            None
+                        } else if stage == 6
+                            && serial.ends_with('\n')
+                            && text_evidence.input.commands_acknowledged == text::COMMAND_COUNT
+                        {
+                            if text_evidence.input.final_checked {
+                                protocol.evidence.quit_requested = true;
+                                protocol.pending = Some("display-quit".into());
+                                Protocol::send(
+                                    connection,
+                                    &mut log,
+                                    &json!({"execute":"quit", "id":"display-quit"}),
+                                )?;
+                                None
+                            } else {
+                                Some((screenshot, "text-final"))
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((path, id)) = shot {
+                            match fs::remove_file(path) {
                                 Ok(()) => (),
                                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                                 Err(e) => return Err(e),
                             }
+                            protocol.pending = Some(id.into());
+                            Protocol::send(
+                                connection,
+                                &mut log,
+                                &json!({"execute":"screendump", "arguments":{"filename":path}, "id":id}),
+                            )?;
+                        }
+                    } else if let Some(baseline) = baseline {
+                        let serial = fs::read_to_string(serial_path)?;
+                        let stage = input::progress(&serial).map_err(io::Error::other)?;
+                        if stage >= 2 && input_sent < input::COMMAND_COUNT {
+                            return Err(io::Error::other("input result preceded host sequence"));
+                        }
+                        if let Some(id) = protocol.input_ack.take() {
+                            if id.starts_with("input-action-") {
+                                input_evidence.commands_acknowledged += 1;
+                            } else if id.starts_with("input-baseline-") {
+                                input_evidence.baseline_checked = check_input(
+                                    baseline,
+                                    "baseline",
+                                    log_path,
+                                    timeout.saturating_sub(started.elapsed()),
+                                )?;
+                            } else if id.starts_with("input-final-") {
+                                input_evidence.final_checked = check_input(
+                                    screenshot,
+                                    "final",
+                                    log_path,
+                                    timeout.saturating_sub(started.elapsed()),
+                                )?;
+                                protocol.evidence.screenshot_checked = input_evidence.final_checked;
+                            }
+                            // Command acknowledgement precedes every subsequent phase.
+                            // Pacing is bounded; only final native markers + pixels prove delivery.
+                            next_shot = Instant::now() + Duration::from_millis(50);
+                        }
+                        if protocol.lifecycle.rejected_event
+                            || !protocol.lifecycle.shutdowns.is_empty()
+                            || started.elapsed() >= timeout
+                            || Instant::now() < next_shot
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        let command = if !input_evidence.baseline_checked && input::ready(&serial) {
                             shots += 1;
-                            let id = format!("display-shot-{shots}");
+                            Some((baseline, format!("input-baseline-{shots}")))
+                        } else if input_evidence.baseline_checked
+                            && input_sent < input::COMMAND_COUNT
+                        {
+                            let command = input::command(input_sent).unwrap();
+                            protocol.pending = command["id"].as_str().map(str::to_owned);
+                            Protocol::send(connection, &mut log, &command)?;
+                            input_sent += 1;
+                            None
+                        } else if stage == 4
+                            && serial.ends_with('\n')
+                            && input_evidence.commands_acknowledged == input::COMMAND_COUNT
+                        {
+                            if input_evidence.final_checked {
+                                protocol.evidence.quit_requested = true;
+                                protocol.pending = Some("display-quit".into());
+                                Protocol::send(
+                                    connection,
+                                    &mut log,
+                                    &json!({"execute":"quit", "id":"display-quit"}),
+                                )?;
+                                None
+                            } else {
+                                shots += 1;
+                                Some((screenshot, format!("input-final-{shots}")))
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((path, id)) = command {
+                            match fs::remove_file(path) {
+                                Ok(()) => (),
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                                Err(e) => return Err(e),
+                            }
                             protocol.pending = Some(id.clone());
                             Protocol::send(
                                 connection,
                                 &mut log,
-                                &json!({"execute":"screendump", "arguments":{"filename":screenshot}, "id":id}),
+                                &json!({"execute":"screendump", "arguments":{"filename":path}, "id":id}),
                             )?;
+                        }
+                    } else {
+                        if protocol.shot_done {
+                            protocol.shot_done = false;
+                            let check_log =
+                                fs::File::create(log_path.with_file_name("display-check.txt"))?;
+                            let mut check = Command::new("python3");
+                            check
+                                .args(["-c", include_str!("../../scripts/test-display.py")])
+                                .arg(screenshot)
+                                .stdout(check_log.try_clone()?)
+                                .stderr(check_log);
+                            let completion = crate::run_bounded(
+                                &mut check,
+                                timeout.saturating_sub(started.elapsed()),
+                            )?;
+                            protocol.evidence.screenshot_checked =
+                                !completion.timed_out && completion.status.success();
+                            next_shot = Instant::now() + Duration::from_millis(50);
+                        }
+                        let serial = fs::read_to_string(serial_path)?;
+                        if display::ready(&serial)
+                            && !protocol.lifecycle.rejected_event
+                            && protocol.lifecycle.shutdowns.is_empty()
+                            && started.elapsed() < timeout
+                        {
+                            if protocol.evidence.screenshot_checked {
+                                protocol.evidence.quit_requested = true;
+                                protocol.pending = Some("display-quit".into());
+                                Protocol::send(
+                                    connection,
+                                    &mut log,
+                                    &json!({"execute":"quit", "id":"display-quit"}),
+                                )?;
+                            } else if Instant::now() >= next_shot {
+                                // Never accept a file left behind by an earlier command/run.
+                                match fs::remove_file(screenshot) {
+                                    Ok(()) => (),
+                                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                                    Err(e) => return Err(e),
+                                }
+                                shots += 1;
+                                let id = format!("display-shot-{shots}");
+                                protocol.pending = Some(id.clone());
+                                Protocol::send(
+                                    connection,
+                                    &mut log,
+                                    &json!({"execute":"screendump", "arguments":{"filename":screenshot}, "id":id}),
+                                )?;
+                            }
                         }
                     }
                 }

@@ -1,0 +1,24 @@
+{
+  "official_named_modules": 127,
+  "variant_named_modules": 126,
+  "removed_names": [
+    "VirtioNetDxe"
+  ],
+  "removed_nonpadding_guids": [
+    "a92cdb4b-82f1-4e0b-a516-8a655d371524"
+  ],
+  "added_names": [],
+  "source_delta": [
+    "OvmfPkg/OvmfPkgX64.fdf"
+  ],
+  "virtio_modules": [
+    "Virtio10",
+    "VirtioBlkDxe",
+    "VirtioFsDxe",
+    "VirtioGpuDxe",
+    "VirtioPciDeviceDxe",
+    "VirtioRngDxe",
+    "VirtioScsiDxe",
+    "VirtioSerialDxe"
+  ]
+}

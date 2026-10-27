@@ -1,0 +1,14 @@
+{
+  "host": "spark-3",
+  "cwd": "/home/crab/Projects/AluminOS-runs/personality-backend-0060/source",
+  "argv": [
+    "~/.cargo/bin/cargo",
+    "+nightly-2026-10-26",
+    "test",
+    "--manifest-path",
+    "personality/libc/runtime/Cargo.toml",
+    "-j8"
+  ],
+  "exit": 0,
+  "log": "runtime-host.log"
+}

@@ -1,0 +1,293 @@
+//! Shared native virtio PCI/DMA transport. ADR0046: retain genuine owners forever.
+//! Protocol drivers reuse this single unsafe adapter; no raw DMA authority escapes.
+use aluminos_virtio::{Error, Width};
+
+fn queue_bounds(offset: usize, width: Width, length: usize) -> Result<(), Error> {
+    if width == Width::U8
+        || offset % width.bytes() != 0
+        || offset
+            .checked_add(width.bytes())
+            .is_none_or(|end| end > length)
+    {
+        return Err(Error::Bounds);
+    }
+    Ok(())
+}
+fn scalar_fits(width: Width, value: u64) -> Result<(), Error> {
+    if value
+        > match width {
+            Width::U8 => u8::MAX as u64,
+            Width::U16 => u16::MAX as u64,
+            Width::U32 => u32::MAX as u64,
+        }
+    {
+        return Err(Error::Bounds);
+    }
+    Ok(())
+}
+// U32 fields are protocol-owned before access; neither half is an atomic U32
+// synchronization variable. Validate the whole scalar before touching either half.
+pub(crate) fn queue_read(
+    offset: usize,
+    width: Width,
+    length: usize,
+    mut read: impl FnMut(usize) -> Result<u16, Error>,
+) -> Result<u64, Error> {
+    queue_bounds(offset, width, length)?;
+    let low = u64::from(read(offset)?);
+    if width == Width::U32 {
+        Ok(low | (u64::from(read(offset + 2)?) << 16))
+    } else {
+        Ok(low)
+    }
+}
+pub(crate) fn queue_write(
+    offset: usize,
+    width: Width,
+    length: usize,
+    value: u64,
+    mut write: impl FnMut(usize, u16) -> Result<(), Error>,
+) -> Result<(), Error> {
+    queue_bounds(offset, width, length)?;
+    scalar_fits(width, value)?;
+    write(offset, value as u16)?;
+    if width == Width::U32 {
+        write(offset + 2, (value >> 16) as u16)?;
+    }
+    Ok(())
+}
+
+// Reject live MSI/MSI-X before any memory decode or queue initialization.
+// Numeric capability walking is bounded; it grants no configuration authority.
+pub(crate) fn interrupts_disabled(
+    mut read: impl FnMut(usize, Width) -> Result<u64, Error>,
+) -> Result<(), Error> {
+    if read(6, Width::U16)? & 0x10 == 0 {
+        return Ok(());
+    }
+    let mut next = usize::try_from(read(0x34, Width::U8)?).map_err(|_| Error::Bounds)?;
+    let mut seen = [false; 256];
+    while next != 0 {
+        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
+            return Err(Error::Capability);
+        }
+        seen[next] = true;
+        let kind = read(next, Width::U8)?;
+        if kind == 5 && read(next + 2, Width::U16)? & 1 != 0
+            || kind == 0x11 && read(next + 2, Width::U16)? & 0x8000 != 0
+        {
+            return Err(Error::Status);
+        }
+        next = usize::try_from(read(next + 1, Width::U8)?).map_err(|_| Error::Bounds)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+pub(crate) use native::{Backend, Mask, prepare};
+#[cfg(not(test))]
+mod native {
+    extern crate alloc;
+    use self::alloc::boxed::Box;
+    use super::*;
+    use crate::{
+        acpi_host::BootstrapHost,
+        boot_launch::Verified,
+        dma::{DeviceBuffer, Direction, Domain},
+        frame_owner::Frames,
+        pci_device::{Bar, Device},
+    };
+    use aluminos_acpi::{
+        host::{Host, InterruptState, Width as ConfigWidth},
+        pci::Interpreter,
+    };
+    use aluminos_virtio::{QueueMemory, Transport, queue::Layout};
+    use core::mem::ManuallyDrop;
+
+    pub(crate) struct Mask {
+        host: &'static BootstrapHost,
+        state: Option<InterruptState>,
+    }
+    impl Mask {
+        pub(crate) fn new(host: &'static BootstrapHost) -> Self {
+            Self {
+                host,
+                state: Some(host.disable_interrupts()),
+            }
+        }
+    }
+    impl Drop for Mask {
+        fn drop(&mut self) {
+            if let Some(state) = self.state.take() {
+                self.host.restore_interrupts(state);
+            }
+        }
+    }
+    pub(crate) struct Backend {
+        host: &'static BootstrapHost,
+        device: &'static Device<'static>,
+        domain: &'static Domain<'static, 'static>,
+        frames: &'static Frames,
+        bars: [Option<ManuallyDrop<Bar<'static>>>; 6],
+    }
+    pub(crate) struct Memory(ManuallyDrop<DeviceBuffer<'static, 'static, 'static, 'static>>);
+
+    /// The sole boot thread must own the passed Device. All borrowed backing
+    /// authorities are permanently retained; IRQ masking is performed here.
+    /// Errors retain Device/Domain and every published allocation. This function
+    /// prepares transport only; each caller must complete its core negotiation.
+    pub(crate) fn prepare(
+        host: &'static BootstrapHost,
+        device: Device<'static>,
+        frames: &'static Frames,
+        interpreter: &'static Interpreter<'static>,
+        launch: &Verified,
+    ) -> Result<Backend, Error> {
+        if !device.belongs_to(host) {
+            return Err(Error::Backend);
+        }
+        let _mask = Mask::new(host);
+        let device: &'static Device<'static> = Box::leak(Box::new(device));
+        let domain = Domain::admit(
+            device,
+            launch.platform(interpreter).map_err(|_| Error::Backend)?,
+        )
+        .map_err(|_| Error::Backend)?;
+        let domain: &'static Domain<'static, 'static> = Box::leak(Box::new(domain));
+        // Missing BARs remain absent. A required BAR that failed native admission
+        // causes core capability discovery to fail; no numeric mapping is made.
+        let bars =
+            core::array::from_fn(|index| device.bar(index as u8).ok().map(ManuallyDrop::new));
+        let mut backend = Backend {
+            host,
+            device,
+            domain,
+            frames,
+            bars,
+        };
+        interrupts_disabled(|o, w| backend.config_read(o, w))?;
+        device.enable_memory().map_err(|_| Error::Backend)?;
+        Ok(backend)
+    }
+
+    // SAFETY: actual owners are leaked permanently before this private adapter
+    // is built. Bars are exclusive native handles, Domain authenticates Device,
+    // and core exclusively controls configuration/queues. All allocation is IRQ
+    // masked on the sole boot thread. No raw address confers authority here.
+    unsafe impl Transport for Backend {
+        type Memory = Memory;
+        fn config_read(&mut self, offset: usize, width: Width) -> Result<u64, Error> {
+            let width = match width {
+                Width::U8 => ConfigWidth::U8,
+                Width::U16 => ConfigWidth::U16,
+                Width::U32 => ConfigWidth::U32,
+            };
+            self.device
+                .config_read(offset, width)
+                .map(u64::from)
+                .map_err(|_| Error::Backend)
+        }
+        fn bar_len(&self, bar: u8) -> Option<u64> {
+            self.bars.get(usize::from(bar))?.as_ref().map(|b| b.len())
+        }
+        fn bar_read(&mut self, bar: u8, offset: u64, width: Width) -> Result<u64, Error> {
+            let bar = self
+                .bars
+                .get_mut(usize::from(bar))
+                .and_then(Option::as_mut)
+                .ok_or(Error::Bounds)?;
+            let offset = usize::try_from(offset).map_err(|_| Error::Bounds)?;
+            match width {
+                Width::U8 => bar.read8(offset).map(u64::from),
+                Width::U16 => bar.read16(offset).map(u64::from),
+                Width::U32 => bar.read32(offset).map(u64::from),
+            }
+            .map_err(|_| Error::Backend)
+        }
+        fn bar_write(
+            &mut self,
+            bar: u8,
+            offset: u64,
+            width: Width,
+            value: u64,
+        ) -> Result<(), Error> {
+            scalar_fits(width, value)?;
+            let bar = self
+                .bars
+                .get_mut(usize::from(bar))
+                .and_then(Option::as_mut)
+                .ok_or(Error::Bounds)?;
+            let offset = usize::try_from(offset).map_err(|_| Error::Bounds)?;
+            match width {
+                Width::U8 => bar.write8(offset, value as u8),
+                Width::U16 => bar.write16(offset, value as u16),
+                Width::U32 => bar.write32(offset, value as u32),
+            }
+            .map_err(|_| Error::Backend)
+        }
+        fn allocate(&mut self, layout: Layout) -> Result<Memory, Error> {
+            let _mask = Mask::new(self.host);
+            if Layout::new(layout.size, layout.stride)? != layout {
+                return Err(Error::Bounds);
+            }
+            let pages = layout.bytes.checked_add(4095).ok_or(Error::Bounds)? / 4096;
+            let pages = self
+                .frames
+                .allocate(pages as u64, 1)
+                .map_err(|_| Error::Backend)?;
+            // Mapping rejection occurs before any DMA address is exposed; these
+            // unpublished Pages may return to Frames. Published pages never do.
+            let mut buffer = self
+                .domain
+                .map_owned(pages, Direction::Bidirectional, u64::MAX)
+                .map_err(|_| Error::Backend)?;
+            buffer.as_bytes_mut().fill(0);
+            let buffer = Memory(ManuallyDrop::new(buffer.publish()));
+            if buffer.address() % 16 != 0
+                || buffer.len() < layout.bytes
+                || buffer.address().checked_add(layout.bytes as u64).is_none()
+            {
+                return Err(Error::Bounds);
+            }
+            Ok(buffer)
+        }
+        fn enable_dma(&mut self) -> Result<(), Error> {
+            self.domain.enable_bus_master().map_err(|_| Error::Backend)
+        }
+    }
+    // SAFETY: exclusively owned native published DeviceBuffer retains actual
+    // Pages forever. Only scalar volatile accesses escape, under core protocol
+    // ownership; U32 used fields are read only after observed used.idx + acquire.
+    // No reclaim, raw pointers, byte references or fabricated DMA addresses.
+    unsafe impl QueueMemory for Memory {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn address(&self) -> u64 {
+            self.0.address().get()
+        }
+        fn read(&mut self, offset: usize, width: Width) -> Result<u64, Error> {
+            queue_read(offset, width, self.len(), |o| {
+                // SAFETY: core owns/observes this field per split-ring protocol;
+                // whole scalar bounds/alignment were checked before either half.
+                unsafe { self.0.read_u16(o) }.map_err(|_| Error::Backend)
+            })
+        }
+        fn write(&mut self, offset: usize, width: Width, value: u64) -> Result<(), Error> {
+            queue_write(offset, width, self.len(), value, |o, v| {
+                // SAFETY: core exclusively owns this field until its publication
+                // sequence; whole scalar bounds/alignment checked before writing.
+                unsafe { self.0.write_u16(o, v) }.map_err(|_| Error::Backend)
+            })
+        }
+        fn publish(&mut self) {
+            crate::arch::dma::publish();
+        }
+        fn acquire(&mut self) {
+            crate::arch::dma::acquire();
+        }
+        fn before_doorbell(&mut self) {
+            self.0.before_doorbell();
+        }
+    }
+}

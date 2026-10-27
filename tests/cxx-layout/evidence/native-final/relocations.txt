@@ -1,0 +1,4 @@
+
+Relocation section '.rela.dyn' at offset 0x22661e8 contains 1 entries:
+    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
+ffffffff82c9eec8  0000000000000025 R_X86_64_IRELATIVE                ffffffff801a2a70

@@ -1,0 +1,11 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1793,7 +1793,7 @@
+     ]
+   }
+ 
+-  if (is_linux || is_wasm) {
++  if (is_linux || is_wasm || current_os == "aluminos") {
+     sources += [ "src/ports/SkDebug_stdio.cpp" ]
+     if (skia_use_egl) {
+       libs += [ "GLESv2" ]

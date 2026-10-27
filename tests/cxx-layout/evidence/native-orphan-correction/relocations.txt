@@ -1,0 +1,3 @@
+
+Relocation section '.rela.dyn' at offset 0x22661e8 contains 150 entries:
+    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend

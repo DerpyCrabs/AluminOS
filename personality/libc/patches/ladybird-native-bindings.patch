@@ -1,0 +1,2331 @@
+--- a/Libraries/LibCore/EventLoopImplementation.cpp
++++ b/Libraries/LibCore/EventLoopImplementation.cpp
+@@ -33,8 +33,12 @@
+ static EventLoopManager* s_event_loop_manager = nullptr;
+ EventLoopManager& EventLoopManager::the()
+ {
++#ifdef AK_OS_ALUMINOS
++    VERIFY(s_event_loop_manager); // Native component installs its typed owner-loop manager.
++#else
+     if (!s_event_loop_manager)
+         s_event_loop_manager = new EventLoopManagerPlatform;
++#endif
+     return *s_event_loop_manager;
+ }
+ 
+--- a/Libraries/LibGfx/Bitmap.cpp
++++ b/Libraries/LibGfx/Bitmap.cpp
+@@ -86,6 +86,9 @@
+ 
+ ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable(BitmapFormat format, AlphaType alpha_type, IntSize size)
+ {
++#ifdef AK_OS_ALUMINOS
++    return Bitmap::create(format, alpha_type, size);
++#else
+     if (size_would_overflow(format, size))
+         return Error::from_string_literal("Gfx::Bitmap::create_shareable size overflow");
+ 
+@@ -95,6 +98,8 @@
+     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(round_up_to_power_of_two(data_size, PAGE_SIZE)));
+     auto bitmap = TRY(Bitmap::create_with_anonymous_buffer(format, alpha_type, buffer, size));
+     return bitmap;
++
++#endif
+ }
+ 
+ Bitmap::Bitmap(BitmapFormat format, AlphaType alpha_type, IntSize size, BackingStore const& backing_store)
+@@ -241,10 +246,17 @@
+ 
+ Gfx::ShareableBitmap Bitmap::to_shareable_bitmap() const
+ {
++#ifdef AK_OS_ALUMINOS
++    auto copy = clone();
++    if (copy.is_error()) return {};
++    return Gfx::ShareableBitmap { copy.release_value(), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
++#else
+     auto bitmap_or_error = to_bitmap_backed_by_anonymous_buffer();
+     if (bitmap_or_error.is_error())
+         return {};
+     return Gfx::ShareableBitmap { bitmap_or_error.release_value_but_fixme_should_propagate_errors(), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
++
++#endif
+ }
+ 
+ ErrorOr<BackingStore> Bitmap::allocate_backing_store(BitmapFormat format, IntSize size, InitializeBackingStore initialize_backing_store)
+--- a/Libraries/LibGfx/BitmapSequence.cpp
++++ b/Libraries/LibGfx/BitmapSequence.cpp
+@@ -14,13 +14,17 @@
+ 
+ namespace Gfx {
+ 
++#ifndef AK_OS_ALUMINOS
+ static BitmapMetadata get_metadata(Bitmap const& bitmap)
+ {
+     return BitmapMetadata { .format = bitmap.format(), .alpha_type = bitmap.alpha_type(), .size = bitmap.size(), .size_in_bytes = bitmap.size_in_bytes() };
+ }
++#endif
++
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -142,3 +146,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/BitmapSequence.h
++++ b/Libraries/LibGfx/BitmapSequence.h
+@@ -27,6 +27,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -42,3 +43,5 @@
+ ErrorOr<Gfx::BitmapSequence> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/Color.cpp
++++ b/Libraries/LibGfx/Color.cpp
+@@ -629,6 +629,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Color const& color)
+ {
+@@ -642,6 +643,8 @@
+     return Gfx::Color::from_bgra(rgba);
+ }
+ 
++#endif
++
+ ErrorOr<void> AK::Formatter<Gfx::Color>::format(FormatBuilder& builder, Gfx::Color value)
+ {
+     return Formatter<StringView>::format(builder, value.to_byte_string());
+--- a/Libraries/LibGfx/Color.h
++++ b/Libraries/LibGfx/Color.h
+@@ -775,6 +775,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -784,3 +785,5 @@
+ ErrorOr<Gfx::Color> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/ColorSpace.cpp
++++ b/Libraries/LibGfx/ColorSpace.cpp
+@@ -128,6 +128,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -167,3 +168,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/ColorSpace.h
++++ b/Libraries/LibGfx/ColorSpace.h
+@@ -51,6 +51,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -60,3 +61,5 @@
+ ErrorOr<Gfx::ColorSpace> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/Cursor.cpp
++++ b/Libraries/LibGfx/Cursor.cpp
+@@ -19,6 +19,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -39,3 +40,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/Cursor.h
++++ b/Libraries/LibGfx/Cursor.h
+@@ -98,6 +98,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -107,3 +108,5 @@
+ ErrorOr<Gfx::ImageCursor> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/Point.cpp
++++ b/Libraries/LibGfx/Point.cpp
+@@ -49,6 +49,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -84,6 +85,8 @@
+ }
+ 
+ }
++#endif
++
+ 
+ template class Gfx::Point<int>;
+ template class Gfx::Point<float>;
+--- a/Libraries/LibGfx/Point.h
++++ b/Libraries/LibGfx/Point.h
+@@ -302,6 +302,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -315,6 +316,8 @@
+ ErrorOr<Gfx::FloatPoint> decode(Decoder&);
+ 
+ }
++#endif
++
+ 
+ template<typename T>
+ struct AK::Traits<Gfx::Point<T>> : public AK::DefaultTraits<Gfx::Point<T>> {
+--- a/Libraries/LibGfx/Rect.cpp
++++ b/Libraries/LibGfx/Rect.cpp
+@@ -25,6 +25,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -44,6 +45,8 @@
+ }
+ 
+ }
++#endif
++
+ 
+ template class Gfx::Rect<int>;
+ template class Gfx::Rect<float>;
+--- a/Libraries/LibGfx/Rect.h
++++ b/Libraries/LibGfx/Rect.h
+@@ -682,6 +682,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -691,3 +692,5 @@
+ ErrorOr<Gfx::IntRect> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/ShareableBitmap.cpp
++++ b/Libraries/LibGfx/ShareableBitmap.cpp
+@@ -35,6 +35,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -78,3 +79,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/ShareableBitmap.h
++++ b/Libraries/LibGfx/ShareableBitmap.h
+@@ -40,6 +40,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -49,3 +50,5 @@
+ ErrorOr<Gfx::ShareableBitmap> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibGfx/Size.cpp
++++ b/Libraries/LibGfx/Size.cpp
+@@ -25,6 +25,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -44,6 +45,8 @@
+ }
+ 
+ }
++#endif
++
+ 
+ template class Gfx::Size<int>;
+ template class Gfx::Size<float>;
+--- a/Libraries/LibGfx/Size.h
++++ b/Libraries/LibGfx/Size.h
+@@ -211,6 +211,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -220,6 +221,8 @@
+ ErrorOr<Gfx::IntSize> decode(Decoder&);
+ 
+ }
++#endif
++
+ 
+ template<typename T>
+ struct AK::Traits<Gfx::Size<T>> : public AK::DefaultTraits<Gfx::Size<T>> {
+--- a/Libraries/LibHTTP/Header.cpp
++++ b/Libraries/LibHTTP/Header.cpp
+@@ -319,6 +319,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -338,3 +339,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibHTTP/Header.h
++++ b/Libraries/LibHTTP/Header.h
+@@ -43,6 +43,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -52,3 +53,5 @@
+ ErrorOr<HTTP::Header> decode(Decoder& decoder);
+ 
+ }
++#endif
++
+--- a/Libraries/LibRequests/CMakeLists.txt
++++ b/Libraries/LibRequests/CMakeLists.txt
+@@ -1,3 +1,10 @@
++if(CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    set(SOURCES ../AluminOSBrowser/Requests/Request.cpp ../AluminOSBrowser/Requests/RequestClient.cpp)
++    ladybird_lib(LibRequests requests)
++    target_include_directories(LibRequests PUBLIC ../AluminOSBrowser/include)
++    target_link_libraries(LibRequests PRIVATE LibCore LibHTTP)
++    return()
++endif()
+ set(SOURCES
+     CacheSizes.cpp
+     NetworkError.h
+--- a/Libraries/LibRequests/CacheSizes.cpp
++++ b/Libraries/LibRequests/CacheSizes.cpp
+@@ -8,6 +8,7 @@
+ #include <LibIPC/Encoder.h>
+ #include <LibRequests/CacheSizes.h>
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -29,3 +30,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibRequests/CacheSizes.h
++++ b/Libraries/LibRequests/CacheSizes.h
+@@ -18,6 +18,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -27,3 +28,5 @@
+ ErrorOr<Requests::CacheSizes> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibRequests/Request.h
++++ b/Libraries/LibRequests/Request.h
+@@ -5,6 +5,10 @@
+  */
+ 
+ #pragma once
++#include <AK/Platform.h>
++#ifdef AK_OS_ALUMINOS
++#include <AluminOSBrowser/Requests/Request.h>
++#else
+ 
+ #include <AK/Badge.h>
+ #include <AK/ByteString.h>
+@@ -128,3 +132,5 @@
+ };
+ 
+ }
++
++#endif
+--- a/Libraries/LibRequests/RequestClient.h
++++ b/Libraries/LibRequests/RequestClient.h
+@@ -5,6 +5,10 @@
+  */
+ 
+ #pragma once
++#include <AK/Platform.h>
++#ifdef AK_OS_ALUMINOS
++#include <AluminOSBrowser/Requests/RequestClient.h>
++#else
+ 
+ #include <AK/HashMap.h>
+ #include <LibHTTP/Cache/CacheMode.h>
+@@ -74,3 +78,5 @@
+ };
+ 
+ }
++
++#endif
+--- a/Libraries/LibRequests/RequestTimingInfo.cpp
++++ b/Libraries/LibRequests/RequestTimingInfo.cpp
+@@ -8,6 +8,7 @@
+ #include <LibIPC/Encoder.h>
+ #include <LibRequests/RequestTimingInfo.h>
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -55,3 +56,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibRequests/RequestTimingInfo.h
++++ b/Libraries/LibRequests/RequestTimingInfo.h
+@@ -26,6 +26,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -35,3 +36,5 @@
+ ErrorOr<Requests::RequestTimingInfo> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/CMakeLists.txt
++++ b/Libraries/LibWeb/CMakeLists.txt
+@@ -1193,8 +1193,10 @@
+     XPath/XPathResult.cpp
+ )
+ 
+-compile_ipc(Worker/WebWorkerClient.ipc Worker/WebWorkerClientEndpoint.h)
+-compile_ipc(Worker/WebWorkerServer.ipc Worker/WebWorkerServerEndpoint.h)
++if(NOT ALUMINOS_NATIVE_BROWSER)
++    compile_ipc(Worker/WebWorkerClient.ipc Worker/WebWorkerClientEndpoint.h)
++    compile_ipc(Worker/WebWorkerServer.ipc Worker/WebWorkerServerEndpoint.h)
++endif()
+ 
+ invoke_cpp_generator(
+     "AriaRoles.cpp"
+@@ -1238,11 +1240,16 @@
+ if(NOT ENABLE_WEBGL)
+     list(FILTER SOURCES EXCLUDE REGEX "^WebGL/")
+ endif()
++if(ALUMINOS_NATIVE_BROWSER)
++    list(FILTER SOURCES EXCLUDE REGEX "^(Worker/WebWorkerClient|HTML/WorkerAgentParent)\\.cpp$")
++    list(FILTER GENERATED_SOURCES EXCLUDE REGEX "Worker/WebWorker.*Endpoint.h")
++endif()
++list(APPEND SOURCES ../AluminOSBrowser/CloneCodec/Encoder.cpp ../AluminOSBrowser/CloneCodec/Decoder.cpp)
+ ladybird_lib(LibWeb web EXPLICIT_SYMBOL_EXPORT)
+ 
+ find_package(LibXml2 REQUIRED)
+ 
+-target_link_libraries(LibWeb PRIVATE LibCore LibCompress LibCrypto LibJS LibHTTP LibGfx LibIPC LibRegex LibSyntax LibTextCodec LibUnicode LibMedia LibWasm LibXML LibIDL LibURL LibTLS LibRequests LibGC LibThreading skia ${ANGLE_TARGETS} SDL3::SDL3 LibXml2::LibXml2)
++target_link_libraries(LibWeb PRIVATE LibCore LibCompress LibCrypto LibJS LibHTTP LibGfx LibRegex LibSyntax LibTextCodec LibUnicode LibMedia LibWasm LibXML LibIDL LibURL LibTLS LibRequests LibGC LibThreading skia ${ANGLE_TARGETS} SDL3::SDL3 LibXml2::LibXml2)
+ 
+ # FIXME: https://github.com/microsoft/vcpkg/issues/42324
+ target_include_directories(LibWeb PRIVATE ${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include)
+--- a/Libraries/LibWeb/CSS/StyleSheetIdentifier.cpp
++++ b/Libraries/LibWeb/CSS/StyleSheetIdentifier.cpp
+@@ -44,6 +44,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -74,3 +75,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/CSS/StyleSheetIdentifier.h
++++ b/Libraries/LibWeb/CSS/StyleSheetIdentifier.h
+@@ -38,6 +38,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -47,3 +48,5 @@
+ WEB_API ErrorOr<Web::CSS::StyleSheetIdentifier> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/Clipboard/SystemClipboard.cpp
++++ b/Libraries/LibWeb/Clipboard/SystemClipboard.cpp
+@@ -8,6 +8,7 @@
+ #include <LibIPC/Encoder.h>
+ #include <LibWeb/Clipboard/SystemClipboard.h>
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::Clipboard::SystemClipboardRepresentation const& output)
+ {
+@@ -15,7 +16,9 @@
+     TRY(encoder.encode(output.mime_type));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::Clipboard::SystemClipboardRepresentation> IPC::decode(Decoder& decoder)
+ {
+@@ -24,14 +27,18 @@
+ 
+     return Web::Clipboard::SystemClipboardRepresentation { move(data), move(mime_type) };
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::Clipboard::SystemClipboardItem const& output)
+ {
+     TRY(encoder.encode(output.system_clipboard_representations));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::Clipboard::SystemClipboardItem> IPC::decode(Decoder& decoder)
+ {
+@@ -39,3 +46,4 @@
+ 
+     return Web::Clipboard::SystemClipboardItem { move(system_clipboard_representation) };
+ }
++#endif
+--- a/Libraries/LibWeb/Clipboard/SystemClipboard.h
++++ b/Libraries/LibWeb/Clipboard/SystemClipboard.h
+@@ -27,6 +27,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -42,3 +43,5 @@
+ WEB_API ErrorOr<Web::Clipboard::SystemClipboardItem> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/ContentSecurityPolicy/Directives/SerializedDirective.cpp
++++ b/Libraries/LibWeb/ContentSecurityPolicy/Directives/SerializedDirective.cpp
+@@ -8,6 +8,7 @@
+ #include <LibIPC/Encoder.h>
+ #include <LibWeb/ContentSecurityPolicy/Directives/SerializedDirective.h>
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -31,3 +32,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/ContentSecurityPolicy/Directives/SerializedDirective.h
++++ b/Libraries/LibWeb/ContentSecurityPolicy/Directives/SerializedDirective.h
+@@ -19,6 +19,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -28,3 +29,5 @@
+ ErrorOr<Web::ContentSecurityPolicy::Directives::SerializedDirective> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/ContentSecurityPolicy/SerializedPolicy.cpp
++++ b/Libraries/LibWeb/ContentSecurityPolicy/SerializedPolicy.cpp
+@@ -8,6 +8,7 @@
+ #include <LibIPC/Encoder.h>
+ #include <LibWeb/ContentSecurityPolicy/SerializedPolicy.h>
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -35,3 +36,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/ContentSecurityPolicy/SerializedPolicy.h
++++ b/Libraries/LibWeb/ContentSecurityPolicy/SerializedPolicy.h
+@@ -22,6 +22,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -31,3 +32,5 @@
+ ErrorOr<Web::ContentSecurityPolicy::SerializedPolicy> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/Cookie/Cookie.cpp
++++ b/Libraries/LibWeb/Cookie/Cookie.cpp
+@@ -191,6 +191,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::Cookie::Cookie const& cookie)
+ {
+@@ -209,7 +210,9 @@
+ 
+     return {};
+ }
+-
++#endif
++
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::Cookie::Cookie> IPC::decode(Decoder& decoder)
+ {
+@@ -228,3 +231,4 @@
+ 
+     return Web::Cookie::Cookie { move(name), move(value), same_site, creation_time, last_access_time, expiry_time, move(domain), move(path), secure, http_only, host_only, persistent };
+ }
++#endif
+--- a/Libraries/LibWeb/Cookie/Cookie.h
++++ b/Libraries/LibWeb/Cookie/Cookie.h
+@@ -57,6 +57,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -66,3 +67,5 @@
+ WEB_API ErrorOr<Web::Cookie::Cookie> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/Cookie/ParsedCookie.cpp
++++ b/Libraries/LibWeb/Cookie/ParsedCookie.cpp
+@@ -467,6 +467,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::Cookie::ParsedCookie const& cookie)
+ {
+@@ -482,7 +483,9 @@
+ 
+     return {};
+ }
+-
++#endif
++
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::Cookie::ParsedCookie> IPC::decode(Decoder& decoder)
+ {
+@@ -498,3 +501,4 @@
+ 
+     return Web::Cookie::ParsedCookie { move(name), move(value), same_site_attribute, move(expiry_time_from_expires_attribute), move(expiry_time_from_max_age_attribute), move(domain), move(path), secure_attribute_present, http_only_attribute_present };
+ }
++#endif
+--- a/Libraries/LibWeb/Cookie/ParsedCookie.h
++++ b/Libraries/LibWeb/Cookie/ParsedCookie.h
+@@ -35,6 +35,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -44,3 +45,5 @@
+ WEB_API ErrorOr<Web::Cookie::ParsedCookie> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/DOM/Node.cpp
++++ b/Libraries/LibWeb/DOM/Node.cpp
+@@ -3303,6 +3303,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -3319,3 +3320,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/Forward.h
++++ b/Libraries/LibWeb/Forward.h
+@@ -1353,6 +1353,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -1362,6 +1363,8 @@
+ WEB_API ErrorOr<Web::UniqueNodeID> decode(Decoder&);
+ 
+ }
++#endif
++
+ 
+ namespace Web::TrustedTypes {
+ 
+--- a/Libraries/LibWeb/HTML/EmbedderPolicy.cpp
++++ b/Libraries/LibWeb/HTML/EmbedderPolicy.cpp
+@@ -37,6 +37,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -64,3 +65,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/EmbedderPolicy.h
++++ b/Libraries/LibWeb/HTML/EmbedderPolicy.h
+@@ -45,6 +45,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -54,3 +55,5 @@
+ ErrorOr<Web::HTML::EmbedderPolicy> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/FileFilter.cpp
++++ b/Libraries/LibWeb/HTML/FileFilter.cpp
+@@ -18,44 +18,56 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::HTML::FileFilter::MimeType const& mime_type)
+ {
+     TRY(encoder.encode(mime_type.value));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::HTML::FileFilter::MimeType> IPC::decode(Decoder& decoder)
+ {
+     auto value = TRY(decoder.decode<String>());
+     return Web::HTML::FileFilter::MimeType { move(value) };
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::HTML::FileFilter::Extension const& extension)
+ {
+     TRY(encoder.encode(extension.value));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::HTML::FileFilter::Extension> IPC::decode(Decoder& decoder)
+ {
+     auto value = TRY(decoder.decode<String>());
+     return Web::HTML::FileFilter::Extension { move(value) };
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::HTML::FileFilter const& filter)
+ {
+     TRY(encoder.encode(filter.filters));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::HTML::FileFilter> IPC::decode(Decoder& decoder)
+ {
+     auto filters = TRY(decoder.decode<Vector<Web::HTML::FileFilter::FilterType>>());
+     return Web::HTML::FileFilter { move(filters) };
+ }
++#endif
+--- a/Libraries/LibWeb/HTML/FileFilter.h
++++ b/Libraries/LibWeb/HTML/FileFilter.h
+@@ -40,6 +40,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -61,3 +62,5 @@
+ WEB_API ErrorOr<Web::HTML::FileFilter> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/MessagePort.cpp
++++ b/Libraries/LibWeb/HTML/MessagePort.cpp
+@@ -8,12 +8,6 @@
+ 
+ #include <AK/ByteReader.h>
+ #include <AK/MemoryStream.h>
+-#include <LibCore/Socket.h>
+-#include <LibCore/System.h>
+-#include <LibIPC/Decoder.h>
+-#include <LibIPC/Encoder.h>
+-#include <LibIPC/File.h>
+-#include <LibIPC/Transport.h>
+ #include <LibWeb/Bindings/ExceptionOrUtils.h>
+ #include <LibWeb/Bindings/Intrinsics.h>
+ #include <LibWeb/Bindings/MessagePortPrototype.h>
+@@ -28,7 +22,8 @@
+ 
+ namespace Web::HTML {
+ 
+-constexpr u8 IPC_FILE_TAG = 0xA5;
++NativeMessagePortState::NativeMessagePortState() = default;
++NativeMessagePortState::~NativeMessagePortState() = default;
+ 
+ GC_DEFINE_ALLOCATOR(MessagePort);
+ 
+@@ -79,7 +74,7 @@
+ 
+ bool MessagePort::is_entangled() const
+ {
+-    return m_transport;
++    return m_state && m_state->peer;
+ }
+ 
+ void MessagePort::set_worker_event_target(GC::Ref<DOM::EventTarget> target)
+@@ -90,124 +85,52 @@
+ // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports:transfer-steps
+ WebIDL::ExceptionOr<void> MessagePort::transfer_steps(HTML::TransferDataEncoder& data_holder)
+ {
+-    // 1. Set value's has been shipped flag to true.
+     m_has_been_shipped = true;
+-
+-    // FIXME: 2. Set dataHolder.[[PortMessageQueue]] to value's port message queue.
+-    // FIXME: Support delivery of messages that haven't been delivered yet on the other side
+-
+-    // 3. If value is entangled with another port remotePort, then:
+-    if (is_entangled()) {
+-        // 1. Set remotePort's has been shipped flag to true.
+-
+-        // NOTE: We have to null check here because we can be entangled with a port living in another agent.
+-        //       In that case, we'll have a transport, but no remote port object.
+-        if (m_remote_port)
+-            m_remote_port->m_has_been_shipped = true;
+-
+-        auto fd = MUST(m_transport->release_underlying_transport_for_transfer());
+-        m_transport.clear();
+-
+-        // 2. Set dataHolder.[[RemotePort]] to remotePort.
+-        // TODO: Mach IPC
+-        data_holder.encode(IPC_FILE_TAG);
+-        data_holder.encode(IPC::File::adopt_fd(fd));
+-    }
+-    // 4. Otherwise, set dataHolder.[[RemotePort]] to null.
+-    else {
+-        data_holder.encode<u8>(0);
+-    }
+-
++    data_holder.encode(!!m_state);
++    if (m_state) {
++        m_state->owner = nullptr;
++        data_holder.transfer_port(m_state.release_nonnull());
++    }
++    if (m_remote_port) { m_remote_port->m_has_been_shipped = true; m_remote_port->m_remote_port = nullptr; }
++    m_remote_port = nullptr;
+     return {};
+ }
+ 
+ WebIDL::ExceptionOr<void> MessagePort::transfer_receiving_steps(HTML::TransferDataDecoder& data_holder)
+ {
+-    // 1. Set value's has been shipped flag to true.
+     m_has_been_shipped = true;
+-
+-    // 2. FIXME: Move all the tasks that are to fire message events in dataHolder.[[PortMessageQueue]] to the port message queue of value,
+-    //    if any, leaving value's port message queue in its initial disabled state, and, if value's relevant global object is a Window,
+-    //    associating the moved tasks with value's relevant global object's associated Document.
+-
+-    // 3. If dataHolder.[[RemotePort]] is not null, then entangle dataHolder.[[RemotePort]] and value.
+-    //     (This will disentangle dataHolder.[[RemotePort]] from the original port that was transferred.)
+-    if (auto fd_tag = data_holder.decode<u8>(); fd_tag == IPC_FILE_TAG) {
+-        // TODO: Mach IPC
+-        auto fd = data_holder.decode<IPC::File>();
+-        m_transport = make<IPC::Transport>(MUST(Core::LocalSocket::adopt_fd(fd.take_fd())));
+-
+-        m_transport->set_up_read_hook([strong_this = GC::make_root(this)]() {
+-            if (strong_this->m_enabled)
+-                strong_this->read_from_transport();
+-        });
+-    } else if (fd_tag != 0) {
+-        dbgln("Unexpected byte {:x} in MessagePort transfer data", fd_tag);
+-        VERIFY_NOT_REACHED();
+-    }
+-
++    if (data_holder.decode<bool>()) {
++        m_state = data_holder.receive_port();
++        m_state->owner = this;
++        if (m_state->peer && m_state->peer->owner) {
++            m_remote_port = *m_state->peer->owner;
++            m_remote_port->m_remote_port = this;
++        }
++    }
+     return {};
+ }
+ 
+ void MessagePort::disentangle()
+ {
+-    if (m_remote_port) {
+-        m_remote_port->m_remote_port = nullptr;
+-        m_remote_port = nullptr;
+-    }
+-
+-    if (m_transport) {
+-        m_transport->close_after_sending_all_pending_messages();
+-        m_transport.clear();
+-    }
+-
++    if (m_remote_port) { m_remote_port->m_remote_port = nullptr; m_remote_port = nullptr; }
++    if (m_state) {
++        if (m_state->peer) m_state->peer->peer = nullptr;
++        m_state->peer = nullptr; m_state->owner = nullptr;
++        m_state->pending.clear(); m_state = nullptr;
++    }
+     m_worker_event_target = nullptr;
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/web-messaging.html#entangle
+ void MessagePort::entangle_with(MessagePort& remote_port)
+ {
+-    if (m_remote_port.ptr() == &remote_port)
+-        return;
+-
+-    // 1. If one of the ports is already entangled, then disentangle it and the port that it was entangled with.
+-    if (is_entangled())
+-        disentangle();
+-    if (remote_port.is_entangled())
+-        remote_port.disentangle();
+-
+-    // 2. Associate the two ports to be entangled, so that they form the two parts of a new channel.
+-    //    (There is no MessageChannel object that represents this channel.)
+-    remote_port.m_remote_port = this;
+-    m_remote_port = &remote_port;
+-
+-    // FIXME: Abstract such that we can entangle different transport types
+-    auto create_paired_sockets = []() -> Array<NonnullOwnPtr<Core::LocalSocket>, 2> {
+-        int fds[2] = {};
+-        MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, fds));
+-        auto socket0 = MUST(Core::LocalSocket::adopt_fd(fds[0]));
+-        MUST(socket0->set_blocking(false));
+-        MUST(socket0->set_close_on_exec(true));
+-        auto socket1 = MUST(Core::LocalSocket::adopt_fd(fds[1]));
+-        MUST(socket1->set_blocking(false));
+-        MUST(socket1->set_close_on_exec(true));
+-
+-        return Array { move(socket0), move(socket1) };
+-    };
+-
+-    auto sockets = create_paired_sockets();
+-    m_transport = make<IPC::Transport>(move(sockets[0]));
+-    m_remote_port->m_transport = make<IPC::Transport>(move(sockets[1]));
+-
+-    m_transport->set_up_read_hook([strong_this = GC::make_root(this)]() {
+-        if (strong_this->m_enabled)
+-            strong_this->read_from_transport();
+-    });
+-
+-    m_remote_port->m_transport->set_up_read_hook([remote_port = GC::make_root(m_remote_port)]() {
+-        if (remote_port->m_enabled)
+-            remote_port->read_from_transport();
+-    });
++    if (m_remote_port.ptr() == &remote_port) return;
++    disentangle(); remote_port.disentangle();
++    m_state = adopt_ref(*new NativeMessagePortState);
++    remote_port.m_state = adopt_ref(*new NativeMessagePortState);
++    m_state->peer = remote_port.m_state; remote_port.m_state->peer = m_state;
++    m_state->owner = this; remote_port.m_state->owner = &remote_port;
++    m_remote_port = &remote_port; remote_port.m_remote_port = this;
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-postmessage-options
+@@ -265,61 +188,41 @@
+     auto serialize_with_transfer_result = TRY(structured_serialize_with_transfer(vm, message, transfer));
+ 
+     // 6. If targetPort is null, or if doomed is true, then return.
+-    // IMPLEMENTATION DEFINED: Actually check the socket here, not the target port.
+-    //     If there's no target message port in the same realm, we still want to send the message over IPC
+-    if (!m_transport || doomed) {
++    // An endpoint can be in an owned transfer record without a current JS owner.
++    // Retain its pending messages until transfer receiving steps attach a port.
++    if (!is_entangled() || doomed) {
+         return {};
+     }
+ 
+     // 7. Add a task that runs the following steps to the port message queue of targetPort:
+-    post_port_message(serialize_with_transfer_result);
++    post_port_message(move(serialize_with_transfer_result));
+ 
+     return {};
+ }
+ 
+-ErrorOr<void> MessagePort::send_message_on_transport(SerializedTransferRecord const& serialize_with_transfer_result)
+-{
+-    IPC::MessageBuffer buffer;
+-    IPC::Encoder encoder(buffer);
+-    MUST(encoder.encode(serialize_with_transfer_result));
+-
+-    TRY(buffer.transfer_message(*m_transport));
+-    return {};
+-}
+-
+-void MessagePort::post_port_message(SerializedTransferRecord const& serialize_with_transfer_result)
+-{
+-    if (!m_transport || !m_transport->is_open())
+-        return;
+-    if (auto result = send_message_on_transport(serialize_with_transfer_result); result.is_error()) {
+-        dbgln("Failed to post message: {}", result.error());
+-        disentangle();
+-    }
+-}
+-
+-void MessagePort::read_from_transport()
+-{
+-    VERIFY(m_enabled);
+-
+-    if (!is_entangled())
+-        return;
+-
+-    auto schedule_shutdown = m_transport->read_as_many_messages_as_possible_without_blocking([this](auto&& raw_message) {
+-        FixedMemoryStream stream { raw_message.bytes.span(), FixedMemoryStream::Mode::ReadOnly };
+-        IPC::Decoder decoder { stream, raw_message.fds };
+-
+-        auto serialized_transfer_record = MUST(decoder.decode<SerializedTransferRecord>());
+-
+-        queue_global_task(Task::Source::PostedMessage, relevant_global_object(*this), GC::create_function(heap(), [this, serialized_transfer_record = move(serialized_transfer_record)]() mutable {
+-            this->post_message_task_steps(serialized_transfer_record);
+-        }));
+-    });
+-
+-    if (schedule_shutdown == IPC::Transport::ShouldShutdown::Yes) {
+-        queue_global_task(Task::Source::PostedMessage, relevant_global_object(*this), GC::create_function(heap(), [this] {
+-            this->close();
+-        }));
+-    }
++
++
++void MessagePort::post_port_message(SerializedTransferRecord&& serialize_with_transfer_result)
++{
++    if (!is_entangled()) return;
++    auto& peer = *m_state->peer;
++    peer.pending.enqueue(make<SerializedTransferRecord>(move(serialize_with_transfer_result)));
++    if (peer.owner && peer.owner->m_enabled) peer.owner->drain_pending_messages();
++}
++
++void MessagePort::drain_pending_messages()
++{
++    if (!m_enabled || !m_state || m_state->pending.is_empty() || m_state->scheduled) return;
++    auto state = m_state.release_nonnull(); m_state = state;
++    state->scheduled = true;
++    queue_global_task(Task::Source::PostedMessage, relevant_global_object(*this), GC::create_function(heap(), [state, keep_alive = GC::make_root(this)]() mutable {
++        state->scheduled = false;
++        if (!state->owner || !state->owner->m_enabled || state->pending.is_empty()) return;
++        auto owner = GC::make_root(*state->owner);
++        auto record = state->pending.dequeue();
++        owner->post_message_task_steps(*record);
++        owner->drain_pending_messages();
++    }));
+ }
+ 
+ void MessagePort::post_message_task_steps(SerializedTransferRecord& serialize_with_transfer_result)
+@@ -381,7 +284,7 @@
+ {
+     if (!m_enabled) {
+         m_enabled = true;
+-        read_from_transport();
++        drain_pending_messages();
+     }
+ }
+ 
+@@ -391,7 +294,7 @@
+     if (!is_entangled())
+         return;
+ 
+-    VERIFY(m_transport);
++    VERIFY(m_state);
+ 
+     // The start() method steps are to enable this's port message queue, if it is not already enabled.
+     enable();
+--- a/Libraries/LibWeb/HTML/MessagePort.h
++++ b/Libraries/LibWeb/HTML/MessagePort.h
+@@ -9,10 +9,8 @@
+ #pragma once
+ 
+ #include <AK/RefCounted.h>
++#include <AluminOSBrowser/NativePort.h>
+ #include <AK/Weakable.h>
+-#include <LibCore/Socket.h>
+-#include <LibIPC/File.h>
+-#include <LibIPC/Transport.h>
+ #include <LibWeb/Bindings/Transferable.h>
+ #include <LibWeb/DOM/EventTarget.h>
+ #include <LibWeb/Export.h>
+@@ -80,9 +78,8 @@
+     bool is_entangled() const;
+ 
+     void post_message_task_steps(SerializedTransferRecord&);
+-    void post_port_message(SerializedTransferRecord const&);
+-    ErrorOr<void> send_message_on_transport(SerializedTransferRecord const&);
+-    void read_from_transport();
++    void post_port_message(SerializedTransferRecord&&);
++    void drain_pending_messages();
+ 
+     // The HTML spec implies(!) that this is MessagePort.[[RemotePort]]
+     GC::Ptr<MessagePort> m_remote_port;
+@@ -90,7 +87,7 @@
+     // https://html.spec.whatwg.org/multipage/web-messaging.html#has-been-shipped
+     bool m_has_been_shipped { false };
+ 
+-    OwnPtr<IPC::Transport> m_transport;
++    RefPtr<NativeMessagePortState> m_state;
+ 
+     GC::Ptr<DOM::EventTarget> m_worker_event_target;
+ 
+--- a/Libraries/LibWeb/HTML/Scripting/SerializedEnvironmentSettingsObject.cpp
++++ b/Libraries/LibWeb/HTML/Scripting/SerializedEnvironmentSettingsObject.cpp
+@@ -8,6 +8,7 @@
+ #include <LibIPC/Encoder.h>
+ #include <LibWeb/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -45,3 +46,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/Scripting/SerializedEnvironmentSettingsObject.h
++++ b/Libraries/LibWeb/HTML/Scripting/SerializedEnvironmentSettingsObject.h
+@@ -36,6 +36,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -45,3 +46,5 @@
+ WEB_API ErrorOr<Web::HTML::SerializedEnvironmentSettingsObject> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/SelectItem.cpp
++++ b/Libraries/LibWeb/HTML/SelectItem.cpp
+@@ -8,6 +8,7 @@
+ #include <LibIPC/Decoder.h>
+ #include <LibIPC/Encoder.h>
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::HTML::SelectItemOption const& item)
+ {
+@@ -18,7 +19,9 @@
+     TRY(encoder.encode(item.disabled));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::HTML::SelectItemOption> IPC::decode(Decoder& decoder)
+ {
+@@ -29,7 +32,9 @@
+     auto disabled = TRY(decoder.decode<bool>());
+     return Web::HTML::SelectItemOption { id, selected, disabled, {}, move(label), move(value) };
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::HTML::SelectItemOptionGroup const& item)
+ {
+@@ -37,7 +42,9 @@
+     TRY(encoder.encode(item.items));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::HTML::SelectItemOptionGroup> IPC::decode(Decoder& decoder)
+ {
+@@ -45,15 +52,20 @@
+     auto items = TRY(decoder.decode<Vector<Web::HTML::SelectItemOption>>());
+     return Web::HTML::SelectItemOptionGroup { move(label), move(items) };
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder&, Web::HTML::SelectItemSeparator const&)
+ {
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::HTML::SelectItemSeparator> IPC::decode(Decoder&)
+ {
+     return Web::HTML::SelectItemSeparator {};
+ }
++#endif
+--- a/Libraries/LibWeb/HTML/SelectItem.h
++++ b/Libraries/LibWeb/HTML/SelectItem.h
+@@ -33,6 +33,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -54,3 +55,5 @@
+ WEB_API ErrorOr<Web::HTML::SelectItemSeparator> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/SelectedFile.cpp
++++ b/Libraries/LibWeb/HTML/SelectedFile.cpp
+@@ -20,7 +20,11 @@
+     auto name = LexicalPath::basename(file_path);
+ 
+     auto file = TRY(Core::File::open(file_path, Core::File::OpenMode::Read));
++#ifdef AK_OS_ALUMINOS
++    return SelectedFile { move(name), TRY(file->read_until_eof()) };
++#else
+     return SelectedFile { move(name), IPC::File::adopt_file(move(file)) };
++#endif
+ }
+ 
+ SelectedFile::SelectedFile(ByteString name, ByteBuffer contents)
+@@ -29,20 +33,30 @@
+ {
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ SelectedFile::SelectedFile(ByteString name, IPC::File file)
+     : m_name(move(name))
+     , m_file_or_contents(move(file))
+ {
+ }
++#endif
++
+ 
+ ByteBuffer SelectedFile::take_contents()
+ {
++#ifdef AK_OS_ALUMINOS
++    return move(m_file_or_contents);
++
++#else
+     VERIFY(m_file_or_contents.has<ByteBuffer>());
+     return move(m_file_or_contents.get<ByteBuffer>());
++
++#endif
+ }
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::HTML::SelectedFile const& file)
+ {
+@@ -50,7 +64,9 @@
+     TRY(encoder.encode(file.file_or_contents()));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::HTML::SelectedFile> IPC::decode(Decoder& decoder)
+ {
+@@ -68,3 +84,4 @@
+ 
+     return Web::HTML::SelectedFile { move(name), move(contents) };
+ }
++#endif
+--- a/Libraries/LibWeb/HTML/SelectedFile.h
++++ b/Libraries/LibWeb/HTML/SelectedFile.h
+@@ -9,7 +9,9 @@
+ #include <AK/ByteBuffer.h>
+ #include <AK/ByteString.h>
+ #include <AK/Variant.h>
++#ifndef AK_OS_ALUMINOS
+ #include <LibIPC/File.h>
++#endif
+ #include <LibIPC/Forward.h>
+ #include <LibWeb/Export.h>
+ 
+@@ -25,7 +27,9 @@
+     static ErrorOr<SelectedFile> from_file_path(ByteString const& file_path);
+ 
+     SelectedFile(ByteString name, ByteBuffer contents);
++#ifndef AK_OS_ALUMINOS
+     SelectedFile(ByteString name, IPC::File file);
++#endif
+ 
+     ByteString const& name() const { return m_name; }
+     auto const& file_or_contents() const { return m_file_or_contents; }
+@@ -33,11 +37,16 @@
+ 
+ private:
+     ByteString m_name;
++#ifdef AK_OS_ALUMINOS
++    ByteBuffer m_file_or_contents;
++#else
+     Variant<IPC::File, ByteBuffer> m_file_or_contents;
++#endif
+ };
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -47,3 +56,5 @@
+ WEB_API ErrorOr<Web::HTML::SelectedFile> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/SerializedPolicyContainer.cpp
++++ b/Libraries/LibWeb/HTML/SerializedPolicyContainer.cpp
+@@ -8,6 +8,7 @@
+ #include <LibIPC/Encoder.h>
+ #include <LibWeb/HTML/SerializedPolicyContainer.h>
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -33,3 +34,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/SerializedPolicyContainer.h
++++ b/Libraries/LibWeb/HTML/SerializedPolicyContainer.h
+@@ -20,6 +20,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -29,3 +30,5 @@
+ ErrorOr<Web::HTML::SerializedPolicyContainer> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/SharedWorker.cpp
++++ b/Libraries/LibWeb/HTML/SharedWorker.cpp
+@@ -27,6 +27,10 @@
+ // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
+ WebIDL::ExceptionOr<GC::Ref<SharedWorker>> SharedWorker::construct_impl(JS::Realm& realm, TrustedTypes::TrustedScriptURLOrString const& script_url, Variant<String, WorkerOptions>& options_value)
+ {
++#ifdef AK_OS_ALUMINOS
++    (void)script_url; (void)options_value;
++    return WebIDL::NotSupportedError::create(realm, "Shared workers require the native agent scheduler"_utf16);
++#else
+     // 1. Let compliantScriptURL be the result of invoking the get trusted type compliant string algorithm with
+     //    TrustedScriptURL, this's relevant global object, scriptURL, "SharedWorker constructor", and "script".
+     auto const compliant_script_url = TRY(get_trusted_type_compliant_string(
+@@ -166,6 +170,8 @@
+     }));
+ 
+     return worker;
++
++#endif
+ }
+ 
+ SharedWorker::SharedWorker(JS::Realm& realm, URL::URL script_url, WorkerOptions options, MessagePort& port)
+--- a/Libraries/LibWeb/HTML/StructuredSerialize.cpp
++++ b/Libraries/LibWeb/HTML/StructuredSerialize.cpp
+@@ -9,7 +9,6 @@
+ 
+ #include <AK/StdLibExtras.h>
+ #include <AK/String.h>
+-#include <LibIPC/File.h>
+ #include <LibJS/Runtime/Array.h>
+ #include <LibJS/Runtime/ArrayBuffer.h>
+ #include <LibJS/Runtime/BigInt.h>
+@@ -1333,7 +1332,7 @@
+ {
+ }
+ 
+-TransferDataEncoder::TransferDataEncoder(IPC::MessageBuffer&& buffer)
++TransferDataEncoder::TransferDataEncoder(CloneCodec::MessageBuffer&& buffer)
+     : m_buffer(move(buffer))
+     , m_encoder(m_buffer)
+ {
+@@ -1352,19 +1351,16 @@
+ 
+ TransferDataDecoder::TransferDataDecoder(SerializationRecord const& record)
+     : m_stream(record.span())
+-    , m_decoder(m_stream, m_files)
++    , m_decoder(m_stream)
+ {
+ }
+ 
+ TransferDataDecoder::TransferDataDecoder(TransferDataEncoder&& data_holder)
+     : m_buffer(data_holder.take_buffer())
+     , m_stream(m_buffer.data().span())
+-    , m_decoder(m_stream, m_files)
+-{
+-    // FIXME: The churn between IPC::File and IPC::AutoCloseFileDescriptor is pretty awkward, we should find a way to
+-    //        consolidate the way we use these type.
+-    for (auto& auto_fd : m_buffer.take_fds())
+-        m_files.enqueue(IPC::File::adopt_fd(auto_fd->take_fd()));
++    , m_decoder(m_stream)
++{
++
+ }
+ 
+ WebIDL::ExceptionOr<ByteBuffer> TransferDataDecoder::decode_buffer(JS::Realm& realm)
+@@ -1380,62 +1376,3 @@
+ }
+ 
+ }
+-
+-namespace IPC {
+-
+-template<>
+-ErrorOr<void> encode(Encoder& encoder, Web::HTML::TransferDataEncoder const& data_holder)
+-{
+-    // FIXME: The churn between IPC::File and IPC::AutoCloseFileDescriptor is pretty awkward, we should find a way to
+-    //        consolidate the way we use these type.
+-    Vector<IPC::File> files;
+-    files.ensure_capacity(data_holder.buffer().fds().size());
+-
+-    for (auto const& auto_fd : data_holder.buffer().fds()) {
+-        auto fd = const_cast<AutoCloseFileDescriptor&>(*auto_fd).take_fd();
+-        files.unchecked_append(IPC::File::adopt_fd(fd));
+-    }
+-
+-    TRY(encoder.encode(data_holder.buffer().data()));
+-    TRY(encoder.encode(files));
+-    return {};
+-}
+-
+-template<>
+-ErrorOr<Web::HTML::TransferDataEncoder> decode(Decoder& decoder)
+-{
+-    auto data = TRY(decoder.decode<Web::HTML::SerializationRecord>());
+-    auto files = TRY(decoder.decode<Vector<IPC::File>>());
+-
+-    // FIXME: The churn between IPC::File and IPC::AutoCloseFileDescriptor is pretty awkward, we should find a way to
+-    //        consolidate the way we use these type.
+-    MessageFileType auto_files;
+-    auto_files.ensure_capacity(files.size());
+-
+-    for (auto& fd : files) {
+-        auto auto_fd = adopt_ref(*new AutoCloseFileDescriptor(fd.take_fd()));
+-        auto_files.unchecked_append(move(auto_fd));
+-    }
+-
+-    IPC::MessageBuffer buffer { move(data), move(auto_files) };
+-    return Web::HTML::TransferDataEncoder { move(buffer) };
+-}
+-
+-template<>
+-ErrorOr<void> encode(Encoder& encoder, Web::HTML::SerializedTransferRecord const& record)
+-{
+-    TRY(encoder.encode(record.serialized));
+-    TRY(encoder.encode(record.transfer_data_holders));
+-    return {};
+-}
+-
+-template<>
+-ErrorOr<Web::HTML::SerializedTransferRecord> decode(Decoder& decoder)
+-{
+-    auto serialized = TRY(decoder.decode<Web::HTML::SerializationRecord>());
+-    auto transfer_data_holders = TRY(decoder.decode<Vector<Web::HTML::TransferDataEncoder>>());
+-
+-    return Web::HTML::SerializedTransferRecord { move(serialized), move(transfer_data_holders) };
+-}
+-
+-}
+--- a/Libraries/LibWeb/HTML/StructuredSerialize.h
++++ b/Libraries/LibWeb/HTML/StructuredSerialize.h
+@@ -10,9 +10,9 @@
+ 
+ #include <AK/MemoryStream.h>
+ #include <AK/Vector.h>
+-#include <LibIPC/Decoder.h>
+-#include <LibIPC/Encoder.h>
+-#include <LibIPC/Message.h>
++#include <AluminOSBrowser/CloneCodec/Decoder.h>
++#include <AluminOSBrowser/CloneCodec/Encoder.h>
++#include <AluminOSBrowser/CloneCodec/Message.h>
+ #include <LibJS/Forward.h>
+ #include <LibWeb/Export.h>
+ #include <LibWeb/Forward.h>
+@@ -24,7 +24,7 @@
+ class WEB_API TransferDataEncoder {
+ public:
+     explicit TransferDataEncoder();
+-    explicit TransferDataEncoder(IPC::MessageBuffer&&);
++    explicit TransferDataEncoder(CloneCodec::MessageBuffer&&);
+ 
+     template<typename T>
+     void encode(T const& value)
+@@ -33,14 +33,15 @@
+     }
+ 
+     void append(SerializationRecord&&);
++    void transfer_port(NonnullRefPtr<NativeMessagePortState> port) { m_buffer.ports.append(move(port)); }
+     void extend(Vector<TransferDataEncoder>);
+ 
+-    IPC::MessageBuffer const& buffer() const { return m_buffer; }
+-    IPC::MessageBuffer take_buffer() { return move(m_buffer); }
++    CloneCodec::MessageBuffer const& buffer() const { return m_buffer; }
++    CloneCodec::MessageBuffer take_buffer() { return move(m_buffer); }
+ 
+ private:
+-    IPC::MessageBuffer m_buffer;
+-    IPC::Encoder m_encoder;
++    CloneCodec::MessageBuffer m_buffer;
++    CloneCodec::Encoder m_encoder;
+ };
+ 
+ class WEB_API TransferDataDecoder {
+@@ -56,14 +57,14 @@
+     }
+ 
+     WebIDL::ExceptionOr<ByteBuffer> decode_buffer(JS::Realm&);
++    NonnullRefPtr<NativeMessagePortState> receive_port() { return m_buffer.ports.take_first(); }
+ 
+ private:
+-    IPC::MessageBuffer m_buffer;
++    CloneCodec::MessageBuffer m_buffer;
+ 
+     FixedMemoryStream m_stream;
+-    Queue<IPC::File> m_files;
+ 
+-    IPC::Decoder m_decoder;
++    CloneCodec::Decoder m_decoder;
+ };
+ 
+ struct SerializedTransferRecord {
+@@ -88,19 +89,3 @@
+ WEB_API WebIDL::ExceptionOr<JS::Value> structured_deserialize_with_transfer_internal(TransferDataDecoder&, JS::Realm&);
+ 
+ }
+-
+-namespace IPC {
+-
+-template<>
+-WEB_API ErrorOr<void> encode(Encoder&, Web::HTML::TransferDataEncoder const&);
+-
+-template<>
+-WEB_API ErrorOr<Web::HTML::TransferDataEncoder> decode(Decoder&);
+-
+-template<>
+-ErrorOr<void> encode(Encoder&, Web::HTML::SerializedTransferRecord const&);
+-
+-template<>
+-ErrorOr<Web::HTML::SerializedTransferRecord> decode(Decoder&);
+-
+-}
+--- a/Libraries/LibWeb/HTML/StructuredSerializeTypes.h
++++ b/Libraries/LibWeb/HTML/StructuredSerializeTypes.h
+@@ -9,14 +9,14 @@
+ #include <AK/HashMap.h>
+ #include <AK/Vector.h>
+ #include <LibGC/Forward.h>
+-#include <LibIPC/Forward.h>
++#include <AluminOSBrowser/CloneCodec/Forward.h>
+ #include <LibJS/Forward.h>
+ 
+ namespace Web::HTML {
+ 
+ using DeserializationMemory = GC::RootVector<JS::Value>;
+ using SerializationMemory = HashMap<GC::Root<JS::Value>, u32>;
+-using SerializationRecord = IPC::MessageDataType;
++using SerializationRecord = CloneCodec::MessageDataType;
+ 
+ enum class SerializeType : u8 {
+     Unknown = 0,
+--- a/Libraries/LibWeb/HTML/WebViewHints.cpp
++++ b/Libraries/LibWeb/HTML/WebViewHints.cpp
+@@ -129,6 +129,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -162,3 +163,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/WebViewHints.h
++++ b/Libraries/LibWeb/HTML/WebViewHints.h
+@@ -28,6 +28,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -37,3 +38,5 @@
+ WEB_API ErrorOr<Web::HTML::WebViewHints> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/HTML/Worker.cpp
++++ b/Libraries/LibWeb/HTML/Worker.cpp
+@@ -44,6 +44,10 @@
+ // https://whatpr.org/html/9893/workers.html#dom-worker
+ WebIDL::ExceptionOr<GC::Ref<Worker>> Worker::create(JS::Realm& realm, TrustedTypes::TrustedScriptURLOrString const& script_url, WorkerOptions const& options)
+ {
++#ifdef AK_OS_ALUMINOS
++    (void)script_url; (void)options;
++    return WebIDL::NotSupportedError::create(realm, "Workers require the native agent scheduler"_utf16);
++#else
+     // Returns a new Worker object. scriptURL will be fetched and executed in the background,
+     // creating a new global environment for which worker represents the communication channel.
+     // options can be used to define the name of that global environment via the name option,
+@@ -96,9 +100,12 @@
+     run_a_worker(worker, worker_url.value(), outside_settings, *outside_port, options);
+ 
+     return worker;
++
++#endif
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
++#ifndef AK_OS_ALUMINOS
+ void run_a_worker(Variant<GC::Ref<Worker>, GC::Ref<SharedWorker>> worker, URL::URL& url, EnvironmentSettingsObject& outside_settings, GC::Ptr<MessagePort> port, WorkerOptions const& options)
+ {
+     // 1. Let is shared be true if worker is a SharedWorker object, and false otherwise.
+@@ -115,6 +122,8 @@
+     auto agent = outside_settings.realm().create<WorkerAgentParent>(url, options, port, outside_settings, agent_type);
+     worker.visit([&](auto worker) { worker->set_agent(agent); });
+ }
++#endif
++
+ 
+ // https://html.spec.whatwg.org/multipage/workers.html#dom-worker-terminate
+ WebIDL::ExceptionOr<void> Worker::terminate()
+--- a/Libraries/LibWeb/HTML/WorkerAgentParent.h
++++ b/Libraries/LibWeb/HTML/WorkerAgentParent.h
+@@ -40,7 +40,9 @@
+     GC::Ptr<MessagePort> m_outside_port;
+     GC::Ref<EnvironmentSettingsObject> m_outside_settings;
+ 
++#ifndef AK_OS_ALUMINOS
+     RefPtr<Web::HTML::WebWorkerClient> m_worker_ipc;
++#endif
+ };
+ 
+ }
+--- a/Libraries/LibWeb/Loader/UserAgent.h
++++ b/Libraries/LibWeb/Loader/UserAgent.h
+@@ -29,7 +29,9 @@
+ #    error Unknown architecture
+ #endif
+ 
+-#if defined(AK_OS_SERENITY)
++#if defined(AK_OS_ALUMINOS)
++#    define OS_STRING "AluminOS"
++#elif defined(AK_OS_SERENITY)
+ #    define OS_STRING "SerenityOS"
+ #elif defined(AK_OS_ANDROID)
+ #    define OS_STRING "Android 10"
+--- a/Libraries/LibWeb/Page/InputEvent.cpp
++++ b/Libraries/LibWeb/Page/InputEvent.cpp
+@@ -28,6 +28,8 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::KeyEvent const& event)
+ {
+@@ -38,7 +40,9 @@
+     TRY(encoder.encode(event.repeat));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::KeyEvent> IPC::decode(Decoder& decoder)
+ {
+@@ -50,7 +54,9 @@
+ 
+     return Web::KeyEvent { type, key, modifiers, code_point, repeat, nullptr };
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::MouseEvent const& event)
+ {
+@@ -64,7 +70,9 @@
+     TRY(encoder.encode(event.wheel_delta_y));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::MouseEvent> IPC::decode(Decoder& decoder)
+ {
+@@ -79,7 +87,9 @@
+ 
+     return Web::MouseEvent { type, position, screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, nullptr };
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::DragEvent const& event)
+ {
+@@ -92,7 +102,9 @@
+     TRY(encoder.encode(event.files));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::DragEvent> IPC::decode(Decoder& decoder)
+ {
+@@ -106,7 +118,9 @@
+ 
+     return Web::DragEvent { type, position, screen_position, button, buttons, modifiers, move(files), nullptr };
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ WEB_API ErrorOr<void> IPC::encode(Encoder& encoder, Web::PinchEvent const& event)
+ {
+@@ -114,7 +128,9 @@
+     TRY(encoder.encode(event.scale_delta));
+     return {};
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ WEB_API ErrorOr<Web::PinchEvent> IPC::decode(Decoder& decoder)
+ {
+@@ -126,3 +142,6 @@
+ 
+     return Web::PinchEvent { position, scale_delta };
+ }
++#endif
++
++#endif
+--- a/Libraries/LibWeb/Page/InputEvent.h
++++ b/Libraries/LibWeb/Page/InputEvent.h
+@@ -100,6 +100,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -127,3 +128,5 @@
+ WEB_API ErrorOr<Web::PinchEvent> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/Page/Page.cpp
++++ b/Libraries/LibWeb/Page/Page.cpp
+@@ -811,6 +811,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::Page::MediaContextMenu const& menu)
+ {
+@@ -822,7 +823,9 @@
+     TRY(encoder.encode(menu.is_looping));
+     return {};
+ }
+-
++#endif
++
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::Page::MediaContextMenu> IPC::decode(Decoder& decoder)
+ {
+@@ -835,3 +838,4 @@
+         .is_looping = TRY(decoder.decode<bool>()),
+     };
+ }
++#endif
+--- a/Libraries/LibWeb/Page/Page.h
++++ b/Libraries/LibWeb/Page/Page.h
+@@ -426,7 +426,9 @@
+     virtual void page_did_receive_network_response_body([[maybe_unused]] u64 request_id, [[maybe_unused]] ReadonlyBytes data) { }
+     virtual void page_did_finish_network_request([[maybe_unused]] u64 request_id, [[maybe_unused]] u64 body_size, [[maybe_unused]] Requests::RequestTimingInfo const& timing_info, [[maybe_unused]] Optional<Requests::NetworkError> const& network_error) { }
+ 
++#ifndef AK_OS_ALUMINOS
+     virtual IPC::File request_worker_agent([[maybe_unused]] Web::Bindings::AgentType worker_type) { return IPC::File {}; }
++#endif
+ 
+     virtual void page_did_mutate_dom([[maybe_unused]] FlyString const& type, [[maybe_unused]] DOM::Node const& target, [[maybe_unused]] DOM::NodeList& added_nodes, [[maybe_unused]] DOM::NodeList& removed_nodes, [[maybe_unused]] GC::Ptr<DOM::Node> previous_sibling, [[maybe_unused]] GC::Ptr<DOM::Node> next_sibling, [[maybe_unused]] Optional<String> const& attribute_name) { }
+ 
+@@ -447,6 +449,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -456,3 +459,5 @@
+ WEB_API ErrorOr<Web::Page::MediaContextMenu> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/Painting/BackingStoreManager.cpp
++++ b/Libraries/LibWeb/Painting/BackingStoreManager.cpp
+@@ -9,7 +9,8 @@
+ #include <LibGfx/PaintingSurface.h>
+ #include <LibWeb/HTML/TraversableNavigable.h>
+ #include <LibWeb/Painting/BackingStoreManager.h>
+-#include <WebContent/PageClient.h>
++#include <LibWeb/Page/Page.h>
++#include <LibGfx/ShareableBitmap.h>
+ 
+ #ifdef AK_OS_MACOS
+ #    include <LibCore/IOSurface.h>
+@@ -137,7 +138,12 @@
+ 
+     if (m_navigable->is_top_level_traversable()) {
+         auto& page_client = m_navigable->top_level_traversable()->page().client();
++#ifdef AK_OS_ALUMINOS
++        // In-process client retains the ACTUAL stores, not a stale cloned snapshot.
++        page_client.page_did_allocate_backing_stores(m_front_bitmap_id, Gfx::ShareableBitmap { front_bitmap, Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap }, m_back_bitmap_id, Gfx::ShareableBitmap { back_bitmap, Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap });
++#else
+         page_client.page_did_allocate_backing_stores(m_front_bitmap_id, front_bitmap->to_shareable_bitmap(), m_back_bitmap_id, back_bitmap->to_shareable_bitmap());
++#endif
+     }
+ 
+     m_allocated_size = size;
+--- a/Libraries/LibWeb/PixelUnits.cpp
++++ b/Libraries/LibWeb/PixelUnits.cpp
+@@ -28,6 +28,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -93,3 +94,5 @@
+ }
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/PixelUnits.h
++++ b/Libraries/LibWeb/PixelUnits.h
+@@ -525,6 +525,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -548,3 +549,5 @@
+ WEB_API ErrorOr<Web::DevicePixelRect> decode(Decoder& decoder);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/WebDriver/Response.cpp
++++ b/Libraries/LibWeb/WebDriver/Response.cpp
+@@ -27,6 +27,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::WebDriver::Response const& response)
+ {
+@@ -46,7 +47,9 @@
+             return {};
+         });
+ }
++#endif
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::WebDriver::Response> IPC::decode(Decoder& decoder)
+ {
+@@ -68,3 +71,4 @@
+ 
+     VERIFY_NOT_REACHED();
+ }
++#endif
+--- a/Libraries/LibWeb/WebDriver/Response.h
++++ b/Libraries/LibWeb/WebDriver/Response.h
+@@ -45,6 +45,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -54,3 +55,5 @@
+ WEB_API ErrorOr<Web::WebDriver::Response> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/WebDriver/UserPrompt.cpp
++++ b/Libraries/LibWeb/WebDriver/UserPrompt.cpp
+@@ -256,6 +256,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<void> IPC::encode(Encoder& encoder, Web::WebDriver::PromptHandlerConfiguration const& configuration)
+ {
+@@ -264,7 +265,9 @@
+ 
+     return {};
+ }
+-
++#endif
++
++#ifndef AK_OS_ALUMINOS
+ template<>
+ ErrorOr<Web::WebDriver::PromptHandlerConfiguration> IPC::decode(Decoder& decoder)
+ {
+@@ -273,3 +276,4 @@
+ 
+     return Web::WebDriver::PromptHandlerConfiguration { .handler = handler, .notify = notify };
+ }
++#endif
+--- a/Libraries/LibWeb/WebDriver/UserPrompt.h
++++ b/Libraries/LibWeb/WebDriver/UserPrompt.h
+@@ -63,6 +63,7 @@
+ 
+ }
+ 
++#ifndef AK_OS_ALUMINOS
+ namespace IPC {
+ 
+ template<>
+@@ -72,3 +73,5 @@
+ WEB_API ErrorOr<Web::WebDriver::PromptHandlerConfiguration> decode(Decoder&);
+ 
+ }
++#endif
++
+--- a/Libraries/LibWeb/WebSockets/WebSocket.cpp
++++ b/Libraries/LibWeb/WebSockets/WebSocket.cpp
+@@ -40,6 +40,11 @@
+ // https://websockets.spec.whatwg.org/#dom-websocket-websocket
+ WebIDL::ExceptionOr<GC::Ref<WebSocket>> WebSocket::construct_impl(JS::Realm& realm, String const& url, Optional<Variant<String, Vector<String>>> const& protocols)
+ {
++#ifdef AK_OS_ALUMINOS
++    (void)url; (void)protocols;
++    return WebIDL::NotSupportedError::create(realm, "Native WebSocket transport is unavailable"_utf16);
++
++#else
+     auto& vm = realm.vm();
+ 
+     auto web_socket = realm.create<WebSocket>(realm);
+@@ -109,6 +114,8 @@
+     }));
+ 
+     return web_socket;
++
++#endif
+ }
+ 
+ WebSocket::WebSocket(JS::Realm& realm)
+@@ -130,6 +137,11 @@
+ // https://html.spec.whatwg.org/multipage/server-sent-events.html#garbage-collection
+ void WebSocket::finalize()
+ {
++#ifdef AK_OS_ALUMINOS
++    auto& relevant_global = as<HTML::WindowOrWorkerGlobalScopeMixin>(HTML::relevant_global_object(*this));
++    relevant_global.unregister_web_socket({}, *this);
++
++#else
+     auto ready_state = this->ready_state();
+ 
+     // If a WebSocket object is garbage collected while its connection is still open, the user agent must start the
+@@ -141,6 +153,8 @@
+ 
+     auto& relevant_global = as<HTML::WindowOrWorkerGlobalScopeMixin>(HTML::relevant_global_object(*this));
+     relevant_global.unregister_web_socket({}, *this);
++
++#endif
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/server-sent-events.html#garbage-collection
+@@ -189,6 +203,10 @@
+ 
+ ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_record, Vector<String> const& protocols, HTML::EnvironmentSettingsObject& client)
+ {
++#ifdef AK_OS_ALUMINOS
++    (void)url_record; (void)protocols; (void)client;
++    return Error::from_string_literal("Native WebSocket backend is unavailable");
++#else
+     // FIXME: Integrate properly with FETCH as per https://fetch.spec.whatwg.org/#websocket-opening-handshake
+ 
+     auto& window_or_worker = as<HTML::WindowOrWorkerGlobalScopeMixin>(client.global_object());
+@@ -245,14 +263,22 @@
+     };
+ 
+     return {};
++
++#endif
+ }
+ 
+ // https://websockets.spec.whatwg.org/#dom-websocket-readystate
+ Requests::WebSocket::ReadyState WebSocket::ready_state() const
+ {
++#ifdef AK_OS_ALUMINOS
++    return Requests::WebSocket::ReadyState::Closed;
++
++#else
+     if (m_websocket)
+         return m_websocket->ready_state();
+     return Requests::WebSocket::ReadyState::Closed;
++
++#endif
+ }
+ 
+ // https://websockets.spec.whatwg.org/#dom-websocket-extensions
+@@ -268,14 +294,25 @@
+ // https://websockets.spec.whatwg.org/#dom-websocket-protocol
+ WebIDL::ExceptionOr<String> WebSocket::protocol() const
+ {
++#ifdef AK_OS_ALUMINOS
++    return String {};
++
++#else
+     if (!m_websocket)
+         return String {};
+     return TRY_OR_THROW_OOM(vm(), String::from_byte_string(m_websocket->subprotocol_in_use()));
++
++#endif
+ }
+ 
+ // https://websockets.spec.whatwg.org/#dom-websocket-close
+ WebIDL::ExceptionOr<void> WebSocket::close(Optional<u16> code, Optional<String> reason)
+ {
++#ifdef AK_OS_ALUMINOS
++    (void)code; (void)reason;
++    return WebIDL::NotSupportedError::create(realm(), "Native WebSocket transport is unavailable"_utf16);
++
++#else
+     // 1. If code is present, but is neither an integer equal to 1000 nor an integer in the range 3000 to 4999, inclusive, throw an "InvalidAccessError" DOMException.
+     if (code.has_value() && *code != 1000 && (*code < 3000 || *code > 4999))
+         return WebIDL::InvalidAccessError::create(realm(), "The close error code is invalid"_utf16);
+@@ -302,11 +339,18 @@
+     // FIXME: LibProtocol does not yet support sending empty Close messages, so we use default values for now
+     m_websocket->close(code.value_or(1000), reason.value_or(String {}).to_byte_string());
+     return {};
++
++#endif
+ }
+ 
+ // https://websockets.spec.whatwg.org/#dom-websocket-send
+ WebIDL::ExceptionOr<void> WebSocket::send(Variant<GC::Root<WebIDL::BufferSource>, GC::Root<FileAPI::Blob>, String> const& data)
+ {
++#ifdef AK_OS_ALUMINOS
++    (void)data;
++    return WebIDL::NotSupportedError::create(realm(), "Native WebSocket transport is unavailable"_utf16);
++
++#else
+     auto state = ready_state();
+     if (state == Requests::WebSocket::ReadyState::Connecting)
+         return WebIDL::InvalidStateError::create(realm(), "Websocket is still CONNECTING"_utf16);
+@@ -330,6 +374,8 @@
+         // TODO : Any invocation of this method with a string argument that does not throw an exception must increase the bufferedAmount attribute by the number of bytes needed to express the argument as UTF-8.
+     }
+     return {};
++
++#endif
+ }
+ 
+ // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+@@ -369,6 +415,7 @@
+ }
+ 
+ // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
++#ifndef AK_OS_ALUMINOS
+ void WebSocket::on_message(ByteBuffer message, bool is_text)
+ {
+     if (m_websocket->ready_state() != Requests::WebSocket::ReadyState::Open)
+@@ -405,10 +452,16 @@
+         TODO();
+     }));
+ }
++#endif
++
+ 
+ // https://websockets.spec.whatwg.org/#make-disappear
+ void WebSocket::make_disappear()
+ {
++#ifdef AK_OS_ALUMINOS
++    VERIFY(!m_websocket); // Constructor cannot establish an unavailable transport.
++
++#else
+     // -> If the WebSocket connection is not yet established [WSP]
+     //    - Fail the WebSocket connection. [WSP]
+     // -> If the WebSocket closing handshake has not yet been started [WSP]
+@@ -421,6 +474,8 @@
+         return;
+ 
+     m_websocket->close(1001);
++
++#endif
+ }
+ 
+ #undef __ENUMERATE
+--- a/Libraries/LibWebView/CMakeLists.txt
++++ b/Libraries/LibWebView/CMakeLists.txt
+@@ -1,3 +1,16 @@
++if(ALUMINOS_NATIVE_BROWSER)
++    include(fontconfig)
++    set(SOURCES ../AluminOSBrowser/Engine.cpp ../AluminOSBrowser/CoreLoop.cpp ../AluminOSBrowser/NativeView.cpp ../AluminOSBrowser/EventLoop.cpp
++        ../AluminOSBrowser/ImageCodec.cpp Plugins/FontPlugin.cpp CookieJar.cpp StorageJar.cpp)
++    ladybird_lib(LibWebView webview EXPLICIT_SYMBOL_EXPORT)
++    target_include_directories(LibWebView PUBLIC ../AluminOSBrowser/include)
++    target_link_libraries(LibWebView PUBLIC LibWeb LibRequests LibCore LibGfx LibDatabase)
++    if(HAS_FONTCONFIG)
++        target_link_libraries(LibWebView PRIVATE Fontconfig::Fontconfig)
++    endif()
++    return()
++endif()
++
+ include(fontconfig)
+ 
+ set(SOURCES
+--- a/Libraries/LibWebView/CookieJar.cpp
++++ b/Libraries/LibWebView/CookieJar.cpp
+@@ -15,7 +15,13 @@
+ #include <LibURL/URL.h>
+ #include <LibWeb/Cookie/ParsedCookie.h>
+ #include <LibWebView/CookieJar.h>
++#ifdef AK_OS_ALUMINOS
++#include <LibWeb/HTML/Navigable.h>
++#include <LibWeb/HTML/Window.h>
++#include <LibWeb/CookieStore/CookieStore.h>
++#else
+ #include <LibWebView/WebContentClient.h>
++#endif
+ 
+ namespace WebView {
+ 
+@@ -556,10 +562,19 @@
+ 
+ static void notify_cookies_changed(Vector<Web::Cookie::Cookie> cookies)
+ {
++#ifdef AK_OS_ALUMINOS
++    for (auto& navigable : Web::HTML::all_navigables()) {
++        auto window = navigable->active_window();
++        if (window) window->cookie_store()->process_cookie_changes(cookies);
++    }
++
++#else
+     WebContentClient::for_each_client([&](WebContentClient& client) {
+         client.async_cookies_changed(move(cookies));
+         return IterationDecision::Continue;
+     });
++
++#endif
+ }
+ 
+ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, Web::Cookie::Cookie cookie)
+--- a/Meta/Lagom/CMakeLists.txt
++++ b/Meta/Lagom/CMakeLists.txt
+@@ -239,8 +239,14 @@
+         add_ladybird_subdirectory(Libraries/LibHTTP)
+         add_ladybird_subdirectory(Libraries/LibMedia)
+     endif()
+-    if(ALUMINOS_WEB_SYNTAX_ONLY OR ALUMINOS_WEB_FULL_PROBE)
++    if(ALUMINOS_NATIVE_BROWSER)
++        add_ladybird_subdirectory(Libraries/LibRequests)
++    endif()
++    if(ALUMINOS_WEB_SYNTAX_ONLY OR ALUMINOS_WEB_FULL_PROBE OR ALUMINOS_NATIVE_BROWSER)
+         add_ladybird_subdirectory(Libraries/LibWeb)
++        if(ALUMINOS_NATIVE_BROWSER)
++            add_ladybird_subdirectory(Libraries/LibWebView)
++        endif()
+     endif()
+     return()
+ endif()

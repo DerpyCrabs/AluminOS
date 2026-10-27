@@ -1,0 +1,24 @@
+   Compiling aluminos-virtio v0.1.0 (/tmp/aluminos-virtio-shAs603C/virtio)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.28s
+     Running unittests src/lib.rs (target/debug/build/aluminos-virtio/e1bc0985eb21081e/out/aluminos_virtio-e1bc0985eb21081e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/queue.rs (target/debug/build/aluminos-virtio/a6a6876e6f75cc4f/out/queue-a6a6876e6f75cc4f)
+
+running 4 tests
+test drop_quarantines_memory_and_layout_is_bounded ... ok
+test receives_recycles_and_orders ... ok
+test rejects_invalid_id_length_duplicate_and_jump ... ok
+test wraps_indices_without_confusing_empty_and_full ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Doc-tests aluminos_virtio
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

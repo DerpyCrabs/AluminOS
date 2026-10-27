@@ -1,0 +1,23 @@
+AluminOS trusted launch v2
+board=qemu-q35-8.2
+qemu-sha256=f5f28341bb7568b85560769796d3ac19b8e978c60f3eae2b0e8e321e10e3745d
+memory=512MiB
+cpus=1
+pci=direct-built-in-emulated-devices
+remappers=none
+passthrough=none
+external-device-backends=none
+hotplug=forbidden
+configuration=immutable
+input-handoff=virtio-pci-cfg-idle-v1
+virtio-input-queues=never-initialized-before-kernel
+firmware-runtime-input-reconfiguration=absent
+boot-chain=ovmf-2024.02-2ubuntu0.10+limine-12.9.4
+ovmf-code-sha256=ad23261d43116abc3747d59a7837fbf578c9586a8993f4eeba064cd07eccb083
+ovmf-pristine-vars-sha256=5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e
+limine-efi-sha256=8a7214bfd8b9a044b780f1e71b2752dc12ecc25c06b9cf39ac6a0a341c802282
+qemu-rom-manifest-sha256=ec54e007def69f4a8bc4dbbb48944b1dfd766e880fa75b8f7e077d26be389db4
+boot-media=generated-closed-read-only-fat
+boot-vars=fresh-pinned-template
+external-efi-and-option-roms=absent
+boot-intervention=forbidden

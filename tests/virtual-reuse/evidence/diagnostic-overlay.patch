@@ -1,0 +1,11 @@
+--- xtask/src/qmp.rs	2026-10-27 05:32:42.101119925 +0300
++++ /tmp/aluminos-mapping-pressure-qmp.rs	2026-10-27 06:09:00.346574894 +0300
+@@ -246,6 +246,8 @@
+         .map(|(c,l,d,_,t)|(c,l,d,t))
+ }
+ fn check_browser(path:&Path, phase:&str, log_path:&Path, timeout:Duration)->io::Result<bool> {
++    // Diagnostic only: hold real final scanout; never accept this guest.
++    if phase=="final" && path.file_name().is_some_and(|name| name=="display.ppm") { return Ok(false); }
+     let log=fs::File::create(log_path.with_file_name(format!("browser-{phase}-check.txt")))?;
+     let source=format!("ns={{'__name__':'ppm_parser'}}\nexec({},ns)\nparse=ns['parse']\npixel=ns['pixel']\n{}",
+         serde_json::to_string(include_str!("../../scripts/test-display.py"))?,

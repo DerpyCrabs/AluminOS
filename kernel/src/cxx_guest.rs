@@ -1,0 +1,276 @@
+//! First real C++ image activation. Initial image resources remain permanent.
+use crate::{acpi_host::BootstrapHost, arch, board, boot_https, frame_owner::Frames,
+    personality_backend::{AssignedComponentId, Backend, Hooks, NativeScheduler, PermissionPolicy},
+    thread_runtime::ClockIrq};
+use alloc::boxed::Box;
+use aluminos_acpi::host::{Host, InterruptState};
+use aluminos_libc_native_runtime::activation::{self, Allocator, Config, Principal, Startup, StatPolicy};
+use aluminos_native_services::{self as native, Access, Permissions, Timestamp};
+use aluminos_scheduler::{context, Exit, RunResult, Scheduler, Stack, Task, Tls};
+use core::{cell::UnsafeCell, ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering}};
+
+type Runtime = activation::Runtime<Backend, 64, 256, 32>;
+aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 64, 256, 32, early_fatal);
+
+unsafe extern "C" {
+    static __tls_start: u8;
+    static __tls_file_end: u8;
+    static __tls_end: u8;
+    static __tls_alignment: u8;
+    static __rela_start: u8;
+    static __rela_end: u8;
+    static __preinit_array_start: u8;
+    static __preinit_array_end: u8;
+    static __init_array_start: u8;
+    static __init_array_end: u8;
+    static __fini_array_start: u8;
+    static __fini_array_end: u8;
+}
+/// Copy bounded startup metadata while the authentic Limine file is still mapped.
+pub fn capture(file: &[u8], image: crate::boot_memory::Image, sections: [u64; 5])
+    -> Result<arch::cxx_image::Prepared, arch::cxx_image::Error>
+{
+    use core::hint::black_box as address;
+    arch::cxx_image::prepare(file, image, arch::cxx_image::Symbols {
+        sections,
+        tls: [address(&raw const __tls_start as u64), address(&raw const __tls_file_end as u64),
+            address(&raw const __tls_end as u64), address(&raw const __tls_alignment as u64)],
+        rela: [address(&raw const __rela_start as u64), address(&raw const __rela_end as u64)],
+        callbacks: [[address(&raw const __preinit_array_start as u64), address(&raw const __preinit_array_end as u64)],
+            [address(&raw const __init_array_start as u64), address(&raw const __init_array_end as u64)],
+            [address(&raw const __fini_array_start as u64), address(&raw const __fini_array_end as u64)]],
+    })
+}
+
+struct Services {
+    host: &'static BootstrapHost,
+    stamp: u64,
+    psci: aluminos_acpi::Psci,
+    console: UnsafeCell<board::Console>,
+    console_busy: AtomicBool,
+}
+static SERVICES: AtomicPtr<Services> = AtomicPtr::new(ptr::null_mut());
+fn services() -> Option<&'static Services> {
+    // SAFETY: published only once from Box::leak; never removed or freed.
+    unsafe { SERVICES.load(Ordering::Acquire).as_ref() }
+}
+fn context_ok() -> bool {
+    arch::interrupt::is_foreground_context()
+        && services().is_some_and(|s| s.host.foreground_available())
+}
+fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
+    let Some(s) = services() else { return false; };
+    if s.console_busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    // SAFETY: sole retained console owner; this atomic excludes every mutable
+    // access. No C++ callback or scheduler operation occurs in these closures.
+    f(unsafe { &mut *s.console.get() });
+    s.console_busy.store(false, Ordering::Release);
+    true
+}
+fn fatal() -> ! {
+    with_console(|c| {
+        writeln!(c, "AluminOS: CXX failure").ok();
+        writeln!(c, "AluminOS: TEST FAIL").ok();
+        c.drain().ok();
+    });
+    match services() { Some(s) => board::exit(false, s.psci), None => arch::halt() }
+}
+extern "C" fn early_fatal() -> ! { fatal() }
+fn output(bytes: &[u8]) {
+    if !context_ok() { fatal(); }
+    let mut failed = false;
+    if !with_console(|c| {
+        for &b in bytes {
+            if b == b'\n' && c.put(b'\r').is_err() { failed = true; break; }
+            if c.put(b).is_err() { failed = true; break; }
+        }
+    }) || failed { fatal(); }
+}
+fn stage(name: &str) {
+    if !with_console(|c| { writeln!(c, "AluminOS: native-startup stage={name}").ok(); }) { fatal(); }
+}
+fn entropy(out: &mut [u8]) -> native::Result<()> {
+    if !context_ok() { return Err(native::Error::Denied); }
+    arch::entropy::fill(out).map_err(|_| native::Error::Io)
+}
+fn wall() -> native::Result<Timestamp> {
+    if !context_ok() { return Err(native::Error::Denied); }
+    let s = services().ok_or(native::Error::Denied)?;
+    let ns = board::network::elapsed_ns(s.host.now_ns()).ok_or(native::Error::TimedOut)?;
+    let seconds = s.stamp.checked_add(ns / 1_000_000_000).ok_or(native::Error::Overflow)?;
+    Ok(Timestamp { seconds: i64::try_from(seconds).map_err(|_| native::Error::Overflow)?, nanos: (ns % 1_000_000_000) as u32 })
+}
+struct Mask(&'static BootstrapHost, Option<InterruptState>);
+impl Mask { fn new(host: &'static BootstrapHost) -> Self { Self(host, Some(host.disable_interrupts())) } }
+impl Drop for Mask {
+    fn drop(&mut self) { if let Some(token) = self.1.take() { self.0.restore_interrupts(token); } }
+}
+struct RetainedStack(&'static arch::memory::owned::OwnedMapping);
+// SAFETY: one exclusive owned RW/NX view, with absent pages at both ends, leaked
+// permanently. No other stack consumer or backing view receives its bounds.
+unsafe impl Stack for RetainedStack {
+    fn bounds(&self) -> (usize, usize) {
+        (self.0.address() as usize, (self.0.address() + self.0.bytes()) as usize)
+    }
+}
+struct RetainedTls(&'static arch::personality_tls::Owner<'static>);
+// SAFETY: the genuine TCB owner and all its backing are permanently retained.
+unsafe impl Tls for RetainedTls { fn thread_pointer(&self) -> usize { self.0.thread_pointer() } }
+
+unsafe extern "C" {
+    static aluminos_libc_tcb_layout_v1: arch::personality_tls::TcbLayoutV1;
+    fn aluminos_libc_publish_initial_tls_v1(tcb: *mut c_void, canary: usize) -> i32;
+    fn aluminos_native_entry_v1() -> u32;
+    fn aluminos_personality_path_allocate(bytes: usize) -> *mut c_void;
+    fn aluminos_personality_path_free(pointer: *mut c_void);
+}
+fn require<T, E>(result: Result<T, E>) -> T {
+    match result { Ok(value) => value, Err(_) => fatal() }
+}
+
+fn mapping_smoke(host: &'static BootstrapHost, frames: &'static Frames) {
+    use arch::memory::owned::{Access, Layout};
+    let mut pages = require(frames.allocate(2, 1));
+    let physical = pages.range();
+    pages.as_bytes_mut()[0] = 0x35;
+    let mut view = require(host.map_owned(pages, Layout::Guarded));
+    let pointer = view.address() as *mut u8;
+    // SAFETY: genuine exclusive mapped lease, no live HHDM view; scalar access
+    // stays inside the retained allocation and ends before protection/unmap.
+    unsafe {
+        if pointer.read_volatile() != 0x35 { fatal(); }
+        pointer.write_volatile(0x6a);
+    }
+    require(host.protect_owned(&mut view, Access::ReadOnly));
+    // SAFETY: same retained lease now RO; no write or reference escapes.
+    if unsafe { pointer.read_volatile() } != 0x6a { fatal(); }
+    require(host.protect_owned(&mut view, Access::ReadWrite));
+    let mut pages = require(host.unmap_owned(view));
+    if pages.range() != physical || pages.as_bytes()[0] != 0x6a { fatal(); }
+    pages.as_bytes_mut()[0] = 0;
+    drop(pages);
+    let reused = require(frames.allocate(2, 1));
+    if reused.range() != physical || reused.as_bytes().iter().any(|b| *b != 0) { fatal(); }
+    drop(reused);
+    if !with_console(|c| {
+        writeln!(c, "AluminOS: OWNED-VM mapped=2 protected=ro-rw unmapped=2 reclaimed=2 reused=2").ok();
+    }) { fatal(); }
+}
+
+/// # Safety
+/// Sole admitted foreground CPU, real permanent Host/Frames, initialized FP and
+/// completed component unwind smoke. Prepared comes from this exact boot ELF.
+/// No outer mask, callback, catch scope, prior C++/TLS initialization or scheduler.
+/// Config is authenticated v3 time input. Transfers the unique console forever.
+/// The initial C++ image remains resident after fini; its 1 MiB guarded virtual
+/// stack and TLS are retained, not advertised as a general thread lifecycle.
+pub unsafe fn run(
+    host: &'static BootstrapHost, frames: &'static Frames,
+    prepared: arch::cxx_image::Prepared, config: &boot_https::Config,
+    console: board::Console, psci: aluminos_acpi::Psci,
+) -> ! {
+    let setup = Mask::new(host);
+    let s = Box::leak(Box::new(Services { host, stamp: require(config.unix_seconds(0)), psci,
+        console: UnsafeCell::new(console), console_busy: AtomicBool::new(false) }));
+    if SERVICES.compare_exchange(ptr::null_mut(), s, Ordering::Release, Ordering::Relaxed).is_err() { fatal(); }
+    if !context_ok() || !crate::component_runtime::native_threads_allowed() { fatal(); }
+    mapping_smoke(host, frames);
+    stage("relocations");
+    let prepared: &'static arch::cxx_image::Prepared = Box::leak(Box::new(prepared));
+    // SAFETY: authenticated image, retained mappings, FP ready, mask held; no
+    // C++ entry or constructors ran. Resolver itself uses no TLS/allocation.
+    require(unsafe { prepared.resolve_once() });
+    // SAFETY: exact prepared ELF and permanent owned RO/RX image mappings.
+    let (preinit, init, fini) = unsafe {
+        (require(prepared.preinit()), require(prepared.init()), require(prepared.fini()))
+    };
+    let scheduler = require(unsafe { Scheduler::new(ClockIrq(host), 1) });
+    // SAFETY: extracting the Box moves no Scheduler allocation. It is leaked
+    // immediately and cannot subsequently move or be freed.
+    let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
+    let identity = require(scheduler.prepare_thread());
+    let tid = require(i32::try_from(identity.id().get()));
+    let stack = Box::leak(Box::new(require(host.map_owned(
+        require(frames.allocate(256, 1)), arch::memory::owned::Layout::Guarded))));
+    let (bottom, top) = RetainedStack(stack).bounds();
+    let mut canary_bytes = [0u8; 8];
+    require(entropy(&mut canary_bytes));
+    let canary = usize::from_le_bytes(canary_bytes);
+    if canary == 0 { fatal(); }
+    let initial = require(arch::personality_tls::InitialThread::new(tid, bottom, top, 4096, canary));
+    stage("tls-owner");
+    // SAFETY: true final metadata, real linked descriptor/helper, exclusive
+    // retained stack, fresh entropy and assigned scheduler identity, IRQ masked.
+    let tls: &'static arch::personality_tls::Owner<'static> = Box::leak(Box::new(require(unsafe { arch::personality_tls::Owner::construct(
+        frames, prepared.tls, prepared.initialized(), &aluminos_libc_tcb_layout_v1, initial,
+    ) })));
+    let pointer = tls.thread_pointer();
+    let tcb = tls.tcb_pointer();
+    let permissions = Permissions { read: true, write: true, execute: true };
+    // SAFETY: the boot supervisor assigns its sole C++ component identity 1.
+    // All callbacks below are permanent native calls, never C++ or scheduling.
+    let backend: &'static Backend = Box::leak(Box::new(require(unsafe { Backend::new(host, frames, scheduler,
+        require(AssignedComponentId::new(1)), PermissionPolicy { root: permissions,
+            maximum_created: permissions, allow_create: true }, 1024 * 1024,
+        Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
+    ) })));
+    let argument = Box::leak(Box::new(*b"aluminos-cxx\0"));
+    let argv = Box::leak(Box::new([argument.as_mut_ptr().cast::<c_char>(), ptr::null_mut()]));
+    let envp = Box::leak(Box::new([ptr::null_mut::<c_char>()]));
+    let streams = [Some((require(backend.empty_input()), Access::Read)),
+        Some((require(backend.diagnostic_sink()), Access::Write)),
+        Some((require(backend.diagnostic_sink()), Access::Write))];
+    // SAFETY: immutable configuration and writable argv/env storage are retained
+    // forever; exact mlibc allocator bridge and verified callbacks are linked.
+    let runtime: &'static Runtime = Box::leak(Box::new(require(unsafe { Runtime::new(backend, Config {
+        startup: Startup { argc: 1, argv: argv.as_mut_ptr(), envc: 0, envp: envp.as_mut_ptr() },
+        cwd: b"/", fini, allocator: Allocator {
+            allocate: aluminos_personality_path_allocate, free: aluminos_personality_path_free },
+        stat: StatPolicy { storage: 0, device: 1, principal: Principal { uid: 0, gid: 0 },
+            block_size: 4096, read_mode: 0o400, write_mode: 0o200, execute_mode: 0o100, diagnostic_device: 2 },
+    }, streams) })));
+    require(RUNTIME.install(runtime));
+    let constructors = preinit.len() + init.len();
+    let tls_bytes = prepared.tls.memory_size;
+    // SAFETY: read current dispatcher hardware context before the first switch.
+    let original_tp = unsafe { context::thread_pointer() };
+    let original_fp = unsafe { context::Controls::read() };
+    let mut handle = require(scheduler.spawn_prepared(identity, Box::new(RetainedStack(stack)),
+        Box::new(RetainedTls(tls)), Task::new(move |_| {
+            stage("publish-tls");
+            // SAFETY: scheduler installed this actual owner's hardware TP. No protected
+            // C++ frame is entered until the pinned publication helper succeeds.
+            if unsafe { context::thread_pointer() } != pointer
+                || unsafe { aluminos_libc_publish_initial_tls_v1(tcb as *mut c_void, canary) } != 0 { fatal(); }
+            stage("constructors");
+            require(unsafe { runtime.initialize(preinit, init) });
+            stage("entry");
+            let result = unsafe { aluminos_native_entry_v1() };
+            stage("fini");
+            unsafe { aluminos_libc_v1_Fini(); }
+            Exit(result as usize)
+        })));
+    // SAFETY: successful scheduler publication established the actual identity;
+    // task is not yet dispatched and is a returning Rust closure, not foreign.
+    let assigned = require(unsafe { backend.register_task(handle.id(), b"native-cxx", false) });
+    require(unsafe { runtime.register_tcb(tcb as *mut c_void, assigned) });
+    drop(setup);
+    stage("dispatch");
+    if require(scheduler.run(64)) != (RunResult::Idle { next_deadline: None }) { fatal(); }
+    if require(scheduler.try_join(&mut handle)) != Some(Exit(0)) { fatal(); }
+    if unsafe { context::thread_pointer() } != original_tp || unsafe { context::Controls::read() } != original_fp { fatal(); }
+    // SAFETY: joined, no foreign frame or task can access the TCB/name. Backing
+    // remains retained because this is the initial resident image, not unloading.
+    require(unsafe { runtime.unregister_tcb(tcb as *mut c_void) });
+    require(unsafe { backend.unregister_joined_task(handle.id()) });
+    if !with_console(|c| {
+        writeln!(c, "AluminOS: CXX entry=0 constructors={constructors} tls={tls_bytes} thread={tid} returned=true").ok();
+        writeln!(c, "AluminOS: DISPLAY ready width=1024 height=768").ok();
+        writeln!(c, "AluminOS: TEST PASS").ok();
+        c.drain().ok();
+    }) { fatal(); }
+    arch::halt()
+}

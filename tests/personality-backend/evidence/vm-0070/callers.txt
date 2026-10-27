@@ -1,0 +1,209 @@
+
+## /home/crab/Projects/AluminOS-cxx-entry/native-source/mlibc/options/internal/generic/allocator.cpp
+
+14: #ifdef MLIBC_BUILDING_RTLD
+15: 
+16: uintptr_t VirtualAllocator::map(size_t length) {
+17: 	void *ptr;
+18: 	__ensure(!mlibc::sysdep<AnonAllocate>(length, &ptr));
+19: 	return (uintptr_t)ptr;
+20: }
+21: 
+22: void VirtualAllocator::unmap(uintptr_t address, size_t length) {
+23: 	__ensure(!mlibc::sysdep<AnonFree>((void *)address, length));
+24: }
+47: void *ShardedSlabBasePolicy::map(size_t size) {
+48: 	void *ptr;
+49: 	__ensure(!mlibc::sysdep<AnonAllocate>(size, &ptr));
+50: 	return ptr;
+51: }
+52: 
+53: void ShardedSlabBasePolicy::unmap(void *ptr, size_t size) {
+54: 	__ensure(!mlibc::sysdep<AnonFree>(ptr, size));
+55: }
+56: 
+57: #if !MLIBC_DEBUG_ALLOCATOR
+58: 
+59: // --------------------------------------------------------
+60: // Globals
+134: 	size_t offset = (pg_size - size) & ~size_t{pointerAlignment - 1};
+135: 
+136: 	void *ptr;
+137: 
+138: 	// Two extra pages for metadata in front and guard page at the end
+139: 	// Reserve the whole region as PROT_NONE...
+140: 	if (int e = mlibc::sysdep<VmMap>(nullptr, pg_size + pageSize * 2, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0, &ptr))
+141: 		mlibc::panicLogger() << "sys_vm_map failed in MemoryAllocator::allocate (errno " << e << ")" << frg::endlog;
+142: 
+143: 	// ...Then replace pages to make them accessible, excluding the guard page
+144: 	if (int e = mlibc::sysdep<VmMap>(ptr, pg_size + pageSize, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0, &ptr))
+145: 		mlibc::panicLogger() << "sys_vm_map failed in MemoryAllocator::allocate (errno " << e << ")" << frg::endlog;
+146: 
+147: 	void *meta = ptr;
+148: 	void *out_page = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(ptr) + pageSize);
+
+## /home/crab/Projects/AluminOS-cxx-entry/build/x86_64-libc/internal-config.h
+
+1: #pragma once
+2: 
+3: #define MLIBC_SYSTEM_NAME "aluminos"
+4: #define MLIBC_DEFAULT_LIBRARY_PATHS "/lib\n/lib64\n/usr/lib\n/usr/lib64"
+5: #define MLIBC_NUM_DEFAULT_LIBRARY_PATHS 4
+6: #define MLIBC_MAP_DSO_SEGMENTS 0
+7: #define MLIBC_MMAP_ALLOCATE_DSO 0
+8: #define MLIBC_MAP_FILE_WINDOWS 0
+9: /* #undef MLIBC_STATIC_BUILD */
+10: #define MLIBC_DEBUG_ALLOCATOR 0
+11: #define MLIBC_IFUNCS_SUPPORTED 1
+12: 
+
+## /home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibGC/BlockAllocator.cpp
+
+85: #elif defined(AK_OS_WINDOWS)
+86:     auto* block = VirtualAlloc(NULL, HeapBlock::BLOCK_SIZE, MEM_COMMIT, PAGE_READWRITE);
+87:     VERIFY(block);
+88: #else
+89:     void* block = nullptr;
+90:     auto rc = posix_memalign(&block, HeapBlock::BLOCK_SIZE, HeapBlock::BLOCK_SIZE);
+91:     VERIFY(rc == 0);
+92: #endif
+93:     LSAN_REGISTER_ROOT_REGION(block, HeapBlock::BLOCK_SIZE);
+94:     return block;
+95: }
+
+## /home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibGC/WeakBlock.cpp
+
+19: 
+20: WeakBlock* WeakBlock::create()
+21: {
+22: #if !defined(AK_OS_WINDOWS)
+23:     auto* block = (HeapBlock*)mmap(nullptr, WeakBlock::BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+24:     VERIFY(block != MAP_FAILED);
+25: #else
+26:     auto* block = (HeapBlock*)VirtualAlloc(NULL, WeakBlock::BLOCK_SIZE, MEM_COMMIT, PAGE_READWRITE);
+27:     VERIFY(block);
+28: #endif
+29:     return new (block) WeakBlock;
+
+## /home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibCore/MappedFile.cpp
+
+30:     ScopeGuard fd_close_guard = [fd] {
+31:         (void)System::close(fd);
+32:     };
+33: 
+34:     auto stat = TRY(Core::System::fstat(fd));
+35:     auto size = stat.st_size;
+36: 
+37:     int protection;
+38:     int flags;
+39:     switch (mode) {
+40:     case Mode::ReadOnly:
+41:         protection = PROT_READ;
+42:         flags = MAP_SHARED;
+43:         break;
+44:     case Mode::ReadWrite:
+45:         protection = PROT_READ | PROT_WRITE;
+46:         // Don't map a read-write mapping shared as a precaution.
+47:         flags = MAP_PRIVATE;
+48:         break;
+49:     }
+50: 
+51:     auto* ptr = TRY(Core::System::mmap(nullptr, size, protection, flags, fd, 0, 0, path));
+52: 
+53:     return adopt_own(*new MappedFile(ptr, size, mode));
+54: }
+55: 
+56: MappedFile::MappedFile(void* ptr, size_t size, Mode mode)
+57:     : FixedMemoryStream(Bytes { ptr, size }, mode)
+58:     , m_data(ptr)
+59:     , m_size(size)
+60: {
+61: }
+62: 
+63: MappedFile::~MappedFile()
+64: {
+65:     auto res = Core::System::munmap(m_data, m_size);
+66:     if (res.is_error())
+67:         dbgln("Failed to unmap MappedFile (@ {:p}): {}", m_data, res.error());
+68: }
+
+## /home/crab/Projects/AluminOS-cxx-entry/native-source/ladybird/Libraries/LibCore/System.cpp
+
+860:     if (result != 0) {
+861:         if ((errno != EAGAIN && errno != EINTR) || sent_length == 0)
+862:             return Error::from_syscall("sendfile"sv, errno);
+863:     }
+864:     return sent_length;
+865: #else
+866:     static auto page_size = PAGE_SIZE;
+867: 
+868:     // mmap requires the offset to be page-aligned, so we must handle that here.
+869:     auto aligned_source_offset = (source_offset / page_size) * page_size;
+870:     auto offset_adjustment = source_offset - aligned_source_offset;
+871:     auto mapped_source_length = source_length + offset_adjustment;
+872: 
+873:     // FIXME: We could use MappedFile here if we update it to support offsets and not auto-close the source fd.
+874:     auto* mapped = TRY(mmap(nullptr, mapped_source_length, PROT_READ, MAP_SHARED, source_fd, aligned_source_offset));
+875:     ScopeGuard guard { [&]() { (void)munmap(mapped, mapped_source_length); } };
+876: 
+877:     return write(target_fd, { static_cast<u8*>(mapped) + offset_adjustment, source_length });
+878: #endif
+
+## /home/crab/Projects/AluminOS-cxx-entry/native-source/fontconfig/src/fccache.c
+
+954:     /*
+955:      * Large cache files are mmap'ed, smaller cache files are read. This
+956:      * balances the system cost of mmap against per-process memory usage.
+957:      */
+958:     if (FcCacheIsMmapSafe (fd) && fd_stat->st_size >= FC_CACHE_MIN_MMAP)
+959:     {
+960: #if defined(HAVE_MMAP) || defined(__CYGWIN__)
+961: 	cache = mmap (0, fd_stat->st_size, PROT_READ, MAP_SHARED, fd, 0);
+962: #if defined(HAVE_POSIX_FADVISE) && defined(POSIX_FADV_WILLNEED)
+963: 	posix_fadvise (fd, 0, fd_stat->st_size, POSIX_FADV_WILLNEED);
+964: #endif
+965: 	if (cache == MAP_FAILED)
+966: 	    cache = NULL;
+967: #elif defined(_WIN32)
+968: 	{
+969: 	    HANDLE hFileMap;
+970: 
+971: 	    cache = NULL;
+972: 	    hFileMap = CreateFileMapping((HANDLE) _get_osfhandle(fd), NULL,
+973: 					 PAGE_READONLY, 0, 0, NULL);
+974: 	    if (hFileMap != NULL)
+975: 	    {
+976: 		cache = MapViewOfFile (hFileMap, FILE_MAP_READ, 0, 0,
+977: 				       fd_stat->st_size);
+978: 		CloseHandle (hFileMap);
+979: 	    }
+980: 	}
+981: #endif
+982:     }
+983:     if (!cache)
+984:     {
+985: 	cache = malloc (fd_stat->st_size);
+986: 	if (!cache)
+987: 	    return NULL;
+988: 
+989: 	if (read (fd, cache, fd_stat->st_size) != fd_stat->st_size)
+990: 	{
+991: 	    free (cache);
+992: 	    return NULL;
+993: 	}
+994: 	allocated = FcTrue;
+995:     }
+996:     if (cache->magic != FC_CACHE_MAGIC_MMAP ||
+997: 	cache->version < FC_CACHE_VERSION_NUMBER ||
+998: 	cache->size != (intptr_t) fd_stat->st_size ||
+999:         !FcCacheOffsetsValid (cache) ||
+1000: 	!FcCacheTimeValid (config, cache, dir_stat) ||
+1001: 	!FcCacheInsert (cache, fd_stat))
+1002:     {
+1003: 	if (allocated)
+1004: 	    free (cache);
+1005: 	else
+1006: 	{
+1007: #if defined(HAVE_MMAP) || defined(__CYGWIN__)
+1008: 	    munmap (cache, fd_stat->st_size);
+1009: #elif defined(_WIN32)

@@ -1,0 +1,2 @@
+AK::ErrorOr<AK::ByteString, AK::Error> IPC::decode<AK::ByteString>(IPC::Decoder&)
+AK::ErrorOr<void, AK::Error> IPC::encode<AK::ByteString>(IPC::Encoder&, AK::ByteString const&)

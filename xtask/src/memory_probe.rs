@@ -33,10 +33,16 @@ pub enum ImageCase {
     DeliberateFail,
     ComponentFatal,
     Display,
+    Input,
+    Threads,
+    Text,
+    Network,
+    Cxx,
+    Browser,
     Memory(MemoryCase),
 }
 impl ImageCase {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 15] = [
         Self::Pass,
         Self::DeliberateFail,
         Self::ComponentFatal,
@@ -47,6 +53,11 @@ impl ImageCase {
         Self::Memory(MemoryCase::ExecuteData),
         Self::Memory(MemoryCase::RetiredAlias),
         Self::Display,
+        Self::Input,
+        Self::Threads,
+        Self::Text,
+        Self::Network,
+        Self::Cxx,
     ];
     pub const fn id(self) -> &'static str {
         match self {
@@ -54,6 +65,12 @@ impl ImageCase {
             Self::DeliberateFail => "fail",
             Self::ComponentFatal => "component-fatal",
             Self::Display => "display",
+            Self::Input => "input",
+            Self::Threads => "threads",
+            Self::Text => "text",
+            Self::Network => "network",
+            Self::Cxx => "cxx",
+            Self::Browser => "browser",
             Self::Memory(case) => case.id(),
         }
     }
@@ -63,6 +80,12 @@ impl ImageCase {
             Self::DeliberateFail => Some("test-fail"),
             Self::ComponentFatal => Some("test-component-fatal"),
             Self::Display => Some("test-display"),
+            Self::Input => Some("test-input"),
+            Self::Threads => Some("test-threads"),
+            Self::Text => Some("test-text"),
+            Self::Network => Some("test-network"),
+            Self::Cxx => Some("test-cxx"),
+            Self::Browser => Some("test-browser"),
             Self::Memory(case) => Some(match case {
                 MemoryCase::Capacity => "test-memory-capacity",
                 MemoryCase::MalformedTable => "test-memory-malformed-table",
@@ -73,6 +96,8 @@ impl ImageCase {
             }),
         }
     }
+    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser) }
+    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser) }
     pub const fn expected(self) -> Verdict {
         match self {
             Self::DeliberateFail | Self::ComponentFatal => Verdict::Fail,
@@ -684,7 +709,7 @@ mod tests {
     #[test]
     fn immutable_cases_and_expected_verdicts() {
         let cases = ImageCase::ALL;
-        assert_eq!(cases.len(), 10);
+        assert_eq!(cases.len(), 15);
         let mut ids = std::collections::HashSet::new();
         for case in cases {
             assert!(ids.insert(case.id()));

@@ -51,3 +51,22 @@ mod acpi_host_tests;
 
 #[cfg(test)]
 mod pci_guest_tests;
+
+#[cfg(test)]
+mod pci_device_tests;
+
+#[cfg(test)]
+mod dma_owner_tests;
+
+#[cfg(test)]
+mod context_tests;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/pci_device.rs"]
+mod pci_device;
+#[cfg(test)]
+mod input_handoff_tests;
+
+#[cfg(test)]
+#[path = "../../../arch/x86_64/entropy.rs"]
+mod entropy;

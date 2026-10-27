@@ -1,0 +1,183 @@
+use xtask::{browser::{self,Action,Sequence},display::DisplayEvidence,text::TextEvidence,input::InputEvidence,Arch,Lifecycle};
+fn serial()->String {format!("{}\n{}\nAluminOS: browser-response id=1 headers=200 fields=5\nAluminOS: browser-response id=1 bytes=2123\nAluminOS: browser-response id=1 finish=0\nAluminOS: browser-native preedit=nihao presented\nAluminOS: browser-native url text=你好 presented\nAluminOS: browser-native url latin-edit=browserx presented\nAluminOS: browser-native url navigate=https://aluminos.test/browser accepted\nAluminOS: browser-response id=3 headers=200 fields=5\nAluminOS: browser-response id=3 bytes=2123\nAluminOS: browser-response id=3 finish=0\n",browser::REUSE,browser::READY)}
+#[test]
+fn browser_acceptance_requires_exact_network_and_complete_lifecycle() {
+ let s=serial(); let nonce="0123456789abcdef0123456789abcdef";
+ let server=format!("GET /browser host=aluminos.test nonce={nonce}\nBROWSER RESPONSE 200 nonce={nonce}\n").repeat(2);
+ assert!(browser::verify_https(&s,&server,nonce).is_ok());
+ for bad in [server.replace("/browser","/aluminos"),server.replace(nonce,"wrong"),format!("{server}{server}")] {assert!(browser::verify_https(&s,&bad,nonce).is_err());}
+ for bad in [s.replace(&format!("{}\n",browser::REUSE),""),s.replace("cycles=16","cycles=15"),format!("{}\n{s}",browser::REUSE),s.replace("headers=200","headers=400"),s.replace("finish=0","finish=1"),format!("{s}{}\n",browser::READY),format!("{s}AluminOS: BROWSER fatal\n"),s.replace("bytes=2123\n","bytes=0\n")] {assert!(browser::ready(&bad).is_err());}
+ assert!(!browser::ready(s.trim_end()).unwrap());
+ let e=TextEvidence{input:InputEvidence{baseline_checked:true,final_checked:true,commands_acknowledged:108},preedit_checked:true,pinyin_checked:true};
+ let d=DisplayEvidence{screenshot_checked:true,quit_requested:true,quit_acknowledged:true};
+ let life=Lifecycle{shutdowns:vec!["host-qmp-quit".into()],rejected_event:false};
+ assert!(browser::classify(Arch::X86_64,Some(0),&s,false,&life,&d,&e).is_ok());
+ for bit in 0..9 {let(mut e,mut d)=(e,d);let(mut code,mut timeout)=(Some(0),false);
+ match bit {0=>e.input.baseline_checked=false,1=>e.preedit_checked=false,2=>e.input.final_checked=false,3=>e.input.commands_acknowledged=107,4=>d.screenshot_checked=false,5=>d.quit_acknowledged=false,6=>code=Some(35),7=>e.pinyin_checked=false,_=>timeout=true};
+ assert!(browser::classify(Arch::X86_64,code,&s,timeout,&life,&d,&e).is_err());}
+}
+#[test]
+fn navigation_uses_post_submit_response_identity() {
+ let s=serial();
+ let extra="AluminOS: browser-response id=2 headers=400 fields=5\r\nAluminOS: browser-response id=2 bytes=343\r\nAluminOS: browser-response id=2 finish=0\r\n";
+ let s=s.replace("AluminOS: browser-native url navigate=",&format!("{extra}AluminOS: browser-native url navigate="));
+ assert!(browser::navigated(&s));
+ assert!(browser::navigated(&s.replace("\n","\r\n")));
+ for bad in [s.replace("id=3 headers=200","id=3 headers=400"),s.replace("id=3 finish=0","id=4 finish=0"),s.replace("id=3 bytes=2123","id=3 bytes=0"),s.replace("url navigate=https://aluminos.test/browser accepted","url navigation queued")] {
+  assert!(!browser::navigated(&bad));
+ }
+ assert!(!browser::advance(&s.replace("url text=你好 presented","url text=nihao presented"),90));
+ assert!(!browser::advance(&s.replace("url latin-edit=browserx presented","url latin-edit=queued"),104));
+}
+#[test]
+fn pinyin_capture_requires_complete_presented_snapshot() {
+ assert!(!browser::pinyin_presented("AluminOS: browser-native preedit=nih presented\n"));
+ assert!(!browser::pinyin_presented("AluminOS: browser-native preedit=nihao presented"));
+ assert!(!browser::pinyin_presented("AluminOS: browser-native preedit=nihao queued\n"));
+ assert!(browser::pinyin_presented("AluminOS: browser-native preedit=nihao presented\r\n"));
+}
+#[test]
+fn sequence_requires_all_acks_and_preedit_before_commit() {
+ let mut q=Sequence::default();
+ assert_eq!(q.next().unwrap(),Action::Capture("baseline"));assert!(q.next().is_err());
+ q.acknowledge("browser-baseline",false).unwrap();assert_eq!(q.next().unwrap(),Action::Capture("baseline"));
+ q.acknowledge("browser-baseline",true).unwrap();
+ for i in 0..108 {
+  if i==66 {assert_eq!(q.next().unwrap(),Action::Capture("edited"));q.acknowledge("browser-edited",true).unwrap();}
+  if i==90 {assert_eq!(q.next().unwrap(),Action::Capture("chrome"));q.acknowledge("browser-chrome",true).unwrap();}
+  if i==3 {assert_eq!(q.next().unwrap(),Action::Capture("source-focus"));q.acknowledge("browser-source-focus",true).unwrap();}
+  if i==33 {assert_eq!(q.next().unwrap(),Action::Capture("pinyin"));q.acknowledge("browser-pinyin",false).unwrap();assert_eq!(q.next().unwrap(),Action::Capture("pinyin"));q.acknowledge("browser-pinyin",true).unwrap();}
+  if i==43 {assert_eq!(q.next().unwrap(),Action::Capture("preedit"));q.acknowledge("browser-preedit",false).unwrap();assert_eq!(q.next().unwrap(),Action::Capture("preedit"));q.acknowledge("browser-preedit",true).unwrap();}
+  if i==62 {assert_eq!(q.next().unwrap(),Action::Capture("resized"));q.acknowledge("browser-resized",false).unwrap();assert_eq!(q.next().unwrap(),Action::Capture("resized"));q.acknowledge("browser-resized",true).unwrap();}
+  if i==54 {assert_eq!(q.next().unwrap(),Action::Capture("focus"));q.acknowledge("browser-focus",false).unwrap();assert_eq!(q.next().unwrap(),Action::Capture("focus"));q.acknowledge("browser-focus",true).unwrap();}
+  assert_eq!(q.next().unwrap(),Action::Input(i));q.acknowledge(&format!("browser-action-{i}"),false).unwrap();
+ }
+ assert_eq!(q.next().unwrap(),Action::Capture("final"));q.acknowledge("browser-final",true).unwrap();
+ assert_eq!(q.next().unwrap(),Action::Quit);
+ let mut q=Sequence::default();q.next().unwrap();assert!(q.acknowledge("browser-action-0",true).is_err());
+}
+
+// Independent peer compares actual wire events, never reuses production command().
+const PEER:&str=r#"
+import json,socket,sys,select,time
+from pathlib import Path
+mode,serial=sys.argv[1:3]
+address=sys.argv[sys.argv.index('-qmp')+1].removeprefix('unix:').split(',')[0]
+def point(x,y):return [{'type':'abs','data':{'axis':a,'value':round(p*32767/(n-1))}} for a,p,n in [('x',x,1024),('y',y,768)]]
+def btn(d):return [{'type':'btn','data':{'down':d,'button':'left'}}]
+def key(k,d):return [{'type':'key','data':{'down':d,'key':{'type':'qcode','data':k}}}]
+expected=[point(100,330),btn(True),btn(False)]
+for k in ['v','z']:expected += [key('ctrl',True),key(k,True),key(k,False),key('ctrl',False)]
+for k in 'xcaf':expected += [key(k,True),key(k,False)]
+expected += [key('ctrl',True),key('spc',True),key('spc',False),key('ctrl',False)]
+for k in 'nihao':expected += [key(k,True),key(k,False)]
+expected += [key('esc',True),key('esc',False),key('ctrl',True),key('spc',True),key('spc',False),key('ctrl',False)]
+expected += [key('alt',True),key('apostrophe',True),key('apostrophe',False),key('alt',False),key('e',True),key('e',False),key('ctrl',True),key('a',True),key('a',False),key('c',True),key('c',False),key('ctrl',False),point(550,330),btn(True),btn(False),key('ctrl',True),key('v',True),key('v',False),key('ctrl',False)]
+expected += [point(988,732),btn(True),point(868,632),btn(False),point(868,632),btn(True),point(988,732),btn(False)]
+expected += [key('ctrl',True),key('l',True),key('l',False),key('ctrl',False)]
+expected += [key('ctrl',True),key('c',True),key('c',False),key('ctrl',False)]
+expected += [key('ctrl',True),key('spc',True),key('spc',False),key('ctrl',False)]
+for k in 'nihao':expected += [key(k,True),key(k,False)]
+expected += [key('spc',True),key('spc',False),key('ctrl',True),key('a',True),key('a',False),key('v',True),key('v',False),key('ctrl',False)]
+expected += [key('ctrl',True),key('spc',True),key('spc',False),key('ctrl',False)]
+for k in ['end','x','backspace','ret']:expected += [key(k,True),key(k,False)]
+def raster(phase):
+ # Synthetic test raster is deliberately not runtime evidence.
+ data=bytearray(bytes((244,246,251))*1024*768)
+ def rect(x,y,w,h,c):
+  for yy in range(y,y+h):data[(yy*1024+x)*3:(yy*1024+x+w)*3]=bytes(c)*w
+ rect(0,0,1,1,(24,28,38));rect(40,40,1,1,(60,86,140));rect(80,160,1,1,(220,238,255))
+ rect(940,710,1,1,(117,96,199))
+ if phase=='resized':
+  rect(820,610,1,1,(32,160,144));rect(880,620,1,1,(24,28,38));rect(950,700,1,1,(24,28,38))
+ for x in [76,520]:rect(x,310,120,50,(255,255,255))
+ rect(80,450,1,1,(199,238,212) if phase in ('edited','chrome','resized') else (255,214,231) if phase=='focus' else (230,214,255) if phase=='source-focus' else (255,240,194))
+ if phase in ('preedit','pinyin'):rect(110,344,60 if phase=='pinyin' else 10,1,(40,80,180))
+ if phase in ('edited','chrome'):
+  for x in [76,520]:rect(x,320,10,10,(20,24,32))
+ if phase=='chrome':
+  rect(80,38,320,24,(255,255,255));rect(80,40,10,10,(20,24,32))
+ return b'P6\n1024 768\n255\n'+data
+with socket.socket(socket.AF_UNIX) as p:
+ p.connect(address);f=p.makefile('rb')
+ def send(v):p.sendall(json.dumps(v).encode()+b'\n')
+ def read():return json.loads(f.readline())
+ send({'QMP':{}});assert read()['id']=='caps';send({'return':{},'id':'caps'});assert read()['id']=='start';send({'return':{},'id':'start'})
+ Path(serial).write_text('AluminOS: OWNED-VA cycles=16 address-reuse=verified guards=inspected\nAluminOS: BROWSER entry-result=0 startup=ready\nAluminOS: browser-response id=1 headers=200 fields=5\nAluminOS: browser-response id=1 bytes=2123\nAluminOS: browser-response id=1 finish=0\n')
+ count=0;captures=[]
+ while True:
+  c=read();assert not select.select([p],[],[],0.01)[0]
+  if c['execute']=='screendump':
+   phase=c['id'].removeprefix('browser-')
+   assert (phase,count)==[('baseline',0),('source-focus',3),('pinyin',33),('preedit',43),('focus',54),('resized',62),('edited',66),('chrome',90),('final',108)][len(captures)]
+   captures.append(phase);Path(c['arguments']['filename']).write_bytes(raster(phase))
+  elif c['execute']=='input-send-event':
+   assert c['id']==f'browser-action-{count}' and c['arguments']=={'events':expected[count]},c
+   if mode=='nack':send({'error':{'desc':'no'},'id':c['id']});break
+   if mode=='wrong-ack':send({'return':{},'id':'browser-action-37'});break
+   count+=1
+   if count==33:
+    with open(serial,'a') as log:log.write('AluminOS: browser-native preedit=nihao presented\n')
+   if count==90:
+    with open(serial,'a') as log:log.write('AluminOS: browser-native url text=你好 presented\n')
+   if count==104:
+    with open(serial,'a') as log:log.write('AluminOS: browser-native url latin-edit=browserx presented\n')
+   if count==108:
+    with open(serial,'a') as log:log.write('AluminOS: browser-native url navigate=https://aluminos.test/browser accepted\nAluminOS: browser-response id=3 headers=200 fields=5\nAluminOS: browser-response id=3 bytes=2123\nAluminOS: browser-response id=3 finish=0\n')
+  elif c['execute']=='quit':
+   assert count==108 and captures==['baseline','source-focus','pinyin','preedit','focus','resized','edited','chrome','final']
+   send({'event':'SHUTDOWN','data':{'guest':False,'reason':'host-qmp-quit'}})
+   if mode!='no-quit-ack':send({'return':{},'id':c['id']})
+   break
+  else:raise AssertionError(c)
+  send({'return':{},'id':c['id']})
+"#;
+#[test]
+fn actual_qmp_pump_enforces_browser_wire_order_and_teardown() {
+ use std::{fs,process::Command,time::Duration};
+ let dir=std::env::temp_dir().join(format!("browser-qmp-{}",std::process::id()));fs::create_dir_all(&dir).unwrap();
+ for mode in ["good","nack","wrong-ack","no-quit-ack"] {
+ let serial=dir.join("serial");fs::write(&serial,"").unwrap();
+ let result=xtask::qmp::run_browser_qmp(Arch::X86_64,Command::new("python3").args(["-c",PEER,mode]).arg(&serial),Duration::from_secs(40),&dir.join("qmp"),&serial,&dir.join("baseline"),&dir.join("preedit"),&dir.join("final"));
+ let passed=match result {Ok((c,l,d,e))=>browser::classify(Arch::X86_64,c.status.code(),&fs::read_to_string(serial).unwrap(),c.timed_out,&l,&d,&e).is_ok(),Err(_)=>false};
+ assert_eq!(passed,mode=="good","{mode}");
+ }
+ fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn browser_raster_rejects_stale_phases_and_missing_pixels() {
+ let source=format!("ns={{'__name__':'parser'}}\nexec({},ns)\nparse=ns['parse'];pixel=ns['pixel']\n{}\n{}\n{}",
+ serde_json::to_string(include_str!("../../scripts/test-display.py")).unwrap(),
+ include_str!("../../scripts/test-browser.py").split("if __name__=='__main__':").next().unwrap(),
+ PEER.split("with socket.socket").next().unwrap(),r#"
+for phase in ['baseline','source-focus','pinyin','preedit','focus','resized','edited','chrome','final']:
+ data=raster(phase);verify(data,phase)
+ if phase=='pinyin':
+  try:verify(raster('preedit'),phase)
+  except ValueError:pass
+  else:raise AssertionError('acute substituted for pinyin')
+ for bad in [data[:-1], data+b'x', raster('edited' if phase not in ('edited','chrome','resized') else 'baseline')]:
+  try:verify(bad,phase)
+  except ValueError:pass
+  else:raise AssertionError(('stale/malformed accepted',phase))
+ for color in ([(32,160,144)] if phase=='resized' else [(40,80,180)] if phase in ('preedit','pinyin') else [(199,238,212),(20,24,32)] if phase in ('edited','chrome') else [(60,86,140)]):
+  bad=bytearray(data);start=len(bad)-1024*768*3
+  for i in range(start,len(bad),3):
+   if tuple(bad[i:i+3])==color:bad[i:i+3]=bytes((255,255,255))
+  try:verify(bad,phase)
+  except ValueError:pass
+  else:raise AssertionError(('missing pixels accepted',phase,color))
+"#);
+ assert!(std::process::Command::new("python3").args(["-c",&source,"checker","unused","-qmp","unix:/unused,server=off"]).status().unwrap().success());
+}
+
+#[test]
+fn browser_clock_preserves_continuity_and_exact_input() {
+ let mut s=String::from("{\"host-command\":{\"execute\":\"cont\",\"id\":\"start\"}}\n{\"event\":\"RESUME\"}\n{\"return\":{},\"id\":\"start\"}\n");
+ for i in 0..108 {s.push_str(&format!("{}\n{}\n",serde_json::json!({"host-command":browser::command(i).unwrap()}),serde_json::json!({"return":{},"id":format!("browser-action-{i}")})));}
+ assert!(xtask::network::verify_qmp_clock(&s).is_err());
+ assert!(browser::verify_qmp_clock(&s).is_ok());
+ for bad in [s.replace("3203","3204"),s.replace("browser-action-37","browser-action-36"),s.replace("\"return\":{}","\"error\":{}"),format!("{s}{{\"event\":\"STOP\"}}\n"),format!("{s}{{\"event\":\"RESET\"}}\n"),format!("{s}{{\"event\":\"RESUME\"}}\n")] {assert!(browser::verify_qmp_clock(&bad).is_err());}
+ if let Ok(path)=std::env::var("BROWSER_CLOCK_TRANSCRIPT") {let real=std::fs::read_to_string(path).unwrap();assert!(xtask::network::verify_qmp_clock(&real).is_err());browser::verify_qmp_clock(&real).unwrap();}
+}
