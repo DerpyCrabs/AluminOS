@@ -1,0 +1,362 @@
+[
+  {
+    "implementation": "memset",
+    "bytes": "64",
+    "destination_offset": "0",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 6928,
+    "p95_ns": 10256
+  },
+  {
+    "implementation": "memset",
+    "bytes": "64",
+    "destination_offset": "0",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 7600,
+    "p95_ns": 732768
+  },
+  {
+    "implementation": "memset",
+    "bytes": "64",
+    "destination_offset": "1",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 7472,
+    "p95_ns": 8512
+  },
+  {
+    "implementation": "memset",
+    "bytes": "64",
+    "destination_offset": "1",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 8432,
+    "p95_ns": 8560
+  },
+  {
+    "implementation": "memset",
+    "bytes": "64",
+    "destination_offset": "3",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 8400,
+    "p95_ns": 8512
+  },
+  {
+    "implementation": "memset",
+    "bytes": "64",
+    "destination_offset": "3",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 8448,
+    "p95_ns": 8528
+  },
+  {
+    "implementation": "memset",
+    "bytes": "256",
+    "destination_offset": "0",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 12896,
+    "p95_ns": 15312
+  },
+  {
+    "implementation": "memset",
+    "bytes": "256",
+    "destination_offset": "0",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 12272,
+    "p95_ns": 14864
+  },
+  {
+    "implementation": "memset",
+    "bytes": "256",
+    "destination_offset": "1",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 15904,
+    "p95_ns": 15984
+  },
+  {
+    "implementation": "memset",
+    "bytes": "256",
+    "destination_offset": "1",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 10624,
+    "p95_ns": 13808
+  },
+  {
+    "implementation": "memset",
+    "bytes": "256",
+    "destination_offset": "3",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 15888,
+    "p95_ns": 17504
+  },
+  {
+    "implementation": "memset",
+    "bytes": "256",
+    "destination_offset": "3",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 11072,
+    "p95_ns": 13824
+  },
+  {
+    "implementation": "memset",
+    "bytes": "4096",
+    "destination_offset": "0",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 87440,
+    "p95_ns": 90752
+  },
+  {
+    "implementation": "memset",
+    "bytes": "4096",
+    "destination_offset": "0",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 135952,
+    "p95_ns": 160576
+  },
+  {
+    "implementation": "memset",
+    "bytes": "4096",
+    "destination_offset": "1",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 90656,
+    "p95_ns": 96656
+  },
+  {
+    "implementation": "memset",
+    "bytes": "4096",
+    "destination_offset": "1",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 138000,
+    "p95_ns": 141248
+  },
+  {
+    "implementation": "memset",
+    "bytes": "4096",
+    "destination_offset": "3",
+    "value": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 89680,
+    "p95_ns": 96000
+  },
+  {
+    "implementation": "memset",
+    "bytes": "4096",
+    "destination_offset": "3",
+    "value": "165",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 138016,
+    "p95_ns": 140672
+  },
+  {
+    "implementation": "memset",
+    "bytes": "65536",
+    "destination_offset": "0",
+    "value": "0",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 72672,
+    "p95_ns": 75088
+  },
+  {
+    "implementation": "memset",
+    "bytes": "65536",
+    "destination_offset": "0",
+    "value": "165",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 134960,
+    "p95_ns": 768672
+  },
+  {
+    "implementation": "memset",
+    "bytes": "65536",
+    "destination_offset": "1",
+    "value": "0",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 72912,
+    "p95_ns": 74800
+  },
+  {
+    "implementation": "memset",
+    "bytes": "65536",
+    "destination_offset": "1",
+    "value": "165",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 135104,
+    "p95_ns": 174560
+  },
+  {
+    "implementation": "memset",
+    "bytes": "65536",
+    "destination_offset": "3",
+    "value": "0",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 72944,
+    "p95_ns": 75472
+  },
+  {
+    "implementation": "memset",
+    "bytes": "65536",
+    "destination_offset": "3",
+    "value": "165",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 135088,
+    "p95_ns": 159328
+  },
+  {
+    "implementation": "memset",
+    "bytes": "1048576",
+    "destination_offset": "0",
+    "value": "0",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 95408,
+    "p95_ns": 111312
+  },
+  {
+    "implementation": "memset",
+    "bytes": "1048576",
+    "destination_offset": "0",
+    "value": "165",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 193040,
+    "p95_ns": 206256
+  },
+  {
+    "implementation": "memset",
+    "bytes": "1048576",
+    "destination_offset": "1",
+    "value": "0",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 102320,
+    "p95_ns": 110672
+  },
+  {
+    "implementation": "memset",
+    "bytes": "1048576",
+    "destination_offset": "1",
+    "value": "165",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 201280,
+    "p95_ns": 392800
+  },
+  {
+    "implementation": "memset",
+    "bytes": "1048576",
+    "destination_offset": "3",
+    "value": "0",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 103024,
+    "p95_ns": 110544
+  },
+  {
+    "implementation": "memset",
+    "bytes": "1048576",
+    "destination_offset": "3",
+    "value": "165",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 190944,
+    "p95_ns": 207216
+  },
+  {
+    "implementation": "memset",
+    "bytes": "16777216",
+    "destination_offset": "0",
+    "value": "0",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 162704,
+    "p95_ns": 198064
+  },
+  {
+    "implementation": "memset",
+    "bytes": "16777216",
+    "destination_offset": "0",
+    "value": "165",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 273136,
+    "p95_ns": 1078400
+  },
+  {
+    "implementation": "memset",
+    "bytes": "16777216",
+    "destination_offset": "1",
+    "value": "0",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 163840,
+    "p95_ns": 177952
+  },
+  {
+    "implementation": "memset",
+    "bytes": "16777216",
+    "destination_offset": "1",
+    "value": "165",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 251616,
+    "p95_ns": 684432
+  },
+  {
+    "implementation": "memset",
+    "bytes": "16777216",
+    "destination_offset": "3",
+    "value": "0",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 162672,
+    "p95_ns": 175008
+  },
+  {
+    "implementation": "memset",
+    "bytes": "16777216",
+    "destination_offset": "3",
+    "value": "165",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 247856,
+    "p95_ns": 281952
+  }
+]

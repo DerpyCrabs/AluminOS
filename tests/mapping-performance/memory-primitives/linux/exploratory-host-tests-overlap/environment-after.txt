@@ -1,0 +1,69 @@
+Tue Oct 27 18:09:58 UTC 2026
+MemTotal:        8109808 kB
+MemFree:           85420 kB
+MemAvailable:    1509740 kB
+Buffers:           10276 kB
+Cached:           479956 kB
+SwapCached:            0 kB
+Active:          6944784 kB
+Inactive:         897692 kB
+Active(anon):    6018364 kB
+Inactive(anon):   267040 kB
+Active(file):     926420 kB
+Inactive(file):   630652 kB
+Unevictable:       33324 kB
+Mlocked:           26236 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:              2252 kB
+Writeback:             0 kB
+AnonPages:       7385572 kB
+Mapped:           247460 kB
+Shmem:             16116 kB
+KReclaimable:      21488 kB
+Slab:              71492 kB
+SReclaimable:      21488 kB
+SUnreclaim:        50004 kB
+KernelStack:        4848 kB
+ShadowCallStack:    1208 kB
+PageTables:        19228 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:     4054904 kB
+Committed_AS:    9406088 kB
+VmallocTotal:   133141626880 kB
+VmallocUsed:       16356 kB
+VmallocChunk:          0 kB
+Percpu:              420 kB
+HardwareCorrupted:     0 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+CmaTotal:          32768 kB
+CmaFree:               0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+some avg10=0.00 avg60=0.00 avg300=0.00 total=307074
+full avg10=0.00 avg60=0.00 avg300=0.00 total=178466
+COMMAND           RSS
+WebContent      7328532
+Ladybird        75872
+Xorg            66364
+WebContent      56732
+WebDriver       39284
+multipathd      26240
+unattended-upgr 19840
+openbox         19252
+systemd-journal 18184
+RequestServer   17556
+systemd         12452

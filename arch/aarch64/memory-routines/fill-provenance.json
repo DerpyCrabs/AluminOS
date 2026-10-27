@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/ARM-software/optimized-routines",
+  "commit": "f5205d212ac67727689176b7fcfaef7864d898a5",
+  "upstream_path": "string/aarch64/memset.S",
+  "license_choice": "MIT",
+  "files": {
+    "upstream/memset.S": "b1f98d9fe76987757ac4640e2df52c158f9a64041caa7136fec48f2c2d47cd30",
+    "upstream/asmdefs.h": "1a4c0fe4a0a20fe1f2de1b9ad4e5b1463594175e436f9e183db39eb02c9dd62a",
+    "upstream/LICENSE": "650afbf29f214451e02241adc42534e82c9d6ae2b38e2444b92b5a1ffcaf9346",
+    "fill-candidate.s": "c1cb5d846cc56fa1dabf5d2ce3d36321e1582f4fd104235b86f3176ea228baea"
+  },
+  "preprocessor": {
+    "host": "Spark1",
+    "work_directory": "/tmp/aluminos-fill.gakZMYg1",
+    "version": "Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)",
+    "path": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang",
+    "sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1",
+    "arguments": ["--target=aarch64-none-elf", "-E", "-P", "-x", "assembler-with-cpp", "-DWANT_GNU_PROPERTY=0", "-D__memset_aarch64=aluminos_arm_fill_candidate", "memset.S"]
+  }
+}

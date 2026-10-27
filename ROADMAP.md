@@ -8,15 +8,67 @@ Targets remain aarch64 QEMU virt/KVM and preserved x86-64 QEMU q35/TCG.
 Development uses spark-2/spark-3; spark-1 is additionally authorized for QEMU
 setup and tests (2026-10-26). No real hardware in this phase.
 
-**Current user direction (2026-10-27): architectural integration first.**
+**Current user direction (2026-10-27): measured subsystem improvements.**
 Keep genuine Ladybird, native UI and services in the shared OS address space;
 make execution and resource ownership native rather than process-shaped.
 Native applications are integrated into the OS image; no general native
 application loader is planned.
-No algorithm, allocator, hot-loop or benchmark-specific optimization in this
-tranche. Speedometer 2.0 is a behavioral workload, not a reason to alter web
-semantics. ARM/KVM on Spark3 remains primary; preserve x86 work. Use 8GiB for
+The user now authorizes mapping benchmarks, Linux source research and general
+performance improvements, including substantial subsystem changes. Preserve web
+semantics; Speedometer 2.0 must remain the genuine official workload. ARM/KVM on Spark3 remains primary; preserve x86 work. Use 8GiB for
 new Google/Speedometer runs as requested, matching the Linux reference RAM.
+
+**Subsystem quality constraint:** improve general-purpose subsystem behavior;
+Linux and Speedometer are measurements, not implementation targets. No VM-specific
+or benchmark-specific shortcuts. Capability retention relies on immutable CPU
+identity, not a hypervisor detection path; copy primitives implement standard C
+semantics for all callers. Judge workloads across sizes, alignment, ownership
+counts and correctness boundaries, not just the browser score.
+
+**Active performance goal:** reach Linux-level or better genuine Speedometer2.0,
+not stop at a single mapping improvement. ADR0099 now admits the concrete ARM
+exclusive table owner once, validates touched paths and writes incrementally,
+mutates mapping metadata in place, and preserves explicit full diagnostic audits.
+The separate generic defensive path and x86 runtime remain intact. Focused
+memory tests and independent source reviews pass. run.SAbBNcXi completes the
+native matrix: at512 live owners,4KiB roundtrip26.048µs,1MiB187.152µs,
+16MiB2.630ms; the latter two beat retained Linux medians. run.IwlrDZGa adds
+retention of immutable CPU feature identity (avoiding repeated KVM ID traps)
+and removes duplicate zeroing. Actual mutable controls remain freshly read.
+The small-range all-level ARM TLBI path passes the mapping matrix and retired
+alias fault probe; its isolated timing benefit is not established. The genuine
+Speedometer run.Gg79JOHr completed at23.65 versus Linux30.49, with the same30
+known Inferno errors. No overall parity is claimed. General scalar memcpy/memmove
+replacement now passes guarded-boundary/overlap tests and both matrices in
+run.xvwPZPQ7; run.JuewUQ9P completed genuine Speedometer at24.25 (Linux30.49), with the known
+Inferno errors. Remaining gap is not explained by copy throughput alone.
+Raw before/after measurements, failures and Linux source references remain in
+tests/mapping-performance/. Continue measuring and implementing consequential
+subsystem changes until the requested comparison is met or a concrete blocker
+requires user input. The user authorized committing this performance checkpoint
+on2026-10-27; further implementation remains separate.
+
+**General memory subsystem follow-through:** ADR0100/0101 now provide pinned
+standard memcpy/memmove/memset implementations, with explicit Normal-RAM/ABI
+contracts, early CPU-instruction admission and per-call fill capability fallback.
+Guarded/overlap/truncation checks and final linked-symbol inspection pass. The
+full fill image completed24.05 in run.RdzV3kTk (known30Inferno errors); this is
+not an application-score gain over24.25. Fresh real Google HTTPS/search and
+physical scrolling passed manual guest review in run.xG90AvQY.
+
+ADR0102 replaces linear frame metadata scans/compaction with stable slots,
+address-neighbor coalescing and an augmented free AVL index. Exact first-fit,
+reservation, capacity/error-atomicity and infallible lease release contracts stay
+intact. Focused/model tests and source review pass. Host4096-live allocate/drop
+pairs improve11.5–27.9µs→0.034–0.669µs, with small-single-live overhead18→34ns
+and double metadata storage. Largest profile mapping guest run.HLOSvoYV and
+ordinary display run.lBaPQRcH pass; linked stack prologues are retained. Genuine
+Speedometer run.VEuzaij5 completed at24.30 with the same30known Inferno errors;
+no application gain over the preceding24.05–24.25 is established. Real Google
+HTTPS/search and physical scrolling passed manual guest review in run.hMadtWk0.
+Original unverified automated statuses remain separate from manual evidence.
+See tests/mapping-performance/native/evidence/{speedometer,google}-indexed/.
+Linux parity is not established.
 
 **Current architecture implementation:** reusable native executor in
 services/executor; explicit native CPU surface write/publication/retirement in
@@ -918,3 +970,11 @@ run.vyFjD4ys actualguest crosses64/65 lifetimeTCBrecords and reaches195/480:
 thisallocation; the old185/480failure is now diagnosed. AllquarantinedTLS remains
 retained; noearlyreuse. Memory2274live mappings/137555pages, nofatal.
 Evidence tests/arm-speedometer/evidence/2.0-thread-quarantine/. Fullscorepending.
+
+Comparison correction: retained Linux compile_commands.json.gz contains a later
+`-march=native` overriding `-march=armv8-a`; Linux also uses libstdc++, versus
+native libc++19.1.1. Same engine revision/resources/compiler version is not an
+identical effective C++ build. Preserve30.49 as the observed Linux system result,
+but do not attribute the full remaining gap to OS implementation. A controlled
+code-generation/library comparison is still needed. No reference was weakened
+or result replaced to improve the apparent native score.

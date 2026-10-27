@@ -201,3 +201,8 @@ allow = ["personality/libc/runtime"]
 [[layer]]
 path = "services/executor"
 allow = []
+
+# Host-only numerical allocator measurement; no memory-access authority.
+[[layer]]
+path = "tests/mapping-performance/frame-pool"
+allow = ["kernel/memory"]

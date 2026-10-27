@@ -3,6 +3,7 @@ pub mod network;
 pub mod launch;
 pub mod display;
 pub mod memory_probe;
+pub mod mapping_benchmark;
 pub use memory_probe::{classify_memory_probe, ImageCase, MemoryCase};
 pub mod qmp;
 pub mod input;
@@ -386,7 +387,7 @@ pub fn qemu_args_for_case(
     let mut args = qemu_args(arch, fat, code, vars);
     // Separate Google ARM profile: fixed memory for every other case/arch stays
     // unchanged, and launch validation authenticates this exact case selection.
-    if arch == Arch::Aarch64 && case.is_diagnostic_browser() {
+    if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
         let memory = args.iter().position(|a| a == "-m").unwrap();
         args[memory + 1] = "8192M".into();
     }

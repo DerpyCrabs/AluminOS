@@ -1,0 +1,674 @@
+[
+  {
+    "bytes": 4096,
+    "live": 1,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 1771360,
+    "p95_ns": 1783792
+  },
+  {
+    "bytes": 4096,
+    "live": 1,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 64,
+    "p95_ns": 64
+  },
+  {
+    "bytes": 4096,
+    "live": 1,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 1599056,
+    "p95_ns": 1618896
+  },
+  {
+    "bytes": 4096,
+    "live": 1,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 1594240,
+    "p95_ns": 1606864
+  },
+  {
+    "bytes": 4096,
+    "live": 1,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 1795168,
+    "p95_ns": 1811184
+  },
+  {
+    "bytes": 4096,
+    "live": 1,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 3567920,
+    "p95_ns": 3588832
+  },
+  {
+    "bytes": 4096,
+    "live": 1,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 3576080,
+    "p95_ns": 3594160
+  },
+  {
+    "bytes": 4096,
+    "live": 64,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 1796480,
+    "p95_ns": 1820592
+  },
+  {
+    "bytes": 4096,
+    "live": 64,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 64,
+    "p95_ns": 80
+  },
+  {
+    "bytes": 4096,
+    "live": 64,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 1615104,
+    "p95_ns": 1630544
+  },
+  {
+    "bytes": 4096,
+    "live": 64,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 1610080,
+    "p95_ns": 1621088
+  },
+  {
+    "bytes": 4096,
+    "live": 64,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 1808064,
+    "p95_ns": 1822304
+  },
+  {
+    "bytes": 4096,
+    "live": 64,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 3602320,
+    "p95_ns": 3626672
+  },
+  {
+    "bytes": 4096,
+    "live": 64,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 3604320,
+    "p95_ns": 3623584
+  },
+  {
+    "bytes": 4096,
+    "live": 512,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 1965568,
+    "p95_ns": 1987888
+  },
+  {
+    "bytes": 4096,
+    "live": 512,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 64,
+    "p95_ns": 80
+  },
+  {
+    "bytes": 4096,
+    "live": 512,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 1762208,
+    "p95_ns": 1779392
+  },
+  {
+    "bytes": 4096,
+    "live": 512,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 1755296,
+    "p95_ns": 1774976
+  },
+  {
+    "bytes": 4096,
+    "live": 512,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 1983792,
+    "p95_ns": 2007584
+  },
+  {
+    "bytes": 4096,
+    "live": 512,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 3941152,
+    "p95_ns": 3968704
+  },
+  {
+    "bytes": 4096,
+    "live": 512,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 3947744,
+    "p95_ns": 3965808
+  },
+  {
+    "bytes": 65536,
+    "live": 1,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 1798000,
+    "p95_ns": 1812784
+  },
+  {
+    "bytes": 65536,
+    "live": 1,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 128,
+    "p95_ns": 144
+  },
+  {
+    "bytes": 65536,
+    "live": 1,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 1616496,
+    "p95_ns": 1647872
+  },
+  {
+    "bytes": 65536,
+    "live": 1,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 1611776,
+    "p95_ns": 1644368
+  },
+  {
+    "bytes": 65536,
+    "live": 1,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 1809984,
+    "p95_ns": 1854976
+  },
+  {
+    "bytes": 65536,
+    "live": 1,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 3618064,
+    "p95_ns": 3766560
+  },
+  {
+    "bytes": 65536,
+    "live": 1,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 3652464,
+    "p95_ns": 3709248
+  },
+  {
+    "bytes": 65536,
+    "live": 64,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 1826432,
+    "p95_ns": 1872272
+  },
+  {
+    "bytes": 65536,
+    "live": 64,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 128,
+    "p95_ns": 144
+  },
+  {
+    "bytes": 65536,
+    "live": 64,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 1638912,
+    "p95_ns": 1724688
+  },
+  {
+    "bytes": 65536,
+    "live": 64,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 1644064,
+    "p95_ns": 1709408
+  },
+  {
+    "bytes": 65536,
+    "live": 64,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 1875312,
+    "p95_ns": 1937280
+  },
+  {
+    "bytes": 65536,
+    "live": 64,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 3684304,
+    "p95_ns": 3872528
+  },
+  {
+    "bytes": 65536,
+    "live": 64,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 3856464,
+    "p95_ns": 3922464
+  },
+  {
+    "bytes": 65536,
+    "live": 512,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 1980016,
+    "p95_ns": 1994432
+  },
+  {
+    "bytes": 65536,
+    "live": 512,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 128,
+    "p95_ns": 144
+  },
+  {
+    "bytes": 65536,
+    "live": 512,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 1764752,
+    "p95_ns": 1772064
+  },
+  {
+    "bytes": 65536,
+    "live": 512,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 1760688,
+    "p95_ns": 1773856
+  },
+  {
+    "bytes": 65536,
+    "live": 512,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 1987552,
+    "p95_ns": 2002480
+  },
+  {
+    "bytes": 65536,
+    "live": 512,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 3964544,
+    "p95_ns": 3981040
+  },
+  {
+    "bytes": 65536,
+    "live": 512,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 4004016,
+    "p95_ns": 4036656
+  },
+  {
+    "bytes": 1048576,
+    "live": 1,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 3580960,
+    "p95_ns": 3601232
+  },
+  {
+    "bytes": 1048576,
+    "live": 1,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 1168,
+    "p95_ns": 1344
+  },
+  {
+    "bytes": 1048576,
+    "live": 1,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 3348640,
+    "p95_ns": 3374496
+  },
+  {
+    "bytes": 1048576,
+    "live": 1,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 3344960,
+    "p95_ns": 3364144
+  },
+  {
+    "bytes": 1048576,
+    "live": 1,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 3550032,
+    "p95_ns": 3571440
+  },
+  {
+    "bytes": 1048576,
+    "live": 1,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 7145696,
+    "p95_ns": 7176304
+  },
+  {
+    "bytes": 1048576,
+    "live": 1,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 7670960,
+    "p95_ns": 7714896
+  },
+  {
+    "bytes": 1048576,
+    "live": 64,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 3625728,
+    "p95_ns": 3641360
+  },
+  {
+    "bytes": 1048576,
+    "live": 64,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 1200,
+    "p95_ns": 1328
+  },
+  {
+    "bytes": 1048576,
+    "live": 64,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 3386944,
+    "p95_ns": 3417328
+  },
+  {
+    "bytes": 1048576,
+    "live": 64,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 3382752,
+    "p95_ns": 3412784
+  },
+  {
+    "bytes": 1048576,
+    "live": 64,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 3579328,
+    "p95_ns": 3604896
+  },
+  {
+    "bytes": 1048576,
+    "live": 64,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 7204928,
+    "p95_ns": 7249504
+  },
+  {
+    "bytes": 1048576,
+    "live": 64,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 7756976,
+    "p95_ns": 7784592
+  },
+  {
+    "bytes": 1048576,
+    "live": 512,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 3916784,
+    "p95_ns": 3955728
+  },
+  {
+    "bytes": 1048576,
+    "live": 512,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 1120,
+    "p95_ns": 1216
+  },
+  {
+    "bytes": 1048576,
+    "live": 512,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 3640544,
+    "p95_ns": 3667344
+  },
+  {
+    "bytes": 1048576,
+    "live": 512,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 3638512,
+    "p95_ns": 3671504
+  },
+  {
+    "bytes": 1048576,
+    "live": 512,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 3866816,
+    "p95_ns": 3898960
+  },
+  {
+    "bytes": 1048576,
+    "live": 512,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 7787040,
+    "p95_ns": 7831216
+  },
+  {
+    "bytes": 1048576,
+    "live": 512,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 8330112,
+    "p95_ns": 8372416
+  },
+  {
+    "bytes": 16777216,
+    "live": 1,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 31732400,
+    "p95_ns": 31862016
+  },
+  {
+    "bytes": 16777216,
+    "live": 1,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 21472,
+    "p95_ns": 33408
+  },
+  {
+    "bytes": 16777216,
+    "live": 1,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 30593280,
+    "p95_ns": 30694992
+  },
+  {
+    "bytes": 16777216,
+    "live": 1,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 30574048,
+    "p95_ns": 30724800
+  },
+  {
+    "bytes": 16777216,
+    "live": 1,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 30673392,
+    "p95_ns": 30824848
+  },
+  {
+    "bytes": 16777216,
+    "live": 1,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 62428928,
+    "p95_ns": 62693296
+  },
+  {
+    "bytes": 16777216,
+    "live": 1,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 71138592,
+    "p95_ns": 71407440
+  },
+  {
+    "bytes": 16777216,
+    "live": 64,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 32115520,
+    "p95_ns": 32204928
+  },
+  {
+    "bytes": 16777216,
+    "live": 64,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 21568,
+    "p95_ns": 28656
+  },
+  {
+    "bytes": 16777216,
+    "live": 64,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 30934704,
+    "p95_ns": 31126128
+  },
+  {
+    "bytes": 16777216,
+    "live": 64,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 30926816,
+    "p95_ns": 31012480
+  },
+  {
+    "bytes": 16777216,
+    "live": 64,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 30946864,
+    "p95_ns": 31093584
+  },
+  {
+    "bytes": 16777216,
+    "live": 64,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 63107136,
+    "p95_ns": 63215952
+  },
+  {
+    "bytes": 16777216,
+    "live": 64,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 71758000,
+    "p95_ns": 71946240
+  },
+  {
+    "bytes": 16777216,
+    "live": 512,
+    "operation": "eager_map",
+    "n": 21,
+    "median_ns": 34424464,
+    "p95_ns": 34624352
+  },
+  {
+    "bytes": 16777216,
+    "live": 512,
+    "operation": "materialize",
+    "n": 21,
+    "median_ns": 21168,
+    "p95_ns": 34336
+  },
+  {
+    "bytes": 16777216,
+    "live": 512,
+    "operation": "protect_ro",
+    "n": 21,
+    "median_ns": 33284144,
+    "p95_ns": 33414112
+  },
+  {
+    "bytes": 16777216,
+    "live": 512,
+    "operation": "protect_rw",
+    "n": 21,
+    "median_ns": 33266464,
+    "p95_ns": 33417664
+  },
+  {
+    "bytes": 16777216,
+    "live": 512,
+    "operation": "release",
+    "n": 21,
+    "median_ns": 33339776,
+    "p95_ns": 33500912
+  },
+  {
+    "bytes": 16777216,
+    "live": 512,
+    "operation": "allocate_materialize_release",
+    "n": 21,
+    "median_ns": 67795824,
+    "p95_ns": 67970256
+  },
+  {
+    "bytes": 16777216,
+    "live": 512,
+    "operation": "allocate_full_zero_verify_release",
+    "n": 21,
+    "median_ns": 76499984,
+    "p95_ns": 76755456
+  }
+]

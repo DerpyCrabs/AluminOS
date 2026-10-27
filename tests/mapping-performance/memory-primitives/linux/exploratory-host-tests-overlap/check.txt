@@ -1,0 +1,3 @@
+symbol=memcpy address=0xe871f9ff1b80 library=/lib/aarch64-linux-gnu/libc.so.6 resolved_symbol=<IFUNC implementation>
+symbol=memmove address=0xe871f9ff1c80 library=/lib/aarch64-linux-gnu/libc.so.6 resolved_symbol=<IFUNC implementation>
+correctness PASS guard-pages=true

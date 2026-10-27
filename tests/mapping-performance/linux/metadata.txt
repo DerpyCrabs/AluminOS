@@ -1,0 +1,26 @@
+start maps=16 minor=81 major=0 maxrss_kib=1436
+cell bytes=4096 live=1 separated=1
+background_ready maps=16 minor=91 major=0 maxrss_kib=1436
+cell bytes=4096 live=64 separated=1
+background_ready maps=142 minor=339 major=0 maxrss_kib=1536
+cell bytes=4096 live=512 separated=1
+background_ready maps=1038 minor=1481 major=0 maxrss_kib=3328
+cell bytes=65536 live=1 separated=1
+background_ready maps=16 minor=1601 major=0 maxrss_kib=3328
+cell bytes=65536 live=64 separated=1
+background_ready maps=142 minor=3647 major=0 maxrss_kib=3328
+cell bytes=65536 live=512 separated=1
+background_ready maps=1038 minor=6589 major=0 maxrss_kib=3328
+cell bytes=1048576 live=1 separated=1
+background_ready maps=16 minor=8509 major=0 maxrss_kib=3456
+cell bytes=1048576 live=64 separated=1
+background_ready maps=142 minor=39355 major=0 maxrss_kib=3456
+cell bytes=1048576 live=512 separated=1
+background_ready maps=1038 minor=71097 major=0 maxrss_kib=3456
+cell bytes=16777216 live=1 separated=1
+background_ready maps=16 minor=101817 major=0 maxrss_kib=4436
+cell bytes=16777216 live=64 separated=1
+background_ready maps=142 minor=593463 major=0 maxrss_kib=17752
+cell bytes=16777216 live=512 separated=1
+background_ready maps=1038 minor=1086005 major=0 maxrss_kib=18004
+end maps=16 minor=1577525 major=0 maxrss_kib=19796

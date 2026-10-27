@@ -357,3 +357,21 @@ fn recover<F: TableEncoder + Copy>(f: F) {
     // A shared leaf-table slot still fits after the arena allocation failure.
     assert!(v.try_prepare_extension::<16>(request).is_ok());
 }
+
+#[test]
+fn intention_and_root_queries_do_not_claim_fresh_descriptor_validation() {
+    let (v, mut store, old) = fixture(arm(), 32);
+    let roots: Vec<_> = (0..2).map(|i| v.root_physical_address(i).unwrap()).collect();
+    assert_eq!(v.check_root_addresses(&roots), Ok(()));
+    assert_eq!(v.check_root_addresses(&roots[..1]), Err(TableError::Geometry));
+    assert_eq!(v.check_root_addresses(&[PhysAddr::new(0), roots[1]]), Err(TableError::Mismatch));
+    assert_eq!(v.intentions_vacant(old.virtual_range()), Ok(false));
+    let vacant = VirtRange::new(VirtAddr::new(4096), 4096).unwrap();
+    assert_eq!(v.intentions_vacant(vacant), Ok(true));
+    store.write(v.roots()[0], 0, 0).unwrap();
+    // Safe numeric APIs remain honest even for externally mutable stores.
+    assert_eq!(v.check_root_addresses(&roots), Ok(()));
+    assert_eq!(v.intentions_vacant(vacant), Ok(true));
+    assert!(v.inspect_roots(&roots).is_err());
+    assert!(v.vacant(vacant).is_err());
+}

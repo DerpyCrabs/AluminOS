@@ -115,7 +115,7 @@ mod hardware {
                 return Err(Error::Poisoned);
             }
             let _mask = LocalMask::new();
-            if !capture().same(self.boundary.irq) {
+            if !capture_runtime(self.boundary.irq).same(self.boundary.irq) {
                 return Err(Error::ChangedState);
             }
             Ok(())
@@ -369,7 +369,7 @@ mod hardware {
     impl<'a> MappingGuard<'a> {
         fn enter(boundary: &'a Boundary, active: &Active) -> Result<Self, Error> {
             let mask = LocalMask::new();
-            let now = capture();
+            let now = capture_runtime(boundary.irq);
             if !matches_owned(
                 now.vector(),
                 boundary.irq.vector(),
@@ -386,7 +386,7 @@ mod hardware {
             install_vector(boundary.fatal.vector());
             // No user code runs during this interval. Original verifier remains
             // authoritative for physical-memory/cache and owned fault resources.
-            if !capture().same(boundary.fatal) {
+            if !capture_runtime(boundary.fatal).same(boundary.fatal) {
                 fail_closed();
             }
             Ok(guard)
@@ -396,11 +396,11 @@ mod hardware {
         fn drop(&mut self) {
             // Unexpected controls cannot be repaired by accepting a new pointer.
             // Keep interrupts masked and stop; never continue on unknown vectors.
-            if !capture().same(self.boundary.fatal) {
+            if !capture_runtime(self.boundary.fatal).same(self.boundary.fatal) {
                 fail_closed();
             }
             install_vector(self.boundary.irq.vector());
-            if !capture().same(self.boundary.irq) {
+            if !capture_runtime(self.boundary.irq).same(self.boundary.irq) {
                 fail_closed();
             }
             // _mask drops AFTER the known IRQ vectors are verified restored.
@@ -429,13 +429,18 @@ mod hardware {
                 && self.controls.same_controls(other.controls)
         }
     }
-    fn capture() -> State {
+    fn capture() -> State { capture_with_identity(None) }
+    fn capture_runtime(admitted: State) -> State { capture_with_identity(Some(admitted)) }
+    fn capture_with_identity(admitted: Option<State>) -> State {
         let (vbar, spsel): (u64, u64);
         unsafe {
             asm!("mrs {}, vbar_el1", "mrs {}, SPSel", out(reg) vbar, out(reg) spsel, options(nostack,preserves_flags));
         }
         State {
-            controls: super::super::memory::capture(),
+            controls: match admitted {
+                Some(state) => super::super::memory::capture_runtime(state.controls),
+                None => super::super::memory::capture(),
+            },
             spsel,
             vector: VectorKey {
                 base: vbar,

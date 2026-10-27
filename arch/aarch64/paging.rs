@@ -173,29 +173,55 @@ impl TableEncoder for Format {
         }
     }
     fn bootstrap_block_pages(&self, p: Permissions, k: MemoryKind) -> Option<u64> {
-        (self.static_blocks && p == Permissions::ReadWrite && k == MemoryKind::Normal).then_some(512)
+        (self.static_blocks && p == Permissions::ReadWrite && k == MemoryKind::Normal)
+            .then_some(512)
     }
-    fn encode_block(&self, level: usize, pa: PhysAddr, p: Permissions, k: MemoryKind) -> Result<u64, TableError> {
+    fn encode_block(
+        &self,
+        level: usize,
+        pa: PhysAddr,
+        p: Permissions,
+        k: MemoryKind,
+    ) -> Result<u64, TableError> {
         if level != 2 || self.bootstrap_block_pages(p, k) != Some(512) {
             return Err(TableError::Descriptor);
         }
-        if pa.get() & ((1 << 21) - 1) != 0 { return Err(TableError::Geometry); }
+        if pa.get() & ((1 << 21) - 1) != 0 {
+            return Err(TableError::Geometry);
+        }
         self.validate_physical(pa)?;
-        self.validate_physical(pa.checked_add((1 << 21) - 4096).ok_or(TableError::Geometry)?)?;
+        self.validate_physical(
+            pa.checked_add((1 << 21) - 4096)
+                .ok_or(TableError::Geometry)?,
+        )?;
         // ARM 4K stage-1 level2 block is raw type01; leaf attributes match pages.
         Ok(self.encode_leaf(pa, p, k)? & !2)
     }
     fn leaf_pages(&self, level: usize) -> Option<u64> {
-        match level { 2 if self.static_blocks => Some(512), 3 => Some(1), _ => None }
+        match level {
+            2 if self.static_blocks => Some(512),
+            3 => Some(1),
+            _ => None,
+        }
     }
-    fn validate_span(&self, virtual_range: VirtRange, physical_range: PhysRange) -> Result<(), TableError> {
+    fn validate_span(
+        &self,
+        virtual_range: VirtRange,
+        physical_range: PhysRange,
+    ) -> Result<(), TableError> {
         if virtual_range.page_count() != physical_range.page_count() {
             return Err(TableError::Geometry);
         }
         let roundtrip = |va| -> Result<usize, TableError> {
             let location = self.locate(va)?;
-            let offset = location.indices.into_iter().fold(0u64, |n, i| (n << 9) | i as u64) << 12;
-            if self.virtual_address(location.root, offset)? != va { return Err(TableError::Geometry); }
+            let offset = location
+                .indices
+                .into_iter()
+                .fold(0u64, |n, i| (n << 9) | i as u64)
+                << 12;
+            if self.virtual_address(location.root, offset)? != va {
+                return Err(TableError::Geometry);
+            }
             Ok(location.root)
         };
         if !self.static_blocks && !self.canonical_runs {
@@ -230,8 +256,9 @@ impl TableEncoder for Format {
         self.validate_physical(pa)?;
         let slot = match k {
             MemoryKind::Normal => self.normal,
-            MemoryKind::BootFramebuffer if !p.executable() =>
-                self.framebuffer.ok_or(TableError::Descriptor)?,
+            MemoryKind::BootFramebuffer if !p.executable() => {
+                self.framebuffer.ok_or(TableError::Descriptor)?
+            }
             MemoryKind::Device if !p.executable() => self.device,
             _ => return Err(TableError::Descriptor),
         };
@@ -252,7 +279,11 @@ impl TableEncoder for Format {
             return Ok(Decoded::Invalid);
         }
         let block = self.static_blocks && level == 2 && raw & 3 == 1;
-        let address_mask = if block { self.mask & !((1 << 21) - 1) } else { self.mask };
+        let address_mask = if block {
+            self.mask & !((1 << 21) - 1)
+        } else {
+            self.mask
+        };
         let allowed = address_mask
             | if level < 3 && !block {
                 3 | (15 << 59)
@@ -279,14 +310,22 @@ impl TableEncoder for Format {
         }
         let slot = ((raw >> 2) & 7) as u8;
         if block {
-            self.validate_physical(address.checked_add((1 << 21) - 4096).ok_or(TableError::Descriptor)?)?;
-            if slot != self.normal { return Err(TableError::Descriptor); }
+            self.validate_physical(
+                address
+                    .checked_add((1 << 21) - 4096)
+                    .ok_or(TableError::Descriptor)?,
+            )?;
+            if slot != self.normal {
+                return Err(TableError::Descriptor);
+            }
         }
         let kind = if slot == self.normal {
             MemoryKind::Normal
         } else if Some(slot) == self.framebuffer {
             // Even a restrictive ancestor cannot excuse an executable scanout leaf.
-            if raw & (1 << 53) == 0 { return Err(TableError::Descriptor); }
+            if raw & (1 << 53) == 0 {
+                return Err(TableError::Descriptor);
+            }
             MemoryKind::BootFramebuffer
         } else if slot == self.device {
             MemoryKind::Device
@@ -309,14 +348,23 @@ impl TableEncoder for Format {
 /// Checked PoC cache-clean envelope from CTR_EL0.DminLine. Numeric plan only.
 /// Maintenance never addresses a line outside the exclusively retained pages.
 pub fn framebuffer_clean_range(
-    base: u64, bytes: usize, page_start: u64, page_end: u64, ctr: u64,
+    base: u64,
+    bytes: usize,
+    page_start: u64,
+    page_end: u64,
+    ctr: u64,
 ) -> Result<(u64, u64, u64), TableError> {
     let line = 4u64 << ((ctr >> 16) & 15);
     let end = base.checked_add(bytes as u64).ok_or(TableError::Geometry)?;
     let start = base & !(line - 1);
     let end = end.checked_add(line - 1).ok_or(TableError::Geometry)? & !(line - 1);
-    if bytes == 0 || page_start & 4095 != 0 || page_end & 4095 != 0
-        || start < page_start || end > page_end || start >= end {
+    if bytes == 0
+        || page_start & 4095 != 0
+        || page_end & 4095 != 0
+        || start < page_start
+        || end > page_end
+        || start >= end
+    {
         return Err(TableError::Geometry);
     }
     Ok((start, end, line))

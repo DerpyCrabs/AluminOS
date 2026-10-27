@@ -1,0 +1,73 @@
+{
+  "units": "microseconds",
+  "native_run": "run.HLOSvoYV",
+  "mapping_live": 512,
+  "measurements": {
+    "copy": [
+      {
+        "label": "4 KiB",
+        "native": 0.03980078125,
+        "linux": 0.033234375
+      },
+      {
+        "label": "64 KiB",
+        "native": 0.59175,
+        "linux": 0.53725
+      },
+      {
+        "label": "1 MiB",
+        "native": 11.231,
+        "linux": 14.47
+      },
+      {
+        "label": "16 MiB",
+        "native": 445.168,
+        "linux": 598.176
+      }
+    ],
+    "zero": [
+      {
+        "label": "4 KiB",
+        "native": 0.021421875,
+        "linux": 0.02134765625
+      },
+      {
+        "label": "64 KiB",
+        "native": 0.283625,
+        "linux": 0.283875
+      },
+      {
+        "label": "1 MiB",
+        "native": 4.732,
+        "linux": 5.963
+      },
+      {
+        "label": "16 MiB",
+        "native": 81.232,
+        "linux": 162.704
+      }
+    ],
+    "mapping": [
+      {
+        "label": "4 KiB",
+        "native": 7.296,
+        "linux": 4.528
+      },
+      {
+        "label": "64 KiB",
+        "native": 12.592,
+        "linux": 34.368
+      },
+      {
+        "label": "1 MiB",
+        "native": 103.008,
+        "linux": 649.712
+      },
+      {
+        "label": "16 MiB",
+        "native": 1561.648,
+        "linux": 11073.184
+      }
+    ]
+  }
+}

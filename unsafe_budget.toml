@@ -49,10 +49,12 @@ version = 1
 "arch/aarch64/host_tests.rs" = 0
 "arch/x86_64/host_tests.rs" = 0
 "tests/architecture/src/lib.rs" = 0
-"arch/aarch64/memory.rs" = 14
+"arch/aarch64/memory.rs" = 16
 "arch/x86_64/memory.rs" = 16
 "tests/architecture/src/mapping_tests.rs" = 5
 "kernel/src/memory_probe.rs" = 0
+"kernel/src/mapping_benchmark.rs" = 5
+"xtask/src/mapping_benchmark.rs" = 0
 "kernel/src/probe_store.rs" = 0
 "tests/architecture/src/probe_store_tests.rs" = 0
 "xtask/src/memory_probe.rs" = 0
@@ -385,3 +387,18 @@ version = 1
 "ui/scene/src/surface.rs" = 0
 "ui/scene/tests/surface.rs" = 0
 "kernel/src/native_surfaces.rs" = 0
+
+# ADR0099: explicit exclusive incremental owner; independent review required.
+"kernel/memory/src/tables/owned.rs" = 2
+"kernel/memory/tests/owned_tables.rs" = 2
+
+# ADR0100: pinned GPR-only Arm copy candidate assembly.
+"arch/aarch64/memory_ops.rs" = 0
+"kernel/src/memory_primitives.rs" = 6
+
+# Guarded actual-symbol fill measurement: function type, extern and three blocks.
+"kernel/src/memory_fill.rs" = 5
+
+"tests/mapping-performance/frame-pool/src/main.rs" = 0
+
+"kernel/memory/tests/frame_model.rs" = 0

@@ -1,0 +1,10 @@
+Linux aluminos-linux-comparison 6.8.0-147-generic #147-Ubuntu SMP PREEMPT_DYNAMIC Thu Sep 24 11:39:52 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin
+fdd4011c1c44489e7d0a291873a2caceea591a240d334f806e903dd67ba8206d  /home/aluminos/memory-primitives-reference/fill.c
+9ae56d9311817a18085f2398ddc0085b830743f61a5df4d4438bf00cdbfa8e31  /home/aluminos/memory-primitives-reference/fill
+	linux-vdso.so.1 (0x0000ede493ae7000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ede4938b0000)
+	/lib/ld-linux-aarch64.so.1 (0x0000ede493aa0000)

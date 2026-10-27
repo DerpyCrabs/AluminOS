@@ -1,0 +1,9 @@
+kernel/memory/Cargo.toml: OK
+kernel/memory/src/boot.rs: OK
+kernel/memory/src/frames.rs: OK
+kernel/memory/src/lib.rs: OK
+kernel/memory/src/manifest.rs: OK
+kernel/memory/src/tables.rs: OK
+kernel/memory/src/tables/owned.rs: OK
+tests/mapping-performance/frame-pool/Cargo.toml: OK
+tests/mapping-performance/frame-pool/src/main.rs: OK

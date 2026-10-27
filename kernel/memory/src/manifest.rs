@@ -162,7 +162,18 @@ impl<const N: usize> Manifest<N> {
         mapping: Mapping,
         owned: bool,
     ) -> Result<(), ManifestError> {
-        for prior in self.iter() {
+        self.validate_update(None, Some(mapping), owned)?;
+        self.entries[self.len] = Some(mapping);
+        self.len += 1;
+        Ok(())
+    }
+    /// Validate a prospective exact update without copying bounded intentions.
+    pub(crate) fn validate_update(&self, remove: Option<Mapping>, add: Option<Mapping>, owned: bool) -> Result<(), ManifestError> {
+        let Some(mapping) = add else { return Ok(()); };
+        if owned && mapping.permissions.executable() {
+            return Err(ManifestError::WritableExecutableAlias);
+        }
+        for prior in self.iter().filter(|prior| Some(**prior) != remove) {
             if prior.virtual_range.overlaps(mapping.virtual_range) {
                 return Err(ManifestError::VirtualOverlap);
             }
@@ -180,11 +191,9 @@ impl<const N: usize> Manifest<N> {
                 }
             }
         }
-        if self.len == N {
+        if self.len == N && remove.is_none() {
             return Err(ManifestError::Capacity);
         }
-        self.entries[self.len] = Some(mapping);
-        self.len += 1;
         Ok(())
     }
 }

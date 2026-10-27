@@ -1,0 +1,4 @@
+     Locking 1 package to highest Rust 1.101.0-nightly compatible version
+   Compiling aluminos-memory v0.1.0 (/home/crab/Projects/AluminOS-runs/run.Bh0VM1VO/kernel/memory)
+   Compiling frame-pool-measurement v0.1.0 (/home/crab/Projects/AluminOS-runs/run.Bh0VM1VO/tests/mapping-performance/frame-pool)
+    Finished `release` profile [optimized] target(s) in 0.47s

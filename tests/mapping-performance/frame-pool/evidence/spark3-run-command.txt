@@ -1,0 +1,1 @@
+taskset -c 0 target/frame-pool/aarch64-unknown-linux-gnu/release/frame-pool-measurement > raw.csv 2> checks.txt

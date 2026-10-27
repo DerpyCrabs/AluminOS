@@ -406,9 +406,21 @@ unsafe impl NativeServices for BrowserOwner {
         self.host.now_ns() / 1_000_000
     }
     fn poll(&self) {
+        let started=if cfg!(feature="test-browser-google") { self.host.now_ns() } else {0};
         let tasks = self.state(|s| s.poll(self.immortal(), self.now_ms()));
         self.enqueue(tasks);
+        let network_done=if cfg!(feature="test-browser-google") { self.host.now_ns() } else {0};
         self.poll_input();
+        if cfg!(feature="test-browser-google") {
+            static COUNT: AtomicU64=AtomicU64::new(0);
+            static NETWORK: AtomicU64=AtomicU64::new(0);
+            static INPUT: AtomicU64=AtomicU64::new(0);
+            let now=self.host.now_ns();
+            let network=NETWORK.fetch_add(network_done.saturating_sub(started),Ordering::Relaxed)+network_done.saturating_sub(started);
+            let input=INPUT.fetch_add(now.saturating_sub(network_done),Ordering::Relaxed)+now.saturating_sub(network_done);
+            let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
+            if count%4096==0 { crate::browser_guest::native_failure(format_args!("service-poll count={count} network-total-ns={network} input-total-ns={input}")); }
+        }
     }
     fn wait(&self, epoch: &AtomicU64, observed: u64, deadline_ms: Option<u64>) {
         self.assert_owner();
@@ -541,10 +553,24 @@ pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
     owner.assert_owner();
     // Retain under the allocator mask and transfer directly to the scene. The
     // producer may only reacquire after this Image is replaced/dropped.
-    let _mask = owner.irq_mask();
+    let started=if cfg!(feature="test-browser-google") {owner.host.now_ns()} else {0};
+    let mask = owner.irq_mask();
     let image = owner.surfaces("image", |s| s.image(view, address));
-    owner.state(|s| {
+    let composed=owner.state(|s| {
         s.present_image(view, image).unwrap_or_else(|_| owner.die());
+        let composed=if cfg!(feature="test-browser-google") {owner.host.now_ns()} else {0};
         owner.host.present_frame(&s.output).unwrap_or_else(|_| owner.die());
+        composed
     });
+    let finished=if cfg!(feature="test-browser-google") {owner.host.now_ns()} else {0};
+    drop(mask);
+    if cfg!(feature="test-browser-google") {
+        static COUNT: AtomicU64=AtomicU64::new(0);
+        static COMPOSE: AtomicU64=AtomicU64::new(0);
+        static SCANOUT: AtomicU64=AtomicU64::new(0);
+        let compose=COMPOSE.fetch_add(composed.saturating_sub(started),Ordering::Relaxed)+composed.saturating_sub(started);
+        let scanout=SCANOUT.fetch_add(finished.saturating_sub(composed),Ordering::Relaxed)+finished.saturating_sub(composed);
+        let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
+        if count%64==0 { crate::browser_guest::native_failure(format_args!("native-presentation count={count} compose-total-ns={compose} scanout-total-ns={scanout}")); }
+    }
 }

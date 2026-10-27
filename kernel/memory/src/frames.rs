@@ -19,16 +19,31 @@ pub enum FrameError {
     OutOfMemory,
 }
 
+type Index = u32;
+const NONE: Index = u32::MAX;
+
 #[derive(Clone, Copy)]
 struct Extent {
     start: u64,
     end: u64,
+    max_free: u64,
+    prev: Index,
+    next: Index,
+    left: Index,
+    right: Index,
+    height: u8,
     free: bool,
 }
 impl Extent {
     const EMPTY: Self = Self {
         start: 0,
         end: 0,
+        max_free: 0,
+        prev: NONE,
+        next: NONE,
+        left: NONE,
+        right: NONE,
+        height: 0,
         free: false,
     };
 }
@@ -36,48 +51,235 @@ impl Extent {
 struct State<const N: usize> {
     entries: [Extent; N],
     len: usize,
+    head: Index,
+    tail: Index,
+    root: Index,
+    unused: Index,
 }
 impl<const N: usize> State<N> {
+    fn node(&self, i: Index) -> Extent {
+        self.entries[i as usize]
+    }
+    fn height(&self, i: Index) -> u8 {
+        if i == NONE { 0 } else { self.node(i).height }
+    }
+    fn maximum(&self, i: Index) -> u64 {
+        if i == NONE { 0 } else { self.node(i).max_free }
+    }
+    fn refresh(&mut self, i: Index) {
+        let n = self.node(i);
+        self.entries[i as usize].height = 1 + self.height(n.left).max(self.height(n.right));
+        self.entries[i as usize].max_free = (n.end - n.start)
+            .max(self.maximum(n.left))
+            .max(self.maximum(n.right));
+    }
+    fn rotate_left(&mut self, i: Index) -> Index {
+        let r = self.node(i).right;
+        self.entries[i as usize].right = self.node(r).left;
+        self.entries[r as usize].left = i;
+        self.refresh(i);
+        self.refresh(r);
+        r
+    }
+    fn rotate_right(&mut self, i: Index) -> Index {
+        let l = self.node(i).left;
+        self.entries[i as usize].left = self.node(l).right;
+        self.entries[l as usize].right = i;
+        self.refresh(i);
+        self.refresh(l);
+        l
+    }
+    fn balance(&mut self, i: Index) -> Index {
+        self.refresh(i);
+        let n = self.node(i);
+        let delta = i16::from(self.height(n.left)) - i16::from(self.height(n.right));
+        if delta > 1 {
+            let l = self.node(n.left);
+            if self.height(l.left) < self.height(l.right) {
+                let root = self.rotate_left(n.left);
+                self.entries[i as usize].left = root;
+            }
+            self.rotate_right(i)
+        } else if delta < -1 {
+            let r = self.node(n.right);
+            if self.height(r.right) < self.height(r.left) {
+                let root = self.rotate_right(n.right);
+                self.entries[i as usize].right = root;
+            }
+            self.rotate_left(i)
+        } else {
+            i
+        }
+    }
+    fn insert_tree(&mut self, root: Index, i: Index) -> Index {
+        if root == NONE {
+            self.entries[i as usize].left = NONE;
+            self.entries[i as usize].right = NONE;
+            self.refresh(i);
+            return i;
+        }
+        if self.node(i).start < self.node(root).start {
+            let child = self.insert_tree(self.node(root).left, i);
+            self.entries[root as usize].left = child;
+        } else {
+            let child = self.insert_tree(self.node(root).right, i);
+            self.entries[root as usize].right = child;
+        }
+        self.balance(root)
+    }
+    // Extract links, never copy payloads: partition and lease identities stay stable.
+    fn extract_min(&mut self, root: Index) -> (Index, Index) {
+        let n = self.node(root);
+        if n.left == NONE {
+            return (n.right, root);
+        }
+        let (left, minimum) = self.extract_min(n.left);
+        self.entries[root as usize].left = left;
+        (self.balance(root), minimum)
+    }
+    fn remove_tree(&mut self, root: Index, i: Index) -> Index {
+        let n = self.node(root);
+        if root == i {
+            if n.right == NONE {
+                return n.left;
+            }
+            let (right, replacement) = self.extract_min(n.right);
+            self.entries[replacement as usize].left = n.left;
+            self.entries[replacement as usize].right = right;
+            return self.balance(replacement);
+        }
+        if self.node(i).start < n.start {
+            let child = self.remove_tree(n.left, i);
+            self.entries[root as usize].left = child;
+        } else {
+            let child = self.remove_tree(n.right, i);
+            self.entries[root as usize].right = child;
+        }
+        self.balance(root)
+    }
+    fn index_free(&mut self, i: Index) {
+        self.root = self.insert_tree(self.root, i);
+    }
+    fn unindex_free(&mut self, i: Index) {
+        self.root = self.remove_tree(self.root, i);
+    }
+    fn take_slot(&mut self) -> Index {
+        let i = self.unused;
+        self.unused = self.node(i).left;
+        self.len += 1;
+        i
+    }
+    fn return_slot(&mut self, i: Index) {
+        self.entries[i as usize] = Extent {
+            left: self.unused,
+            ..Extent::EMPTY
+        };
+        self.unused = i;
+        self.len -= 1;
+    }
     fn append_free(&mut self, start: u64, end: u64) -> Result<(), FrameError> {
-        if self.len > 0 && self.entries[self.len - 1].end == start {
-            self.entries[self.len - 1].end = end;
+        if self.tail != NONE && self.node(self.tail).end == start {
+            let i = self.tail;
+            self.unindex_free(i);
+            self.entries[i as usize].end = end;
+            self.index_free(i);
             return Ok(());
         }
         if self.len == N {
             return Err(FrameError::Capacity);
         }
-        self.entries[self.len] = Extent {
+        let i = self.take_slot();
+        self.entries[i as usize] = Extent {
             start,
             end,
             free: true,
+            prev: self.tail,
+            ..Extent::EMPTY
         };
-        self.len += 1;
+        if self.tail == NONE {
+            self.head = i;
+        } else {
+            self.entries[self.tail as usize].next = i;
+        }
+        self.tail = i;
+        self.index_free(i);
         Ok(())
     }
-
-    // Called only after allocation has preflighted space for all insertions.
-    fn insert(&mut self, index: usize, extent: Extent) {
-        self.entries.copy_within(index..self.len, index + 1);
-        self.entries[index] = extent;
-        self.len += 1;
-    }
-
-    fn coalesce(&mut self) {
-        let mut written = 0;
-        for read in 0..self.len {
-            let entry = self.entries[read];
-            if written > 0
-                && entry.free
-                && self.entries[written - 1].free
-                && self.entries[written - 1].end == entry.start
-            {
-                self.entries[written - 1].end = entry.end;
-            } else {
-                self.entries[written] = entry;
-                written += 1;
+    // In-order search preserves first feasible address. Max-length pruning is
+    // logarithmic for ordinary page-aligned first fits; arbitrary alignments or
+    // metadata pressure can require visiting multiple candidate subtrees.
+    fn find_fit(
+        &self,
+        i: Index,
+        bytes: u64,
+        alignment: u64,
+        failure: &mut FrameError,
+    ) -> Option<(Index, u64, u64)> {
+        if i == NONE || self.maximum(i) < bytes {
+            return None;
+        }
+        let n = self.node(i);
+        if let Some(found) = self.find_fit(n.left, bytes, alignment, failure) {
+            return Some(found);
+        }
+        if let Some(start) = n
+            .start
+            .checked_add(alignment - 1)
+            .map(|v| v & !(alignment - 1))
+        {
+            if let Some(end) = start.checked_add(bytes) {
+                if end <= n.end {
+                    let extra = usize::from(start > n.start) + usize::from(end < n.end);
+                    if extra <= N - self.len {
+                        return Some((i, start, end));
+                    }
+                    *failure = FrameError::Capacity;
+                }
             }
         }
-        self.len = written;
+        self.find_fit(n.right, bytes, alignment, failure)
+    }
+    fn release(&mut self, i: Index) {
+        let n = self.node(i);
+        let mut prev = n.prev;
+        let mut next = n.next;
+        let mut start = n.start;
+        let mut end = n.end;
+        if prev != NONE && self.node(prev).free && self.node(prev).end == start {
+            let neighbor = self.node(prev);
+            self.unindex_free(prev);
+            start = neighbor.start;
+            let removed = prev;
+            prev = neighbor.prev;
+            self.return_slot(removed);
+        }
+        if next != NONE && self.node(next).free && self.node(next).start == end {
+            let neighbor = self.node(next);
+            self.unindex_free(next);
+            end = neighbor.end;
+            let removed = next;
+            next = neighbor.next;
+            self.return_slot(removed);
+        }
+        self.entries[i as usize] = Extent {
+            start,
+            end,
+            prev,
+            next,
+            free: true,
+            ..Extent::EMPTY
+        };
+        if prev == NONE {
+            self.head = i;
+        } else {
+            self.entries[prev as usize].next = i;
+        }
+        if next == NONE {
+            self.tail = i;
+        } else {
+            self.entries[next as usize].prev = i;
+        }
+        self.index_free(i);
     }
 }
 
@@ -101,10 +303,21 @@ impl<const N: usize> NumericFramePool<N> {
                 return Err(FrameError::Overlap);
             }
         }
+        // NONE is reserved; reject unrepresentable capacities rather than truncate.
+        if N > NONE as usize {
+            return Err(FrameError::Capacity);
+        }
         let mut state = State {
             entries: [Extent::EMPTY; N],
             len: 0,
+            head: NONE,
+            tail: NONE,
+            root: NONE,
+            unused: if N == 0 { NONE } else { 0 },
         };
+        for i in 0..N {
+            state.entries[i].left = if i + 1 < N { (i + 1) as Index } else { NONE };
+        }
         // Select ranges in address order without a heap or an input-size bound.
         let mut previous_end = 0;
         for _ in 0..usable.len() {
@@ -145,12 +358,15 @@ impl<const N: usize> NumericFramePool<N> {
         let state = self.state.borrow();
         let mut free = 0;
         let mut largest = 0;
-        for entry in &state.entries[..state.len] {
+        let mut i = state.head;
+        while i != NONE {
+            let entry = state.node(i);
             if entry.free {
-                let pages = (entry.end-entry.start)/PAGE_SIZE;
+                let pages = (entry.end - entry.start) / PAGE_SIZE;
                 free += pages;
                 largest = largest.max(pages);
             }
+            i = entry.next;
         }
         (state.len, free, largest)
     }
@@ -172,58 +388,64 @@ impl<const N: usize> NumericFramePool<N> {
             .ok_or(FrameError::Overflow)?;
         let mut state = self.state.borrow_mut();
         let mut failure = FrameError::OutOfMemory;
-        for index in 0..state.len {
-            let extent = state.entries[index];
-            if !extent.free {
-                continue;
-            }
-            let Some(rounded) = extent.start.checked_add(alignment - 1) else {
-                continue;
+        let Some((index, start, end)) = state.find_fit(state.root, bytes, alignment, &mut failure)
+        else {
+            return Err(failure);
+        };
+        let range =
+            PhysRange::new(PhysAddr::new(start), bytes).map_err(|_| FrameError::Overflow)?;
+        let extent = state.node(index);
+        state.unindex_free(index);
+        let mut prev = extent.prev;
+        let mut next = extent.next;
+        if start > extent.start {
+            let prefix = state.take_slot();
+            state.entries[prefix as usize] = Extent {
+                start: extent.start,
+                end: start,
+                prev,
+                next: index,
+                free: true,
+                ..Extent::EMPTY
             };
-            let start = rounded & !(alignment - 1);
-            let Some(end) = start.checked_add(bytes) else {
-                continue;
-            };
-            if end > extent.end {
-                continue;
+            if prev == NONE {
+                state.head = prefix;
+            } else {
+                state.entries[prev as usize].next = prefix;
             }
-            let before = start > extent.start;
-            let after = end < extent.end;
-            let extra = usize::from(before) + usize::from(after);
-            if extra > N - state.len {
-                failure = FrameError::Capacity;
-                continue;
-            }
-            let range =
-                PhysRange::new(PhysAddr::new(start), bytes).map_err(|_| FrameError::Overflow)?;
-            state.entries[index] = Extent {
-                start,
-                end,
-                free: false,
-            };
-            if after {
-                state.insert(
-                    index + 1,
-                    Extent {
-                        start: end,
-                        end: extent.end,
-                        free: true,
-                    },
-                );
-            }
-            if before {
-                state.insert(
-                    index,
-                    Extent {
-                        start: extent.start,
-                        end: start,
-                        free: true,
-                    },
-                );
-            }
-            return Ok(FrameLease { pool: self, range });
+            prev = prefix;
+            state.index_free(prefix);
         }
-        Err(failure)
+        if end < extent.end {
+            let suffix = state.take_slot();
+            state.entries[suffix as usize] = Extent {
+                start: end,
+                end: extent.end,
+                prev: index,
+                next,
+                free: true,
+                ..Extent::EMPTY
+            };
+            if next == NONE {
+                state.tail = suffix;
+            } else {
+                state.entries[next as usize].prev = suffix;
+            }
+            next = suffix;
+            state.index_free(suffix);
+        }
+        state.entries[index as usize] = Extent {
+            start,
+            end,
+            prev,
+            next,
+            ..Extent::EMPTY
+        };
+        Ok(FrameLease {
+            pool: self,
+            range,
+            index,
+        })
     }
 }
 
@@ -233,6 +455,7 @@ impl<const N: usize> NumericFramePool<N> {
 pub struct FrameLease<'a, const N: usize> {
     pool: &'a NumericFramePool<N>,
     range: PhysRange,
+    index: Index,
 }
 impl<const N: usize> FrameLease<'_, N> {
     /// A copy of the numeric range; it grants no mapping or write capability.
@@ -250,21 +473,105 @@ impl<const N: usize> FrameLease<'_, N> {
 }
 impl<const N: usize> Drop for FrameLease<'_, N> {
     fn drop(&mut self) {
-        // The lease's occupied entry is already reserved. No insertion, capacity
-        // check, arithmetic on addresses, callback, or exposed RefCell guard is
-        // involved. Coalescing can only decrease len. Exclusive lease creation
-        // and private fields guarantee exactly one matching occupied entry.
-        let mut state = self.pool.state.borrow_mut();
-        for index in 0..state.len {
-            let entry = &mut state.entries[index];
-            if !entry.free
-                && entry.start == self.range.start().get()
-                && entry.end == self.range.end().get()
-            {
-                entry.free = true;
-                state.coalesce();
-                return;
+        // The private stable slot remains occupied for this lease's lifetime.
+        // Only its immediate physical neighbors can coalesce; no slot is needed.
+        self.pool.state.borrow_mut().release(self.index);
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> State<N> {
+    fn check_invariants(&self) {
+        fn tree<const N: usize>(
+            state: &State<N>,
+            i: Index,
+            seen: &mut [bool; N],
+            low: Option<u64>,
+            high: Option<u64>,
+        ) -> (u8, u64) {
+            if i == NONE {
+                return (0, 0);
+            }
+            assert!((i as usize) < N);
+            assert!(!seen[i as usize]);
+            seen[i as usize] = true;
+            let n = state.node(i);
+            assert!(n.free);
+            assert!(low.is_none_or(|v| v < n.start));
+            assert!(high.is_none_or(|v| n.start < v));
+            let (lh, lm) = tree(state, n.left, seen, low, Some(n.start));
+            let (rh, rm) = tree(state, n.right, seen, Some(n.start), high);
+            assert!(lh.abs_diff(rh) <= 1);
+            assert_eq!(n.height, 1 + lh.max(rh));
+            assert_eq!(n.max_free, (n.end - n.start).max(lm).max(rm));
+            (n.height, n.max_free)
+        }
+        let mut indexed = [false; N];
+        tree(self, self.root, &mut indexed, None, None);
+        let mut occupied = [false; N];
+        let mut prev = NONE;
+        let mut i = self.head;
+        let mut count = 0;
+        while i != NONE {
+            assert!((i as usize) < N);
+            assert!(!occupied[i as usize]);
+            occupied[i as usize] = true;
+            let n = self.node(i);
+            assert!(n.start < n.end);
+            assert_eq!(n.prev, prev);
+            assert_eq!(indexed[i as usize], n.free);
+            if prev != NONE {
+                let p = self.node(prev);
+                assert!(p.end <= n.start);
+                assert!(!(p.free && n.free && p.end == n.start));
+            }
+            prev = i;
+            i = n.next;
+            count += 1;
+        }
+        assert_eq!(prev, self.tail);
+        assert_eq!(count, self.len);
+        i = self.unused;
+        while i != NONE {
+            assert!((i as usize) < N);
+            assert!(!occupied[i as usize]);
+            assert!(!indexed[i as usize]);
+            occupied[i as usize] = true;
+            count += 1;
+            i = self.node(i).left;
+        }
+        assert_eq!(count, N);
+        assert!(occupied.into_iter().all(|v| v));
+    }
+}
+
+#[cfg(test)]
+mod indexed_tests {
+    use super::*;
+
+    #[test]
+    fn rotations_removals_and_slot_reuse_preserve_partition() {
+        let usable: [PhysRange; 31] = core::array::from_fn(|i| {
+            PhysRange::new(PhysAddr::new(i as u64 * 4 * PAGE_SIZE), 3 * PAGE_SIZE).unwrap()
+        });
+        let pool = NumericFramePool::<96>::new(&usable, &[]).unwrap();
+        pool.state.borrow().check_invariants();
+        let mut leases: [Option<FrameLease<'_, 96>>; 62] = core::array::from_fn(|_| None);
+        for lease in &mut leases {
+            *lease = Some(pool.allocate(1, 1).unwrap());
+            pool.state.borrow().check_invariants();
+        }
+        for offset in [0, 1] {
+            for i in (offset..62).step_by(2) {
+                drop(leases[i].take());
+                pool.state.borrow().check_invariants();
             }
         }
+        assert_eq!(pool.availability(), (31, 93, 3));
+        for _ in 0..31 {
+            pool.allocate(3, 1).unwrap().retain();
+            pool.state.borrow().check_invariants();
+        }
+        assert_eq!(pool.availability(), (31, 0, 0));
     }
 }

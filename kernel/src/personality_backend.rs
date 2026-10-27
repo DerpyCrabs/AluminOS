@@ -437,6 +437,13 @@ mod production {
         tasks: RefCell<[Option<TaskName>; TASK_LIMIT]>,
     }
     impl Backend {
+        #[cfg(feature="test-mapping-benchmark")]
+        pub(crate) fn benchmark_guarded_mapping(&self,count:usize)->Result<NativeMapping> {
+            self.vm_admitted()?; let _mask=IrqMask::new(self.host);
+            if count==0 || count>7168 {return Err(Error::Invalid);}
+            let pages=self.frames.allocate(count as u64,1).map_err(|_|Error::Exhausted)?;
+            self.publish_view_layout(pages,MappingAccess::ReadWrite,arch::memory::owned::Layout::Guarded)
+        }
         /// # Safety
         /// This component is immortal once published. Sole designated CPU only;
         /// no IRQ entry, migration or concurrent calls. Callbacks are retained
@@ -586,12 +593,12 @@ mod production {
             {
                 self.vm_admitted()?;let _mask=IrqMask::new(self.host);
                 if count==0 || count>7168{return Err(Error::Invalid);}
-                let mut pages=self.frames.allocate(count as u64,1).map_err(|error| {
+                let pages=self.frames.allocate(count as u64,1).map_err(|error| {
                     #[cfg(feature="test-browser-google")]
                     crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error; Error::Exhausted
                 })?;
-                pages.as_bytes_mut().fill(0);
+                // Frames::allocate already initializes every byte to zero.
                 self.publish_view(pages,access)
             }
         }
@@ -685,12 +692,12 @@ mod production {
                 let alignment=alignment_pages.checked_mul(4096).ok_or(Error::Overflow)?;
                 let layout=arch::memory::owned::Layout::aligned(alignment as u64).map_err(|_|Error::Unsupported)?;
                 let _mask=IrqMask::new(self.host);
-                let mut pages=self.frames.allocate(count as u64,1).map_err(|error|{
+                let pages=self.frames.allocate(count as u64,1).map_err(|error|{
                     #[cfg(feature="test-browser-google")]
                     crate::browser_guest::native_failure(format_args!("aligned-frame-allocation pages={count} alignment={alignment} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error;Error::Exhausted
                 })?;
-                pages.as_bytes_mut().fill(0);
+                // Frames::allocate already initializes every byte to zero.
                 let mapping=self.publish_view_layout(pages,MappingAccess::ReadWrite,layout)?;
                 let base=mapping.base();
                 #[cfg(feature="test-browser-google")]

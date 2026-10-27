@@ -1,0 +1,2 @@
+symbol=memset address=0xeda4f6882d80 library=/lib/aarch64-linux-gnu/libc.so.6 resolved_symbol=<IFUNC implementation>
+correctness PASS guard-pages=true c_int-truncation=true

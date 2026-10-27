@@ -1,0 +1,362 @@
+[
+  {
+    "implementation": "memcpy",
+    "bytes": "64",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 6400,
+    "p95_ns": 7040
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "64",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 6496,
+    "p95_ns": 6960
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "64",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 6480,
+    "p95_ns": 7200
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "64",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 6688,
+    "p95_ns": 7392
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "64",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 8592,
+    "p95_ns": 8768
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "64",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 8784,
+    "p95_ns": 8992
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "256",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 9760,
+    "p95_ns": 10288
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "256",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 9968,
+    "p95_ns": 10080
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "256",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 10304,
+    "p95_ns": 10608
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "256",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 10240,
+    "p95_ns": 10640
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "256",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 10624,
+    "p95_ns": 10960
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "256",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 10640,
+    "p95_ns": 10944
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "4096",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 136128,
+    "p95_ns": 138272
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "4096",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 136304,
+    "p95_ns": 138832
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "4096",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 136336,
+    "p95_ns": 138416
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "4096",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 136224,
+    "p95_ns": 137680
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "4096",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 151056,
+    "p95_ns": 152384
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "4096",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "4096",
+    "samples": 21,
+    "median_ns": 149216,
+    "p95_ns": 154288
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "65536",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 137536,
+    "p95_ns": 140544
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "65536",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 137104,
+    "p95_ns": 139056
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "65536",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 149952,
+    "p95_ns": 152224
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "65536",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 150736,
+    "p95_ns": 625344
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "65536",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 151008,
+    "p95_ns": 152512
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "65536",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "256",
+    "samples": 21,
+    "median_ns": 151280,
+    "p95_ns": 155040
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "1048576",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 231520,
+    "p95_ns": 242896
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "1048576",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 223056,
+    "p95_ns": 241264
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "1048576",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 221136,
+    "p95_ns": 243280
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "1048576",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 228208,
+    "p95_ns": 241856
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "1048576",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 236928,
+    "p95_ns": 248672
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "1048576",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "16",
+    "samples": 21,
+    "median_ns": 225056,
+    "p95_ns": 881792
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "16777216",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 598176,
+    "p95_ns": 1473008
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "16777216",
+    "source_offset": "0",
+    "destination_offset": "0",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 587056,
+    "p95_ns": 598160
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "16777216",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 632608,
+    "p95_ns": 1605968
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "16777216",
+    "source_offset": "1",
+    "destination_offset": "0",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 629664,
+    "p95_ns": 1612336
+  },
+  {
+    "implementation": "memcpy",
+    "bytes": "16777216",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 634272,
+    "p95_ns": 1616576
+  },
+  {
+    "implementation": "memmove",
+    "bytes": "16777216",
+    "source_offset": "1",
+    "destination_offset": "3",
+    "iterations": "1",
+    "samples": 21,
+    "median_ns": 625424,
+    "p95_ns": 1593392
+  }
+]

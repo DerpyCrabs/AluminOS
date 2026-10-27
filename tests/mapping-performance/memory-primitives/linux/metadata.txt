@@ -1,0 +1,4 @@
+symbol=memcpy address=0xf460a22b1b80 library=/lib/aarch64-linux-gnu/libc.so.6 resolved_symbol=<IFUNC implementation>
+symbol=memmove address=0xf460a22b1c80 library=/lib/aarch64-linux-gnu/libc.so.6 resolved_symbol=<IFUNC implementation>
+correctness PASS guard-pages=true
+memory-primitives PASS

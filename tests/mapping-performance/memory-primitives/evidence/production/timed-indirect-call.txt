@@ -1,0 +1,69 @@
+
+/home/crab/Projects/AluminOS-runs/run.xvwPZPQ7/target/xtask/logs/run-1793123904577941997-385503/build/aarch64/mapping-benchmark/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff80037244 <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter>:
+ffffffff80039d98: b4002642     	cbz	x2, 0xffffffff8003a260 <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x301c>
+ffffffff80039d9c: 52994009     	mov	w9, #0xca00     // =51712
+ffffffff80039da0: aa1f03e3     	mov	x3, xzr
+ffffffff80039da4: 72a77349     	movk	w9, #0x3b9a, lsl #16
+ffffffff80039da8: 9b097d00     	mul	x0, x8, x9
+ffffffff80039dac: 9bc97d01     	umulh	x1, x8, x9
+ffffffff80039db0: 94049f26     	bl	0xffffffff80161a48 <__udivti3>
+ffffffff80039db4: b50025a1     	cbnz	x1, 0xffffffff8003a268 <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x3024>
+ffffffff80039db8: 089ffe7f     	stlrb	wzr, [x19]
+ffffffff80039dbc: aa0003f4     	mov	x20, x0
+ffffffff80039dc0: f94f5be8     	ldr	x8, [sp, #0x1eb0]
+ffffffff80039dc4: b4000408     	cbz	x8, 0xffffffff80039e44 <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x2c00>
+ffffffff80039dc8: aa1f03f6     	mov	x22, xzr
+ffffffff80039dcc: f94f6fe8     	ldr	x8, [sp, #0x1ed8]
+ffffffff80039dd0: 910443fc     	add	x28, sp, #0x110
+ffffffff80039dd4: 910006d6     	add	x22, x22, #0x1
+ffffffff80039dd8: f90f47e8     	str	x8, [sp, #0x1e88]
+ffffffff80039ddc: 914007e8     	add	x8, sp, #0x1, lsl #12 // =0x1000
+ffffffff80039de0: 913a2108     	add	x8, x8, #0xe88
+ffffffff80039de4: 8b1502e8     	add	x8, x23, x21
+ffffffff80039de8: f90df7e8     	str	x8, [sp, #0x1be8]
+ffffffff80039dec: 914007e8     	add	x8, sp, #0x1, lsl #12 // =0x1000
+ffffffff80039df0: 912fa108     	add	x8, x8, #0xbe8
+ffffffff80039df4: f94053e8     	ldr	x8, [sp, #0xa0]
+ffffffff80039df8: f90e2fe8     	str	x8, [sp, #0x1c58]
+ffffffff80039dfc: 914007e8     	add	x8, sp, #0x1, lsl #12 // =0x1000
+ffffffff80039e00: 91316108     	add	x8, x8, #0xc58
+ffffffff80039e04: f94f57e8     	ldr	x8, [sp, #0x1ea8]
+ffffffff80039e08: f9008be8     	str	x8, [sp, #0x110]
+ffffffff80039e0c: f94f47e8     	ldr	x8, [sp, #0x1e88]
+ffffffff80039e10: f94df7e0     	ldr	x0, [sp, #0x1be8]
+ffffffff80039e14: f94e2fe1     	ldr	x1, [sp, #0x1c58]
+ffffffff80039e18: f9408be2     	ldr	x2, [sp, #0x110]
+ffffffff80039e1c: d63f0100     	blr	x8
+ffffffff80039e20: f90ea7e0     	str	x0, [sp, #0x1d48]
+ffffffff80039e24: f9008be0     	str	x0, [sp, #0x110]
+ffffffff80039e28: f94f5be8     	ldr	x8, [sp, #0x1eb0]
+ffffffff80039e2c: eb0802df     	cmp	x22, x8
+ffffffff80039e30: 54fffce3     	b.lo	0xffffffff80039dcc <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x2b88>
+ffffffff80039e34: 8b1502e8     	add	x8, x23, x21
+ffffffff80039e38: eb00011f     	cmp	x8, x0
+ffffffff80039e3c: 1a9f17f6     	cset	w22, eq
+ffffffff80039e40: 14000002     	b	0xffffffff80039e48 <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x2c04>
+ffffffff80039e44: 52800036     	mov	w22, #0x1       // =1
+ffffffff80039e48: 085ffe68     	ldaxrb	w8, [x19]
+ffffffff80039e4c: 350022c8     	cbnz	w8, 0xffffffff8003a2a4 <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x3060>
+ffffffff80039e50: 52800029     	mov	w9, #0x1        // =1
+ffffffff80039e54: 08087e69     	stxrb	w8, w9, [x19]
+ffffffff80039e58: 35ffff88     	cbnz	w8, 0xffffffff80039e48 <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x2c04>
+ffffffff80039e5c: f94027e8     	ldr	x8, [sp, #0x48]
+ffffffff80039e60: 39400108     	ldrb	w8, [x8]
+ffffffff80039e64: 35002308     	cbnz	w8, 0xffffffff8003a2c4 <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x3080>
+ffffffff80039e68: f9405fe8     	ldr	x8, [sp, #0xb8]
+ffffffff80039e6c: 52984e09     	mov	w9, #0xc270     // =49776
+ffffffff80039e70: f8696909     	ldr	x9, [x8, x9]
+ffffffff80039e74: d5033fdf     	isb
+ffffffff80039e78: d53be028     	mrs	x8, CNTPCT_EL0
+ffffffff80039e7c: f942b122     	ldr	x2, [x9, #0x560]
+ffffffff80039e80: b4002362     	cbz	x2, 0xffffffff8003a2ec <_RNvNtCshArCQrpxHgy_15aluminos_kernel13browser_guest5enter+0x30a8>
+ffffffff80039e84: 52994009     	mov	w9, #0xca00     // =51712
+ffffffff80039e88: aa1f03e3     	mov	x3, xzr
+ffffffff80039e8c: 72a77349     	movk	w9, #0x3b9a, lsl #16
+ffffffff80039e90: 9b097d00     	mul	x0, x8, x9

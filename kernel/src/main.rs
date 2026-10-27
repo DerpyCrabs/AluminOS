@@ -23,6 +23,12 @@ mod personality_backend;
 mod cxx_guest;
 #[cfg(feature = "test-browser")]
 mod browser_guest;
+#[cfg(feature="test-mapping-benchmark")]
+mod mapping_benchmark;
+#[cfg(feature="test-mapping-benchmark")]
+mod memory_primitives;
+#[cfg(feature = "test-mapping-benchmark")]
+mod memory_fill;
 #[cfg(feature="test-browser")]
 mod browser_input;
 #[cfg(feature="test-browser")]

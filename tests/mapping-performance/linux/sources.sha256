@@ -1,0 +1,3 @@
+009e251825dad1aac2369d5f0b29d100e3f1b1afb40232f68b882c5549fa4bcb  arch/arm64/include/asm/pgtable.h  https://raw.githubusercontent.com/torvalds/linux/v6.8/arch/arm64/include/asm/pgtable.h
+e3594e37337374a003ea0a8075406096bc963c57db46d07dbd8c3799d2e927eb  arch/arm64/include/asm/tlbflush.h  https://raw.githubusercontent.com/torvalds/linux/v6.8/arch/arm64/include/asm/tlbflush.h
+85a7bf0d9d61bf21e764a4ea4e458ed72863f1bf2acee9fdcbc2038524ba8266  mm/memory.c  https://raw.githubusercontent.com/torvalds/linux/v6.8/mm/memory.c

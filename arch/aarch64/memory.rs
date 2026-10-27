@@ -1,7 +1,7 @@
 //! One-shot EL1 takeover. No safe activation authority or mutable store escapes.
 //!
-//! Owned extension wrapper adds two unsafe sites to the prior 12; proposed
-//! total 14 awaits scoped policy review. Owned leaf changes live in mapping_owner.
+//! Exact unsafe ceiling: 16, including exclusive admission and range TLBI.
+//! Scoped reviews are recorded under ADR0099; owned changes live in mapping_owner.
 //! Architectural basis: Arm DDI 0595 (2021-09-30), MMFR0, SCTLR, TCR and
 //! TTBR0/1 entries; Cortex-X925 TRM 102807_0001_05, A.5.17 (MMFR3).
 //! https://documentation-service.arm.com/static/6166bfbaac265639eac59049
@@ -59,7 +59,7 @@ pub type Error = &'static str;
 const DEVICE_VA: u64 = 0x1000_0000;
 const TRANSITION_VA: u64 = 0x2000_0000;
 const SCTLR_BASELINE: u64 = 0x30d0_199d;
-type FinalTables = VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>;
+type FinalTables = aluminos_memory::tables::OwnedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>;
 type TransitionTables = VerifiedTables<Store, Format, 8, 1>;
 
 pub struct Active {
@@ -128,6 +128,28 @@ impl Active {
     }
 }
 
+// Small mutations must not evict translations for the entire OS/browser.
+// All-ASID, all-level VA invalidation includes ancestor walk caches; no TTL hint.
+// Larger transactions retain the established whole-regime fallback. The initial
+// crossover is deliberately bounded at 16 pages and measured by the mapping matrix.
+fn invalidate_mapping(range: VirtRange) {
+    // SAFETY: called only under the owned sole-PE masked EL1 transition. This
+    // performs translation maintenance, never grants backing access. DSB orders
+    // all preceding table writes, completion precedes any reuse or next phase.
+    unsafe {
+        asm!("dsb ishst", options(nostack,preserves_flags));
+        if range.page_count() <= 16 {
+            for page in 0..range.page_count() {
+                let operand=(range.page(page).expect("validated range").get() >> 12) & ((1u64 << 44)-1);
+                asm!("tlbi vaae1is, {}", in(reg) operand, options(nostack,preserves_flags));
+            }
+        } else {
+            asm!("tlbi vmalle1is", options(nostack,preserves_flags));
+        }
+        asm!("dsb ish", "isb", options(nostack,preserves_flags));
+    }
+}
+
 impl Active {
     /// Add bounded RW/NX pages without replacing any existing mapping.
     /// Returns the fresh post-publication report. Preflight failures retain the
@@ -165,123 +187,49 @@ impl Active {
             return Err("ARM mapping owner poisoned");
         }
         boot_store::extension_allowed_bounded::<W>(&self.retained, mapping)?;
-        let before = capture();
+        let before = capture_runtime(self.mapping_state);
         if !before.same_controls(self.mapping_state) || before.daif != 0x3c0 {
             return Err("ARM extension controls/root changed");
         }
         format_display(before, self.display.is_some())?;
-        let tables = self
-            ._final_tables
-            .take()
-            .ok_or("ARM mapping owner poisoned")?;
+        let tables = self._final_tables.as_mut().ok_or("ARM mapping owner poisoned")?;
         let allocated = tables.report().table_pages;
         let started = mapping_profile_start(profile_clock);
-        let prepared = Self::preflight_extension::<W>(tables, mapping);
+        let plan = tables.prepare_extension::<W>(mapping).map_err(|error| {
+            #[cfg(feature="test-browser-google")]
+            crate::browser_guest::native_failure(format_args!("ARM incremental preflight error={error:?} tables={allocated}"));
+            let _=error;
+            "ARM extension preflight rejected"
+        })?;
         mapping_profile_end(profile_clock, 1, started);
-        self.publish_extension::<W>(prepared, before, allocated, profile_clock)
-    }
-    // Keep the generic planner's large temporaries out of the publication
-    // caller frame even under LTO; the result is written into the caller slot.
-    #[inline(never)]
-    fn preflight_extension<const W: usize>(
-        tables: VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
-        mapping: Mapping,
-    ) -> Result<
-        aluminos_memory::tables::PreparedExtension<
-            Store,
-            Format,
-            { boot_store::TABLE_PAGES },
-            MAP_CAPACITY,
-            W,
-        >,
-        (
-            aluminos_memory::tables::TableError,
-            VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
-        ),
-    > {
-        tables.try_prepare_extension::<W>(mapping)
-    }
-    #[inline(never)]
-    fn publish_extension<const W: usize>(
-        &mut self,
-        prepared: Result<
-            aluminos_memory::tables::PreparedExtension<
-                Store,
-                Format,
-                { boot_store::TABLE_PAGES },
-                MAP_CAPACITY,
-                W,
-            >,
-            (
-                aluminos_memory::tables::TableError,
-                VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
-            ),
-        >,
-        before: State,
-        allocated: usize,
-        profile_clock: Option<&MappingProfileClock>,
-    ) -> Result<InspectionReport, &'static str> {
-        let plan = match prepared {
-            Ok(plan) => plan,
-            Err((error, tables)) => {
-                #[cfg(feature="test-browser-google")]
-                crate::browser_guest::native_failure(format_args!("ARM preflight error={error:?} tables={allocated} table-limit={} write-limit={W}",boot_store::TABLE_PAGES));
-                self._final_tables = Some(tables);
-                use aluminos_memory::{tables::TableError as T, ManifestError as M};
-                return Err(match error {
-                    T::Capacity => "ARM extension preflight table/write capacity",
-                    T::Manifest(M::Capacity) => "ARM extension preflight manifest capacity",
-                    T::Manifest(M::VirtualOverlap) => "ARM extension preflight virtual overlap",
-                    T::Manifest(M::CacheAlias) => "ARM extension preflight cache alias",
-                    T::Manifest(M::WritableExecutableAlias) => "ARM extension preflight W/X alias",
-                    T::Manifest(M::WritableReadOnlyAlias) => "ARM extension preflight W/RO alias",
-                    T::Manifest(_) => "ARM extension preflight manifest geometry",
-                    T::Storage => "ARM extension preflight storage",
-                    T::Geometry => "ARM extension preflight geometry",
-                    T::Descriptor => "ARM extension preflight descriptor",
-                    T::Allocation => "ARM extension preflight allocation",
-                    T::ReusedTable => "ARM extension preflight reused table",
-                    T::UnreachableTable => "ARM extension preflight unreachable table",
-                    T::Mismatch => "ARM extension preflight mismatch",
-                });
-            }
-        };
         let started = mapping_profile_start(profile_clock);
-        let published = plan.publish(|writes| {
-                // SAFETY: caller's sole-PE/masked/coherent arena contract; the plan
-                // has initialized unreachable pages. Order them before parent stores,
-                // then invalidate all stage-1 EL1 translations under the SAME TTBRs.
-                // No nomem: compiler ordering includes all staging/publication writes.
-                unsafe {
-                    asm!("dsb ishst", options(nostack, preserves_flags));
-                    let result = self.publication.publish_bounded::<W>(writes, allocated);
-                    asm!(
-                        "dsb ishst",
-                        "tlbi vmalle1is",
-                        "dsb ish",
-                        "isb",
-                        options(nostack, preserves_flags)
-                    );
-                    result
-                }
-            });
-        // Includes all publish validation/readback and the unchanged TLBI path.
+        // SAFETY: admitted concrete immutable Format/private arena; sole masked
+        // PE. Callback writes only the exact listed reachable entries. New table
+        // contents are initialized/read back before this ordered publication.
+        let published = unsafe { plan.publish(|writes| {
+            asm!("dsb ishst", options(nostack, preserves_flags));
+            let result = self.publication.publish_bounded::<W>(writes, allocated);
+            invalidate_mapping(mapping.virtual_range());
+            result
+        }) };
         mapping_profile_end(profile_clock, 2, started);
-        let tables = published.map_err(|_| "ARM extension publication failed; owner poisoned")?;
-        let after = capture();
-        if !after.same_controls(before) || after.roots != self.roots {
-            return Err("ARM post-extension controls/root changed; owner poisoned");
-        }
-        format_display(after, self.display.is_some())?;
+        let report = match published {
+            Ok(report) => report,
+            Err(_) => { self._final_tables=None; return Err("ARM extension publication failed; owner poisoned"); }
+        };
+        let after = capture_runtime(self.mapping_state);
         let started = mapping_profile_start(profile_clock);
-        let inspected = tables.inspect_roots(&after.roots.map(PhysAddr::new));
+        let valid = after.same_controls(before) && after.roots == self.roots
+            && format_display(after, self.display.is_some()).is_ok()
+            && self._final_tables.as_ref().is_some_and(|tables|
+                tables.check_root_addresses(&after.roots.map(PhysAddr::new)).is_ok());
         mapping_profile_end(profile_clock, 3, started);
-        let report = inspected.map_err(|_| "ARM extension readback failed; owner poisoned")?;
-        self._final_tables = Some(tables);
+        if !valid { self._final_tables=None; return Err("ARM post-extension controls/root changed; owner poisoned"); }
         self.report = report;
         self.roots = after.roots;
         Ok(report)
     }
+
 }
 
 #[derive(Clone, Copy)]
@@ -297,38 +245,40 @@ pub(super) struct State {
     vbar: u64,
     daif: u64,
 }
-pub(super) fn capture() -> State {
+pub(super) fn capture() -> State { capture_with_identity(None) }
+/// The admitted sole PE has immutable CPU feature identity. KVM traps ID reads;
+/// repeat only mutable controls in the runtime. Boot/fault diagnostics retain a
+/// full capture. No CPU migration, hotplug, or EL2 feature reconfiguration is
+/// permitted by the platform ownership contract.
+pub(super) fn capture_runtime(admitted: State) -> State {
+    capture_with_identity(Some(admitted))
+}
+fn capture_with_identity(admitted: Option<State>) -> State {
     let (el, mmfr0, mmfr3, tcr, sctlr, mair, lower, upper, sp, vbar, daif);
-    // SAFETY: takeover requires nontrapping EL1 register access. MMFR3's encoding
-    // is reserved RES0 on implementations predating its features (TRM A.5.17).
-    // No nomem: this observation must not float across table publication.
+    // SAFETY: nontrapping EL1, stable sole PE. Feature identity was captured at
+    // admission; mutable controls/root/vector/mask/SP are always read afresh.
+    // No nomem: observations must not float across publication.
     unsafe {
+        if let Some(state) = admitted {
+            mmfr0=state.mmfr0; mmfr3=state.mmfr3;
+        } else {
+            asm!("mrs {}, id_aa64mmfr0_el1", "mrs {}, S3_0_C0_C7_3",
+                out(reg) mmfr0, out(reg) mmfr3, options(nostack,preserves_flags));
+        }
         asm!(
-            "mrs {el}, CurrentEL", "mrs {mmfr0}, id_aa64mmfr0_el1",
-            "mrs {mmfr3}, S3_0_C0_C7_3", "mrs {tcr}, tcr_el1",
+            "mrs {el}, CurrentEL", "mrs {tcr}, tcr_el1",
             "mrs {sctlr}, sctlr_el1", "mrs {mair}, mair_el1",
             "mrs {lower}, ttbr0_el1", "mrs {upper}, ttbr1_el1",
             "mov {sp}, sp", "mrs {vbar}, vbar_el1", "mrs {daif}, daif",
-            el=out(reg) el, mmfr0=out(reg) mmfr0, mmfr3=out(reg) mmfr3,
-            tcr=out(reg) tcr, sctlr=out(reg) sctlr, mair=out(reg) mair,
+            el=out(reg) el, tcr=out(reg) tcr, sctlr=out(reg) sctlr, mair=out(reg) mair,
             lower=out(reg) lower, upper=out(reg) upper, sp=out(reg) sp,
             vbar=out(reg) vbar, daif=out(reg) daif,
             options(nostack, preserves_flags),
         );
     }
-    State {
-        el,
-        mmfr0,
-        mmfr3,
-        tcr,
-        sctlr,
-        mair,
-        roots: [lower, upper],
-        sp,
-        vbar,
-        daif,
-    }
+    State { el, mmfr0, mmfr3, tcr, sctlr, mair, roots:[lower,upper], sp, vbar, daif }
 }
+
 impl State {
     pub(super) fn same_controls(self, other: Self) -> bool {
         self.el == other.el
@@ -779,6 +729,11 @@ unsafe fn takeover_inner(
     let report = final_tables
         .inspect_roots(&after.roots.map(PhysAddr::new))
         .map_err(|_| "ARM post-switch actual-root inspection")?;
+    // SAFETY: Store is the one-shot private permanent contiguous arena; Format
+    // is immutable and rejects HA/HD. The sole PE retains masked publication,
+    // no aliases escape, and every future write uses the owned transaction API.
+    let final_tables = unsafe { FinalTables::admit(final_tables) }
+        .map_err(|_| "ARM exclusive table admission")?;
     Ok(Active {
         owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::WINDOW_END),
         display: display_resource,

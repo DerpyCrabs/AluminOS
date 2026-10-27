@@ -1,0 +1,4 @@
+{
+  "command": "cd /home/aluminos/mapping-performance && export LD_LIBRARY_PATH=/home/aluminos/linux-comparison/tools/host/usr/lib/aarch64-linux-gnu && /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -std=c17 -O3 -Wall -Wextra -Werror mapping.c -o mapping && ./mapping separated > raw.csv 2> metadata.txt",
+  "orchestration": "python3 tests/mapping-performance/linux/run.py"
+}

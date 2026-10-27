@@ -57,12 +57,12 @@ pub fn contract(arch:Arch)->&'static [u8] {
 pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str> {
     validate_network_memory(arch, args, "512M")
 }
-/// Validate an explicitly selected network image. Only ARM BrowserGoogle uses
+/// Validate an explicitly selected network image. Only explicitly selected large ARM browser profiles use
 /// the separate 8GiB contract; existing APIs continue authenticating 512MiB.
 pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
-    let memory = if case.is_diagnostic_browser() {
-        if arch != Arch::Aarch64 { return Err("Google launch requires ARM"); }
+    let memory = if case.uses_large_browser_profile() {
+        if arch != Arch::Aarch64 { return Err("large browser launch requires ARM"); }
         "8192M"
     } else { "512M" };
     validate_network_memory(arch, args, memory)
@@ -120,7 +120,7 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
-    if arch == Arch::Aarch64 && case.is_diagnostic_browser() {
+    if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
         include_bytes!("../../board/qemu-virt/google-launch-contract.txt")
     } else {
         network_contract_for(arch)

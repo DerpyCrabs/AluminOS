@@ -12,14 +12,38 @@ _start:
     mrs x0, CurrentEL
     cmp x0, #4
     b.ne 2f
+    // Scalar C memory routines use unaligned accesses to Normal RAM. Reject
+    // alignment trapping before any Rust code can call them; never change SCTLR.
+    mrs x0, sctlr_el1
+    tbnz x0, #1, 2f
     // Rust and C may emit SIMD even for structure copies.
     mov x0, #(3 << 20)
     msr cpacr_el1, x0
     isb
+    // Admit the exact fill instruction paths before any generated C memory
+    // call. Reuse image-owned stackless fatal vectors during this probe, then
+    // restore inherited VBAR for the ordinary boot-state/takeover contract.
     mov x0, sp
-    and x0, x0, #15
-    cmp x0, #0
-    cset x0, eq
+    tst x0, #15
+    b.ne 2f
+    mrs x0, daif
+    and x0, x0, #0x3c0
+    cmp x0, #0x3c0
+    b.ne 2f
+    mrs x19, vbar_el1
+    adrp x0, __aluminos_transition_vectors
+    add x0, x0, :lo12:__aluminos_transition_vectors
+    msr vbar_el1, x0
+    isb
+    sub sp, sp, #256
+    mov x0, sp
+    mov w1, #0
+    mov x2, #256
+    bl aluminos_arm_fill_candidate
+    add sp, sp, #256
+    msr vbar_el1, x19
+    isb
+    mov x0, #1
     bl kernel_main
 2:  wfe
     b 2b
@@ -143,3 +167,5 @@ pub mod personality_tls;
 
 #[cfg(not(feature = "test-memory"))]
 pub mod cxx_image;
+
+mod memory_ops;

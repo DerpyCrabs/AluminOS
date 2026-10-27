@@ -22,12 +22,12 @@ while (($#)); do
 done
 case "$action" in demo|build|run|test|host-test|arch-check) ;; *) echo 'Use demo, build, run, test, host-test or arch-check' >&2; exit 2 ;; esac
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
-case "$image_case" in ""|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-google|browser-speedometer) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-google|browser-speedometer|mapping-benchmark) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
 if [[ "$action" == demo && ( "$target" != x86_64 || "$image_case" != browser ) ]]; then
     echo 'demo requires x86_64 and the complete browser image' >&2; exit 2
 fi
-if [[ ( "$image_case" == browser-google || "$image_case" == browser-speedometer ) && "$target" != aarch64 ]]; then
+if [[ ( "$image_case" == browser-google || "$image_case" == browser-speedometer || "$image_case" == mapping-benchmark ) && "$target" != aarch64 ]]; then
     echo "$image_case requires explicit --target aarch64" >&2; exit 2
 fi
 if [[ "$image_case" == cxx && "$target" != x86_64 ]]; then
@@ -53,7 +53,7 @@ run_one() {
 set -euo pipefail
 cd "$1"
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_BUILD_JOBS=8
+export CARGO_BUILD_JOBS=4
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 # Installation is intentionally explicit, not performed by the harness.
 cargo +nightly-2026-10-26 --version

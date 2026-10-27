@@ -1,0 +1,694 @@
+{
+  "accepted_archives": [
+    {
+      "name": "libaluminos-browser-entry.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libaluminos-browser-entry.a",
+      "sha256": "8ec46aa647267c1add5de65cd8a8a94ac69dd29699f24c72dda16e5d0e8d0e53",
+      "bytes": 60154,
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/inputs-09/libaluminos-browser-entry.a",
+      "base_sha256": "f5a59594860fc1f09f2d4a53c13822f600fedd7ef481e1296f15c1edf94aa15d"
+    },
+    {
+      "name": "liblagom-ak.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-ak.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-ak.a",
+      "base_sha256": "94ddc61ad1aafb05e54b321f3d4ed348e54185c15b7204dfceff07da8a771486",
+      "sha256": "94ddc61ad1aafb05e54b321f3d4ed348e54185c15b7204dfceff07da8a771486",
+      "bytes": 1207940
+    },
+    {
+      "name": "liblagom-compress.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-compress.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-compress.a",
+      "base_sha256": "71763f044ffd65dedc8e3b4396e99f65edef3e82c1bf9d8d9b73e38f07a2103e",
+      "sha256": "71763f044ffd65dedc8e3b4396e99f65edef3e82c1bf9d8d9b73e38f07a2103e",
+      "bytes": 120460
+    },
+    {
+      "name": "liblagom-core.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-core.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-core.a",
+      "base_sha256": "9cb5c6093a9dbae366fdddbb313862fa8a0171fb690401b8f6b4fa55b83d10f2",
+      "sha256": "d1518686367ecc398b1a8ed2d6111fdbbcb17a0ff9648199ba634f3998530535",
+      "bytes": 736806
+    },
+    {
+      "name": "liblagom-coreminimal.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-coreminimal.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-coreminimal.a",
+      "base_sha256": "a5d25c3f540def65b086a37c71feb37183ce4e4977fc70302d0c1b6f91e08f92",
+      "sha256": "a5d25c3f540def65b086a37c71feb37183ce4e4977fc70302d0c1b6f91e08f92",
+      "bytes": 352072
+    },
+    {
+      "name": "liblagom-crypto.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-crypto.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-crypto.a",
+      "base_sha256": "9fd3c8c33c48096684b72bb5ddbd79615027fc03fc3cd5e26f6019edd6466670",
+      "sha256": "9fd3c8c33c48096684b72bb5ddbd79615027fc03fc3cd5e26f6019edd6466670",
+      "bytes": 1307760
+    },
+    {
+      "name": "liblagom-database.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-database.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-database.a",
+      "base_sha256": "8be20b6033733236dab292dbb0a276608658a164b6aa29e3f567ab2067e1d0fd",
+      "sha256": "8be20b6033733236dab292dbb0a276608658a164b6aa29e3f567ab2067e1d0fd",
+      "bytes": 49446
+    },
+    {
+      "name": "liblagom-dns.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-dns.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-dns.a",
+      "base_sha256": "7bd07a2ed24357e3c17e430c2fc83868d4cbf69cef1b4a3d0373dcb8f2ee63e6",
+      "sha256": "7bd07a2ed24357e3c17e430c2fc83868d4cbf69cef1b4a3d0373dcb8f2ee63e6",
+      "bytes": 303526
+    },
+    {
+      "name": "liblagom-filesystem.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-filesystem.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-filesystem.a",
+      "base_sha256": "eb9116b88317f1f7ba12486580ed76552bcf34c5eaaaf0b42978ebc959352c79",
+      "sha256": "eb9116b88317f1f7ba12486580ed76552bcf34c5eaaaf0b42978ebc959352c79",
+      "bytes": 45632
+    },
+    {
+      "name": "liblagom-gc.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-gc.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/inputs-11/liblagom-gc.a",
+      "base_sha256": "96b6196d1c028d96272d2a871cc2479f7c95faa4a60424e7f81010b683a6a629",
+      "sha256": "87d3e1b87b508cf02bc66ed5201e105152cd49cad4ce94ccfc497354acf7d7db",
+      "bytes": 194736
+    },
+    {
+      "name": "liblagom-gfx.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-gfx.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-gfx.a",
+      "base_sha256": "bc20dbb6ccb117c95eebcd7c95137bd056a944ac1432ef51f319e110470f619c",
+      "sha256": "bc20dbb6ccb117c95eebcd7c95137bd056a944ac1432ef51f319e110470f619c",
+      "bytes": 2079610
+    },
+    {
+      "name": "liblagom-http.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-http.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-http.a",
+      "base_sha256": "382db57f421b87c540354d965d2bfc2222818f273c6f2cdcf97b311b99aabb06",
+      "sha256": "382db57f421b87c540354d965d2bfc2222818f273c6f2cdcf97b311b99aabb06",
+      "bytes": 590204
+    },
+    {
+      "name": "liblagom-idl.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-idl.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-idl.a",
+      "base_sha256": "715e821ae65f673ce14b4fb6483ca949d824bd9a72cf82f284f9236a125b3bb5",
+      "sha256": "715e821ae65f673ce14b4fb6483ca949d824bd9a72cf82f284f9236a125b3bb5",
+      "bytes": 576928
+    },
+    {
+      "name": "liblagom-js.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-js.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-js.a",
+      "base_sha256": "32deca2cc7425fa369c8734f0fc3cfdec959344e55079681b5f44eb0eace6827",
+      "sha256": "32deca2cc7425fa369c8734f0fc3cfdec959344e55079681b5f44eb0eace6827",
+      "bytes": 22234068
+    },
+    {
+      "name": "liblagom-media.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-media.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-media.a",
+      "base_sha256": "e1ee36958bf69be46ea08f95b355bbb400c2379ca9bb0895395b2f3a90859d50",
+      "sha256": "e1ee36958bf69be46ea08f95b355bbb400c2379ca9bb0895395b2f3a90859d50",
+      "bytes": 1291196
+    },
+    {
+      "name": "liblagom-regex.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-regex.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-regex.a",
+      "base_sha256": "af2f7ece2353d59d492a9ef4280f765e5b2feaf35bc8a5c64eb7f5582ba72936",
+      "sha256": "af2f7ece2353d59d492a9ef4280f765e5b2feaf35bc8a5c64eb7f5582ba72936",
+      "bytes": 2190878
+    },
+    {
+      "name": "liblagom-requests.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-requests.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-requests.a",
+      "base_sha256": "3deb91fb58f69de957b20251d645d3fae22f4965ef0cdc282c6a010c27f249d4",
+      "sha256": "3deb91fb58f69de957b20251d645d3fae22f4965ef0cdc282c6a010c27f249d4",
+      "bytes": 99864
+    },
+    {
+      "name": "liblagom-syntax.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-syntax.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-syntax.a",
+      "base_sha256": "d9fc26b691f908939f8854b36fb8fae6aa020aa7c8063c3153f9f3ffecf79e4f",
+      "sha256": "d9fc26b691f908939f8854b36fb8fae6aa020aa7c8063c3153f9f3ffecf79e4f",
+      "bytes": 97518
+    },
+    {
+      "name": "liblagom-textcodec.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-textcodec.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-textcodec.a",
+      "base_sha256": "d38bc96599c9feb078ba4d8b16c0e70714c5906c9a6e19d9604606d7cf620491",
+      "sha256": "d38bc96599c9feb078ba4d8b16c0e70714c5906c9a6e19d9604606d7cf620491",
+      "bytes": 515012
+    },
+    {
+      "name": "liblagom-threading.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-threading.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-threading.a",
+      "base_sha256": "3344f22cb6f4a11378b9965a7b13ba34ce5ca435bdeb943fc2a0335de1b8359d",
+      "sha256": "3344f22cb6f4a11378b9965a7b13ba34ce5ca435bdeb943fc2a0335de1b8359d",
+      "bytes": 62638
+    },
+    {
+      "name": "liblagom-tls.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-tls.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-tls.a",
+      "base_sha256": "278d7c64aabe8703b49485acb571b035d1c4ea8b0a68728df7e1fc9d8fc38032",
+      "sha256": "278d7c64aabe8703b49485acb571b035d1c4ea8b0a68728df7e1fc9d8fc38032",
+      "bytes": 36290
+    },
+    {
+      "name": "liblagom-unicode.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-unicode.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-unicode.a",
+      "base_sha256": "6d37a10f4e09b3952366d9f4bbe1ba055cc6da426fe347190355c13fc0eb1a9f",
+      "sha256": "6d37a10f4e09b3952366d9f4bbe1ba055cc6da426fe347190355c13fc0eb1a9f",
+      "bytes": 682904
+    },
+    {
+      "name": "liblagom-url.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-url.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-url.a",
+      "base_sha256": "7d1de7e90f7e15748c8a1d6d4c9b6238aa97f18d44a00cfee8e2fbfc4a990855",
+      "sha256": "7d1de7e90f7e15748c8a1d6d4c9b6238aa97f18d44a00cfee8e2fbfc4a990855",
+      "bytes": 1130736
+    },
+    {
+      "name": "liblagom-wasm.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-wasm.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-wasm.a",
+      "base_sha256": "2dafeeeaab0dd414ecaa0c424c026e7f4d89ca55e48e634432c06fc5eacc7884",
+      "sha256": "2dafeeeaab0dd414ecaa0c424c026e7f4d89ca55e48e634432c06fc5eacc7884",
+      "bytes": 3634490
+    },
+    {
+      "name": "liblagom-web.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-web.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-web.a",
+      "base_sha256": "57bbe4d0ea96b5bd1b832e463ec4f511480e08bfad0269d80f2d505e332d3038",
+      "sha256": "76d421ef657a65e0527c551caafed6706421c5baa8d04379179c46a32329638c",
+      "bytes": 164209956
+    },
+    {
+      "name": "liblagom-webview.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-webview.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/inputs-08/liblagom-webview.a",
+      "base_sha256": "e683c94d0cd997d547cd3926942d3fda6a28afd60030d51cf6c708f4b6b59b3d",
+      "sha256": "b8cefc18de6f565e622fa5de9a6c846733ecca63bc10638a590778b6589777a5",
+      "bytes": 526748
+    },
+    {
+      "name": "liblagom-xml.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/liblagom-xml.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/build/aarch64-browser/lib/liblagom-xml.a",
+      "base_sha256": "efc0887870647bcbaf5c22d21ac16103701376f740beacb54c9860491762695d",
+      "sha256": "efc0887870647bcbaf5c22d21ac16103701376f740beacb54c9860491762695d",
+      "bytes": 137578
+    },
+    {
+      "name": "libclang_rt.builtins-aarch64.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libclang_rt.builtins-aarch64.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/aluminos/libclang_rt.builtins-aarch64.a",
+      "base_sha256": "135b8a2324b7c8f867952092dd003f3366b4183b975ed9cc9bf98c8c989d0544",
+      "sha256": "135b8a2324b7c8f867952092dd003f3366b4183b975ed9cc9bf98c8c989d0544",
+      "bytes": 363012
+    },
+    {
+      "name": "libskia-raster-fonts.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libskia-raster-fonts.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/aluminos/libskia-raster-fonts.a",
+      "base_sha256": "8da17d60eea3a2899327b22132c85cf76d64f344be9bed3f96377f0d0f94cb2b",
+      "sha256": "8da17d60eea3a2899327b22132c85cf76d64f344be9bed3f96377f0d0f94cb2b",
+      "bytes": 9518014
+    },
+    {
+      "name": "libskshaper.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libskshaper.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/aluminos/libskshaper.a",
+      "base_sha256": "e9e79975dbaef6d07edd79a8d4a4c6037b25f961ea31c107c4e41136f1def664",
+      "sha256": "e9e79975dbaef6d07edd79a8d4a4c6037b25f961ea31c107c4e41136f1def664",
+      "bytes": 112794
+    },
+    {
+      "name": "libskunicode_core.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libskunicode_core.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/aluminos/libskunicode_core.a",
+      "base_sha256": "856591339ec02927875ab28878708d35d43ed13002ea8715888c42c5f7d7c716",
+      "sha256": "856591339ec02927875ab28878708d35d43ed13002ea8715888c42c5f7d7c716",
+      "bytes": 12394
+    },
+    {
+      "name": "libskunicode_icu.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libskunicode_icu.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/aluminos/libskunicode_icu.a",
+      "base_sha256": "69a799a052f6c5f4ecd1934f927334fe3050c3cffb8ac0c7812603a711716a27",
+      "sha256": "69a799a052f6c5f4ecd1934f927334fe3050c3cffb8ac0c7812603a711716a27",
+      "bytes": 102336
+    },
+    {
+      "name": "libSDL3.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libSDL3.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libSDL3.a",
+      "base_sha256": "b6b4a9c5db0b448d12201f3463834f245df0c8222175f1770c0f51d420d13d4c",
+      "sha256": "b6b4a9c5db0b448d12201f3463834f245df0c8222175f1770c0f51d420d13d4c",
+      "bytes": 2646964
+    },
+    {
+      "name": "libavcodec.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libavcodec.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libavcodec.a",
+      "base_sha256": "01f2bc712c92e355d933ff04bd0dd69859860d537e2fc487f27ba31fd25d5969",
+      "sha256": "01f2bc712c92e355d933ff04bd0dd69859860d537e2fc487f27ba31fd25d5969",
+      "bytes": 17913558
+    },
+    {
+      "name": "libavformat.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libavformat.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libavformat.a",
+      "base_sha256": "5fac370ef1303afe72851af5f502ad57298640cde2f2f366f84da3f4418680e4",
+      "sha256": "5fac370ef1303afe72851af5f502ad57298640cde2f2f366f84da3f4418680e4",
+      "bytes": 5514030
+    },
+    {
+      "name": "libavif.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libavif.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libavif.a",
+      "base_sha256": "11c13f166b65ede15b4cb391351c0ae17e576965b15eff1aaf3dd589042a104e",
+      "sha256": "11c13f166b65ede15b4cb391351c0ae17e576965b15eff1aaf3dd589042a104e",
+      "bytes": 356064
+    },
+    {
+      "name": "libavutil.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libavutil.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libavutil.a",
+      "base_sha256": "09f61c32582f9181ecb4dec83e2e053479be9dafe49c4c777142d050714f41b4",
+      "sha256": "09f61c32582f9181ecb4dec83e2e053479be9dafe49c4c777142d050714f41b4",
+      "bytes": 3184776
+    },
+    {
+      "name": "libbrotlicommon.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libbrotlicommon.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libbrotlicommon.a",
+      "base_sha256": "080f5cf22eca740a9ee8256bd92827fa48ebd3bf0061640c64b8de66aab4f6ed",
+      "sha256": "080f5cf22eca740a9ee8256bd92827fa48ebd3bf0061640c64b8de66aab4f6ed",
+      "bytes": 145640
+    },
+    {
+      "name": "libbrotlidec.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libbrotlidec.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libbrotlidec.a",
+      "base_sha256": "e49f4ed55dadd4e1e764714a18a254631e8b3d4eb9f73aac9857cb61e374e82d",
+      "sha256": "e49f4ed55dadd4e1e764714a18a254631e8b3d4eb9f73aac9857cb61e374e82d",
+      "bytes": 64774
+    },
+    {
+      "name": "libbrotlienc.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libbrotlienc.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libbrotlienc.a",
+      "base_sha256": "2dc8f843614d34edbc6953422f707cbbe4beb17239972719512d833b854cfe8c",
+      "sha256": "2dc8f843614d34edbc6953422f707cbbe4beb17239972719512d833b854cfe8c",
+      "bytes": 970418
+    },
+    {
+      "name": "libc++.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libc++.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libc++.a",
+      "base_sha256": "2050bb3aa4e0b418a09fb4d3b2e17ccd6b3fb55a860300e06abdc9d0bbcea5f1",
+      "sha256": "2050bb3aa4e0b418a09fb4d3b2e17ccd6b3fb55a860300e06abdc9d0bbcea5f1",
+      "bytes": 1928450
+    },
+    {
+      "name": "libc++abi.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libc++abi.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libc++abi.a",
+      "base_sha256": "488ad881eaa465208cbc1704477b9cd8ab40554aab42dc30709a68839dd6c953",
+      "sha256": "488ad881eaa465208cbc1704477b9cd8ab40554aab42dc30709a68839dd6c953",
+      "bytes": 740374
+    },
+    {
+      "name": "libc.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libc.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/inputs-12/libc.a",
+      "base_sha256": "b4162b224ca54a5e65793ef734334e7273aad21fff0fc350198933b4a460dbfc",
+      "sha256": "a1eeb7ab5bb36d44465ea065d0c0deae31091a980c1f062c8a26444238edf823",
+      "bytes": 24191750
+    },
+    {
+      "name": "libcrypto.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libcrypto.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libcrypto.a",
+      "base_sha256": "36fdafd8d285903d1a5f749b6a521a5331e45da0b9de2cc65e7436140060c07d",
+      "sha256": "36fdafd8d285903d1a5f749b6a521a5331e45da0b9de2cc65e7436140060c07d",
+      "bytes": 9287402
+    },
+    {
+      "name": "libdav1d.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libdav1d.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libdav1d.a",
+      "base_sha256": "c5795256af1ff78bc0023dbfeb8fd2629160e2bcd403295d5bec3275e0891e96",
+      "sha256": "c5795256af1ff78bc0023dbfeb8fd2629160e2bcd403295d5bec3275e0891e96",
+      "bytes": 765962
+    },
+    {
+      "name": "libexpat.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libexpat.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libexpat.a",
+      "base_sha256": "06c1362dbfd6c36c4babbff16e4c0f6829c12e777200653f14a1c6625fda76e1",
+      "sha256": "06c1362dbfd6c36c4babbff16e4c0f6829c12e777200653f14a1c6625fda76e1",
+      "bytes": 223516
+    },
+    {
+      "name": "libfontconfig.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libfontconfig.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libfontconfig.a",
+      "base_sha256": "e8f00e06c1072a14ef298ef133f86940e7530deac31f9f090776478ebece73b6",
+      "sha256": "e8f00e06c1072a14ef298ef133f86940e7530deac31f9f090776478ebece73b6",
+      "bytes": 1619448
+    },
+    {
+      "name": "libfreetype.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libfreetype.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libfreetype.a",
+      "base_sha256": "e5d714ffe5bc742f8ff9352706805207cd5897b149929620eb7c5925d3e24ec5",
+      "sha256": "e5d714ffe5bc742f8ff9352706805207cd5897b149929620eb7c5925d3e24ec5",
+      "bytes": 1058050
+    },
+    {
+      "name": "libharfbuzz-icu.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libharfbuzz-icu.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libharfbuzz-icu.a",
+      "base_sha256": "8a7fbfd9641311d3ce3fbed34179e4848b4e4f941ec3e22661644c9b42b13cc8",
+      "sha256": "8a7fbfd9641311d3ce3fbed34179e4848b4e4f941ec3e22661644c9b42b13cc8",
+      "bytes": 103734
+    },
+    {
+      "name": "libharfbuzz-subset.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libharfbuzz-subset.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libharfbuzz-subset.a",
+      "base_sha256": "2ce5c795f3a2bc5c4d397616fd670311d1272c86c23686bc95a1c773cee9c108",
+      "sha256": "2ce5c795f3a2bc5c4d397616fd670311d1272c86c23686bc95a1c773cee9c108",
+      "bytes": 35658334
+    },
+    {
+      "name": "libharfbuzz.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libharfbuzz.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libharfbuzz.a",
+      "base_sha256": "e6c3daad744de3cd272404fe1d0793f44ada7c804958ea1d3a1797a9953b999a",
+      "sha256": "e6c3daad744de3cd272404fe1d0793f44ada7c804958ea1d3a1797a9953b999a",
+      "bytes": 41452316
+    },
+    {
+      "name": "libhwy.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libhwy.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libhwy.a",
+      "base_sha256": "7560ce8df8cd9e2fba460f0f33df59a0fdccf5f2e75cde206ef753503d4b112a",
+      "sha256": "7560ce8df8cd9e2fba460f0f33df59a0fdccf5f2e75cde206ef753503d4b112a",
+      "bytes": 87820
+    },
+    {
+      "name": "libicudata.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libicudata.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libicudata.a",
+      "base_sha256": "66df08f4af16541a55c4b648943e304eaf9ef62a23e211fca683ca512c8be767",
+      "sha256": "66df08f4af16541a55c4b648943e304eaf9ef62a23e211fca683ca512c8be767",
+      "bytes": 33108132
+    },
+    {
+      "name": "libicui18n.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libicui18n.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libicui18n.a",
+      "base_sha256": "8f1e7eb46fc59e9ec058970fb9417597e2591e30a3a6cd50e6e4b135dad3f188",
+      "sha256": "8f1e7eb46fc59e9ec058970fb9417597e2591e30a3a6cd50e6e4b135dad3f188",
+      "bytes": 6077684
+    },
+    {
+      "name": "libicuuc.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libicuuc.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libicuuc.a",
+      "base_sha256": "0114bee7dadef945e66a5b327de35ee0d8505125b46305df15eda8bd43ac0302",
+      "sha256": "0114bee7dadef945e66a5b327de35ee0d8505125b46305df15eda8bd43ac0302",
+      "bytes": 3183910
+    },
+    {
+      "name": "libjpeg.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libjpeg.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libjpeg.a",
+      "base_sha256": "72f4f1f515c2252903bf302d0912014f9cb6ed30384434cea3aa9620f41a7c24",
+      "sha256": "72f4f1f515c2252903bf302d0912014f9cb6ed30384434cea3aa9620f41a7c24",
+      "bytes": 871408
+    },
+    {
+      "name": "libjxl.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libjxl.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libjxl.a",
+      "base_sha256": "003a494f0e9f30d54564251955d0fedce72d5047bcace9d4fd5d276a28f2565a",
+      "sha256": "003a494f0e9f30d54564251955d0fedce72d5047bcace9d4fd5d276a28f2565a",
+      "bytes": 4751418
+    },
+    {
+      "name": "libjxl_cms.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libjxl_cms.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libjxl_cms.a",
+      "base_sha256": "97de56e9adab5a3b672aa865be052bca22fbaeeb8ef67fe0ecee3aa10c139cdd",
+      "sha256": "97de56e9adab5a3b672aa865be052bca22fbaeeb8ef67fe0ecee3aa10c139cdd",
+      "bytes": 205924
+    },
+    {
+      "name": "libjxl_threads.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libjxl_threads.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libjxl_threads.a",
+      "base_sha256": "1aac520f1f9479494713ee325e6cfadbbad8da97f05a959233f02339817f1357",
+      "sha256": "1aac520f1f9479494713ee325e6cfadbbad8da97f05a959233f02339817f1357",
+      "bytes": 24500
+    },
+    {
+      "name": "libpng16.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libpng16.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libpng16.a",
+      "base_sha256": "3d070b67fdd52b1d00d05a6acf6fad0790f4f19fc1354f289dc13e87bc1240bf",
+      "sha256": "3d070b67fdd52b1d00d05a6acf6fad0790f4f19fc1354f289dc13e87bc1240bf",
+      "bytes": 369540
+    },
+    {
+      "name": "libsharpyuv.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libsharpyuv.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libsharpyuv.a",
+      "base_sha256": "51bea2259d272ffd67d7097d8ef372f8d4a54b6148b8bdab5252fc1671b974ec",
+      "sha256": "51bea2259d272ffd67d7097d8ef372f8d4a54b6148b8bdab5252fc1671b974ec",
+      "bytes": 38348
+    },
+    {
+      "name": "libsimdjson.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libsimdjson.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libsimdjson.a",
+      "base_sha256": "81188e7771fa61fd92d6d5cf197c5cdfad79dee5ee38b0642cda7291d9d6a243",
+      "sha256": "81188e7771fa61fd92d6d5cf197c5cdfad79dee5ee38b0642cda7291d9d6a243",
+      "bytes": 116842
+    },
+    {
+      "name": "libsimdutf.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libsimdutf.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libsimdutf.a",
+      "base_sha256": "c05ab6b631f0079a91ff22e97e36d1b7fbfb334832408b91c04a3ea25184cc69",
+      "sha256": "c05ab6b631f0079a91ff22e97e36d1b7fbfb334832408b91c04a3ea25184cc69",
+      "bytes": 471684
+    },
+    {
+      "name": "libsqlite3.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libsqlite3.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libsqlite3.a",
+      "base_sha256": "71c6a7733df0aeaa928f063a502464b4fa2fd28f851cfa09c6ab110be35e1abb",
+      "sha256": "71c6a7733df0aeaa928f063a502464b4fa2fd28f851cfa09c6ab110be35e1abb",
+      "bytes": 1704724
+    },
+    {
+      "name": "libssl.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libssl.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libssl.a",
+      "base_sha256": "6486534f0ba06c072290eca703a3c97073f392d2ba4d3e9d816519f7526fe57d",
+      "sha256": "6486534f0ba06c072290eca703a3c97073f392d2ba4d3e9d816519f7526fe57d",
+      "bytes": 1783648
+    },
+    {
+      "name": "libswresample.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libswresample.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libswresample.a",
+      "base_sha256": "7dbc416804ec8026775d646dca237e47f49b22fa2f596459451bd0cc0f2aa9f7",
+      "sha256": "7dbc416804ec8026775d646dca237e47f49b22fa2f596459451bd0cc0f2aa9f7",
+      "bytes": 427346
+    },
+    {
+      "name": "libtommath.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libtommath.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libtommath.a",
+      "base_sha256": "2f5c711eab2aa99859e0757fe36eb64e3a67bd7bf6f0fb838f322f2096c53279",
+      "sha256": "2f5c711eab2aa99859e0757fe36eb64e3a67bd7bf6f0fb838f322f2096c53279",
+      "bytes": 302900
+    },
+    {
+      "name": "libwebp.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libwebp.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libwebp.a",
+      "base_sha256": "f4c86559f5b7bbc8c67baf9826aa0947520ebf43f435123ac5eac88e6b0ce56c",
+      "sha256": "f4c86559f5b7bbc8c67baf9826aa0947520ebf43f435123ac5eac88e6b0ce56c",
+      "bytes": 945968
+    },
+    {
+      "name": "libwebpdecoder.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libwebpdecoder.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libwebpdecoder.a",
+      "base_sha256": "8068abb74872f52be286a40900f817da9525279580158994bcb21ab7ba13e98b",
+      "sha256": "8068abb74872f52be286a40900f817da9525279580158994bcb21ab7ba13e98b",
+      "bytes": 514824
+    },
+    {
+      "name": "libwebpdemux.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libwebpdemux.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libwebpdemux.a",
+      "base_sha256": "9cbefdbc3ca83204ec7aa028b98f7fe9c41cf3b922215e2b73e95908d98b3bf3",
+      "sha256": "9cbefdbc3ca83204ec7aa028b98f7fe9c41cf3b922215e2b73e95908d98b3bf3",
+      "bytes": 17114
+    },
+    {
+      "name": "libwebpmux.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libwebpmux.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libwebpmux.a",
+      "base_sha256": "8bf003e5c4d5a088846e97ec4ce60fc2d03159119c460a8e728b34959583a42b",
+      "sha256": "8bf003e5c4d5a088846e97ec4ce60fc2d03159119c460a8e728b34959583a42b",
+      "bytes": 60720
+    },
+    {
+      "name": "libwoff2common.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libwoff2common.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libwoff2common.a",
+      "base_sha256": "6b4c1c191cf8422aee240bcacaea5b3d5fe36934e32f754c608cdbba6f9d4992",
+      "sha256": "6b4c1c191cf8422aee240bcacaea5b3d5fe36934e32f754c608cdbba6f9d4992",
+      "bytes": 10660
+    },
+    {
+      "name": "libwoff2dec.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libwoff2dec.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libwoff2dec.a",
+      "base_sha256": "87454935771a96bfce42e3a4cb4646e9982051bf88098acf5a0dc7f2e64d254a",
+      "sha256": "87454935771a96bfce42e3a4cb4646e9982051bf88098acf5a0dc7f2e64d254a",
+      "bytes": 59494
+    },
+    {
+      "name": "libwoff2enc.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libwoff2enc.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libwoff2enc.a",
+      "base_sha256": "c5e2eadb5dc469cd69c686b55b5c48c58620f332e69d507cc0e619118ce42198",
+      "sha256": "c5e2eadb5dc469cd69c686b55b5c48c58620f332e69d507cc0e619118ce42198",
+      "bytes": 96632
+    },
+    {
+      "name": "libxml2.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libxml2.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libxml2.a",
+      "base_sha256": "acf4a8046b7f7b61d82a9e4e28e1dbc78dc39d52baf2eb7b0e4214724ab59be9",
+      "sha256": "acf4a8046b7f7b61d82a9e4e28e1dbc78dc39d52baf2eb7b0e4214724ab59be9",
+      "bytes": 2255662
+    },
+    {
+      "name": "libz.a",
+      "source": "/home/crab/Projects/AluminOS-cxx-arm/refresh-14/inputs-14/libz.a",
+      "base_source": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/sysroots/aarch64/usr/lib/libz.a",
+      "base_sha256": "c743306c8a4f141bb85e077cd0d3526caac29ca6e7f76b02c615bfe35be76029",
+      "sha256": "c743306c8a4f141bb85e077cd0d3526caac29ca6e7f76b02c615bfe35be76029",
+      "bytes": 141996
+    }
+  ],
+  "allocator_bridge_sha256": "b328fd42568d144b6c81c9989475d7169db033e07a695ee7c614a273692ef306",
+  "artifact_locks": {
+    "artifacts.lock": [
+      "8016ade99c0cc7890da3ca3243a99ce7040930a6664e5228c0522f5363b4ab24 source ladybird.tar.gz https://codeload.github.com/LadybirdBrowser/ladybird/tar.gz/197c851802f23cf956800d8dfe5083e18a424490",
+      "4bda735a7ded35820567ae66bf4a710637e2dbaa4101e82b493cb11183694390 source mlibc.tar.gz https://codeload.github.com/managarm/mlibc/tar.gz/18b69d3716ae68e56c6868abbed8abde9040b14b",
+      "3ae092b1e59795e8b1ba149ed6d5ca8c2937ecad47337b62191f73acdef0065c source libcxx-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/libcxx-19.1.1.src.tar.xz",
+      "0d31c7044d4109bfee056513c0b0cadb444ce65b763604c0633537210ff8cece source libcxxabi-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/libcxxabi-19.1.1.src.tar.xz",
+      "b63dc6d6210752eb1eb42d28549346bb3543951bfbd014152eec648f5dbad4a7 source compiler-rt-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/compiler-rt-19.1.1.src.tar.xz",
+      "8745857ecb4b1b6ae51f96b7c6085b7b7e6fb3c82310739b355e5d76e30e8724 deb clang-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/clang-19_19.1.1-1ubuntu1~24.04.2_arm64.deb",
+      "f1a867213143cdbef8ed5f7e1afdb3d24cad32d2eccb461b498160aca1ba7022 deb libllvm19.deb https://ports.ubuntu.com/ubuntu-ports/pool/main/l/llvm-toolchain-19/libllvm19_19.1.1-1ubuntu1~24.04.2_arm64.deb",
+      "0328224fc2ec2bee72c353f9a2bcafcb077dba087ce02b5d5f3c76ce51015d27 deb libclang-cpp19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/libclang-cpp19_19.1.1-1ubuntu1~24.04.2_arm64.deb",
+      "54ee0775d1c199456a119e5b7ae76822556883428e005c0a9b8fe8789f022260 deb libclang-common-19-dev.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/libclang-common-19-dev_19.1.1-1ubuntu1~24.04.2_arm64.deb",
+      "6972c2d7da896e155594be3920cd3c6aa058192b8dcd93278b60fe30edadce95 deb llvm-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/llvm-19_19.1.1-1ubuntu1~24.04.2_arm64.deb",
+      "e3e8ccc4342362e570b26ed97c307fbe2307f8f06102f2564fa6a1c1f679b035 deb lld-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/lld-19_19.1.1-1ubuntu1~24.04.2_arm64.deb",
+      "b3a662e22dba1288b678daa5544a62a05da1992e0b654e799217e22bc7e5194a wheel cmake-3.30.5-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl https://files.pythonhosted.org/packages/07/be/fd3d89b2d5744aacdc1fc9e7b7187b283cef3598f61bb8aad34ccaf0f5fb/cmake-3.30.5-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+      "73b93c14046447c7c5cc892433d4fae65d6364bec6685411cb97a8bcf815f93a wheel ninja-1.11.1.1-py2.py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl https://files.pythonhosted.org/packages/01/c8/96424839fd127b4492229acf50763ed9940d864ca35d17d151934aef1f6f/ninja-1.11.1.1-py2.py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+      "77706e2368a00d789c097632ccf4fc39251fba56d03e1e1b262559a3c7a08f5b wheel meson-1.5.2-py3-none-any.whl https://files.pythonhosted.org/packages/55/a6/47b9353c331318a13eb050887eacfd61eb075746285f9baf7ef7de6ae235/meson-1.5.2-py3-none-any.whl"
+    ],
+    "native-artifacts.lock": [
+      "92a016ecfe46ad7c18db6425a018c2c6ee126b9d0e5513d6fad989fee6648ffa source cmake-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/cmake-19.1.1.src.tar.xz",
+      "e79c938a743a06185661187d79f94ea5f19dec1f32e90bed117e9da181531670 source runtimes-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/runtimes-19.1.1.src.tar.xz",
+      "15a7c77f9c39444d9dd6756b75b9a70129dcbd1e340724a6e45b3b488f55bc4b source llvm-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/llvm-19.1.1.src.tar.xz",
+      "70aec7c7b4c4afc22e53738ad0bb4e031f457831dc0a0692afbd845a830ce7d3 source simdutf.tar.gz https://codeload.github.com/simdutf/simdutf/tar.gz/7b3f5afcae322391a03736809ef6eea0c2934388",
+      "2d8cbc11a44678d041e8fd7682c6ce79b6d38de85afee8fb6af37a9710e05422 source fastfloat.tar.gz https://codeload.github.com/fastfloat/fast_float/tar.gz/88b1e5321c6918cbe091afd76728296290668403"
+    ],
+    "runtime-artifacts.lock": [
+      "d252a2a2ed56f5d256cf4c91f8fc3bc7b64dfaebf05cdb6cb227f3668d887b35 frigg.tar.gz https://codeload.github.com/managarm/frigg/tar.gz/b9ce1199489f25add06d66c5cc355e2c17dbe027",
+      "1426e24f3c3c2a08983fad71d461faa415f0ccc1ca432dd80bebe1dac9cc7bce libsmarter.tar.gz https://codeload.github.com/managarm/libsmarter/tar.gz/f7d061bc37d485418344452c7ceb28d5df3ba85d",
+      "d3f0c1e0720dec9da97175eebdc51ac4b9bdd776b5687b2a1ccd97f6e861498e freestnd-c-hdrs.tar.gz https://codeload.github.com/osdev0/freestnd-c-hdrs/tar.gz/d33711241b46ecb8f2ad33927fcefdcb3ac0162e",
+      "dc4a44daef5d50a6f9aea0cb7bd2164c208f159d273c51f3ff8334b5bd65ef95 freestnd-cxx-hdrs.tar.gz https://codeload.github.com/osdev0/freestnd-cxx-hdrs/tar.gz/a6b351e0ab3e74e5789b01fa1447e4cd62373da7"
+    ],
+    "browser-artifacts.lock": [
+      "6217f58ca39b23127605cfc6c7e0d3475fe4b0d63157011383d716cb41617886 icu-78.1.tar.gz https://github.com/unicode-org/icu/releases/download/release-78.1/icu4c-78.1-sources.tgz",
+      "6f942d018561a6c30838651a386a17e6e4abbfc396afd0f62740dea1810dedea simdjson-4.2.4.tar.gz https://codeload.github.com/simdjson/simdjson/tar.gz/refs/tags/v4.2.4",
+      "6d099e93ff00fa9b18346f4bcd97dcc48c3e91286f7e16c4ac5515a7171c3149 libtommath-1.3.0.tar.gz https://codeload.github.com/libtom/libtommath/tar.gz/refs/tags/v1.3.0",
+      "073f7c905a676586c334e6ae420c7ac4f4082ccb2104e8a369308d10b35ba973 openssl-3.5.3.tar.gz https://codeload.github.com/openssl/openssl/tar.gz/refs/tags/openssl-3.5.3",
+      "f3604fee29f4a2234547ca068da1e4c6a1c480418f1c418d4b4040633be501b4 publicsuffix.dat https://raw.githubusercontent.com/publicsuffix/list/b3b679163072581b2c8afcc8b94c79772fa5c679/public_suffix_list.dat",
+      "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 zlib-1.3.1.tar.gz https://zlib.net/fossils/zlib-1.3.1.tar.gz",
+      "f33a6353a80ccdb483abc3f895d4283f799b8ee9fae778da7a97b73604929138 libxml2-2.13.8.tar.gz https://codeload.github.com/GNOME/libxml2/tar.gz/refs/tags/v2.13.8",
+      "a3db587a1b92ee5ddac2f66b3edb41b26f9c867275782d46c3a088977d6a5b18 sqlite-3500400.tar.gz https://www.sqlite.org/2025/sqlite-autoconf-3500400.tar.gz",
+      "8ff4c6b0a592ee8013d697c074d3c1989b581e9e22152d2839a12db1726bfce2 skia-144.tar.gz https://codeload.github.com/google/skia/tar.gz/ee20d565acb08dece4a32e3f209cdd41119015ca",
+      "0ae447ee76b271287e4e60d893fbe38519ef13d5bde8d7bb1d1f738f69a3e03c gn-9380878.tar.gz https://gn.googlesource.com/gn/+archive/938087829fcbcc8fd87835ee301dd522c7637685.tar.gz",
+      "0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289 freetype-2.13.3.tar.xz https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz",
+      "63a0658d0e06e0fa886106452b58ef04f21f58202ea02a94c39de0d3335d7c0e fontconfig-2.15.0.tar.xz https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.15.0.tar.xz",
+      "7c853a76f7c2a562c3edfd84ca47e487d9eff3966786191dfb60cc441daf82d6 expat-2.7.3.tar.gz https://codeload.github.com/libexpat/libexpat/tar.gz/refs/tags/R_2_7_3",
+      "620e3468faec2ea8685d32c46a58469b850ef63040b3565cde05959825b48227 harfbuzz-10.2.0.tar.xz https://github.com/harfbuzz/harfbuzz/releases/download/10.2.0/harfbuzz-10.2.0.tar.xz",
+      "588546b945bba4b70b6a3a616e80b4ab466e3f33024a352fc2198112cdbb3ae2 gperf-3.1.tar.gz https://ftp.gnu.org/gnu/gperf/gperf-3.1.tar.gz",
+      "5c908f07a93087037d3319bc5d820ba8df14ac98bdbdf24af9084ef460ce01b1 sdl-3.2.28.tar.gz https://codeload.github.com/libsdl-org/SDL/tar.gz/refs/tags/release-3.2.28"
+    ],
+    "web-cpu-artifacts.lock": [
+      "816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec brotli-1.2.0.tar.gz https://codeload.github.com/google/brotli/tar.gz/refs/tags/v1.2.0",
+      "add272bb09e6384a4833ffca4896350fdb16e0ca22df68c0384773c67a175594 woff2-1.0.2.tar.gz https://codeload.github.com/google/woff2/tar.gz/refs/tags/v1.0.2",
+      "304165ae11e64ab752e9cfc07c37bfdc87abd0bfe4bc699e59f34036d9c84f72 jpeg-3.1.1.tar.gz https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/3.1.1",
+      "71158e53cfdf2877bc99bcab33641d78df3f48e6e0daad030afe9cb8c031aa46 png-1.6.50.tar.gz https://codeload.github.com/pnggroup/libpng/tar.gz/refs/tags/v1.6.50",
+      "e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564 webp-1.6.0.tar.gz https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz",
+      "0a545e953cc049bf5bcf4ee467306a2f113a75110edf59e61248873101cd26c1 avif-1.3.0.tar.gz https://codeload.github.com/AOMediaCodec/libavif/tar.gz/refs/tags/v1.3.0",
+      "2fc0810b4cdf72784b3c107827ff10b1d83ec709a1ec1fbdbc6a932daf65ead6 dav1d-1.5.2.tar.gz https://code.videolan.org/videolan/dav1d/-/archive/1.5.2/dav1d-1.5.2.tar.gz",
+      "07b3c1ba2c1096878a85a31a5b9b3757427af963b1141ca904db2f9f4afe0bc2 highway-1.3.0.tar.gz https://codeload.github.com/google/highway/tar.gz/refs/tags/1.3.0",
+      "1492dfef8dd6c3036446ac3b340005d92ab92f7d48ee3271b5dac1d36945d3d9 jxl-0.11.1.tar.gz https://codeload.github.com/libjxl/libjxl/tar.gz/refs/tags/v0.11.1",
+      "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1 ffmpeg-7.1.1.tar.xz https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz",
+      "205a82fa3e5b48fc69b0d42e16c2ad02e96d46157e2de9a5e716be3484f6672d skcms-42030a771244ba67f86b1c1c76a6493f873c5f91.tar.gz https://skia.googlesource.com/skcms/+archive/42030a771244ba67f86b1c1c76a6493f873c5f91.tar.gz"
+    ]
+  },
+  "lineage": [
+    "native/runtime/browser/web-cpu clean source + exact recorded patch chain",
+    "refresh03: arm-browser adapter, native-edit-notifications.patch, anonymous-buffer.patch, libc custom sysdeps/include; entry superseded by10",
+    "refresh04: 12 upstream libc TUs recompiled fine-section; no source overlay",
+    "diagnostic05: separate diagnostic-05 branch; wake06 manifest uses refresh04, so do not import stack-check diagnostic",
+    "refresh06: CoreLoop-wake.cpp; derivative14/source/CoreLoop.cpp retains accepted adapter version",
+    "07 entry superseded10;08 Engine font observation superseded09;09 Engine in14 snapshot plus separate FontPlugin.cpp",
+    "10 entry.cpp/entry.h snapshots",
+    "11 allocator policy superseded12/13;12 Heap.cpp retained in13 source;13 allocator.cpp, bridge, allocator.hpp, frg/sharded_slab.hpp, runtime-v1.h and retention-log.h",
+    "14 complete retained adapter plus RenderingThread.cpp/BackingStoreManager.cpp and surface-v1.h; ALUMINOS_NATIVE_SURFACES=1 required"
+  ],
+  "blockers": [
+    "Full76-archive member-to-TU/source/config mapping not reconstructed or authenticated; dependencies using GN/Meson/handwritten make cannot be assumed covered by browser compile_commands.json.",
+    "All generated headers, target config headers, libc++ __config_site, sysroot headers and generators require pinned provenance and relocation recipe; existing configured build trees are evidence only.",
+    "Spark2 dirty source delta against authenticated extraction+recorded patches has not been audited. Current recipe scripts may include later browser-quit adapter edits;14 overlays must be checked for exact accepted semantics across all remaining base source files.",
+    "Accepted custom libc-sysdeps/libc-include need header installation and global precedence specified, including allocator13 runtime header and transitive frg consumers across full closure.",
+    "Full tool/config command replay must retain accepted ARMv8-A/Clang19.1.1/-mtp=el1/local-exec TLS/-mno-outline-atomics/libc++ semantics, remove only -mstrict-align, define ALUMINOS_NATIVE_SURFACES=1 only for proper adapter surface consumers and compile every C/C++ TU; not implemented.",
+    "Full assembly/builtins archive policy and generated resource archive handling must be explicit: source-only C/C++ flag change must not incorrectly rebuild assembly/native Rust under changed semantics."
+  ]
+}

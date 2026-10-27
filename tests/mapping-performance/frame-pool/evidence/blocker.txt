@@ -1,0 +1,14 @@
+Inspection date: 2026-10-27
+Required runner: spark-1 (spark-13c3)
+Observed uname -a:
+Linux spark-13c3 6.17.0-1032-nvidia #32-Ubuntu SMP PREEMPT_DYNAMIC Wed Aug 19 17:40:46 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+Command (via ssh -o BatchMode=yes spark-1):
+export PATH="$HOME/.cargo/bin:$PATH"
+rustup toolchain list
+rustup run nightly-2026-10-26 rustc -Vv
+Result: bash: rustup: command not found (both commands); exit 127.
+Follow-up: command -v rustc cargo rustup returned no paths.
+Listed /opt/rust*, /usr/local/bin/rust*, ~/.rustup, ~/.cargo:
+only /home/crab/.cargo exists; no installed pinned compiler established.
+No toolchain installed. No build or benchmark executed, locally or remotely.
+No raw samples or timing conclusions exist. Harness is uncompiled/unverified.

@@ -199,6 +199,7 @@ mod owned {
     impl Frames {
         /// Numeric extent count/free pages/largest free extent; no exposed lease.
         pub fn availability(&self) -> (usize,u64,u64) {self.pool.availability()}
+        /// Allocate exclusive pages with every byte initialized to zero.
         pub fn allocate(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
             let lease = self.pool.allocate(pages, alignment_pages)?;
             let backing = backing(lease.range(), self.hhdm)?;

@@ -1,0 +1,148 @@
+PROFILE largest-mapping /home/crab/Projects/AluminOS-runs/run.HLOSvoYV/target/xtask/logs/run-1793126506546996156-884188/build/aarch64/mapping-benchmark/cargo/aarch64-unknown-none/release/aluminos-kernel
+ffffffff8001c3b0 t <aluminos_kernel::frame_owner::owned::FrameOwner>::acquire
+
+/home/crab/Projects/AluminOS-runs/run.HLOSvoYV/target/xtask/logs/run-1793126506546996156-884188/build/aarch64/mapping-benchmark/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff8001c3b0 <_RNvMNtNtCshArCQrpxHgy_15aluminos_kernel11frame_owner5ownedNtB2_10FrameOwner7acquire>:
+ffffffff8001c3b0: a9ba7bfd     	stp	x29, x30, [sp, #-0x60]!
+ffffffff8001c3b4: a9016ffc     	stp	x28, x27, [sp, #0x10]
+ffffffff8001c3b8: a90267fa     	stp	x26, x25, [sp, #0x20]
+ffffffff8001c3bc: a9035ff8     	stp	x24, x23, [sp, #0x30]
+ffffffff8001c3c0: a90457f6     	stp	x22, x21, [sp, #0x40]
+ffffffff8001c3c4: a9054ff4     	stp	x20, x19, [sp, #0x50]
+ffffffff8001c3c8: d14633e9     	sub	x9, sp, #0x18c, lsl #12 // =0x18c000
+ffffffff8001c3cc: d14007ff     	sub	sp, sp, #0x1, lsl #12 // =0x1000
+ffffffff8001c3d0: f94003ff     	ldr	xzr, [sp]
+ffffffff8001c3d4: eb2963ff     	cmp	sp, x9
+ffffffff8001c3d8: 54ffffa1     	b.ne	0xffffffff8001c3cc <_RNvMNtNtCshArCQrpxHgy_15aluminos_kernel11frame_owner5ownedNtB2_10FrameOwner7acquire+0x1c>
+ffffffff8001c3dc: d10183ff     	sub	sp, sp, #0x60
+ffffffff8001c3e0: 910123e8     	add	x8, sp, #0x48
+ffffffff8001c3e4: 91431bf6     	add	x22, sp, #0xc6, lsl #12 // =0xc6000
+ffffffff8001c3e8: 528c571a     	mov	w26, #0x62b8    // =25272
+ffffffff8001c3ec: 91431508     	add	x8, x8, #0xc5, lsl #12 // =0xc5000
+ffffffff8001c3f0: 5280531c     	mov	w28, #0x298     // =664
+ffffffff8001c3f4: aa0403f5     	mov	x21, x4
+ffffffff8001c3f8: aa0003f3     	mov	x19, x0
+ffffffff8001c3fc: 910182d6     	add	x22, x22, #0x60
+ffffffff8001c400: 72a0029a     	movk	w26, #0x14, lsl #16
+
+ffffffff800742a4 T kernel_main
+
+/home/crab/Projects/AluminOS-runs/run.HLOSvoYV/target/xtask/logs/run-1793126506546996156-884188/build/aarch64/mapping-benchmark/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff800742a4 <kernel_main>:
+ffffffff800742a4: a9ba7bfd     	stp	x29, x30, [sp, #-0x60]!
+ffffffff800742a8: a9016ffc     	stp	x28, x27, [sp, #0x10]
+ffffffff800742ac: a90267fa     	stp	x26, x25, [sp, #0x20]
+ffffffff800742b0: a9035ff8     	stp	x24, x23, [sp, #0x30]
+ffffffff800742b4: a90457f6     	stp	x22, x21, [sp, #0x40]
+ffffffff800742b8: a9054ff4     	stp	x20, x19, [sp, #0x50]
+ffffffff800742bc: d14fcfe9     	sub	x9, sp, #0x3f3, lsl #12 // =0x3f3000
+ffffffff800742c0: d14007ff     	sub	sp, sp, #0x1, lsl #12 // =0x1000
+ffffffff800742c4: f94003ff     	ldr	xzr, [sp]
+ffffffff800742c8: eb2963ff     	cmp	sp, x9
+ffffffff800742cc: 54ffffa1     	b.ne	0xffffffff800742c0 <kernel_main+0x1c>
+ffffffff800742d0: d10343ff     	sub	sp, sp, #0xd0
+ffffffff800742d4: 390173e0     	strb	w0, [sp, #0x5c]
+ffffffff800742d8: 90fffc68     	adrp	x8, 0xffffffff80000000 <__requests_start>
+ffffffff800742dc: 910003e9     	mov	x9, sp
+ffffffff800742e0: d538424a     	mrs	x10, CurrentEL
+ffffffff800742e4: d538204b     	mrs	x11, TCR_EL1
+ffffffff800742e8: d538100c     	mrs	x12, SCTLR_EL1
+ffffffff800742ec: d538a20d     	mrs	x13, MAIR_EL1
+ffffffff800742f0: d538200e     	mrs	x14, TTBR0_EL1
+ffffffff800742f4: d538202f     	mrs	x15, TTBR1_EL1
+
+PROFILE ordinary-display /home/crab/Projects/AluminOS-runs/run.lBaPQRcH/target/xtask/logs/run-1793126634387876505-909213/build/aarch64/display/cargo/aarch64-unknown-none/release/aluminos-kernel
+ffffffff8002afc4 T kernel_main
+
+/home/crab/Projects/AluminOS-runs/run.lBaPQRcH/target/xtask/logs/run-1793126634387876505-909213/build/aarch64/display/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff8002afc4 <kernel_main>:
+ffffffff8002afc4: a9ba7bfd     	stp	x29, x30, [sp, #-0x60]!
+ffffffff8002afc8: a9016ffc     	stp	x28, x27, [sp, #0x10]
+ffffffff8002afcc: a90267fa     	stp	x26, x25, [sp, #0x20]
+ffffffff8002afd0: a9035ff8     	stp	x24, x23, [sp, #0x30]
+ffffffff8002afd4: a90457f6     	stp	x22, x21, [sp, #0x40]
+ffffffff8002afd8: a9054ff4     	stp	x20, x19, [sp, #0x50]
+ffffffff8002afdc: d1407fe9     	sub	x9, sp, #0x1f, lsl #12 // =0x1f000
+ffffffff8002afe0: d14007ff     	sub	sp, sp, #0x1, lsl #12 // =0x1000
+ffffffff8002afe4: f94003ff     	ldr	xzr, [sp]
+ffffffff8002afe8: eb2963ff     	cmp	sp, x9
+ffffffff8002afec: 54ffffa1     	b.ne	0xffffffff8002afe0 <kernel_main+0x1c>
+ffffffff8002aff0: d102c3ff     	sub	sp, sp, #0xb0
+ffffffff8002aff4: 390d53e0     	strb	w0, [sp, #0x354]
+ffffffff8002aff8: d0fffea8     	adrp	x8, 0xffffffff80000000 <__requests_start>
+ffffffff8002affc: 910003e9     	mov	x9, sp
+ffffffff8002b000: d538424a     	mrs	x10, CurrentEL
+ffffffff8002b004: d538204b     	mrs	x11, TCR_EL1
+ffffffff8002b008: d538100c     	mrs	x12, SCTLR_EL1
+ffffffff8002b00c: d538a20d     	mrs	x13, MAIR_EL1
+ffffffff8002b010: d538200e     	mrs	x14, TTBR0_EL1
+ffffffff8002b014: d538202f     	mrs	x15, TTBR1_EL1
+
+PROFILE speedometer /home/crab/Projects/AluminOS-runs/run.VEuzaij5/target/xtask/logs/run-1793126636137969365-909965/build/aarch64/browser-speedometer/cargo/aarch64-unknown-none/release/aluminos-kernel
+ffffffff8001c260 t <aluminos_kernel::frame_owner::owned::FrameOwner>::acquire
+
+/home/crab/Projects/AluminOS-runs/run.VEuzaij5/target/xtask/logs/run-1793126636137969365-909965/build/aarch64/browser-speedometer/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff8001c260 <_RNvMNtNtCs3wP0ngaKZIK_15aluminos_kernel11frame_owner5ownedNtB2_10FrameOwner7acquire>:
+ffffffff8001c260: a9ba7bfd     	stp	x29, x30, [sp, #-0x60]!
+ffffffff8001c264: a9016ffc     	stp	x28, x27, [sp, #0x10]
+ffffffff8001c268: a90267fa     	stp	x26, x25, [sp, #0x20]
+ffffffff8001c26c: a9035ff8     	stp	x24, x23, [sp, #0x30]
+ffffffff8001c270: a90457f6     	stp	x22, x21, [sp, #0x40]
+ffffffff8001c274: a9054ff4     	stp	x20, x19, [sp, #0x50]
+ffffffff8001c278: d14333e9     	sub	x9, sp, #0xcc, lsl #12 // =0xcc000
+ffffffff8001c27c: d14007ff     	sub	sp, sp, #0x1, lsl #12 // =0x1000
+ffffffff8001c280: f94003ff     	ldr	xzr, [sp]
+ffffffff8001c284: eb2963ff     	cmp	sp, x9
+ffffffff8001c288: 54ffffa1     	b.ne	0xffffffff8001c27c <_RNvMNtNtCs3wP0ngaKZIK_15aluminos_kernel11frame_owner5ownedNtB2_10FrameOwner7acquire+0x1c>
+ffffffff8001c28c: d10183ff     	sub	sp, sp, #0x60
+ffffffff8001c290: 910123e8     	add	x8, sp, #0x48
+ffffffff8001c294: 91419bf6     	add	x22, sp, #0x66, lsl #12 // =0x66000
+ffffffff8001c298: 528c571a     	mov	w26, #0x62b8    // =25272
+ffffffff8001c29c: 91419508     	add	x8, x8, #0x65, lsl #12 // =0x65000
+ffffffff8001c2a0: 5280531c     	mov	w28, #0x298     // =664
+ffffffff8001c2a4: aa0403f5     	mov	x21, x4
+ffffffff8001c2a8: aa0003f3     	mov	x19, x0
+ffffffff8001c2ac: 910182d6     	add	x22, x22, #0x60
+ffffffff8001c2b0: 72a0015a     	movk	w26, #0xa, lsl #16
+
+ffffffff80072010 T kernel_main
+
+/home/crab/Projects/AluminOS-runs/run.VEuzaij5/target/xtask/logs/run-1793126636137969365-909965/build/aarch64/browser-speedometer/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff80072010 <kernel_main>:
+ffffffff80072010: a9ba7bfd     	stp	x29, x30, [sp, #-0x60]!
+ffffffff80072014: a9016ffc     	stp	x28, x27, [sp, #0x10]
+ffffffff80072018: a90267fa     	stp	x26, x25, [sp, #0x20]
+ffffffff8007201c: a9035ff8     	stp	x24, x23, [sp, #0x30]
+ffffffff80072020: a90457f6     	stp	x22, x21, [sp, #0x40]
+ffffffff80072024: a9054ff4     	stp	x20, x19, [sp, #0x50]
+ffffffff80072028: d1482fe9     	sub	x9, sp, #0x20b, lsl #12 // =0x20b000
+ffffffff8007202c: d14007ff     	sub	sp, sp, #0x1, lsl #12 // =0x1000
+ffffffff80072030: f94003ff     	ldr	xzr, [sp]
+ffffffff80072034: eb2963ff     	cmp	sp, x9
+ffffffff80072038: 54ffffa1     	b.ne	0xffffffff8007202c <kernel_main+0x1c>
+ffffffff8007203c: d10343ff     	sub	sp, sp, #0xd0
+ffffffff80072040: 390173e0     	strb	w0, [sp, #0x5c]
+ffffffff80072044: d0fffc68     	adrp	x8, 0xffffffff80000000 <__requests_start>
+ffffffff80072048: 910003e9     	mov	x9, sp
+ffffffff8007204c: d538424a     	mrs	x10, CurrentEL
+ffffffff80072050: d538204b     	mrs	x11, TCR_EL1
+ffffffff80072054: d538100c     	mrs	x12, SCTLR_EL1
+ffffffff80072058: d538a20d     	mrs	x13, MAIR_EL1
+ffffffff8007205c: d538200e     	mrs	x14, TTBR0_EL1
+ffffffff80072060: d538202f     	mrs	x15, TTBR1_EL1
+

@@ -3,7 +3,9 @@
 Completed genuine Speedometer2.0: **Linux30.49**, **AluminOS7.046** runs/minute
 (**4.327×** score ratio). Both use the pinned engine,Clang19.1.1,O3,CPU painting,
 1vCPU and960×668/DPR1. Linux uses8GiB at the user's direction; the retained
-AluminOS run used2GiB. Platform libraries/frontends and diagnostics differ.
+AluminOS run used2GiB. Platform libraries/frontends and diagnostics differ. The effective Linux
+CPU target is `-march=native`, unlike native AluminOS ARMv8-A; the score gap
+therefore includes code-generation differences.
 Both runs emit the same Inferno errors, so these are diagnostic results rather
 than clean compatibility passes or an isolated measurement of kernel overhead.
 

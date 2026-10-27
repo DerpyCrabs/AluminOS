@@ -241,7 +241,7 @@ fn limine_config(arch: Arch, case: ImageCase) -> String {
     }
     if case.uses_network() {
         config = config.replace("aluminos-launch-v2", "aluminos-launch-v3");
-        if arch == Arch::Aarch64 && case.is_diagnostic_browser() {
+        if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
             config = config.replace("aluminos-launch-v3", "aluminos-launch-v5");
         }
         for (name, marker) in xtask::network::MODULES {
@@ -459,7 +459,7 @@ fn boot(
     fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
     let version = Command::new(&binary).arg("--version").output()?;
     fs::write(logs.join("qemu-version.txt"), version.stdout)?;
-    let mut https_fixture = if case.uses_network() {
+    let mut https_fixture = if case.uses_network() && case != ImageCase::MappingBenchmark {
         let directory = logs.join("https");
         fs::create_dir(&directory)?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
@@ -469,6 +469,12 @@ fn boot(
             xtask::network::Fixture::start_speedometer(&root.join("toolchains/speedometer-2.0/server.py"), &directory)?
         } else { xtask::network::Fixture::start(&directory)? })
     } else { None };
+    if case == ImageCase::MappingBenchmark {
+        fs::create_dir(logs.join("https"))?;
+        for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
+            fs::copy(fat.parent().unwrap().join("https").join(name), logs.join("https").join(name))?;
+        }
+    }
     let clock_window = if case.uses_network() {
         let dates = xtask::network::certificate_dates(&logs.join("https"))?;
         Some(if case.is_browser() {xtask::network::ClockWindow::stamp_browser(dates)?}else{xtask::network::ClockWindow::stamp(dates)?})
@@ -513,7 +519,10 @@ fn boot(
     if let Some(clock) = &clock_window {
         clock.check(&logs.join("clock-prelaunch.txt"), "before-spawn")?;
     }
-    let outcome = if case.is_diagnostic_browser() {
+    let outcome = if case == ImageCase::MappingBenchmark {
+        xtask::qmp::run_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl"))
+            .map(|(c,l)| (c,l,xtask::display::DisplayEvidence::default(),xtask::input::InputEvidence::default(),xtask::text::TextEvidence::default()))
+    } else if case.is_diagnostic_browser() {
         let diagnostic = if case == ImageCase::BrowserSpeedometer { xtask::qmp::run_browser_speedometer_qmp } else { xtask::qmp::run_browser_google_qmp };
         diagnostic(&mut cmd,timeout,&logs.join("qmp.jsonl"),
             &logs.join("serial.log"),&logs.join("display.ppm"))
@@ -572,7 +581,10 @@ fn boot(
         }
     };
     let serial = fs::read_to_string(logs.join("serial.log"))?;
-    let mut verdict = if case.is_diagnostic_browser() {
+    let mut verdict = if case == ImageCase::MappingBenchmark {
+        classify(arch, completion.status.code(), &serial, completion.timed_out, &lifecycle)
+            .and_then(|v| xtask::mapping_benchmark::validate(&serial).map(|()| v))
+    } else if case.is_diagnostic_browser() {
         if case == ImageCase::BrowserSpeedometer { xtask::browser::classify_speedometer_diagnostic(&serial) }
         else { xtask::browser::classify_google_diagnostic(&serial) }
     } else if case.is_browser() {
@@ -683,7 +695,7 @@ fn boot(
         }
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts").join(script));
-        if case.is_browser() { parser.arg("--browser"); }
+        if case.is_browser() && case != ImageCase::MappingBenchmark { parser.arg("--browser"); }
         checked(parser.arg(arch.name()).arg(logs.join("serial.log")))?;
     }
     if matches!(
@@ -952,7 +964,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer])
+                        .chain([ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::MappingBenchmark])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -967,7 +979,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
-    if selected_case.is_some_and(ImageCase::is_diagnostic_browser) && target != "aarch64" {
+    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" {
         return Err("diagnostic browser requires explicit --target aarch64".into());
     }
     if demo && (target != "x86_64" || selected_case != Some(ImageCase::Browser)) {
@@ -1084,6 +1096,20 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn mapping_case_is_explicit_arm_only_without_changing_browser_profiles() {
+        let parse = |args:&[&str]|parse_options(args.iter().map(|s|s.to_string()));
+        let (_,_,_,case)=parse(&["run","--target","aarch64","--case","mapping-benchmark"]).unwrap();
+        assert_eq!(case,Some(ImageCase::MappingBenchmark));
+        assert!(parse(&["run","--target","x86_64","--case","mapping-benchmark"]).is_err());
+        assert!(parse(&["run","--case","mapping-benchmark"]).is_err());
+        assert_eq!(limine_config(Arch::Aarch64,ImageCase::MappingBenchmark),limine_config(Arch::Aarch64,ImageCase::BrowserGoogle));
+        let paths=Path::new("/tmp/example");
+        let args=qemu_args_for_case(Arch::Aarch64,paths,paths,paths,ImageCase::MappingBenchmark);
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,ImageCase::MappingBenchmark,&args).is_ok());
+        assert!(!ImageCase::MappingBenchmark.is_diagnostic_browser());
+        assert!(!ImageCase::ALL.contains(&ImageCase::MappingBenchmark));
+    }
     #[test]
     fn speedometer_case_is_explicit_arm_only_and_default120() {
         let parse = |args:&[&str]|parse_options(args.iter().map(|s|s.to_string()));

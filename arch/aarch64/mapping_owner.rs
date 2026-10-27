@@ -113,7 +113,9 @@ impl Active {
         let reservation = VirtRange::new(VirtAddr::new(span.start()), span.end() - span.start())
             .map_err(|_| "owned reservation")?;
         let tables = self._final_tables.as_ref().ok_or("ARM mapping owner poisoned")?;
-        let vacant = tables.vacant(reservation);
+        // The private tree remains exclusively held since its last full
+        // inspection. Preflight and publication still inspect actual entries.
+        let vacant = tables.intentions_vacant(reservation);
         mapping_profile_end(profile_clock, 0, started);
         if !vacant.map_err(|_| "owned reservation inspection")? {
             return Err("owned virtual reservation overlaps mapping".into());
@@ -136,7 +138,7 @@ impl Active {
             unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?, profile_clock) }?;
         }
         owner.healthy = true;
-        #[cfg(feature="test-browser-google")]
+        #[cfg(all(feature="test-browser-google", not(feature="test-mapping-benchmark")))]
         {
             use core::sync::atomic::{AtomicU64,Ordering};
             static MAPS: AtomicU64 = AtomicU64::new(0);
@@ -184,14 +186,14 @@ impl Active {
         // retains its mask and the caller has ended all foreign/stack accesses.
         let range = VirtRange::new(VirtAddr::new(owner.reservation.start()),
             owner.reservation.end() - owner.reservation.start()).map_err(|_| "owned retirement range")?;
-        if !self._final_tables.as_ref().ok_or("owned retirement poisoned")?.vacant(range)
+        if !self._final_tables.as_ref().ok_or("owned retirement poisoned")?.intentions_vacant(range)
             .map_err(|_| "owned retirement inspection")? {
             return Err("owned retirement not vacant".into());
         }
         // Full free metadata safely forgets only this vacant hole. It never
         // releases live reservations or weakens the physical lease contract.
         let _remembered = self.owned_ranges.release(owner.reservation)?;
-        #[cfg(feature="test-browser-google")]
+        #[cfg(all(feature="test-browser-google", not(feature="test-mapping-benchmark")))]
         if !_remembered {
             use core::sync::atomic::{AtomicU64,Ordering};
             static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
@@ -210,21 +212,18 @@ impl Active {
     ) -> Result<(), &'static str> {
         // This entry is private to authentic OwnedMapping methods: no safe
         // numeric caller can request removal/protection of kernel mappings.
-        let before = capture();
+        let before = capture_runtime(self.mapping_state);
         if !before.same_controls(self.mapping_state) || before.daif != 0x3c0 {
             return Err("ARM owned change controls/root changed");
         }
         format_display(before, self.display.is_some())?;
-        let tables = self._final_tables.take().ok_or("ARM mapping owner poisoned")?;
+        let tables = self._final_tables.as_mut().ok_or("ARM mapping owner poisoned")?;
         let allocated = tables.report().table_pages;
-        let plan = match tables.try_prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access) {
-            Ok(plan) => plan,
-            Err((_, tables)) => {
-                self._final_tables = Some(tables);
-                return Err("ARM owned change preflight rejected");
-            }
-        };
-        let tables = plan.publish(|writes| {
+        let plan = tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access)
+            .map_err(|_| "ARM owned change preflight rejected")?;
+        // SAFETY: same admitted exclusive arena, sole masked PE. Exact old
+        // leaves are broken/invalidated before replacement; no other writes.
+        let published = unsafe { plan.publish(|writes| {
             use aluminos_memory::tables::{ExtensionWrite, TableError};
             const W: usize = boot_store::OWNED_EXTENSION_WRITES;
             if writes.len() > W { return Err(TableError::Capacity); }
@@ -236,9 +235,9 @@ impl Active {
             // HA/HD are disabled by Format. Break all old descriptors, complete
             // invalidation even on failure, and only then publish replacements.
             // Execution, stack, vectors and arena remain in unchanged high RAM.
-            unsafe {
+            {
                 let broken = self.publication.replace_bounded::<W>(&phase[..writes.len()], allocated, 0);
-                asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags));
+                invalidate_mapping(original.virtual_range());
                 broken?;
                 let mut count = 0;
                 for src in writes {
@@ -248,18 +247,22 @@ impl Active {
                     }
                 }
                 let made = self.publication.publish_bounded::<W>(&phase[..count], allocated);
-                asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags));
+                invalidate_mapping(original.virtual_range());
                 made
             }
-        }).map_err(|_| "ARM owned publication failed; quarantined")?;
-        let after = capture();
-        if !after.same_controls(before) || after.roots != self.roots {
+        }) };
+        let report = match published {
+            Ok(report) => report,
+            Err(_) => { self._final_tables=None; return Err("ARM owned publication failed; quarantined"); }
+        };
+        let after = capture_runtime(self.mapping_state);
+        if !after.same_controls(before) || after.roots != self.roots
+            || format_display(after, self.display.is_some()).is_err()
+            || !self._final_tables.as_ref().is_some_and(|tables|
+                tables.check_root_addresses(&after.roots.map(PhysAddr::new)).is_ok()) {
+            self._final_tables=None;
             return Err("ARM owned change controls/root changed; quarantined");
         }
-        format_display(after, self.display.is_some())?;
-        let report = tables.inspect_roots(&after.roots.map(PhysAddr::new))
-            .map_err(|_| "ARM owned readback failed; quarantined")?;
-        self._final_tables = Some(tables);
         self.report = report;
         Ok(())
     }

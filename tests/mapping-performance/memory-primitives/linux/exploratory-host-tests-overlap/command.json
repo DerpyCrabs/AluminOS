@@ -1,0 +1,6 @@
+{
+  "compile": "export LD_LIBRARY_PATH=/home/aluminos/linux-comparison/tools/host/usr/lib/aarch64-linux-gnu; cd /home/aluminos/memory-primitives-reference && /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang -std=c17 -O3 -fno-builtin -Wall -Wextra -Werror copy.c -ldl -o copy",
+  "measure": "cd /home/aluminos/memory-primitives-reference && ./copy > raw.csv 2> metadata.txt",
+  "source_sha256": "238e87abde22159993945e98851391673e5537463500af5d41110b049689f803",
+  "orchestration": "python3 tests/mapping-performance/memory-primitives/linux/run.py --measure"
+}

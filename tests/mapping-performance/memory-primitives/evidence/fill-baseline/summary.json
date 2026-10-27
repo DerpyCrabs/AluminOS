@@ -1,0 +1,290 @@
+[
+  {
+    "bytes": 64,
+    "destination_offset": 0,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 4.5625,
+    "p95_ns_per_call": 4.68359375
+  },
+  {
+    "bytes": 64,
+    "destination_offset": 0,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 4.5546875,
+    "p95_ns_per_call": 4.94140625
+  },
+  {
+    "bytes": 64,
+    "destination_offset": 1,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 5.00390625,
+    "p95_ns_per_call": 5.4453125
+  },
+  {
+    "bytes": 64,
+    "destination_offset": 1,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 5.02734375,
+    "p95_ns_per_call": 5.19921875
+  },
+  {
+    "bytes": 64,
+    "destination_offset": 3,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 4.984375,
+    "p95_ns_per_call": 5.0234375
+  },
+  {
+    "bytes": 64,
+    "destination_offset": 3,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 4.98046875,
+    "p95_ns_per_call": 5.0625
+  },
+  {
+    "bytes": 256,
+    "destination_offset": 0,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 10.80078125,
+    "p95_ns_per_call": 10.84765625
+  },
+  {
+    "bytes": 256,
+    "destination_offset": 0,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 10.828125,
+    "p95_ns_per_call": 10.90234375
+  },
+  {
+    "bytes": 256,
+    "destination_offset": 1,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 10.9453125,
+    "p95_ns_per_call": 11.2421875
+  },
+  {
+    "bytes": 256,
+    "destination_offset": 1,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 10.93359375,
+    "p95_ns_per_call": 11.0546875
+  },
+  {
+    "bytes": 256,
+    "destination_offset": 3,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 10.65234375,
+    "p95_ns_per_call": 10.7109375
+  },
+  {
+    "bytes": 256,
+    "destination_offset": 3,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 10.69140625,
+    "p95_ns_per_call": 10.765625
+  },
+  {
+    "bytes": 4096,
+    "destination_offset": 0,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 138.6484375,
+    "p95_ns_per_call": 139.66796875
+  },
+  {
+    "bytes": 4096,
+    "destination_offset": 0,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 138.66796875,
+    "p95_ns_per_call": 139.2578125
+  },
+  {
+    "bytes": 4096,
+    "destination_offset": 1,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 138.44140625,
+    "p95_ns_per_call": 138.95703125
+  },
+  {
+    "bytes": 4096,
+    "destination_offset": 1,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 138.47265625,
+    "p95_ns_per_call": 139.27734375
+  },
+  {
+    "bytes": 4096,
+    "destination_offset": 3,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 139.47265625,
+    "p95_ns_per_call": 141.44921875
+  },
+  {
+    "bytes": 4096,
+    "destination_offset": 3,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 139.27734375,
+    "p95_ns_per_call": 139.7890625
+  },
+  {
+    "bytes": 65536,
+    "destination_offset": 0,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 2115.125,
+    "p95_ns_per_call": 2133.9375
+  },
+  {
+    "bytes": 65536,
+    "destination_offset": 0,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 2116.5,
+    "p95_ns_per_call": 2131.625
+  },
+  {
+    "bytes": 65536,
+    "destination_offset": 1,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 2111.0,
+    "p95_ns_per_call": 2116.375
+  },
+  {
+    "bytes": 65536,
+    "destination_offset": 1,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 2116.3125,
+    "p95_ns_per_call": 2119.1875
+  },
+  {
+    "bytes": 65536,
+    "destination_offset": 3,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 2117.3125,
+    "p95_ns_per_call": 2124.0
+  },
+  {
+    "bytes": 65536,
+    "destination_offset": 3,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 2112.0,
+    "p95_ns_per_call": 2121.375
+  },
+  {
+    "bytes": 1048576,
+    "destination_offset": 0,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 33661.0,
+    "p95_ns_per_call": 33991.0
+  },
+  {
+    "bytes": 1048576,
+    "destination_offset": 0,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 33769.0,
+    "p95_ns_per_call": 33941.0
+  },
+  {
+    "bytes": 1048576,
+    "destination_offset": 1,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 33752.0,
+    "p95_ns_per_call": 33797.0
+  },
+  {
+    "bytes": 1048576,
+    "destination_offset": 1,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 33743.0,
+    "p95_ns_per_call": 33822.0
+  },
+  {
+    "bytes": 1048576,
+    "destination_offset": 3,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 33659.0,
+    "p95_ns_per_call": 33811.0
+  },
+  {
+    "bytes": 1048576,
+    "destination_offset": 3,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 33752.0,
+    "p95_ns_per_call": 33867.0
+  },
+  {
+    "bytes": 16777216,
+    "destination_offset": 0,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 540416.0,
+    "p95_ns_per_call": 541360.0
+  },
+  {
+    "bytes": 16777216,
+    "destination_offset": 0,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 540624.0,
+    "p95_ns_per_call": 543680.0
+  },
+  {
+    "bytes": 16777216,
+    "destination_offset": 1,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 541088.0,
+    "p95_ns_per_call": 549904.0
+  },
+  {
+    "bytes": 16777216,
+    "destination_offset": 1,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 539936.0,
+    "p95_ns_per_call": 541344.0
+  },
+  {
+    "bytes": 16777216,
+    "destination_offset": 3,
+    "value": 0,
+    "implementation": "memset",
+    "median_ns_per_call": 538464.0,
+    "p95_ns_per_call": 541104.0
+  },
+  {
+    "bytes": 16777216,
+    "destination_offset": 3,
+    "value": 165,
+    "implementation": "memset",
+    "median_ns_per_call": 539696.0,
+    "p95_ns_per_call": 542576.0
+  }
+]

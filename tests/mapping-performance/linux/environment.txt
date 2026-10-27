@@ -1,0 +1,85 @@
+Linux aluminos-linux-comparison 6.8.0-147-generic #147-Ubuntu SMP PREEMPT_DYNAMIC Thu Sep 24 11:39:52 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+4096
+always [madvise] never
+always defer defer+madvise [madvise] never
+processor	: 0
+BogoMIPS	: 2000.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm ssbs sb paca pacg dcpodp sve2 sveaes svepmull svebitperm svesha3 svesm4 flagm2 frint svei8mm svebf16 i8mm bf16 dgh bti ecv afp wfxt
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd85
+CPU revision	: 1
+
+MemTotal:        8109808 kB
+MemFree:           83452 kB
+MemAvailable:    1516288 kB
+Buffers:            9924 kB
+Cached:           486108 kB
+SwapCached:            0 kB
+Active:          6862716 kB
+Inactive:         981456 kB
+Active(anon):    6011544 kB
+Inactive(anon):   267040 kB
+Active(file):     851172 kB
+Inactive(file):   714416 kB
+Unevictable:       33324 kB
+Mlocked:           26236 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:              1372 kB
+Writeback:             0 kB
+AnonPages:       7381524 kB
+Mapped:           247056 kB
+Shmem:             16108 kB
+KReclaimable:      21484 kB
+Slab:              71360 kB
+SReclaimable:      21484 kB
+SUnreclaim:        49876 kB
+KernelStack:        4848 kB
+ShadowCallStack:    1232 kB
+PageTables:        19248 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:     4054904 kB
+Committed_AS:    9405904 kB
+VmallocTotal:   133141626880 kB
+VmallocUsed:       16368 kB
+VmallocChunk:          0 kB
+Percpu:              408 kB
+HardwareCorrupted:     0 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+CmaTotal:          32768 kB
+CmaFree:               0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin
+a8cf1f257bd078fcd9f41931f7767db341ca642f76716853de9603b43cde0458  /home/aluminos/mapping-performance/mapping.c
+24329628f8937fe6b939d7e14396da7411d00ba90b8594eccd652abfb0578168  /home/aluminos/mapping-performance/mapping
+COMMAND           RSS
+WebContent      7324672
+Ladybird        75872
+Xorg            66364
+WebContent      56732
+WebDriver       39284
+multipathd      26240
+unattended-upgr 19840
+openbox         19252
+systemd-journal 17896
+RequestServer   17556
+systemd         12452

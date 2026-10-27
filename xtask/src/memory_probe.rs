@@ -41,6 +41,7 @@ pub enum ImageCase {
     Browser,
     BrowserGoogle,
     BrowserSpeedometer,
+    MappingBenchmark,
     Memory(MemoryCase),
 }
 impl ImageCase {
@@ -75,6 +76,7 @@ impl ImageCase {
             Self::Browser => "browser",
             Self::BrowserGoogle => "browser-google",
             Self::BrowserSpeedometer => "browser-speedometer",
+            Self::MappingBenchmark => "mapping-benchmark",
             Self::Memory(case) => case.id(),
         }
     }
@@ -92,6 +94,7 @@ impl ImageCase {
             Self::Browser => Some("test-browser"),
             Self::BrowserGoogle => Some("test-browser-google"),
             Self::BrowserSpeedometer => Some("test-browser-speedometer"),
+            Self::MappingBenchmark => Some("test-mapping-benchmark"),
             Self::Memory(case) => Some(match case {
                 MemoryCase::Capacity => "test-memory-capacity",
                 MemoryCase::MalformedTable => "test-memory-malformed-table",
@@ -103,9 +106,10 @@ impl ImageCase {
         }
     }
     pub const fn is_diagnostic_browser(self) -> bool { matches!(self, Self::BrowserGoogle | Self::BrowserSpeedometer) }
-    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer) }
-    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer) }
-    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer) }
+    pub const fn uses_large_browser_profile(self) -> bool { self.is_diagnostic_browser() || matches!(self, Self::MappingBenchmark) }
+    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark) }
+    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark) }
+    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark) }
     pub const fn expected(self) -> Verdict {
         match self {
             Self::DeliberateFail | Self::ComponentFatal => Verdict::Fail,

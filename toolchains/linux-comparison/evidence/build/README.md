@@ -34,7 +34,10 @@ stale main CMake cross metadata was reset while keeping dependency data; root
 pkg-config was pinned to the real distro tool to find system LibDRM. One noop
 chainload-triggered dependency rebuild was safely cancelled in its isolated
 process group, then working dependency binaries were restored from local cache.
-No source/compiler/baseline upgrade, stub or path-symlink workaround was used.
+No source/compiler upgrade, stub or path-symlink workaround was used.
+Correction: the retained compile commands select a later `-march=native`,
+overriding the earlier ARMv8-A flag. This is not the same effective CPU baseline
+as AluminOS; preserve this difference when interpreting performance.
 Temporary compiler-identification ELF probes are retained remotely, not copied
 as local artifacts; all focused failure text/cache records remain here.
 

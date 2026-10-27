@@ -1,0 +1,98 @@
+[
+  {
+    "bytes": 4096,
+    "live": 1,
+    "before_ns": 3567920,
+    "after_ns": 2776496,
+    "linux_ns": 4512,
+    "reduction_percent": 22.181663265992512
+  },
+  {
+    "bytes": 4096,
+    "live": 64,
+    "before_ns": 3602320,
+    "after_ns": 2802048,
+    "linux_ns": 4240,
+    "reduction_percent": 22.215461147260655
+  },
+  {
+    "bytes": 4096,
+    "live": 512,
+    "before_ns": 3941152,
+    "after_ns": 3041632,
+    "linux_ns": 4528,
+    "reduction_percent": 22.823783502894585
+  },
+  {
+    "bytes": 65536,
+    "live": 1,
+    "before_ns": 3618064,
+    "after_ns": 2801904,
+    "linux_ns": 34304,
+    "reduction_percent": 22.557920479018613
+  },
+  {
+    "bytes": 65536,
+    "live": 64,
+    "before_ns": 3684304,
+    "after_ns": 2841040,
+    "linux_ns": 34496,
+    "reduction_percent": 22.888013584112496
+  },
+  {
+    "bytes": 65536,
+    "live": 512,
+    "before_ns": 3964544,
+    "after_ns": 3056512,
+    "linux_ns": 34368,
+    "reduction_percent": 22.903819455654926
+  },
+  {
+    "bytes": 1048576,
+    "live": 1,
+    "before_ns": 7145696,
+    "after_ns": 5760256,
+    "linux_ns": 403968,
+    "reduction_percent": 19.38845425274179
+  },
+  {
+    "bytes": 1048576,
+    "live": 64,
+    "before_ns": 7204928,
+    "after_ns": 5826784,
+    "linux_ns": 403600,
+    "reduction_percent": 19.12779697451522
+  },
+  {
+    "bytes": 1048576,
+    "live": 512,
+    "before_ns": 7787040,
+    "after_ns": 6265968,
+    "linux_ns": 649712,
+    "reduction_percent": 19.533378536645504
+  },
+  {
+    "bytes": 16777216,
+    "live": 1,
+    "before_ns": 62428928,
+    "after_ns": 51599392,
+    "linux_ns": 11318000,
+    "reduction_percent": 17.346983757273552
+  },
+  {
+    "bytes": 16777216,
+    "live": 64,
+    "before_ns": 63107136,
+    "after_ns": 52170224,
+    "linux_ns": 10968032,
+    "reduction_percent": 17.330705674870114
+  },
+  {
+    "bytes": 16777216,
+    "live": 512,
+    "before_ns": 67795824,
+    "after_ns": 55995056,
+    "linux_ns": 11073184,
+    "reduction_percent": 17.406334643856532
+  }
+]

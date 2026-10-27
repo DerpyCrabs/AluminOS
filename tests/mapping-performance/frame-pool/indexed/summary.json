@@ -1,0 +1,170 @@
+[
+  {
+    "live": 1,
+    "layout": "fragmented-1-page-holes",
+    "pages": 1,
+    "median_ns": 34.1875,
+    "p95_ns": 34.37109375
+  },
+  {
+    "live": 1,
+    "layout": "fragmented-1-page-holes",
+    "pages": 16,
+    "median_ns": 34.1875,
+    "p95_ns": 35.0
+  },
+  {
+    "live": 1,
+    "layout": "fragmented-1-page-holes",
+    "pages": 256,
+    "median_ns": 34.1875,
+    "p95_ns": 34.375
+  },
+  {
+    "live": 1,
+    "layout": "one-free-tail",
+    "pages": 1,
+    "median_ns": 34.25,
+    "p95_ns": 34.375
+  },
+  {
+    "live": 1,
+    "layout": "one-free-tail",
+    "pages": 16,
+    "median_ns": 34.25,
+    "p95_ns": 34.375
+  },
+  {
+    "live": 1,
+    "layout": "one-free-tail",
+    "pages": 256,
+    "median_ns": 34.25,
+    "p95_ns": 34.4375
+  },
+  {
+    "live": 64,
+    "layout": "fragmented-1-page-holes",
+    "pages": 1,
+    "median_ns": 135.9375,
+    "p95_ns": 136.43359375
+  },
+  {
+    "live": 64,
+    "layout": "fragmented-1-page-holes",
+    "pages": 16,
+    "median_ns": 312.68359375,
+    "p95_ns": 333.625
+  },
+  {
+    "live": 64,
+    "layout": "fragmented-1-page-holes",
+    "pages": 256,
+    "median_ns": 312.4375,
+    "p95_ns": 327.75
+  },
+  {
+    "live": 64,
+    "layout": "one-free-tail",
+    "pages": 1,
+    "median_ns": 34.375,
+    "p95_ns": 34.9375
+  },
+  {
+    "live": 64,
+    "layout": "one-free-tail",
+    "pages": 16,
+    "median_ns": 34.625,
+    "p95_ns": 36.125
+  },
+  {
+    "live": 64,
+    "layout": "one-free-tail",
+    "pages": 256,
+    "median_ns": 35.75,
+    "p95_ns": 35.9375
+  },
+  {
+    "live": 512,
+    "layout": "fragmented-1-page-holes",
+    "pages": 1,
+    "median_ns": 206.25,
+    "p95_ns": 229.93359375
+  },
+  {
+    "live": 512,
+    "layout": "fragmented-1-page-holes",
+    "pages": 16,
+    "median_ns": 473.24609375,
+    "p95_ns": 496.80859375
+  },
+  {
+    "live": 512,
+    "layout": "fragmented-1-page-holes",
+    "pages": 256,
+    "median_ns": 473.125,
+    "p95_ns": 482.05859375
+  },
+  {
+    "live": 512,
+    "layout": "one-free-tail",
+    "pages": 1,
+    "median_ns": 35.5,
+    "p95_ns": 35.8125
+  },
+  {
+    "live": 512,
+    "layout": "one-free-tail",
+    "pages": 16,
+    "median_ns": 35.625,
+    "p95_ns": 36.30859375
+  },
+  {
+    "live": 512,
+    "layout": "one-free-tail",
+    "pages": 256,
+    "median_ns": 35.625,
+    "p95_ns": 35.9375
+  },
+  {
+    "live": 4096,
+    "layout": "fragmented-1-page-holes",
+    "pages": 1,
+    "median_ns": 289.1875,
+    "p95_ns": 305.6875
+  },
+  {
+    "live": 4096,
+    "layout": "fragmented-1-page-holes",
+    "pages": 16,
+    "median_ns": 681.30859375,
+    "p95_ns": 704.05859375
+  },
+  {
+    "live": 4096,
+    "layout": "fragmented-1-page-holes",
+    "pages": 256,
+    "median_ns": 680.68359375,
+    "p95_ns": 706.30859375
+  },
+  {
+    "live": 4096,
+    "layout": "one-free-tail",
+    "pages": 1,
+    "median_ns": 35.4375,
+    "p95_ns": 36.0
+  },
+  {
+    "live": 4096,
+    "layout": "one-free-tail",
+    "pages": 16,
+    "median_ns": 34.25,
+    "p95_ns": 34.375
+  },
+  {
+    "live": 4096,
+    "layout": "one-free-tail",
+    "pages": 256,
+    "median_ns": 34.4375,
+    "p95_ns": 35.0
+  }
+]

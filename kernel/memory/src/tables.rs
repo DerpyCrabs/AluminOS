@@ -9,6 +9,8 @@
 use crate::{
     Manifest, MemoryKind, PAGE_SIZE, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,
 };
+mod owned;
+pub use owned::{OwnedPlan, OwnedTables};
 
 pub const LEVELS: usize = 4;
 pub const SLOTS: usize = 512;
@@ -232,14 +234,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
     /// readback. This numeric API cannot prove the caller actually read registers
     /// or completed required TLB invalidation. It never exposes mutable backing.
     pub fn inspect_roots(&self, actual: &[PhysAddr]) -> Result<InspectionReport, TableError> {
-        if actual.len() != self.tables.root_count {
-            return Err(TableError::Geometry);
-        }
-        for (index, address) in actual.iter().enumerate() {
-            if *address != self.root_physical_address(index)? {
-                return Err(TableError::Mismatch);
-            }
-        }
+        self.check_root_addresses(actual)?;
         inspect_retained::<S, E, P, N>(
             &self.tables.store,
             &self.tables.encoder,
@@ -248,6 +243,21 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
             &self.tables.manifest,
         )
     }
+    /// Compare numeric root identities only. Does not inspect descriptors or
+    /// refresh the stored report. Trusted callers may pair this with a just
+    /// completed publication inspection under uninterrupted exclusive ownership.
+    pub fn check_root_addresses(&self, actual: &[PhysAddr]) -> Result<(), TableError> {
+        if actual.len() != self.tables.root_count {
+            return Err(TableError::Geometry);
+        }
+        for (index, address) in actual.iter().enumerate() {
+            if *address != self.root_physical_address(index)? {
+                return Err(TableError::Mismatch);
+            }
+        }
+        Ok(())
+    }
+
 }
 fn root_count<E: TableEncoder>(encoder: &E) -> Result<usize, TableError> {
     match encoder.root_count() {
@@ -1138,12 +1148,16 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize, const W: us
                 .get_mut(write.table.0)
                 .ok_or(TableError::Allocation)? = true;
         }
+        // Publication order groups reachable and unreachable pages; the
+        // prospective read index instead orders exact (table, slot) keys.
+        let mut indexed_writes = self.writes;
+        indexed_writes[..self.count].sort_unstable_by_key(|w| (w.table.0, w.slot));
         let overlay = ExtensionOverlay {
             store: &t.store,
             addresses: &self.addresses,
             old_count: t.allocated,
             invalid: t.encoder.invalid(),
-            writes: self.writes,
+            writes: indexed_writes,
             count: self.count,
             touched,
         };
@@ -1183,6 +1197,8 @@ struct ExtensionOverlay<'a, S, const P: usize, const W: usize> {
     addresses: &'a [Option<PhysAddr>; P],
     old_count: usize,
     invalid: u64,
+    // Sorted by (table ID, slot), independent of eventual publication order.
+    // This is a private transaction index, never cached hardware validity.
     writes: [ExtensionWrite; W],
     count: usize,
     // Exact table membership of this private write plan, not a validity cache.
@@ -1205,11 +1221,10 @@ impl<S: TableStore, const P: usize, const W: usize> TableStore for ExtensionOver
             return Err(TableError::Storage);
         }
         if self.touched[table.0] {
-            if let Some(w) = self.writes[..self.count]
-                .iter()
-                .find(|w| w.table == table && w.slot == slot)
+            if let Ok(index) = self.writes[..self.count]
+                .binary_search_by_key(&(table.0, slot), |w| (w.table.0, w.slot))
             {
-                return Ok(w.value);
+                return Ok(self.writes[index].value);
             }
         }
         if table.0 < self.old_count {
@@ -1222,16 +1237,20 @@ impl<S: TableStore, const P: usize, const W: usize> TableStore for ExtensionOver
         if self.count == W {
             return Err(TableError::Capacity);
         }
-        if self.writes[..self.count]
-            .iter()
-            .any(|w| w.table == table && w.slot == slot)
+        let index = match self.writes[..self.count]
+            .binary_search_by_key(&(table.0, slot), |w| (w.table.0, w.slot))
         {
-            return Err(TableError::Descriptor);
-        }
+            Ok(_) => return Err(TableError::Descriptor),
+            Err(index) => index,
+        };
         let expected = self.read(table, slot)?;
-        self.writes[self.count] = ExtensionWrite {
+        let table_address = self.physical_address(table)?;
+        // Sequential leaves append. Non-monotonic table IDs remain correct:
+        // shift only the suffix, preserving the exact duplicate-write check.
+        self.writes.copy_within(index..self.count, index + 1);
+        self.writes[index] = ExtensionWrite {
             table,
-            table_address: self.physical_address(table)?,
+            table_address,
             slot,
             expected,
             value,
@@ -1253,6 +1272,12 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
             t.allocated,
             &t.manifest,
         )?;
+        self.intentions_vacant(range)
+    }
+    /// Immutable intention query only, not evidence about current descriptors.
+    /// Hardware callers must independently retain the exclusive validated tree.
+    pub fn intentions_vacant(&self, range: crate::VirtRange) -> Result<bool, TableError> {
+        let t = &self.tables;
         location(&t.encoder, range.start(), t.root_count)?;
         location(
             &t.encoder,
@@ -1488,5 +1513,53 @@ mod identity_index_tests {
         assert!(matches!(IdentityIndex::new(&addresses, 5), Err(TableError::Allocation)));
         assert!(IdentityIndex::new(&addresses, 2).is_ok());
         assert!(IdentityIndex::new(&addresses, 0).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod overlay_index_tests {
+    use super::*;
+    struct Store;
+    impl TableStore for Store {
+        fn capacity(&self) -> usize { 4 }
+        fn physical_address(&self, id: TableId) -> Result<PhysAddr, TableError> {
+            if id.0 < 4 { Ok(PhysAddr::new((id.0 as u64 + 1) * PAGE_SIZE)) }
+            else { Err(TableError::Allocation) }
+        }
+        fn read(&self, id: TableId, slot: usize) -> Result<u64, TableError> {
+            Ok((id.0 * SLOTS + slot) as u64 + 100)
+        }
+        fn write(&mut self, _: TableId, _: usize, _: u64) -> Result<(), TableError> {
+            panic!("prospective writes must not reach backing")
+        }
+    }
+    #[test]
+    fn scrambled_overlay_matches_reference_and_preserves_backing_and_capacity() {
+        let addresses = core::array::from_fn(|id| Some(PhysAddr::new((id as u64 + 1) * PAGE_SIZE)));
+        let mut overlay = ExtensionOverlay::<_, 4, 1024> {
+            store: &Store, addresses: &addresses, old_count: 2, invalid: 0,
+            writes: [EMPTY_WRITE; 1024], count: 0, touched: [false; 4],
+        };
+        // Alternates old/new tables and inserts slots in a full permutation,
+        // exercising shifts rather than only sequential append.
+        for n in 0..1024 {
+            let key = (n * 317) % 1024;
+            let table = TableId(if key < 512 { 1 } else { 3 });
+            let slot = key % 512;
+            overlay.write(table, slot, key as u64 + 10000).unwrap();
+            assert_eq!(overlay.read(table, slot), Ok(key as u64 + 10000));
+            if n != 1023 {
+                assert_eq!(overlay.write(table, slot, 9), Err(TableError::Descriptor));
+            }
+        }
+        for slot in 0..512 {
+            assert_eq!(overlay.read(TableId(0), slot), Store.read(TableId(0), slot));
+            assert_eq!(overlay.read(TableId(1), slot), Ok(slot as u64 + 10000));
+            assert_eq!(overlay.read(TableId(2), slot), Ok(0));
+            assert_eq!(overlay.read(TableId(3), slot), Ok(slot as u64 + 10512));
+        }
+        assert_eq!(overlay.write(TableId(0), 0, 9), Err(TableError::Capacity));
+        assert_eq!(overlay.read(TableId(4), 0), Err(TableError::Allocation));
+        assert_eq!(overlay.read(TableId(0), 512), Err(TableError::Storage));
     }
 }

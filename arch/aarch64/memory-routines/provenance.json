@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/ARM-software/optimized-routines",
+  "commit": "f5205d212ac67727689176b7fcfaef7864d898a5",
+  "license_choice": "MIT",
+  "files": {
+    "upstream/memcpy.S": "b79242d0829ac31b502b5c15d3843a5c0bdceb8016a383765cb5bdc04584dd36",
+    "upstream/asmdefs.h": "1a4c0fe4a0a20fe1f2de1b9ad4e5b1463594175e436f9e183db39eb02c9dd62a",
+    "upstream/LICENSE": "650afbf29f214451e02241adc42534e82c9d6ae2b38e2444b92b5a1ffcaf9346",
+    "candidate.s": "46ac2464765aaf9ef40cb7d8d8f81b46df9dc25e38fc7b86f240f525c49ea88b"
+  }
+}

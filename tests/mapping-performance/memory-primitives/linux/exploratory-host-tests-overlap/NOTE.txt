@@ -1,0 +1,1 @@
+First timing attempt after explicit GO; parent reported concurrent focused xtask host tests on Spark3. Retained as exploratory, not primary comparison. Copy completed and fill completed before parent idle confirmation. Primary root evidence will be replaced by corrected sequential runs after confirmed idle.
