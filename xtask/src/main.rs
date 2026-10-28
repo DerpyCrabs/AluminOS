@@ -459,7 +459,7 @@ fn boot(
     fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
     let version = Command::new(&binary).arg("--version").output()?;
     fs::write(logs.join("qemu-version.txt"), version.stdout)?;
-    let mut https_fixture = if case.uses_network() && case != ImageCase::MappingBenchmark {
+    let mut https_fixture = if case.uses_network() && !case.is_runtime_benchmark() {
         let directory = logs.join("https");
         fs::create_dir(&directory)?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
@@ -469,7 +469,7 @@ fn boot(
             xtask::network::Fixture::start_speedometer(&root.join("toolchains/speedometer-2.0/server.py"), &directory)?
         } else { xtask::network::Fixture::start(&directory)? })
     } else { None };
-    if case == ImageCase::MappingBenchmark {
+    if case.is_runtime_benchmark() {
         fs::create_dir(logs.join("https"))?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
             fs::copy(fat.parent().unwrap().join("https").join(name), logs.join("https").join(name))?;
@@ -519,7 +519,7 @@ fn boot(
     if let Some(clock) = &clock_window {
         clock.check(&logs.join("clock-prelaunch.txt"), "before-spawn")?;
     }
-    let outcome = if case == ImageCase::MappingBenchmark {
+    let outcome = if case.is_runtime_benchmark() {
         xtask::qmp::run_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl"))
             .map(|(c,l)| (c,l,xtask::display::DisplayEvidence::default(),xtask::input::InputEvidence::default(),xtask::text::TextEvidence::default()))
     } else if case.is_diagnostic_browser() {
@@ -581,9 +581,9 @@ fn boot(
         }
     };
     let serial = fs::read_to_string(logs.join("serial.log"))?;
-    let mut verdict = if case == ImageCase::MappingBenchmark {
+    let mut verdict = if case.is_runtime_benchmark() {
         classify(arch, completion.status.code(), &serial, completion.timed_out, &lifecycle)
-            .and_then(|v| xtask::mapping_benchmark::validate(&serial).map(|()| v))
+            .and_then(|v| (if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
     } else if case.is_diagnostic_browser() {
         if case == ImageCase::BrowserSpeedometer { xtask::browser::classify_speedometer_diagnostic(&serial) }
         else { xtask::browser::classify_google_diagnostic(&serial) }
@@ -695,7 +695,7 @@ fn boot(
         }
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts").join(script));
-        if case.is_browser() && case != ImageCase::MappingBenchmark { parser.arg("--browser"); }
+        if case.is_browser() && !case.is_runtime_benchmark() { parser.arg("--browser"); }
         checked(parser.arg(arch.name()).arg(logs.join("serial.log")))?;
     }
     if matches!(
@@ -964,7 +964,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::MappingBenchmark])
+                        .chain([ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -996,6 +996,16 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
 fn run() -> Result<()> {
     let requested: Vec<String> = env::args().skip(1).collect();
     let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
+    let browser_candidate = match env::var("ALUMINOS_ARM_BROWSER_CANDIDATE") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if browser_candidate.is_some() && (target != "aarch64"
+        || !selected_case.is_some_and(ImageCase::is_browser)
+        || !matches!(action.as_str(), "build" | "run" | "test")) {
+        return Err("ARM browser candidate requires an explicit ARM browser build/run/test".into());
+    }
     let arches = match target.as_str() {
         "aarch64" => vec![Arch::Aarch64],
         "x86_64" => vec![Arch::X86_64],
@@ -1037,6 +1047,10 @@ fn run() -> Result<()> {
     fs::create_dir_all(invocation.parent().unwrap())?;
     fs::create_dir(&invocation)?;
     fs::write(invocation.join("requested-command.json"), serde_json::to_vec_pretty(&requested)?)?;
+    if let Some(selection) = &browser_candidate {
+        fs::write(invocation.join("browser-candidate-selection.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({"selection": selection, "accepted": false}))?)?;
+    }
     fs::write(
         invocation.join("host-result.txt"),
         if action=="run" {String::from("Skipped: focused guest run; no host suite claimed\n")}else{format!("{host_result:?}\n")},
@@ -1065,10 +1079,16 @@ fn run() -> Result<()> {
             .arg(invocation.join("cxx-inputs")))?;
     }
     if selected_case.is_some_and(ImageCase::is_browser) {
-        let freezer = if target == "aarch64" { "toolchains/cxx/arm-activation/browser-inputs.py" }
-            else { "toolchains/cxx/browser-inputs.py" };
-        checked(Command::new("python3").arg(source.join(freezer))
-            .arg(invocation.join("browser-inputs")))?;
+        if let Some(selection) = &browser_candidate {
+            checked(Command::new("python3")
+                .arg(source.join("toolchains/cxx/arm-browser/derivative15/recipe/trial-inputs.py"))
+                .arg(invocation.join("browser-inputs")).arg(selection))?;
+        } else {
+            let freezer = if target == "aarch64" { "toolchains/cxx/arm-activation/browser-inputs.py" }
+                else { "toolchains/cxx/browser-inputs.py" };
+            checked(Command::new("python3").arg(source.join(freezer))
+                .arg(invocation.join("browser-inputs")))?;
+        }
     }
     record_provenance(&invocation)?;
     for arch in arches {
@@ -1097,6 +1117,15 @@ fn run() -> Result<()> {
 mod evidence_tests {
     use super::*;
     #[test]
+    fn owner_ledger_case_is_explicit_and_arm_only() {
+        let parse = |args:&[&str]|parse_options(args.iter().map(|s|s.to_string()));
+        assert_eq!(parse(&["run","--target","aarch64","--case","owner-ledger"]).unwrap().3,Some(ImageCase::OwnerLedger));
+        assert!(parse(&["run","--target","x86_64","--case","owner-ledger"]).is_err());
+        assert!(parse(&["run","--case","owner-ledger"]).is_err());
+        assert!(!ImageCase::ALL.contains(&ImageCase::OwnerLedger));
+        assert!(!ImageCase::OwnerLedger.is_diagnostic_browser());
+    }
+    #[test]
     fn mapping_case_is_explicit_arm_only_without_changing_browser_profiles() {
         let parse = |args:&[&str]|parse_options(args.iter().map(|s|s.to_string()));
         let (_,_,_,case)=parse(&["run","--target","aarch64","--case","mapping-benchmark"]).unwrap();
@@ -1110,6 +1139,17 @@ mod evidence_tests {
         assert!(!ImageCase::MappingBenchmark.is_diagnostic_browser());
         assert!(!ImageCase::ALL.contains(&ImageCase::MappingBenchmark));
     }
+    #[test]
+    fn memory_compare_is_focused_arm_runtime_case() {
+        let parse = |args:&[&str]|parse_options(args.iter().map(|s|s.to_string()));
+        let (_,_,_,case)=parse(&["run","--target","aarch64","--case","memory-compare"]).unwrap();
+        assert_eq!(case,Some(ImageCase::MemoryCompare));
+        assert!(parse(&["run","--target","x86_64","--case","memory-compare"]).is_err());
+        assert!(parse(&["run","--case","memory-compare"]).is_err());
+        assert!(ImageCase::MemoryCompare.is_runtime_benchmark());
+        assert_eq!(limine_config(Arch::Aarch64,ImageCase::MemoryCompare),limine_config(Arch::Aarch64,ImageCase::BrowserGoogle));
+    }
+
     #[test]
     fn speedometer_case_is_explicit_arm_only_and_default120() {
         let parse = |args:&[&str]|parse_options(args.iter().map(|s|s.to_string()));

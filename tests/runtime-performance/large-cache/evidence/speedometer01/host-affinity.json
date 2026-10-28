@@ -1,0 +1,127 @@
+{
+  "pid": 3420686,
+  "starttime": "55331471",
+  "exe": "/home/crab/Projects/AluminOS-runs/run.r9O1In3a/target/xtask/logs/run-1793139907284268597-3413481/aarch64-browser-speedometer-1793139933136456530-3413481/qemu-system-aarch64",
+  "cmdline_sha256": "cce5fb97822ff1f6d474df1adc1563631a6f95af8704a258945b696df6f64b0f",
+  "before": {
+    "3420686": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3420687": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3420688": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3420690": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ]
+  },
+  "host": {
+    "system": "Linux",
+    "node": "spark-acb5",
+    "release": "7.0.0-1019-nvidia",
+    "version": "#19~24.04.2-Ubuntu SMP PREEMPT_DYNAMIC Sun Sep  6 18:35:11 UTC 2",
+    "machine": "aarch64",
+    "processor": "aarch64"
+  },
+  "time_ns": 1793139933614739106,
+  "requested_cpu": 5,
+  "cpu_topology": {
+    "topology/core_id": "5",
+    "topology/physical_package_id": "36",
+    "cpufreq/cpuinfo_max_freq": "3900000",
+    "cpufreq/scaling_governor": "performance"
+  },
+  "status": "applied",
+  "after": {
+    "3420686": [
+      5
+    ],
+    "3420687": [
+      5
+    ],
+    "3420688": [
+      5
+    ],
+    "3420690": [
+      5
+    ]
+  }
+}

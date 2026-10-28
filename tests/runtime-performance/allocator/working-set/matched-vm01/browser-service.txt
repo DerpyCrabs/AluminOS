@@ -1,0 +1,11 @@
+# /run/systemd/transient/aluminos-comparison-browser.service
+# This is a transient unit file, created programmatically via the systemd API. Do not edit.
+[Unit]
+Description=/home/aluminos/linux-comparison/build/bin/WebDriver --listen-address 127.0.0.1 --force-cpu-painting --certificate /home/aluminos/linux-comparison/runtime/ca.pem
+
+[Service]
+User=aluminos
+WorkingDirectory=/home/aluminos/linux-comparison/build/bin
+Environment="DISPLAY=:0" "XAUTHORITY=/home/aluminos/linux-comparison/runtime/Xauthority" "FONTCONFIG_FILE=/res/fonts.conf" "QT_QPA_PLATFORM=xcb" "QT_SCALE_FACTOR=1" "QT_AUTO_SCREEN_SCALE_FACTOR=0" "XDG_CONFIG_HOME=/home/aluminos/linux-comparison/runtime/browser-config" "XDG_RUNTIME_DIR=/home/aluminos/.al-run"
+ExecStart=
+ExecStart="/home/aluminos/linux-comparison/build/bin/WebDriver" "--listen-address" "127.0.0.1" "--force-cpu-painting" "--certificate" "/home/aluminos/linux-comparison/runtime/ca.pem"

@@ -1,0 +1,146 @@
+[
+  {
+    "mib": 1,
+    "burst": 0,
+    "inside": 0,
+    "exported_ns": 30.359375,
+    "direct_ns": 24.484375,
+    "linux_glibc_ns": 14.828125,
+    "linux_frg_ns": 12.0
+  },
+  {
+    "mib": 1,
+    "burst": 0,
+    "inside": 1,
+    "exported_ns": 99.078125,
+    "direct_ns": 95.390625,
+    "linux_glibc_ns": 77.390625,
+    "linux_frg_ns": 81.6240234375
+  },
+  {
+    "mib": 1,
+    "burst": 1,
+    "inside": 0,
+    "exported_ns": 25.265625,
+    "direct_ns": 21.53125,
+    "linux_glibc_ns": 23.15625,
+    "linux_frg_ns": 11.0625
+  },
+  {
+    "mib": 1,
+    "burst": 1,
+    "inside": 1,
+    "exported_ns": 89.40625,
+    "direct_ns": 86.34375,
+    "linux_glibc_ns": 84.2490234375,
+    "linux_frg_ns": 74.640625
+  },
+  {
+    "mib": 16,
+    "burst": 0,
+    "inside": 0,
+    "exported_ns": 254.03125,
+    "direct_ns": 36.15625,
+    "linux_glibc_ns": 52.828125,
+    "linux_frg_ns": 28.96875
+  },
+  {
+    "mib": 16,
+    "burst": 0,
+    "inside": 1,
+    "exported_ns": 197.0625,
+    "direct_ns": 193.78125,
+    "linux_glibc_ns": 196.4208984375,
+    "linux_frg_ns": 175.2958984375
+  },
+  {
+    "mib": 16,
+    "burst": 1,
+    "inside": 0,
+    "exported_ns": 34.046875,
+    "direct_ns": 30.234375,
+    "linux_glibc_ns": 52.1396484375,
+    "linux_frg_ns": 24.7646484375
+  },
+  {
+    "mib": 16,
+    "burst": 1,
+    "inside": 1,
+    "exported_ns": 165.84375,
+    "direct_ns": 164.578125,
+    "linux_glibc_ns": 185.7333984375,
+    "linux_frg_ns": 153.6083984375
+  },
+  {
+    "mib": 128,
+    "burst": 0,
+    "inside": 0,
+    "exported_ns": 123.5625,
+    "direct_ns": 114.234375,
+    "linux_glibc_ns": 196.2646484375,
+    "linux_frg_ns": 70.4990234375
+  },
+  {
+    "mib": 128,
+    "burst": 0,
+    "inside": 1,
+    "exported_ns": 381.359375,
+    "direct_ns": 343.6875,
+    "linux_glibc_ns": 381.1220703125,
+    "linux_frg_ns": 267.826171875
+  },
+  {
+    "mib": 128,
+    "burst": 1,
+    "inside": 0,
+    "exported_ns": 137.234375,
+    "direct_ns": 111.28125,
+    "linux_glibc_ns": 119.9833984375,
+    "linux_frg_ns": 46.859375
+  },
+  {
+    "mib": 128,
+    "burst": 1,
+    "inside": 1,
+    "exported_ns": 332.453125,
+    "direct_ns": 325.953125,
+    "linux_glibc_ns": 271.310546875,
+    "linux_frg_ns": 236.669921875
+  },
+  {
+    "mib": 512,
+    "burst": 0,
+    "inside": 0,
+    "exported_ns": 184.359375,
+    "direct_ns": 157.171875,
+    "linux_glibc_ns": 253.076171875,
+    "linux_frg_ns": 87.4990234375
+  },
+  {
+    "mib": 512,
+    "burst": 0,
+    "inside": 1,
+    "exported_ns": 427.328125,
+    "direct_ns": 435.765625,
+    "linux_glibc_ns": 520.5283203125,
+    "linux_frg_ns": 324.013671875
+  },
+  {
+    "mib": 512,
+    "burst": 1,
+    "inside": 0,
+    "exported_ns": 326.953125,
+    "direct_ns": 163.453125,
+    "linux_glibc_ns": 174.3896484375,
+    "linux_frg_ns": 100.3271484375
+  },
+  {
+    "mib": 512,
+    "burst": 1,
+    "inside": 1,
+    "exported_ns": 432.515625,
+    "direct_ns": 414.28125,
+    "linux_glibc_ns": 409.9501953125,
+    "linux_frg_ns": 302.810546875
+  }
+]

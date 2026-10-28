@@ -1,0 +1,95 @@
+
+/home/crab/Projects/AluminOS-runs/run.4g8Efik4/target/xtask/logs/run-1793153189525352225-1828146/build/aarch64/browser-speedometer/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff820a63d4 <mi_malloc>:
+ffffffff820a63d4: d538d088     	mrs	x8, TPIDR_EL1
+ffffffff820a63d8: aa0003e1     	mov	x1, x0
+ffffffff820a63dc: d503201f     	nop
+ffffffff820a63e0: f110003f     	cmp	x1, #0x400
+ffffffff820a63e4: 91004108     	add	x8, x8, #0x10
+ffffffff820a63e8: f9400100     	ldr	x0, [x8]
+ffffffff820a63ec: 540001c8     	b.hi	0xffffffff820a6424 <mi_malloc+0x50>
+ffffffff820a63f0: 91001c28     	add	x8, x1, #0x7
+ffffffff820a63f4: 927df108     	and	x8, x8, #0xfffffffffffffff8
+ffffffff820a63f8: 8b080008     	add	x8, x0, x8
+ffffffff820a63fc: f9408109     	ldr	x9, [x8, #0x100]
+ffffffff820a6400: f9400928     	ldr	x8, [x9, #0x10]
+ffffffff820a6404: b4000108     	cbz	x8, 0xffffffff820a6424 <mi_malloc+0x50>
+ffffffff820a6408: f940010a     	ldr	x10, [x8]
+ffffffff820a640c: 7940412b     	ldrh	w11, [x9, #0x20]
+ffffffff820a6410: aa0803e0     	mov	x0, x8
+ffffffff820a6414: f900092a     	str	x10, [x9, #0x10]
+ffffffff820a6418: 1100056a     	add	w10, w11, #0x1
+ffffffff820a641c: 7900412a     	strh	w10, [x9, #0x20]
+ffffffff820a6420: d65f03c0     	ret
+ffffffff820a6424: 2a1f03e2     	mov	w2, wzr
+ffffffff820a6428: aa1f03e3     	mov	x3, xzr
+ffffffff820a642c: aa1f03e4     	mov	x4, xzr
+ffffffff820a6430: 17ffff1d     	b	0xffffffff820a60a4 <_mi_malloc_generic>
+
+
+/home/crab/Projects/AluminOS-runs/run.4g8Efik4/target/xtask/logs/run-1793153189525352225-1828146/build/aarch64/browser-speedometer/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff80001a80 <memmove>:
+ffffffff80001a80: d503245f     	bti	c
+ffffffff80001a84: 8b020024     	add	x4, x1, x2
+ffffffff80001a88: 8b020005     	add	x5, x0, x2
+ffffffff80001a8c: f102005f     	cmp	x2, #0x80
+ffffffff80001a90: 54000788     	b.hi	0xffffffff80001b80 <memmove+0x100>
+ffffffff80001a94: f100805f     	cmp	x2, #0x20
+ffffffff80001a98: 540003c8     	b.hi	0xffffffff80001b10 <memmove+0x90>
+ffffffff80001a9c: f100405f     	cmp	x2, #0x10
+ffffffff80001aa0: 540000c3     	b.lo	0xffffffff80001ab8 <memmove+0x38>
+ffffffff80001aa4: a9401c26     	ldp	x6, x7, [x1]
+ffffffff80001aa8: a97f348c     	ldp	x12, x13, [x4, #-0x10]
+ffffffff80001aac: a9001c06     	stp	x6, x7, [x0]
+ffffffff80001ab0: a93f34ac     	stp	x12, x13, [x5, #-0x10]
+ffffffff80001ab4: d65f03c0     	ret
+ffffffff80001ab8: 361800c2     	tbz	w2, #0x3, 0xffffffff80001ad0 <memmove+0x50>
+ffffffff80001abc: f9400026     	ldr	x6, [x1]
+
+
+/home/crab/Projects/AluminOS-runs/run.4g8Efik4/target/xtask/logs/run-1793153189525352225-1828146/build/aarch64/browser-speedometer/cargo/aarch64-unknown-none/release/aluminos-kernel:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+ffffffff820a5bec <mi_free>:
+ffffffff820a5bec: d1000408     	sub	x8, x0, #0x1
+ffffffff820a5bf0: 92679901     	and	x1, x8, #0xfffffffffe000000
+ffffffff820a5bf4: f100043f     	cmp	x1, #0x1
+ffffffff820a5bf8: 5400030b     	b.lt	0xffffffff820a5c58 <mi_free+0x6c>
+ffffffff820a5bfc: cb010008     	sub	x8, x0, x1
+ffffffff820a5c00: 52800c09     	mov	w9, #0x60       // =96
+ffffffff820a5c04: aa0003e2     	mov	x2, x0
+ffffffff820a5c08: d350fd08     	lsr	x8, x8, #16
+ffffffff820a5c0c: 9b090508     	madd	x8, x8, x9, x1
+ffffffff820a5c10: d538d089     	mrs	x9, TPIDR_EL1
+ffffffff820a5c14: f9408c2a     	ldr	x10, [x1, #0x118]
+ffffffff820a5c18: d503201f     	nop
+ffffffff820a5c1c: 91004129     	add	x9, x9, #0x10
+ffffffff820a5c20: eb09015f     	cmp	x10, x9
+ffffffff820a5c24: b941250b     	ldr	w11, [x8, #0x124]
+ffffffff820a5c28: cb0b0108     	sub	x8, x8, x11
+ffffffff820a5c2c: 54000181     	b.ne	0xffffffff820a5c5c <mi_free+0x70>
+ffffffff820a5c30: 3944b909     	ldrb	w9, [x8, #0x12e]
+ffffffff820a5c34: 35000189     	cbnz	w9, 0xffffffff820a5c64 <mi_free+0x78>
+ffffffff820a5c38: f9409d09     	ldr	x9, [x8, #0x138]
+ffffffff820a5c3c: 7942810a     	ldrh	w10, [x8, #0x140]
+ffffffff820a5c40: f9009d02     	str	x2, [x8, #0x138]
+ffffffff820a5c44: f9000049     	str	x9, [x2]
+ffffffff820a5c48: 51000549     	sub	w9, w10, #0x1
+ffffffff820a5c4c: 72003d3f     	tst	w9, #0xffff
+ffffffff820a5c50: 79028109     	strh	w9, [x8, #0x140]
+ffffffff820a5c54: 540000e0     	b.eq	0xffffffff820a5c70 <mi_free+0x84>
+ffffffff820a5c58: d65f03c0     	ret
+ffffffff820a5c5c: 91048100     	add	x0, x8, #0x120
+ffffffff820a5c60: 17ffffc1     	b	0xffffffff820a5b64 <mi_free_generic_mt>
+ffffffff820a5c64: 91048100     	add	x0, x8, #0x120
+ffffffff820a5c68: aa0203e1     	mov	x1, x2
+ffffffff820a5c6c: 17ffff8f     	b	0xffffffff820a5aa8 <mi_free_generic_local>
+ffffffff820a5c70: 91048100     	add	x0, x8, #0x120
+ffffffff820a5c74: 14002246     	b	0xffffffff820ae58c <_mi_page_retire>

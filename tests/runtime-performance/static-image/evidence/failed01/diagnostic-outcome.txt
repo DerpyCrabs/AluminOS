@@ -1,0 +1,2 @@
+unverified
+QMP/process diagnostic failed before verification.

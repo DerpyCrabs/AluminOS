@@ -1,0 +1,1 @@
+Matched clock diagnostic: actual raw calls, all256pairs/15loops pass. See summary.json and retained source/affinity records. No cold-memory sweep or overhead subtraction. LinuxVM uses the hosted probe binary; native uses osclock02.

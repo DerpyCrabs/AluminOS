@@ -1,0 +1,152 @@
+{
+  "pid": 3939891,
+  "starttime": "55599841",
+  "exe": "/home/crab/Projects/AluminOS-runs/run.7qNQm8xK/target/xtask/logs/run-1793142591303594174-3932830/aarch64-browser-google-1793142616865367942-3932830/qemu-system-aarch64",
+  "cmdline_sha256": "4701a18c75158d141c330fba68e6b6f72fb4ab21211b046876c6fc5d3ab09d40",
+  "before": {
+    "3939891": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3939892": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3939893": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3939894": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3939896": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ]
+  },
+  "host": {
+    "system": "Linux",
+    "node": "spark-acb5",
+    "release": "7.0.0-1019-nvidia",
+    "version": "#19~24.04.2-Ubuntu SMP PREEMPT_DYNAMIC Sun Sep  6 18:35:11 UTC 2",
+    "machine": "aarch64",
+    "processor": "aarch64"
+  },
+  "time_ns": 1793142625602247350,
+  "requested_cpu": 5,
+  "cpu_topology": {
+    "topology/core_id": "5",
+    "topology/physical_package_id": "36",
+    "cpufreq/cpuinfo_max_freq": "3900000",
+    "cpufreq/scaling_governor": "performance"
+  },
+  "status": "applied",
+  "after": {
+    "3939891": [
+      5
+    ],
+    "3939892": [
+      5
+    ],
+    "3939893": [
+      5
+    ],
+    "3939894": [
+      5
+    ],
+    "3939896": [
+      5
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "parent_descriptor_sha256": "6919699127db6a27f4a432e5156a342668d1a96b05895f8b043c297200cee350",
+  "header_sha256": "d473ddcfcc93ee3bda6ac7d1a4438406187b0bcb324fe10e262dda2e94dd5cab",
+  "recipe_sha256": "f2a972c310f7e90120b4eeecc46b460dd36bd66f77087d6ffc0f1cb3f98aec77",
+  "jobs": 4,
+  "changed_archive": "libskia-raster-fonts.a",
+  "unchanged_archive_count": 75,
+  "ladybird_sources_modified": false,
+  "prepared_skia_files_verified": 12112,
+  "source_manifest_sha256": "a7ea7824f0aae0574fd16cd872adf7091abff225be2f528d9cb1e65824f0d464",
+  "compiler_sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1",
+  "native_execution": false,
+  "accepted": false,
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c"
+}

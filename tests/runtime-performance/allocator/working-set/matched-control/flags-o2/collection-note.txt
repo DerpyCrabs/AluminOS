@@ -1,0 +1,1 @@
+Compiler assembly evidence renamed from native-smoke.s to native-smoke.assembly.txt on collection: it is diagnostic output, not a new linked architecture source. Original remote commands/provenance remain verbatim.

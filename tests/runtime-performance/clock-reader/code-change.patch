@@ -1,0 +1,342 @@
+--- a/arch/aarch64/time.rs
++++ b/arch/aarch64/time.rs
+@@ -5,11 +5,35 @@
+     scale: TickScale,
+     _cpu: PhantomData<*mut ()>,
+ }
++/// Read-only capability derived from the initialized permanent timer. It cannot
++/// arm/cancel interrupts or change the scale; the same sole-CPU/stable-counter
++/// lifetime contract applies. Kept outside mutable platform/device state.
++pub struct CounterReader {
++    scale: TickScale,
++    _cpu: PhantomData<*mut ()>,
++}
++impl CounterReader {
++    pub fn now_ns(&self) -> Result<u64, Error> {
++        self.scale.ticks_to_ns(read_counter())
++    }
++}
++#[inline]
++fn read_counter() -> u64 {
++    let v: u64;
++    unsafe {
++        asm!("isb","mrs {},cntpct_el0",out(reg) v,options(nostack,preserves_flags));
++    }
++    v
++}
+ impl GenericTimer {
++    pub fn counter_reader(&self) -> CounterReader {
++        CounterReader { scale: self.scale, _cpu: PhantomData }
++    }
+     /// # Safety
+     /// Sole EL1 CPU; EL2 permits CNTP register/counter access. Binding is the GTDT
+     /// nonsecure EL1 physical timer PPI, installed in this CPU's GIC. No other owner.
+-    /// CNTFRQ and physical counter epoch must remain stable for this timer's lifetime.
++    /// CNTFRQ and physical counter epoch must remain stable while this timer or
++    /// any derived CounterReader remains live.
+     pub unsafe fn initialize(binding: &Binding, gtdt_flags: u32) -> Result<Self, Error> {
+         if !(16..32).contains(&binding.id()) || gtdt_flags & !7 != 0 || gtdt_flags & 2 != 0 {
+             return Err(Error::Unsupported);
+@@ -38,11 +62,7 @@
+         self.scale.frequency()
+     }
+     pub fn now_ticks(&self) -> u64 {
+-        let v: u64;
+-        unsafe {
+-            asm!("isb","mrs {},cntpct_el0",out(reg) v,options(nostack,preserves_flags));
+-        }
+-        v
++        read_counter()
+     }
+ }
+ impl Timer for GenericTimer {
+--- a/arch/aarch64/runtime.rs
++++ b/arch/aarch64/runtime.rs
+@@ -204,6 +204,9 @@
+         pub fn now_ns(&self) -> Result<u64, Error> {
+             self.prepared.clock.now_ns().map_err(Error::Clock)
+         }
++        pub fn counter_reader(&self) -> Option<super::super::time::CounterReader> {
++            Some(self.prepared.clock.counter_reader())
++        }
+         pub fn now_ticks(&self) -> u64 {
+             self.prepared.clock.now_ticks()
+         }
+--- a/arch/x86_64/time.rs
++++ b/arch/x86_64/time.rs
+@@ -1,4 +1,11 @@
+ use aluminos_platform::Error;
++/// This platform has not admitted an independent counter capability. The empty
++/// type cannot be constructed; Runtime returns None and Host keeps its owned
++/// timer path. No fabricated clock or duplicate timer owner is supplied.
++pub enum CounterReader {}
++impl CounterReader {
++    pub fn now_ns(&self) -> Result<u64, Error> { match *self {} }
++}
+ pub fn cpuid_frequency(denominator: u32, numerator: u32, crystal: u32) -> Result<u64, Error> {
+     if denominator == 0 || numerator == 0 || crystal == 0 {
+         return Err(Error::Unsupported);
+--- a/arch/x86_64/runtime.rs
++++ b/arch/x86_64/runtime.rs
+@@ -203,6 +203,9 @@
+         }
+         pub fn now_ns(&self) -> Result<u64, Error> {
+             self.prepared.clock.now_ns().map_err(Error::Clock)
++        }
++        pub fn counter_reader(&self) -> Option<super::super::time::CounterReader> {
++            None
+         }
+         pub fn now_ticks(&self) -> u64 {
+             self.prepared.clock.now_ticks()
+--- a/kernel/src/acpi_host.rs
++++ b/kernel/src/acpi_host.rs
+@@ -2,6 +2,41 @@
+ //! Construction is an unsafe platform capability transfer; see ADR0023.
+ use aluminos_acpi::host::{HostError, Result};
+ use core::num::NonZeroUsize;
++use core::sync::atomic::{AtomicBool, Ordering};
++
++/// Mutable-state exclusion plus sticky health publication for independent,
++/// immutable counter reads. This does not authorize concurrent Host execution:
++/// the sole-CPU construction contract still applies to every caller.
++pub(crate) struct HostAdmission {
++    busy: AtomicBool,
++    poisoned: AtomicBool,
++    foreground: AtomicBool,
++}
++pub(crate) struct HostAdmissionGuard<'a>(&'a HostAdmission);
++impl HostAdmission {
++    pub(crate) const fn new() -> Self {
++        Self { busy: AtomicBool::new(false), poisoned: AtomicBool::new(false), foreground: AtomicBool::new(true) }
++    }
++    pub(crate) fn enter(&self) -> Option<HostAdmissionGuard<'_>> {
++        self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
++            .ok().map(|_| HostAdmissionGuard(self))
++    }
++    pub(crate) fn counter_read_allowed(&self) -> bool {
++        !self.busy.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
++    }
++    pub(crate) fn foreground_available(&self) -> bool {
++        self.counter_read_allowed() && self.foreground.load(Ordering::Acquire)
++    }
++}
++impl HostAdmissionGuard<'_> {
++    pub(crate) fn poison(&self) { self.0.poisoned.store(true, Ordering::Release); }
++    pub(crate) fn publish_foreground(&self, allowed: bool) {
++        self.0.foreground.store(allowed, Ordering::Release);
++    }
++}
++impl Drop for HostAdmissionGuard<'_> {
++    fn drop(&mut self) { self.0.busy.store(false, Ordering::Release); }
++}
+ 
+ pub(crate) fn foreground_state_allowed(poisoned: bool, irq_depth: usize, work_depth: usize) -> bool {
+     !poisoned && irq_depth == 0 && work_depth == 0
+@@ -380,7 +415,6 @@
+         alloc::{GlobalAlloc, Layout},
+         cell::UnsafeCell,
+         ptr::NonNull,
+-        sync::atomic::{AtomicBool, Ordering},
+     };
+     const OBJECTS: usize = 256;
+     const MAPS: usize = 128;
+@@ -449,7 +483,8 @@
+     pub(crate) struct FunctionToken(NonZeroUsize);
+     pub struct BootstrapHost {
+         state: UnsafeCell<State>,
+-        busy: AtomicBool,
++        admission: HostAdmission,
++        counter: Option<crate::arch::time::CounterReader>,
+         heap: &'static BootstrapHeap,
+         thread_anchor: u8,
+     }
+@@ -459,6 +494,8 @@
+     // borrow and rejects reentrancy rather than spinning with an alias. Foreign
+     // callbacks run only after dropping that borrow and admission guard. Runtime
+     // masks retain real affine CPU state; no flags or thread scheduler are forged.
++    // ARM counter reads use a separate immutable capability under the same sole-
++    // CPU contract. They reject busy/poisoned admission and never access State.
+     unsafe impl Sync for BootstrapHost {}
+     impl BootstrapHost {
+         /// Nonpanicking context query for foreign entry. The caller first checks
+@@ -466,17 +503,9 @@
+         /// reentry and deferred SCI/work callbacks without invoking `with` or
+         /// touching the allocator. Existing foreground allocation masks are OK.
+         pub fn foreground_available(&self) -> bool {
+-            if self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+-                return false;
+-            }
+-            // SAFETY: the same admission atomic as `with` excludes its mutable
+-            // State borrow; hardware IRQs never access State or call Rust.
+-            let allowed = unsafe {
+-                let s = &*self.state.get();
+-                foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth)
+-            };
+-            self.busy.store(false, Ordering::Release);
+-            allowed
++            // Every State transaction publishes these exact predicates before
++            // releasing admission. No State reference, allocation or scheduling.
++            self.admission.foreground_available()
+         }
+         /// # Safety
+         /// Heap is the initialized global allocator (also used for fallible ledger
+@@ -570,7 +599,8 @@
+             let next_va = config.aperture.start().get();
+             Ok(Self {
+                 heap,
+-                busy: AtomicBool::new(false),
++                admission: HostAdmission::new(),
++                counter: runtime.counter_reader(),
+                 thread_anchor: 0,
+                 state: UnsafeCell::new(State {
+                     active,
+@@ -686,22 +716,27 @@
+             self.with(|s| s.allocation_failure)
+         }
+         fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+-            assert!(
+-                self.busy
+-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+-                    .is_ok(),
+-                "reentrant/concurrent bootstrap Host state"
+-            );
+-            struct Unlock<'a>(&'a AtomicBool);
+-            impl Drop for Unlock<'_> {
++            let admission = self.admission.enter()
++                .expect("reentrant/concurrent bootstrap Host state");
++            struct Transaction<'a> {
++                state: &'a mut State,
++                admission: HostAdmissionGuard<'a>,
++            }
++            impl Drop for Transaction<'_> {
+                 fn drop(&mut self) {
+-                    self.0.store(false, Ordering::Release);
+-                }
+-            }
+-            let _unlock = Unlock(&self.busy);
+-            let s = unsafe { &mut *self.state.get() };
+-            require_healthy_host(s.poisoned);
+-            f(s)
++                    // Publish before releasing admission, including unwinding.
++                    // Never clear a prior poison. Counter reads never borrow State.
++                    if self.state.poisoned { self.admission.poison(); }
++                    self.admission.publish_foreground(foreground_state_allowed(
++                        self.state.poisoned, self.state.irq_depth, self.state.work_depth,
++                    ));
++                }
++            }
++            let transaction = Transaction {
++                state: unsafe { &mut *self.state.get() }, admission,
++            };
++            require_healthy_host(transaction.state.poisoned);
++            f(transaction.state)
+         }
+         /// Parent's sole foreground poll point, including while idle. Only actual
+         /// counter-delivered SCI is dispatched; no polling a fabricated IRQ.
+@@ -1552,7 +1587,15 @@
+             })
+         }
+         fn now_ns(&self) -> u64 {
+-            self.with(|s| s.runtime.now_ns().expect("real ACPI clock failed"))
++            if let Some(counter) = &self.counter {
++                // No mutable State reference or timer programming authority.
++                // Sole foreground CPU means the checked admission cannot change
++                // during this non-scheduling read; IRQs only touch atomic counters.
++                assert!(self.admission.counter_read_allowed(), "unavailable bootstrap Host clock");
++                counter.now_ns().expect("real ACPI clock failed")
++            } else {
++                self.with(|s| s.runtime.now_ns().expect("real ACPI clock failed"))
++            }
+         }
+         fn stall_us(&self, us: u8) {
+             self.delay(us as u64 * 1000, false);
+--- a/kernel/src/personality_backend.rs
++++ b/kernel/src/personality_backend.rs
+@@ -763,10 +763,10 @@
+         fn clock(&self, clock: Clock) -> Result<Timestamp> {
+             self.check();
+             match clock { Clock::Wall => { let _mask = IrqMask::new(self.host); self.time() }, Clock::Monotonic => {
+-                // Host::now_ns already admits its state exclusively. The counter
+-                // and conversion scale are immutable, IRQ handlers only update
+-                // atomic counters, and this call cannot schedule or dispatch.
+-                // No compound mutable operation requires an outer IRQ token.
++                // Host::now_ns performs architecture-appropriate admission. ARM
++                // reads its immutable counter capability without borrowing device
++                // state; IRQ handlers only update atomic counters. This call cannot
++                // schedule or dispatch and needs no outer IRQ token.
+                 let ns = self.host.now_ns(); Ok(Timestamp { seconds: (ns / 1_000_000_000) as i64, nanos: (ns % 1_000_000_000) as u32 })
+             } }
+         }
+--- a/unsafe_budget.toml
++++ b/unsafe_budget.toml
+@@ -118,7 +118,7 @@
+ "kernel/src/runtime_smoke.rs" = 3
+ 
+ # Reviewed in audits/2026-10-26-native-acpi-source.md.
+-"kernel/src/acpi_host.rs" = 37
++"kernel/src/acpi_host.rs" = 36
+ "kernel/src/acpi_guest.rs" = 5
+ "tests/architecture/src/acpi_host_tests.rs" = 0
+ "firmware/acpi/src/shared.rs" = 11
+--- a/tests/foreign-context/src/lib.rs
++++ b/tests/foreign-context/src/lib.rs
+@@ -22,3 +22,59 @@
+     assert!(!interrupt::foreground_context_matches(1, 1, usize::MAX));
+     assert!(interrupt::foreground_context_matches(1, 1, 0));
+ }
++
++#[cfg(test)]
++use host::HostAdmission;
++
++#[test]
++fn acpi_host_counter_admission_rejects_reentry_and_sticky_poison() {
++    let admission = HostAdmission::new();
++    assert!(admission.counter_read_allowed());
++    let writer = admission.enter().unwrap();
++    assert!(!admission.counter_read_allowed());
++    assert!(admission.enter().is_none());
++    drop(writer);
++    assert!(admission.counter_read_allowed());
++    let writer = admission.enter().unwrap();
++    writer.poison();
++    drop(writer);
++    assert!(!admission.counter_read_allowed());
++    drop(admission.enter().unwrap());
++    assert!(!admission.counter_read_allowed());
++}
++
++#[test]
++fn acpi_host_counter_admission_unwind_releases_without_clearing_poison() {
++    for poisoned in [false, true] {
++        let admission = HostAdmission::new();
++        let result = std::panic::catch_unwind(|| {
++            let writer = admission.enter().unwrap();
++            if poisoned { writer.poison(); }
++            panic!("transaction failure");
++        });
++        assert!(result.is_err());
++        assert_eq!(admission.counter_read_allowed(), !poisoned);
++        assert!(admission.enter().is_some());
++    }
++}
++
++#[test]
++fn foreign_context_publishes_callback_depths_before_release() {
++    let admission = HostAdmission::new();
++    assert!(admission.foreground_available());
++    for (irq, work) in [(1, 0), (2, 0), (0, 0), (0, 1), (0, 2), (0, 0)] {
++        let transaction = admission.enter().unwrap();
++        assert!(!admission.foreground_available());
++        transaction.publish_foreground(host::foreground_state_allowed(false, irq, work));
++        assert!(!admission.foreground_available());
++        drop(transaction);
++        assert_eq!(admission.foreground_available(), irq == 0 && work == 0);
++        // Host clocks remain usable inside dispatched callbacks, as before.
++        assert!(admission.counter_read_allowed());
++    }
++    let transaction = admission.enter().unwrap();
++    transaction.poison();
++    transaction.publish_foreground(true);
++    drop(transaction);
++    assert!(!admission.foreground_available());
++}

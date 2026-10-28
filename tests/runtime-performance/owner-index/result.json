@@ -1,0 +1,21 @@
+{
+  "remote_root": "spark-2:/home/crab/Projects/AluminOS-owner-index01",
+  "toolchain": "nightly-2026-10-26",
+  "jobs": 4,
+  "checks": {
+    "range_index_model": 2,
+    "aligned_allocation": 5,
+    "mapping_ledger": 1,
+    "exported_boundary": 1,
+    "aarch64_freestanding_check": "PASS",
+    "x86_64_freestanding_check": "PASS"
+  },
+  "native_execution": false,
+  "source_sha256": {
+    "personality/libc/runtime/src/range_index.rs": "a117d10304243678096e53ab34863bd40db0687cc37845f251c55ded67d3491d",
+    "personality/libc/runtime/src/memory.rs": "c9dcb1739f283baa12470eba0eec62611b1cad55da792690b1a27f8432ebf6c3",
+    "personality/libc/runtime/src/vm.rs": "fa306aaaad7835bf015a81b5fa1315590dad52bc10b533ca25460ab21bd2ec9b",
+    "personality/libc/runtime/src/lib.rs": "2eab80a5164b4314cf0212a571f097d74b067124317207e72e2ee7ff0aa5ad9e",
+    "personality/libc/runtime/tests/aligned_allocation.rs": "32d9baa7227e66e61cb73c889543c93175fc6c396cc374db5d7d9da404c337a3"
+  }
+}

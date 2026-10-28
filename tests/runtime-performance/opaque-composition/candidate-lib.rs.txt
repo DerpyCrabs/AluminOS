@@ -1,0 +1,537 @@
+#![no_std]
+#![forbid(unsafe_code)]
+//! System-owned retained geometry; direct calls, no display or window policy.
+extern crate alloc;
+
+pub mod surface;
+pub use surface::{SurfaceError, SurfaceId, SurfacePool};
+
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidNode,
+    IdExhausted,
+    InvalidFrame,
+    InvalidPremultipliedPixel,
+    NoSpace,
+}
+
+/// Opaque identity scoped to its originating Scene. Never reused in that scene.
+/// Not a permission token: the future system facade must enforce app ownership
+/// and keep IDs from different scenes separate. Scene is deliberately not Clone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NodeId(u64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Half-open local pixel bounds; zero extent is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Straight (unassociated), linear numeric RGBA8 channels. No color conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Content {
+    Group,
+    /// Exact-size pixels; position and clips apply without scaling.
+    Image(Image),
+    Solid {
+        width: u32,
+        height: u32,
+        color: Color,
+    },
+}
+
+/// Position is relative to the parent. Clip is local to this node and clips
+/// both its content and descendants. Content bounds do not clip children.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub position: Point,
+    pub clip: Option<Rect>,
+    pub content: Content,
+}
+
+impl Node {
+    pub const fn group() -> Self {
+        Self {
+            position: Point { x: 0, y: 0 },
+            clip: None,
+            content: Content::Group,
+        }
+    }
+}
+
+struct Entry {
+    node: Node,
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+}
+
+/// Owns every node. Insert appends to sibling order (later paints above earlier).
+/// Update preserves identity, parent and order; removal deletes the full subtree.
+/// No reparenting means cycles cannot be constructed. Allocations other than
+/// Frame storage follow the allocator's normal allocation-failure policy.
+#[derive(Default)]
+pub struct Scene {
+    nodes: BTreeMap<NodeId, Entry>,
+    roots: Vec<NodeId>,
+    next: u64,
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, parent: Option<NodeId>, node: Node) -> Result<NodeId> {
+        if let Some(parent) = parent {
+            self.get(parent)?;
+        }
+        let next = self.next.checked_add(1).ok_or(Error::IdExhausted)?;
+        let id = NodeId(self.next);
+        self.nodes.insert(
+            id,
+            Entry {
+                node,
+                parent,
+                children: Vec::new(),
+            },
+        );
+        if let Some(parent) = parent {
+            self.nodes
+                .get_mut(&parent)
+                .expect("validated parent")
+                .children
+                .push(id);
+        } else {
+            self.roots.push(id);
+        }
+        self.next = next;
+        Ok(id)
+    }
+
+    pub fn get(&self, id: NodeId) -> Result<&Node> {
+        self.nodes
+            .get(&id)
+            .map(|e| &e.node)
+            .ok_or(Error::InvalidNode)
+    }
+
+    pub fn update(&mut self, id: NodeId, node: Node) -> Result<()> {
+        self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?.node = node;
+        Ok(())
+    }
+
+    /// Raise an entire subtree above its siblings without changing identity.
+    pub fn raise(&mut self, id: NodeId) -> Result<()> {
+        let parent = self.nodes.get(&id).ok_or(Error::InvalidNode)?.parent;
+        let siblings = match parent {
+            Some(parent) => &mut self.nodes.get_mut(&parent).expect("live parent").children,
+            None => &mut self.roots,
+        };
+        let index = siblings
+            .iter()
+            .position(|&n| n == id)
+            .expect("live sibling");
+        siblings[index..].rotate_left(1);
+        Ok(())
+    }
+
+    pub fn roots(&self) -> &[NodeId] {
+        &self.roots
+    }
+
+    pub fn children(&self, id: NodeId) -> Result<&[NodeId]> {
+        self.nodes
+            .get(&id)
+            .map(|e| e.children.as_slice())
+            .ok_or(Error::InvalidNode)
+    }
+
+    pub fn remove(&mut self, id: NodeId) -> Result<()> {
+        let parent = self.nodes.get(&id).ok_or(Error::InvalidNode)?.parent;
+        let siblings = match parent {
+            Some(parent) => &mut self.nodes.get_mut(&parent).expect("live parent").children,
+            None => &mut self.roots,
+        };
+        siblings.retain(|child| *child != id);
+        let mut pending = alloc::vec![id];
+        while let Some(id) = pending.pop() {
+            let entry = self.nodes.remove(&id).expect("live subtree");
+            pending.extend(entry.children);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8Premultiplied,
+    Bgra8Premultiplied,
+}
+
+/// Reusable owned CPU storage. Stride is bytes per row, including padding.
+/// Explicit RGBA/BGRA byte order is independent of host endianness. Construction checks all
+/// size arithmetic and reports storage reservation failure. Zero sizes are legal.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Frame {
+    width: u32,
+    height: u32,
+    stride: usize,
+    bytes: Vec<u8>,
+    format: PixelFormat,
+}
+
+impl Frame {
+    pub fn new(width: u32, height: u32, stride: usize) -> Result<Self> {
+        Self::new_with_format(width, height, stride, PixelFormat::Rgba8Premultiplied)
+    }
+    pub fn new_with_format(
+        width: u32,
+        height: u32,
+        stride: usize,
+        format: PixelFormat,
+    ) -> Result<Self> {
+        let row = usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or(Error::InvalidFrame)?;
+        let len = usize::try_from(height)
+            .ok()
+            .and_then(|h| stride.checked_mul(h))
+            .ok_or(Error::InvalidFrame)?;
+        if stride < row || len > isize::MAX as usize {
+            return Err(Error::InvalidFrame);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| Error::NoSpace)?;
+        bytes.resize(len, 0);
+        Ok(Self {
+            width,
+            height,
+            stride,
+            bytes,
+            format,
+        })
+    }
+    /// Consume this frame into immutable retained storage without copying pixels.
+    /// Every visible RGB channel must be <= alpha (including zero RGB at zero
+    /// alpha). Invalid pixels are rejected, never normalized. Padding is opaque
+    /// and is not validated or rendered. Allocation of the Arc header follows
+    /// the allocator's normal allocation-failure policy.
+    pub fn freeze(self) -> Result<Image> {
+        let opaque = self.validate_opacity()?;
+        Ok(self.freeze_validated(opaque))
+    }
+    // Only after validate_opacity, with no intervening pixel mutation. Kept
+    // private so callers cannot assert opacity for unvalidated storage.
+    fn freeze_validated(self, opaque: bool) -> Image {
+        Image { frame: Arc::new(self), opaque }
+    }
+    // Derive this fact only from visible, validated pixels. Padding is ignored.
+    fn validate_opacity(&self) -> Result<bool> {
+        let row_bytes = self.width as usize * 4;
+        let mut opaque = true;
+        if row_bytes != 0 {
+            for row in self.bytes.chunks_exact(self.stride) {
+                for p in row[..row_bytes].chunks_exact(4) {
+                    if p[3] != 255 {
+                        opaque = false;
+                        if p[0] > p[3] || p[1] > p[3] || p[2] > p[3] {
+                            return Err(Error::InvalidPremultipliedPixel);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(opaque)
+    }
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    /// Backends must preserve premultiplied channel invariants in visible pixels.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+/// Immutable owned premultiplied pixels, created only by `Frame::freeze`.
+/// Clones share storage. Exclusive ownership can be recovered with try_into_frame.
+/// Storage is released after the last Image (including retained nodes) is dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    frame: Arc<Frame>,
+    // Immutable storage makes this validation-time fact stable across clones.
+    opaque: bool,
+}
+
+impl Image {
+    /// Recover the same pixel allocation only when no other Image retains it.
+    pub fn try_into_frame(self) -> core::result::Result<Frame, Self> {
+        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame, opaque: self.opaque })
+    }
+    pub fn width(&self) -> u32 {
+        self.frame.width()
+    }
+    pub fn height(&self) -> u32 {
+        self.frame.height()
+    }
+    pub fn stride(&self) -> usize {
+        self.frame.stride()
+    }
+    pub fn format(&self) -> PixelFormat {
+        self.frame.format()
+    }
+    pub fn bytes(&self) -> &[u8] {
+        self.frame.bytes()
+    }
+}
+
+/// Backend substitution boundary. Render replaces the complete frame, clears
+/// padding and unused pixels to zero, and preserves its allocation and geometry.
+/// CpuRenderer writes RGBA premultiplied output and sets its format accordingly.
+/// Presentation/device synchronization belongs to the future display backend.
+pub trait Renderer {
+    fn render(&mut self, scene: &Scene, frame: &mut Frame);
+}
+
+pub struct CpuRenderer;
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+}
+
+impl Bounds {
+    fn rect(x: i64, y: i64, width: u32, height: u32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x.saturating_add(i64::from(width)),
+            bottom: y.saturating_add(i64::from(height)),
+        }
+    }
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+}
+
+impl Renderer for CpuRenderer {
+    fn render(&mut self, scene: &Scene, frame: &mut Frame) {
+        frame.bytes.fill(0);
+        frame.format = PixelFormat::Rgba8Premultiplied;
+        let screen = Bounds::rect(0, 0, frame.width, frame.height);
+        let mut pending = Vec::new();
+        for id in scene.roots.iter().rev() {
+            pending.push((*id, 0i64, 0i64, screen));
+        }
+        while let Some((id, parent_x, parent_y, inherited_clip)) = pending.pop() {
+            let entry = &scene.nodes[&id];
+            let node = &entry.node;
+            let x = parent_x.saturating_add(i64::from(node.position.x));
+            let y = parent_y.saturating_add(i64::from(node.position.y));
+            let clip = match node.clip {
+                Some(r) => inherited_clip.intersect(Bounds::rect(
+                    x.saturating_add(i64::from(r.x)),
+                    y.saturating_add(i64::from(r.y)),
+                    r.width,
+                    r.height,
+                )),
+                None => inherited_clip,
+            };
+            if clip.left >= clip.right || clip.top >= clip.bottom {
+                continue;
+            }
+            if let Content::Solid {
+                width,
+                height,
+                color,
+            } = &node.content
+            {
+                let area = clip.intersect(Bounds::rect(x, y, *width, *height));
+                if area.left < area.right && area.top < area.bottom && color.a != 0 {
+                    let alpha = u32::from(color.a);
+                    let source = [
+                        ((u32::from(color.r) * alpha + 127) / 255) as u8,
+                        ((u32::from(color.g) * alpha + 127) / 255) as u8,
+                        ((u32::from(color.b) * alpha + 127) / 255) as u8,
+                        color.a,
+                    ];
+                    let start = area.left as usize * 4;
+                    let end = area.right as usize * 4;
+                    for py in area.top..area.bottom {
+                        let row = py as usize * frame.stride;
+                        let span = &mut frame.bytes[row + start..row + end];
+                        if color.a == 255 {
+                            for pixel in span.chunks_exact_mut(4) {
+                                pixel.copy_from_slice(&source);
+                            }
+                        } else {
+                            for pixel in span.chunks_exact_mut(4) {
+                                blend_pixel(pixel, source);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Content::Image(image) = &node.content {
+                let area = clip.intersect(Bounds::rect(x, y, image.width(), image.height()));
+                if area.left < area.right && area.top < area.bottom {
+                    // Select source byte order once per image, outside pixel loops.
+                    match image.format() {
+                        PixelFormat::Rgba8Premultiplied => {
+                            paint_image::<false>(image, frame, area, x, y)
+                        }
+                        PixelFormat::Bgra8Premultiplied => {
+                            paint_image::<true>(image, frame, area, x, y)
+                        }
+                    }
+                }
+            }
+            for child in entry.children.iter().rev() {
+                pending.push((*child, x, y, clip));
+            }
+        }
+    }
+}
+
+fn blend_pixel(destination: &mut [u8], source: [u8; 4]) {
+    let inverse = 255 - u32::from(source[3]);
+    for (destination, source) in destination.iter_mut().zip(source) {
+        *destination = (u32::from(source) + (u32::from(*destination) * inverse + 127) / 255) as u8;
+    }
+}
+
+fn paint_image<const BGRA: bool>(image: &Image, frame: &mut Frame, area: Bounds, x: i64, y: i64) {
+    let bytes = (area.right - area.left) as usize * 4;
+    for py in area.top..area.bottom {
+        let src = (py - y) as usize * image.stride() + (area.left - x) as usize * 4;
+        let dst = py as usize * frame.stride + area.left as usize * 4;
+        let source = &image.bytes()[src..src + bytes];
+        let destination = &mut frame.bytes[dst..dst + bytes];
+        if image.opaque {
+            if BGRA {
+                for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
+                    destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+                }
+            } else {
+                destination.copy_from_slice(source);
+            }
+            continue;
+        }
+        for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
+            let pixel = if BGRA {
+                [source[2], source[1], source[0], source[3]]
+            } else {
+                [source[0], source[1], source[2], source[3]]
+            };
+            match pixel[3] {
+                0 => {}
+                255 => destination.copy_from_slice(&pixel),
+                _ => blend_pixel(destination, pixel),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/composition_oracle.inc"]
+mod composition_oracle;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_and_removing_nodes_release_retained_pixels() {
+        let image = Frame::new(1, 1, 4).unwrap().freeze().unwrap();
+        let allocation = image.bytes().as_ptr();
+        let old = Arc::downgrade(&image.frame);
+        let mut scene = Scene::new();
+        let parent = scene.insert(None, Node::group()).unwrap();
+        let node = Node {
+            content: Content::Image(image),
+            ..Node::group()
+        };
+        let clone = node.clone();
+        let first = scene.insert(Some(parent), node).unwrap();
+        scene.insert(Some(parent), clone).unwrap();
+        assert_eq!(old.strong_count(), 2);
+        assert_eq!(old.upgrade().unwrap().bytes().as_ptr(), allocation);
+        let replacement = Frame::new(1, 1, 4).unwrap().freeze().unwrap();
+        let new = Arc::downgrade(&replacement.frame);
+        scene
+            .update(
+                first,
+                Node {
+                    content: Content::Image(replacement),
+                    ..Node::group()
+                },
+            )
+            .unwrap();
+        assert_eq!(old.strong_count(), 1);
+        scene.remove(parent).unwrap();
+        assert!(old.upgrade().is_none());
+        assert!(new.upgrade().is_none());
+
+        let image = Frame::new(1, 1, 4).unwrap().freeze().unwrap();
+        let replaced = Arc::downgrade(&image.frame);
+        let id = scene
+            .insert(
+                None,
+                Node {
+                    content: Content::Image(image),
+                    ..Node::group()
+                },
+            )
+            .unwrap();
+        scene.update(id, Node::group()).unwrap();
+        assert!(replaced.upgrade().is_none());
+    }
+}

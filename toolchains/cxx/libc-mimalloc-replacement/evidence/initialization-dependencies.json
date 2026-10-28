@@ -1,0 +1,15 @@
+{
+  "options/internal/include/mlibc/lock.hpp": "70252335b632877d30f686b5d6fab6a8dcbdbdded82f79a8a2c5e784ea44b5e7",
+  "options/internal/include/mlibc/tid.hpp": "dbc9d6a5059c0ce874e92290cf31ef37becda358b2369f16e33367b62606ab20",
+  "options/internal/include/mlibc/tcb.hpp": "15bc16b86c42f7c0d7714fb9f463083af2e1c9bdd5b48a6c5912b69b15b7b73f",
+  "options/internal/include/mlibc/threads.hpp": "640c4230884ff1f86d6f0f20d3e2075738f763b82bdc44b1d5e4dc5bf10586a2",
+  "options/internal/include/mlibc/init-priority.hpp": "85965cf423e8af942714f08fd68a2f6fc8e5db0fe479cbc7510c84da73b00009",
+  "options/internal/generic/threads.cpp": "a7497b58bd8d89a24e8831347e62d282acc80ef73979c602e852de2e93725e40",
+  "options/internal/generic/global-config.cpp": "f913c2f65146c61ac9fe9e65ef9b624a6673d3c5a909fc5fbf8a99206ec36808",
+  "options/posix/generic/pthread.cpp": "ed077ae6640d6815744527d7b9e4f87ffd4ce58116bdc9695b40341815607065",
+  "options/ansi/generic/environment.cpp": "0802fc3c61ef0e75af0638583d9233261e8d9a300540f7ccadb8c013bb7d4d88",
+  "options/ansi/generic/stdlib.cpp": "a52e4382442876a60975860474abc1f81d5eb7cd3456a7dcd85fcf8f56438bff",
+  "options/ansi/generic/file-io.cpp": "83b7250ba9a3bc5002fb3a1aeba20780610faeadfede3bf4f48e46c1a7e78d3a",
+  "options/elf/generic/startup.cpp": "287109e5127032ce4e66102d8cc5dfedaeff0705b36ce7732ccc3dd9eb4e54db",
+  "sysdeps/aluminos/glue.cpp": "b2fc7a64ca538614d1c7e900b00ba11972675f186309631040079bf64aaa0e06"
+}

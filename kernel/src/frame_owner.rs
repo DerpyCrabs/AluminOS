@@ -199,6 +199,20 @@ mod owned {
     impl Frames {
         /// Numeric extent count/free pages/largest free extent; no exposed lease.
         pub fn availability(&self) -> (usize,u64,u64) {self.pool.availability()}
+        /// Exact-size backing for a virtual view. Prefer large-leaf alignment
+        /// on ARM; fragmentation or metadata pressure falls back to base pages.
+        /// Alignment is an optimization, never an extra allocation requirement.
+        pub fn allocate_view(&self, pages: u64) -> Result<Pages<'_>, Error> {
+            let alignment=crate::arch::memory::owned::PREFERRED_ALIGNMENT_PAGES;
+            if alignment>1 && pages>=alignment {
+                match self.allocate(pages,alignment) {
+                    Ok(lease)=>return Ok(lease),
+                    Err(Error::Allocation(FrameError::OutOfMemory | FrameError::Capacity))=>{},
+                    Err(error)=>return Err(error),
+                }
+            }
+            self.allocate(pages,1)
+        }
         /// Allocate exclusive pages with every byte initialized to zero.
         pub fn allocate(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
             let lease = self.pool.allocate(pages, alignment_pages)?;

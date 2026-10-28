@@ -1,0 +1,152 @@
+{
+  "pid": 2830115,
+  "starttime": "59450784",
+  "exe": "/home/crab/Projects/AluminOS-runs/run.VXj8pywh/target/xtask/logs/run-1793181100254854020-2823626/aarch64-browser-google-1793181126277437569-2823626/qemu-system-aarch64",
+  "cmdline_sha256": "f6ef9d265156a0b32893a3dc490fbe5d45b84491a37eb5e857f2bed59de579f8",
+  "before": {
+    "2830115": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "2830116": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "2830117": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "2830118": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "2830120": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ]
+  },
+  "host": {
+    "system": "Linux",
+    "node": "spark-acb5",
+    "release": "7.0.0-1019-nvidia",
+    "version": "#19~24.04.2-Ubuntu SMP PREEMPT_DYNAMIC Sun Sep  6 18:35:11 UTC 2",
+    "machine": "aarch64",
+    "processor": "aarch64"
+  },
+  "time_ns": 1793181126982405925,
+  "requested_cpu": 5,
+  "cpu_topology": {
+    "topology/core_id": "5",
+    "topology/physical_package_id": "36",
+    "cpufreq/cpuinfo_max_freq": "3900000",
+    "cpufreq/scaling_governor": "performance"
+  },
+  "status": "applied",
+  "after": {
+    "2830115": [
+      5
+    ],
+    "2830116": [
+      5
+    ],
+    "2830117": [
+      5
+    ],
+    "2830118": [
+      5
+    ],
+    "2830120": [
+      5
+    ]
+  }
+}

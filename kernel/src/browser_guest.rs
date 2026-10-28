@@ -351,6 +351,16 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     {
         let services = services().unwrap_or_else(||fatal());
         let _mask = Mask::new(services.host);
+        #[cfg(feature="test-owner-ledger")]
+        let result = crate::owner_ledger_smoke::run(started.backend, RUNTIME.get(), |args| {
+            with_console(|c| { writeln!(c, "{args}").ok(); });
+        });
+        #[cfg(all(feature="test-memory-compare",not(feature="test-owner-ledger")))]
+        let result = crate::memory_compare::run(started.backend, services.host, |args| {
+            with_console(|c| { writeln!(c, "{args}").ok(); });
+        });
+        #[cfg(not(any(feature="test-memory-compare",feature="test-owner-ledger")))]
+        let result = {
         let result = crate::mapping_benchmark::run(started.backend, services.host, |args| {
             with_console(|c| { writeln!(c, "{args}").ok(); });
         });
@@ -361,8 +371,10 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         let result=result.and_then(|()| crate::memory_fill::run(started.backend, services.host, |args| {
             with_console(|c| { writeln!(c, "{args}").ok(); });
         }));
+        result
+        };
         with_console(|c| {
-            writeln!(c, "AluminOS: MAPPING-BENCHMARK {}", if result.is_ok() {"PASS"} else {"FAIL"}).ok();
+            writeln!(c, "AluminOS: {} {}", if cfg!(feature="test-owner-ledger") {"OWNER-LEDGER"} else if cfg!(feature="test-memory-compare") {"MEMORY-COMPARE"} else {"MAPPING-BENCHMARK"}, if result.is_ok() {"PASS"} else {"FAIL"}).ok();
             writeln!(c, "AluminOS: TEST {}", if result.is_ok() {"PASS"} else {"FAIL"}).ok();
             c.drain().ok();
         });
@@ -375,11 +387,13 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     stage("constructors");
     require(unsafe {started.runtime.initialize(started.preinit,started.init)});
     stage("entry");
+    crate::copy_profile::enable();
     let url = INITIAL_URL.as_bytes();
     let result = unsafe {aluminos_browser_entry_v1_start(url.as_ptr(),url.len(),960,668,1)};
     with_console(|c| {writeln!(c,"AluminOS: BROWSER entry-result={result} startup=ready").ok();});
     if result != 0 {terminate_component(result as i32);}
     stage("pump");
+    let mut next_copy_profile = 0u64;
     #[cfg(feature="test-browser-google")]
     let (observation, mut next_observation, mut observed_done) = {
         let _mask=Mask::new(services().unwrap_or_else(||fatal()).host);
@@ -391,6 +405,12 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         let before = services().unwrap_or_else(||fatal()).host.now_ns();
         let result = unsafe {aluminos_browser_entry_v1_pump(1)};
         let elapsed = services().unwrap_or_else(||fatal()).host.now_ns().saturating_sub(before);
+        if crate::copy_profile::ENABLED && before >= next_copy_profile {
+            next_copy_profile = before.saturating_add(5_000_000_000);
+            crate::copy_profile::snapshot(|counts| {
+                with_console(|c| { writeln!(c,"AluminOS: COPY-PROFILE ns={before} counts={counts:?}").ok(); });
+            });
+        }
         if elapsed > 100_000_000 {native_failure(format_args!("slow-pump ns={elapsed}"));}
         if result != 0 {
             with_console(|c| {writeln!(c,"AluminOS: BROWSER pump-result={result}").ok();});

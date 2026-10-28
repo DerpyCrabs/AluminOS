@@ -1,0 +1,63 @@
+--- accepted/allocator.cpp
++++ large-cache/allocator.cpp
+@@ -1,3 +1,4 @@
++#include "lease-cache.hpp"
+ 
+ #include <string.h>
+ #include <retention-log.h>
+@@ -85,22 +86,43 @@
+     log.emit();
+ }
+ 
++namespace {
++struct NativeLeaseRaw {
++    static void unmap(void* p, size_t n) {
++        __ensure(!mlibc::sysdep<AnonFree>(p, n));
++    }
++};
++constinit aluminos_large_cache::Cache<FutexLock, NativeLeaseRaw> native_lease_cache;
++}
++extern "C" void aluminos_libc_large_cache_reclaim() { (void)aluminos_libc_v1_GetPid(); native_lease_cache.reclaim(); }
++extern "C" size_t aluminos_libc_large_cache_retained() { (void)aluminos_libc_v1_GetPid(); return native_lease_cache.bytes(); }
+ void *ShardedSlabBasePolicy::map(size_t size) {
+-	void *ptr;
+-	__ensure(!mlibc::sysdep<AnonAllocate>(size, &ptr));
+-	return ptr;
++    (void)aluminos_libc_v1_GetPid();
++    if (auto* p=native_lease_cache.take(size, 4096)) return p;
++    void* ptr=nullptr;
++    auto error=mlibc::sysdep<AnonAllocate>(size, &ptr);
++    if (error) {
++        native_lease_cache.reclaim();
++        error=mlibc::sysdep<AnonAllocate>(size, &ptr);
++    }
++    __ensure(!error);
++    return ptr;
+ }
+-
+-// Exact-size owned native lease. frg's aligned_map_policy branch records the
+-// requested extent size and passes that same size to the existing unmap path.
+ void *ShardedSlabBasePolicy::map(size_t size, size_t alignment) {
+-	void *ptr = nullptr;
+-	__ensure(!aluminos_libc_v1_AnonAllocateAligned(size, alignment, &ptr));
+-	return ptr;
++    (void)aluminos_libc_v1_GetPid();
++    if (auto* p=native_lease_cache.take(size, alignment)) return p;
++    void* ptr=nullptr;
++    auto error=aluminos_libc_v1_AnonAllocateAligned(size, alignment, &ptr);
++    if (error) {
++        native_lease_cache.reclaim();
++        error=aluminos_libc_v1_AnonAllocateAligned(size, alignment, &ptr);
++    }
++    __ensure(!error);
++    return ptr;
+ }
+-
+-void ShardedSlabBasePolicy::unmap(void *ptr, size_t size) {
+-	__ensure(!mlibc::sysdep<AnonFree>(ptr, size));
++void ShardedSlabBasePolicy::unmap(void* ptr, size_t size) {
++    (void)aluminos_libc_v1_GetPid();
++    native_lease_cache.release(ptr, size);
+ }
+ 
+ #if !MLIBC_DEBUG_ALLOCATOR

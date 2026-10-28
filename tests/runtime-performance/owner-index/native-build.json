@@ -1,0 +1,10 @@
+{
+  "elf_sha256": "5d76b8fc570952a21b4bb0af723dec7a4245c5d923688d49096b6af024e35806",
+  "build": "PASS",
+  "guest_run": false,
+  "setup_address": "0xffffffff800392d0",
+  "setup_frame_bytes": 4519328,
+  "configured_owner_stack_bytes": 8388608,
+  "stack_scope": "Linked setup prologue only; not whole call-chain or guest execution proof",
+  "candidate": "osrpmallocruntime01@6919699127db6a27f4a432e5156a342668d1a96b05895f8b043c297200cee350"
+}

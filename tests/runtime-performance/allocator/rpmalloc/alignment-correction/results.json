@@ -1,0 +1,46 @@
+{
+  "failed-original": {
+    "command": [
+      "/home/crab/Projects/AluminOS-closure15-normal01/work/host/usr/lib/llvm-19/bin/clang++",
+      "-x",
+      "c",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-DENABLE_OVERRIDE=0",
+      "-DENABLE_PRELOAD=0",
+      "-DENABLE_STATISTICS=0",
+      "-pthread",
+      "-I/home/crab/Projects/AluminOS-rpmalloc-replacement01/rpmalloc-source/rpmalloc-beef233c176b235587c0145f765e4316e5ca60d1/rpmalloc",
+      "/home/crab/Projects/AluminOS-rpmalloc-replacement01/rpmalloc-source/rpmalloc-beef233c176b235587c0145f765e4316e5ca60d1/rpmalloc/rpmalloc.c",
+      "/home/crab/Projects/AluminOS-rpmalloc-align-check01/check.c",
+      "-o",
+      "/home/crab/Projects/AluminOS-rpmalloc-align-check01/failed-original"
+    ],
+    "returncode": -11,
+    "source_sha256": "527ac828a3bb1635308b7995c9eeeeff212d672408c6ab3fbc27471cdf305afe"
+  },
+  "corrected": {
+    "command": [
+      "/home/crab/Projects/AluminOS-closure15-normal01/work/host/usr/lib/llvm-19/bin/clang++",
+      "-x",
+      "c",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-DENABLE_OVERRIDE=0",
+      "-DENABLE_PRELOAD=0",
+      "-DENABLE_STATISTICS=0",
+      "-pthread",
+      "-I/home/crab/Projects/AluminOS-rpmalloc-align-check01/prepared/rpmalloc-beef233c176b235587c0145f765e4316e5ca60d1/rpmalloc",
+      "/home/crab/Projects/AluminOS-rpmalloc-align-check01/prepared/rpmalloc-beef233c176b235587c0145f765e4316e5ca60d1/rpmalloc/rpmalloc.c",
+      "/home/crab/Projects/AluminOS-rpmalloc-align-check01/check.c",
+      "-o",
+      "/home/crab/Projects/AluminOS-rpmalloc-align-check01/corrected"
+    ],
+    "returncode": 0,
+    "source_sha256": "f8967efabb1878bea1cc1ab07340d9ddf820f5ad066ee409115cd05fc818ec60"
+  }
+}

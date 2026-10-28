@@ -13,6 +13,11 @@ pub struct OwnedPlan<'a, S, E, const P: usize, const N: usize, const W: usize> {
     writes: [ExtensionWrite; W],
     count: usize,
     needed: usize,
+    // Actual leaf spans survive removal, when invalid descriptors lose geometry.
+    spans: [u16; W],
+    span_count: usize,
+    old_blocks: [u64; 3],
+    new_blocks: [u64; 3],
     original: Option<Mapping>,
     replacement: Option<Mapping>,
 }
@@ -100,13 +105,18 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         let t=&self.verified.tables;
         t.manifest.validate_update(original,replacement,original.is_some()).map_err(TableError::Manifest)?;
         let pages=request.virtual_range().page_count();
-        if pages > W as u64 { return Err(TableError::Capacity); }
-        let resulting=self.report().leaf_pages.checked_sub(original.map_or(0,|m|m.virtual_range().page_count())).and_then(|n|n.checked_add(replacement.map_or(0,|m|m.virtual_range().page_count()))).ok_or(TableError::Capacity)?;
-        if resulting > (P as u64).checked_mul(SLOTS as u64).ok_or(TableError::Capacity)? { return Err(TableError::Capacity); }
+        // Count represented pages independently of the bounded descriptor journal.
+        let _resulting=self.report().leaf_pages.checked_sub(original.map_or(0,|m|m.virtual_range().page_count())).and_then(|n|n.checked_add(replacement.map_or(0,|m|m.virtual_range().page_count()))).ok_or(TableError::Capacity)?;
         t.encoder.validate_span(request.virtual_range(),request.physical_range())?;
         let needed=t.allocated;
-        let mut plan=OwnedPlan { owner:self,writes:[EMPTY_WRITE;W],count:0,needed,original,replacement };
-        for page in 0..pages { plan.path(request,page,true)?; }
+        let mut plan=OwnedPlan { owner:self,writes:[EMPTY_WRITE;W],count:0,needed,spans:[0;W],span_count:0,old_blocks:[0;3],new_blocks:[0;3],original,replacement };
+        let mut page=0;
+        while page<pages {
+            let span=plan.path(request,page,true,0)?;
+            if plan.span_count==W { return Err(TableError::Capacity); }
+            plan.spans[plan.span_count]=span as u16; plan.span_count+=1;
+            page=page.checked_add(span).ok_or(TableError::Geometry)?;
+        }
         Ok(plan)
     }
 }
@@ -129,7 +139,7 @@ impl<S:TableStore,E:TableEncoder,const P:usize,const N:usize,const W:usize> Owne
             _=>Err(TableError::Descriptor)
         }
     }
-    fn path(&mut self,request:Mapping,page:u64,prepare:bool) -> Result<(),TableError> {
+    fn path(&mut self,request:Mapping,page:u64,prepare:bool,expected_span:u64) -> Result<u64,TableError> {
         let t=&self.owner.verified.tables;
         let loc=location(&t.encoder,request.virtual_range().page(page).ok_or(TableError::Geometry)?,t.root_count)?;
         let mut table=t.roots[loc.root];
@@ -138,15 +148,46 @@ impl<S:TableStore,E:TableEncoder,const P:usize,const N:usize,const W:usize> Owne
             let slot=loc.indices[level];
             let raw=if prepare { self.read(table,slot)? } else { self.owner.verified.tables.store.read(table,slot)? };
             let decoded=self.owner.verified.tables.encoder.decode(level,raw,context)?;
-            if level==3 {
+            let remaining=request.virtual_range().page_count().checked_sub(page).ok_or(TableError::Geometry)?;
+            let pa=request.physical_range().page(page).ok_or(TableError::Geometry)?;
+            let va=request.virtual_range().page(page).ok_or(TableError::Geometry)?;
+            let block_geometry=remaining>=512 && va.get()%(512*PAGE_SIZE)==0 && pa.get()%(512*PAGE_SIZE)==0 && loc.indices[3]==0;
+            let block=if level==2 {
+                if !prepare { expected_span==512 }
+                else if self.original.is_some() { matches!(decoded,Decoded::Leaf{..}) }
+                else if matches!(decoded,Decoded::Invalid) {
+                    match self.owner.verified.tables.encoder.owned_block_pages(request.permissions(),request.kind()) {
+                        None=>false,
+                        Some(512)=>block_geometry && request.kind()==MemoryKind::Normal,
+                        Some(_)=>return Err(TableError::Geometry),
+                    }
+                } else { false }
+            } else { false };
+            if block && (!block_geometry || request.kind()!=MemoryKind::Normal || self.owner.verified.tables.encoder.leaf_pages(2)!=Some(512)) { return Err(TableError::Descriptor); }
+            if level==3 || block {
+                let span=if block {512} else {1};
+                if !prepare && span!=expected_span { return Err(TableError::Descriptor); }
+                if block {
+                    let bytes=512*PAGE_SIZE;
+                    let vr=VirtRange::new(va,bytes).map_err(|_|TableError::Geometry)?;
+                    let pr=PhysRange::new(pa,bytes).map_err(|_|TableError::Geometry)?;
+                    self.owner.verified.tables.encoder.validate_span(vr,pr)?;
+                    let end=location(&self.owner.verified.tables.encoder,vr.page(511).ok_or(TableError::Geometry)?,self.owner.verified.tables.root_count)?;
+                    if end.root!=loc.root || end.indices[..3]!=loc.indices[..3] { return Err(TableError::Geometry); }
+                }
                 let pa=request.physical_range().page(page).ok_or(TableError::Geometry)?;
                 if prepare {
                     if let Some(old)=self.original { Self::check_leaf(decoded,pa,old)?; } else if !matches!(decoded,Decoded::Invalid) { return Err(TableError::Descriptor); }
-                    let value=match self.replacement { Some(m)=>self.owner.verified.tables.encoder.encode_leaf(pa,m.permissions(),m.kind())?,None=>self.owner.verified.tables.encoder.invalid() };
+                    let value=match self.replacement { Some(m)=>if block { self.owner.verified.tables.encoder.encode_block(level,pa,m.permissions(),m.kind())? } else { self.owner.verified.tables.encoder.encode_leaf(pa,m.permissions(),m.kind())? },None=>self.owner.verified.tables.encoder.invalid() };
                     let next=self.owner.verified.tables.encoder.decode(level,value,context)?;
                     if let Some(m)=self.replacement { Self::check_leaf(next,pa,m)?; } else if !matches!(next,Decoded::Invalid) { return Err(TableError::Descriptor); }
                     self.write(table,slot,value)?;
+                    if block {
+                        if let Some(m)=self.original { self.old_blocks[Self::block_class(m)]+=1; }
+                        if let Some(m)=self.replacement { self.new_blocks[Self::block_class(m)]+=1; }
+                    }
                 } else if let Some(m)=self.replacement { Self::check_leaf(decoded,pa,m)?; } else if !matches!(decoded,Decoded::Invalid) { return Err(TableError::Descriptor); }
+                return Ok(span);
             } else {
                 match decoded {
                     Decoded::Table {address,context:next} => { table=self.owner.resolve(address,self.needed)?; context=next; },
@@ -162,8 +203,9 @@ impl<S:TableStore,E:TableEncoder,const P:usize,const N:usize,const W:usize> Owne
                 }
             }
         }
-        Ok(())
+        Err(TableError::Descriptor)
     }
+    fn block_class(m:Mapping) -> usize { if m.permissions().executable() {2} else if m.permissions().writable() {1} else {0} }
     pub fn publication_writes(&self) -> impl Iterator<Item=&ExtensionWrite> { self.writes[..self.count].iter().filter(|w|w.table.0<self.owner.verified.tables.allocated) }
     /// # Safety
     /// Callback must publish exactly the supplied reachable-entry writes, using
@@ -188,13 +230,19 @@ impl<S:TableStore,E:TableEncoder,const P:usize,const N:usize,const W:usize> Owne
         for w in &self.writes[..self.count] { if self.owner.verified.tables.store.read(w.table,w.slot)?!=w.value { return Err(TableError::Mismatch); } }
         for id in old..self.needed { for slot in 0..SLOTS { if self.owner.verified.tables.store.read(TableId(id),slot)?!=self.read(TableId(id),slot)? { return Err(TableError::Mismatch); } } }
         let request=self.original.or(self.replacement).ok_or(TableError::Mismatch)?;
-        for page in 0..request.virtual_range().page_count() { self.path(request,page,false)?; }
+        let mut page=0;
+        for i in 0..self.span_count { let span=u64::from(self.spans[i]); self.path(request,page,false,span)?; page=page.checked_add(span).ok_or(TableError::Geometry)?; }
         let t=&mut self.owner.verified.tables;
         if let Some(original)=self.original { if !t.manifest.remove_exact(original) { return Err(TableError::Mismatch); } }
         if let Some(replacement)=self.replacement { if self.original.is_some() { t.manifest.insert_owned_alias(replacement) } else { t.manifest.insert(replacement) }.map_err(TableError::Manifest)?; }
         t.allocated=self.needed;
         self.owner.verified.report.table_pages=self.needed;
         self.owner.verified.report.leaf_pages=self.owner.verified.report.leaf_pages-self.original.map_or(0,|m|m.virtual_range().page_count())+self.replacement.map_or(0,|m|m.virtual_range().page_count());
+        let report=&mut self.owner.verified.report;
+        report.block_read_only=report.block_read_only-self.old_blocks[0]+self.new_blocks[0];
+        report.block_read_write=report.block_read_write-self.old_blocks[1]+self.new_blocks[1];
+        report.block_read_execute=report.block_read_execute-self.old_blocks[2]+self.new_blocks[2];
+        report.block_leaves=report.block_read_only+report.block_read_write+report.block_read_execute;
         self.owner.healthy=true;
         Ok(self.owner.report())
     }

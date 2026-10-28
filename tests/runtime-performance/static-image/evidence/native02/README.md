@@ -1,0 +1,1 @@
+run.NcoUNqqA: corrected ARM C++ parser. Actual image0x227800000, 67RO/4060RW/19RX blocks. Allocation/API/debug/cross-thread checks pass. Selected rendered Google consent/home/search/scroll images inspected; physical input retained. Candidate osmireplacefix03 is diagnostic, not a performance measurement. Engine archives unchanged.

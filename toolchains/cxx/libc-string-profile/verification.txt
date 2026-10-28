@@ -1,0 +1,17 @@
+2026-10-28 Spark1 (spark-13c3), serial compile, no local build/test.
+Compiler: /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++
+SHA256: 4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2), aarch64-unknown-linux-gnu
+
+clang++ -O2 -std=c++20 -Wall -Wextra -Werror string-profile.cpp test.cpp -o test
+./test
+PASS (exit 0): all categories initially disabled/zero; enable; accumulate calls
+and bounds; snapshot; disable; preserve previous totals.
+
+clang++ -O2 -std=c++20 -c string-profile.cpp -o counter.o
+nm -u counter.o: no undefined symbols.
+readelf -SW counter.o: .bss size 0x78, alignment 8; no .tdata, .tbss or .init_array.
+
+Spark2: prepare.py successfully verified all three pinned native sources and
+emitted transformed copies into /tmp/aluminos-string-profile-transform.
+Exporter integration and complete guest/browser validation remain builder work.

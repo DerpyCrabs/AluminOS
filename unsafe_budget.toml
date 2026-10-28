@@ -54,6 +54,10 @@ version = 1
 "tests/architecture/src/mapping_tests.rs" = 5
 "kernel/src/memory_probe.rs" = 0
 "kernel/src/mapping_benchmark.rs" = 5
+"kernel/src/memory_compare.rs" = 5
+"kernel/src/owner_ledger_smoke.rs" = 6
+"xtask/src/owner_ledger.rs" = 0
+"xtask/src/memory_compare.rs" = 0
 "xtask/src/mapping_benchmark.rs" = 0
 "kernel/src/probe_store.rs" = 0
 "tests/architecture/src/probe_store_tests.rs" = 0
@@ -116,7 +120,7 @@ version = 1
 "kernel/src/runtime_smoke.rs" = 3
 
 # Reviewed in audits/2026-10-26-native-acpi-source.md.
-"kernel/src/acpi_host.rs" = 37
+"kernel/src/acpi_host.rs" = 36
 "kernel/src/acpi_guest.rs" = 5
 "tests/architecture/src/acpi_host_tests.rs" = 0
 "firmware/acpi/src/shared.rs" = 11
@@ -270,7 +274,7 @@ version = 1
 "personality/libc/runtime/src/services.rs" = 0
 "personality/libc/runtime/tests/boundary.rs" = 16
 "personality/libc/runtime/tests/core.rs" = 7
-"personality/libc/runtime/tests/aligned_allocation.rs" = 7
+"personality/libc/runtime/tests/aligned_allocation.rs" = 10
 "personality/libc/runtime/tests/support/mod.rs" = 4
 "kernel/src/cxx_guest.rs" = 29
 "arch/x86_64/cxx_image.rs" = 15
@@ -292,7 +296,8 @@ version = 1
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
 "kernel/src/browser_owner.rs" = 20
 "tests/browser-services/src/lib.rs" = 20
-"personality/libc/runtime/src/vm.rs" = 4
+"personality/libc/runtime/src/vm.rs" = 7
+"personality/libc/runtime/src/range_index.rs" = 0
 
 # Thread R3 and browser image source reviews, 2026-10-27.
 "kernel/src/personality_threads.rs" = 21
@@ -365,7 +370,7 @@ version = 1
 "arch/aarch64/mapping_owner.rs" = 8
 "arch/aarch64/owned_ranges.rs" = 0
 "arch/aarch64/personality_tls.rs" = 7
-"kernel/src/owned_view_smoke.rs" = 4
+"kernel/src/owned_view_smoke.rs" = 5
 "tests/arm-cxx-image/src/lib.rs" = 0
 "tests/arm-personality-tls/src/lib.rs" = 0
 "xtask/tests/browser_google.rs" = 0
@@ -391,9 +396,11 @@ version = 1
 # ADR0099: explicit exclusive incremental owner; independent review required.
 "kernel/memory/src/tables/owned.rs" = 2
 "kernel/memory/tests/owned_tables.rs" = 2
+"kernel/memory/tests/owned_blocks.rs" = 2
 
 # ADR0100: pinned GPR-only Arm copy candidate assembly.
 "arch/aarch64/memory_ops.rs" = 0
+"kernel/src/copy_profile.rs" = 2
 "kernel/src/memory_primitives.rs" = 6
 
 # Guarded actual-symbol fill measurement: function type, extern and three blocks.
@@ -402,3 +409,13 @@ version = 1
 "tests/mapping-performance/frame-pool/src/main.rs" = 0
 
 "kernel/memory/tests/frame_model.rs" = 0
+
+# Pure numeric heap index and exact cached clock conversions.
+"kernel/src/heap_index.rs" = 0
+"kernel/platform/src/tick_scale.rs" = 0
+"tests/heap/index/evidence/baseline.rs" = 0
+"tests/heap/index/benchmark.rs" = 0
+"tests/heap/index/tests.rs" = 0
+"tests/time-performance/main.rs" = 0
+
+"tests/runtime-performance/composition/baseline-renderer.rs" = 0

@@ -1,0 +1,192 @@
+{"version": "v2", "mib": 1, "burst": 0, "inside": 0}
+PASS mib=1 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=5700
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,1,142,1050368,random_replace,outside,0,65536,845057
+mimalloc_2_5_2,1,142,1050368,random_replace,outside,1,65536,837905
+mimalloc_2_5_2,1,142,1050368,random_replace,outside,2,65536,835153
+{"version": "v3", "mib": 1, "burst": 0, "inside": 0}
+PASS mib=1 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=7728
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,1,142,1050368,random_replace,outside,0,65536,820705
+mimalloc_2_5_2,1,142,1050368,random_replace,outside,1,65536,773761
+mimalloc_2_5_2,1,142,1050368,random_replace,outside,2,65536,821473
+{"version": "v3", "mib": 1, "burst": 0, "inside": 1}
+PASS mib=1 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=7792
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,1,142,1050368,random_replace,inside,0,65536,4097254
+mimalloc_2_5_2,1,142,1050368,random_replace,inside,1,65536,4127557
+mimalloc_2_5_2,1,142,1050368,random_replace,inside,2,65536,4084533
+{"version": "v2", "mib": 1, "burst": 0, "inside": 1}
+PASS mib=1 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=5632
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,1,142,1050368,random_replace,inside,0,65536,4149942
+mimalloc_2_5_2,1,142,1050368,random_replace,inside,1,65536,4115989
+mimalloc_2_5_2,1,142,1050368,random_replace,inside,2,65536,4112037
+{"version": "v2", "mib": 1, "burst": 1, "inside": 0}
+PASS mib=1 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=5628
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,1,142,1050368,burst64,outside,0,65536,567569
+mimalloc_2_5_2,1,142,1050368,burst64,outside,1,65536,497296
+mimalloc_2_5_2,1,142,1050368,burst64,outside,2,65536,498513
+{"version": "v3", "mib": 1, "burst": 1, "inside": 0}
+PASS mib=1 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=7728
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,1,142,1050368,burst64,outside,0,65536,499889
+mimalloc_2_5_2,1,142,1050368,burst64,outside,1,65536,488304
+mimalloc_2_5_2,1,142,1050368,burst64,outside,2,65536,491249
+{"version": "v3", "mib": 1, "burst": 1, "inside": 1}
+PASS mib=1 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=7728
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,1,142,1050368,burst64,inside,0,65536,4169205
+mimalloc_2_5_2,1,142,1050368,burst64,inside,1,65536,4112662
+mimalloc_2_5_2,1,142,1050368,burst64,inside,2,65536,4111973
+{"version": "v2", "mib": 1, "burst": 1, "inside": 1}
+PASS mib=1 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=5700
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,1,142,1050368,burst64,inside,0,65536,4081093
+mimalloc_2_5_2,1,142,1050368,burst64,inside,1,65536,4070566
+mimalloc_2_5_2,1,142,1050368,burst64,inside,2,65536,4073493
+{"version": "v2", "mib": 16, "burst": 0, "inside": 0}
+PASS mib=16 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=22164
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,16,2645,16778176,random_replace,outside,0,65536,1231969
+mimalloc_2_5_2,16,2645,16778176,random_replace,outside,1,65536,1223233
+mimalloc_2_5_2,16,2645,16778176,random_replace,outside,2,65536,1222001
+{"version": "v3", "mib": 16, "burst": 0, "inside": 0}
+PASS mib=16 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=24256
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,16,2645,16778176,random_replace,outside,0,65536,1972258
+mimalloc_2_5_2,16,2645,16778176,random_replace,outside,1,65536,1928579
+mimalloc_2_5_2,16,2645,16778176,random_replace,outside,2,65536,1920723
+{"version": "v3", "mib": 16, "burst": 0, "inside": 1}
+PASS mib=16 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=24256
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,16,2645,16778176,random_replace,inside,0,65536,10499742
+mimalloc_2_5_2,16,2645,16778176,random_replace,inside,1,65536,10577934
+mimalloc_2_5_2,16,2645,16778176,random_replace,inside,2,65536,10466830
+{"version": "v2", "mib": 16, "burst": 0, "inside": 1}
+PASS mib=16 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=22232
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,16,2645,16778176,random_replace,inside,0,65536,9727837
+mimalloc_2_5_2,16,2645,16778176,random_replace,inside,1,65536,9534061
+mimalloc_2_5_2,16,2645,16778176,random_replace,inside,2,65536,9435964
+{"version": "v2", "mib": 16, "burst": 1, "inside": 0}
+PASS mib=16 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=22160
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,16,2645,16778176,burst64,outside,0,65536,1121538
+mimalloc_2_5_2,16,2645,16778176,burst64,outside,1,65536,1090482
+mimalloc_2_5_2,16,2645,16778176,burst64,outside,2,65536,1066705
+{"version": "v3", "mib": 16, "burst": 1, "inside": 0}
+PASS mib=16 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=24324
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,16,2645,16778176,burst64,outside,0,65536,1580418
+mimalloc_2_5_2,16,2645,16778176,burst64,outside,1,65536,1543346
+mimalloc_2_5_2,16,2645,16778176,burst64,outside,2,65536,1471154
+{"version": "v3", "mib": 16, "burst": 1, "inside": 1}
+PASS mib=16 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=24244
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,16,2645,16778176,burst64,inside,0,65536,9782445
+mimalloc_2_5_2,16,2645,16778176,burst64,inside,1,65536,9696621
+mimalloc_2_5_2,16,2645,16778176,burst64,inside,2,65536,9646972
+{"version": "v2", "mib": 16, "burst": 1, "inside": 1}
+PASS mib=16 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=22164
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,16,2645,16778176,burst64,inside,0,65536,9524956
+mimalloc_2_5_2,16,2645,16778176,burst64,inside,1,65536,9725580
+mimalloc_2_5_2,16,2645,16778176,burst64,inside,2,65536,9417196
+{"version": "v2", "mib": 128, "burst": 0, "inside": 0}
+PASS mib=128 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=137572
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,128,20804,134230784,random_replace,outside,0,65536,1626610
+mimalloc_2_5_2,128,20804,134230784,random_replace,outside,1,65536,1520098
+mimalloc_2_5_2,128,20804,134230784,random_replace,outside,2,65536,1513810
+{"version": "v3", "mib": 128, "burst": 0, "inside": 0}
+PASS mib=128 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=150048
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,128,20804,134230784,random_replace,outside,0,65536,4721718
+mimalloc_2_5_2,128,20804,134230784,random_replace,outside,1,65536,4420757
+mimalloc_2_5_2,128,20804,134230784,random_replace,outside,2,65536,4306502
+{"version": "v3", "mib": 128, "burst": 0, "inside": 1}
+PASS mib=128 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=150052
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,128,20804,134230784,random_replace,inside,0,65536,21923852
+mimalloc_2_5_2,128,20804,134230784,random_replace,inside,1,65536,21768860
+mimalloc_2_5_2,128,20804,134230784,random_replace,inside,2,65536,21752331
+{"version": "v2", "mib": 128, "burst": 0, "inside": 1}
+PASS mib=128 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=137580
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,128,20804,134230784,random_replace,inside,0,65536,18599016
+mimalloc_2_5_2,128,20804,134230784,random_replace,inside,1,65536,18434632
+mimalloc_2_5_2,128,20804,134230784,random_replace,inside,2,65536,17868039
+{"version": "v2", "mib": 128, "burst": 1, "inside": 0}
+PASS mib=128 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=137580
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,128,20804,134230784,burst64,outside,0,65536,1571474
+mimalloc_2_5_2,128,20804,134230784,burst64,outside,1,65536,1528418
+mimalloc_2_5_2,128,20804,134230784,burst64,outside,2,65536,1502690
+{"version": "v3", "mib": 128, "burst": 1, "inside": 0}
+PASS mib=128 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=150116
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,128,20804,134230784,burst64,outside,0,65536,4064277
+mimalloc_2_5_2,128,20804,134230784,burst64,outside,1,65536,3946101
+mimalloc_2_5_2,128,20804,134230784,burst64,outside,2,65536,3827029
+{"version": "v3", "mib": 128, "burst": 1, "inside": 1}
+PASS mib=128 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=150048
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,128,20804,134230784,burst64,inside,0,65536,21095723
+mimalloc_2_5_2,128,20804,134230784,burst64,inside,1,65536,21015755
+mimalloc_2_5_2,128,20804,134230784,burst64,inside,2,65536,20652443
+{"version": "v2", "mib": 128, "burst": 1, "inside": 1}
+PASS mib=128 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=137580
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,128,20804,134230784,burst64,inside,0,65536,17111158
+mimalloc_2_5_2,128,20804,134230784,burst64,inside,1,65536,16967654
+mimalloc_2_5_2,128,20804,134230784,burst64,inside,2,65536,17019366
+{"version": "v2", "mib": 512, "burst": 0, "inside": 0}
+PASS mib=512 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=535944
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,512,82078,536872832,random_replace,outside,0,82112,4957334
+mimalloc_2_5_2,512,82078,536872832,random_replace,outside,1,82112,4663974
+mimalloc_2_5_2,512,82078,536872832,random_replace,outside,2,82112,4974534
+{"version": "v3", "mib": 512, "burst": 0, "inside": 0}
+PASS mib=512 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=568740
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,512,82078,536872832,random_replace,outside,0,82112,12313392
+mimalloc_2_5_2,512,82078,536872832,random_replace,outside,1,82112,12143424
+mimalloc_2_5_2,512,82078,536872832,random_replace,outside,2,82112,12556656
+{"version": "v3", "mib": 512, "burst": 0, "inside": 1}
+PASS mib=512 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=570944
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,512,82078,536872832,random_replace,inside,0,82112,35332942
+mimalloc_2_5_2,512,82078,536872832,random_replace,inside,1,82112,35618685
+mimalloc_2_5_2,512,82078,536872832,random_replace,inside,2,82112,36845599
+{"version": "v2", "mib": 512, "burst": 0, "inside": 1}
+PASS mib=512 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=536016
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,512,82078,536872832,random_replace,inside,0,82112,28143428
+mimalloc_2_5_2,512,82078,536872832,random_replace,inside,1,82112,27528099
+mimalloc_2_5_2,512,82078,536872832,random_replace,inside,2,82112,27294227
+{"version": "v2", "mib": 512, "burst": 1, "inside": 0}
+PASS mib=512 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=535948
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,512,82078,536872832,burst64,outside,0,82112,4303206
+mimalloc_2_5_2,512,82078,536872832,burst64,outside,1,82112,4270245
+mimalloc_2_5_2,512,82078,536872832,burst64,outside,2,82112,3890276
+{"version": "v3", "mib": 512, "burst": 1, "inside": 0}
+PASS mib=512 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=570880
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,512,82078,536872832,burst64,outside,0,82112,11483375
+mimalloc_2_5_2,512,82078,536872832,burst64,outside,1,82112,10933711
+mimalloc_2_5_2,512,82078,536872832,burst64,outside,2,82112,10415022
+{"version": "v3", "mib": 512, "burst": 1, "inside": 1}
+PASS mib=512 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=570940
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,512,82078,536872832,burst64,inside,0,82112,35141773
+mimalloc_2_5_2,512,82078,536872832,burst64,inside,1,82112,34473900
+mimalloc_2_5_2,512,82078,536872832,burst64,inside,2,82112,35761246
+{"version": "v2", "mib": 512, "burst": 1, "inside": 1}
+PASS mib=512 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=535948
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+mimalloc_2_5_2,512,82078,536872832,burst64,inside,0,82112,25067952
+mimalloc_2_5_2,512,82078,536872832,burst64,inside,1,82112,24945552
+mimalloc_2_5_2,512,82078,536872832,burst64,inside,2,82112,24776848

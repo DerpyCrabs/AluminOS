@@ -1,0 +1,6 @@
+{
+  "input_sha256": "09dde11f4cedc23df5228bc9f73f61f1e7da1775e69f591e491f47479f4bf1e0",
+  "output_sha256": "980f51011fc41348bfb12a98e8e13f39b926e8aeeff67b461a49ee78b4a389d2",
+  "source": "../work/accepted-allocator-overlay/include/mlibc/allocator.hpp",
+  "transform_sha256": "e63b4e3a3ad4d084c020799279ae630b4a515c90b39ba8d4a0d71f2a7aa225ae"
+}

@@ -6,6 +6,10 @@ use crate::frame_owner::Pages;
 use aluminos_memory::{PAGE_SIZE, PhysRange, VirtAddr, VirtRange};
 use core::mem::ManuallyDrop;
 
+/// Preferred physical/virtual leaf alignment; exact-size allocation may fall back.
+pub const PREFERRED_ALIGNMENT_PAGES: u64 = 512;
+/// Bounded owned journal including ancestors and base-page fallback.
+pub const JOURNAL_WRITES: usize = 520;
 pub(super) const WINDOW_START: u64 = 0x0000_0400_0000_0000;
 pub(super) const WINDOW_END: u64 = 0x0000_0500_0000_0000;
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
@@ -13,9 +17,12 @@ pub(super) fn overlaps_window(range: VirtRange) -> bool {
 }
 // Leave eight entries for ancestors across page-table boundaries. Larger
 // bounded chunks avoid exhausting intentions merely by splitting one owner.
-const CHUNK_PAGES: u64 = boot_store::OWNED_EXTENSION_WRITES as u64 - 8;
-// The admitted whole-allocation size remains 28 MiB.
-pub const MAX_PAGES: u64 = 7168;
+const CHUNK_PAGES: u64 = 512;
+// A whole owner is not limited by one publication journal. Each operation
+// uses CHUNK_PAGES; the retained table store supplies the resource upper bound.
+// Ancestors and other mappings consume this same store, so admission can still
+// fail below this bound. No extra tables or unbounded stack journal are created.
+pub const MAX_PAGES: u64 = boot_store::TABLE_PAGES as u64 * 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     ReadOnly,
@@ -106,9 +113,18 @@ impl Active {
             0
         };
         let bytes = length.checked_add(guard * 2).ok_or("owned window overflow")?;
-        let span = match layout {
-            Layout::Aligned(alignment) => self.owned_ranges.reserve_aligned(bytes, alignment)?,
-            Layout::Plain | Layout::Guarded => self.owned_ranges.reserve(bytes)?,
+        // Prefer matching large physical/virtual alignment without rounding the
+        // owned backing or reservation. If aligned VA admission lacks metadata
+        // or space, retain the caller's original alignment and page fallback.
+        let requested_alignment = match layout { Layout::Aligned(a)=>a, _=>PAGE_SIZE };
+        let preferred = if guard==0 && length>=512*PAGE_SIZE
+            && pages.range().start().get()%(512*PAGE_SIZE)==0 {
+            requested_alignment.max(512*PAGE_SIZE)
+        } else { requested_alignment };
+        let span = match self.owned_ranges.reserve_aligned(bytes, preferred) {
+            Ok(span)=>span,
+            Err(_) if preferred!=requested_alignment=>self.owned_ranges.reserve_aligned(bytes,requested_alignment)?,
+            Err(error)=>return Err(error),
         };
         let reservation = VirtRange::new(VirtAddr::new(span.start()), span.end() - span.start())
             .map_err(|_| "owned reservation")?;

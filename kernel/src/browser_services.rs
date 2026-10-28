@@ -181,6 +181,11 @@ impl State {
         let mut tasks = Vec::new();
         for event in events {
             let native = match &event {
+                Event::Retrying {id,error} => {
+                    let cpp=self.mapping.cpp(*id,false).unwrap_or_else(||owner.die());
+                    crate::browser_guest::native_failure(format_args!("https request={cpp} retry=1 previous={error:?} original-budget=retained"));
+                    continue;
+                }
                 Event::TlsFailure {id,error} => {
                     let cpp=self.mapping.cpp(*id,false).unwrap_or_else(||owner.die());
                     crate::browser_guest::native_failure(format_args!("https request={cpp} terminal-tls={error:?} authenticated-http-framing=complete"));
@@ -198,7 +203,7 @@ impl State {
                 crate::browser_guest::native_failure(format_args!("https request={cpp} error={e:?}"));
             }
             let completion = match event {
-                Event::TlsFailure {..} => continue,
+                Event::TlsFailure {..} | Event::Retrying {..} => continue,
                 Event::Headers {
                     status, headers, ..
                 } => Completion::headers(cpp, u32::from(status), headers),

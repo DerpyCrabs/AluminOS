@@ -1,0 +1,162 @@
+[
+  {
+    "mib": 1,
+    "burst": 0,
+    "inside": 0,
+    "ns_pair": {
+      "mimalloc": 12.873306274414062,
+      "snmalloc": 22.429229736328125,
+      "rpmalloc": 9.572769165039062
+    }
+  },
+  {
+    "mib": 1,
+    "burst": 0,
+    "inside": 1,
+    "ns_pair": {
+      "snmalloc": 82.06700134277344,
+      "rpmalloc": 63.05305480957031,
+      "mimalloc": 62.56233215332031
+    }
+  },
+  {
+    "mib": 1,
+    "burst": 1,
+    "inside": 0,
+    "ns_pair": {
+      "rpmalloc": 4.1699371337890625,
+      "mimalloc": 7.5334625244140625,
+      "snmalloc": 12.588882446289062
+    }
+  },
+  {
+    "mib": 1,
+    "burst": 1,
+    "inside": 1,
+    "ns_pair": {
+      "mimalloc": 62.46955871582031,
+      "snmalloc": 66.55329895019531,
+      "rpmalloc": 62.06159973144531
+    }
+  },
+  {
+    "mib": 16,
+    "burst": 0,
+    "inside": 0,
+    "ns_pair": {
+      "snmalloc": 23.255157470703125,
+      "rpmalloc": 17.641128540039062,
+      "mimalloc": 18.946060180664062
+    }
+  },
+  {
+    "mib": 16,
+    "burst": 0,
+    "inside": 1,
+    "ns_pair": {
+      "rpmalloc": 136.5109100341797,
+      "mimalloc": 142.33245849609375,
+      "snmalloc": 153.46673583984375
+    }
+  },
+  {
+    "mib": 16,
+    "burst": 1,
+    "inside": 0,
+    "ns_pair": {
+      "mimalloc": 16.573501586914062,
+      "snmalloc": 23.190216064453125,
+      "rpmalloc": 12.008560180664062
+    }
+  },
+  {
+    "mib": 16,
+    "burst": 1,
+    "inside": 1,
+    "ns_pair": {
+      "snmalloc": 150.03704833984375,
+      "rpmalloc": 130.5404510498047,
+      "mimalloc": 147.2382354736328
+    }
+  },
+  {
+    "mib": 128,
+    "burst": 0,
+    "inside": 0,
+    "ns_pair": {
+      "rpmalloc": 22.274673461914062,
+      "mimalloc": 24.517852783203125,
+      "snmalloc": 37.16215515136719
+    }
+  },
+  {
+    "mib": 128,
+    "burst": 0,
+    "inside": 1,
+    "ns_pair": {
+      "mimalloc": 266.0213317871094,
+      "snmalloc": 287.11436462402344,
+      "rpmalloc": 274.55308532714844
+    }
+  },
+  {
+    "mib": 128,
+    "burst": 1,
+    "inside": 0,
+    "ns_pair": {
+      "snmalloc": 34.38993835449219,
+      "rpmalloc": 23.208770751953125,
+      "mimalloc": 24.715362548828125
+    }
+  },
+  {
+    "mib": 128,
+    "burst": 1,
+    "inside": 1,
+    "ns_pair": {
+      "rpmalloc": 248.24517822265625,
+      "mimalloc": 279.44102478027344,
+      "snmalloc": 286.41978454589844
+    }
+  },
+  {
+    "mib": 512,
+    "burst": 0,
+    "inside": 0,
+    "ns_pair": {
+      "mimalloc": 55.896994349181604,
+      "snmalloc": 64.627703624318,
+      "rpmalloc": 47.49265637178488
+    }
+  },
+  {
+    "mib": 512,
+    "burst": 0,
+    "inside": 1,
+    "ns_pair": {
+      "snmalloc": 379.5427586710834,
+      "rpmalloc": 341.5491401987529,
+      "mimalloc": 337.48405835931413
+    }
+  },
+  {
+    "mib": 512,
+    "burst": 1,
+    "inside": 0,
+    "ns_pair": {
+      "rpmalloc": 43.110349279033514,
+      "mimalloc": 51.18751217848792,
+      "snmalloc": 56.472586223694464
+    }
+  },
+  {
+    "mib": 512,
+    "burst": 1,
+    "inside": 1,
+    "ns_pair": {
+      "mimalloc": 304.29422008963365,
+      "snmalloc": 327.8308895167576,
+      "rpmalloc": 287.5553146921278
+    }
+  }
+]

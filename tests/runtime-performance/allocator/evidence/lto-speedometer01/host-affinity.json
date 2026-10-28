@@ -1,0 +1,152 @@
+{
+  "pid": 3958704,
+  "starttime": "55607312",
+  "exe": "/home/crab/Projects/AluminOS-runs/run.WMpmUxec/target/xtask/logs/run-1793142665027137297-3951881/aarch64-browser-speedometer-1793142691548846435-3951881/qemu-system-aarch64",
+  "cmdline_sha256": "cc83e9520b98e64828a29ef803e131f544889462391194742a52c30c2a3cf8ee",
+  "before": {
+    "3958704": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3958705": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3958706": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3958707": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "3958710": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ]
+  },
+  "host": {
+    "system": "Linux",
+    "node": "spark-acb5",
+    "release": "7.0.0-1019-nvidia",
+    "version": "#19~24.04.2-Ubuntu SMP PREEMPT_DYNAMIC Sun Sep  6 18:35:11 UTC 2",
+    "machine": "aarch64",
+    "processor": "aarch64"
+  },
+  "time_ns": 1793142692125427070,
+  "requested_cpu": 5,
+  "cpu_topology": {
+    "topology/core_id": "5",
+    "topology/physical_package_id": "36",
+    "cpufreq/cpuinfo_max_freq": "3900000",
+    "cpufreq/scaling_governor": "performance"
+  },
+  "status": "applied",
+  "after": {
+    "3958704": [
+      5
+    ],
+    "3958705": [
+      5
+    ],
+    "3958706": [
+      5
+    ],
+    "3958707": [
+      5
+    ],
+    "3958710": [
+      5
+    ]
+  }
+}

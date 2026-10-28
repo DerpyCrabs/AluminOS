@@ -1,0 +1,170 @@
+[
+  {
+    "attempt": "accepted-headers.attempt.LIeC4U",
+    "command": "python3 - /home/crab/Projects/AluminOS-closure15-normal01/work \n",
+    "status": "0\n",
+    "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "attempt": "bootstrap.attempt.nD0ZE5",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/entry.sh bootstrap \n",
+    "status": "0\n",
+    "output_sha256": "0557fb7b8672d3fcac095b7bdbe1942c4100e4be3151660df79caf04476f220c"
+  },
+  {
+    "attempt": "builtins.attempt.C11GQD",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/runtime.sh builtins aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "723725a83e06b273328a531388d23c46b6601e2a545d44d191fe1571ce7703cb"
+  },
+  {
+    "attempt": "entry-bridge.attempt.cjkRqz",
+    "command": "python3 - /home/crab/Projects/AluminOS-closure15-normal01/work /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx \n",
+    "status": "0\n",
+    "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "attempt": "ffmpeg.attempt.nnAauR",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh ffmpeg aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "c05997c859a89d4e76cf143b8e45d9a7ce19046a6b1e296a3ff37cd309c37092"
+  },
+  {
+    "attempt": "font-deps.attempt.4ADxhK",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh font-deps aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "48d3d165b6660353d436a9a8931735c3b0a6dcbfbf700db87f153a60660155e9"
+  },
+  {
+    "attempt": "gather.attempt.3lc5Tl",
+    "command": "python3 - /home/crab/Projects/AluminOS-closure15-normal01/work /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx /home/crab/Projects/AluminOS-closure15-normal01/closure-build \n",
+    "status": "1\n",
+    "output_sha256": "7cca91594f223ab4d7dd176dda87fd9461163d02aa52d0bd9f91592315140668"
+  },
+  {
+    "attempt": "gather.attempt.GJisAK",
+    "command": "python3 - /home/crab/Projects/AluminOS-closure15-normal01/work /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx /home/crab/Projects/AluminOS-closure15-normal01/closure-build \n",
+    "status": "0\n",
+    "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "attempt": "gn-host.attempt.bAspGc",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh gn-host host \n",
+    "status": "0\n",
+    "output_sha256": "e7ee1f03b7243aecd9be3c8f14e4e711ff6948c67145a7443dff02648e04511f"
+  },
+  {
+    "attempt": "gperf-host.attempt.lJ5tvD",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh gperf-host host \n",
+    "status": "0\n",
+    "output_sha256": "54a594865bcd6cb7bdd2bfa1529c67bf0a144d33d60b404547dcedbcaa4ed41e"
+  },
+  {
+    "attempt": "headers.attempt.VPOluC",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/native.sh headers aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "812e04bcaed5cdfae427d4ebf99106f787b561b7f70b775ff7b0b78da6b822a8"
+  },
+  {
+    "attempt": "host-deps.attempt.hz9D7n",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh host-deps host \n",
+    "status": "0\n",
+    "output_sha256": "073f690d88a0a58ae564384f8e9120a48f418818aab3cce1b93cdb5dbb4ab645"
+  },
+  {
+    "attempt": "host-tools.attempt.GCuXvG",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh host-tools host \n",
+    "status": "0\n",
+    "output_sha256": "46478e81b11c3f708de24d6838d31725bda876087d57df94f2e26cdd5044369c"
+  },
+  {
+    "attempt": "icu-host.attempt.L2xlIa",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh icu-host host \n",
+    "status": "0\n",
+    "output_sha256": "437a2a496e7677b3a09c29d1f02c90253b0623509bf8f12c47eaca855d87c604"
+  },
+  {
+    "attempt": "icu.attempt.F4ZY3K",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh icu aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "2cfd9e01114276eea02a798484eae82b4fb154733430b3f6d3c602fb6e28066b"
+  },
+  {
+    "attempt": "image-deps.attempt.zsJSiM",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh image-deps aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "263adee7a6feed6d7fda1bcffaeded6b6e2b9a09641d0ebaf7af27d47eacd6b0"
+  },
+  {
+    "attempt": "libc.attempt.rOIubg",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/runtime.sh libc aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "85fa66ee918b7f79a98a9cea4fd3070a7a26ec4791acbaf6b217b0e90996e156"
+  },
+  {
+    "attempt": "missing-dns.attempt.et_vz9gw",
+    "command.json": "[\n  \"/home/crab/Projects/AluminOS-closure15-normal01/work/host/python/ninja/data/bin/ninja\",\n  \"-C\",\n  \"/home/crab/Projects/AluminOS-closure15-normal01/work/build/aarch64-browser\",\n  \"-j\",\n  \"4\",\n  \"LibDNS\"\n]\n",
+    "status": "0\n",
+    "output_sha256": "7a97fd99e0127c5126d0007ca58b8386c974de577706ba593698f897db5883d5"
+  },
+  {
+    "attempt": "native-browser.attempt.tARMkE",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh native-browser aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "66fcec7f6432846709569711dfdad576bc617e738d234cf51137b1ed5341b016"
+  },
+  {
+    "attempt": "native-deps.attempt.4BUZ5h",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/native.sh deps aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "8e6174ef02f923b70ed5734126995fe2e9f8567db8a0e29dba2736d51d2d98e9"
+  },
+  {
+    "attempt": "openssl.attempt.T7Uuon",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh openssl aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "adf20e94fd66846eb070ab8704508be2b39f2e7cbdccb6ce5d5b3f4d9c3528b7"
+  },
+  {
+    "attempt": "overlays.attempt.fopZkk",
+    "command": "python3 - /home/crab/Projects/AluminOS-closure15-normal01/work \n",
+    "status": "0\n",
+    "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "attempt": "runtimes.attempt.UGPSaQ",
+    "command": "env CXX_LOCALIZATION=ON bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/native.sh runtimes aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "cd95e61e6348b70c8062b38a10d4779bf505b8a7c6321bd3f4a720e072a9c23f"
+  },
+  {
+    "attempt": "sdl.attempt.aOZ7xm",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh sdl aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "9a0fa2d7c9dc79511e094e447cb1ac30dade9f8f1b312a0c3ef7a2a3cef9e675"
+  },
+  {
+    "attempt": "simple-deps.attempt.Cyq96X",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh simple-deps aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "74bbe434115adf0286580e9118879d9f854d57d5255f1c002ed45e6b39d0e61d"
+  },
+  {
+    "attempt": "skia-fonts.attempt.ItlVOE",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh skia-fonts aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "39cdc6b8615adf1868bd86453d682af499e5497ae986d8b1b6e4aa36d58ca18d"
+  },
+  {
+    "attempt": "source-integrity.attempt.usClBK",
+    "command": "python3 - /home/crab/Projects/AluminOS-closure15-normal01 \n",
+    "status": "0\n",
+    "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "attempt": "web-deps.attempt.mhfjVH",
+    "command": "bash /home/crab/Projects/AluminOS-closure15-normal01/recipe-snapshot/toolchains/cxx/browser.sh web-deps aarch64 \n",
+    "status": "0\n",
+    "output_sha256": "a7d710282d6fd6f5966bf55cedcbafaad0f98bbf63b4c3ac15b78161b1a55e21"
+  }
+]

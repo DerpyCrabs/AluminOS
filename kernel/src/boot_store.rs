@@ -182,7 +182,7 @@ impl TableStore for Store {
 /// Kept small because both the plan and recoverable owner are stack values.
 pub(crate) const EXTENSION_WRITES: usize = 64;
 /// Larger bounded plans for native owned views; legacy callers remain at 64.
-pub(crate) const OWNED_EXTENSION_WRITES: usize = 256;
+pub(crate) const OWNED_EXTENSION_WRITES: usize = crate::arch::memory::owned::JOURNAL_WRITES;
 
 /// Numeric admission only. Authentication of Pages / all-RAM exclusion remains
 /// an explicit unsafe architecture caller obligation, not a manifest inference.

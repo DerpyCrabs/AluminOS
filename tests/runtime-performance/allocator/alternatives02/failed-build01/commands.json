@@ -1,0 +1,78 @@
+[
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-x",
+      "c",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-DMI_STATIC_LIB",
+      "-DMI_DEBUG=0",
+      "-DMI_SECURE=0",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/mimalloc-2406cc5f3ab6d6e54fe560cdd66fa46eee775312/include",
+      "-c",
+      "/home/crab/Projects/allocator-alternatives.ml7KlK6w/mimalloc-2406cc5f3ab6d6e54fe560cdd66fa46eee775312/src/static.c",
+      "-o",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/mi.o"
+    ],
+    "time_ns": 1793160367801392777
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-x",
+      "c",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-DENABLE_OVERRIDE=0",
+      "-DENABLE_PRELOAD=0",
+      "-DENABLE_STATISTICS=0",
+      "-c",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/rpmalloc-beef233c176b235587c0145f765e4316e5ca60d1/rpmalloc/rpmalloc.c",
+      "-o",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/rp.o"
+    ],
+    "time_ns": 1793160368833725571
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-std=c++23",
+      "-pthread",
+      "-DALLOC_VARIANT=0",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/include",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/mimalloc-2406cc5f3ab6d6e54fe560cdd66fa46eee775312/include",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/matrix.cpp",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/mi.o",
+      "-o",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/mimalloc"
+    ],
+    "time_ns": 1793160368973966280
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-std=c++23",
+      "-pthread",
+      "-DALLOC_VARIANT=1",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/include",
+      "-I/home/crab/Projects/AluminOS-allocator-alternatives02/snmalloc-f126f1c94d624976d57568d2c6c8a80bc66549bc/src",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/matrix.cpp",
+      "-o",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/snmalloc"
+    ],
+    "time_ns": 1793160369943469632
+  }
+]

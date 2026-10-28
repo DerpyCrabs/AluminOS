@@ -25,3 +25,27 @@ __pycache__/
 
 # Generated HTTPS fixture private key; retain locally, never in source history.
 /tests/arm-network/evidence/https/server.key
+
+# Untracked runtime investigation output outside tests/runtime-performance.
+/tests/arm-cpu-features/evidence/**/source-manifest.json
+/tests/arm-cpu-features/evidence/**/*.gz
+/toolchains/cxx/**/evidence/**/*.gz
+/toolchains/cxx/**/evidence/*disassembly*.txt
+/toolchains/cxx/**/evidence/*relocations.txt
+/toolchains/cxx/**/evidence/**/*.disasm
+/toolchains/cxx/**/evidence/**/symbols.txt
+/toolchains/linux-comparison/evidence/profile-cpu5-*/**/perf-*.txt
+/toolchains/linux-comparison/evidence/profile-cpu5-*/**/linux-host-smaps.txt
+/toolchains/cxx/**/evidence/**/source-manifest.json
+/toolchains/cxx/**/evidence/**/*.d
+/toolchains/cxx/libc-mimalloc-replacement/evidence/failed-replacement-startup.json
+/toolchains/cxx/libc-mimalloc-replacement/startup-callbacks.json
+/toolchains/cxx/arm-browser/derivative15/evidence/trial-freezer-check.json
+/toolchains/linux-comparison/evidence/controlled-cpu5-*/guest-evidence.tgz
+/toolchains/linux-comparison/evidence/profile-cpu5-*/guest-evidence.tgz
+/toolchains/linux-comparison/evidence/profile-cpu5-*/**/*.data*
+# Downloaded, hash-verified allocator inputs (pins remain in prepare.py).
+/toolchains/cxx/libc-rpmalloc/rpmalloc-2.0.1.tar.gz
+/toolchains/cxx/libc-jemalloc/jemalloc-5.3.0.tar.bz2
+/tests/arm-cpu-features/evidence/interface02/os-derivative.json
+/tests/arm-cpu-features/evidence/speedometer02/cxx-provenance.json

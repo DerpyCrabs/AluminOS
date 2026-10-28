@@ -1,0 +1,7 @@
+{
+  "source_sha256": "a2fa5c1e31534d0ceda5a18908b16a2d9d6e28d48c03b99ffdc78ecb8eaf30cd",
+  "compiler_sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1",
+  "native_compile": "PASS",
+  "host_model": "PASS: capacity/fallback, descriptor reuse, full-pool transitions, 9000 extents, 30000 mixed content/alignment operations, exact backing recovery",
+  "native_execution": false
+}

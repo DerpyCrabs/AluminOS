@@ -21,6 +21,7 @@ pub struct Format {
     device: u8,
     framebuffer: Option<u8>,
     static_blocks: bool,
+    owned_blocks: bool,
     canonical_runs: bool,
 }
 #[derive(Clone, Copy, Debug)]
@@ -35,10 +36,16 @@ impl Format {
         self.canonical_runs = true;
         self
     }
-    /// Opt in only the inactive bootstrap builder's Normal RW 2MiB format.
-    /// Runtime page mutation still uses encode_leaf and never coarsens mappings.
+    /// Opt in only the inactive bootstrap builder's exact-permission Normal 2MiB format.
+    /// Owned runtime block admission is a separate policy.
     pub fn with_static_blocks(mut self) -> Self {
         self.static_blocks = true;
+        self
+    }
+    /// Permit exact whole-span Normal RO/RW runtime blocks. Existing L3 tables
+    /// remain pages; this does not grant promotion or partial-block mutation.
+    pub fn with_owned_blocks(mut self) -> Self {
+        self.owned_blocks = true;
         self
     }
     /// Opt in to the pinned loader's distinct framebuffer slot; no hardware writes.
@@ -77,6 +84,7 @@ impl Format {
             device: s.device_slot,
             framebuffer: None,
             static_blocks: false,
+            owned_blocks: false,
             canonical_runs: false,
         })
     }
@@ -173,8 +181,13 @@ impl TableEncoder for Format {
         }
     }
     fn bootstrap_block_pages(&self, p: Permissions, k: MemoryKind) -> Option<u64> {
-        (self.static_blocks && p == Permissions::ReadWrite && k == MemoryKind::Normal)
+        (self.static_blocks && k == MemoryKind::Normal
+            && matches!(p, Permissions::ReadWrite | Permissions::ReadOnly | Permissions::ReadExecute))
             .then_some(512)
+    }
+    fn owned_block_pages(&self, p: Permissions, k: MemoryKind) -> Option<u64> {
+        (self.owned_blocks && k == MemoryKind::Normal
+            && matches!(p, Permissions::ReadWrite | Permissions::ReadOnly)).then_some(512)
     }
     fn encode_block(
         &self,
@@ -183,7 +196,8 @@ impl TableEncoder for Format {
         p: Permissions,
         k: MemoryKind,
     ) -> Result<u64, TableError> {
-        if level != 2 || self.bootstrap_block_pages(p, k) != Some(512) {
+        if level != 2 || (self.bootstrap_block_pages(p, k) != Some(512)
+            && self.owned_block_pages(p, k) != Some(512)) {
             return Err(TableError::Descriptor);
         }
         if pa.get() & ((1 << 21) - 1) != 0 {
@@ -199,7 +213,7 @@ impl TableEncoder for Format {
     }
     fn leaf_pages(&self, level: usize) -> Option<u64> {
         match level {
-            2 if self.static_blocks => Some(512),
+            2 if self.static_blocks || self.owned_blocks => Some(512),
             3 => Some(1),
             _ => None,
         }
@@ -224,7 +238,7 @@ impl TableEncoder for Format {
             }
             Ok(location.root)
         };
-        if !self.static_blocks && !self.canonical_runs {
+        if !self.static_blocks && !self.owned_blocks && !self.canonical_runs {
             for index in 0..virtual_range.page_count() {
                 roundtrip(virtual_range.page(index).ok_or(TableError::Geometry)?)?;
                 self.validate_physical(physical_range.page(index).ok_or(TableError::Geometry)?)?;
@@ -278,7 +292,7 @@ impl TableEncoder for Format {
         if raw == 0 {
             return Ok(Decoded::Invalid);
         }
-        let block = self.static_blocks && level == 2 && raw & 3 == 1;
+        let block = (self.static_blocks || self.owned_blocks) && level == 2 && raw & 3 == 1;
         let address_mask = if block {
             self.mask & !((1 << 21) - 1)
         } else {

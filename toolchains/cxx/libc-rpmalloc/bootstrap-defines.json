@@ -1,0 +1,8 @@
+{
+  "pthread_key_create": "aluminos_rpmalloc_key_create",
+  "pthread_key_delete": "aluminos_rpmalloc_key_delete",
+  "pthread_setspecific": "aluminos_rpmalloc_key_set",
+  "sysconf": "aluminos_rpmalloc_sysconf",
+  "clock_gettime": "aluminos_rpmalloc_clock_gettime",
+  "sched_yield": "aluminos_rpmalloc_sched_yield"
+}

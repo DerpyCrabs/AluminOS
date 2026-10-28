@@ -1,0 +1,227 @@
+{
+  "native": {
+    "source": "tests/runtime-performance/owned-blocks/evidence/speedometer01/speedometer-result.json",
+    "sha256": "e682ea84ce6adb0d83f9ff1fa9433f89366f76faf37ffb2d26a66b0ea295cbde",
+    "score": "28.42",
+    "phase_total_ms_per_iteration": {
+      "Sync": 15140.96000019312,
+      "Async": 2538.2700000286104
+    },
+    "suite_mean_ms_per_subtest": {
+      "VanillaJS-TodoMVC": {
+        "Sync": 80.19000001351039,
+        "Async": 37.03999998966853
+      },
+      "Vanilla-ES2015-TodoMVC": {
+        "Sync": 94.94333333571753,
+        "Async": 33.853333342075345
+      },
+      "Vanilla-ES2015-Babel-Webpack-TodoMVC": {
+        "Sync": 87.49333333571752,
+        "Async": 39.999999996026354
+      },
+      "React-TodoMVC": {
+        "Sync": 230.79666665792465,
+        "Async": 42.72000000476837
+      },
+      "React-Redux-TodoMVC": {
+        "Sync": 756.5700000007947,
+        "Async": 30.646666673819222
+      },
+      "EmberJS-TodoMVC": {
+        "Sync": 339.23000000317893,
+        "Async": 50.81666665871938
+      },
+      "EmberJS-Debug-TodoMVC": {
+        "Sync": 1086.3666666785875,
+        "Async": 49.023333326975504
+      },
+      "BackboneJS-TodoMVC": {
+        "Sync": 42.73000001509984,
+        "Async": 79.4
+      },
+      "AngularJS-TodoMVC": {
+        "Sync": 412.0999999920527,
+        "Async": 71.03666666348775
+      },
+      "Angular2-TypeScript-TodoMVC": {
+        "Sync": 76.30666669209798,
+        "Async": 38.746666649977364
+      },
+      "VueJS-TodoMVC": {
+        "Sync": 2.3866666674613954,
+        "Async": 85.22333335081736
+      },
+      "jQuery-TodoMVC": {
+        "Sync": 883.8500000119209,
+        "Async": 65.25
+      },
+      "Preact-TodoMVC": {
+        "Sync": 1.8966666499773661,
+        "Async": 33.836666679382326
+      },
+      "Inferno-TodoMVC": {
+        "Sync": 152.9166666706403,
+        "Async": 76.01666666269303
+      },
+      "Elm-TodoMVC": {
+        "Sync": 719.0633333365123,
+        "Async": 62.070000004768374
+      },
+      "Flight-TodoMVC": {
+        "Sync": 80.14666666984559,
+        "Async": 50.410000006357826
+      }
+    }
+  },
+  "linux_best": {
+    "source": "toolchains/linux-comparison/evidence/completed-03-8g/speedometer-result.json",
+    "sha256": "91a274eba8dae57d9daea16f06709eb7b5ef7dc542046c605330e4cecb4232f2",
+    "score": "30.49",
+    "phase_total_ms_per_iteration": {
+      "Sync": 13348.409999999927,
+      "Async": 3138.5400000000127
+    },
+    "suite_mean_ms_per_subtest": {
+      "VanillaJS-TodoMVC": {
+        "Sync": 71.02999999999932,
+        "Async": 41.41666666666376
+      },
+      "Vanilla-ES2015-TodoMVC": {
+        "Sync": 72.03666666666783,
+        "Async": 39.38666666666589
+      },
+      "Vanilla-ES2015-Babel-Webpack-TodoMVC": {
+        "Sync": 98.10999999999719,
+        "Async": 43.8066666666656
+      },
+      "React-TodoMVC": {
+        "Sync": 228.6799999999964,
+        "Async": 55.690000000001845
+      },
+      "React-Redux-TodoMVC": {
+        "Sync": 703.7533333333297,
+        "Async": 46.02333333333857
+      },
+      "EmberJS-TodoMVC": {
+        "Sync": 310.043333333332,
+        "Async": 65.05333333333256
+      },
+      "EmberJS-Debug-TodoMVC": {
+        "Sync": 905.843333333331,
+        "Async": 63.416666666665215
+      },
+      "BackboneJS-TodoMVC": {
+        "Sync": 27.30999999999864,
+        "Async": 82.35666666666852
+      },
+      "AngularJS-TodoMVC": {
+        "Sync": 382.16666666666134,
+        "Async": 76.46333333333654
+      },
+      "Angular2-TypeScript-TodoMVC": {
+        "Sync": 43.54333333333003,
+        "Async": 60.5233333333279
+      },
+      "VueJS-TodoMVC": {
+        "Sync": 2.4533333333349825,
+        "Async": 97.89333333333538
+      },
+      "jQuery-TodoMVC": {
+        "Sync": 830.8133333333302,
+        "Async": 58.50666666666851
+      },
+      "Preact-TodoMVC": {
+        "Sync": 2.0533333333340122,
+        "Async": 55.80333333333062
+      },
+      "Inferno-TodoMVC": {
+        "Sync": 114.13000000000223,
+        "Async": 91.16333333333411
+      },
+      "Elm-TodoMVC": {
+        "Sync": 597.3166666666687,
+        "Async": 94.0466666666689
+      },
+      "Flight-TodoMVC": {
+        "Sync": 60.18666666666298,
+        "Async": 74.6300000000003
+      }
+    }
+  },
+  "linux_cpu5": {
+    "source": "toolchains/linux-comparison/evidence/controlled-cpu5-01/guest/speedometer-result.json",
+    "sha256": "f2fe99e07d8c547a171d585e3faecc1424356eb9294b145d2e4d86a3a6774829",
+    "score": "29.67",
+    "phase_total_ms_per_iteration": {
+      "Sync": 13512.319999999181,
+      "Async": 3266.3500000007452
+    },
+    "suite_mean_ms_per_subtest": {
+      "VanillaJS-TodoMVC": {
+        "Sync": 55.95333333350718,
+        "Async": 44.853333332637945
+      },
+      "Vanilla-ES2015-TodoMVC": {
+        "Sync": 88.58333333358169,
+        "Async": 60.436666666716334
+      },
+      "Vanilla-ES2015-Babel-Webpack-TodoMVC": {
+        "Sync": 102.96333333328366,
+        "Async": 47.560000000273185
+      },
+      "React-TodoMVC": {
+        "Sync": 172.37999999982614,
+        "Async": 63.76333333303531
+      },
+      "React-Redux-TodoMVC": {
+        "Sync": 637.1233333331843,
+        "Async": 46.9000000004967
+      },
+      "EmberJS-TodoMVC": {
+        "Sync": 311.10333333313463,
+        "Async": 68.03999999985099
+      },
+      "EmberJS-Debug-TodoMVC": {
+        "Sync": 1029.7533333331346,
+        "Async": 68.88000000032285
+      },
+      "BackboneJS-TodoMVC": {
+        "Sync": 62.749999999751644,
+        "Async": 79.92333333343268
+      },
+      "AngularJS-TodoMVC": {
+        "Sync": 443.5000000001242,
+        "Async": 83.21666666691502
+      },
+      "Angular2-TypeScript-TodoMVC": {
+        "Sync": 44.67666666681568,
+        "Async": 66.40666666664183
+      },
+      "VueJS-TodoMVC": {
+        "Sync": 2.3266666665673257,
+        "Async": 94.55666666664183
+      },
+      "jQuery-TodoMVC": {
+        "Sync": 731.6566666666419,
+        "Async": 56.716666666169964
+      },
+      "Preact-TodoMVC": {
+        "Sync": 2.120000000298023,
+        "Async": 60.939999999975164
+      },
+      "Inferno-TodoMVC": {
+        "Sync": 128.5166666664183,
+        "Async": 89.07666666669151
+      },
+      "Elm-TodoMVC": {
+        "Sync": 627.9700000001739,
+        "Async": 81.93000000032286
+      },
+      "Flight-TodoMVC": {
+        "Sync": 62.72999999995033,
+        "Async": 75.5833333334575
+      }
+    }
+  }
+}

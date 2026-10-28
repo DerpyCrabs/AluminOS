@@ -1,0 +1,1 @@
+{"pid": 10540, "argv": ["sudo", "perf", "record", "-a", "-e", "cpu-clock", "-F", "99", "-g", "--call-graph", "fp", "-o", "/home/aluminos/linux-comparison/runtime/profile-cpu5-02/perf.data", "--", "sleep", "360"]}

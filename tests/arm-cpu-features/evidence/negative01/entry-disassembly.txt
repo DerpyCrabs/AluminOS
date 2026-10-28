@@ -1,0 +1,73 @@
+
+/home/crab/Projects/AluminOS-runs/run.kX1zLcEx/target/xtask/logs/run-1793169182151882527-617222/build/aarch64/pass/cargo/aarch64-unknown-none/release/aluminos-kernel:     file format elf64-littleaarch64
+
+
+Disassembly of section .text:
+
+ffffffff8000194c <_start>:
+ffffffff8000194c:	d5384240 	mrs	x0, currentel
+ffffffff80001950:	f100101f 	cmp	x0, #0x4
+ffffffff80001954:	54000501 	b.ne	ffffffff800019f4 <_start+0xa8>  // b.any
+ffffffff80001958:	d5380600 	mrs	x0, id_aa64isar0_el1
+ffffffff8000195c:	d3545c00 	ubfx	x0, x0, #20, #4
+ffffffff80001960:	f100081f 	cmp	x0, #0x2
+ffffffff80001964:	54000483 	b.cc	ffffffff800019f4 <_start+0xa8>  // b.lo, b.ul, b.last
+ffffffff80001968:	f1000c1f 	cmp	x0, #0x3
+ffffffff8000196c:	54000448 	b.hi	ffffffff800019f4 <_start+0xa8>  // b.pmore
+ffffffff80001970:	d5381000 	mrs	x0, sctlr_el1
+ffffffff80001974:	37080400 	tbnz	w0, #1, ffffffff800019f4 <_start+0xa8>
+ffffffff80001978:	d2a00600 	mov	x0, #0x300000              	// #3145728
+ffffffff8000197c:	d5181040 	msr	cpacr_el1, x0
+ffffffff80001980:	d5033fdf 	isb
+ffffffff80001984:	910003e0 	mov	x0, sp
+ffffffff80001988:	f2400c1f 	tst	x0, #0xf
+ffffffff8000198c:	54000341 	b.ne	ffffffff800019f4 <_start+0xa8>  // b.any
+ffffffff80001990:	d53b4220 	mrs	x0, daif
+ffffffff80001994:	927a0c00 	and	x0, x0, #0x3c0
+ffffffff80001998:	f10f001f 	cmp	x0, #0x3c0
+ffffffff8000199c:	540002c1 	b.ne	ffffffff800019f4 <_start+0xa8>  // b.any
+ffffffff800019a0:	d538c013 	mrs	x19, vbar_el1
+ffffffff800019a4:	d503201f 	nop
+ffffffff800019a8:	100072c0 	adr	x0, ffffffff80002800 <__aluminos_transition_vectors>
+ffffffff800019ac:	d518c000 	msr	vbar_el1, x0
+ffffffff800019b0:	d5033fdf 	isb
+ffffffff800019b4:	d10403ff 	sub	sp, sp, #0x100
+ffffffff800019b8:	910003e0 	mov	x0, sp
+ffffffff800019bc:	52800001 	mov	w1, #0x0                   	// #0
+ffffffff800019c0:	d2802002 	mov	x2, #0x100                 	// #256
+ffffffff800019c4:	9400000f 	bl	ffffffff80001a00 <aluminos_arm_fill_candidate>
+ffffffff800019c8:	d2800020 	mov	x0, #0x1                   	// #1
+ffffffff800019cc:	f8e003e1 	ldaddal	x0, x1, [sp]
+ffffffff800019d0:	b5000121 	cbnz	x1, ffffffff800019f4 <_start+0xa8>
+ffffffff800019d4:	f94003e0 	ldr	x0, [sp]
+ffffffff800019d8:	f100041f 	cmp	x0, #0x1
+ffffffff800019dc:	540000c1 	b.ne	ffffffff800019f4 <_start+0xa8>  // b.any
+ffffffff800019e0:	910403ff 	add	sp, sp, #0x100
+ffffffff800019e4:	d518c013 	msr	vbar_el1, x19
+ffffffff800019e8:	d5033fdf 	isb
+ffffffff800019ec:	d2800020 	mov	x0, #0x1                   	// #1
+ffffffff800019f0:	9400b2d0 	bl	ffffffff8002e530 <kernel_main>
+ffffffff800019f4:	d503205f 	wfe
+ffffffff800019f8:	17ffffff 	b	ffffffff800019f4 <_start+0xa8>
+ffffffff800019fc:	00000000 	udf	#0
+
+ffffffff80001a00 <aluminos_arm_fill_candidate>:
+ffffffff80001a00:	d503245f 	bti	c
+ffffffff80001a04:	4e010c20 	dup	v0.16b, w1
+ffffffff80001a08:	f100405f 	cmp	x2, #0x10
+ffffffff80001a0c:	540001a3 	b.cc	ffffffff80001a40 <aluminos_arm_fill_candidate+0x40>  // b.lo, b.ul, b.last
+ffffffff80001a10:	8b020004 	add	x4, x0, x2
+ffffffff80001a14:	f101005f 	cmp	x2, #0x40
+ffffffff80001a18:	54000348 	b.hi	ffffffff80001a80 <aluminos_arm_fill_candidate+0x80>  // b.pmore
+ffffffff80001a1c:	d2800603 	mov	x3, #0x30                  	// #48
+ffffffff80001a20:	8a420463 	and	x3, x3, x2, lsr #1
+ffffffff80001a24:	cb030085 	sub	x5, x4, x3
+ffffffff80001a28:	3d800000 	str	q0, [x0]
+ffffffff80001a2c:	3ca36800 	str	q0, [x0, x3]
+ffffffff80001a30:	3c9f00a0 	stur	q0, [x5, #-16]
+ffffffff80001a34:	3c9f0080 	stur	q0, [x4, #-16]
+ffffffff80001a38:	d65f03c0 	ret
+ffffffff80001a3c:	d503201f 	nop
+ffffffff80001a40:	8b020004 	add	x4, x0, x2
+ffffffff80001a44:	f100105f 	cmp	x2, #0x4
+ffffffff80001a48:	54000103 	b.cc	ffffffff80001a68 <aluminos_arm_fill_candidate+0x68>  // b.lo, b.ul, b.last

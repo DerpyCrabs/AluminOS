@@ -1,0 +1,338 @@
+There are 329 section headers, starting at offset 0x8c7c0:
+
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [ 1] .text             PROGBITS        0000000000000000 000040 000000 00  AX  0   0  4
+  [ 2] .text._ZN21ShardedSlabBasePolicy14record_backingEjbm PROGBITS 0000000000000000 000040 000a20 00  AX  0   0  4
+  [ 3] .rela.text._ZN21ShardedSlabBasePolicy14record_backingEjbm RELA 0000000000000000 00c230 0000d8 18   I 326   2  8
+  [ 4] .text.aluminos_libc_large_cache_reclaim PROGBITS 0000000000000000 000a60 000014 00  AX  0   0  4
+  [ 5] .rela.text.aluminos_libc_large_cache_reclaim RELA 0000000000000000 00c308 000030 18   I 326   4  8
+  [ 6] .text._ZN20aluminos_large_cache5CacheI13FutexLockImplILb0EEN12_GLOBAL__N_114NativeLeaseRawEE7reclaimEv PROGBITS 0000000000000000 000a74 0001cc 00  AX  0   0  4
+  [ 7] .rela.text._ZN20aluminos_large_cache5CacheI13FutexLockImplILb0EEN12_GLOBAL__N_114NativeLeaseRawEE7reclaimEv RELA 0000000000000000 00c338 000318 18   I 326   6  8
+  [ 8] .text.aluminos_libc_large_cache_retained PROGBITS 0000000000000000 000c40 0000d4 00  AX  0   0  4
+  [ 9] .rela.text.aluminos_libc_large_cache_retained RELA 0000000000000000 00c650 000240 18   I 326   8  8
+  [10] .text._ZN21ShardedSlabBasePolicy3mapEm PROGBITS 0000000000000000 000d14 00007c 00  AX  0   0  4
+  [11] .rela.text._ZN21ShardedSlabBasePolicy3mapEm RELA 0000000000000000 00c890 000120 18   I 326  10  8
+  [12] .text._ZN20aluminos_large_cache5CacheI13FutexLockImplILb0EEN12_GLOBAL__N_114NativeLeaseRawEE4takeEmm PROGBITS 0000000000000000 000d90 0001ac 00  AX  0   0  4
+  [13] .rela.text._ZN20aluminos_large_cache5CacheI13FutexLockImplILb0EEN12_GLOBAL__N_114NativeLeaseRawEE4takeEmm RELA 0000000000000000 00c9b0 0003a8 18   I 326  12  8
+  [14] .text._ZN21ShardedSlabBasePolicy3mapEmm PROGBITS 0000000000000000 000f3c 000090 00  AX  0   0  4
+  [15] .rela.text._ZN21ShardedSlabBasePolicy3mapEmm RELA 0000000000000000 00cd58 000120 18   I 326  14  8
+  [16] .text._ZN21ShardedSlabBasePolicy5unmapEPvm PROGBITS 0000000000000000 000fcc 000314 00  AX  0   0  4
+  [17] .rela.text._ZN21ShardedSlabBasePolicy5unmapEPvm RELA 0000000000000000 00ce78 0007e0 18   I 326  16  8
+  [18] .text._Z13getMemoryPoolv PROGBITS 0000000000000000 0012e0 000060 00  AX  0   0  4
+  [19] .rela.text._Z13getMemoryPoolv RELA 0000000000000000 00d658 0000c0 18   I 326  18  8
+  [20] .text._Z12getAllocatorv PROGBITS  0000000000000000 001340 00000c 00  AX  0   0  4
+  [21] .rela.text._Z12getAllocatorv RELA 0000000000000000 00d718 000030 18   I 326  20  8
+  [22] .text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalI17MemoryPoolPackageE15initialize_slowEv PROGBITS 0000000000000000 00134c 000054 00  AX  0   0  4
+  [23] .rela.text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalI17MemoryPoolPackageE15initialize_slowEv RELA 0000000000000000 00d748 000048 18   I 326  22  8
+  [24] .group            GROUP           0000000000000000 00d790 00000c 04     326 435  4
+  [25] .text._ZN3frg10manual_boxI17MemoryPoolPackageE10initializeIJEEEvDpOT_ PROGBITS 0000000000000000 0013a0 00010c 00 AXG  0   0  4
+  [26] .rela.text._ZN3frg10manual_boxI17MemoryPoolPackageE10initializeIJEEEvDpOT_ RELA 0000000000000000 00d7a0 0000c0 18  IG 326  25  8
+  [27] .group            GROUP           0000000000000000 00d860 00000c 04     326 421  4
+  [28] .text._ZN13FutexLockImplILb0EE4lockEv PROGBITS 0000000000000000 0014ac 0002a8 00 AXG  0   0  4
+  [29] .rela.text._ZN13FutexLockImplILb0EE4lockEv RELA 0000000000000000 00d870 000258 18  IG 326  28  8
+  [30] .group            GROUP           0000000000000000 00dac8 00000c 04     326 442  4
+  [31] .text._ZN3frg11_fmt_basics14format_integerIiTkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvT_NS_14format_optionsERT0_ PROGBITS 0000000000000000 001754 000128 00 AXG  0   0  4
+  [32] .rela.text._ZN3frg11_fmt_basics14format_integerIiTkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvT_NS_14format_optionsERT0_ RELA 0000000000000000 00dad8 000138 18  IG 326  31  8
+  [33] .group            GROUP           0000000000000000 00dc10 00000c 04     326 444  4
+  [34] .text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE PROGBITS 0000000000000000 00187c 0007b0 00 AXG  0   0  4
+  [35] .rela.text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE RELA 0000000000000000 00dc20 000468 18  IG 326  34  8
+  [36] .group            GROUP           0000000000000000 00e088 00000c 04     326 443  4
+  [37] .text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEicEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE PROGBITS 0000000000000000 00202c 0007ac 00 AXG  0   0  4
+  [38] .rela.text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEicEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE RELA 0000000000000000 00e098 000468 18  IG 326  37  8
+  [39] .group            GROUP           0000000000000000 00e500 00000c 04     326 438  4
+  [40] .text._ZNH5mlibc12lazy_eternalIN3frg12sharded_slab6domainI17ShardedSlabPolicyEEE3getIS6_EERDaRT_ PROGBITS 0000000000000000 0027d8 0000f0 00 AXG  0   0  4
+  [41] .rela.text._ZNH5mlibc12lazy_eternalIN3frg12sharded_slab6domainI17ShardedSlabPolicyEEE3getIS6_EERDaRT_ RELA 0000000000000000 00e510 000138 18  IG 326  40  8
+  [42] .group            GROUP           0000000000000000 00e648 00000c 04     326 436  4
+  [43] .text._ZN3frg11unique_lockI13FutexLockImplILb0EEE6unlockEv PROGBITS 0000000000000000 0028c8 0000e8 00 AXG  0   0  4
+  [44] .rela.text._ZN3frg11unique_lockI13FutexLockImplILb0EEE6unlockEv RELA 0000000000000000 00e658 000228 18  IG 326  43  8
+  [45] .bss._ZN12_GLOBAL__N_117retention_backingE NOBITS 0000000000000000 0029b0 000078 00  WA  0   0  8
+  [46] .bss._ZN12_GLOBAL__N_116retention_eventsE NOBITS 0000000000000000 0029b0 000010 00  WA  0   0  8
+  [47] .rodata.str1.1    PROGBITS        0000000000000000 0029b0 001fc8 01 AMS  0   0  1
+  [48] .rodata..L__const._ZN21ShardedSlabBasePolicy14record_backingEjbm.names PROGBITS 0000000000000000 004978 000078 00   A  0   0  8
+  [49] .rela.rodata..L__const._ZN21ShardedSlabBasePolicy14record_backingEjbm.names RELA 0000000000000000 00e880 000168 18   I 326  48  8
+  [50] .bss._ZN12_GLOBAL__N_118native_lease_cacheE NOBITS 0000000000000000 0049f0 001818 00  WA  0   0  8
+  [51] .bss.global_memory_domain NOBITS  0000000000000000 0049f0 000618 00  WA  0   0  8
+  [52] .tbss._ZL26thread_memory_pool_package NOBITS 0000000000000000 0049f0 000230 00 WAT  0   0  8
+  [53] .bss._ZL16global_allocator NOBITS 0000000000000000 0049f0 000001 00  WA  0   0  1
+  [54] .rodata..Lswitch.table._ZN3frg11_fmt_basics14format_integerIiTkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvT_NS_14format_optionsERT0_ PROGBITS 0000000000000000 0049f0 000048 00   A  0   0  4
+  [55] .linker-options   LLVM_LINKER_OPTIONS 0000000000000000 00e9e8 000000 00   E  0   0  1
+  [56] .debug_loclists   PROGBITS        0000000000000000 00e9e8 00a77f 00      0   0  1
+  [57] .debug_abbrev     PROGBITS        0000000000000000 019167 002530 00      0   0  1
+  [58] .debug_info       PROGBITS        0000000000000000 01b697 0194e3 00      0   0  1
+  [59] .rela.debug_info  RELA            0000000000000000 034b80 0001b0 18   I 326  58  8
+  [60] .debug_rnglists   PROGBITS        0000000000000000 034d30 002540 00      0   0  1
+  [61] .debug_str_offsets PROGBITS       0000000000000000 037270 003740 00      0   0  1
+  [62] .rela.debug_str_offsets RELA      0000000000000000 03a9b0 014af0 18   I 326  61  8
+  [63] .debug_str        PROGBITS        0000000000000000 04f4a0 014e0d 01  MS  0   0  1
+  [64] .debug_addr       PROGBITS        0000000000000000 0642ad 002a88 00      0   0  1
+  [65] .rela.debug_addr  RELA            0000000000000000 066d38 007f50 18   I 326  64  8
+  [66] .comment          PROGBITS        0000000000000000 06ec88 000030 01  MS  0   0  1
+  [67] .debug_frame      PROGBITS        0000000000000000 06ecb8 001380 00      0   0  8
+  [68] .rela.debug_frame RELA            0000000000000000 070038 0016e0 18   I 326  67  8
+  [69] .debug_line       PROGBITS        0000000000000000 071718 008e8e 00      0   0  1
+  [70] .rela.debug_line  RELA            0000000000000000 07a5a8 001d40 18   I 326  69  8
+  [71] .debug_line_str   PROGBITS        0000000000000000 07c2e8 00099c 01  MS  0   0  1
+  [72] .llvm_addrsig     LLVM_ADDRSIG    0000000000000000 07cc84 000017 00   E  0   0  1
+  [73] .text.atof        PROGBITS        0000000000000000 004a38 00002c 00  AX  0   0  4
+  [74] .rela.text.atof   RELA            0000000000000000 07cca0 000030 18   I 326  73  8
+  [75] .text.strtod      PROGBITS        0000000000000000 004a64 000030 00  AX  0   0  4
+  [76] .rela.text.strtod RELA            0000000000000000 07ccd0 000030 18   I 326  75  8
+  [77] .text.atoi        PROGBITS        0000000000000000 004a94 000034 00  AX  0   0  4
+  [78] .rela.text.atoi   RELA            0000000000000000 07cd00 000030 18   I 326  77  8
+  [79] .text.strtol      PROGBITS        0000000000000000 004ac8 000040 00  AX  0   0  4
+  [80] .rela.text.strtol RELA            0000000000000000 07cd30 000030 18   I 326  79  8
+  [81] .text.atol        PROGBITS        0000000000000000 004b08 000030 00  AX  0   0  4
+  [82] .rela.text.atol   RELA            0000000000000000 07cd60 000030 18   I 326  81  8
+  [83] .text.atoll       PROGBITS        0000000000000000 004b38 000030 00  AX  0   0  4
+  [84] .rela.text.atoll  RELA            0000000000000000 07cd90 000030 18   I 326  83  8
+  [85] .text.strtoll     PROGBITS        0000000000000000 004b68 000040 00  AX  0   0  4
+  [86] .rela.text.strtoll RELA           0000000000000000 07cdc0 000030 18   I 326  85  8
+  [87] .text.__sigsetjmp PROGBITS        0000000000000000 004ba8 00002c 00  AX  0   0  4
+  [88] .rela.text.__sigsetjmp RELA       0000000000000000 07cdf0 000018 18   I 326  87  8
+  [89] .text.siglongjmp  PROGBITS        0000000000000000 004bd4 000038 00  AX  0   0  4
+  [90] .rela.text.siglongjmp RELA        0000000000000000 07ce08 000030 18   I 326  89  8
+  [91] .group            GROUP           0000000000000000 07ce38 00000c 04     326 448  4
+  [92] .text._ZN5mlibc7strtofpIdcEET_PKT0_PPS2_PNS_10localeinfoE PROGBITS 0000000000000000 004c0c 0004fc 00 AXG  0   0  4
+  [93] .rela.text._ZN5mlibc7strtofpIdcEET_PKT0_PPS2_PNS_10localeinfoE RELA 0000000000000000 07ce48 0003c0 18  IG 326  92  8
+  [94] .text.strtof      PROGBITS        0000000000000000 005108 000030 00  AX  0   0  4
+  [95] .rela.text.strtof RELA            0000000000000000 07d208 000030 18   I 326  94  8
+  [96] .group            GROUP           0000000000000000 07d238 00000c 04     326 469  4
+  [97] .text._ZN5mlibc7strtofpIfcEET_PKT0_PPS2_PNS_10localeinfoE PROGBITS 0000000000000000 005138 0004fc 00 AXG  0   0  4
+  [98] .rela.text._ZN5mlibc7strtofpIfcEET_PKT0_PPS2_PNS_10localeinfoE RELA 0000000000000000 07d248 0003c0 18  IG 326  97  8
+  [99] .text.strtold     PROGBITS        0000000000000000 005634 000030 00  AX  0   0  4
+  [100] .rela.text.strtold RELA          0000000000000000 07d608 000030 18   I 326  99  8
+  [101] .rodata.cst16    PROGBITS        0000000000000000 005670 000040 10  AM  0   0 16
+  [102] .rodata.cst32    PROGBITS        0000000000000000 0056b0 000040 20  AM  0   0 16
+  [103] .group           GROUP           0000000000000000 07d638 00000c 04     326 471  4
+  [104] .text._ZN5mlibc7strtofpIecEET_PKT0_PPS2_PNS_10localeinfoE PROGBITS 0000000000000000 0056f0 0005d4 00 AXG  0   0  4
+  [105] .rela.text._ZN5mlibc7strtofpIecEET_PKT0_PPS2_PNS_10localeinfoE RELA 0000000000000000 07d648 0007b0 18  IG 326 104  8
+  [106] .group           GROUP           0000000000000000 07ddf8 00000c 04     326 451  4
+  [107] .text._ZN5mlibc15stringToIntegerIlcEET_PKT0_PPS2_iPNS_10localeinfoE PROGBITS 0000000000000000 005cc4 000288 00 AXG  0   0  4
+  [108] .rela.text._ZN5mlibc15stringToIntegerIlcEET_PKT0_PPS2_iPNS_10localeinfoE RELA 0000000000000000 07de08 0000a8 18  IG 326 107  8
+  [109] .group           GROUP           0000000000000000 07deb0 00000c 04     326 455  4
+  [110] .text._ZN5mlibc15stringToIntegerIxcEET_PKT0_PPS2_iPNS_10localeinfoE PROGBITS 0000000000000000 005f4c 000288 00 AXG  0   0  4
+  [111] .rela.text._ZN5mlibc15stringToIntegerIxcEET_PKT0_PPS2_iPNS_10localeinfoE RELA 0000000000000000 07dec0 0000a8 18  IG 326 110  8
+  [112] .text.strtoul    PROGBITS        0000000000000000 0061d4 000040 00  AX  0   0  4
+  [113] .rela.text.strtoul RELA          0000000000000000 07df68 000030 18   I 326 112  8
+  [114] .group           GROUP           0000000000000000 07df98 00000c 04     326 482  4
+  [115] .text._ZN5mlibc15stringToIntegerImcEET_PKT0_PPS2_iPNS_10localeinfoE PROGBITS 0000000000000000 006214 000288 00 AXG  0   0  4
+  [116] .rela.text._ZN5mlibc15stringToIntegerImcEET_PKT0_PPS2_iPNS_10localeinfoE RELA 0000000000000000 07dfa8 0000a8 18  IG 326 115  8
+  [117] .text.strtoull   PROGBITS        0000000000000000 00649c 000040 00  AX  0   0  4
+  [118] .rela.text.strtoull RELA         0000000000000000 07e050 000030 18   I 326 117  8
+  [119] .group           GROUP           0000000000000000 07e080 00000c 04     326 484  4
+  [120] .text._ZN5mlibc15stringToIntegerIycEET_PKT0_PPS2_iPNS_10localeinfoE PROGBITS 0000000000000000 0064dc 000288 00 AXG  0   0  4
+  [121] .rela.text._ZN5mlibc15stringToIntegerIycEET_PKT0_PPS2_iPNS_10localeinfoE RELA 0000000000000000 07e090 0000a8 18  IG 326 120  8
+  [122] .text.rand       PROGBITS        0000000000000000 006764 000020 00  AX  0   0  4
+  [123] .rela.text.rand  RELA            0000000000000000 07e138 000048 18   I 326 122  8
+  [124] .group           GROUP           0000000000000000 07e180 00000c 04     326 487  4
+  [125] .text._ZN3frg7mt19937clEv PROGBITS 0000000000000000 006784 000144 00 AXG  0   0  4
+  [126] .rela.text._ZN3frg7mt19937clEv RELA 0000000000000000 07e190 000030 18  IG 326 125  8
+  [127] .text.rand_r     PROGBITS        0000000000000000 0068c8 000048 00  AX  0   0  4
+  [128] .text.srand      PROGBITS        0000000000000000 006910 000048 00  AX  0   0  4
+  [129] .rela.text.srand RELA            0000000000000000 07e1c0 000030 18   I 326 128  8
+  [130] .text.aligned_alloc PROGBITS     0000000000000000 006958 00006c 00  AX  0   0  4
+  [131] .rela.text.aligned_alloc RELA    0000000000000000 07e1f0 000078 18   I 326 130  8
+  [132] .text.calloc     PROGBITS        0000000000000000 0069c4 000090 00  AX  0   0  4
+  [133] .rela.text.calloc RELA           0000000000000000 07e268 0000c0 18   I 326 132  8
+  [134] .text.malloc     PROGBITS        0000000000000000 006a54 000050 00  AX  0   0  4
+  [135] .rela.text.malloc RELA           0000000000000000 07e328 000078 18   I 326 134  8
+  [136] .text.abort      PROGBITS        0000000000000000 006aa4 0001e8 00  AX  0   0  4
+  [137] .rela.text.abort RELA            0000000000000000 07e3a0 000330 18   I 326 136  8
+  [138] .text.atexit     PROGBITS        0000000000000000 006c8c 000020 00  AX  0   0  4
+  [139] .rela.text.atexit RELA           0000000000000000 07e6d0 000018 18   I 326 138  8
+  [140] .text.at_quick_exit PROGBITS     0000000000000000 006cac 0000e4 00  AX  0   0  4
+  [141] .rela.text.at_quick_exit RELA    0000000000000000 07e6e8 000210 18   I 326 140  8
+  [142] .text._ZN12_GLOBAL__N_114quickExitQueueEv PROGBITS 0000000000000000 006d90 0000c4 00  AX  0   0  4
+  [143] .rela.text._ZN12_GLOBAL__N_114quickExitQueueEv RELA 0000000000000000 07e8f8 0001c8 18   I 326 142  8
+  [144] .text.exit       PROGBITS        0000000000000000 006e54 000034 00  AX  0   0  4
+  [145] .rela.text.exit  RELA            0000000000000000 07eac0 0000a8 18   I 326 144  8
+  [146] .group           GROUP           0000000000000000 07eb68 00000c 04     326 511  4
+  [147] .text._ZN5mlibc6sysdepI4ExitJRiEQaa13IsImplementedIT_E10IsNoReturnIS3_EEEvDpOT0_ PROGBITS 0000000000000000 006e88 000010 00 AXG  0   0  4
+  [148] .rela.text._ZN5mlibc6sysdepI4ExitJRiEQaa13IsImplementedIT_E10IsNoReturnIS3_EEEvDpOT0_ RELA 0000000000000000 07eb78 000018 18  IG 326 147  8
+  [149] .text._Exit      PROGBITS        0000000000000000 006e98 000018 00  AX  0   0  4
+  [150] .rela.text._Exit RELA            0000000000000000 07eb90 000018 18   I 326 149  8
+  [151] .text.quick_exit PROGBITS        0000000000000000 006eb0 000060 00  AX  0   0  4
+  [152] .rela.text.quick_exit RELA       0000000000000000 07eba8 000108 18   I 326 151  8
+  [153] .text.system     PROGBITS        0000000000000000 006f10 000048 00  AX  0   0  4
+  [154] .rela.text.system RELA           0000000000000000 07ecb0 0000d8 18   I 326 153  8
+  [155] .text.mktemp     PROGBITS        0000000000000000 006f58 000028 00  AX  0   0  4
+  [156] .rela.text.mktemp RELA           0000000000000000 07ed88 0000a8 18   I 326 155  8
+  [157] .text.bsearch    PROGBITS        0000000000000000 006f80 0000b4 00  AX  0   0  4
+  [158] .rela.text.bsearch RELA          0000000000000000 07ee30 0000a8 18   I 326 157  8
+  [159] .text.qsort      PROGBITS        0000000000000000 007034 000058 00  AX  0   0  4
+  [160] .rela.text.qsort RELA            0000000000000000 07eed8 000018 18   I 326 159  8
+  [161] .text.qsort_r    PROGBITS        0000000000000000 00708c 000058 00  AX  0   0  4
+  [162] .rela.text.qsort_r RELA          0000000000000000 07eef0 000018 18   I 326 161  8
+  [163] .text.abs        PROGBITS        0000000000000000 0070e4 00000c 00  AX  0   0  4
+  [164] .text.labs       PROGBITS        0000000000000000 0070f0 00000c 00  AX  0   0  4
+  [165] .text.llabs      PROGBITS        0000000000000000 0070fc 00000c 00  AX  0   0  4
+  [166] .text.div        PROGBITS        0000000000000000 007108 000010 00  AX  0   0  4
+  [167] .text.ldiv       PROGBITS        0000000000000000 007118 000010 00  AX  0   0  4
+  [168] .text.lldiv      PROGBITS        0000000000000000 007128 000010 00  AX  0   0  4
+  [169] .text.mblen      PROGBITS        0000000000000000 007138 0000c8 00  AX  0   0  4
+  [170] .rela.text.mblen RELA            0000000000000000 07ef08 000120 18   I 326 169  8
+  [171] .text.mbtowc     PROGBITS        0000000000000000 007200 000128 00  AX  0   0  4
+  [172] .rela.text.mbtowc RELA           0000000000000000 07f028 000168 18   I 326 171  8
+  [173] .text.wctomb     PROGBITS        0000000000000000 007328 000040 00  AX  0   0  4
+  [174] .rela.text.wctomb RELA           0000000000000000 07f190 000090 18   I 326 173  8
+  [175] .text.mbstowcs   PROGBITS        0000000000000000 007368 00013c 00  AX  0   0  4
+  [176] .rela.text.mbstowcs RELA         0000000000000000 07f220 0001c8 18   I 326 175  8
+  [177] .text.wcstombs   PROGBITS        0000000000000000 0074a4 000028 00  AX  0   0  4
+  [178] .rela.text.wcstombs RELA         0000000000000000 07f3e8 000018 18   I 326 177  8
+  [179] .text.free       PROGBITS        0000000000000000 0074cc 000054 00  AX  0   0  4
+  [180] .rela.text.free  RELA            0000000000000000 07f400 000078 18   I 326 179  8
+  [181] .text.unlikely._ZL14log_free_debugPvS_ PROGBITS 0000000000000000 007520 000078 00  AX  0   0  4
+  [182] .rela.text.unlikely._ZL14log_free_debugPvS_ RELA 0000000000000000 07f478 0000d8 18   I 326 181  8
+  [183] .text.unlikely._ZL16log_malloc_debugPv PROGBITS 0000000000000000 007598 000054 00  AX  0   0  4
+  [184] .rela.text.unlikely._ZL16log_malloc_debugPv RELA 0000000000000000 07f550 0000a8 18   I 326 183  8
+  [185] .text.realloc    PROGBITS        0000000000000000 0075ec 0001f8 00  AX  0   0  4
+  [186] .rela.text.realloc RELA          0000000000000000 07f5f8 000258 18   I 326 185  8
+  [187] .group           GROUP           0000000000000000 07f850 00000c 04     326 537  4
+  [188] .text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRPvEERS4_OT_ PROGBITS 0000000000000000 0077e4 00005c 00 AXG  0   0  4
+  [189] .rela.text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRPvEERS4_OT_ RELA 0000000000000000 07f860 000018 18  IG 326 188  8
+  [190] .group           GROUP           0000000000000000 07f878 00000c 04     326 538  4
+  [191] .text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsENS_8endlog_tE PROGBITS 0000000000000000 007840 000064 00 AXG  0   0  4
+  [192] .rela.text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsENS_8endlog_tE RELA 0000000000000000 07f888 000090 18  IG 326 191  8
+  [193] .text.posix_memalign PROGBITS    0000000000000000 0078a4 00007c 00  AX  0   0  4
+  [194] .rela.text.posix_memalign RELA   0000000000000000 07f918 000048 18   I 326 193  8
+  [195] .group           GROUP           0000000000000000 07f960 00000c 04     326 491  4
+  [196] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE8allocateEmm PROGBITS 0000000000000000 007920 00013c 00 AXG  0   0  4
+  [197] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE8allocateEmm RELA 0000000000000000 07f970 000168 18  IG 326 196  8
+  [198] .group           GROUP           0000000000000000 07fad8 00000c 04     326 546  4
+  [199] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE13slab_allocateEPNS3_6bucketEm PROGBITS 0000000000000000 007a5c 0001f0 00 AXG  0   0  4
+  [200] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE13slab_allocateEPNS3_6bucketEm RELA 0000000000000000 07fae8 0002b8 18  IG 326 199  8
+  [201] .group           GROUP           0000000000000000 07fda0 00000c 04     326 547  4
+  [202] .text._ZN3frg8expectedINS_12sharded_slab5errorEPvE5valueESt15source_location PROGBITS 0000000000000000 007c4c 000100 00 AXG  0   0  4
+  [203] .rela.text._ZN3frg8expectedINS_12sharded_slab5errorEPvE5valueESt15source_location RELA 0000000000000000 07fdb0 000150 18  IG 326 202  8
+  [204] .group           GROUP           0000000000000000 07ff00 00000c 04     326 545  4
+  [205] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE14large_allocateEmm PROGBITS 0000000000000000 007d4c 000114 00 AXG  0   0  4
+  [206] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE14large_allocateEmm RELA 0000000000000000 07ff10 000138 18  IG 326 205  8
+  [207] .group           GROUP           0000000000000000 080048 00000c 04     326 548  4
+  [208] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE20overaligned_allocateEmmQL_ZNS0_4pool20supports_overalignedEE PROGBITS 0000000000000000 007e60 0001b4 00 AXG  0   0  4
+  [209] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE20overaligned_allocateEmmQL_ZNS0_4pool20supports_overalignedEE RELA 0000000000000000 080058 000288 18  IG 326 208  8
+  [210] .group           GROUP           0000000000000000 0802e0 00000c 04     326 549  4
+  [211] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE18slab_chunk_refreshEPNS3_6bucketE PROGBITS 0000000000000000 008014 000124 00 AXG  0   0  4
+  [212] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE18slab_chunk_refreshEPNS3_6bucketE RELA 0000000000000000 0802f0 000270 18  IG 326 211  8
+  [213] .group           GROUP           0000000000000000 080560 00000c 04     326 550  4
+  [214] .text._ZNK3frg8expectedINS_12sharded_slab5errorEvE5errorESt15source_location PROGBITS 0000000000000000 008138 000104 00 AXG  0   0  4
+  [215] .rela.text._ZNK3frg8expectedINS_12sharded_slab5errorEvE5errorESt15source_location RELA 0000000000000000 080570 000150 18  IG 326 214  8
+  [216] .group           GROUP           0000000000000000 0806c0 00000c 04     326 556  4
+  [217] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE17slab_chunk_createEPNS3_6bucketE PROGBITS 0000000000000000 00823c 000190 00 AXG  0   0  4
+  [218] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE17slab_chunk_createEPNS3_6bucketE RELA 0000000000000000 0806d0 000228 18  IG 326 217  8
+  [219] .group           GROUP           0000000000000000 0808f8 00000c 04     326 554  4
+  [220] .text._ZNK3frg8expectedINS_12sharded_slab5errorENS1_4poolI17ShardedSlabPolicyE15aligned_mappingEE5errorESt15source_location PROGBITS 0000000000000000 0083cc 000104 00 AXG  0   0  4
+  [221] .rela.text._ZNK3frg8expectedINS_12sharded_slab5errorENS1_4poolI17ShardedSlabPolicyE15aligned_mappingEE5errorESt15source_location RELA 0000000000000000 080908 000150 18  IG 326 220  8
+  [222] .group           GROUP           0000000000000000 080a58 00000c 04     326 551  4
+  [223] .text._ZN3frg7detail_13format_objectITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEEEvRKNS0_8fmt_implIJPKcjS8_EEENS_14format_optionsERT_ PROGBITS 0000000000000000 0084d0 00034c 00 AXG  0   0  4
+  [224] .rela.text._ZN3frg7detail_13format_objectITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEEEvRKNS0_8fmt_implIJPKcjS8_EEENS_14format_optionsERT_ RELA 0000000000000000 080a68 000180 18  IG 326 223  8
+  [225] .group           GROUP           0000000000000000 080be8 000008 04     326 557  4
+  [226] .text._ZNK3frg7detail_8fmt_implIJPKcjS3_EE14parse_fmt_specENS_17basic_string_viewIcEERmRNS_14format_optionsE PROGBITS 0000000000000000 00881c 00019c 00 AXG  0   0  4
+  [227] .group           GROUP           0000000000000000 080bf0 00000c 04     326 558  4
+  [228] .text._ZZNK3frg7detail_8fmt_implIJPKcjS3_EE10format_nthINS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEQgtsZT_Li0EEEbmNS_14format_optionsERT_ENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2EEEEbSE_ PROGBITS 0000000000000000 0089b8 0001d4 00 AXG  0   0  4
+  [229] .rela.text._ZZNK3frg7detail_8fmt_implIJPKcjS3_EE10format_nthINS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEQgtsZT_Li0EEEbmNS_14format_optionsERT_ENKUlTpTnmSt16integer_sequenceImJXspT_EEEE_clIJLm0ELm1ELm2EEEEbSE_ RELA 0000000000000000 080c00 0000c0 18  IG 326 228  8
+  [230] .group           GROUP           0000000000000000 080cc0 00000c 04     326 559  4
+  [231] .text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEEEvjNS_14format_optionsERT_ PROGBITS 0000000000000000 008b8c 000130 00 AXG  0   0  4
+  [232] .rela.text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEEEvjNS_14format_optionsERT_ RELA 0000000000000000 080cd0 000120 18  IG 326 231  8
+  [233] .group           GROUP           0000000000000000 080df0 00000c 04     326 560  4
+  [234] .text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE PROGBITS 0000000000000000 008cbc 000788 00 AXG  0   0  4
+  [235] .rela.text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerINS_9FriggSinkELm128EE4itemEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE RELA 0000000000000000 080e00 000468 18  IG 326 234  8
+  [236] .group           GROUP           0000000000000000 081268 00000c 04     326 553  4
+  [237] .text._ZN3frg8expectedINS_12sharded_slab5errorENS1_4poolI17ShardedSlabPolicyE15aligned_mappingEE5valueESt15source_location PROGBITS 0000000000000000 009444 000100 00 AXG  0   0  4
+  [238] .rela.text._ZN3frg8expectedINS_12sharded_slab5errorENS1_4poolI17ShardedSlabPolicyE15aligned_mappingEE5valueESt15source_location RELA 0000000000000000 081278 000150 18  IG 326 237  8
+  [239] .group           GROUP           0000000000000000 0813c8 00000c 04     326 555  4
+  [240] .text._ZN3frg9_redblack11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS3_4hookEEENS2_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEE6insertEPS3_ PROGBITS 0000000000000000 009544 000078 00 AXG  0   0  4
+  [241] .rela.text._ZN3frg9_redblack11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS3_4hookEEENS2_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEE6insertEPS3_ RELA 0000000000000000 0813d8 000048 18  IG 326 240  8
+  [242] .group           GROUP           0000000000000000 081420 00000c 04     326 561  4
+  [243] .text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E10fix_insertEPS4_ PROGBITS 0000000000000000 0095bc 000364 00 AXG  0   0  4
+  [244] .rela.text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E10fix_insertEPS4_ RELA 0000000000000000 081430 0002d0 18  IG 326 243  8
+  [245] .group           GROUP           0000000000000000 081700 00000c 04     326 536  4
+  [246] .text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRA26_KcEERS4_OT_ PROGBITS 0000000000000000 009920 0000a4 00 AXG  0   0  4
+  [247] .rela.text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRA26_KcEERS4_OT_ RELA 0000000000000000 081710 000090 18  IG 326 246  8
+  [248] .group           GROUP           0000000000000000 0817a0 00000c 04     326 506  4
+  [249] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE10deallocateEPv PROGBITS 0000000000000000 0099c4 000240 00 AXG  0   0  4
+  [250] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE10deallocateEPv RELA 0000000000000000 0817b0 000048 18  IG 326 249  8
+  [251] .group           GROUP           0000000000000000 0817f8 00000c 04     326 562  4
+  [252] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE16overaligned_freeEPvQL_ZNS0_4pool20supports_overalignedEE PROGBITS 0000000000000000 009c04 00011c 00 AXG  0   0  4
+  [253] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE16overaligned_freeEPvQL_ZNS0_4pool20supports_overalignedEE RELA 0000000000000000 081808 000180 18  IG 326 252  8
+  [254] .group           GROUP           0000000000000000 081988 00000c 04     326 563  4
+  [255] .text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E6removeEPS4_ PROGBITS 0000000000000000 009d20 0000f8 00 AXG  0   0  4
+  [256] .rela.text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E6removeEPS4_ RELA 0000000000000000 081998 0000a8 18  IG 326 255  8
+  [257] .group           GROUP           0000000000000000 081a40 00000c 04     326 564  4
+  [258] .text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E16remove_half_leafEPS4_SC_ PROGBITS 0000000000000000 009e18 000124 00 AXG  0   0  4
+  [259] .rela.text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E16remove_half_leafEPS4_SC_ RELA 0000000000000000 081a50 000108 18  IG 326 258  8
+  [260] .group           GROUP           0000000000000000 081b58 00000c 04     326 565  4
+  [261] .text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E10fix_removeEPS4_ PROGBITS 0000000000000000 009f3c 0005a0 00 AXG  0   0  4
+  [262] .rela.text._ZN3frg9_redblack16tree_crtp_structINS0_11tree_structINS_12sharded_slab16overaligned_nodeEXadL_ZNS4_4hookEEENS3_6domainI17ShardedSlabPolicyE16overaligned_lessENS0_15null_aggregatorEEES4_XadL_ZNS4_4hookEEES9_E10fix_removeEPS4_ RELA 0000000000000000 081b68 000618 18  IG 326 261  8
+  [263] .group           GROUP           0000000000000000 082180 00000c 04     326 493  4
+  [264] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE8allocateEm PROGBITS 0000000000000000 00a4dc 0000d0 00 AXG  0   0  4
+  [265] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE8allocateEm RELA 0000000000000000 082190 0000a8 18  IG 326 264  8
+  [266] .group           GROUP           0000000000000000 082238 00000c 04     326 539  4
+  [267] .text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRA33_KcEERS4_OT_ PROGBITS 0000000000000000 00a5ac 0000a4 00 AXG  0   0  4
+  [268] .rela.text._ZN3frg19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemlsIRA33_KcEERS4_OT_ RELA 0000000000000000 082248 000090 18  IG 326 267  8
+  [269] .group           GROUP           0000000000000000 0822d8 00000c 04     326 541  4
+  [270] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE10reallocateEPvm PROGBITS 0000000000000000 00a650 00011c 00 AXG  0   0  4
+  [271] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE10reallocateEPvm RELA 0000000000000000 0822e8 000108 18  IG 326 270  8
+  [272] .group           GROUP           0000000000000000 0823f0 00000c 04     326 566  4
+  [273] .text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE20overaligned_capacityEPvQL_ZNS0_4pool20supports_overalignedEE PROGBITS 0000000000000000 00a76c 0000e8 00 AXG  0   0  4
+  [274] .rela.text._ZN3frg12sharded_slab4poolI17ShardedSlabPolicyE20overaligned_capacityEPvQL_ZNS0_4pool20supports_overalignedEE RELA 0000000000000000 082400 000120 18  IG 326 273  8
+  [275] .text._ZZL10qsort_implIZ5qsortE3$_0EvPvmmT_ENHUlS2_mmE_clIS3_EEDaS2_mm PROGBITS 0000000000000000 00a854 0001a4 00  AX  0   0  4
+  [276] .rela.text._ZZL10qsort_implIZ5qsortE3$_0EvPvmmT_ENHUlS2_mmE_clIS3_EEDaS2_mm RELA 0000000000000000 082520 0000f0 18   I 326 275  8
+  [277] .text._ZZL10qsort_implIZ7qsort_rE3$_0EvPvmmT_ENHUlS2_mmE_clIS3_EEDaS2_mm PROGBITS 0000000000000000 00a9f8 0001a4 00  AX  0   0  4
+  [278] .rela.text._ZZL10qsort_implIZ7qsort_rE3$_0EvPvmmT_ENHUlS2_mmE_clIS3_EEDaS2_mm RELA 0000000000000000 082610 0000f0 18   I 326 277  8
+  [279] .group           GROUP           0000000000000000 082700 00000c 04     326 543  4
+  [280] .text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvPKvNS_14format_optionsERT_ PROGBITS 0000000000000000 00ab9c 000164 00 AXG  0   0  4
+  [281] .rela.text._ZN3frg13format_objectITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEEEvPKvNS_14format_optionsERT_ RELA 0000000000000000 082710 000120 18  IG 326 280  8
+  [282] .group           GROUP           0000000000000000 082830 00000c 04     326 568  4
+  [283] .text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEmcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE PROGBITS 0000000000000000 00ad00 0007bc 00 AXG  0   0  4
+  [284] .rela.text._ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc8InfoSinkELm512EE4itemEmcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE RELA 0000000000000000 082840 000468 18  IG 326 283  8
+  [285] .data.__mlibc_rand_engine PROGBITS 0000000000000000 00b4bc 0009c4 00  WA  0   0  4
+  [286] .bss._ZN12_GLOBAL__N_119quickExitQueueMutexE NOBITS 0000000000000000 00be80 000040 00  WA  0   0  8
+  [287] .bss._ZN12_GLOBAL__N_110exit_mutexE NOBITS 0000000000000000 00be80 000040 00  WA  0   0  8
+  [288] .tbss._ZN12_GLOBAL__N_111mblen_stateE NOBITS 0000000000000000 00be80 000008 00 WAT  0   0  4
+  [289] .tbss._ZN12_GLOBAL__N_112mbtowc_stateE NOBITS 0000000000000000 00be80 000008 00 WAT  0   0  4
+  [290] .bss._ZZ6wctombE5state NOBITS    0000000000000000 00be80 000008 00  WA  0   0  4
+  [291] .rodata.cst8     PROGBITS        0000000000000000 00be80 000008 08  AM  0   0  4
+  [292] .rodata..L.constant PROGBITS     0000000000000000 00be88 000018 00   A  0   0  8
+  [293] .rela.rodata..L.constant RELA    0000000000000000 082ca8 000030 18   I 326 292  8
+  [294] .rodata..L.constant.14 PROGBITS  0000000000000000 00bea0 000018 00   A  0   0  8
+  [295] .rela.rodata..L.constant.14 RELA 0000000000000000 082cd8 000030 18   I 326 294  8
+  [296] .rodata..L.constant.15 PROGBITS  0000000000000000 00beb8 000018 00   A  0   0  8
+  [297] .rela.rodata..L.constant.15 RELA 0000000000000000 082d08 000030 18   I 326 296  8
+  [298] .rodata..L.constant.18 PROGBITS  0000000000000000 00bed0 000018 00   A  0   0  8
+  [299] .rela.rodata..L.constant.18 RELA 0000000000000000 082d38 000030 18   I 326 298  8
+  [300] .rodata..L.constant.34 PROGBITS  0000000000000000 00bee8 000018 00   A  0   0  8
+  [301] .rela.rodata..L.constant.34 RELA 0000000000000000 082d68 000030 18   I 326 300  8
+  [302] .rodata..L.constant.54 PROGBITS  0000000000000000 00bf00 000018 00   A  0   0  8
+  [303] .rela.rodata..L.constant.54 RELA 0000000000000000 082d98 000030 18   I 326 302  8
+  [304] .rodata..L.constant.61 PROGBITS  0000000000000000 00bf18 000018 00   A  0   0  8
+  [305] .rela.rodata..L.constant.61 RELA 0000000000000000 082dc8 000030 18   I 326 304  8
+  [306] .bss._ZN12_GLOBAL__N_122quickExitQueueInstanceE NOBITS 0000000000000000 00bf30 000038 00  WA  0   0  8
+  [307] .rodata..L.constant.98 PROGBITS  0000000000000000 00bf30 000018 00   A  0   0  8
+  [308] .rela.rodata..L.constant.98 RELA 0000000000000000 082df8 000030 18   I 326 307  8
+  [309] .rodata..L.constant.99 PROGBITS  0000000000000000 00bf48 000018 00   A  0   0  8
+  [310] .rela.rodata..L.constant.99 RELA 0000000000000000 082e28 000030 18   I 326 309  8
+  [311] .text._ZN5mlibc17GlobalConfigGuardC2Ev PROGBITS 0000000000000000 00bf60 000050 00  AX  0   0  4
+  [312] .rela.text._ZN5mlibc17GlobalConfigGuardC2Ev RELA 0000000000000000 082e58 0000f0 18   I 326 311  8
+  [313] .text._ZN5mlibc12GlobalConfigC2Ev PROGBITS 0000000000000000 00bfb0 00013c 00  AX  0   0  4
+  [314] .rela.text._ZN5mlibc12GlobalConfigC2Ev RELA 0000000000000000 082f48 0001b0 18   I 326 313  8
+  [315] .text._ZN5mlibc12globalConfigEv PROGBITS 0000000000000000 00c0ec 000058 00  AX  0   0  4
+  [316] .rela.text._ZN5mlibc12globalConfigEv RELA 0000000000000000 0830f8 000120 18   I 326 315  8
+  [317] .text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalINS_12GlobalConfigEE15initialize_slowEv PROGBITS 0000000000000000 00c144 000090 00  AX  0   0  4
+  [318] .rela.text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalINS_12GlobalConfigEE15initialize_slowEv RELA 0000000000000000 083218 000120 18   I 326 317  8
+  [319] .text._GLOBAL__sub_I_global_config.cpp PROGBITS 0000000000000000 00c1d4 000050 00  AX  0   0  4
+  [320] .rela.text._GLOBAL__sub_I_global_config.cpp RELA 0000000000000000 083338 0000f0 18   I 326 319  8
+  [321] .bss._ZN5mlibc5guardE NOBITS     0000000000000000 00c224 000001 00  WA  0   0  1
+  [322] .bss._ZN5mlibc12_GLOBAL__N_120globalConfigInstanceE NOBITS 0000000000000000 00c224 000014 00  WA  0   0  4
+  [323] .init_array      INIT_ARRAY      0000000000000000 00c228 000008 00  WA  0   0  8
+  [324] .rela.init_array RELA            0000000000000000 083428 000018 18   I 326 323  8
+  [325] .note.GNU-stack  PROGBITS        0000000000000000 083440 000000 00      0   0  1
+  [326] .symtab          SYMTAB          0000000000000000 083440 0035e8 18     328 416  8
+  [327] .shstrtab        STRTAB          0000000000000000 086a28 003cf7 00      0   0  1
+  [328] .strtab          STRTAB          0000000000000000 08a71f 00209e 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  R (retain), p (processor specific)

@@ -1,0 +1,21 @@
+{
+  "upstream_commit": "f5205d212ac67727689176b7fcfaef7864d898a5",
+  "compiler": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang",
+  "command": [
+    "--target=aarch64-none-elf",
+    "-E",
+    "-P",
+    "-x",
+    "assembler-with-cpp",
+    "-DWANT_GNU_PROPERTY=0",
+    "-D__memcmp_aarch64=aluminos_arm_compare_candidate",
+    "memcmp.S"
+  ],
+  "postprocess": "Replace every .L local-label prefix with .Lmemcmp_ to avoid collisions when Rust global_asm combines translation units.",
+  "sha256": {
+    "memcmp.S": "31e726a8f9002353e4b42b5f0bb2b9ce0a10d65bc0e4af3cd996ba55db279059",
+    "asmdefs.h": "1a4c0fe4a0a20fe1f2de1b9ad4e5b1463594175e436f9e183db39eb02c9dd62a",
+    "compare-candidate.s": "5fae4177b9d033e71aebd63793490e52ec91380cf9df90f71639008f47c82019",
+    "compare-namespaced.s": "e6c904b8d6662eaf5e3fd27afe5dc5c9be387850e1340c9a435b178e2e41eb32"
+  }
+}

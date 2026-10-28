@@ -1,0 +1,192 @@
+{"allocator": "rpmalloc", "mib": 1, "burst": 0, "inside": 0}
+PASS mib=1 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=4564
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,1,142,1050368,random_replace,outside,0,65536,648866
+private_allocator,1,142,1050368,random_replace,outside,1,65536,646994
+private_allocator,1,142,1050368,random_replace,outside,2,65536,642786
+{"allocator": "jemalloc", "mib": 1, "burst": 0, "inside": 0}
+PASS mib=1 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=5092
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,1,142,1050368,random_replace,outside,0,65536,723762
+private_allocator,1,142,1050368,random_replace,outside,1,65536,713714
+private_allocator,1,142,1050368,random_replace,outside,2,65536,712162
+{"allocator": "jemalloc", "mib": 1, "burst": 0, "inside": 1}
+PASS mib=1 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=5092
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,1,142,1050368,random_replace,inside,0,65536,4156365
+private_allocator,1,142,1050368,random_replace,inside,1,65536,4108940
+private_allocator,1,142,1050368,random_replace,inside,2,65536,4115868
+{"allocator": "rpmalloc", "mib": 1, "burst": 0, "inside": 1}
+PASS mib=1 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=4484
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,1,142,1050368,random_replace,inside,0,65536,4098380
+private_allocator,1,142,1050368,random_replace,inside,1,65536,4122524
+private_allocator,1,142,1050368,random_replace,inside,2,65536,4091389
+{"allocator": "rpmalloc", "mib": 1, "burst": 1, "inside": 0}
+PASS mib=1 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=4496
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,1,142,1050368,burst64,outside,0,65536,268304
+private_allocator,1,142,1050368,burst64,outside,1,65536,263472
+private_allocator,1,142,1050368,burst64,outside,2,65536,263009
+{"allocator": "jemalloc", "mib": 1, "burst": 1, "inside": 0}
+PASS mib=1 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=5092
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,1,142,1050368,burst64,outside,0,65536,500305
+private_allocator,1,142,1050368,burst64,outside,1,65536,481393
+private_allocator,1,142,1050368,burst64,outside,2,65536,485649
+{"allocator": "jemalloc", "mib": 1, "burst": 1, "inside": 1}
+PASS mib=1 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=5092
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,1,142,1050368,burst64,inside,0,65536,4431053
+private_allocator,1,142,1050368,burst64,inside,1,65536,4381773
+private_allocator,1,142,1050368,burst64,inside,2,65536,4384077
+{"allocator": "rpmalloc", "mib": 1, "burst": 1, "inside": 1}
+PASS mib=1 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=4500
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,1,142,1050368,burst64,inside,0,65536,4073180
+private_allocator,1,142,1050368,burst64,inside,1,65536,4071997
+private_allocator,1,142,1050368,burst64,inside,2,65536,4060796
+{"allocator": "rpmalloc", "mib": 16, "burst": 0, "inside": 0}
+PASS mib=16 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=20500
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,16,2645,16778176,random_replace,outside,0,65536,1174211
+private_allocator,16,2645,16778176,random_replace,outside,1,65536,1162260
+private_allocator,16,2645,16778176,random_replace,outside,2,65536,1161667
+{"allocator": "jemalloc", "mib": 16, "burst": 0, "inside": 0}
+PASS mib=16 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=22532
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,16,2645,16778176,random_replace,outside,0,65536,692130
+private_allocator,16,2645,16778176,random_replace,outside,1,65536,678578
+private_allocator,16,2645,16778176,random_replace,outside,2,65536,677682
+{"allocator": "jemalloc", "mib": 16, "burst": 0, "inside": 1}
+PASS mib=16 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=22532
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,16,2645,16778176,random_replace,inside,0,65536,9187227
+private_allocator,16,2645,16778176,random_replace,inside,1,65536,9191404
+private_allocator,16,2645,16778176,random_replace,inside,2,65536,9309180
+{"allocator": "rpmalloc", "mib": 16, "burst": 0, "inside": 1}
+PASS mib=16 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=20500
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,16,2645,16778176,random_replace,inside,0,65536,9006939
+private_allocator,16,2645,16778176,random_replace,inside,1,65536,9002315
+private_allocator,16,2645,16778176,random_replace,inside,2,65536,8985003
+{"allocator": "rpmalloc", "mib": 16, "burst": 1, "inside": 0}
+PASS mib=16 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=20564
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,16,2645,16778176,burst64,outside,0,65536,890483
+private_allocator,16,2645,16778176,burst64,outside,1,65536,822211
+private_allocator,16,2645,16778176,burst64,outside,2,65536,784067
+{"allocator": "jemalloc", "mib": 16, "burst": 1, "inside": 0}
+PASS mib=16 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=22532
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,16,2645,16778176,burst64,outside,0,65536,698851
+private_allocator,16,2645,16778176,burst64,outside,1,65536,635842
+private_allocator,16,2645,16778176,burst64,outside,2,65536,621506
+{"allocator": "jemalloc", "mib": 16, "burst": 1, "inside": 1}
+PASS mib=16 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=22532
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,16,2645,16778176,burst64,inside,0,65536,8945355
+private_allocator,16,2645,16778176,burst64,inside,1,65536,8873659
+private_allocator,16,2645,16778176,burst64,inside,2,65536,8862586
+{"allocator": "rpmalloc", "mib": 16, "burst": 1, "inside": 1}
+PASS mib=16 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=20496
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,16,2645,16778176,burst64,inside,0,65536,8994459
+private_allocator,16,2645,16778176,burst64,inside,1,65536,8727866
+private_allocator,16,2645,16778176,burst64,inside,2,65536,8576010
+{"allocator": "rpmalloc", "mib": 128, "burst": 0, "inside": 0}
+PASS mib=128 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=137372
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,128,20804,134230784,random_replace,outside,0,65536,1513957
+private_allocator,128,20804,134230784,random_replace,outside,1,65536,1480052
+private_allocator,128,20804,134230784,random_replace,outside,2,65536,1500980
+{"allocator": "jemalloc", "mib": 128, "burst": 0, "inside": 0}
+PASS mib=128 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=153480
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,128,20804,134230784,random_replace,outside,0,65536,1011523
+private_allocator,128,20804,134230784,random_replace,outside,1,65536,968659
+private_allocator,128,20804,134230784,random_replace,outside,2,65536,973843
+{"allocator": "jemalloc", "mib": 128, "burst": 0, "inside": 1}
+PASS mib=128 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=153464
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,128,20804,134230784,random_replace,inside,0,65536,18650088
+private_allocator,128,20804,134230784,random_replace,inside,1,65536,18367720
+private_allocator,128,20804,134230784,random_replace,inside,2,65536,18087286
+{"allocator": "rpmalloc", "mib": 128, "burst": 0, "inside": 1}
+PASS mib=128 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=137360
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,128,20804,134230784,random_replace,inside,0,65536,16959234
+private_allocator,128,20804,134230784,random_replace,inside,1,65536,16778147
+private_allocator,128,20804,134230784,random_replace,inside,2,65536,16747843
+{"allocator": "rpmalloc", "mib": 128, "burst": 1, "inside": 0}
+PASS mib=128 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=137368
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,128,20804,134230784,burst64,outside,0,65536,1584069
+private_allocator,128,20804,134230784,burst64,outside,1,65536,1492804
+private_allocator,128,20804,134230784,burst64,outside,2,65536,1445284
+{"allocator": "jemalloc", "mib": 128, "burst": 1, "inside": 0}
+PASS mib=128 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=153460
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,128,20804,134230784,burst64,outside,0,65536,1016803
+private_allocator,128,20804,134230784,burst64,outside,1,65536,1009331
+private_allocator,128,20804,134230784,burst64,outside,2,65536,967699
+{"allocator": "jemalloc", "mib": 128, "burst": 1, "inside": 1}
+PASS mib=128 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=153476
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,128,20804,134230784,burst64,inside,0,65536,17887062
+private_allocator,128,20804,134230784,burst64,inside,1,65536,17728021
+private_allocator,128,20804,134230784,burst64,inside,2,65536,17562949
+{"allocator": "rpmalloc", "mib": 128, "burst": 1, "inside": 1}
+PASS mib=128 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=137436
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,128,20804,134230784,burst64,inside,0,65536,16593649
+private_allocator,128,20804,134230784,burst64,inside,1,65536,16307233
+private_allocator,128,20804,134230784,burst64,inside,2,65536,16157328
+{"allocator": "rpmalloc", "mib": 512, "burst": 0, "inside": 0}
+PASS mib=512 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=536924
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,512,82078,536872832,random_replace,outside,0,82112,3904796
+private_allocator,512,82078,536872832,random_replace,outside,1,82112,3913516
+private_allocator,512,82078,536872832,random_replace,outside,2,82112,3898556
+{"allocator": "jemalloc", "mib": 512, "burst": 0, "inside": 0}
+PASS mib=512 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=602788
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,512,82078,536872832,random_replace,outside,0,82112,2685144
+private_allocator,512,82078,536872832,random_replace,outside,1,82112,2367575
+private_allocator,512,82078,536872832,random_replace,outside,2,82112,2215479
+{"allocator": "jemalloc", "mib": 512, "burst": 0, "inside": 1}
+PASS mib=512 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=602780
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,512,82078,536872832,random_replace,inside,0,82112,32063455
+private_allocator,512,82078,536872832,random_replace,inside,1,82112,31227197
+private_allocator,512,82078,536872832,random_replace,inside,2,82112,30858124
+{"allocator": "rpmalloc", "mib": 512, "burst": 0, "inside": 1}
+PASS mib=512 backend=2 burst=0 inside=1 peak_frg_backing=0 rss_kib=536916
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,512,82078,536872832,random_replace,inside,0,82112,30032841
+private_allocator,512,82078,536872832,random_replace,inside,1,82112,29191479
+private_allocator,512,82078,536872832,random_replace,inside,2,82112,28560518
+{"allocator": "rpmalloc", "mib": 512, "burst": 1, "inside": 0}
+PASS mib=512 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=536924
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,512,82078,536872832,burst64,outside,0,82112,3400682
+private_allocator,512,82078,536872832,burst64,outside,1,82112,3332842
+private_allocator,512,82078,536872832,burst64,outside,2,82112,4787935
+{"allocator": "jemalloc", "mib": 512, "burst": 1, "inside": 0}
+PASS mib=512 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=602464
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,512,82078,536872832,burst64,outside,0,82112,2714472
+private_allocator,512,82078,536872832,burst64,outside,1,82112,2453815
+private_allocator,512,82078,536872832,burst64,outside,2,82112,2150791
+{"allocator": "jemalloc", "mib": 512, "burst": 1, "inside": 1}
+PASS mib=512 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=602792
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,512,82078,536872832,burst64,inside,0,82112,26091854
+private_allocator,512,82078,536872832,burst64,inside,1,82112,25699420
+private_allocator,512,82078,536872832,burst64,inside,2,82112,25864189
+{"allocator": "rpmalloc", "mib": 512, "burst": 1, "inside": 1}
+PASS mib=512 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=536924
+backend,mib,live,bytes,workload,touch,repeat,pairs,ns
+private_allocator,512,82078,536872832,burst64,inside,0,82112,25530924
+private_allocator,512,82078,536872832,burst64,inside,1,82112,25587964
+private_allocator,512,82078,536872832,burst64,inside,2,82112,25276187

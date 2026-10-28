@@ -1,0 +1,5 @@
+check,baseline,ok,waits=68987,wakes=210809,mismatches=66074
+check,candidate,ok,waits=141193,wakes=280563,mismatches=137508
+baseline samples 12 median_ns_per_pair 145.4306475 range 145.114415 146.11704
+candidate samples 12 median_ns_per_pair 15.09957 range 15.07049 15.348005
+microbenchmark_ratio 9.631442981488876

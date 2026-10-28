@@ -7,11 +7,24 @@ use core::arch::{asm, global_asm};
 global_asm!(
     r#"
 .section .text.entry
+.global __aluminos_arm_required_lse
+.set __aluminos_arm_required_lse, {require_lse}
 .global _start
 _start:
     mrs x0, CurrentEL
     cmp x0, #4
     b.ne 2f
+    // The authenticated C++ artifact may require FEAT_LSE. Check before
+    // entering Rust or calling any linked C routine/constructor. The baseline
+    // image has no additional requirement. Reserved Atomic values fail closed.
+    .if {require_lse}
+    mrs x0, id_aa64isar0_el1
+    ubfx x0, x0, #20, #4
+    cmp x0, #2
+    b.lo 2f
+    cmp x0, #3
+    b.hi 2f
+    .endif
     // Scalar C memory routines use unaligned accesses to Normal RAM. Reject
     // alignment trapping before any Rust code can call them; never change SCTLR.
     mrs x0, sctlr_el1
@@ -40,6 +53,18 @@ _start:
     mov w1, #0
     mov x2, #256
     bl aluminos_arm_fill_candidate
+    .if {require_lse}
+    // Exercise the admitted instruction on our aligned, zeroed stack storage
+    // while stackless fatal vectors are installed. No shared/device address.
+    .arch_extension lse
+    mov x0, #1
+    ldaddal x0, x1, [sp]
+    cbnz x1, 2f
+    ldr x0, [sp]
+    cmp x0, #1
+    b.ne 2f
+    .arch_extension nolse
+    .endif
     add sp, sp, #256
     msr vbar_el1, x19
     isb
@@ -47,7 +72,8 @@ _start:
     bl kernel_main
 2:  wfe
     b 2b
-"#
+"#,
+    require_lse = const cfg!(aluminos_arm_cxx_lse) as u8,
 );
 
 pub fn halt() -> ! {

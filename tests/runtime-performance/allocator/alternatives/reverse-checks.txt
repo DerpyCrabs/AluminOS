@@ -1,0 +1,9 @@
+PASS mib=512 backend=2 burst=0 inside=0 peak_frg_backing=0 rss_kib=536032
+PASS mib=512 backend=1 burst=0 inside=0 peak_frg_backing=763887616 rss_kib=697468
+PASS mib=512 backend=0 burst=0 inside=0 peak_frg_backing=0 rss_kib=533152
+PASS mib=512 backend=2 burst=1 inside=1 peak_frg_backing=0 rss_kib=536028
+PASS mib=512 backend=1 burst=1 inside=1 peak_frg_backing=788791296 rss_kib=720720
+PASS mib=512 backend=0 burst=1 inside=1 peak_frg_backing=0 rss_kib=533220
+PASS mib=16 backend=2 burst=1 inside=0 peak_frg_backing=0 rss_kib=22244
+PASS mib=16 backend=1 burst=1 inside=0 peak_frg_backing=25427968 rss_kib=26776
+PASS mib=16 backend=0 burst=1 inside=0 peak_frg_backing=0 rss_kib=20064

@@ -2,6 +2,9 @@
 //! consumers until their execution/ownership contracts have been reviewed.
 extern crate alloc;
 use self::alloc::vec::Vec;
+#[path = "heap_index.rs"]
+mod heap_index;
+use heap_index::{Node, Shape};
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
@@ -16,6 +19,7 @@ const UNIT: usize = 16;
 const UNITS: usize = ARENA_BYTES / UNIT;
 const WORD_BITS: usize = usize::BITS as usize;
 const WORDS: usize = UNITS / WORD_BITS;
+const BOOT_SHAPE: Shape = match Shape::new(UNITS) { Some(shape) => shape, None => panic!("bootstrap heap shape") };
 
 #[repr(C, align(4096))]
 struct Arena(UnsafeCell<[u8; ARENA_BYTES]>);
@@ -23,6 +27,7 @@ struct State {
     attempted: bool,
     ready: bool,
     used: [usize; WORDS],
+    index: [Node; WORDS - 1],
     regions: [Option<Region>; MAX_REGIONS],
     capacity: usize,
 }
@@ -53,6 +58,7 @@ impl BootstrapHeap {
                 attempted: false,
                 ready: false,
                 used: [0; WORDS],
+                index: BOOT_SHAPE.all_free(),
                 regions: [const { None }; MAX_REGIONS],
                 capacity: ARENA_BYTES,
             }),
@@ -198,6 +204,8 @@ pub(crate) struct Region {
     base: *mut u8,
     bytes: usize,
     used: Vec<usize>,
+    shape: Option<Shape>,
+    index: Vec<Node>,
 }
 impl Region {
     pub(crate) fn prepare(base: *mut u8, bytes: usize) -> Result<Self, GrowError> {
@@ -215,7 +223,17 @@ impl Region {
         used.try_reserve_exact(words)
             .map_err(|_| GrowError::Metadata)?;
         used.resize(words, 0);
-        Ok(Self { base, bytes, used })
+        // Prepare index storage before publication, outside the allocator lock.
+        // Very large regions retain the original bitmap path rather than gain a
+        // new capacity restriction from the compact u32 summary representation.
+        let shape = Shape::new(bytes / UNIT);
+        let mut index = Vec::new();
+        if let Some(shape) = shape {
+            index.try_reserve_exact(shape.node_count()).map_err(|_| GrowError::Metadata)?;
+            index.resize(shape.node_count(), Node::EMPTY);
+            shape.rebuild(&mut index, &used);
+        }
+        Ok(Self { base, bytes, used, shape, index })
     }
 
     #[cfg(test)]
@@ -290,6 +308,21 @@ fn reserve(used: &mut [usize], capacity: usize, base: usize, layout: Layout) -> 
     None
 }
 
+/// Summaries select a candidate; the authoritative bitmap still admits the run.
+/// Index mutation is inseparable from bitmap mutation under the existing lock.
+fn reserve_indexed(used: &mut [usize], index: &mut [Node], shape: Shape, base: usize, layout: Layout) -> Option<usize> {
+    let count = units(layout)?;
+    let offset = shape.find(index, used, base, layout)?;
+    let first = offset / UNIT;
+    let end = first.checked_add(count)?;
+    if end > used.len().checked_mul(WORD_BITS)? || next_bit(used, first, end, true).is_some() {
+        return None;
+    }
+    mark(used, first, count, true);
+    shape.refresh(index, used, first / WORD_BITS, end.div_ceil(WORD_BITS));
+    Some(offset)
+}
+
 // SAFETY: reservation tracks disjoint aligned runs, with checked capacity and
 // address arithmetic. Matching dealloc returns exactly its rounded run; bitmap
 // clearing implicitly coalesces adjacent free runs in either order. No unwinding
@@ -301,16 +334,15 @@ unsafe impl GlobalAlloc for BootstrapHeap {
             if !state.ready {
                 return core::ptr::null_mut();
             }
-            if let Some(offset) = reserve(&mut state.used, UNITS, base as usize, layout) {
+            if let Some(offset) = reserve_indexed(&mut state.used, &mut state.index, BOOT_SHAPE, base as usize, layout) {
                 return base.wrapping_add(offset);
             }
             for region in state.regions.iter_mut().flatten() {
-                if let Some(offset) = reserve(
-                    &mut region.used,
-                    region.bytes / UNIT,
-                    region.base as usize,
-                    layout,
-                ) {
+                let offset = match region.shape {
+                    Some(shape) => reserve_indexed(&mut region.used, &mut region.index, shape, region.base as usize, layout),
+                    None => reserve(&mut region.used, region.bytes / UNIT, region.base as usize, layout),
+                };
+                if let Some(offset) = offset {
                     return region.base.wrapping_add(offset);
                 }
             }
@@ -326,13 +358,19 @@ unsafe impl GlobalAlloc for BootstrapHeap {
         if let Some(count) = units(layout) {
             self.with_state(|state| {
                 if address >= base && address - base < ARENA_BYTES {
-                    mark(&mut state.used, (address - base) / UNIT, count, false);
+                    let first = (address - base) / UNIT;
+                    mark(&mut state.used, first, count, false);
+                    BOOT_SHAPE.refresh(&mut state.index, &state.used, first / WORD_BITS, (first + count).div_ceil(WORD_BITS));
                     return;
                 }
                 for region in state.regions.iter_mut().flatten() {
                     let base = region.base as usize;
                     if address >= base && address - base < region.bytes {
-                        mark(&mut region.used, (address - base) / UNIT, count, false);
+                        let first = (address - base) / UNIT;
+                        mark(&mut region.used, first, count, false);
+                        if let Some(shape) = region.shape {
+                            shape.refresh(&mut region.index, &region.used, first / WORD_BITS, (first + count).div_ceil(WORD_BITS));
+                        }
                         return;
                     }
                 }

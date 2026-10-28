@@ -58,6 +58,9 @@ pub enum Error {
 }
 #[derive(Debug, PartialEq)]
 pub enum Event {
+    /// One fresh transport attempt; same request ID and original budgets.
+    /// Diagnostic only, never a response or a second acceptance/completion.
+    Retrying { id: RequestId, error: Error },
     /// Terminal TLS error after an exactly framed authenticated HTTP response.
     /// Diagnostic only: the failed record contributes no bytes, TLS is Failed,
     /// and the connection is released. This is never another completion.
@@ -126,8 +129,13 @@ struct Session {
     request: Vec<u8>,
     sent: usize,
     response: Response,
+    response_limits: (usize, bool),
     deadline: u64,
     polls: u32,
+    endpoint: Option<Endpoint>,
+    replayable: bool,
+    response_started: bool,
+    retried: bool,
 }
 /// IDs are scoped to this owner and never reused, including after shutdown.
 /// Owns the network so connections cannot be mixed between stacks. Drop destroys
@@ -195,6 +203,7 @@ impl Manager {
             if queue { MAX_QUEUED_REQUESTS } else { MAX_SESSIONS })?;
         validate_route(&route)?;
         let head = request.method == b"HEAD";
+        let replayable = head || request.method == b"GET";
         let bytes = crate::request(
             &request.method,
             &request.path,
@@ -234,8 +243,13 @@ impl Manager {
             request: bytes,
             sent: 0,
             response: Response::new(limits.max_body, head),
+            response_limits: (limits.max_body, head),
             deadline,
             polls: limits.max_polls,
+            endpoint: Some(route.endpoint),
+            replayable,
+            response_started: false,
+            retried: false,
         };
         if wait { self.queued.push_back(Queued { session, target: QueuedTarget::Fixed(route.endpoint) }); }
         else { self.sessions.push(session); }
@@ -347,6 +361,7 @@ impl Manager {
         };
         validate_route(&route)?;
         let head = request.method == b"HEAD";
+        let replayable = head || request.method == b"GET";
         let bytes = crate::request(
             &request.method,
             &request.path,
@@ -412,8 +427,13 @@ impl Manager {
             request: bytes,
             sent: 0,
             response: Response::new(limits.max_body, head),
+            response_limits: (limits.max_body, head),
             deadline,
             polls: limits.max_polls,
+            endpoint: None,
+            replayable,
+            response_started: false,
+            retried: false,
         };
         if wait {
             self.queued.push_back(Queued {
@@ -526,6 +546,14 @@ impl Manager {
                 s.step(&mut self.network, now_ms)
             };
             match result {
+                Err(e) if self.sessions[i].can_retry(&e) => {
+                    let s = &mut self.sessions[i];
+                    events.push(Event::Retrying { id: s.id, error: e });
+                    match s.retry(&mut self.network, now_ms) {
+                        Ok(()) => i += 1,
+                        Err(e) => events.push(self.finish(i, Err(e))),
+                    }
+                }
                 Err(e) => events.push(self.finish(i, Err(e))),
                 Ok(batch) => {
                     let done = self.sessions[i].response.complete();
@@ -581,6 +609,29 @@ fn validate_route(route: &Route) -> Result<(), Error> {
     Ok(())
 }
 impl Session {
+    fn can_retry(&self, error: &Error) -> bool {
+        // No authenticated response byte may be discarded or replayed. Before
+        // any application write, all methods are safe; after that only GET/HEAD.
+        !self.retried && !self.response_started && self.endpoint.is_some()
+            && matches!(self.transport, Transport::Connected(_))
+            && (self.sent == 0 || self.replayable)
+            && matches!(error, Error::Network(aluminos_network::Error::Closed)
+                | Error::Tls(aluminos_tls::Error::Closed) | Error::Http(crate::Error::Incomplete))
+    }
+    fn retry(&mut self, network: &mut Network, now_ms: u64) -> Result<(), Error> {
+        self.retried = true;
+        let Transport::Connected(old) = self.transport else { unreachable!() };
+        network.release(old).map_err(Error::Network)?;
+        self.transport = Transport::Unbound;
+        self.pending = Ciphertext::new();
+        self.tls = self.tls.fresh_connection().map_err(Error::Tls)?;
+        self.response = Response::new(self.response_limits.0, self.response_limits.1);
+        self.sent = 0;
+        self.transport = Transport::Connected(network.connect(self.endpoint.unwrap(), now_ms)
+            .map_err(Error::Network)?);
+        // Deliberately retain deadline, remaining polls, request bytes and ID.
+        Ok(())
+    }
     fn step(&mut self, network: &mut Network, now_ms: u64) -> Result<Vec<Event>, Error> {
         let connection = match self.transport {
             Transport::Resolving { query, port } => {
@@ -594,10 +645,12 @@ impl Session {
                 let address = result
                     .map_err(Error::Network)?
                     .ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
+                let endpoint = Endpoint { address, port };
                 let connection = network
-                    .connect(Endpoint { address, port }, now_ms)
+                    .connect(endpoint, now_ms)
                     .map_err(Error::Network)?;
                 self.transport = Transport::Connected(connection);
+                self.endpoint = Some(endpoint);
                 return Ok(Vec::new());
             }
             Transport::Connected(connection) => connection,
@@ -628,6 +681,7 @@ impl Session {
             }, Some(failure.error)),
         };
         self.pending.append(progress.encrypted.0)?;
+        self.response_started |= !progress.plaintext.0.is_empty();
         if !progress.plaintext.0.is_empty() && self.sent == 0 {
             return Err(Error::Http(crate::Error::Invalid));
         }

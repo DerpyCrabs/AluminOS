@@ -1,0 +1,19 @@
+{
+  "diagnostic_only": true,
+  "run": "run.uZCotbrm",
+  "result": "29.42",
+  "observations": {
+    "query": "",
+    "viewportWidth": 960,
+    "viewportHeight": 668,
+    "devicePixelRatio": 1,
+    "iterationCount": 10,
+    "stepCount": 480,
+    "finishedTestCount": 480,
+    "suitesCount": 16,
+    "displayUnit": "runs/min"
+  },
+  "render": "Final display.png inspected: actual Speedometer completion and29.42 visible. QMP Start used.",
+  "profile": "37461 guest-kernel cycle samples; all CPU5; zero unknown. Explicit idle function verified to contain counter reads and loop in linked ELF.",
+  "limitations": "Other samples include unscored cleanup, other waits and startup; no scored-phase or production performance claim. Raw xtask result remains unverified by its automatic UI oracle."
+}

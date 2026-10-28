@@ -1,0 +1,89 @@
+Tue Oct 27 10:41:13 PM UTC 2026
+Linux spark-13c3 6.17.0-1032-nvidia #32-Ubuntu SMP PREEMPT_DYNAMIC Wed Aug 19 17:40:46 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+Architecture:                            aarch64
+CPU op-mode(s):                          64-bit
+Byte Order:                              Little Endian
+CPU(s):                                  20
+On-line CPU(s) list:                     0-19
+Vendor ID:                               ARM
+Model name:                              Cortex-X925
+Model:                                   1
+Thread(s) per core:                      1
+Core(s) per socket:                      10
+Socket(s):                               1
+Stepping:                                r0p1
+Frequency boost:                         disabled
+CPU(s) scaling MHz:                      100%
+CPU max MHz:                             3900.0000
+CPU min MHz:                             1378.0000
+BogoMIPS:                                2000.00
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp sve2 sveaes svepmull svebitperm svesha3 svesm4 flagm2 frint svei8mm svebf16 i8mm bf16 dgh bti ecv afp wfxt
+Model name:                              Cortex-A725
+Model:                                   1
+Thread(s) per core:                      1
+Core(s) per socket:                      10
+Socket(s):                               1
+Stepping:                                r0p1
+CPU(s) scaling MHz:                      100%
+CPU max MHz:                             2808.0000
+CPU min MHz:                             338.0000
+BogoMIPS:                                2000.00
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp sve2 sveaes svepmull svebitperm svesha3 svesm4 flagm2 frint svei8mm svebf16 i8mm bf16 dgh bti ecv afp wfxt
+L1d cache:                               1.3 MiB (20 instances)
+L1i cache:                               1.3 MiB (20 instances)
+L2 cache:                                25 MiB (20 instances)
+L3 cache:                                24 MiB (2 instances)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-19
+Vulnerability Gather data sampling:      Not affected
+Vulnerability Ghostwrite:                Not affected
+Vulnerability Indirect target selection: Not affected
+Vulnerability Itlb multihit:             Not affected
+Vulnerability L1tf:                      Not affected
+Vulnerability Mds:                       Not affected
+Vulnerability Meltdown:                  Not affected
+Vulnerability Mmio stale data:           Not affected
+Vulnerability Old microcode:             Not affected
+Vulnerability Reg file data sampling:    Not affected
+Vulnerability Retbleed:                  Not affected
+Vulnerability Spec rstack overflow:      Not affected
+Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
+Vulnerability Spectre v1:                Mitigation; __user pointer sanitization
+Vulnerability Spectre v2:                Mitigation; CSV2, BHB
+Vulnerability Srbds:                     Not affected
+Vulnerability Tsa:                       Not affected
+Vulnerability Tsx async abort:           Not affected
+Vulnerability Vmscape:                   Not affected
+pid 3828309's current affinity list: 5
+    PID COMMAND         PSR %CPU
+3828309 matrix            5  100
+   3393 node              8  5.2
+3828680 sshd              0  2.1
+   1310 napi/phy0-0       4  0.6
+  43847 ssh              14  0.4
+   3589 ssh               6  0.4
+2903489 ssh               7  0.4
+   1312 napi/phy0-0      11  0.3
+    149 kcompactd0        2  0.3
+   1906 mt76-tx phy0     19  0.2
+    170 kswapd0          10  0.2
+4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1  /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang
+6e3cc56b98887cb3cc2a9fe78b6dd4610184aa27bd05d592cb287db93e82d494  /lib/aarch64-linux-gnu/libc.so.6
+30e7e7ea3f2cbe157165ed70e21c7d0302c5b56ddf4ab748fc55c0dfe9cfea54  matrix
+6a3da4735cbf4e46d15fd9023ca3a3a417ab91cc19c5df10564a2abfb9a0f79f  matrix.c
+46ac2464765aaf9ef40cb7d8d8f81b46df9dc25e38fc7b86f240f525c49ea88b  candidate.s
+c83abd57a4959f5f63526c4374d1262cf3c44686abb0ac11510a785557070680  simd-copy-candidate.s
+ldd (Ubuntu GLIBC 2.39-0ubuntu8.8) 2.39
+Copyright (C) 2024 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+Written by Roland McGrath and Ulrich Drepper.
+5
+memcpy=0xef67d4271b80 library=/lib/aarch64-linux-gnu/libc.so.6 symbol=IFUNC
+memmove=0xef67d4271c80 library=/lib/aarch64-linux-gnu/libc.so.6 symbol=IFUNC
+scalar small PASS sizes=0..256 alignments=16x16 overlap=all-displacements
+scalar exact start/end guards PASS through 16MiB; overlap delta=1
+simd small PASS sizes=0..256 alignments=16x16 overlap=all-displacements
+simd exact start/end guards PASS through 16MiB; overlap delta=1
+glibc small PASS sizes=0..256 alignments=16x16 overlap=all-displacements
+glibc exact start/end guards PASS through 16MiB; overlap delta=1

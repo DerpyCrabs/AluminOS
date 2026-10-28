@@ -1,0 +1,1 @@
+["sudo", "-n", "perf", "kvm", "--guest", "record", "-e", "cycles:G", "-F", "99", "--sample-cpu", "-t", "1359036,1359037,1359038,1359041", "-o", "/home/crab/Projects/AluminOS-runs/run.QAItiDOj/target/xtask/logs/run-1793150731951773525-1352853/aarch64-browser-google-1793150757640774734-1352853/perf-stall.data", "--", "sleep", "2"]

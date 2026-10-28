@@ -24,12 +24,27 @@ pins = json.loads((here/'recipe-inputs.json').read_text())
 for name, digest in pins.items():
     require(sha(repo/name) == digest, 'recipe input changed: '+name)
 out.mkdir(parents=True)
+# Reuse only authenticated download bytes, never configured or dirty sources.
+# Each preparation script verifies these pins again before extraction.
+cache = Path('/home/crab/Projects/AluminOS-cxx-entry/downloads')
+downloads = out/'work/downloads'
+downloads.mkdir(parents=True)
+for lock in ('artifacts.lock', 'native-artifacts.lock', 'runtime-artifacts.lock',
+             'browser-artifacts.lock', 'web-cpu-artifacts.lock'):
+    for line in (repo/'toolchains/cxx'/lock).read_text().splitlines():
+        if not line or line.startswith('#'): continue
+        fields = line.split()
+        digest, name = fields[0], fields[-2]
+        cached = cache/name
+        if cached.is_file():
+            require(sha(cached) == digest, 'cached download differs from pin: '+name)
+            shutil.copyfile(cached, downloads/name)
 # Snapshot only reviewed recipe material; the existing source trees are never read.
 snapshot = out/'recipe-snapshot'
 for name in pins:
     src = repo/name; dest = snapshot/name
     dest.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, dest)
-env = dict(os.environ, CXX_WORK=str(out/'work'))
+env = dict(os.environ, CXX_WORK=str(out/'work'), ALUMINOS_BROWSER_SOURCE='arm-derivative14')
 for name in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH'):
     env.pop(name, None)
 scripts = snapshot/'toolchains/cxx'
@@ -48,6 +63,18 @@ for p in (scripts/'arm-browser/derivative14/source').rglob('*'):
         target=ladybird/p.relative_to(scripts/'arm-browser/derivative14/source')
         target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,target)
 shutil.copyfile(scripts/'arm-browser/derivative09/source/FontPlugin.cpp',ladybird/'Libraries/LibWebView/Plugins/FontPlugin.cpp')
+# Retain derivative14's exact three source-level feature selections. Applying
+# this directory property only to named TUs keeps host generators unaffected.
+for relative, names in (
+    ('Libraries/LibWeb/CMakeLists.txt', ['HTML/RenderingThread.cpp', 'Painting/BackingStoreManager.cpp']),
+    ('Libraries/LibWebView/CMakeLists.txt', ['../AluminOSBrowser/NativeView.cpp']),
+):
+    cmake = ladybird/relative
+    definitions = 'if(CMAKE_SYSTEM_NAME STREQUAL "AluminOS")\n'
+    for name in names:
+        definitions += '  set_property(SOURCE "'+name+'" APPEND PROPERTY COMPILE_DEFINITIONS ALUMINOS_NATIVE_SURFACES=1)\n'
+    # Native CMake branches return early; definitions must precede them.
+    cmake.write_text(definitions+'endif()\n'+cmake.read_text())
 entry=w/'entry';entry.mkdir()
 for name in ('entry.cpp','entry.h'): shutil.copyfile(scripts/'arm-browser/derivative10/source'/name,entry/name)
 # Keep allocator include precedence explicit; applying it globally is a later

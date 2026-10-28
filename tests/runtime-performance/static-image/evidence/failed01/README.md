@@ -1,0 +1,1 @@
+run.8s1hrvJK: actual ARM physical image placement aligned to2MiB; startup fails CXX ELF Layout because the existing parser allowed only4KiB LOAD alignment. No browser or benchmark acceptance. Corrected separately in native02.

@@ -1,0 +1,13 @@
+Tue Oct 27 11:26:23 PM UTC 2026
+Linux spark-13c3 6.17.0-1032-nvidia #32-Ubuntu SMP PREEMPT_DYNAMIC Wed Aug 19 17:40:46 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin
+4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1  /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++
+595da2d53ae1dc66557d4b90dd531b4117d988a82e780d9579254661a36352f7  native-smoke.cpp
+27da2dba6634241abd46e3cd52f97712015689a82ca89e522bdbeb8855d17069  main.cpp
+a9b7d3a95baaba4758d89a1e740561a8d06d17005c0baf99c20cca0308e3c7cc  host/mlibc/allocator.hpp
+1076e5fbfcb2495269f9ff654cb6d359feb5dcd9fa2d8037c163b8216b68bd3d  host/retention-log.h
+e4d972e7ba6bd8a2b2f64b63cb74299746a2c44a6f492c37ad47045032009e8f  include/frg/sharded_slab.hpp
+/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++ -O2 -std=c++23 -pthread -ffreestanding -fno-builtin -march=armv8-a -mno-strict-align -mno-outline-atomics -fno-rtti -fno-exceptions -ftls-model=local-exec -ffunction-sections -fdata-sections -DFRG_HAVE_LIBC -Ihost -Iinclude -static-libstdc++ -static-libgcc native-smoke.cpp main.cpp -o flags-o2/matched-control 

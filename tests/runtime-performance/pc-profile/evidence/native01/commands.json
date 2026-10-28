@@ -1,0 +1,43 @@
+{
+  "pilot": [
+    "sudo",
+    "-n",
+    "perf",
+    "kvm",
+    "--guest",
+    "record",
+    "-e",
+    "cycles:G",
+    "-F",
+    "99",
+    "-t",
+    "2768921",
+    "-o",
+    "/home/crab/Projects/AluminOS-runs/run.dl3vE967/perf-pilot.data",
+    "--",
+    "sleep",
+    "3"
+  ],
+  "record": [
+    "sudo",
+    "-n",
+    "perf",
+    "kvm",
+    "--guest",
+    "record",
+    "-e",
+    "cycles:G",
+    "-F",
+    "99",
+    "--sample-cpu",
+    "-t",
+    "2768921",
+    "-o",
+    "/home/crab/Projects/AluminOS-runs/run.dl3vE967/perf-benchmark.data",
+    "--",
+    "sleep",
+    "360"
+  ],
+  "guest": "/home/crab/Projects/AluminOS-runs/run.dl3vE967/target/xtask/logs/run-1793136502545585969-2762491/aarch64-browser-speedometer-1793136528642402465-2762491",
+  "elf": "/home/crab/Projects/AluminOS-runs/run.dl3vE967/target/xtask/logs/run-1793136502545585969-2762491/build/aarch64/browser-speedometer/cargo/aarch64-unknown-none/release/aluminos-kernel"
+}

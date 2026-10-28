@@ -1,0 +1,1 @@
+{"pid": 488464, "bind": "127.0.0.1:8443", "root": "/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5/Speedometer2.0", "revision": "67c14ad5dc159daa71b48d3a5a6d354edd87d7b2", "manifest_sha256": "72aaeb45e871aacc65a3cc062254be8f6c23a4cb5f8e201f86292d18b8415c2f", "files": 563, "max_clients": 4, "timeout_seconds": 10}

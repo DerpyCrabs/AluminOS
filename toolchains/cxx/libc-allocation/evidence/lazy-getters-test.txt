@@ -1,0 +1,15 @@
+Spark1 pinned Clang19.1.1, sibling host/usr/lib/aarch64-linux-gnu LD_LIBRARY_PATH
+clang++ -O2 -std=c++23 -pthread -Iinclude allocator-lazy-test.cpp -o lazy-test
+./lazy-test
+exit=0
+PASS actual-source lazy templates: exactly-once concurrent publication, const access, nested distinct-domain initialization, TLS identity, no object destruction
+
+Both templates derive from pinned actual allocator.hpp. Actual accepted frg
+manual_box and unique_lock headers are used unchanged. FutexLock is replaced by
+a host acquire/release spin mutex for this focused storage/initialization test;
+real native futex behavior requires parent guest validation. Checks include
+sizeof/alignment equality and trivially destructible wrapper; 8 concurrent
+threads x10000 initialized gets per template; two TLS objects held live together.
+No same-object recursive initialization test: original and candidate both hold
+a nonrecursive mutex while constructing; recursively initializing the same object
+retains that existing blocking behavior, rather than adding a new reentry path.

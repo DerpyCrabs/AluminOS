@@ -1,0 +1,28 @@
+{
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/run.54J6Z4tT/target/xtask/logs/run-1793178183524046195-2298353/aarch64-owner-ledger-1793178210868466548-2298353",
+  "result": "PASS",
+  "timeout": false,
+  "qmp_shutdown": "guest-shutdown",
+  "guest_markers": [
+    "AluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32",
+    "AluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true",
+    "AluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true",
+    "AluminOS: OWNER-LEDGER PASS",
+    "AluminOS: TEST PASS"
+  ],
+  "artifacts_sha256": {
+    "serial.log": "593cfaa78b40767cad104120e4e5d40ff8027d7e5212c6a5d29bd293483fd17f",
+    "result.txt": "23cb846dcc49afe1d64100fd32dd7a0cbffdb1c3623ad4dc43a327dc70d05d96",
+    "command.txt": "c834c27232538ff662e947d9e34d9121a0199421e97f9ae36bbd333a99fa6212",
+    "qmp.jsonl": "efdf350518033b9c013dc296e9aca737e7c3bf0a04ade82f1647eb817f480638",
+    "image.sha256": "07f511ffc0ff49123f441cba9b5cf6bc3f17e70569ee4e3f897c943d1e4d8366"
+  },
+  "source_sha256": {
+    "personality/libc/runtime/src/range_index.rs": "a117d10304243678096e53ab34863bd40db0687cc37845f251c55ded67d3491d",
+    "personality/libc/runtime/src/memory.rs": "c9dcb1739f283baa12470eba0eec62611b1cad55da792690b1a27f8432ebf6c3",
+    "personality/libc/runtime/src/vm.rs": "fa306aaaad7835bf015a81b5fa1315590dad52bc10b533ca25460ab21bd2ec9b",
+    "kernel/src/owner_ledger_smoke.rs": "8f3c19515bb0d0fbc4b1bae9e8cf1075933b91244831260218330834a978841e",
+    "xtask/src/owner_ledger.rs": "23d27e855d0621af4fa9d54af7e6ea3eee02acd9f89d969b905a21491bcc8c6a"
+  },
+  "claim": "native owner-ledger correctness only; no engine, UI, benchmark or performance claim"
+}

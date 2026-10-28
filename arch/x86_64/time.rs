@@ -1,4 +1,11 @@
 use aluminos_platform::Error;
+/// This platform has not admitted an independent counter capability. The empty
+/// type cannot be constructed; Runtime returns None and Host keeps its owned
+/// timer path. No fabricated clock or duplicate timer owner is supplied.
+pub enum CounterReader {}
+impl CounterReader {
+    pub fn now_ns(&self) -> Result<u64, Error> { match *self {} }
+}
 pub fn cpuid_frequency(denominator: u32, numerator: u32, crystal: u32) -> Result<u64, Error> {
     if denominator == 0 || numerator == 0 || crystal == 0 {
         return Err(Error::Unsupported);

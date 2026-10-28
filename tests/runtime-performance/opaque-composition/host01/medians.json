@@ -1,0 +1,20 @@
+{
+  "baseline-bench.log": {
+    "solids": 697684,
+    "mixed_alpha_images": 7181768,
+    "mixed_scene": 4040585,
+    "opaque_images": 2308868
+  },
+  "candidate-bench.log": {
+    "solids": 700023,
+    "mixed_alpha_images": 7295989,
+    "mixed_scene": 4113771,
+    "opaque_images": 445133
+  },
+  "candidate02-bench.log": {
+    "solids": 699511,
+    "mixed_alpha_images": 7287652,
+    "mixed_scene": 4108137,
+    "opaque_images": 448741
+  }
+}

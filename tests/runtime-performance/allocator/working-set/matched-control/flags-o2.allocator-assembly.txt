@@ -1,0 +1,182 @@
+0000000000017880 <(anonymous namespace)::direct_allocate(void*, unsigned long)>:
+   17880:	14000006 	b	17898 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)>
+
+0000000000017898 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)>:
+   17898:	d10083ff 	sub	sp, sp, #0x20
+   1789c:	aa0103e2 	mov	x2, x1
+   178a0:	f140203f 	cmp	x1, #0x8, lsl #12
+   178a4:	a9017bfd 	stp	x29, x30, [sp, #16]
+   178a8:	910043fd 	add	x29, sp, #0x10
+   178ac:	54000148 	b.hi	178d4 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0x3c>  // b.pmore
+   178b0:	f101005f 	cmp	x2, #0x40
+   178b4:	54000229 	b.ls	178f8 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0x60>  // b.plast
+   178b8:	dac01048 	clz	x8, x2
+   178bc:	d100044a 	sub	x10, x2, #0x1
+   178c0:	d2401509 	eor	x9, x8, #0x3f
+   178c4:	9ac92549 	lsr	x9, x10, x9
+   178c8:	cb080128 	sub	x8, x9, x8
+   178cc:	9100f108 	add	x8, x8, #0x3c
+   178d0:	14000015 	b	17924 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0x8c>
+   178d4:	910003e8 	mov	x8, sp
+   178d8:	aa0203e1 	mov	x1, x2
+   178dc:	52800022 	mov	w2, #0x1                   	// #1
+   178e0:	940000de 	bl	17c58 <frg::sharded_slab::pool<HostPolicy>::large_allocate(unsigned long, unsigned long)>
+   178e4:	b9400be8 	ldr	w8, [sp, #8]
+   178e8:	350002c8 	cbnz	w8, 17940 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0xa8>
+   178ec:	d0000801 	adrp	x1, 119000 <cplus_demangle_builtin_types+0x158>
+   178f0:	912a2021 	add	x1, x1, #0xa88
+   178f4:	14000017 	b	17950 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0xb8>
+   178f8:	f100245f 	cmp	x2, #0x9
+   178fc:	540000e3 	b.cc	17918 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0x80>  // b.lo, b.ul, b.last
+   17900:	f100445f 	cmp	x2, #0x11
+   17904:	540000e3 	b.cc	17920 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0x88>  // b.lo, b.ul, b.last
+   17908:	f100805f 	cmp	x2, #0x20
+   1790c:	52800048 	mov	w8, #0x2                   	// #2
+   17910:	9a889508 	cinc	x8, x8, hi	// hi = pmore
+   17914:	14000004 	b	17924 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0x8c>
+   17918:	aa1f03e8 	mov	x8, xzr
+   1791c:	14000002 	b	17924 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0x8c>
+   17920:	52800028 	mov	w8, #0x1                   	// #1
+   17924:	52800509 	mov	w9, #0x28                  	// #40
+   17928:	9b090109 	madd	x9, x8, x9, x0
+   1792c:	910003e8 	mov	x8, sp
+   17930:	91002121 	add	x1, x9, #0x8
+   17934:	9400000d 	bl	17968 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)>
+   17938:	b9400be8 	ldr	w8, [sp, #8]
+   1793c:	34000068 	cbz	w8, 17948 <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0xb0>
+   17940:	aa1f03e0 	mov	x0, xzr
+   17944:	14000006 	b	1795c <frg::sharded_slab::pool<HostPolicy>::allocate(unsigned long)+0xc4>
+   17948:	d0000801 	adrp	x1, 119000 <cplus_demangle_builtin_types+0x158>
+   1794c:	9129c021 	add	x1, x1, #0xa70
+   17950:	910003e0 	mov	x0, sp
+   17954:	94000081 	bl	17b58 <frg::expected<frg::sharded_slab::error, void*>::value(std::source_location)>
+   17958:	f9400000 	ldr	x0, [x0]
+   1795c:	a9417bfd 	ldp	x29, x30, [sp, #16]
+   17960:	910083ff 	add	sp, sp, #0x20
+   17964:	d65f03c0 	ret
+
+0000000000017968 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)>:
+   17968:	d100c3ff 	sub	sp, sp, #0x30
+   1796c:	f9400c29 	ldr	x9, [x1, #24]
+   17970:	a9017bfd 	stp	x29, x30, [sp, #16]
+   17974:	910043fd 	add	x29, sp, #0x10
+   17978:	a9024ff4 	stp	x20, x19, [sp, #32]
+   1797c:	b5000129 	cbnz	x9, 179a0 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x38>
+   17980:	f9401029 	ldr	x9, [x1, #32]
+   17984:	b4000169 	cbz	x9, 179b0 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x48>
+   17988:	9100802a 	add	x10, x1, #0x20
+   1798c:	c85ffd49 	ldaxr	x9, [x10]
+   17990:	c80b7d5f 	stxr	w11, xzr, [x10]
+   17994:	35ffffcb 	cbnz	w11, 1798c <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x24>
+   17998:	f9000c29 	str	x9, [x1, #24]
+   1799c:	b4000d09 	cbz	x9, 17b3c <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x1d4>
+   179a0:	f940082a 	ldr	x10, [x1, #16]
+   179a4:	f940152b 	ldr	x11, [x9, #40]
+   179a8:	f900152a 	str	x10, [x9, #40]
+   179ac:	a9012c29 	stp	x9, x11, [x1, #16]
+   179b0:	f9400429 	ldr	x9, [x1, #8]
+   179b4:	b40006c9 	cbz	x9, 17a8c <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x124>
+   179b8:	b940192a 	ldr	w10, [x9, #24]
+   179bc:	34000a2a 	cbz	w10, 17b00 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x198>
+   179c0:	b9401d2b 	ldr	w11, [x9, #28]
+   179c4:	34000acb 	cbz	w11, 17b1c <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x1b4>
+   179c8:	8b09014a 	add	x10, x10, x9
+   179cc:	5100056b 	sub	w11, w11, #0x1
+   179d0:	b940014c 	ldr	w12, [x10]
+   179d4:	29032d2c 	stp	w12, w11, [x9, #24]
+   179d8:	350004ec 	cbnz	w12, 17a74 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x10c>
+   179dc:	f900043f 	str	xzr, [x1, #8]
+   179e0:	9100812b 	add	x11, x9, #0x20
+   179e4:	52a0008c 	mov	w12, #0x40000               	// #262144
+   179e8:	f940112e 	ldr	x14, [x9, #32]
+   179ec:	5280010d 	mov	w13, #0x8                   	// #8
+   179f0:	14000005 	b	17a04 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x9c>
+   179f4:	2a1f03f0 	mov	w16, wzr
+   179f8:	d5033f5f 	clrex
+   179fc:	aa0f03ee 	mov	x14, x15
+   17a00:	370003b0 	tbnz	w16, #0, 17a74 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x10c>
+   17a04:	f940002f 	ldr	x15, [x1]
+   17a08:	cb0f03f0 	neg	x16, x15
+   17a0c:	8a1001f0 	and	x16, x15, x16
+   17a10:	9100fe11 	add	x17, x16, #0x3f
+   17a14:	cb1003f0 	neg	x16, x16
+   17a18:	8a100230 	and	x16, x17, x16
+   17a1c:	cb100190 	sub	x16, x12, x16
+   17a20:	9acf0a0f 	udiv	x15, x16, x15
+   17a24:	d360f9d0 	ubfx	x16, x14, #32, #31
+   17a28:	910005ef 	add	x15, x15, #0x1
+   17a2c:	d341fdef 	lsr	x15, x15, #1
+   17a30:	f10021ff 	cmp	x15, #0x8
+   17a34:	9a8d31ef 	csel	x15, x15, x13, cc	// cc = lo, ul, last
+   17a38:	eb1001ff 	cmp	x15, x16
+   17a3c:	54000169 	b.ls	17a68 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x100>  // b.plast
+   17a40:	c85f7d6f 	ldxr	x15, [x11]
+   17a44:	eb0e01ff 	cmp	x15, x14
+   17a48:	54fffd61 	b.ne	179f4 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x8c>  // b.any
+   17a4c:	b24101ce 	orr	x14, x14, #0x8000000000000000
+   17a50:	c810fd6e 	stlxr	w16, x14, [x11]
+   17a54:	7100021f 	cmp	w16, #0x0
+   17a58:	5a9f13f0 	csetm	w16, eq	// eq = none
+   17a5c:	aa0f03ee 	mov	x14, x15
+   17a60:	3607fd30 	tbz	w16, #0, 17a04 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x9c>
+   17a64:	14000004 	b	17a74 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x10c>
+   17a68:	f940082b 	ldr	x11, [x1, #16]
+   17a6c:	f9000829 	str	x9, [x1, #16]
+   17a70:	f900152b 	str	x11, [x9, #40]
+   17a74:	b900091f 	str	wzr, [x8, #8]
+   17a78:	f900010a 	str	x10, [x8]
+   17a7c:	a9424ff4 	ldp	x20, x19, [sp, #32]
+   17a80:	a9417bfd 	ldp	x29, x30, [sp, #16]
+   17a84:	9100c3ff 	add	sp, sp, #0x30
+   17a88:	d65f03c0 	ret
+   17a8c:	aa0803f3 	mov	x19, x8
+   17a90:	aa0103f4 	mov	x20, x1
+   17a94:	940000ad 	bl	17d48 <frg::sharded_slab::pool<HostPolicy>::slab_chunk_refresh(frg::sharded_slab::pool<HostPolicy>::bucket*)>
+   17a98:	b81fc3a0 	stur	w0, [x29, #-4]
+   17a9c:	340001c0 	cbz	w0, 17ad4 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x16c>
+   17aa0:	d0000801 	adrp	x1, 119000 <cplus_demangle_builtin_types+0x158>
+   17aa4:	912a8021 	add	x1, x1, #0xaa0
+   17aa8:	d10013a0 	sub	x0, x29, #0x4
+   17aac:	940000f0 	bl	17e6c <frg::expected<frg::sharded_slab::error, void>::error(std::source_location) const>
+   17ab0:	b9000a60 	str	w0, [x19, #8]
+   17ab4:	35fffe40 	cbnz	w0, 17a7c <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x114>
+   17ab8:	90000848 	adrp	x8, 11f000 <_DYNAMIC+0xb0>
+   17abc:	f943e108 	ldr	x8, [x8, #1984]
+   17ac0:	b4000348 	cbz	x8, 17b28 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x1c0>
+   17ac4:	b00005c0 	adrp	x0, d0000 <_IO_stdin_used+0xe0>
+   17ac8:	910fb800 	add	x0, x0, #0x3ee
+   17acc:	97ffefb1 	bl	13990 <frg_panic@plt>
+   17ad0:	d4200020 	brk	#0x1
+   17ad4:	f9400689 	ldr	x9, [x20, #8]
+   17ad8:	aa1403e1 	mov	x1, x20
+   17adc:	aa1303e8 	mov	x8, x19
+   17ae0:	b5fff6c9 	cbnz	x9, 179b8 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x50>
+   17ae4:	90000848 	adrp	x8, 11f000 <_DYNAMIC+0xb0>
+   17ae8:	f943e108 	ldr	x8, [x8, #1984]
+   17aec:	b40001e8 	cbz	x8, 17b28 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x1c0>
+   17af0:	b00005c0 	adrp	x0, d0000 <_IO_stdin_used+0xe0>
+   17af4:	9102a000 	add	x0, x0, #0xa8
+   17af8:	97ffefa6 	bl	13990 <frg_panic@plt>
+   17afc:	d4200020 	brk	#0x1
+   17b00:	90000848 	adrp	x8, 11f000 <_DYNAMIC+0xb0>
+   17b04:	f943e108 	ldr	x8, [x8, #1984]
+   17b08:	b4000108 	cbz	x8, 17b28 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x1c0>
+   17b0c:	b00005c0 	adrp	x0, d0000 <_IO_stdin_used+0xe0>
+   17b10:	9103b800 	add	x0, x0, #0xee
+   17b14:	97ffef9f 	bl	13990 <frg_panic@plt>
+   17b18:	d4200020 	brk	#0x1
+   17b1c:	90000848 	adrp	x8, 11f000 <_DYNAMIC+0xb0>
+   17b20:	f943e108 	ldr	x8, [x8, #1984]
+   17b24:	b5000048 	cbnz	x8, 17b2c <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x1c4>
+   17b28:	d4200020 	brk	#0x1
+   17b2c:	b00005c0 	adrp	x0, d0000 <_IO_stdin_used+0xe0>
+   17b30:	9104d800 	add	x0, x0, #0x136
+   17b34:	97ffef97 	bl	13990 <frg_panic@plt>
+   17b38:	d4200020 	brk	#0x1
+   17b3c:	90000848 	adrp	x8, 11f000 <_DYNAMIC+0xb0>
+   17b40:	f943e108 	ldr	x8, [x8, #1984]
+   17b44:	b4ffff28 	cbz	x8, 17b28 <frg::sharded_slab::pool<HostPolicy>::slab_allocate(frg::sharded_slab::pool<HostPolicy>::bucket*, unsigned long)+0x1c0>
+   17b48:	b00005c0 	adrp	x0, d0000 <_IO_stdin_used+0xe0>
+   17b4c:	9105fc00 	add	x0, x0, #0x17f
+   17b50:	97ffef90 	bl	13990 <frg_panic@plt>
+   17b54:	d4200020 	brk	#0x1

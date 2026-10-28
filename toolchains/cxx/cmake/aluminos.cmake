@@ -23,11 +23,28 @@ execute_process(COMMAND "${CMAKE_C_COMPILER}" -print-resource-dir
     OUTPUT_VARIABLE _resource OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 # Explicit header roots: even an incomplete sysroot must never borrow Linux headers.
 set(_flags "-ffreestanding -fno-stack-protector -fno-pic -fno-pie -funwind-tables -ftls-model=local-exec -D__aluminos__=1 -D_GNU_SOURCE=1 -nostdinc -isystem ${CMAKE_SYSROOT}/usr/include -isystem ${_resource}/include")
+# Bounded guest feature policy. An LSE closure requires runtime admission.
+set(_arm_isa "$ENV{ALUMINOS_ARM_ISA}")
+if(_arm_isa STREQUAL "")
+    set(_arm_isa "armv8-a")
+endif()
+if(NOT _arm_isa STREQUAL "armv8-a" AND NOT _arm_isa STREQUAL "armv8-a+lse")
+    message(FATAL_ERROR "ALUMINOS_ARM_ISA must be armv8-a or armv8-a+lse")
+endif()
 if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     string(APPEND _flags " -mno-red-zone -mcmodel=kernel -march=x86-64")
 else()
     # AAPCS64 LP64, baseline FP/ASIMD; TLS belongs to EL1, never TPIDR_EL0.
-    string(APPEND _flags " -march=armv8-a -mstrict-align -mabi=aapcs -mtp=el1 -mno-outline-atomics -mcmodel=small")
+    string(APPEND _flags " -march=${_arm_isa} -mstrict-align -mabi=aapcs -mtp=el1 -mno-outline-atomics -mcmodel=small")
+endif()
+set(_asm_flags "${_flags}")
+if(NOT "$ENV{ALUMINOS_NORMAL_RAM}" MATCHES "^(|0|1)$")
+    message(FATAL_ERROR "ALUMINOS_NORMAL_RAM must be 0 or 1")
+endif()
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64" AND "$ENV{ALUMINOS_NORMAL_RAM}" STREQUAL "1")
+    # Opt-in closure contract: all C/C++ pointers address ordinary Normal RAM.
+    # Device/firmware code uses its separate toolchain. Use a fresh build/sysroot.
+    string(REPLACE " -mstrict-align" " -mno-strict-align" _flags "${_flags}")
 endif()
 set(CMAKE_C_FLAGS_INIT "${_flags}")
 # libc++ wrappers must precede the C headers they reach via include_next.
@@ -38,7 +55,7 @@ if("$ENV{ALUMINOS_BUILD_RUNTIME}" STREQUAL "1")
 else()
     set(CMAKE_CXX_FLAGS_INIT "-nostdinc++ -isystem ${CMAKE_SYSROOT}/usr/include/c++/v1 ${_flags} -fno-exceptions")
 endif()
-set(CMAKE_ASM_FLAGS_INIT "${_flags}")
+set(CMAKE_ASM_FLAGS_INIT "${_asm_flags}")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld -nostdlib -static -no-pie -Wl,--no-undefined")
 set(CMAKE_FIND_ROOT_PATH "${CMAKE_SYSROOT}")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)

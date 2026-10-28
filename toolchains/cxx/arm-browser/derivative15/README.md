@@ -1,37 +1,71 @@
-# Prepare-only closure investigation
+# Isolated full C/C++ closure reconstruction
 
-No copy, preparation, configuration or build has been run. No active lock or
-historical input was changed. This directory is not an accepted derivative.
+This is a build candidate, not an accepted derivative. Active input14 and its
+locks remain unchanged. See ADR0103 and recipe/build-plan.md.
 
-`inventory.json` retains the complete ordered accepted 76-archive manifest,
-allocator-bridge identity, authenticated download lock entries, accepted overlay
-lineage and outstanding configuration/provenance blockers. It intentionally does
-not equate a browser compilation database with the complete foreign closure.
+`recipe/prepare-sources.py /ABSENT/ISOLATED/OUTPUT` authenticates the pinned
+recipe and download bytes, extracts fresh sources, applies the exact patch
+chain and accepted ARM overlays, and records the resulting source manifest.
+It reuses authenticated download archives only; configured historical sources
+and generated headers are never used as build inputs. Spark2 only.
 
-`recipe/prepare-sources.py /ABSENT/ISOLATED/OUTPUT` is an executable **source-only**
-candidate for Spark2. It verifies `recipe-inputs.json`, snapshots recipe material,
-downloads SHA256-authenticated clean archives, runs existing preparation-only
-patch recipes and stages accepted overlays. It never reads dirty dependency
-source trees, compiles, configures, links, modifies old inputs or updates locks.
-Output is explicitly marked `full_closure_ready: false`; errors preserve the
-partial new directory for inspection and a rerun refuses that directory.
+`recipe/build-closure.sh /PREPARED/ROOT` builds the strict baseline by default
+with four jobs. `ALUMINOS_NORMAL_RAM=1` selects the candidate C/C++ policy in a
+separate prepared root. Recipes and policy are fixed per root. Stage attempts,
+outputs and statuses are retained; explicit `--resume` can skip successful
+stages only under the same recipe/policy. No activation is performed.
 
-This is not yet the requested complete reproducible source/config preparation.
-Do not use its output to build until the blockers are resolved. In particular,
-generated target headers and all76 archive build/config recipes are not yet
-authenticated; no full-closure command plan has been produced. Source-only
-preparation does not establish that all accepted header precedence is retained.
+The driver installs accepted libc/sysdeps/allocator headers before compilation,
+recreates generated headers through configuration, builds the full dependency
+stack, and collects the ordered76 archives plus allocator bridge. Source-only
+preparation still records its original `full_closure_ready: false`. Subsequent
+builds link and run genuine browser guests, but complete member/command coverage
+remains an explicit audit obligation.
 
-Read-only remote inspection found Spark2's native-source contains avif, brotli,
-dav1d, expat, fastfloat, ffmpeg, fontconfig, freetype, gn, gperf, harfbuzz, highway,
-icu, jpeg, jxl, ladybird, libtommath, libxml2, llvm, mlibc, openssl, png, sdl,
-simdjson, simdutf, skia, sqlite, webp, woff2, zlib. LLVM contains separately pinned
-cmake/runtimes/libcxx/libcxxabi/compiler-rt trees. mlibc additionally needs frigg
-and freestanding C/C++ headers; JPEG XL needs skcms. Downloads are present but
-were not rehashed during this inspection. Spark1 retained build configurations
-and accepted refresh14 inputs; its source inventory is insufficient for a clean
-full dependency rebuild.
+Preparation attempts on Spark2 are retained separately:
+- `AluminOS-closure15-strict`: failed because GNU patch reverse dry-runs could
+  auto-switch to forward and falsely report prerequisite patches installed.
+- `AluminOS-closure15-strict02`: passed that correction, then rejected the later
+  shared adapter against historical quit-layer pins.
+- `AluminOS-closure15-strict03`: accepted ARM adapter14 selected explicitly;
+  clean source preparation completed.
+- `AluminOS-closure15-strict04`: prepared with libc fine-section policy; build
+  launch failed before compilation because the source-only recipe omitted build
+  script pins.
+- `AluminOS-closure15-strict05`: compilation reached libc, then failed on the
+  missing accepted retention-log.h installation.
+- `AluminOS-closure15-strict06`: installs that header for libc and GC; full
+  build completed. Initial collection exposed the missing LibDNS target;
+  explicit pinned LibDNS build and fresh collection succeeded. Both attempts
+  are retained. Future recipes request LibDNS directly.
+- `AluminOS-closure15-normal01`: identical prepared recipe, separate work tree
+  and sysroot, ordinary-RAM policy. Full build completed with the same separate
+  LibDNS correction. Builds used four jobs each, eight aggregate.
 
-There is no refresh05. `diagnostic.py` creates `diagnostic-05`, and `wake.py`
-derives refresh06's manifest directly from refresh04. The stack-check diagnostic
-must therefore not be imported into accepted input14 lineage.
+Both policies produce76 archives/7026 ELF members.4698 C/C++ compile records
+per build pass the policy audit; GN/Make per-TU and complete member-source mapping
+remain uncovered. Raw large manifests are retained locally as lossless `.gz`
+files, with hashes of the original and compressed bytes.
+
+Real Google HTTPS, keyboard search and physical scrolling pass manual review in
+strict run.zAXl9nqM and normal run.LsqkWJCE. Strict Speedometer run.7GETYYtp
+completed all480 steps with displayed24.13 runs/minute and the same30 known
+Inferno errors. Normal run.vdlhtbTD also completes all480 steps at24.37, with
+the same errors. This single pair is~1% higher, not a robust gain or Linux parity.
+Automated unverified outcomes remain separate from manual guest evidence.
+
+Read-only comparison of clean03 Ladybird/mlibc against historical Spark2 source
+found only accepted overlays, intentional surface CMake definitions and ignored
+Python bytecode. This is evidence against losing unrecorded source changes in
+those trees, not a proof of complete binary equivalence. There is no refresh05:
+diagnostic-05 is a separate branch and is not part of the accepted lineage.
+
+Guest trial selection is explicit and separate from activation. After artifact
+audit, `recipe/package-trial.py` produces an immutable candidate bundle. Transfer
+it to Spark3's `/home/crab/Projects/AluminOS-cxx-trials/<id>/`, retaining its
+printed descriptor SHA256. The focused wrapper accepts
+`--browser-candidate <id>@<sha256>` for ARM browser cases. The frozen trial
+records `selection: candidate` and `accepted: false`; bad pins fail without
+falling back to accepted inputs. Default runs continue using unchanged input14.
+The candidate evidence retains incomplete audit coverage explicitly; a successful
+freeze is not a declaration of browser or complete build-provenance acceptance.

@@ -37,7 +37,7 @@ for line in (here/'browser-artifacts.lock').read_text().splitlines():
 port = here.parents[1]/'personality/libc'
 def apply(tree, patch):
     cmd = ['patch','--batch','--fuzz=0','-p1','-i',str(patch)]
-    if subprocess.run(cmd+['--dry-run','--reverse'],cwd=tree,capture_output=True).returncode == 0:
+    if subprocess.run(cmd+['--dry-run','--reverse','--force'],cwd=tree,capture_output=True).returncode == 0:
         return
     if subprocess.run(cmd+['--dry-run','--forward'],cwd=tree,capture_output=True).returncode != 0:
         raise SystemExit('Unexpected patch state: '+str(patch))
@@ -47,8 +47,10 @@ apply(work/'native-source/icu',port/'patches/icu-aluminos.patch')
 # first so repeat preparation never reapplies the older patch over that branch.
 cpu_patch=port/'patches/ladybird-webgl-cpu.patch'
 native_patch=port/'patches/ladybird-native-bindings.patch'
-native_applied=native_patch.exists() and subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(native_patch),'--dry-run','--reverse'],cwd=work/'native-source/ladybird',capture_output=True).returncode == 0
-cpu_applied=subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(cpu_patch),'--dry-run','--reverse'],cwd=work/'native-source/ladybird',capture_output=True).returncode == 0
+# --force prevents GNU patch from silently undoing -R when the forward patch
+# applies to a pristine tree. Such auto-detection is not evidence of application.
+native_applied=native_patch.exists() and subprocess.run(['patch','--batch','--force','--fuzz=0','-p1','-i',str(native_patch),'--dry-run','--reverse'],cwd=work/'native-source/ladybird',capture_output=True).returncode == 0
+cpu_applied=subprocess.run(['patch','--batch','--force','--fuzz=0','-p1','-i',str(cpu_patch),'--dry-run','--reverse'],cwd=work/'native-source/ladybird',capture_output=True).returncode == 0
 if not cpu_applied and not native_applied:
     apply(work/'native-source/ladybird',port/'patches/ladybird-engine.patch')
 # Combined exact diff of Ladybird's has-set-double/stdc-iec-559/install-pc patches.
@@ -65,8 +67,15 @@ apply(work/'native-source/sdl',port/'patches/sdl-aluminos.patch')
 if not native_applied:
     apply(work/'native-source/ladybird',port/'patches/ladybird-webgl-cpu.patch')
     apply(work/'native-source/ladybird',native_patch)
-shutil.copytree(port/'browser',work/'native-source/ladybird/Libraries/AluminOSBrowser',dirs_exist_ok=True)
-# Exact ordinary-quit/native nested-spin layer. copytree above normally supplies
-# the current files; the layer verifies those pins or upgrades the pinned base.
-subprocess.run(['python3',str(here/'browser-quit/apply.py'),str(work/'native-source/ladybird')],check=True)
+adapter = os.environ.get('ALUMINOS_BROWSER_SOURCE', 'current')
+if adapter == 'arm-derivative14':
+    # Explicit accepted ARM source lineage; do not mix later shared-adapter
+    # edits or historical quit-layer pins into the native-surface derivative.
+    shutil.copytree(here/'arm-browser/derivative14/source/Libraries/AluminOSBrowser',
+                    work/'native-source/ladybird/Libraries/AluminOSBrowser',dirs_exist_ok=True)
+elif adapter == 'current':
+    shutil.copytree(port/'browser',work/'native-source/ladybird/Libraries/AluminOSBrowser',dirs_exist_ok=True)
+    subprocess.run(['python3',str(here/'browser-quit/apply.py'),str(work/'native-source/ladybird')],check=True)
+else:
+    raise SystemExit('Unknown ALUMINOS_BROWSER_SOURCE')
 subprocess.run(['python3',str(here/'clone-codec.py')],check=True)

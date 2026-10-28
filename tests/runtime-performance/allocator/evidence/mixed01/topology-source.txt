@@ -1,0 +1,26 @@
+CPU5 sysfs topology core_id=5
+thread_siblings=5
+capacity=997
+CPU CORE SOCKET NODE ONLINE
+  0    0      0    0    yes
+  1    1      0    0    yes
+  2    2      0    0    yes
+  3    3      0    0    yes
+  4    4      0    0    yes
+  5    0      0    0    yes
+  6    1      0    0    yes
+  7    2      0    0    yes
+  8    3      0    0    yes
+  9    4      0    0    yes
+ 10    5      0    0    yes
+ 11    6      0    0    yes
+ 12    7      0    0    yes
+ 13    8      0    0    yes
+ 14    9      0    0    yes
+ 15    5      0    0    yes
+ 16    6      0    0    yes
+ 17    7      0    0    yes
+ 18    8      0    0    yes
+ 19    9      0    0    yes
+e4d972e7ba6bd8a2b2f64b63cb74299746a2c44a6f492c37ad47045032009e8f  /tmp/aluminos-allocator-matrix/include/frg/sharded_slab.hpp
+4

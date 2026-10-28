@@ -48,6 +48,53 @@ pub unsafe fn run(frames: &'static Frames, active: &mut Active, runtime: &mut Ru
         if view.address()!=aligned{return Err("aligned smoke exact reuse");}
         drop(runtime.unmap_owned(active,view).map_err(|_|"aligned smoke final unmap")?);
     }
+    if arch_block_pages()>1 {
+        // The earlier small view retained an empty first L3 table. Verify its
+        //512-page fallback, two fresh block interiors and an exact trailing page on
+        // the real retained root, before any C++ browser code is activated.
+        let block_pages=arch_block_pages();
+        let count=3*block_pages+1;
+        let before=active.report();
+        let pages=frames.allocate_view(count).map_err(|_|"block smoke allocation")?;
+        if pages.range().start().get()%(block_pages*4096)!=0{return Err("block smoke physical alignment");}
+        let mut view=runtime.map_owned(active,pages,Layout::Plain).map_err(|_|"block smoke map")?;
+        let address=view.address();
+        if view.bytes()!=count*4096 || address%(block_pages*4096)!=0
+            || active.report().block_read_write!=before.block_read_write+2 {
+            return Err("block smoke exact geometry/report");
+        }
+        // SAFETY: sole live exact RW/RO view; access remains within each page.
+        // No backing alias is borrowed until completed unmap returns its owner.
+        unsafe {
+            for page in 0..count {
+                let p=(address+page*4096) as *mut u8;
+                p.write_volatile((page%251) as u8);
+                p.add(4095).write_volatile((page%251) as u8);
+            }
+            runtime.protect_owned(active,&mut view,Access::ReadOnly).map_err(|_|"block smoke RO")?;
+            if active.report().block_read_only!=before.block_read_only+2
+                || active.report().block_read_write!=before.block_read_write {
+                return Err("block smoke RO report");
+            }
+            for page in 0..count {
+                let p=(address+page*4096) as *const u8;
+                if p.read_volatile()!=(page%251) as u8 || p.add(4095).read_volatile()!=(page%251) as u8 {
+                    return Err("block smoke RO contents");
+                }
+            }
+            runtime.protect_owned(active,&mut view,Access::ReadWrite).map_err(|_|"block smoke RW")?;
+            ((address+count*4096-1) as *mut u8).write_volatile(0xe7);
+        }
+        let pages=runtime.unmap_owned(active,view).map_err(|_|"block smoke unmap")?;
+        if pages.as_bytes()[count as usize*4096-1]!=0xe7
+            || active.report().block_leaves!=before.block_leaves
+            || active.report().leaf_pages!=before.leaf_pages {
+            return Err("block smoke retirement");
+        }
+        drop(pages);
+    }
     if active.roots() != roots { return Err("owned smoke roots"); }
     Ok(())
 }
+
+fn arch_block_pages()->u64 { crate::arch::memory::owned::PREFERRED_ALIGNMENT_PAGES }

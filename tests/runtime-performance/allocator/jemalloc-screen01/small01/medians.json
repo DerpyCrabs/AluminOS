@@ -1,0 +1,386 @@
+[
+  {
+    "allocator": "rpmalloc",
+    "mib": 1,
+    "workload": "random_replace",
+    "touch": "outside",
+    "ns_per_pair": 10.138214111328125,
+    "samples": [
+      10.160903930664062,
+      10.138214111328125,
+      10.131118774414062
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 1,
+    "workload": "random_replace",
+    "touch": "outside",
+    "ns_per_pair": 4.5608062744140625,
+    "samples": [
+      4.5554351806640625,
+      4.5608062744140625,
+      4.605224609375
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 1,
+    "workload": "random_replace",
+    "touch": "inside",
+    "ns_per_pair": 11.409942626953125,
+    "samples": [
+      11.559600830078125,
+      11.409942626953125,
+      11.331314086914062
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 1,
+    "workload": "random_replace",
+    "touch": "inside",
+    "ns_per_pair": 15.475875854492188,
+    "samples": [
+      15.413604736328125,
+      15.475875854492188,
+      15.949737548828125
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 1,
+    "workload": "burst64",
+    "touch": "outside",
+    "ns_per_pair": 5.6980133056640625,
+    "samples": [
+      6.5305328369140625,
+      5.6333160400390625,
+      5.6980133056640625
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 1,
+    "workload": "burst64",
+    "touch": "outside",
+    "ns_per_pair": 4.2048492431640625,
+    "samples": [
+      4.302001953125,
+      4.1963043212890625,
+      4.2048492431640625
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 1,
+    "workload": "burst64",
+    "touch": "inside",
+    "ns_per_pair": 6.5053863525390625,
+    "samples": [
+      7.3510894775390625,
+      6.5053863525390625,
+      6.4524078369140625
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 1,
+    "workload": "burst64",
+    "touch": "inside",
+    "ns_per_pair": 7.3989410400390625,
+    "samples": [
+      10.808120727539062,
+      7.3989410400390625,
+      6.8020172119140625
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 16,
+    "workload": "random_replace",
+    "touch": "outside",
+    "ns_per_pair": 23.619425675675675,
+    "samples": [
+      23.619425675675675,
+      23.470326576576575,
+      24.161092342342343
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 16,
+    "workload": "random_replace",
+    "touch": "outside",
+    "ns_per_pair": 8.158122184684684,
+    "samples": [
+      9.358136261261262,
+      8.158122184684684,
+      7.354082207207207
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 16,
+    "workload": "random_replace",
+    "touch": "inside",
+    "ns_per_pair": 21.372353603603603,
+    "samples": [
+      22.376182432432433,
+      21.372353603603603,
+      20.333375563063065
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 16,
+    "workload": "random_replace",
+    "touch": "inside",
+    "ns_per_pair": 34.29760698198198,
+    "samples": [
+      36.21067004504504,
+      34.29760698198198,
+      34.00030968468469
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 16,
+    "workload": "burst64",
+    "touch": "outside",
+    "ns_per_pair": 18.442835022522523,
+    "samples": [
+      20.679997184684684,
+      18.442835022522523,
+      17.650717905405404
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 16,
+    "workload": "burst64",
+    "touch": "outside",
+    "ns_per_pair": 7.974352477477478,
+    "samples": [
+      8.733122184684685,
+      7.915779842342342,
+      7.974352477477478
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 16,
+    "workload": "burst64",
+    "touch": "inside",
+    "ns_per_pair": 18.889006193693692,
+    "samples": [
+      19.697804054054053,
+      18.263780968468467,
+      18.889006193693692
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 16,
+    "workload": "burst64",
+    "touch": "inside",
+    "ns_per_pair": 25.649155405405406,
+    "samples": [
+      28.49601632882883,
+      25.649155405405406,
+      25.078885135135135
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 128,
+    "workload": "random_replace",
+    "touch": "outside",
+    "ns_per_pair": 52.1066377608573,
+    "samples": [
+      56.08840242526791,
+      52.1066377608573,
+      51.40756662436548
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 128,
+    "workload": "random_replace",
+    "touch": "outside",
+    "ns_per_pair": 23.883869148336153,
+    "samples": [
+      27.234665820642977,
+      23.878172588832488,
+      23.883869148336153
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 128,
+    "workload": "random_replace",
+    "touch": "inside",
+    "ns_per_pair": 52.701138606880995,
+    "samples": [
+      53.04786907783418,
+      52.701138606880995,
+      50.61331782289904
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 128,
+    "workload": "random_replace",
+    "touch": "inside",
+    "ns_per_pair": 89.36208227580373,
+    "samples": [
+      95.21564967569093,
+      89.36208227580373,
+      87.4632067822899
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 128,
+    "workload": "burst64",
+    "touch": "outside",
+    "ns_per_pair": 44.86051184433164,
+    "samples": [
+      45.79365129723632,
+      44.86051184433164,
+      44.524894247038915
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 128,
+    "workload": "burst64",
+    "touch": "outside",
+    "ns_per_pair": 18.803117949802594,
+    "samples": [
+      18.803117949802594,
+      18.974324943598422,
+      18.012930062041736
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 128,
+    "workload": "burst64",
+    "touch": "inside",
+    "ns_per_pair": 39.50804603778906,
+    "samples": [
+      39.7324679216018,
+      39.09828680203046,
+      39.50804603778906
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 128,
+    "workload": "burst64",
+    "touch": "inside",
+    "ns_per_pair": 63.39264840665539,
+    "samples": [
+      63.39264840665539,
+      62.5349478285392,
+      64.04865693739424
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 512,
+    "workload": "random_replace",
+    "touch": "outside",
+    "ns_per_pair": 83.10592817282489,
+    "samples": [
+      83.10592817282489,
+      84.12554738803867,
+      82.34821101434571
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 512,
+    "workload": "random_replace",
+    "touch": "outside",
+    "ns_per_pair": 36.332129343874186,
+    "samples": [
+      36.577634420534935,
+      36.332129343874186,
+      36.26940563259209
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 512,
+    "workload": "random_replace",
+    "touch": "inside",
+    "ns_per_pair": 63.375737190327214,
+    "samples": [
+      63.375737190327214,
+      68.09374515585806,
+      63.03889405597362
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 512,
+    "workload": "random_replace",
+    "touch": "inside",
+    "ns_per_pair": 125.48511659409262,
+    "samples": [
+      125.55443582480764,
+      125.48511659409262,
+      123.87809760857924
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 512,
+    "workload": "burst64",
+    "touch": "outside",
+    "ns_per_pair": 64.96115878921113,
+    "samples": [
+      65.97788164792424,
+      64.66843125546067,
+      64.96115878921113
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 512,
+    "workload": "burst64",
+    "touch": "outside",
+    "ns_per_pair": 24.100990230686847,
+    "samples": [
+      24.41327092317015,
+      24.02158197345058,
+      24.100990230686847
+    ]
+  },
+  {
+    "allocator": "jemalloc",
+    "mib": 512,
+    "workload": "burst64",
+    "touch": "inside",
+    "ns_per_pair": 46.447988448042615,
+    "samples": [
+      46.514474736478675,
+      46.41159573081367,
+      46.447988448042615
+    ]
+  },
+  {
+    "allocator": "rpmalloc",
+    "mib": 512,
+    "workload": "burst64",
+    "touch": "inside",
+    "ns_per_pair": 82.8996949952087,
+    "samples": [
+      83.44611552661988,
+      82.8996949952087,
+      82.21186735506328
+    ]
+  }
+]

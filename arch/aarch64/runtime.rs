@@ -204,6 +204,9 @@ mod hardware {
         pub fn now_ns(&self) -> Result<u64, Error> {
             self.prepared.clock.now_ns().map_err(Error::Clock)
         }
+        pub fn counter_reader(&self) -> Option<super::super::time::CounterReader> {
+            Some(self.prepared.clock.counter_reader())
+        }
         pub fn now_ticks(&self) -> u64 {
             self.prepared.clock.now_ticks()
         }

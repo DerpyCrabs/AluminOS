@@ -8,7 +8,281 @@ Targets remain aarch64 QEMU virt/KVM and preserved x86-64 QEMU q35/TCG.
 Development uses spark-2/spark-3; spark-1 is additionally authorized for QEMU
 setup and tests (2026-10-26). No real hardware in this phase.
 
+Accepted OS/interface-only milestone (2026-10-28): genuine native ARM/KVM
+Ladybird completes official Speedometer2.0 at **31.47 runs/minute**, exceeding
+the retained Linux30.49 reference by3.21%. Run.hILEMg3B: 1vCPU/8GiB, CPU5,
+10 iterations/16 suites/480 steps,960 finite nonnegative timings, actual final
+render inspected. Both platforms retain30 known Inferno exceptions; historical
+Linux affinity and platform libraries differ, so this is a completed reference
+comparison, not a clean compatibility pass or isolated kernel speedup claim.
+The accepted candidate is osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c.
+Its OS libc memory interface exposes supported builtin semantics to unchanged
+raster consumers; no Ladybird or benchmark source changes. Same-candidate real
+Google HTTPS consent/search/results/scroll accepted in run.VXj8pywh with32
+acknowledged QMP input batches and inspected guest captures. First Google
+attempt run.2XBk7Sce expired before interaction; retained separately. Google
+was manually stopped after acceptance; its raw harness remains unverified.
+Compact evidence/configuration: tests/runtime-performance/memory-interface/.
+Raw logs remain remote/ignored. Linux comparison VM affinity, HTTPS fixture and
+visible browser service restored. No repeated benchmark or default artifact
+promotion. Remaining work: normal pinned-recipe rollout of the accepted interface,
+known browser compatibility gaps and broader subsystem quality as separately
+scoped work; do not infer a need for more benchmark tuning from this milestone.
+
+Historical investigation chronology follows; earlier pending/unmet statements
+apply to their individual checkpoints, superseded by the accepted result above.
+
+Latest OS-only investigation (2026-10-28): run.uZCotbrm completes a diagnostic
+Speedometer2.0 run at29.42, all480steps, with actual final render inspected.
+37,461 hardware-cycle samples all resolve on CPU5. A separately outlined idle
+wait (counter reads verified inside its final linked body) accounts for46.62%
+of weighted cycles. Excluding only that symbol, rpmalloc is7.74%, memcpy3.80%,
+and all OS/Rust4.16%. Remaining samples still include unscored cleanup and other
+waits; this is not a scored-phase profile or a new production score. The first
+instrumentation run.uMrwHyyt still called a shared clock specialization and was
+stopped without completion; retained separately. Evidence and analyzer:
+tests/runtime-performance/pc-profile/evidence/{idle-failed01,idle02}/.
+The range-based copy experiment passes the full Spark1 guard/overlap matrix but
+has unaligned and medium-size regressions; not activated. See ranges-copy/.
+Next allocator screening compares pinned jemalloc5.3.0 bitmap slabs/contiguous
+thread caches with rpmalloc. Larger allocation-only working sets favor jemalloc,
+but payload-touch cells regress. The separate16..1024-byte small-object matrix
+passes32processes/96samples and favors jemalloc in all16 median cells, including
+payload-touch ratios1.14..1.98. This justifies a native-port investigation, not
+activation. Both matrices retain exact sources, pins and raw evidence under
+tests/runtime-performance/allocator/jemalloc-screen01/. No default promotion.
+
+Private jemalloc platform scaffold now compiles on Spark2: attempts06/07 each
+compile64 translation units, pass private-symbol/header-dependency checks and
+produce byte-identical archives. Evidence: allocator/jemalloc-native-compile01/;
+source: toolchains/cxx/libc-jemalloc/. Parent inspected the page/service adapters
+and dependency reports. This is not native execution or allocator acceptance.
+The deliberately incomplete ELF link omits runtime services/compiler-rt; its118
+unresolved symbols are not evidence of118 missing OS features. Integration must
+use the real native link recipe, without stubs. Whole-owned extents use upstream
+no-coalescing/no-retain behavior; eager zeroing and exact release remain required.
+The initial port also disables cache-oblivious allocation and uses immediate
+decay, unlike the Linux screening configuration. Screening gains therefore
+cannot be transferred to this port without fresh measurements. Next private
+acceptance: actual early initialization, allocation content/alignment, exact
+reclamation and worker/TLS cleanup. Existing whole-window profiles do not conclusively explain the remaining
+end-to-end gap. User reaffirmed performance delivery as the target. Native
+integration is now underway: private run.Aas8qN0K reaches allocation checks but
+fails oversized-realloc errno expectations; the libc facade now normalizes
+failures while preserving the old allocation. run.g4zeJBOs passes further through
+worker creation/late frees and reaches the final release check, which incorrectly
+required metadata growth to be zero. The corrected check measures the large
+allocation's actual backing reduction. Failed runs remain separate. Public
+candidate osjepublic04 rebuilds all50 facade consumers and the bridge, includes
+public API plus private lifecycle probes, and is awaiting guest execution.
+Production osjeruntime01 removes diagnostic hooks/counters; no benchmark claim
+or default promotion yet. All74 engine/dependency archives remain unchanged.
+Unpooled public run.5TCzNj69 passes API/private probes but Google fails at
+Manifest(Capacity),7977 live mappings/41424pages. ADR0112 adds whole-owned2MiB
+backing pools with exact small-extent metadata, dirty-range zeroing and last-free
+retirement. run.JWlSoYpX/osjepublic05 passes public APIs, worker/late-free checks,
+large release and9000 simultaneous4KiB extents using17backing maps, returning to
+the starting backing byte count. Google consent renders, but the diagnostic run
+reaches its120-second deadline before interaction; retained separately from
+full browser acceptance. Production osjeruntime02 passes actual Google consent/search/scroll interaction
+(run.Cn5Bi208). Its unprofiled Speedometer run.1DYxIoOw completes all480steps
+at28.78 with final render inspected; it does not beat the retained allocator or
+Linux and is not promoted. Evidence: allocator/jemalloc-{google,speedometer}01.
+The subsequent90-second diagnostic profile (run.EV9DdQ6z) resolves8809samples;
+40.10% of weighted cycles are the explicit idle symbol,3.23% private jemalloc,
+2.46% OS/Rust. This short whole-window sample is not scored-phase attribution.
+Raw profile stays on Spark3; no new bulk trace copy into source history.
+
+User direction: avoid repeated full-browser runs and sprawling evidence. Fix
+clear subsystem design weaknesses with focused verification; reserve integrated
+browser measurements for meaningful combined changes. The backing adapter now
+uses an address hash index, a non-full-pool list and recycled descriptor list,
+removing4096-slot release scans and searches through inactive descriptors.
+Exact owned release and reused-range zeroing are unchanged. Pinned native ARM
+compilation and a Spark2 host service model pass descriptor exhaustion/fallback,
+recycling,9000live extents and30000mixed content/alignment operations. This is
+not guest acceptance of the new index; combine its focused guest check with the
+next native integration, without repeating unchanged browser acceptance now.
+See allocator/backing-pool/ and ADR0112. Linux comparison VM/service restored.
+
+General owner-ledger improvement (ADR0113): anonymous backing and mmap tables
+now share a fixed-capacity AVL address index with stable owner slots and recycled
+metadata. Exact lookup/range pinning/insertion/removal are logarithmic; vacant
+slot admission/live count are constant-time. This affects every allocator and
+does not depend on experimental jemalloc. Spark2 focused tests pass20000 model
+mutations, stable pins through owner churn, exact release/alignment/zeroing,
+mapping poison checks and the exported allocation boundary. No new full browser
+run. Metadata adds32bytes/slot per ledger; integrated native construction/stack
+and real-owner validation remain next, together with the prior backing-pool
+index change. No speedup or Linux parity is yet established. Compact evidence:
+tests/runtime-performance/owner-index/; full logs stay on Spark2.
+Freestanding ARM/x86 checks and Spark3 image build run.ow3OxPI6 pass against
+unchanged osrpmallocruntime01. Linked setup uses4519328bytes within its8MiB
+stack; this is not whole-call-chain or guest proof. No new benchmark run.
+Native follow-through: run.54J6Z4tT now passes the bounded owner-ledger case on
+Spark3 ARM/KVM,8GiB/1vCPU. Real64-owner allocation/zero/reuse/pin checks and32
+VM/protection/futex mismatch/unpin checks complete with normal guest shutdown,
+no timeout and no Ladybird entry. Two focused verifier/option tests and source
+policy pass; gpt-6.1-sol independent safety review found no blockers. Generated
+jemalloc header copies moved to ignored retained evidence with exact hash/location
+records. This is native correctness acceptance for the owner index, not evidence
+of a benchmark gain. Next: combine useful OS changes on the retained fast allocator;
+experimental jemalloc remains unpromoted and the Linux30.49 target remains unmet.
+
+Native libc memory interface (ADR0114): freestanding compiler semantics leave
+ordinary fixed-size memory calls opaque. An opt-in consumer header now exposes
+supported memcpy/memmove/memset builtins, preserving ABI addresses/out-of-line
+fallback and excluding libc implementation builds. Pinned C/C++ codegen and
+Spark2 guarded host execution pass; unsuccessful wrapper approaches are retained
+separately. Actual unchanged Interpreter.cpp is byte-identical. Unchanged Skia
+SkOpts.cpp reduces memcpy call sites1463→4 and text143380→66496bytes; this is not
+a performance result. All541 raster objects rebuilt with four jobs after verifying
+12112 prepared source files; the other75 archives and bridge match the retained
+rpmalloc parent. Candidate osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c
+passed the integrated ARM/KVM run at31.47 and actual Google search/scroll.
+No default promotion. Evidence: tests/runtime-performance/memory-interface/.
+
+User scope update (2026-10-28): rebuilding unchanged Ladybird sources for new
+OS/runtime support of detected ARM CPU features is now authorized. Engine and
+benchmark source/behavior remain unchanged. Earlier unchanged-archive checks
+still describe their specific trials; future CPU-feature trials may rebuild those
+archives with recorded ISA requirements. Next: explicit LSE capability admission
+before any LSE-dependent image executes, pinned feature-aware build provenance,
+then an isolated browser measurement with the current allocator. Avoid an opaque
+host-native CPU target and do not mix allocator replacement into that comparison.
+ADR0111 now implements the bounded armv8-a/armv8-a+lse artifact contract and
+early CPU admission. Spark2 policy tests pass; effective-flag checks cover the
+recorded baseline C/C++ commands and reject conflicting ISA overrides. The LSE
+foundation run.kX1zLcEx passes on Spark3 KVM, including an actual LDADDAL probe
+before Rust entry. The same ELF on Cortex-A53 TCG is rejected at the intended
+entry halt loop (PCffffffff800019f8, Atomic field0), observed through QMP. This
+diagnostic cfg proves admission, not yet feature-artifact browser integration.
+All19,393 prepared Ladybird source files match the previous normal-RAM closure.
+Full LSE build completed on Spark2 with four jobs: parent lse01 descriptor
+ab36381fa1e4088eb2adcc929856af1065c9aac80a838dc2b38459b920d7a7dd.
+Audit reports zero failures, with its seven existing coverage limitations retained.
+The first interface derivations failed on stale baseline compile-database records;
+they are retained separately. Corrected recipes30 re-scans actual dependencies,
+verifies the same50 unchanged allocator-header consumers, and builds oslsesmoke02
+and oslseruntime02. All74 engine/dependency archives match their LSE parent.
+run.lq4m3ohW/oslsesmoke02 passes the public allocator guest checks and genuine
+Google consent rejection, search and scrolling with inspected guest output.
+The isolated non-diagnostic Speedometer run.OTcOEKe5 completes29.39, all480steps,
+with final guest output inspected and normal QMP completion (no timeout). No gain
+over baseline29.60 or Linux30.49 is established. Raw results/configuration and
+per-suite means are retained in evidence/speedometer02. This trial uses the
+pre-clock baseline to isolate ISA effects; the newer clock capability remains a
+retained general OS improvement, regardless of its benchmark impact.
+Evidence: tests/arm-cpu-features/. No LSE performance/default-activation claim.
+
 **Current user direction (2026-10-27): measured subsystem improvements.**
+The active goal is to exceed the retained Linux30.49 result by improving only
+the OS and interface layer. Do not change Ladybird implementation or workload.
+Earlier engine-scope profiling remains historical diagnostic evidence. Ordinary
+OS derivatives preserve Ladybird archives byte-for-byte; the explicitly authorized
+CPU-feature rebuild preserves engine sources and records changed ISA/artifacts.
+Best retained unprofiled experiment: **29.60 runs/minute**, run.LP78ZvBL
+with opt-in osrpmallocruntime01 public rpmalloc, default scalar copy and no
+diagnostic hooks; all480steps and final render retained. Current mimalloc build
+run.KfdsOn8k scores28.49. The replacement improves15/16 suite mean times in this
+first comparison. The unchanged candidate confirms29.60 after29.43, with all
+480steps and final render verified in both runs. Native working-set run.7jN0wTk2 passes32cells/96samples;
+all16 public-allocation medians are lower than the retained owned-blocks mimalloc
+control. The allocator is retained as the next performance candidate; default artifact
+promotion remains separate. Default remains mimalloc. The earlier exact16-byte copy trial
+scores28.69 but stays disabled because broader host cells include regressions.
+The Linux30.49 target is still unmet. Current general pointer-chase controls
+mostly match Linux cache/memory latency; the actual benchmark gap is primarily
+synchronous work, not asynchronous/frame waits. The current-build CPU profile completes at28.45 (diagnostic only), with
+38,645 resolved samples. Allocator free-list locality is the next isolated
+OS/libc experiment; the large clock fraction includes unscored polling.
+See tests/runtime-performance/pc-profile/evidence/native03/.
+The optional next-free-block prefetch trial run.UTURnwf9 passes32 allocation
+cells but has mixed results and small-working-set regressions; rejected for
+production. Raw results and unchanged controls are retained under
+tests/runtime-performance/allocator/working-set/mimalloc-prefetch-native01/.
+Next work should address measured general allocator locality or copy costs,
+not poll/wait timing or engine changes.
+Additional Spark1 host screening rejects a private small-object pointer cache:
+it adds overhead in most working-set cells. Pinned mimalloc3.6.0 also regresses
+medium/large cells at the current ARM codegen settings; a separate run disabling
+detailed statistics does not remove those regressions. Each matrix completes
+32 processes/96 samples with content/ownership checks. These are host controls,
+not native acceptance or new browser scores. No allocator default changed.
+Sources, exact commands, hashes and unsuccessful candidates are retained under
+tests/runtime-performance/allocator/{mimalloc-v3,mimalloc-v3-controls,small-cache-host01}/.
+Next investigation should isolate scored-work allocator costs before another
+implementation choice; whole-run sampling includes substantial unscored waits.
+
+An OS-only copy histogram now isolates exact short lengths (disabled by default).
+Diagnostic run.mWxzy1sT failed at426/480 after TLS Closed loading Flight
+ui/main_selector.js; original600-second timeout expired. Pre-failure traffic
+contains4.87billion copies,94.37% of exact length16; this includes internal waits. The private early exact16 load/store candidate passes
+Spark1 guarded/overlap tests and improves that host cell about12.5%, with some
+other-cell regressions. run.9RjKKZG9 completes28.69 unprofiled,480steps with inspected final render.
+Default remains scalar; small single-run gain does not establish broad benefit.
+ADR0109 now adds one bounded fresh-connection recovery attempt before response
+bytes, for unsent requests or GET/HEAD. Original ID/deadline/poll budget and TLS
+identity checks remain intact. Spark2 client tests pass; run.JIJNFw0C recovers
+from one real injected TLS closure, renders the page and accepts QMP Start.
+Its180-second diagnostic ends without a benchmark score; no timeout increase
+or engine change. The underlying scheduling/closure cause remains unproven. No engine archive
+rebuild, default-artifact promotion or completion claim is authorized by these results.
+OS compositor candidate: immutable images now retain validation-derived opacity;
+opaque RGBA uses row copies and BGRA uses channel conversion without per-pixel
+alpha dispatch. Surface publication reuses its exclusive validation result rather
+than scanning twice. Spark2 focused tests15pass and independent composition
+oracle pass. Host opaque composition and publication improve; mixed-alpha timing
+is roughly unchanged/slightly slower. Native run.KfdsOn8k completes28.49 unprofiled,480steps/10iterations/16suites;
+Start, active workload and final display inspected. Current scalar-copy build
+accepts the compositor change, but the single score is close to baseline28.42
+and does not establish an application gain or exceed Linux30.49. The30known
+Inferno errors remain. Evidence: tests/runtime-performance/opaque-composition/.
+Pinned allocator screening now compares mimalloc2.5.2, snmalloc0.7.6 and
+rpmalloc2.0.1 on Spark1 with the same16 working-set cells. All144 samples pass;
+rpmalloc improves allocator-only timing, with mixed payload-touch results.
+Private native rpmalloc port compiles on Spark2 and passes actual ARM guest
+ownership/lifecycle/zeroing/alignment/realloc/unmap checks in run.5hVg12Wp.
+Google rendering and QMP scrolling work afterward. Public allocation remains
+mimalloc; this is not a new browser score or public replacement acceptance.
+The opt-in public replacement rebuilds all50 allocator-header consumers and the
+OS bridge consistently; all74 engine/dependency archives remain unchanged.
+First public candidate osrpmalloc01/run.b7u9Lr0O stalls during API checks and is
+retained as failed, with no browser acceptance. Its expanded alignment support
+left huge-allocation metadata using a16MiB mask; a focused Spark2 reproduction
+fails at16MiB alignment. Correcting that mask to the256MiB span passes through
+128MiB alignment, including zero-size allocations. Instrumented osrpmalloc02 was
+built but not run after this cause was identified. Corrected osrpmalloc03/run.AaX6Gct3 passes native public allocation APIs,
+alignments through512MiB, failed-realloc preservation, thread-exit/late-free,
+and real Google HTTPS search/scrolling with inspected output. Default remains
+mimalloc. Non-diagnostic osrpmallocruntime01/run.cWYvAbib completes29.43,480steps,
+with the same30 known Inferno exceptions and inspected final render. This is
+below Linux30.49; no repeatability or default-promotion claim. public-native03
+and speedometer01 retain corrected guest and benchmark evidence. Native working-set run.7jN0wTk2 also passes32cells/96samples and the exact
+checksum; Google renders afterward. Costs and raw samples are in working-set01.
+The same allocator candidate confirms29.60 in run.LP78ZvBL, all480steps and
+final render verified. Next: continue measured OS/interface work toward Linux30.49. No Ladybird changes or benchmark-specific branches. Evidence: tests/runtime-performance/allocator/
+{alternatives02,rpmalloc/}; port: toolchains/cxx/libc-rpmalloc/.
+ADR0110 separates immutable ARM counter reads from mutable Host State. First
+native probe run.GC9tOs0L passes256pairs/15loops at about67ns/call and renders
+Google HTTPS with QMP scrolling. Foreground eligibility publication removes the
+remaining shared-State admission read while retaining busy/poison/IRQ/work rejection;
+5 focused tests pass. Native run.wOGgPtMw passes the clock probe at about30ns/call
+and actual Google search/scrolling. Both diagnostics retain their original120s
+timeout status; these are specific probe/interaction observations. Source policy
+rejected initial architecture dispatch in shared Host; corrected optional capability
+selection now lives in architecture Runtime. Corrected policy and x86 threads
+compile pass. Pre-correction run.TiFJm014 was stopped before Start with no score;
+corrected run.Qthnenh9 completes29.25 without diagnostic hooks, all480steps and
+final render inspected, with the same30knownerrors.15/16 suite means are slower
+than the allocator-only29.60 run, mainly Sync time. Final corrected clock probe
+run.s6xY2gU5 passes at30.11ns/call and stops after PASS before its deadline.
+The clock change is retained as a verified general clock-service improvement,
+independent of its unproven Speedometer benefit. The user explicitly permits
+improvements without a score increase. Isolated CPU-feature comparisons use the
+earlier clock baseline only to keep variables separate. Lower clock-call cost
+is not claimed as a browser gain, and Linux30.49 remains unmet. Patch/source hashes are retained
+in tests/runtime-performance/clock-reader/.
 Keep genuine Ladybird, native UI and services in the shared OS address space;
 make execution and resource ownership native rather than process-shaped.
 Native applications are integrated into the OS image; no general native
@@ -69,6 +343,151 @@ HTTPS/search and physical scrolling passed manual guest review in run.hMadtWk0.
 Original unverified automated statuses remain separate from manual evidence.
 See tests/mapping-performance/native/evidence/{speedometer,google}-indexed/.
 Linux parity is not established.
+
+**OS-only follow-through:** actual final guest ELF confirms byte-at-a-time
+memcmp. Pinned Arm comparison candidate passes the focused native guarded
+`memory-compare` case in run.AdBImEvl, including exact matrix validation and
+all first-difference positions across scalar/SIMD thresholds. First build
+run.1C0cQitm failed a local assembly-label collision; mechanical namespacing
+corrected it in the fresh run. Source policy run.NchNUkJy and focused parser
+tests pass. Separate mlibc mutex fast-path candidate removes unconditional
+waiter marking while preserving contended wake-all. Actual-source host checks
+cover contention, unlock/park races, recursion, errors, timeout and payload
+visibility. Native backend smoke run.y0qZaU0D now passes forced contention,
+condition publication, timed lock and recursive/errorcheck operations. Real Google
+HTTPS/search/scroll also passes manual rendered-guest review. Bounded independent
+review found no blockers (audits/2026-10-27-os-runtime-review.md).
+
+The OS-only boundary sampler profiles libc allocation/futex calls, not Ladybird.
+Its first compile exposed conflicting freestanding cstdint headers; using the
+C stdint interface corrects that. Diagnostic run.HhPuOYTu then stalled before
+kernel startup when TLS-dependent hooks were also inserted into global memory
+primitives. It was stopped and retained as failed; corrected profiling excludes
+these early-boot primitives. Fresh osprofile03 run.dlUN3Vmw completes all480steps at22.98 with visible
+result inspected; this diagnostic score includes profiling overhead. Final
+counters record641million malloc and640.7million free calls; inclusive sampled
+durations include clock overhead and must not be summed as exclusive CPU time.
+Host actual-header allocation matrix finds warm frg competitive with glibc,
+so native wrapper/TLS/lazy-check costs are being isolated before changing slab
+algorithms. The actual malloc/free reserve640/656byte frames even with debug
+logging disabled. Native allocation diagnostic run.rPavN8DX passes468samples
+and4cross-thread checks. Typical32..4096byte pair costs are25ns through libc,
+18ns through allocator getter,14.8ns through TLS getter,10.8ns through the same
+cached pool. Source-specific cold debug helpers and outlined lazy initialization
+now build as candidates; generated common malloc/free frames shrink to32bytes.
+Host dynamic-debug/order and lazy publication tests pass; bounded independent
+review finds no blocker. Native optimized matrix/debug/API acceptance is next.
+A separate BSS-only primitive counter diagnostic is prepared without pre-TLS
+state dependencies; this establishes actual call frequency before further
+string-routine work.
+Uninstrumented osruntime01 contains only libc mutex and memcmp changes; all
+engine archives remain unchanged. Full application gain and Linux parity are
+not established. Evidence: tests/runtime-performance/{os-profile,os-runtime,allocator}/.
+
+**2026-10-28 measured OS continuation:** mutex/memcmp run.NLvuQ73G completes
+24.59; cold allocation wrappers/private lazy getters pass native debug/API and
+468-sample matrix in run.JovwpFe1, then uninstrumented run.nIkhq1mu completes
+24.74. Engine archives remain identical. These small cross-run differences are
+not established causal gains. Spark3 has two CPU classes; historical native and
+Linux runs were unpinned. New reversible affinity records constrain both VM
+processes toCPU5 (idle comparison VM moves toCPU6). Controlled Linux completes
+29.67; historical30.49 remains the target, not silently replaced.
+
+CPU5 diagnostic run.dl3vE967 completes24.74 and produces33,460 flat guest-PC
+samples with0% unresolved. Whole-window weighted cycles include u128 division
+19.58%, delay17.67%, frg slab allocation5.30%, OS composition1.94%, kernel heap
+reserve1.80%. This includes waits outside scored phases, no callchains, and
+cannot be interpreted as predicted benchmark gains. Actual compiler-builtins
+strlen bypasses the libc counter; its zero counter is explicitly uncovered.
+Mixed host allocator matrices show slab-only mixes competitive with glibc;
+65536-byte large allocation mapping is the weaker path. No slab rewrite follows.
+
+ADR0104 integrates exact cached ARM counter-to-nanosecond conversion, preserving
+existing ceil deadlines. ADR0105 adds bitmap free-run indexing to the owned
+kernel heap with exact first-fit and authoritative bitmap admission. All10heap
+API tests, platform tests and source policy pass in Spark2 integration01; bounded
+review finds no blocker. x86 display build run.barBQ3D3 passes. ARM Google attempt
+run.RwqHzdCH fails fixture readiness because the Linux HTTPS server still owns
+8443; it is a distinct harness failure, not guest execution. Server stopped and
+fresh run.V3BSgWtL passes real Google HTTPS/search/scroll with inspected guest
+output. CPU5 run.C2h7TGVY completes all480steps at24.87 with final render inspected
+and the same30 known Inferno exceptions. Prior run.gmdZVD5Z was manually stopped
+because operator-delayed Start left insufficient benchmark time; no result is
+claimed for it. This small score change is not a demonstrated causal gain.
+Evidence: tests/runtime-performance/heap-time/. Linux parity is not established.
+
+The next candidate caches exact dead libc allocator backing leases (256slots,
+64MiB including pending eviction), preserving raw owned mapping admission and
+explicit reclaim. Application mappings are not intercepted; Ladybird archives
+are unchanged. Source-derived host tests pass1219maps/1219exactunmaps, including
+concurrent eviction/reclaim accounting and allocation-failure retry. Native
+baseline run.K0IhNuAk and CPU5 candidate run.VKaVgn8o pass18samples and all
+native reuse/alignment/zero/realloc/cross-free/budget/reclaim checks. Candidate
+Google HTTPS/search/scroll passes rendered guest inspection. Large warmed pairs
+are typically~150ns with several retained2.7–5.3ms batches; baseline was unpinned,
+so no exact same-core speedup claim. Production osruntime03 keeps all engine
+archives identical. Full CPU5 run.r9O1In3a completes26.44, all480steps, same30known Inferno
+exceptions; actual final rendering inspected. This combined-cache/compositor
+single result is encouraging, still below Linux30.49. Fresh host-PC profiling
+run.0V3CqwGS completes26.27; all35,365samples resolve. Clock polling dominates
+unscored wait-inclusive cycles; compositor falls to0.61% flat share. The profile
+is diagnostic, not a prediction that eliminating waiting improves the score.
+
+OS scene composition now uses clipped row spans, hoisted solid premultiplication
+and exact transparent/opaque paths.640 differential scenes plus256alpha cases
+and existing scene tests pass on Spark2, both no_std targets build, source policy
+passes. Four release fixtures improve21.5–86.3%; no isolated compositor benchmark gain is claimed. Frozen run.r9O1In3a includes
+this change and the large cache; combined score26.44. Actual Linux after-result
+smaps uses4KiB pages with no THP in either WebContent process; missing hugepages
+cannot presently explain the Linux advantage. Further mapping work needs measured
+TLB evidence, not an assumed benefit.
+
+**Next platform work (ADR0103):** reconstruct the entire pinned C/C++ closure
+with accepted native overlays, then compare strict and ordinary-Normal-RAM
+compilation in separate builds. Default toolchain policy remains strict; the
+candidate opt-in preserves ARMv8-A, EL1 TLS, libc++ and device-code separation.
+Source preparation now succeeds from authenticated archives. Clean preparation
+exposed reverse-patch auto-detection and an incompatible later shared-adapter
+layer; corrected recipes explicitly select accepted ARM adapter14. The initial
+build launch also exposed missing build-script pins, now included. Failed runs
+remain distinct. Spark2 isolated strict06 and normal01 builds completed (four jobs each,
+eight aggregate while concurrent);
+accepted inputs14 and activation locks are unchanged. Strict05 exposed a missing accepted logging-header installation; strict06
+corrects it. Collection exposed a missing explicit LibDNS target; both builds
+retain failed collection attempts and successful corrective commands. Both
+produce76archives/7026ELFmembers;4698C/C++ compilation records per build pass
+policy checks. GN/Make per-TU and complete member-source mapping gaps remain
+explicit in the audits. Strict Google trial run.eWsGRf1A stopped before QEMU
+on port8443 conflict; corrected run.zAXl9nqM renders real Google and search.
+Normal-policy run.LsqkWJCE also passes manual real Google HTTPS, consent,
+keyboard search and physical scrolling. Both original automated unverified
+statuses are retained separately. Strict run.7GETYYtp completes Speedometer2.0
+at24.13; normal run.vdlhtbTD completes at24.37, both10iterations/16suites/480steps,
+with the same30known Inferno errors and absent confidence statistics. The~1%
+single-pair difference does not explain the Linux gap or establish a robust gain.
+Optional diagnostic profiling now has a separately built derivative
+with JS/GC/style/layout/display-list/raster scopes and five-second aggregate
+samples; its first missing-prototype build failure remains separate from the
+corrected build. Diagnostic run.4UqFY3m9 completes all480 steps at24.29 with the
+same30errors, versus24.37 without these scopes (~0.3% lower in this single pair;
+not a precise overhead estimate).80 complete samples report no clock errors or
+profiling stack overflows. The last sample records exclusive elapsed totals:
+JS/native callees151.98s, GC28.37s, raster23.86s, style7.98s, layout1.67s and
+display-list recording0.50s. These are cumulative wall times including startup
+and loading, omit active scopes/uninstrumented work, and are not a complete
+benchmark CPU-time decomposition. Native presentation separately records~7.88s
+composition/~1.52s scanout; mapping~3.88s. Do not add overlapping telemetry.
+
+Next consequential investigation: split the dominant JS/native-call path into
+interpreter, C/C++ runtime primitives and small-object allocation costs, and
+collect matching Linux scopes with effective CPU/library differences controlled.
+GC is the next largest measured category, ahead of rasterization; style/layout
+and mapping are not supported as the main remaining target by these samples.
+No Linux parity claim, no benchmark-specific shortcut, and no default activation
+change from this~1% compiler-policy pair. Evidence and analysis:
+toolchains/cxx/arm-browser/derivative15/evidence/ and
+toolchains/cxx/runtime-profile/evidence/. Linux reference HTTPS fixture restored
+after native trials; existing reference VM/browser left running.
 
 **Current architecture implementation:** reusable native executor in
 services/executor; explicit native CPU surface write/publication/retirement in
@@ -978,3 +1397,147 @@ identical effective C++ build. Preserve30.49 as the observed Linux system result
 but do not attribute the full remaining gap to OS implementation. A controlled
 code-generation/library comparison is still needed. No reference was weakened
 or result replaced to improve the apparent native score.
+
+
+OS continuation: private Arm SIMD copy candidate passes host correctness but
+regresses some overlapping moves33–54%, so scalar production remains. Actual
+frg/glibc1..512MiB working-set matrices favor frg; next-node prefetch only
+confirms a narrow allocator-only gain and is not adopted. Constant initialization
+of the empty allocator facade and three-TU libc LTO are isolated next candidates,
+with native correctness/performance gates pending; Ladybird remains unchanged.
+Linux hardwareprofile run returns29.09 but zeroPMUsamples; CPU-bound pilot
+confirms counters0. A verified timer-sampling correction is running separately.
+
+Linux timer-sampling correction completes29.98/all480steps with30known Inferno
+errors. Evidence toolchains/linux-comparison/evidence/profile-cpu5-02 retains
+29214 CPU-clock samples and actual result image; the prior29.09/zero-hardware-
+sample attempt is separate. Whole-window profiles contain unscored cleanup/idle,
+so their percentages are not predicted scored gains. Reference remains30.49.
+Constant allocator run.nau8Gj1S and libc LTO run.7qNQm8xK each pass468native
+allocation samples, debug/API checks and allfour modes' cross-thread frees.
+LTO smoke affinity was applied after its diagnostic; timing is not a controlled
+CPU5 comparison. Production osruntime05 fullSpeedometer is running separately;
+all74Ladybird/dependency archives remain byte-identical. No default promotion.
+
+run.WMpmUxec/osruntime05 completes26.96 with480/480steps and30known Inferno
+errors on Spark3CPU5, onevCPU8GiB. Actual finalrender verified; rawresult/config
+and QMP evidence in tests/runtime-performance/allocator/evidence/lto-speedometer01.
+This candidate adds constantfacade+libc-onlyLTO beyondruntime03;74engine/dependency
+archives unchanged. It remains belowLinux30.49; no precise causal percentage
+claimed fromonepair. Native mixedworking-set diagnostic is next.
+Mimalloc2.5.2 hostprobe passes57processes: mixed wins/losses, no automatic
+replacement. Symbolscan supports a libc+OSbridge-only replacement boundary; an
+isolated nativeprimitive/lifecycle prototype is being prepared before activation.
+
+run.ukHblDZW/osworking01 passes32nativeworking-setcells/96samples with exact
+checksum14311496671761433851; controlledCPU5evidence retained. A LinuxVM run of
+the exact diagnostic body also passes, with actualfrg directpool often faster.
+Initialhostcontrol-O3 differs native-O2/freestanding flags; separate matchedflag
+O2/O3 controls are being run before attributing the difference toOSpageplacement.
+Native mimalloc prototype run.xJlZDAFG fails firstallocation(status1,maps0);
+failedrun retained separately, no publicallocatorreplacement or acceptance.
+Next: preciseprimitivefailure diagnosis and matchedLinux/nativecostanalysis.
+
+ADR0106 removes the inherited28MiB ARM whole-mapping limit in favor of the
+retainedtable-store upperbound, preserving248page/256write transactions and
+exact ownership/quarantine. Backend/fileplanner use architecturecapacity; x86
+retains7168pages. run.wKbcG1ri sameosmidiag02 artifact nowpasses32MiBsegments
+and128MiBcontent/exactrelease. Additional64MiBmmap test run.ISNdM993 catches a
+second28MiBcap inlibcVMpersonality(status31); correctedpersonality bounds
+representability anddelegatesresourceadmission. Correctedhosttests15pass/source
+policypass; finalnative64MiBprotect/retire runpending.
+x86CXX build run.HLtdXQay passes; fullbrowser buildrun.sd8aVitD isblocked by
+preexisting entry.cpp provenancepin mismatch, notaccepted orsilentlyrepinned.
+A hostRAMbackingconfound isretained: long-livedLinuxQEMU isalmostallTHP while
+freshnativeQEMU mostly4KiB. Do notattribute allmatchedallocatorcostgaptoOS or
+claimVMtuning asOSimplementation improvement. Linuxreference30.49 unchanged.
+
+run.KwnnMdyl/osmiviews03 passes64MiBwholeview RW/RO/RW andexactunmap, checking
+bothends ofall16384pages, plusallocatorlifecycle/128MiBcontent/release. ADR0106
+largeownedviewcapability acceptedattheseevidencelevels. No Speedometergainclaim
+forcapacity alone. Anisolated full-libc allocatorcandidate isnext, withallinline
+facadeconsumers andOSbridge rebuiltconsistently; enginearchives stayfixed.
+
+Isolated publicallocator candidate osmireplace01 rebuildsall50actual libcinline
+facadeconsumers+OSbridge consistently. Other74engine/dependencyarchives remain
+byte-identical; symbolscan leavesgetMemoryPool onlyinprivateallocator definition
+andexplicitdiagnostic hook. Privatekey/mutex bootstrap delegates toexisting
+mlibc operations without prematureGlobalConfig lookup. However run.oHzsrIaZ
+fails inC++constructors beforeentry; notaccepted. osruntime06(noninstrumented
+replacement) isbuilt butnotrun. Diagnosticinitialization-stage candidate isnext;
+workingosruntime05/26.96 remainsseparate.
+
+Replacement diagnostic run.IqFHtl3c reaches constructor101 and
+`_mi_auto_process_init`; its first private mutex lock/unlock succeeds, then
+startup aborts before key creation. Evidence is retained separately in
+`tests/runtime-performance/allocator/alternatives/replacement-diagnostic-failed02`.
+The fixed negative purge-delay string reaches libc numeric parsing before its
+locale constructors. The next candidate configures the same four fixed OS
+allocator options through mimalloc's numeric setters before initialization.
+This is an OS startup dependency correction, not a Ladybird change; native
+replacement acceptance and a new application measurement remain outstanding.
+
+Corrected candidate osmireplacefix03 in run.yuxzxl6u completes constructor101,
+all 468 allocation samples, API/debug checks and cross-thread frees. Genuine
+Google HTTPS navigation, consent rejection, search for `aluminos` and scrolling
+are exercised with QMP input and inspected guest images. Evidence is retained in
+`tests/runtime-performance/allocator/alternatives/replacement-native03`.
+The fixed-policy numeric setter correction removes the observed startup failure.
+Production osruntime07 has the same correction without diagnostic hooks; its
+first full Speedometer run is pending. All 74 engine/dependency archives remain
+unchanged; public allocator performance is not yet accepted.
+
+Production osruntime07 in run.9VqqjsKt completes **27.94**, all 480 steps,
+10 iterations/16 suites, with the same 30 known Inferno errors. Actual final
+render inspected; raw result/configuration, QMP and CPU5 affinity retained in
+`tests/runtime-performance/allocator/alternatives/replacement-speedometer01`.
+No allocator diagnostic hooks or perf sampling were active. This improves on
+the retained 26.96 run but does not exceed Linux 30.49. A matched native
+working-set diagnostic now compares the replacement with the private frg pool;
+the next implementation decision remains measurement-driven. No default artifact
+promotion or engine changes follow from this single score.
+
+Six-unit allocator/libc LTO candidate osruntime08 completes27.71 in
+run.t9rpeCx5 (480steps, same30knownerrors); its small exported allocator path
+also regresses. No demonstrated improvement over27.94; keep it experimental.
+The controlled replacement working-set run.TcZNRv2K passes32cells/96samples;
+large random allocation still favors privatefrg, despite the browser result.
+An earlier late-affinity diagnostic is retained separately. Native clock
+calibration passes256pairs/15loops, median144ns consecutive calls and about140ns
+per call in long loops; the matched LinuxVM gives16ns/22ns. Warm timing-envelope
+cost is too small to explain the whole working-set gap; no cold-path claim.
+
+ADR0107 adds ARM2MiB ELF placement and exact-permission immutable bootstrap
+RO/RX blocks.42focused memory tests, both4KiB/2MiB ARM C++ fixtures, and the x86
+linker fixture pass. run.8s1hrvJK proves aligned physical placement but fails the
+old4KiB-only C++ parser; retained separately. After bounded parser correction,
+run.NcoUNqqA verifies19RX/67RO/4060RW blocks, allocation/TLS/thread checks and
+browser startup, genuine Google HTTPS/search and physical scrolling.
+run.Mlnea9xg completes480steps at28.00; no significant improvement over27.94
+is established, and Linux30.49 remains unmet. General ARM platform activation
+passes foundation run.uvmXPCzq.
+Dynamic owned mappings/BBM and all74engine/dependency archives remain unchanged.
+
+Fresh-zero interface correction: the mimalloc primitive now reports the existing
+AnonAllocateAligned zero guarantee. No extra zeroing or engine changes.
+run.c60ivhhy passes actual dirty/free/reallocate full-range checks at4KiB/256KiB
+alignment, calloc reuse, cross-thread cleanup and large owned-view checks.
+Monotonic clock reads no longer wrap existing Host admission in an unnecessary
+outer IRQ token; context admission and actual stable hardware counter remain.
+run.no4mUeL4 passes256pairs/15loops, about77ns/call versus140ns before; no cold-path
+or application-score gain is inferred from that microbenchmark.
+
+ADR0108 adds general ARM whole-owned2MiB mappings, separate from static image
+blocks: exact-size physical/virtual alignment preference with fallback, retained
+L3 preservation, actual-granularity protect/unmap, unchanged BBM/quarantine.
+28focused memory checks pass on Spark2; source-policy correction passes separately
+from its failed first attempt. Initial guest smoke incorrectly expected promotion
+of a retained L3 table; failed runs remain separate. Corrected run.ujP8utBK passes
+actual mixed block/page protection, backing, retirement and display checks.
+run.CBenmqJo passes browser allocation/thread/large-view checks and actual
+Google HTTPS search/scrolling. run.zCsHK5ah/osruntime09 completes480steps at28.42 with actual rendered
+completion verified, up from28.06 but below Linux30.49.
+
+run.ulUksOPr/osruntime09 completes genuine Speedometer2.0 at28.06, all480steps,
+with rendered final screen verified. This includes the clock/fresh-zero fixes but
+precedes runtime owned-block activation; Linux30.49 remains unmet.

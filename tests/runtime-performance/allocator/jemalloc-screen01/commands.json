@@ -1,0 +1,662 @@
+[
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc-5.3.0/configure",
+      "--with-jemalloc-prefix=aluminos_je_",
+      "--disable-shared",
+      "--enable-static",
+      "--disable-stats",
+      "--disable-prof",
+      "--disable-cxx"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc-5.3.0",
+    "environment": {
+      "CC": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang",
+      "CXX": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "CFLAGS": "-O2 -march=armv8-a -mno-outline-atomics -DNDEBUG",
+      "CXXFLAGS": "-O2 -march=armv8-a -mno-outline-atomics -DNDEBUG"
+    },
+    "time_ns": 1793168113458177447
+  },
+  {
+    "argv": [
+      "make",
+      "-j4",
+      "build_lib_static"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc-5.3.0",
+    "environment": null,
+    "time_ns": 1793168120978873352
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang",
+      "-x",
+      "c",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-DENABLE_OVERRIDE=0",
+      "-DENABLE_PRELOAD=0",
+      "-DENABLE_STATISTICS=0",
+      "-c",
+      "/home/crab/Projects/AluminOS-allocator-alternatives02/rpmalloc-beef233c176b235587c0145f765e4316e5ca60d1/rpmalloc/rpmalloc.c",
+      "-o",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rp.o"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168131127011472
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-std=c++23",
+      "-pthread",
+      "-DALLOC_VARIANT=2",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/include",
+      "-I/home/crab/Projects/AluminOS-allocator-alternatives02/rpmalloc-beef233c176b235587c0145f765e4316e5ca60d1/rpmalloc",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/matrix.cpp",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rp.o",
+      "-ldl",
+      "-lm",
+      "-o",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168131283208134
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-std=c++23",
+      "-pthread",
+      "-DALLOC_VARIANT=3",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/include",
+      "-I/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc-5.3.0/include",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/matrix.cpp",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc-5.3.0/lib/libjemalloc.a",
+      "-ldl",
+      "-lm",
+      "-o",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168132191859350
+  },
+  {
+    "argv": [
+      "nm",
+      "--defined-only",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133114409309
+  },
+  {
+    "argv": [
+      "nm",
+      "--defined-only",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133115868081
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "1",
+      "0",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133117982407
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "1",
+      "0",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133133124149
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "1",
+      "0",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133149246133
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "1",
+      "0",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133178751886
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "1",
+      "1",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133207421284
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "1",
+      "1",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133220549019
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "1",
+      "1",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133235200903
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "1",
+      "1",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133265787747
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "16",
+      "0",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133294376201
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "16",
+      "0",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133327773501
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "16",
+      "0",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133361142034
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "16",
+      "0",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133429228510
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "16",
+      "1",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133495856054
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "16",
+      "1",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133528136583
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "16",
+      "1",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133561464347
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "16",
+      "1",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133628033747
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "128",
+      "0",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133692250756
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "128",
+      "0",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168133865094587
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "128",
+      "0",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168134048046976
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "128",
+      "0",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168134303664847
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "128",
+      "1",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168134542685435
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "128",
+      "1",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168134716801734
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "128",
+      "1",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168134899959995
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "128",
+      "1",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168135154593366
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "512",
+      "0",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168135394046323
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "512",
+      "0",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168136035313922
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "512",
+      "0",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168136712826428
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "512",
+      "0",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168137477041254
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "512",
+      "1",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168138192358861
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "512",
+      "1",
+      "0"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168138834178390
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/jemalloc",
+      "2",
+      "512",
+      "1",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168139477566545
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-jemalloc-screen01/rpmalloc",
+      "2",
+      "512",
+      "1",
+      "1"
+    ],
+    "cwd": "/home/crab/Projects/AluminOS-jemalloc-screen01",
+    "environment": null,
+    "time_ns": 1793168140271103674
+  }
+]

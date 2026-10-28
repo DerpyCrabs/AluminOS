@@ -100,7 +100,8 @@ pub fn prepare(file: &[u8], image: Image, symbols: Symbols) -> Result<Prepared, 
         match kind {
             1 => {
                 if load >= 4 || va != s[load] || add(va,ms)? != s[load+1]
-                    || flags != [6,5,4,6][load] || align != 4096 { return Err(Error::Layout); }
+                    || flags != [6,5,4,6][load] || !matches!(align,4096|2097152)
+                    || image.physical % align != image.virtual_start % align { return Err(Error::Layout); }
                 if load == 2 { ro = (off,va,fs); }
                 if load == 3 { data = (off,va,fs); }
                 load += 1;

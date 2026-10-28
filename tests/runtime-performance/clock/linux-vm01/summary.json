@@ -1,0 +1,13 @@
+{
+  "pair_count": 256,
+  "pair_median_ns": 16.0,
+  "loop_cells": 15,
+  "raw_loop_ns_per_call": {
+    "1": 48.0,
+    "8": 26.0,
+    "64": 22.25,
+    "1024": 22.09375,
+    "32768": 22.354888916015625
+  },
+  "pass_marker": true
+}

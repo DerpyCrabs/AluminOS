@@ -1,0 +1,8 @@
+Official repository: https://github.com/microsoft/mimalloc
+Resolved before build with git ls-remote https://github.com/microsoft/mimalloc.git 'refs/tags/v2.5.2*'
+02d5f7ce61f9e6a928a9d69840431838582d492e refs/tags/v2.5.2
+2406cc5f3ab6d6e54fe560cdd66fa46eee775312 refs/tags/v2.5.2^{}
+Archive URL: https://codeload.github.com/microsoft/mimalloc/tar.gz/2406cc5f3ab6d6e54fe560cdd66fa46eee775312
+Archive SHA256:72f6a8e721ff86528c74d390c0284734b306d0556527c0571d789d79ab8aa89d
+Remote retained tree: spark-1:/home/crab/Projects/allocator-alternatives.ml7KlK6w
+No production or upstream source modified.

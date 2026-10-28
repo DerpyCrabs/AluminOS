@@ -1,0 +1,62 @@
+[
+  {
+    "bytes": 4096,
+    "stride": 64,
+    "ns_per_load": 1.0309534072875977,
+    "samples": 3
+  },
+  {
+    "bytes": 4096,
+    "stride": 4096,
+    "ns_per_load": 1.029977798461914,
+    "samples": 3
+  },
+  {
+    "bytes": 65536,
+    "stride": 64,
+    "ns_per_load": 1.032144546508789,
+    "samples": 3
+  },
+  {
+    "bytes": 65536,
+    "stride": 4096,
+    "ns_per_load": 1.030191421508789,
+    "samples": 3
+  },
+  {
+    "bytes": 1048576,
+    "stride": 64,
+    "ns_per_load": 4.116966247558594,
+    "samples": 3
+  },
+  {
+    "bytes": 1048576,
+    "stride": 4096,
+    "ns_per_load": 4.637760162353516,
+    "samples": 3
+  },
+  {
+    "bytes": 16777216,
+    "stride": 64,
+    "ns_per_load": 5.835675239562988,
+    "samples": 3
+  },
+  {
+    "bytes": 16777216,
+    "stride": 4096,
+    "ns_per_load": 11.395899772644043,
+    "samples": 3
+  },
+  {
+    "bytes": 268435456,
+    "stride": 64,
+    "ns_per_load": 129.13215827941895,
+    "samples": 3
+  },
+  {
+    "bytes": 268435456,
+    "stride": 4096,
+    "ns_per_load": 11.347620964050293,
+    "samples": 3
+  }
+]

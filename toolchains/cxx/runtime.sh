@@ -6,7 +6,23 @@ work=${CXX_WORK:-$HOME/Projects/AluminOS-cxx-entry}
 stage=${1:?libc|builtins} arch=${2:?aarch64|x86_64}
 jobs=${CXX_JOBS:-8}
 [[ "$work" = /* && "$work" != *[[:space:]]* && "$jobs" =~ ^[1-8]$ ]] || exit 2
-case "$arch" in aarch64) cpu_flags="'-march=armv8-a', '-mstrict-align', '-mabi=aapcs', '-mtp=el1', '-mno-outline-atomics', '-mcmodel=small'";; x86_64) cpu_flags="'-mno-red-zone', '-mcmodel=kernel', '-march=x86-64'";; *) exit 2;; esac
+# Explicit guest ISA only; never inherit the Spark host CPU target.
+export ALUMINOS_ARM_ISA=${ALUMINOS_ARM_ISA:-armv8-a}
+case "$ALUMINOS_ARM_ISA" in
+    armv8-a|armv8-a+lse) ;;
+    *) echo 'ALUMINOS_ARM_ISA must be armv8-a or armv8-a+lse' >&2; exit 2 ;;
+esac
+case "$arch" in aarch64) cpu_flags="'-march=$ALUMINOS_ARM_ISA', '-mstrict-align', '-mabi=aapcs', '-mtp=el1', '-mno-outline-atomics', '-mcmodel=small'";; x86_64) cpu_flags="'-mno-red-zone', '-mcmodel=kernel', '-march=x86-64'";; *) exit 2;; esac
+case "${ALUMINOS_NORMAL_RAM:-0}" in
+    0) ;;
+    1) if [[ "$arch" == aarch64 ]]; then cpu_flags=${cpu_flags/-mstrict-align/-mno-strict-align}; fi ;;
+    *) echo 'ALUMINOS_NORMAL_RAM must be 0 or 1' >&2; exit 2 ;;
+esac
+case "${ALUMINOS_LIBC_SECTIONS:-0}" in
+    0) ;;
+    1) cpu_flags+=", '-ffunction-sections', '-fdata-sections'" ;;
+    *) echo 'ALUMINOS_LIBC_SECTIONS must be 0 or 1' >&2; exit 2 ;;
+esac
 unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS ALUMINOS_BUILD_RUNTIME
 export ALUMINOS_ARCH="$arch" ALUMINOS_SYSROOT="$work/sysroots/$arch" ALUMINOS_LLVM="$work/host/usr/lib/llvm-19/bin"
 export LD_LIBRARY_PATH="$work/host/usr/lib/aarch64-linux-gnu" PYTHONPATH="$work/host/python"

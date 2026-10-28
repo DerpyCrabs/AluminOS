@@ -1,0 +1,41 @@
+--- accepted/stdlib.cpp
++++ cold-debug/stdlib.cpp
+@@ -545,14 +545,22 @@
+ 	return wcsrtombs(mb_string, &wcs, max_size, nullptr);
+ }
+ 
++// Debug-only logger construction stays out of the common allocation frame.
++// Capture the free caller in free(), not in this helper.
++[[gnu::noinline, gnu::cold]] static void log_free_debug(void *ptr, void *caller) {
++	mlibc::infoLogger() << "mlibc (PID ?): free() on " << ptr << frg::endlog;
++	if ((uintptr_t)ptr & 1)
++		mlibc::infoLogger() << caller << frg::endlog;
++}
++
++[[gnu::noinline, gnu::cold]] static void log_malloc_debug(void *ptr) {
++	mlibc::infoLogger() << "mlibc (PID ?): malloc() returns " << ptr << frg::endlog;
++}
++
+ void free(void *ptr) {
+ 	// TODO: Print PID only if POSIX option is enabled.
+-	if (mlibc::globalConfig().debugMalloc) {
+-		mlibc::infoLogger() << "mlibc (PID ?): free() on "
+-				<< ptr << frg::endlog;
+-		if((uintptr_t)ptr & 1)
+-			mlibc::infoLogger() << __builtin_return_address(0) << frg::endlog;
+-	}
++	if (mlibc::globalConfig().debugMalloc)
++		log_free_debug(ptr, __builtin_return_address(0));
+ 	getAllocator().free(ptr);
+ }
+ 
+@@ -560,8 +568,7 @@
+ 	auto nptr = getAllocator().allocate(size);
+ 	// TODO: Print PID only if POSIX option is enabled.
+ 	if (mlibc::globalConfig().debugMalloc)
+-		mlibc::infoLogger() << "mlibc (PID ?): malloc() returns "
+-				<< nptr << frg::endlog;
++		log_malloc_debug(nptr);
+ 	return nptr;
+ }
+ 

@@ -1,0 +1,32 @@
+
+/home/crab/Projects/AluminOS-mi-prefetch01/objects/mimalloc.o:	file format elf64-littleaarch64
+
+Disassembly of section .text.mi_malloc:
+
+0000000000000000 <mi_malloc>:
+       0: d538d088     	mrs	x8, TPIDR_EL1
+       4: aa0003e1     	mov	x1, x0
+       8: 91400108     	add	x8, x8, #0x0, lsl #12   // =0x0
+       c: f110003f     	cmp	x1, #0x400
+      10: 91000108     	add	x8, x8, #0x0
+      14: f9400100     	ldr	x0, [x8]
+      18: 54000208     	b.hi	0x58 <mi_malloc+0x58>
+      1c: 91001c28     	add	x8, x1, #0x7
+      20: 927df108     	and	x8, x8, #0xfffffffffffffff8
+      24: 8b080008     	add	x8, x0, x8
+      28: f9408109     	ldr	x9, [x8, #0x100]
+      2c: f9400928     	ldr	x8, [x9, #0x10]
+      30: b4000148     	cbz	x8, 0x58 <mi_malloc+0x58>
+      34: 7940412b     	ldrh	w11, [x9, #0x20]
+      38: f940010a     	ldr	x10, [x8]
+      3c: 1100056b     	add	w11, w11, #0x1
+      40: f900092a     	str	x10, [x9, #0x10]
+      44: 7900412b     	strh	w11, [x9, #0x20]
+      48: b400004a     	cbz	x10, 0x50 <mi_malloc+0x50>
+      4c: f9800140     	prfm	pldl1keep, [x10]
+      50: aa0803e0     	mov	x0, x8
+      54: d65f03c0     	ret
+      58: 2a1f03e2     	mov	w2, wzr
+      5c: aa1f03e3     	mov	x3, xzr
+      60: aa1f03e4     	mov	x4, xzr
+      64: 14000000     	b	0x64 <mi_malloc+0x64>

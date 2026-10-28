@@ -1,0 +1,31 @@
+{
+  "repository": "https://github.com/ARM-software/optimized-routines",
+  "commit": "f5205d212ac67727689176b7fcfaef7864d898a5",
+  "upstream_path": "string/aarch64/memcpy-advsimd.S",
+  "source_url": "https://raw.githubusercontent.com/ARM-software/optimized-routines/f5205d212ac67727689176b7fcfaef7864d898a5/string/aarch64/memcpy-advsimd.S",
+  "license_choice": "MIT",
+  "files": {
+    "upstream/memcpy-advsimd.S": "f423b85a6afab446252f6533c7398a70f85b4f259e61d1ecbeb70b1373ab784d",
+    "upstream/asmdefs.h": "1a4c0fe4a0a20fe1f2de1b9ad4e5b1463594175e436f9e183db39eb02c9dd62a",
+    "upstream/LICENSE": "650afbf29f214451e02241adc42534e82c9d6ae2b38e2444b92b5a1ffcaf9346",
+    "simd-copy-candidate.s": "c83abd57a4959f5f63526c4374d1262cf3c44686abb0ac11510a785557070680"
+  },
+  "preprocessor": {
+    "host": "Spark1",
+    "work_directory": "/tmp/aluminos-simd-copy.OIeZCyvT",
+    "path": "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang",
+    "sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1",
+    "arguments": [
+      "--target=aarch64-none-elf",
+      "-E",
+      "-P",
+      "-x",
+      "assembler-with-cpp",
+      "-DWANT_GNU_PROPERTY=0",
+      "-D__memcpy_aarch64_simd=aluminos_arm_copy_simd_candidate",
+      "-D__memmove_aarch64_simd=aluminos_arm_move_simd_candidate",
+      "memcpy-advsimd.S"
+    ],
+    "postprocessing": "sed 's/\\.L/.Lsimd_copy_/g' (namespace every local label; no instruction changes)"
+  }
+}

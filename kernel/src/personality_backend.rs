@@ -20,13 +20,13 @@ const TASK_LIMIT: usize = 64;
 const PATH_LIMIT: usize = 4096;
 
 // Pure admission/population helpers shared by real backend and focused host tests.
-fn file_view_plan(m:Metadata,offset:u64,length:usize,access:MappingAccess,view:FileView)->Result<(usize,usize)>{
+fn file_view_plan(m:Metadata,offset:u64,length:usize,access:MappingAccess,view:FileView,max_pages:u64)->Result<(usize,usize)>{
     if m.kind!=FileKind::Regular{return Err(Error::Unsupported);}
     if !m.permissions.read{return Err(Error::Denied);}
     if view==FileView::Immutable && (m.permissions.write || access!=MappingAccess::ReadOnly){return Err(Error::Unsupported);}
     if length==0 || offset%4096!=0{return Err(Error::Invalid);}
     let bytes=length.checked_add(4095).ok_or(Error::Overflow)? & !4095;
-    if bytes/4096>7168{return Err(Error::Exhausted);}
+    if (bytes/4096) as u64>max_pages{return Err(Error::Exhausted);}
     let remaining=m.length.checked_sub(offset).filter(|n|*n!=0).ok_or(Error::Unsupported)?;
     let available=remaining.checked_add(4095).ok_or(Error::Overflow)? & !4095;
     if bytes as u64>available{return Err(Error::Unsupported);}
@@ -440,7 +440,7 @@ mod production {
         #[cfg(feature="test-mapping-benchmark")]
         pub(crate) fn benchmark_guarded_mapping(&self,count:usize)->Result<NativeMapping> {
             self.vm_admitted()?; let _mask=IrqMask::new(self.host);
-            if count==0 || count>7168 {return Err(Error::Invalid);}
+            if count==0 || count as u64>arch::memory::owned::MAX_PAGES {return Err(Error::Invalid);}
             let pages=self.frames.allocate(count as u64,1).map_err(|_|Error::Exhausted)?;
             self.publish_view_layout(pages,MappingAccess::ReadWrite,arch::memory::owned::Layout::Guarded)
         }
@@ -592,8 +592,8 @@ mod production {
             #[cfg(feature="test-cxx")]
             {
                 self.vm_admitted()?;let _mask=IrqMask::new(self.host);
-                if count==0 || count>7168{return Err(Error::Invalid);}
-                let pages=self.frames.allocate(count as u64,1).map_err(|error| {
+                if count==0 || count as u64>arch::memory::owned::MAX_PAGES{return Err(Error::Invalid);}
+                let pages=self.frames.allocate_view(count as u64).map_err(|error| {
                     #[cfg(feature="test-browser-google")]
                     crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error; Error::Exhausted
@@ -615,8 +615,8 @@ mod production {
                 // Imported read-only files cannot be written through ANY cap.
                 let pages=self.with_files(|s|{
                     let m=s.metadata(index)?;
-                    let (count,copy)=file_view_plan(m,offset,length,access,view)?;
-                    let mut pages=self.frames.allocate(count as u64,1).map_err(|error| {
+                    let (count,copy)=file_view_plan(m,offset,length,access,view,arch::memory::owned::MAX_PAGES)?;
+                    let mut pages=self.frames.allocate_view(count as u64).map_err(|error| {
                     #[cfg(feature="test-browser-google")]
                     crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error; Error::Exhausted
@@ -687,12 +687,12 @@ mod production {
             {
                 if !self.vm.is_some_and(|v|v.anonymous){return Err(Error::Unsupported);}
                 let admission=self.vm_admitted()?;
-                if count==0 || count>7168{return Err(Error::Invalid);}
+                if count==0 || count as u64>arch::memory::owned::MAX_PAGES{return Err(Error::Invalid);}
                 let bytes=count.checked_mul(4096).ok_or(Error::Overflow)?;
                 let alignment=alignment_pages.checked_mul(4096).ok_or(Error::Overflow)?;
                 let layout=arch::memory::owned::Layout::aligned(alignment as u64).map_err(|_|Error::Unsupported)?;
                 let _mask=IrqMask::new(self.host);
-                let pages=self.frames.allocate(count as u64,1).map_err(|error|{
+                let pages=self.frames.allocate_view(count as u64).map_err(|error|{
                     #[cfg(feature="test-browser-google")]
                     crate::browser_guest::native_failure(format_args!("aligned-frame-allocation pages={count} alignment={alignment} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error;Error::Exhausted
@@ -761,8 +761,12 @@ mod production {
             Ok(false)
         }
         fn clock(&self, clock: Clock) -> Result<Timestamp> {
-            self.check(); let _mask = IrqMask::new(self.host);
-            match clock { Clock::Wall => self.time(), Clock::Monotonic => {
+            self.check();
+            match clock { Clock::Wall => { let _mask = IrqMask::new(self.host); self.time() }, Clock::Monotonic => {
+                // Host::now_ns performs architecture-appropriate admission. ARM
+                // reads its immutable counter capability without borrowing device
+                // state; IRQ handlers only update atomic counters. This call cannot
+                // schedule or dispatch and needs no outer IRQ token.
                 let ns = self.host.now_ns(); Ok(Timestamp { seconds: (ns / 1_000_000_000) as i64, nanos: (ns % 1_000_000_000) as u32 })
             } }
         }

@@ -1,0 +1,3 @@
+[{"type":"abs","data":{"axis":"x","value":16350}},{"type":"abs","data":{"axis":"y","value":23040}}]
+[{"type":"btn","data":{"down":true,"button":"left"}}]
+[{"type":"btn","data":{"down":false,"button":"left"}}]

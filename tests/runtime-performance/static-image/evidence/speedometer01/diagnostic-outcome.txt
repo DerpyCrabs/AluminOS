@@ -1,0 +1,2 @@
+unverified
+Native Speedometer 2.0 result schema validated and original JSON retained; actual final rendering and benchmark acceptance require review.

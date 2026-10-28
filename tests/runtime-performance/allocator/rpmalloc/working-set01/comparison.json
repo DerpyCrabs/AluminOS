@@ -1,0 +1,327 @@
+{
+  "baseline": "run.ydlQKw1b / owned-blocks-native03",
+  "candidate": "run.7jN0wTk2",
+  "limitations": "Separate runs, 1024 timed pairs per sample; no whole-working-set steady-state claim. Mode1 private-frg control also retained.",
+  "cells": [
+    {
+      "mode": 0,
+      "mib": 1,
+      "burst": 0,
+      "inside": 0,
+      "ns_per_pair": 29.5,
+      "samples": 3,
+      "baseline_ns_per_pair": 32.796875,
+      "ratio": 0.8994759409242497
+    },
+    {
+      "mode": 0,
+      "mib": 1,
+      "burst": 0,
+      "inside": 1,
+      "ns_per_pair": 86.84375,
+      "samples": 3,
+      "baseline_ns_per_pair": 92.46875,
+      "ratio": 0.9391686380533965
+    },
+    {
+      "mode": 0,
+      "mib": 1,
+      "burst": 1,
+      "inside": 0,
+      "ns_per_pair": 21.6875,
+      "samples": 3,
+      "baseline_ns_per_pair": 27.125,
+      "ratio": 0.7995391705069125
+    },
+    {
+      "mode": 0,
+      "mib": 1,
+      "burst": 1,
+      "inside": 1,
+      "ns_per_pair": 79.15625,
+      "samples": 3,
+      "baseline_ns_per_pair": 85.09375,
+      "ratio": 0.9302240176276166
+    },
+    {
+      "mode": 0,
+      "mib": 16,
+      "burst": 0,
+      "inside": 0,
+      "ns_per_pair": 46.21875,
+      "samples": 3,
+      "baseline_ns_per_pair": 55.640625,
+      "ratio": 0.8306655433866892
+    },
+    {
+      "mode": 0,
+      "mib": 16,
+      "burst": 0,
+      "inside": 1,
+      "ns_per_pair": 177.203125,
+      "samples": 3,
+      "baseline_ns_per_pair": 184.0,
+      "ratio": 0.9630604619565217
+    },
+    {
+      "mode": 0,
+      "mib": 16,
+      "burst": 1,
+      "inside": 0,
+      "ns_per_pair": 36.734375,
+      "samples": 3,
+      "baseline_ns_per_pair": 43.859375,
+      "ratio": 0.8375489846811542
+    },
+    {
+      "mode": 0,
+      "mib": 16,
+      "burst": 1,
+      "inside": 1,
+      "ns_per_pair": 160.171875,
+      "samples": 3,
+      "baseline_ns_per_pair": 179.28125,
+      "ratio": 0.8934111905176921
+    },
+    {
+      "mode": 0,
+      "mib": 128,
+      "burst": 0,
+      "inside": 0,
+      "ns_per_pair": 116.40625,
+      "samples": 3,
+      "baseline_ns_per_pair": 128.546875,
+      "ratio": 0.9055548802722743
+    },
+    {
+      "mode": 0,
+      "mib": 128,
+      "burst": 0,
+      "inside": 1,
+      "ns_per_pair": 343.046875,
+      "samples": 3,
+      "baseline_ns_per_pair": 396.671875,
+      "ratio": 0.8648126994130855
+    },
+    {
+      "mode": 0,
+      "mib": 128,
+      "burst": 1,
+      "inside": 0,
+      "ns_per_pair": 109.0625,
+      "samples": 3,
+      "baseline_ns_per_pair": 140.5,
+      "ratio": 0.7762455516014235
+    },
+    {
+      "mode": 0,
+      "mib": 128,
+      "burst": 1,
+      "inside": 1,
+      "ns_per_pair": 299.875,
+      "samples": 3,
+      "baseline_ns_per_pair": 353.0,
+      "ratio": 0.8495042492917847
+    },
+    {
+      "mode": 0,
+      "mib": 512,
+      "burst": 0,
+      "inside": 0,
+      "ns_per_pair": 228.125,
+      "samples": 3,
+      "baseline_ns_per_pair": 239.703125,
+      "ratio": 0.9516980640114725
+    },
+    {
+      "mode": 0,
+      "mib": 512,
+      "burst": 0,
+      "inside": 1,
+      "ns_per_pair": 461.625,
+      "samples": 3,
+      "baseline_ns_per_pair": 480.515625,
+      "ratio": 0.9606867622670959
+    },
+    {
+      "mode": 0,
+      "mib": 512,
+      "burst": 1,
+      "inside": 0,
+      "ns_per_pair": 212.1875,
+      "samples": 3,
+      "baseline_ns_per_pair": 238.15625,
+      "ratio": 0.890959191707125
+    },
+    {
+      "mode": 0,
+      "mib": 512,
+      "burst": 1,
+      "inside": 1,
+      "ns_per_pair": 482.3125,
+      "samples": 3,
+      "baseline_ns_per_pair": 524.640625,
+      "ratio": 0.9193197724632933
+    },
+    {
+      "mode": 1,
+      "mib": 1,
+      "burst": 0,
+      "inside": 0,
+      "ns_per_pair": 24.34375,
+      "samples": 3,
+      "baseline_ns_per_pair": 24.40625,
+      "ratio": 0.9974391805377721
+    },
+    {
+      "mode": 1,
+      "mib": 1,
+      "burst": 0,
+      "inside": 1,
+      "ns_per_pair": 89.875,
+      "samples": 3,
+      "baseline_ns_per_pair": 96.765625,
+      "ratio": 0.9287905699983853
+    },
+    {
+      "mode": 1,
+      "mib": 1,
+      "burst": 1,
+      "inside": 0,
+      "ns_per_pair": 21.078125,
+      "samples": 3,
+      "baseline_ns_per_pair": 21.203125,
+      "ratio": 0.9941046425939573
+    },
+    {
+      "mode": 1,
+      "mib": 1,
+      "burst": 1,
+      "inside": 1,
+      "ns_per_pair": 81.234375,
+      "samples": 3,
+      "baseline_ns_per_pair": 85.03125,
+      "ratio": 0.9553472987872106
+    },
+    {
+      "mode": 1,
+      "mib": 16,
+      "burst": 0,
+      "inside": 0,
+      "ns_per_pair": 32.953125,
+      "samples": 3,
+      "baseline_ns_per_pair": 32.59375,
+      "ratio": 1.011025886864813
+    },
+    {
+      "mode": 1,
+      "mib": 16,
+      "burst": 0,
+      "inside": 1,
+      "ns_per_pair": 186.546875,
+      "samples": 3,
+      "baseline_ns_per_pair": 193.484375,
+      "ratio": 0.964144391504482
+    },
+    {
+      "mode": 1,
+      "mib": 16,
+      "burst": 1,
+      "inside": 0,
+      "ns_per_pair": 28.59375,
+      "samples": 3,
+      "baseline_ns_per_pair": 31.609375,
+      "ratio": 0.9045971329708354
+    },
+    {
+      "mode": 1,
+      "mib": 16,
+      "burst": 1,
+      "inside": 1,
+      "ns_per_pair": 163.359375,
+      "samples": 3,
+      "baseline_ns_per_pair": 168.484375,
+      "ratio": 0.9695817490494296
+    },
+    {
+      "mode": 1,
+      "mib": 128,
+      "burst": 0,
+      "inside": 0,
+      "ns_per_pair": 120.015625,
+      "samples": 3,
+      "baseline_ns_per_pair": 97.65625,
+      "ratio": 1.22896
+    },
+    {
+      "mode": 1,
+      "mib": 128,
+      "burst": 0,
+      "inside": 1,
+      "ns_per_pair": 303.453125,
+      "samples": 3,
+      "baseline_ns_per_pair": 321.78125,
+      "ratio": 0.9430416626201806
+    },
+    {
+      "mode": 1,
+      "mib": 128,
+      "burst": 1,
+      "inside": 0,
+      "ns_per_pair": 116.125,
+      "samples": 3,
+      "baseline_ns_per_pair": 98.265625,
+      "ratio": 1.181745905549372
+    },
+    {
+      "mode": 1,
+      "mib": 128,
+      "burst": 1,
+      "inside": 1,
+      "ns_per_pair": 293.21875,
+      "samples": 3,
+      "baseline_ns_per_pair": 297.96875,
+      "ratio": 0.9840587309910854
+    },
+    {
+      "mode": 1,
+      "mib": 512,
+      "burst": 0,
+      "inside": 0,
+      "ns_per_pair": 130.15625,
+      "samples": 3,
+      "baseline_ns_per_pair": 146.15625,
+      "ratio": 0.8905281163138764
+    },
+    {
+      "mode": 1,
+      "mib": 512,
+      "burst": 0,
+      "inside": 1,
+      "ns_per_pair": 373.484375,
+      "samples": 3,
+      "baseline_ns_per_pair": 393.109375,
+      "ratio": 0.9500775070551294
+    },
+    {
+      "mode": 1,
+      "mib": 512,
+      "burst": 1,
+      "inside": 0,
+      "ns_per_pair": 285.265625,
+      "samples": 3,
+      "baseline_ns_per_pair": 198.21875,
+      "ratio": 1.439145514740659
+    },
+    {
+      "mode": 1,
+      "mib": 512,
+      "burst": 1,
+      "inside": 1,
+      "ns_per_pair": 387.765625,
+      "samples": 3,
+      "baseline_ns_per_pair": 400.859375,
+      "ratio": 0.9673358019879166
+    }
+  ]
+}

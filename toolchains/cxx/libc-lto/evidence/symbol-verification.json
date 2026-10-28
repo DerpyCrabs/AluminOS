@@ -1,0 +1,42 @@
+{
+  "union_missing": [],
+  "union_added": [],
+  "duplicate_definitions": [
+    [
+      [
+        "_ZN13FutexLockImplILb0EE4lockEv",
+        "W"
+      ],
+      3
+    ],
+    [
+      [
+        "_ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEicEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+        "W"
+      ],
+      3
+    ],
+    [
+      [
+        "_ZN3frg11_fmt_basics12print_digitsITkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEjcEEvRT_T0_biiicbbbbbbNS_14locale_optionsIT1_EE",
+        "W"
+      ],
+      3
+    ],
+    [
+      [
+        "_ZN3frg11_fmt_basics14format_integerIiTkNS_4SinkENS_19stack_buffer_loggerIN5mlibc9PanicSinkELm512EE4itemEEEvT_NS_14format_optionsERT0_",
+        "W"
+      ],
+      3
+    ],
+    [
+      [
+        "_ZN3frg11unique_lockI13FutexLockImplILb0EEE6unlockEv",
+        "W"
+      ],
+      3
+    ]
+  ],
+  "binding_type_visibility_changes": {}
+}

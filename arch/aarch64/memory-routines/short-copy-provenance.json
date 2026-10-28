@@ -1,0 +1,10 @@
+{
+  "baseline_sha256": "46ac2464765aaf9ef40cb7d8d8f81b46df9dc25e38fc7b86f240f525c49ea88b",
+  "candidate_sha256": "f21d1c7397b866aede71c7172ed6aac2db1fdbc795c26866efd18020805bca00",
+  "changes": [
+    "private symbols and local labels",
+    "early exact16 branch",
+    "Q0 leaf load/store"
+  ],
+  "selected": false
+}

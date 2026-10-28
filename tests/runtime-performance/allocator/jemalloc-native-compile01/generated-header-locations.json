@@ -1,0 +1,24 @@
+[
+  {
+    "from": "tests/runtime-performance/allocator/jemalloc-native-compile01/attempt06/prepared/jemalloc-5.3.0",
+    "retained_local": "target/retained-evidence/jemalloc-native-compile01/attempt06/prepared/jemalloc-5.3.0",
+    "remote_original": "spark-2:/home/crab/Projects/AluminOS-jemalloc-native-compile01/attempt06/prepared/jemalloc-5.3.0",
+    "sha256": {
+      "include/jemalloc/jemalloc_defs.h": "e879f0f1acdf08c1b006d492b37ccf575f399392d1fb0faa696b54eeb559a5d3",
+      "include/jemalloc/jemalloc.h": "88b322d2b4a322e058936f98a58b357982685a254e331f26c758c68a2ece9f58",
+      "include/jemalloc/internal/private_namespace.h": "0c36434bc53990b24501bece0a57597d55d404f3a7e3767527297db2bb2c4093",
+      "include/jemalloc/internal/jemalloc_internal_defs.h": "7d368b288754583df4549e83e967acedbcbcc35cdd3759edf2f5ef16a2da8ca6"
+    }
+  },
+  {
+    "from": "tests/runtime-performance/allocator/jemalloc-native-compile01/attempt07/prepared/jemalloc-5.3.0",
+    "retained_local": "target/retained-evidence/jemalloc-native-compile01/attempt07/prepared/jemalloc-5.3.0",
+    "remote_original": "spark-2:/home/crab/Projects/AluminOS-jemalloc-native-compile01/attempt07/prepared/jemalloc-5.3.0",
+    "sha256": {
+      "include/jemalloc/jemalloc_defs.h": "e879f0f1acdf08c1b006d492b37ccf575f399392d1fb0faa696b54eeb559a5d3",
+      "include/jemalloc/jemalloc.h": "88b322d2b4a322e058936f98a58b357982685a254e331f26c758c68a2ece9f58",
+      "include/jemalloc/internal/private_namespace.h": "0c36434bc53990b24501bece0a57597d55d404f3a7e3767527297db2bb2c4093",
+      "include/jemalloc/internal/jemalloc_internal_defs.h": "7d368b288754583df4549e83e967acedbcbcc35cdd3759edf2f5ef16a2da8ca6"
+    }
+  }
+]

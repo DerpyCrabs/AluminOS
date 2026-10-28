@@ -17,7 +17,7 @@ unsafe impl NativeServices for Model{
     fn map_zeroed(&self,n:usize,mode:MappingAccess)->Result<View>{Ok(View{pages:std::mem::ManuallyDrop::new(self.allocate_pages(n)?),mode})}
     fn map_file(&self,cap:&Cap,offset:u64,length:usize,mode:MappingAccess,view:FileView)->Result<View>{
         self.validate(cap)?;if !cap.access.readable(){return Err(Error::Denied);}
-        let (count,copy)=file_view_plan(self.metadata(cap)?,offset,length,mode,view)?;
+        let (count,copy)=file_view_plan(self.metadata(cap)?,offset,length,mode,view,7168)?;
         let pages=self.allocate_pages(count)?;
         let bytes=unsafe{std::slice::from_raw_parts_mut(pages.base().as_ptr(),pages.bytes())};
         populate_view(bytes,copy,offset,|at,out|{let n=out.len().min(3);self.read_at(cap,at,&mut out[..n])})?;
@@ -160,6 +160,16 @@ fn browser_export_calls_real_resources_dirents_and_partial_pread(){unsafe{
     assert_eq!(aluminos_libc_v1_FutexWait(view.cast(),0,&timeout),110);model.park_view.set(0);
     assert_eq!(aluminos_libc_v1_VmUnmap(view,4096),0);
     assert_eq!(aluminos_libc_v1_VmMap(ptr::null_mut(),4096,3,0x22,-1,0,&mut view),0);
+    let mut large=ptr::null_mut();let large_bytes=32*1024*1024;
+    assert_eq!(aluminos_libc_v1_VmMap(ptr::null_mut(),large_bytes,3,0x22,-1,0,&mut large),0);
+    large.cast::<u8>().write(0x57);large.cast::<u8>().add(large_bytes-1).write(0x91);
+    assert_eq!(aluminos_libc_v1_VmProtect(large,large_bytes,1),0);
+    assert_eq!((large.cast::<u8>().read(),large.cast::<u8>().add(large_bytes-1).read()),(0x57,0x91));
+    assert_eq!(aluminos_libc_v1_VmProtect(large,large_bytes,3),0);
+    assert_eq!(aluminos_libc_v1_VmUnmap(large,large_bytes),0);
+    let mut untouched=0x1234usize as *mut c_void;
+    assert_eq!(aluminos_libc_v1_VmMap(ptr::null_mut(),isize::MAX as usize,3,0x22,-1,0,&mut untouched),12);
+    assert_eq!(untouched as usize,0x1234);
     model.fail_protect.set(true);let released=model.released.get();
     assert_eq!(aluminos_libc_v1_VmProtect(view,4096,1),5);
     assert_eq!(aluminos_libc_v1_VmUnmap(view,4096),5);assert_eq!(model.released.get(),released);

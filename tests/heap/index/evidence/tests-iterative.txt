@@ -1,0 +1,11 @@
+
+running 6 tests
+test const_metadata_and_edges ... ok
+test exhaustive_small_patterns ... ok
+test arbitrary_fragmentation_and_cross_word_runs ... ok
+test rebuild_clears_padded_subtrees ... ok
+test static_bootstrap_initializer ... ok
+test mixed_histories ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+

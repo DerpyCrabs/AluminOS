@@ -101,8 +101,13 @@ pub trait TableEncoder {
     }
 
     /// Opt-in for immutable bootstrap construction only. Only 512-page blocks
-    /// are supported; live extension/change planners always emit 4 KiB leaves.
+    /// are supported; owned runtime policy is a separate opt-in below.
     fn bootstrap_block_pages(&self, _permissions: Permissions, _kind: MemoryKind) -> Option<u64> {
+        None
+    }
+    /// Independent opt-in for exclusive owned runtime mappings. Only 512-page
+    /// Normal blocks are supported; existing table descriptors are never promoted.
+    fn owned_block_pages(&self, _permissions: Permissions, _kind: MemoryKind) -> Option<u64> {
         None
     }
     fn encode_block(
@@ -173,6 +178,10 @@ pub struct InspectionReport {
     pub leaf_pages: u64,
     /// Freshly decoded level-2 2 MiB descriptors, independent of builder policy.
     pub block_leaves: u64,
+    /// Block counts classified by freshly verified effective permissions.
+    pub block_read_only: u64,
+    pub block_read_write: u64,
+    pub block_read_execute: u64,
     /// Successfully checked multi-page L3 runs, with every raw word freshly read.
     pub canonical_leaf_runs: u64,
     pub root_pages: usize,
@@ -337,8 +346,7 @@ fn bootstrap_leaf_pages<E: TableEncoder>(
                 .physical_range()
                 .page(page)
                 .ok_or(TableError::Geometry)?;
-            if mapping.permissions() == Permissions::ReadWrite
-                && mapping.kind() == MemoryKind::Normal
+            if mapping.kind() == MemoryKind::Normal
                 && remaining >= 512
                 && va.get() % (512 * PAGE_SIZE) == 0
                 && pa.get() % (512 * PAGE_SIZE) == 0
@@ -628,6 +636,9 @@ fn inspect_tree<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
             table_pages: 0,
             leaf_pages: 0,
             block_leaves: 0,
+            block_read_only: 0,
+            block_read_write: 0,
+            block_read_execute: 0,
             canonical_leaf_runs: 0,
             root_pages: root_count,
         },
@@ -856,9 +867,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> Walker<'_, 
                     if pages == 512
                         && (va.get().checked_add(bytes).ok_or(TableError::Geometry)?
                             > m.virtual_range().end().get()
-                            || kind != MemoryKind::Normal
-                            || !access.writable
-                            || access.executable)
+                            || kind != MemoryKind::Normal)
                     {
                         return Err(TableError::Mismatch);
                     }
@@ -879,6 +888,13 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> Walker<'_, 
                         .ok_or(TableError::Capacity)?;
                     if pages == 512 {
                         self.report.block_leaves += 1;
+                        if access.executable {
+                            self.report.block_read_execute += 1;
+                        } else if access.writable {
+                            self.report.block_read_write += 1;
+                        } else {
+                            self.report.block_read_only += 1;
+                        }
                     }
                 }
             }

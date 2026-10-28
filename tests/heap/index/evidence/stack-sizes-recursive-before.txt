@@ -1,0 +1,148 @@
+
+File: tests-opt-bin
+Format: elf64-littleaarch64
+Arch: aarch64
+AddressSize: 64bit
+LoadName: <Not found>
+StackSizes [
+  Entry {
+    Functions: [_RINvNtCs4zZ7IgmlIZ2_4core6result13unwrap_failedNtNtNtB4_5alloc6layout11LayoutErrorECs9NwxIsoCLwG_5tests]
+    Size: 0x20
+  }
+  Entry {
+    Functions: [_RINvNtCs4zZ7IgmlIZ2_4core9panicking13assert_failedANtNtCs9NwxIsoCLwG_5tests10heap_index4Nodej1_BM_EBR_]
+    Size: 0x20
+  }
+  Entry {
+    Functions: [_RINvNtCs4zZ7IgmlIZ2_4core9panicking13assert_failedINtNtCs6nhzU1LJssM_5alloc3vec3VecNtNtCs9NwxIsoCLwG_5tests10heap_index4NodeEBM_EB1n_]
+    Size: 0x20
+  }
+  Entry {
+    Functions: [_RINvNtCs4zZ7IgmlIZ2_4core9panicking13assert_failedINtNtCs6nhzU1LJssM_5alloc3vec3VecjEBM_ECs9NwxIsoCLwG_5tests]
+    Size: 0x20
+  }
+  Entry {
+    Functions: [_RINvNtCs4zZ7IgmlIZ2_4core9panicking13assert_failedRSNtNtCs9NwxIsoCLwG_5tests10heap_index4NodeINtNtCs6nhzU1LJssM_5alloc3vec3VecBO_EEBS_]
+    Size: 0x20
+  }
+  Entry {
+    Functions: [_RNvMs7_NtCs6nhzU1LJssM_5alloc7raw_vecINtB5_6RawVecTjjEE8grow_oneCs9NwxIsoCLwG_5tests]
+    Size: 0x40
+  }
+  Entry {
+    Functions: [_RNvMs8_NtCs6nhzU1LJssM_5alloc7raw_vecNtB5_11RawVecInner11finish_growCs9NwxIsoCLwG_5tests]
+    Size: 0x20
+  }
+  Entry {
+    Functions: [_RINvNtNtCs44iqIgu6rqw_3std3sys9backtrace28___rust_begin_short_backtraceFENtNtB6_7process8ExitCodeB19_ECs9NwxIsoCLwG_5tests]
+    Size: 0x10
+  }
+  Entry {
+    Functions: [_RNCINvNtCs44iqIgu6rqw_3std2rt10lang_startNtNtB6_7process8ExitCodeE0Cs9NwxIsoCLwG_5tests]
+    Size: 0x10
+  }
+  Entry {
+    Functions: [_RNSNvYNCINvNtCs44iqIgu6rqw_3std2rt10lang_startNtNtBb_7process8ExitCodeE0INtNtNtCs4zZ7IgmlIZ2_4core3ops8function6FnOnceuE9call_once6vtableCs9NwxIsoCLwG_5tests]
+    Size: 0x10
+  }
+  Entry {
+    Functions: [_RNvCs9NwxIsoCLwG_5tests4main]
+    Size: 0x40
+  }
+  Entry {
+    Functions: [_RNvMs_NtCs9NwxIsoCLwG_5tests10heap_indexNtB4_5Shape13refresh_inner]
+    Size: 0x80
+  }
+  Entry {
+    Functions: [_RNvMs_NtCs9NwxIsoCLwG_5tests10heap_indexNtB4_5Shape6search]
+    Size: 0x90
+  }
+  Entry {
+    Functions: [_RNvXs1g_NtCs4zZ7IgmlIZ2_4core3fmtRANtNtCs9NwxIsoCLwG_5tests10heap_index4Nodej1_NtB6_5Debug3fmtBB_]
+    Size: 0x30
+  }
+  Entry {
+    Functions: [_RNvXs1g_NtCs4zZ7IgmlIZ2_4core3fmtRINtNtCs6nhzU1LJssM_5alloc3vec3VecNtNtCs9NwxIsoCLwG_5tests10heap_index4NodeENtB6_5Debug3fmtB17_]
+    Size: 0x40
+  }
+  Entry {
+    Functions: [_RNvXs1g_NtCs4zZ7IgmlIZ2_4core3fmtRINtNtCs6nhzU1LJssM_5alloc3vec3VecjENtB6_5Debug3fmtCs9NwxIsoCLwG_5tests]
+    Size: 0x40
+  }
+  Entry {
+    Functions: [_RNvXs1g_NtCs4zZ7IgmlIZ2_4core3fmtRNtNtCs9NwxIsoCLwG_5tests10heap_index4NodeNtB6_5Debug3fmtBA_]
+    Size: 0x50
+  }
+  Entry {
+    Functions: [_RNvXs1g_NtCs4zZ7IgmlIZ2_4core3fmtRRSNtNtCs9NwxIsoCLwG_5tests10heap_index4NodeNtB6_5Debug3fmtBC_]
+    Size: 0x40
+  }
+  Entry {
+    Functions: [_RNvXs1g_NtCs4zZ7IgmlIZ2_4core3fmtRjNtB6_5Debug3fmtCs9NwxIsoCLwG_5tests]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvXs1g_NtCs4zZ7IgmlIZ2_4core3fmtRmNtB6_5Debug3fmtCs9NwxIsoCLwG_5tests]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvXsW_NtNtCs4zZ7IgmlIZ2_4core3fmt3nummNtB7_5Debug3fmt]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvXsd_NtNtCs4zZ7IgmlIZ2_4core5alloc6layoutNtB5_11LayoutErrorNtNtB9_3fmt5Debug3fmt]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvYNCNvCs9NwxIsoCLwG_5tests15mixed_histories0INtNtNtCs4zZ7IgmlIZ2_4core3ops8function6FnOnceuE9call_onceB6_]
+    Size: 0x2A0
+  }
+  Entry {
+    Functions: [_RNvYNCNvCs9NwxIsoCLwG_5tests24const_metadata_and_edges0INtNtNtCs4zZ7IgmlIZ2_4core3ops8function6FnOnceuE9call_onceB6_]
+    Size: 0x60
+  }
+  Entry {
+    Functions: [_RNvYNCNvCs9NwxIsoCLwG_5tests25exhaustive_small_patterns0INtNtNtCs4zZ7IgmlIZ2_4core3ops8function6FnOnceuE9call_onceB6_]
+    Size: 0x200
+  }
+  Entry {
+    Functions: [_RNvYNCNvCs9NwxIsoCLwG_5tests28static_bootstrap_initializer0INtNtNtCs4zZ7IgmlIZ2_4core3ops8function6FnOnceuE9call_onceB6_]
+    Size: 0x50
+  }
+  Entry {
+    Functions: [_RNvYNCNvCs9NwxIsoCLwG_5tests30rebuild_clears_padded_subtrees0INtNtNtCs4zZ7IgmlIZ2_4core3ops8function6FnOnceuE9call_onceB6_]
+    Size: 0x670
+  }
+  Entry {
+    Functions: [_RNvYNCNvCs9NwxIsoCLwG_5tests43arbitrary_fragmentation_and_cross_word_runs0INtNtNtCs4zZ7IgmlIZ2_4core3ops8function6FnOnceuE9call_onceB6_]
+    Size: 0x230
+  }
+  Entry {
+    Functions: [main]
+    Size: 0x20
+  }
+  Entry {
+    Functions: [OUTLINED_FUNCTION_0]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvCsaS0kMgGQ6Nj_7___rustc12___rust_alloc]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvCsaS0kMgGQ6Nj_7___rustc14___rust_dealloc]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvCsaS0kMgGQ6Nj_7___rustc14___rust_realloc]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvCsaS0kMgGQ6Nj_7___rustc19___rust_alloc_zeroed]
+    Size: 0x0
+  }
+  Entry {
+    Functions: [_RNvCsaS0kMgGQ6Nj_7___rustc35___rust_no_alloc_shim_is_unstable_v2]
+    Size: 0x0
+  }
+]

@@ -1,0 +1,21 @@
+{
+  "argv": [
+    "sudo",
+    "-n",
+    "perf",
+    "stat",
+    "-x",
+    ";",
+    "-e",
+    "{armv8_pmuv3_1/cpu_cycles/G,armv8_pmuv3_1/inst_retired/G,armv8_pmuv3_1/dtlb_walk/G,armv8_pmuv3_1/itlb_walk/G,armv8_pmuv3_1/l1d_cache_refill/G,armv8_pmuv3_1/stall_backend/G}",
+    "-t",
+    "3420686,3420687,3420688,3420695",
+    "-o",
+    "/home/crab/Projects/AluminOS-runs/run.r9O1In3a/target/xtask/logs/run-1793139907284268597-3413481/aarch64-browser-speedometer-1793139933136456530-3413481/pmu-window-stat.txt",
+    "--",
+    "sleep",
+    "20"
+  ],
+  "description": "20s guest-only hardware counting window across QEMU threads; no guest hooks or sampled interrupts",
+  "prior_attempt": "comm-name lookup found no CPU 0/KVM name; no perf command executed"
+}

@@ -4,6 +4,8 @@ pub mod launch;
 pub mod display;
 pub mod memory_probe;
 pub mod mapping_benchmark;
+pub mod memory_compare;
+pub mod owner_ledger;
 pub use memory_probe::{classify_memory_probe, ImageCase, MemoryCase};
 pub mod qmp;
 pub mod input;

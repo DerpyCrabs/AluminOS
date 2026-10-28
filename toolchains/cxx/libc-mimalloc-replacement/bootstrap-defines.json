@@ -1,0 +1,9 @@
+{
+  "pthread_key_create": "aluminos_mimalloc_key_create",
+  "pthread_key_delete": "aluminos_mimalloc_key_delete",
+  "pthread_setspecific": "aluminos_mimalloc_key_set",
+  "pthread_mutex_lock": "aluminos_mimalloc_mutex_lock",
+  "pthread_mutex_trylock": "aluminos_mimalloc_mutex_trylock",
+  "pthread_mutex_unlock": "aluminos_mimalloc_mutex_unlock",
+  "pthread_mutex_destroy": "aluminos_mimalloc_mutex_destroy"
+}

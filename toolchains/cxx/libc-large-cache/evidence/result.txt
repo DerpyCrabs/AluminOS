@@ -1,0 +1,11 @@
+Spark1 CPU5, pinned Clang19.1.1 -O2 -std=c++23 -pthread; timeout30s exit0
+PASS actual-source policy, exact leases, reuse/content, alignment, failure reclaim, slot/64MiB caps, mixed actual-frg cross-thread frees maps=1219 unmaps=1219
+
+Expanded assertions passed:
+- blocked raw eviction: concurrent take, pending-byte accounting, capacity bypass;
+- blocked raw reclaim: concurrent take/release, pending-byte accounting, empty after join;
+- deterministically 4KiB-aligned but not2MiB-aligned mapped exact subspan rejects incompatible reuse;
+- ordinary and aligned raw allocation failures each retry exactly once;
+- both final failures trigger the original __ensure branch (forked host SIGABRT handler verifies two attempts);
+- final raw ledger has1219exactmaps and1219exactunmaps.
+Production cache/policy implementation unchanged by this test expansion.

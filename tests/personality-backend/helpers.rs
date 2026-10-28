@@ -168,13 +168,21 @@ fn directory_snapshot_owns_names_identity_and_capability_routes() {
 #[test]
 fn mapping_population_partial_error_and_immutable_admission(){
     let mut m=metadata(2,FileKind::Regular,permissions(),now(1));m.length=4100;
-    assert_eq!(file_view_plan(m,0,4096,MappingAccess::ReadOnly,FileView::Immutable),Err(Error::Unsupported));
+    assert_eq!(file_view_plan(m,0,4096,MappingAccess::ReadOnly,FileView::Immutable,7168),Err(Error::Unsupported));
     m.permissions.write=false;
-    assert_eq!(file_view_plan(m,4096,4,MappingAccess::ReadOnly,FileView::Immutable),Ok((1,4)));
-    assert_eq!(file_view_plan(m,8192,4,MappingAccess::ReadOnly,FileView::Private),Err(Error::Unsupported));
+    assert_eq!(file_view_plan(m,4096,4,MappingAccess::ReadOnly,FileView::Immutable,7168),Ok((1,4)));
+    assert_eq!(file_view_plan(m,8192,4,MappingAccess::ReadOnly,FileView::Private,7168),Err(Error::Unsupported));
     let mut bytes=[0x55;8];let mut calls=0;
     populate_view(&mut bytes,5,10,|offset,out|{calls+=1;let n=out.len().min(2);out[..n].fill(offset as u8);Ok(n)}).unwrap();
     assert_eq!(calls,3);assert_eq!(bytes,[10,10,12,12,14,0,0,0]);
     assert_eq!(populate_view(&mut bytes,5,0,|_,_|Ok(0)),Err(Error::Io));
     assert_eq!(populate_view(&mut bytes,5,0,|_,_|Err(Error::Interrupted)),Err(Error::Interrupted));
+}
+
+#[test]
+fn file_mapping_uses_supplied_platform_capacity() {
+    let mut m=metadata(2,FileKind::Regular,permissions(),now(1));
+    m.length=32*1024*1024;
+    assert_eq!(file_view_plan(m,0,m.length as usize,MappingAccess::ReadWrite,FileView::Private,7168),Err(Error::Exhausted));
+    assert_eq!(file_view_plan(m,0,m.length as usize,MappingAccess::ReadWrite,FileView::Private,8192),Ok((8192,m.length as usize)));
 }

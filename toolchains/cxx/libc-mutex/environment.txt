@@ -1,0 +1,11 @@
+Linux spark-13c3 6.17.0-1032-nvidia #32-Ubuntu SMP PREEMPT_DYNAMIC Wed Aug 19 17:40:46 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin
+4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1  /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++
+a7497b58bd8d89a24e8831347e62d282acc80ef73979c602e852de2e93725e40  upstream-threads.cpp
+f79f5d7e90f1c765b3c09751e1030256a54fbd8443e16b9bcf43a24d721539f4  upstream-thread-types.hpp
+e9a02a3981de58790e6aecec032eaa45c06c50cc0f878b1731ba652903c52c0d  harness.cpp
+c113bda81cc0496dda71006933d30a67b2cf91ef23a0185740526b6de74d776d  candidate.patch
+clang++ -std=c++20 -O2 -g -pthread harness.cpp -o harness

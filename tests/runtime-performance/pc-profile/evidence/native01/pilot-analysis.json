@@ -1,0 +1,1019 @@
+{
+  "inputs": {
+    "/tmp/os-perf-pilot-raw.txt": "45e1102d7b32dccc8ff149204eda28a09d0e0cebdc243e433266a29c4d4d5fa0",
+    "/tmp/os-string-profile-symbols.txt": "4598244550f521cd2c301dd52d015ff8bccb21102097dfa2f049abb6f197111d"
+  },
+  "filters": {
+    "pid": 2768850,
+    "tid": 2768921,
+    "misc": 4,
+    "start_ns": null,
+    "end_ns": null,
+    "slide": 0
+  },
+  "first_ns": 549941048847024,
+  "last_ns": 549944060794752,
+  "totals": {
+    "samples": 291,
+    "period": 10944245441,
+    "period_one_samples": 3
+  },
+  "unknown_sample_pct": 0.0,
+  "unknown_period_pct": 0.0,
+  "all_context_counts": {
+    "4": 291
+  },
+  "classes": {
+    "OS/Rust": {
+      "samples": 195,
+      "period": 7274116249
+    },
+    "engine": {
+      "samples": 59,
+      "period": 2368385565
+    },
+    "libc/frg": {
+      "samples": 12,
+      "period": 416006733
+    },
+    "other": {
+      "samples": 7,
+      "period": 252881380
+    },
+    "raster": {
+      "samples": 18,
+      "period": 632855514
+    }
+  },
+  "symbols": [
+    {
+      "address": "0xffffffff80158c84",
+      "end": "0xffffffff80158f60",
+      "symbol": "compiler_builtins::int::specialized_div_rem::u128_div_rem",
+      "aliases": [
+        "compiler_builtins::int::specialized_div_rem::u128_div_rem"
+      ],
+      "category": "OS/Rust",
+      "samples": 91,
+      "period": 3490313568,
+      "sample_pct": 31.27147766323024,
+      "period_pct": 31.891769851253283
+    },
+    {
+      "address": "0xffffffff8003005c",
+      "end": "0xffffffff800302b0",
+      "symbol": "<aluminos_kernel::acpi_host::native::BootstrapHost>::delay",
+      "aliases": [
+        "<aluminos_kernel::acpi_host::native::BootstrapHost>::delay"
+      ],
+      "category": "OS/Rust",
+      "samples": 74,
+      "period": 2873028545,
+      "sample_pct": 25.42955326460481,
+      "period_pct": 26.2514995710612
+    },
+    {
+      "address": "0xffffffff80420b2c",
+      "end": "0xffffffff80420c28",
+      "symbol": "AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::~HashTable()",
+      "aliases": [
+        "AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::~HashTable()"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 452529279,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 4.134860474754223
+    },
+    {
+      "address": "0xffffffff81b95d2c",
+      "end": "0xffffffff81b95ef8",
+      "symbol": "neon::lowp::clamp_01(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))",
+      "aliases": [
+        "neon::lowp::clamp_01(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))"
+      ],
+      "category": "raster",
+      "samples": 10,
+      "period": 343443395,
+      "sample_pct": 3.4364261168384878,
+      "period_pct": 3.138118537741957
+    },
+    {
+      "address": "0xffffffff80042b38",
+      "end": "0xffffffff80042cd8",
+      "symbol": "aluminos_kernel::heap::reserve",
+      "aliases": [
+        "aluminos_kernel::heap::reserve"
+      ],
+      "category": "OS/Rust",
+      "samples": 9,
+      "period": 336150372,
+      "sample_pct": 3.0927835051546393,
+      "period_pct": 3.071480567684392
+    },
+    {
+      "address": "0xffffffff8009c888",
+      "end": "0xffffffff8009d018",
+      "symbol": "<aluminos_scene::CpuRenderer as aluminos_scene::Renderer>::render",
+      "aliases": [
+        "<aluminos_scene::CpuRenderer as aluminos_scene::Renderer>::render"
+      ],
+      "category": "OS/Rust",
+      "samples": 12,
+      "period": 252921790,
+      "sample_pct": 4.123711340206185,
+      "period_pct": 2.3110025388547024
+    },
+    {
+      "address": "0xffffffff82051724",
+      "end": "0xffffffff82051914",
+      "symbol": "frg::sharded_slab::pool<ShardedSlabPolicy>::slab_allocate(frg::sharded_slab::pool<ShardedSlabPolicy>::bucket*, unsigned long)",
+      "aliases": [
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::slab_allocate(frg::sharded_slab::pool<ShardedSlabPolicy>::bucket*, unsigned long)"
+      ],
+      "category": "libc/frg",
+      "samples": 4,
+      "period": 146524805,
+      "sample_pct": 1.3745704467353952,
+      "period_pct": 1.3388296688877228
+    },
+    {
+      "address": "0xffffffff80001a80",
+      "end": "0xffffffff80001cac",
+      "symbol": "memcpy",
+      "aliases": [
+        "aluminos_arm_copy_candidate",
+        "aluminos_arm_copy_candidate_sc",
+        "aluminos_arm_move_candidate",
+        "aluminos_arm_move_candidate_sc",
+        "memcpy",
+        "memmove"
+      ],
+      "category": "libc/frg",
+      "samples": 4,
+      "period": 141888580,
+      "sample_pct": 1.3745704467353952,
+      "period_pct": 1.2964674519126584
+    },
+    {
+      "address": "0xffffffff80160164",
+      "end": "0xffffffff80160184",
+      "symbol": "__udivti3",
+      "aliases": [
+        "__udivti3"
+      ],
+      "category": "other",
+      "samples": 3,
+      "period": 116189396,
+      "sample_pct": 1.0309278350515463,
+      "period_pct": 1.061648302995145
+    },
+    {
+      "address": "0xffffffff81b97b4c",
+      "end": "0xffffffff81b97d50",
+      "symbol": "neon::lowp::store_8888(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))",
+      "aliases": [
+        "neon::lowp::store_8888(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))"
+      ],
+      "category": "raster",
+      "samples": 3,
+      "period": 105895318,
+      "sample_pct": 1.0309278350515463,
+      "period_pct": 0.967589027227848
+    },
+    {
+      "address": "0xffffffff80878a40",
+      "end": "0xffffffff80878b94",
+      "symbol": "Web::DOM::NamedNodeMap::get_attribute(AK::FlyString const&, unsigned long*) const",
+      "aliases": [
+        "Web::DOM::NamedNodeMap::get_attribute(AK::FlyString const&, unsigned long*) const"
+      ],
+      "category": "engine",
+      "samples": 3,
+      "period": 97914960,
+      "sample_pct": 1.0309278350515463,
+      "period_pct": 0.8946707247005353
+    },
+    {
+      "address": "0xffffffff80172a34",
+      "end": "0xffffffff80172b20",
+      "symbol": "AK::Traits<AK::String>::hash(AK::String const&)",
+      "aliases": [
+        "AK::Traits<AK::String>::hash(AK::String const&)"
+      ],
+      "category": "engine",
+      "samples": 3,
+      "period": 95079218,
+      "sample_pct": 1.0309278350515463,
+      "period_pct": 0.8687599205680131
+    },
+    {
+      "address": "0xffffffff8005be4c",
+      "end": "0xffffffff8005c090",
+      "symbol": "<aluminos_kernel::acpi_host::native::BootstrapHost as aluminos_acpi::host::Host>::restore_interrupts",
+      "aliases": [
+        "<aluminos_kernel::acpi_host::native::BootstrapHost as aluminos_acpi::host::Host>::restore_interrupts"
+      ],
+      "category": "OS/Rust",
+      "samples": 2,
+      "period": 78056207,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.7132168902899516
+    },
+    {
+      "address": "0xffffffff802087ac",
+      "end": "0xffffffff80208994",
+      "symbol": "AK::Traits<JS::PropertyKey>::hash(JS::PropertyKey const&)",
+      "aliases": [
+        "AK::Traits<JS::PropertyKey>::hash(JS::PropertyKey const&)"
+      ],
+      "category": "engine",
+      "samples": 2,
+      "period": 74355053,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.679398624609117
+    },
+    {
+      "address": "0xffffffff8001caec",
+      "end": "0xffffffff8001cce0",
+      "symbol": "<aluminos_kernel::arch::memory::Active>::present_display",
+      "aliases": [
+        "<aluminos_kernel::arch::memory::Active>::present_display"
+      ],
+      "category": "OS/Rust",
+      "samples": 2,
+      "period": 73566127,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6721900326211808
+    },
+    {
+      "address": "0xffffffff80001ec0",
+      "end": "0xffffffff80001fe0",
+      "symbol": "memset",
+      "aliases": [
+        "aluminos_arm_fill_candidate",
+        "memset"
+      ],
+      "category": "libc/frg",
+      "samples": 2,
+      "period": 72912085,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6662139056828194
+    },
+    {
+      "address": "0xffffffff801d809c",
+      "end": "0xffffffff801d825c",
+      "symbol": "AK::HashMap<AK::Utf16String, GC::Ptr<JS::PrimitiveString>, AK::Traits<AK::Utf16String>, AK::Traits<GC::Ptr<JS::PrimitiveString> >, false>::find(AK::Utf16String const&)",
+      "aliases": [
+        "AK::HashMap<AK::Utf16String, GC::Ptr<JS::PrimitiveString>, AK::Traits<AK::Utf16String>, AK::Traits<GC::Ptr<JS::PrimitiveString> >, false>::find(AK::Utf16String const&)"
+      ],
+      "category": "engine",
+      "samples": 2,
+      "period": 71962064,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6575333529199859
+    },
+    {
+      "address": "0xffffffff80b50160",
+      "end": "0xffffffff80b502c0",
+      "symbol": "AK::Vector<Web::HTML::HTMLToken, 1000ul, (AK::FastLastAccess)0>::try_append(Web::HTML::HTMLToken&&)",
+      "aliases": [
+        "AK::Vector<Web::HTML::HTMLToken, 1000ul, (AK::FastLastAccess)0>::try_append(Web::HTML::HTMLToken&&)"
+      ],
+      "category": "engine",
+      "samples": 2,
+      "period": 71402289,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6524185644860302
+    },
+    {
+      "address": "0xffffffff81b96238",
+      "end": "0xffffffff81b9624c",
+      "symbol": "neon::lowp::swap_rb(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))",
+      "aliases": [
+        "neon::lowp::swap_rb(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))"
+      ],
+      "category": "raster",
+      "samples": 2,
+      "period": 70865174,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6475108255021452
+    },
+    {
+      "address": "0xffffffff8081dff4",
+      "end": "0xffffffff8081e420",
+      "symbol": "Web::SelectorEngine::fast_matches_simple_selector(Web::CSS::Selector::SimpleSelector const&, Web::DOM::Element const&, GC::Ptr<Web::DOM::Element const>, Web::SelectorEngine::MatchContext&)",
+      "aliases": [
+        "Web::SelectorEngine::fast_matches_simple_selector(Web::CSS::Selector::SimpleSelector const&, Web::DOM::Element const&, GC::Ptr<Web::DOM::Element const>, Web::SelectorEngine::MatchContext&)"
+      ],
+      "category": "engine",
+      "samples": 2,
+      "period": 69503430,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6350682682939658
+    },
+    {
+      "address": "0xffffffff80b43b74",
+      "end": "0xffffffff80b43cc8",
+      "symbol": "Web::HTML::HTMLTokenizer::next_code_point(Web::HTML::HTMLTokenizer::StopAtInsertionPoint)",
+      "aliases": [
+        "Web::HTML::HTMLTokenizer::next_code_point(Web::HTML::HTMLTokenizer::StopAtInsertionPoint)"
+      ],
+      "category": "engine",
+      "samples": 2,
+      "period": 68501165,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6259103505059997
+    },
+    {
+      "address": "0xffffffff80b4f910",
+      "end": "0xffffffff80b4fa64",
+      "symbol": "Web::HTML::HTMLToken::operator=(Web::HTML::HTMLToken&&)",
+      "aliases": [
+        "Web::HTML::HTMLToken::operator=(Web::HTML::HTMLToken&&)"
+      ],
+      "category": "engine",
+      "samples": 2,
+      "period": 68013358,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6214531496635136
+    },
+    {
+      "address": "0xffffffff80176168",
+      "end": "0xffffffff8017633c",
+      "symbol": "AK::StringBuilder::try_append(char)",
+      "aliases": [
+        "AK::StringBuilder::try_append(char)"
+      ],
+      "category": "engine",
+      "samples": 2,
+      "period": 67996507,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.6212991783359256
+    },
+    {
+      "address": "0xffffffff80b30a5c",
+      "end": "0xffffffff80b30d0c",
+      "symbol": "Web::HTML::HTMLParser::run(Web::HTML::HTMLTokenizer::StopAtInsertionPoint)",
+      "aliases": [
+        "Web::HTML::HTMLParser::run(Web::HTML::HTMLTokenizer::StopAtInsertionPoint)"
+      ],
+      "category": "engine",
+      "samples": 2,
+      "period": 64808024,
+      "sample_pct": 0.6872852233676976,
+      "period_pct": 0.5921653013848924
+    },
+    {
+      "address": "0xffffffff809f0b7c",
+      "end": "0xffffffff809f0e14",
+      "symbol": "Web::HTML::EventLoop::documents_in_this_event_loop_matching(AK::Function<bool (Web::DOM::Document&)>) const",
+      "aliases": [
+        "Web::HTML::EventLoop::documents_in_this_event_loop_matching(AK::Function<bool (Web::DOM::Document&)>) const"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 38866391,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3551308421355058
+    },
+    {
+      "address": "0xffffffff80625e08",
+      "end": "0xffffffff80626080",
+      "symbol": "AK::Function<void (Web::CSS::PropertyID, Web::CSS::StyleValue const&)>::CallableWrapper<Web::CSS::StyleComputer::cascade_declarations(Web::CSS::CascadedProperties&, Web::DOM::AbstractElement, AK::Vector<Web::CSS::MatchingRule const*, 0ul, (AK::FastLastAccess)0> const&, Web::CSS::CascadeOrigin, Web::CSS::Important, AK::Optional<AK::FlyString>, AK::Optional<Web::CSS::LogicalAliasMappingContext>, AK::Span<Web::CSS::PropertyID const>) const::$_0::operator()(Web::CSS::CSSStyleProperties const&) const::{lambda(Web::CSS::PropertyID, Web::CSS::StyleValue const&)#1}>::call(Web::CSS::PropertyID, Web::CSS::StyleValue const&)",
+      "aliases": [
+        "AK::Function<void (Web::CSS::PropertyID, Web::CSS::StyleValue const&)>::CallableWrapper<Web::CSS::StyleComputer::cascade_declarations(Web::CSS::CascadedProperties&, Web::DOM::AbstractElement, AK::Vector<Web::CSS::MatchingRule const*, 0ul, (AK::FastLastAccess)0> const&, Web::CSS::CascadeOrigin, Web::CSS::Important, AK::Optional<AK::FlyString>, AK::Optional<Web::CSS::LogicalAliasMappingContext>, AK::Span<Web::CSS::PropertyID const>) const::$_0::operator()(Web::CSS::CSSStyleProperties const&) const::{lambda(Web::CSS::PropertyID, Web::CSS::StyleValue const&)#1}>::call(Web::CSS::PropertyID, Web::CSS::StyleValue const&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 38428458,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.35112935110205923
+    },
+    {
+      "address": "0xffffffff801d47ec",
+      "end": "0xffffffff801d4a5c",
+      "symbol": "AK::DefaultTraits<AK::Utf16String>::equals(AK::Utf16String const&, AK::Utf16String const&)",
+      "aliases": [
+        "AK::DefaultTraits<AK::Utf16String>::equals(AK::Utf16String const&, AK::Utf16String const&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 38103280,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.34815812753298797
+    },
+    {
+      "address": "0xffffffff80421ca4",
+      "end": "0xffffffff80421dc8",
+      "symbol": "AK::HashTable<AK::HashMap<JS::TransitionKey, GC::Weak<JS::Shape>, AK::Traits<JS::TransitionKey>, AK::Traits<GC::Weak<JS::Shape> >, false>::Entry, AK::HashMap<JS::TransitionKey, GC::Weak<JS::Shape>, AK::Traits<JS::TransitionKey>, AK::Traits<GC::Weak<JS::Shape> >, false>::EntryTraits, false>::~HashTable()",
+      "aliases": [
+        "AK::HashTable<AK::HashMap<JS::TransitionKey, GC::Weak<JS::Shape>, AK::Traits<JS::TransitionKey>, AK::Traits<GC::Weak<JS::Shape> >, false>::Entry, AK::HashMap<JS::TransitionKey, GC::Weak<JS::Shape>, AK::Traits<JS::TransitionKey>, AK::Traits<GC::Weak<JS::Shape> >, false>::EntryTraits, false>::~HashTable()"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 37939668,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3466631683703666
+    },
+    {
+      "address": "0xffffffff81b97ae4",
+      "end": "0xffffffff81b97b18",
+      "symbol": "neon::lowp::load_8888(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))",
+      "aliases": [
+        "neon::lowp::load_8888(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))"
+      ],
+      "category": "raster",
+      "samples": 1,
+      "period": 37751029,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3449395319532472
+    },
+    {
+      "address": "0xffffffff81b9624c",
+      "end": "0xffffffff81b96260",
+      "symbol": "neon::lowp::swap_rb_dst(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))",
+      "aliases": [
+        "neon::lowp::swap_rb_dst(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))"
+      ],
+      "category": "raster",
+      "samples": 1,
+      "period": 37702371,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3444949330061356
+    },
+    {
+      "address": "0xffffffff80b42314",
+      "end": "0xffffffff80b423e8",
+      "symbol": "Web::HTML::HTMLToken::~HTMLToken()",
+      "aliases": [
+        "Web::HTML::HTMLToken::~HTMLToken()"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 37267498,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3405214018719484
+    },
+    {
+      "address": "0xffffffff81b9b23c",
+      "end": "0xffffffff81b9b384",
+      "symbol": "neon::lowp::matrix_translate(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))",
+      "aliases": [
+        "neon::lowp::matrix_translate(SkRasterPipelineStage*, unsigned long, unsigned long, unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8), unsigned short __vector(8))"
+      ],
+      "category": "raster",
+      "samples": 1,
+      "period": 37198227,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.33988845736815926
+    },
+    {
+      "address": "0xffffffff80024a30",
+      "end": "0xffffffff80024ce0",
+      "symbol": "<aluminos_kernel::pci_device::native::Bar>::access",
+      "aliases": [
+        "<aluminos_kernel::pci_device::native::Bar>::access"
+      ],
+      "category": "OS/Rust",
+      "samples": 1,
+      "period": 37004989,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3381227988671531
+    },
+    {
+      "address": "0xffffffff80030db8",
+      "end": "0xffffffff800313f4",
+      "symbol": "<aluminos_memory::tables::owned::OwnedPlan<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 8192, 4096, 256>>::path",
+      "aliases": [
+        "<aluminos_memory::tables::owned::OwnedPlan<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 8192, 4096, 256>>::path"
+      ],
+      "category": "OS/Rust",
+      "samples": 1,
+      "period": 36895571,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.33712302231252567
+    },
+    {
+      "address": "0xffffffff80b4ef10",
+      "end": "0xffffffff80b4f198",
+      "symbol": "AK::Queue<Web::HTML::HTMLToken, 1000>::dequeue()",
+      "aliases": [
+        "AK::Queue<Web::HTML::HTMLToken, 1000>::dequeue()"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 36656162,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3349354891354725
+    },
+    {
+      "address": "0xffffffff8278fa40",
+      "end": "0xffffffff82790d90",
+      "symbol": "simdjson::arm64::dom_parser_implementation::stage1(unsigned char const*, unsigned long, simdjson::stage1_mode)",
+      "aliases": [
+        "simdjson::arm64::dom_parser_implementation::stage1(unsigned char const*, unsigned long, simdjson::stage1_mode)"
+      ],
+      "category": "other",
+      "samples": 1,
+      "period": 36592557,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3343543161314231
+    },
+    {
+      "address": "0xffffffff80878620",
+      "end": "0xffffffff808786a8",
+      "symbol": "Web::DOM::NamedNodeMap::visit_edges(GC::Cell::Visitor&)",
+      "aliases": [
+        "Web::DOM::NamedNodeMap::visit_edges(GC::Cell::Visitor&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 36472024,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.33325297935448595
+    },
+    {
+      "address": "0xffffffff80893ce0",
+      "end": "0xffffffff80894028",
+      "symbol": "Web::DOM::hash_impl(AK::FlyString const&, AK::Optional<AK::FlyString> const&, AK::Optional<AK::FlyString> const&)",
+      "aliases": [
+        "Web::DOM::hash_impl(AK::FlyString const&, AK::Optional<AK::FlyString> const&, AK::Optional<AK::FlyString> const&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 36128476,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.33011390501763876
+    },
+    {
+      "address": "0xffffffff80b44090",
+      "end": "0xffffffff80b4dcb4",
+      "symbol": "Web::HTML::HTMLTokenizer::next_token(Web::HTML::HTMLTokenizer::StopAtInsertionPoint)",
+      "aliases": [
+        "Web::HTML::HTMLTokenizer::next_token(Web::HTML::HTMLTokenizer::StopAtInsertionPoint)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 35982056,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.32877603297530067
+    },
+    {
+      "address": "0xffffffff80b4ffcc",
+      "end": "0xffffffff80b50094",
+      "symbol": "_ZN2AK7VariantIJNS_5EmptyEjNS_6OwnPtrIN3Web4HTML9HTMLToken11DoctypeDataENS_13DefaultDeleteIS6_EEEENS2_INS_6VectorINS5_9AttributeELm0ELNS_14FastLastAccessE0EEENS7_ISD_EEEEEE3setIjjEEvOT_Qaacl11can_containITL0_0_EErqXcvSK_cl7forwardITL0__Efp_EE",
+      "aliases": [
+        "_ZN2AK7VariantIJNS_5EmptyEjNS_6OwnPtrIN3Web4HTML9HTMLToken11DoctypeDataENS_13DefaultDeleteIS6_EEEENS2_INS_6VectorINS5_9AttributeELm0ELNS_14FastLastAccessE0EEENS7_ISD_EEEEEE3setIjjEEvOT_Qaacl11can_containITL0_0_EErqXcvSK_cl7forwardITL0__Efp_EE"
+      ],
+      "category": "other",
+      "samples": 1,
+      "period": 35930560,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.32830550259220925
+    },
+    {
+      "address": "0xffffffff801e232c",
+      "end": "0xffffffff801e24bc",
+      "symbol": "GC::MarkingVisitor::visit_impl(GC::Cell&)",
+      "aliases": [
+        "GC::MarkingVisitor::visit_impl(GC::Cell&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 35334851,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.32286237722361766
+    },
+    {
+      "address": "0xffffffff80afae5c",
+      "end": "0xffffffff80afaef8",
+      "symbol": "Web::HTML::ListOfAvailableImages::visit_edges(GC::Cell::Visitor&)",
+      "aliases": [
+        "Web::HTML::ListOfAvailableImages::visit_edges(GC::Cell::Visitor&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 35229655,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3219011780201906
+    },
+    {
+      "address": "0xffffffff802b45f4",
+      "end": "0xffffffff802b47b8",
+      "symbol": "JS::Array::internal_get_own_property(JS::PropertyKey const&) const",
+      "aliases": [
+        "JS::Array::internal_get_own_property(JS::PropertyKey const&) const"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 34696462,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.31702927522091195
+    },
+    {
+      "address": "0xffffffff80177304",
+      "end": "0xffffffff801773ec",
+      "symbol": "AK::StringBuilder::append_code_unit(char16_t)",
+      "aliases": [
+        "AK::StringBuilder::append_code_unit(char16_t)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 34534746,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.315551640231165
+    },
+    {
+      "address": "0xffffffff802aafa8",
+      "end": "0xffffffff802ab128",
+      "symbol": "JS::ExecutionContext::visit_edges(GC::Cell::Visitor&)",
+      "aliases": [
+        "JS::ExecutionContext::visit_edges(GC::Cell::Visitor&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 34294250,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.31335417489381945
+    },
+    {
+      "address": "0xffffffff80850ba8",
+      "end": "0xffffffff80850c74",
+      "symbol": "AK::Function<void (Web::DOM::Attr const&)>::CallableWrapper<Web::DOM::Element::for_each_attribute(AK::Function<void (AK::FlyString const&, AK::String const&)>) const::$_0>::call(Web::DOM::Attr const&)",
+      "aliases": [
+        "AK::Function<void (Web::DOM::Attr const&)>::CallableWrapper<Web::DOM::Element::for_each_attribute(AK::Function<void (AK::FlyString const&, AK::String const&)>) const::$_0>::call(Web::DOM::Attr const&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 34245443,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3129082145006327
+    },
+    {
+      "address": "0xffffffff80177c1c",
+      "end": "0xffffffff801783b0",
+      "symbol": "AK::StringBuilder::append_code_point(unsigned int)",
+      "aliases": [
+        "AK::StringBuilder::append_code_point(unsigned int)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 34207813,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.31256438083751853
+    },
+    {
+      "address": "0xffffffff8029ea60",
+      "end": "0xffffffff8029ec40",
+      "symbol": "AK::Vector<JS::DeclarativeEnvironment::Binding, 0ul, (AK::FastLastAccess)0>::try_ensure_capacity(unsigned long)",
+      "aliases": [
+        "AK::Vector<JS::DeclarativeEnvironment::Binding, 0ul, (AK::FastLastAccess)0>::try_ensure_capacity(unsigned long)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 34111037,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.31168011704316456
+    },
+    {
+      "address": "0xffffffff80692aa0",
+      "end": "0xffffffff80692c04",
+      "symbol": "Web::CSS::ComputedProperties::~ComputedProperties()",
+      "aliases": [
+        "Web::CSS::ComputedProperties::~ComputedProperties()"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 33996499,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3106335579119986
+    },
+    {
+      "address": "0xffffffff8084e20c",
+      "end": "0xffffffff8084ed6c",
+      "symbol": "Web::DOM::Element::attribute_changed(AK::FlyString const&, AK::Optional<AK::String> const&, AK::Optional<AK::String> const&, AK::Optional<AK::FlyString> const&)",
+      "aliases": [
+        "Web::DOM::Element::attribute_changed(AK::FlyString const&, AK::Optional<AK::String> const&, AK::Optional<AK::String> const&, AK::Optional<AK::FlyString> const&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 33761080,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3084824822506464
+    },
+    {
+      "address": "0xffffffff8034a7ec",
+      "end": "0xffffffff8034bbdc",
+      "symbol": "JS::parse_simdjson_value(JS::VM&, simdjson::arm64::ondemand::value)",
+      "aliases": [
+        "JS::parse_simdjson_value(JS::VM&, simdjson::arm64::ondemand::value)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 33134576,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3027579761311751
+    },
+    {
+      "address": "0xffffffff8088c430",
+      "end": "0xffffffff8088c554",
+      "symbol": "void AK::HashTable<AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::Entry, AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::EntryTraits, false>::delete_bucket<AK::HashTable<AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::Entry, AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::EntryTraits, false>::Bucket>(AK::HashTable<AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::Entry, AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::EntryTraits, false>::Bucket&)",
+      "aliases": [
+        "void AK::HashTable<AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::Entry, AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::EntryTraits, false>::delete_bucket<AK::HashTable<AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::Entry, AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::EntryTraits, false>::Bucket>(AK::HashTable<AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::Entry, AK::HashMap<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying>, Web::DOM::Node*, AK::Traits<AK::DistinctNumeric<long, Web::__UniqueNodeID_tag, AK::DistinctNumericFeature::Comparison, AK::DistinctNumericFeature::Increment, AK::DistinctNumericFeature::CastToUnderlying> >, AK::Traits<Web::DOM::Node*>, false>::EntryTraits, false>::Bucket&)"
+      ],
+      "category": "other",
+      "samples": 1,
+      "period": 33067606,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3021460563751624
+    },
+    {
+      "address": "0xffffffff80026538",
+      "end": "0xffffffff800266f0",
+      "symbol": "<aluminos_memory::manifest::Manifest<4096>>::validate_update",
+      "aliases": [
+        "<aluminos_memory::manifest::Manifest<4096>>::validate_update"
+      ],
+      "category": "OS/Rust",
+      "samples": 1,
+      "period": 32935853,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3009421999676076
+    },
+    {
+      "address": "0xffffffff8083628c",
+      "end": "0xffffffff808365e4",
+      "symbol": "Web::DOM::is_valid_element_local_name(AK::FlyString const&)",
+      "aliases": [
+        "Web::DOM::is_valid_element_local_name(AK::FlyString const&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 32935602,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.3009399065248906
+    },
+    {
+      "address": "0xffffffff800268d8",
+      "end": "0xffffffff8002748c",
+      "symbol": "<aluminos_kernel::arch::memory::Active>::change_owned",
+      "aliases": [
+        "<aluminos_kernel::arch::memory::Active>::change_owned"
+      ],
+      "category": "OS/Rust",
+      "samples": 1,
+      "period": 32689863,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.2986945347327029
+    },
+    {
+      "address": "0xffffffff8087b474",
+      "end": "0xffffffff8087b910",
+      "symbol": "Web::DOM::Node::invalidate_style(Web::DOM::StyleInvalidationReason)",
+      "aliases": [
+        "Web::DOM::Node::invalidate_style(Web::DOM::StyleInvalidationReason)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 32533605,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.2972667707005238
+    },
+    {
+      "address": "0xffffffff802a8ad8",
+      "end": "0xffffffff802a8bd8",
+      "symbol": "JS::NativeFunction::call()",
+      "aliases": [
+        "JS::NativeFunction::call()"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 32446594,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.29647173187880627
+    },
+    {
+      "address": "0xffffffff801da410",
+      "end": "0xffffffff801da8fc",
+      "symbol": "GC::Heap::collect_garbage(GC::Heap::CollectionType, bool)",
+      "aliases": [
+        "GC::Heap::collect_garbage(GC::Heap::CollectionType, bool)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 32262619,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.2947907114650025
+    },
+    {
+      "address": "0xffffffff80b53068",
+      "end": "0xffffffff80b532dc",
+      "symbol": "Web::HTML::StackOfOpenElements::has_in_button_scope(AK::FlyString const&) const",
+      "aliases": [
+        "Web::HTML::StackOfOpenElements::has_in_button_scope(AK::FlyString const&) const"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 31917085,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.29163349060530264
+    },
+    {
+      "address": "0xffffffff8017633c",
+      "end": "0xffffffff8017652c",
+      "symbol": "AK::StringBuilder::try_append_code_unit(char16_t)",
+      "aliases": [
+        "AK::StringBuilder::try_append_code_unit(char16_t)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 31238126,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.285429691506861
+    },
+    {
+      "address": "0xffffffff8061a360",
+      "end": "0xffffffff8061b3b8",
+      "symbol": "auto Web::CSS::StyleComputer::collect_animation_into(Web::DOM::AbstractElement, GC::Ref<Web::Animations::KeyframeEffect>, Web::CSS::ComputedProperties&) const::$_0::operator()<Web::Animations::KeyframeEffect::KeyFrameSet::ResolvedKeyFrame>(Web::Animations::KeyframeEffect::KeyFrameSet::ResolvedKeyFrame const&) const",
+      "aliases": [
+        "auto Web::CSS::StyleComputer::collect_animation_into(Web::DOM::AbstractElement, GC::Ref<Web::Animations::KeyframeEffect>, Web::CSS::ComputedProperties&) const::$_0::operator()<Web::Animations::KeyframeEffect::KeyFrameSet::ResolvedKeyFrame>(Web::Animations::KeyframeEffect::KeyFrameSet::ResolvedKeyFrame const&) const"
+      ],
+      "category": "other",
+      "samples": 1,
+      "period": 31101261,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.28417912562054354
+    },
+    {
+      "address": "0xffffffff80b43d34",
+      "end": "0xffffffff80b44044",
+      "symbol": "Web::HTML::HTMLTokenizer::skip(unsigned long)",
+      "aliases": [
+        "Web::HTML::HTMLTokenizer::skip(unsigned long)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 30825026,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.28165510510684827
+    },
+    {
+      "address": "0xffffffff8001d5bc",
+      "end": "0xffffffff8001d714",
+      "symbol": "<aluminos_memory::tables::owned::OwnedTables<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 8192, 4096>>::intentions_vacant",
+      "aliases": [
+        "<aluminos_memory::tables::owned::OwnedTables<aluminos_kernel::boot_store::Store, aluminos_kernel::arch::paging::Format, 8192, 4096>>::intentions_vacant"
+      ],
+      "category": "OS/Rust",
+      "samples": 1,
+      "period": 30553364,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.27917286910926836
+    },
+    {
+      "address": "0xffffffff801ddba0",
+      "end": "0xffffffff801ddc08",
+      "symbol": "GC::Heap::undefer_gc()",
+      "aliases": [
+        "GC::Heap::undefer_gc()"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 29572314,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.2702087974856119
+    },
+    {
+      "address": "0xffffffff8089002c",
+      "end": "0xffffffff808906c4",
+      "symbol": "Web::DOM::scope_match_a_selectors_string(Web::DOM::ParentNode&, AK::StringView, Web::DOM::ReturnMatches)",
+      "aliases": [
+        "Web::DOM::scope_match_a_selectors_string(Web::DOM::ParentNode&, AK::StringView, Web::DOM::ReturnMatches)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 29455630,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.26914262987607646
+    },
+    {
+      "address": "0xffffffff8204ffa8",
+      "end": "0xffffffff820501e8",
+      "symbol": "frg::sharded_slab::pool<ShardedSlabPolicy>::deallocate(void*)",
+      "aliases": [
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::deallocate(void*)"
+      ],
+      "category": "libc/frg",
+      "samples": 1,
+      "period": 28765990,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.2628412361096645
+    },
+    {
+      "address": "0xffffffff8084c2f0",
+      "end": "0xffffffff8084c468",
+      "symbol": "Web::DOM::Element::set_custom_properties(AK::Optional<Web::CSS::PseudoElement>, AK::HashMap<AK::FlyString, Web::CSS::StyleProperty, AK::Traits<AK::FlyString>, AK::Traits<Web::CSS::StyleProperty>, true>)",
+      "aliases": [
+        "Web::DOM::Element::set_custom_properties(AK::Optional<Web::CSS::PseudoElement>, AK::HashMap<AK::FlyString, Web::CSS::StyleProperty, AK::Traits<AK::FlyString>, AK::Traits<Web::CSS::StyleProperty>, true>)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 28072325,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.25650306502478226
+    },
+    {
+      "address": "0xffffffff80878a14",
+      "end": "0xffffffff80878a38",
+      "symbol": "Web::DOM::NamedNodeMap::item(unsigned int) const",
+      "aliases": [
+        "Web::DOM::NamedNodeMap::item(unsigned int) const"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 27834986,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.25433444589722815
+    },
+    {
+      "address": "0xffffffff806588d4",
+      "end": "0xffffffff806589bc",
+      "symbol": "AK::Vector<Web::CSS::ValueComparingNonnullRefPtr<Web::CSS::StyleValue const>, 0ul, (AK::FastLastAccess)0>::ensure_capacity(unsigned long)",
+      "aliases": [
+        "AK::Vector<Web::CSS::ValueComparingNonnullRefPtr<Web::CSS::StyleValue const>, 0ul, (AK::FastLastAccess)0>::ensure_capacity(unsigned long)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 27730174,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.2533767553870414
+    },
+    {
+      "address": "0xffffffff804216f8",
+      "end": "0xffffffff80421ca4",
+      "symbol": "AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::LookupForWritingResult AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::lookup_for_writing<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&, AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::write_value<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&>(AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&, AK::HashSetExistingEntryBehavior)::{lambda(auto:1&)#1}>(unsigned int, AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::write_value<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&>(AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&, AK::HashSetExistingEntryBehavior)::{lambda(auto:1&)#1}, AK::HashSetExistingEntryBehavior)",
+      "aliases": [
+        "AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::LookupForWritingResult AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::lookup_for_writing<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&, AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::write_value<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&>(AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&, AK::HashSetExistingEntryBehavior)::{lambda(auto:1&)#1}>(unsigned int, AK::HashTable<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry, AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::EntryTraits, true>::write_value<AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&>(AK::HashMap<JS::PropertyKey, JS::PropertyMetadata, AK::Traits<JS::PropertyKey>, AK::Traits<JS::PropertyMetadata>, true>::Entry const&, AK::HashSetExistingEntryBehavior)::{lambda(auto:1&)#1}, AK::HashSetExistingEntryBehavior)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 26526742,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.2423807300649883
+    },
+    {
+      "address": "0xffffffff82051a14",
+      "end": "0xffffffff82051b38",
+      "symbol": "frg::sharded_slab::pool<ShardedSlabPolicy>::slab_chunk_refresh(frg::sharded_slab::pool<ShardedSlabPolicy>::bucket*)",
+      "aliases": [
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::slab_chunk_refresh(frg::sharded_slab::pool<ShardedSlabPolicy>::bucket*)"
+      ],
+      "category": "libc/frg",
+      "samples": 1,
+      "period": 25915273,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.23679360207798908
+    },
+    {
+      "address": "0xffffffff806f2048",
+      "end": "0xffffffff806f21fc",
+      "symbol": "AK::Vector<Web::CSS::RequestURLModifier, 0ul, (AK::FastLastAccess)0>::try_ensure_capacity(unsigned long)",
+      "aliases": [
+        "AK::Vector<Web::CSS::RequestURLModifier, 0ul, (AK::FastLastAccess)0>::try_ensure_capacity(unsigned long)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 25251010,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.23072408359376814
+    },
+    {
+      "address": "0xffffffff8069110c",
+      "end": "0xffffffff80691588",
+      "symbol": "Web::CSS::Length::ResolutionContext::for_element(Web::DOM::AbstractElement const&)",
+      "aliases": [
+        "Web::CSS::Length::ResolutionContext::for_element(Web::DOM::AbstractElement const&)"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 17918239,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.16372292723693493
+    },
+    {
+      "address": "0xffffffff8084bed8",
+      "end": "0xffffffff8084bfec",
+      "symbol": "Web::DOM::Element::for_each_attribute(AK::Function<void (Web::DOM::Attr const&)>) const",
+      "aliases": [
+        "Web::DOM::Element::for_each_attribute(AK::Function<void (Web::DOM::Attr const&)>) const"
+      ],
+      "category": "engine",
+      "samples": 1,
+      "period": 16409716,
+      "sample_pct": 0.3436426116838488,
+      "period_pct": 0.14993921772372648
+    }
+  ],
+  "unknown_ips": []
+}

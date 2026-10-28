@@ -246,24 +246,31 @@ impl Frame {
     /// and is not validated or rendered. Allocation of the Arc header follows
     /// the allocator's normal allocation-failure policy.
     pub fn freeze(self) -> Result<Image> {
-        self.validate()?;
-        Ok(Image {
-            frame: Arc::new(self),
-        })
+        let opaque = self.validate_opacity()?;
+        Ok(self.freeze_validated(opaque))
     }
-    fn validate(&self) -> Result<()> {
+    // Only after validate_opacity, with no intervening pixel mutation. Kept
+    // private so callers cannot assert opacity for unvalidated storage.
+    fn freeze_validated(self, opaque: bool) -> Image {
+        Image { frame: Arc::new(self), opaque }
+    }
+    // Derive this fact only from visible, validated pixels. Padding is ignored.
+    fn validate_opacity(&self) -> Result<bool> {
         let row_bytes = self.width as usize * 4;
+        let mut opaque = true;
         if row_bytes != 0 {
             for row in self.bytes.chunks_exact(self.stride) {
-                if row[..row_bytes]
-                    .chunks_exact(4)
-                    .any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3])
-                {
-                    return Err(Error::InvalidPremultipliedPixel);
+                for p in row[..row_bytes].chunks_exact(4) {
+                    if p[3] != 255 {
+                        opaque = false;
+                        if p[0] > p[3] || p[1] > p[3] || p[2] > p[3] {
+                            return Err(Error::InvalidPremultipliedPixel);
+                        }
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(opaque)
     }
     pub fn width(&self) -> u32 {
         self.width
@@ -292,12 +299,14 @@ impl Frame {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     frame: Arc<Frame>,
+    // Immutable storage makes this validation-time fact stable across clones.
+    opaque: bool,
 }
 
 impl Image {
     /// Recover the same pixel allocation only when no other Image retains it.
     pub fn try_into_frame(self) -> core::result::Result<Frame, Self> {
-        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame })
+        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame, opaque: self.opaque })
     }
     pub fn width(&self) -> u32 {
         self.frame.width()
@@ -386,46 +395,41 @@ impl Renderer for CpuRenderer {
             } = &node.content
             {
                 let area = clip.intersect(Bounds::rect(x, y, *width, *height));
-                let alpha = u32::from(color.a);
-                let channels = [color.r, color.g, color.b, color.a];
-                for py in area.top..area.bottom {
-                    for px in area.left..area.right {
-                        let offset = py as usize * frame.stride + px as usize * 4;
-                        for (channel, source) in channels.iter().enumerate() {
-                            let source = if channel == 3 {
-                                alpha
-                            } else {
-                                (u32::from(*source) * alpha + 127) / 255
-                            };
-                            let destination = u32::from(frame.bytes[offset + channel]);
-                            frame.bytes[offset + channel] =
-                                (source + (destination * (255 - alpha) + 127) / 255) as u8;
+                if area.left < area.right && area.top < area.bottom && color.a != 0 {
+                    let alpha = u32::from(color.a);
+                    let source = [
+                        ((u32::from(color.r) * alpha + 127) / 255) as u8,
+                        ((u32::from(color.g) * alpha + 127) / 255) as u8,
+                        ((u32::from(color.b) * alpha + 127) / 255) as u8,
+                        color.a,
+                    ];
+                    let start = area.left as usize * 4;
+                    let end = area.right as usize * 4;
+                    for py in area.top..area.bottom {
+                        let row = py as usize * frame.stride;
+                        let span = &mut frame.bytes[row + start..row + end];
+                        if color.a == 255 {
+                            for pixel in span.chunks_exact_mut(4) {
+                                pixel.copy_from_slice(&source);
+                            }
+                        } else {
+                            for pixel in span.chunks_exact_mut(4) {
+                                blend_pixel(pixel, source);
+                            }
                         }
                     }
                 }
             }
             if let Content::Image(image) = &node.content {
                 let area = clip.intersect(Bounds::rect(x, y, image.width(), image.height()));
-                for py in area.top..area.bottom {
-                    for px in area.left..area.right {
-                        let source_offset =
-                            (py - y) as usize * image.stride() + (px - x) as usize * 4;
-                        let destination_offset = py as usize * frame.stride + px as usize * 4;
-                        let source = &image.bytes()[source_offset..source_offset + 4];
-                        let source = match image.format() {
-                            PixelFormat::Rgba8Premultiplied => {
-                                [source[0], source[1], source[2], source[3]]
-                            }
-                            PixelFormat::Bgra8Premultiplied => {
-                                [source[2], source[1], source[0], source[3]]
-                            }
-                        };
-                        let alpha = u32::from(source[3]);
-                        for (channel, source) in source.iter().enumerate() {
-                            let destination = u32::from(frame.bytes[destination_offset + channel]);
-                            frame.bytes[destination_offset + channel] = (u32::from(*source)
-                                + (destination * (255 - alpha) + 127) / 255)
-                                as u8;
+                if area.left < area.right && area.top < area.bottom {
+                    // Select source byte order once per image, outside pixel loops.
+                    match image.format() {
+                        PixelFormat::Rgba8Premultiplied => {
+                            paint_image::<false>(image, frame, area, x, y)
+                        }
+                        PixelFormat::Bgra8Premultiplied => {
+                            paint_image::<true>(image, frame, area, x, y)
                         }
                     }
                 }
@@ -436,6 +440,49 @@ impl Renderer for CpuRenderer {
         }
     }
 }
+
+fn blend_pixel(destination: &mut [u8], source: [u8; 4]) {
+    let inverse = 255 - u32::from(source[3]);
+    for (destination, source) in destination.iter_mut().zip(source) {
+        *destination = (u32::from(source) + (u32::from(*destination) * inverse + 127) / 255) as u8;
+    }
+}
+
+fn paint_image<const BGRA: bool>(image: &Image, frame: &mut Frame, area: Bounds, x: i64, y: i64) {
+    let bytes = (area.right - area.left) as usize * 4;
+    for py in area.top..area.bottom {
+        let src = (py - y) as usize * image.stride() + (area.left - x) as usize * 4;
+        let dst = py as usize * frame.stride + area.left as usize * 4;
+        let source = &image.bytes()[src..src + bytes];
+        let destination = &mut frame.bytes[dst..dst + bytes];
+        if image.opaque {
+            if BGRA {
+                for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
+                    destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+                }
+            } else {
+                destination.copy_from_slice(source);
+            }
+            continue;
+        }
+        for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
+            let pixel = if BGRA {
+                [source[2], source[1], source[0], source[3]]
+            } else {
+                [source[0], source[1], source[2], source[3]]
+            };
+            match pixel[3] {
+                0 => {}
+                255 => destination.copy_from_slice(&pixel),
+                _ => blend_pixel(destination, pixel),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/composition_oracle.inc"]
+mod composition_oracle;
 
 #[cfg(test)]
 mod tests {

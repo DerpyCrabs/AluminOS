@@ -1,0 +1,29 @@
+
+/home/crab/Projects/AluminOS-rpmalloc-native-probe01/rpmalloc.o:
+                 U __mlibc_errno
+                 U aluminos_libc_v1_LibcPanic
+                 U aluminos_rpmalloc_clock_gettime
+                 U aluminos_rpmalloc_key_create
+                 U aluminos_rpmalloc_key_delete
+                 U aluminos_rpmalloc_key_set
+                 U aluminos_rpmalloc_sched_yield
+                 U aluminos_rpmalloc_sysconf
+                 U memcpy
+                 U memmove
+                 U memset
+
+/home/crab/Projects/AluminOS-rpmalloc-native-probe01/native.o:
+                 U __mlibc_errno
+                 U aluminos_libc_v1_AnonAllocateAligned
+                 U aluminos_libc_v1_AnonFree
+                 U aluminos_libc_v1_ClockGet
+                 U aluminos_libc_v1_GetPid
+                 U aluminos_libc_v1_LibcPanic
+                 U aluminos_libc_v1_Sysconf
+                 U aluminos_libc_v1_Yield
+                 U rpmalloc_initialize_config
+
+/home/crab/Projects/AluminOS-rpmalloc-native-probe01/bootstrap-services.o:
+                 U _ZN5mlibc14thread_key_setEmPKv
+                 U _ZN5mlibc17thread_key_createEPmPFvPvE
+                 U _ZN5mlibc17thread_key_deleteEm

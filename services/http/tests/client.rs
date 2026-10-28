@@ -427,3 +427,6 @@ fn incomplete_or_tampered_http_cannot_use_authenticated_prefix_as_completion() {
 
 #[path = "fixed_queue.rs.inc"]
 mod fixed_queue;
+
+#[path = "retry.rs.inc"]
+mod retry;

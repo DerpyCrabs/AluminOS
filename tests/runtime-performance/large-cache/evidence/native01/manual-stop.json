@@ -1,0 +1,6 @@
+{
+  "pid": 3385558,
+  "cmdline_sha256": "bad591744b5efd6f1780899095b612a0b015583f5b1574e9c6fd30d7861409e0",
+  "reason": "Native large allocation cache smoke BEGIN+18samples+PASS; actual Google HTTPS/search/scroll inspected",
+  "signal": "SIGTERM"
+}

@@ -1,0 +1,6 @@
+Linux aluminos-linux-comparison 6.8.0-147-generic #147-Ubuntu SMP PREEMPT_DYNAMIC Thu Sep 24 11:39:52 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+1
+MemTotal:        8109808 kB
+MemFree:         7572672 kB
+MemAvailable:    7755028 kB
+2a96dd15b83b330154339c2b13a838cbc05c83db3c4761c58ca651f7303ed732  /home/aluminos/linux-comparison/runtime/clock-control01/clock-probe

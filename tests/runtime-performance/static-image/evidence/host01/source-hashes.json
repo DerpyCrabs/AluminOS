@@ -1,0 +1,12 @@
+{
+  "arch/aarch64/paging.rs": "035f70a88bb53c9921365e1c2405cba089be4ad6f8ab7ea3ac3f3b0816b3ba31",
+  "arch/aarch64/cxx_image.rs": "42fdcc63865cd5bdea18102f103aae2a4dec71596cf7ef94de997ce9af7ace93",
+  "arch/aarch64/memory.rs": "cf8d5b7363bee6576bbf8c3872f3313ec701f736712ad6f36a65cb0471971f73",
+  "kernel/build.rs": "779f7ff4ca0bd3c55c1b968b8b04366b5fd551b3cbce3a30b966cf061a017c48",
+  "kernel/src/main.rs": "e7d66bd075f315dc51dd03db0680aa24de9a95810b1613661e9e0af8ed7a3249",
+  "kernel/memory/src/tables.rs": "7b896feb56e30988233d8d0e151bc63d827146deb81a75c9450216b463eeae41",
+  "kernel/memory/tests/static_blocks.rs": "dbc5fc0db04168f2dd044a514d3d9eec96a10b517ef057542fa5d0bfddb5f4be",
+  "kernel/memory/tests/tables.rs": "b363385c821f8d12cb843f1c0560bf7a8f3bb9cf30b856ed97dfde829e258669",
+  "tests/arm-cxx-image/src/lib.rs": "44966ba8e29957cbecabe70728daad40c5c325394a4e4ea00c4bc35e131ca6a6",
+  "scripts/test-kernel-layout.py": "d12c6641f40c7ea3ab2ca358cfb486ea784ad8acb326005ab08a020bc78df314"
+}

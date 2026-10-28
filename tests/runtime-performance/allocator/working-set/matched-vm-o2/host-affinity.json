@@ -1,0 +1,63 @@
+{
+  "pid": 2743975,
+  "starttime": "52717674",
+  "exe": "/home/crab/qemu-arm-net/build/qemu-system-aarch64",
+  "cmdline_sha256": "ec8a87b25bbfaca2779d6f7f3cef805473b437e88d9996e8b6de1e43527ac06c",
+  "before": {
+    "2743975": [
+      6
+    ],
+    "2743976": [
+      6
+    ],
+    "2743978": [
+      6
+    ],
+    "2743980": [
+      6
+    ],
+    "4163253": [
+      6
+    ],
+    "4163254": [
+      6
+    ]
+  },
+  "host": {
+    "system": "Linux",
+    "node": "spark-acb5",
+    "release": "7.0.0-1019-nvidia",
+    "version": "#19~24.04.2-Ubuntu SMP PREEMPT_DYNAMIC Sun Sep  6 18:35:11 UTC 2",
+    "machine": "aarch64",
+    "processor": "aarch64"
+  },
+  "time_ns": 1793143707853934135,
+  "requested_cpu": 5,
+  "cpu_topology": {
+    "topology/core_id": "5",
+    "topology/physical_package_id": "36",
+    "cpufreq/cpuinfo_max_freq": "3900000",
+    "cpufreq/scaling_governor": "performance"
+  },
+  "status": "applied",
+  "after": {
+    "2743975": [
+      5
+    ],
+    "2743976": [
+      5
+    ],
+    "2743978": [
+      5
+    ],
+    "2743980": [
+      5
+    ],
+    "4163253": [
+      5
+    ],
+    "4163254": [
+      5
+    ]
+  }
+}

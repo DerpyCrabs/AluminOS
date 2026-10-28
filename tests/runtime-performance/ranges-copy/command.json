@@ -1,0 +1,5 @@
+{
+  "build": "export LD_LIBRARY_PATH=/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/aarch64-linux-gnu; cd /home/crab/Projects/AluminOS-ranges-copy01 && /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang -std=c17 -O3 -fno-builtin -Wall -Wextra -Werror matrix.c candidate.s ranges-copy-candidate.s -ldl -o matrix",
+  "run": "cd /home/crab/Projects/AluminOS-ranges-copy01 && taskset -c 5 ./matrix > raw.csv 2> check.txt",
+  "source_sha256": "4446538076aa6512c7296c8264fa867e68d4457b00565a05244b6093bf39e471"
+}

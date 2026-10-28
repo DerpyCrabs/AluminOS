@@ -8,6 +8,12 @@ jobs=${CXX_JOBS:-8}
 [[ "$work" = /* && "$work" != *[[:space:]]* && "$jobs" =~ ^[1-8]$ ]] || exit 2
 stage=${1:?stage} arch=${2:-host}
 case "$arch" in host|aarch64|x86_64) ;; *) exit 2;; esac
+# Explicit guest ISA only; never inherit the Spark host CPU target.
+export ALUMINOS_ARM_ISA=${ALUMINOS_ARM_ISA:-armv8-a}
+case "$ALUMINOS_ARM_ISA" in
+    armv8-a|armv8-a+lse) ;;
+    *) echo 'ALUMINOS_ARM_ISA must be armv8-a or armv8-a+lse' >&2; exit 2 ;;
+esac
 unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CMAKE_PREFIX_PATH ALUMINOS_BUILD_RUNTIME
 export ALUMINOS_LLVM="$work/host/usr/lib/llvm-19/bin"
 export LD_LIBRARY_PATH="$work/host/usr/lib/aarch64-linux-gnu" PYTHONPATH="$work/host/python"
@@ -26,8 +32,13 @@ else
     resource=$("$ALUMINOS_LLVM/clang" -print-resource-dir)
     target_flags="--target=$arch-unknown-aluminos --sysroot=$ALUMINOS_SYSROOT -ffreestanding -fno-stack-protector -fno-pic -fno-pie -ftls-model=local-exec -D__aluminos__=1 -D_GNU_SOURCE=1 -nostdinc -isystem $prefix/include -isystem $resource/include"
     case "$arch" in
-        aarch64) target_flags+=" -march=armv8-a -mstrict-align -mabi=aapcs -mtp=el1 -mno-outline-atomics -mcmodel=small";;
+        aarch64) target_flags+=" -march=$ALUMINOS_ARM_ISA -mstrict-align -mabi=aapcs -mtp=el1 -mno-outline-atomics -mcmodel=small";;
         x86_64) target_flags+=" -mno-red-zone -mcmodel=kernel -march=x86-64";;
+    esac
+    case "${ALUMINOS_NORMAL_RAM:-0}" in
+        0) ;;
+        1) if [[ "$arch" == aarch64 ]]; then target_flags=${target_flags/-mstrict-align/-mno-strict-align}; fi ;;
+        *) echo 'ALUMINOS_NORMAL_RAM must be 0 or 1' >&2; exit 2 ;;
     esac
     target_cxx_flags="-nostdinc++ -isystem $prefix/include/c++/v1 $target_flags -fno-exceptions"
     common+=(-DCMAKE_TOOLCHAIN_FILE="$here/cmake/aluminos.cmake" -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_POSITION_INDEPENDENT_CODE=OFF -DCMAKE_PREFIX_PATH="$prefix")
@@ -175,7 +186,9 @@ js|gfx|media|native-browser|web-prerequisites|web-syntax|web-full-probe)
     if [[ "$stage" == js ]]; then
         cmake --build "$work/build/$arch-browser" --target LibJS --parallel "$jobs"
     elif [[ "$stage" == native-browser ]]; then
-        cmake --build "$browser_build" --target LibWeb LibWebView --parallel "$jobs"
+        # The pinned complete closure retains LibDNS even when the native
+        # request adapter does not create a direct browser dependency on it.
+        cmake --build "$browser_build" --target LibWeb LibWebView LibDNS --parallel "$jobs"
     elif [[ "$stage" == media ]]; then
         cmake --build "$browser_build" --target LibHTTP LibMedia --parallel "$jobs"
     elif [[ "$stage" == gfx ]]; then

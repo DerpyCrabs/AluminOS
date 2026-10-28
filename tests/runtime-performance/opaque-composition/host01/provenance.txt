@@ -1,0 +1,16 @@
+cargo 1.101.0-nightly (cad07cf8e 2026-10-23)
+rustc 1.101.0-nightly (76456a688 2026-10-25)
+binary: rustc
+commit-hash: 76456a688bc0ed897fa23a677d4ddb5b3fdb575a
+commit-date: 2026-10-25
+host: aarch64-unknown-linux-gnu
+release: 1.101.0-nightly
+LLVM version: 23.1.4
+8c5fbfeef39bffda993499b833cbfd1a919fd945db441ca70322a004ae5d645f  baseline/src/lib.rs
+65e09ef7efe527d9a0a393747b4d77f3680c0cac0bbfa39d8083da1d216b43a2  baseline/src/surface.rs
+3c7b4de0b275dc2291cd18e7caa113230067ebc0dd4a7bdd7438b14dbb8e730d  candidate02/src/lib.rs
+0d407975452666356f7972471b9e6129c286608712a44a654d2e2313979e8da9  candidate02/src/surface.rs
+47a3820115409673eefb80545d2ca4ca4ed91e1005a1ea359b05974f521f8938  candidate02/tests/composition_oracle.inc
+e338385c2a42091d3964b7e6f19e2b13c29e8bdc71a4606161e42bd076f345b0  candidate02/tests/scene.rs
+c9f93f9127e8963c3854a698e9207da8b1c18cc4638952f8ed880f87b6524185  candidate02/tests/surface.rs
+Linux spark-a862 7.0.0-1019-nvidia #19~24.04.2-Ubuntu SMP PREEMPT_DYNAMIC Sun Sep  6 18:35:11 UTC 2 aarch64 aarch64 aarch64 GNU/Linux

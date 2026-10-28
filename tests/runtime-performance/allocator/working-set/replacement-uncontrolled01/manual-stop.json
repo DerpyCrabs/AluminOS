@@ -1,0 +1,6 @@
+{
+  "pid": 593125,
+  "cmdline_sha256": "02a9923295cab62482618212e646616106d663c236b7c64f4ae653e86cb5b47f",
+  "reason": "working set correctness passes; affinity applied late so timings not accepted as controlled",
+  "time_ns": 1793147017908239762
+}

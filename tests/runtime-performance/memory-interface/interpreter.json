@@ -1,0 +1,27 @@
+{
+  "source": "/home/crab/Projects/AluminOS-closure15-normal01/work/native-source/ladybird/Libraries/LibJS/Bytecode/Interpreter.cpp",
+  "source_sha256": "3bee9385b5a703d82979e5dac53318c1517264a949610ba37c2eb87769007c9d",
+  "compiler_sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1",
+  "header_sha256": "d473ddcfcc93ee3bda6ac7d1a4438406187b0bcb324fe10e262dda2e94dd5cab",
+  "results": {
+    "baseline": {
+      "object_sha256": "7ce57d5388b7a159613761209e4809a4e2540e0e2202c1f2edc401d81e5ac48d",
+      "text_bytes": 135152,
+      "direct_memory_calls": {
+        "memcpy": 0,
+        "memmove": 2,
+        "memset": 1
+      }
+    },
+    "interface": {
+      "object_sha256": "7ce57d5388b7a159613761209e4809a4e2540e0e2202c1f2edc401d81e5ac48d",
+      "text_bytes": 135152,
+      "direct_memory_calls": {
+        "memcpy": 0,
+        "memmove": 2,
+        "memset": 1
+      }
+    }
+  },
+  "claim": "Code generation only; no native or benchmark execution"
+}

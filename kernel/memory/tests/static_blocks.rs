@@ -105,19 +105,30 @@ fn roots(t: &Tables) -> Vec<PhysAddr> {
         .map(|r| t.root_physical_address(r).unwrap())
         .collect()
 }
+fn assert_block_permissions(report: InspectionReport, access: Permissions, count: u64) {
+    assert_eq!(report.block_leaves, count);
+    assert_eq!(report.block_read_only, if access == Permissions::ReadOnly { count } else { 0 });
+    assert_eq!(report.block_read_write, if access == Permissions::ReadWrite { count } else { 0 });
+    assert_eq!(report.block_read_execute, if access == Permissions::ReadExecute { count } else { 0 });
+}
 #[test]
 fn aligned_blocks_prefix_tail_and_default_encoder_have_exact_page_coverage() {
     for (m, expected) in [
         (mapping(0x200000, 0x400000, 512, Permissions::ReadWrite), 1),
         (mapping(0x201000, 0x401000, 1024, Permissions::ReadWrite), 1),
         (mapping(0x200000, 0x401000, 1024, Permissions::ReadWrite), 0),
-        (mapping(0x200000, 0x400000, 512, Permissions::ReadOnly), 0),
+        (mapping(0x200000, 0x400000, 512, Permissions::ReadOnly), 1),
+        (mapping(0x200000, 0x400000, 512, Permissions::ReadExecute), 1),
+        (mapping(0x201000, 0x401000, 1024, Permissions::ReadOnly), 1),
+        (mapping(0x201000, 0x401000, 1024, Permissions::ReadExecute), 1),
     ] {
         let (blocks, _) = fixture(&[m], true);
         let (plain, _) = fixture(&[m], false);
         assert_eq!(blocks.report().leaf_pages, m.virtual_range().page_count());
         assert_eq!(blocks.report().block_leaves, expected);
         assert_eq!(plain.report().block_leaves, 0);
+        assert_block_permissions(blocks.report(), m.permissions(), expected);
+        assert_block_permissions(plain.report(), m.permissions(), 0);
         assert!(blocks.covers(m) && plain.covers(m));
         assert_eq!(
             plain.report().table_pages,
@@ -127,54 +138,57 @@ fn aligned_blocks_prefix_tail_and_default_encoder_have_exact_page_coverage() {
 }
 #[test]
 fn never_crosses_intentions_even_uniform_and_fresh_blocks_cannot_hide_holes_or_attributes() {
-    for (left_pages, right_start, right_access) in [
-        (256, 0x300000, Permissions::ReadWrite),
-        (255, 0x300000, Permissions::ReadWrite),
-        (256, 0x300000, Permissions::ReadOnly),
-    ] {
-        let left = mapping(0x200000, 0x400000, left_pages, Permissions::ReadWrite);
-        let right = mapping(
-            right_start,
-            0x400000 + (right_start - 0x200000),
-            256,
-            right_access,
-        );
-        let (t, mut store) = fixture(&[left, right], true);
-        assert_eq!(t.report().block_leaves, 0);
-        let (id, slot) = l2_slot(&t, &store, 0x200000);
-        store
-            .write(
-                id,
-                slot,
-                format(true)
-                    .encode_block(
-                        2,
-                        PhysAddr::new(0x400000),
-                        Permissions::ReadWrite,
-                        MemoryKind::Normal,
-                    )
-                    .unwrap(),
-            )
-            .unwrap();
-        assert!(t.inspect_roots(&roots(&t)).is_err());
-        // Independently inspect only the four reachable parent pages, excluding
-        // the now-unreachable L3 tail. Failure must be the whole-span mismatch,
-        // not merely detection of an orphan left by this corruption fixture.
-        let mut manifest = Manifest::<16>::new();
-        manifest.insert(left).unwrap();
-        manifest.insert(right).unwrap();
-        assert_eq!(
-            inspect::<_, _, 32, 16>(
-                &store,
-                &format(true),
-                t.roots(),
-                t.report().table_pages - 1,
-                &manifest
-            ),
-            Err(TableError::Mismatch)
-        );
+    for left_access in [Permissions::ReadWrite, Permissions::ReadOnly, Permissions::ReadExecute] {
+        for (left_pages, right_start, right_access) in [
+            (256, 0x300000, Permissions::ReadWrite),
+            (255, 0x300000, Permissions::ReadWrite),
+            (256, 0x300000, Permissions::ReadOnly),
+        ] {
+            let left = mapping(0x200000, 0x400000, left_pages, left_access);
+            let right = mapping(
+                right_start,
+                0x400000 + (right_start - 0x200000),
+                256,
+                right_access,
+            );
+            let (t, mut store) = fixture(&[left, right], true);
+            assert_eq!(t.report().block_leaves, 0);
+            let (id, slot) = l2_slot(&t, &store, 0x200000);
+            store
+                .write(
+                    id,
+                    slot,
+                    format(true)
+                        .encode_block(
+                            2,
+                            PhysAddr::new(0x400000),
+                            left_access,
+                            MemoryKind::Normal,
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+            assert!(t.inspect_roots(&roots(&t)).is_err());
+            // Independently inspect only the four reachable parent pages, excluding
+            // the now-unreachable L3 tail. Failure must be the whole-span mismatch,
+            // not merely detection of an orphan left by this corruption fixture.
+            let mut manifest = Manifest::<16>::new();
+            manifest.insert(left).unwrap();
+            manifest.insert(right).unwrap();
+            assert_eq!(
+                inspect::<_, _, 32, 16>(
+                    &store,
+                    &format(true),
+                    t.roots(),
+                    t.report().table_pages - 1,
+                    &manifest
+                ),
+                Err(TableError::Mismatch)
+            );
+        }
     }
 }
+
 #[test]
 fn fresh_readback_rejects_block_physical_permissions_alignment_and_descriptor_corruption() {
     let m = mapping(0x200000, 0x400000, 512, Permissions::ReadWrite);
@@ -194,6 +208,36 @@ fn fresh_readback_rejects_block_physical_permissions_alignment_and_descriptor_co
         assert_eq!(t.inspect_roots(&roots(&t)).unwrap().block_leaves, 1);
     }
 }
+#[test]
+fn ro_rx_blocks_reject_changed_leaf_and_effective_ancestor_permissions() {
+    for access in [Permissions::ReadOnly, Permissions::ReadExecute] {
+        let m = mapping(0x200000, 0x400000, 512, access);
+        let (t, mut store) = fixture(&[m], true);
+        let (id, slot) = l2_slot(&t, &store, 0x200000);
+        let old = store.read(id, slot).unwrap();
+        for bad in [old ^ (1 << 7), old ^ (1 << 53), old | (1 << 6)] {
+            store.write(id, slot, bad).unwrap();
+            assert!(t.inspect_roots(&roots(&t)).is_err());
+            store.write(id, slot, old).unwrap();
+        }
+        assert_eq!(t.inspect_roots(&roots(&t)).unwrap().block_leaves, 1);
+    }
+    // Restrictive ancestors must participate in effective permission checks.
+    for (access, restriction) in [
+        (Permissions::ReadWrite, 1 << 62),
+        (Permissions::ReadExecute, 1 << 59),
+    ] {
+        let m = mapping(0x200000, 0x400000, 512, access);
+        let (t, mut store) = fixture(&[m], true);
+        let loc = format(true).locate(m.virtual_range().start()).unwrap();
+        let root = t.roots()[loc.root];
+        let old = store.read(root, loc.indices[0]).unwrap();
+        store.write(root, loc.indices[0], old | restriction).unwrap();
+        assert!(t.inspect_roots(&roots(&t)).is_err());
+        store.write(root, loc.indices[0], old).unwrap();
+        assert_eq!(t.inspect_roots(&roots(&t)).unwrap().block_leaves, 1);
+    }
+}
 fn publish(plan: PreparedExtension<Store, arm::Format, 32, 16, 520>, store: &mut Store) -> Tables {
     plan.publish(|writes| {
         for w in writes {
@@ -205,41 +249,47 @@ fn publish(plan: PreparedExtension<Store, arm::Format, 32, 16, 520>, store: &mut
 }
 #[test]
 fn runtime_remains_four_k_and_owned_changes_work_beside_static_blocks() {
-    let stable = mapping(0x200000, 0x400000, 512, Permissions::ReadWrite);
-    let (t, mut store) = fixture(&[stable], true);
-    let t = match t.try_prepare_change::<520>(stable, Some(Permissions::ReadOnly)) {
-        Err((TableError::Descriptor, t)) => t,
-        _ => panic!("block mutation accepted"),
-    };
-    let owned = mapping(0x800000, 0xc00000, 512, Permissions::ReadWrite);
-    let t = publish(
-        t.try_prepare_extension::<520>(owned).ok().unwrap(),
-        &mut store,
-    );
-    assert_eq!(t.report().block_leaves, 1);
-    assert_eq!(t.report().leaf_pages, 1024);
-    assert!(t.covers(stable) && t.covers(owned));
-    let t = publish(
-        t.try_prepare_change::<520>(owned, Some(Permissions::ReadOnly))
+    for access in [Permissions::ReadWrite, Permissions::ReadOnly, Permissions::ReadExecute] {
+        let stable = mapping(0x200000, 0x400000, 512, access);
+        let (t, mut store) = fixture(&[stable], true);
+        let expected = if access.executable() { TableError::Mismatch } else { TableError::Descriptor };
+        let t = match t.try_prepare_change::<520>(stable, Some(Permissions::ReadOnly)) {
+            Err((error, t)) if error == expected => t,
+            _ => panic!("block mutation accepted"),
+        };
+        let owned = mapping(0x800000, 0xc00000, 512, Permissions::ReadWrite);
+        let t = publish(
+            t.try_prepare_extension::<520>(owned).ok().unwrap(),
+            &mut store,
+        );
+        assert_eq!(t.report().block_leaves, 1);
+        assert_eq!(t.report().leaf_pages, 1024);
+        assert!(t.covers(stable) && t.covers(owned));
+        let t = publish(
+            t.try_prepare_change::<520>(owned, Some(Permissions::ReadOnly))
+                .ok()
+                .unwrap(),
+            &mut store,
+        );
+        assert_eq!(t.report().block_leaves, 1);
+        assert!(t.covers(mapping(0x800000, 0xc00000, 512, Permissions::ReadOnly)));
+        let t = publish(
+            t.try_prepare_change::<520>(
+                mapping(0x800000, 0xc00000, 512, Permissions::ReadOnly),
+                None,
+            )
             .ok()
             .unwrap(),
-        &mut store,
-    );
-    assert_eq!(t.report().block_leaves, 1);
-    assert!(t.covers(mapping(0x800000, 0xc00000, 512, Permissions::ReadOnly)));
-    let t = publish(
-        t.try_prepare_change::<520>(
-            mapping(0x800000, 0xc00000, 512, Permissions::ReadOnly),
-            None,
-        )
-        .ok()
-        .unwrap(),
-        &mut store,
-    );
-    assert_eq!(t.report().block_leaves, 1);
-    assert_eq!(t.report().leaf_pages, 512);
-    assert!(t.vacant(owned.virtual_range()).unwrap());
+            &mut store,
+        );
+        assert_eq!(t.report().block_leaves, 1);
+        assert_eq!(t.report().leaf_pages, 512);
+        assert!(t.vacant(owned.virtual_range()).unwrap());
+        assert_block_permissions(t.report(), access, 1);
+        assert_block_permissions(t.inspect_roots(&roots(&t)).unwrap(), access, 1);
+    }
 }
+
 #[test]
 fn no_op_publication_and_changed_old_block_cannot_certify_extension() {
     let stable = mapping(0x200000, 0x400000, 512, Permissions::ReadWrite);

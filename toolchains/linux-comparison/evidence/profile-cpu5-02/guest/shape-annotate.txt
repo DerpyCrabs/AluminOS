@@ -1,0 +1,134 @@
+ Percent |	Source code & Disassembly of WebContent for cpu-clock (5315 samples, percent: local period)
+-----------------------------------------------------------------------------------------------------------
+         :
+         :
+         :
+         : 3       Disassembly of section .text:
+         :
+         : 5       0000000004e809ec <JS::Shape::invalidate_all_prototype_chains_leading_to_this()>:
+    0.00 :   4e809ec:        sub     sp, sp, #0x80
+    0.00 :   4e809f0:        stp     x29, x30, [sp, #48]
+    0.00 :   4e809f4:        stp     x26, x25, [sp, #64]
+    0.00 :   4e809f8:        stp     x24, x23, [sp, #80]
+    0.00 :   4e809fc:        stp     x22, x21, [sp, #96]
+    0.00 :   4e80a00:        stp     x20, x19, [sp, #112]
+    0.00 :   4e80a04:        add     x29, sp, #0x30
+    0.00 :   4e80a08:        adrp    x8, 710b000 <_DYNAMIC>
+    0.00 :   4e80a0c:        ldr     x8, [x8, #592]
+    0.00 :   4e80a10:        ldr     x8, [x8]
+    0.00 :   4e80a14:        stur    x8, [x29, #-8]
+    0.00 :   4e80a18:        adrp    x8, 7197000 <JS::RegExpPrototype::symbol_search(JS::VM&)::cache3>
+    0.00 :   4e80a1c:        ldr     x8, [x8, #3840]
+    0.00 :   4e80a20:        stp     xzr, xzr, [sp, #16]
+    0.00 :   4e80a24:        str     xzr, [sp, #32]
+    0.00 :   4e80a28:        cbz     x8, 4e80a54 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x68>
+    0.00 :   4e80a2c:        adrp    x9, 7197000 <JS::RegExpPrototype::symbol_search(JS::VM&)::cache3>
+    0.00 :   4e80a30:        mov     x10, x8
+    0.00 :   4e80a34:        ldr     x9, [x9, #3824]
+    0.00 :   4e80a38:        mov     x19, x9
+    0.00 :   4e80a3c:        ldrb    w11, [x19]
+    0.00 :   4e80a40:        cbnz    w11, 4e80a60 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x74>
+    0.00 :   4e80a44:        subs    x10, x10, #0x1
+    0.00 :   4e80a48:        add     x19, x19, #0x10
+    0.00 :   4e80a4c:        b.ne    4e80a3c <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x50>  // b.any
+    0.00 :   4e80a50:        b       4e80b08 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x11c>
+    0.00 :   4e80a54:        mov     x0, xzr
+    0.00 :   4e80a58:        cbnz    xzr, 4e80b10 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x124>
+    0.00 :   4e80a5c:        b       4e80b14 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x128>
+    0.00 :   4e80a60:        add     x20, x9, x8, lsl #4
+    0.00 :   4e80a64:        mov     x1, x19
+    0.00 :   4e80a68:        ldr     x8, [x1, #8]!
+    0.00 :   4e80a6c:        ldr     x9, [x8, #72]
+    0.00 :   4e80a70:        cbz     x9, 4e80aac <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0xc0>
+    1.34 :   4e80a74:        ldr     x9, [x9, #16]
+   24.48 :   4e80a78:        cbz     x9, 4e80aac <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0xc0>
+    1.47 :   4e80a7c:        cmp     x9, x0
+    0.15 :   4e80a80:        b.eq    4e80a90 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0xa4>  // b.none
+    1.07 :   4e80a84:        ldr     x9, [x9, #72]
+   45.81 :   4e80a88:        cbnz    x9, 4e80a74 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x88>
+    0.40 :   4e80a8c:        b       4e80aac <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0xc0>
+    0.00 :   4e80a90:        ldrb    w8, [x8, #12]
+    0.00 :   4e80a94:        tbz     w8, #1, 4e80bd4 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x1e8>
+    0.00 :   4e80a98:        mov     x21, x0
+    0.00 :   4e80a9c:        add     x0, sp, #0x10
+    0.00 :   4e80aa0:        mov     w2, #0x1                        // #1
+    0.00 :   4e80aa4:        bl      4e816dc <AK::HashSetResult AK::HashTable<JS::Shape*, AK::Traits<JS::Shape*>, false>::set<GC::Ptr<JS::Shape>&>(GC::Ptr<JS::Shape>&, AK::HashSetExistingEntryBehavior)>
+    0.00 :   4e80aa8:        mov     x0, x21
+    3.22 :   4e80aac:        add     x8, x19, #0x10
+    1.24 :   4e80ab0:        cmp     x8, x20
+    0.00 :   4e80ab4:        b.eq    4e80ad8 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0xec>  // b.none
+    3.73 :   4e80ab8:        ldrb    w9, [x8], #16
+    2.62 :   4e80abc:        cbz     w9, 4e80ab0 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0xc4>
+    0.53 :   4e80ac0:        sub     x19, x8, #0x10
+    0.00 :   4e80ac4:        mov     x1, x19
+    0.00 :   4e80ac8:        ldr     x8, [x1, #8]!
+    2.92 :   4e80acc:        ldr     x9, [x8, #72]
+   11.01 :   4e80ad0:        cbnz    x9, 4e80a74 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x88>
+    0.02 :   4e80ad4:        b       4e80aac <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0xc0>
+    0.00 :   4e80ad8:        ldr     x8, [sp, #24]
+    0.02 :   4e80adc:        cbz     x8, 4e80b08 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x11c>
+    0.00 :   4e80ae0:        ldr     x8, [sp, #32]
+    0.00 :   4e80ae4:        cbz     x8, 4e80b08 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x11c>
+    0.00 :   4e80ae8:        ldr     x9, [sp, #16]
+    0.00 :   4e80aec:        mov     x10, x8
+    0.00 :   4e80af0:        mov     x22, x9
+    0.00 :   4e80af4:        ldrb    w11, [x22]
+    0.00 :   4e80af8:        cbnz    w11, 4e80b48 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x15c>
+    0.00 :   4e80afc:        subs    x10, x10, #0x1
+    0.00 :   4e80b00:        add     x22, x22, #0x10
+    0.00 :   4e80b04:        b.ne    4e80af4 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x108>  // b.any
+    0.00 :   4e80b08:        ldr     x0, [sp, #16]
+    0.00 :   4e80b0c:        cbz     x0, 4e80b14 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x128>
+    0.00 :   4e80b10:        bl      6d83320 <free@plt>
+    0.00 :   4e80b14:        adrp    x8, 710b000 <_DYNAMIC>
+    0.00 :   4e80b18:        ldr     x8, [x8, #592]
+    0.00 :   4e80b1c:        ldur    x9, [x29, #-8]
+    0.00 :   4e80b20:        ldr     x8, [x8]
+    0.00 :   4e80b24:        cmp     x8, x9
+    0.00 :   4e80b28:        b.ne    4e80be0 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x1f4>  // b.any
+    0.00 :   4e80b2c:        ldp     x20, x19, [sp, #112]
+    0.00 :   4e80b30:        ldp     x22, x21, [sp, #96]
+    0.00 :   4e80b34:        ldp     x24, x23, [sp, #80]
+    0.00 :   4e80b38:        ldp     x26, x25, [sp, #64]
+    0.00 :   4e80b3c:        ldp     x29, x30, [sp, #48]
+    0.00 :   4e80b40:        add     sp, sp, #0x80
+    0.00 :   4e80b44:        ret
+    0.00 :   4e80b48:        add     x23, x9, x8, lsl #4
+    0.00 :   4e80b4c:        adrp    x8, 7f5000 <diag_scan4x4_inv+0xa0>
+    0.00 :   4e80b50:        adrp    x19, 7197000 <JS::RegExpPrototype::symbol_search(JS::VM&)::cache3>
+    0.00 :   4e80b54:        add     x19, x19, #0xe70
+    0.00 :   4e80b58:        ldr     q0, [x8, #640]
+    0.00 :   4e80b5c:        and     x24, x0, #0xffffffffffffc000
+    0.00 :   4e80b60:        adrp    x25, 6f85000 <vtable for JS::ShadowRealm+0x38>
+    0.00 :   4e80b64:        add     x25, x25, #0x870
+    0.00 :   4e80b68:        str     q0, [sp]
+    0.00 :   4e80b6c:        ldr     x26, [x22, #8]
+    0.00 :   4e80b70:        ldr     x20, [x24]
+    0.00 :   4e80b74:        mov     w1, #0x18                       // #24
+    0.00 :   4e80b78:        ldr     x8, [x26, #80]
+    0.00 :   4e80b7c:        mov     x0, x20
+    0.00 :   4e80b80:        strb    wzr, [x8, #10]
+    0.00 :   4e80b84:        bl      694086c <GC::Heap::will_allocate(unsigned long)>
+    0.00 :   4e80b88:        mov     x0, x19
+    0.00 :   4e80b8c:        mov     x1, x20
+    0.00 :   4e80b90:        bl      693eeac <GC::CellAllocator::allocate_cell(GC::Heap&)>
+    0.00 :   4e80b94:        mov     x21, x0
+    0.00 :   4e80b98:        mov     x0, x20
+    0.00 :   4e80b9c:        bl      694278c <GC::Heap::defer_gc()>
+    0.00 :   4e80ba0:        ldr     q0, [sp]
+    0.00 :   4e80ba4:        mov     x0, x20
+    0.00 :   4e80ba8:        str     x25, [x21]
+    0.00 :   4e80bac:        stur    q0, [x21, #8]
+    0.00 :   4e80bb0:        bl      694279c <GC::Heap::undefer_gc()>
+    0.00 :   4e80bb4:        add     x8, x22, #0x10
+    0.00 :   4e80bb8:        str     x21, [x26, #80]
+    0.00 :   4e80bbc:        cmp     x8, x23
+    0.00 :   4e80bc0:        b.eq    4e80b08 <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x11c>  // b.none
+    0.00 :   4e80bc4:        ldrb    w9, [x8], #16
+    0.00 :   4e80bc8:        cbz     w9, 4e80bbc <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x1d0>
+    0.00 :   4e80bcc:        sub     x22, x8, #0x10
+    0.00 :   4e80bd0:        b       4e80b6c <JS::Shape::invalidate_all_prototype_chains_leading_to_this()+0x180>
+    0.00 :   4e80bd4:        adrp    x0, 8d8000 <KW_UTF_16+0x10ca5>
+    0.00 :   4e80bd8:        add     x0, x0, #0xd0
+    0.00 :   4e80bdc:        bl      6c69e04 <ak_verification_failed>
+    0.00 :   4e80be0:        bl      6d83370 <__stack_chk_fail@plt>

@@ -87,6 +87,8 @@ impl rustls::time_provider::TimeProvider for Time {
 }
 pub struct Client {
     connection: UnbufferedClientConnection,
+    config: Arc<rustls::ClientConfig>,
+    name: ServerName<'static>,
     incoming: Vec<u8>,
     state: State,
 }
@@ -116,17 +118,35 @@ impl Client {
         config.resumption = rustls::client::Resumption::disabled();
         config.enable_early_data = false;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let config = Arc::new(config);
+        let name = ServerName::DnsName(name);
         let connection =
-            UnbufferedClientConnection::new(Arc::new(config), ServerName::DnsName(name))
+            UnbufferedClientConnection::new(config.clone(), name.clone())
                 .map_err(Error::Tls)?;
         Ok(Self {
             connection,
+            config,
+            name,
             incoming: Vec::new(),
             state: State::Handshaking,
         })
     }
     pub fn state(&self) -> State {
         self.state
+    }
+    /// A distinct handshake for a distinct owned transport, with the same
+    /// authenticated name, roots, clock and entropy provider. Never revives this
+    /// connection or carries plaintext/record state across a failure. Resumption
+    /// and early data remain disabled; certificate/time checks run again.
+    pub fn fresh_connection(&self) -> Result<Self, Error> {
+        Ok(Self {
+            connection: UnbufferedClientConnection::new(self.config.clone(), self.name.clone())
+                .map_err(Error::Tls)?,
+            config: self.config.clone(),
+            name: self.name.clone(),
+            incoming: Vec::new(),
+            state: State::Handshaking,
+        })
     }
     /// Consumes ciphertext (including partial records). On failure the connection
     /// is terminal. Success returns ciphertext to send in order and authenticated

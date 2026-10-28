@@ -42,6 +42,8 @@ pub enum ImageCase {
     BrowserGoogle,
     BrowserSpeedometer,
     MappingBenchmark,
+    MemoryCompare,
+    OwnerLedger,
     Memory(MemoryCase),
 }
 impl ImageCase {
@@ -77,6 +79,8 @@ impl ImageCase {
             Self::BrowserGoogle => "browser-google",
             Self::BrowserSpeedometer => "browser-speedometer",
             Self::MappingBenchmark => "mapping-benchmark",
+            Self::MemoryCompare => "memory-compare",
+            Self::OwnerLedger => "owner-ledger",
             Self::Memory(case) => case.id(),
         }
     }
@@ -95,6 +99,8 @@ impl ImageCase {
             Self::BrowserGoogle => Some("test-browser-google"),
             Self::BrowserSpeedometer => Some("test-browser-speedometer"),
             Self::MappingBenchmark => Some("test-mapping-benchmark"),
+            Self::MemoryCompare => Some("test-memory-compare"),
+            Self::OwnerLedger => Some("test-owner-ledger"),
             Self::Memory(case) => Some(match case {
                 MemoryCase::Capacity => "test-memory-capacity",
                 MemoryCase::MalformedTable => "test-memory-malformed-table",
@@ -105,11 +111,12 @@ impl ImageCase {
             }),
         }
     }
+    pub const fn is_runtime_benchmark(self) -> bool { matches!(self, Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger) }
     pub const fn is_diagnostic_browser(self) -> bool { matches!(self, Self::BrowserGoogle | Self::BrowserSpeedometer) }
-    pub const fn uses_large_browser_profile(self) -> bool { self.is_diagnostic_browser() || matches!(self, Self::MappingBenchmark) }
-    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark) }
-    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark) }
-    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark) }
+    pub const fn uses_large_browser_profile(self) -> bool { self.is_diagnostic_browser() || self.is_runtime_benchmark() }
+    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger) }
+    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger) }
+    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger) }
     pub const fn expected(self) -> Verdict {
         match self {
             Self::DeliberateFail | Self::ComponentFatal => Verdict::Fail,

@@ -41,10 +41,27 @@ fn main() {
         format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
     });
     let target = env::var("TARGET").unwrap();
+    println!("cargo:rustc-check-cfg=cfg(aluminos_arm_cxx_lse)");
     if cxx {
         let input_variable = if browser { "ALUMINOS_BROWSER_INPUTS" } else { "ALUMINOS_CXX_INPUTS" };
         let inputs = PathBuf::from(env::var_os(input_variable)
             .expect("native image requires frozen archive inputs"));
+        // Emitted only by the authenticated input freezer. Historical bundles
+        // predate feature requirements and retain their ARMv8-A baseline.
+        let isa_file = inputs.join("arm-isa.txt");
+        println!("cargo:rerun-if-changed={}", isa_file.display());
+        match fs::read_to_string(&isa_file) {
+            Ok(isa) => {
+                assert_eq!(target, "aarch64-unknown-none", "ARM ISA requirement on another target");
+                match isa.as_str() {
+                    "armv8-a\n" => {},
+                    "armv8-a+lse\n" => println!("cargo:rustc-cfg=aluminos_arm_cxx_lse"),
+                    _ => panic!("unsupported frozen ARM ISA requirement"),
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => panic!("read frozen ARM ISA requirement: {error}"),
+        }
         let archive_count = if browser { 76 } else { 12 };
         let list = inputs.join("link-inputs.txt");
         let names = fs::read_to_string(&list).expect("native input list");
@@ -126,7 +143,11 @@ fn main() {
         "cargo:rustc-link-arg=-T{}",
         root.join(format!("arch/{arch}/linker.ld")).display()
     );
-    println!("cargo:rustc-link-arg=-zmax-page-size=4096");
+    // Limine allocates the affine image at the maximum PT_LOAD alignment.
+    // ARM PA/VA congruence permits verified 2 MiB bootstrap interiors while
+    // retaining 4 KiB permission edges and the existing TLS template layout.
+    let load_alignment = if arch == "aarch64" { 2 * 1024 * 1024 } else { 4096 };
+    println!("cargo:rustc-link-arg=-zmax-page-size={load_alignment}");
     for dir in ["arch", "board"] {
         println!("cargo:rerun-if-changed={}", root.join(dir).display());
     }

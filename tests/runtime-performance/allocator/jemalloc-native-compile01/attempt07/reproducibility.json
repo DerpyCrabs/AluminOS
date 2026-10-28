@@ -1,0 +1,14 @@
+{
+  "libaluminos-jemalloc-private.a": {
+    "sha256": "c54d5be4ad762f4bb88427d9392720222403a52dd988b608a98f89d06cb2787a",
+    "bytes": 4328270
+  },
+  "jemalloc-private.rel.o": {
+    "sha256": "9651d08d8bf5c71ba6ff5e42f9773f02306ad2ed74aadf949fe63652a912d8c5",
+    "bytes": 3694672
+  },
+  "first": "/home/crab/Projects/AluminOS-jemalloc-native-compile01/attempt06",
+  "second": "/home/crab/Projects/AluminOS-jemalloc-native-compile01/attempt07",
+  "byte_identical": true,
+  "eager_constructors": false
+}

@@ -1,0 +1,116 @@
+{
+  "baseline": {
+    "malloc": {
+      "instructions": 20,
+      "call_relocations": [
+        "getAllocator()",
+        "getMemoryPool()",
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::allocate(unsigned long)",
+        "mlibc::globalConfig()",
+        ".text.unlikely._ZL16log_malloc_debugPv"
+      ],
+      "thread_pointer_reads": 0
+    },
+    "free": {
+      "instructions": 21,
+      "call_relocations": [
+        "mlibc::globalConfig()",
+        "getAllocator()",
+        "getMemoryPool()",
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::deallocate(void*)",
+        ".text.unlikely._ZL14log_free_debugPvS_"
+      ],
+      "thread_pointer_reads": 0
+    },
+    "calloc": {
+      "instructions": 36,
+      "call_relocations": [
+        "getAllocator()",
+        "getMemoryPool()",
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::allocate(unsigned long)",
+        "mlibc::globalConfig()",
+        "memset",
+        ".text.unlikely._ZL16log_malloc_debugPv"
+      ],
+      "thread_pointer_reads": 1
+    },
+    "realloc": {
+      "instructions": 126,
+      "call_relocations": [
+        "getAllocator()",
+        "getMemoryPool()",
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::reallocate(void*, unsigned long)",
+        "mlibc::globalConfig()",
+        "mlibc::InfoSink::operator()(char const*)",
+        "void frg::format_object<frg::stack_buffer_logger<mlibc::InfoSink, 512ul>::item>(void const*, frg::format_options, frg::stack_buffer_logger<mlibc::InfoSink, 512ul>::item&)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "void frg::format_object<frg::stack_buffer_logger<mlibc::InfoSink, 512ul>::item>(void const*, frg::format_options, frg::stack_buffer_logger<mlibc::InfoSink, 512ul>::item&)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "frg_panic",
+        "frg_panic"
+      ],
+      "thread_pointer_reads": 0
+    }
+  },
+  "lto": {
+    "malloc": {
+      "instructions": 47,
+      "call_relocations": [
+        ".text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalI17MemoryPoolPackageE15initialize_slowEv",
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::allocate(unsigned long)",
+        ".text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalINS_12GlobalConfigEE15initialize_slowEv",
+        ".text.unlikely._ZL16log_malloc_debugPv",
+        "frg_panic"
+      ],
+      "thread_pointer_reads": 1
+    },
+    "free": {
+      "instructions": 51,
+      "call_relocations": [
+        ".text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalINS_12GlobalConfigEE15initialize_slowEv",
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::deallocate(void*)",
+        ".text.unlikely._ZL14log_free_debugPvS_",
+        ".text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalI17MemoryPoolPackageE15initialize_slowEv",
+        "frg_panic"
+      ],
+      "thread_pointer_reads": 2
+    },
+    "calloc": {
+      "instructions": 70,
+      "call_relocations": [
+        ".text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalI17MemoryPoolPackageE15initialize_slowEv",
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::allocate(unsigned long)",
+        ".text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalINS_12GlobalConfigEE15initialize_slowEv",
+        "memset",
+        ".text.unlikely._ZL16log_malloc_debugPv",
+        "frg_panic"
+      ],
+      "thread_pointer_reads": 2
+    },
+    "realloc": {
+      "instructions": 244,
+      "call_relocations": [
+        ".text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalI17MemoryPoolPackageE15initialize_slowEv",
+        "frg::sharded_slab::pool<ShardedSlabPolicy>::reallocate(void*, unsigned long)",
+        ".text._ZNK5mlibc12_GLOBAL__N_121boundary_lazy_eternalINS_12GlobalConfigEE15initialize_slowEv",
+        "mlibc::InfoSink::operator()(char const*)",
+        "void frg::format_object<frg::stack_buffer_logger<mlibc::InfoSink, 512ul>::item>(void const*, frg::format_options, frg::stack_buffer_logger<mlibc::InfoSink, 512ul>::item&)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "void frg::format_object<frg::stack_buffer_logger<mlibc::InfoSink, 512ul>::item>(void const*, frg::format_options, frg::stack_buffer_logger<mlibc::InfoSink, 512ul>::item&)",
+        "mlibc::InfoSink::operator()(char const*)",
+        "frg_panic",
+        "frg_panic",
+        "frg_panic"
+      ],
+      "thread_pointer_reads": 1
+    }
+  }
+}

@@ -28,3 +28,19 @@ and disassembly are under `evidence/`. No guest was run. Parent activation,
 unsafe-budget review and runtime verification remain pending. The Host adds one
 unsafe shared-State read under its existing admission atomic; the architecture
 adds a no-mangle attribute for the assembly-visible atomic, no unsafe block.
+
+## Read-only Host eligibility publication (ADR0110)
+
+The current Host publishes the exact foreground predicate after each exclusive
+State transaction, before release. Eligibility queries no longer create a shared
+State reference; busy, poisoned and dispatched IRQ/work contexts remain rejected.
+The platform CPU/IRQ gate still runs first. Focused tests now cover admission,
+sticky poison, unwind and callback-depth publication. This is still the permanent
+sole-CPU contract, not general concurrent/SMP admission. Retained clock-reader
+runs under tests/runtime-performance/clock-reader track new acceptance separately.
+
+The clock/foreground-publication implementation is retained as a general
+subsystem improvement (ADR0110). Its verified lower clock cost and removal of
+the shared-State borrow do not require a Speedometer gain. Browser performance
+claims remain separate; a CPU-feature control may use the earlier clock path
+solely to isolate the effect being measured.

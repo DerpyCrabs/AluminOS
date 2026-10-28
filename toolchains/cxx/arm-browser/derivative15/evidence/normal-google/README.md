@@ -1,0 +1,1 @@
+run.LsqkWJCE, normal01 full clean C/C++ candidate. Genuine native Google HTTPS homepage, physical consent rejection, aluminos keyboard search, actual image/text results and physical scrolling manually verified. Original automated diagnostic status is separate. Candidate descriptor SHA256:38982b438c58e4862831530b2f6c80b88a9043310fef0fe4c4ad2043c145235b.

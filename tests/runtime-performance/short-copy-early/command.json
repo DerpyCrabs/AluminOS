@@ -1,0 +1,5 @@
+{
+  "build": "export LD_LIBRARY_PATH=/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/aarch64-linux-gnu; cd /home/crab/Projects/AluminOS-short-copy02 && /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang -std=c17 -O3 -fno-builtin -Wall -Wextra -Werror matrix.c candidate.s short-copy-candidate.s -ldl -o matrix",
+  "run": "cd /home/crab/Projects/AluminOS-short-copy02 && taskset -c 5 ./matrix > raw.csv 2> check.txt",
+  "source_sha256": "b4de7308ce41d8c02d501a7bc0a95935786a46d71a7301b0c303538d34c0d881"
+}

@@ -66,6 +66,9 @@ pub trait Timer {
     fn arm_deadline(&mut self, absolute_ns: u64) -> Result<(), Error>;
     fn cancel(&mut self);
 }
+mod tick_scale;
+pub use tick_scale::TickScale;
+
 pub fn ticks_to_ns(ticks: u64, hz: u64) -> Result<u64, Error> {
     if hz == 0 {
         return Err(Error::Unsupported);

@@ -1,0 +1,17 @@
+Tue Oct 27 11:15:10 PM UTC 2026
+Linux spark-13c3 6.17.0-1032-nvidia #32-Ubuntu SMP PREEMPT_DYNAMIC Wed Aug 19 17:40:46 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+ldd (Ubuntu GLIBC 2.39-0ubuntu8.8) 2.39
+4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1  /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++
+72f6a8e721ff86528c74d390c0284734b306d0556527c0571d789d79ab8aa89d  mimalloc-v2.5.2.tar.gz
+e4d972e7ba6bd8a2b2f64b63cb74299746a2c44a6f492c37ad47045032009e8f  include/frg/sharded_slab.hpp
+c3c748dfc1305dbe0220ca565aed4a829ca632b9aa078bacd9b6e954d75bd43c  alternatives.cpp
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin
+64K
+64K
+2048K
+8192K
+e123a2abe56c348bf6eb486e6063e34e1ae39712cec139b07cfb178caa785d2b  mimalloc.o
+c4fcf3f04f295678e9eb141d1761160b5adf5cbe3586fb3aaad319b19dda3ccc  alternatives

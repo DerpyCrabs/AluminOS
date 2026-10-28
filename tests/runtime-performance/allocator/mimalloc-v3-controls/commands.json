@@ -1,0 +1,560 @@
+[
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-x",
+      "c",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-DMI_STATIC_LIB",
+      "-DMI_DEBUG=0",
+      "-DMI_SECURE=0",
+      "-DMI_STAT=0",
+      "-DMI_STATS=0",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/mimalloc-2406cc5f3ab6d6e54fe560cdd66fa46eee775312/include",
+      "-c",
+      "/home/crab/Projects/allocator-alternatives.ml7KlK6w/mimalloc-2406cc5f3ab6d6e54fe560cdd66fa46eee775312/src/static.c",
+      "-o",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2.o"
+    ],
+    "time_ns": 1793159108756943277
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-std=c++23",
+      "-pthread",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/include",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/mimalloc-2406cc5f3ab6d6e54fe560cdd66fa46eee775312/include",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/matrix.cpp",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2.o",
+      "-o",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2"
+    ],
+    "time_ns": 1793159109805839785
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-x",
+      "c",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-DNDEBUG",
+      "-DMI_STATIC_LIB",
+      "-DMI_DEBUG=0",
+      "-DMI_SECURE=0",
+      "-DMI_STAT=0",
+      "-DMI_STATS=0",
+      "-I/home/crab/Projects/AluminOS-mimalloc-v3-probe01/mimalloc-b18ab4eef383f655e760881b02eff8af02800879/include",
+      "-c",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-probe01/mimalloc-b18ab4eef383f655e760881b02eff8af02800879/src/static.c",
+      "-o",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3.o"
+    ],
+    "time_ns": 1793159110767638980
+  },
+  {
+    "argv": [
+      "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++",
+      "-O2",
+      "-march=armv8-a",
+      "-mno-outline-atomics",
+      "-std=c++23",
+      "-pthread",
+      "-I/home/crab/Projects/allocator-alternatives.ml7KlK6w/include",
+      "-I/home/crab/Projects/AluminOS-mimalloc-v3-probe01/mimalloc-b18ab4eef383f655e760881b02eff8af02800879/include",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/matrix.cpp",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3.o",
+      "-o",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3"
+    ],
+    "time_ns": 1793159112360073993
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "1",
+      "0",
+      "0"
+    ],
+    "time_ns": 1793159113321481696
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "1",
+      "0",
+      "0"
+    ],
+    "time_ns": 1793159113337950197
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "1",
+      "0",
+      "1"
+    ],
+    "time_ns": 1793159113354207450
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "1",
+      "0",
+      "1"
+    ],
+    "time_ns": 1793159113384071152
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "1",
+      "1",
+      "0"
+    ],
+    "time_ns": 1793159113413668486
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "1",
+      "1",
+      "0"
+    ],
+    "time_ns": 1793159113429007322
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "1",
+      "1",
+      "1"
+    ],
+    "time_ns": 1793159113444508558
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "1",
+      "1",
+      "1"
+    ],
+    "time_ns": 1793159113474010644
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "16",
+      "0",
+      "0"
+    ],
+    "time_ns": 1793159113503448554
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "16",
+      "0",
+      "0"
+    ],
+    "time_ns": 1793159113531774462
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "16",
+      "0",
+      "1"
+    ],
+    "time_ns": 1793159113563351623
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "16",
+      "0",
+      "1"
+    ],
+    "time_ns": 1793159113629654092
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "16",
+      "1",
+      "0"
+    ],
+    "time_ns": 1793159113692253005
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "16",
+      "1",
+      "0"
+    ],
+    "time_ns": 1793159113719931713
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "16",
+      "1",
+      "1"
+    ],
+    "time_ns": 1793159113749227878
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "16",
+      "1",
+      "1"
+    ],
+    "time_ns": 1793159113812016727
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "128",
+      "0",
+      "0"
+    ],
+    "time_ns": 1793159113873603158
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "128",
+      "0",
+      "0"
+    ],
+    "time_ns": 1793159113991081406
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "128",
+      "0",
+      "1"
+    ],
+    "time_ns": 1793159114121575861
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "128",
+      "0",
+      "1"
+    ],
+    "time_ns": 1793159114323434233
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "128",
+      "1",
+      "0"
+    ],
+    "time_ns": 1793159114511690155
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "128",
+      "1",
+      "0"
+    ],
+    "time_ns": 1793159114629669171
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "128",
+      "1",
+      "1"
+    ],
+    "time_ns": 1793159114759316745
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "128",
+      "1",
+      "1"
+    ],
+    "time_ns": 1793159114960409292
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "512",
+      "0",
+      "0"
+    ],
+    "time_ns": 1793159115144761753
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "512",
+      "0",
+      "0"
+    ],
+    "time_ns": 1793159115573989360
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "512",
+      "0",
+      "1"
+    ],
+    "time_ns": 1793159116030466810
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "512",
+      "0",
+      "1"
+    ],
+    "time_ns": 1793159116598656355
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "512",
+      "1",
+      "0"
+    ],
+    "time_ns": 1793159117124721510
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "512",
+      "1",
+      "0"
+    ],
+    "time_ns": 1793159117553032843
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v3",
+      "2",
+      "512",
+      "1",
+      "1"
+    ],
+    "time_ns": 1793159118009321668
+  },
+  {
+    "argv": [
+      "timeout",
+      "25",
+      "taskset",
+      "-c",
+      "5",
+      "/home/crab/Projects/AluminOS-mimalloc-v3-controls01/v2",
+      "2",
+      "512",
+      "1",
+      "1"
+    ],
+    "time_ns": 1793159118570516418
+  }
+]

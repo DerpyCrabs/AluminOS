@@ -1,0 +1,104 @@
+{
+  "control": "clock-reader/speedometer02",
+  "control_score": 29.25,
+  "candidate_score": 28.78,
+  "linux_reference": 30.49,
+  "suite_means": [
+    {
+      "suite": "VanillaJS-TodoMVC",
+      "old_ms": 317.5499999880791,
+      "new_ms": 335.1200000286102,
+      "percent": 5.532986944163354
+    },
+    {
+      "suite": "Vanilla-ES2015-TodoMVC",
+      "old_ms": 378.70999999046325,
+      "new_ms": 382.21000000238416,
+      "percent": 0.9241900166378159
+    },
+    {
+      "suite": "Vanilla-ES2015-Babel-Webpack-TodoMVC",
+      "old_ms": 380.439999973774,
+      "new_ms": 387.69999998807907,
+      "percent": 1.9083166898342885
+    },
+    {
+      "suite": "React-TodoMVC",
+      "old_ms": 819.9300000071526,
+      "new_ms": 804.5400000452995,
+      "percent": -1.8769894944347443
+    },
+    {
+      "suite": "React-Redux-TodoMVC",
+      "old_ms": 2327.57999997139,
+      "new_ms": 2325.4599999785423,
+      "percent": -0.09108172405991599
+    },
+    {
+      "suite": "EmberJS-TodoMVC",
+      "old_ms": 1167.4900000333787,
+      "new_ms": 1166.8799999833107,
+      "percent": -0.05224884581885858
+    },
+    {
+      "suite": "EmberJS-Debug-TodoMVC",
+      "old_ms": 3378.910000002384,
+      "new_ms": 3355.5399999976157,
+      "percent": -0.6916431631724951
+    },
+    {
+      "suite": "BackboneJS-TodoMVC",
+      "old_ms": 349.7199999928474,
+      "new_ms": 360.4500000357628,
+      "percent": 3.0681688331050117
+    },
+    {
+      "suite": "AngularJS-TodoMVC",
+      "old_ms": 1418.0000000357627,
+      "new_ms": 1429.7199999809266,
+      "percent": 0.8265162161402273
+    },
+    {
+      "suite": "Angular2-TypeScript-TodoMVC",
+      "old_ms": 332.3500000357628,
+      "new_ms": 343.2499999523163,
+      "percent": 3.27967501591111
+    },
+    {
+      "suite": "VueJS-TodoMVC",
+      "old_ms": 264.0100000023842,
+      "new_ms": 261.91999994516374,
+      "percent": -0.7916367020952109
+    },
+    {
+      "suite": "jQuery-TodoMVC",
+      "old_ms": 2844.140000009537,
+      "new_ms": 2811.6799999833106,
+      "percent": -1.141294030044837
+    },
+    {
+      "suite": "Preact-TodoMVC",
+      "old_ms": 90.06999999284744,
+      "new_ms": 103.50000002384186,
+      "percent": 14.91062510498602
+    },
+    {
+      "suite": "Inferno-TodoMVC",
+      "old_ms": 681.4300000309944,
+      "new_ms": 678.1099999666214,
+      "percent": -0.48721072806039434
+    },
+    {
+      "suite": "Elm-TodoMVC",
+      "old_ms": 2309.700000011921,
+      "new_ms": 2323.160000002384,
+      "percent": 0.5827596653415368
+    },
+    {
+      "suite": "Flight-TodoMVC",
+      "old_ms": 382.8199999809265,
+      "new_ms": 388.5499999642372,
+      "percent": 1.496786997439048
+    }
+  ]
+}

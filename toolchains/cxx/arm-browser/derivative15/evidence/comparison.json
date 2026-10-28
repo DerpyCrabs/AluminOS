@@ -1,0 +1,366 @@
+[
+  {
+    "label": "strict",
+    "directory": "toolchains/cxx/arm-browser/derivative15/evidence/strict-speedometer",
+    "displayed_score": "24.13",
+    "confidence": "",
+    "observations": {
+      "query": "",
+      "viewportWidth": 960,
+      "viewportHeight": 668,
+      "devicePixelRatio": 1,
+      "iterationCount": 10,
+      "stepCount": 480,
+      "finishedTestCount": 480,
+      "suitesCount": 16,
+      "displayUnit": "runs/min"
+    },
+    "iteration_scores": [
+      23.96444335751795,
+      24.12891011754111,
+      24.21491336303426,
+      23.94573306050926,
+      24.10553761713152,
+      24.00598668871255,
+      24.306163365465153,
+      24.415473506368325,
+      24.249475988629992,
+      23.940938809905177
+    ],
+    "phases_ms_per_iteration": {
+      "Sync": {
+        "mean": 17235.849999952316,
+        "values": [
+          17122.300000190735,
+          16875.0,
+          17110.099999427795,
+          17318.10000038147,
+          17382.700000047684,
+          17560.599999785423,
+          17375.49999976158,
+          17259.699999928474,
+          17208.200000166893,
+          17146.299999833107
+        ]
+      },
+      "Async": {
+        "mean": 3052.5699999451635,
+        "values": [
+          3074.4000000953674,
+          3054.9000000953674,
+          3105.9000004529953,
+          2991.3999993801117,
+          3060.400000333786,
+          3040.8999996185303,
+          3005.0999997854233,
+          2994.0000001192093,
+          3103.8000000715256,
+          3094.899999499321
+        ]
+      }
+    },
+    "evidence_sha256": {
+      "speedometer-result.json": "b362a9fc0fc7d1003c073d701c6a228d6fe639f196f5afad76c595f6b7f48571",
+      "serial.log": "a2e93cbda84367ce7416668f51019911c0af7f0f0562596ccf37dd7b02e40ecb"
+    },
+    "error_line_count": 30,
+    "error_examples": [
+      "\u001b[31;1mUnhandled JavaScript exception:\u001b[0m [TypeError] Cannot access property \"_unmounted\" on null object \"instance\"",
+      "\u001b[31;1mUnhandled JavaScript exception (in promise):\u001b[0m [TypeError] Cannot access property \"_unmounted\" on null object \"instance\""
+    ],
+    "last_cumulative_native_telemetry": {
+      "owned-mapping-time": {
+        "count": 82048,
+        "total-ns": 3895282096,
+        "last-ns": 92752
+      },
+      "gc-retention": {
+        "completed": 1140,
+        "deferred": 11,
+        "roots": 4315,
+        "live-cells": 123971,
+        "live-bytes": 23998280,
+        "collected-cells": 81002,
+        "collected-bytes": 8306360,
+        "empty-blocks": 181,
+        "cached-blocks": 8400,
+        "block-bytes": 16384
+      },
+      "service-poll": {
+        "count": 200704,
+        "network-total-ns": 8520520400,
+        "input-total-ns": 5477243136
+      },
+      "native-presentation": {
+        "count": 1856,
+        "compose-total-ns": 7836712864,
+        "scanout-total-ns": 1530305008
+      }
+    }
+  },
+  {
+    "label": "normal",
+    "directory": "toolchains/cxx/arm-browser/derivative15/evidence/normal-speedometer",
+    "displayed_score": "24.37",
+    "confidence": "",
+    "observations": {
+      "query": "",
+      "viewportWidth": 960,
+      "viewportHeight": 668,
+      "devicePixelRatio": 1,
+      "iterationCount": 10,
+      "stepCount": 480,
+      "finishedTestCount": 480,
+      "suitesCount": 16,
+      "displayUnit": "runs/min"
+    },
+    "iteration_scores": [
+      23.982910227118,
+      23.93245517244487,
+      24.01111900447445,
+      24.338453182418252,
+      24.970150949755396,
+      24.873661852707432,
+      24.341014769395187,
+      24.585767774515286,
+      24.404127436199403,
+      24.307082219941844
+    ],
+    "phases_ms_per_iteration": {
+      "Sync": {
+        "mean": 16993.050000143052,
+        "values": [
+          16709.799999952316,
+          17152.20000040531,
+          17283.000000953674,
+          17054.499999642372,
+          16742.39999985695,
+          17012.199999809265,
+          17081.800000309944,
+          16850.200000166893,
+          17017.700000047684,
+          17026.700000286102
+        ]
+      },
+      "Async": {
+        "mean": 3012.829999947548,
+        "values": [
+          3075.3000000715256,
+          3099.100000023842,
+          2901.599999666214,
+          2915.900000333786,
+          3076.600000023842,
+          3014.600000143051,
+          3002.199999690056,
+          2946.0,
+          2979.4999998807907,
+          3117.499999642372
+        ]
+      }
+    },
+    "evidence_sha256": {
+      "speedometer-result.json": "83f2bc5e7ce3c3487669226bc65653935684eaf4767b03fd74cb60dc58b7d563",
+      "serial.log": "3e26b953a188fa03ec256f35a3aa58638663b69e0fd1e2d50323adc22e06c91e"
+    },
+    "error_line_count": 30,
+    "error_examples": [
+      "\u001b[31;1mUnhandled JavaScript exception:\u001b[0m [TypeError] Cannot access property \"_unmounted\" on null object \"instance\"",
+      "\u001b[31;1mUnhandled JavaScript exception (in promise):\u001b[0m [TypeError] Cannot access property \"_unmounted\" on null object \"instance\""
+    ],
+    "last_cumulative_native_telemetry": {
+      "owned-mapping-time": {
+        "count": 81984,
+        "total-ns": 3821205584,
+        "last-ns": 1460144
+      },
+      "gc-retention": {
+        "completed": 1282,
+        "deferred": 12,
+        "roots": 2822,
+        "live-cells": 61971,
+        "live-bytes": 12767512,
+        "collected-cells": 103750,
+        "collected-bytes": 11132736,
+        "empty-blocks": 416,
+        "cached-blocks": 9001,
+        "block-bytes": 16384
+      },
+      "service-poll": {
+        "count": 204800,
+        "network-total-ns": 8785958832,
+        "input-total-ns": 5557846512
+      },
+      "native-presentation": {
+        "count": 1856,
+        "compose-total-ns": 7834830576,
+        "scanout-total-ns": 1531268000
+      }
+    }
+  },
+  {
+    "label": "profile",
+    "directory": "toolchains/cxx/runtime-profile/evidence/native-speedometer",
+    "displayed_score": "24.29",
+    "confidence": "",
+    "observations": {
+      "query": "",
+      "viewportWidth": 960,
+      "viewportHeight": 668,
+      "devicePixelRatio": 1,
+      "iterationCount": 10,
+      "stepCount": 480,
+      "finishedTestCount": 480,
+      "suitesCount": 16,
+      "displayUnit": "runs/min"
+    },
+    "iteration_scores": [
+      24.623187967522426,
+      24.580147195724887,
+      23.88768560118615,
+      24.788418689311076,
+      24.427643551022438,
+      24.224308814547616,
+      24.184114934130136,
+      24.575633890751316,
+      23.904751783136494,
+      23.658328405076006
+    ],
+    "phases_ms_per_iteration": {
+      "Sync": {
+        "mean": 17168.489999854566,
+        "values": [
+          16738.199999928474,
+          17091.29999911785,
+          17139.39999985695,
+          17088.89999985695,
+          17135.099999785423,
+          17229.10000061989,
+          17494.99999988079,
+          17038.00000011921,
+          17188.700000047684,
+          17541.199999332428
+        ]
+      },
+      "Async": {
+        "mean": 2997.03000010252,
+        "values": [
+          3031.1000006198883,
+          2935.1000002622604,
+          3188.399999976158,
+          3024.299999833107,
+          2880.600000023842,
+          2912.8999997377396,
+          2894.700000166893,
+          3036.1999999284744,
+          3064.1000003814697,
+          3002.9000000953674
+        ]
+      }
+    },
+    "evidence_sha256": {
+      "speedometer-result.json": "21a02e4c44b507cdaf96b11fc72f52b99c6b8a136e6aa2febe692558b6f80c65",
+      "serial.log": "5f2e1e7d08503373a4056e2d9c6a3b2dccccb890273e60a84a4475b16066f5f9"
+    },
+    "error_line_count": 30,
+    "error_examples": [
+      "\u001b[31;1mUnhandled JavaScript exception:\u001b[0m [TypeError] Cannot access property \"_unmounted\" on null object \"instance\"",
+      "\u001b[31;1mUnhandled JavaScript exception (in promise):\u001b[0m [TypeError] Cannot access property \"_unmounted\" on null object \"instance\""
+    ],
+    "last_cumulative_native_telemetry": {
+      "owned-mapping-time": {
+        "count": 81664,
+        "total-ns": 3883374272,
+        "last-ns": 92288
+      },
+      "service-poll": {
+        "count": 204800,
+        "network-total-ns": 8651352464,
+        "input-total-ns": 5665357424
+      },
+      "gc-retention": {
+        "completed": 1216,
+        "deferred": 15,
+        "roots": 3460,
+        "live-cells": 88200,
+        "live-bytes": 15939640,
+        "collected-cells": 87607,
+        "collected-bytes": 8977384,
+        "empty-blocks": 271,
+        "cached-blocks": 8693,
+        "block-bytes": 16384
+      },
+      "native-presentation": {
+        "count": 1856,
+        "compose-total-ns": 7876838560,
+        "scanout-total-ns": 1523457712
+      }
+    },
+    "profile_complete_sample_count": 80,
+    "profile_last_sample": {
+      "js": {
+        "sample-ns": 546015684764176,
+        "count": 9570,
+        "inclusive-ns": 177789719264,
+        "exclusive-ns": 151975495392,
+        "max-ns": 1506206096,
+        "overflow": 0,
+        "clock-errors": 0
+      },
+      "gc": {
+        "sample-ns": 546015684764176,
+        "count": 1199,
+        "inclusive-ns": 28366994368,
+        "exclusive-ns": 28366994368,
+        "max-ns": 82044320,
+        "overflow": 0,
+        "clock-errors": 0
+      },
+      "style": {
+        "sample-ns": 546015684764176,
+        "count": 2460,
+        "inclusive-ns": 9463845184,
+        "exclusive-ns": 7980007184,
+        "max-ns": 174894096,
+        "overflow": 0,
+        "clock-errors": 0
+      },
+      "layout": {
+        "sample-ns": 546015684764176,
+        "count": 2399,
+        "inclusive-ns": 1950345024,
+        "exclusive-ns": 1665070528,
+        "max-ns": 38314800,
+        "overflow": 0,
+        "clock-errors": 0
+      },
+      "paint-record": {
+        "sample-ns": 546015684764176,
+        "count": 1861,
+        "inclusive-ns": 520874128,
+        "exclusive-ns": 498962736,
+        "max-ns": 20368240,
+        "overflow": 0,
+        "clock-errors": 0
+      },
+      "raster": {
+        "sample-ns": 546015684764176,
+        "count": 1863,
+        "inclusive-ns": 23863196848,
+        "exclusive-ns": 23863196848,
+        "max-ns": 71745776,
+        "overflow": 0,
+        "clock-errors": 0
+      },
+      "presentation": {
+        "sample-ns": 546015684764176,
+        "count": 0,
+        "inclusive-ns": 0,
+        "exclusive-ns": 0,
+        "max-ns": 0,
+        "overflow": 0,
+        "clock-errors": 0
+      }
+    },
+    "profile_caveat": "Cumulative wall time including startup and loading; active intervals and uninstrumented work absent. Inclusive categories overlap. Presentation category is uninstrumented. Sample precedes benchmark completion; not CPU time or a complete benchmark decomposition."
+  }
+]

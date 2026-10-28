@@ -31,4 +31,18 @@ mod tests {
   let mut bad=s;bad.callbacks[1]=[s.sections[3],s.sections[3]+8];assert!(cxx_image::prepare(&file,image,bad).is_err());
   let p=cxx_image::prepare(&file,image,s).unwrap();assert!(p.validate_loaded_relocations(&[0;24]).is_err());
  }
+ #[test] fn load_alignment_is_bounded_and_physical_placement_congruent() {
+  let (file,image,s)=source();
+  let ph=usize::try_from(u64::from_le_bytes(file[32..40].try_into().unwrap())).unwrap();
+  let align=u64::from_le_bytes(file[ph+48..ph+56].try_into().unwrap());
+  assert!(matches!(align,4096|2097152));
+  let mut bad=file.clone();bad[ph+48..ph+56].copy_from_slice(&65536u64.to_le_bytes());
+  assert!(matches!(cxx_image::prepare(&bad,image,s),Err(cxx_image::Error::Layout)));
+  let moved=boot_memory::Image{physical:image.physical+4096,..image};
+  if align==2097152 {
+   assert!(matches!(cxx_image::prepare(&file,moved,s),Err(cxx_image::Error::Layout)));
+  } else {
+   assert!(cxx_image::prepare(&file,moved,s).is_ok());
+  }
+ }
 }

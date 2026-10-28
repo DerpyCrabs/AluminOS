@@ -23,8 +23,13 @@ mod personality_backend;
 mod cxx_guest;
 #[cfg(feature = "test-browser")]
 mod browser_guest;
+mod copy_profile;
 #[cfg(feature="test-mapping-benchmark")]
 mod mapping_benchmark;
+#[cfg(feature="test-memory-compare")]
+mod memory_compare;
+#[cfg(feature="test-owner-ledger")]
+mod owner_ledger_smoke;
 #[cfg(feature="test-mapping-benchmark")]
 mod memory_primitives;
 #[cfg(feature = "test-mapping-benchmark")]
@@ -391,8 +396,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         proof.root_pages, proof.table_pages, proof.leaf_pages
     )
     .expect("serial failed");
-    #[cfg(feature="test-browser-google")]
-    writeln!(console,"AluminOS: bootstrap-blocks descriptors={} block-bytes=2097152 base-page-bytes=4096 canonical-leaf-runs={}",proof.block_leaves,proof.canonical_leaf_runs).expect("serial failed");
+    writeln!(console,"AluminOS: bootstrap-blocks descriptors={} read-only={} read-write={} read-execute={} block-bytes=2097152 base-page-bytes=4096 canonical-leaf-runs={}",proof.block_leaves,proof.block_read_only,proof.block_read_write,proof.block_read_execute,proof.canonical_leaf_runs).expect("serial failed");
     writeln!(console, "AluminOS: active roots={:x?}", active.roots()).expect("serial failed");
     let mut checksum_ok = true;
     for bytes in [
@@ -510,11 +514,18 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             runtime_evidence.alias_pages).expect("serial failed");
         // SAFETY: retained bootstrap stack and same authentic resource owners;
         // no application callbacks or aliases exist. Failure is terminal.
-        unsafe { owned_view_smoke::run(frames, active, &mut runtime) }
-            .expect("owned virtual view smoke");
+        if let Err(error) = unsafe { owned_view_smoke::run(frames, active, &mut runtime) } {
+            writeln!(console, "AluminOS: OWNED-VIEWS failure={error}").ok();
+            writeln!(console, "AluminOS: TEST FAIL").ok();
+            console.drain().ok();
+            board::exit(false, summary.psci);
+        }
         writeln!(console, "AluminOS: OWNED-VIEWS guarded/ro/rw/unmap/reuse=ok").expect("serial failed");
         #[cfg(feature="test-browser-google")]
         writeln!(console,"AluminOS: OWNED-VIEWS aligned=262144 bytes=12288 read/write/unmap/reuse=ok").expect("serial failed");
+        if arch::memory::owned::PREFERRED_ALIGNMENT_PAGES>1 {
+            writeln!(console,"AluminOS: OWNED-VIEWS blocks=2 retained-l3-pages=512 tail-pages=1 ro/rw/unmap/backing/report=ok").expect("serial failed");
+        }
         if DISPLAY_CASE {
             use aluminos_display::DisplayOutput;
             let output = active.claim_display().expect("exclusive display claim");

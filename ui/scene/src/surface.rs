@@ -89,15 +89,17 @@ impl SurfacePool {
     }
     /// Invalid premultiplication leaves the frame writable for correction.
     pub fn finish_write(&mut self, id: SurfaceId) -> Result<()> {
-        match self.entries.get(&id) {
+        let opaque = match self.entries.get(&id) {
             None => return Err(SurfaceError::InvalidSurface),
             Some(Phase::Published(_)) => return Err(SurfaceError::InvalidPhase),
-            Some(Phase::Writing(frame)) => frame.validate().map_err(SurfaceError::Frame)?,
-        }
+            Some(Phase::Writing(frame)) => frame.validate_opacity().map_err(SurfaceError::Frame)?,
+        };
         let Phase::Writing(frame) = self.entries.remove(&id).expect("validated surface") else {
             unreachable!()
         };
-        let image = frame.freeze().expect("validated pixels");
+        // Exclusive pool borrow; removal moves the validated frame without any
+        // pixel mutation. Reuse its opacity proof instead of scanning twice.
+        let image = frame.freeze_validated(opaque);
         self.entries.insert(id, Phase::Published(image));
         Ok(())
     }

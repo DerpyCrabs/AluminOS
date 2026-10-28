@@ -22,3 +22,59 @@ fn foreign_context_rejects_uninstalled_wrong_cpu_and_irq() {
     assert!(!interrupt::foreground_context_matches(1, 1, usize::MAX));
     assert!(interrupt::foreground_context_matches(1, 1, 0));
 }
+
+#[cfg(test)]
+use host::HostAdmission;
+
+#[test]
+fn acpi_host_counter_admission_rejects_reentry_and_sticky_poison() {
+    let admission = HostAdmission::new();
+    assert!(admission.counter_read_allowed());
+    let writer = admission.enter().unwrap();
+    assert!(!admission.counter_read_allowed());
+    assert!(admission.enter().is_none());
+    drop(writer);
+    assert!(admission.counter_read_allowed());
+    let writer = admission.enter().unwrap();
+    writer.poison();
+    drop(writer);
+    assert!(!admission.counter_read_allowed());
+    drop(admission.enter().unwrap());
+    assert!(!admission.counter_read_allowed());
+}
+
+#[test]
+fn acpi_host_counter_admission_unwind_releases_without_clearing_poison() {
+    for poisoned in [false, true] {
+        let admission = HostAdmission::new();
+        let result = std::panic::catch_unwind(|| {
+            let writer = admission.enter().unwrap();
+            if poisoned { writer.poison(); }
+            panic!("transaction failure");
+        });
+        assert!(result.is_err());
+        assert_eq!(admission.counter_read_allowed(), !poisoned);
+        assert!(admission.enter().is_some());
+    }
+}
+
+#[test]
+fn foreign_context_publishes_callback_depths_before_release() {
+    let admission = HostAdmission::new();
+    assert!(admission.foreground_available());
+    for (irq, work) in [(1, 0), (2, 0), (0, 0), (0, 1), (0, 2), (0, 0)] {
+        let transaction = admission.enter().unwrap();
+        assert!(!admission.foreground_available());
+        transaction.publish_foreground(host::foreground_state_allowed(false, irq, work));
+        assert!(!admission.foreground_available());
+        drop(transaction);
+        assert_eq!(admission.foreground_available(), irq == 0 && work == 0);
+        // Host clocks remain usable inside dispatched callbacks, as before.
+        assert!(admission.counter_read_allowed());
+    }
+    let transaction = admission.enter().unwrap();
+    transaction.poison();
+    transaction.publish_foreground(true);
+    drop(transaction);
+    assert!(!admission.foreground_available());
+}

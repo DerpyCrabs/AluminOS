@@ -661,12 +661,12 @@ unsafe fn takeover_inner(
     let retained = store
         .retain_manifest(&manifest)
         .map_err(|_| "retained coverage storage")?;
-    // Only the diagnostic ARM browser opts into large, immutable bootstrap
-    // Normal/RW RAM leaves. The transition and all owned mutations stay 4 KiB.
+    // Immutable bootstrap Normal RAM/image leaves keep their exact RW/RO/RX
+    // permissions. This is the ARM platform policy, independent of applications.
+    // The transition and all owned mutations stay 4 KiB.
+    let final_encoder = encoder.with_static_blocks().with_owned_blocks();
     #[cfg(feature="test-browser-google")]
-    let final_encoder = encoder.with_static_blocks().with_canonical_leaf_runs();
-    #[cfg(not(feature="test-browser-google"))]
-    let final_encoder = encoder;
+    let final_encoder = final_encoder.with_canonical_leaf_runs();
     let final_tables =
         build::<_, _, { boot_store::TABLE_PAGES }, MAP_CAPACITY>(store, final_encoder, manifest)
             .and_then(|t| t.verify())

@@ -164,6 +164,9 @@ fn exact_capacity_and_consuming_verification() {
             table_pages: 4,
             leaf_pages: 1,
             block_leaves: 0,
+            block_read_only: 0,
+            block_read_write: 0,
+            block_read_execute: 0,
             canonical_leaf_runs: 0,
             root_pages: 1
         }
@@ -316,6 +319,9 @@ fn empty_manifest_has_only_roots_and_dirty_store_is_cleared() {
         v.report(),
         InspectionReport {
             block_leaves: 0,
+            block_read_only: 0,
+            block_read_write: 0,
+            block_read_execute: 0,
             canonical_leaf_runs: 0,
             root_pages: 2,
             table_pages: 2,

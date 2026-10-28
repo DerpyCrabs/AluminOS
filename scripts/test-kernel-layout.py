@@ -9,6 +9,9 @@ from pathlib import Path
 def check(path):
     data = Path(path).read_bytes()
     assert data[:6] == b'\x7fELF\x02\x01', 'expected little-endian ELF64'
+    machine = struct.unpack_from('<H', data, 18)[0]
+    assert machine in (62, 183), 'unsupported kernel architecture'
+    load_alignment = 2097152 if machine == 183 else 4096
     phoff = struct.unpack_from('<Q', data, 32)[0]
     phsize, phcount = struct.unpack_from('<HH', data, 54)
     assert phsize == 56
@@ -17,7 +20,9 @@ def check(path):
         kind, flags, offset, va, pa, filesz, memsz, align = struct.unpack_from(
             '<IIQQQQQQ', data, phoff + index * phsize)
         if kind == 1:
-            assert align == 4096 and filesz <= memsz
+            assert align == load_alignment and filesz <= memsz
+            assert offset % align == va % align, 'LOAD alignment incongruence'
+            assert offset + filesz <= len(data), 'truncated LOAD contents'
             loads.append((va, va + memsz, flags))
     symbols = {}
     for line in subprocess.check_output(['readelf', '--wide', '--symbols', path], text=True).splitlines():

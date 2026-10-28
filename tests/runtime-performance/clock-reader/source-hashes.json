@@ -1,0 +1,42 @@
+{
+  "arch/aarch64/time.rs": {
+    "baseline_sha256": "5f30b7d37b30dc097fa35b2f63d2c145c373c07c3e3f084e6e9b1eebe09a2603",
+    "candidate_sha256": "df7f8b645bcd0cace82b36dafce635923da816bb5452585a1010bbfcf90ed13c",
+    "baseline_file": "arch_aarch64_time.rs.txt"
+  },
+  "arch/aarch64/runtime.rs": {
+    "baseline_sha256": "0c2328828da01d5bcad84067b973085117f4e5940c5bd8e456f223ed9db0f7b2",
+    "candidate_sha256": "a324dd251e4aba6b4b981cadbc9e47d78d59d0612a2405d41327341365cfa324",
+    "baseline_file": "arch_aarch64_runtime.rs.txt"
+  },
+  "arch/x86_64/time.rs": {
+    "baseline_sha256": "20ed552733f99f004fb0b91b93a4b398492d19e5dc804f8a550785fa42fe71fd",
+    "candidate_sha256": "3249bed96015c92afabf9b65bf56f26ac8c5b14daf88cc9116755f52d2b7f2c9",
+    "baseline_file": "arch_x86_64_time.rs.txt"
+  },
+  "arch/x86_64/runtime.rs": {
+    "baseline_sha256": "d9666aa2767f5f36a05fdf7e3d405f2f8ad962a58b8c4451e2a5e046ce67f2b8",
+    "candidate_sha256": "8489737b1bc7f4113a7ce2134e4b3b2bd337464cdfbe95a6c2001f5ed593de19",
+    "baseline_file": "arch_x86_64_runtime.rs.txt"
+  },
+  "kernel/src/acpi_host.rs": {
+    "baseline_sha256": "5ec1bcd9875d68588eda23b21f6bacef0ef9783caa1e4e793391a3af6e29312a",
+    "candidate_sha256": "20bc3143d72cf66af4bf01e559f350295a132277666717e914a126eeff345192",
+    "baseline_file": "kernel_src_acpi_host.rs.txt"
+  },
+  "kernel/src/personality_backend.rs": {
+    "baseline_sha256": "fbcec463c6029aa14c1872c792927207653941a4073e562a459b9ef44364295f",
+    "candidate_sha256": "bf094bd51ad1d00d4c9f903050883f7f9047588fb357b5914d2bbecea2586b21",
+    "baseline_file": "kernel_src_personality_backend.rs.txt"
+  },
+  "unsafe_budget.toml": {
+    "baseline_sha256": "a4f9c8c33ba443a77a3ea7b53558d67637bd2349ab84c54f4329a73a46d325ff",
+    "candidate_sha256": "f560d11691d9de4e47c49cc6db6e7ff19f7b2318d7e0ed0e750ac2d025df7cad",
+    "baseline_file": "unsafe_budget.toml.txt"
+  },
+  "tests/foreign-context/src/lib.rs": {
+    "baseline_sha256": "e6069bd948f00dd4dc4facdea083076586f080896f43bc901b1a813792f8a555",
+    "candidate_sha256": "53d7e4a776070ccd841f97ae0c2bb28321d6ecf0d17b79ac3bc6b2d4e566ac07",
+    "baseline_file": "tests_foreign-context_src_lib.rs.txt"
+  }
+}

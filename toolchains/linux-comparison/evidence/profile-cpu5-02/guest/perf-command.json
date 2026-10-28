@@ -1,0 +1,22 @@
+{
+  "argv": [
+    "sudo",
+    "perf",
+    "record",
+    "-a",
+    "-e",
+    "cpu-clock",
+    "-F",
+    "99",
+    "-g",
+    "--call-graph",
+    "fp",
+    "-o",
+    "/home/aluminos/linux-comparison/runtime/profile-cpu5-02/perf.data",
+    "--",
+    "sleep",
+    "360"
+  ],
+  "start_unix_ns": 1793141831256632774,
+  "reason": "Prior hardwarecycles producedzero samples; softwarepilot178samples verified"
+}

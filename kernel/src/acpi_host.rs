@@ -2,6 +2,41 @@
 //! Construction is an unsafe platform capability transfer; see ADR0023.
 use aluminos_acpi::host::{HostError, Result};
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Mutable-state exclusion plus sticky health publication for independent,
+/// immutable counter reads. This does not authorize concurrent Host execution:
+/// the sole-CPU construction contract still applies to every caller.
+pub(crate) struct HostAdmission {
+    busy: AtomicBool,
+    poisoned: AtomicBool,
+    foreground: AtomicBool,
+}
+pub(crate) struct HostAdmissionGuard<'a>(&'a HostAdmission);
+impl HostAdmission {
+    pub(crate) const fn new() -> Self {
+        Self { busy: AtomicBool::new(false), poisoned: AtomicBool::new(false), foreground: AtomicBool::new(true) }
+    }
+    pub(crate) fn enter(&self) -> Option<HostAdmissionGuard<'_>> {
+        self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok().map(|_| HostAdmissionGuard(self))
+    }
+    pub(crate) fn counter_read_allowed(&self) -> bool {
+        !self.busy.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
+    }
+    pub(crate) fn foreground_available(&self) -> bool {
+        self.counter_read_allowed() && self.foreground.load(Ordering::Acquire)
+    }
+}
+impl HostAdmissionGuard<'_> {
+    pub(crate) fn poison(&self) { self.0.poisoned.store(true, Ordering::Release); }
+    pub(crate) fn publish_foreground(&self, allowed: bool) {
+        self.0.foreground.store(allowed, Ordering::Release);
+    }
+}
+impl Drop for HostAdmissionGuard<'_> {
+    fn drop(&mut self) { self.0.busy.store(false, Ordering::Release); }
+}
 
 pub(crate) fn foreground_state_allowed(poisoned: bool, irq_depth: usize, work_depth: usize) -> bool {
     !poisoned && irq_depth == 0 && work_depth == 0
@@ -380,7 +415,6 @@ mod native {
         alloc::{GlobalAlloc, Layout},
         cell::UnsafeCell,
         ptr::NonNull,
-        sync::atomic::{AtomicBool, Ordering},
     };
     const OBJECTS: usize = 256;
     const MAPS: usize = 128;
@@ -449,7 +483,8 @@ mod native {
     pub(crate) struct FunctionToken(NonZeroUsize);
     pub struct BootstrapHost {
         state: UnsafeCell<State>,
-        busy: AtomicBool,
+        admission: HostAdmission,
+        counter: Option<crate::arch::time::CounterReader>,
         heap: &'static BootstrapHeap,
         thread_anchor: u8,
     }
@@ -459,6 +494,8 @@ mod native {
     // borrow and rejects reentrancy rather than spinning with an alias. Foreign
     // callbacks run only after dropping that borrow and admission guard. Runtime
     // masks retain real affine CPU state; no flags or thread scheduler are forged.
+    // ARM counter reads use a separate immutable capability under the same sole-
+    // CPU contract. They reject busy/poisoned admission and never access State.
     unsafe impl Sync for BootstrapHost {}
     impl BootstrapHost {
         /// Nonpanicking context query for foreign entry. The caller first checks
@@ -466,17 +503,9 @@ mod native {
         /// reentry and deferred SCI/work callbacks without invoking `with` or
         /// touching the allocator. Existing foreground allocation masks are OK.
         pub fn foreground_available(&self) -> bool {
-            if self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-                return false;
-            }
-            // SAFETY: the same admission atomic as `with` excludes its mutable
-            // State borrow; hardware IRQs never access State or call Rust.
-            let allowed = unsafe {
-                let s = &*self.state.get();
-                foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth)
-            };
-            self.busy.store(false, Ordering::Release);
-            allowed
+            // Every State transaction publishes these exact predicates before
+            // releasing admission. No State reference, allocation or scheduling.
+            self.admission.foreground_available()
         }
         /// # Safety
         /// Heap is the initialized global allocator (also used for fallible ledger
@@ -570,7 +599,8 @@ mod native {
             let next_va = config.aperture.start().get();
             Ok(Self {
                 heap,
-                busy: AtomicBool::new(false),
+                admission: HostAdmission::new(),
+                counter: runtime.counter_reader(),
                 thread_anchor: 0,
                 state: UnsafeCell::new(State {
                     active,
@@ -686,22 +716,27 @@ mod native {
             self.with(|s| s.allocation_failure)
         }
         fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-            assert!(
-                self.busy
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok(),
-                "reentrant/concurrent bootstrap Host state"
-            );
-            struct Unlock<'a>(&'a AtomicBool);
-            impl Drop for Unlock<'_> {
+            let admission = self.admission.enter()
+                .expect("reentrant/concurrent bootstrap Host state");
+            struct Transaction<'a> {
+                state: &'a mut State,
+                admission: HostAdmissionGuard<'a>,
+            }
+            impl Drop for Transaction<'_> {
                 fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
+                    // Publish before releasing admission, including unwinding.
+                    // Never clear a prior poison. Counter reads never borrow State.
+                    if self.state.poisoned { self.admission.poison(); }
+                    self.admission.publish_foreground(foreground_state_allowed(
+                        self.state.poisoned, self.state.irq_depth, self.state.work_depth,
+                    ));
                 }
             }
-            let _unlock = Unlock(&self.busy);
-            let s = unsafe { &mut *self.state.get() };
-            require_healthy_host(s.poisoned);
-            f(s)
+            let transaction = Transaction {
+                state: unsafe { &mut *self.state.get() }, admission,
+            };
+            require_healthy_host(transaction.state.poisoned);
+            f(transaction.state)
         }
         /// Parent's sole foreground poll point, including while idle. Only actual
         /// counter-delivered SCI is dispatched; no polling a fabricated IRQ.
@@ -1552,7 +1587,15 @@ mod native {
             })
         }
         fn now_ns(&self) -> u64 {
-            self.with(|s| s.runtime.now_ns().expect("real ACPI clock failed"))
+            if let Some(counter) = &self.counter {
+                // No mutable State reference or timer programming authority.
+                // Sole foreground CPU means the checked admission cannot change
+                // during this non-scheduling read; IRQs only touch atomic counters.
+                assert!(self.admission.counter_read_allowed(), "unavailable bootstrap Host clock");
+                counter.now_ns().expect("real ACPI clock failed")
+            } else {
+                self.with(|s| s.runtime.now_ns().expect("real ACPI clock failed"))
+            }
         }
         fn stall_us(&self, us: u8) {
             self.delay(us as u64 * 1000, false);

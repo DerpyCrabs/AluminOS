@@ -1,0 +1,56 @@
+# Generated run data stays local/remote; commit source, recipes and compact results.
+# See README.md for retention policy. No directory-wide ignores of experiments.
+*.ppm
+*.png
+qmp.jsonl
+https-requests.jsonl
+# Physical input JSONL remains visible as a reproducible test recipe.
+# Keep final acceptance screenshots for the measured milestone.
+!memory-interface/native01/result.png
+!memory-interface/google02/home.png
+!memory-interface/google02/results.png
+!memory-interface/google02/scroll.png
+*.data
+*.data.*
+*.d
+*.elf
+*.tar.gz
+*.tar.bz2
+*.tgz
+*.objdump.txt
+*.disasm
+*disassembly*.txt
+*relocations.txt
+*.assembly.txt
+symbols.txt
+*.symbols.txt
+*.gz
+perf-*.txt
+source-manifest.json
+preparation-manifest.json
+allocator-rebuild-manifest.json
+rebuild-manifest.json
+# Expanded per-function/per-object reports; keep their compact acceptance reports.
+pc-profile/evidence/**/analysis.json
+pc-profile/evidence/**/non-idle-analysis.json
+copy-profile/native-failed01/analysis.json
+allocator/jemalloc-native-compile01/attempt*/commands.json
+allocator/working-set/matched-control/**/matched-control
+allocator/working-set/matched-control/matched-control
+*.o
+*-host-smaps.txt
+# Full experimental copy matrices are reproducible from matrix.c/run.py.
+/ranges-copy/raw.csv
+/ranges-copy/summary.json
+/short-copy/raw.csv
+/short-copy/summary.json
+/short-copy-early/raw.csv
+/short-copy-early/summary.json
+/simd-copy/raw.csv
+/simd-copy/summary.json
+/clock-reader/baseline/*.rs.txt
+/allocator/jemalloc-native-compile01/attempt*/sections.txt
+# Expanded candidate manifests duplicate object commands/source inventories.
+# Keep compact candidate selections, SHA256SUMS, pins and source recipes.
+os-derivative.json
+!/os-runtime/candidates/**/os-derivative.json

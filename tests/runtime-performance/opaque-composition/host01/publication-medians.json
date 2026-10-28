@@ -1,0 +1,18 @@
+{
+  "baseline-publication.log": {
+    "16x16/alpha255": 301,
+    "16x16/alpha127": 300,
+    "256x256/alpha255": 63170,
+    "256x256/alpha127": 63056,
+    "1280x720/alpha255": 853410,
+    "1280x720/alpha127": 856465
+  },
+  "candidate02-publication.log": {
+    "16x16/alpha255": 149,
+    "16x16/alpha127": 207,
+    "256x256/alpha255": 18188,
+    "256x256/alpha127": 34668,
+    "1280x720/alpha255": 253053,
+    "1280x720/alpha127": 480684
+  }
+}

@@ -1,0 +1,221 @@
+{
+  "heap-time": {
+    "score": "24.87",
+    "total_ms": {
+      "Sync": 167739.40000092983,
+      "Async": 29595.499999642372
+    },
+    "suite_ms": {
+      "VanillaJS-TodoMVC": {
+        "Sync": 3099.9999998807907,
+        "Async": 1469.1999999284744
+      },
+      "Vanilla-ES2015-TodoMVC": {
+        "Sync": 3551.800000190735,
+        "Async": 1188.1000001430511
+      },
+      "Vanilla-ES2015-Babel-Webpack-TodoMVC": {
+        "Sync": 3416.4999998807907,
+        "Async": 1365.1000002622604
+      },
+      "React-TodoMVC": {
+        "Sync": 7546.700000047684,
+        "Async": 1785.7000000476837
+      },
+      "React-Redux-TodoMVC": {
+        "Sync": 24283.799999713898,
+        "Async": 1085.8000001907349
+      },
+      "EmberJS-TodoMVC": {
+        "Sync": 10671.400000095367,
+        "Async": 1901.4999996423721
+      },
+      "EmberJS-Debug-TodoMVC": {
+        "Sync": 37021.49999988079,
+        "Async": 1840.7000002861023
+      },
+      "BackboneJS-TodoMVC": {
+        "Sync": 1550.4000002145767,
+        "Async": 2832.0999999046326
+      },
+      "AngularJS-TodoMVC": {
+        "Sync": 13710.000000476837,
+        "Async": 2241.0999997854233
+      },
+      "Angular2-TypeScript-TodoMVC": {
+        "Sync": 2351.600000143051,
+        "Async": 1383.2999997138977
+      },
+      "VueJS-TodoMVC": {
+        "Sync": 102.69999992847443,
+        "Async": 2830.899999976158
+      },
+      "jQuery-TodoMVC": {
+        "Sync": 28980.60000026226,
+        "Async": 2076.899999856949
+      },
+      "Preact-TodoMVC": {
+        "Sync": 91.30000007152557,
+        "Async": 1165.5999997854233
+      },
+      "Inferno-TodoMVC": {
+        "Sync": 4993.900000095367,
+        "Async": 2606.899999856949
+      },
+      "Elm-TodoMVC": {
+        "Sync": 23505.70000040531,
+        "Async": 2104.399999856949
+      },
+      "Flight-TodoMVC": {
+        "Sync": 2861.499999642372,
+        "Async": 1718.2000004053116
+      }
+    }
+  },
+  "cache-scene": {
+    "score": "26.44",
+    "total_ms": {
+      "Sync": 164347.400000453,
+      "Async": 26689.500000476837
+    },
+    "suite_ms": {
+      "VanillaJS-TodoMVC": {
+        "Sync": 2526.9999997615814,
+        "Async": 1170.8000004291534
+      },
+      "Vanilla-ES2015-TodoMVC": {
+        "Sync": 3120.8000000715256,
+        "Async": 1035.9999998807907
+      },
+      "Vanilla-ES2015-Babel-Webpack-TodoMVC": {
+        "Sync": 2931.200000166893,
+        "Async": 1184.6000002622604
+      },
+      "React-TodoMVC": {
+        "Sync": 7427.400000095367,
+        "Async": 1521.9999998807907
+      },
+      "React-Redux-TodoMVC": {
+        "Sync": 24138.00000011921,
+        "Async": 942.8000000715256
+      },
+      "EmberJS-TodoMVC": {
+        "Sync": 10681.499999761581,
+        "Async": 1633.2999999523163
+      },
+      "EmberJS-Debug-TodoMVC": {
+        "Sync": 36956.199999809265,
+        "Async": 1674.5999997854233
+      },
+      "BackboneJS-TodoMVC": {
+        "Sync": 1466.5,
+        "Async": 2403.800000190735
+      },
+      "AngularJS-TodoMVC": {
+        "Sync": 13486.200000405312,
+        "Async": 2190.7999995946884
+      },
+      "Angular2-TypeScript-TodoMVC": {
+        "Sync": 2384.5,
+        "Async": 1207.3999998569489
+      },
+      "VueJS-TodoMVC": {
+        "Sync": 76.19999969005585,
+        "Async": 2789.3000004291534
+      },
+      "jQuery-TodoMVC": {
+        "Sync": 27828.00000023842,
+        "Async": 1994.1999999284744
+      },
+      "Preact-TodoMVC": {
+        "Sync": 58.49999988079071,
+        "Async": 1073.7000002861023
+      },
+      "Inferno-TodoMVC": {
+        "Sync": 5116.000000476837,
+        "Async": 2391.4999998807907
+      },
+      "Elm-TodoMVC": {
+        "Sync": 23417.39999973774,
+        "Async": 1882.3000000715256
+      },
+      "Flight-TodoMVC": {
+        "Sync": 2732.0000002384186,
+        "Async": 1592.3999999761581
+      }
+    }
+  },
+  "Linux CPU5": {
+    "score": "29.67",
+    "total_ms": {
+      "Sync": 135123.1999999918,
+      "Async": 32663.50000000745
+    },
+    "suite_ms": {
+      "VanillaJS-TodoMVC": {
+        "Sync": 1678.6000000052154,
+        "Async": 1345.5999999791384
+      },
+      "Vanilla-ES2015-TodoMVC": {
+        "Sync": 2657.5000000074506,
+        "Async": 1813.1000000014901
+      },
+      "Vanilla-ES2015-Babel-Webpack-TodoMVC": {
+        "Sync": 3088.89999999851,
+        "Async": 1426.8000000081956
+      },
+      "React-TodoMVC": {
+        "Sync": 5171.399999994785,
+        "Async": 1912.8999999910593
+      },
+      "React-Redux-TodoMVC": {
+        "Sync": 19113.69999999553,
+        "Async": 1407.0000000149012
+      },
+      "EmberJS-TodoMVC": {
+        "Sync": 9333.09999999404,
+        "Async": 2041.1999999955297
+      },
+      "EmberJS-Debug-TodoMVC": {
+        "Sync": 30892.59999999404,
+        "Async": 2066.4000000096858
+      },
+      "BackboneJS-TodoMVC": {
+        "Sync": 1882.4999999925494,
+        "Async": 2397.7000000029802
+      },
+      "AngularJS-TodoMVC": {
+        "Sync": 13305.000000003725,
+        "Async": 2496.5000000074506
+      },
+      "Angular2-TypeScript-TodoMVC": {
+        "Sync": 1340.3000000044703,
+        "Async": 1992.199999999255
+      },
+      "VueJS-TodoMVC": {
+        "Sync": 69.79999999701977,
+        "Async": 2836.699999999255
+      },
+      "jQuery-TodoMVC": {
+        "Sync": 21949.699999999255,
+        "Async": 1701.4999999850988
+      },
+      "Preact-TodoMVC": {
+        "Sync": 63.6000000089407,
+        "Async": 1828.199999999255
+      },
+      "Inferno-TodoMVC": {
+        "Sync": 3855.4999999925494,
+        "Async": 2672.300000000745
+      },
+      "Elm-TodoMVC": {
+        "Sync": 18839.100000005215,
+        "Async": 2457.9000000096858
+      },
+      "Flight-TodoMVC": {
+        "Sync": 1881.8999999985099,
+        "Async": 2267.5000000037253
+      }
+    }
+  }
+}

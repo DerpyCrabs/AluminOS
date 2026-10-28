@@ -6,6 +6,10 @@ use crate::frame_owner::Pages;
 use aluminos_memory::{PAGE_SIZE, PhysRange, VirtAddr, VirtRange};
 use core::mem::ManuallyDrop;
 
+/// Preferred physical/virtual leaf alignment; exact-size allocation may fall back.
+pub const PREFERRED_ALIGNMENT_PAGES: u64 = 1;
+/// Bounded owned journal including ancestors and base-page fallback.
+pub const JOURNAL_WRITES: usize = 256;
 pub(super) const WINDOW_START: u64 = 0x0000_0400_0000_0000;
 pub(super) const WINDOW_END: u64 = 0x0000_0500_0000_0000;
 pub(super) fn overlaps_window(range: VirtRange) -> bool {

@@ -1,0 +1,18 @@
+Tue Oct 27 10:45:09 PM UTC 2026
+Linux spark-13c3 6.17.0-1032-nvidia #32-Ubuntu SMP PREEMPT_DYNAMIC Wed Aug 19 17:40:46 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+ldd (Ubuntu GLIBC 2.39-0ubuntu8.8) 2.39
+4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1  /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang++
+e4d972e7ba6bd8a2b2f64b63cb74299746a2c44a6f492c37ad47045032009e8f  include/frg/sharded_slab.hpp
+048b169d8afa381cf17407bb5bcb30a16c7ae59f0c5f67043e2ac6f517ab78eb  candidate/frg/sharded_slab.hpp
+49ae5f0ba35924e4f7b352de041f59a97cb08a5d83e81c85e1a0be347a8e2d7e  working-set.cpp
+1ee61849a1fbe2ff6de6dc3ed9216180b166c132ae7074f767fdbf7b9a557cf8  working-set
+7200cbd4a5ec882a07811c400b419627c71648a6596eec1b8044a3561a85ac15  prefetch
+5
+64K
+64K
+2048K
+8192K
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: aarch64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin

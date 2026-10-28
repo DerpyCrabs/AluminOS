@@ -1,0 +1,78 @@
+--- tests/runtime-performance/opaque-composition/baseline-lib.rs.txt	2026-10-28 06:50:05.802094525 +0300
++++ ui/scene/src/lib.rs	2026-10-28 06:51:42.169779344 +0300
+@@ -246,24 +246,31 @@
+     /// and is not validated or rendered. Allocation of the Arc header follows
+     /// the allocator's normal allocation-failure policy.
+     pub fn freeze(self) -> Result<Image> {
+-        self.validate()?;
+-        Ok(Image {
+-            frame: Arc::new(self),
+-        })
++        let opaque = self.validate_opacity()?;
++        Ok(self.freeze_validated(opaque))
+     }
+-    fn validate(&self) -> Result<()> {
++    // Only after validate_opacity, with no intervening pixel mutation. Kept
++    // private so callers cannot assert opacity for unvalidated storage.
++    fn freeze_validated(self, opaque: bool) -> Image {
++        Image { frame: Arc::new(self), opaque }
++    }
++    // Derive this fact only from visible, validated pixels. Padding is ignored.
++    fn validate_opacity(&self) -> Result<bool> {
+         let row_bytes = self.width as usize * 4;
++        let mut opaque = true;
+         if row_bytes != 0 {
+             for row in self.bytes.chunks_exact(self.stride) {
+-                if row[..row_bytes]
+-                    .chunks_exact(4)
+-                    .any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3])
+-                {
+-                    return Err(Error::InvalidPremultipliedPixel);
++                for p in row[..row_bytes].chunks_exact(4) {
++                    if p[3] != 255 {
++                        opaque = false;
++                        if p[0] > p[3] || p[1] > p[3] || p[2] > p[3] {
++                            return Err(Error::InvalidPremultipliedPixel);
++                        }
++                    }
+                 }
+             }
+         }
+-        Ok(())
++        Ok(opaque)
+     }
+     pub fn width(&self) -> u32 {
+         self.width
+@@ -292,12 +299,14 @@
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Image {
+     frame: Arc<Frame>,
++    // Immutable storage makes this validation-time fact stable across clones.
++    opaque: bool,
+ }
+ 
+ impl Image {
+     /// Recover the same pixel allocation only when no other Image retains it.
+     pub fn try_into_frame(self) -> core::result::Result<Frame, Self> {
+-        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame })
++        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame, opaque: self.opaque })
+     }
+     pub fn width(&self) -> u32 {
+         self.frame.width()
+@@ -446,6 +455,16 @@
+         let dst = py as usize * frame.stride + area.left as usize * 4;
+         let source = &image.bytes()[src..src + bytes];
+         let destination = &mut frame.bytes[dst..dst + bytes];
++        if image.opaque {
++            if BGRA {
++                for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
++                    destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
++                }
++            } else {
++                destination.copy_from_slice(source);
++            }
++            continue;
++        }
+         for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
+             let pixel = if BGRA {
+                 [source[2], source[1], source[0], source[3]]
