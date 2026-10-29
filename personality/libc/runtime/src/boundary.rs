@@ -86,7 +86,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         code((|| {
             valid(out, 1)?;
-            let p = self.state(|s| s.memory.allocate(self.backend, size))?;
+            let p = self.memory(|s| s.memory.allocate(self.backend, size))?;
             unsafe { out.write(p.as_ptr().cast()) };
             Ok(())
         })())
@@ -95,7 +95,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         code((|| {
             valid(out, 1)?;
-            let p = self.state(|s| s.memory.allocate_aligned(self.backend, size, alignment))?;
+            let p = self.memory(|s| s.memory.allocate_aligned(self.backend, size, alignment))?;
             unsafe { out.write(p.as_ptr().cast()) };
             Ok(())
         })())
@@ -104,7 +104,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         code((|| {
             let p = NonNull::new(p.cast()).ok_or(Error::Invalid)?;
-            self.state(|s| unsafe { s.memory.free(p, size) })
+            self.memory(|s| unsafe { s.memory.free(p, size) })
         })())
     }
     pub unsafe fn open(&self, path: *const c_char, flags: i32, mode: u32, out: *mut i32) -> i32 {
@@ -268,35 +268,21 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
                 valid(time, 1)?;
                 Some(abi::timeout(unsafe { time.read() })?)
             };
-            let (pin, vm_pin) = self.state(|s| {
-                let pin = s.memory.pin(p as usize, 4)?;
-                match s.mappings.pin(p as usize, 4) {
-                    Ok(vm_pin) => Ok((pin, vm_pin)),
-                    Err(e) => { if let Some(i) = pin { s.memory.unpin(i)?; } Err(e) }
-                }
-            })?;
-            let result =
-                self.backend
-                    .compare_park(unsafe { &*p.cast::<AtomicI32>() }, expected, timeout);
-            if let Some(index) = pin {
-                if self.state(|s| s.memory.unpin(index)).is_err() {
-                    self.backend.fatal();
-                }
-            }
-            if let Some(index) = vm_pin {
-                if self.state(|s| s.mappings.unpin(index)).is_err() { self.backend.fatal(); }
-            }
-            result
+            self.with_pinned_memory(p as usize, 4, || {
+                self.backend.compare_park(unsafe { &*p.cast::<AtomicI32>() }, expected, timeout)
+            })
         })())
     }
     pub unsafe fn futex_wake(&self, p: *mut i32, all: bool) -> i32 {
         self.check();
         code((|| {
             valid(p, 1)?;
-            self.backend.wake(
-                unsafe { &*p.cast::<AtomicI32>() },
-                if all { Wake::All } else { Wake::One },
-            )
+            self.with_pinned_memory(p as usize, 4, || {
+                self.backend.wake(
+                    unsafe { &*p.cast::<AtomicI32>() },
+                    if all { Wake::All } else { Wake::One },
+                )
+            })
         })())
     }
     pub unsafe fn thread_name(&self, tcb: *mut c_void, out: *mut c_char, size: usize) -> i32 {

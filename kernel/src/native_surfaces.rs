@@ -1,10 +1,11 @@
 //! Native CPU surface ownership. Foreign identities are lookup keys, never
 //! dereferenced. The composition root authenticates context and write intervals.
+#![forbid(unsafe_code)]
 use alloc::collections::BTreeMap;
 use aluminos_scene::{Image, PixelFormat, SurfaceId, SurfacePool, SurfaceError};
 #[derive(Debug)]
 pub enum Error { Invalid, Surface(SurfaceError) }
-use aluminos_scheduler::ThreadId;
+
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -15,23 +16,23 @@ pub struct WriteView {
     pub height: u32,
     pub stride: usize,
 }
-struct Entry {
+struct Entry<W> {
     surface: SurfaceId,
     view: u64,
     producer: usize,
     address: usize,
-    writer: Option<ThreadId>,
+    writer: Option<W>,
 }
-pub struct Registry {
+struct State<W> {
     pool: SurfacePool,
-    entries: BTreeMap<u64, Entry>,
+    entries: BTreeMap<u64, Entry<W>>,
     next: u64,
 }
-impl Registry {
+impl<W: Copy + Eq> State<W> {
     pub fn new() -> Self {
         Self { pool: SurfacePool::new(32), entries: BTreeMap::new(), next: 1 }
     }
-    pub fn create(&mut self, view: u64, width: u32, height: u32, writer: ThreadId) -> Result<WriteView, Error> {
+    pub fn create(&mut self, view: u64, width: u32, height: u32, writer: W) -> Result<WriteView, Error> {
         let stride = (width as usize).checked_mul(4).ok_or(Error::Invalid)?;
         let bytes = stride.checked_mul(height as usize).ok_or(Error::Invalid)?;
         if width == 0 || height == 0 || width > 8192 || height > 8192 || bytes > aluminos_browser_services::PIXEL_LIMIT { return Err(Error::Invalid); }
@@ -44,14 +45,14 @@ impl Registry {
         self.entries.insert(handle, Entry { surface, view, producer: 0, address: pixels as usize, writer: Some(writer) });
         Ok(WriteView { handle, pixels, width, height, stride })
     }
-    pub fn bind(&mut self, handle: u64, producer: usize, writer: ThreadId) -> Result<(), Error> {
+    pub fn bind(&mut self, handle: u64, producer: usize, writer: W) -> Result<(), Error> {
         if producer == 0 || self.entries.values().any(|e| e.producer == producer) { return Err(Error::Invalid); }
         let entry = self.entries.get_mut(&handle).ok_or(Error::Invalid)?;
         if entry.producer != 0 || entry.writer != Some(writer) { return Err(Error::Invalid); }
         entry.producer = producer;
         Ok(())
     }
-    pub fn begin(&mut self, producer: usize, writer: ThreadId) -> Result<WriteView, Error> {
+    pub fn begin(&mut self, producer: usize, writer: W) -> Result<WriteView, Error> {
         let (&handle, entry) = self.entries.iter_mut().find(|(_, e)| e.producer != 0 && e.producer == producer).ok_or(Error::Invalid)?;
         if entry.writer.is_some() { return Err(Error::Invalid); }
         let frame = self.pool.begin_write(entry.surface).map_err(Error::Surface)?;
@@ -60,7 +61,7 @@ impl Registry {
         entry.writer = Some(writer);
         Ok(view)
     }
-    pub fn finish(&mut self, handle: u64, writer: ThreadId) -> Result<(), Error> {
+    pub fn finish(&mut self, handle: u64, writer: W) -> Result<(), Error> {
         let entry = self.entries.get_mut(&handle).ok_or(Error::Invalid)?;
         if entry.writer != Some(writer) { return Err(Error::Invalid); }
         self.pool.finish_write(entry.surface).map_err(Error::Surface)?;
@@ -79,4 +80,30 @@ impl Registry {
         self.entries.remove(&handle);
         Ok(())
     }
+}
+
+/// Metadata exclusion and image publication. The caller authenticates W as its
+/// current execution identity; foreign writes stay exclusive until finish.
+/// No foreign code runs under this lock. Pixel pointers never grant a reader
+/// while an entry is Writing; Arc readers prevent subsequent writer admission.
+pub struct Registry<W: Copy + Eq> { state: spin::Mutex<State<W>> }
+impl<W: Copy + Eq> Registry<W> {
+    pub fn is_empty(&self) -> bool { self.state.lock().entries.is_empty() }
+    pub fn new() -> Self { Self { state: spin::Mutex::new(State::new()) } }
+    pub fn create(&self, view: u64, width: u32, height: u32, writer: W) -> Result<WriteView, Error> {
+        self.state.lock().create(view, width, height, writer)
+    }
+    pub fn bind(&self, handle: u64, producer: usize, writer: W) -> Result<(), Error> {
+        self.state.lock().bind(handle, producer, writer)
+    }
+    pub fn begin(&self, producer: usize, writer: W) -> Result<WriteView, Error> {
+        self.state.lock().begin(producer, writer)
+    }
+    pub fn finish(&self, handle: u64, writer: W) -> Result<(), Error> {
+        self.state.lock().finish(handle, writer)
+    }
+    pub fn image(&self, view: u64, address: usize) -> Result<Image, Error> {
+        self.state.lock().image(view, address)
+    }
+    pub fn release(&self, handle: u64) -> Result<(), Error> { self.state.lock().release(handle) }
 }

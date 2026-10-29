@@ -168,7 +168,7 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     fs::copy(&kernel, fat.join("kernel"))?;
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
     fs::write(fat.join("limine.conf"), limine_config(arch, case))?;
-    fs::write(fat.join("launch-contract"), if case.uses_network() { xtask::launch::network_contract_for_case(arch, case) } else { xtask::launch::contract(arch) })?;
+    fs::write(fat.join("launch-contract"), if case.uses_network() { xtask::launch::network_contract_for_case(arch, case) } else { xtask::launch::contract_for_case(arch, case) })?;
     if case.uses_network() {
         let fixture = output.join("https");
         xtask::network::prepare(&fixture)?;
@@ -242,7 +242,7 @@ fn limine_config(arch: Arch, case: ImageCase) -> String {
     if case.uses_network() {
         config = config.replace("aluminos-launch-v2", "aluminos-launch-v3");
         if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
-            config = config.replace("aluminos-launch-v3", "aluminos-launch-v5");
+            config = config.replace("aluminos-launch-v3", if case.is_smp_browser() && !case.is_shared_smp() {"aluminos-launch-v6"} else {"aluminos-launch-v5"});
         }
         for (name, marker) in xtask::network::MODULES {
             config.push_str(&format!("    module_path: boot():/{name}\n    module_string: {marker}\n"));
@@ -287,6 +287,13 @@ fn classify_image(
         }
         classify_memory_probe(arch, memory, serial)?;
     }
+    if case==ImageCase::SmpRuntime {xtask::smp::validate_runtime_retirement(serial,xtask::launch::topology_cpus()?)?;}
+    else if case==ImageCase::SmpTopology {xtask::smp::validate_topology(serial,xtask::launch::topology_cpus()?)?;}
+    else if case.is_smp() { xtask::smp::validate(serial)?; }
+    if case == ImageCase::SmpMemory { xtask::smp::validate_memory(serial)?; }
+    if case == ImageCase::SmpScheduler { xtask::smp::validate_scheduler(serial)?; }
+    if case == ImageCase::SmpHost { xtask::smp::validate_host(serial)?; }
+    if case == ImageCase::SmpPersonality { xtask::smp::validate_personality(serial)?; }
     Ok(actual)
 }
 
@@ -379,8 +386,8 @@ fn boot(
         xtask::launch::validate_network_for_case(arch, case, &args)?;
         xtask::launch::network_contract_for_case(arch, case)
     } else {
-        xtask::launch::validate_base(arch, &args)?;
-        xtask::launch::contract(arch)
+        xtask::launch::validate_base_for_case(arch, case, &args)?;
+        xtask::launch::contract_for_case(arch, case)
     };
     if fs::read(fat.join("launch-contract"))? != contract {
         return Err("launch module changed".into());
@@ -459,17 +466,18 @@ fn boot(
     fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
     let version = Command::new(&binary).arg("--version").output()?;
     fs::write(logs.join("qemu-version.txt"), version.stdout)?;
-    let mut https_fixture = if case.uses_network() && !case.is_runtime_benchmark() {
+    let mut https_fixture = if case.uses_network() && (!case.is_runtime_benchmark() || matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpBrowserShared)) {
         let directory = logs.join("https");
         fs::create_dir(&directory)?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
             fs::copy(fat.parent().unwrap().join("https").join(name), directory.join(name))?;
         }
-        Some(if case == ImageCase::BrowserSpeedometer {
+        Some(if case.is_speedometer() {
             xtask::network::Fixture::start_speedometer(&root.join("toolchains/speedometer-2.0/server.py"), &directory)?
-        } else { xtask::network::Fixture::start(&directory)? })
+        } else if case == ImageCase::SmpForeign { xtask::network::Fixture::start_worker(&directory)? }
+        else { xtask::network::Fixture::start(&directory)? })
     } else { None };
-    if case.is_runtime_benchmark() {
+    if case.is_runtime_benchmark() && !matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpBrowserShared) {
         fs::create_dir(logs.join("https"))?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
             fs::copy(fat.parent().unwrap().join("https").join(name), logs.join("https").join(name))?;
@@ -519,11 +527,15 @@ fn boot(
     if let Some(clock) = &clock_window {
         clock.check(&logs.join("clock-prelaunch.txt"), "before-spawn")?;
     }
-    let outcome = if case.is_runtime_benchmark() {
+    let outcome = if case == ImageCase::SmpForeign {
+        xtask::qmp::run_worker_network_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl"),
+            &logs.join("serial.log"), &logs.join("input-baseline.ppm"), &logs.join("display.ppm"))
+            .map(|(c,l,d,i)| (c,l,d,i,xtask::text::TextEvidence::default()))
+    } else if case.is_runtime_benchmark() {
         xtask::qmp::run_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl"))
             .map(|(c,l)| (c,l,xtask::display::DisplayEvidence::default(),xtask::input::InputEvidence::default(),xtask::text::TextEvidence::default()))
     } else if case.is_diagnostic_browser() {
-        let diagnostic = if case == ImageCase::BrowserSpeedometer { xtask::qmp::run_browser_speedometer_qmp } else { xtask::qmp::run_browser_google_qmp };
+        let diagnostic = if case.is_speedometer() { xtask::qmp::run_browser_speedometer_qmp } else { xtask::qmp::run_browser_google_qmp };
         diagnostic(&mut cmd,timeout,&logs.join("qmp.jsonl"),
             &logs.join("serial.log"),&logs.join("display.ppm"))
             .map(|(c,l,d,t)|(c,l,d,t.input,t))
@@ -560,7 +572,7 @@ fn boot(
             },
         )
     };
-    if case == ImageCase::BrowserSpeedometer && logs.join("speedometer-result.json").is_file() {
+    if case.is_speedometer() && logs.join("speedometer-result.json").is_file() {
         let hashes = Command::new("sha256sum").current_dir(&logs).arg("speedometer-result.json").output()?;
         if !hashes.status.success() { return Err("Speedometer result hashing failed".into()); }
         fs::write(logs.join("speedometer-result.sha256"), hashes.stdout)?;
@@ -569,7 +581,7 @@ fn boot(
         Ok(result) => result,
         Err(error) => {
             if case.is_diagnostic_browser() {
-                fs::write(logs.join("diagnostic-outcome.txt"), if case == ImageCase::BrowserSpeedometer && logs.join("speedometer-result.json").is_file() {
+                fs::write(logs.join("diagnostic-outcome.txt"), if case.is_speedometer() && logs.join("speedometer-result.json").is_file() {
                     "unverified\nNative Speedometer result JSON retained and hashed; QMP/process diagnostic failed before final rendering review.\n"
                 } else { "unverified\nQMP/process diagnostic failed before verification.\n" })?;
             }
@@ -581,11 +593,15 @@ fn boot(
         }
     };
     let serial = fs::read_to_string(logs.join("serial.log"))?;
-    let mut verdict = if case.is_runtime_benchmark() {
+    let mut verdict = if case == ImageCase::SmpForeign {
+        xtask::input::classify_input(arch, completion.status.code(), &serial, completion.timed_out,
+            &lifecycle, &display_evidence, &input_evidence)
+            .and_then(|v| xtask::smp::validate_foreign(&serial).map(|()| v))
+    } else if case.is_runtime_benchmark() {
         classify(arch, completion.status.code(), &serial, completion.timed_out, &lifecycle)
-            .and_then(|v| (if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
+            .and_then(|v| (if case == ImageCase::SmpBrowserShared { xtask::smp::validate_browser_shared(&serial) } else if case == ImageCase::SmpBrowserOwner { xtask::smp::validate_browser_owner(&serial) } else if case == ImageCase::SmpForeign { xtask::smp::validate_foreign(&serial) } else if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
     } else if case.is_diagnostic_browser() {
-        if case == ImageCase::BrowserSpeedometer { xtask::browser::classify_speedometer_diagnostic(&serial) }
+        if case.is_speedometer() { xtask::browser::classify_speedometer_diagnostic(&serial) }
         else { xtask::browser::classify_google_diagnostic(&serial) }
     } else if case.is_browser() {
         if arch == Arch::Aarch64 {
@@ -623,9 +639,18 @@ fn boot(
         if !case.is_diagnostic_browser() {
             let nonce = fs::read_to_string(fat.join("https-nonce"))?;
             let evidence = fixture.evidence()?;
-            verdict = verdict.and_then(|v| (if case == ImageCase::Browser && arch == Arch::X86_64 { xtask::browser::verify_qmp_clock } else { xtask::network::verify_qmp_clock })(&fs::read_to_string(logs.join("qmp.jsonl")).map_err(|e| e.to_string())?).map(|()| v));
             verdict = verdict.and_then(|v| {
-                let result=if case==ImageCase::Browser && arch==Arch::Aarch64 {xtask::browser::verify_startup_https(&serial,&evidence,&nonce)}
+                let transcript = fs::read_to_string(logs.join("qmp.jsonl")).map_err(|e| e.to_string())?;
+                let result = if case == ImageCase::SmpForeign { xtask::network::verify_worker_qmp_clock(&transcript, &nonce) }
+                    else if case == ImageCase::Browser && arch == Arch::X86_64 { xtask::browser::verify_qmp_clock(&transcript) }
+                    else { xtask::network::verify_qmp_clock(&transcript) };
+                result.map(|()| v)
+            });
+            verdict = verdict.and_then(|v| {
+                let result=if case==ImageCase::SmpForeign {xtask::network::verify_worker_https(&serial,&evidence,&nonce)}
+                    else if case==ImageCase::SmpBrowserShared {xtask::network::verify_shared_https(&serial,&evidence,&nonce)}
+                    else if case==ImageCase::SmpBrowserOwner {xtask::network::verify_owner_https(&serial,&evidence,&nonce)}
+                    else if case==ImageCase::Browser && arch==Arch::Aarch64 {xtask::browser::verify_startup_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::Browser {xtask::browser::verify_https(&serial,&evidence,&nonce)}
                     else {xtask::network::verify_https(&serial,&evidence,&nonce)};
                 result.map(|()|v)
@@ -666,7 +691,7 @@ fn boot(
         }
     }
     if case.is_diagnostic_browser() {
-        let message = if case == ImageCase::BrowserSpeedometer {
+        let message = if case.is_speedometer() {
             if logs.join("speedometer-result.json").is_file() {
                 "unverified\nNative Speedometer 2.0 result schema validated and original JSON retained; actual final rendering and benchmark acceptance require review.\n"
             } else { "unverified\nOfficial Speedometer completion/result has not been verified.\n" }
@@ -964,7 +989,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -979,6 +1004,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
+    if selected_case.is_some_and(ImageCase::is_smp) && target != "aarch64" { return Err("SMP requires explicit --target aarch64".into()); }
     if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" {
         return Err("diagnostic browser requires explicit --target aarch64".into());
     }
@@ -1089,6 +1115,9 @@ fn run() -> Result<()> {
             checked(Command::new("python3").arg(source.join(freezer))
                 .arg(invocation.join("browser-inputs")))?;
         }
+    }
+    if env::var_os("ALUMINOS_CODEC_ADAPTER").is_some() {
+        return Err("codec replacement withdrawn: preserve Ladybird execution semantics".into());
     }
     record_provenance(&invocation)?;
     for arch in arches {

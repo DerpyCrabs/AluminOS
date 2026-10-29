@@ -1,0 +1,63 @@
+{
+  "status": "Selected-home device and HTTP prerequisite; generic composition/topology acceptance remains open",
+  "runner": "spark-3",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "independent_audit": "Reviewed authority/ownership and raw RED/GREEN; no new blockers; evidence label correction below",
+  "limits": [
+    "RED fails actual HTTP worker initialization but QMP reset prevents normal classified result",
+    "GREEN raw panic marker incorrectly labels peers=0,1,3: source actually checks CPUs0/1/2 while worker=3. Marker/verifier corrected subsequently; raw retained unchanged",
+    "Home0 has host model/source proof only, no guest device proof yet",
+    "No full browser or benchmark acceptance"
+  ],
+  "runs": [
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793262106698342680-618377/aarch64-smp-foreign-1793262134725298294-618377",
+      "markers": [
+        "AluminOS: SMP-HTTP FAIL HTTP worker initialization",
+        "AluminOS: SMP-FOREIGN FAIL boundary",
+        "AluminOS: SMP-FOREIGN FAIL boundary"
+      ],
+      "sha256": {
+        "serial.log": "35743cc7ef3511d3a411b54625eab491686d63601c10f00a6a7793e87445a26f",
+        "command.txt": "827b20e632a4dd4a6474cbbc0e45267ec4914527636cbca6e54cea9f34a7116e",
+        "result.txt": "f327048243b200f7a461cd8689c68a1f2ae6ec4e422cf127fa36f363553dcb50",
+        "source-manifest.json": "ce41602511b622f268484f939ba37974561489c7db2cb72e36fccad8bcd5e638"
+      },
+      "result": "case=SmpForeign\nexpected=Pass\nQMP/process error: Connection reset by peer (os error 104)\n"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793262176717353489-632559/aarch64-smp-foreign-1793262206682627831-632559",
+      "markers": [
+        "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
+        "AluminOS: SMP-HTTP-PANIC PASS live=1 pending=true destroyed-before-terminal=true peers=0,1,3 exit=42",
+        "AluminOS: SMP-HTTP PASS worker=3 owner=0 manager=real output=bounded delayed-delivery=held",
+        "AluminOS: SMP-NETWORK PASS home=3 revoked=cpu0 wrong-home=0,1 https=verified quarantine=sticky dma=retained primary-dispatch=11662440",
+        "AluminOS: SMP-NETWORK-PRIMARY PASS input-batches=31 presents=13 interval=https-pending",
+        "AluminOS: SMP-FOREIGN stage=setup cpu=1",
+        "AluminOS: SMP-FOREIGN stage=constructors",
+        "AluminOS: SMP-FOREIGN stage=pthread",
+        "AluminOS: SMP-EXECUTOR IDLE wfi=71 sgi=64",
+        "AluminOS: SMP-FOREIGN WORKER id=0 home=2 tls=18446462599865639280 identity=18446462599865638912 rounds=128",
+        "AluminOS: SMP-FOREIGN WORKER id=1 home=3 tls=18446462599865663856 identity=18446462599865663488 rounds=128",
+        "AluminOS: SMP-FOREIGN WORKER id=2 home=2 tls=18446462599865688432 identity=18446462599865688064 rounds=128",
+        "AluminOS: SMP-FOREIGN WORKER id=3 home=3 tls=18446462599865713008 identity=18446462599865712640 rounds=128",
+        "AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered",
+        "AluminOS: SMP-FOREIGN CONSTRUCTION leases=4 peer-reap=skipped",
+        "AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread",
+        "AluminOS: SMP-RESERVATION PASS ordinary=2 native=2 active=counted nesting=3 captures=8 destroyed=8 fifo=true retry=identical destructor=counted",
+        "AluminOS: SMP-SOURCE PASS producer=3 owner=1 race=poll-notify preserved=true retired=1",
+        "AluminOS: SMP-EXECUTOR PASS owner=1 tasks=64 retired=64 ordering=fifo parked=true wake=sgi",
+        "AluminOS: SMP-PTHREAD PASS affinity=fixed tls=isolated joins=complete",
+        "AluminOS: SMP-FOREIGN PASS owner=1 workers=2,3 archives=unchanged",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "b0a9bebca7d5acba678ca68a8a00564b421bbb91b0b4e0f7515b33cf4af31801",
+        "command.txt": "e598b25c528cd72df6cd68de5547a1c6e69b4e8522d60bad9577b0216b7d1ee6",
+        "result.txt": "b892641146f8d310119a072d5be557d378225d0885d8faf475b8a818c5437d83",
+        "source-manifest.json": "87c2d7d9977ff1391ae50879d5642b36d3477e06ef9688982a995dbadb61d6cc"
+      },
+      "result": "case=SmpForeign\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n"
+    }
+  ]
+}

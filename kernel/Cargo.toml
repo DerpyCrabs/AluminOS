@@ -10,6 +10,22 @@ test = false
 bench = false
 
 [features]
+test-smp-runtime = ["native-smp", "test-smp-topology"]
+test-smp-topology = ["test-smp"]
+test-smp = []
+test-browser-smp-single = ["test-browser-smp"]
+test-smp-browser-shared = ["test-smp-browser-owner", "test-browser-smp-single"]
+test-browser-speedometer-smp-single = ["test-browser-speedometer-smp", "test-browser-smp-single"]
+test-browser-google-smp = ["test-browser-smp"]
+test-browser-speedometer-smp = ["test-browser-smp", "test-browser-speedometer"]
+native-smp = ["test-smp-host"]
+test-browser-smp = ["native-smp", "test-browser-google"]
+test-smp-browser-owner = ["test-browser-smp", "test-owner-ledger", "aluminos-libc-thread-runtime/smp-probe"]
+test-smp-foreign = ["test-smp-host", "test-browser-google", "aluminos-libc-thread-runtime/smp-probe"]
+test-smp-host = ["test-smp", "dep:aluminos-scheduler", "dep:aluminos-http"]
+test-smp-personality = ["test-smp", "dep:aluminos-scheduler"]
+test-smp-scheduler = ["test-smp", "dep:aluminos-scheduler"]
+test-smp-memory = ["test-smp", "dep:aluminos-executor", "dep:aluminos-libc-native-runtime", "dep:aluminos-browser-services", "dep:aluminos-native-services", "dep:aluminos-scheduler"]
 test-fail = []
 test-component-fatal = []
 test-display = []
@@ -33,6 +49,8 @@ test-memory-execute-data = ["test-memory"]
 test-memory-retired-alias = ["test-memory"]
 
 [dependencies]
+# ADR0116: shared native ownership registries.
+spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
 aluminos-native-services = { path = "../services/native", optional = true }
 aluminos-scheduler = { path = "scheduler", optional = true }
 aluminos-libc-native-runtime = { path = "../personality/libc/runtime", optional = true }

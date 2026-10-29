@@ -88,7 +88,7 @@ pub unsafe fn run(host: &BootstrapHost, frames: &Frames) -> Result<Evidence, Err
     let (dispatcher_tp, dispatcher_fp) = unsafe { (context::thread_pointer(), context::Controls::read()) };
     let (progress, condition, token, tls_checks, fp_checks) =
         (&progress, &condition, &token, &tls_checks, &fp_checks);
-    let scheduler = unsafe { Scheduler::new(ClockIrq(host), 2)? };
+    let scheduler = unsafe { Scheduler::new(ClockIrq::new(host), 2)? };
     let owner_id = scheduler.current_id();
     let a_fp = context::Controls { mxcsr: 0x3f80, x87: 0x077f };
     let b_fp = context::Controls { mxcsr: 0x5f80, x87: 0x0b7f };

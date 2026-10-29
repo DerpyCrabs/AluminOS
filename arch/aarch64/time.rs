@@ -5,16 +5,27 @@ pub struct GenericTimer {
     scale: TickScale,
     _cpu: PhantomData<*mut ()>,
 }
-/// Read-only capability derived from the initialized permanent timer. It cannot
-/// arm/cancel interrupts or change the scale; the same sole-CPU/stable-counter
-/// lifetime contract applies. Kept outside mutable platform/device state.
+/// Read-only physical counter capability; owns no timer interrupt state.
+/// Every read checks the current admitted CPU and the retained counter scale.
+#[derive(Clone, Copy)]
 pub struct CounterReader {
     scale: TickScale,
-    _cpu: PhantomData<*mut ()>,
 }
 impl CounterReader {
+    pub(crate) fn for_current() -> Result<Self, Error> {
+        let frequency = super::irq_local::current().and_then(|local| local.counter_frequency())
+            .map_err(|_| Error::ChangedHardware)?;
+        Ok(Self { scale: TickScale::new(frequency)? })
+    }
+    pub fn now_ticks(&self) -> Result<u64, Error> {
+        let frequency = super::irq_local::current().and_then(|local| local.counter_frequency())
+            .map_err(|_| Error::ChangedHardware)?;
+        if frequency != self.scale.frequency() { return Err(Error::ChangedHardware); }
+        Ok(read_counter())
+    }
+    pub fn frequency(&self) -> u64 { self.scale.frequency() }
     pub fn now_ns(&self) -> Result<u64, Error> {
-        self.scale.ticks_to_ns(read_counter())
+        self.scale.ticks_to_ns(self.now_ticks()?)
     }
 }
 #[inline]
@@ -27,7 +38,7 @@ fn read_counter() -> u64 {
 }
 impl GenericTimer {
     pub fn counter_reader(&self) -> CounterReader {
-        CounterReader { scale: self.scale, _cpu: PhantomData }
+        CounterReader { scale: self.scale }
     }
     /// # Safety
     /// Sole EL1 CPU; EL2 permits CNTP register/counter access. Binding is the GTDT

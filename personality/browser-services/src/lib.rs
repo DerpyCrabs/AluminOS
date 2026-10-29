@@ -389,6 +389,7 @@ impl<T: Copy + PartialEq> IdMap<T> {
         self.active.push((cpp, native));
         Ok(())
     }
+    pub fn is_empty(&self) -> bool { self.active.is_empty() }
     pub fn native(&self, cpp: u64) -> Option<T> {
         self.active.iter().find(|(c, _)| *c == cpp).map(|(_, n)| *n)
     }

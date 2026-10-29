@@ -1,0 +1,27 @@
+AluminOS trusted launch v2
+board=qemu-virt-8.2
+qemu-sha256=e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673
+memory=512MiB
+cpus=4
+pci=direct-built-in-emulated-devices
+remappers=none
+passthrough=none
+external-device-backends=none
+hotplug=forbidden
+configuration=immutable
+input-handoff=virtio-pci-cfg-idle-v1
+virtio-input-queues=never-initialized-before-kernel
+firmware-runtime-input-reconfiguration=absent
+boot-chain=aavmf-2024.02-2ubuntu0.10-no-VirtioNetDxe+limine-12.9.4
+firmware-build-provenance=toolchains/firmware/arm
+firmware-binary-identity=new-build-not-official-binary-equivalence
+aavmf-code-sha256=edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943
+aavmf-pristine-vars-sha256=b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f
+limine-efi-sha256=82d5dfc9f46d1f1a96728fa165579e18e1da02449a5bfb78cae667ac23aee6f4
+qemu-rom-search-path=private-pinned-ramfb-first
+qemu-working-directory=fresh-run-directory-without-relative-rom
+ramfb-legacy-rom-sha256=547afbe25102dd113e6c6c20a84d135e252ad2ba0d35521c097abbe16b85c29a
+boot-media=generated-closed-read-only-fat
+boot-vars=fresh-pinned-template
+external-efi-and-executable-option-roms=absent
+boot-intervention=forbidden

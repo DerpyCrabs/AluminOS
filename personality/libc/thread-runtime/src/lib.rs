@@ -1,6 +1,8 @@
 #![no_std]
 //! Pinned mlibc thread ABI only. Native scheduling and ownership stay typed.
 pub mod mapping;
+#[cfg(feature="smp-probe")]
+pub mod smp_probe;
 use core::{ffi::c_void, sync::atomic::{AtomicPtr, Ordering}};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Invalid, Unsupported, Exhausted, Busy, Denied }
@@ -30,7 +32,12 @@ impl StackInfo {
 #[derive(Clone, Copy)]
 pub struct PreparedStack { pub info:StackInfo, pub guard:usize, pub cookie:usize }
 /// # Safety
-/// Immortal sole-CPU component; every entry validates actual execution context.
+/// Immortal component; every entry authenticates actual fixed foreground context.
+/// A Local implementation admits only its designated CPU. An SMP implementation
+/// must synchronize all shared state explicitly and resolve scheduler operations
+/// only on the current home. Local IRQ masking alone is never shared exclusion.
+/// Foreign child transfer requires the caller's actual lifetime/sharing contract;
+/// raw numeric fields do not independently provide Send authority.
 /// Returned TCBs own initialized same-image TLS, real reserved scheduler IDs and
 /// owned stacks. spawn publishes asynchronously with installed TLS and the exact
 /// upstream helper, never calls the entry inline. Raw values are lookup keys,
@@ -47,7 +54,8 @@ pub unsafe trait NativeServices {
 }
 /// Publication stores a shared immortal reference; never creates mutable globals.
 pub struct Activation<N> { pointer:AtomicPtr<N>, fatal:extern "C" fn()->! }
-// SAFETY: publication is atomic; native contract checks the sole CPU on access.
+// SAFETY: atomic publication of permanent ownership; NativeServices requires
+// authenticated home access and explicit synchronization of every shared field.
 unsafe impl<N:NativeServices> Sync for Activation<N> {}
 impl<N:NativeServices> Activation<N> {
     pub const fn new(fatal:extern "C" fn()->!)->Self { Self { pointer:AtomicPtr::new(core::ptr::null_mut()),fatal } }

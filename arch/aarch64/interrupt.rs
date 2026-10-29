@@ -97,6 +97,9 @@ aluminos_arm_irq:
 2:  mov x1,#16384
     cmp x0,x1
     b.hs aluminos_irq_fatal
+    // Reserved scheduler SGI1 stays enabled; it has no device callback.
+    cmp x0,#1
+    b.eq 3f
     adrp x1,ARM_TIMER_INTID
     ldr w1,[x1,:lo12:ARM_TIMER_INTID]
     cmp w0,w1
@@ -714,5 +717,31 @@ pub unsafe fn enable_local() {
 pub unsafe fn disable_local() {
     unsafe {
         asm!("msr daifset,#2", "isb", options(nostack));
+    }
+}
+
+/// Reserve only SGI1 on the already installed primary redistributor.
+/// # Safety
+/// CPU0 foreground with local IRQs masked; the retained primary Controller
+/// owns all other sources and no caller previously claimed scheduler SGI1.
+#[cfg(feature="test-smp-host")]
+pub(crate) unsafe fn scheduler_wake_binding()->Result<Binding,Error>{
+    if !is_foreground_context(){return Err(Error::InvalidResource);}
+    let base=IRQ_GICR.load(Ordering::Acquire);
+    if base==0{return Err(Error::InvalidResource);}
+    // SAFETY: installed permanent redistributor mapping, current primary only;
+    // SGI1 is outside generic bind's admitted IDs and is exclusively reserved.
+    unsafe{
+        let group=(base+0x10080) as *mut u32;
+        group.write_volatile(group.read_volatile()|2);
+        let priority=(base+0x10400) as *mut u32;
+        priority.write_volatile((priority.read_volatile()&!(255<<8))|(0xa0<<8));
+        ((base+0x10100) as *mut u32).write_volatile(2);
+        asm!("dsb sy","isb",options(nostack));
+        for _ in 0..4096 {
+            if (base as *const u32).read_volatile()&8==0{return Ok(Binding::new(1));}
+            core::hint::spin_loop();
+        }
+        Err(Error::Timeout)
     }
 }

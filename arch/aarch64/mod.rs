@@ -1,4 +1,6 @@
 //! AArch64 bootstrap. Architectural registers never escape this module.
+/// Representational ceiling; online CPU count is discovered separately.
+pub(crate) const CPU_CAPACITY: usize = 64;
 #[cfg(not(feature = "test-memory"))]
 pub mod dma;
 pub mod boot_state;
@@ -195,3 +197,33 @@ pub mod personality_tls;
 pub mod cxx_image;
 
 mod memory_ops;
+
+#[cfg(feature="test-smp")]
+pub mod smp;
+
+#[cfg(any(feature="test-smp-memory",feature="test-smp-runtime"))]
+pub(crate) mod smp_probe;
+#[cfg(feature="test-smp-runtime")]
+pub(crate) mod smp_retirement;
+#[cfg(feature="test-smp-memory")]
+pub(crate) mod smp_memory;
+
+#[cfg(feature="test-smp-memory")]
+pub(crate) mod smp_surfaces;
+
+pub(crate) mod irq_local;
+
+#[cfg(feature="test-smp-memory")]
+pub(crate) mod smp_masks;
+
+#[cfg(feature="test-smp-memory")]
+pub(crate) mod smp_heap;
+
+#[cfg(feature = "test-smp-memory")]
+pub(crate) mod smp_executor;
+
+#[cfg(feature = "test-smp-memory")]
+pub(crate) mod smp_personality;
+
+#[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-personality"))]
+pub(crate) mod smp_scheduler;

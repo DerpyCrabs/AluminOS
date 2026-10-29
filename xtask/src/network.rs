@@ -7,11 +7,25 @@ pub fn valid_nonce(nonce: &str) -> bool {
     nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 pub fn verify_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
+    verify_https_before(serial, server, nonce, crate::display::READY)
+}
+pub fn verify_owner_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
+    let suffix = format!("GET /smp-panic host=aluminos.test nonce={nonce}\nPARTIAL /smp-panic chunks=512 nonce={nonce}\n");
+    let server = server.strip_suffix(&suffix).ok_or("missing actual owner panic request")?;
+    verify_https_before(serial, server, nonce, "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true")
+}
+pub fn verify_worker_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
+    let suffix = format!("GET /smp-cancel host=aluminos.test nonce={nonce}\nPARTIAL /smp-cancel chunks=512 nonce={nonce}\nGET /smp-panic host=aluminos.test nonce={nonce}\nPARTIAL /smp-panic chunks=512 nonce={nonce}\n");
+    let server = server.strip_suffix(&suffix).ok_or("missing live cancellation fixture evidence")?;
+    verify_https_before(serial, server, nonce,
+        "AluminOS: SMP-FOREIGN PASS owner=1 workers=2,3 archives=unchanged")
+}
+fn verify_https_before(serial: &str, server: &str, nonce: &str, finish: &str) -> Result<(), String> {
     if !valid_nonce(nonce) || !serial.ends_with('\n') { return Err("invalid HTTPS nonce/transcript".into()); }
     let expected = format!("AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce={nonce}");
     let lines: Vec<_> = serial.lines().collect();
     let records: Vec<_> = lines.iter().enumerate().filter(|(_, l)| l.contains("HTTPS")).collect();
-    let ready = lines.iter().position(|l| *l == crate::display::READY).ok_or("missing display ready")?;
+    let ready = lines.iter().position(|l| *l == finish).ok_or("missing completion marker")?;
     if records.len() != 1 || *records[0].1 != expected || records[0].0 >= ready {
         return Err("missing, conflicting or out-of-order native HTTPS result".into());
     }
@@ -46,10 +60,12 @@ pub fn speedometer_ready(value:&serde_json::Value,pid:u32)->bool {
 }
 pub struct Fixture { child: Child, directory: PathBuf }
 impl Fixture {
-    pub fn start(directory: &Path) -> io::Result<Self> {
+    pub fn start(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve") }
+    pub fn start_worker(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_worker") }
+    fn start_mode(directory: &Path, mode: &str) -> io::Result<Self> {
         let ready = directory.join("ready");
         if ready.exists() { return Err(io::Error::other("fixture directory already used")); }
-        let child = Command::new("python3").args(["-c", include_str!("../https_fixture.py"), "serve"]).arg(directory)
+        let child = Command::new("python3").args(["-c", include_str!("../https_fixture.py"), mode]).arg(directory)
             .stdin(Stdio::null()).stdout(fs::File::create(directory.join("requests.log"))?)
             .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
         let mut fixture = Self { child, directory: directory.to_owned() };
@@ -207,4 +223,56 @@ pub fn verify_qmp_clock(transcript: &str) -> Result<(), String> {
     }
     if !cont || !resume || !acknowledged { return Err("missing initial cont/RESUME evidence".into()); }
     Ok(())
+}
+
+/// Permit only the exact existing native input sequence, with every successful
+/// acknowledgment, while preserving the network no-pause/no-second-resume gate.
+pub fn verify_worker_qmp_clock(transcript: &str, nonce: &str) -> Result<(), String> {
+    let mut filtered = String::new();
+    let (mut resumed, mut started, mut quit) = (false, false, false);
+    let mut request_seen = false;
+    let mut input_complete = false;
+    if !valid_nonce(nonce) { return Err("invalid worker clock nonce".into()); }
+    let mut next = 0u8;
+    let mut pending: Option<String> = None;
+    if !transcript.ends_with('\n') { return Err("truncated worker QMP evidence".into()); }
+    for line in transcript.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        if value["event"] == "RESUME" { resumed = true; }
+        if value["id"] == "start" && value.get("return").is_some() { started = true; }
+        if let Some(phase) = value.get("worker-network") {
+            if value["nonce"] != nonce || !resumed || !started || quit { return Err("invalid worker gate evidence".into()); }
+            match phase.as_str() {
+                Some("request-pending") if !request_seen && next == 0 && pending.is_none() => request_seen = true,
+                Some("input-complete") if request_seen && !input_complete && next == crate::input::COMMAND_COUNT && pending.is_none() => input_complete = true,
+                _ => return Err("invalid worker gate order".into()),
+            }
+        }
+        if let Some(cmd) = value.get("host-command") {
+            if cmd["execute"] == "input-send-event" {
+                if !resumed || !started || !request_seen || input_complete || quit || pending.is_some() || crate::input::command(next).as_ref() != Some(cmd) {
+                    return Err("unexpected worker clock input command".into());
+                }
+                pending = Some(format!("input-action-{next}"));
+                continue;
+            }
+            if cmd["execute"] == "quit" { quit = true; }
+        }
+        if value["id"].as_str().is_some_and(|id| id.starts_with("input-action-")) {
+            if value["id"].as_str() != pending.as_deref() || value.get("return") != Some(&serde_json::json!({})) || value.get("error").is_some() {
+                return Err("unexpected worker clock input acknowledgment".into());
+            }
+            pending = None;
+            next += 1;
+            continue;
+        }
+        filtered.push_str(line);
+        filtered.push('\n');
+    }
+    if !request_seen || !input_complete || next != crate::input::COMMAND_COUNT || pending.is_some() { return Err("incomplete worker clock input sequence".into()); }
+    verify_qmp_clock(&filtered)
+}
+
+pub fn verify_shared_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
+    verify_https_before(serial, server, nonce, "AluminOS: SMP-HTTP-OWNER PASS worker=0 owner=0 headers=1 bytes=54 finish=1 nested=true")
 }

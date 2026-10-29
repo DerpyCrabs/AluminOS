@@ -34,12 +34,12 @@ pub struct Evidence {
 }
 
 // Even error/unwind while IRQs are enabled must return to masked bootstrap.
-// Poisoned Runtime may reject cancellation, but disable_interrupts always masks
+// Poisoned Runtime may reject cancellation, but mask_for_handoff always masks
 // locally. The caller must fail closed and retain Runtime/Active on any error.
 struct Cleanup<'a>(&'a mut Runtime);
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
-        let _masked = self.0.disable_interrupts();
+        self.0.mask_for_handoff();
         let _ = self.0.cancel_timer();
     }
 }

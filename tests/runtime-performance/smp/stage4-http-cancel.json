@@ -1,0 +1,72 @@
+{
+  "status": "Focused real Manager cancellation prerequisite passes; panic and production integration remain open",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/http-cancel-red.WmnDIMeV/target/xtask/logs/run-1793225533954658926-2531478/aarch64-smp-foreign-1793225561063743020-2531478",
+      "scope": "RED: omitted Engine cancellation, retained Supervisor acknowledgment; explicit guest operation failure",
+      "result": "case=SmpForeign\nexpected=Pass\nQMP/process error: input guest failure\n",
+      "markers": [
+        "AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220",
+        "AluminOS: SMP-HTTP FAIL HTTP operation",
+        "AluminOS: SMP-FOREIGN FAIL boundary"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=2dc141c6f6cb61280714aac1acedbb58\nRESPONSE 200 nonce=2dc141c6f6cb61280714aac1acedbb58\nGET /smp-cancel host=aluminos.test nonce=2dc141c6f6cb61280714aac1acedbb58\nPARTIAL /smp-cancel chunks=512 nonce=2dc141c6f6cb61280714aac1acedbb58\n",
+      "sha256": {
+        "serial.log": "eb635cac142582625e1a28209b4a57345c90d31dfb157ef729666c853de24796",
+        "command.txt": "767fdf74064e2e5e520d72056fa6f567341b746d2166d47914c1c24b67821ecb",
+        "image.sha256": "fe5b9b7f999ff379ca6ec93bef5fb241beea4f67a51800752354678408e17738",
+        "source-manifest.json": "7f179d599f8b9c2e00ff0603548fafe8f87b8680168a57c7bc34311a121ee61e",
+        "qmp.jsonl": "b84ea3ec1ca277f5b826a7b3439a4d4a9b2b6efdadf580446466fb30d6e6af1d",
+        "https/requests.log": "75be0631a32a518c9d1baf64d2c1afa8219487b441b58b1fc9993e5043a7fa1c",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.tNiblzuP/target/xtask/logs/run-1793225595860924316-2544488/aarch64-smp-foreign-1793225622613217210-2544488",
+      "scope": "GREEN: live incomplete response cancelled under output backpressure with held header Delivery",
+      "result": "case=SmpForeign\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220",
+        "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
+        "AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce=f113ed0f5f3fbe975f43742028d600b0",
+        "AluminOS: SMP-HTTP PASS worker=2 owner=0 manager=real output=bounded delayed-delivery=held",
+        "AluminOS: SMP-NETWORK PASS home=2 revoked=cpu0 wrong-home=0,1 https=verified quarantine=sticky dma=retained primary-dispatch=190797",
+        "AluminOS: SMP-NETWORK-PRIMARY PASS input-batches=31 presents=13 interval=https-pending",
+        "AluminOS: TEST PASS"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=f113ed0f5f3fbe975f43742028d600b0\nRESPONSE 200 nonce=f113ed0f5f3fbe975f43742028d600b0\nGET /smp-cancel host=aluminos.test nonce=f113ed0f5f3fbe975f43742028d600b0\nPARTIAL /smp-cancel chunks=512 nonce=f113ed0f5f3fbe975f43742028d600b0\n",
+      "sha256": {
+        "serial.log": "fa7c38ff3c122c0a3387dbf2cf6af1a8dcf40631378440cbae7d56acbb97edea",
+        "command.txt": "e18e2ee9f5dd82e9cc000ea594e57fef5868a892c558249bfdf527f5c37b190d",
+        "image.sha256": "354558de4a41955a503a22416f3a79c7af5f325fd03a394161534a456ad615b8",
+        "source-manifest.json": "5fc3121e60a6310e889c9955bcdd734b7e0b4cb44e3f9190ac7540a2b347ea76",
+        "qmp.jsonl": "b24ecd28b7aa0353d97b32362e18f8e2a90d31334b5c95d56573bc2b7346f6b0",
+        "https/requests.log": "88c42efac520273a7f4b4cc960f75772371967cc3f6d99d2577b16067de84dd7",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228",
+        "display.ppm": "8857da13bde4a9598a6afabdccea5c6ba1c09d8565816d0100b8ded3fca4158e"
+      }
+    }
+  ],
+  "review": "Independent non-author source and raw evidence review confirms only cancellation prerequisite: final Ok(Pass), no timeout, matching completed/partial fixture nonce,13 ACKs inside QMP input gates, explicit RED guest failure. Panic/BrowserOwner and ARCH-SMP-001/003 remain open.",
+  "limitations": [
+    "Engine live counts retained RequestId registry entries; correspondence to real Manager is part of Engine contract",
+    "No claim of peer FIN/RST receipt or hardware DMA quiescence",
+    "No production BrowserOwner cancellation or worker panic acceptance",
+    "Probe still polls/yields; production IPI integration pending"
+  ],
+  "host_checks": {
+    "runner": "spark-2",
+    "tree": "run.GO9wMidK",
+    "toolchain": "nightly-2026-10-26",
+    "jobs": 4,
+    "checks": [
+      "whole xtask suite passes",
+      "Python HTTPS fixture test passes",
+      "source policy passes"
+    ],
+    "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/http-engine/aluminos-http-cancel-host.txt"
+  },
+  "captures": "Both remote PPM SHA256 values exactly match independently inspected run.oni8p8Ro baseline/final; compact PNGs retained in stage4-http-captures."
+}

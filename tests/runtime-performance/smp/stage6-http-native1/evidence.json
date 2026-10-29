@@ -1,0 +1,240 @@
+{
+  "status": "Official 480-step result after same-guest physical reload; initial cold-navigation white defect remains open",
+  "runner": "spark-3",
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/run.mAUlnodW/target/xtask/logs/run-1793257719655807454-4021849/aarch64-browser-speedometer-1793257746827093144-4021849",
+  "score": "30.67",
+  "unit": "runs/min",
+  "observations": {
+    "query": "",
+    "viewportWidth": 960,
+    "viewportHeight": 668,
+    "devicePixelRatio": 1,
+    "iterationCount": 10,
+    "stepCount": 480,
+    "finishedTestCount": 480,
+    "suitesCount": 16,
+    "displayUnit": "runs/min"
+  },
+  "iteration_scores": [
+    30.123567056868072,
+    30.984427481816308,
+    30.988256962025577,
+    31.479129882438713,
+    30.27194763923131,
+    30.571412224573084,
+    30.63817029667207,
+    30.515574574087577,
+    30.520219973963204,
+    30.633704889903857
+  ],
+  "harness_result": "case=BrowserSpeedometer\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"unverified: official Speedometer completion and metrics have not been verified\")\n",
+  "affinity": {
+    "schema": 1,
+    "host": "spark-acb5",
+    "pid": 4028486,
+    "starttime": "67112845",
+    "time_ns": 1793257747313388773,
+    "exe": "/home/crab/Projects/AluminOS-runs/run.mAUlnodW/target/xtask/logs/run-1793257719655807454-4021849/aarch64-browser-speedometer-1793257746827093144-4021849/qemu-system-aarch64",
+    "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+    "command_sha256": "f1d2180e7e5681fc0351bf8be860183d6269e585fd7dc41a4142893d7f20c8d1",
+    "requested": {
+      "cpus": [
+        5
+      ],
+      "io": 9,
+      "parent_pid": 4021849,
+      "qmp": {
+        "id": "pin-cpus",
+        "return": [
+          {
+            "cpu-index": 0,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 0,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[0]",
+            "target": "aarch64",
+            "thread-id": 4028491
+          }
+        ]
+      }
+    },
+    "before": {
+      "4028486": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "4028487": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "4028488": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "4028489": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "4028491": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ]
+    },
+    "topology": {
+      "5": {
+        "topology/thread_siblings_list": "5",
+        "topology/core_id": "5",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "9": {
+        "topology/thread_siblings_list": "9",
+        "topology/core_id": "9",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      }
+    },
+    "status": "applied",
+    "phase": "before-cont",
+    "after": {
+      "4028486": [
+        9
+      ],
+      "4028487": [
+        9
+      ],
+      "4028488": [
+        9
+      ],
+      "4028489": [
+        9
+      ],
+      "4028491": [
+        5
+      ]
+    }
+  },
+  "sha256": {
+    "speedometer-result.json": "a3a39f19ad001b3efe6a03d253b7d305cdc915fd523a5941f622106d7f3e327c",
+    "display.ppm": "ab3c0d80890d9acf3ef15e84030a38a8ea1d7492b0a5aeffc2a728efb24d7c7f",
+    "command.txt": "fb88369f24872dd5038326c729afc3fc7456678ce432ff73721953cdd6a07c19",
+    "affinity.json": "65a1486f37dc494b0aab784c00cf6d212544139763dd293b949956cb95abc497",
+    "source-manifest.json": "28c2bee28d94d1a56d5a8405dbb6a0a9fe0bd3ba203b6b4e585f4902face7d46",
+    "serial.log": "56b3ffa422bc9e9fc66126eecd7778775e87aa703c5490ac27b424e765250ea3",
+    "result.txt": "0d0b153954be7b3dd02f65b01b54c5e54ef38839ce4f1ff015f30bd59180d176",
+    "manual-start.json": "9235fa6e7aa2fa9158b6976c0ee0742b614920a0f16042f6b2490b336cf193e4",
+    "manual-reload.json": "ae23e91c31a86219c67b61b47a25f09d0fa888c1ff640d13e7e4b5efcae70d86",
+    "google-input.jsonl": "75deb98bd4eaade7be04f8aea117b8dadd51c5d23cedd7d7dedd1b8b11948bf5",
+    "qmp.jsonl": "d93ae8e077b788a404daa02f83945b42bbcd5b7579b9f4d717c29860247d286a",
+    "browser-google-010.ppm": "9e405386e8528e2bdfd05609ec71445f922a511e632000cd0c8d30fb016ca8c2"
+  },
+  "limits": [
+    "Initial load white despite resource completion; owner and physical input alive; Ctrl-L Enter reload rendered the page",
+    "No measured test before reload; one measured test only",
+    "No clean cold-navigation or no-regression acceptance",
+    "30s perf captured only pre-start white-page waiting, not scored work",
+    "Decoder and HTTP remain owner-local in one-CPU build; same source and frozen archives",
+    "No artifact promotion"
+  ],
+  "independent_audit": {
+    "agent": "/root/smp_audit",
+    "verdict": "Raw30.67 and480/480 confirmed; manual reload and non-scored30s profile limitations required; not clean cold-navigation or no-regression acceptance"
+  }
+}

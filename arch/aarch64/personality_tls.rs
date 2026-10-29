@@ -164,9 +164,11 @@ mod owned {
         /// Allocate and construct, without installing TPIDR_EL1 or publishing readiness.
         ///
         /// # Safety
-        /// Sole foreground CPU, interrupts masked through allocation, helper,
-        /// population, and all failure rollback; use the real BootstrapHost or
-        /// the parent's established bootstrap mask. No concurrent allocator use.
+        /// Admitted fixed foreground CPU, local interrupts masked through allocation,
+        /// helper, population, and all failure rollback; use the real BootstrapHost
+        /// or the parent's established bootstrap mask. Concurrent callers require
+        /// the synchronized native frame/heap services (ADR0116); this new TLS
+        /// backing remains exclusively owned throughout construction.
         /// Frames is the authentic retained RAM authority. image/initialized and
         /// descriptor must come from this exact final AArch64 ELF and its linked
         /// helper, with one static TLS module and resolved local-exec relocations

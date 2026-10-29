@@ -1,3 +1,8 @@
+> SMP scope correction (2026-10-29): the experimental ImageCodec replacement
+> is withdrawn. Preserve frozen Ladybird execution semantics; qualify the OS's
+> ability to run existing pthreads, not newly introduced browser parallelism.
+> ADR0119 and codec-* evidence below are historical, not active acceptance gates.
+
 # Bootstrap hack ledger
 
 The single JSON block is executable policy. `arch/layers.toml` declares the
@@ -15,7 +20,17 @@ separate work; bootstrap heap/FS success does not establish them.
 ```json
 {
   "version": 1,
-  "hacks": []
+  "hacks": [
+    {
+      "id": "X86-SMP-DEFERRED",
+      "what": "x86 remains one CPU behind shared topology, affinity and wake interfaces during ARM SMP work",
+      "why": "2026-10-28 user scope selects ARM virt/KVM on spark-3; x86 SMP is explicitly out of scope",
+      "invariants": ["I12: no x86 SMP or performance acceptance inferred"],
+      "expires": "M2",
+      "removal": "Implement and guest-verify x86 SMP before advancing past the M1 foundation",
+      "adr": "adr/0115-arm-smp-scheduler.md"
+    }
+  ]
 }
 ```
 

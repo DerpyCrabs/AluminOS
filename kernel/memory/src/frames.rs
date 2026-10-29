@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{PAGE_SIZE, PhysAddr, PhysRange};
-use core::cell::RefCell;
+use spin::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
@@ -283,12 +283,13 @@ impl<const N: usize> State<N> {
     }
 }
 
-/// Single-CPU, non-`Sync` numeric allocator with at most N partition extents.
+/// Concurrent numeric allocator with at most N partition extents.
 /// Both free and leased extents consume metadata; N is not a frame count.
-/// Interior borrows never escape and no method calls external code while borrowed.
+/// Acquire/Release guards never escape; no method calls external code while locked.
+/// IRQ handlers must not call the pool: this lock does not mask local interrupts.
 /// Forgotten or permanently retained leases remain unavailable.
 pub struct NumericFramePool<const N: usize> {
-    state: RefCell<State<N>>,
+    state: Mutex<State<N>>,
 }
 
 impl<const N: usize> NumericFramePool<N> {
@@ -349,13 +350,13 @@ impl<const N: usize> NumericFramePool<N> {
             }
         }
         Ok(Self {
-            state: RefCell::new(state),
+            state: Mutex::new(state),
         })
     }
 
     /// Numeric diagnostics only; no allocation or memory-access authority.
     pub fn availability(&self) -> (usize, u64, u64) {
-        let state = self.state.borrow();
+        let state = self.state.lock();
         let mut free = 0;
         let mut largest = 0;
         let mut i = state.head;
@@ -386,7 +387,7 @@ impl<const N: usize> NumericFramePool<N> {
         let alignment = alignment_pages
             .checked_mul(PAGE_SIZE)
             .ok_or(FrameError::Overflow)?;
-        let mut state = self.state.borrow_mut();
+        let mut state = self.state.lock();
         let mut failure = FrameError::OutOfMemory;
         let Some((index, start, end)) = state.find_fit(state.root, bytes, alignment, &mut failure)
         else {
@@ -475,7 +476,7 @@ impl<const N: usize> Drop for FrameLease<'_, N> {
     fn drop(&mut self) {
         // The private stable slot remains occupied for this lease's lifetime.
         // Only its immediate physical neighbors can coalesce; no slot is needed.
-        self.pool.state.borrow_mut().release(self.index);
+        self.pool.state.lock().release(self.index);
     }
 }
 
@@ -555,22 +556,22 @@ mod indexed_tests {
             PhysRange::new(PhysAddr::new(i as u64 * 4 * PAGE_SIZE), 3 * PAGE_SIZE).unwrap()
         });
         let pool = NumericFramePool::<96>::new(&usable, &[]).unwrap();
-        pool.state.borrow().check_invariants();
+        pool.state.lock().check_invariants();
         let mut leases: [Option<FrameLease<'_, 96>>; 62] = core::array::from_fn(|_| None);
         for lease in &mut leases {
             *lease = Some(pool.allocate(1, 1).unwrap());
-            pool.state.borrow().check_invariants();
+            pool.state.lock().check_invariants();
         }
         for offset in [0, 1] {
             for i in (offset..62).step_by(2) {
                 drop(leases[i].take());
-                pool.state.borrow().check_invariants();
+                pool.state.lock().check_invariants();
             }
         }
         assert_eq!(pool.availability(), (31, 93, 3));
         for _ in 0..31 {
             pool.allocate(3, 1).unwrap().retain();
-            pool.state.borrow().check_invariants();
+            pool.state.lock().check_invariants();
         }
         assert_eq!(pool.availability(), (31, 0, 0));
     }

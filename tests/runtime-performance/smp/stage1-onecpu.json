@@ -1,0 +1,166 @@
+{
+  "scope": "existing ARM non-browser ImageCase::ALL; x86-only threads/text/cxx skipped by existing harness",
+  "aggregate_exit": 1,
+  "aggregate_failures": [
+    "pre-existing platform-tests host compile fixture missing frame_owner and arch",
+    "network fixture port occupied; corrected standalone run passes"
+  ],
+  "results": [
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-capacity-1793185372067722330-3565601",
+      "result": "case=Memory(Capacity)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "b22073f0cd7b060b8944828cdcab057a418649a3075b8bcf901cde81a7727658",
+        "qmp.jsonl": "fa16dd84fb7909e03d592b83652a4f1280be96f0d6a0bbad1a72b8ea663f1182",
+        "command.txt": "c5e784f90b06ba9c94bcbaf45dd72ee1bfd88a8ec42101bd4bcbd9841b38eac1",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "dbb892f6716078d4372216212aa3d9294e1256e899ac3eb7286ac5eaf77f35c6"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-component-fatal-1793185355387934523-3565601",
+      "result": "case=ComponentFatal\nexpected=Fail\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Fail)\n",
+      "sha256": {
+        "serial.log": "fa58ab6bae43056740b25d332b87d6c48fe246e9afb5c65541975a7b329a8693",
+        "qmp.jsonl": "287ba4fb6c3f323d85a610241b96fc2a630e07bbbf124eb1b007574f6d78d944",
+        "command.txt": "bc46af907e7f81d188a39a7e81416b1258a586ad2405858079cce60a7570f05e",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "2b277f5f7eae59596b491ca776811686a86be2a6890a40cbf106c7762aafdecc"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-display-1793185473171517423-3565601",
+      "result": "case=Display\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "63d2a9df217dda64bfc27f556f82eee88a80a613fb524ec86737b56bbc406da7",
+        "qmp.jsonl": "ba54cf4d2c7eb5841e4ea0507b2227b798bd0bd7bedfe6ae342a8f8558b1549b",
+        "command.txt": "07796d216f5585559123b48548983d9bdac1d79e5822fabdcd8199c4eb752c16",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "22ec155c75cae21d62d9268841ca5f81e136f796209badf71f37fd6190657142"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-execute-data-1793185437902674146-3565601",
+      "result": "case=Memory(ExecuteData)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "12da3ac64c79cd7d6d098d67f9208dd15e064e0de75870ab0e4c3061c82eb952",
+        "qmp.jsonl": "3d4309cb6c42b63944207035cec8ca3ffb4f8b30f0f2ec201ba8802e761c587a",
+        "command.txt": "ebacead4035e96e543603e3421fdbd2bb649530e32117498c6cae40f221248cb",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "641039d41d744487d00356c16a21fcec93f973ee3ca17445a39f594c920a683e"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-fail-1793185337181289403-3565601",
+      "result": "case=DeliberateFail\nexpected=Fail\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Fail)\n",
+      "sha256": {
+        "serial.log": "337ae933b97129c29e281c437f0d02dda7e906960231a0192a555c0d07050d18",
+        "qmp.jsonl": "fe6018057adb52fa3758fc802c933400028357c56fa379938f54500fe5783a9c",
+        "command.txt": "c2ce1a334fa5d6b0e76cb5bf34fb17f4400986e16d2f07f4fd920f6c85752a0b",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "ba6e4cb51a74448035f3deb7954652f69e0cbb5fcf608778e6a214fb9077763c"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-input-1793185492475371226-3565601",
+      "result": "case=Input\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "c22c889d2166bea27f178f24a1299310d162842ac76b1d98b78627e33af7e2fc",
+        "qmp.jsonl": "806f831ca00aee37f59b77e6177c256e7dcc2e9694be232831ec519d175ac04a",
+        "command.txt": "7caea6ff95c3144a0afef16c0e13c39b16e1210b09dc7ef4e35a7b37ab392fbe",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "82c285f3d334c6fa2ffe0525879e7a23161880da0b6eafd6b21197ec66adfcad"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-malformed-table-1793185388568305277-3565601",
+      "result": "case=Memory(MalformedTable)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "2c65cca3d1b401606803bd315163c9149e1b73f556aa145d42ff0734e3ce1927",
+        "qmp.jsonl": "cb38c87ad70cf603d6aac2774bfba07685ce72fce4b5a7e1ebc259724cf30f2d",
+        "command.txt": "903a18c2811007394857d049cc72e321ddd445b6a43542696c9f57c1bd15391e",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "814cb993eab566fac76bbb295c9da463e7019d1500371a6d27cd435fcb086190"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-network-1793185518534134484-3565601",
+      "result": "no guest result; fixture startup failed",
+      "sha256": {
+        "serial.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "command.txt": "67d5b779ffb2d23e93caf2bdcd90d277c348730ee910c9e246dd5bb36a257025",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-pass-1793185318690678070-3565601",
+      "result": "case=Pass\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "604f347cb9ccd357641bcbc2a07d2ae618307e7b040f4b40a03c03616e0148a7",
+        "qmp.jsonl": "5fb95c2711bf6296432e6b31a2153767a44e6eca0750d72f66d15a67db4fb6fd",
+        "command.txt": "6cfbfa9d9c2b28cfcc4179fbc94dd07e64d5704e3a9dbe5122687dbd2d56921b",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "5ec8e02c041be24c43614c8892409cd623b4c1515d031fea5a166f75ed05d657"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-retired-alias-1793185454552072088-3565601",
+      "result": "case=Memory(RetiredAlias)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "3b868e24e6e609e03ae8251d59d06e769f57867e29b0cbf0a0883159a9666f80",
+        "qmp.jsonl": "1d2c2ff53b70973157a38a96e10460bc331b52f93619bcee3a598667188caa39",
+        "command.txt": "a33edf91d038280b88bb808f0de6176d1a1acfe0c6b54d5763ed985f138ae8ba",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "4b609c6614a73799565b1eb672433fc10fab2d6ed9ab9dc29b36f8880dc1f1d5"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-write-rodata-1793185421447562615-3565601",
+      "result": "case=Memory(WriteRodata)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "44d45b675295f1a7d87f13537ba75c0426b8f51567b9155cd398bf79f8ef03a9",
+        "qmp.jsonl": "7dafb7939a4e06ead630c0b943a16ec791ea68e550da491480ebc2dd63871bb1",
+        "command.txt": "583e21da83c5758f426eb10cf60dd56911cec5c8e1cc97cfae8018da4f9fbe6a",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "45a09d7b13b532ac06f4acd51a263a4f8d78af825bd04a1e6c4535573384842e"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185303945144948-3565601/aarch64-write-text-1793185405079064098-3565601",
+      "result": "case=Memory(WriteText)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "49a6d9312678ce6519f3b945e46064ad927ad25c4b5c550bda3227dcdf37930c",
+        "qmp.jsonl": "73d5ddd68ac52ff2009d3428f5a9b1d1f8fbb09b1b957cf70fd645bcef652143",
+        "command.txt": "1e422089f8478f5c8c3f9138f4e413df878b781bf0a16738b8097cd32545debe",
+        "source-manifest.json": "fbbc47c56946047b6242a86e117b6133fb1157c859cb6a7c341b633c83715131",
+        "image.sha256": "65ff2d38a9ba236c4083945620cebd35e5efdf2dc517ef78e8c2fac7214770a7"
+      }
+    },
+    {
+      "remote_path": "/home/crab/Projects/AluminOS-runs/run.xs9Ehulf/target/xtask/logs/run-1793185574827716049-3624381/aarch64-network-1793185598936127420-3624381",
+      "result": "case=Network\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "67a3bea774d2dcff1b3b3792734ac2e8f17d81289e02981f8cb9e900f1d5a921",
+        "qmp.jsonl": "811a3818db9e6f46c811cbd1f3ca0905e0a6bdc2156a042f3174faab3c554196",
+        "command.txt": "8ae991439a52b8549f5495525817860c171c1514b8265418e6185e176e050433",
+        "source-manifest.json": "27f616a785b7be392ccadebabf926e90bff7147f53673f7af16175a96ef21d54",
+        "image.sha256": "18bcd721da32bd5679929c32f2779d46f8d70792ad68abdfa18481127af23a5a"
+      }
+    }
+  ],
+  "linux_fixture_restoration": {
+    "original_pid": 2856631,
+    "original_command": [
+      "python3",
+      "/home/crab/Projects/AluminOS-linux-comparison/runtime/server-queued.py",
+      "/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5/Speedometer2.0",
+      "/home/crab/Projects/AluminOS-linux-comparison/runtime/https",
+      "/home/crab/Projects/AluminOS-linux-comparison/runtime/after-raster.xzdcy08a"
+    ],
+    "original_cwd": "/home/crab",
+    "restore_directory": "/home/crab/Projects/AluminOS-linux-comparison/runtime/after-smp-stage1.jrnnu2mx",
+    "network_exit": 0,
+    "restored_pid": 3631128,
+    "restored_ready": true
+  }
+}

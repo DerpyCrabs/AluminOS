@@ -2,36 +2,33 @@ use aluminos_executor::{Activation, Task, NativeServices, Runtime, queue::Queue}
 use std::{
     ffi::c_void,
     sync::{
-        Condvar, Mutex, MutexGuard,
+        Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
+thread_local! { static MASKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }; }
 struct Backend {
     owner: ThreadId,
-    lock: Mutex<()>,
     wake: Mutex<()>,
     cv: Condvar,
     start: Instant,
     valid: AtomicBool,
-    masked: AtomicBool,
 }
 struct Mask<'a> {
-    b: &'a Backend,
-    _lock: MutexGuard<'a, ()>,
+    _b: &'a Backend,
 }
 impl Drop for Mask<'_> {
     fn drop(&mut self) {
-        self.b.masked.store(false, Ordering::SeqCst);
+        MASKED.set(false);
     }
 }
 unsafe impl NativeServices for Backend {
     type Mask<'a> = Mask<'a>;
     fn mask(&self) -> Mask<'_> {
-        let l = self.lock.lock().unwrap();
-        self.masked.store(true, Ordering::SeqCst);
-        Mask { b: self, _lock: l }
+        assert!(!MASKED.replace(true));
+        Mask { _b: self }
     }
     fn is_current_context(&self) -> bool {
         self.valid.load(Ordering::SeqCst)
@@ -43,10 +40,10 @@ unsafe impl NativeServices for Backend {
         self.start.elapsed().as_millis() as u64
     }
     fn poll(&self) {
-        assert!(!self.masked.load(Ordering::SeqCst));
+        assert!(!MASKED.get());
     }
     fn wait(&self, epoch: &AtomicU64, observed: u64, deadline: Option<u64>) {
-        assert!(!self.masked.load(Ordering::SeqCst));
+        assert!(!MASKED.get());
         let guard = self.wake.lock().unwrap();
         if epoch.load(Ordering::Acquire) != observed {
             return;
@@ -76,12 +73,10 @@ type R = Runtime<Backend, 8>;
 fn runtime() -> (&'static Backend, &'static R) {
     let b = Box::leak(Box::new(Backend {
         owner: thread::current().id(),
-        lock: Mutex::new(()),
         wake: Mutex::new(()),
         cv: Condvar::new(),
         start: Instant::now(),
         valid: AtomicBool::new(true),
-        masked: AtomicBool::new(false),
     }));
     (b, Box::leak(Box::new(Runtime::new(b))))
 }
@@ -97,7 +92,7 @@ struct Capture {
 unsafe extern "C" fn run(p: *mut c_void) {
     let c = unsafe { &*p.cast::<Capture>() };
     assert!(c.b.is_owner_thread());
-    assert!(!c.b.masked.load(Ordering::SeqCst));
+    assert!(!MASKED.get());
     c.log.lock().unwrap().push(c.id);
     if c.cancel != 0 {
         c.r.cancel_task(c.cancel);
@@ -115,7 +110,7 @@ unsafe extern "C" fn run(p: *mut c_void) {
 unsafe extern "C" fn destroy(p: *mut c_void) {
     let c = unsafe { Box::from_raw(p.cast::<Capture>()) };
     assert!(c.b.is_owner_thread());
-    assert!(!c.b.masked.load(Ordering::SeqCst));
+    assert!(!MASKED.get());
     c.log.lock().unwrap().push(c.id + 100);
     if c.id == 20 {
         unsafe {
@@ -312,7 +307,9 @@ unsafe extern "C" fn quit_and_reenter(p: *mut c_void) {
     c.log.lock().unwrap().push(c.id);
     c.r.request_quit();
     c.log.lock().unwrap().push(40); // reachable after quit inside callback
+    assert!(!c.r.retired_after_quit());
     c.r.dispatch_one(); // must return, but cannot retire any queued capture yet
+    assert!(!c.r.retired_after_quit());
     c.log.lock().unwrap().push(41);
     assert_eq!(*c.log.lock().unwrap(), vec![1, 40, 41]);
 }
@@ -326,12 +323,15 @@ fn quit_preserves_caller_and_destructors() {
             r.enqueue(task(b, r, l, 2, false, 0, false));
         }
         assert!(!r.quit_requested());
+        assert!(!r.retired_after_quit());
         r.request_quit();
         assert!(r.quit_requested());
+        assert!(!r.retired_after_quit());
         l.lock().unwrap().push(40);
         assert_eq!(*l.lock().unwrap(), vec![40]); // quit itself invokes no capture
         r.dispatch_one();
         assert_eq!(*l.lock().unwrap(), vec![40, 102]);
+        assert!(r.retired_after_quit());
         r.dispatch_one(); // repeated post-quit pump returns without waiting
         r.request_quit(); // irreversible, idempotent state
     }
@@ -386,4 +386,64 @@ fn shutdown_destructor_reentry_and_late_producer_are_retired() {
     assert_eq!(*l.lock().unwrap(), vec![120, 121]); // producer never destroys inline
     r.dispatch_one(); // lifecycle's final drain after producers have stopped
     assert_eq!(*l.lock().unwrap(), vec![120, 121, 103]);
+}
+
+#[test]
+fn concurrent_producers_with_only_local_irq_masks() {
+    let (b, r) = runtime();
+    let l = log();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+    let workers: Vec<_> = (0..4).map(|id| {
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            for _ in 0..1024 {
+                barrier.wait();
+                // Capture is uniquely boxed; its shared fields are Sync. Only
+                // the owner runs/destroys it after this transfer.
+                unsafe { r.enqueue(task(b, r, l, id, false, 0, false)); }
+                barrier.wait();
+                barrier.wait();
+            }
+        })
+    }).collect();
+    for _ in 0..1024 {
+        barrier.wait();
+        barrier.wait();
+        for _ in 0..4 { r.dispatch_one(); }
+        barrier.wait();
+    }
+    for worker in workers { worker.join().unwrap(); }
+    let entries = l.lock().unwrap();
+    assert_eq!(entries.len(), 8192);
+    for round in entries.chunks_exact(8) {
+        let mut seen = [false; 4];
+        for pair in round.chunks_exact(2) {
+            let id = pair[0] as usize;
+            assert!(id < 4 && !seen[id]);
+            assert_eq!(pair[1], pair[0] + 100);
+            seen[id] = true;
+        }
+    }
+}
+
+#[test]
+fn bounded_adoption_returns_same_capture_then_runs_once_after_retirement() {
+    let (b, r) = runtime();
+    let l = log();
+    for id in 30..38 {
+        // SAFETY: exact owner-local owned test capture and static callbacks.
+        assert!(unsafe { r.try_enqueue(task(b, r, l, id, false, 0, false)) }.is_ok());
+    }
+    let rejected = task(b, r, l, 38, false, 0, false);
+    let pointer = rejected.capture;
+    // SAFETY: rejection must return this exclusive owned allocation intact.
+    let rejected = unsafe { r.try_enqueue(rejected) }.err().expect("full executor");
+    assert_eq!(rejected.capture, pointer);
+    assert!(l.lock().unwrap().is_empty());
+    r.notify_source(); // works while every foreign capture slot is occupied
+    r.dispatch_one();
+    // SAFETY: same returned capture, no callback/destructor has touched it.
+    assert!(unsafe { r.try_enqueue(rejected) }.is_ok());
+    for _ in 0..8 { r.dispatch_one(); }
+    assert_eq!(*l.lock().unwrap(), (30..39).flat_map(|id| [id, id + 100]).collect::<Vec<_>>());
 }

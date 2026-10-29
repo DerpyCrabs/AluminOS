@@ -633,3 +633,7 @@ impl Active {
         self._faults.probe(case)
     }
 }
+
+#[cfg(not(test))]
+#[path = "host_mapping.rs"]
+pub(crate) mod host;

@@ -1,0 +1,173 @@
+{
+  "status": "Host mask-only integration verified; other shared services incomplete",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.hMWfYb94/target/xtask/logs/run-1793191098647368179-429072",
+      "guest": "aarch64-smp-memory-1793191117632627574-429072",
+      "scope": "Host mask adapter passes on4CPUs; full shared-service stage2 gate remains RED",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP-MASKS PASS cpus=4 rounds=256 foreign=rejected stale=rejected lifo=checked daif=restored",
+        "AluminOS: SMP-SURFACES PASS cpus=4 rounds=256 retained-readers=blocked wrong-writer=blocked pixels=reused release-readers=retained",
+        "AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline=49072 restored=49072",
+        "AluminOS: SMP-FAULTS CPU id=0 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=1 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=2 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=3 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-LOCK transactions=4096 contended=3062 wait-ticks=35542912 hold-ticks=21865520 max-wait=232640 max-hold=200288 block-leaves=88 frequency=1000000000",
+        "AluminOS: SMP-OWNERS PASS cpus=4 rounds=256 frame-allocations=16384 maps=1024 protects=2048 unmaps=1024 backing=restored ticks=138882576 frequency=1000000000",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpMemory\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"missing or inconsistent four-CPU owned-memory/fault evidence\")\n",
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "afde376b4262e25154b42d15aec534a70ad6a448941f9747fe3b80c074cf410d",
+        "command.txt": "007dbe4ed1c2ebcc4f9854c7a2e4eee16624928849ee3fe4de8afd80d1ad8605",
+        "firmware.sha256": "d745d2b8849074aec9f75b2cc77896010823708e70f58c615430376839133efd",
+        "image.sha256": "30c6ab8231542ce2422f12aa6745fd24ddeddb363b6c437af65dde3037b343da",
+        "provenance.txt": "59b8d45ea18adf5942c1e5ef0b57c1d5fc84dace691769d8d5122a34a4a720e0",
+        "qemu-binary.sha256": "96a944bb1411dfb371f40d4bfe077b97088a513658e72dee2e42df91d05e2324",
+        "qemu-roms.sha256": "a317923d172014278be32c564a4082b8db03837110181889f666e7fdd87e45ee",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "2974d3327034af46372dd7f89ff1708f607cdf940abd56feb66b54d999e1cb8a",
+        "result.txt": "2556085d67fa26c73d52d88f42e8c00f7fc312c63df94cf4e819411730a73112",
+        "serial.log": "16d0fbdeae4ecef3c1abf5eaca02e4505c97ca78d5ff65dd16b17a5a93797cd6",
+        "source-manifest.json": "70d19b8c2bbf35343f448bf60e2d12e12a2955481ce438193688db50ba2d7e89"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.wE6tbF5I/target/xtask/logs/run-1793191156065960026-440855",
+      "guest": "aarch64-input-1793191171547520479-440855",
+      "scope": "ARM1CPU input guest with real Host mask path passes",
+      "markers": [
+        "AluminOS: INPUT ready keyboard=1 pointer=1",
+        "AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=Input\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "587b273b13066a038baead32f4fa41314efb5709870ba4e4a3509e9161af6ff6",
+        "command.txt": "c82cc22d65c662958fd601ddafaa3018dd3e93c54bab2ec91727cffdd81ebb3e",
+        "display.ppm": "8857da13bde4a9598a6afabdccea5c6ba1c09d8565816d0100b8ded3fca4158e",
+        "display.sha256": "91e68856d74bcc57e8aa9a9209281db4b1d89d59593a922b181286725e35d292",
+        "firmware.sha256": "be0126dc66e8130a84839f60e980b05705327f6e6b8f1bf6c8c196197d395d9d",
+        "image.sha256": "2f0c53c5bb8ad299d43ebe1f0c9dfa6e4f926fb3019a83148830136e96f1961f",
+        "input-baseline-check.txt": "ed7ab911a0b340e5c95e0c2f711dfbc1dacc142de7dd599c2d3b156ce3f0dc1b",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228",
+        "input-baseline.sha256": "e734f9aba6afc8c906b8ddbda761329a5f64a8f77286a23325c628eddb16e6e2",
+        "input-final-check.txt": "ed7ab911a0b340e5c95e0c2f711dfbc1dacc142de7dd599c2d3b156ce3f0dc1b",
+        "provenance.txt": "f991c20ae907237d06c5570371f2d59e1a468c87a7b25c139d32f74123cd3787",
+        "qemu-binary.sha256": "96f390f3caafe7c6ad8f29c8952cfc3e109120ba4d2d4111ece76ae0f57ce411",
+        "qemu-roms.sha256": "dbb1b9b9d5cc71cd51835730841311912cfafcf8c7ea1f68f624d770be6c16f8",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "4477196d834b23e308f1baa25e40b58f8c6d18bbd57ec90270f0a7833129b3d6",
+        "result.txt": "ec5a601db3e804ab1ccb0fe1863e20dca6dcea44fee762647c2737a7f156bf0a",
+        "serial.log": "4302c573cc5caec2f1c0c4deab55fce0950e2987857b15b80343b24aa482e0be",
+        "source-manifest.json": "27a58614194b03f6493c66d2dc4e0cb40b747720c3d2836a16f7da4f848ad56a"
+      }
+    },
+    {
+      "runner": "spark-2",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.7CvNx7bT/target/xtask/logs/run-1793191376966743104-3991553",
+      "guest": "x86_64-input-1793191393004635381-3991553",
+      "scope": "x86 one-CPU input guest passes; not x86 SMP acceptance",
+      "markers": [
+        "AluminOS: INPUT ready keyboard=1 pointer=1",
+        "AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=Input\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "build-command.txt": "a38445936c2eb095927aff4421f20198fa8de502f3ce6b80d56afae99bc3283e",
+        "command.txt": "d7300121bbf352f134f9c11816c39f2a13e614d93c700182010c1c82cfe6884b",
+        "display.ppm": "8857da13bde4a9598a6afabdccea5c6ba1c09d8565816d0100b8ded3fca4158e",
+        "display.sha256": "91e68856d74bcc57e8aa9a9209281db4b1d89d59593a922b181286725e35d292",
+        "firmware.sha256": "8d8617bf49df2ac4af275fd80b01844bf999435a6bfbc82d93a481d5772f1d7d",
+        "image.sha256": "398db50b85c65fdc35802b9d42c62e5fac38f46978c41ee2ef142fd7485248e9",
+        "input-baseline-check.txt": "ed7ab911a0b340e5c95e0c2f711dfbc1dacc142de7dd599c2d3b156ce3f0dc1b",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228",
+        "input-baseline.sha256": "e734f9aba6afc8c906b8ddbda761329a5f64a8f77286a23325c628eddb16e6e2",
+        "input-final-check.txt": "ed7ab911a0b340e5c95e0c2f711dfbc1dacc142de7dd599c2d3b156ce3f0dc1b",
+        "provenance.txt": "e86422eb6a148ebe8c99ec96226f9bea468ef5f5eb495f587cd7895706ad9ccf",
+        "qemu-binary.sha256": "99621cbf5b7790ae22737d2c3b874d5c5d784e5ebf3021e66d0cf235490c38c8",
+        "qemu-roms.json": "ec54e007def69f4a8bc4dbbb48944b1dfd766e880fa75b8f7e077d26be389db4",
+        "qemu-roms.sha256": "af51fb91c93ddb51e243dd2072a9638fa656dd09a8ef4a4ce2220eff92f83aaa",
+        "qemu-system-x86_64": "f5f28341bb7568b85560769796d3ac19b8e978c60f3eae2b0e8e321e10e3745d",
+        "qemu-version.txt": "de88a7c2fbf419207e085dd8729404d6fdf6da7f2124515e6cff66d86ece59e6",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "0bec03ccea701f63f82f826b912e5cc5911ba6670e4230c6f8ac6fff3d89b7d8",
+        "result.txt": "ec5a601db3e804ab1ccb0fe1863e20dca6dcea44fee762647c2737a7f156bf0a",
+        "serial.log": "ecbf87e6074621a4682d46b9c8930159a8b00702d36f6ecdaad7b8bbf116123b",
+        "source-manifest.json": "27a58614194b03f6493c66d2dc4e0cb40b747720c3d2836a16f7da4f848ad56a",
+        "spcr.bin": "2c60243a0f1cac81b275f5ea450dcfc68101ba8c6764084399bd1cf149a1a03a",
+        "uart.args": "9b4af3d3691aea283d67a13eef96574f6b5d02ab1730337d88dded53ad0d1982"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.z3NiH7qL/target/xtask/logs/run-1793191425064368827-489248",
+      "guest": "aarch64-write-text-1793191438466504864-489248",
+      "scope": "Existing ARM memory-fault image compiles and validates intended write-text fault",
+      "markers": [
+        "AluminOS: MEMORY-PROBE v=1 case=write-text arch=aarch64 phase=post event=begin",
+        "AluminOS: MEMORY-PROBE v=1 case=write-text arch=aarch64 phase=post event=fault vector=0 pc=0xffffffff80003954 address=0xffffffff80003ab0 status=0x000000009600004f expected-pc=0xffffffff80003954 expected-address=0xffffffff80003ab0 expected-status=0x000000009600004f status-mask=0xfffffffffe0007ff fault-count=1 restored=1",
+        "AluminOS: MEMORY-PROBE v=1 case=write-text arch=aarch64 phase=post event=pass",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=Memory(WriteText)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "3eef5887f912d1580de9b730aa265147b335bed45616d99eb7ec498b312e1d88",
+        "command.txt": "24761047e05bd360bc115377303b7f18fa8d826cc2933df256d6f36e19d8f01c",
+        "firmware.sha256": "d160ad5000387bf45e132b9e96b31e094ddd52c667fb2020e215b86a716dc0c3",
+        "image.sha256": "7a1e93bc77f424cfb82dc7aca4fd1338cde4fed8f20b805aa6a22e2b6f056558",
+        "provenance.txt": "c0edb90a0225f418c25667b70d42bec3ca7c4ac9568e5d400d275d5bc584706f",
+        "qemu-binary.sha256": "43f4022c3bd99efb01ad28c44cec7075c81a5b7e3671b7a9d1621d820dd7725b",
+        "qemu-roms.sha256": "b0b4c0a50bce819c4c8a8b4dff1c9a3db4f62fc2074e02bcd35b0bca7d1be67e",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "4a02fdad298fc51ac8aa38d612799bbd2832ce85913f2668c7cdf4c3391937fe",
+        "result.txt": "053508221d0483138b51b9c89b0e32681389d362768e2949f40d5e2cb48e0faa",
+        "serial.log": "49a6d9312678ce6519f3b945e46064ad927ad25c4b5c550bda3227dcdf37930c",
+        "source-manifest.json": "27a58614194b03f6493c66d2dc4e0cb40b747720c3d2836a16f7da4f848ad56a"
+      }
+    }
+  ],
+  "host_checks": {
+    "aluminos-smp-host-mask-tests.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-host-mask-tests.txt",
+      "sha256": "dba3f80d8eb86028f17377691ad134590a684d977458ab0123240c718aab23de",
+      "results": [
+        "test result: ok. 129 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      ]
+    },
+    "aluminos-smp-host-mask-policy.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-host-mask-policy.txt",
+      "sha256": "a94c70bfa0f03bbed4f76c23eb36151fe1d395ca9a57f0734ff704ddce5c2684",
+      "results": [
+        "arch-check: bootstrap source policy passed (not a runtime architecture audit)"
+      ]
+    }
+  }
+}

@@ -1,7 +1,9 @@
 #![no_std]
-//! Bounded cooperative, single-CPU threads. No IRQ entry, preemption or SMP.
+//! Bounded cooperative home-CPU threads. No IRQ entry, preemption or migration.
+pub mod wait;
+pub mod home;
 extern crate alloc;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::{Cell, UnsafeCell},
     marker::PhantomPinned,
@@ -34,6 +36,15 @@ pub struct PreparedThread {
 impl PreparedThread {
     pub fn id(&self) -> ThreadId {
         self.id
+    }
+}
+/// Transferable target identity; never contains a scheduler/context pointer.
+#[derive(Clone, Copy)]
+pub struct SpawnTarget { owner: ThreadId, cpu: Option<usize> }
+impl SpawnTarget {
+    pub fn cpu(&self) -> Option<usize> { self.cpu }
+    pub fn prepare_thread(&self) -> Result<PreparedThread, Error> {
+        Ok(PreparedThread { id: ThreadId(identity()?), owner: self.owner })
     }
 }
 /// Owned condition identity. The personality maps its private addresses to these.
@@ -77,7 +88,7 @@ pub enum RunResult {
 }
 
 /// # Safety
-/// Calls operate on the same sole CPU, restore consumes exactly the matching
+/// Calls on one scheduler operate on its fixed home CPU; restore consumes the matching
 /// LIFO token, and now_ns is a monotonic nanosecond clock. IRQ handlers must not
 /// enter this scheduler or invoke arbitrary component code/TLS.
 pub unsafe trait Host {
@@ -163,6 +174,40 @@ impl<'a> Task<'a> {
         }
     }
 }
+/// One-shot body with an explicit cross-CPU ownership contract.
+pub struct SendTask<'a> { body: SendBody<'a> }
+enum SendBody<'a> {
+    Closure(Box<dyn FnMut(&dyn Thread) -> Exit + Send + 'a>),
+    Foreign(Box<dyn ForeignContext + Send + 'a>),
+}
+impl<'a> SendTask<'a> {
+    pub fn new(f: impl FnOnce(&dyn Thread) -> Exit + Send + 'a) -> Self {
+        let mut once = Some(f);
+        Self { body: SendBody::Closure(Box::new(move |thread| once.take().expect("one-shot Send task")(thread))) }
+    }
+    /// # Safety
+    /// Same foreign entry/lifetime/nonreturning-exit obligations as Task::foreign.
+    /// The retained context must additionally permit transfer to its home CPU.
+    pub unsafe fn foreign<C: Send + 'a>(context: C, entry: unsafe fn(*mut C, &dyn Thread) -> !) -> Self {
+        Self { body: SendBody::Foreign(Box::new(Foreign { context, entry })) }
+    }
+    fn into_local(self) -> Task<'a> {
+        Task { body: match self.body { SendBody::Closure(f) => Body::Closure(f), SendBody::Foreign(f) => Body::Foreign(f) } }
+    }
+}
+/// Entire pre-run ownership package; fixed target is checked by the receiver.
+pub struct TaskTransfer<'a> {
+    prepared: PreparedThread,
+    stack: Box<dyn Stack + Send + 'a>,
+    tls: Box<dyn Tls + Send + 'a>,
+    task: SendTask<'a>,
+}
+impl<'a> TaskTransfer<'a> {
+    pub fn new(prepared: PreparedThread, stack: Box<dyn Stack + Send + 'a>, tls: Box<dyn Tls + Send + 'a>, task: SendTask<'a>) -> Self {
+        Self { prepared, stack, tls, task }
+    }
+    pub fn id(&self) -> ThreadId { self.prepared.id() }
+}
 /// Direct calls from the running thread only. Condition closures must not
 /// reenter scheduler operations, yield, panic, or call foreign code.
 pub trait Thread {
@@ -195,8 +240,16 @@ struct Slot<'a> {
     context: context::Context,
     task: Box<Task<'a>>,
     _stack: Box<dyn Stack + 'a>,
+    stack_bounds: (usize, usize),
     _tls: Box<dyn Tls + 'a>,
     wake: WaitResult,
+    shared_wait: bool,
+    domain: Option<Arc<wait::WaitDomain>>,
+}
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        if let Some(domain) = &self.domain { domain.unregister(self.id); }
+    }
 }
 struct Core<'a, M> {
     slots: Vec<Option<Box<Slot<'a>>>>,
@@ -213,6 +266,8 @@ pub struct Scheduler<'a, H: Host> {
     owner: ThreadId,
     entered: Cell<bool>,
     running: Cell<bool>,
+    dispatched: Cell<bool>,
+    shared: Option<(Arc<wait::WaitDomain>, usize)>,
     _pin: PhantomPinned,
 }
 struct Mask<'s, H: Host>(&'s H, Option<H::Mask>);
@@ -238,6 +293,17 @@ impl<'a, H: Host> Scheduler<'a, H> {
     /// of the pinned scheduler itself when the allocator requires IRQ exclusion.
     /// Task captures must likewise honor that allocator contract when dropped.
     pub unsafe fn new(host: H, capacity: usize) -> Result<Pin<Box<Self>>, Error> {
+        Self::build(host, capacity, None)
+    }
+    /// # Safety
+    /// Same fixed-home foreground, mask, lifetime and no-unwind obligations as
+    /// new. Host authenticates this CPU on every entry. Domain notification is
+    /// native and bounded; only the home CPU may access this Scheduler.
+    pub unsafe fn new_on_cpu(host: H, capacity: usize, domain: Arc<wait::WaitDomain>, cpu: usize) -> Result<Pin<Box<Self>>, Error> {
+        if cpu >= domain.cpu_count() { return Err(Error::Capacity); }
+        Self::build(host, capacity, Some((domain, cpu)))
+    }
+    fn build(host: H, capacity: usize, shared: Option<(Arc<wait::WaitDomain>, usize)>) -> Result<Pin<Box<Self>>, Error> {
         if capacity == 0 {
             return Err(Error::Capacity);
         }
@@ -255,6 +321,8 @@ impl<'a, H: Host> Scheduler<'a, H> {
             owner,
             entered: Cell::new(false),
             running: Cell::new(false),
+            dispatched: Cell::new(false),
+            shared,
             core: UnsafeCell::new(Core {
                 slots,
                 dispatcher: context::Context::default(),
@@ -284,7 +352,15 @@ impl<'a, H: Host> Scheduler<'a, H> {
     /// Assign an identity before constructing identity-bearing TLS. No Core
     /// borrow or IRQ mask survives this call or spans caller initialization.
     pub fn prepare_thread(&self) -> Result<PreparedThread, Error> {
-        Ok(PreparedThread { id: ThreadId(identity()?), owner: self.owner })
+        self.target().prepare_thread()
+    }
+    pub fn target(&self) -> SpawnTarget {
+        SpawnTarget { owner: self.owner, cpu: self.shared.as_ref().map(|(_, cpu)| *cpu) }
+    }
+    /// Receive a uniquely owned Send package on its fixed home CPU. The same
+    /// caller allocation/drop mask obligations as spawn_prepared apply.
+    pub fn spawn_transfer(&self, package: TaskTransfer<'a>) -> Result<JoinHandle, Error> {
+        self.spawn_prepared(package.prepared, package.stack, package.tls, package.task.into_local())
     }
     /// Publish owners with their previously assigned identity. Capacity is
     /// checked here; caller retains the existing setup/drop masking obligations.
@@ -312,8 +388,9 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 .iter()
                 .position(Option::is_none)
                 .ok_or(Error::Capacity)?;
-            let (stack, tls, task) = owners.take().unwrap();
             let id = prepared.id;
+            if let Some((domain, cpu)) = &self.shared { domain.register(id, *cpu)?; }
+            let (stack, tls, task) = owners.take().unwrap();
             let context = unsafe {
                 context::Context::initialize(
                     bottom,
@@ -329,8 +406,11 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 context,
                 task: Box::new(task),
                 _stack: stack,
+                stack_bounds: (bottom, top),
                 _tls: tls,
                 wake: WaitResult::Woken,
+                shared_wait: false,
+                domain: self.shared.as_ref().map(|(domain, _)| Arc::clone(domain)),
             }));
             Ok(JoinHandle { id, joined: false })
         })
@@ -340,6 +420,20 @@ impl<'a, H: Host> Scheduler<'a, H> {
             c.current
                 .map_or(self.owner, |i| c.slots[i].as_ref().unwrap().id)
         })
+    }
+    /// True only on the initial dispatcher before any task context was entered.
+    /// Idle queries and task construction do not consume this startup state.
+    pub fn is_initial_dispatcher(&self) -> bool {
+        self.locked(|c| c.current.is_none() && !self.dispatched.get())
+    }
+    /// Snapshot of the currently executing task's retained, validated stack.
+    /// Dispatcher contexts have no task stack. This grants no memory access or
+    /// ownership; only the authenticated home CPU may call this Scheduler.
+    pub fn current_task_stack(&self) -> Option<(ThreadId, usize, usize)> {
+        self.locked(|c| c.current.map(|i| {
+            let s = c.slots[i].as_ref().unwrap();
+            (s.id, s.stack_bounds.0, s.stack_bounds.1)
+        }))
     }
     /// Join is nonblocking; None means still live. Personality can park on its
     /// own completion token. Removes the zombie before dropping TLS/stack owners.
@@ -372,7 +466,10 @@ impl<'a, H: Host> Scheduler<'a, H> {
         }
     }
     pub fn wake(&self, token: &WaitToken, all: bool) -> usize {
-        self.locked(|c| wake_slots(&mut c.slots, token.0, all))
+        if let Some((domain, _)) = &self.shared {
+            let _mask = Mask(&self.host, Some(self.host.disable()));
+            domain.wake(token, all)
+        } else { self.locked(|c| wake_slots(&mut c.slots, token.0, all)) }
     }
     /// At most budget switches. Idle returns the earliest absolute deadline;
     /// caller services events/clock then calls run again. No busy idle loop.
@@ -384,7 +481,17 @@ impl<'a, H: Host> Scheduler<'a, H> {
         for _ in 0..budget {
             let mask = self.host.disable();
             let choice = self.locked(|c| {
-                expire(&mut c.slots, self.host.now_ns());
+                let now = self.host.now_ns();
+                if let Some((domain, _)) = &self.shared {
+                    for slot in c.slots.iter_mut().flatten().filter(|s| s.shared_wait) {
+                        if let Some(outcome) = domain.result(slot.id, now) {
+                            slot.state = State::Ready;
+                            slot.wake = outcome;
+                            slot.shared_wait = false;
+                        }
+                    }
+                }
+                expire(&mut c.slots, now);
                 let choice = choose(&c.slots, c.cursor);
                 if let Some(i) = choice {
                     c.current = Some(i);
@@ -411,6 +518,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                     }),
                 });
             };
+            self.dispatched.set(true);
             // Transfer the sole outer mask; destination consumes it immediately.
             unsafe {
                 (*self.core.get()).transfer = Some(mask);
@@ -515,18 +623,20 @@ impl<H: Host> Thread for Scheduler<'_, H> {
         deadline: Option<u64>,
         unchanged: &mut dyn FnMut() -> bool,
     ) -> WaitResult {
-        // Outer mask spans comparison, publication AND switch. No wake can
-        // interleave before Waiting is visible. No mask survives on parked stack.
+        // Local mask spans publication/switch. Shared-domain wake arbitrates
+        // compare/register under its mutex and may win before the local switch;
+        // it never accesses this CPU's Slot/context. No lock spans the switch.
         let mask = self.host.disable();
         let outcome = self.locked(|c| {
             let i = c.current.expect("wait outside thread");
-            if !unchanged() {
-                return Err(WaitResult::Changed);
-            }
-            if deadline.is_some_and(|d| self.host.now_ns() >= d) {
-                return Err(WaitResult::TimedOut);
-            }
             let s = c.slots[i].as_mut().unwrap();
+            if let Some((domain, _)) = &self.shared {
+                domain.park(s.id, token, deadline, self.host.now_ns(), unchanged)?;
+                s.shared_wait = true;
+            } else {
+                if !unchanged() { return Err(WaitResult::Changed); }
+                if deadline.is_some_and(|d| self.host.now_ns() >= d) { return Err(WaitResult::TimedOut); }
+            }
             s.state = State::Waiting(token.0, deadline);
             Ok((&mut s.context as *mut _, &c.dispatcher as *const _))
         });
@@ -560,7 +670,7 @@ fn choose(slots: &[Option<Box<Slot<'_>>>], cursor: usize) -> Option<usize> {
 }
 fn expire(slots: &mut [Option<Box<Slot<'_>>>], now: u64) {
     for s in slots.iter_mut().flatten() {
-        if matches!(s.state, State::Waiting(_, Some(d)) if d <= now) {
+        if !s.shared_wait && matches!(s.state, State::Waiting(_, Some(d)) if d <= now) {
             s.state = State::Ready;
             s.wake = WaitResult::TimedOut;
         }

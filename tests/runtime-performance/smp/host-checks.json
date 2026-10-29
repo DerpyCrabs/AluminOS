@@ -1,0 +1,39 @@
+{
+  "source_policy_and_parser": {
+    "sha256": "db6d676ae57658f42b9501ad9951ad1b6e9ac1c4778a9c5db1d1c7b8c8757af4",
+    "result_lines": [
+      "arch-check: bootstrap source policy passed (not a runtime architecture audit)",
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s"
+    ]
+  },
+  "launch": {
+    "sha256": "fd2f93fd4f4b557300e21cd3b88ddc372f04aec0cdc404ecf66ea8b6795bca4d",
+    "result_lines": [
+      "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ]
+  },
+  "baseline_fixture": {
+    "sha256": "1e5390fda816c06e813561098d66a4113f8bdd3df586388f9baf147a2b2ff435",
+    "result_lines": [
+      "error[E0432]: unresolved import `crate::frame_owner`",
+      "error[E0433]: cannot find `arch` in the crate root",
+      "error: could not compile `aluminos-platform-tests` (lib test) due to 2 previous errors; 5 warnings emitted"
+    ]
+  },
+  "final_smp_build": {
+    "sha256": "2d7cfb7ff9d321cd78d22db198d3663c5ce9d32a4949901472e1f1db20c3d74b",
+    "result_lines": [
+      "/home/crab/Projects/AluminOS-runs/run.JWwvCwOy/target/xtask/logs/run-1793185588845091103-3627743/build/aarch64/smp/cargo/aarch64-unknown-none/release/aluminos-kernel: page-aligned image sections and full LOAD coverage verified"
+    ]
+  },
+  "final_build_scope": "Build only after assembly layout assertions; no repeated unchanged SMP guest."
+}

@@ -2,11 +2,11 @@
 //! Construction is an unsafe platform capability transfer; see ADR0023.
 use aluminos_acpi::host::{HostError, Result};
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Mutable-state exclusion plus sticky health publication for independent,
-/// immutable counter reads. This does not authorize concurrent Host execution:
-/// the sole-CPU construction contract still applies to every caller.
+/// immutable counter reads and owned mappings. Device State remains CPU0-only;
+/// shared-service callers must authenticate their index through the architecture.
 pub(crate) struct HostAdmission {
     busy: AtomicBool,
     poisoned: AtomicBool,
@@ -24,12 +24,21 @@ impl HostAdmission {
     pub(crate) fn counter_read_allowed(&self) -> bool {
         !self.busy.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
     }
+    pub(crate) fn shared_read_allowed(&self, cpu: usize) -> bool {
+        !self.poisoned.load(Ordering::Acquire)
+            && (cpu != 0 || !self.busy.load(Ordering::Acquire))
+    }
+    pub(crate) fn shared_mapping_allowed(&self, cpu: usize) -> bool {
+        self.shared_read_allowed(cpu)
+            && (cpu != 0 || self.foreground.load(Ordering::Acquire))
+    }
+    pub(crate) fn poison(&self) { self.poisoned.store(true, Ordering::Release); }
     pub(crate) fn foreground_available(&self) -> bool {
         self.counter_read_allowed() && self.foreground.load(Ordering::Acquire)
     }
 }
 impl HostAdmissionGuard<'_> {
-    pub(crate) fn poison(&self) { self.0.poisoned.store(true, Ordering::Release); }
+    pub(crate) fn poison(&self) { self.0.poison(); }
     pub(crate) fn publish_foreground(&self, allowed: bool) {
         self.0.foreground.store(allowed, Ordering::Release);
     }
@@ -143,7 +152,8 @@ impl SemaphoreState {
 }
 extern crate alloc;
 /// Metadata is owned by the permanent Host, independently of client allocations.
-/// Production callers mask interrupts for reserve; record/remove never allocate.
+/// Callers hold the dedicated allocation mutex across reserve/record/remove.
+/// Reserve may take the heap lock; record/remove never allocate.
 pub(crate) struct AllocationLedger(alloc::vec::Vec<(usize, usize)>);
 impl AllocationLedger {
     pub(crate) const fn new() -> Self { Self(alloc::vec::Vec::new()) }
@@ -215,42 +225,6 @@ impl<T, const N: usize> Pool<T, N> {
     }
     fn iter(&self) -> impl Iterator<Item = (NonZeroUsize, &T)> {
         self.slots.iter().flatten().map(|(id, v)| (*id, v))
-    }
-}
-pub(crate) struct MaskStack<T, const N: usize> {
-    entries: [Option<(usize, T)>; N],
-    len: usize,
-    next: usize,
-}
-impl<T, const N: usize> MaskStack<T, N> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            entries: [const { None }; N],
-            len: 0,
-            next: 1,
-        }
-    }
-    fn available(&self) -> Result<()> {
-        if self.len == N || self.next == 0 {
-            Err(HostError::NoMemory)
-        } else {
-            Ok(())
-        }
-    }
-    pub(crate) fn push(&mut self, value: T) -> Result<usize> {
-        self.available()?;
-        let id = self.next;
-        self.next = id.checked_add(1).unwrap_or(0);
-        self.entries[self.len] = Some((id, value));
-        self.len += 1;
-        Ok(id)
-    }
-    pub(crate) fn pop(&mut self, id: usize) -> Result<T> {
-        if self.len == 0 || self.entries[self.len - 1].as_ref().unwrap().0 != id {
-            return Err(HostError::Denied);
-        }
-        self.len -= 1;
-        Ok(self.entries[self.len].take().unwrap().1)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,17 +316,34 @@ pub(crate) struct DeviceBar {
     pub(crate) physical: Span,
     pub(crate) lease: Option<NonZeroUsize>,
 }
+/// One-way runtime authority. The caller authenticates CPU identity; no integer
+/// supplied by a driver can move a published home. Poison never reopens.
+pub(crate) struct RuntimeHome(AtomicUsize);
+impl RuntimeHome {
+    pub(crate) const fn new() -> Self { Self(AtomicUsize::new(0)) }
+    pub(crate) fn boot(&self) -> bool { self.0.load(Ordering::Acquire) == 0 }
+    pub(crate) fn publish(&self, home: usize, cpus: usize) -> Result<()> {
+        if cpus == 0 || cpus > 64 || home >= cpus { return Err(HostError::Denied); }
+        self.0.compare_exchange(0, home + 1, Ordering::Release, Ordering::Relaxed)
+            .map(|_| ()).map_err(|_| HostError::Denied)
+    }
+    pub(crate) fn allowed(&self, cpu: Option<usize>) -> bool {
+        cpu.is_some_and(|cpu| cpu < 64 && self.0.load(Ordering::Acquire) == cpu + 1)
+    }
+    pub(crate) fn quarantine(&self) { self.0.store(usize::MAX, Ordering::Release); }
+}
 pub(crate) struct FunctionClaim {
     pub(crate) config: Span,
     pub(crate) lease: NonZeroUsize,
     pub(crate) bars: [Option<DeviceBar>; 6],
     pub(crate) quarantine_windows: [Option<Span>; 16],
     pub(crate) healthy: bool,
+    pub(crate) runtime_transferred: bool,
     pub(crate) borrowed_bars: u8,
 }
 impl FunctionClaim {
     pub(crate) fn borrow_bar(&mut self, index: u8) -> Result<u64> {
-        if !self.healthy {
+        if !self.healthy || self.runtime_transferred {
             return Err(HostError::Denied);
         }
         let b = self
@@ -368,6 +359,8 @@ impl FunctionClaim {
         Ok(b.physical.bytes())
     }
     pub(crate) fn release_bar(&mut self, index: u8) {
+        // A stale affine handle cannot release the frozen runtime reservation.
+        if self.runtime_transferred { return; }
         assert!(
             index < 6 && self.borrowed_bars & (1 << index) != 0,
             "BAR borrow ownership"
@@ -393,7 +386,7 @@ impl FunctionClaim {
 #[cfg(not(test))]
 pub use native::{BootstrapHost, Config};
 #[cfg(not(test))]
-pub(crate) use native::FunctionToken;
+pub(crate) use native::{FunctionToken, HostHeap, RuntimeDevice};
 #[cfg(not(test))]
 mod native {
     use super::*;
@@ -401,7 +394,7 @@ mod native {
         arch::{
             interrupt::Barrier,
             memory::Active,
-            runtime::{Binding, InterruptState as Mask, PortRange, Runtime},
+            runtime::{Binding, PortRange, Runtime},
         },
         boot_memory::Image,
         heap::BootstrapHeap,
@@ -451,7 +444,6 @@ mod native {
         running: bool,
     }
     struct State {
-        active: &'static mut Active,
         runtime: &'static mut Runtime,
         config: Config,
         retained: [Option<Span>; 256],
@@ -469,33 +461,89 @@ mod native {
         pci: Pool<NonZeroUsize, OBJECTS>,
         devices: Pool<FunctionClaim, 32>,
         ports: Pool<Port, OBJECTS>,
-        allocations: AllocationLedger,
-        allocation_failure: Option<AllocationFailure>,
         semaphores: Pool<SemaphoreState, OBJECTS>,
         locks: Pool<Option<usize>, OBJECTS>,
-        masks: MaskStack<Mask, 64>,
         work: WorkQueue<Work, OBJECTS>,
         work_depth: usize,
         irq_depth: usize,
         poisoned: bool,
     }
+    struct HeapState {
+        allocations: AllocationLedger,
+        failure: Option<AllocationFailure>,
+    }
+    /// Shared allocator bridge; no device or mutable Runtime reference.
+    pub(crate) struct HostHeap {
+        heap: &'static BootstrapHeap,
+        state: spin::Mutex<HeapState>,
+    }
+    impl HostHeap {
+        pub(crate) const fn new(heap: &'static BootstrapHeap) -> Self {
+            Self { heap, state: spin::Mutex::new(HeapState {
+                allocations: AllocationLedger::new(), failure: None,
+            }) }
+        }
+        pub(crate) fn allocate(&self, bytes: usize) -> Result<NonNull<u8>> {
+            let mask = disable_mask();
+            let mut state = self.state.lock();
+            let attempt = (|| {
+                state.allocations.reserve(1).map_err(|_| AllocationFailureReason::LedgerCapacity)?;
+                let layout = Layout::from_size_align(bytes.max(1), 16).map_err(|_| AllocationFailureReason::Layout)?;
+                // SAFETY: initialized retained global heap, valid Layout; the
+                // returned exclusive allocation is recorded before publication.
+                let pointer = NonNull::new(unsafe { self.heap.alloc(layout) }).ok_or(AllocationFailureReason::Heap)?;
+                state.allocations.record(pointer.as_ptr() as usize, bytes);
+                Ok(pointer)
+            })();
+            if let Err(reason) = attempt {
+                if state.failure.is_none() {
+                    state.failure = Some(AllocationFailure {
+                        reason, requested_bytes: bytes,
+                        live_allocations: state.allocations.len(),
+                        ledger_capacity: state.allocations.capacity(),
+                        heap_used_bytes: self.heap.used_bytes(),
+                        heap_capacity_bytes: crate::heap::ARENA_BYTES,
+                    });
+                }
+            }
+            drop(state);
+            restore_mask(mask).expect("Host heap mask restore");
+            attempt.map_err(|_| HostError::NoMemory)
+        }
+        /// # Safety
+        /// Caller ends every access/borrow to this exact live foreign allocation.
+        pub(crate) unsafe fn free(&self, pointer: NonNull<u8>, bytes: usize) {
+            let mask = disable_mask();
+            let mut state = self.state.lock();
+            state.allocations.remove(pointer.as_ptr() as usize, bytes).expect("free layout/ownership mismatch");
+            // SAFETY: exact ledger ownership plus caller's relinquished access.
+            unsafe { self.heap.dealloc(pointer.as_ptr(), Layout::from_size_align(bytes.max(1), 16).expect("live layout")); }
+            drop(state);
+            restore_mask(mask).expect("Host heap mask restore");
+        }
+        pub(crate) fn failure(&self) -> Option<AllocationFailure> { self.state.lock().failure }
+        #[cfg(feature="test-smp-memory")]
+        pub(crate) fn live_allocations(&self) -> usize { self.state.lock().allocations.len() }
+    }
     /// Only the successful Host claim path can construct this affine authority.
     pub(crate) struct FunctionToken(NonZeroUsize);
     pub struct BootstrapHost {
+        active: crate::arch::memory::host::HostMappings,
         state: UnsafeCell<State>,
         admission: HostAdmission,
         counter: Option<crate::arch::time::CounterReader>,
-        heap: &'static BootstrapHeap,
+        heap: HostHeap,
         thread_anchor: u8,
     }
     // SAFETY: unsafe new restricts every caller to the permanent sole bootstrap
-    // execution thread. Assembly IRQs touch atomic counters only, never this
+    // execution thread, except mask/owned-mapping/counter/heap methods which borrow no State and use
+    // the independently admitted CPU-local adapter. Assembly IRQs touch atomic counters only, never this
     // object/heap. Atomic acquire/release admission grants the sole mutable State
     // borrow and rejects reentrancy rather than spinning with an alias. Foreign
     // callbacks run only after dropping that borrow and admission guard. Runtime
     // masks retain real affine CPU state; no flags or thread scheduler are forged.
-    // ARM counter reads use a separate immutable capability under the same sole-
-    // CPU contract. They reject busy/poisoned admission and never access State.
+    // ARM counter reads use a checked immutable capability. Shared mapping/counter
+    // calls observe atomic health; only CPU0 observes device reentry/callback flags.
     unsafe impl Sync for BootstrapHost {}
     impl BootstrapHost {
         /// Nonpanicking context query for foreign entry. The caller first checks
@@ -511,8 +559,10 @@ mod native {
         /// Heap is the initialized global allocator (also used for fallible ledger
         /// growth); Runtime and Active are the same tested permanent
         /// owners and are never otherwise accessed. Leak this Host before install.
-        /// Sole CPU/bootstrap thread forever: no migration, SMP, ISR/fault Host
-        /// calls, concurrent/reentrant heap users or callbacks outside dispatch.
+        /// State/device operations remain on the sole bootstrap CPU: no migration,
+        /// ISR/fault Host calls, reentrant heap users or callbacks
+        /// outside dispatch. Mask/owned-mapping/counter/heap methods may run on independently
+        /// admitted CPUs; they never borrow device State or its Runtime.
         /// Entries enumerate ALL physical RAM including unmapped RAM. Image and
         /// firmware reservations are complete. Device exclusions include Runtime
         /// controllers, serial, framebuffer and all existing device claims. Port
@@ -597,13 +647,17 @@ mod native {
             )
             .map_err(|_| InitError::Resource)?;
             let next_va = config.aperture.start().get();
+            // SAFETY: Host construction permanently consumes the sole Active
+            // borrow after all bootstrap users finish; only CPU0 is admitted yet.
+            let active = unsafe { crate::arch::memory::host::HostMappings::new(active, runtime) }
+                .map_err(|_| InitError::Resource)?;
             Ok(Self {
-                heap,
+                active,
+                heap: HostHeap::new(heap),
                 admission: HostAdmission::new(),
                 counter: runtime.counter_reader(),
                 thread_anchor: 0,
                 state: UnsafeCell::new(State {
-                    active,
                     runtime,
                     config,
                     retained,
@@ -620,11 +674,8 @@ mod native {
                     pci: Pool::new(),
                     devices: Pool::new(),
                     ports: Pool::new(),
-                    allocations: AllocationLedger::new(),
-                    allocation_failure: None,
                     semaphores: Pool::new(),
                     locks: Pool::new(),
-                    masks: MaskStack::new(),
                     work: WorkQueue::new(),
                     work_depth: 0,
                     irq_depth: 0,
@@ -639,81 +690,79 @@ mod native {
             &self,
             frame: &aluminos_scene::Frame,
         ) -> core::result::Result<(), crate::arch::memory::Error> {
-            self.with(|s| s.active.present_display(frame))
+            self.with(|s| self.active.present(frame))
         }
         /// Native whole-allocation virtual view; all POSIX policy stays outside Host.
-        #[cfg(feature = "test-cxx")]
+        #[cfg(any(feature = "test-cxx",feature="test-smp-host"))]
         pub fn map_owned(&self, pages: crate::frame_owner::Pages<'static>,
             layout: crate::arch::memory::owned::Layout,
         ) -> Result<crate::arch::memory::owned::OwnedMapping> {
-            self.with(|s| {
-                if !foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth) {
-                    return Err(HostError::Denied);
-                }
-                #[cfg(feature="test-browser-google")]
-                let page_count=pages.range().page_count();
-                #[cfg(feature="test-browser-google")]
-                let map_start=s.runtime.now_ns().ok();
-                let result=s.runtime.map_owned(s.active, pages, layout);
-                #[cfg(feature="test-browser-google")]
-                if let (Some(before),Ok(after))=(map_start,s.runtime.now_ns()) {
-                    crate::browser_guest::mapping_time(after.saturating_sub(before));
-                }
-                #[cfg(feature="test-browser-google")]
-                crate::browser_guest::mapping_metric(page_count,if result.is_ok(){"map"}else{"failed"});
-                result.map_err(|error| {
-                    s.poisoned = true;
-                    #[cfg(feature="test-browser")]
-                    crate::browser_guest::native_failure(format_args!("owned-map error={error:?}"));
-                    #[cfg(not(feature="test-browser"))]
-                    let _ = error;
-                    HostError::Denied
-                })
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) {
+                return Err(HostError::Denied);
+            }
+            #[cfg(feature="test-browser-google")]
+            let page_count=pages.range().page_count();
+            #[cfg(feature="test-browser-google")]
+            let map_start=self.counter.as_ref().and_then(|clock| clock.now_ns().ok());
+            let result=self.active.map(pages, layout);
+            #[cfg(feature="test-browser-google")]
+            if let (Some(before),Some(after))=(map_start,self.counter.as_ref().and_then(|clock| clock.now_ns().ok())) {
+                crate::browser_guest::mapping_time(after.saturating_sub(before));
+            }
+            #[cfg(feature="test-browser-google")]
+            crate::browser_guest::mapping_metric(page_count,if result.is_ok(){"map"}else{"failed"});
+            result.map_err(|error| {
+                self.admission.poison();
+                #[cfg(feature="test-browser")]
+                crate::browser_guest::native_failure(format_args!("owned-map error={error:?}"));
+                #[cfg(not(feature="test-browser"))]
+                let _ = error;
+                HostError::Denied
             })
         }
-        #[cfg(feature = "test-cxx")]
+        #[cfg(any(feature = "test-cxx",feature="test-smp-host"))]
         pub fn protect_owned(&self, owner: &mut crate::arch::memory::owned::OwnedMapping,
             access: crate::arch::memory::owned::Access,
         ) -> Result<()> {
-            self.with(|s| {
-                if !foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth) {
-                    return Err(HostError::Denied);
-                }
-                s.runtime.protect_owned(s.active, owner, access).map_err(|error| {
-                    s.poisoned = true;
-                    #[cfg(feature="test-browser")]
-                    crate::browser_guest::native_failure(format_args!("owned-protect error={error:?}"));
-                    #[cfg(not(feature="test-browser"))]
-                    let _ = error;
-                    HostError::Denied
-                })
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) {
+                return Err(HostError::Denied);
+            }
+            let result=self.active.protect(owner, access);
+            result.map_err(|error| {
+                self.admission.poison();
+                #[cfg(feature="test-browser")]
+                crate::browser_guest::native_failure(format_args!("owned-protect error={error:?}"));
+                #[cfg(not(feature="test-browser"))]
+                let _ = error;
+                HostError::Denied
             })
         }
-        #[cfg(feature = "test-cxx")]
+        #[cfg(any(feature = "test-cxx",feature="test-smp-host"))]
         pub fn unmap_owned(&self, owner: crate::arch::memory::owned::OwnedMapping,
         ) -> Result<crate::frame_owner::Pages<'static>> {
-            self.with(|s| {
-                if !foreground_state_allowed(s.poisoned, s.irq_depth, s.work_depth) {
-                    return Err(HostError::Denied);
-                }
-                #[cfg(feature="test-browser-google")]
-                let page_count=owner.bytes()/4096;
-                let result=s.runtime.unmap_owned(s.active, owner);
-                #[cfg(feature="test-browser-google")]
-                if result.is_ok(){crate::browser_guest::mapping_metric(page_count,"unmap");}
-                result.map_err(|error| {
-                    s.poisoned = true;
-                    #[cfg(feature="test-browser")]
-                    crate::browser_guest::native_failure(format_args!("owned-unmap error={error:?}"));
-                    #[cfg(not(feature="test-browser"))]
-                    let _ = error;
-                    HostError::Denied
-                })
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) {
+                return Err(HostError::Denied);
+            }
+            #[cfg(feature="test-browser-google")]
+            let page_count=owner.bytes()/4096;
+            let result=self.active.unmap(owner);
+            #[cfg(feature="test-browser-google")]
+            if result.is_ok(){crate::browser_guest::mapping_metric(page_count,"unmap");}
+            result.map_err(|error| {
+                self.admission.poison();
+                #[cfg(feature="test-browser")]
+                crate::browser_guest::native_failure(format_args!("owned-unmap error={error:?}"));
+                #[cfg(not(feature="test-browser"))]
+                let _ = error;
+                HostError::Denied
             })
         }
-        /// Snapshot under Host admission; no allocation and no borrowed state escapes.
+        /// Shared snapshot; no allocation and no borrowed metadata escapes.
         pub fn allocation_failure(&self) -> Option<AllocationFailure> {
-            self.with(|s| s.allocation_failure)
+            self.heap.failure()
         }
         fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
             let admission = self.admission.enter()
@@ -735,14 +784,14 @@ mod native {
             let transaction = Transaction {
                 state: unsafe { &mut *self.state.get() }, admission,
             };
-            require_healthy_host(transaction.state.poisoned);
+            require_healthy_host(transaction.state.poisoned || self.admission.poisoned.load(Ordering::Acquire));
             f(transaction.state)
         }
         /// Parent's sole foreground poll point, including while idle. Only actual
         /// counter-delivered SCI is dispatched; no polling a fabricated IRQ.
         pub fn dispatch(&self) -> Result<()> {
             self.with(|s| {
-                if s.irq_depth != 0 || s.masks.len != 0 {
+                if s.irq_depth != 0 || crate::arch::runtime::host_mask_depth() != 0 {
                     Err(HostError::Denied)
                 } else {
                     Ok(())
@@ -787,14 +836,14 @@ mod native {
                 irq.seen = s.runtime.count(&irq.binding);
                 irq.running = true;
                 s.irq_depth = 1;
-                Ok(Some((handler, mask, s.masks.len)))
+                Ok(Some((handler, mask, crate::arch::runtime::host_mask_depth())))
             })?;
             let Some((handler, mask, mask_depth)) = pending else {
                 return Ok(());
             };
             let handled = unsafe { handler.invoke() }; // atomic/masked foreground IRQ context
             self.with(|s| {
-                assert_eq!(s.masks.len, mask_depth, "IRQ callback leaked mask tokens");
+                assert_eq!(crate::arch::runtime::host_mask_depth(), mask_depth, "IRQ callback leaked mask tokens");
                 let irq = s.irq.as_mut().expect("lost SCI registration");
                 irq.running = false;
                 s.irq_depth = 0;
@@ -819,11 +868,15 @@ mod native {
         /// changes interrupt delivery. Never invoke from a callback/critical section.
         pub unsafe fn enable_interrupts(&self) -> Result<()> {
             self.with(|s| {
-                if s.masks.len != 0 || s.irq_depth != 0 || s.work_depth != 0 {
+                if crate::arch::runtime::host_mask_depth() != 0 || s.irq_depth != 0 || s.work_depth != 0 {
                     return Err(HostError::Denied);
                 }
                 unsafe { s.runtime.enable_interrupts() }.map_err(runtime_error)
             })
+        }
+        #[cfg(feature="native-smp")]
+        pub(crate) fn arm_idle_deadline(&self,deadline:u64)->Result<()> {
+            self.with(|s|s.runtime.arm_timer(deadline).map_err(runtime_error))
         }
         fn delay(&self, ns: u64, progress: bool) {
             let start = self.now_ns();
@@ -856,10 +909,10 @@ mod native {
                         .map(|e| Span::new(e.base, e.length).expect("validated boot entry")),
                 )
         }
-        fn map(&mut self, physical: u64, bytes: usize) -> Result<NonZeroUsize> {
-            self.map_with_window(physical, bytes, None)
+        fn map(&mut self, active: &crate::arch::memory::host::HostMappings, physical: u64, bytes: usize) -> Result<NonZeroUsize> {
+            self.map_with_window(active, physical, bytes, None)
         }
-        fn map_with_window(&mut self, physical: u64, bytes: usize, window: Option<Span>) -> Result<NonZeroUsize> {
+        fn map_with_window(&mut self, active: &crate::arch::memory::host::HostMappings, physical: u64, bytes: usize, window: Option<Span>) -> Result<NonZeroUsize> {
             self.leases.available()?;
             let requested = Span::new(physical, bytes as u64)?;
             let pages = authorize_pages(
@@ -906,7 +959,8 @@ mod native {
                     MemoryKind::Device,
                 )
                 .map_err(|_| HostError::Invalid)?;
-                if unsafe { self.runtime.extend_mapping(self.active, mapping) }.is_err() {
+                let result=unsafe { active.extend(mapping) };
+                if result.is_err() {
                     self.poisoned = true;
                     return Err(HostError::Mapping);
                 }
@@ -1052,10 +1106,111 @@ mod native {
         }
         fn device_config(&self, id: NonZeroUsize) -> Result<NativeConfig> {
             let d = self.devices.get(id)?;
-            if !d.healthy {
+            if !d.healthy || d.runtime_transferred {
                 return Err(HostError::Denied);
             }
             Ok(NativeConfig(self.leases.get(d.lease)?.pointer))
+        }
+    }
+    /// Immutable snapshot of authentic retained mappings. It cannot be built from
+    /// addresses by a caller. Only fixed-home checked scalar MMIO is exposed.
+    /// Internal Backend use only: &self/Arc do not grant concurrent driver or
+    /// callback/IRQ reentry. FixedNet serializes its whole operation by exclusive
+    /// ownership on its cooperative home, with local interrupts masked.
+    pub(crate) struct RuntimeDevice {
+        host: &'static BootstrapHost,
+        id: NonZeroUsize,
+        bars: [Option<(usize, u64)>; 6],
+        borrowed: u8,
+        home: RuntimeHome,
+    }
+    impl RuntimeDevice {
+        pub(crate) fn boot(&self) -> bool { self.home.boot() }
+        pub(crate) fn check(&self) -> Result<()> {
+            if self.home.allowed(crate::arch::runtime::current_cpu_index())
+                && !self.host.admission.poisoned.load(Ordering::Acquire) {
+                Ok(())
+            } else { Err(HostError::Denied) }
+        }
+        pub(crate) fn quarantine(&self) { self.home.quarantine(); }
+        pub(crate) fn transfer(&self, home: usize) -> Result<()> {
+            let cpus = crate::arch::runtime::cpu_count();
+            if home >= cpus { return Err(HostError::Denied); }
+            if crate::arch::runtime::current_cpu_index() != Some(0) || !self.boot() {
+                return Err(HostError::Denied);
+            }
+            self.host.with(|s| {
+                use crate::pci_device::Configuration;
+                let mut config = s.device_config(self.id)?;
+                // Initialization completed, memory decode + bus mastering live,
+                // I/O decode absent. No PCI mutation is allowed after revocation.
+                if config.read(4, true)? & 7 != 6 { return Err(HostError::Denied); }
+                let d = s.devices.get_mut(self.id)?;
+                if d.borrowed_bars != self.borrowed { return Err(HostError::Denied); }
+                d.runtime_transferred = true;
+                // All later paths retain backing, including a poisoned publish.
+                self.home.publish(home, cpus)
+            })
+        }
+        #[cfg(feature="test-smp-foreign")]
+        pub(crate) fn probe_revoked(&self) -> bool {
+            if crate::arch::runtime::current_cpu_index() != Some(0) { return false; }
+            let token = FunctionToken(self.id);
+            let h = self.host;
+            let Some(index) = self.bars.iter().position(Option::is_some) else { return false; };
+            if h.device_config_read(&token, 0, Width::U16) != Err(HostError::Denied)
+                || h.device_enable_memory(&token) != Err(HostError::Denied)
+                || h.device_enable_bus_master(&token) != Err(HostError::Denied)
+                || h.device_dma_preflight(&token) != Err(HostError::Denied)
+                || h.device_bar_length(&token, index as u8) != Err(HostError::Denied)
+                || h.device_access(&token, index as u8, 0, MemoryWidth::U8, None) != Err(HostError::Denied)
+                || self.transfer(0) != Err(HostError::Denied) { return false; }
+            h.device_release_bar(&token, index as u8);
+            h.with(|s| s.devices.get(self.id).is_ok_and(|d|
+                d.runtime_transferred && d.borrowed_bars == self.borrowed))
+        }
+        pub(crate) fn access(&self, bar: u8, offset: u64, w: MemoryWidth,
+            value: Option<u64>) -> Result<u64> {
+            self.check()?;
+            let (base, bytes) = self.bars.get(usize::from(bar)).and_then(|b| *b)
+                .ok_or(HostError::Denied)?;
+            let offset = usize::try_from(offset).map_err(|_| HostError::Invalid)?;
+            crate::pci_device::bounds(bytes, offset, width(w))?;
+            let p = base.checked_add(offset).ok_or(HostError::Invalid)?;
+            if p % width(w) != 0 { return Err(HostError::Invalid); }
+            // SAFETY: admitted lease is permanently retained. Exclusive Driver
+            // checks fixed CPU before queue access; this second check protects
+            // MMIO. Revocation freezes config/decode and all borrowed BARs.
+            // No references escape, and quarantine never reclaims live backing.
+            match value {
+                Some(v) => { unsafe { write(p as *mut u8, w, v) }; Ok(0) }
+                None => Ok(unsafe { read(p as *mut u8, w) }),
+            }
+        }
+    }
+    impl BootstrapHost {
+        pub(crate) fn device_runtime(&'static self, token: &FunctionToken)
+            -> Result<alloc::sync::Arc<RuntimeDevice>> {
+            if crate::arch::runtime::current_cpu_index() != Some(0) {
+                return Err(HostError::Denied);
+            }
+            self.with(|s| {
+                s.device_config(token.0)?;
+                let d = s.devices.get(token.0)?;
+                if d.borrowed_bars == 0 { return Err(HostError::Denied); }
+                let mut bars = [None; 6];
+                for (i, bar) in d.bars.iter().enumerate() {
+                    if let Some(bar) = bar {
+                        if d.borrowed_bars & (1 << i) == 0 { return Err(HostError::Denied); }
+                        let lease = s.leases.get(bar.lease.ok_or(HostError::Denied)?)?;
+                        bars[i] = Some((lease.pointer, bar.physical.bytes()));
+                    }
+                }
+                Ok(alloc::sync::Arc::new(RuntimeDevice {
+                    host: self, id: token.0, bars, borrowed: d.borrowed_bars,
+                    home: RuntimeHome::new(),
+                }))
+            })
         }
     }
     impl BootstrapHost {
@@ -1097,7 +1252,7 @@ mod native {
                     return Err(HostError::Denied);
                 }
                 *stage = ClaimStage::ConfigMap;
-                let lease = s.map(physical, 4096)?;
+                let lease = s.map(&self.active, physical, 4096)?;
                 let mut c = NativeConfig(s.leases.get(lease)?.pointer);
                 *stage = ClaimStage::Identity;
                 let identity = (|| {
@@ -1157,6 +1312,7 @@ mod native {
                     bars: [None; 6],
                     quarantine_windows,
                     healthy: false,
+                    runtime_transferred: false,
                     borrowed_bars: 0,
                 })?;
                 // This genuine token owns an unsized, unhealthy function. No
@@ -1231,6 +1387,7 @@ mod native {
                             let b = s.devices.get(id)?.bars[i].unwrap();
                             *stage = ClaimStage::BarMap;
                             let lease = s.map_with_window(
+                                &self.active,
                                 b.physical.start,
                                 usize::try_from(b.physical.bytes())
                                     .map_err(|_| HostError::Invalid)?,
@@ -1409,57 +1566,19 @@ mod native {
     }
     unsafe impl Host for BootstrapHost {
         fn allocate(&self, bytes: usize) -> Result<NonNull<u8>> {
-            self.with(|s| {
-                if s.irq_depth != 0 {
-                    return Err(HostError::Denied);
-                }
-                let mask = s.runtime.disable_interrupts();
-                let attempt = (|| {
-                    s.allocations.reserve(1)
-                        .map_err(|_| AllocationFailureReason::LedgerCapacity)?;
-                    let layout = Layout::from_size_align(bytes.max(1), 16)
-                        .map_err(|_| AllocationFailureReason::Layout)?;
-                    let pointer = NonNull::new(unsafe { self.heap.alloc(layout) })
-                        .ok_or(AllocationFailureReason::Heap)?;
-                    s.allocations.record(pointer.as_ptr() as usize, bytes);
-                    Ok(pointer)
-                })();
-                if let Err(reason) = attempt {
-                    if s.allocation_failure.is_none() {
-                        s.allocation_failure = Some(AllocationFailure {
-                            reason,
-                            requested_bytes: bytes,
-                            live_allocations: s.allocations.len(),
-                            ledger_capacity: s.allocations.capacity(),
-                            heap_used_bytes: self.heap.used_bytes(),
-                            heap_capacity_bytes: crate::heap::ARENA_BYTES,
-                        });
-                    }
-                }
-                unsafe {
-                    s.runtime.restore_interrupts(mask).expect("heap mask restore");
-                }
-                attempt.map_err(|_| HostError::NoMemory)
-            })
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_read_allowed(cpu) { return Err(HostError::Denied); }
+            if cpu == 0 {
+                self.with(|s| if s.irq_depth == 0 { Ok(()) } else { Err(HostError::Denied) })?;
+            }
+            self.heap.allocate(bytes)
         }
         unsafe fn free(&self, p: NonNull<u8>, bytes: usize) {
-            self.with(|s| {
-                assert_eq!(s.irq_depth, 0, "heap free from IRQ callback");
-                s.allocations.remove(p.as_ptr() as usize, bytes)
-                    .expect("free layout/ownership mismatch");
-                let mask = s.runtime.disable_interrupts();
-                unsafe {
-                    self.heap.dealloc(
-                        p.as_ptr(),
-                        Layout::from_size_align(bytes.max(1), 16).expect("live layout"),
-                    );
-                }
-                unsafe {
-                    s.runtime
-                        .restore_interrupts(mask)
-                        .expect("heap mask restore");
-                }
-            });
+            let cpu = crate::arch::runtime::current_cpu_index().expect("Host heap CPU admission");
+            assert!(self.admission.shared_read_allowed(cpu), "unavailable Host heap");
+            if cpu == 0 { self.with(|s| assert_eq!(s.irq_depth, 0, "heap free from IRQ callback")); }
+            // SAFETY: Host caller relinquishes all access to this exact live allocation.
+            unsafe { self.heap.free(p, bytes); }
         }
         fn map(&self, physical: u64, bytes: usize) -> Result<NonNull<u8>> {
             self.with(|s| {
@@ -1467,7 +1586,7 @@ mod native {
                     return Err(HostError::Denied);
                 }
                 if s.claimed(Span::new(physical, bytes as u64)?) { return Err(HostError::Denied); }
-                let id = s.map(physical, bytes)?;
+                let id = s.map(&self.active, physical, bytes)?;
                 NonNull::new(s.leases.get(id)?.pointer as *mut u8).ok_or(HostError::Mapping)
             })
         }
@@ -1512,7 +1631,7 @@ mod native {
                     .configuration_address(address, 0, Width::U32)
                     .map_err(|_| HostError::Denied)?;
                 if s.claimed(Span::new(physical, 4096)?) { return Err(HostError::Denied); }
-                let lease = s.map(physical, 4096)?;
+                let lease = s.map(&self.active, physical, 4096)?;
                 Ok(PciDevice(s.pci.insert(lease).expect("reserved PCI slot")))
             })
         }
@@ -1589,9 +1708,9 @@ mod native {
         fn now_ns(&self) -> u64 {
             if let Some(counter) = &self.counter {
                 // No mutable State reference or timer programming authority.
-                // Sole foreground CPU means the checked admission cannot change
-                // during this non-scheduling read; IRQs only touch atomic counters.
-                assert!(self.admission.counter_read_allowed(), "unavailable bootstrap Host clock");
+                // Independent admitted CPUs do not borrow CPU0 device State.
+                let cpu = crate::arch::runtime::current_cpu_index().expect("Host clock CPU admission");
+                assert!(self.admission.shared_read_allowed(cpu), "unavailable bootstrap Host clock");
                 counter.now_ns().expect("real ACPI clock failed")
             } else {
                 self.with(|s| s.runtime.now_ns().expect("real ACPI clock failed"))
@@ -1603,7 +1722,7 @@ mod native {
         fn sleep_ms(&self, ms: u64) {
             self.with(|s| {
                 assert!(
-                    s.irq_depth == 0 && s.masks.len == 0,
+                    s.irq_depth == 0 && crate::arch::runtime::host_mask_depth() == 0,
                     "sleep in atomic context"
                 )
             });
@@ -1617,21 +1736,10 @@ mod native {
                 .expect("permanent bootstrap thread anchor")
         }
         fn disable_interrupts(&self) -> InterruptState {
-            self.with(|s| {
-                s.masks.available().expect("IRQ mask token capacity");
-                let mask = s.runtime.disable_interrupts();
-                InterruptState(s.masks.push(mask).expect("reserved mask token"))
-            })
+            disable_mask()
         }
         fn restore_interrupts(&self, state: InterruptState) {
-            self.with(|s| {
-                let mask = s.masks.pop(state.0).expect("out-of-order IRQ restoration");
-                unsafe {
-                    s.runtime
-                        .restore_interrupts(mask)
-                        .expect("IRQ restoration failed");
-                }
-            });
+            restore_mask(state).expect("local Host IRQ restoration");
         }
         fn semaphore_create(&self, units: u32) -> Result<Semaphore> {
             self.with(|s| {
@@ -1673,7 +1781,7 @@ mod native {
                         _ => {}
                     }
                     self.with(|s| {
-                        if s.irq_depth != 0 || s.masks.len != 0 {
+                        if s.irq_depth != 0 || crate::arch::runtime::host_mask_depth() != 0 {
                             Err(HostError::Denied)
                         } else {
                             Ok(())
@@ -1718,9 +1826,7 @@ mod native {
                     s.locks.get(lock.0).expect("live lock").is_none(),
                     "recursive sole-thread spinlock"
                 );
-                s.masks.available().expect("mask capacity");
-                let mask = s.runtime.disable_interrupts();
-                let token = s.masks.push(mask).expect("reserved token");
+                let token = disable_mask().0;
                 *s.locks.get_mut(lock.0).unwrap() = Some(token);
                 InterruptState(token)
             })
@@ -1732,13 +1838,10 @@ mod native {
                     Some(flags.0),
                     "lock/token mismatch"
                 );
-                let mask = s.masks.pop(flags.0).expect("LIFO spinlock restore");
+                // Reject foreign/stale/LIFO-invalid IDs before retiring the
+                // logical lock. IRQs touch counters only; no IRQ can enter State.
+                restore_mask(flags).expect("local spinlock IRQ restoration");
                 *s.locks.get_mut(lock.0).unwrap() = None;
-                unsafe {
-                    s.runtime
-                        .restore_interrupts(mask)
-                        .expect("lock IRQ restore");
-                }
             });
         }
         fn interrupt_install(&self, request: u32, handler: InterruptHandler) -> Result<Interrupt> {
@@ -1825,7 +1928,7 @@ mod native {
         }
         fn work_completion(&self) -> Result<()> {
             self.with(|s| {
-                if s.irq_depth != 0 || s.work_depth != 0 || s.masks.len != 0 {
+                if s.irq_depth != 0 || s.work_depth != 0 || crate::arch::runtime::host_mask_depth() != 0 {
                     Err(HostError::Denied)
                 } else {
                     Ok(())
@@ -1841,4 +1944,18 @@ mod native {
             _ => HostError::Internal,
         }
     }
+}
+
+// Shared mask-only adapter. It does not borrow BootstrapHost::State or its
+// CPU0 device Runtime; the same path is exercised by the focused SMP guest.
+#[cfg(not(test))]
+pub(crate) fn disable_mask() -> aluminos_acpi::host::InterruptState {
+    aluminos_acpi::host::InterruptState(crate::arch::runtime::disable_host_interrupts()
+        .expect("local Host mask admission"))
+}
+#[cfg(not(test))]
+pub(crate) fn restore_mask(state: aluminos_acpi::host::InterruptState) -> Result<()> {
+    // SAFETY: Host caller ends its critical interval. Architecture validates the
+    // opaque CPU/generation/LIFO identity; rejected numbers cannot unmask IRQs.
+    unsafe { crate::arch::runtime::restore_host_interrupts(state.0) }.map_err(|_| HostError::Denied)
 }

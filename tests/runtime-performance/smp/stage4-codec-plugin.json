@@ -1,0 +1,71 @@
+{
+  "status": "WITHDRAWN: excluded from active implementation and SMP acceptance",
+  "runner": "spark-3",
+  "limits": [
+    "Owner polls; no native executor source wake qualification",
+    "No nested dispatch or destructor reentry test",
+    "No queued/working cancellation test",
+    "PNG only; no multi-format or animation test",
+    "RED rejects old one-PNG probe, not an intentional broken ownership implementation"
+  ],
+  "runs": {
+    "red": {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793265290871501684-1204474/aarch64-smp-browser-owner-1793265319681004580-1204474",
+      "markers": [
+        "AluminOS: SMP-CODEC-PLUGIN FAIL failures=64"
+      ],
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"owner ledger failed, truncated or ran an unrelated workload\")\n",
+      "sha256": {
+        "serial.log": "8b39e1245b9afd9b99da41e6e351a4d604ee4af23d09b3ad2bccdd8e8180d8dc",
+        "result.txt": "7fe46f7a948a9e212340b6b21e58b3a16995c3bfb3bd380b7c7b0b74f2f415dd",
+        "command.txt": "711569b22e444c146c207940755db426351c61ef900cc6e475df5dfc2fcde0cc",
+        "source-manifest.json": "e98db6e8d5174c1e0d980dc05200d9a3cf3c4d00371ee49812f412013e2196b0"
+      },
+      "codec_manifest_sha256": "819dad2e33b53ba3116fd0a8bc6b10ee68657f97d4480e44dc7712a7cd268d60"
+    },
+    "green_before_join_correction": {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793265972830456913-1325285/aarch64-smp-browser-owner-1793266001326003879-1325285",
+      "markers": [
+        "AluminOS: SMP-CODEC-PLUGIN PASS failures=0",
+        "AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"
+      ],
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "9d924f23c51ff6e57e2696170efc9957828dfa598887b455dfd0e8b759e37ee9",
+        "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+        "command.txt": "9f17cc71b9f3264f0b9eccf19cf3dc186e802b5d997afd5c53cf95b77f63ecb3",
+        "source-manifest.json": "94fa7e7c59defb974d9977ac659f55719522abdbc552c08b72730871bdba8bd5"
+      },
+      "codec_manifest_sha256": "af9d0476587e5a37a72f7cd66956a063e90ac6b40b5feb03ed53d2edfa05cdb7"
+    },
+    "green_join_correction": {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793266098118449585-1348797/aarch64-smp-browser-owner-1793266127234456235-1348797",
+      "markers": [
+        "AluminOS: SMP-CODEC-PLUGIN PASS failures=0",
+        "AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"
+      ],
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "ddcb5ca1fd30193858180d50c78f137a76c28bebf073b80110905a3cabfa1c43",
+        "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+        "command.txt": "031e6285b443fa696a598a9957c375636d65f189da7b366079e8a3bc96738eb1",
+        "source-manifest.json": "3bd349dd9b7582b2cf6000fcab42e074d0343d21fe48b24a54790ab52ccef7f9"
+      },
+      "codec_manifest_sha256": "d53650a04b6eb009581951a5d6318e87ba8047beeaac8b205f1316a180f5d7d5"
+    }
+  },
+  "independent_review": {
+    "agent": "smp_audit",
+    "scope": "Corrected hook-queue prerequisite only",
+    "verified": "All 12 raw file hashes, three codec manifest hashes, exact results/markers; current Plugin.h/cpp, Endpoint.cpp and Probe.cpp match corrected GREEN source manifest",
+    "blockers_in_scope": [],
+    "production_integration_accepted": false
+  },
+  "scope_disposition": {
+    "status": "Withdrawn from active implementation and SMP acceptance",
+    "reason": "User requires removing OS constraints, not replacing owner-local browser decoding with new workers",
+    "date": "2026-10-29",
+    "raw_evidence": "Retained historical remote snapshots; no default browser promotion"
+  },
+  "historical_status": "Focused plugin hook-queue prerequisite; production integration incomplete"
+}

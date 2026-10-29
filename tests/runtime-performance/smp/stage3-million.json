@@ -1,0 +1,131 @@
+{
+  "status": "Stage3 focused guest gate GREEN; production personality and browser SMP remain stage4\u20136",
+  "red_reference": "stage3-wait-domain.json",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.LIdCHSpY/target/xtask/logs/run-1793203432824785688-2668414/aarch64-smp-scheduler-1793203447967322941-2668414",
+      "result": "case=SmpScheduler\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"missing or duplicate stage3 evidence: AluminOS: SMP-WAKE PASS iterations=1000000 lost=0 idle=sgi deadline=timer\")\n",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP-SCHEDULER CPU id=0 receipts=1024 timer=1 wfi=1025 wfi-sgi=1024 notifications=1024",
+        "AluminOS: SMP-SCHEDULER CPU id=1 receipts=1024 timer=1 wfi=1025 wfi-sgi=1024 notifications=1025",
+        "AluminOS: SMP-SCHEDULER CPU id=2 receipts=1024 timer=1 wfi=1025 wfi-sgi=1024 notifications=1025",
+        "AluminOS: SMP-SCHEDULER CPU id=3 receipts=1024 timer=1 wfi=1026 wfi-sgi=1025 notifications=1025",
+        "AluminOS: SMP-WAKE LATENCY count=4096 min-ns=1440 max-ns=496880 sum-ns=17228672",
+        "AluminOS: SMP-WAKE HIST log2-ns=10 count=1767",
+        "AluminOS: SMP-WAKE HIST log2-ns=11 count=2251",
+        "AluminOS: SMP-WAKE HIST log2-ns=12 count=2",
+        "AluminOS: SMP-WAKE HIST log2-ns=13 count=17",
+        "AluminOS: SMP-WAKE HIST log2-ns=14 count=2",
+        "AluminOS: SMP-WAKE HIST log2-ns=16 count=45",
+        "AluminOS: SMP-WAKE HIST log2-ns=17 count=4",
+        "AluminOS: SMP-WAKE HIST log2-ns=18 count=8",
+        "AluminOS: SMP-WAKE PASS iterations=4096 lost=0 idle=sgi deadline=timer",
+        "AluminOS: SMP-SCHEDULER PASS cpus=4 affinity=fixed tls=isolated joins=complete",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4"
+      ],
+      "sha256": {
+        "serial.log": "7637c2e609eae8fa8dfc757f5d2d0b866368506931f01166c31517ed3a34d770",
+        "result.txt": "45a14598130afe7ba6072a7c42d86738350c9f265330b4ae0e8066ceed0d37c6",
+        "command.txt": "a85f99993258beb315f7e48a2d307b355f4756c11dd9af5dc3fc78e742e0add1",
+        "image.sha256": "07c0996b2bf3007403157db62ad2add89c2f3a5e5609172abbff3845d0c5a656",
+        "provenance.txt": "383b7be0a9e49f58077a2330bede458aa8ef3f2c48681c74c855c9c75dd928c5",
+        "source-manifest.json": "0f6108ddab06bdeb2a09fcba3e554bd3d070b73dfead51963d765b6c8c1f1b9d"
+      },
+      "scope": "4096 integration; full gate intentionally red"
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.8bxOnPG5/target/xtask/logs/run-1793203885545273767-2748773/aarch64-smp-scheduler-1793203900783065145-2748773",
+      "result": "case=SmpScheduler\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP-SCHEDULER CPU id=0 receipts=250000 timer=1 wfi=250001 wfi-sgi=250000 notifications=250000 timer-irqs=1 sgi-irqs=250000",
+        "AluminOS: SMP-SCHEDULER CPU id=1 receipts=250000 timer=1 wfi=249994 wfi-sgi=249993 notifications=249996 timer-irqs=1 sgi-irqs=249996",
+        "AluminOS: SMP-SCHEDULER CPU id=2 receipts=250000 timer=1 wfi=249997 wfi-sgi=249996 notifications=249998 timer-irqs=1 sgi-irqs=249998",
+        "AluminOS: SMP-SCHEDULER CPU id=3 receipts=250000 timer=1 wfi=250001 wfi-sgi=250000 notifications=250001 timer-irqs=1 sgi-irqs=250001",
+        "AluminOS: SMP-WAKE LATENCY count=1000000 min-ns=528 max-ns=688816 sum-ns=2670296752",
+        "AluminOS: SMP-WAKE HIST log2-ns=9 count=4",
+        "AluminOS: SMP-WAKE HIST log2-ns=10 count=351689",
+        "AluminOS: SMP-WAKE HIST log2-ns=11 count=644792",
+        "AluminOS: SMP-WAKE HIST log2-ns=12 count=2945",
+        "AluminOS: SMP-WAKE HIST log2-ns=13 count=97",
+        "AluminOS: SMP-WAKE HIST log2-ns=14 count=26",
+        "AluminOS: SMP-WAKE HIST log2-ns=15 count=3",
+        "AluminOS: SMP-WAKE HIST log2-ns=16 count=124",
+        "AluminOS: SMP-WAKE HIST log2-ns=17 count=209",
+        "AluminOS: SMP-WAKE HIST log2-ns=18 count=104",
+        "AluminOS: SMP-WAKE HIST log2-ns=19 count=7",
+        "AluminOS: SMP-WAKE PASS iterations=1000000 lost=0 idle=sgi deadline=timer",
+        "AluminOS: SMP-TRANSFER PASS tasks=4 remote=3 creator=cpu0 owners=send home=fixed",
+        "AluminOS: SMP-SCHEDULER PASS cpus=4 affinity=fixed tls=isolated joins=complete",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4"
+      ],
+      "sha256": {
+        "serial.log": "6508911bfde9f24929f36f9c7245c8d16925bd03532dd5026b1491856db0954f",
+        "result.txt": "a9ba011cbc704086b631da5350ca864bb11f73be53ede18c58a057f9edc511d3",
+        "command.txt": "d17c94bbd73f97fba17d256d31ba8942bfc48b24bb173ea8920f4ad14da7986b",
+        "image.sha256": "2d833c29ba7774c6f32019acca5f4d6e65a1109f846ef50797133c931673042e",
+        "provenance.txt": "bb6b6e0b40c87f6fc9bd68481d17215b392cd2231c63d1f58ad5a5e331300ab1",
+        "source-manifest.json": "82e1afdb45c311427fe5542cf257329c614923d0109c5e1c663181b08bacb310"
+      },
+      "scope": "million receipts and typed remote Send ownership; guest gate green"
+    }
+  ],
+  "latency": {
+    "unit": "ns",
+    "count": 1000000,
+    "min": 528,
+    "max": 688816,
+    "sum": 2670296752,
+    "mean": 2670.296752,
+    "definition": "condition publication to next CPU receipt, including scheduler/mask/IRQ costs; not isolated IPI latency"
+  },
+  "limits": [
+    "Focused 4 vCPU / 512 MiB ARM KVM image; host CPU pinning not applied.",
+    "No production AP personality, foreign pthread, executor parked-owner or worker-panic acceptance.",
+    "ADRs remain drafts pending independent review; no artifact promotion."
+  ],
+  "host_validation": {
+    "runner": "spark-2",
+    "logs": {
+      "stage3-million-host-tests.txt": {
+        "remote_path": "/home/crab/Projects/AluminOS-smp-evidence/stage3-million-host-tests.txt",
+        "sha256": "58e439f3aa76a0c39694a766b0b4fb6dac2d65c053d2f4d41e9cfe13a4a3abbc"
+      },
+      "stage3-reverify.txt": {
+        "remote_path": "/home/crab/Projects/AluminOS-smp-evidence/stage3-reverify.txt",
+        "sha256": "6e1cd7534cd6e54d37859713346a8df1883e3abfad11c12ea0498847ca8e2ee5"
+      },
+      "stage3-reverify.rs": {
+        "remote_path": "/home/crab/Projects/AluminOS-smp-evidence/stage3-reverify.rs",
+        "sha256": "1e04a34c0ad68141336078d16ca6a555fcf12fbd31c7cf22ac854304a9ff23b3"
+      }
+    },
+    "results": [
+      "test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s",
+      "test result: ok. 27 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.39s",
+      "test result: ok. 13 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.06s",
+      "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.09s",
+      "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.14s",
+      "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.01s",
+      "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.56s",
+      "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s",
+      "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.31s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "verifier": "retained million guest: strengthened numerical verifier PASS"
+  }
+}

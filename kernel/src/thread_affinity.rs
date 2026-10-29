@@ -1,0 +1,65 @@
+//! Caller-selected eligible homes over the discovered logical CPU topology.
+#![forbid(unsafe_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placement { eligible: u64, count: usize }
+impl Placement {
+    /// Default policy: share the owner on one CPU, otherwise exclude it.
+    pub(crate) fn new(cpus: usize, owner: usize) -> Option<Self> {
+        Self::excluding(cpus, &[owner], owner)
+    }
+    /// Caller policy, independent of service names or fixed CPU roles. When all
+    /// homes are reserved, cooperative execution may share the explicit fallback.
+    /// The 64-bit ceiling matches WaitDomain; it is not the actual CPU count.
+    pub(crate) fn excluding(cpus: usize, reserved: &[usize], fallback: usize) -> Option<Self> {
+        if cpus == 0 || cpus > 64 || fallback >= cpus || reserved.iter().any(|id| *id >= cpus) {return None;}
+        let mut eligible = u64::MAX >> (64 - cpus);
+        for id in reserved {eligible &= !(1u64 << id);}
+        if eligible == 0 {eligible = 1u64 << fallback;}
+        Some(Self { eligible, count: eligible.count_ones() as usize })
+    }
+    pub(crate) fn worker(self, sequence: usize) -> usize {
+        let mut bits = self.eligible;
+        for _ in 0..sequence % self.count {bits &= bits - 1;}
+        bits.trailing_zeros() as usize
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::Placement;
+    #[test]
+    fn default_workers_cycle_over_non_owner_homes() {
+        let p = Placement::new(4, 0).unwrap();
+        assert_eq!((0..7).map(|n| p.worker(n)).collect::<Vec<_>>(), [1,2,3,1,2,3,1]);
+        assert!((1..4).contains(&p.worker(usize::MAX)));
+    }
+    #[test]
+    fn placement_accepts_discovered_counts_and_arbitrary_owner() {
+        for cpus in [1, 2, 3, 4, 8, 16, 64] {
+            for owner in 0..cpus {
+                let p = Placement::new(cpus, owner).expect("valid discovered topology");
+                let mut seen = std::collections::BTreeSet::new();
+                for sequence in 0..cpus * 2 {
+                    let home = p.worker(sequence);
+                    assert!(home < cpus);
+                    if cpus > 1 { assert_ne!(home, owner); }
+                    seen.insert(home);
+                }
+                assert_eq!(seen.len(), if cpus == 1 { 1 } else { cpus - 1 });
+            }
+        }
+    }
+    #[test]
+    fn caller_reservations_and_shared_home_fallback_are_explicit() {
+        let p=Placement::excluding(4, &[0,1], 1).unwrap();
+        assert_eq!((0..4).map(|i|p.worker(i)).collect::<Vec<_>>(), [2,3,2,3]);
+        assert_eq!(Placement::excluding(2, &[0,1], 1).unwrap().worker(9), 1);
+        assert_eq!(Placement::excluding(8, &[0,3,7], 3).unwrap().worker(usize::MAX) < 8, true);
+        assert!(Placement::excluding(2, &[2], 0).is_none());
+    }
+    #[test]
+    fn invalid_topology_is_rejected() {
+        for (cpus, owner) in [(0,0),(1,1),(2,2),(65,0)] {
+            assert_eq!(Placement::new(cpus, owner), None);
+        }
+    }
+}

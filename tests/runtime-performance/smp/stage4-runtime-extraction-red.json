@@ -1,0 +1,17 @@
+{
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793262371216295668-667909/aarch64-smp-browser-owner-1793262400279499811-667909",
+  "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"owner ledger failed, truncated or ran an unrelated workload\")\n",
+  "markers": [
+    "AluminOS: SMP-BROWSER-CONSOLE PASS stdout=peer diagnostic=held progress=true",
+    "AluminOS: browser-required error=Denied at=kernel/src/browser_guest.rs:272:63",
+    "AluminOS: TEST FAIL"
+  ],
+  "sha256": {
+    "serial.log": "37847862fec3b2296e9162a9c20f3b5b08136738c8ee80e4ebd0d11c40b417ec",
+    "result.txt": "7fe46f7a948a9e212340b6b21e58b3a16995c3bfb3bd380b7c7b0b74f2f415dd",
+    "command.txt": "cf0d0457a5a0b7c460dafa31f8dd27e1847fb090437e207343b11f925b535327",
+    "source-manifest.json": "5b66557f34b2a4bd45178f58fc9f3ce7cbe3e3abd6485db551e17affc063e359"
+  },
+  "status": "RED: generic runtime extraction; primary dispatcher lacks authenticated mapping-stack authority for pthread reap",
+  "next": "Provide actual owned-stack context for primary home service/retirement; do not invent bootstrap bounds or bypass mapping admission. Then focused topology task/memory matrix, browser owner regression."
+}

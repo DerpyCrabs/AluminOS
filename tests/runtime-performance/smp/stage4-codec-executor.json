@@ -1,0 +1,62 @@
+{
+  "status": "WITHDRAWN: excluded from active implementation and SMP acceptance",
+  "runner": "spark-3",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "limits": [
+    "32 sequential1x1PNG requests through native executor; not combined quota saturation",
+    "Observed wake counts are not deterministic race coverage or a latency benchmark",
+    "No nested dispatch/destructor reentry or queued/working cancellation yet",
+    "RED rejects lifecycle-only capability, not a deliberately broken source wake protocol",
+    "Production plugin install and multi-format fixtures remain open"
+  ],
+  "runs": {
+    "red": {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793266528933696631-1434293/aarch64-smp-browser-owner-1793266560137642006-1434293",
+      "markers": [
+        "AluminOS: SMP-CODEC-PLUGIN FAIL failures=128"
+      ],
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"owner ledger failed, truncated or ran an unrelated workload\")\n",
+      "sha256": {
+        "serial.log": "b2bcd412bbcfa9df28c6350238e6a6e128a14c910de4469af6607d4eae0f3fce",
+        "result.txt": "7fe46f7a948a9e212340b6b21e58b3a16995c3bfb3bd380b7c7b0b74f2f415dd",
+        "command.txt": "9e5298f9a513904e412c19d3ac9086b49b7921bdf7b139abb22bc5b733a46502",
+        "source-manifest.json": "d473a5caed0eac021ed70a74a45618a986eb0535f035bb2f2b3ca7285c17f826"
+      },
+      "codec_manifest_sha256": "d53650a04b6eb009581951a5d6318e87ba8047beeaac8b205f1316a180f5d7d5"
+    },
+    "green": {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793266686262585676-1463559/aarch64-smp-browser-owner-1793266717309539608-1463559",
+      "markers": [
+        "AluminOS: SMP-CODEC-EXECUTOR remote-notify=32 waits=30 wfi=3 sgi=3",
+        "AluminOS: SMP-CODEC-PLUGIN PASS failures=0",
+        "AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"
+      ],
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "47e6617a67c1239c3915b860ed16934eb87f01f0d2e0a494e3b04dbd89277201",
+        "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+        "command.txt": "b4ae182f9966374bda7550b5c6ba8ecea5b351dddf1a128e2792b592b5a989f8",
+        "source-manifest.json": "8c582440d814e85c01dff7a2ee11b862eee698cbb435f87840b3f5cdf1406e98"
+      },
+      "codec_manifest_sha256": "740206f2fb8f6aba9136e6fc22b7ad0e02e277bcdf15f26f018a789acade389a"
+    }
+  },
+  "independent_review": {
+    "agent": "smp_audit",
+    "verified": "Eight raw hashes, both codec manifests, exact results/markers and matching current bridge/probe sources",
+    "blockers_in_scope": [],
+    "scope": "Native executor prerequisite only; counters do not prove a particular wake-race interleaving"
+  },
+  "architecture_check": {
+    "runner": "spark-2",
+    "result": "source policy and native contract passed",
+    "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/codec-executor-arch.txt"
+  },
+  "scope_disposition": {
+    "status": "Withdrawn from active implementation and SMP acceptance",
+    "reason": "User requires removing OS constraints, not replacing owner-local browser decoding with new workers",
+    "date": "2026-10-29",
+    "raw_evidence": "Retained historical remote snapshots; no default browser promotion"
+  },
+  "historical_status": "Focused actual native executor codec bridge prerequisite; not production installer acceptance"
+}

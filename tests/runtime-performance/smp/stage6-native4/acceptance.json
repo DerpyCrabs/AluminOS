@@ -1,0 +1,361 @@
+{
+  "status": "Official result and final image inspected; independent audit has blocking scope/failure findings, not full SMP acceptance",
+  "score": "30.68",
+  "observations": {
+    "query": "",
+    "viewportWidth": 960,
+    "viewportHeight": 668,
+    "devicePixelRatio": 1,
+    "iterationCount": 10,
+    "stepCount": 480,
+    "finishedTestCount": 480,
+    "suitesCount": 16,
+    "displayUnit": "runs/min"
+  },
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/run.TeBRdCgn/target/xtask/logs/run-1793215513835565888-716483/aarch64-browser-speedometer-smp-1793215541640898605-716483",
+  "affinity": {
+    "schema": 1,
+    "host": "spark-acb5",
+    "pid": 723124,
+    "starttime": "62892323",
+    "time_ns": 1793215542264086533,
+    "exe": "/home/crab/Projects/AluminOS-runs/run.TeBRdCgn/target/xtask/logs/run-1793215513835565888-716483/aarch64-browser-speedometer-smp-1793215541640898605-716483/qemu-system-aarch64",
+    "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+    "command_sha256": "ca4a7ca9844723fe786cc5bd456cf7a39889cab2904f94c2d22cd91b510c4cab",
+    "requested": {
+      "cpus": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "io": 9,
+      "parent_pid": 716483,
+      "qmp": {
+        "id": "pin-cpus",
+        "return": [
+          {
+            "cpu-index": 0,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 0,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[0]",
+            "target": "aarch64",
+            "thread-id": 723143
+          },
+          {
+            "cpu-index": 1,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 1,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[1]",
+            "target": "aarch64",
+            "thread-id": 723146
+          },
+          {
+            "cpu-index": 2,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 2,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[2]",
+            "target": "aarch64",
+            "thread-id": 723149
+          },
+          {
+            "cpu-index": 3,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 3,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[3]",
+            "target": "aarch64",
+            "thread-id": 723151
+          }
+        ]
+      }
+    },
+    "before": {
+      "723124": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "723125": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "723126": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "723127": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "723143": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "723146": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "723149": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "723151": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ]
+    },
+    "topology": {
+      "5": {
+        "topology/thread_siblings_list": "5",
+        "topology/core_id": "5",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "6": {
+        "topology/thread_siblings_list": "6",
+        "topology/core_id": "6",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "7": {
+        "topology/thread_siblings_list": "7",
+        "topology/core_id": "7",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "8": {
+        "topology/thread_siblings_list": "8",
+        "topology/core_id": "8",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "9": {
+        "topology/thread_siblings_list": "9",
+        "topology/core_id": "9",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      }
+    },
+    "status": "applied",
+    "phase": "before-cont",
+    "after": {
+      "723124": [
+        9
+      ],
+      "723125": [
+        9
+      ],
+      "723126": [
+        9
+      ],
+      "723127": [
+        9
+      ],
+      "723143": [
+        5
+      ],
+      "723146": [
+        6
+      ],
+      "723149": [
+        7
+      ],
+      "723151": [
+        8
+      ]
+    }
+  },
+  "harness_result": "case=BrowserSpeedometerSmp\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"unverified: official Speedometer completion and metrics have not been verified\")\n",
+  "profile": {
+    "event": "cycles:G",
+    "frequency": 99,
+    "scope": "all actual vCPU threads; includes ready/inter-step intervals; WFI idle contributes no running cycles",
+    "samples": 21169,
+    "unknown_period_pct": 0.07040417322798442,
+    "linux_run": "No simultaneous perf capture on Linux4; instrumentation differs, no statistical speedup claim"
+  },
+  "limitations": [
+    "Changing TodoMVC frames contained white regions; final result and static Google captures coherent; not proof of all dynamic frame correctness.",
+    "Frozen decoder and native network/TLS/request service remain owner-local.",
+    "Native1 rerun pending; no default artifact promotion."
+  ],
+  "sha256": {
+    "speedometer-result.json": "fe1f6d789fac48e316f48813abb2e6c30f12d351294c396ee4d0622eab8295e4",
+    "serial.log": "34f7e24e6928ce5f0468e70fc01f5c9d8fb40663b661d2aea13697bc7578268a",
+    "display.ppm": "ac0615b5467edb424f81d33c7252c67719030ea79534feca457c435ffe95c89d",
+    "source-manifest.json": "bfe5a7dda38a58b5cc29d67e2d088ab8bbd44991c78b21a3ac345b904bf93765",
+    "command.txt": "f7f9341fad4f91e268b0ae116c87c656796bb6d4548dffeab54c3f7b67528f24",
+    "qmp.jsonl": "964f8285d76adfd9bbdeae0f7f23fbc33f9c84da7770e4df71c9c539e3130eee",
+    "perf-benchmark.data": "e29fd949e107b0abb7c4772e6542b3925b2aa743a8895d91d0cbcd615a1ba185"
+  }
+}

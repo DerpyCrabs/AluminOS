@@ -1,5 +1,6 @@
-//! Bootstrap heap with permanently owned, explicitly published growth regions. No IRQ/reentrant allocation or SMP
-//! consumers until their execution/ownership contracts have been reviewed.
+//! Bootstrap heap with permanently owned, explicitly published growth regions.
+//! Metadata uses acquire/release exclusion; no IRQ/fault/reentrant allocation.
+//! Parallel consumers require the shared-root startup contract in ADR0116.
 extern crate alloc;
 use self::alloc::vec::Vec;
 #[path = "heap_index.rs"]
@@ -81,8 +82,11 @@ impl BootstrapHeap {
     /// address in exclusive, normal WB RAM mapped RW/NX for the kernel lifetime.
     /// No physical/virtual alias may read or write arena bytes except through
     /// allocations returned here. No allocator-memory references may be exposed.
-    /// Bootstrap interrupts stay masked; handlers, faults and other CPUs must
-    /// not allocate/reenter. The lock does not establish IRQ or SMP support.
+    /// Initialize on the bootstrap CPU before publishing any secondary entry.
+    /// Other CPUs may allocate only after acquiring that startup publication and
+    /// admitting the same coherent Normal WB mappings. All IRQ/fault handlers
+    /// remain allocation-free; no callback, context switch or reentry may occur
+    /// under the heap lock. Local masking alone is not cross-CPU exclusion.
     /// Caller owns OOM policy; alloc returns null before init or on exhaustion.
     pub unsafe fn init(&'static self, image_virtual: u64, image_end: u64) -> Result<(), InitError> {
         self.with_state(|state| {

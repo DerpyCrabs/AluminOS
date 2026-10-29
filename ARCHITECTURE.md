@@ -1,4 +1,104 @@
+> SMP scope correction (2026-10-29): the experimental ImageCodec replacement
+> is withdrawn. Preserve frozen Ladybird execution semantics; qualify the OS's
+> ability to run existing pthreads, not newly introduced browser parallelism.
+> ADR0119 and codec-* evidence below are historical, not active acceptance gates.
+
 # AluminOS architecture
+
+ARM SMP acceptance is complete within the user-corrected OS-only scope; see
+[the acceptance record](tests/runtime-performance/smp/ACCEPTANCE.md). The browser composition pins the engine
+owner to CPU0. Existing pthreads receive fixed homes from a round-robin policy
+over the discovered non-owner CPUs, sharing CPU0 when it is the only CPU. The
+initialized NIC and native HTTP/TLS/request Manager belong to one fixed native
+task selected by the same topology policy (CPU2 in the four-CPU profile, CPU0
+in the one-CPU profile). These are composition choices, not kernel role labels
+or a four-CPU limit. Requests
+and replies move as owned typed values; no serialized IPC or daemon was added.
+Web callbacks and all task/microtask ordering remain on the engine owner.
+Frozen Ladybird/dependency archives, mlibc and the official benchmark stay unchanged.
+
+The production BrowserOwner adapter has focused red-green evidence for real
+HTTPS delivery, retained buffers across nested callbacks and orderly teardown:
+[delivery](tests/runtime-performance/smp/stage4-owner-http-delivery.json),
+[shutdown](tests/runtime-performance/smp/stage4-owner-http-shutdown.json).
+Its executor reserves160 of1024 capture slots for native completions, including
+active callbacks/destructors; ordinary capacity is864. The sole owner constructs
+foreign descriptors and releases each Supervisor lease after its callback ends.
+These gates use authentic Rust fixture callbacks, not the C++ browser consumer.
+
+The production native HTTP task also passes a focused real-panic gate:
+[panic evidence](tests/runtime-performance/smp/stage4-owner-http-panic.json).
+The live Manager prerequisite is checked outside the recovery boundary. Engine
+and FixedNet are destroyed before owner failure delivery; CPU0 owner polling and
+CPU1/3 dispatchers progress during unwind, and CPU2 joins with42. The failed NIC
+is quarantined. General foreign/masked panic recovery and component restart are
+not claimed; independent final raw review accepts this native task gate.
+
+The earlier prerequisites and their negative controls remain under
+[the SMP plan](tests/runtime-performance/smp/PLAN.md): per-CPU timers/SGIs,
+shared allocation/mapping and broadcast TLB retirement, one million cross-CPU
+wakes, actual public pthread TLS/mutex/condition/join, native device ownership,
+Manager cancellation/failure, source wake race and nested executor reservations.
+Console contention is independently closed in
+[the audit](audits/2026-10-28-smp-review.md).
+
+The final current-runtime C++ browser passes Google HTTPS consent rejection,
+search, image display and scrolling; inspected captures and exact inputs are in
+[the final Google gate](tests/runtime-performance/smp/stage5-final-google/acceptance.json).
+The applicable one-CPU ARM image inventory and the late wait/wake regression are
+complete: [inventory](tests/runtime-performance/smp/final-onecpu-inventory.json),
+[million-wake result](tests/runtime-performance/smp/final-million.json).
+Current shared-runtime one-CPU Speedometer completed its first cold navigation
+without reload at31.48runs/min. Final four-CPU measurement completed480steps at30.99runs/min; Linux4 is30.20.
+Four CPUs trail the31.48 one-CPU control, so no default artifact is promoted.
+Historical results remain in [the comparison](tests/runtime-performance/smp/comparison.md).
+No default artifact promotion is authorized.
+
+Frozen ImageCodec remains owner-local. The user explicitly excludes adding browser
+parallelism; ADR0119 is withdrawn and decoder replacement is not an acceptance
+obligation. The independently reviewed native HTTP worker boundary addresses the
+production HTTP portions of ARCH-SMP-001/003. Arbitrary foreign/masked panic remains
+fail-stop; full component restart is separate work. The final source audit found
+no new blocking implementation defects and records the remaining qualifications.
+
+Active SMP work: ARM virt/KVM on spark-3; x86 remains single-CPU.
+The six ordered gates are in [the SMP plan](tests/runtime-performance/smp/PLAN.md).
+[ADR0115](adr/0115-arm-smp-scheduler.md), [ADR0116](adr/0116-smp-memory-ordering.md),
+[ADR0117](adr/0117-native-thread-affinity.md) and
+[ADR0118](adr/0118-native-service-worker-ownership.md) have independent source review;
+final evidence reconciliation is recorded in the acceptance record. Presentation-specific contention
+under the shared mapping lock is not isolated in the existing service measurements.
+
+The complete stage2 technical guest gate passes on spark-3 (run.JqrsjHFa).
+Shared frame/table/heap/surface services, per-CPU IRQ tokens, file store, TCB and
+wait-identity registries and executor metadata have explicit exclusion. Actual
+personality Runtime owner ledgers and State are exercised concurrently by a
+memory-only backend over authentic native memory services. Across the primary
+and personality loops, each CPU observes2048 revoked-view faults, plus64 primary
+block-interior/tail faults; physical and transient heap ownership restores.
+Compact red/green evidence and lock/service timings are retained in
+stage2-complete-gate.json and its linked records. Unsupported scheduler operations
+in the focused backend fail explicitly; no simulated park/wake is counted.
+
+Focused stage3 also passes (run.8bxOnPG5): four home-CPU schedulers, typed Send
+task/stack/TLS transfer, real timer deadlines, SGI idle wake and off-stack joins.
+The ring completes1,000,000 receipts with zero losses; mean publication-to-receipt
+latency2670.296752ns, min528ns, max688816ns (unpinned focused guest, not isolated
+IPI cost). Per-CPU counters and histogram are in stage3-million.json.
+
+Stage4 now has a real Host-compatible secondary admission path: CPU0 retains
+its device Runtime/vectors while APs use shared mask/counter/mapping services.
+Focused smp-host passes256 map/unmap and512 protect operations on four CPUs,
+with physical backing restored and primary device dispatch still operational.
+See stage4-native-host.json; that focused image itself does not execute foreign
+pthreads. Later stage4 records above qualify actual pthread execution.
+
+Final measurements and evidence reconciliation are complete in the acceptance record.
+Frozen owner-local decoder execution is allowed by the user correction; ADR0119
+is withdrawn. Production native HTTP failure isolation and its focused and actual
+Google gates are recorded above. x86 remains single-CPU. No default artifact
+promotion. Compact evidence: tests/runtime-performance/smp/.
+
 
 AluminOS is a shared-address-space native OS. On ARM, genuine Ladybird C++
 archives, the Rust OS, desktop, compositor and native services are linked into
@@ -17,7 +117,7 @@ are not the current browser feature inventory.
 | Responsibility | Native contract and current implementation |
 | --- | --- |
 | Execution | `services/executor` owns callback/timer ordering, cancellation, wake/park and owner-thread retirement. The browser personality only exports the C adapter. The kernel uses the native runtime directly. LibWeb task/microtask/render ordering remains in the browser. |
-| Threads | The OS cooperative scheduler owns stacks, TLS and CPU context. The browser engine owner, raster worker and network workers share the address space. A worker boundary is not a process boundary; callbacks transfer owned captures without serialized messages. |
+| Threads | The OS cooperative scheduler owns stacks, TLS and CPU context. The browser engine owner and existing raster pthread share the address space. Native network/TLS/request work runs onCPU2 through the ADR0118 owned task; decoder promises remain owner-local. A worker boundary is not a process boundary; callbacks transfer owned captures without serialized messages. |
 | Rendering | `ui/scene::SurfacePool` owns native CPU allocations. Exclusive write leases become immutable retained Images. The ARM raster worker paints directly into that allocation, then the desktop retains the same pixels by identity. BGRA is explicit. CPU composition and scanout still write the output frame. |
 | Presentation retirement | One outstanding browser presentation orders reuse of its two stores. The desktop replaces its prior reader before acknowledging the frame. Retained readers prevent a new writer. Resize may keep old and new generations alive together. |
 | Bulk memory | `services/native` already exposes owned page and mapping leases, aligned page allocation, protection and release. Genuine C++ anonymous/aligned allocations use those native mechanisms through the personality adapter. The native UI heap is separately backed by authenticated owned frame leases. No fd or simulated process map is needed. |

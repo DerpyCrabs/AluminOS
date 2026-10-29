@@ -1,20 +1,23 @@
 #![no_std]
 pub mod queue;
 use core::{
-    cell::UnsafeCell,
     ffi::c_void,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
 };
 use queue::Queue;
 
 /// Native implementation, not a default/simulated scheduler.
 /// # Safety
-/// Context is true only in this runtime's sole-CPU cooperative scheduler, outside
-/// interrupts. Owner identifies the actual executor task. Mask restores prior IRQ
-/// state, excludes scheduling and allocator mutation, and never reenters. All
+/// Context is true only on admitted CPUs in this runtime's cooperative scheduler,
+/// outside interrupts. Owner identifies one fixed executor task/CPU. Mask restores
+/// prior local IRQ state, prevents local scheduling/reentry, and never reenters;
+/// it makes no exclusion claim about other CPUs. Shared backend state has its own
+/// synchronization. All
 /// hooks except poll/wait are bounded, non-scheduling and non-reentrant.
 /// wait atomically compares `epoch` to `observed` before parking, wakes on notify
 /// or the absolute monotonic millisecond deadline, and may yield to producers.
+/// notify is safe on every admitted producer CPU and wakes a remote parked owner;
+/// wait registration and notify must synchronize without a lost-wakeup window.
 /// poll services actual native event sources and may enqueue. Neither wait nor
 /// poll may synchronously dispatch this runtime. No hook panics/unwinds.
 /// fatal terminates the component/image without unwinding on invariant failure.
@@ -40,35 +43,43 @@ pub struct Task {
     pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 // Deliberately no Drop or Send: foreign capture adoption is confined to Runtime.
-struct Capture(Task);
+struct Capture { task: Task, native: bool }
 struct State<const N: usize> {
     queue: Queue<Capture, N>,
     depth: usize,
     owned: usize,
+    native_owned: usize,
 }
 pub struct Runtime<B: NativeServices + 'static, const N: usize> {
     backend: &'static B,
-    state: UnsafeCell<State<N>>,
-    busy: AtomicBool,
+    state: spin::Mutex<State<N>>,
     epoch: AtomicU64,
+    native_capacity: usize,
 }
-// Sole-CPU context + mask + checked exclusive state borrow; no foreign access
-// occurs under the borrow. Producer captures are only touched on the owner.
+// The mutex protects opaque queue metadata, not foreign payload access. Only
+// the fixed owner takes/executes/destroys captures; unsafe enqueue authenticates
+// each producer-to-owner transfer. Owner-local non-Send captures never leave
+// that owner. No guard or foreign callback escapes a metadata transaction.
+// Neither Task nor Capture receives a general-purpose Send/Sync assertion.
 unsafe impl<B: NativeServices, const N: usize> Sync for Runtime<B, N> {}
 impl<B: NativeServices, const N: usize> Runtime<B, N> {
-    pub fn new(backend: &'static B) -> Self {
-        if !backend.is_current_context() || !backend.is_owner_thread() || N == 0 {
+    pub fn new(backend: &'static B) -> Self { Self::with_native_capacity(backend, 0) }
+    /// Reserve capture capacity for owner-delivered native completions. Both
+    /// quotas include active callbacks/destructors; ordering remains one FIFO.
+    pub fn with_native_capacity(backend: &'static B, native_capacity: usize) -> Self {
+        if !backend.is_current_context() || !backend.is_owner_thread() || N == 0 || native_capacity > N {
             backend.fatal();
         }
         Self {
             backend,
-            state: UnsafeCell::new(State {
+            state: spin::Mutex::new(State {
                 queue: Queue::default(),
                 depth: 0,
                 owned: 0,
+                native_owned: 0,
             }),
-            busy: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
+            native_capacity,
         }
     }
     fn state<R>(&self, f: impl FnOnce(&mut State<N>) -> R) -> R {
@@ -76,17 +87,8 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             self.backend.fatal();
         }
         let _mask = self.backend.mask();
-        if self.busy.swap(true, Ordering::Acquire) {
-            self.backend.fatal();
-        }
-        struct Release<'a>(&'a AtomicBool);
-        impl Drop for Release<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _release = Release(&self.busy);
-        f(unsafe { &mut *self.state.get() })
+        let mut state = self.state.lock();
+        f(&mut state)
     }
     pub fn assert_owner_thread(&self) {
         if !self.backend.is_current_context() || !self.backend.is_owner_thread() {
@@ -102,34 +104,53 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     /// # Safety
     /// Transfer an exclusive live capture; both callbacks are authentic,
     /// nonthrowing image-lifetime code. run borrows; destroy releases exactly
-    /// once. Captures may cross cooperative tasks but are accessed only by owner.
+    /// once. The producer relinquishes all access. If producer and owner differ,
+    /// payload and dependencies must permit that cross-CPU ownership transfer;
+    /// Rust payloads require Send. Only the owner accesses/runs/destroys payloads.
+    /// Owner-local non-Send captures are accepted only from that same owner.
     /// Runtime must be immortal before transfer. Fatal is terminal on rejection;
     /// ownership never returns to producer and no foreign destructor runs there.
     pub unsafe fn enqueue(&'static self, task: Task) {
-        unsafe {
-            self.adopt(task, 0);
-        }
+        if self.adopt(task, 0, false).is_err() { self.backend.fatal(); }
     }
-    unsafe fn adopt(&'static self, task: Task, due: u64) -> u64 {
-        if task.run.is_none() || task.destroy.is_none() {
-            self.backend.fatal();
-        }
-        let token = self.state(|s| {
-            if s.owned == N {
-                self.backend.fatal();
-            }
-            let result = s.queue.enqueue(Capture(task), due);
-            if result.is_ok() {
-                s.owned += 1;
-            }
-            result
-        });
-        let token = match token {
-            Ok(t) => t,
-            Err((_reason, _capture)) => self.backend.fatal(),
-        };
+    /// # Safety
+    /// Same capture validity/transfer requirements as enqueue. On capacity
+    /// rejection ownership remains entirely with the caller, including disposal.
+    /// No callback/destructor executes on rejection and no epoch is published.
+    pub unsafe fn try_enqueue(&'static self, task: Task) -> Result<(), Task> {
+        self.adopt(task, 0, false).map(|_| ())
+    }
+    /// # Safety
+    /// Same exclusive capture validity/lifetime contract as enqueue. Only the
+    /// fixed owner may convert a native completion into this foreign capture.
+    /// A rejected capture remains entirely owned by the caller.
+    pub unsafe fn try_enqueue_native(&'static self, task: Task) -> Result<(), Task> {
+        self.assert_owner_thread();
+        self.adopt(task, 0, true).map(|_| ())
+    }
+    /// A native source published separately owned work. This consumes no foreign
+    /// capture/queue slot; the sole owner observes that source on its next poll.
+    pub fn notify_source(&self) {
+        if !self.backend.is_current_context() { self.backend.fatal(); }
         self.changed();
-        token
+    }
+    fn adopt(&'static self, task: Task, due: u64, native: bool) -> Result<u64, Task> {
+        if task.run.is_none() || task.destroy.is_none() { self.backend.fatal(); }
+        let token = self.state(|s| {
+            let full = if native { s.native_owned == self.native_capacity }
+                else { s.owned - s.native_owned == N - self.native_capacity };
+            let capture = Capture { task, native };
+            if full { return Err(capture); }
+            match s.queue.enqueue(capture, due) {
+                Ok(token) => { s.owned += 1; if native { s.native_owned += 1; } Ok(token) }
+                Err((queue::Failure::Full, capture)) => Err(capture),
+                Err(_) => self.backend.fatal(),
+            }
+        });
+        match token {
+            Ok(token) => { self.changed(); Ok(token) }
+            Err(capture) => Err(capture.task),
+        }
     }
     /// # Safety
     /// Same capture ownership requirements as enqueue; owner only.
@@ -140,7 +161,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             .now_ms()
             .checked_add(ms)
             .unwrap_or_else(|| self.backend.fatal());
-        unsafe { self.adopt(task, due) }
+        self.adopt(task, due, false).unwrap_or_else(|_| self.backend.fatal())
     }
     pub fn cancel_task(&self, token: u64) {
         self.assert_owner_thread();
@@ -157,17 +178,26 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
         self.assert_owner_thread();
         self.state(|s| s.queue.quitting())
     }
+    /// Outer lifecycle teardown is safe only after quit and every active/queued
+    /// callback and destructor has returned. This query never pumps callbacks.
+    pub fn retired_after_quit(&self) -> bool {
+        self.assert_owner_thread();
+        self.state(|s| s.queue.quitting() && s.depth == 0 && s.owned == 0)
+    }
     fn retire(&self, capture: Capture, run: bool) {
         self.assert_owner_thread();
         if run {
             unsafe {
-                (capture.0.run.unwrap())(capture.0.capture);
+                (capture.task.run.unwrap())(capture.task.capture);
             }
         }
         unsafe {
-            (capture.0.destroy.unwrap())(capture.0.capture);
+            (capture.task.destroy.unwrap())(capture.task.capture);
         }
-        self.state(|s| s.owned -= 1);
+        self.state(|s| {
+            s.owned -= 1;
+            if capture.native { s.native_owned -= 1; }
+        });
     }
     fn drain_quit_if_idle(&'static self) {
         let drain = self.state(|s| {
@@ -201,11 +231,12 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
                 .unwrap_or_else(|| self.backend.fatal())
         });
         loop {
+            // Include source publications that race with poll's final check.
+            let observed = self.epoch.load(Ordering::Acquire);
             self.backend.poll();
             if self.quit_requested() {
                 break;
             }
-            let observed = self.epoch.load(Ordering::Acquire);
             let now = self.backend.now_ms();
             let (entry, deadline) = self.state(|s| (s.queue.take(now), s.queue.deadline()));
             if let Some(entry) = entry {

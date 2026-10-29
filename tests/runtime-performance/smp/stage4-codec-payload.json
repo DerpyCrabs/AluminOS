@@ -1,0 +1,58 @@
+{
+  "status": "WITHDRAWN: excluded from active implementation and SMP acceptance",
+  "runner": "spark-3",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "codec_manifest_pin": "916103caffebe548ee60ceeda3769ccacfe60d508e8394f10f5cc9022b5619dd",
+  "limits": [
+    "One valid1x1 PNG only",
+    "No public plugin install wrapper or Promise/executor integration",
+    "No bounded queue stress, malformed/animation/cancellation/shutdown gate yet",
+    "No full-browser acceptance for decoder objects"
+  ],
+  "red": {
+    "remote_guest": "/home/crab/Projects/AluminOS-runs/codec-red.yt018le7/target/xtask/logs/run-1793259368187634493-129862/aarch64-smp-browser-owner-1793259396600985504-129862",
+    "markers": [
+      "AluminOS: SMP-CODEC-PROBE FAIL failures=1"
+    ],
+    "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"owner ledger failed, truncated or ran an unrelated workload\")\n",
+    "sha256": {
+      "serial.log": "47abbe8ebec98db3d2d12a0f793df20e7249298bbfa9f1a23adb2e2a9bd204da",
+      "result.txt": "7fe46f7a948a9e212340b6b21e58b3a16995c3bfb3bd380b7c7b0b74f2f415dd",
+      "command.txt": "b5f9f0c0db72188d335d1da39daa29adcd95d5896e43c38879f87f7d8113badd",
+      "source-manifest.json": "20a85369d8611ad236f8ee2f4b100d99bb70664713c713cb85a44e817bd05d8a"
+    },
+    "codec_manifest_sha256": "916103caffebe548ee60ceeda3769ccacfe60d508e8394f10f5cc9022b5619dd",
+    "codec_objects": {
+      "Decode.cpp.o": "856e9545f1def5e9f23cac8a6d8dd18f5d3b3fb5837f12330fdd2f314c689a50",
+      "Endpoint.cpp.o": "6959d5d05d7177292f70650224154bb76f11b013069dd1d52968e8b345007148",
+      "Probe.cpp.o": "716a5f712c9c06985412af598c541a5948caacad3e4348cd0e0139ed0769ba22"
+    }
+  },
+  "green": {
+    "remote_guest": "/home/crab/Projects/AluminOS-runs/codec-red.yt018le7/target/xtask/logs/run-1793259526867728755-160005/aarch64-smp-browser-owner-1793259556561520730-160005",
+    "markers": [
+      "AluminOS: SMP-CODEC-PROBE PASS failures=0",
+      "AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"
+    ],
+    "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+    "sha256": {
+      "serial.log": "cb1c240e5b7d916527fb1491138acbb22d248585154a7d35c79788d65975b33b",
+      "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+      "command.txt": "2367c4447d1a5626af8460e5550560f4015fc571d25841f2487d0c31c6f38cec",
+      "source-manifest.json": "709fc4babc8e15bb02fd26645239ddcc241e76e47b01e2eb400664ba38fc9b85"
+    },
+    "codec_manifest_sha256": "916103caffebe548ee60ceeda3769ccacfe60d508e8394f10f5cc9022b5619dd",
+    "codec_objects": {
+      "Decode.cpp.o": "856e9545f1def5e9f23cac8a6d8dd18f5d3b3fb5837f12330fdd2f314c689a50",
+      "Endpoint.cpp.o": "6959d5d05d7177292f70650224154bb76f11b013069dd1d52968e8b345007148",
+      "Probe.cpp.o": "716a5f712c9c06985412af598c541a5948caacad3e4348cd0e0139ed0769ba22"
+    }
+  },
+  "scope_disposition": {
+    "status": "Withdrawn from active implementation and SMP acceptance",
+    "reason": "User requires removing OS constraints, not replacing owner-local browser decoding with new workers",
+    "date": "2026-10-29",
+    "raw_evidence": "Retained historical remote snapshots; no default browser promotion"
+  },
+  "historical_status": "Focused actual decoder payload and fixed-home admission red-green; not production plugin/executor acceptance"
+}

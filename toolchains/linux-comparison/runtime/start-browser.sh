@@ -1,8 +1,10 @@
 #!/bin/sh
-# Run only after the genuine Linux build and the 1CPU/8GiB benchmark reboot.
+# Run only after the genuine Linux build and the selected 8GiB benchmark reboot.
 set -eu
 root=/home/aluminos/linux-comparison
-[ "$(nproc)" -eq 1 ]
+cpus=${1:-1}
+case "$cpus" in 1|4) ;; *) exit 2 ;; esac
+[ "$(nproc)" -eq "$cpus" ]
 [ "$(awk '/MemTotal/ {print $2}' /proc/meminfo)" -gt 7000000 ]
 [ "$(awk '/MemTotal/ {print $2}' /proc/meminfo)" -lt 8500000 ]
 [ -x "$root/build/bin/WebDriver" ]

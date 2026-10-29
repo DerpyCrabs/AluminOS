@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Launch only the prepared isolated VM; loopback SSH and private QMP only."""
-import argparse,hashlib,json,os,pathlib,socket,subprocess
+import argparse,hashlib,importlib.util,json,os,pathlib,socket,subprocess,time
 parser=argparse.ArgumentParser()
-parser.add_argument("--profile",choices=("benchmark","performance","build"),default="performance")
+parser.add_argument("--profile",choices=("benchmark","performance","smp","build"),default="performance")
+parser.add_argument("--pinning",help="vCPU host cores and separate emulator core, e.g. 5,6,7,8:9")
+parser.add_argument("--affinity-helper",type=pathlib.Path,default=pathlib.Path(__file__).resolve().parents[3]/'xtask/qemu_affinity.py')
+parser.add_argument("--affinity-evidence",type=pathlib.Path)
 parser.add_argument("--linux-desktop",action="store_true",help="Add software-only virtio GPU for resizable Linux KMS output")
 options=parser.parse_args()
 profile=options.profile
-cpus,memory={"build":("8","32768M"),"benchmark":("1","2048M"),"performance":("1","8192M")}[profile]
+cpus,memory={"build":("8","32768M"),"benchmark":("1","2048M"),"performance":("1","8192M"),"smp":("4","8192M")}[profile]
+if options.pinning:
+ cores,io=options.pinning.split(':');cores=[int(c) for c in cores.split(',')];io=int(io)
+ assert len(cores)==int(cpus) and len(set(cores))==len(cores) and io not in cores
+ assert options.affinity_evidence and not options.affinity_evidence.exists()
+ spec=importlib.util.spec_from_file_location('qemu_affinity',options.affinity_helper)
+ affinity=importlib.util.module_from_spec(spec);spec.loader.exec_module(affinity)
 os.umask(0o077)
 ROOT=pathlib.Path('/home/crab/Projects/AluminOS-linux-comparison')
 QEMU='/home/crab/qemu-arm-net/build/qemu-system-aarch64'
@@ -38,5 +47,39 @@ if options.linux_desktop:
 env=os.environ.copy();env['LD_LIBRARY_PATH']='/home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu'
 (ROOT/f'evidence/command-{profile}.json').write_text(json.dumps({'cwd':str(ROOT/'run'),'argv':args,'environment':{'LD_LIBRARY_PATH':env['LD_LIBRARY_PATH']}},indent=2)+'\n')
 with (ROOT/f'evidence/qemu-launch-{profile}.log').open('w') as log:
- subprocess.run(args,cwd=ROOT/'run',env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+ if not options.pinning:
+  subprocess.run(args,cwd=ROOT/'run',env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+ else:
+  args.remove('-daemonize');args.append('-S')
+  evidence=options.affinity_evidence;evidence.mkdir(parents=True)
+  (evidence/'command.json').write_text(json.dumps({'argv':args,'environment':{'LD_LIBRARY_PATH':env['LD_LIBRARY_PATH']}},indent=2)+'\n')
+  child=subprocess.Popen(args,cwd=ROOT/'run',env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+  try:
+   with socket.socket(socket.AF_UNIX) as connection:
+    deadline=time.monotonic()+15
+    while True:
+     assert child.poll() is None,'QEMU exited before QMP'
+     try:connection.connect(str(ROOT/'run/qmp.sock'));break
+     except (FileNotFoundError,ConnectionRefusedError):
+      if time.monotonic()>=deadline:raise TimeoutError('QMP startup')
+      time.sleep(.05)
+    connection.settimeout(15)
+    wire=connection.makefile('rwb',buffering=0)
+    transcript=[]
+    greeting=json.loads(wire.readline());assert 'QMP' in greeting;transcript.append(greeting)
+    def command(name):
+     request={'execute':name,'id':name};transcript.append({'host-command':request});wire.write((json.dumps(request)+'\n').encode())
+     while True:
+      response=json.loads(wire.readline());transcript.append(response)
+      if response.get('id')==name:
+       assert 'return' in response,response
+       return response
+    command('qmp_capabilities')
+    request={'parent_pid':os.getpid(),'cpus':cores,'io':io,'qmp':command('query-cpus-fast')}
+    (evidence/'affinity-request.json').write_text(json.dumps(request,indent=2)+'\n')
+    affinity.apply(child.pid,request,evidence/'affinity.json')
+    command('cont')
+    (evidence/'qmp.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in transcript))
+  except BaseException:
+   child.terminate();child.wait(timeout=15);raise
 print('VM launched; SSH hostfwd is127.0.0.1:2233 only')

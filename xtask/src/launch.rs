@@ -2,10 +2,35 @@
 //! hardware attestation and not a substitute for guest ACPI/domain validation.
 use crate::{Arch, ImageCase};
 use std::collections::BTreeMap;
+/// Focused cold-boot profile only. Actual count remains recorded in QEMU argv
+/// and must match the independently validated per-CPU guest evidence.
+pub fn topology_cpus() -> Result<usize, &'static str> {
+    let text=std::env::var("ALUMINOS_TOPOLOGY_CPUS").unwrap_or_else(|_|"2".into());
+    let cpus=text.parse::<usize>().map_err(|_|"invalid topology CPU count")?;
+    if !(1..=64).contains(&cpus) {return Err("topology CPU count exceeds supported ceiling");}
+    Ok(cpus)
+}
 pub fn validate_base(arch:Arch,args:&[String])->Result<(), &'static str> {
     validate_base_memory(arch, args, "512M")
 }
 fn validate_base_memory(arch:Arch,args:&[String],memory:&str)->Result<(), &'static str> {
+    validate_base_configuration(arch, args, memory, "1")
+}
+pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
+    if case.is_smp() {
+        if arch != Arch::Aarch64 { return Err("SMP requires ARM"); }
+        let cpus=if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime) {topology_cpus()?.to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
+        validate_base_configuration(arch, args, "512M", &cpus)
+    } else { validate_base(arch, args) }
+}
+pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime) && arch==Arch::Aarch64 {
+        include_bytes!("../../board/qemu-virt/smp-topology-launch-contract.txt")
+    } else if case.is_smp() && arch == Arch::Aarch64 {
+        include_bytes!("../../board/qemu-virt/smp-launch-contract.txt")
+    } else { contract(arch) }
+}
+fn validate_base_configuration(arch:Arch,args:&[String],memory:&str,cpus:&str)->Result<(), &'static str> {
     let mut values=BTreeMap::<&str,Vec<&str>>::new();
     let mut i=0;
     while i<args.len() {
@@ -18,7 +43,7 @@ fn validate_base_memory(arch:Arch,args:&[String],memory:&str)->Result<(), &'stat
     let mut exact=|key:&str,expected:&str|->Result<(), &'static str> {
         if values.remove(key).as_deref()!=Some(&[expected]) {return Err("changed launch contract");} Ok(())
     };
-    for (key,value) in [("-m",memory),("-smp","1"),("-display","none"),("-serial","stdio"),("-monitor","none"),("-nic","none"),("-no-reboot","")] {exact(key,value)?;}
+    for (key,value) in [("-m",memory),("-smp",cpus),("-display","none"),("-serial","stdio"),("-monitor","none"),("-nic","none"),("-no-reboot","")] {exact(key,value)?;}
     match arch {
         Arch::Aarch64=> {exact("-machine","virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off")?;exact("-accel","kvm")?;exact("-cpu","host")?;},
         Arch::X86_64=> {exact("-machine","pc-q35-8.2,acpi=on")?;exact("-accel","tcg")?;exact("-cpu","Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce")?;},
@@ -55,7 +80,7 @@ pub fn contract(arch:Arch)->&'static [u8] {
 /// caller must independently authenticate artifacts, boot media and history.
 /// In particular, success does not mint a guest network handoff proof.
 pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str> {
-    validate_network_memory(arch, args, "512M")
+    validate_network_memory(arch, args, "512M", "1")
 }
 /// Validate an explicitly selected network image. Only explicitly selected large ARM browser profiles use
 /// the separate 8GiB contract; existing APIs continue authenticating 512MiB.
@@ -65,9 +90,9 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
         if arch != Arch::Aarch64 { return Err("large browser launch requires ARM"); }
         "8192M"
     } else { "512M" };
-    validate_network_memory(arch, args, memory)
+    validate_network_memory(arch, args, memory, if case.is_smp_browser() && !case.is_shared_smp() {"4"} else {"1"})
 }
-fn validate_network_memory(arch: Arch, args: &[String], memory: &str) -> Result<(), &'static str> {
+fn validate_network_memory(arch: Arch, args: &[String], memory: &str, cpus: &str) -> Result<(), &'static str> {
     const NIC: &str = "virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=";
     let mut base = Vec::with_capacity(args.len());
     let (mut nics, mut backends) = (0, 0);
@@ -101,7 +126,7 @@ fn validate_network_memory(arch: Arch, args: &[String], memory: &str) -> Result<
     // Preserve the complete v2 policy, including -nic none (suppresses default
     // NICs), fixed input/display/boot devices and rejection of all extra options.
     // Exact NIC/backend strings above also reject duplicate QEMU properties.
-    validate_base_memory(arch, &base, memory)
+    validate_base_configuration(arch, &base, memory, cpus)
 }
 
 /// Exact v3 bytes for the separately authenticated x86 network image.
@@ -120,7 +145,9 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
-    if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
+    if arch == Arch::Aarch64 && case.is_smp_browser() && !case.is_shared_smp() {
+        include_bytes!("../../board/qemu-virt/smp-network-launch-contract.txt")
+    } else if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
         include_bytes!("../../board/qemu-virt/google-launch-contract.txt")
     } else {
         network_contract_for(arch)

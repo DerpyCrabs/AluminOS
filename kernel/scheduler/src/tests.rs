@@ -55,8 +55,11 @@ fn slot(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'static>>> {
             bytes: std::vec![0; 512].into_boxed_slice(),
             drops: drops.clone(),
         }),
+        stack_bounds: (0, 0),
         _tls: Box::new(Local),
         wake: WaitResult::Woken,
+        shared_wait: false,
+        domain: None,
     }))
 }
 #[test]
@@ -312,5 +315,21 @@ fn capacity_cleanup_admission_can_read_current_id_under_caller_mask() {
     let occupied = scheduler.locked(|c| c.slots[0].take());
     assert!(occupied.is_some());
     drop(occupied);
+    assert_eq!(drops.get(), 2);
+}
+
+#[test]
+fn dropping_unstarted_shared_scheduler_releases_domain_capacity() {
+    struct Notify;
+    impl wait::Notify for Notify { fn notify(&self, _: usize) {} }
+    let domain = wait::WaitDomain::new(1, 2, Arc::new(Notify)).unwrap();
+    let drops = Rc::new(Cell::new(0));
+    for cpu in 0..2 {
+        // Host-model only; no architecture switch is attempted. Each scheduler
+        // and its unstarted owners are destroyed on the creating host thread.
+        let scheduler = unsafe { Scheduler::new_on_cpu(TestHost { depth: Rc::new(Cell::new(0)) }, 1, domain.clone(), cpu) }.unwrap();
+        let _handle = scheduler.spawn(Box::new(Memory { bytes: std::vec![0;512].into_boxed_slice(), drops: drops.clone() }), Box::new(Local), Task::new(|_| Exit(0))).unwrap();
+        drop(scheduler);
+    }
     assert_eq!(drops.get(), 2);
 }

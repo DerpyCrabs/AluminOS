@@ -1,0 +1,96 @@
+{
+  "status": "Authenticated home lookup and production Access interface implemented; full stage4 RED",
+  "records": [
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.9vT7yuoW/target/xtask/logs/run-1793205223995539079-2991250/aarch64-smp-personality-1793205239388331680-2991250",
+      "result": "case=SmpPersonality\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"missing or duplicate stage4 evidence: AluminOS: SMP-PTHREAD PASS affinity=fixed tls=isolated joins=complete\")\n",
+      "markers": [
+        "AluminOS: SMP-RECORDS CPU id=0 ticks=2218928 frequency=1000000000",
+        "AluminOS: SMP-RECORDS CPU id=1 ticks=12226368 frequency=1000000000",
+        "AluminOS: SMP-RECORDS CPU id=2 ticks=12227280 frequency=1000000000",
+        "AluminOS: SMP-RECORDS CPU id=3 ticks=12220176 frequency=1000000000",
+        "AluminOS: SMP-RECORDS PASS cpus=4 rounds=256 reserved=exclusive editing=visible owners=retired",
+        "AluminOS: SMP-SCHEDULER CPU id=0 receipts=1024 timer=1 wfi=1025 wfi-sgi=1024 notifications=1024 timer-irqs=1 sgi-irqs=1024",
+        "AluminOS: SMP-SCHEDULER CPU id=1 receipts=1024 timer=1 wfi=1025 wfi-sgi=1024 notifications=1024 timer-irqs=1 sgi-irqs=1024",
+        "AluminOS: SMP-SCHEDULER CPU id=2 receipts=1024 timer=1 wfi=1025 wfi-sgi=1024 notifications=1025 timer-irqs=1 sgi-irqs=1025",
+        "AluminOS: SMP-SCHEDULER CPU id=3 receipts=1024 timer=1 wfi=1026 wfi-sgi=1025 notifications=1025 timer-irqs=1 sgi-irqs=1025",
+        "AluminOS: SMP-WAKE LATENCY count=4096 min-ns=1744 max-ns=514752 sum-ns=23838848",
+        "AluminOS: SMP-WAKE HIST log2-ns=10 count=318",
+        "AluminOS: SMP-WAKE HIST log2-ns=11 count=3701",
+        "AluminOS: SMP-WAKE HIST log2-ns=12 count=14",
+        "AluminOS: SMP-WAKE HIST log2-ns=13 count=5",
+        "AluminOS: SMP-WAKE HIST log2-ns=14 count=3",
+        "AluminOS: SMP-WAKE HIST log2-ns=16 count=16",
+        "AluminOS: SMP-WAKE HIST log2-ns=17 count=20",
+        "AluminOS: SMP-WAKE HIST log2-ns=18 count=19",
+        "AluminOS: SMP-WAKE PASS iterations=4096 lost=0 idle=sgi deadline=timer",
+        "AluminOS: SMP-TRANSFER PASS tasks=4 remote=3 creator=cpu0 owners=send home=fixed",
+        "AluminOS: SMP-HOMES PASS cpus=4 current=authenticated remote=target-only replacement=rejected owners=joined",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "6d11642008fa8a047f7d25400ef74bd79bc33cd743a9ce969718e8f8970567b7",
+        "result.txt": "676f0854a442ed81ae5f694cc4140c500c1a2e1f385234c574c98e0878d4bbc7",
+        "command.txt": "74296d3fa979d71a5f51b9403e986e35f3298ac54d465cbe2c339b8d44a6a6a5",
+        "image.sha256": "2091f7f3a5a1b4ecf5767ad074c2eee4ef062adb4e8882b34baacff1ecafe199",
+        "provenance.txt": "ac829d63fb3927e9e2629407d44cb7b43859a97469d4cc58c59e75542d5fec64",
+        "source-manifest.json": "44105d5ddfa9df5efeb2f6d6d1b138e6f1794683e6fc925a2e77260afda102e6"
+      },
+      "runner": "spark-3",
+      "scope": "Four permanent home schedulers, actual Send task/TLS execution and current-home lookup; full stage4 RED"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.fKrDzflQ/target/xtask/logs/run-1793205396965171030-3023077/aarch64-owner-ledger-1793205424536857808-3023077",
+      "result": "case=OwnerLedger\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32",
+        "AluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true",
+        "AluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true",
+        "AluminOS: OWNER-LEDGER PASS",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "68c9fedfc7b8dcbb44f6bdd40e91f6728d6c76b470fe2c4dfe823798bdc583ce",
+        "result.txt": "23cb846dcc49afe1d64100fd32dd7a0cbffdb1c3623ad4dc43a327dc70d05d96",
+        "command.txt": "79ecc9e56582de14938b375317808e847f2814f4ba29646ad298d7494afccf38",
+        "image.sha256": "c20c49748cf6cf272f26329ac78f98b40410eecfcc9477d3bd52794c46513e91",
+        "provenance.txt": "6a5b08e97b8520ab14843d8b656c240759fc86a1b528983947f7187fae7150b9",
+        "source-manifest.json": "b5d327520e247577944b9371bb6021cd7ac5bf132938b982c5910914955caa28",
+        "browser-inputs/inputs-manifest.json": "a33b3086ed8a3edbc04b7fd4eb56e1ebabbab778d1acb7ddf9c0ee29fe82bbd4",
+        "browser-inputs/provenance.json": "c8c5b5c3efd5666ff3d91055421c9de51178d05b70bc8fed664b5aebc6b32b1f"
+      },
+      "runner": "spark-3",
+      "scope": "Native ARM owner-ledger with Access local variant and unchanged candidate"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.qdliMoPB/target/xtask/logs/run-1793205444086707860-2325405/x86_64-cxx-1793205467858092820-2325405",
+      "result": "case=Cxx\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: CXX entry=0 constructors=8 tls=572 thread=2 returned=true",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "9b014b49c9ce4dad6329accb7eb08a5caf22db399dbb84568cdd6a08338f9b43",
+        "result.txt": "98df5801104e70f4bf1227e7bd016a1b469b51b942b9d30c464d7e0f499caa68",
+        "command.txt": "b57d40a964d93233b0ee8af99a08cc7087cb79e8a3a12733dd8f1eb7a2bc67eb",
+        "image.sha256": "08ded01305aefc2cbca1ccf69b915e3e598fb2fa8a1358b3d31581c19b4e4144",
+        "provenance.txt": "f8fe38f360d8881abe32cccf8dd93e46e17e1f3784cac720760924ed1e0894a1",
+        "source-manifest.json": "b5d327520e247577944b9371bb6021cd7ac5bf132938b982c5910914955caa28"
+      },
+      "runner": "spark-2",
+      "scope": "Native x86 sole-CPU CXX regression with Access local variant"
+    }
+  ],
+  "host_validation": {
+    "runner": "spark-2",
+    "remote_log": "/home/crab/Projects/AluminOS-smp-evidence/stage4-homes-final-host-tests.txt",
+    "sha256": "1eb1cba3b3c280476566c0fda07ff8ff5d07e4bfdc8844045b980ec945b0cfb6",
+    "tests": 14
+  },
+  "limits": [
+    "Focused fixture permanently retains scheduler metadata; only task/stack/TLS owners join and retire.",
+    "Production callers still choose the Local variant; no production AP foreign pthread, executor owner-IPI or panic completion acceptance.",
+    "4096 focused handoffs exercise home lookup; stage3 million receipt evidence remains the separate stage3-million.json.",
+    "No full browser run or default artifact promotion."
+  ]
+}

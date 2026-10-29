@@ -1,0 +1,74 @@
+{
+  "status": "WITHDRAWN: excluded from active implementation and SMP acceptance",
+  "runner": "spark-3",
+  "negative_control": "Separate OS Plugin object removes queued cancellation check; same Probe and frozen archives",
+  "interleaving": "First Ready, second Working held in wrapper before Gfx decode, six Queued; first owner callback closes before releasing worker gate",
+  "limits": [
+    "Working job completes actual decode after close; no preemption or mid-Gfx interruption claim",
+    "Final shutdown uses owner hook queue after detach; native-executor shutdown still needs production integration",
+    "No multi-format/combined-quota/deterministic-wake/production-installer acceptance"
+  ],
+  "runs": {
+    "red": {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793267529358991785-1623379/aarch64-smp-browser-owner-1793267560143720244-1623379",
+      "markers": [
+        "AluminOS: SMP-CODEC-REENTRY destructor-slot=held",
+        "AluminOS: SMP-CODEC-REENTRY PASS nested-dispatch=1 destructor-dispatch=1 slots=8",
+        "AluminOS: SMP-CODEC-CANCEL FAIL decoder-calls=8 queued-skipped=0 callbacks=1 joined=true",
+        "AluminOS: SMP-CODEC-EXECUTOR remote-notify=42 waits=34 wfi=2 sgi=2",
+        "AluminOS: SMP-CODEC-PLUGIN FAIL failures=2",
+        "AluminOS: TEST FAIL"
+      ],
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"owner ledger failed, truncated or ran an unrelated workload\")\n",
+      "sha256": {
+        "serial.log": "5f8e6f0193b626d47836138f7ae6655631b5a2c5d67f7326e367dd6cbf962b92",
+        "result.txt": "7fe46f7a948a9e212340b6b21e58b3a16995c3bfb3bd380b7c7b0b74f2f415dd",
+        "command.txt": "a5eaa2d35bd85123f49ab4c6cbd71df23a2becdb1cc24ed0ce8ae77df462c414",
+        "source-manifest.json": "90629d604e9342b0d2104839d53682cd6bd90483ee4c4ab35d3fa8d66ff4047f"
+      },
+      "codec_manifest_sha256": "8583aaa83d008e8b89ca24f472497e09d8bb575cf1dbca863ed686f91eb34fe8"
+    },
+    "green": {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793267583051244353-1634871/aarch64-smp-browser-owner-1793267614565483063-1634871",
+      "markers": [
+        "AluminOS: SMP-CODEC-REENTRY destructor-slot=held",
+        "AluminOS: SMP-CODEC-REENTRY PASS nested-dispatch=1 destructor-dispatch=1 slots=8",
+        "AluminOS: SMP-CODEC-CANCEL PASS decoder-calls=2 queued-skipped=6 callbacks=1 joined=true",
+        "AluminOS: SMP-CODEC-EXECUTOR remote-notify=42 waits=33 wfi=1 sgi=1",
+        "AluminOS: SMP-CODEC-PLUGIN PASS failures=0",
+        "AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"
+      ],
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "878db6f08c6b947bd694afa5ff68068cfb77e527da56d0c061f10bb24a90e4bf",
+        "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+        "command.txt": "e28f024a0b9a69c07adfbaa47a934ed88176f2ab106c2746d4f1322746c46c6e",
+        "source-manifest.json": "c45c81d7d66ebe0492a8120c0c8ad08c6ae548bc76178ab51468a91a700d7518"
+      },
+      "codec_manifest_sha256": "95474f573acd34d671c16bb9e79dcaf929fe891b1e48708a111ed4014dd71b93"
+    }
+  },
+  "red_to_green_diff": {
+    "Plugin.cpp": "--- red/Plugin.cpp\n+++ green/Plugin.cpp\n@@ -14,8 +14,8 @@\n         for (;;) {\n             auto job = worker->endpoint.wait_for_job();\n             if (!job.has_value()) break;\n-            // Deliberately broken negative control: decode cancelled queued jobs.\n-            auto result = worker->decoder(move(job->input));\n+            auto result = worker->endpoint.cancelled(job->ticket)\n+                ? Result { {}, 0, Failure::Cancelled } : worker->decoder(move(job->input));\n             worker->endpoint.publish(job->ticket, move(result));\n             worker->notify();\n         }\n",
+    "Probe.cpp": ""
+  },
+  "independent_review": {
+    "agent": "smp_audit",
+    "verified": "Eight raw hashes, both manifests, eight object hashes, compiled source hashes, exact markers/results and current GREEN sources",
+    "negative_control": "Only queued cancellation check differs; Probe identical. Explicit TEST FAIL without timeout.",
+    "blockers_in_scope": []
+  },
+  "host_checks": {
+    "runner": "spark-2",
+    "tests": "36 passed, 2 ignored",
+    "architecture": "source policy and native contract passed",
+    "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/codec-cancel-host.txt"
+  },
+  "scope_disposition": {
+    "status": "Withdrawn from active implementation and SMP acceptance",
+    "reason": "User requires removing OS constraints, not replacing owner-local browser decoding with new workers",
+    "date": "2026-10-29",
+    "raw_evidence": "Retained historical remote snapshots; no default browser promotion"
+  },
+  "historical_status": "Deterministic close with Ready/Working/Queued jobs red-green"
+}

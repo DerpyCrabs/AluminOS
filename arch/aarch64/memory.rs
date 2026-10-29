@@ -28,12 +28,12 @@ use core::arch::asm;
 // Observations use only the already-initialized runtime clock. Bootstrap
 // extensions pass None; no timer is constructed or raw counter read added here.
 #[cfg(feature="test-browser-google")]
-type MappingProfileClock = super::time::GenericTimer;
+type MappingProfileClock = super::time::CounterReader;
 #[cfg(not(feature="test-browser-google"))]
 type MappingProfileClock = ();
 fn mapping_profile_start(clock: Option<&MappingProfileClock>) -> Option<u64> {
     #[cfg(feature = "test-browser-google")]
-    { clock.map(|clock| clock.now_ticks()) }
+    { clock.and_then(|clock| clock.now_ticks().ok()) }
     #[cfg(not(feature = "test-browser-google"))]
     {
         let _ = clock;
@@ -43,7 +43,9 @@ fn mapping_profile_start(clock: Option<&MappingProfileClock>) -> Option<u64> {
 fn mapping_profile_end(clock: Option<&MappingProfileClock>, stage: u8, started: Option<u64>) {
     #[cfg(feature = "test-browser-google")]
     if let (Some(clock), Some(started)) = (clock, started) {
-        crate::browser_guest::mapping_phase(stage, clock.now_ticks().wrapping_sub(started), clock.frequency());
+        if let Ok(now) = clock.now_ticks() {
+            crate::browser_guest::mapping_phase(stage, now.wrapping_sub(started), clock.frequency());
+        }
     }
     #[cfg(not(feature = "test-browser-google"))]
     let _ = (clock, stage, started);
@@ -51,6 +53,9 @@ fn mapping_profile_end(clock: Option<&MappingProfileClock>, stage: u8, started: 
 
 #[path = "mapping_owner.rs"]
 pub mod owned;
+#[cfg(not(test))]
+#[path = "shared_mapping.rs"]
+pub(crate) mod shared;
 #[path = "owned_ranges.rs"]
 mod owned_ranges;
 
@@ -133,7 +138,8 @@ impl Active {
 // Larger transactions retain the established whole-regime fallback. The initial
 // crossover is deliberately bounded at 16 pages and measured by the mapping matrix.
 fn invalidate_mapping(range: VirtRange) {
-    // SAFETY: called only under the owned sole-PE masked EL1 transition. This
+    // SAFETY: called under the exclusive mapping owner and local masked EL1
+    // boundary (sole PE or SharedMappings transaction). This
     // performs translation maintenance, never grants backing access. DSB orders
     // all preceding table writes, completion precedes any reuse or next phase.
     unsafe {
@@ -203,8 +209,8 @@ impl Active {
         })?;
         mapping_profile_end(profile_clock, 1, started);
         let started = mapping_profile_start(profile_clock);
-        // SAFETY: admitted concrete immutable Format/private arena; sole masked
-        // PE. Callback writes only the exact listed reachable entries. New table
+        // SAFETY: admitted concrete immutable Format/private arena; exclusive
+        // table owner and locally masked PE. Callback writes only the exact listed reachable entries. New table
         // contents are initialized/read back before this ordered publication.
         let published = unsafe { plan.publish(|writes| {
             asm!("dsb ishst", options(nostack, preserves_flags));
@@ -246,7 +252,7 @@ pub(super) struct State {
     daif: u64,
 }
 pub(super) fn capture() -> State { capture_with_identity(None) }
-/// The admitted sole PE has immutable CPU feature identity. KVM traps ID reads;
+/// The admitted PE has immutable CPU feature identity. KVM traps ID reads;
 /// repeat only mutable controls in the runtime. Boot/fault diagnostics retain a
 /// full capture. No CPU migration, hotplug, or EL2 feature reconfiguration is
 /// permitted by the platform ownership contract.
@@ -255,7 +261,7 @@ pub(super) fn capture_runtime(admitted: State) -> State {
 }
 fn capture_with_identity(admitted: Option<State>) -> State {
     let (el, mmfr0, mmfr3, tcr, sctlr, mair, lower, upper, sp, vbar, daif);
-    // SAFETY: nontrapping EL1, stable sole PE. Feature identity was captured at
+    // SAFETY: nontrapping EL1, stable admitted PE. Feature identity was captured at
     // admission; mutable controls/root/vector/mask/SP are always read afresh.
     // No nomem: observations must not float across publication.
     unsafe {
@@ -900,3 +906,59 @@ mod tests {
         assert_eq!(uart.permissions(), Permissions::ReadWrite);
     }
 }
+
+/// Immutable handoff to secondary CPUs; source owners remain permanently retained.
+/// No mapping mutation is permitted until every joining CPU acknowledges entry.
+#[cfg(feature="test-smp")]
+#[derive(Clone, Copy)]
+pub(crate) struct SecondaryBoot {
+    expected: State,
+    empty: u64,
+    temporary: u64,
+    low_entry: u64,
+    low_vectors: u64,
+    retained: &'static BootManifest,
+}
+#[cfg(feature="test-smp")]
+impl Active {
+    pub(crate) fn secondary_boot(&self) -> Result<SecondaryBoot, Error> {
+        if self._final_tables.is_none() { return Err("poisoned secondary roots"); }
+        let start = core::ptr::addr_of!(transition::__aluminos_transition_start) as u64;
+        Ok(SecondaryBoot {
+            expected: self.mapping_state,
+            empty: self._transition_tables.root_physical_address(1).map_err(|_| "empty root")?.get(),
+            temporary: self._transition_tables.root_physical_address(0).map_err(|_| "temporary root")?.get(),
+            low_entry: TRANSITION_VA + core::ptr::addr_of!(transition::__aluminos_transition_low_entry) as u64 - start,
+            low_vectors: TRANSITION_VA + core::ptr::addr_of!(transition::__aluminos_transition_vectors) as u64 - start,
+            retained: self.retained,
+        })
+    }
+}
+#[cfg(feature="test-smp")]
+impl SecondaryBoot {
+    /// # Safety
+    /// Authentic Limine AP, image-owned stack and enabled SIMD, IRQs masked.
+    /// CPU0 published this immutable handoff and freezes all table mutation.
+    /// Old boot memory and every table/image backing remain permanently retained.
+    pub(crate) unsafe fn enter(self) -> Result<(), Error> {
+        let before = capture();
+        format(before)?;
+        stack(self.retained, before.sp)?;
+        let e = self.expected;
+        if before.el != e.el || before.mmfr0 != e.mmfr0 || before.mmfr3 != e.mmfr3
+            || before.tcr != e.tcr || before.sctlr != e.sctlr || before.mair != e.mair
+            || before.daif != 0x3c0 { return Err("secondary controls differ"); }
+        // SAFETY: same immutable verified transition/empty trees as BSP. Each PE
+        // changes only its own roots; broadcast invalidations do not mutate any
+        // other PE's tables. All peers retain their roots and executable aliases.
+        unsafe { transition::switch_roots(self.empty, self.temporary, e.roots[1],
+            e.roots[0], self.low_entry, self.low_vectors); }
+        let after = capture();
+        if !after.same_controls(e) { return Err("secondary root readback"); }
+        Ok(())
+    }
+}
+
+#[cfg(not(test))]
+#[path = "host_mapping.rs"]
+pub(crate) mod host;

@@ -260,3 +260,71 @@ fn google_v5_changes_only_version_and_memory_of_arm_network_contract() {
         }
     }
 }
+
+#[test]
+fn smp_launch_is_explicit_arm_only_and_does_not_relax_old_contracts() {
+    let path = Path::new("/fixture");
+    let args = xtask::qemu_args_for_case(Arch::Aarch64,path,path,path,ImageCase::Smp);
+    let memory = xtask::qemu_args_for_case(Arch::Aarch64,path,path,path,ImageCase::SmpMemory);
+    assert_eq!(args,memory);
+    let scheduler = xtask::qemu_args_for_case(Arch::Aarch64,path,path,path,ImageCase::SmpScheduler);
+    assert_eq!(args,scheduler);
+    let personality = xtask::qemu_args_for_case(Arch::Aarch64,path,path,path,ImageCase::SmpPersonality);
+    assert_eq!(args,personality);
+    let host = xtask::qemu_args_for_case(Arch::Aarch64,path,path,path,ImageCase::SmpHost);
+    assert_eq!(args,host);
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::SmpHost,&host).is_ok());
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::SmpPersonality,&personality).is_ok());
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::SmpScheduler,&scheduler).is_ok());
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::SmpMemory,&memory).is_ok());
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Smp,&args).is_ok());
+    assert!(xtask::launch::validate_base(Arch::Aarch64,&args).is_err());
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Pass,&args).is_err());
+    assert!(xtask::launch::validate_base_for_case(Arch::X86_64,ImageCase::Smp,&args).is_err());
+    let index=args.iter().position(|a|a=="-smp").unwrap()+1;
+    for count in ["0","1","2","8","4,cores=2,threads=2"] {
+        let mut bad=args.clone();bad[index]=count.into();
+        assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Smp,&bad).is_err());
+    }
+    let mut bad=args.clone();bad.extend(["-smp".into(),"4".into()]);
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Smp,&bad).is_err());
+    let original=std::str::from_utf8(xtask::launch::contract(Arch::Aarch64)).unwrap();
+    let smp=std::str::from_utf8(xtask::launch::contract_for_case(Arch::Aarch64,ImageCase::Smp)).unwrap();
+    assert_eq!(original.replace("cpus=1\n","cpus=4\n"),smp);
+}
+
+#[test]
+fn foreign_smp_network_profile_is_explicit_and_preserves_one_cpu_contracts() {
+    let p=Path::new("/fixture");
+    for case in [ImageCase::SmpForeign,ImageCase::SmpBrowserOwner,ImageCase::BrowserGoogleSmp,ImageCase::BrowserSpeedometerSmp] {
+    let args=xtask::qemu_args_for_case(Arch::Aarch64,p,p,p,case);
+    assert!(case.is_smp() && case.is_browser() && case.is_smp_browser());
+    assert_ne!(case.is_runtime_benchmark(),case.is_diagnostic_browser());
+    assert!(!ImageCase::ALL.contains(&case));
+    assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&args).is_ok());
+    for old in [ImageCase::Network,ImageCase::BrowserGoogle,ImageCase::OwnerLedger] {
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,old,&args).is_err());
+    }
+    let contract=xtask::launch::network_contract_for_case(Arch::Aarch64,case);
+    let old=std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::Aarch64,ImageCase::BrowserGoogle)).unwrap();
+    assert_eq!(contract,old.replace("launch v5\n","launch v6\n").replace("cpus=1\n","cpus=4\n").as_bytes());
+    for (option,bad) in [("-smp","1"),("-smp","8"),("-m","512M")] {
+        let mut rejected=args.clone();let index=rejected.iter().position(|a|a==option).unwrap()+1;rejected[index]=bad.into();
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&rejected).is_err());
+    }
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&args).is_err());
+    }
+}
+
+#[test]
+fn shared_smp_browser_keeps_one_cpu_network_contract() {
+    for case in [ImageCase::SmpBrowserShared,ImageCase::BrowserSpeedometerSmpSingle] {
+        let args=xtask::qemu_args_for_case(Arch::Aarch64,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),case);
+        assert!(case.is_smp() && case.is_smp_browser() && case.is_shared_smp());
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&args).is_ok());
+        let contract=xtask::launch::network_contract_for_case(Arch::Aarch64,case);
+        assert_eq!(contract,xtask::launch::network_contract_for_case(Arch::Aarch64,ImageCase::BrowserGoogle));
+        let mut bad=args.clone();let cpu=bad.iter().position(|s|s=="-smp").unwrap();bad[cpu+1]="4".into();
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&bad).is_err());
+    }
+}

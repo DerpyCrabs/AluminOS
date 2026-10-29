@@ -1,0 +1,172 @@
+{
+  "status": "Supplemental real Host retirement matrix1/2/3/4/8CPU passed after generic task/mapping workload",
+  "runner": "spark-3",
+  "limits": [
+    "One address per mapping in32rounds; not exhaustive range/page coverage",
+    "All tasks joined before translation prime/unmap/fault phases; no concurrent remap during retirement probe",
+    "RED is stricter-verifier rejection of absent evidence, not an intentionally broken TLBI implementation",
+    "No browser/device-home0 acceptance or final goal completion"
+  ],
+  "independent_audit": "Reviewed ordering/ACK/error retention and independently verified all1/2/3/4/8CPU raw results: Ok(Pass),32primed/32fault observations perCPU, runtime backing restored. Prior narrow proof limits remain.",
+  "runs": [
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793264017857825391-973803/aarch64-smp-runtime-1793264037520833604-973803",
+      "result": "case=SmpRuntime\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"missing or inconsistent every-CPU retirement-fault evidence\")\n",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=2",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=2",
+        "AluminOS: SMP-RUNTIME CPU id=0 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=1 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME PASS cpus=2 tasks=4 transfers=4 turns=512 fixed=true waits=complete stacks=owned backing=restored",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "2c3915c3330a0e3bb5dcf328afb134f481e5c656364bb0bb0e782ab45965b313",
+        "command.txt": "185c47dc9194ccfba5f0e8d40e04193cc2e76d69e5643a5e68dfbd96937aa7a7",
+        "result.txt": "b55a9ae61c11fd3510f4d7c8fbfd7bc0324597b56b599618a99e2c3cce332107",
+        "source-manifest.json": "af8c001a58d13fdd386eb5b8cfe4c97fc856fa48b6a8361aea4ea21bc78f33e1"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793264196517587546-1006607/aarch64-smp-runtime-1793264215850184952-1006607",
+      "result": "case=SmpRuntime\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=2",
+        "AluminOS: SMP-RETIRE CPU id=0 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=1 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE PASS cpus=2 rounds=32 backing=retained-until-all-acks reuse=after-all-faults",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=2",
+        "AluminOS: SMP-RUNTIME CPU id=0 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=1 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME PASS cpus=2 tasks=4 transfers=4 turns=512 fixed=true waits=complete stacks=owned backing=restored",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "4dbf0fbb8348f57e5a9796dea7263601f6d8fc2f4d3f0b056ed16be5e71c09d7",
+        "command.txt": "d582d129c9cff756f67ff28bb2c6878b19cc0bec07a4c1c8ed799fa3d4aaa884",
+        "result.txt": "19b6950addd78e387f372bf4f84d8e747dd8397deaa850e02de64b90307e2afe",
+        "source-manifest.json": "b1dcb6f88ad6dcb006639db2a3c121076c36c42a6d6ce4b6456f97890b10318a"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793264240905196776-1015513/aarch64-smp-runtime-1793264260978357367-1015513",
+      "result": "case=SmpRuntime\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=1",
+        "AluminOS: SMP-RETIRE CPU id=0 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE PASS cpus=1 rounds=32 backing=retained-until-all-acks reuse=after-all-faults",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=1",
+        "AluminOS: SMP-RUNTIME CPU id=0 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME PASS cpus=1 tasks=2 transfers=2 turns=256 fixed=true waits=complete stacks=owned backing=restored",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "7e21f8dcf9b20475314f79f91f02968749918e0ef0116cbd9a84a53af3c4f959",
+        "command.txt": "51adcf82857e39d5e53a73068e5cffa9b064781ec862ece9bd23c0b21070da2a",
+        "result.txt": "19b6950addd78e387f372bf4f84d8e747dd8397deaa850e02de64b90307e2afe",
+        "source-manifest.json": "39594f2ec606dfd98eba8fcd2a683cfe4db204214d5d89fe57dc3bb243d41edd"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793264267422042009-1021315/aarch64-smp-runtime-1793264286730789286-1021315",
+      "result": "case=SmpRuntime\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=3",
+        "AluminOS: SMP-RETIRE CPU id=0 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=1 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=2 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE PASS cpus=3 rounds=32 backing=retained-until-all-acks reuse=after-all-faults",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=3",
+        "AluminOS: SMP-RUNTIME CPU id=0 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=1 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=2 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME PASS cpus=3 tasks=6 transfers=6 turns=768 fixed=true waits=complete stacks=owned backing=restored",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "61be0a40956da70d0674072cfb1120562036d968b2471b4cf4ae88c283237d4b",
+        "command.txt": "485058845dcd1bb68ae264de08f51088d360826f23f5b3a2ce31edd9f1e0e4c9",
+        "result.txt": "19b6950addd78e387f372bf4f84d8e747dd8397deaa850e02de64b90307e2afe",
+        "source-manifest.json": "39594f2ec606dfd98eba8fcd2a683cfe4db204214d5d89fe57dc3bb243d41edd"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793264292951289246-1026891/aarch64-smp-runtime-1793264312170321992-1026891",
+      "result": "case=SmpRuntime\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP-RETIRE CPU id=0 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=1 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=2 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=3 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE PASS cpus=4 rounds=32 backing=retained-until-all-acks reuse=after-all-faults",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4",
+        "AluminOS: SMP-RUNTIME CPU id=0 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=1 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=2 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=3 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME PASS cpus=4 tasks=8 transfers=8 turns=1024 fixed=true waits=complete stacks=owned backing=restored",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "633191990b5ab038dee34271f4dc7aaec55e6fbe7e617021c03cf3ad90d4ad91",
+        "command.txt": "d2c21ba47f4244d47909d9ce481e7305c219799e2b8a11be07f688197448be8f",
+        "result.txt": "19b6950addd78e387f372bf4f84d8e747dd8397deaa850e02de64b90307e2afe",
+        "source-manifest.json": "39594f2ec606dfd98eba8fcd2a683cfe4db204214d5d89fe57dc3bb243d41edd"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793264318379479288-1032327/aarch64-smp-runtime-1793264337351546235-1032327",
+      "result": "case=SmpRuntime\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=8",
+        "AluminOS: SMP-RETIRE CPU id=0 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=1 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=2 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=3 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=4 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=5 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=6 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE CPU id=7 primed=32 unmap-faults=32",
+        "AluminOS: SMP-RETIRE PASS cpus=8 rounds=32 backing=retained-until-all-acks reuse=after-all-faults",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=4 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=5 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=6 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=7 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=8",
+        "AluminOS: SMP-RUNTIME CPU id=0 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=1 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=2 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=3 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=4 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=5 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=6 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME CPU id=7 tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256",
+        "AluminOS: SMP-RUNTIME PASS cpus=8 tasks=16 transfers=16 turns=2048 fixed=true waits=complete stacks=owned backing=restored",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "2530b83f05f4af7faba8d448ce5cc9af6d75aa44f8b8a6fad17028f20070918e",
+        "command.txt": "bd650c160a954c04418a168d878e4fea8a90650c33fd7fd76c13165017a701c2",
+        "result.txt": "19b6950addd78e387f372bf4f84d8e747dd8397deaa850e02de64b90307e2afe",
+        "source-manifest.json": "39594f2ec606dfd98eba8fcd2a683cfe4db204214d5d89fe57dc3bb243d41edd"
+      }
+    }
+  ]
+}

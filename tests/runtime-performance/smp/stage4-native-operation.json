@@ -1,0 +1,109 @@
+{
+  "status": "Owned native operation prerequisite passes; production service supervisor/integration remains pending; ARCH-SMP-001 stays open",
+  "records": [
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.rhPfW8wI/target/xtask/logs/run-1793219218106516032-1384485/aarch64-smp-host-1793219234185912049-1384485",
+      "result": "case=SmpHost\nexpected=Pass\nexit=None\ntimeout=true\nlifecycle=Lifecycle { shutdowns: [], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"QEMU timed out\")\n",
+      "markers": [],
+      "sha256": {
+        "serial.log": "2ac1569327567286302c69bc3af8a1b156f485fe009c0b12c48ea93eafb614cd",
+        "result.txt": "b062a8efc3ef26952a288301ae1d5c5967489d61b66a0ae84b5b9d20f8f713d6",
+        "command.txt": "f3767e8751be75c5595b994f71ffe0b6fa8253d2140bb4ab105adb8ee657b053",
+        "image.sha256": "f7cb26358a64688607851fd29df5bbd1f43890c2b6d3840d73df4b942b4e7585",
+        "source-manifest.json": "d1302d853dc19ababb1276812e65ecdc76f08712838e2d9b1dc527a8e7899d35"
+      },
+      "scope": "RED legacy global panic",
+      "runner": "spark-3"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.IavCpGXc/target/xtask/logs/run-1793219329331499781-1405713/aarch64-smp-host-1793219345112415634-1405713",
+      "result": "case=SmpHost\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP-OPERATION PASS home=2 caught=1 drops=1 peers=0,1,3 joined=4",
+        "AluminOS: SMP-HOST-SCHEDULER PASS cpus=4 receipts=1024 home=authenticated tls=restored joined=4",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "857f8c548f25b6bfc3f24ac45e635cf36f6f9088d63a7a2754286783840ca925",
+        "result.txt": "9ca9a773876626e1486470e84f4122f4020343dace8aa20098d75ae3037905e1",
+        "command.txt": "a4275a4d728d44854629b3e3d5f1daa5441cd853a1ca59d31bf76b4a80ab6ca4",
+        "image.sha256": "4819c10e5808d5a3c726b9e1b3257193e4e7a3aab351c5f3173599e7ee856b7d",
+        "source-manifest.json": "f4c16892fdc770d0bef016eaaaf6f7a8b81fa9e70d833aaa9ed731616c31200e"
+      },
+      "scope": "GREEN first native scope",
+      "runner": "spark-3"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.R4b55LOt/target/xtask/logs/run-1793219391317061756-1418001/aarch64-smp-host-1793219407302134414-1418001",
+      "result": "case=SmpHost\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP-OPERATION PASS home=2 caught=1 drops=1 unwind-peers=0,1,3 terminal=42 joined=4",
+        "AluminOS: SMP-HOST-SCHEDULER PASS cpus=4 receipts=1024 home=authenticated tls=restored joined=4",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "bf2eb2b55806daa3805ea82131a5a23e854556545b17f24f26547b50cc59d7da",
+        "result.txt": "9ca9a773876626e1486470e84f4122f4020343dace8aa20098d75ae3037905e1",
+        "command.txt": "49e17c0f29c7c9044abc6cd4e51293189ff90bb69afd87d57424e667c6b731fc",
+        "image.sha256": "1f8693b3721e5dd12bad49dc1e1f38e312d09ce415e6b422d4a0cec3374506ff",
+        "source-manifest.json": "93fe31450eec448467cfcba4c13d5ed34e169f2cb0ef101416fa92ff18c31f74"
+      },
+      "scope": "GREEN unwind peer progress and Exit42",
+      "runner": "spark-3"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.OgOTvMnJ/target/xtask/logs/run-1793219504349097026-1439089/aarch64-smp-host-1793219519680216292-1439089",
+      "result": "case=SmpHost\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP-OPERATION PASS home=2 caught=1 drops=1 success=2 unwind-peers=0,1,3 terminal=42 joined=4",
+        "AluminOS: SMP-HOST-SCHEDULER PASS cpus=4 receipts=1024 home=authenticated tls=restored joined=4",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "d4d4bfe7015581f853f1d4f4af89299c7353238f5ce1926e1698eceda48d2cf7",
+        "result.txt": "9ca9a773876626e1486470e84f4122f4020343dace8aa20098d75ae3037905e1",
+        "command.txt": "1dc16297b7ad6ca56a97351645bb9e223842ae564785537fac14bb090e409fb3",
+        "image.sha256": "26aa89d3453b16eeb1d42433d40b82aa47dca0c8399357ec1c2dfc90f3726275",
+        "source-manifest.json": "0677cb434040282104d45430df33c8db6148c6b981ec0623f6edcee10ffa3bae"
+      },
+      "scope": "GREEN reviewed ClockIrq-only scope, success before/after panic",
+      "runner": "spark-3"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.ykb7L7ew/target/xtask/logs/run-1793219554041745998-1449056/aarch64-smp-foreign-1793219578578859366-1449056",
+      "result": "case=SmpForeign\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread",
+        "AluminOS: SMP-EXECUTOR PASS owner=1 tasks=64 retired=64 ordering=fifo parked=true wake=sgi",
+        "AluminOS: SMP-PTHREAD PASS affinity=fixed tls=isolated joins=complete",
+        "AluminOS: SMP-FOREIGN PASS owner=1 workers=2,3 archives=unchanged",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "d64bdcdfafa1287e59aade00323f2c133d2d77674c45f4b332fe3d286d94ecd9",
+        "result.txt": "4be514474d40c172ba7ebdb93e39f74bf23856ed10d186aa577df0bd8126b361",
+        "command.txt": "b4b960d54ec9c5fa3c308c207bb35a2abd70a1f1c687fb48f67e03562c88f93f",
+        "image.sha256": "09822897afb0c3c08a7e86bf710f519637b6961336be29b8b256f39d213b0e3c",
+        "source-manifest.json": "d99505ca9a0d6dd4ef24d865aa23db2e0691f9c7083ccb5a539998f03a99386c"
+      },
+      "scope": "GREEN existing real pthread fixture reuses native operation boundary; mlibc exit/join preserved",
+      "runner": "spark-3"
+    }
+  ],
+  "review": {
+    "agent": "independent /root/smp_audit",
+    "scope": "source-only prerequisite review; no remote tests run by reviewer",
+    "finding": "No current prerequisite blocker; generic Host narrowed to actual ClockIrq; Send/static does not establish unwind safety for arbitrary shared captures",
+    "remaining_gates": [
+      "forbidden scheduling and masked panic terminal behavior",
+      "actual HTTP operation with independent accepted-request terminal accounting"
+    ]
+  },
+  "host_checks": {
+    "runner": "spark-2",
+    "tree": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK",
+    "scheduler_tests": 14,
+    "smp_verifier_tests": 7,
+    "source_policy": "passed after final corrections on spark-2"
+  }
+}

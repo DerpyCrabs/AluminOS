@@ -61,3 +61,6 @@ fn bounded_owned_batches_preserve_legacy_limits_and_aliases() {
     let tables=plan.publish(|writes|unsafe {publication.replace_bounded::<256>(writes,allocated,0x60)}).unwrap();
     assert!(tables.covers(retained));assert!(!tables.covers(ro));tables.inspect_roots(&[root]).unwrap();
 }
+
+// Compile the production arena with this fixture's real x86 journal policy.
+mod arch { pub(crate) use crate::x86 as paging; }

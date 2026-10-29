@@ -1,0 +1,113 @@
+{
+  "status": "Shared HostHeap verified; personality ledgers/thread registry/executor remain incomplete",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "records": [
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.WDdSF5vz/target/xtask/logs/run-1793196369214762188-1382696/aarch64-smp-memory-1793196388053788621-1382696",
+      "markers": [
+        "AluminOS: SMP-MASKS PASS cpus=4 rounds=256 foreign=rejected stale=rejected lifo=checked daif=restored",
+        "AluminOS: SMP-HOST-HEAP PASS cpus=4 rounds=256 allocations=1024 zero-size=true alignment=16 first-failure=retained live=0",
+        "AluminOS: SMP-HOST-ADMISSION PASS cpus=4 rounds=256 cpu0-reentry=rejected peer-device-independent=true callback=checked poison=global",
+        "AluminOS: SMP-CLOCK PASS cpus=4 rounds=256 shared-reader=true peer-order=checked frequency=1000000000",
+        "AluminOS: SMP-LEDGER PASS cpus=4 allocations=2048 wrong-size=rejected duplicate=rejected live=0",
+        "AluminOS: SMP-SURFACES PASS cpus=4 rounds=256 retained-readers=blocked wrong-writer=blocked pixels=reused release-readers=retained",
+        "AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline=49072 restored=49072",
+        "AluminOS: SMP-FAULTS CPU id=0 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=1 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=2 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=3 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-LOCK transactions=4096 contended=3069 wait-ticks=37023616 hold-ticks=22088912 max-wait=232960 max-hold=198224 block-leaves=88 frequency=1000000000",
+        "AluminOS: SMP-OWNERS PASS cpus=4 rounds=256 frame-allocations=16384 maps=1024 protects=2048 unmaps=1024 backing=restored ticks=95031280 frequency=1000000000",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpMemory\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"missing or inconsistent four-CPU owned-memory/fault evidence\")\n",
+      "sha256": {
+        "serial.log": "499cdf062a774a905eb1874abe9c7f61ac47af424238aff448010f34e42fdd5c",
+        "result.txt": "2556085d67fa26c73d52d88f42e8c00f7fc312c63df94cf4e819411730a73112",
+        "command.txt": "9fd4ba4374cb3db7b2de6fddecd0e8ad7524fe65d8d19f16eecb999c7c1036fc",
+        "image.sha256": "987516e3a31ccb49b4f4835016868a8f556201ec7d92a2cda0a47dfb8daaf730",
+        "provenance.txt": "16048f95ced7978420f01d64d18ddfda45cbd8341f2063e8c7a82f7859cafadf",
+        "source-manifest.json": "0db7e7d021b6f7c0fc72c66dad4f4f66d0d1b9471fb3c3648253be07c344e66b"
+      },
+      "runner": "spark-3",
+      "scope": "Four-CPU production HostHeap; full stage2 gate remains RED"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.ZwA6Ro4G/target/xtask/logs/run-1793196506773117426-1410832/aarch64-smp-memory-1793196524884640487-1410832",
+      "markers": [
+        "AluminOS: SMP-MASKS PASS cpus=4 rounds=256 foreign=rejected stale=rejected lifo=checked daif=restored",
+        "AluminOS: SMP-HOST-HEAP CPU id=0 ticks=2513712 frequency=1000000000",
+        "AluminOS: SMP-HOST-HEAP CPU id=1 ticks=2512064 frequency=1000000000",
+        "AluminOS: SMP-HOST-HEAP CPU id=2 ticks=2511568 frequency=1000000000",
+        "AluminOS: SMP-HOST-HEAP CPU id=3 ticks=2512832 frequency=1000000000",
+        "AluminOS: SMP-HOST-HEAP PASS cpus=4 rounds=256 allocations=1024 zero-size=true alignment=16 first-failure=retained live=0",
+        "AluminOS: SMP-HOST-ADMISSION PASS cpus=4 rounds=256 cpu0-reentry=rejected peer-device-independent=true callback=checked poison=global",
+        "AluminOS: SMP-CLOCK PASS cpus=4 rounds=256 shared-reader=true peer-order=checked frequency=1000000000",
+        "AluminOS: SMP-LEDGER PASS cpus=4 allocations=2048 wrong-size=rejected duplicate=rejected live=0",
+        "AluminOS: SMP-SURFACES PASS cpus=4 rounds=256 retained-readers=blocked wrong-writer=blocked pixels=reused release-readers=retained",
+        "AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline=49072 restored=49072",
+        "AluminOS: SMP-FAULTS CPU id=0 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=1 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=2 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=3 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-LOCK transactions=4096 contended=3069 wait-ticks=36954176 hold-ticks=22437200 max-wait=243216 max-hold=207136 block-leaves=88 frequency=1000000000",
+        "AluminOS: SMP-OWNERS PASS cpus=4 rounds=256 frame-allocations=16384 maps=1024 protects=2048 unmaps=1024 backing=restored ticks=104056800 frequency=1000000000",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpMemory\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"missing or inconsistent four-CPU owned-memory/fault evidence\")\n",
+      "sha256": {
+        "serial.log": "253ae1a2b61b0e6b0bbac776a4fb65200fd84b157d0b491efc43198bc96f380d",
+        "result.txt": "2556085d67fa26c73d52d88f42e8c00f7fc312c63df94cf4e819411730a73112",
+        "command.txt": "0696129882b6cb9d190820921f70ff134ad8e57933c9184229f116099fd581ef",
+        "image.sha256": "0fc4e5cbfe4354e9fbcc38f96fbe452a9064e62c876b6e0923b805655c636a15",
+        "provenance.txt": "fef6b68b0be48f1ec708886eb127799a9bf83e2277b35ed8dcbb52edfb2dd4dc",
+        "source-manifest.json": "4a029d95b77be0f786f180895e649c7312b9621f9ea7fbc19454c43efe58ffe6"
+      },
+      "runner": "spark-3",
+      "scope": "Production HostHeap with per-CPU elapsed ticks including barriers/checks"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.YqlSgU0F/target/xtask/logs/run-1793196435378019835-1396400/aarch64-owner-ledger-1793196461681861594-1396400",
+      "markers": [
+        "AluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32",
+        "AluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true",
+        "AluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true",
+        "AluminOS: OWNER-LEDGER PASS",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=OwnerLedger\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "723225321fd3b5e7beacdc57b164230a6152773090ac95211e8179e71ec0f30d",
+        "result.txt": "23cb846dcc49afe1d64100fd32dd7a0cbffdb1c3623ad4dc43a327dc70d05d96",
+        "command.txt": "fb685bb9a38e8891e69aaea13e1ef15a660b61d493e2d2d753752e1948030e51",
+        "image.sha256": "10f544f2a865b3e75a85b5c1a1f73aa5d22d0fa9e4f07c25e5669739e9d2daae",
+        "provenance.txt": "563a2e703c6b4a1d3f767361644920880a09839820bb21a259023bd3c2318663",
+        "source-manifest.json": "0db7e7d021b6f7c0fc72c66dad4f4f66d0d1b9471fb3c3648253be07c344e66b",
+        "browser-inputs/inputs-manifest.json": "a33b3086ed8a3edbc04b7fd4eb56e1ebabbab778d1acb7ddf9c0ee29fe82bbd4",
+        "browser-inputs/provenance.json": "c8c5b5c3efd5666ff3d91055421c9de51178d05b70bc8fed664b5aebc6b32b1f"
+      },
+      "runner": "spark-3",
+      "scope": "ARM native owner-ledger and real Host allocation/free"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.stSeGQEA/target/xtask/logs/run-1793196409763180649-691048/x86_64-cxx-1793196433052375419-691048",
+      "markers": [
+        "AluminOS: CXX entry=0 constructors=8 tls=572 thread=2 returned=true",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=Cxx\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "5eebb408aca0d410ff9d31d5c8091d882c18a8339a0b276a9fbb3285eae72350",
+        "result.txt": "98df5801104e70f4bf1227e7bd016a1b469b51b942b9d30c464d7e0f499caa68",
+        "command.txt": "89915fafc95450be9b15fca7fe9dcdc8d33127cbde13cc4e8870a9575f3e87c6",
+        "image.sha256": "ee3a4d7d7e7c70253dc4f9e69ee97336fb82a60ef088abd9d69d7f955e7f6e72",
+        "provenance.txt": "1913314ba46d6c015ba429571c08713d1a411403aedbcc27131017c74fa6a1b1",
+        "cxx-parser.stdout": "5fd2b07632085d6b12f999c8067bc581fede14fad7526ea9378c75f5e252e365",
+        "cxx-parser.stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "source-manifest.json": "0db7e7d021b6f7c0fc72c66dad4f4f66d0d1b9471fb3c3648253be07c344e66b"
+      },
+      "runner": "spark-2",
+      "scope": "x86 sole-CPU CXX and Host allocation regression"
+    }
+  ]
+}

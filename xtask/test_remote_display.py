@@ -37,13 +37,15 @@ class RemoteCaseTests(unittest.TestCase):
             binary.mkdir()
             ssh = binary/'ssh'
             ssh.write_text('''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, shlex
 from pathlib import Path
-if 'bash' not in sys.argv:
+if not any(arg == 'bash' or arg.startswith('bash -s ') for arg in sys.argv):
     print('/home/crab/Projects/AluminOS-runs/run.Fixture123')
 else:
     with open(os.environ['FIXTURE_LOG'], 'a') as out:
-        out.write(json.dumps(sys.argv[1:])+'\\n')
+        args=sys.argv[1:]
+        start=next(i for i,arg in enumerate(args) if arg == 'bash' or arg.startswith('bash -s '))
+        out.write(json.dumps(args[:start]+shlex.split(' '.join(args[start:])))+'\\n')
     text = sys.stdin.read()
     assert 'case_args=(--case "$5")' in text
     assert '"${case_args[@]}"' in text
@@ -60,13 +62,22 @@ else:
                 self.assertEqual(result.returncode,0,result.stderr)
                 args = json.loads(log.read_text().splitlines()[-1])
                 self.assertIn(runner,args)
-                self.assertEqual(args[-4:],['test',arch,'120','display'])
+                self.assertEqual(args[-6:],['test',arch,'120','display','',''])
             result = subprocess.run(['bash',str(script),'test','--target','x86_64','--case','cxx'],env=env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-4:], ['test','x86_64','120','cxx'])
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-6:], ['test','x86_64','120','cxx','',''])
             result = subprocess.run(['bash',str(script),'demo'],env=env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-4:], ['demo','x86_64','440','browser'])
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-6:], ['demo','x86_64','440','browser','',''])
+            result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case','browser-speedometer-smp','--pinning','5,6,7,8:9'],env=env,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-6:], ['run','aarch64','120','browser-speedometer-smp','','5,6,7,8:9'])
+            for case in ['smp-topology','smp-runtime','smp-browser-shared','browser-speedometer-smp-single']:
+                result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case',case],env=env,capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-6:], ['run','aarch64','120',case,'',''])
+                result = subprocess.run(['bash',str(script),'run','--target','x86_64','--case',case],env=env,capture_output=True)
+                self.assertEqual(result.returncode,2)
             before = log.read_text()
             for flags in [('--target','all'),('--target','aarch64'),('--case','pass'),('--case','display')]:
                 result = subprocess.run(['bash',str(script),'demo',*flags],env=env,capture_output=True)

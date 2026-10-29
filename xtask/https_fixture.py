@@ -8,6 +8,7 @@ import secrets
 import ssl
 import subprocess
 import sys
+import time
 
 
 def prepare(directory):
@@ -89,7 +90,7 @@ destination.addEventListener('focus', () => { document.getElementById('status').
 ''').encode('utf-8')
 
 
-def serve(directory):
+def serve(directory, worker_gate=False):
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
@@ -98,12 +99,37 @@ def serve(directory):
         def log_message(self, *args):
             pass
         def do_GET(self):
+            if (worker_gate or self.path == '/smp-panic') and self.path in ('/smp-cancel', '/smp-panic') and self.headers.get_all('Host') == ['aluminos.test']:
+                print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
+                self.send_response(200)
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                self.wfile.write(b'1\r\na\r\n' * 512)
+                self.wfile.flush()
+                print(f'PARTIAL {self.path} chunks=512 nonce={nonce}', flush=True)
+                # No terminating chunk or EOF until cancellation/finite timeout.
+                # The guest must cancel before another network poll can observe
+                # the timeout. Its retained batch deliberately prevents polling.
+                self.close_connection = True
+                try:
+                    self.rfile.read(1)
+                except (TimeoutError, OSError):
+                    pass
+                return
             if self.path not in ('/aluminos', '/browser') or self.headers.get_all('Host') != ['aluminos.test']:
                 self.send_error(400)
                 return
             is_browser = self.path == '/browser'
             payload = browser_page(nonce) if is_browser else body
             print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
+            if worker_gate:
+                # Test-only coordination: the QMP owner releases the response
+                # only after real guest input validation, never synthetic events.
+                deadline = time.monotonic() + 10
+                while not (directory / 'smp-input-complete').is_file():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('SMP guest input did not complete')
+                    time.sleep(0.01)
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8' if is_browser else 'text/plain')
             self.send_header('Content-Length', str(len(payload)))
@@ -144,4 +170,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_worker': lambda d: serve(d, True), 'dates': dates}[sys.argv[1]](sys.argv[2])

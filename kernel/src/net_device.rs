@@ -3,14 +3,17 @@
 #[cfg(not(test))]
 pub use native::{NativeNet, initialize};
 #[cfg(not(test))]
+pub(crate) use native::FixedNet;
+#[cfg(not(test))]
 mod native {
     use crate::{
-        acpi_host::BootstrapHost,
+        acpi_host::{BootstrapHost, RuntimeDevice},
         boot_launch::Verified,
         frame_owner::Frames,
         pci_device::Device,
         virtio_device::{Backend, Mask, prepare},
     };
+    use alloc::sync::Arc;
     use aluminos_acpi::pci::Interpreter;
     use aluminos_net::{FrameRef, FrameSink, MacAddress, NetworkDevice};
     use aluminos_virtio::{Error, net::Driver};
@@ -29,17 +32,91 @@ mod native {
             return Err(Error::Backend);
         }
         let _mask = Mask::new(host);
-        let backend = prepare(host, device, frames, interpreter, launch)?;
-        Driver::initialize(backend, 100_000).map(|driver| NativeNet { host, driver })
+        let mut backend = prepare(host, device, frames, interpreter, launch)?;
+        let runtime = backend.runtime_candidate()?;
+        Driver::initialize(backend, 100_000).map(|driver| NativeNet { host, driver, runtime })
     }
 
     /// Bounded queue owner; no shutdown/reclamation or transport escape API.
     pub struct NativeNet {
         host: &'static BootstrapHost,
         driver: Driver<Backend, 64>,
+        runtime: Arc<RuntimeDevice>,
     }
     impl NativeNet {
+        /// One-way transfer of the initialized polling device. No reset/reclaim
+        /// or affine transport access survives on the returned private wrapper.
+        pub(crate) fn into_fixed(self, home: usize) -> Result<FixedNet, Error> {
+            let _mask = Mask::new(self.host);
+            if self.runtime.transfer(home).is_err() {
+                self.runtime.quarantine();
+                return Err(Error::Backend);
+            }
+            Ok(FixedNet { net: self, home })
+        }
         pub fn diagnostic(&self) -> [u64; 3] { self.driver.diagnostic() }
+    }
+    /// Exclusively owned runtime network authority. Private affine fields keep
+    /// this !Sync. Sending is allowed; use on any CPU except its selected home is denied.
+    pub(crate) struct FixedNet { net: NativeNet, home: usize }
+    // SAFETY (ADR0118): construction consumes the sole initialized NativeNet,
+    // revokes CPU0 config/BAR/DMA authority, and release-publishes the selected home. Only
+    // these NetworkDevice methods can enter Driver; they check home before all
+    // queue accesses. Backend thereafter uses immutable retained BAR leases and
+    // never dereferences Device/Domain/Host State. DeviceBuffer scalar methods
+    // do not dereference Domain; published Pages and Backend/Bars are permanently
+    // retained by ManuallyDrop. Drop below only poisons the atomic lease; Driver
+    // field drop cannot reclaim DMA or invoke affine owners. No reset, transport,
+    // queue memory, mutable alias or driver reference escapes this wrapper.
+    unsafe impl Send for FixedNet {}
+    impl FixedNet {
+        pub(crate) fn home(&self) -> usize { self.home }
+        pub(crate) fn check_home(&self) -> bool { self.net.runtime.check().is_ok() }
+        #[cfg(feature="test-smp-foreign")]
+        pub(crate) fn probe_drop_denied() -> bool { DROP_DENIED.load(core::sync::atomic::Ordering::Acquire) }
+        #[cfg(feature="test-smp-foreign")]
+        pub(crate) fn probe_revoked(&self) -> bool { self.net.runtime.probe_revoked() }
+        #[cfg(feature="test-smp-foreign")]
+        pub(crate) fn probe_quarantine(&self) { self.net.runtime.quarantine(); }
+        pub(crate) fn diagnostic(&self) -> [u64; 3] { self.net.driver.diagnostic() }
+    }
+    #[cfg(feature="test-smp-foreign")]
+    static DROP_DENIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    impl Drop for FixedNet {
+        fn drop(&mut self) {
+            self.net.runtime.quarantine();
+            #[cfg(feature="test-smp-foreign")]
+            {
+                struct Sink(bool);
+                impl FrameSink for Sink { fn receive(&mut self, _: FrameRef<'_>) { self.0 = true; } }
+                let before = self.diagnostic();
+                let mut sink = Sink(false);
+                let denied = self.poll(1, &mut sink) == Err(aluminos_net::Error::Device)
+                    && self.transmit(FrameRef::new(&[0; 14]).expect("frame size")) == Err(aluminos_net::Error::Device)
+                    && self.diagnostic() == before && !sink.0;
+                DROP_DENIED.store(denied, core::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+    impl NetworkDevice for FixedNet {
+        fn mac_address(&self) -> MacAddress { self.net.driver.mac_address() }
+        fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), aluminos_net::Error> {
+            self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
+            let result = self.net.transmit(frame);
+            if result.is_err() && result != Err(aluminos_net::Error::Busy) {
+                self.net.runtime.quarantine();
+            }
+            result
+        }
+        fn poll(&mut self, budget: usize, sink: &mut dyn FrameSink)
+            -> Result<usize, aluminos_net::Error> {
+            self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
+            let result = self.net.poll(budget, sink);
+            if result.is_err() && result != Err(aluminos_net::Error::Busy) {
+                self.net.runtime.quarantine();
+            }
+            result
+        }
     }
     impl NetworkDevice for NativeNet {
         fn mac_address(&self) -> MacAddress {

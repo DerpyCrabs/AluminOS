@@ -1,6 +1,7 @@
 //! Host-only model invokes actual C exports over the production FileStore helpers.
 //! It never constructs a fake hardware Host/Frames/Scheduler authority.
 use super::*;
+use std::rc::Rc;
 use aluminos_libc_native_runtime::{activation::*,browser::BrowserConfig};
 use std::{cell::RefCell,ffi::{c_char,c_void,CStr},ptr::{self,NonNull},sync::atomic::AtomicI32};
 struct Pages{pointer:NonNull<u8>,size:usize}

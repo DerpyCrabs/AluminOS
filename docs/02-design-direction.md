@@ -1,6 +1,6 @@
 # 02 · Design direction for AluminOS
 
-Synthesis of `01-machine-and-usage.md` and the four reports in `research/`. Written 2026-10-26, revised the same day after review.
+Synthesis of `01-machine-and-usage.md` and the four reports in `research/`. Written 2026-10-26, revised the same day after review; device ownership revised 2026-10-29 (§4, §5, §9: all hardware native, Linux VM is an escape hatch for proprietary software only).
 Decisions taken by the owner: full OS from the start (no intermediate Linux-compositor stage); the RTX 4090 is driven by AluminOS natively; effort estimates in `research/` are read as agent-weeks, not person-years, with the caveats in §3.
 
 ## 1. Premise check (what the research changed)
@@ -79,8 +79,8 @@ The agent-weeks framing is accepted for writing code. The open risks that agents
 ┌──────────────────────────────┴─────────────────────────────────────────────┐
 │ Linux VM: Chrome, Electron, Steam/Proton, mpv, JVMs, Bun, CUDA(if passed)  │
 │  Wayland shim exports each toplevel as a texture node; receives routed     │
-│  input, IME commits, clipboard. VFIO: Wi-Fi + BT + PCH USB (00:14 group),  │
-│  Thunderbolt root (00:1b.0). Nothing of the portal/PipeWire zoo leaks out. │
+│  input, IME commits, clipboard. Only virtio devices by default; no VFIO.   │
+│  Nothing of the portal/PipeWire zoo leaks out.                             │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -90,7 +90,7 @@ Why the compositor is a server-side retained scene graph rather than client buff
 
 AluminOS owns the 4090. Linux apps get GPU through virtio-gpu with Venus: AluminOS links virglrenderer (C) and backs it with NVK. Chrome OS runs Steam this way; measured Venus performance is ~63 % of native in one Proxmox test and "near native" per Google. For full-speed games or CUDA, a boot profile instead passes the 4090 through to the VM and AluminOS falls back to a non-accelerated console (UEFI GOP framebuffer, or the iGPU once enabled in BIOS and given a modesetting driver). Both profiles share one system image.
 
-Devices: NVMe, igc, USB via Thunderbolt-attached controller (`3a:00.0`) stay native. `00:14.*` (xHCI, CNVi Wi-Fi, BT) and `00:1b.0` (TB4) go to Linux via VFIO; they are one IOMMU group and cannot be split. Prerequisite now: `intel_iommu=on iommu=pt` and record the groups. Hypervisor: own VMX/EPT, 8–15 K lines to boot Linux with virtio; VFIO-grade passthrough roughly doubles that (DMAR, interrupt remapping, resizable-BAR and reset quirks on the 4090).
+Devices (revised 2026-10-29 by the owner): every device on the machine is driven natively by AluminOS, including NVMe, igc, both xHCI controllers, CNVi Wi-Fi, Bluetooth, Thunderbolt and HDA. Native drivers for Wi-Fi, BT, TB and HDA come later than NVMe, xHCI and igc, but they are AluminOS work, not Linux work. The Linux VM is an escape hatch for proprietary software only; by default it sees virtio devices and nothing else. VFIO passthrough is an optional per-session profile for software that needs a real device (CUDA on the 4090), never the standing home of any device. Prerequisite for that optional profile: `intel_iommu=on iommu=pt` and recorded IOMMU groups. Hypervisor: own VMX/EPT, 8–15 K lines to boot Linux with virtio; VFIO-grade passthrough roughly doubles that (DMAR, interrupt remapping, resizable-BAR and reset quirks on the 4090).
 
 ## 6. Kernel decisions
 
@@ -124,11 +124,11 @@ WebGPU (`webgpu.h` via wgpu on NVK) is the single graphics API for native apps.
 3. Bare metal on the second box: NVMe, xHCI, HID, igc. Each is QEMU-testable first.
 4. GPU bring-up on the second box against the nouveau trace oracle: GSP boot → modeset one head → channel + fence → NVK triangle → three heads at 120/60/60.
 5. Scene graph + renderer + input + IME; the shell.
-6. Hypervisor + Linux VM + virtio + Venus; Wayland shim; VFIO for the `00:14` group.
+6. Hypervisor + Linux VM + virtio + Venus; Wayland shim. Native Wi-Fi, BT, Thunderbolt and HDA drivers follow as their own steps; no device is assigned to the VM.
 7. Move to the main machine when steps 4–6 survive a week on the second box.
 
 Spec to write next: `03-scene-graph-protocol.md` (node types, deltas, frame pacing per output, input routing, IME, clipboard) and `04-component-model.md` (component boundary, exchange heap, unwinding, hot reload, build hash).
 
 ## 9. What stays in Linux, said plainly
 
-Wi-Fi, Bluetooth, Thunderbolt, HDA (initially), and the entire Chromium/Electron/Steam/CUDA class of software. Their windows are first-class AluminOS views; their processes don't move.
+Only proprietary or unportable software: the Chromium/Electron/Steam/CUDA class. Their windows are first-class AluminOS views; their processes don't move. No hardware stays in Linux. Wi-Fi, Bluetooth, Thunderbolt and HDA are later native drivers, not Linux responsibilities (owner revision 2026-10-29; earlier text that assigned them to the VM via VFIO was wrong).

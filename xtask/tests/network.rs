@@ -108,3 +108,44 @@ fn browser_two_navigation_window_remains_finite_and_fully_covered() {
   assert!(network::validate_browser_clock_window(start,finish,elapsed,&dates).is_err());
  }
 }
+
+#[test]
+fn worker_https_requires_matching_server_exchange_before_guest_completion() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let verified = format!("AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce={nonce}\n");
+    let finish = "AluminOS: SMP-FOREIGN PASS owner=1 workers=2,3 archives=unchanged\n";
+    let server = format!("GET /aluminos host=aluminos.test nonce={nonce}\nRESPONSE 200 nonce={nonce}\nGET /smp-cancel host=aluminos.test nonce={nonce}\nPARTIAL /smp-cancel chunks=512 nonce={nonce}\nGET /smp-panic host=aluminos.test nonce={nonce}\nPARTIAL /smp-panic chunks=512 nonce={nonce}\n");
+    let serial = format!("{verified}{finish}");
+    assert!(network::verify_worker_https(&serial, &server, nonce).is_ok());
+    assert!(network::verify_worker_https(&serial, &server.replace("chunks=512", "chunks=0"), nonce).is_err());
+    assert!(network::verify_worker_https(&format!("{finish}{verified}"), &server, nonce).is_err());
+    assert!(network::verify_worker_https(&serial, "", nonce).is_err());
+    assert!(network::verify_worker_https(&serial, &server.replace(nonce, "wrong"), nonce).is_err());
+    assert!(network::verify_worker_https(&format!("{verified}{serial}"), &server, nonce).is_err());
+    assert!(network::verify_worker_https(&verified, &server, nonce).is_err());
+}
+
+#[test]
+fn worker_clock_accepts_only_exact_acknowledged_input_without_pause() {
+    use serde_json::json;
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let prefix = "{\"host-command\":{\"execute\":\"cont\",\"id\":\"start\"}}\n{\"event\":\"RESUME\"}\n{\"return\":{},\"id\":\"start\"}\n";
+    let mut inputs = String::new();
+    for n in 0..xtask::input::COMMAND_COUNT {
+        inputs += &format!("{}\n", json!({"host-command":xtask::input::command(n).unwrap()}));
+        inputs += &format!("{}\n", json!({"return":{},"id":format!("input-action-{n}")}));
+    }
+    let request = format!("{}\n", json!({"worker-network":"request-pending","nonce":nonce}));
+    let release = format!("{}\n", json!({"worker-network":"input-complete","nonce":nonce}));
+    let transcript = format!("{prefix}{request}{inputs}{release}");
+    assert!(network::verify_worker_qmp_clock(&transcript, nonce).is_ok());
+    for bad in [format!("{prefix}{inputs}{request}{release}"), format!("{prefix}{request}{release}{inputs}"),
+        transcript.replace(nonce, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        format!("{prefix}{request}{inputs}"), prefix.to_owned(), format!("{inputs}{prefix}"), format!("{transcript}{inputs}"),
+        transcript.replace("input-action-1\"", "input-action-0\""),
+        transcript.replace("\"return\":{}", "\"error\":{}"),
+        format!("{transcript}{{\"event\":\"STOP\"}}\n"),
+        format!("{transcript}{{\"event\":\"RESUME\"}}\n")] {
+        assert!(network::verify_worker_qmp_clock(&bad, nonce).is_err(), "{bad}");
+    }
+}

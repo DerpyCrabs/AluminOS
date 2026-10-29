@@ -1,0 +1,119 @@
+{
+  "status": "Stage-one topology prerequisite only; production scheduler/service placement remains open",
+  "runner": "spark-3",
+  "scope": "Actual Limine/ACPI CPU admission, allocated per-present-CPU stacks, per-CPU timer and SGI; not scheduler or memory stress matrix",
+  "limits": [
+    "Capacity64 is a representational ceiling, not tested64CPU support",
+    "GIC SGI RSS unsupported: MPIDR Aff0 must be below16",
+    "No browser acceptance or artifact promotion"
+  ],
+  "runs": [
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793260625486353408-353968/aarch64-smp-topology-1793260640099138834-353968",
+      "markers": [
+        "AluminOS: SMP FAIL expected four Limine CPUs",
+        "AluminOS: TEST FAIL"
+      ],
+      "result": "case=SmpTopology\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"expected Pass, observed Fail\")\n",
+      "sha256": {
+        "serial.log": "76daac49ddda8533ec933e3699967bcedbbe52cf24cc1e22340a872a36d7a34e",
+        "result.txt": "aec388c0d234fe1f713b579f9f08f711cfcb97a40fecc7de4cf4d8c2e155df55",
+        "command.txt": "e696b2012c8092c114c5530b8d7dffbbb3c911d47f9a1e0e015f5407458b3402",
+        "source-manifest.json": "c313d00caef62c5ce14634ab7385684fdb1f7acb1f0fa7bbbe662215dc0f3644"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793261063593481578-431965/aarch64-smp-topology-1793261078467824889-431965",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=2",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=2",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpTopology\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "58cb7a1b8d573f5929470b07de29c1e3c7311cbe9b91e554ad072639b53a44e6",
+        "result.txt": "8ae2bd5546d8210b8eaa8517322415bdee156b157111b793f3c9d1cc31f7cedc",
+        "command.txt": "8130c267a8aedd9cac96b0a68e3d3f11dee4c08c0b082c984c0e8183ae702277",
+        "source-manifest.json": "da904baa886c81709ca098ff68d2c701459c58af8e76a4932a0c906dfa0abd4f"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793261109820145312-440808/aarch64-smp-topology-1793261123884525062-440808",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=1",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=1",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpTopology\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "8a0378063896c205cafeec0ca866b93a2ac3f7dfb62a4e1f21c752fe77a3918e",
+        "result.txt": "8ae2bd5546d8210b8eaa8517322415bdee156b157111b793f3c9d1cc31f7cedc",
+        "command.txt": "a03959aa11425d85609df54d62038fda76920a25513d5bc0b31cc2e89eee254a",
+        "source-manifest.json": "769833925d5a2336f24fde6dfec76dce69dee82f94664860cc62d94731468358"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793261129519642268-444939/aarch64-smp-topology-1793261144046080638-444939",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=3",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=3",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpTopology\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "fae411deb836e58bb39e725221ca9fff3a1f797cd0166d9af6bf4537089eaf07",
+        "result.txt": "8ae2bd5546d8210b8eaa8517322415bdee156b157111b793f3c9d1cc31f7cedc",
+        "command.txt": "dea0957dc809647f746e1a5d8a56cdbd207fd946c3370fb501396207ace800bb",
+        "source-manifest.json": "769833925d5a2336f24fde6dfec76dce69dee82f94664860cc62d94731468358"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793261149821838657-449119/aarch64-smp-topology-1793261164389010760-449119",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpTopology\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "9b4c1e493fc975ab57cbc253d18011fcc6434eb3f450107341afc59b94a61d82",
+        "result.txt": "8ae2bd5546d8210b8eaa8517322415bdee156b157111b793f3c9d1cc31f7cedc",
+        "command.txt": "98e7c850c92c724419e1c818e792de9b749888892770bd2b054dcd6b02cae81e",
+        "source-manifest.json": "769833925d5a2336f24fde6dfec76dce69dee82f94664860cc62d94731468358"
+      }
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793261170097277171-452923/aarch64-smp-topology-1793261184200504245-452923",
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=8",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=4 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=5 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=6 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=7 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=8",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpTopology\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "66f0f336815e88608d04226406b09bbc584354b495db692a67d791f9c02dd487",
+        "result.txt": "8ae2bd5546d8210b8eaa8517322415bdee156b157111b793f3c9d1cc31f7cedc",
+        "command.txt": "ab0ae45008942bd1b1e8a6de0e4f30be300de926df4450d24973bb149bed8b47",
+        "source-manifest.json": "769833925d5a2336f24fde6dfec76dce69dee82f94664860cc62d94731468358"
+      }
+    }
+  ]
+}

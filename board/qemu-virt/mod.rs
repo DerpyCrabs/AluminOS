@@ -32,11 +32,23 @@ pub fn exit(_passed: bool, psci: Psci) -> ! {
     unsafe { crate::arch::power_off(psci.use_hvc) }
 }
 
-#[cfg(not(feature="test-network"))]
+#[cfg(all(not(feature="test-network"), not(feature="test-smp")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
-#[cfg(all(feature="test-network", not(feature="test-browser-google")))]
+#[cfg(all(feature="test-network", not(feature="test-browser-google"), not(feature="test-smp")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
-#[cfg(feature="test-browser-google")]
+#[cfg(all(feature="test-browser-google",not(feature="test-smp")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
 #[cfg(feature="test-network")]
 pub mod network;
+
+#[cfg(all(feature="test-smp",not(feature="test-network"),not(feature="test-smp-topology")))]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-launch-contract.txt");
+
+#[cfg(all(any(feature="test-smp-foreign",feature="test-browser-smp"),not(feature="test-browser-smp-single")))]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-network-launch-contract.txt");
+
+#[cfg(feature="test-smp-topology")]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-topology-launch-contract.txt");
+
+#[cfg(feature="test-browser-smp-single")]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");

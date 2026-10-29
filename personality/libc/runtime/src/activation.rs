@@ -1,10 +1,9 @@
 //! Single-image, immortal activation. No global mutable reference survives a call.
 use crate::{abi, descriptors::Descriptors, lifecycle::Lifecycle, memory::Ledger, native::*};
 use core::{
-    cell::UnsafeCell,
     ffi::{c_char, c_void},
     ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    sync::atomic::{AtomicPtr, Ordering},
 };
 
 pub const PATH_MAX: usize = 4096;
@@ -119,17 +118,13 @@ pub struct Config {
     pub allocator: Allocator,
     pub stat: StatPolicy,
 }
-#[derive(Clone, Copy)]
-struct Registration {
-    pointer: usize,
-    task: TaskId,
-}
-pub(crate) struct State<B: NativeServices, const F: usize, const M: usize, const T: usize> {
-    pub fds: Descriptors<B::OwnedFile, F, B::Directory>,
+pub(crate) struct MemoryState<B: NativeServices, const M: usize> {
     pub memory: Ledger<B::Pages, M>,
     pub mappings: crate::vm::Mappings<B::Mapping, M>,
+}
+pub(crate) struct State<B: NativeServices, const F: usize> {
+    pub fds: Descriptors<B::OwnedFile, F, B::Directory>,
     pub lifecycle: Lifecycle,
-    tcbs: [Option<Registration>; T],
     pub browser: Option<crate::browser::BrowserConfig>,
     pub cwd: Option<B::OwnedFile>,
     pub cwd_path: [u8; PATH_MAX],
@@ -139,11 +134,14 @@ pub(crate) struct State<B: NativeServices, const F: usize, const M: usize, const
 pub struct Runtime<B: NativeServices + 'static, const F: usize, const M: usize, const T: usize> {
     pub(crate) backend: &'static B,
     pub(crate) config: Config,
-    busy: AtomicBool,
-    state: UnsafeCell<State<B, F, M, T>>,
+    admission: crate::admission::Admission,
+    state: spin::Mutex<State<B, F>>,
+    memory: spin::Mutex<MemoryState<B, M>>,
+    threads: crate::threads::Registry<T>,
 }
-// Every state access verifies owning context and uses a checked IRQ-masked borrow.
-// Shared backend operations obey NativeServices' unsafe sole-CPU contract.
+// All shared metadata has mutex exclusion; local reentry has a separate guard.
+// This does not widen backend resource lifetimes or CPU admission.
+// Shared backend operations and resource transfer obey NativeServices' unsafe contract.
 unsafe impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Sync
     for Runtime<B, F, M, T>
 {
@@ -153,7 +151,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     /// All raw vectors/strings are accessible, writable, image-lifetime storage;
     /// argc/envc describe their bounds, including the trailing NULL slot. Callbacks
     /// and allocator bridge are authentic, image-lifetime, nonpanic/nonthrowing.
-    /// Backend belongs to this image/CPU. The Runtime must become immortal before
+    /// Backend belongs to this image and its explicitly admitted CPUs. The Runtime must become immortal before
     /// any export runs. Failed construction consumes/drops transferred streams.
     pub unsafe fn new(
         backend: &'static B,
@@ -188,13 +186,14 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         Ok(Self {
             backend,
             config,
-            busy: AtomicBool::new(false),
-            state: UnsafeCell::new(State {
+            admission: crate::admission::Admission::new(),
+            memory: spin::Mutex::new(MemoryState {
+                memory: Ledger::default(), mappings: crate::vm::Mappings::new(),
+            }),
+            threads: crate::threads::Registry::new(),
+            state: spin::Mutex::new(State {
                 fds,
-                memory: Ledger::default(),
-                mappings: crate::vm::Mappings::new(),
                 lifecycle: Lifecycle::default(),
-                tcbs: [None; T],
                 browser: None,
                 cwd: None,
                 cwd_path,
@@ -203,26 +202,47 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             }),
         })
     }
-    pub(crate) fn check(&self) {
-        if !self.backend.is_current_context() || self.busy.load(Ordering::Acquire) {
-            self.backend.fatal();
-        }
+    fn cpu(&self) -> usize {
+        if !self.backend.is_current_context() { self.backend.fatal(); }
+        self.backend.current_cpu().unwrap_or_else(|| self.backend.fatal())
     }
-    pub(crate) fn state<R>(&self, f: impl FnOnce(&mut State<B, F, M, T>) -> R) -> R {
+    pub(crate) fn check(&self) {
+        if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }
+    }
+    pub(crate) fn state<R>(&self, f: impl FnOnce(&mut State<B, F>) -> R) -> R {
         self.check();
         let _mask = self.backend.mask();
-        if self.busy.swap(true, Ordering::AcqRel) {
-            self.backend.fatal();
-        }
-        struct Release<'a>(&'a AtomicBool);
-        impl Drop for Release<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+        let _entry = self.admission.enter(self.cpu()).unwrap_or_else(|_| self.backend.fatal());
+        let mut state = self.state.lock();
+        f(&mut state)
+    }
+    /// One bounded transaction over both memory owner tables. No scheduler,
+    /// foreign callback or retained guard may cross this scope (ADR0116).
+    pub(crate) fn memory<R>(&self, f: impl FnOnce(&mut MemoryState<B, M>) -> R) -> R {
+        self.check();
+        let _mask = self.backend.mask();
+        let mut memory = self.memory.lock();
+        f(&mut memory)
+    }
+    /// Pins span the backend operation, but metadata locks and masks do not.
+    pub(crate) fn with_pinned_memory<R>(&self, address: usize, bytes: usize,
+        operation: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let (pin, vm_pin) = self.memory(|s| {
+            let pin = s.memory.pin(address, bytes)?;
+            match s.mappings.pin(address, bytes) {
+                Ok(vm_pin) => Ok((pin, vm_pin)),
+                Err(error) => { if let Some(index) = pin { s.memory.unpin(index)?; } Err(error) }
             }
-        }
-        let _release = Release(&self.busy);
-        // Only after context and exclusive borrow checks; never passed to scheduler.
-        f(unsafe { &mut *self.state.get() })
+        })?;
+        let result = operation();
+        let unpinned = self.memory(|s| {
+            if let Some(index) = pin { s.memory.unpin(index)?; }
+            if let Some(index) = vm_pin { s.mappings.unpin(index)?; }
+            Ok::<(), Error>(())
+        });
+        if unpinned.is_err() { self.backend.fatal(); }
+        result
     }
     /// Execute the parent's actual retained preinit + sorted init slices once.
     /// # Safety
@@ -263,49 +283,22 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         if pointer as usize % 8 != 0 {
             return Err(Error::Invalid);
         }
-        self.state(|s| {
-            if s.tcbs
-                .iter()
-                .flatten()
-                .any(|r| r.pointer == pointer as usize || r.task == task)
-            {
-                return Err(Error::AlreadyExists);
-            }
-            let slot = s
-                .tcbs
-                .iter_mut()
-                .find(|r| r.is_none())
-                .ok_or(Error::HandleLimit)?;
-            *slot = Some(Registration {
-                pointer: pointer as usize,
-                task,
-            });
-            Ok(())
-        })
+        self.check();
+        let _mask = self.backend.mask();
+        self.threads.insert(pointer as usize, task)
     }
     /// # Safety
     /// Task is stopped, all references and TLS accesses finished, and no name query
     /// can refer to this TCB. This does not reclaim any native/TCB memory.
     pub unsafe fn unregister_tcb(&self, pointer: *mut c_void) -> Result<()> {
-        self.state(|s| {
-            let slot = s
-                .tcbs
-                .iter_mut()
-                .find(|r| r.is_some_and(|r| r.pointer == pointer as usize))
-                .ok_or(Error::Missing)?;
-            *slot = None;
-            Ok(())
-        })
+        self.check();
+        let _mask = self.backend.mask();
+        self.threads.remove(pointer as usize)
     }
     pub(crate) fn task(&self, pointer: *mut c_void) -> Result<TaskId> {
-        self.state(|s| {
-            s.tcbs
-                .iter()
-                .flatten()
-                .find(|r| r.pointer == pointer as usize)
-                .map(|r| r.task)
-                .ok_or(Error::Missing)
-        })
+        self.check();
+        let _mask = self.backend.mask();
+        self.threads.task(pointer as usize)
     }
 }
 pub struct Activation<B: NativeServices + 'static, const F: usize, const M: usize, const T: usize> {

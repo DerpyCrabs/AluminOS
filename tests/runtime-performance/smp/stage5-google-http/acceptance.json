@@ -1,0 +1,381 @@
+{
+  "status": "Manual Google consent/reject/search/images/scroll accepted after CPU2 HTTP move; diagnostic harness remains unverified by design",
+  "runner": "spark-3",
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/run.2obaufFn/target/xtask/logs/run-1793255268636949395-3570624/aarch64-browser-google-smp-1793255296743498121-3570624",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "input_acknowledgements": 32,
+  "captures": {
+    "consent": {
+      "raw": "browser-google-003.ppm",
+      "raw_sha256": "24949a4b70f2f03f9089fa5b1de7fccbfcacc4f0a6f7d7f2cfacb0941d4a60da",
+      "png_sha256": "a0a6b38cc7d3a990ce7476d2ecaf0626f57678a48d3040ce93508819bdbec70b"
+    },
+    "consent-buttons": {
+      "raw": "browser-google-010.ppm",
+      "raw_sha256": "3ff638e6aa8cd520c8b4ab7ab6786e915dc27b746faa69563521f2a8a2337090",
+      "png_sha256": "a5dffadc1b785e823a145ddc3a5d3da3bb8b2d484414c629cb62623b852becac"
+    },
+    "home": {
+      "raw": "browser-google-015.ppm",
+      "raw_sha256": "7e838414bc078622a99b5adf2ccf7e9d36def7ebd0286608ce8532121e474963",
+      "png_sha256": "2d7a3dc5a95662d67c32ab484f73cea43cca233a4aab2b49370829d4e6a8dd1d"
+    },
+    "results-images": {
+      "raw": "browser-google-021.ppm",
+      "raw_sha256": "8a8252dd6695ff305669306ae8400250b268e23d09dcf917d4d4f7dfcacb8d11",
+      "png_sha256": "1918d7c4eca79b8c8182e0c7bf15544337c139d67179e988943f4d2054a2b3bf"
+    },
+    "scrolled": {
+      "raw": "browser-google-029.ppm",
+      "raw_sha256": "f97305da3c9f1080d0e47e74ff6bba74b825ab2b579b980791859bb46a423b2f",
+      "png_sha256": "a48a5679a9b94bd50f58f3e0d8e97d8c35eba8f995b6f4ce9d1d1f14778d3dd9"
+    }
+  },
+  "last_observation": {
+    "title": "aluminos - Google Suche",
+    "url": "https://www.google.com/search?q=aluminos&sca_esv=9e49d24ff04803e7&sxsrf=AKL5yDiYWJvHwVJlILnUc0DA-6ccqmzkNg%3A1793255307565&source=hp&ei=i-fiao-7IZjjkdUPx7Gl4AE&iflsig=AHSINFcAAAAAauL1m7SUB7kut2fEkS55W1QwwCyVMrG_&ved=2ahUKEwjPrOTMzN6XAxWYcaQEHcdYCRwQ4dUDegQIABAf&uact=5&oq=&gs_lp=Egdnd3Mtd2l6IgAyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gJIxQFQAFgAcAF4AJABAJgBAKABAKoBALgBA8gBAJgCAaACC6gCCpgDC_EF_pNEqARX66iSBwExoAcAsgcAuAcAwgcDMy0xyAcIgAgB&sclient=gws-wiz&sei=2-fiatPoNabt7_UPupa2mQk",
+    "readyState": "complete"
+  },
+  "configuration": "4 vCPU,8GiB,KVM,cpu host,host vCPUs5/6/7/8 helpers9",
+  "limits": [
+    "Decoder still owner-local",
+    "No new benchmark score",
+    "Raw evidence remains remote"
+  ],
+  "sha256": {
+    "command.txt": "ff7d86c320c35377636680556ac56117fcae857ccb93c65a1b0db1c782806663",
+    "image.sha256": "10b2ac6d963eb57ccbea5e4a5552f1c1e9643a443f6364ca16801f6b97fa23ff",
+    "source-manifest.json": "e610e636b4e725520398ffbfaf3b90d01ba9cd8bdfbf99acff00a8d1c48bb61e",
+    "serial.log": "9c629f08bdc160cdf00db46c865ac38af05a56042aa179bc0fd19d25ef59c2d0",
+    "qmp.jsonl": "c9c084f2c8ee8b9b09cebff376aaaba9e04ad3423417a7a45021b46ae78f0eae",
+    "result.txt": "c0d4a575770a7966f5fa0bc027fb527c44a0cd05e658d9762e04e31fec30e5ba",
+    "affinity.json": "f71094dfe2f4c70040b8fa1a1b0c115b3e9ffb7079a9d575f7edea4d63ba76de",
+    "manual-stop.json": "dfaf202f9c6cd7c2eadae2b637f7e123b25789f627c892611e0e5c10d4bded56"
+  },
+  "affinity": {
+    "schema": 1,
+    "host": "spark-acb5",
+    "pid": 3577510,
+    "starttime": "66867827",
+    "time_ns": 1793255297361862239,
+    "exe": "/home/crab/Projects/AluminOS-runs/run.2obaufFn/target/xtask/logs/run-1793255268636949395-3570624/aarch64-browser-google-smp-1793255296743498121-3570624/qemu-system-aarch64",
+    "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+    "command_sha256": "9e6d948a7fc88d4e33f06dc762978d10254d4d104797fafc9e48deb4a7ae0b1c",
+    "requested": {
+      "cpus": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "io": 9,
+      "parent_pid": 3570624,
+      "qmp": {
+        "id": "pin-cpus",
+        "return": [
+          {
+            "cpu-index": 0,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 0,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[0]",
+            "target": "aarch64",
+            "thread-id": 3577537
+          },
+          {
+            "cpu-index": 1,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 1,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[1]",
+            "target": "aarch64",
+            "thread-id": 3577538
+          },
+          {
+            "cpu-index": 2,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 2,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[2]",
+            "target": "aarch64",
+            "thread-id": 3577539
+          },
+          {
+            "cpu-index": 3,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 3,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[3]",
+            "target": "aarch64",
+            "thread-id": 3577540
+          }
+        ]
+      }
+    },
+    "before": {
+      "3577510": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "3577513": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "3577516": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "3577517": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "3577537": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "3577538": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "3577539": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "3577540": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ]
+    },
+    "topology": {
+      "5": {
+        "topology/thread_siblings_list": "5",
+        "topology/core_id": "5",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "6": {
+        "topology/thread_siblings_list": "6",
+        "topology/core_id": "6",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "7": {
+        "topology/thread_siblings_list": "7",
+        "topology/core_id": "7",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "8": {
+        "topology/thread_siblings_list": "8",
+        "topology/core_id": "8",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "9": {
+        "topology/thread_siblings_list": "9",
+        "topology/core_id": "9",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      }
+    },
+    "status": "applied",
+    "phase": "before-cont",
+    "after": {
+      "3577510": [
+        9
+      ],
+      "3577513": [
+        9
+      ],
+      "3577516": [
+        9
+      ],
+      "3577517": [
+        9
+      ],
+      "3577537": [
+        5
+      ],
+      "3577538": [
+        6
+      ],
+      "3577539": [
+        7
+      ],
+      "3577540": [
+        8
+      ]
+    }
+  },
+  "harness_result": "case=BrowserGoogleSmp\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-signal\"], rejected_event: true }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"unverified: actual Google search interaction has not been verified\")\n",
+  "independent_audit": {
+    "agent": "/root/smp_audit",
+    "verdict": "Accepted manual Google gate: five captures inspected, raw hashes and affinity verified, 78 frozen input manifest entries match accepted panic build; diagnostic harness is not an automated PASS."
+  }
+}

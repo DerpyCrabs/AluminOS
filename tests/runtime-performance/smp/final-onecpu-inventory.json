@@ -1,0 +1,430 @@
+{
+  "status": "PASS:12 applicable default ARM images, default browser, mapping-benchmark, memory-compare and owner-ledger; current million gate also PASS",
+  "runner": "spark-3",
+  "toolchain": "nightly-2026-10-26",
+  "max_build_jobs": 4,
+  "default_arm_images": [
+    {
+      "case": "pass",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "fail",
+      "expected": "Fail",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "component-fatal",
+      "expected": "Fail",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "capacity",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "malformed-table",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "write-text",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "write-rodata",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "execute-data",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "retired-alias",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "display",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "input",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    },
+    {
+      "case": "network",
+      "expected": "Pass",
+      "status": "PASS (expected verdict verified)"
+    }
+  ],
+  "x86_only_exclusions": [
+    {
+      "case": "threads",
+      "basis": "xtask/src/main.rs explicit selected image is x86-only guard; preserving x86 sources, no ARM image exists for this case"
+    },
+    {
+      "case": "text",
+      "basis": "xtask/src/main.rs explicit selected image is x86-only guard; preserving x86 sources, no ARM image exists for this case"
+    },
+    {
+      "case": "cxx",
+      "basis": "xtask/src/main.rs explicit selected image is x86-only guard; preserving x86 sources, no ARM image exists for this case"
+    }
+  ],
+  "explicit_arm_images": [
+    {
+      "case": "browser",
+      "status": "PASS; see final_explicit_sweep"
+    },
+    {
+      "case": "mapping-benchmark",
+      "status": "PASS; see final_explicit_sweep"
+    },
+    {
+      "case": "memory-compare",
+      "status": "PASS; see final_explicit_sweep"
+    },
+    {
+      "case": "owner-ledger",
+      "status": "PASS; see final_explicit_sweep"
+    }
+  ],
+  "smp_profiles": {
+    "smp-topology": "existing1/2/3/4/8 evidence; separate from default-image compatibility",
+    "smp-runtime": "existing1/2/3/4/8 evidence",
+    "smp-browser-shared": "current shared1 focused gate PASS; stage4-browser-shared.json",
+    "browser-speedometer-smp-single": "current remote run in progress; stage6-shared-native1/in-progress.json"
+  },
+  "limits": [
+    "Diagnostic Google/Speedometer legacy profiles are not automated PASS images; final browser acceptance uses same-runtime SMP profiles.",
+    "An enumerated pending image is not acceptance evidence.",
+    "Do not run alongside scored guest; current benchmark retains exclusive CPU5 and emulator9."
+  ],
+  "first_sweep": [
+    {
+      "case": "pass",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/pass.txt",
+      "build_log_sha256": "22dd83a839025e1538b9fc08b431e16c2b4976ecc5cab17c2aaa003b999f6721",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793270935610093324-2262485/aarch64-pass-1793270953242865722-2262485",
+      "result": "case=Pass\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "21544f2378803cadbd83da5faf205dd27fdd99809dca9d10f9721da9b0546ac1",
+        "result.txt": "64e7ec3415ea6a75e34990c4459300ff802deefa2c34e64b5b5babb47a0e5dcf",
+        "command.txt": "de7c1e4897ed1a0f1bca2da4a8627cdc2890b22a9f040cce0cd2425b1f5f4988",
+        "source-manifest.json": "09946bd20f329f15310ace9dad3109a66b81d3e7d44d389625aa7e4ad1d83263"
+      }
+    },
+    {
+      "case": "fail",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/fail.txt",
+      "build_log_sha256": "4076a62341ac78b512c832ce54ecaa08004869af8f86553bcbc6822cd7f3b32e",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793270959190238531-2267048/aarch64-fail-1793270974474004290-2267048",
+      "result": "case=DeliberateFail\nexpected=Fail\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Fail)\n",
+      "sha256": {
+        "serial.log": "2875730a190ca56e0e114e6f6392e47f85880edffc1c32132efc7c2bec5d8f66",
+        "result.txt": "403e2964c5db85153b1b45c2e2e4fb8165d20d9a5a959e3f0fe6cd7cdba8db69",
+        "command.txt": "4fe88969c8e6cb8ae0e48d30119cc040e9cb34e687b1a7e30c374580d6652677",
+        "source-manifest.json": "748aa15c50dcfbda82fb7efe21b2ad92d1636ebe0fdc32660606b474d81b085c"
+      }
+    },
+    {
+      "case": "component-fatal",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/component-fatal.txt",
+      "build_log_sha256": "ce2b76c46c6380a1892037a227f8e6116b43040851440496826f40a4a834ab40",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793270980306045500-2272567/aarch64-component-fatal-1793270995428445743-2272567",
+      "result": "case=ComponentFatal\nexpected=Fail\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Fail)\n",
+      "sha256": {
+        "serial.log": "d303d26b8d7415eadbcd7976d0c60bdb070dd166fc122b1908e890dd7c17f979",
+        "result.txt": "f85c68ccd5466c4611e0ef2bfeb193f1507c64f07bfbd52ea848de143343b059",
+        "command.txt": "292855f79bc1c0e5e4f67a4033fe47cbd4c4dbb7d94a935c8cc9b3025611002f",
+        "source-manifest.json": "2d14c984c36ba6381b8bbd6a2dbcf20ab7cf3b6d1dec80e9d54d47c2c7469b1d"
+      }
+    },
+    {
+      "case": "capacity",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/capacity.txt",
+      "build_log_sha256": "555e9f56024f28bcca2630eac724da4794b0bf051ec9ed4e42dc6188ec57f90d",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271001063590539-2278026/aarch64-capacity-1793271014618791640-2278026",
+      "result": "case=Memory(Capacity)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "b22073f0cd7b060b8944828cdcab057a418649a3075b8bcf901cde81a7727658",
+        "result.txt": "de8d5542d25fed02c282b6f68443f791238e998f41dbe4eb8d33196a42187722",
+        "command.txt": "fc8a38e0dc74ff665e96d947996092e55fbec0cf993ebcd06e4ba87183749cf9",
+        "source-manifest.json": "ca7e3786aa26c8a85fe7ac5712abfd3f1f8bfe93b30846c1db78552582193f69"
+      }
+    },
+    {
+      "case": "malformed-table",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/malformed-table.txt",
+      "build_log_sha256": "a8ea45626d8e0e2ff3bb64ae091d43cb556d72c03cb4847ffe1ca52c108b9f66",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271020185087025-2282454/aarch64-malformed-table-1793271033821659400-2282454",
+      "result": "case=Memory(MalformedTable)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "2c65cca3d1b401606803bd315163c9149e1b73f556aa145d42ff0734e3ce1927",
+        "result.txt": "7795d1001148b1e689cbb64fccf7a972506443d77cb110c894ab111e2461ca72",
+        "command.txt": "c1664c5dde7eea556aa259b70e9000333cc20f1dad34f8349234638b0b42f0db",
+        "source-manifest.json": "fad975a4c13addd43ab59adf9d2bf7bd65160dc0566fcb5b04311d5c1510aa60"
+      }
+    },
+    {
+      "case": "write-text",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/write-text.txt",
+      "build_log_sha256": "53c2e8fadb4e39eeffad21a76cb794464e5e64206785743056f4914b35a8e3c1",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271039397400443-2286121/aarch64-write-text-1793271053142231613-2286121",
+      "result": "case=Memory(WriteText)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "49a6d9312678ce6519f3b945e46064ad927ad25c4b5c550bda3227dcdf37930c",
+        "result.txt": "053508221d0483138b51b9c89b0e32681389d362768e2949f40d5e2cb48e0faa",
+        "command.txt": "b4db0df0ccd40a517088f1add0e00633bcc3b82538b4d836c7e8f3a8a7f60126",
+        "source-manifest.json": "8cfcdc56882655848e893c1deb881026749fac2f15b2f328fe254afa1024b3f0"
+      }
+    },
+    {
+      "case": "write-rodata",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/write-rodata.txt",
+      "build_log_sha256": "c932d2fa9467d5626d655238ae17c452dcad46b005bbe7dec83d368b8e69d394",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271058671853150-2289819/aarch64-write-rodata-1793271072292524191-2289819",
+      "result": "case=Memory(WriteRodata)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "44d45b675295f1a7d87f13537ba75c0426b8f51567b9155cd398bf79f8ef03a9",
+        "result.txt": "2ea4991459d23baa7753393c262ef6ca4ff833f0789807fcab9a7fb4c5f5d6a3",
+        "command.txt": "4fe4d31d656cba068eae395a8cd91f232347092dee1399e4031ca046066508a9",
+        "source-manifest.json": "b3049896482c08aa54f86318ffc919953257fb4416928d91a5823416e7bee7c0"
+      }
+    },
+    {
+      "case": "execute-data",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/execute-data.txt",
+      "build_log_sha256": "53a507d6dcc3b795f3de8c390d6752529ca2ca081ee5d8f3adb2f077e435ec22",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271077946060312-2293351/aarch64-execute-data-1793271092177023654-2293351",
+      "result": "case=Memory(ExecuteData)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "12da3ac64c79cd7d6d098d67f9208dd15e064e0de75870ab0e4c3061c82eb952",
+        "result.txt": "c1629e15366e8203ae4a1fa05452e606c1f6ccefeba0c40c07a596d87eec725f",
+        "command.txt": "e8d41e033ac96605d0500298202a092c1c7d815cf6212aea3f9bc7933e43a348",
+        "source-manifest.json": "b5485813db6c5df73630bfe13c4452ff9f2fb0831b35abfc486c795a09567066"
+      }
+    },
+    {
+      "case": "retired-alias",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/retired-alias.txt",
+      "build_log_sha256": "d43559e5a322adfd536d2af2dbf6ace314a58c6cf24a152333b293b2b52346d7",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271098293904623-2297400/aarch64-retired-alias-1793271112328286256-2297400",
+      "result": "case=Memory(RetiredAlias)\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "3b868e24e6e609e03ae8251d59d06e769f57867e29b0cbf0a0883159a9666f80",
+        "result.txt": "166713e9b0030f6faeddcb262186340fa8fe1acef69937e8d6a3e2698128bbe4",
+        "command.txt": "aab22d486880b7f3a7b6403f8b72036beae019610d8d9fca13f9964c0641e4cc",
+        "source-manifest.json": "b9585b18be2840cc331d02ab73ce967e2d8cc1561803822c730bbaaae06295bd"
+      }
+    },
+    {
+      "case": "display",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/display.txt",
+      "build_log_sha256": "c2079cca917f25086bc478289197fb94edeef56f6041f8d92e27f2b1cc778fa4",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271118247756928-2301196/aarch64-display-1793271134018388862-2301196",
+      "result": "case=Display\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "165013c84ea20770aa90a1f89e2ffd2cd003f59b6ec5a8fe2dd296175a61d9c5",
+        "result.txt": "512deec8af1ec41c4d36fb2ef73e7f3a1e3152932223c8626d46f2a4f9eea4e8",
+        "command.txt": "41bbe7c37c0036d6ebc0cfdae73a0efb10b6d605e6847c14c25cf611fc0861eb",
+        "source-manifest.json": "46456d9037e0cab322e76739e8469655b84f93aa96bc84b085365be488a7ce9c"
+      }
+    },
+    {
+      "case": "input",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/input.txt",
+      "build_log_sha256": "6330f3a9b015b07ea4fdc7c01b4cf2551ff51584345957ab8f9c5f0010fa9ade",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271140483406003-2305412/aarch64-input-1793271156605304183-2305412",
+      "result": "case=Input\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "5cbb6ddd065cc991e0e95e9f5eca39a269673e9c18c3db7854e1bd216770892b",
+        "result.txt": "ec5a601db3e804ab1ccb0fe1863e20dca6dcea44fee762647c2737a7f156bf0a",
+        "command.txt": "585753985ed9047d77ebe343931cf8a5c414762b66178e1bca2970373c959ff4",
+        "source-manifest.json": "506b968ad934d98c60aa1142857c1629bcdb0648ebda9e254656978048635998"
+      }
+    },
+    {
+      "case": "network",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/network.txt",
+      "build_log_sha256": "29eb56c556843d7b957a71766798e36324986039dbb862ab40bae67aaa66f372",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271163713411260-2309818/aarch64-network-1793271186879039917-2309818",
+      "result": "case=Network\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "8f02288775004d89fb60fd79dcbbbb657d10a2cae48a95ed19cf73a1c2132199",
+        "result.txt": "a952623acae884741f1c0409ef93a97de4d1cce446c724a76b9da05fc761490a",
+        "command.txt": "c561317f82578ae6473b5fe000d86de9fa8093f198e787745ab32b44b31b94ab",
+        "source-manifest.json": "ea7e3997a30f861f0a6ca8e7107c0da00ff6b06dfa7610223a39593af5c5a250"
+      }
+    },
+    {
+      "case": "browser",
+      "exit": 1,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-1793270935532834032/browser.txt",
+      "build_log_sha256": "038c55cbe4f0a9bec2f050c25781eec4869abd97c896dc0d1a5878aba3dc92e3",
+      "error_lines": [
+        "error[E0596]: cannot borrow `dispatch` as mutable, as it is not declared as mutable"
+      ]
+    }
+  ],
+  "browser_compile_red": "E0596: non-SMP local dispatch closure must be mutably bound; fix cfg-gated to non-SMP branch",
+  "followup_sweep": [
+    {
+      "case": "browser",
+      "exit": 1,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-resume-1793271262278191309/browser.txt",
+      "build_log_sha256": "528835ce04471dab2c8b46ca4553976fbfa54e3e690b4759b97a10e9b3d3f3ab",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271262328259030-2329510/aarch64-browser-1793271289436570873-2329510",
+      "result": "case=Browser\nexpected=Pass\nexit=None\ntimeout=true\nlifecycle=Lifecycle { shutdowns: [], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"browser startup requires checked real raster and clean quit: TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false } DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false } Lifecycle { shutdowns: [], rejected_event: false }\")\n",
+      "sha256": {
+        "serial.log": "d9a4f510c6f20c038de15c5b0a551bff2b1a9f1cf0e99146b2e16825d80f0435",
+        "result.txt": "e5816a13cb5887974bd03d45ce201c8067b4448bfc51909300ed39e50bfb2ffc",
+        "command.txt": "b79d8a05650f7218b5ede4c5b4f7d3404c109c075ce7adbfca09b14e05ec55b8",
+        "source-manifest.json": "62f6f186583cf86ba414a63e43b573466a147b87e7431ae9d920ece3ebc07a65"
+      }
+    },
+    {
+      "case": "browser",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-default-1793271423142358332/browser.txt",
+      "build_log_sha256": "73f23340258e9c183294b487774167f1207d947939a7e9cc6f8cc31ff12499a4",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271423174292670-2359670/aarch64-browser-1793271450951014987-2359670",
+      "result": "case=Browser\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: true, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "db40c7495a17e50a89d8c964121faf2a7a5668169b06e83c1e09b8711f2ba669",
+        "result.txt": "a289b3df14be98aea000c5140fd9df2b32e47a1852898b6371de2b42869cc3db",
+        "command.txt": "c2c4e35ef46a525b4204a6fe1406d69dc21b1870343c0cfabe9073f5db4c95fb",
+        "source-manifest.json": "ff98c626e35c7962605ebf4c99432c9c3726f539e070df4209c192d1305490de"
+      }
+    },
+    {
+      "case": "mapping-benchmark",
+      "exit": 0,
+      "raw_build_log": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/evidence/final-guest-default-1793271423142358332/mapping-benchmark.txt",
+      "build_log_sha256": "ee46ddf56b59193bbe828cd4bdad7ea7e83c33703acc7d28cb4232793233d801",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271459634708759-2367394/aarch64-mapping-benchmark-1793271487697975253-2367394",
+      "result": "case=MappingBenchmark\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "7a67b878866817ca476468a673f088ff0a8defa0ae5e72a58a64b2204062fe54",
+        "result.txt": "39cf612ca93c14e6b5cfd844bf8905117695fd813388219168744986de094824",
+        "command.txt": "7034b83770ebf2710b4f1f936ed839ac534eaba056aa6e425788518eefd0ce78",
+        "source-manifest.json": "a57399d0ff7d980f87a90d8788be6741d251e1647fa03252cf9ea4aecc17036e"
+      }
+    }
+  ],
+  "input_profile_correction": "Browser uses unchanged default arm-activation inputs and512MiB; forcing osrasterinterface01 benchmark candidate into that profile timed out in constructors. Its raw failure is retained; it does not replace the default compatibility gate.",
+  "final_explicit_sweep": [
+    {
+      "case": "browser",
+      "exit": 0,
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271423174292670-2359670/aarch64-browser-1793271450951014987-2359670",
+      "result": "case=Browser\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: true, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "db40c7495a17e50a89d8c964121faf2a7a5668169b06e83c1e09b8711f2ba669",
+        "result.txt": "a289b3df14be98aea000c5140fd9df2b32e47a1852898b6371de2b42869cc3db",
+        "command.txt": "c2c4e35ef46a525b4204a6fe1406d69dc21b1870343c0cfabe9073f5db4c95fb",
+        "source-manifest.json": "ff98c626e35c7962605ebf4c99432c9c3726f539e070df4209c192d1305490de"
+      },
+      "markers": []
+    },
+    {
+      "case": "mapping-benchmark",
+      "exit": 0,
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271459634708759-2367394/aarch64-mapping-benchmark-1793271487697975253-2367394",
+      "result": "case=MappingBenchmark\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "7a67b878866817ca476468a673f088ff0a8defa0ae5e72a58a64b2204062fe54",
+        "result.txt": "39cf612ca93c14e6b5cfd844bf8905117695fd813388219168744986de094824",
+        "command.txt": "7034b83770ebf2710b4f1f936ed839ac534eaba056aa6e425788518eefd0ce78",
+        "source-manifest.json": "a57399d0ff7d980f87a90d8788be6741d251e1647fa03252cf9ea4aecc17036e"
+      },
+      "markers": []
+    },
+    {
+      "case": "memory-compare",
+      "exit": 0,
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271517758391368-2378834/aarch64-memory-compare-1793271546035570654-2378834",
+      "result": "case=MemoryCompare\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "0e54bfe9721b3dee9df0b8b2316bdff4c2c26eec4aa782ed76476d2059eb85a9",
+        "result.txt": "27304289347961be5b23709f648089f2f9bb5fb5973a2f83d86452a67b8a13e7",
+        "command.txt": "cf26286e0b9633e63841f276a05ca8c6a57e944ad69fca97f7f7b6a85d7f7d88",
+        "source-manifest.json": "97b59f01dc489b7e45f1a51e4118fa1ace0f939d081cad3c06cfbda996c36cff"
+      },
+      "markers": []
+    },
+    {
+      "case": "owner-ledger",
+      "exit": 0,
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271554510840708-2386410/aarch64-owner-ledger-1793271581358182522-2386410",
+      "result": "case=OwnerLedger\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "b2fd178735c3e83697f6b617c742f158da0dec05345cf279866280bb4fe00be3",
+        "result.txt": "23cb846dcc49afe1d64100fd32dd7a0cbffdb1c3623ad4dc43a327dc70d05d96",
+        "command.txt": "dd454cd583692672a3df799b0c9b7e89d07b1fe4c4f2ba12055a55607414506a",
+        "source-manifest.json": "33e6ae1b79359b4565a06d28fae99cb72539cd9a1e1813839a58e673b4864bc1"
+      },
+      "markers": []
+    },
+    {
+      "case": "smp-scheduler",
+      "exit": 0,
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271588005356733-2393283/aarch64-smp-scheduler-1793271602773285328-2393283",
+      "result": "case=SmpScheduler\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "serial.log": "53648b9c969126d71893ef623790be100d4da47848940c81d589a47cbce044c7",
+        "result.txt": "a9ba011cbc704086b631da5350ca864bb11f73be53ede18c58a057f9edc511d3",
+        "command.txt": "3818bef90b760e54102a0e867068464847c9c71fb79973d727a9e2af79576434",
+        "source-manifest.json": "632252c2a683dbd6aad59d52b577ad632c17c7549494da387f8d1ac2778937a1"
+      },
+      "markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP-SCHEDULER CPU id=0 receipts=250000 timer=1 wfi=249998 wfi-sgi=249997 notifications=249999 timer-irqs=1 sgi-irqs=249999",
+        "AluminOS: SMP-SCHEDULER CPU id=1 receipts=250000 timer=1 wfi=249997 wfi-sgi=249996 notifications=249997 timer-irqs=1 sgi-irqs=249997",
+        "AluminOS: SMP-SCHEDULER CPU id=2 receipts=250000 timer=1 wfi=250000 wfi-sgi=249999 notifications=250000 timer-irqs=1 sgi-irqs=250000",
+        "AluminOS: SMP-SCHEDULER CPU id=3 receipts=250000 timer=1 wfi=250000 wfi-sgi=249999 notifications=250000 timer-irqs=1 sgi-irqs=250000",
+        "AluminOS: SMP-WAKE LATENCY count=1000000 min-ns=336 max-ns=720864 sum-ns=2876571264",
+        "AluminOS: SMP-WAKE HIST log2-ns=8 count=3",
+        "AluminOS: SMP-WAKE HIST log2-ns=9 count=1",
+        "AluminOS: SMP-WAKE HIST log2-ns=10 count=75167",
+        "AluminOS: SMP-WAKE HIST log2-ns=11 count=909930",
+        "AluminOS: SMP-WAKE HIST log2-ns=12 count=14416",
+        "AluminOS: SMP-WAKE HIST log2-ns=13 count=81",
+        "AluminOS: SMP-WAKE HIST log2-ns=14 count=25",
+        "AluminOS: SMP-WAKE HIST log2-ns=15 count=4",
+        "AluminOS: SMP-WAKE HIST log2-ns=16 count=121",
+        "AluminOS: SMP-WAKE HIST log2-ns=17 count=151",
+        "AluminOS: SMP-WAKE HIST log2-ns=18 count=91",
+        "AluminOS: SMP-WAKE HIST log2-ns=19 count=10",
+        "AluminOS: SMP-WAKE PASS iterations=1000000 lost=0 idle=sgi deadline=timer",
+        "AluminOS: SMP-TRANSFER PASS tasks=4 remote=3 creator=cpu0 owners=send home=fixed",
+        "AluminOS: SMP-SCHEDULER PASS cpus=4 affinity=fixed tls=isolated joins=complete",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4"
+      ]
+    }
+  ]
+}

@@ -1,4 +1,6 @@
 //! x86-64 bootstrap. Architectural port access stays here.
+/// Representational ceiling; online CPU count is discovered separately.
+pub(crate) const CPU_CAPACITY: usize = 1;
 #[cfg(feature = "test-cxx")]
 pub mod cxx_image;
 #[cfg(feature = "test-cxx")]

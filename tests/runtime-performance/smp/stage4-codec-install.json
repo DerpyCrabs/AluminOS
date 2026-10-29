@@ -1,0 +1,14 @@
+{
+  "status": "WITHDRAWN: excluded from active implementation and SMP acceptance",
+  "reason": "User prohibits replacing Ladybird execution semantics to force parallelism",
+  "historical_remote_runs": {
+    "red": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793268376367030209-1786551",
+    "green": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793268435670987419-1798845"
+  },
+  "limitations": "Compact link-proof extraction did not finish verification before scope withdrawal; no install acceptance claim",
+  "scope_disposition": {
+    "status": "Withdrawn from active implementation and SMP acceptance",
+    "date": "2026-10-29"
+  },
+  "historical_status": "Withdrawn, not accepted"
+}

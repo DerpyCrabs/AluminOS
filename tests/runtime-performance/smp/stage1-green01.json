@@ -1,0 +1,21 @@
+{
+  "status": "focused four-CPU timer/SGI pass; full stage1 acceptance pending",
+  "remote_root": "spark-3:/home/crab/Projects/AluminOS-runs/run.JWwvCwOy/target/xtask/logs/run-1793185101805613140-3529149",
+  "command": "./scripts/remote.sh run --target aarch64 --case smp --timeout 40",
+  "harness_exit": 0,
+  "markers": [
+    "AluminOS: SMP BEGIN cpus=4",
+    "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+    "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+    "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+    "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+    "AluminOS: SMP PASS cpus=4",
+    "AluminOS: TEST PASS"
+  ],
+  "sha256": {
+    "aarch64-smp-1793185116246493450-3529149/serial.log": "645f641bfbe89706333beadec801c98db03617f4ba90b05804e6e7444cdae93b",
+    "aarch64-smp-1793185116246493450-3529149/qmp.jsonl": "b224905d19064717f3790c53ab24ee913ca24c1f80f2916868bfcbcf6cd356e2",
+    "aarch64-smp-1793185116246493450-3529149/command.txt": "c635545fac73ad2c6c0808d5cc950dae772ab3af6fe104306d3e9830d8225c86",
+    "source-manifest.json": "f0200813b16ce5d26e5e46dc9779f052fc2a26a71d13d8f48088431d0ee78b03"
+  }
+}

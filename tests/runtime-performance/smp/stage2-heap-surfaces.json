@@ -1,0 +1,112 @@
+{
+  "status": "Heap and surface subtests verified; full stage2 incomplete",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.0M9JlVSU/target/xtask/logs/run-1793188579344574601-4169760",
+      "guest": "aarch64-smp-memory-1793188593962787496-4169760",
+      "scope": "Heap/physical/mapping subtests pass; no surface registry in this candidate",
+      "serial_markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline=49072 restored=49072",
+        "AluminOS: SMP-FAULTS CPU id=0 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=1 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=2 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=3 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-LOCK transactions=4096 contended=3055 wait-ticks=32589504 hold-ticks=21324352 max-wait=222880 max-hold=194288 block-leaves=88 frequency=1000000000",
+        "AluminOS: SMP-OWNERS PASS cpus=4 rounds=256 frame-allocations=16384 maps=1024 protects=2048 unmaps=1024 backing=restored ticks=85290608 frequency=1000000000",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "d4e2e055b345927493cf382b39a79dcc1b7536617d71adcc3ce881a87b6c3e4b",
+        "command.txt": "43161c187ab93b509b86ebe5b2b058bba2fd84203fdfe245f7d8fecf729e01bc",
+        "firmware.sha256": "616e56c5e044b81d8e7357a0373dbd562ab01275306f1242098c04c86e4a04c4",
+        "image.sha256": "60dc620728b4767c96b40d26c07e0e6ae0d92ab80dc8e64227a00584040281c5",
+        "provenance.txt": "5eaa3894f4880aea52be5360ebd7d41821910ddc19335f5fc3bf48b6501f04b1",
+        "qemu-binary.sha256": "d4d4077045bf8b526ca0d3407359202edb7def16980eed50da93ef1e4b85204a",
+        "qemu-roms.sha256": "33da5967afa02a17460e54de91bd2cfc770697838584e54f83b69e7fa26c6c83",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "3192dbe1588aaf29a4f875a4d8f68af527ce895f7f472b5548921d2cfaa6e543",
+        "result.txt": "2556085d67fa26c73d52d88f42e8c00f7fc312c63df94cf4e819411730a73112",
+        "serial.log": "ab7822785f78b6c5beb68a71db14398e93e863112a6e0236bbe333481ae71c8b",
+        "source-manifest.json": "755ab35c23b96c7f118bdecfa627accb15997b186f281b31e7570f92d9f77e7a"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.MzSOAuhe/target/xtask/logs/run-1793189073401066656-64224",
+      "guest": "aarch64-smp-memory-1793189091922523313-64224",
+      "scope": "RED: whole registry retained empty BTreeMap allocation, heap restoration rejected",
+      "serial_markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP FAIL heap stress/reclamation",
+        "AluminOS: TEST FAIL"
+      ],
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "9efe4624d5399b57caf9d0e336ad6c8a0fe21d18edc941c8c35a107f0fa61a95",
+        "command.txt": "f933e3314c51f92092d9ab33486f60c5c833fa699cbd72a9764f17b4b04c81cd",
+        "firmware.sha256": "0ee360b7608d71ecc02e052099c31e04ac806e654bd9579e15d567df2315128d",
+        "image.sha256": "dc6102e0011f09882cb6a2c170de4b5ea5d45f38ea0b023692a285a96f4da09b",
+        "provenance.txt": "940900d70d18d910efc69cb7f63cad7fe5dd46d41026dc2f79080f5c430d3330",
+        "qemu-binary.sha256": "23fab9dba1056eb08f1bef554746ea2a4d4165b5b9ad241a642500a0e2e77510",
+        "qemu-roms.sha256": "67b6f6cfb9fb7f6c31c8758b8d6e69154f7e168ffede5115260fdb20fdfe0886",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "2a36a3286b5e44e3d825c3f43b415a0f5fd946199e32bda836e1528ac3e763a2",
+        "result.txt": "8c04fa66d09a5945863efd67d1188d29366ee482eee393effb9d2924493bad5f",
+        "serial.log": "d0f5ddff335f3d157a7f50a7fe9e6826a8c7a5d2f25d6a2c4e7b649a35798720",
+        "source-manifest.json": "b46a855ee7970d57148ef61877af62767ef1f81f56321c677d9ead6a37e091e2"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.xXUGklsp/target/xtask/logs/run-1793189298955156253-105426",
+      "guest": "aarch64-smp-memory-1793189317701982476-105426",
+      "scope": "GREEN subtests: actual registry concurrent publication/lease checks and quiescent destruction, exact heap restoration; full stage2 remains RED",
+      "serial_markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP-SURFACES PASS cpus=4 rounds=256 retained-readers=blocked wrong-writer=blocked pixels=reused release-readers=retained",
+        "AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline=49072 restored=49072",
+        "AluminOS: SMP-FAULTS CPU id=0 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=1 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=2 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=3 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-LOCK transactions=4096 contended=3052 wait-ticks=43792944 hold-ticks=26776464 max-wait=276640 max-hold=216224 block-leaves=88 frequency=1000000000",
+        "AluminOS: SMP-OWNERS PASS cpus=4 rounds=256 frame-allocations=16384 maps=1024 protects=2048 unmaps=1024 backing=restored ticks=111122416 frequency=1000000000",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "80233adc9068bd0229c08cf69fb23dab948953a9b03fcbbe1f12615ed802582b",
+        "command.txt": "f46c4959b4cdc36107a99c730346cfd24c9c06c7324fe968ed27838b643bb382",
+        "firmware.sha256": "bcda5fcfc50aac7e5a944d7380caaada0fe0d8395fc0fe61b429d6374f6a3a17",
+        "image.sha256": "1215b075ed2f1015a41505884dc2bf5485120ddf31a87a219a93cb1b4363032f",
+        "provenance.txt": "ba5c2fe026fb2bc7c227d2b6b3b1ddb3cd86ebc14b56df67210b8e2a45ecc7e3",
+        "qemu-binary.sha256": "856f4601c15076e22f2e00ffd205881b61bddb0eb826b0a8c641864b4413709c",
+        "qemu-roms.sha256": "4a821e2094a89435abd3d446a131bbcc19726dd2ed048930c03a5d60d8d31b7d",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "6f0d5b7be0856238879783571554629500cf4a7876aea870cb9f1df0f3434023",
+        "result.txt": "2556085d67fa26c73d52d88f42e8c00f7fc312c63df94cf4e819411730a73112",
+        "serial.log": "a6c38387c3776cb34a8830da85d653e5140722f3e20b1490e46c61478d08499e",
+        "source-manifest.json": "62f012ce74aa742520695f153b8ee3a40b933a5ac6d46395c4d3873c07a49bb6"
+      }
+    }
+  ]
+}

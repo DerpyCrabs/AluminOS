@@ -64,3 +64,15 @@ path exceeded Unix socket address length. Both failed launches are retained.
 APT daily/upgrade, man-db and fstrim timers are stopped during measurement.
 The actual benchmark remains default10iterations/16suites/480steps with no
 workload, callback, clock or score replacement.
+
+## SMP comparison preparation (2026-10-28)
+
+The explicit `smp` VM profile selects4vCPU/8GiB. `vm/launch.py --pinning
+5,6,7,8:9 --affinity-evidence <new-directory>` starts an owned stopped QEMU,
+queries actual vCPU thread IDs and applies the same pre-cont affinity helper
+as AluminOS. The default helper is `xtask/qemu_affinity.py` from this checkout;
+`--affinity-helper` supplies its retained copy for remote setup. Every old
+unpinned profile remains available. `start-browser.sh 4` validates the actual
+4CPU guest; its default remains1. TLS fixtures must be current at guest wall
+clock time, and each server start needs a fresh request-log directory.
+SMP scores and acceptance belong in tests/runtime-performance/smp/.

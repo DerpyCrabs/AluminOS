@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 pub mod client;
+pub mod worker;
+pub mod engine;
 use alloc::{string::ToString, vec::Vec};
 
 const HEADER_LIMIT: usize = 16_384;

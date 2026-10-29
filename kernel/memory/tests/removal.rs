@@ -141,3 +141,6 @@ fn owned_alias_is_view_permission_only_and_never_executable() {
         Err(ManifestError::WritableExecutableAlias)
     );
 }
+
+// Compile the production arena with this fixture's real x86 journal policy.
+mod arch { pub(crate) use crate::x86 as paging; }

@@ -143,7 +143,7 @@ fn pci_device_claim_blocks_ecam_bar_and_unknown_extents_on_failure() {
         lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [None; 6],
         quarantine_windows: [None; 16],
-        healthy: true,
+        healthy: true, runtime_transferred: false,
         borrowed_bars: 0,
     };
     claim.bars[0] = Some(DeviceBar {
@@ -285,7 +285,7 @@ fn pci_device_live_a_revoked_when_b_decode_cleanup_is_unverified() {
         let mut a=FunctionClaim {
             config:Span::new(0x100000,4096).unwrap(),
             lease:core::num::NonZeroUsize::new(1).unwrap(),
-            bars:[None;6], quarantine_windows:[None;16],healthy:true,borrowed_bars:0,
+            bars:[None;6], quarantine_windows:[None;16],healthy:true,runtime_transferred:false,borrowed_bars:0,
         };
         a.bars[0]=Some(DeviceBar{physical:Span::new(0x80000000,4096).unwrap(),lease:None});
         // A already holds its live BAR before B enters failed-claim cleanup.
@@ -322,4 +322,24 @@ fn pci_device_bme_clear_write_failure_stops_before_sizing() {
     let mut c = Config::new(); c.command = 6; c.fail = Some(1);
     assert_eq!(clear_bus_master(&mut c), Err(HostError::Mapping));
     assert_eq!(c.writes, [(4, 2)]);
+}
+
+#[test]
+fn transferred_claim_keeps_bar_reservations_and_alias_exclusion() {
+    use host_policy::{DeviceBar, FunctionClaim, Span};
+    let extent = Span::new(0x80000000, 4096).unwrap();
+    let mut claim = FunctionClaim {
+        config: Span::new(0x100000, 4096).unwrap(),
+        lease: core::num::NonZeroUsize::new(1).unwrap(),
+        bars: [Some(DeviceBar { physical: extent, lease: None }), None, None, None, None, None],
+        quarantine_windows: [None; 16], healthy: true,
+        runtime_transferred: false, borrowed_bars: 0,
+    };
+    assert_eq!(claim.borrow_bar(0), Ok(4096));
+    claim.runtime_transferred = true;
+    claim.release_bar(0);
+    assert_eq!(claim.borrowed_bars, 1);
+    assert_eq!(claim.borrow_bar(0), Err(HostError::Denied));
+    assert!(claim.conflicts(extent));
+    assert!(claim.conflicts(claim.config));
 }

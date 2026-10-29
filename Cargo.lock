@@ -63,6 +63,9 @@ dependencies = [
 [[package]]
 name = "aluminos-executor"
 version = "0.1.0"
+dependencies = [
+ "spin",
+]
 
 [[package]]
 name = "aluminos-filesystem"
@@ -100,10 +103,10 @@ dependencies = [
  "aluminos-acpi",
  "aluminos-browser-interaction",
  "aluminos-browser-runtime",
- "aluminos-executor",
  "aluminos-browser-services",
  "aluminos-desktop",
  "aluminos-display",
+ "aluminos-executor",
  "aluminos-filesystem",
  "aluminos-font",
  "aluminos-http",
@@ -125,6 +128,7 @@ dependencies = [
  "aluminos-virtio",
  "limine",
  "rustls",
+ "spin",
  "unwinding",
 ]
 
@@ -133,6 +137,7 @@ name = "aluminos-libc-native-runtime"
 version = "0.1.0"
 dependencies = [
  "aluminos-native-services",
+ "spin",
 ]
 
 [[package]]
@@ -142,6 +147,9 @@ version = "0.1.0"
 [[package]]
 name = "aluminos-memory"
 version = "0.1.0"
+dependencies = [
+ "spin",
+]
 
 [[package]]
 name = "aluminos-native-services"
@@ -189,6 +197,9 @@ version = "0.1.0"
 [[package]]
 name = "aluminos-scheduler"
 version = "0.1.0"
+dependencies = [
+ "spin",
+]
 
 [[package]]
 name = "aluminos-serial"
@@ -922,6 +933,12 @@ dependencies = [
  "heapless",
  "managed",
 ]
+
+[[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
 
 [[package]]
 name = "stable_deref_trait"

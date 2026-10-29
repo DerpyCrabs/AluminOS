@@ -1,11 +1,26 @@
 # AluminOS · Goal for autonomous development
 
-## Current execution instructions (2026-10-27)
+## Current execution instructions (2026-10-28)
 
-The user subsequently restricted implementation and testing to **x86 only**, and
-permitted QEMU setup/testing on Spark1. Preserve existing ARM sources; do not
-infer ARM acceptance from x86 results. The original both-target objective below
-remains unfulfilled, rather than being silently narrowed to x86 completion.
+The active user goal is ARM/KVM SMP native execution and in-process parallel
+Ladybird on spark-3. This supersedes the earlier x86-only restriction and the
+older requirement to implement x86 SMP before ARM consumers. Preserve x86
+sources; x86 may remain single-CPU behind shared interfaces, with an expiring
+HACKS entry. Use spark-2/spark-3 for builds (nightly-2026-10-26, at most eight
+jobs); spark-1 is authorized for QEMU setup/tests only. Ladybird/dependency
+archives, mlibc pin and official Speedometer tree must remain byte-identical.
+The six ordered red-green guest gates and comparison requirements are recorded
+in tests/runtime-performance/smp/PLAN.md. Section 8 still applies.
+
+## Browser semantics clarification (2026-10-29)
+
+The user reaffirmed that Ladybird need not parallelize work it keeps on its
+owner. Remove OS limitations on existing application threads; do not replace
+browser algorithms/plugins or add application workers merely to increase
+parallelism or benchmark scores. Byte-identical archives alone are insufficient
+if a link wrapper substitutes the browser's implementation. The experimental
+ImageCodec replacement and install wrapper are withdrawn from active source and
+acceptance. Retain honest profiles for owner-local decoder/application work.
 
 ## Original scope override (2026-10-26; execution instructions above supersede runner/target restrictions)
 

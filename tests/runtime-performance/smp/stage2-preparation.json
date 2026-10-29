@@ -1,0 +1,158 @@
+{
+  "scope": "Hosted frame red-green and fixture repair; full stage2 guest remains red. Raw wrapper logs include original runner/source/guest paths.",
+  "records": {
+    "aluminos-smp-memory-red.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-memory-red.txt",
+      "sha256": "154054e47da57ec24da6d00e487157ecd71eec97d210ffe892ea3426cd8f3a06",
+      "result_lines": [
+        "xtask: missing or inconsistent four-CPU owned-memory/fault evidence; logs: /home/crab/Projects/AluminOS-runs/run.kXRYmYdl/target/xtask/logs/run-1793186498421679993-3797957/aarch64-smp-memory-1793186512916054281-3797957"
+      ]
+    },
+    "aluminos-smp-refactored-guest.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-refactored-guest.txt",
+      "sha256": "1211f7bba015a7ebab971e942fe9847e2363b7156a1a854710d889bc0b6faeb5",
+      "result_lines": []
+    },
+    "aluminos-smp-x86-build.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-x86-build.txt",
+      "sha256": "43d3bb02853b001c000a328dcf057c0f96c6bbc628a8c3c349635e0fe20da24a",
+      "result_lines": []
+    },
+    "aluminos-smp-host-tail.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-host-tail.txt",
+      "sha256": "700fea7e7a989839c8e3658dbfb890753aee34b5249783652e7fd0703dc9867f",
+      "result_lines": [
+        "Ran 2 tests in 0.149s",
+        "OK",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "arch-check: bootstrap source policy passed (not a runtime architecture audit)"
+      ]
+    },
+    "aluminos-smp-host-suite-spark2.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-host-suite-spark2.txt",
+      "sha256": "a9db726ad6f7f64a0d5162c2fa558fc31ebe96b762e04d3232850cf72020b950",
+      "result_lines": [
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.04s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "Ran 1 test in 0.002s",
+        "OK",
+        "Ran 26 tests in 1.356s",
+        "OK",
+        "Ran 5 tests in 0.182s",
+        "OK",
+        "Ran 3 tests in 0.001s",
+        "OK",
+        "Ran 1 test in 0.298s",
+        "OK",
+        "Ran 1 test in 0.099s",
+        "OK",
+        "Ran 2 tests in 0.011s",
+        "OK",
+        "Ran 1 test in 0.008s",
+        "OK",
+        "Ran 2 tests in 0.041s",
+        "FAILED (failures=1)"
+      ]
+    },
+    "aluminos-smp-fixture-green02.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-fixture-green02.txt",
+      "sha256": "8bea52ba4a0bbf7dbd69c45036dad33ad793f9b7b1419215c886c76fdc880bf5",
+      "result_lines": [
+        "test result: ok. 128 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s",
+        "arch-check: bootstrap source policy passed (not a runtime architecture audit)"
+      ]
+    },
+    "aluminos-smp-frames-green03.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-frames-green03.txt",
+      "sha256": "ac51b6fe935f844ad24146626c732798bb3d66d7263dff1562ce30e1a3e0ed8d",
+      "result_lines": [
+        "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test four_producers_keep_disjoint_leases_and_reclaim_on_another_thread ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+        "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s"
+      ]
+    },
+    "aluminos-smp-frames-green02.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-frames-green02.txt",
+      "sha256": "9186d99dba2a8a354b51204e9f3b83bd79494246f6d90f927a2f541475c42a0d",
+      "result_lines": [
+        "error[E0453]: allow(unsafe_code) incompatible with previous forbid",
+        "error: implementation of an `unsafe` method",
+        "error[E0453]: allow(unsafe_code) incompatible with previous forbid",
+        "error: implementation of an `unsafe` method",
+        "error[E0453]: allow(unsafe_code) incompatible with previous forbid",
+        "error: implementation of an `unsafe` method",
+        "error: could not compile `aluminos-memory` (lib) due to 6 previous errors"
+      ]
+    },
+    "aluminos-smp-frames-green.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-frames-green.txt",
+      "sha256": "b7728dd6d27cdb075262410720ba7581927f57b0d5b9962853b7255874b8b38c",
+      "result_lines": [
+        "error: failed to select a version for the requirement `spin = \"=0.10.0\"`"
+      ]
+    },
+    "aluminos-smp-frames-red.txt": {
+      "runner": "spark-2",
+      "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-frames-red.txt",
+      "sha256": "d11417a08ea96b18c98f201bdcc756af474ed19054a0d51806f3a0d4e7c5138f",
+      "result_lines": [
+        "error[E0277]: `RefCell<frames::State<256>>` cannot be shared between threads safely",
+        "error: could not compile `aluminos-memory` (test \"concurrent_frames\") due to 1 previous error"
+      ]
+    }
+  }
+}

@@ -1,5 +1,8 @@
 //! Pure EL1 stage-1 descriptors; no hardware or activation authority.
 #![forbid(unsafe_code)]
+/// Architecture-owned maximum journal size; numeric policy, not mapping authority.
+pub const OWNED_JOURNAL_WRITES: usize = 520;
+
 use aluminos_memory::tables::{Decoded, LeafAccess, Location, TableEncoder, TableError};
 use aluminos_memory::{MemoryKind, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange};
 

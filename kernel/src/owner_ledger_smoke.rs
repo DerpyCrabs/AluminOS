@@ -45,6 +45,7 @@ pub fn run<const F:usize,const M:usize,const T:usize>(backend:&Backend,runtime:&
             assert_eq!(runtime.vm_map(ptr::null_mut(),4096,3,0x22,-1,0,p),0);
             assert_eq!((*p).cast::<i32>().read_volatile(),0);
             assert_eq!(runtime.futex_wait((*p).cast(),1,ptr::null()),11);
+            assert_eq!(runtime.futex_wake((*p).cast(),true),0);
         }
         for p in views {
             assert_eq!(runtime.vm_unmap(p,8192),22);
@@ -57,6 +58,7 @@ pub fn run<const F:usize,const M:usize,const T:usize>(backend:&Backend,runtime:&
         let mut p=ptr::null_mut();
         assert_eq!(runtime.anon_allocate(4097,&mut p),0);
         assert_eq!(runtime.futex_wait(p.cast(),1,ptr::null()),11);
+        assert_eq!(runtime.futex_wake(p.cast(),false),0);
         assert_eq!(runtime.anon_free(p,8192),22);
         assert_eq!(runtime.anon_free(p,4097),0);
     }

@@ -1,5 +1,19 @@
 # ADR0108: whole-owned ARM block mappings
 
+SMP extension (2026-10-28): [ADR0116](0116-smp-memory-ordering.md) adds the
+cross-CPU rules to this journal. A shared mapping-owner lock spans expected-word
+validation, descriptor break, broadcast all-level/all-ASID VAAE1IS (or VMALLE1IS),
+DSB ISH completion, replacement publication and metadata commit. Retirement and
+backing reuse wait for architectural completion on every admitted CPU; local IRQ
+masking or an SGI acknowledgment is insufficient. Startup joins validate the
+shared root/control regime and flush inherited translations before application
+work. Existing owner quiescence/pins remain necessary: TLBI does not authorize
+racing application accesses. Failed publication retains poison/quarantine; no
+page-table reclamation is introduced. See stage2-complete-gate.json for per-CPU
+revoked-view faults. Draft SMP ADR acceptance remains blocked by the independent
+audit's production panic and service-placement findings; console contention
+was corrected and independently closed in stage4-console.json.
+
 Status: implemented; focused numeric tests and native display/Google integration
 pass. Full application measurement run.zCsHK5ah completes28.42, below Linux30.49. This does not establish Linux performance parity.
 

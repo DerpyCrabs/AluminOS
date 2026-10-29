@@ -6,22 +6,37 @@ use crate::{
 use aluminos_acpi::host::{Host as AcpiHost, InterruptState};
 use aluminos_scheduler::{Host, Stack};
 
-pub struct ClockIrq<'a>(pub &'a BootstrapHost);
-// SAFETY: BootstrapHost owns the real monotonic clock and same-CPU LIFO masks.
-// Scheduler's unsafe acquisition restricts it to the sole foreground CPU.
+pub struct ClockIrq<'a> {
+    host: &'a BootstrapHost,
+    cpu: usize,
+}
+impl<'a> ClockIrq<'a> {
+    pub fn new(host: &'a BootstrapHost) -> Self {
+        Self { host, cpu: crate::arch::runtime::current_cpu_index().expect("scheduler CPU admission") }
+    }
+    fn check_home(&self) {
+        assert_eq!(crate::arch::runtime::current_cpu_index(), Some(self.cpu), "foreign scheduler Host");
+    }
+}
+// SAFETY: BootstrapHost owns the real monotonic clock and per-CPU LIFO masks.
+// Each operation authenticates the construction CPU; the scheduler's acquisition
+// contract excludes IRQ entry, migration and unwinding across context switches.
 unsafe impl Host for ClockIrq<'_> {
     type Mask = InterruptState;
     fn disable(&self) -> Self::Mask {
+        self.check_home();
         if !crate::component_runtime::native_threads_allowed() {
             crate::component_runtime::fatal("thread-panic-boundary");
         }
-        self.0.disable_interrupts()
+        self.host.disable_interrupts()
     }
     fn restore(&self, mask: Self::Mask) {
-        self.0.restore_interrupts(mask);
+        self.check_home();
+        self.host.restore_interrupts(mask);
     }
     fn now_ns(&self) -> u64 {
-        self.0.now_ns()
+        self.check_home();
+        self.host.now_ns()
     }
 }
 /// Authentic RAM lease; no numeric-to-stack constructor and no fabricated guard.

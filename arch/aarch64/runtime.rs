@@ -30,6 +30,8 @@ pub(crate) fn port_address(base: u16, bytes: usize, offset: usize, width: IoWidt
 #[cfg(not(test))]
 pub use hardware::{Binding, Error, InterruptState, PortRange, Runtime};
 #[cfg(not(test))]
+pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth};
+#[cfg(not(test))]
 mod hardware {
 
     use super::super::{interrupt, irq_boot, memory::Active};
@@ -55,12 +57,7 @@ mod hardware {
     pub struct Binding {
         inner: aluminos_platform::Binding,
     }
-    /// Same-CPU, LIFO restoration token. Cannot be copied or manufactured safely.
-    #[must_use]
-    pub struct InterruptState {
-        bits: u64,
-        _cpu: PhantomData<*mut ()>,
-    }
+    pub type InterruptState = super::super::irq_local::Token;
     /// Caller-supplied exclusive resource owner, never a bare numeric port permit.
     pub struct PortRange<O> {
         _owner: O,
@@ -73,6 +70,7 @@ mod hardware {
         prepared: irq_boot::Prepared,
         boundary: Boundary,
         poisoned: bool,
+        local_irqs: &'static super::super::irq_local::Local,
         _cpu: PhantomData<*mut ()>,
     }
     impl Runtime {
@@ -105,6 +103,9 @@ mod hardware {
                     prepared,
                     boundary: Boundary { fatal, irq },
                     poisoned: false,
+                    // SAFETY: production IRQ/roots preparation admitted the
+                    // sole bootstrap CPU and its retained local resources.
+                    local_irqs: unsafe { super::super::irq_local::admit(0) }.map_err(|_| Error::ChangedState)?,
                     _cpu: PhantomData,
                 },
                 evidence,
@@ -191,6 +192,13 @@ mod hardware {
         }
         /// Exact permanent controller mapping exclusions established by prepare.
         /// Borrowed numeric ranges confer no mapping/access authority.
+        #[cfg(feature="test-smp")]
+        pub(crate) fn secondary_gic_region(&self) -> Result<(usize, u64), Error> {
+            self.check()?;
+            // prepare retains the entire validated GICR mapping at this VA.
+            Ok((super::super::irq_boot::SECONDARY_GICR_VA,
+                self.prepared.reserved_mmio[1].len))
+        }
         pub fn reserved_mmio(&self) -> &[irq_boot::Range] {
             &self.prepared.reserved_mmio
         }
@@ -213,19 +221,23 @@ mod hardware {
         pub fn frequency_hz(&self) -> u64 {
             self.prepared.clock.frequency()
         }
+        /// End a bootstrap smoke/failure path in a masked state without issuing
+        /// a restoration token. This grants no permission to re-enable IRQs or
+        /// discard active tokens; successful handoff requires their depth zero.
+        pub(crate) fn mask_for_handoff(&self) {
+            let _ = mask_local();
+        }
         pub fn disable_interrupts(&self) -> InterruptState {
-            InterruptState {
-                bits: mask_local(),
-                _cpu: PhantomData,
-            }
+            self.local_irqs.disable().expect("admitted local IRQ mask")
         }
         /// # Safety
         /// Consume the matching same-CPU token in LIFO order, with no live critical
         /// section that still requires masking. Counter-only IRQ entries remain live.
         pub unsafe fn restore_interrupts(&self, state: InterruptState) -> Result<(), Error> {
             self.check()?;
-            restore_local(state.bits);
-            Ok(())
+            // SAFETY: caller's no-live-critical-borrow contract; local owner
+            // checks physical CPU, generation and LIFO before changing DAIF.
+            unsafe { self.local_irqs.restore(state) }.map_err(|_| Error::ChangedState)
         }
         /// # Safety
         /// No active critical section/mask token. Every unmasked source is a retained
@@ -271,7 +283,9 @@ mod hardware {
             // SAFETY: guard owns CPU mask/vectors; private Active authenticates
             // backing and reserves a vacant range without caller numeric authority.
             #[cfg(feature = "test-browser-google")]
-            let profile_clock = Some(&self.prepared.clock);
+            let clock = self.prepared.clock.counter_reader();
+            #[cfg(feature = "test-browser-google")]
+            let profile_clock = Some(&clock);
             #[cfg(not(feature = "test-browser-google"))]
             let profile_clock = None;
             let result=unsafe { active.map_owned_inner(pages,layout,profile_clock) }.map_err(Error::OwnedMemory);
@@ -342,6 +356,24 @@ mod hardware {
                 port_address(range.base, range.bytes, offset, width).ok_or(Error::InvalidRange)?;
             write_port(address, width, value)
         }
+    }
+    // Host mask operations deliberately borrow no Runtime or device-controller
+    // state. The local owner authenticates this CPU independently (ADR0116).
+    pub(crate) fn disable_host_interrupts() -> Result<usize, Error> {
+        super::super::irq_local::current().and_then(|local| local.disable())
+            .map(|token| token.into_raw()).map_err(|_| Error::ChangedState)
+    }
+    /// # Safety
+    /// Current CPU's matching LIFO Host token; no live critical borrow remains.
+    pub(crate) unsafe fn restore_host_interrupts(token: usize) -> Result<(), Error> {
+        let local = super::super::irq_local::current().map_err(|_| Error::ChangedState)?;
+        // SAFETY: same opaque-token retirement obligation; local owner validates
+        // CPU, generation and top-of-stack before any state or mask change.
+        unsafe { local.restore_raw(token) }.map_err(|_| Error::ChangedState)
+    }
+    pub(crate) fn host_mask_depth() -> usize {
+        super::super::irq_local::current().and_then(|local| local.depth())
+            .expect("admitted Host mask CPU")
     }
     struct LocalMask {
         saved: u64,
@@ -481,4 +513,18 @@ mod hardware {
     fn write_port(_port: u16, _width: IoWidth, _value: u32) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
+}
+
+/// Identity is issued by architecture CPU admission, never a caller index.
+#[cfg(not(test))]
+pub(crate) fn current_cpu_index() -> Option<usize> {
+    super::irq_local::current().and_then(|local| local.index()).ok()
+}
+
+/// Immutable prepared topology; per-CPU admission is checked separately.
+pub(crate) fn cpu_count() -> usize {
+    #[cfg(feature="test-smp")]
+    { super::smp::cpu_count() }
+    #[cfg(not(feature="test-smp"))]
+    { 1 }
 }

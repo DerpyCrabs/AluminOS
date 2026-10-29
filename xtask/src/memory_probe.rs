@@ -29,6 +29,16 @@ impl MemoryCase {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageCase {
+    Smp,
+    SmpTopology,
+    SmpRuntime,
+    SmpMemory,
+    SmpScheduler,
+    SmpPersonality,
+    SmpHost,
+    SmpForeign,
+    SmpBrowserOwner,
+    SmpBrowserShared,
     Pass,
     DeliberateFail,
     ComponentFatal,
@@ -41,6 +51,9 @@ pub enum ImageCase {
     Browser,
     BrowserGoogle,
     BrowserSpeedometer,
+    BrowserGoogleSmp,
+    BrowserSpeedometerSmp,
+    BrowserSpeedometerSmpSingle,
     MappingBenchmark,
     MemoryCompare,
     OwnerLedger,
@@ -66,6 +79,16 @@ impl ImageCase {
     ];
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Smp => "smp",
+            Self::SmpTopology => "smp-topology",
+            Self::SmpRuntime => "smp-runtime",
+            Self::SmpMemory => "smp-memory",
+            Self::SmpScheduler => "smp-scheduler",
+            Self::SmpPersonality => "smp-personality",
+            Self::SmpHost => "smp-host",
+            Self::SmpForeign => "smp-foreign",
+            Self::SmpBrowserOwner => "smp-browser-owner",
+            Self::SmpBrowserShared => "smp-browser-shared",
             Self::Pass => "pass",
             Self::DeliberateFail => "fail",
             Self::ComponentFatal => "component-fatal",
@@ -78,6 +101,9 @@ impl ImageCase {
             Self::Browser => "browser",
             Self::BrowserGoogle => "browser-google",
             Self::BrowserSpeedometer => "browser-speedometer",
+            Self::BrowserGoogleSmp => "browser-google-smp",
+            Self::BrowserSpeedometerSmp => "browser-speedometer-smp",
+            Self::BrowserSpeedometerSmpSingle => "browser-speedometer-smp-single",
             Self::MappingBenchmark => "mapping-benchmark",
             Self::MemoryCompare => "memory-compare",
             Self::OwnerLedger => "owner-ledger",
@@ -86,6 +112,16 @@ impl ImageCase {
     }
     pub const fn feature(self) -> Option<&'static str> {
         match self {
+            Self::Smp => Some("test-smp"),
+            Self::SmpTopology => Some("test-smp-topology"),
+            Self::SmpRuntime => Some("test-smp-runtime"),
+            Self::SmpMemory => Some("test-smp-memory"),
+            Self::SmpScheduler => Some("test-smp-scheduler"),
+            Self::SmpPersonality => Some("test-smp-personality"),
+            Self::SmpHost => Some("test-smp-host"),
+            Self::SmpForeign => Some("test-smp-foreign"),
+            Self::SmpBrowserOwner => Some("test-smp-browser-owner"),
+            Self::SmpBrowserShared => Some("test-smp-browser-shared"),
             Self::Pass => None,
             Self::DeliberateFail => Some("test-fail"),
             Self::ComponentFatal => Some("test-component-fatal"),
@@ -98,6 +134,9 @@ impl ImageCase {
             Self::Browser => Some("test-browser"),
             Self::BrowserGoogle => Some("test-browser-google"),
             Self::BrowserSpeedometer => Some("test-browser-speedometer"),
+            Self::BrowserGoogleSmp => Some("test-browser-google-smp"),
+            Self::BrowserSpeedometerSmp => Some("test-browser-speedometer-smp"),
+            Self::BrowserSpeedometerSmpSingle => Some("test-browser-speedometer-smp-single"),
             Self::MappingBenchmark => Some("test-mapping-benchmark"),
             Self::MemoryCompare => Some("test-memory-compare"),
             Self::OwnerLedger => Some("test-owner-ledger"),
@@ -111,12 +150,16 @@ impl ImageCase {
             }),
         }
     }
-    pub const fn is_runtime_benchmark(self) -> bool { matches!(self, Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger) }
-    pub const fn is_diagnostic_browser(self) -> bool { matches!(self, Self::BrowserGoogle | Self::BrowserSpeedometer) }
+    pub const fn is_shared_smp(self)->bool{matches!(self,Self::SmpBrowserShared|Self::BrowserSpeedometerSmpSingle)}
+    pub const fn is_smp_browser(self)->bool{matches!(self,Self::SmpForeign|Self::SmpBrowserOwner | Self::SmpBrowserShared|Self::BrowserGoogleSmp|Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle)}
+    pub const fn is_speedometer(self)->bool{matches!(self,Self::BrowserSpeedometer|Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle)}
+    pub const fn is_smp(self) -> bool { matches!(self, Self::Smp | Self::SmpTopology | Self::SmpRuntime | Self::SmpMemory | Self::SmpScheduler | Self::SmpPersonality | Self::SmpHost | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
+    pub const fn is_runtime_benchmark(self) -> bool { matches!(self, Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpBrowserShared) }
+    pub const fn is_diagnostic_browser(self) -> bool { matches!(self, Self::BrowserGoogle | Self::BrowserSpeedometer | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
     pub const fn uses_large_browser_profile(self) -> bool { self.is_diagnostic_browser() || self.is_runtime_benchmark() }
-    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger) }
-    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger) }
-    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger) }
+    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
+    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
+    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
     pub const fn expected(self) -> Verdict {
         match self {
             Self::DeliberateFail | Self::ComponentFatal => Verdict::Fail,

@@ -1,0 +1,16 @@
+{
+  "status": "PASS",
+  "runner": "spark-2",
+  "command": "CARGO_BUILD_JOBS=4 cargo +nightly-2026-10-26 test --locked --workspace --exclude aluminos-kernel",
+  "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host/workspace.txt",
+  "sha256": "251603a41bda58a2d5c444906fbcea108d390d102fa9773d1ab5a76bf29ffa04",
+  "test_result_sections": 99,
+  "totals": {
+    "passed": 527,
+    "failed": 0,
+    "ignored": 5
+  },
+  "limits": [
+    "Workspace host tests; excludes freestanding kernel execution and separate excluded workspaces. Not guest or final architecture acceptance."
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "native1_source": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793269805314132740-2053256/source",
+  "native4_source": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271980792874809-2468026/source",
+  "changed_source_files": [
+    {
+      "file": "kernel/src/browser_guest.rs",
+      "native1_sha256": "65f63a72d0aecde51137167d4c2d2d21dfd5806caa9cfaee39f54a9957733a93",
+      "native4_sha256": "b87f9c108ff55e86c1fe8672982e9f3e1066bd49dea1d6466084e238674a6f59"
+    }
+  ],
+  "disposition": "Only change is mut binding inside cfg(not(feature=\"test-browser-smp\")); excluded in both measured SMP profiles. Compiled SMP implementation unchanged."
+}

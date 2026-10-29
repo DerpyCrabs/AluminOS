@@ -1,0 +1,118 @@
+{
+  "status": "Production native HTTP task panic/owner delivery gate independently accepted",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/http-owner-panic-red.J2yjOdAO/target/xtask/logs/run-1793254901230977364-3497266/aarch64-smp-browser-owner-1793254929906460406-3497266",
+      "scope": "RED: ordinary Err replaces panic; owner rejects missing unwind witness",
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"owner ledger failed, truncated or ran an unrelated workload\")\n",
+      "markers": [
+        "AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce=b12f7ff5cbd73833679a84b15ca8f54d",
+        "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true",
+        "AluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42",
+        "AluminOS: SMP-HTTP-OWNER FAIL callback contract",
+        "AluminOS: TEST FAIL"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=b12f7ff5cbd73833679a84b15ca8f54d\nRESPONSE 200 nonce=b12f7ff5cbd73833679a84b15ca8f54d\nGET /smp-panic host=aluminos.test nonce=b12f7ff5cbd73833679a84b15ca8f54d\nPARTIAL /smp-panic chunks=512 nonce=b12f7ff5cbd73833679a84b15ca8f54d\n",
+      "sha256": {
+        "serial.log": "4e3f8e683da3ae769d3e781a1e55fbac0d07cc328c3eafb3f406ac70ce07ed9a",
+        "result.txt": "7fe46f7a948a9e212340b6b21e58b3a16995c3bfb3bd380b7c7b0b74f2f415dd",
+        "command.txt": "c22f9eb6c40cc0aac8ee604f44c5943eb8f7d7772a3e7f84227bf9fa6dded05e",
+        "image.sha256": "e1f890c1c6325610ced91ee7138806ceb97082262b2122d86b64faacc22bf2ac",
+        "source-manifest.json": "e6cdeacdb120db82fdf8583449a92934ac8b2a997c9ee5f1f58fed85ff9b11ab",
+        "qmp.jsonl": "92d1847bdb78d0009d3ebeb4de36017a89df6196bd6e5cbf5b44b9fe4c11ab67",
+        "https/requests.log": "a8e8bd92423625e7e82d515d50463769c096685634f23756202dea04a46a7c6d",
+        "clock-prelaunch.txt": "62df03fc7c8353685bafd125f1301e2f3e77f7facb1e1cc322f4c1024389e362"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.wKGEdgFV/target/xtask/logs/run-1793254977804160030-3512730/aarch64-smp-browser-owner-1793255005775087621-3512730",
+      "scope": "Diagnostic pre-review green; live prerequisite assert was inside boundary, not final acceptance",
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce=716cec10b23b7ee888c3034f8a1acbe1",
+        "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true",
+        "AluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42",
+        "AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true",
+        "AluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=716cec10b23b7ee888c3034f8a1acbe1\nRESPONSE 200 nonce=716cec10b23b7ee888c3034f8a1acbe1\nGET /smp-panic host=aluminos.test nonce=716cec10b23b7ee888c3034f8a1acbe1\nPARTIAL /smp-panic chunks=512 nonce=716cec10b23b7ee888c3034f8a1acbe1\n",
+      "sha256": {
+        "serial.log": "3d56c759a3cec660a0f20689c6a75e4ca92d516a77a52806bdc01d4b5692c223",
+        "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+        "command.txt": "054c4cb9b6c5dee8874b47aa4b20533e6c1905f0f9e3fb3a5d926bdb3fcac165",
+        "image.sha256": "c1b800cff6e35fa8541b4acb0e10d4bad61a5dcac69ffd5af212f4e31cf71e40",
+        "source-manifest.json": "c1e289b0cc941c712066efb31f3e0b368e185e7317d5bdba89056ef339c74e11",
+        "qmp.jsonl": "e458493c0c390b481f3f5dc199ae7d12a541f2295cd423d6394a36e199365dae",
+        "https/requests.log": "9c3d790cb74c9889fc4fbc5566b5a3e681538535bb8827e69335a9e4c9321958",
+        "clock-prelaunch.txt": "846ae0b7c15f990ef064d9249f03cbae9b210a6e637551c9ae6a6347fc4f9074",
+        "clock-finish.txt": "6d2d0217cfb0e18583449eb7eb2ab9e89fc72c76cef9181f46a7abf63896d37e"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/http-owner-panic-red.J2yjOdAO/target/xtask/logs/run-1793255029288416911-3524011/aarch64-smp-browser-owner-1793255061224951271-3524011",
+      "scope": "RED: false live prerequisite rejected outside boundary; owner deadline fails explicitly, no accepted unwind",
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"owner ledger failed, truncated or ran an unrelated workload\")\n",
+      "markers": [
+        "AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce=de84d2adff1a98d366e3b58500830792",
+        "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true",
+        "AluminOS: SMP-HTTP-OWNER FAIL completion deadline",
+        "AluminOS: TEST FAIL"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=de84d2adff1a98d366e3b58500830792\nRESPONSE 200 nonce=de84d2adff1a98d366e3b58500830792\nGET /smp-panic host=aluminos.test nonce=de84d2adff1a98d366e3b58500830792\nPARTIAL /smp-panic chunks=512 nonce=de84d2adff1a98d366e3b58500830792\n",
+      "sha256": {
+        "serial.log": "94fb4cb196e84e668484a4d7022abade67a99032a444cca53f789c9e774bf6f9",
+        "result.txt": "7fe46f7a948a9e212340b6b21e58b3a16995c3bfb3bd380b7c7b0b74f2f415dd",
+        "command.txt": "9b22cd425c900eb731faca4870f1de117f77267019e30a4970a7177fa93c9ca2",
+        "image.sha256": "9b3faa1e4cffbf8d7192ed279311e12e64e9ce003d899c161d6c783f2bd5880b",
+        "source-manifest.json": "1c63c723cc9aab3de20bf4329f5c2e67498b6afbaa09b5b18840b482a119099d",
+        "qmp.jsonl": "08b0a82a682dc4266d950750e297d9116495628dcf101c1fb9feab5c9d045b96",
+        "https/requests.log": "35a5499e7fbf3ed7c993ea01a7e35e756989b6e918294a73c8417453c9d059c5",
+        "clock-prelaunch.txt": "f7e3594c68dc71126ac6bf234f50bca13de15095879d5d21e8737782ea14823d"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.dtIWAXpZ/target/xtask/logs/run-1793255120694587245-3541652/aarch64-smp-browser-owner-1793255149035779585-3541652",
+      "scope": "FINAL GREEN: real production task unwind with live Manager prerequisite outside boundary, owner failure delivery and CPU2 join42",
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce=76169ea1a4d8580b481e71da46f3582a",
+        "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true",
+        "AluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42",
+        "AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true",
+        "AluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=76169ea1a4d8580b481e71da46f3582a\nRESPONSE 200 nonce=76169ea1a4d8580b481e71da46f3582a\nGET /smp-panic host=aluminos.test nonce=76169ea1a4d8580b481e71da46f3582a\nPARTIAL /smp-panic chunks=512 nonce=76169ea1a4d8580b481e71da46f3582a\n",
+      "sha256": {
+        "serial.log": "48eff2bb6f29866d95b665f7a8520109df6cf2e9b2c1674a5e496bc599732aa5",
+        "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+        "command.txt": "1eb80894dad7c0da4ea6c85efefa8819c63332b18be2b5ba96462a6e4ffc30ae",
+        "image.sha256": "a60711288814587f6bdf113f89ade8ab615119ed4bb1245fc7c50714f0ffb87d",
+        "source-manifest.json": "5e522ac9c19a5e3ed07472bc60ac706695abc711812b56df7833f9a9ba107cec",
+        "qmp.jsonl": "696033102e156631acd6bcfe77b954132116f8f83cf762821403c8b25de5e930",
+        "https/requests.log": "a5338c736975fd0b867c2194fa031c002f0621b1b3fbb17f8a5923426e47aaca",
+        "clock-prelaunch.txt": "aa979a9c5372d5ae811b68207d0a1baaa7487d0404909fb2d47469b95c142611",
+        "clock-finish.txt": "c45d2b1c8d4bed85668f26543bfd85160712462544ec526a9ea3190ca33b3a38"
+      }
+    }
+  ],
+  "limits": [
+    "Rust native operation only, not arbitrary C++ or masked foreign panic",
+    "Witness verifies CPU0 owner poll and CPU1/3 dispatcher progress",
+    "Failed device remains quarantined, no restart/reuse claim",
+    "Full browser and decoder acceptance outstanding"
+  ],
+  "independent_audit": {
+    "agent": "/root/smp_audit",
+    "verdict": "Final GREEN and two RED raw hashes checked; live/pending prerequisites outside boundary fix false-positive; native task panic/terminal8/peer progress/retirement/join42 accepted",
+    "next": "Full Google; no additional prerequisite gate for this path",
+    "limits": [
+      "C++ consumer",
+      "Decoder",
+      "Arbitrary foreign/masked panic"
+    ]
+  }
+}

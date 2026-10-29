@@ -1,5 +1,8 @@
 //! Pure owned four-level descriptors. See kernel/memory/ENCODER-VERIFICATION.md.
 #![forbid(unsafe_code)]
+/// Architecture-owned maximum journal size; numeric policy, not mapping authority.
+pub const OWNED_JOURNAL_WRITES: usize = 256;
+
 use aluminos_memory::tables::{Decoded, LeafAccess, Location, TableEncoder, TableError};
 use aluminos_memory::{MemoryKind, Permissions, PhysAddr, VirtAddr};
 

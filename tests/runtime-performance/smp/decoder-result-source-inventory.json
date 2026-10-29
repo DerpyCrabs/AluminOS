@@ -1,0 +1,524 @@
+{
+  "source_root": "/home/crab/Projects/AluminOS-closure15-normal01/work/native-source",
+  "runner": "spark-2",
+  "status": "Source inventory for ADR0119; transfer not implemented or guest-qualified",
+  "files": [
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/BMPLoader.cpp",
+      "sha256": "b237f7195843c4753abef8b3b21b7db52ac63925d53505569c179e6491e80bdc",
+      "locations": [
+        {
+          "line": 1301,
+          "text": "context.bitmap = TRY(Bitmap::create(format, Gfx::AlphaType::Unpremultiplied, { static_cast<int>(width), static_cast<int>(height) }));"
+        },
+        {
+          "line": 1516,
+          "text": "ErrorOr<NonnullOwnPtr<BMPImageDecoderPlugin>> BMPImageDecoderPlugin::create_impl(ReadonlyBytes data, IncludedInICO included_in_ico)"
+        },
+        {
+          "line": 1523,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> BMPImageDecoderPlugin::create(ReadonlyBytes data)"
+        },
+        {
+          "line": 1528,
+          "text": "ErrorOr<NonnullOwnPtr<BMPImageDecoderPlugin>> BMPImageDecoderPlugin::create_as_included_in_ico(Badge<ICOImageDecoderPlugin>, ReadonlyBytes data)"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/GIFLoader.cpp",
+      "sha256": "079c089f18cd3e1b4814792b522264b493a42f15c4193c47afd77c137d8a3404",
+      "locations": [
+        {
+          "line": 153,
+          "text": "context.frame_buffer = TRY(Bitmap::create(BitmapFormat::BGRA8888, { context.logical_screen.width, context.logical_screen.height }));"
+        },
+        {
+          "line": 154,
+          "text": "context.prev_frame_buffer = TRY(Bitmap::create(BitmapFormat::BGRA8888, { context.logical_screen.width, context.logical_screen.height }));"
+        },
+        {
+          "line": 411,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> GIFImageDecoderPlugin::create(ReadonlyBytes data)"
+        },
+        {
+          "line": 502,
+          "text": ".image = TRY(m_context->frame_buffer->clone()),"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/ICOLoader.cpp",
+      "sha256": "55a01b5dd3f7746cfe0f49efa3bc2377abb06d88bb4230a305a18377ad389573",
+      "locations": [
+        {
+          "line": 172,
+          "text": "auto png_decoder = TRY(PNGImageDecoderPlugin::create({ context.data + desc.offset, desc.size }));"
+        },
+        {
+          "line": 177,
+          "text": "auto bmp_decoder = TRY(BMPImageDecoderPlugin::create_as_included_in_ico({}, { context.data + desc.offset, desc.size }));"
+        },
+        {
+          "line": 199,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> ICOImageDecoderPlugin::create(ReadonlyBytes data)"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/JPEGLoader.cpp",
+      "sha256": "bde9c9e98c786d74842652fe9e176309a9acd5e5b43f77c07112d58dd39a43cc",
+      "locations": [
+        {
+          "line": 96,
+          "text": "rgb_bitmap = TRY(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRx8888, { static_cast<int>(cinfo.output_width), static_cast<int>(cinfo.output_height) }));"
+        },
+        {
+          "line": 107,
+          "text": "cmyk_bitmap = TRY(CMYKBitmap::create_with_size({ static_cast<int>(cinfo.output_width), static_cast<int>(cinfo.output_height) }));"
+        },
+        {
+          "line": 185,
+          "text": "rgb_bitmap = TRY(cmyk_bitmap->to_low_quality_rgb());"
+        },
+        {
+          "line": 219,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> JPEGImageDecoderPlugin::create(ReadonlyBytes data)"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/JPEGXLLoader.cpp",
+      "sha256": "951838e5df93fd689264a0caec8b7159ddca8e4d178862a8dd88ef4b88e194dd",
+      "locations": [
+        {
+          "line": 152,
+          "text": "auto bitmap = TRY(Bitmap::create(Gfx::BitmapFormat::RGBA8888, m_alpha_premultiplied, m_size));"
+        },
+        {
+          "line": 209,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> JPEGXLImageDecoderPlugin::create(ReadonlyBytes data)"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/PNGLoader.cpp",
+      "sha256": "e19dfc94d5bdf5ea6529c9fe3003e8b5f6b431aa2a443e4e3ab687e61b21453e",
+      "locations": [
+        {
+          "line": 57,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> PNGImageDecoderPlugin::create(ReadonlyBytes bytes)"
+        },
+        {
+          "line": 67,
+          "text": "auto bitmap = TRY(Bitmap::create(BitmapFormat::BGRA8888, AlphaType::Premultiplied, decoder->m_context->size));"
+        },
+        {
+          "line": 232,
+          "text": "auto oriented_bmp = TRY(ExifOrientedBitmap::create(orientation, img->size(), img->format()));"
+        },
+        {
+          "line": 253,
+          "text": "auto frame_bitmap = TRY(Bitmap::create(BitmapFormat::BGRA8888, AlphaType::Unpremultiplied, frame_size));"
+        },
+        {
+          "line": 268,
+          "text": "auto output_buffer = TRY(Bitmap::create(BitmapFormat::BGRA8888, AlphaType::Unpremultiplied, size));"
+        },
+        {
+          "line": 309,
+          "text": "prev_output_buffer = TRY(output_buffer->clone());"
+        },
+        {
+          "line": 314,
+          "text": "painter->draw_bitmap(frame_rect, Gfx::ImmutableBitmap::create(*decoded_frame_bitmap), decoded_frame_bitmap->rect(), Gfx::ScalingMode::NearestNeighbor, {}, 1.0f, Gfx::CompositingAndBlendingOperator::Copy);"
+        },
+        {
+          "line": 318,
+          "text": "painter->draw_bitmap(frame_rect, Gfx::ImmutableBitmap::create(*decoded_frame_bitmap), decoded_frame_bitmap->rect(), ScalingMode::NearestNeighbor, {}, 1.0f, Gfx::CompositingAndBlendingOperator::SourceOver);"
+        },
+        {
+          "line": 325,
+          "text": "frame_descriptors.append({ TRY(output_buffer->clone()), duration_ms() });"
+        },
+        {
+          "line": 337,
+          "text": "painter->draw_bitmap(frame_rect, Gfx::ImmutableBitmap::create(*prev_output_buffer), IntRect { x, y, width, height }, Gfx::ScalingMode::NearestNeighbor, {}, 1.0f, Gfx::CompositingAndBlendingOperator::Copy);"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/TIFFLoader.cpp",
+      "sha256": "113da3052f46537feeb837048376d9afd2525d4790eeef4708d2bee6ea8d1b44",
+      "locations": [
+        {
+          "line": 332,
+          "text": "return ExifOrientedCMYKBitmap::create(*metadata().orientation(), { m_image_width, *metadata().image_length() });"
+        },
+        {
+          "line": 333,
+          "text": "return ExifOrientedBitmap::create(*metadata().orientation(), { m_image_width, *metadata().image_length() }, BitmapFormat::BGRA8888);"
+        },
+        {
+          "line": 767,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> TIFFImageDecoderPlugin::create(ReadonlyBytes data)"
+        },
+        {
+          "line": 787,
+          "text": "return ImageFrameDescriptor { TRY(m_context->cmyk_bitmap()->to_low_quality_rgb()), 0 };"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/TinyVGLoader.cpp",
+      "sha256": "a5ceeb1eb259136e2b097a0ffaf5b3273acf5c185ef49cb9199ab36d178d2320",
+      "locations": [
+        {
+          "line": 542,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> TinyVGImageDecoderPlugin::create(ReadonlyBytes bytes)"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/WebPLoader.cpp",
+      "sha256": "be757e708e5318e2e3ae2d5eab6821d5791d4c90b1e266af3d51d591b3bbccdf",
+      "locations": [
+        {
+          "line": 142,
+          "text": "auto bitmap = TRY(Bitmap::create(bitmap_format, Gfx::AlphaType::Unpremultiplied, context.size));"
+        },
+        {
+          "line": 153,
+          "text": "auto bitmap = TRY(Bitmap::create(bitmap_format, Gfx::AlphaType::Unpremultiplied, context.size));"
+        },
+        {
+          "line": 173,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> WebPImageDecoderPlugin::create(ReadonlyBytes data)"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/AVIFLoader.cpp",
+      "sha256": "3edf2b94bee571e0f9edab82c73d3af25af04934b896dc11985288f26eca6669",
+      "locations": [
+        {
+          "line": 108,
+          "text": "auto bitmap = TRY(Bitmap::create(bitmap_format, context.size.value()));"
+        },
+        {
+          "line": 141,
+          "text": "ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> AVIFImageDecoderPlugin::create(ReadonlyBytes data)"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/Bitmap.cpp",
+      "sha256": "775397d84c671a3524236598b2eb7bf57d035a8577921ba6c2b56f81242e06f0",
+      "locations": [
+        {
+          "line": 75,
+          "text": "ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create(BitmapFormat format, IntSize size)"
+        },
+        {
+          "line": 81,
+          "text": "ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create(BitmapFormat format, AlphaType alpha_type, IntSize size)"
+        },
+        {
+          "line": 87,
+          "text": "ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable(BitmapFormat format, AlphaType alpha_type, IntSize size)"
+        },
+        {
+          "line": 90,
+          "text": "return Bitmap::create(format, alpha_type, size);"
+        },
+        {
+          "line": 93,
+          "text": "return Error::from_string_literal(\"Gfx::Bitmap::create_shareable size overflow\");"
+        },
+        {
+          "line": 99,
+          "text": "auto bitmap = TRY(Bitmap::create_with_anonymous_buffer(format, alpha_type, buffer, size));"
+        },
+        {
+          "line": 116,
+          "text": "m_destruction_callback = [data = m_data, size_in_bytes = this->size_in_bytes()] {"
+        },
+        {
+          "line": 117,
+          "text": "kfree_sized(data, size_in_bytes);"
+        },
+        {
+          "line": 121,
+          "text": "ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_wrapper(BitmapFormat format, AlphaType alpha_type, IntSize size, size_t pitch, void* data, Function<void()>&& destruction_callback)"
+        },
+        {
+          "line": 124,
+          "text": "return Error::from_string_literal(\"Gfx::Bitmap::create_wrapper size overflow\");"
+        },
+        {
+          "line": 134,
+          "text": ", m_destruction_callback(move(destruction_callback))"
+        },
+        {
+          "line": 141,
+          "text": "ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_with_anonymous_buffer(BitmapFormat format, AlphaType alpha_type, Core::AnonymousBuffer buffer, IntSize size)"
+        },
+        {
+          "line": 144,
+          "text": "return Error::from_string_literal(\"Gfx::Bitmap::create_with_anonymous_buffer size overflow\");"
+        },
+        {
+          "line": 149,
+          "text": "ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_with_raw_data(BitmapFormat format, AlphaType alpha_type, ReadonlyBytes raw_data, IntSize size)"
+        },
+        {
+          "line": 152,
+          "text": "return Error::from_string_literal(\"Gfx::Bitmap::create_with_raw_data size overflow\");"
+        },
+        {
+          "line": 172,
+          "text": "auto new_bitmap = TRY(Bitmap::create(format(), alpha_type(), size()));"
+        },
+        {
+          "line": 186,
+          "text": "auto new_bitmap = TRY(Gfx::Bitmap::create(format(), alpha_type(), { crop.width(), crop.height() }));"
+        },
+        {
+          "line": 210,
+          "text": "auto scaled_bitmap = TRY(Gfx::Bitmap::create(format(), alpha_type(), { width, height }));"
+        },
+        {
+          "line": 227,
+          "text": "auto bitmap = TRY(Bitmap::create_with_anonymous_buffer(format(), alpha_type(), move(buffer), size()));"
+        },
+        {
+          "line": 234,
+          "text": "if (m_destruction_callback)"
+        },
+        {
+          "line": 235,
+          "text": "m_destruction_callback();"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/Bitmap.h",
+      "sha256": "5c5b0a6049be753c87712537e53fbd89f1a09ae5357dc321f77e259514ca5f2f",
+      "locations": [
+        {
+          "line": 157,
+          "text": "Function<void()> m_destruction_callback;"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/CMYKBitmap.cpp",
+      "sha256": "f8e0de41077af3aa1b74a639c212933a81f9fa91f8d29a7f12b223a4d78c63a8",
+      "locations": [
+        {
+          "line": 12,
+          "text": "ErrorOr<NonnullRefPtr<CMYKBitmap>> CMYKBitmap::create_with_size(IntSize const& size)"
+        },
+        {
+          "line": 24,
+          "text": "ErrorOr<NonnullRefPtr<Bitmap>> CMYKBitmap::to_low_quality_rgb() const"
+        },
+        {
+          "line": 27,
+          "text": "m_rgb_bitmap = TRY(Bitmap::create(BitmapFormat::BGRx8888, m_size));"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/VectorGraphic.cpp",
+      "sha256": "66f70c41fa5e5829031e326ee60fa08719549cc8b9d2e76919f2599d4bf443a7",
+      "locations": [
+        {
+          "line": 15,
+          "text": "auto bitmap = TRY(Bitmap::create(Gfx::BitmapFormat::BGRA8888, size));"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ColorSpace.cpp",
+      "sha256": "172b83fd6ffcb7d121a5cadd8739daa23374fa40b7ebb39759b46eed8d88a074",
+      "locations": [
+        {
+          "line": 95,
+          "text": "return ColorSpace { make<Details::ColorSpaceImpl>(SkColorSpace::MakeRGB(transfer_function, gamut)) };"
+        },
+        {
+          "line": 105,
+          "text": "auto color_space_result = SkColorSpace::Make(icc_profile);"
+        },
+        {
+          "line": 113,
+          "text": "color_space_result = SkColorSpace::MakeRGB(transfer_function, icc_profile.toXYZD50);"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/ExifOrientedBitmap.h",
+      "sha256": "62e5a7743147c8204b87c4a8b8dbf0ccc3c027108a2bbd0088b599f08bd4b374",
+      "locations": [
+        {
+          "line": 24,
+          "text": "auto bitmap = TRY(Bitmap::create(format, oriented_size(size, orientation)));"
+        },
+        {
+          "line": 31,
+          "text": "auto bitmap = TRY(CMYKBitmap::create_with_size(oriented_size(size, orientation)));"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/Libraries/LibGfx/ImageFormats/ImageDecoder.cpp",
+      "sha256": "d18fca43572716ff46d0737acb97d90735cdf73ed72f03592e821045a1c0d633",
+      "locations": [
+        {
+          "line": 29,
+          "text": "{ BMPImageDecoderPlugin::sniff, BMPImageDecoderPlugin::create },"
+        },
+        {
+          "line": 30,
+          "text": "{ GIFImageDecoderPlugin::sniff, GIFImageDecoderPlugin::create },"
+        },
+        {
+          "line": 31,
+          "text": "{ ICOImageDecoderPlugin::sniff, ICOImageDecoderPlugin::create },"
+        },
+        {
+          "line": 32,
+          "text": "{ JPEGImageDecoderPlugin::sniff, JPEGImageDecoderPlugin::create },"
+        },
+        {
+          "line": 33,
+          "text": "{ JPEGXLImageDecoderPlugin::sniff, JPEGXLImageDecoderPlugin::create },"
+        },
+        {
+          "line": 34,
+          "text": "{ PNGImageDecoderPlugin::sniff, PNGImageDecoderPlugin::create },"
+        },
+        {
+          "line": 35,
+          "text": "{ TIFFImageDecoderPlugin::sniff, TIFFImageDecoderPlugin::create },"
+        },
+        {
+          "line": 36,
+          "text": "{ TinyVGImageDecoderPlugin::sniff, TinyVGImageDecoderPlugin::create },"
+        },
+        {
+          "line": 37,
+          "text": "{ WebPImageDecoderPlugin::sniff, WebPImageDecoderPlugin::create },"
+        },
+        {
+          "line": 38,
+          "text": "{ AVIFImageDecoderPlugin::sniff, AVIFImageDecoderPlugin::create }"
+        }
+      ]
+    },
+    {
+      "path": "skia/src/core/SkColorSpace.cpp",
+      "sha256": "17fd175d2a67ac6dc2b7d0739aa59b5bbdb1ed07f69c0e0c0688959313c10638",
+      "locations": [
+        {
+          "line": 129,
+          "text": "sk_sp<SkColorSpace> SkColorSpace::MakeRGB(const skcms_TransferFunction& transferFn,"
+        },
+        {
+          "line": 171,
+          "text": "return SkColorSpace::MakeRGB(trfn, primaries_matrix);"
+        },
+        {
+          "line": 203,
+          "text": "fLazyDstFieldsOnce([this] {"
+        },
+        {
+          "line": 236,
+          "text": "*fn = fTransferFn;"
+        },
+        {
+          "line": 245,
+          "text": "*toXYZD50 = fToXYZD50;"
+        },
+        {
+          "line": 272,
+          "text": "return SkColorSpace::MakeRGB(SkNamedTransferFn::kLinear, fToXYZD50);"
+        },
+        {
+          "line": 279,
+          "text": "return SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB, fToXYZD50);"
+        },
+        {
+          "line": 329,
+          "text": "sk_sp<SkColorSpace> SkColorSpace::Make(const skcms_ICCProfile& profile) {"
+        },
+        {
+          "line": 407,
+          "text": "return SkColorSpace::MakeRGB(trfn, toXYZD50);"
+        },
+        {
+          "line": 470,
+          "text": "return SkColorSpace::MakeRGB(transferFn, toXYZ);"
+        }
+      ]
+    },
+    {
+      "path": "skia/include/core/SkColorSpace.h",
+      "sha256": "7be0bf06dfd49fb10ae496ead87b5494b536f796ba7ff2103787f0dc7835ca56",
+      "locations": [
+        {
+          "line": 415,
+          "text": "skcms_TransferFunction              fTransferFn;"
+        },
+        {
+          "line": 416,
+          "text": "skcms_Matrix3x3                     fToXYZD50;"
+        },
+        {
+          "line": 420,
+          "text": "mutable SkOnce                      fLazyDstFieldsOnce;"
+        }
+      ]
+    },
+    {
+      "path": "skia/include/core/SkRefCnt.h",
+      "sha256": "1fa21c776ef9ed2002c54f9fde529220f762a173ef10fcc2a121eee0dfc6ab8b",
+      "locations": [
+        {
+          "line": 14,
+          "text": "#include <atomic>"
+        },
+        {
+          "line": 106,
+          "text": "mutable std::atomic<int32_t> fRefCnt;"
+        },
+        {
+          "line": 199,
+          "text": "mutable std::atomic<int32_t> fRefCnt;"
+        }
+      ]
+    },
+    {
+      "path": "ladybird/AK/AtomicRefCounted.h",
+      "sha256": "e8c8a1e1f402d35a827134d458f4e80f5f484c1b67e0b19cd5db3e3eadcf71ff",
+      "locations": []
+    },
+    {
+      "path": "ladybird/AK/Error.h",
+      "sha256": "64755f35b860dff3756531cdaee381442612341286abcee709e3e3cdd2d826c6",
+      "locations": []
+    },
+    {
+      "path": "ladybird/Libraries/LibThreading/Thread.cpp",
+      "sha256": "e319a5c940beb0148459f844cc28672cff30d375cd3fd22f5bad36e310c0553b",
+      "locations": [
+        {
+          "line": 73,
+          "text": "int rc = pthread_create("
+        }
+      ]
+    }
+  ],
+  "closure": "Direct raster loaders allocate Bitmap; ICO delegates BMP/PNG; TIFF CMYK/orientation allocate Bitmap; TinyVG VectorGraphic allocates Bitmap; GIF/PNG clones allocate Bitmap. Decoder and painter lifetimes must end before publication. This inventory is not a generic Bitmap Send assertion."
+}

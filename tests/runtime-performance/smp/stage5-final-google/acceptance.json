@@ -1,0 +1,367 @@
+{
+  "status": "Manual Google HTTPS consent rejection/search/images/scroll accepted on final SMP runtime; diagnostic harness remains unverified by design",
+  "runner": "spark-3",
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271622445181045-2400064/aarch64-browser-google-smp-1793271650597411224-2400064",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "configuration": "4 vCPU, 8 GiB, KVM, CPU host, host vCPUs 5/6/7/8 and helpers 9",
+  "captures": {
+    "consent": {
+      "raw": "browser-google-006.ppm",
+      "raw_sha256": "24949a4b70f2f03f9089fa5b1de7fccbfcacc4f0a6f7d7f2cfacb0941d4a60da",
+      "png_sha256": "a0a6b38cc7d3a990ce7476d2ecaf0626f57678a48d3040ce93508819bdbec70b"
+    },
+    "home": {
+      "raw": "accepted-home.ppm",
+      "raw_sha256": "7e838414bc078622a99b5adf2ccf7e9d36def7ebd0286608ce8532121e474963",
+      "png_sha256": "2d7a3dc5a95662d67c32ab484f73cea43cca233a4aab2b49370829d4e6a8dd1d"
+    },
+    "results-images": {
+      "raw": "accepted-results.ppm",
+      "raw_sha256": "3b75cda0a69c4b0ac434ba359a3d5523c535956d4143a6a108dc97f3e63638e5",
+      "png_sha256": "a06a4b9fe0b7d97fcc72f2eafd650c0017c66a0ee439840503acfd8d4dbdc7e1"
+    },
+    "scrolled": {
+      "raw": "accepted-scrolled.ppm",
+      "raw_sha256": "809e8b4e54ddb6bc7f37c8e5c722f1c72a7105eb74252a1f79b7f7589da6939b",
+      "png_sha256": "e252a148eedff99ff37efbeee92f0ec7c7054d2bee6e3d35dcd24e2f5aa24bb9"
+    }
+  },
+  "sha256": {
+    "command.txt": "1581ad0d7859a3f6e7a7364a431bbd3626a012422792dec766738a08ca59de89",
+    "source-manifest.json": "3eea2ca8873be0750ec5ff7ae3bd90493ad59f40e6fb147d2235e8b5907c4949",
+    "serial.log": "11845faee28f58fdd910009f5eb6bed4ea1979ebe3db03db616274646dacfcef",
+    "qmp.jsonl": "7a0fe56dcba6a512cac37e77f9d6234dba9cc3d9018c1f38efb4602b1c24832a",
+    "result.txt": "c0d4a575770a7966f5fa0bc027fb527c44a0cd05e658d9762e04e31fec30e5ba",
+    "affinity.json": "ed4a113e191b751ac0366da82a196667cedfa01628eabb8700f5c6d4056c761f",
+    "manual-stop.json": "e9773733464088151ccd3f33edcb3310a91a0beaacd728e536775be0286de7cb",
+    "manual-actions.jsonl": "b1b5b1093105b02bd96c1913e2159dbc65976c6cb239eb3063d24f2956f92e04",
+    "google-input.jsonl": "eea7842758aa041abf73cfb8600207eb48088ad8fcbcd7449ed6cfc575a73171"
+  },
+  "affinity": {
+    "schema": 1,
+    "host": "spark-acb5",
+    "pid": 2406781,
+    "starttime": "68503214",
+    "time_ns": 1793271651382692577,
+    "exe": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271622445181045-2400064/aarch64-browser-google-smp-1793271650597411224-2400064/qemu-system-aarch64",
+    "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+    "command_sha256": "af521e554dc767788c358e2c02033ec8c04fe920cd986b15677a6e2ebfce5ac8",
+    "requested": {
+      "cpus": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "io": 9,
+      "parent_pid": 2400064,
+      "qmp": {
+        "id": "pin-cpus",
+        "return": [
+          {
+            "cpu-index": 0,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 0,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[0]",
+            "target": "aarch64",
+            "thread-id": 2406826
+          },
+          {
+            "cpu-index": 1,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 1,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[1]",
+            "target": "aarch64",
+            "thread-id": 2406827
+          },
+          {
+            "cpu-index": 2,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 2,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[2]",
+            "target": "aarch64",
+            "thread-id": 2406828
+          },
+          {
+            "cpu-index": 3,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 3,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[3]",
+            "target": "aarch64",
+            "thread-id": 2406829
+          }
+        ]
+      }
+    },
+    "before": {
+      "2406781": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "2406782": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "2406783": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "2406784": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "2406826": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "2406827": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "2406828": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "2406829": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ]
+    },
+    "topology": {
+      "5": {
+        "topology/thread_siblings_list": "5",
+        "topology/core_id": "5",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "6": {
+        "topology/thread_siblings_list": "6",
+        "topology/core_id": "6",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "7": {
+        "topology/thread_siblings_list": "7",
+        "topology/core_id": "7",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "8": {
+        "topology/thread_siblings_list": "8",
+        "topology/core_id": "8",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "9": {
+        "topology/thread_siblings_list": "9",
+        "topology/core_id": "9",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      }
+    },
+    "status": "applied",
+    "phase": "before-cont",
+    "after": {
+      "2406781": [
+        9
+      ],
+      "2406782": [
+        9
+      ],
+      "2406783": [
+        9
+      ],
+      "2406784": [
+        9
+      ],
+      "2406826": [
+        5
+      ],
+      "2406827": [
+        6
+      ],
+      "2406828": [
+        7
+      ],
+      "2406829": [
+        8
+      ]
+    }
+  },
+  "physical_input_arrays": 32,
+  "limits": [
+    "Ladybird decoder remains owner-local",
+    "No browser source or archive changes",
+    "Diagnostic process manually terminated after capture inspection; harness exit is not automated acceptance"
+  ]
+}

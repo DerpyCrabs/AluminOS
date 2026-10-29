@@ -4,7 +4,7 @@ mod host;
 use aluminos_acpi::host::HostError;
 use host::*;
 #[test]
-fn acpi_host_extent_pool_and_affine_masks() {
+fn acpi_host_extent_pool() {
     assert!(Span::new(u64::MAX, 2).is_err());
     let a = Span::new(0x1003, 17).unwrap();
     assert_eq!(a.pages().unwrap(), Span::new(0x1000, 4096).unwrap());
@@ -17,13 +17,9 @@ fn acpi_host_extent_pool_and_affine_masks() {
     assert_eq!(pool.get(first), Err(HostError::Invalid));
     pool.insert(9).unwrap();
     assert_eq!(pool.insert(10), Err(HostError::NoMemory));
-    let mut masks = MaskStack::<u32, 2>::new();
-    let a = masks.push(12).unwrap();
-    let b = masks.push(13).unwrap();
-    assert_eq!(masks.pop(a), Err(HostError::Denied));
-    assert_eq!(masks.pop(b), Ok(13));
-    assert_eq!(masks.pop(a), Ok(12));
-    assert!(masks.pop(a).is_err());
+    // Mask policy moved to the production CPU-local adapter; irq_tokens_tests
+    // covers LIFO, capacity, CPU domains and stale generations.
+
 }
 #[test]
 fn acpi_host_whole_page_exclusions_and_real_units() {
@@ -167,4 +163,46 @@ fn acpi_host_allocation_ledger_grows_and_checks_exact_frees() {
     ledger.reserve(1).unwrap();
     ledger.record(1, 0);
     assert_eq!(ledger.remove(1, 0), Ok(()));
+}
+
+#[test]
+fn runtime_home_publication_and_quarantine_are_one_way() {
+    let home = RuntimeHome::new();
+    assert!(home.boot());
+    for cpu in [None, Some(0), Some(1), Some(2), Some(3)] { assert!(!home.allowed(cpu)); }
+    assert_eq!(home.publish(2, 4), Ok(()));
+    assert!(!home.boot());
+    for cpu in [None, Some(0), Some(1), Some(3)] { assert!(!home.allowed(cpu)); }
+    assert!(home.allowed(Some(2)));
+    assert_eq!(home.publish(2, 4), Err(HostError::Denied));
+    home.quarantine();
+    assert!(!home.allowed(Some(2)));
+    assert_eq!(home.publish(2, 4), Err(HostError::Denied));
+    let failed = RuntimeHome::new();
+    failed.quarantine();
+    assert_eq!(failed.publish(2, 4), Err(HostError::Denied));
+    assert!(!failed.boot());
+    assert!(!failed.allowed(Some(2)));
+}
+
+#[test]
+fn runtime_home_binds_any_selected_cpu_without_reopening_boot_authority() {
+    for cpus in [1, 2, 3, 4, 8, 64] {
+        for selected in 0..cpus {
+            let home = RuntimeHome::new();
+            assert_eq!(home.publish(selected, cpus), Ok(()));
+            assert!(!home.boot());
+            for cpu in 0..64 { assert_eq!(home.allowed(Some(cpu)), cpu == selected); }
+            assert!(!home.allowed(None));
+            assert_eq!(home.publish(selected, cpus), Err(HostError::Denied));
+            home.quarantine();
+            for cpu in 0..64 { assert!(!home.allowed(Some(cpu))); }
+            assert_eq!(home.publish(selected, cpus), Err(HostError::Denied));
+        }
+    }
+    for (selected, cpus) in [(0, 0), (1, 1), (3, 3), (64, 64), (0, 65), (usize::MAX, 4)] {
+        let home = RuntimeHome::new();
+        assert_eq!(home.publish(selected, cpus), Err(HostError::Denied));
+        assert!(home.boot());
+    }
 }

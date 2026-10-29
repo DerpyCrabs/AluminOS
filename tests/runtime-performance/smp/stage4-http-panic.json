@@ -1,0 +1,108 @@
+{
+  "status": "Focused real Manager panic prerequisite passes; production BrowserOwner integration remains open",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/http-panic-red.M2nwwWoz/target/xtask/logs/run-1793225961149938624-2613078/aarch64-smp-foreign-1793225988437791044-2613078",
+      "scope": "RED: owner destruction followed by suppressed Supervisor failure accounting",
+      "result": "case=SmpForeign\nexpected=Pass\nQMP/process error: input guest failure\n",
+      "markers": [
+        "AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220",
+        "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
+        "AluminOS: SMP-HTTP FAIL HTTP failure accounting missing",
+        "AluminOS: SMP-FOREIGN FAIL boundary"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=b66abebf8e49c9e8658e0d1d56e8aefc\nRESPONSE 200 nonce=b66abebf8e49c9e8658e0d1d56e8aefc\nGET /smp-cancel host=aluminos.test nonce=b66abebf8e49c9e8658e0d1d56e8aefc\nPARTIAL /smp-cancel chunks=512 nonce=b66abebf8e49c9e8658e0d1d56e8aefc\nGET /smp-panic host=aluminos.test nonce=b66abebf8e49c9e8658e0d1d56e8aefc\nPARTIAL /smp-panic chunks=512 nonce=b66abebf8e49c9e8658e0d1d56e8aefc\n",
+      "sha256": {
+        "serial.log": "16e27bfbd7f96e33b68bdce757f5abbc7f6afa4cdf94f63482614b452b81384f",
+        "result.txt": "a9d5a74a2ef83d68edfa94ff92a3a4f7732450623cbdefb30523ce17db37d8c8",
+        "command.txt": "37de9e0e971c0d15baa69ee736732f2754320a64526033ddc7fc92ceecb18ce5",
+        "image.sha256": "06d0752bdc954688c173803b28cf46bba78da8ffc9d6aa89a4af03f59224bd6d",
+        "source-manifest.json": "5f288b35dea68abeb81c59fa620b33ba22def7a148c53d84522afa20a42f2c54",
+        "qmp.jsonl": "13fd41fa23b7a6e18dd4e259855ed5c09f818b49f1f4a05986604490a2ddc986",
+        "https/requests.log": "c0cea6a6eee6401db00124c713b2c1fe6148e2e2315eb23ebd5491549dcc323d",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/http-panic-red.M2nwwWoz/target/xtask/logs/run-1793226033745396913-2627611/aarch64-smp-foreign-1793226065056566361-2627611",
+      "scope": "RED: ordinary Err instead of panic is rejected by actual perCPU unwind witness",
+      "result": "case=SmpForeign\nexpected=Pass\nQMP/process error: input guest failure\n",
+      "markers": [
+        "AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220",
+        "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
+        "AluminOS: SMP-HTTP FAIL HTTP failed owner destruction",
+        "AluminOS: SMP-FOREIGN FAIL boundary"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=c8ef183182338a35149a82d2982c4429\nRESPONSE 200 nonce=c8ef183182338a35149a82d2982c4429\nGET /smp-cancel host=aluminos.test nonce=c8ef183182338a35149a82d2982c4429\nPARTIAL /smp-cancel chunks=512 nonce=c8ef183182338a35149a82d2982c4429\nGET /smp-panic host=aluminos.test nonce=c8ef183182338a35149a82d2982c4429\nPARTIAL /smp-panic chunks=512 nonce=c8ef183182338a35149a82d2982c4429\n",
+      "sha256": {
+        "serial.log": "d53a405c5f1622ae37c2913223bbc8c2d5f48b21651355186961fb86a778d7ec",
+        "result.txt": "a9d5a74a2ef83d68edfa94ff92a3a4f7732450623cbdefb30523ce17db37d8c8",
+        "command.txt": "30253d130311b82712302c8f73ffc37566382fbfe49159325009bdc8e7f6ebd3",
+        "image.sha256": "ecd03c72820a1f38ae32a267c3d30908548815975ca9a944d7263b5bcbbccc70",
+        "source-manifest.json": "baef145c85ae43e67b810c11ebec1c1855b93f07c852194ef14ed155a3a87d10",
+        "qmp.jsonl": "9efed5ea81e5af36dfb623b9bdc202836fb03e1a119e93dc4e241f8e79fd806e",
+        "https/requests.log": "e40cd97802cc062a9e883cf5150f91dce6928098748c54419f2d635e2b6bd8d1",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.Ks1bFeUQ/target/xtask/logs/run-1793226101696793370-2640815/aarch64-smp-foreign-1793226128623442568-2640815",
+      "scope": "GREEN: actual Rust unwind with live Manager/pending output; whole-owner destruction before WorkerFailed; peer progress and off-stack join42",
+      "result": "case=SmpForeign\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220",
+        "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
+        "AluminOS: SMP-HTTP-PANIC PASS live=1 pending=true destroyed-before-terminal=true peers=0,1,3 exit=42",
+        "AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce=b22e12d52bd7244a51fed3677388a93e",
+        "AluminOS: SMP-HTTP PASS worker=2 owner=0 manager=real output=bounded delayed-delivery=held",
+        "AluminOS: SMP-NETWORK PASS home=2 revoked=cpu0 wrong-home=0,1 https=verified quarantine=sticky dma=retained primary-dispatch=5588872",
+        "AluminOS: SMP-NETWORK-PRIMARY PASS input-batches=31 presents=13 interval=https-pending",
+        "AluminOS: TEST PASS"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=b22e12d52bd7244a51fed3677388a93e\nRESPONSE 200 nonce=b22e12d52bd7244a51fed3677388a93e\nGET /smp-cancel host=aluminos.test nonce=b22e12d52bd7244a51fed3677388a93e\nPARTIAL /smp-cancel chunks=512 nonce=b22e12d52bd7244a51fed3677388a93e\nGET /smp-panic host=aluminos.test nonce=b22e12d52bd7244a51fed3677388a93e\nPARTIAL /smp-panic chunks=512 nonce=b22e12d52bd7244a51fed3677388a93e\n",
+      "sha256": {
+        "serial.log": "54eb8b963a2860767193f9a29535390fc97a58cc8a4e2d9ccb94b084c6c3eba8",
+        "result.txt": "b892641146f8d310119a072d5be557d378225d0885d8faf475b8a818c5437d83",
+        "command.txt": "b694cb4e6062800bdbff692280f355f1a6c70b2bd0a4dbfc3625f0d9b1a02509",
+        "image.sha256": "df8bbba10ea35e9173cb93b3043cd701b7f5bec819ab6b995be6d301acdc56bf",
+        "source-manifest.json": "0bdfeb7ac45060fe12c9e41050b3f77b4e2cc42d47be52516060e0c62ab12b79",
+        "qmp.jsonl": "89d624877a8d2d344e7fbd6a20e1b995cc7ea1b7cfc600fb709e3ab10af4d99b",
+        "https/requests.log": "e425b7f3adfae27b33ceae1c9ef8b13d3e8b1fe39038d0237c764802dda5da73",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228",
+        "display.ppm": "8857da13bde4a9598a6afabdccea5c6ba1c09d8565816d0100b8ded3fca4158e"
+      }
+    }
+  ],
+  "technical_attempts": [
+    {
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/http-panic-red.M2nwwWoz/target/xtask/logs/run-1793225935735127850-2606723",
+      "outcome": "negative-control mutation introduced an unclosed delimiter; build failed before guest; not RED acceptance; corrected remote mutation retained in later invocations"
+    }
+  ],
+  "review": "Independent non-author source and final raw evidence review confirms focused Manager panic prerequisite: GREEN Ok(Pass), actual perCPU unwind after owner destruction, CPU0/1/3 progress and join42, both explicit RED failures, exact three-request fixture nonce and13 QMP ACKs. Production BrowserOwner and ARCH-SMP-001/003 remain open.",
+  "limitations": [
+    "Panic injected inside the consumed-owner operation at a live session/pending batch checkpoint; not every possible TLS/Manager instruction",
+    "No hardware DMA quiescence or component restart; device quarantined and published DMA retained",
+    "No new BrowserOwner/foreign callback failure or end-to-end browser acceptance",
+    "Focused consumer polls/yields; production IPI delivery remains pending"
+  ],
+  "host_checks": {
+    "runner": "spark-2",
+    "tree": "run.GO9wMidK",
+    "toolchain": "nightly-2026-10-26",
+    "jobs": 4,
+    "checks": [
+      "whole xtask suite passes",
+      "Python HTTPS fixture test passes",
+      "source policy passes after actual-unwind witness correction"
+    ],
+    "raw_logs": [
+      "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/http-engine/aluminos-http-panic-host.txt",
+      "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/http-engine/aluminos-http-panic-policy-final.txt"
+    ]
+  },
+  "captures": "Independent reviewer recalculated baseline/final PPM hashes: identical to previously inspected pair retained in stage4-http-captures."
+}

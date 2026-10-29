@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """Bounded diagnostic perf capture of an explicitly identified project QEMU."""
 import argparse,hashlib,json,os,pathlib,signal,subprocess,time
-p=argparse.ArgumentParser(description=__doc__);p.add_argument('guest',type=pathlib.Path);p.add_argument('pid',type=int);p.add_argument('--seconds',type=int,default=480);a=p.parse_args();assert 1<=a.seconds<=480
+p=argparse.ArgumentParser(description=__doc__);p.add_argument('guest',type=pathlib.Path);p.add_argument('pid',type=int);p.add_argument('--seconds',type=int,default=480);a=p.parse_args();assert 1<=a.seconds<=1200
 g=a.guest.resolve();assert 'AluminOS-runs' in g.parts and g.name.startswith('aarch64-browser-')
 proc=pathlib.Path('/proc')/str(a.pid);cmd=(proc/'cmdline').read_bytes();assert cmd.split(b'\0')[0].decode()==str(g/'qemu-system-aarch64')
-assert all(os.sched_getaffinity(int(t.name))=={5} for t in (proc/'task').iterdir())
-tids=sorted(int(t.name) for t in (proc/'task').iterdir());output=g/'perf-benchmark.data';assert not output.exists()
+placement=g/'affinity.json'
+if placement.exists():
+ affinity=json.loads(placement.read_text())
+ assert affinity['status']=='applied' and affinity['pid']==a.pid
+ assert affinity['starttime']==(proc/'stat').read_text().split(') ',1)[1].split()[19]
+ assert affinity['command_sha256']==hashlib.sha256(cmd).hexdigest()
+ tids=sorted(row['thread-id'] for row in affinity['requested']['qmp']['return'])
+ actual={t.name:sorted(os.sched_getaffinity(int(t.name))) for t in (proc/'task').iterdir()}
+ assert all(str(t) in actual for t in tids)
+ assert all(mask==affinity['after'].get(t,[affinity['requested']['io']]) for t,mask in actual.items())
+else:
+ assert all(os.sched_getaffinity(int(t.name))=={5} for t in (proc/'task').iterdir())
+ tids=sorted(int(t.name) for t in (proc/'task').iterdir())
+output=g/'perf-benchmark.data';assert not output.exists()
 argv=['sudo','-n','perf','kvm','--guest','record','-e','cycles:G','-F','99','--sample-cpu','-t',','.join(map(str,tids)),'-o',str(output),'--','sleep',str(a.seconds)]
 record={'argv':argv,'qemu_pid':a.pid,'qemu_starttime':(proc/'stat').read_text().split(') ',1)[1].split()[19],'qemu_cmdline_sha256':hashlib.sha256(cmd).hexdigest(),'tids':tids,'start_monotonic_ns':time.monotonic_ns(),'note':'Diagnostic capture; idle symbol attribution is not a scored-work boundary. No result is a production performance claim.'}
 (g/'perf-command.json').write_text(json.dumps(record,indent=2)+'\n')

@@ -1,4 +1,116 @@
+> SMP scope correction (2026-10-29): the experimental ImageCodec replacement
+> is withdrawn. Preserve frozen Ladybird execution semantics; qualify the OS's
+> ability to run existing pthreads, not newly introduced browser parallelism.
+> ADR0119 and codec-* evidence below are historical, not active acceptance gates.
+
 # AluminOS roadmap
+
+ARM SMP acceptance is complete within the user-corrected OS-only scope; see
+[the acceptance record](tests/runtime-performance/smp/ACCEPTANCE.md). CPU count comes from authenticated boot
+topology; fixed affinity is selected at spawn through caller policy, not encoded
+as service CPU numbers. The browser composition keeps its owner on the bootstrap
+CPU and selects worker homes from the available set. Its four-CPU fixture chooses
+HTTP home2; a separate native HTTPS/Manager gate now passes on selected home3.
+RuntimeDevice and TLS capabilities bind to the selected home. Requests and replies
+move as owned typed values; no serialized IPC or daemon was added.
+Web callbacks and all task/microtask ordering remain on the engine owner.
+Frozen Ladybird/dependency archives, mlibc and the official benchmark stay unchanged.
+
+The generic native runtime has no browser service policy. Application hooks
+handle admission and retirement; the runtime owns schedulers, per-CPU idle and
+IPI wake. Both bootstrap and secondary dispatchers use actual retained stack
+leases. [The primary-stack gate](tests/runtime-performance/smp/stage4-primary-stack.json)
+and [runtime topology matrix](tests/runtime-performance/smp/stage4-runtime-topology.json)
+pass on spark-3:1/2/3/4/8CPU, two Send tasks per CPU, fixed home/task identity,
+wait/wake ring, real Host mapping operations, home-side joins and restored backing.
+[The retirement supplement](tests/runtime-performance/smp/stage2-retirement-topology.json)
+adds32live-read/32post-unmap translation-fault observations on every CPU in that
+matrix, retaining backing until all acknowledgements. It checks one address per
+mapping in a phase without competing remaps. These supplemental gates do not
+establish full browser or final SMP acceptance.
+
+The production BrowserOwner adapter has focused red-green evidence for real
+HTTPS delivery, retained buffers across nested callbacks and orderly teardown:
+[delivery](tests/runtime-performance/smp/stage4-owner-http-delivery.json),
+[shutdown](tests/runtime-performance/smp/stage4-owner-http-shutdown.json).
+Its executor reserves160 of1024 capture slots for native completions, including
+active callbacks/destructors; ordinary capacity is864. The sole owner constructs
+foreign descriptors and releases each Supervisor lease after its callback ends.
+These gates use authentic Rust fixture callbacks, not the C++ browser consumer.
+
+The production native HTTP task also passes a focused real-panic gate:
+[panic evidence](tests/runtime-performance/smp/stage4-owner-http-panic.json).
+The live Manager prerequisite is checked outside the recovery boundary. Engine
+and FixedNet are destroyed before owner failure delivery; CPU0 owner polling and
+CPU1/3 dispatchers progress during unwind, and CPU2 joins with42. The failed NIC
+is quarantined. General foreign/masked panic recovery and component restart are
+not claimed; independent final raw review accepts this native task gate.
+
+The earlier prerequisites and their negative controls remain under
+[the SMP plan](tests/runtime-performance/smp/PLAN.md): per-CPU timers/SGIs,
+shared allocation/mapping and broadcast TLB retirement, one million cross-CPU
+wakes, actual public pthread TLS/mutex/condition/join, native device ownership,
+Manager cancellation/failure, source wake race and nested executor reservations.
+Console contention is independently closed in
+[the audit](audits/2026-10-28-smp-review.md).
+
+The final current-runtime C++ browser passes Google HTTPS consent rejection,
+search, image display and scrolling; inspected captures and exact inputs are in
+[the final Google gate](tests/runtime-performance/smp/stage5-final-google/acceptance.json).
+The applicable one-CPU ARM image inventory and the late wait/wake regression are
+complete: [inventory](tests/runtime-performance/smp/final-onecpu-inventory.json),
+[million-wake result](tests/runtime-performance/smp/final-million.json).
+Current shared-runtime one-CPU Speedometer completed its first cold navigation
+without reload at31.48runs/min. Final four-CPU measurement completed480steps at30.99runs/min; Linux4 is30.20.
+Four CPUs trail the31.48 one-CPU control, so no default artifact is promoted.
+Historical results remain in [the comparison](tests/runtime-performance/smp/comparison.md).
+No default artifact promotion is authorized.
+
+Frozen ImageCodec remains owner-local. The user explicitly excludes adding browser
+parallelism; ADR0119 is withdrawn and decoder replacement is not an acceptance
+obligation. The independently reviewed native HTTP worker boundary addresses the
+production HTTP portions of ARCH-SMP-001/003. Arbitrary foreign/masked panic remains
+fail-stop; full component restart is separate work. The final source audit found
+no new blocking implementation defects and records the remaining qualifications.
+
+Active SMP work: ARM virt/KVM on spark-3; x86 remains single-CPU.
+The six ordered gates are in [the SMP plan](tests/runtime-performance/smp/PLAN.md).
+[ADR0115](adr/0115-arm-smp-scheduler.md), [ADR0116](adr/0116-smp-memory-ordering.md),
+[ADR0117](adr/0117-native-thread-affinity.md) and
+[ADR0118](adr/0118-native-service-worker-ownership.md) have independent source review;
+final evidence reconciliation is recorded in the acceptance record. Presentation-specific contention
+under the shared mapping lock is not isolated in the existing service measurements.
+
+The complete stage2 technical guest gate passes on spark-3 (run.JqrsjHFa).
+Shared frame/table/heap/surface services, per-CPU IRQ tokens, file store, TCB and
+wait-identity registries and executor metadata have explicit exclusion. Actual
+personality Runtime owner ledgers and State are exercised concurrently by a
+memory-only backend over authentic native memory services. Across the primary
+and personality loops, each CPU observes2048 revoked-view faults, plus64 primary
+block-interior/tail faults; physical and transient heap ownership restores.
+Compact red/green evidence and lock/service timings are retained in
+stage2-complete-gate.json and its linked records. Unsupported scheduler operations
+in the focused backend fail explicitly; no simulated park/wake is counted.
+
+Focused stage3 also passes (run.8bxOnPG5): four home-CPU schedulers, typed Send
+task/stack/TLS transfer, real timer deadlines, SGI idle wake and off-stack joins.
+The ring completes1,000,000 receipts with zero losses; mean publication-to-receipt
+latency2670.296752ns, min528ns, max688816ns (unpinned focused guest, not isolated
+IPI cost). Per-CPU counters and histogram are in stage3-million.json.
+
+Stage4 now has a real Host-compatible secondary admission path: CPU0 retains
+its device Runtime/vectors while APs use shared mask/counter/mapping services.
+Focused smp-host passes256 map/unmap and512 protect operations on four CPUs,
+with physical backing restored and primary device dispatch still operational.
+See stage4-native-host.json; that focused image itself does not execute foreign
+pthreads. Later stage4 records above qualify actual pthread execution.
+
+The six-stage ARM SMP acceptance is complete in the linked acceptance record.
+Frozen decoder execution remains owner-local under the user correction; ADR0119
+is withdrawn. Native4=30.99 trails native1=31.48, while Linux4=30.20. No default
+artifact promotion. x86 stays single-CPU. Broader OS milestones and general
+component restart are not implied by this scoped completion.
+
 
 Current goal: genuine native Ladybird on ARM/KVM renders correctly, opens Google
 over real HTTPS, performs a search and completes a pinned official Speedometer

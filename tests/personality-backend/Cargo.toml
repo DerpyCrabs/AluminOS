@@ -9,3 +9,5 @@ aluminos-native-services = { path = "../../services/native" }
 aluminos-filesystem = { path = "../../services/filesystem" }
 aluminos-libc-native-runtime = { path = "../../personality/libc/runtime" }
 aluminos-scheduler = { path = "../../kernel/scheduler" }
+
+spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }

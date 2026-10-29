@@ -88,17 +88,17 @@ pub(crate) use native::{Backend, Mask, prepare};
 #[cfg(not(test))]
 mod native {
     extern crate alloc;
-    use self::alloc::boxed::Box;
+    use self::alloc::{boxed::Box, sync::Arc};
     use super::*;
     use crate::{
-        acpi_host::BootstrapHost,
+        acpi_host::{BootstrapHost, RuntimeDevice},
         boot_launch::Verified,
         dma::{DeviceBuffer, Direction, Domain},
         frame_owner::Frames,
         pci_device::{Bar, Device},
     };
     use aluminos_acpi::{
-        host::{Host, InterruptState, Width as ConfigWidth},
+        host::{Host, InterruptState, MemoryWidth, Width as ConfigWidth},
         pci::Interpreter,
     };
     use aluminos_virtio::{QueueMemory, Transport, queue::Layout};
@@ -129,6 +129,23 @@ mod native {
         domain: &'static Domain<'static, 'static>,
         frames: &'static Frames,
         bars: [Option<ManuallyDrop<Bar<'static>>>; 6],
+        runtime: Option<Arc<RuntimeDevice>>,
+    }
+    impl Backend {
+        // Only NativeNet requests this after exclusive transport preparation.
+        pub(crate) fn runtime_candidate(&mut self) -> Result<Arc<RuntimeDevice>, Error> {
+            if self.runtime.is_some() { return Err(Error::Backend); }
+            let lease = self.device.runtime_candidate().map_err(|_| Error::Backend)?;
+            self.runtime = Some(lease.clone());
+            Ok(lease)
+        }
+        fn runtime(&self) -> Option<&RuntimeDevice> {
+            self.runtime.as_deref().filter(|r| !r.boot())
+        }
+    }
+    fn memory_width(width: Width) -> MemoryWidth {
+        match width { Width::U8 => MemoryWidth::U8, Width::U16 => MemoryWidth::U16,
+            Width::U32 => MemoryWidth::U32 }
     }
     pub(crate) struct Memory(ManuallyDrop<DeviceBuffer<'static, 'static, 'static, 'static>>);
 
@@ -164,6 +181,7 @@ mod native {
             domain,
             frames,
             bars,
+            runtime: None,
         };
         interrupts_disabled(|o, w| backend.config_read(o, w))?;
         device.enable_memory().map_err(|_| Error::Backend)?;
@@ -177,6 +195,7 @@ mod native {
     unsafe impl Transport for Backend {
         type Memory = Memory;
         fn config_read(&mut self, offset: usize, width: Width) -> Result<u64, Error> {
+            if self.runtime().is_some() { return Err(Error::Backend); }
             let width = match width {
                 Width::U8 => ConfigWidth::U8,
                 Width::U16 => ConfigWidth::U16,
@@ -191,6 +210,9 @@ mod native {
             self.bars.get(usize::from(bar))?.as_ref().map(|b| b.len())
         }
         fn bar_read(&mut self, bar: u8, offset: u64, width: Width) -> Result<u64, Error> {
+            if let Some(runtime) = self.runtime() {
+                return runtime.access(bar, offset, memory_width(width), None).map_err(|_| Error::Backend);
+            }
             let bar = self
                 .bars
                 .get_mut(usize::from(bar))
@@ -212,6 +234,10 @@ mod native {
             value: u64,
         ) -> Result<(), Error> {
             scalar_fits(width, value)?;
+            if let Some(runtime) = self.runtime() {
+                return runtime.access(bar, offset, memory_width(width), Some(value))
+                    .map(|_| ()).map_err(|_| Error::Backend);
+            }
             let bar = self
                 .bars
                 .get_mut(usize::from(bar))
@@ -226,6 +252,7 @@ mod native {
             .map_err(|_| Error::Backend)
         }
         fn allocate(&mut self, layout: Layout) -> Result<Memory, Error> {
+            if self.runtime().is_some() { return Err(Error::Backend); }
             let _mask = Mask::new(self.host);
             if Layout::new(layout.size, layout.stride)? != layout {
                 return Err(Error::Bounds);
@@ -252,6 +279,7 @@ mod native {
             Ok(buffer)
         }
         fn enable_dma(&mut self) -> Result<(), Error> {
+            if self.runtime().is_some() { return Err(Error::Backend); }
             self.domain.enable_bus_master().map_err(|_| Error::Backend)
         }
     }

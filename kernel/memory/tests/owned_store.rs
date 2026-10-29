@@ -1,3 +1,4 @@
+#[path = "../../../arch/x86_64/paging.rs"] mod x86;
 #[path = "../../src/boot_memory.rs"]
 mod boot_memory;
 #[path = "../../src/boot_store.rs"]
@@ -29,3 +30,6 @@ fn transition_arena_has_separate_once_only_ownership() {
     drop(store);
     assert!(unsafe { boot_store::take_transition(start, start, end) }.is_err());
 }
+
+// Compile the production arena with this fixture's real x86 journal policy.
+mod arch { pub(crate) use crate::x86 as paging; }

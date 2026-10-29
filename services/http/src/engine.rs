@@ -1,0 +1,155 @@
+//! Real Manager owner behind the independent request Supervisor (ADR0118).
+//! No foreign callbacks, locks, scheduler or transport-copy protocol here.
+use alloc::{collections::VecDeque, vec::Vec};
+use aluminos_net::NetworkDevice;
+use aluminos_network::Network;
+use aluminos_tls::{Runtime, TimeSource};
+use crate::{client::{self, Event, Manager, RequestId}, worker::{
+    Completion, Data, Destination, Key, Output, Rejection, Submission, Supervisor, Terminal,
+}};
+
+/// A Body event consumes at least one byte from at most MAX_INPUT plaintext per
+/// active session. Allow headers, diagnostics and Finish plus queued failures.
+/// This is deliberately independent of the smaller consumer output queue.
+pub const MAX_PENDING_RECORDS: usize = client::MAX_SESSIONS * (aluminos_tls::MAX_INPUT + 4)
+    + client::MAX_QUEUED_REQUESTS;
+/// Retained payload/header capacities, excluding record metadata. Record count
+/// bounds metadata separately. No second poll batch is retained concurrently.
+pub const MAX_PENDING_DATA_BYTES: usize = 1024 * 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { Pending, Capacity, Duplicate, Missing, Event, OutputBudget, Failed }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Diagnostics { pub retries: u64, pub tls_failures: u64 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Flushed { pub published: usize, pub blocked: bool }
+struct Entry { key: Key, request: Option<RequestId> }
+/// The complete value must be destroyed if an owned operation fails. It cannot
+/// mint accepted keys; submissions come from the separately locked Supervisor.
+pub struct Engine {
+    manager: Manager,
+    entries: Vec<Entry>,
+    pending: VecDeque<Completion>,
+    diagnostics: Diagnostics,
+    failed: bool,
+}
+impl Engine {
+    pub fn new(network: Network) -> Self {
+        Self { manager: Manager::new(network), entries: Vec::with_capacity(client::MAX_QUEUED_REQUESTS),
+            pending: VecDeque::new(), diagnostics: Diagnostics::default(), failed: false }
+    }
+    pub fn active(&self) -> usize { self.entries.len() }
+    pub fn pending(&self) -> usize { self.pending.len() }
+    /// Requests whose actual Manager session/query has not yet finished.
+    pub fn live(&self) -> usize { self.entries.iter().filter(|e| e.request.is_some()).count() }
+    pub fn diagnostics(&self) -> Diagnostics { self.diagnostics }
+    pub fn ready(&self) -> bool { !self.failed && self.pending.is_empty() }
+    fn fail<T>(&mut self, error: Error) -> Result<T, Error> { self.failed = true; Err(error) }
+    fn checked(&self) -> Result<(), Error> { if self.failed { Err(Error::Failed) } else { Ok(()) } }
+    /// Consumes an already accepted request. Any Engine Error invalidates this
+    /// owner; the caller drops it before failing the independent Supervisor.
+    /// Ordinary route/TLS/request rejection instead becomes one owned terminal.
+    pub fn accept(&mut self, submission: Submission, time: &'static dyn TimeSource,
+        runtime: &'static Runtime, now_ms: u64) -> Result<(), Error> {
+        self.checked()?;
+        if !self.pending.is_empty() { return self.fail(Error::Pending); }
+        if self.entries.len() == client::MAX_QUEUED_REQUESTS { return self.fail(Error::Capacity); }
+        if self.entries.iter().any(|e| e.key == submission.key) { return self.fail(Error::Duplicate); }
+        let Submission { key, work } = submission;
+        let result = match work.destination {
+            Destination::Resolved(route) => self.manager.start_queued(route, work.request, work.roots,
+                time, runtime, work.limits, now_ms),
+            Destination::Resolve { server_name, authority, port, dns_server } => self.manager.start_queued_resolving(
+                server_name, authority, port, dns_server, work.request, work.roots, time, runtime, work.limits, now_ms),
+        };
+        match result {
+            Ok(request) => self.entries.push(Entry { key, request: Some(request) }),
+            Err(error) => {
+                self.entries.push(Entry { key, request: None });
+                self.pending.push_back(Completion { key, output: Output::Terminal(Terminal::Http(error)) });
+            }
+        }
+        Ok(())
+    }
+    pub fn poll(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Result<(), Error> {
+        self.checked()?;
+        if !self.pending.is_empty() { return self.fail(Error::Pending); }
+        let events = self.manager.poll(device, now_ms);
+        if events.len() > MAX_PENDING_RECORDS { return self.fail(Error::OutputBudget); }
+        let mut bytes = 0usize;
+        for event in events {
+            let id = match &event {
+                Event::Retrying { id, .. } | Event::TlsFailure { id, .. } | Event::Headers { id, .. }
+                | Event::Body { id, .. } | Event::Finish { id, .. } => *id,
+            };
+            let Some(index) = self.entries.iter().position(|e| e.request == Some(id)) else {
+                return self.fail(Error::Event);
+            };
+            let key = self.entries[index].key;
+            let output = match event {
+                Event::Retrying { .. } => { self.diagnostics.retries = self.diagnostics.retries.saturating_add(1); continue; }
+                Event::TlsFailure { .. } => { self.diagnostics.tls_failures = self.diagnostics.tls_failures.saturating_add(1); continue; }
+                Event::Headers { status, headers, .. } => Output::Data(Data::Headers { status, fields: headers }),
+                Event::Body { bytes, .. } => Output::Data(Data::Body(bytes)),
+                Event::Finish { result, .. } => {
+                    // Manager::finish/cancel already released its session and
+                    // connection/query before returning this owned event.
+                    self.entries[index].request = None;
+                    Output::Terminal(match result { Ok(()) => Terminal::Complete, Err(e) => Terminal::Http(e) })
+                }
+            };
+            if let Output::Data(data) = &output {
+                bytes = bytes.saturating_add(data.retained_bytes());
+                if bytes > MAX_PENDING_DATA_BYTES { return self.fail(Error::OutputBudget); }
+            }
+            self.pending.push_back(Completion { key, output });
+        }
+        Ok(())
+    }
+    /// Called for Supervisor::cancellation only, outside its lock. A successful
+    /// return proves actual session and unpublished output destruction; caller
+    /// may then acknowledge worker_finished while preserving the winning terminal.
+    pub fn cancel(&mut self, key: Key) -> Result<(), Error> {
+        self.checked()?;
+        let Some(index) = self.entries.iter().position(|e| e.key == key) else { return self.fail(Error::Missing); };
+        if let Some(id) = self.entries[index].request {
+            if !matches!(self.manager.cancel(id), Some(Event::Finish { id: got, .. }) if got == id) {
+                return self.fail(Error::Event);
+            }
+        }
+        self.pending.retain(|completion| completion.key != key);
+        self.entries.remove(index);
+        Ok(())
+    }
+    /// Only metadata/owned-buffer transfer under the Supervisor lock. At most64
+    /// records per call, even when many stale body chunks follow cancellation.
+    /// No Manager, device, TLS, callback or scheduler operation occurs here.
+    pub fn flush(&mut self, supervisor: &mut Supervisor, budget: usize) -> Result<Flushed, Error> {
+        self.checked()?;
+        let mut result = Flushed::default();
+        for _ in 0..budget.min(64) {
+            let Some(completion) = self.pending.pop_front() else { break; };
+            let key = completion.key;
+            match completion.output {
+                Output::Data(data) => match supervisor.publish(key, data) {
+                    Ok(()) => result.published += 1,
+                    Err(rejected) if rejected.reason == Rejection::OutputFull => {
+                        self.pending.push_front(Completion { key, output: Output::Data(rejected.value) });
+                        result.blocked = true; break;
+                    }
+                    Err(rejected) if rejected.reason == Rejection::Finished => { drop(rejected); }
+                    Err(_) => return self.fail(Error::OutputBudget),
+                },
+                Output::Terminal(terminal) => {
+                    let Some(index) = self.entries.iter().position(|e| e.key == key && e.request.is_none()) else {
+                        return self.fail(Error::Event);
+                    };
+                    if !supervisor.worker_live(key) { return self.fail(Error::Missing); }
+                    supervisor.worker_finished(key, terminal);
+                    self.entries.remove(index);
+                    result.published += 1;
+                }
+            }
+        }
+        Ok(result)
+    }
+}

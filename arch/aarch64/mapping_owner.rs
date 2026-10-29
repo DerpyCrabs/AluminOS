@@ -2,14 +2,12 @@
 //! Pages' RW HHDM stays mapped but is inaccessible through this owner. RO is a
 //! property of the virtual view, not global physical immutability. Never execute.
 use super::*;
-use crate::frame_owner::Pages;
 use aluminos_memory::{PAGE_SIZE, PhysRange, VirtAddr, VirtRange};
-use core::mem::ManuallyDrop;
 
 /// Preferred physical/virtual leaf alignment; exact-size allocation may fall back.
 pub const PREFERRED_ALIGNMENT_PAGES: u64 = 512;
 /// Bounded owned journal including ancestors and base-page fallback.
-pub const JOURNAL_WRITES: usize = 520;
+pub const JOURNAL_WRITES: usize = super::super::paging::OWNED_JOURNAL_WRITES;
 pub(super) const WINDOW_START: u64 = 0x0000_0400_0000_0000;
 pub(super) const WINDOW_END: u64 = 0x0000_0500_0000_0000;
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
@@ -50,6 +48,17 @@ impl Layout {
         Ok(Self::Aligned(alignment))
     }
 }
+// Match frame_owner's existing fixture boundary: numeric policy is testable
+// without manufacturing physical Pages. Actual owner code remains in guest
+// compilation and the native mapping smoke; host tests grant no access authority.
+#[cfg(not(test))]
+pub use hardware::OwnedMapping;
+#[cfg(not(test))]
+mod hardware {
+use super::*;
+use crate::frame_owner::Pages;
+use core::mem::ManuallyDrop;
+
 /// Non-cloneable capability. Dropping leaks the lease deliberately: only verified
 /// unmap may return it to Frames. No HHDM slice, pointer or Pages accessor exists.
 pub struct OwnedMapping {
@@ -95,7 +104,8 @@ impl OwnedMapping {
     }
 }
 impl Active {
-    /// Called only inside Runtime's same-owner vector/mask guard.
+    /// Called only inside the authenticated CPU-local vector/mask guard with
+    /// exclusive ownership of the entire Active transaction.
     pub(crate) unsafe fn map_owned_inner(
         &mut self,
         pages: Pages<'static>,
@@ -237,7 +247,7 @@ impl Active {
         let allocated = tables.report().table_pages;
         let plan = tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access)
             .map_err(|_| "ARM owned change preflight rejected")?;
-        // SAFETY: same admitted exclusive arena, sole masked PE. Exact old
+        // SAFETY: same admitted exclusive arena, locally masked PE. Exact old
         // leaves are broken/invalidated before replacement; no other writes.
         let published = unsafe { plan.publish(|writes| {
             use aluminos_memory::tables::{ExtensionWrite, TableError};
@@ -247,7 +257,7 @@ impl Active {
             for (dst, src) in phase.iter_mut().zip(writes) {
                 *dst = ExtensionWrite { value: 0, ..*src };
             }
-            // SAFETY: same sole masked PE and roots; exact owned leaves only.
+            // SAFETY: exclusive table transaction and admitted local roots; exact owned leaves only.
             // HA/HD are disabled by Format. Break all old descriptors, complete
             // invalidation even on failure, and only then publish replacements.
             // Execution, stack, vectors and arena remain in unchanged high RAM.
@@ -282,4 +292,6 @@ impl Active {
         self.report = report;
         Ok(())
     }
+}
+
 }

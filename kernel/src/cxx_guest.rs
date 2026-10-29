@@ -186,7 +186,7 @@ pub unsafe fn run(
     let (preinit, init, fini) = unsafe {
         (require(prepared.preinit()), require(prepared.init()), require(prepared.fini()))
     };
-    let scheduler = require(unsafe { Scheduler::new(ClockIrq(host), 1) });
+    let scheduler = require(unsafe { Scheduler::new(ClockIrq::new(host), 1) });
     // SAFETY: extracting the Box moves no Scheduler allocation. It is leaked
     // immediately and cannot subsequently move or be freed.
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });

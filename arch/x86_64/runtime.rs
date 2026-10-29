@@ -30,6 +30,8 @@ pub(crate) fn port_address(base: u16, bytes: usize, offset: usize, width: IoWidt
 #[cfg(not(test))]
 pub use hardware::{Binding, Error, InterruptState, PortRange, Runtime};
 #[cfg(not(test))]
+pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth, MappingContext};
+#[cfg(not(test))]
 mod hardware {
 
     use super::super::{interrupt, irq_boot, memory::Active};
@@ -213,6 +215,12 @@ mod hardware {
         pub fn frequency_hz(&self) -> u64 {
             self.prepared.clock.frequency()
         }
+        /// End a bootstrap smoke/failure path in a masked state without issuing
+        /// a restoration token. This grants no permission to re-enable IRQs or
+        /// discard active tokens; successful handoff requires their depth zero.
+        pub(crate) fn mask_for_handoff(&self) {
+            let _ = mask_local();
+        }
         pub fn disable_interrupts(&self) -> InterruptState {
             InterruptState {
                 bits: mask_local(),
@@ -259,6 +267,10 @@ mod hardware {
                 self.poisoned = true;
             }
             result
+        }
+        pub(crate) fn mapping_context(&self) -> Result<MappingContext, Error> {
+            self.check()?;
+            Ok(MappingContext { boundary: self.boundary, _cpu: PhantomData })
         }
         /// Consume authentic initialized Pages into a bounded, exclusive virtual
         /// view. File copying/anonymous policy belongs to the personality. Guards
@@ -339,6 +351,26 @@ mod hardware {
             write_port(address, width, value)
         }
     }
+    // x86 remains one CPU under its existing bootstrap contract. The common
+    // Host interface owns opaque generations here, not in device State.
+    static HOST_MASKS: spin::Mutex<crate::irq_tokens::Stack<u64, 64>> =
+        spin::Mutex::new(crate::irq_tokens::Stack::new(0));
+    pub(crate) fn disable_host_interrupts() -> Result<usize, Error> {
+        let saved = mask_local();
+        let token = HOST_MASKS.lock().push(saved);
+        match token {
+            Ok(token) => Ok(token),
+            Err(_) => { restore_local(saved); Err(Error::ChangedState) }
+        }
+    }
+    /// # Safety
+    /// Sole admitted x86 CPU; matching LIFO Host token and no live critical borrow.
+    pub(crate) unsafe fn restore_host_interrupts(token: usize) -> Result<(), Error> {
+        let saved = HOST_MASKS.lock().pop(token).map_err(|_| Error::ChangedState)?;
+        restore_local(saved);
+        Ok(())
+    }
+    pub(crate) fn host_mask_depth() -> usize { HOST_MASKS.lock().depth() }
     struct LocalMask {
         saved: u64,
     }
@@ -355,9 +387,22 @@ mod hardware {
         }
     }
 
+    #[derive(Clone, Copy)]
     struct Boundary {
         fatal: State,
         irq: State,
+    }
+    /// Immutable mapping boundary; no timer/controller programming ownership.
+    pub(crate) struct MappingContext { boundary: Boundary, _cpu: PhantomData<*mut ()> }
+    impl MappingContext {
+        pub(crate) fn with_active<R>(&self, active: &mut Active,
+            f: impl FnOnce(&mut Active) -> Result<R, Error>,
+        ) -> Result<R, Error> {
+            let guard = MappingGuard::enter(&self.boundary, active)?;
+            let result = f(active);
+            drop(guard);
+            result
+        }
     }
     // No arbitrary pointer or callback enters this boundary. Constructed only by
     // initialize after the production preparation path validated original Active.
@@ -547,4 +592,13 @@ mod hardware {
         }
         Ok(())
     }
+}
+
+/// The x86 runtime retains its explicit sole-CPU contract (ADR0116).
+#[cfg(not(test))]
+pub(crate) fn current_cpu_index() -> Option<usize> { Some(0) }
+
+/// Immutable prepared topology; per-CPU admission is checked separately.
+pub(crate) fn cpu_count() -> usize {
+    1
 }

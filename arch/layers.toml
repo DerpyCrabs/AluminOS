@@ -20,7 +20,7 @@ host_paths = [
 
 [[layer]]
 path = "kernel"
-allow = ["services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding"]
+allow = ["spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -41,7 +41,7 @@ license = "firmware/acpi/vendor/uacpi/LICENSE"
 
 [[layer]]
 path = "kernel/memory"
-allow = []
+allow = ["spin"]
 
 # Host integration tests may combine contracts without reversing native dependencies.
 [[layer]]
@@ -97,7 +97,7 @@ allow = ["drivers/input", "services/interaction"]
 
 [[layer]]
 path = "kernel/scheduler"
-allow = []
+allow = ["spin"]
 
 [[layer]]
 path = "drivers/net"
@@ -129,10 +129,10 @@ allow = []
 
 [[layer]]
 path = "personality/libc/runtime"
-allow = ["services/native"]
+allow = ["services/native", "spin"]
 [[layer]]
 path = "tests/personality-backend"
-allow = ["services/native", "services/filesystem", "personality/libc/runtime", "kernel/scheduler"]
+allow = ["services/native", "services/filesystem", "personality/libc/runtime", "kernel/scheduler", "spin"]
 [[layer]]
 path = "tests/personality-tls"
 allow = []
@@ -200,7 +200,7 @@ allow = ["personality/libc/runtime"]
 
 [[layer]]
 path = "services/executor"
-allow = []
+allow = ["spin"]
 
 # Host-only numerical allocator measurement; no memory-access authority.
 [[layer]]

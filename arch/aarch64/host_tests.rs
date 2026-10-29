@@ -6,7 +6,7 @@ mod memory;
 #[path = "display.rs"]
 mod display;
 #[path = "paging.rs"]
-mod paging;
+pub(crate) mod paging;
 #[cfg(target_arch = "aarch64")]
 #[path = "transition.rs"]
 mod transition;

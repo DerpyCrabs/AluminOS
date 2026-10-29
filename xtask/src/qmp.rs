@@ -17,6 +17,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+fn parse_pinning(spec:&str)->io::Result<(Vec<usize>,usize)>{
+    let (cores,io)=spec.split_once(':').ok_or_else(||io::Error::other("pinning must be cpu[,cpu...]:io"))?;
+    let cpus:Vec<usize>=cores.split(',').map(str::parse).collect::<Result<_,_>>().map_err(|_|io::Error::other("invalid vCPU core"))?;
+    let io=io.parse::<usize>().map_err(|_|io::Error::other("invalid I/O core"))?;
+    if !matches!(cpus.len(),1|4) || cpus.contains(&io) || cpus.iter().enumerate().any(|(i,c)|cpus[..i].contains(c)){
+        return Err(io::Error::other("pinning requires one or four distinct vCPU cores and separate I/O core"));
+    }
+    Ok((cpus,io))
+}
+
 #[derive(Default)]
 struct Protocol {
     buffer: Vec<u8>,
@@ -28,6 +38,8 @@ struct Protocol {
     shot_done: bool,
     input_ack: Option<String>,
     google_capture_failed: bool,
+    pin_before_start: bool,
+    cpu_reply: Option<Value>,
 }
 impl Protocol {
     fn message(&mut self, value: Value) -> io::Result<Option<Value>> {
@@ -87,8 +99,16 @@ impl Protocol {
                 Ok(Some(json!({"execute":"qmp_capabilities", "id":"caps"})))
             }
             1 if value["id"] == "caps" && value.get("return").is_some() => {
-                self.stage = 2;
-                Ok(Some(json!({"execute":"cont", "id":"start"})))
+                if self.pin_before_start {
+                    self.stage=4;
+                    Ok(Some(json!({"execute":"query-cpus-fast","id":"pin-cpus"})))
+                } else {
+                    self.stage = 2;
+                    Ok(Some(json!({"execute":"cont", "id":"start"})))
+                }
+            }
+            4 if value["id"] == "pin-cpus" && value["return"].is_array() => {
+                self.cpu_reply=Some(value);self.stage=5;Ok(None)
             }
             2 if value["id"] == "start" && value.get("return").is_some() => {
                 self.stage = 3;
@@ -166,7 +186,7 @@ pub fn run_qmp(
     timeout: Duration,
     log_path: &Path,
 ) -> io::Result<(Completion, Lifecycle)> {
-    run_inner(cmd, timeout, log_path, None, None, None, false, false, None)
+    run_inner(cmd, timeout, log_path, None, None, None, false, false, None, false)
         .map(|(completion, lifecycle, _, _, _)| (completion, lifecycle))
 }
 
@@ -187,6 +207,7 @@ pub fn run_display_qmp(
         false,
         false,
         None,
+        false,
     )
     .map(|(completion, lifecycle, display, _, _)| (completion, lifecycle, display))
 }
@@ -217,8 +238,19 @@ pub fn run_input_qmp(
         false,
         false,
         None,
+        false,
     )
     .map(|(completion, lifecycle, display, input, _)| (completion, lifecycle, display, input))
+}
+
+/// Fixed-home network gate reuses actual input actions and scanout inspection.
+pub fn run_worker_network_qmp(cmd: &mut Command, timeout: Duration, log_path: &Path,
+    serial: &Path, baseline: &Path, screenshot: &Path)
+    -> io::Result<(Completion, Lifecycle, DisplayEvidence, InputEvidence)> {
+    if baseline == screenshot { return Err(io::Error::other("distinct input captures required")); }
+    run_inner(cmd, timeout, log_path, Some((serial, screenshot)), Some(baseline),
+        None, false, false, None, true)
+        .map(|(c,l,d,i,_)| (c,l,d,i))
 }
 
 /// Text acceptance uses the same reader, lifecycle and deadline as input/display.
@@ -251,6 +283,7 @@ pub fn run_text_qmp(
         false,
         false,
         None,
+        false,
     )
     .map(|(completion, lifecycle, display, _, text)| (completion, lifecycle, display, text))
 }
@@ -262,14 +295,14 @@ pub fn run_browser_qmp(arch:Arch, cmd:&mut Command, timeout:Duration,
     if baseline==preedit || baseline==screenshot || preedit==screenshot {
         return Err(io::Error::other("browser requires distinct capture paths"));
     }
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),Some(baseline),Some(preedit),true,arch==Arch::Aarch64, None)
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),Some(baseline),Some(preedit),true,arch==Arch::Aarch64, None, false)
         .map(|(c,l,d,_,t)|(c,l,d,t))
 }
 /// External Google navigation diagnostic: periodic real scanout, never acceptance.
 pub fn run_browser_google_qmp(cmd:&mut Command, timeout:Duration,
     log_path:&Path, serial:&Path, screenshot:&Path)
     ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false, Some(false))
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false, Some(false), false)
         .map(|(c,l,d,_,t)|(c,l,d,t))
 }
 /// Speedometer uses the same owned diagnostic capture/teardown, with strict
@@ -277,7 +310,7 @@ pub fn run_browser_google_qmp(cmd:&mut Command, timeout:Duration,
 pub fn run_browser_speedometer_qmp(cmd:&mut Command, timeout:Duration,
     log_path:&Path, serial:&Path, screenshot:&Path)
     ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(true))
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(true), false)
         .map(|(c,l,d,_,t)|(c,l,d,t))
 }
 fn check_browser(path:&Path, phase:&str, log_path:&Path, timeout:Duration)->io::Result<bool> {
@@ -338,6 +371,7 @@ fn run_inner(
     browser_mode: bool,
     startup_only: bool,
     google_diagnostic: Option<bool>,
+    worker_network: bool,
 ) -> io::Result<(
     Completion,
     Lifecycle,
@@ -369,6 +403,7 @@ fn run_inner(
         .arg(format!("unix:{},server=off", socket.display()));
     fs::write(log_path.with_file_name("command.txt"), format!("{cmd:?}\n"))?;
     let mut log = fs::File::create(log_path)?;
+    let pinning=std::env::var("ALUMINOS_QEMU_PINNING").ok().map(|spec|parse_pinning(&spec)).transpose()?;
     let mut child = cmd.spawn()?;
     let started = Instant::now();
     let control = log_path.with_file_name("google-input.jsonl");
@@ -377,12 +412,20 @@ fn run_inner(
     let mut stream = None;
     let mut protocol = Protocol {
         display: display_paths.is_some(),
+        pin_before_start: pinning.is_some(),
         ..Protocol::default()
     };
     let mut input_evidence = InputEvidence::default();
     let mut text_evidence = TextEvidence::default();
     let mut browser_sequence=browser::Sequence::default();
     let mut input_sent = 0u8;
+    let mut worker_released = false;
+    let mut worker_request_seen = false;
+    let worker_nonce = if worker_network {
+        let nonce = fs::read_to_string(log_path.with_file_name("https").join("https-nonce"))?;
+        if !crate::network::valid_nonce(&nonce) { return Err(io::Error::other("invalid worker fixture nonce")); }
+        Some(nonce)
+    } else { None };
     let mut shots = 0u64;
     let mut next_shot = Instant::now() + if google_diagnostic {Duration::from_secs(5)} else {Duration::ZERO};
     let mut google_stopping = false;
@@ -401,6 +444,17 @@ fn run_inner(
             }
             if let Some(connection) = &mut stream {
                 protocol.pump(connection, &mut log)?;
+                if protocol.stage==5 {
+                    let (cpus,io)=pinning.as_ref().expect("requested pinning");
+                    let request=log_path.with_file_name("affinity-request.json");
+                    fs::write(&request,serde_json::to_vec_pretty(&json!({"cpus":cpus,"io":io,"parent_pid":std::process::id(),"qmp":protocol.cpu_reply.take().expect("QMP CPU reply")}))?)?;
+                    let output=Command::new("python3").arg("-c").arg(include_str!("../qemu_affinity.py"))
+                        .arg(child.id().to_string()).arg(&request).arg(log_path.with_file_name("affinity.json")).output()?;
+                    fs::write(log_path.with_file_name("affinity-check.txt"),&output.stderr)?;
+                    if !output.status.success(){return Err(io::Error::other("QEMU affinity verification failed before cont"));}
+                    protocol.stage=2;
+                    Protocol::send(connection,&mut log,&json!({"execute":"cont","id":"start"}))?;
+                }
             }
             if let Some(status) = child.try_wait()? {
                 // Events written just before exit remain queued in the socket.
@@ -701,6 +755,22 @@ fn run_inner(
                         if stage >= 2 && input_sent < input::COMMAND_COUNT {
                             return Err(io::Error::other("input result preceded host sequence"));
                         }
+                        if worker_network && !worker_request_seen {
+                            let nonce = worker_nonce.as_ref().expect("worker fixture nonce");
+                            let request = fs::read_to_string(log_path.with_file_name("https").join("requests.log"))?;
+                            if request == format!("GET /aluminos host=aluminos.test nonce={nonce}\n") {
+                                writeln!(log, "{}", json!({"worker-network":"request-pending","nonce":nonce}))?;
+                                worker_request_seen = true;
+                            } else if !format!("GET /aluminos host=aluminos.test nonce={nonce}\n").starts_with(&request) {
+                                return Err(io::Error::other("unexpected worker fixture request before input"));
+                            }
+                        }
+                        if worker_network && worker_request_seen && !worker_released && stage >= 2
+                            && input_evidence.commands_acknowledged == input::COMMAND_COUNT {
+                            fs::write(log_path.with_file_name("https").join("smp-input-complete"), b"validated guest input result\n")?;
+                            writeln!(log, "{}", json!({"worker-network":"input-complete","nonce":worker_nonce.as_ref().unwrap()}))?;
+                            worker_released = true;
+                        }
                         if let Some(id) = protocol.input_ack.take() {
                             if id.starts_with("input-action-") {
                                 input_evidence.commands_acknowledged += 1;
@@ -737,6 +807,7 @@ fn run_inner(
                             Some((baseline, format!("input-baseline-{shots}")))
                         } else if input_evidence.baseline_checked
                             && input_sent < input::COMMAND_COUNT
+                            && (!worker_network || worker_request_seen)
                         {
                             let command = input::command(input_sent).unwrap();
                             protocol.pending = command["id"].as_str().map(str::to_owned);
@@ -1095,5 +1166,32 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .any(|value| value["id"] == "start" && value.get("return").is_some()));
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pinning_tests {
+    use super::*;
+    #[test]
+    fn resume_waits_for_real_cpu_reply_and_affinity_application(){
+        let mut p=Protocol{pin_before_start:true,..Protocol::default()};
+        assert_eq!(p.message(json!({"QMP":{}})).unwrap().unwrap()["execute"],"qmp_capabilities");
+        assert_eq!(p.message(json!({"id":"caps","return":{}})).unwrap().unwrap()["execute"],"query-cpus-fast");
+        assert_eq!(p.stage,4);
+        assert!(p.message(json!({"id":"pin-cpus","return":[{"cpu-index":0,"thread-id":123}]})).unwrap().is_none());
+        assert_eq!(p.stage,5);assert!(p.cpu_reply.is_some());
+        assert!(p.message(json!({"id":"start","return":{}})).is_err());
+        // Only successful owned-child affinity application may set stage2.
+        p.stage=2;
+        assert!(p.message(json!({"id":"start","return":{}})).unwrap().is_none());
+        assert_eq!(p.stage,3);
+    }
+    #[test]
+    fn placement_rejects_overlap_duplicate_and_unsupported_counts(){
+        assert_eq!(parse_pinning("5,6,7,8:9").unwrap(),(vec![5,6,7,8],9));
+        assert_eq!(parse_pinning("5:9").unwrap(),(vec![5],9));
+        for bad in ["", "5", "5:5", "5,5,7,8:9", "5,6:9", "-1:9", "5:abc", "5,6,7,8:8"]{
+            assert!(parse_pinning(bad).is_err(),"{bad}");
+        }
     }
 }

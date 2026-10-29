@@ -17,13 +17,26 @@ fn spans(va:u64,pa:u64,bytes:u64)->(VirtRange,PhysRange){
     (VirtRange::new(VirtAddr::new(va),bytes).unwrap(),PhysRange::new(PhysAddr::new(pa),bytes).unwrap())
 }
 #[test]
-fn arm_static_blocks_are_explicit_and_only_normal_rw_level_two() {
+fn arm_static_blocks_are_explicit_normal_and_preserve_exact_permissions() {
     let plain=format(48);let block=plain.with_static_blocks();
     assert_eq!(plain.bootstrap_block_pages(P::ReadWrite,K::Normal),None);
     assert_eq!(plain.leaf_pages(2),None);assert_eq!(plain.leaf_pages(3),Some(1));
     for p in [P::ReadOnly,P::ReadWrite,P::ReadExecute] {for k in [K::Normal,K::Device,K::BootFramebuffer] {
-        assert_eq!(block.bootstrap_block_pages(p,k),if p==P::ReadWrite&&k==K::Normal{Some(512)}else{None});
-        if p!=P::ReadWrite||k!=K::Normal {assert!(block.encode_block(2,PhysAddr::new(BLOCK),p,k).is_err());}
+        // ADR0107 admits immutable RO/RX image blocks as well as RW RAM.
+        assert_eq!(plain.bootstrap_block_pages(p,k),None);
+        assert_eq!(block.bootstrap_block_pages(p,k),if k==K::Normal{Some(512)}else{None});
+        if k!=K::Normal {assert!(block.encode_block(2,PhysAddr::new(BLOCK),p,k).is_err());}
+        else {
+            let raw=block.encode_block(2,PhysAddr::new(BLOCK),p,k).unwrap();
+            let expected=BLOCK|1|(3<<8)|(1<<10)|(1<<54)
+                |if p==P::ReadWrite{0}else{1<<7}
+                |if p==P::ReadExecute{0}else{1<<53};
+            assert_eq!(raw,expected);
+            assert_eq!(leaf(block.decode(2,raw,block.root_context(0)).unwrap()),
+                (PhysAddr::new(BLOCK),LeafAccess{readable:true,writable:p==P::ReadWrite,
+                    executable:p==P::ReadExecute,user:false},K::Normal));
+            assert_eq!(plain.encode_leaf(PhysAddr::new(BLOCK),p,k).unwrap(),raw|2);
+        }
     }}
     for level in [0,1,3,4] {assert!(block.encode_block(level,PhysAddr::new(BLOCK),P::ReadWrite,K::Normal).is_err());assert_eq!(block.leaf_pages(level),if level==3{Some(1)}else{None});}
     let raw=block.encode_block(2,PhysAddr::new(BLOCK),P::ReadWrite,K::Normal).unwrap();

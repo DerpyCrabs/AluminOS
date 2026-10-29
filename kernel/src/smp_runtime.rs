@@ -1,0 +1,120 @@
+//! Native per-CPU execution mechanism; application policy is supplied by hooks.
+use alloc::{boxed::Box,sync::Arc};
+use core::{ptr,sync::atomic::{AtomicBool,AtomicPtr,AtomicU64,Ordering}};
+use aluminos_acpi::host::Host;
+use aluminos_scheduler::{home::Homes,wait::{Notify,WaitDomain},Scheduler,RunResult};
+use crate::{arch,acpi_host::BootstrapHost,frame_owner::Frames,thread_runtime::ClockIrq};
+pub(crate) trait HomeService {
+    fn before_run(&mut self);
+    fn after_run(&mut self);
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Hooks {
+    pub service: fn(&'static Scheduler<'static, ClockIrq<'static>>, &'static Frames) -> Box<dyn HomeService>,
+    pub log: fn(core::fmt::Arguments<'_>),
+}
+struct State { hooks: Hooks, host:&'static BootstrapHost, homes:Homes<ClockIrq<'static>>, domain:Arc<WaitDomain>, primary:spin::Mutex<Option<&'static aluminos_platform::Binding>> }
+static STATE:AtomicPtr<State>=AtomicPtr::new(ptr::null_mut());
+static READY:AtomicU64=AtomicU64::new(0);
+static STOP:AtomicBool=AtomicBool::new(false);
+static FINISHED:AtomicU64=AtomicU64::new(0);
+static DISPATCHERS:[AtomicU64;arch::CPU_CAPACITY]=[const{AtomicU64::new(0)};arch::CPU_CAPACITY];
+struct Wake;
+impl Notify for Wake { fn notify(&self,cpu:usize){arch::smp::notify_cpu(cpu);} }
+fn state()->&'static State {
+    // SAFETY: one complete release publication before MP release; permanent
+    // immutable owners, with synchronization inside Homes and WaitDomain.
+    unsafe{STATE.load(Ordering::Acquire).as_ref()}.expect("native SMP publication")
+}
+fn require<T,E:core::fmt::Debug>(r:Result<T,E>)->T {
+    r.unwrap_or_else(|e|{
+        if !STATE.load(Ordering::Acquire).is_null() { (state().hooks.log)(format_args!("native-smp error={e:?}")); }
+        crate::component_runtime::fatal("native SMP runtime failure")
+    })
+}
+pub(crate) fn notify_home(cpu: usize) { state().domain.notify_cpu(cpu); }
+pub(crate) fn homes()->&'static Homes<ClockIrq<'static>>{&state().homes}
+pub(crate) fn admitted()->bool {
+    !STATE.load(Ordering::Acquire).is_null() && homes().current().is_ok()
+}
+pub(crate) fn dispatcher_stack()->Option<(usize,usize)> {
+    let cpu=arch::runtime::current_cpu_index()?;
+    if homes().current().ok()?.current_id().get()!=DISPATCHERS[cpu].load(Ordering::Acquire){return None;}
+    arch::smp::dispatcher_stack()
+}
+fn install(cpu:usize){
+    let s=state();
+    // SAFETY: current admitted fixed CPU, real Host, no foreign execution yet;
+    // handlers count only, no context switch or unwind under scheduler locks.
+    let scheduler=require(unsafe{Scheduler::new_on_cpu(ClockIrq::new(s.host),64,s.domain.clone(),cpu)});
+    // SAFETY: preserve pinning by retaining the allocation permanently.
+    let scheduler=Box::leak(unsafe{core::pin::Pin::into_inner_unchecked(scheduler)});
+    require(s.homes.install(scheduler));
+    DISPATCHERS[cpu].store(scheduler.current_id().get(),Ordering::Release);
+    READY.fetch_or(1<<cpu,Ordering::Release);
+}
+fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
+    install(cpu);
+    let s=state();let scheduler=require(s.homes.current());
+    let mut service = (s.hooks.service)(scheduler, frames);
+    while !STOP.load(Ordering::Acquire){
+        let observed=s.domain.epoch(cpu);
+        service.before_run();
+        let result=require(scheduler.run(1));
+        service.after_run();
+        if let RunResult::Idle{next_deadline}=result{require(arch::smp::idle(host,&s.domain,observed,next_deadline));}
+    }
+    FINISHED.fetch_or(1<<cpu,Ordering::Release);
+    arch::smp::notify_cpu(0);
+}
+/// # Safety
+/// Authentic unreleased MP/Host owners, only CPU0 foreground, no mask, foreign
+/// task, mutable device borrow or concurrent mapping mutation during AP join.
+pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapHost,hooks:Hooks)->arch::smp::Running {
+    let cpus=prepared.cpu_count();
+    let domain=require(WaitDomain::new(256,cpus,Arc::new(Wake)));
+    // SAFETY: fixed architecture CPU identity, counter-only IRQs never call
+    // Homes; every scheduler remains pinned and only its home dereferences it.
+    let homes=require(unsafe{Homes::new(domain.clone(),64,arch::runtime::current_cpu_index)});
+    let s=Box::leak(Box::new(State{hooks,host,homes,domain,primary:spin::Mutex::new(None)}));
+    assert!(STATE.compare_exchange(ptr::null_mut(),s,Ordering::Release,Ordering::Relaxed).is_ok());
+    install(0);
+    (hooks.log)(format_args!("AluminOS: SMP BEGIN cpus={cpus}"));
+    // SAFETY: same permanent Host/roots; CPU0 retains Runtime, APs use shared
+    // services and own scheduler. All roots acknowledge before application work.
+    let running=require(unsafe{prepared.start_host(host,home)});
+    *state().primary.lock()=Some(running.primary_counter());
+    let start=host.now_ns();
+    while READY.load(Ordering::Acquire)!=online_mask() {
+        if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
+        core::hint::spin_loop();
+    }
+    running
+}
+fn online_mask()->u64 {u64::MAX >> (64 - homes().cpu_count())}
+pub(crate) fn stop_joined(){
+    assert_eq!(arch::runtime::current_cpu_index(),Some(0));
+    STOP.store(true,Ordering::Release);
+    for cpu in 1..homes().cpu_count(){state().domain.notify_cpu(cpu);}
+    let host=state().host;let start=host.now_ns();
+    while FINISHED.load(Ordering::Acquire)!=(online_mask() & !1){
+        if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
+        core::hint::spin_loop();
+    }
+}
+
+pub(crate) fn epoch()->u64{state().domain.epoch(0)}
+pub(crate) fn primary_idle(observed:u64,deadline:Option<u64>){
+    let s=state();let wake=(*s.primary.lock()).expect("primary wake publication");
+    require(arch::smp::primary_idle(s.host,&s.domain,observed,deadline,wake));
+}
+
+/// Enter the primary dispatcher on the same owned-stack contract as APs.
+pub(crate) fn enter_primary(body: impl FnOnce() -> core::convert::Infallible) -> ! {
+    assert_eq!(arch::runtime::current_cpu_index(), Some(0));
+    let scheduler = require(homes().current());
+    assert!(scheduler.is_initial_dispatcher(), "primary stack entry after task execution");
+    assert_eq!(scheduler.current_id().get(), DISPATCHERS[0].load(Ordering::Acquire));
+    (state().hooks.log)(format_args!("AluminOS: SMP-STACK preparing"));
+    arch::smp::enter_primary(body, state().hooks.log)
+}

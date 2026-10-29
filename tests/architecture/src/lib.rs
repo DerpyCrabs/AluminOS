@@ -73,3 +73,11 @@ mod entropy;
 
 #[cfg(test)]
 mod arm_static_blocks_tests;
+
+// The shared BootStore fixture uses ARM's actual numeric journal policy. The
+// x86 descriptor/transition predicates remain separately exercised above.
+#[cfg(test)]
+use arm as arch;
+
+#[cfg(test)]
+mod irq_tokens_tests;

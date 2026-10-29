@@ -1,4 +1,4 @@
-//! Concrete HTTP owner and retained desktop state. Only BrowserOwner enters it,
+//! Owner-side HTTP admission/delivery and retained desktop state. Only BrowserOwner enters it,
 //! under its real Host mask; no foreign callback or scheduler yield occurs here.
 use crate::{browser_owner::BrowserOwner, net_device::NativeNet};
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
@@ -6,14 +6,20 @@ pub use aluminos_browser_services::Callbacks;
 use aluminos_browser_services::{Completion, IdMap};
 use aluminos_desktop::{Desktop, WindowId};
 use aluminos_http::client::{Error, Event, Limits, Manager, RequestId, Route};
+use aluminos_http::worker::{Destination, Work};
+#[cfg(feature="test-browser-smp")]
+type NativeId = aluminos_http::worker::Key;
+#[cfg(not(feature="test-browser-smp"))]
+type NativeId = RequestId;
 use aluminos_network::Network;
 use aluminos_scene::Frame;
 use aluminos_tls::{Runtime as EntropyRuntime, TimeSource};
 
 /// Authenticated inputs, consumed once; this type itself does not authenticate.
 pub struct Inputs {
-    pub network: Network,
-    pub device: NativeNet,
+    #[cfg(not(feature="test-browser-smp"))] pub network: Network,
+    #[cfg(not(feature="test-browser-smp"))] pub device: NativeNet,
+    #[cfg(feature="test-browser-smp")] pub http: alloc::sync::Arc<crate::browser_http::Channel>,
     pub route: Route,
     /// Boot-authorized Google HTTPS policy; fixture mapping remains separate.
     pub google: bool,
@@ -29,15 +35,16 @@ pub struct Inputs {
 }
 pub(crate) enum ChromeHandoff { Close, Navigate(String), Forward(crate::browser_input::Command) }
 pub(crate) struct State {
-    manager: Manager,
-    device: NativeNet,
+    #[cfg(not(feature="test-browser-smp"))] manager: Manager,
+    #[cfg(not(feature="test-browser-smp"))] device: NativeNet,
+    #[cfg(feature="test-browser-smp")] http: alloc::sync::Arc<crate::browser_http::Channel>,
     route: Route,
     google: bool,
     roots: Vec<Vec<u8>>,
     time: &'static dyn TimeSource,
     entropy: &'static EntropyRuntime,
     limits: Limits,
-    mapping: IdMap<RequestId>,
+    mapping: IdMap<NativeId>,
     stopped: bool,
     pub desktop: Desktop,
     window: WindowId,
@@ -56,8 +63,9 @@ struct Overlay {
 impl State {
     pub fn new(i: Inputs) -> Result<Self,()> {
         let mut state=Self {
-            manager: Manager::new(i.network),
-            device: i.device,
+            #[cfg(not(feature="test-browser-smp"))] manager: Manager::new(i.network),
+            #[cfg(not(feature="test-browser-smp"))] device: i.device,
+            #[cfg(feature="test-browser-smp")] http: i.http,
             route: i.route,
             google: i.google,
             roots: i.roots,
@@ -144,18 +152,13 @@ impl State {
                 server_name: self.route.server_name.clone(),
                 authority: self.route.authority.clone(), endpoint: self.route.endpoint,
             };
-            if self.google {
-                self.manager.start_queued(route,request,self.roots.clone(),self.time,self.entropy,self.limits,now)
-            } else {
-                self.manager.start(route,request,self.roots.clone(),self.time,self.entropy,self.limits,now)
-            }
+            self.begin(Destination::Resolved(route), request, self.roots.clone(), now)
         } else if self.google && origin.port == 443 && google_origin(&origin.server_name) {
             crate::browser_guest::native_failure(format_args!("https request={} host={} path={}",
                 r.id, origin.server_name, core::str::from_utf8(&request.path).unwrap_or("<invalid>")));
-            self.manager.start_queued_resolving(origin.server_name, origin.authority, origin.port,
-                [10,0,2,3], request,
-                alloc::vec![include_bytes!("../../resources/tls/gts-root-r4.der").to_vec()],
-                self.time, self.entropy, self.limits, now)
+            self.begin(Destination::Resolve { server_name: origin.server_name, authority: origin.authority,
+                port: origin.port, dns_server: [10,0,2,3] }, request,
+                alloc::vec![include_bytes!("../../resources/tls/gts-root-r4.der").to_vec()], now)
         } else {
             crate::browser_guest::native_failure(format_args!("https denied host={} port={}",origin.server_name,origin.port));
             return 7;
@@ -173,6 +176,43 @@ impl State {
             },
         }
     }
+    fn begin(&mut self, destination: Destination, request: aluminos_http::client::Request,
+        roots: Vec<Vec<u8>>, now: u64) -> Result<NativeId, Error> {
+        #[cfg(feature="test-browser-smp")]
+        { let _ = now; self.http.submit(Work { destination, request, roots, limits: self.limits }) }
+        #[cfg(not(feature="test-browser-smp"))]
+        { match destination {
+            Destination::Resolved(route) if self.google => self.manager.start_queued(route, request, roots, self.time, self.entropy, self.limits, now),
+            Destination::Resolved(route) => self.manager.start(route, request, roots, self.time, self.entropy, self.limits, now),
+            Destination::Resolve { server_name, authority, port, dns_server } => self.manager.start_queued_resolving(
+                server_name, authority, port, dns_server, request, roots, self.time, self.entropy, self.limits, now),
+        } }
+    }
+    #[cfg(feature="test-browser-smp")]
+    pub(crate) fn native_completions(&mut self, owner: &'static BrowserOwner) -> Vec<aluminos_executor::Task> {
+        let mut tasks = Vec::new();
+        for _ in 0..crate::browser_http::RESERVATION {
+            let Some(delivery) = self.http.take() else { break; };
+            let completion = delivery.completion();
+            let terminal = matches!(completion.output, aluminos_http::worker::Output::Terminal(_));
+            let cpp = self.mapping.cpp(completion.key, terminal).unwrap_or_else(|| owner.die());
+            tasks.push(crate::browser_http::capture(owner, self.http.clone(), cpp, delivery));
+        }
+        tasks
+    }
+    #[cfg(feature="test-browser-smp")]
+    pub(crate) fn retire_http(&mut self, owner: &'static BrowserOwner) -> bool {
+        // Caller proved executor quit and no active/queued captures. Never call
+        // foreign dependencies here; they may already have been dismantled.
+        while let Some(delivery) = self.http.take() {
+            let completion = delivery.completion();
+            let terminal = matches!(completion.output, aluminos_http::worker::Output::Terminal(_));
+            self.mapping.cpp(completion.key, terminal).unwrap_or_else(|| owner.die());
+            self.http.acknowledge(delivery);
+        }
+        self.http.finished() && self.http.retired() && self.mapping.is_empty()
+    }
+    #[cfg(not(feature="test-browser-smp"))]
     fn transfer(
         &mut self,
         owner: &'static BrowserOwner,
@@ -227,8 +267,10 @@ impl State {
         owner: &'static BrowserOwner,
         now: u64,
     ) -> Vec<aluminos_browser_runtime::BrowserTask> {
-        let events = self.manager.poll(&mut self.device, now);
-        self.transfer(owner, events)
+        #[cfg(not(feature="test-browser-smp"))]
+        { let events = self.manager.poll(&mut self.device, now); self.transfer(owner, events) }
+        #[cfg(feature="test-browser-smp")]
+        { let _ = (owner, now); Vec::new() }
     }
     pub fn cancel(
         &mut self,
@@ -238,16 +280,20 @@ impl State {
         let Some(native) = self.mapping.native(cpp) else {
             return Vec::new();
         };
-        let event = self.manager.cancel(native).unwrap_or_else(|| owner.die());
-        self.transfer(owner, alloc::vec![event])
+        #[cfg(not(feature="test-browser-smp"))]
+        { let event = self.manager.cancel(native).unwrap_or_else(|| owner.die()); self.transfer(owner, alloc::vec![event]) }
+        #[cfg(feature="test-browser-smp")]
+        { let _ = owner; self.http.cancel(native); Vec::new() }
     }
     pub fn shutdown(
         &mut self,
         owner: &'static BrowserOwner,
     ) -> Vec<aluminos_browser_runtime::BrowserTask> {
         self.stopped = true;
-        let events = self.manager.shutdown();
-        self.transfer(owner, events)
+        #[cfg(not(feature="test-browser-smp"))]
+        { let events = self.manager.shutdown(); self.transfer(owner, events) }
+        #[cfg(feature="test-browser-smp")]
+        { let _ = owner; self.http.shutdown(); Vec::new() }
     }
     pub fn accepts_view(&self, view: u64) -> bool { !self.stopped && view == self.view_id }
     pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image) -> Result<(), ()> {
@@ -268,7 +314,7 @@ impl State {
         Ok(())
     }
 }
-fn error(e: &Error) -> u32 {
+pub(crate) fn error(e: &Error) -> u32 {
     match e {
         Error::Cancelled => 6,
         Error::Timeout => 3,

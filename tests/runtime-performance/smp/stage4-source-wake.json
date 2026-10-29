@@ -1,0 +1,94 @@
+{
+  "status": "Executor native-source wake prerequisite passes; production BrowserOwner integration remains open",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/source-wake-red.u5ZeHgDa/target/xtask/logs/run-1793226434486712998-2701458/aarch64-smp-foreign-1793226462022814336-2701458",
+      "scope": "Rejected fixture attempt: source phase preceded existing panic peer acknowledgment, deadlocking required CPU; not wake evidence",
+      "result": "case=SmpForeign\nexpected=Pass\nQMP/process error: input guest failure\n",
+      "markers": [
+        "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
+        "AluminOS: SMP-HTTP-PANIC PASS live=1 pending=true destroyed-before-terminal=true peers=0,1,3 exit=42",
+        "AluminOS: SMP-HTTP PASS worker=2 owner=0 manager=real output=bounded delayed-delivery=held",
+        "AluminOS: SMP-FOREIGN FAIL boundary"
+      ],
+      "sha256": {
+        "serial.log": "13ba4e8c980b26b6fef3184c7ae341b2767ba62eac67e42791f8d0829fd1c80d",
+        "result.txt": "a9d5a74a2ef83d68edfa94ff92a3a4f7732450623cbdefb30523ce17db37d8c8",
+        "command.txt": "af72179fdf7c58772bb0552fe0004fbcae57728311a48765c1d9ae1cc7cad139",
+        "image.sha256": "bd1562069f5b2f8d4d2dbe707fd26e81935cd90899baebe22c5106ba0f33aeef",
+        "source-manifest.json": "a987d1f5d915138f2dc71d3da34f8d8b8e463b17b0e658e75e3d61ceb280a4f6",
+        "qmp.jsonl": "2021ae57c7d6cea7ad92c3cd0dea393bf6f74fed493b5d8386b1429e387fa2e4",
+        "https/requests.log": "ba14f36c6292899a7506047a349123cb3acaaa177ff6aa1de4fd0e3eb9c5814a",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/source-wake-red.u5ZeHgDa/target/xtask/logs/run-1793226557336763905-2725179/aarch64-smp-foreign-1793226586820237301-2725179",
+      "scope": "RED: corrected fixture, old post-poll epoch snapshot explicitly loses native source publication",
+      "result": "case=SmpForeign\nexpected=Pass\nQMP/process error: input guest failure\n",
+      "markers": [
+        "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
+        "AluminOS: SMP-HTTP-PANIC PASS live=1 pending=true destroyed-before-terminal=true peers=0,1,3 exit=42",
+        "AluminOS: SMP-HTTP PASS worker=2 owner=0 manager=real output=bounded delayed-delivery=held",
+        "AluminOS: SMP-EXECUTOR IDLE wfi=71 sgi=64",
+        "AluminOS: SMP-SOURCE FAIL publication lost after poll",
+        "AluminOS: SMP-FOREIGN FAIL boundary"
+      ],
+      "sha256": {
+        "serial.log": "8ffa8f186b3a4a5cc5de6f3090a61e1370478e410d890769e0e140a7943f3f65",
+        "result.txt": "a9d5a74a2ef83d68edfa94ff92a3a4f7732450623cbdefb30523ce17db37d8c8",
+        "command.txt": "ba3497eb85a839e6ef9351b3e7b075537f715eb2c338bb0dec6d95a89d39be74",
+        "image.sha256": "03c77e049c870e7f0668d2c8a926c7af1f8ea583a4502ca0a92553901d47381d",
+        "source-manifest.json": "4e8d3345843854fc22dcb16b2f0ac727882614f1e7fd214387b615cdb7445d69",
+        "qmp.jsonl": "074c21989e3df924bd961d8e3a4481c2fc8114145a18af3ec6edcd3505f11c88",
+        "https/requests.log": "5237c6d2e9176864d006ff21fae99ea121968afad7bedf238f863c2565fbfa78",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.xJvVIL0p/target/xtask/logs/run-1793226630904196086-2739419/aarch64-smp-foreign-1793226657919169671-2739419",
+      "scope": "GREEN: pre-poll epoch snapshot preserves forced concurrent native source publication",
+      "result": "case=SmpForeign\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
+        "AluminOS: SMP-HTTP-PANIC PASS live=1 pending=true destroyed-before-terminal=true peers=0,1,3 exit=42",
+        "AluminOS: SMP-HTTP PASS worker=2 owner=0 manager=real output=bounded delayed-delivery=held",
+        "AluminOS: SMP-EXECUTOR IDLE wfi=73 sgi=64",
+        "AluminOS: SMP-SOURCE PASS producer=3 owner=1 race=poll-notify preserved=true retired=1",
+        "AluminOS: SMP-EXECUTOR PASS owner=1 tasks=64 retired=64 ordering=fifo parked=true wake=sgi",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "30e0238c18ee9d6f080378ea6e3648a94904d85ee01887e7a7bf179dbc925360",
+        "result.txt": "b892641146f8d310119a072d5be557d378225d0885d8faf475b8a818c5437d83",
+        "command.txt": "079a215674ecf43fcf2436a80a073bd8a062926b747f5bc5be4f7b34b319fc3c",
+        "image.sha256": "f8addc5c42427b3184a10a898536df675b05290ca9a0bdc5d1bd087aebf26cdf",
+        "source-manifest.json": "43b51b80272c4a3a684ebbd9a2916c0738f0bd733b05b0474765c6266180e954",
+        "qmp.jsonl": "c58f5b40bde8405a1f80879dfb534cb82b8b474856e65d0f6d10c02cb58fd71b",
+        "https/requests.log": "c81af02e560e7eb57192c839c095a54a16ed10594d767ff34d8b19b016c2f326",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228",
+        "display.ppm": "8857da13bde4a9598a6afabdccea5c6ba1c09d8565816d0100b8ded3fca4158e"
+      }
+    }
+  ],
+  "review": "Independent non-author source and final raw review confirms source-wake prerequisite: explicit corrected RED lost-publication failure, GREEN Ok(Pass),64 original tasks plus1 source capture,13 ordered QMP ACKs, recalculated serial/QMP hashes. First fixture attempt excluded. Hosted capacity-return contract accepted; production reservations/delivery and ARCH-SMP-001/003 remain open.",
+  "host_checks": {
+    "runner": "spark-2",
+    "tree": "run.GO9wMidK",
+    "toolchain": "nightly-2026-10-26",
+    "jobs": 4,
+    "executor": "1 unit +11 integration tests passed",
+    "xtask": "33 library tests passed,2 ignored",
+    "source_policy": "pass",
+    "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/http-engine/aluminos-source-wake-host.txt"
+  },
+  "limitations": [
+    "Native source is an atomic fixture flag, not yet production HTTP notification",
+    "Retains original64 crossCPU foreign captures/WFI checks; adds1 source callback after forced poll/publication race",
+    "Capacity-return hosted test does not establish nested dispatch progress; native delivery reservations remain required",
+    "No new BrowserOwner/Google/Speedometer acceptance"
+  ]
+}

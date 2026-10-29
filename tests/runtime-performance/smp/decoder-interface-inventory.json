@@ -1,0 +1,24 @@
+{
+  "status": "Actual frozen Engine object has external public plugin install relocation; adapter not yet built or accepted",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "runner": "spark-3",
+  "archive": "/home/crab/Projects/AluminOS-runs/run.xlUULvVi/target/xtask/logs/run-1793256704269302243-3836867/browser-inputs/liblagom-webview.a",
+  "archive_sha256": "5d5d2eb9a1cb576b50d25be82bedcff05ee9474611af014ef8d6cb1d202e0dd6",
+  "member": "Engine.cpp.o",
+  "member_sha256": "52bde00e95ad363de0d0dccee75db919ccc5042e47c53aa9b633fddf451ec27f",
+  "relocations": [
+    "0000000000000098  000000280000011b R_AARCH64_CALL26       0000000000000000 _ZN3Web8Platform16ImageCodecPlugin7installERS1_ + 0",
+    "0000000000000a24  0000004f00000113 R_AARCH64_ADR_PREL_PG_HI21 0000000000000000 _ZN3Web8Platform16ImageCodecPluginD2Ev + 0",
+    "0000000000000a28  0000004f00000115 R_AARCH64_ADD_ABS_LO12_NC 0000000000000000 _ZN3Web8Platform16ImageCodecPluginD2Ev + 0"
+  ],
+  "undefined": [
+    "                 U _ZN3Web8Platform16ImageCodecPlugin7installERS1_",
+    "                 U _ZN3Web8Platform16ImageCodecPluginD2Ev"
+  ],
+  "raw": "/home/crab/Projects/AluminOS-smp-evidence/decoder-interface",
+  "limits": [
+    "Link wrapper must be demonstrated in actual final link",
+    "Public plugin adapter changes behavior; only archives remain byte-identical",
+    "Promise ownership and codec result safety remain unimplemented"
+  ]
+}

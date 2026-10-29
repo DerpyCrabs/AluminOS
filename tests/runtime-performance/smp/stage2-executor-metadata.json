@@ -1,0 +1,96 @@
+{
+  "status": "Executor metadata subtest red-green; full stage2 remains RED",
+  "records": [
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.20zEhwYr/target/xtask/logs/run-1793199698696043336-1990417/aarch64-smp-memory-1793199717130937964-1990417",
+      "result": "case=SmpMemory\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"expected Pass, observed Fail\")\n",
+      "markers": [
+        "AluminOS: SMP FAIL frame stress timeout",
+        "AluminOS: TEST FAIL"
+      ],
+      "sha256": {
+        "serial.log": "a95d24007d73b1ba2d4f64126ffcd6e70a60c6400c1205a3f5a10e7e868d8910",
+        "result.txt": "8c04fa66d09a5945863efd67d1188d29366ee482eee393effb9d2924493bad5f",
+        "command.txt": "b2edcac2537ea819c639165e969363adeff71e185b0d7b3059db7ac509c98076",
+        "image.sha256": "fee425c39d1c20a91f7e34787aa7d1346298d90b8716bbc3eae9a1d7b8adee8b",
+        "provenance.txt": "3c3eebd42478052dd4cbcd31333d18d94c9dd8498ad09c4cbc472660231605a7",
+        "source-manifest.json": "d64b62b74c2745dc82b2e6e31403d936a9dd9f81e5db8cd53c48008afe3a5f5f"
+      },
+      "runner": "spark-3",
+      "scope": "Before queue mutex: guest reports frame stress timeout; not a passing subtest"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.D2mlIZZo/target/xtask/logs/run-1793199817870124274-2013537/aarch64-smp-memory-1793199836460432811-2013537",
+      "result": "case=SmpMemory\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"missing or inconsistent four-CPU owned-memory/fault evidence\")\n",
+      "markers": [
+        "AluminOS: SMP-EXECUTOR CPU id=0 ticks=1668512 frequency=1000000000",
+        "AluminOS: SMP-EXECUTOR CPU id=1 ticks=1668496 frequency=1000000000",
+        "AluminOS: SMP-EXECUTOR CPU id=2 ticks=1668784 frequency=1000000000",
+        "AluminOS: SMP-EXECUTOR CPU id=3 ticks=1669024 frequency=1000000000",
+        "AluminOS: SMP-EXECUTOR PASS cpus=4 captures=1024 run=owner destroy=owner notify=1024 live=0",
+        "AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline=49520 restored=49520",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "b36abeb79ebb9d725430e112eff7949fc6050031db6ae1ece2ea7bfa8cff1cf8",
+        "result.txt": "2556085d67fa26c73d52d88f42e8c00f7fc312c63df94cf4e819411730a73112",
+        "command.txt": "84aeed656fe0f9cd04cbc677209e7ff22e7a92231ab2e11a28dad3891a9d8e77",
+        "image.sha256": "acbfa68daf4de82df1bd025923118c3027603c197ffc5e35ec4c4b4c1febc7d2",
+        "provenance.txt": "f7c32f09e4cb22954367728c1d027faa065bbfde70107ed97f9d7d51119771c7",
+        "source-manifest.json": "9bc756ed165711a8ca719e6a48a949e00aa4618cb2ec453496118a452324a056"
+      },
+      "runner": "spark-3",
+      "scope": "Four-CPU production executor queue/owner retirement; full stage2 verifier still RED"
+    },
+    {
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.zH7Hfmfn/target/xtask/logs/run-1793199892098793707-2028530/aarch64-owner-ledger-1793199919676993043-2028530",
+      "result": "case=OwnerLedger\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32",
+        "AluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true",
+        "AluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true",
+        "AluminOS: OWNER-LEDGER PASS",
+        "AluminOS: TEST PASS"
+      ],
+      "sha256": {
+        "serial.log": "0fc7802130cb5120c47e5de776427e0c5ab096c4fa56b84d80ae093cc288b8f7",
+        "result.txt": "23cb846dcc49afe1d64100fd32dd7a0cbffdb1c3623ad4dc43a327dc70d05d96",
+        "command.txt": "7806437d813cfd9ec428f29450b5062fffb853a9f0c6cb658bde86dc53fea005",
+        "image.sha256": "f16ac8e4a9ac2f1858fe79696a11e1b4c965406b168ae43cf1a1d910da0171a7",
+        "provenance.txt": "c99c364cd0c5c21827ca8804e34ef235f972596075bcfd87d4232b2986bb821d",
+        "source-manifest.json": "9bc756ed165711a8ca719e6a48a949e00aa4618cb2ec453496118a452324a056",
+        "browser-inputs/inputs-manifest.json": "a33b3086ed8a3edbc04b7fd4eb56e1ebabbab778d1acb7ddf9c0ee29fe82bbd4",
+        "browser-inputs/provenance.json": "c8c5b5c3efd5666ff3d91055421c9de51178d05b70bc8fed664b5aebc6b32b1f"
+      },
+      "runner": "spark-3",
+      "scope": "ARM owner-ledger same-candidate linkage regression, one CPU"
+    }
+  ],
+  "host_logs": [
+    {
+      "runner": "spark-2",
+      "remote_log": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-executor-red.txt",
+      "sha256": "f636f3967c99e50452ceeb460fb4c3530dee30a9cb80c873330c9df9d74438d3"
+    },
+    {
+      "runner": "spark-2",
+      "remote_log": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-executor-green-tests.txt",
+      "sha256": "9db96195a0b60ceabb73087a251ba41e84f45bf3c67940f2f4533f06c2234eef"
+    },
+    {
+      "runner": "spark-2",
+      "remote_log": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-executor-x86-check.txt",
+      "sha256": "da77891975ca6a88b0ee599863467a82eac623b6770ad4638270dd339a782926"
+    }
+  ],
+  "host_results": {
+    "red": "concurrent producer test exits73 through old busy fatal",
+    "green": "executor11 tests and browser compatibility9 tests pass",
+    "x86": "freestanding x86_64-unknown-none compile passes; no x86 SMP claim"
+  },
+  "limitations": [
+    "No parked-owner or IPI exercise; notify counts only.",
+    "Immortal executor reserves448 bytes before allocation baseline; all1024 capture boxes are reclaimed.",
+    "Pinned C++ archives unchanged; full foreign producer audit and browser AP admission pending."
+  ]
+}

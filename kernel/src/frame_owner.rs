@@ -190,8 +190,9 @@ mod owned {
         }
     }
 
-    /// Only FrameOwner can construct this authority. The pool is non-Sync and
-    /// lends no internal metadata or mutable mapping owner to allocation callers.
+    /// Only FrameOwner can construct this authority. Pool metadata uses an
+    /// acquire/release mutex; zeroing uses the exclusive lease after unlocking.
+    /// No internal metadata or mutable mapping owner escapes to callers.
     pub struct Frames {
         pool: NumericFramePool<EXTENT_LIMIT>,
         hhdm: u64,
@@ -237,6 +238,8 @@ mod owned {
         backing: Backing,
     }
     impl Pages<'_> {
+        /// Numeric projection of this authentic lease; no byte borrow or new ownership.
+        pub fn address(&self) -> usize { self.backing.address }
         pub fn range(&self) -> PhysRange {
             self.lease.range()
         }

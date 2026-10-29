@@ -14,3 +14,5 @@ path = "src/lib.rs"
 
 [dependencies]
 aluminos-native-services = { path = "../../../services/native" }
+
+spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }

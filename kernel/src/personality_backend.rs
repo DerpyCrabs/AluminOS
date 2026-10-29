@@ -1,6 +1,6 @@
 //! Native capabilities for one immortal, sole-CPU foreign component. No POSIX ABI.
 extern crate alloc;
-use alloc::{rc::Rc, string::String, vec::Vec};
+use alloc::{sync::Arc, string::String, vec::Vec};
 use aluminos_filesystem::{Filesystem, RamFilesystem, NodeKind};
 use aluminos_native_services::*;
 use aluminos_scheduler::WaitToken;
@@ -78,8 +78,8 @@ fn staged_entropy(out: &mut [u8], fill: fn(&mut [u8]) -> Result<()>) -> Result<(
     out.copy_from_slice(&staging);
     Ok(())
 }
-fn exclusive<T>(owner: &mut Rc<T>) -> Result<&mut T> {
-    Rc::get_mut(owner).ok_or(Error::Busy)
+fn exclusive<T>(owner: &mut Arc<T>) -> Result<&mut T> {
+    Arc::get_mut(owner).ok_or(Error::Busy)
 }
 fn permits(policy: Permissions, requested: Permissions) -> bool {
     (!requested.read || policy.read) && (!requested.write || policy.write) && (!requested.execute || policy.execute)
@@ -107,6 +107,7 @@ impl DirectorySnapshot for DirectoryData {
 struct Object { path: String, metadata: Metadata }
 /// Only this module can reach the filesystem. There is deliberately no unlink,
 /// rename, replacement or external mutable-filesystem capability.
+struct SharedFiles { store: spin::Mutex<FileStore> }
 struct FileStore { fs: RamFilesystem, objects: Vec<Object>, policy: PermissionPolicy, max_file_len: usize, imported: bool }
 impl FileStore {
     fn new(max_file_len: usize, policy: PermissionPolicy, now: Timestamp) -> Result<Self> {
@@ -305,22 +306,22 @@ fn metadata(object: u64, kind: FileKind, permissions: Permissions, now: Timestam
     Metadata { object, storage: 0, kind, length: 0, links: 1, permissions, accessed: now, modified: now, changed: now }
 }
 
-struct WaitEntry { address: usize, token: Rc<WaitToken>, users: usize }
+struct WaitEntry { address: usize, token: Arc<WaitToken>, users: usize }
 struct WaitRegistry { entries: [Option<WaitEntry>; WAIT_LIMIT] }
 impl WaitRegistry {
     fn new() -> Self { Self { entries: core::array::from_fn(|_| None) } }
-    fn acquire(&mut self, address: usize) -> Result<Rc<WaitToken>> {
+    fn acquire(&mut self, address: usize) -> Result<Arc<WaitToken>> {
         if let Some(e) = self.entries.iter_mut().flatten().find(|e| e.address == address) {
             e.users = e.users.checked_add(1).ok_or(Error::Exhausted)?;
-            return Ok(Rc::clone(&e.token));
+            return Ok(Arc::clone(&e.token));
         }
         let slot = self.entries.iter_mut().find(|e| e.is_none()).ok_or(Error::Exhausted)?;
-        let token = Rc::new(WaitToken::new().map_err(|_| Error::Exhausted)?);
-        *slot = Some(WaitEntry { address, token: Rc::clone(&token), users: 1 });
+        let token = Arc::new(WaitToken::new().map_err(|_| Error::Exhausted)?);
+        *slot = Some(WaitEntry { address, token: Arc::clone(&token), users: 1 });
         Ok(token)
     }
-    fn find(&self, address: usize) -> Option<Rc<WaitToken>> {
-        self.entries.iter().flatten().find(|e| e.address == address).map(|e| Rc::clone(&e.token))
+    fn find(&self, address: usize) -> Option<Arc<WaitToken>> {
+        self.entries.iter().flatten().find(|e| e.address == address).map(|e| Arc::clone(&e.token))
     }
     fn release(&mut self, address: usize) {
         if let Some(slot) = self.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.address == address)) {
@@ -329,18 +330,48 @@ impl WaitRegistry {
     }
 }
 
+/// Native virtual owner, shared by production backend and the focused SMP probe.
 #[cfg(not(test))]
+pub struct NativeMapping { owner: core::mem::ManuallyDrop<crate::arch::memory::owned::OwnedMapping> }
+#[cfg(not(test))]
+impl NativeMapping {
+    pub(crate) fn new(owner: crate::arch::memory::owned::OwnedMapping) -> Self {
+        Self { owner: core::mem::ManuallyDrop::new(owner) }
+    }
+    pub(crate) fn owner_mut(&mut self) -> &mut crate::arch::memory::owned::OwnedMapping { &mut self.owner }
+    pub(crate) fn into_owner(self) -> crate::arch::memory::owned::OwnedMapping {
+        core::mem::ManuallyDrop::into_inner(self.owner)
+    }
+}
+#[cfg(not(test))]
+// SAFETY: retains the authentic exclusive mapping. Numeric projection creates no
+// byte borrow; only exact native release may consume its retained backing.
+unsafe impl MappingLease for NativeMapping {
+    fn base(&self) -> core::ptr::NonNull<u8> {
+        core::ptr::NonNull::new(self.owner.address() as *mut u8).expect("admitted mapping address")
+    }
+    fn bytes(&self) -> usize { self.owner.bytes() as usize }
+    fn access(&self) -> MappingAccess {
+        match self.owner.access() {
+            crate::arch::memory::owned::Access::ReadOnly => MappingAccess::ReadOnly,
+            crate::arch::memory::owned::Access::ReadWrite => MappingAccess::ReadWrite,
+        }
+    }
+}
+
+#[cfg(all(not(test), feature="test-cxx"))]
 pub use production::*;
-#[cfg(not(test))]
+#[cfg(all(not(test), feature="test-cxx"))]
 mod production {
     use super::*;
     use crate::arch;
     use crate::{acpi_host::BootstrapHost, frame_owner::{Frames, Pages}, thread_runtime::ClockIrq};
     use aluminos_acpi::host::{Host, InterruptState};
     use aluminos_scheduler::{Scheduler, Thread, ThreadId, WaitResult, Exit};
-    use core::{cell::RefCell, mem::ManuallyDrop, ptr::NonNull, sync::atomic::{AtomicI32, Ordering, fence}};
+    use core::{mem::ManuallyDrop, ptr::NonNull, sync::atomic::{AtomicI32, Ordering, fence}};
 
     pub type NativeScheduler = Scheduler<'static, ClockIrq<'static>>;
+    pub type NativeSchedulerAccess = aluminos_scheduler::home::Access<ClockIrq<'static>>;
     pub struct IrqMask<'a> { host: &'a BootstrapHost, saved: Option<InterruptState> }
     impl<'a> IrqMask<'a> {
         fn new(host: &'a BootstrapHost) -> Self { Self { host, saved: Some(host.disable_interrupts()) } }
@@ -374,21 +405,18 @@ mod production {
         #[cfg(feature="test-cxx")]
         Owned(ManuallyDrop<arch::memory::owned::OwnedMapping>, VmAdmission, fn()->!),
     }
-    #[cfg(feature="test-cxx")]
-    pub struct NativeMapping { owner: ManuallyDrop<arch::memory::owned::OwnedMapping>, base: NonNull<u8> }
-    #[cfg(not(feature="test-cxx"))]
-    pub type NativeMapping = UnavailableMapping;
-    #[cfg(feature="test-cxx")]
-    unsafe impl MappingLease for NativeMapping {
-        fn base(&self)->NonNull<u8>{self.base}
-        fn bytes(&self)->usize{self.owner.bytes() as usize}
-        fn access(&self)->MappingAccess{match self.owner.access(){arch::memory::owned::Access::ReadOnly=>MappingAccess::ReadOnly,arch::memory::owned::Access::ReadWrite=>MappingAccess::ReadWrite}}
-    }
-    pub struct NativePages { host: &'static BootstrapHost, backing: PageBacking, base: NonNull<u8>, bytes: usize }
+    pub struct NativePages { host: &'static BootstrapHost, backing: PageBacking, bytes: usize }
     // SAFETY: exclusive real Frames lease, initialized once; no slices retained
     // or reconstructed while foreign code owns bytes. Pointer survives moves.
     unsafe impl PageLease for NativePages {
-        fn base(&self) -> NonNull<u8> { self.base }
+        fn base(&self) -> NonNull<u8> {
+            let address = match &self.backing {
+                PageBacking::Frames(pages) => pages.address(),
+                #[cfg(feature="test-cxx")]
+                PageBacking::Owned(owner, _, _) => owner.address() as usize,
+            };
+            NonNull::new(address as *mut u8).expect("admitted page address")
+        }
         fn bytes(&self) -> usize { self.bytes }
     }
     impl Drop for NativePages {
@@ -406,12 +434,11 @@ mod production {
             }
         }
     }
-    struct SharedFiles { store: RefCell<FileStore> }
     enum Resource { File(usize), EmptyInput(Metadata), Diagnostic(Metadata) }
     /// An owned reference to the private store, not a descriptor or a public path.
     pub struct OwnedFile {
         host: &'static BootstrapHost,
-        store: ManuallyDrop<Rc<SharedFiles>>,
+        store: ManuallyDrop<Arc<SharedFiles>>,
         resource: Resource,
         access: Access,
     }
@@ -428,13 +455,13 @@ mod production {
     pub struct Backend {
         host: &'static BootstrapHost,
         frames: &'static Frames,
-        scheduler: &'static NativeScheduler,
+        scheduler: NativeSchedulerAccess,
         component: AssignedComponentId,
         hooks: Hooks,
         vm: Option<VmAdmission>,
-        files: ManuallyDrop<Rc<SharedFiles>>,
-        waits: RefCell<WaitRegistry>,
-        tasks: RefCell<[Option<TaskName>; TASK_LIMIT]>,
+        files: ManuallyDrop<Arc<SharedFiles>>,
+        waits: spin::Mutex<WaitRegistry>,
+        tasks: spin::Mutex<[Option<TaskName>; TASK_LIMIT]>,
     }
     impl Backend {
         #[cfg(feature="test-mapping-benchmark")]
@@ -445,8 +472,9 @@ mod production {
             self.publish_view_layout(pages,MappingAccess::ReadWrite,arch::memory::owned::Layout::Guarded)
         }
         /// # Safety
-        /// This component is immortal once published. Sole designated CPU only;
-        /// no IRQ entry, migration or concurrent calls. Callbacks are retained
+        /// This component is immortal once published. Local is sole-CPU; Homes
+        /// authenticates fixed foreground CPUs and all shared state uses explicit
+        /// locks. No IRQ entry, migration or same-CPU reentry. Callbacks are retained
         /// native services, never libc/C++, never scheduling/reentrant/panicking.
         /// Context callback checks actual CPU and IRQ context without touching
         /// component state. Wall time is caller-qualified; entropy is secure
@@ -460,14 +488,19 @@ mod production {
         /// Caller pins each futex mapping through every wait and wake invocation.
         /// Foreign exit callers completed upstream TLS/stack cleanup and have no
         /// owned Rust resources or borrows on the stack being abandoned.
-        pub unsafe fn new(host: &'static BootstrapHost, frames: &'static Frames, scheduler: &'static NativeScheduler,
+        pub unsafe fn new(host: &'static BootstrapHost, frames: &'static Frames, scheduler: impl Into<NativeSchedulerAccess>,
             component: AssignedComponentId, policy: PermissionPolicy, max_file_len: usize, hooks: Hooks) -> Result<Self> {
             if !(hooks.is_current_context)() { return Err(Error::Denied); }
+            let scheduler=scheduler.into();
+            scheduler.current().map_err(|_|Error::Denied)?;
             let _mask = IrqMask::new(host);
             let now = valid_time((hooks.wall)()?)?;
             Ok(Self { host, frames, scheduler, component, hooks, vm: None,
-                files: ManuallyDrop::new(Rc::new(SharedFiles { store: RefCell::new(FileStore::new(max_file_len, policy, now)?) })),
-                waits: RefCell::new(WaitRegistry::new()), tasks: RefCell::new(core::array::from_fn(|_| None)) })
+                files: ManuallyDrop::new(Arc::new(SharedFiles { store: spin::Mutex::new(FileStore::new(max_file_len, policy, now)?) })),
+                waits: spin::Mutex::new(WaitRegistry::new()), tasks: spin::Mutex::new(core::array::from_fn(|_| None)) })
+        }
+        fn scheduler(&self)->&'static NativeScheduler {
+            self.scheduler.current().unwrap_or_else(|_|backend_failure!(self.hooks.fatal))
         }
         /// Atomically copy trusted startup resources into the private filesystem.
         /// Call before publishing Backend or creating file/stdio capabilities.
@@ -496,6 +529,9 @@ mod production {
         /// Before initial task/FS publication, parent separately authenticates
         /// the retained bootstrap stack; a missing task registry is not success.
         pub unsafe fn configure_vm(&mut self, admission:VmAdmission)->Result<()> {
+            fn transferable<T: Send>() {}
+            transferable::<NativeMapping>();
+            transferable::<NativePages>();
             self.check();
             if self.vm.is_some(){return Err(Error::Busy);}
             if !(admission.current_stack)(){return Err(Error::Denied);}
@@ -520,30 +556,31 @@ mod production {
             if access==MappingAccess::ReadOnly{
                 self.host.protect_owned(&mut owner,arch::memory::owned::Access::ReadOnly).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
             }
-            let base=NonNull::new(owner.address() as *mut u8).unwrap_or_else(||backend_failure!(self.hooks.fatal));
-            Ok(NativeMapping{owner:ManuallyDrop::new(owner),base})
+            Ok(NativeMapping::new(owner))
         }
         fn check(&self) { if !(self.hooks.is_current_context)() { backend_failure!(self.hooks.fatal); } }
         fn time(&self) -> Result<Timestamp> { valid_time((self.hooks.wall)()?) }
         fn with_files<T>(&self, f: impl FnOnce(&mut FileStore) -> Result<T>) -> Result<T> {
             self.check();
             let _mask = IrqMask::new(self.host);
-            let mut store = self.files.store.try_borrow_mut().map_err(|_| Error::Busy)?;
+            let mut store = self.files.store.lock();
             f(&mut store)
         }
         fn validate(&self, file: &OwnedFile) -> Result<()> {
-            if Rc::ptr_eq(&self.files, &file.store) { Ok(()) } else { Err(Error::BadHandle) }
+            if Arc::ptr_eq(&self.files, &file.store) { Ok(()) } else { Err(Error::BadHandle) }
         }
-        /// Register only an authentic task belonging to this scheduler, before it
-        /// starts; foreign=true only for Task::foreign with the exit contract.
+        /// Register an authentic reserved/published task in this component's
+        /// scheduler set before runnable publication; foreign requires the
+        /// qualified Task/SendTask foreign entry and exit contract.
         /// # Safety
-        /// Caller proves that the live ThreadId belongs to this Scheduler and
-        /// that foreign accurately describes the scheduled task entry.
+        /// Caller retains the authentic PreparedThread or published task and
+        /// proves component/home assignment. Registration completes before the
+        /// task is runnable; foreign accurately describes the qualified entry.
         pub unsafe fn register_task(&self, native: ThreadId, name: &[u8], foreign: bool) -> Result<TaskId> {
             self.check(); let _mask = IrqMask::new(self.host);
             if name.len() > 64 || name.contains(&0) { return Err(Error::NameTooLong); }
             let id = TaskId::assigned(u32::try_from(native.get()).map_err(|_| Error::Overflow)?)?;
-            let mut tasks = self.tasks.try_borrow_mut().map_err(|_| Error::Busy)?;
+            let mut tasks = self.tasks.lock();
             if tasks.iter().flatten().any(|t| t.id == id) { return Err(Error::AlreadyExists); }
             let slot = tasks.iter_mut().find(|t| t.is_none()).ok_or(Error::Exhausted)?;
             let mut bytes = [0; 64]; bytes[..name.len()].copy_from_slice(name);
@@ -554,9 +591,19 @@ mod production {
         /// Parent has joined this task off-stack and removed its TCB registry.
         pub unsafe fn unregister_joined_task(&self, native: ThreadId) -> Result<()> {
             self.check(); let _mask = IrqMask::new(self.host);
-            let mut tasks = self.tasks.try_borrow_mut().map_err(|_| Error::Busy)?;
+            let mut tasks = self.tasks.lock();
             let slot = tasks.iter_mut().find(|t| t.as_ref().is_some_and(|t| t.native == native)).ok_or(Error::Missing)?;
             *slot = None; Ok(())
+        }
+        /// # Safety
+        /// The prepared identity was registered but never admitted to a home
+        /// scheduler/queue. Caller owns the rejected package and has removed its
+        /// TCB registration; no execution or future publication remains possible.
+        pub unsafe fn unregister_unstarted_task(&self,native:ThreadId)->Result<()> {
+            self.check(); let _mask=IrqMask::new(self.host);
+            let mut tasks=self.tasks.lock();
+            let slot=tasks.iter_mut().find(|t|t.as_ref().is_some_and(|t|t.native==native)).ok_or(Error::Missing)?;
+            *slot=None; Ok(())
         }
         fn stream(&self, diagnostic: bool) -> Result<OwnedFile> {
             self.check(); let _mask = IrqMask::new(self.host);
@@ -564,7 +611,7 @@ mod production {
             // IDs outside the bounded filesystem object range, within this store.
             let m = metadata(if diagnostic { u64::MAX } else { u64::MAX - 1 }, FileKind::Diagnostic,
                 Permissions { read: !diagnostic, write: diagnostic, execute: false }, now);
-            Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Rc::clone(&self.files)),
+            Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Arc::clone(&self.files)),
                 resource: if diagnostic { Resource::Diagnostic(m) } else { Resource::EmptyInput(m) },
                 access: if diagnostic { Access::Write } else { Access::Read } })
         }
@@ -643,7 +690,7 @@ mod production {
             #[cfg(feature="test-cxx")]
             {
                 self.vm_admitted()?;let _mask=IrqMask::new(self.host);
-                let owner=ManuallyDrop::into_inner(mapping.owner);
+                let owner=mapping.into_owner();
                 let pages=self.host.unmap_owned(owner).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
                 drop(pages);Ok(())
             }
@@ -654,7 +701,7 @@ mod production {
             self.check();let _mask=IrqMask::new(self.host);self.validate(directory)?;
             let now=self.time()?;
             let i=match directory.resource{Resource::File(i)=>self.with_files(|s|s.relative_open(i,bytes,options,now))?,_=>return Err(Error::NotDirectory)};
-            Ok(OwnedFile{host:self.host,store:ManuallyDrop::new(Rc::clone(&self.files)),resource:Resource::File(i),access:options.access})
+            Ok(OwnedFile{host:self.host,store:ManuallyDrop::new(Arc::clone(&self.files)),resource:Resource::File(i),access:options.access})
         }
         fn snapshot_directory(&self,directory:&OwnedFile)->Result<OwnedDirectory>{
             self.check();let _mask=IrqMask::new(self.host);self.validate(directory)?;
@@ -665,6 +712,10 @@ mod production {
         type Mask<'a> = IrqMask<'a>;
         fn mask(&self) -> Self::Mask<'_> { self.check(); IrqMask::new(self.host) }
         fn is_current_context(&self) -> bool { (self.hooks.is_current_context)() }
+        fn current_cpu(&self) -> Option<usize> {
+            if !(self.hooks.is_current_context)() { return None; }
+            arch::runtime::current_cpu_index()
+        }
         fn allocate_pages(&self, count: usize) -> Result<NativePages> {
             self.check(); let _mask = IrqMask::new(self.host);
             let bytes = count.checked_mul(4096).filter(|n| *n != 0 && *n <= isize::MAX as usize).ok_or(Error::Invalid)?;
@@ -672,12 +723,10 @@ mod production {
             if self.vm.is_some_and(|v|v.anonymous){
                 let admission=self.vm_admitted()?;
                 let mapping=self.map_zeroed(count,MappingAccess::ReadWrite)?;
-                let base=mapping.base();
-                return Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),base,bytes});
+                return Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),bytes});
             }
-            let mut pages = self.frames.allocate(count as u64, 1).map_err(|_| Error::Exhausted)?;
-            let base = NonNull::new(pages.as_bytes_mut().as_mut_ptr()).ok_or(Error::Io)?;
-            Ok(NativePages { host: self.host, backing: PageBacking::Frames(ManuallyDrop::new(pages)), base, bytes })
+            let pages = self.frames.allocate(count as u64, 1).map_err(|_| Error::Exhausted)?;
+            Ok(NativePages { host: self.host, backing: PageBacking::Frames(ManuallyDrop::new(pages)), bytes })
         }
         fn allocate_aligned_pages(&self,count:usize,alignment_pages:usize)->Result<NativePages>{
             self.check();
@@ -708,7 +757,7 @@ mod production {
                         crate::browser_guest::native_failure(format_args!("aligned-anonymous bytes={bytes} alignment={alignment} base={:#x}",base.as_ptr() as usize));
                     }
                 }
-                Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),base,bytes})
+                Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),bytes})
             }
             #[cfg(not(feature="test-cxx"))]
             {let _=count;Err(Error::Unsupported)}
@@ -717,7 +766,7 @@ mod production {
             self.check(); let _mask = IrqMask::new(self.host);
             let now = self.time()?;
             let i = self.with_files(|s| {let p=s.resolve("/",bytes)?;s.open(&p, options, now)})?;
-            Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Rc::clone(&self.files)), resource: Resource::File(i), access: options.access })
+            Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Arc::clone(&self.files)), resource: Resource::File(i), access: options.access })
         }
         fn read_at(&self, file: &OwnedFile, offset: u64, out: &mut [u8]) -> Result<usize> {
             self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
@@ -777,13 +826,13 @@ mod production {
         fn component_id(&self) -> ComponentId { self.check(); self.component.0 }
         fn task_id(&self) -> TaskId {
             self.check(); let _mask = IrqMask::new(self.host);
-            let native = self.scheduler.current_id();
-            let tasks = self.tasks.try_borrow().unwrap_or_else(|_| backend_failure!(self.hooks.fatal));
+            let native = self.scheduler().current_id();
+            let tasks = self.tasks.lock();
             tasks.iter().flatten().find(|t| t.native == native).map(|t| t.id).unwrap_or_else(|| backend_failure!(self.hooks.fatal))
         }
         fn task_name(&self, task: TaskId, out: &mut [u8]) -> Result<usize> {
             self.check(); let _mask = IrqMask::new(self.host);
-            let tasks = self.tasks.try_borrow().map_err(|_| Error::Busy)?;
+            let tasks = self.tasks.lock();
             let t = tasks.iter().flatten().find(|t| t.id == task).ok_or(Error::Missing)?;
             copy_output(&t.name[..t.length], out)
         }
@@ -801,16 +850,16 @@ mod production {
             let address = word as *const AtomicI32 as usize;
             let token = {
                 let _mask = IrqMask::new(self.host);
-                self.waits.try_borrow_mut().map_err(|_| Error::Busy)?.acquire(address)?
+                self.waits.lock().acquire(address)?
             };
-            // Rc pins token outside registry borrow; C caller pins word mapping.
+            // Arc pins token outside registry lock; C caller pins word mapping.
             // Single CPU cooperative execution: no task runs in the gap; IRQ
             // callbacks cannot enter the backend. Scheduler performs atomic
             // compare + registration + switch under its own transferred mask.
-            let result = self.scheduler.wait(&token, deadline, &mut || word.load(Ordering::Acquire) == expected);
+            let result = self.scheduler().wait(&token, deadline, &mut || word.load(Ordering::Acquire) == expected);
             {
                 let _mask = IrqMask::new(self.host);
-                self.waits.try_borrow_mut().unwrap_or_else(|_| backend_failure!(self.hooks.fatal)).release(address);
+                self.waits.lock().release(address);
                 drop(token);
             }
             fence(Ordering::Acquire);
@@ -818,23 +867,23 @@ mod production {
         }
         fn wake(&self, word: &AtomicI32, wake: Wake) -> Result<()> {
             self.check(); let _mask = IrqMask::new(self.host);
-            let token = self.waits.try_borrow().map_err(|_| Error::Busy)?.find(word as *const AtomicI32 as usize);
+            let token = self.waits.lock().find(word as *const AtomicI32 as usize);
             fence(Ordering::Release);
-            if let Some(token) = token { self.scheduler.wake(&token, wake == Wake::All); }
+            if let Some(token) = token { self.scheduler().wake(&token, wake == Wake::All); }
             Ok(())
         }
-        fn yield_now(&self) { let _task = self.task_id(); self.scheduler.yield_now(); }
+        fn yield_now(&self) { let _task = self.task_id(); self.scheduler().yield_now(); }
         fn exit_task(&self) -> ! {
             self.check();
             let allowed = {
                 let _mask = IrqMask::new(self.host);
-                let native = self.scheduler.current_id();
-                self.tasks.try_borrow().unwrap_or_else(|_| backend_failure!(self.hooks.fatal)).iter().flatten().any(|t| t.native == native && t.foreign)
+                let native = self.scheduler().current_id();
+                self.tasks.lock().iter().flatten().any(|t| t.native == native && t.foreign)
             };
             if !allowed { backend_failure!(self.hooks.fatal); }
             // All backend locals here are Copy; no guard or reference to registry
             // survives. Caller guarantees upstream cleanup and foreign entry.
-            unsafe { self.scheduler.exit(Exit(0)) }
+            unsafe { self.scheduler().exit(Exit(0)) }
         }
     }
 }
@@ -842,3 +891,11 @@ mod production {
 #[cfg(test)]
 #[path = "../../tests/personality-backend/helpers.rs"]
 mod tests;
+
+#[cfg(feature="test-smp-memory")]
+#[path = "smp_files.rs"]
+pub(crate) mod smp_files;
+
+#[cfg(feature="test-smp-memory")]
+#[path = "smp_waits.rs"]
+pub(crate) mod smp_waits;

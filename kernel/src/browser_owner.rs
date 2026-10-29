@@ -1,4 +1,4 @@
-//! Real cooperative browser owner. Immortal, once-activated, sole foreground CPU.
+//! Real cooperative browser owner. Immortal, once-activated, fixed owner task.
 use crate::{
     acpi_host::BootstrapHost,
     browser_services::{Callbacks, Inputs, State},
@@ -9,7 +9,8 @@ use aluminos_input::InputSource;
 use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_executor::{Activation, Task as BrowserTask, NativeServices, Runtime};
 use aluminos_browser_services::{Frame, Request, Services};
-use aluminos_scheduler::{Scheduler, Thread, ThreadId, WaitToken};
+use aluminos_scheduler::{Scheduler, ThreadId, home::Access};
+use crate::executor_wake::ExecutorWake;
 use core::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
@@ -34,12 +35,10 @@ impl Drop for IrqMask<'_> {
 }
 pub struct BrowserOwner {
     host: &'static BootstrapHost,
-    scheduler: &'static NativeScheduler,
-    owner: ThreadId,
-    token: WaitToken,
+    wake: ExecutorWake,
     hooks: Hooks,
     state: RefCell<State>,
-    surfaces: RefCell<crate::native_surfaces::Registry>,
+    surfaces: crate::native_surfaces::Registry<ThreadId>,
     callbacks: Callbacks,
     interaction: RefCell<aluminos_interaction::Interaction>,
     inputs: RefCell<NativeSeat>,
@@ -52,29 +51,31 @@ struct NativeSeat {
     pending: VecDeque<crate::browser_input::Command>,
     delivery: crate::browser_input::Delivery,
 }
-// SAFETY: constructor requires actual single-CPU/no-IRQ execution authentication.
-// Every mutable access checks it, masks IRQs and checks exclusive RefCell borrow.
-// This is NOT synchronization for SMP. Scheduler itself is intentionally !Sync.
+// SAFETY: constructor authenticates fixed foreground homes. RefCells remain
+// exclusively accessed by the fixed owner task; surfaces have mutex exclusion.
+// ExecutorWake resolves only the calling CPU's scheduler, never a remote Core.
 unsafe impl Sync for BrowserOwner {}
 impl BrowserOwner {
     /// # Safety
     /// Host/scheduler/device/network/window must be the real admitted resources.
     /// Called on the registered running engine task (never dispatcher); owner is
-    /// its authentic Thread::id. Context hook proves sole foreground CPU, outside
-    /// IRQ/panic, no migration, no SMP. Hooks cannot allocate, yield or reenter.
+    /// its authentic Thread::id. Context hook proves admitted fixed foreground homes, outside
+    /// IRQ/panic and without migration. Local remains sole-CPU; Homes must
+    /// authenticate every producer. All RefCell/device services remain owner-only. Hooks cannot allocate, yield or reenter.
     /// Authenticate route, roots, wall time and entropy before transfer. Callback
     /// addresses are authentic image-lifetime nonthrowing C++ entry points.
     /// Leak/pin this owner forever before activation; no unwinding/foreign exit
     /// across service calls. Dispatcher drives Host timers and Scheduler::run.
     pub unsafe fn new(
         host: &'static BootstrapHost,
-        scheduler: &'static NativeScheduler,
+        scheduler: impl Into<Access<ClockIrq<'static>>>,
         owner: ThreadId,
         hooks: Hooks,
         devices: [crate::input_device::NativeInput;2],
         inputs: Inputs,
     ) -> Self {
-        if !(hooks.context)() || scheduler.current_id() != owner {
+        let scheduler=scheduler.into();
+        if !(hooks.context)() || scheduler.current().map(|s|s.current_id()) != Ok(owner) {
             (hooks.fatal)()
         }
         let saved = host.disable_interrupts();
@@ -93,19 +94,17 @@ impl BrowserOwner {
         }
         if devices.iter().filter(|d| d.capabilities().keyboard).count()!=1
             || devices.iter().filter(|d| d.capabilities().absolute_pointer).count()!=1 {(hooks.fatal)()}
-        let token = WaitToken::new().unwrap_or_else(|_| (hooks.fatal)());
+        let wake = ExecutorWake::new(scheduler,owner).unwrap_or_else(|_| (hooks.fatal)());
         let callbacks = inputs.callbacks;
         let runtime = Activation::new(hooks.fatal);
         let identity = aluminos_browser_services::Activation::new(hooks.fatal);
         let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
         let result = Self {
             host,
-            scheduler,
-            owner,
-            token,
+            wake,
             hooks,
             state: RefCell::new(state),
-            surfaces: RefCell::new(crate::native_surfaces::Registry::new()),
+            surfaces: crate::native_surfaces::Registry::new(),
             callbacks,
             runtime,
             identity,
@@ -115,6 +114,8 @@ impl BrowserOwner {
         drop(mask);
         result
     }
+    #[cfg(feature="test-smp-browser-owner")]
+    pub(crate) fn probe_runtime(&self)->&'static OwnerRuntime{self.runtime.get()}
     #[track_caller]
     pub fn die(&self) -> ! {
         crate::browser_guest::native_failure(format_args!("owner-failure at={}", core::panic::Location::caller()));
@@ -127,7 +128,7 @@ impl BrowserOwner {
     }
     pub fn assert_owner(&self) {
         self.check();
-        if self.scheduler.current_id() != self.owner {
+        if !self.wake.is_owner().unwrap_or_else(|_|self.die()) {
             self.die()
         }
     }
@@ -136,6 +137,30 @@ impl BrowserOwner {
         IrqMask {
             host: self.host,
             saved: Some(self.host.disable_interrupts()),
+        }
+    }
+    #[cfg(feature="test-browser-smp")]
+    pub(crate) fn notify_http(&self) { self.runtime.get().notify_source(); }
+    #[cfg(feature="test-browser-smp")]
+    /// Outer lifecycle only: call shutdown and stop/join all foreign producers
+    /// first. Executor retirement is a snapshot, not an enqueue prohibition.
+    /// An active callback/destructor makes this return false; never free its
+    /// dependencies until this returns true and native worker join completes.
+    pub(crate) fn retire_http_after_quit(&self) -> bool {
+        self.assert_owner();
+        let runtime = self.runtime.get();
+        if !runtime.quit_requested() { self.die(); }
+        runtime.dispatch_one(); // quit only destroys queued captures, never runs them
+        if !runtime.retired_after_quit() { return false; }
+        self.state(|s| s.retire_http(self.immortal()))
+    }
+    #[cfg(feature="test-browser-smp")]
+    fn poll_http(&self) {
+        let tasks = self.state(|s| s.native_completions(self.immortal()));
+        for task in tasks {
+            // SAFETY: owner-local capture retains its Supervisor Delivery and
+            // borrowed descriptors; reserved capacity covers every live lease.
+            if unsafe { self.runtime.get().try_enqueue_native(task) }.is_err() { self.die(); }
         }
     }
     pub fn callbacks(&self) -> Callbacks {
@@ -352,11 +377,10 @@ impl BrowserOwner {
         let mut s = self.state.try_borrow_mut().unwrap_or_else(|_| self.die());
         f(&mut s)
     }
-    fn surfaces<R>(&self, operation: &str, f: impl FnOnce(&mut crate::native_surfaces::Registry) -> Result<R, crate::native_surfaces::Error>) -> R {
+    fn surfaces<R>(&self, operation: &str, f: impl FnOnce(&crate::native_surfaces::Registry<ThreadId>) -> Result<R, crate::native_surfaces::Error>) -> R {
         self.check();
         let _mask = self.irq_mask();
-        let mut surfaces = self.surfaces.try_borrow_mut().unwrap_or_else(|_| self.die());
-        f(&mut surfaces).unwrap_or_else(|error| {
+        f(&self.surfaces).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("surface operation={operation} error={error:?}"));
             self.die()
         })
@@ -399,16 +423,19 @@ unsafe impl NativeServices for BrowserOwner {
     }
     fn is_owner_thread(&self) -> bool {
         self.check();
-        self.scheduler.current_id() == self.owner
+        self.wake.is_owner().unwrap_or_else(|_|self.die())
     }
     fn now_ms(&self) -> u64 {
         self.check();
         self.host.now_ns() / 1_000_000
     }
     fn poll(&self) {
+        #[cfg(feature="test-smp-browser-owner")] crate::browser_http_probe::progress(0);
         let started=if cfg!(feature="test-browser-google") { self.host.now_ns() } else {0};
         let tasks = self.state(|s| s.poll(self.immortal(), self.now_ms()));
         self.enqueue(tasks);
+        #[cfg(feature="test-browser-smp")]
+        self.poll_http();
         let network_done=if cfg!(feature="test-browser-google") { self.host.now_ns() } else {0};
         self.poll_input();
         if cfg!(feature="test-browser-google") {
@@ -426,15 +453,19 @@ unsafe impl NativeServices for BrowserOwner {
         self.assert_owner();
         let deadline = aluminos_browser_services::poll_deadline_ns(self.now_ms(), deadline_ms)
             .unwrap_or_else(|| self.die());
-        // Thread::wait atomically compares under scheduler IRQ exclusion, publishes
-        // real WaitToken and switches with all service borrows/masks released.
-        self.scheduler.wait(&self.token, Some(deadline), &mut || {
-            epoch.load(Ordering::Acquire) == observed
-        });
+        // The shared native adapter arbitrates compare/registration with remote
+        // wake under WaitDomain exclusion; no service borrow spans the switch.
+        #[cfg(feature="test-smp-browser-owner")]
+        crate::browser_smp_probe::before_wait();
+        self.wake.wait(epoch,observed,Some(deadline)).unwrap_or_else(|_|self.die());
+        #[cfg(feature="test-smp-browser-owner")]
+        crate::browser_smp_probe::after_wait();
     }
     fn notify(&self) {
         self.check();
-        self.scheduler.wake(&self.token, true);
+        self.wake.notify().unwrap_or_else(|_|self.die());
+        #[cfg(feature="test-smp-browser-owner")]
+        crate::browser_smp_probe::notified();
     }
     #[track_caller]
     fn fatal(&self) -> ! {
@@ -502,7 +533,7 @@ aluminos_browser_services::export_browser_services!(SERVICES, BrowserOwner, acti
 // pumps or schedules while the borrow is live.
 unsafe impl aluminos_browser_interaction::NativeServices for BrowserOwner {
     type Mask=IrqMask<'static>;
-    fn is_owner(&self)->bool {(self.hooks.context)() && self.scheduler.current_id()==self.owner}
+    fn is_owner(&self)->bool {(self.hooks.context)() && self.wake.is_owner().unwrap_or_else(|_|self.die())}
     fn enter_native(&self)->Self::Mask {self.assert_owner();self.immortal().irq_mask()}
     fn with_interaction<R>(&self,f:impl FnOnce(&mut aluminos_interaction::Interaction)->R)->R {
         self.assert_owner();
@@ -524,23 +555,23 @@ pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32)
         let _mask = owner.irq_mask();
         crate::browser_guest::native_failure(format_args!("surface-create view={view} width={width} height={height} heap-used={} heap-capacity={}", crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()));
     }
-    owner.surfaces("create", |s| s.create(view, width, height, owner.scheduler.current_id()))
+    owner.surfaces("create", |s| s.create(view, width, height, owner.wake.current_id().unwrap_or_else(|_|owner.die())))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_surface_v1_bind(handle: u64, producer: usize) {
     let owner = SERVICES.get();
     owner.assert_owner();
-    owner.surfaces("bind", |s| s.bind(handle, producer, owner.scheduler.current_id()));
+    owner.surfaces("bind", |s| s.bind(handle, producer, owner.wake.current_id().unwrap_or_else(|_|owner.die())));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_surface_v1_begin(producer: usize) -> crate::native_surfaces::WriteView {
     let owner = SERVICES.get();
-    owner.surfaces("begin", |s| s.begin(producer, owner.scheduler.current_id()))
+    owner.surfaces("begin", |s| s.begin(producer, owner.wake.current_id().unwrap_or_else(|_|owner.die())))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_surface_v1_finish(handle: u64) {
     let owner = SERVICES.get();
-    owner.surfaces("finish", |s| s.finish(handle, owner.scheduler.current_id()));
+    owner.surfaces("finish", |s| s.finish(handle, owner.wake.current_id().unwrap_or_else(|_|owner.die())));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_surface_v1_release(handle: u64) {

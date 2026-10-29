@@ -246,6 +246,12 @@ mod native {
             _cpu: PhantomData,
         })
     }
+    impl Device<'static> {
+        pub(crate) fn runtime_candidate(&self)
+            -> Result<alloc::sync::Arc<crate::acpi_host::RuntimeDevice>> {
+            self.host.device_runtime(&self.id)
+        }
+    }
     impl Device<'_> {
         pub fn root(&self) -> &PciRoot {
             &self.root

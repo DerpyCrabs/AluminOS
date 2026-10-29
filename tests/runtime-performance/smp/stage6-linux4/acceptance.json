@@ -1,0 +1,426 @@
+{
+  "status": "Official Speedometer2.0 completed and final QMP image inspected",
+  "affinity": {
+    "schema": 1,
+    "host": "spark-acb5",
+    "pid": 624480,
+    "starttime": "62842785",
+    "time_ns": 1793215046717910370,
+    "exe": "/home/crab/qemu-arm-net/build/qemu-system-aarch64",
+    "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+    "command_sha256": "6aa8f21bf9dd903286ace39af01d0fea08cdd1b0760b6fed69bb04783c07ae12",
+    "requested": {
+      "parent_pid": 624337,
+      "cpus": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "io": 9,
+      "qmp": {
+        "return": [
+          {
+            "thread-id": 624485,
+            "props": {
+              "core-id": 0,
+              "thread-id": 0,
+              "socket-id": 0,
+              "cluster-id": 0
+            },
+            "qom-path": "/machine/unattached/device[0]",
+            "cpu-index": 0,
+            "target": "aarch64"
+          },
+          {
+            "thread-id": 624486,
+            "props": {
+              "core-id": 1,
+              "thread-id": 0,
+              "socket-id": 0,
+              "cluster-id": 0
+            },
+            "qom-path": "/machine/unattached/device[1]",
+            "cpu-index": 1,
+            "target": "aarch64"
+          },
+          {
+            "thread-id": 624487,
+            "props": {
+              "core-id": 2,
+              "thread-id": 0,
+              "socket-id": 0,
+              "cluster-id": 0
+            },
+            "qom-path": "/machine/unattached/device[2]",
+            "cpu-index": 2,
+            "target": "aarch64"
+          },
+          {
+            "thread-id": 624488,
+            "props": {
+              "core-id": 3,
+              "thread-id": 0,
+              "socket-id": 0,
+              "cluster-id": 0
+            },
+            "qom-path": "/machine/unattached/device[3]",
+            "cpu-index": 3,
+            "target": "aarch64"
+          }
+        ],
+        "id": "query-cpus-fast"
+      }
+    },
+    "before": {
+      "624480": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "624481": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "624482": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "624483": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "624485": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "624486": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "624487": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "624488": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ]
+    },
+    "topology": {
+      "5": {
+        "topology/thread_siblings_list": "5",
+        "topology/core_id": "5",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "6": {
+        "topology/thread_siblings_list": "6",
+        "topology/core_id": "6",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "7": {
+        "topology/thread_siblings_list": "7",
+        "topology/core_id": "7",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "8": {
+        "topology/thread_siblings_list": "8",
+        "topology/core_id": "8",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "9": {
+        "topology/thread_siblings_list": "9",
+        "topology/core_id": "9",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      }
+    },
+    "status": "applied",
+    "phase": "before-cont",
+    "after": {
+      "624480": [
+        9
+      ],
+      "624481": [
+        9
+      ],
+      "624482": [
+        9
+      ],
+      "624483": [
+        9
+      ],
+      "624485": [
+        5
+      ],
+      "624486": [
+        6
+      ],
+      "624487": [
+        7
+      ],
+      "624488": [
+        8
+      ]
+    }
+  },
+  "guest": {
+    "cpus": 4,
+    "memory_mib": 7919,
+    "swap_mib": 0,
+    "viewport": [
+      960,
+      668
+    ],
+    "dpr": 1,
+    "session": "4fba5842-47dd-4a94-942e-3cefb914edf4"
+  },
+  "checks": [
+    "same QEMU SHA256 as native4",
+    "existing Ladybird/WebContent/RequestServer/ImageDecoder hashes unchanged",
+    "TLS certificate verification enabled; replaced expired fixture certificate with fresh test-build certificate",
+    "official index sha256 c16300a68aad3fc07a9cae30ecb6c4b0d4cbbc57f756ce13c647b5e7fbba5323"
+  ],
+  "raw_evidence": "spark-3:/home/crab/Projects/AluminOS-smp-evidence/",
+  "setup_failures": [
+    "Old server log cannot be reopened; new directory allocated",
+    "Old fixture certificate expired Oct28 13:05:21 UTC; no scored work before replacement"
+  ],
+  "configuration_differences": [
+    "Linux retains stock multiprocess WebContent/RequestServer/ImageDecoder via upstream WebDriver visible Qt frontend.",
+    "WebDriver upstream defaults disable site isolation/scrollbar painting, enable popups/autoplay; acceptInsecureCerts remains false.",
+    "Linux software virtio GPU/Xorg versus native ramfb; identical framebuffer and content viewport.",
+    "Existing Linux Release/O3/LTO-off toolchain and portable WebGL/font patches retained, same upstream Ladybird revision."
+  ],
+  "result": "30.20",
+  "observations": {
+    "query": "",
+    "viewportWidth": 960,
+    "viewportHeight": 668,
+    "devicePixelRatio": 1,
+    "iterationCount": 10,
+    "stepCount": 480,
+    "finishedTestCount": 480,
+    "suitesCount": 16,
+    "displayUnit": "runs/min"
+  },
+  "result_sha256": "a324caecfe2895c48c68d3b7a59a32a7cb1f7329e61b983d29151a33df2e5a77",
+  "binaries": "58eeb3257c57614000697e4c235818c86fd8279353f44e459f7720ed56ca1126  /home/aluminos/linux-comparison/build/bin/Ladybird\n837b8bd9d19130a84e305dfd17824dec52ef451c8b1d1b773bc8e47025446115  /home/aluminos/linux-comparison/build/libexec/WebContent\n9dedc3a9341cab28e5354ddc6fff462dd050e28047f33d9cc8a1e36829ec6576  /home/aluminos/linux-comparison/build/libexec/RequestServer\n76c85047b79e49d3971be54b2da62e41c57736a9db9bbc5224d600a536177faf  /home/aluminos/linux-comparison/build/libexec/ImageDecoder\n",
+  "command": {
+    "argv": [
+      "/home/crab/qemu-arm-net/build/qemu-system-aarch64",
+      "-name",
+      "aluminos-linux-comparison",
+      "-machine",
+      "virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off",
+      "-accel",
+      "kvm",
+      "-cpu",
+      "host",
+      "-m",
+      "8192M",
+      "-smp",
+      "4",
+      "-display",
+      "none",
+      "-serial",
+      "file:/home/crab/Projects/AluminOS-linux-comparison/run/serial.log",
+      "-monitor",
+      "none",
+      "-nic",
+      "none",
+      "-no-reboot",
+      "-drive",
+      "if=pflash,format=raw,readonly=on,file=/home/crab/Projects/AluminOS-linux-comparison/firmware/CODE.fd",
+      "-drive",
+      "if=pflash,format=raw,file=/home/crab/Projects/AluminOS-linux-comparison/run/VARS.fd",
+      "-drive",
+      "if=none,id=os,format=qcow2,file=/home/crab/Projects/AluminOS-linux-comparison/run/root.qcow2",
+      "-device",
+      "virtio-blk-pci,drive=os,disable-legacy=on,disable-modern=off",
+      "-drive",
+      "if=none,id=seed,format=raw,readonly=on,file=/home/crab/Projects/AluminOS-linux-comparison/run/seed.iso",
+      "-device",
+      "virtio-blk-pci,drive=seed,disable-legacy=on,disable-modern=off",
+      "-device",
+      "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
+      "-device",
+      "virtio-tablet-pci,disable-legacy=on,disable-modern=off",
+      "-netdev",
+      "user,id=net0,hostfwd=tcp:127.0.0.1:2233-:22",
+      "-device",
+      "virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=",
+      "-L",
+      "/home/crab/Projects/AluminOS-linux-comparison/roms",
+      "-qmp",
+      "unix:/home/crab/Projects/AluminOS-linux-comparison/run/qmp.sock,server=on,wait=off",
+      "-pidfile",
+      "/home/crab/Projects/AluminOS-linux-comparison/run/qemu.pid",
+      "-device",
+      "virtio-gpu-pci,id=linux-display,disable-legacy=on,disable-modern=off,max_outputs=1",
+      "-S"
+    ],
+    "environment": {
+      "LD_LIBRARY_PATH": "/home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu"
+    }
+  },
+  "shutdown": "Linux VM QMP-stopped after evidence collection to avoid competing for native cores",
+  "native_comparison": "AluminOS4 and AluminOS1 still pending"
+}

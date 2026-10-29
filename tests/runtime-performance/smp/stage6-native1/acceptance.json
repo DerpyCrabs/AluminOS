@@ -1,0 +1,221 @@
+{
+  "status": "Official single-CPU control completed and final screenshot inspected; not a statistical no-regression proof",
+  "score": "30.98",
+  "observations": {
+    "query": "",
+    "viewportWidth": 960,
+    "viewportHeight": 668,
+    "devicePixelRatio": 1,
+    "iterationCount": 10,
+    "stepCount": 480,
+    "finishedTestCount": 480,
+    "suitesCount": 16,
+    "displayUnit": "runs/min"
+  },
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/run.BD0SKaaZ/target/xtask/logs/run-1793216113437591538-828860/aarch64-browser-speedometer-1793216141727675340-828860",
+  "affinity": {
+    "schema": 1,
+    "host": "spark-acb5",
+    "pid": 835963,
+    "starttime": "62952334",
+    "time_ns": 1793216142346746747,
+    "exe": "/home/crab/Projects/AluminOS-runs/run.BD0SKaaZ/target/xtask/logs/run-1793216113437591538-828860/aarch64-browser-speedometer-1793216141727675340-828860/qemu-system-aarch64",
+    "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+    "command_sha256": "8f6d066041f7b73b6f5862a68cd9b78c8d4865512e6a6559fb4f6c789e3fedd1",
+    "requested": {
+      "cpus": [
+        5
+      ],
+      "io": 9,
+      "parent_pid": 828860,
+      "qmp": {
+        "id": "pin-cpus",
+        "return": [
+          {
+            "cpu-index": 0,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 0,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[0]",
+            "target": "aarch64",
+            "thread-id": 835972
+          }
+        ]
+      }
+    },
+    "before": {
+      "835963": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "835964": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "835965": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "835966": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "835972": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ]
+    },
+    "topology": {
+      "5": {
+        "topology/thread_siblings_list": "5",
+        "topology/core_id": "5",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "9": {
+        "topology/thread_siblings_list": "9",
+        "topology/core_id": "9",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      }
+    },
+    "status": "applied",
+    "phase": "before-cont",
+    "after": {
+      "835963": [
+        9
+      ],
+      "835964": [
+        9
+      ],
+      "835965": [
+        9
+      ],
+      "835966": [
+        9
+      ],
+      "835972": [
+        5
+      ]
+    }
+  },
+  "harness_result": "case=BrowserSpeedometer\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"unverified: official Speedometer completion and metrics have not been verified\")\n",
+  "profile": {
+    "event": "cycles:G",
+    "frequency": 99,
+    "scope": "single actual vCPU; entire capture not scored intervals alone",
+    "samples": 42796,
+    "unknown_period_pct": 0.0
+  },
+  "limitations": [
+    "Historical accepted31.47 used different measurement conditions; current30.98 is lower and cannot prove no regression.",
+    "Intermediate white regions also occur in this single-CPU capture; not isolated to SMP.",
+    "No artifact promotion."
+  ],
+  "sha256": {
+    "speedometer-result.json": "dd0a90b2621dfbcc1c84ea76cfdf5f2062dafc823751171d34c48d2b3661287c",
+    "serial.log": "c5620caac6ae4f26ddf3f9d0db96300b4c2833336ea86f2f7fdc832c1d8f6632",
+    "display.ppm": "ee8f74b5c2f249df53c67861b21d285826659c70c213b792fb887985fd6f5987",
+    "source-manifest.json": "5b18f64ce9d24067f3fbd7616c72a501778282d879189cbc8d7422c7fddace59",
+    "command.txt": "da3c2d986ad3514d7000b33ee4a3d6654c39d480bbf2833a23c166629ae96e2b",
+    "qmp.jsonl": "2ed6009a23405b84a2eb883f9615230d62438fed62c064382662732f47d2e88f"
+  }
+}

@@ -81,7 +81,7 @@ aluminos_thread_start_arm:
 unsafe extern "C" {
     fn aluminos_thread_start_arm();
     /// # Safety
-    /// Live disjoint contexts on the sole CPU, IRQ masked; outgoing is current,
+    /// Live disjoint contexts on their fixed home CPU, local IRQs masked; outgoing is current,
     /// incoming initialized or previously saved. No mutable borrows span switch.
     #[link_name = "aluminos_context_switch_arm"]
     pub fn switch(outgoing: *mut Context, incoming: *const Context);

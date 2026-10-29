@@ -1,0 +1,74 @@
+{
+  "status": "Production BrowserOwner native HTTP delivery prerequisite passes with focused Rust callbacks; C++ consumer and production panic gate remain open",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/http-owner-red.pSZbhywI/target/xtask/logs/run-1793245982505704050-1937014/aarch64-smp-browser-owner-1793246010709818702-1937014",
+      "scope": "RED: production capture omits Body callback; authenticated HTTPS succeeds but owner contract fails",
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"owner ledger failed, truncated or ran an unrelated workload\")\n",
+      "markers": [
+        "AluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify=64 waits=64",
+        "AluminOS: SMP-HTTP-OWNER FAIL callback contract",
+        "AluminOS: TEST FAIL"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=5185769040c2c46f7342d75915e0644e\nRESPONSE 200 nonce=5185769040c2c46f7342d75915e0644e\n",
+      "sha256": {
+        "serial.log": "31409b7d2b88c3d227f129ede9efde1509288cf90c8614d24fd7b305fe55a0d0",
+        "result.txt": "7fe46f7a948a9e212340b6b21e58b3a16995c3bfb3bd380b7c7b0b74f2f415dd",
+        "command.txt": "bbb63ed9855c7edb3197b2515c56e3c2731e1c8729b91f091d11edc8bf246b17",
+        "image.sha256": "0d73698d817f4378d99577188f09499c827a02eb138549af180c068fd9c476e4",
+        "source-manifest.json": "6b0be59421873206f796e45784b58ad77af9c55229676505734a3c599805bb51",
+        "qmp.jsonl": "802dd70150f1350c1dce6372860a84df3d0978e3c60d2db7212d96886775fdd7",
+        "https/requests.log": "acd0da0f49a9c1372da3196779642e6b14b3396853120eb530279fea7cdbb4a9",
+        "clock-prelaunch.txt": "0ae74d4aecd50839d5cea258cbf839ac58ed52e304d0677ede97298d5b25a5c9"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.EXnfaKlZ/target/xtask/logs/run-1793246053723113957-1951730/aarch64-smp-browser-owner-1793246082120400743-1951730",
+      "scope": "GREEN: actual CPU2 Manager response delivered through BrowserOwner on CPU0; retained headers survive nested Body callback",
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "markers": [
+        "AluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify=64 waits=64",
+        "AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce=a3e1fc89544f82ec82b6848b37a531ea",
+        "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true",
+        "AluminOS: SMP-HTTP-SHUTDOWN PASS requests=2 callbacks=0 captures=retired source=retired worker=finished",
+        "AluminOS: SMP-HTTP-WORKER joined cpu=2 exit=0"
+      ],
+      "server": "GET /aluminos host=aluminos.test nonce=a3e1fc89544f82ec82b6848b37a531ea\nRESPONSE 200 nonce=a3e1fc89544f82ec82b6848b37a531ea\n",
+      "sha256": {
+        "serial.log": "77ab4e141613fecf0f553728798582ac747bf3d6cb04f02885ef647805ddcaa9",
+        "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+        "command.txt": "76f725293dbfa83eede8220b0e121385f9cd28666f50b7d28340bd9e7dfdf571",
+        "image.sha256": "7ceecc28e28b3e8801e13d69008dbe7aba504c20ca83cddf7e527173a0f91eb1",
+        "source-manifest.json": "408cfa47d9a8bd5879a2857f859edc3567e39a0b3c31020a1ed54d15a3bef02f",
+        "qmp.jsonl": "d84141f975a2cce4fe76abe1a6edc1e7d6f9eaf5c29e765daa0ccd0ebe0b5dfc",
+        "https/requests.log": "9e5db985483c128d6a76fdc85c8d4708f76a753803b48dd0072f822e3e112f4e",
+        "clock-prelaunch.txt": "aefa3fef72f009c907fcfefa7e07965af2f935499b977ffcba3972d2ec9c1422",
+        "clock-finish.txt": "ca3fa533d35082e784b7da4ca3346f501e3bbea4003a9e68788fc7fcbba6626d"
+      }
+    }
+  ],
+  "limits": [
+    "Focused callback ABI fixture is not the C++ consumer",
+    "One observed finish; first-terminal-wins and retirement provide subsequent protocol accounting",
+    "No decoder or production fatal quarantine acceptance",
+    "No new Google or Speedometer score"
+  ],
+  "host_checks": {
+    "runner": "spark-2",
+    "log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/http-engine/aluminos-http-owner-host.txt",
+    "xtask": "33 unit passed, 2 ignored",
+    "architecture": "passed"
+  },
+  "independent_audit": {
+    "agent": "/root/smp_audit",
+    "verdict": "Focused CPU2 Manager to production adapter to CPU0 Rust fixture callbacks accepted; all recorded raw hashes match; RED explicit failure without timeout; GREEN Pass with matching nonce and join0",
+    "limits": [
+      "C++ consumer not accepted",
+      "Production-task panic/fatal quarantine not accepted",
+      "Decoder not accepted"
+    ]
+  }
+}

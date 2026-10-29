@@ -571,3 +571,7 @@ mod hardware {
         unsafe { prepare(active, acpi, image, entries).map(|(_, evidence)| evidence) }
     }
 }
+
+// Same retained mapping used by prepare; never a physical discovery address.
+#[cfg(feature="test-smp")]
+pub(crate) const SECONDARY_GICR_VA: usize = 0x5100_0000;

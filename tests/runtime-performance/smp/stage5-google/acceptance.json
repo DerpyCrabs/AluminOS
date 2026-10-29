@@ -1,0 +1,383 @@
+{
+  "status": "Manual guest Google HTTPS consent/search/scroll accepted at 4 vCPU; automated diagnostic intentionally remains unverified",
+  "runner": "spark-3",
+  "candidate": "osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c",
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/run.vFgvm3FO/target/xtask/logs/run-1793214714484245763-558189/aarch64-browser-google-smp-1793214742174514547-558189",
+  "actions": "Scroll consent, reject cookies, type aluminos and Enter, inspect images/results, scroll results and inspect.",
+  "input_acknowledgements": 32,
+  "last_observation": {
+    "title": "aluminos - Google Suche",
+    "url": "https://www.google.com/search?q=aluminos&sca_esv=e009d831f6e19915&sxsrf=AKL5yDhglPQv3msaiHOObyX7GSrKbEBS0A%3A1793214753139&source=hp&ei=IUniaomiB4yoxc8Pu9vqgAI&iflsig=AHSINFcAAAAAauJXMVer1ow72SRFe87MdMeDIZ3lgQZT&ved=2ahUKEwjJtvbCtd2XAxUMVPEDHbutGiAQ4dUDegQIABAf&uact=5&oq=&gs_lp=Egdnd3Mtd2l6IgAyChAAGAMYjwEY6gIyChAuGAMYjwEY6gIyChAAGAMYjwEY6gIyChAuGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gIyChAuGAMYjwEY6gIyChAAGAMYjwEY6gIyChAAGAMYjwEY6gJI9wFQAFgAcAF4AJABAJgBAKABAKoBALgBA8gBAJgCAaACCqgCCpgDCvEFOlhIdneb_yqSBwExoAcAsgcAuAcAwgcDMi0xyAcHgAgB&sclient=gws-wiz&sei=XUniapqCNZuqxc8PmMvNAQ",
+    "readyState": "complete"
+  },
+  "captures": {
+    "consent": {
+      "raw": "browser-google-003.ppm",
+      "raw_sha256": "24949a4b70f2f03f9089fa5b1de7fccbfcacc4f0a6f7d7f2cfacb0941d4a60da",
+      "png_sha256": "9535ef39be776787de345b9b1a2130f7139e1a968e66edae56c4c6cc55724e51"
+    },
+    "consent-buttons": {
+      "raw": "browser-google-007.ppm",
+      "raw_sha256": "3ff638e6aa8cd520c8b4ab7ab6786e915dc27b746faa69563521f2a8a2337090",
+      "png_sha256": "7c5137d5cf2a3f041516a5d7ab03b2c56d67392277cecabed495f71e77fbe54a"
+    },
+    "home": {
+      "raw": "browser-google-010.ppm",
+      "raw_sha256": "7e838414bc078622a99b5adf2ccf7e9d36def7ebd0286608ce8532121e474963",
+      "png_sha256": "1e8d9dbd292fa5d4d13bc77521899dc71970a999b9a0355f430a743dbebc54a0"
+    },
+    "results-images": {
+      "raw": "browser-google-017.ppm",
+      "raw_sha256": "13555e21178002edb7a29ae246bdca93b3c35c50f11f021f0e2b3ef9b0e3e8c9",
+      "png_sha256": "0d0b463b652818edb5e88166621e57354478768731b12844cfe7c358912bab62"
+    },
+    "scrolled-results": {
+      "raw": "browser-google-021.ppm",
+      "raw_sha256": "4260f1f7cb237c47352a678f6aedd886e195fcdaa8897472bbc701a51467c47e",
+      "png_sha256": "eb6c031f3be67d9d1b075cb2ea65a81f85b07f5d2c692dbefc29f9ec4b25e906"
+    }
+  },
+  "affinity": {
+    "schema": 1,
+    "host": "spark-acb5",
+    "pid": 564994,
+    "starttime": "62812368",
+    "time_ns": 1793214742626611591,
+    "exe": "/home/crab/Projects/AluminOS-runs/run.vFgvm3FO/target/xtask/logs/run-1793214714484245763-558189/aarch64-browser-google-smp-1793214742174514547-558189/qemu-system-aarch64",
+    "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+    "command_sha256": "16deae8e8c327f0e17a931ede69a4c00f65751af5159d81d51ddd6db5db9c5bb",
+    "requested": {
+      "cpus": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "io": 9,
+      "parent_pid": 558189,
+      "qmp": {
+        "id": "pin-cpus",
+        "return": [
+          {
+            "cpu-index": 0,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 0,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[0]",
+            "target": "aarch64",
+            "thread-id": 564999
+          },
+          {
+            "cpu-index": 1,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 1,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[1]",
+            "target": "aarch64",
+            "thread-id": 565000
+          },
+          {
+            "cpu-index": 2,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 2,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[2]",
+            "target": "aarch64",
+            "thread-id": 565001
+          },
+          {
+            "cpu-index": 3,
+            "props": {
+              "cluster-id": 0,
+              "core-id": 3,
+              "socket-id": 0,
+              "thread-id": 0
+            },
+            "qom-path": "/machine/unattached/device[3]",
+            "target": "aarch64",
+            "thread-id": 565002
+          }
+        ]
+      }
+    },
+    "before": {
+      "564994": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "564995": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "564996": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "564997": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "564999": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "565000": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "565001": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "565002": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ]
+    },
+    "topology": {
+      "5": {
+        "topology/thread_siblings_list": "5",
+        "topology/core_id": "5",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "6": {
+        "topology/thread_siblings_list": "6",
+        "topology/core_id": "6",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "7": {
+        "topology/thread_siblings_list": "7",
+        "topology/core_id": "7",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "8": {
+        "topology/thread_siblings_list": "8",
+        "topology/core_id": "8",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      },
+      "9": {
+        "topology/thread_siblings_list": "9",
+        "topology/core_id": "9",
+        "topology/physical_package_id": "36",
+        "regs/identification/midr_el1": "0x00000000410fd851",
+        "cpufreq/cpuinfo_max_freq": "3900000",
+        "cpufreq/scaling_governor": "performance"
+      }
+    },
+    "status": "applied",
+    "phase": "before-cont",
+    "after": {
+      "564994": [
+        9
+      ],
+      "564995": [
+        9
+      ],
+      "564996": [
+        9
+      ],
+      "564997": [
+        9
+      ],
+      "564999": [
+        5
+      ],
+      "565000": [
+        6
+      ],
+      "565001": [
+        7
+      ],
+      "565002": [
+        8
+      ]
+    }
+  },
+  "harness_result": "case=BrowserGoogleSmp\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-signal\"], rejected_event: true }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"unverified: actual Google search interaction has not been verified\")\n",
+  "shutdown": {
+    "pid": 564994,
+    "reason": "inspected Google consent/search/results/scroll complete",
+    "time_ns": 1793214855262377140,
+    "cmdline_sha256": "16deae8e8c327f0e17a931ede69a4c00f65751af5159d81d51ddd6db5db9c5bb"
+  },
+  "limitations": [
+    "Host-signal after manual inspection is not normal guest shutdown or automated harness acceptance.",
+    "Address bar retains initial URL; engine observation supplies actual search URL.",
+    "Some auxiliary Google requests fail; no broad browser compatibility claim.",
+    "Full worker-role profile and matched Speedometer scores remain pending."
+  ],
+  "sha256": {
+    "serial.log": "216e3ab390a33365a94fad02a614573e63a8632e6f6e7427c61cec3e45cbed00",
+    "qmp.jsonl": "9c35ebdfae79c8c640293053cbd59ac536b84fd2e98f8611c857ba2ac8746486",
+    "command.txt": "69263e930c0ac48a8b11ef9230e06f1260008176ba21038c41a7a82ca1009576",
+    "source-manifest.json": "aa881ed5cac73e23156b1a2995bd4aefbdb8ddfe31ead145b6b9c6c9cd16164e",
+    "google-input.jsonl": "358e50b1014c1e8f3fb51065ed100d55782e5715b33d9a271ea0beea016d5d28",
+    "affinity.json": "01940b0f76ed736a099dc766ac1444c0dafedb577c0817a671133d98e5cb6335",
+    "result.txt": "c0d4a575770a7966f5fa0bc027fb527c44a0cd05e658d9762e04e31fec30e5ba"
+  }
+}

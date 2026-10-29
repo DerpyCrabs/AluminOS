@@ -1,0 +1,123 @@
+{
+  "status": "Per-CPU IRQ mask adapter verified; shared Host services still incomplete",
+  "records": [
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.X0OQbrKU/target/xtask/logs/run-1793190096678638041-248954",
+      "guest": "aarch64-smp-memory-1793190115032697063-248954",
+      "scope": "RED: CPU0 re-admission rejects abandoned runtime smoke cleanup mask",
+      "serial_markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP FAIL local mask admission",
+        "AluminOS: TEST FAIL"
+      ],
+      "result": "case=SmpMemory\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"expected Pass, observed Fail\")\n",
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "8a4d5a2fdc91474ca72c662d2558561fb7c5bba09a707dd66ffe34c98c9becd8",
+        "command.txt": "b0bbbec20a2d714828d6340abfd379296f24ee1fd34cde04c337e663e414ab50",
+        "firmware.sha256": "352eb63f58fadad2bca55ce62888f28bbe0804945ea8df1f847442d2b417bb8b",
+        "image.sha256": "c8ad10ca9a121bd6be2bd2587534734fe2287a0a8fff26aa26bb196a3a9a077a",
+        "provenance.txt": "e3e68f9d811b7c63980ca4eb7d906617c9f22a2f3fecb7ea3fddda6b7b85b855",
+        "qemu-binary.sha256": "aeaf62a9f4d97f96e277a626c3ef959d85b48e2b419502b6f2a104192e61a3b6",
+        "qemu-roms.sha256": "0887e3976a25252ed33e0c7d41a3dac40031013af38465763992e7cdd1ed8885",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "31c1ffc192dfedb0fa689dbc93c76cc43a17441359bd1da9e0ec0bb6841e1214",
+        "result.txt": "8c04fa66d09a5945863efd67d1188d29366ee482eee393effb9d2924493bad5f",
+        "serial.log": "589c9d2a500c2915335d2e3c3647655ef06aedb91f1b9fba5217f993fb2171af",
+        "source-manifest.json": "9c181e6fffc7ec5fd40f8689491c998a6134f849b28728dd28ad01e2c15ea260"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.hVorA9Ib/target/xtask/logs/run-1793190303267740352-286981",
+      "guest": "aarch64-smp-memory-1793190321879595275-286981",
+      "scope": "GREEN mask/heap/surface/mapping subtests; full stage2 remains RED",
+      "serial_markers": [
+        "AluminOS: SMP BEGIN cpus=4",
+        "AluminOS: SMP-MASKS PASS cpus=4 rounds=256 foreign=rejected stale=rejected lifo=checked daif=restored",
+        "AluminOS: SMP-SURFACES PASS cpus=4 rounds=256 retained-readers=blocked wrong-writer=blocked pixels=reused release-readers=retained",
+        "AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline=49072 restored=49072",
+        "AluminOS: SMP-FAULTS CPU id=0 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=1 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=2 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-FAULTS CPU id=3 unmap-faults=1024 interior-faults=64",
+        "AluminOS: SMP-LOCK transactions=4096 contended=3069 wait-ticks=34833024 hold-ticks=21845760 max-wait=232064 max-hold=197984 block-leaves=88 frequency=1000000000",
+        "AluminOS: SMP-OWNERS PASS cpus=4 rounds=256 frame-allocations=16384 maps=1024 protects=2048 unmaps=1024 backing=restored ticks=108871136 frequency=1000000000",
+        "AluminOS: SMP CPU id=0 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=1 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=2 online=true timer=true sgi=true",
+        "AluminOS: SMP CPU id=3 online=true timer=true sgi=true",
+        "AluminOS: SMP PASS cpus=4",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=SmpMemory\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"missing or inconsistent four-CPU owned-memory/fault evidence\")\n",
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "84dba3355c5de1f129783a2828901a642ab75f322398030a0c50a21de908c8e2",
+        "command.txt": "006634be7b43c75122b4d0a4e127a4435b23ac08817e7fc2ad82434cbd8c6bda",
+        "firmware.sha256": "2139c907b4f00639c1cda2f966d4f6fece578212bf9a99134e63e65a892df39e",
+        "image.sha256": "cf2da1d377fffd6c05316f4b387b2b7113e25d02430baa64802a58ad4610913e",
+        "provenance.txt": "75ce816ccada26b5f65d77e2f8bc007d60ec339453744fbab24f941ea35d8b72",
+        "qemu-binary.sha256": "7b13eb4e433d22fc043a82a25c9227a2f2c0de90045fc0b0ca86c79000b48f9f",
+        "qemu-roms.sha256": "7bf78ea9c290e00ea58a546ba1246ee646de44613a9c9d0eb5c331de5eb3bcf4",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "a9526188a2d943e959de493f8d283c5fbccedc384617c93a349507650cb49eda",
+        "result.txt": "2556085d67fa26c73d52d88f42e8c00f7fc312c63df94cf4e819411730a73112",
+        "serial.log": "e678726fd60b99597e2e9bc3308ba3665fdc87f37815dde12aaffcbf06eb437b",
+        "source-manifest.json": "81cb0a104df8e289b146ba2aafd37aaf1f20402594175ae30d6fabc64742d4e3"
+      }
+    },
+    {
+      "runner": "spark-3",
+      "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.y64UtYiR/target/xtask/logs/run-1793190448779347990-314227",
+      "guest": "aarch64-input-1793190464397071139-314227",
+      "scope": "One-vCPU real input guest passes after normal Runtime token integration",
+      "serial_markers": [
+        "AluminOS: INPUT ready keyboard=1 pointer=1",
+        "AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220",
+        "AluminOS: TEST PASS"
+      ],
+      "result": "case=Input\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: true, commands_acknowledged: 13, final_checked: true }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "sha256": {
+        "CODE.fd": "edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943",
+        "build-command.txt": "179bf893091ea4d243fe8cfcaed2e9c625c88110ae2dc9530da6f2e843beadf5",
+        "command.txt": "042c7749f6edd7df1add5eae39a7abdc05642699fca6f356b4619c32d365c906",
+        "display.ppm": "8857da13bde4a9598a6afabdccea5c6ba1c09d8565816d0100b8ded3fca4158e",
+        "display.sha256": "91e68856d74bcc57e8aa9a9209281db4b1d89d59593a922b181286725e35d292",
+        "firmware.sha256": "2d84d246670a32b03e8ade4720a623ae61a2b33413c884b9f6250ba544d84f1f",
+        "image.sha256": "f5ea2545c1b3d9ca6b32cee3e9d5f545dd26d1297bb27ffe994e7011be7dc229",
+        "input-baseline-check.txt": "ed7ab911a0b340e5c95e0c2f711dfbc1dacc142de7dd599c2d3b156ce3f0dc1b",
+        "input-baseline.ppm": "31039a5d35a79718d290d25cb31509ae44141cafc54fae7d9987234f995c0228",
+        "input-baseline.sha256": "e734f9aba6afc8c906b8ddbda761329a5f64a8f77286a23325c628eddb16e6e2",
+        "input-final-check.txt": "ed7ab911a0b340e5c95e0c2f711dfbc1dacc142de7dd599c2d3b156ce3f0dc1b",
+        "provenance.txt": "fa652768c4bac51a4f3bdffe8cbf278c82f79f8a65a82e7ac4fcccbcad989f96",
+        "qemu-binary.sha256": "9e99d33a016790b1d6f01bb009cd85310fb9a0a09191d59c41697725fcf268f7",
+        "qemu-roms.sha256": "67ad09751ba2ca141c834ddc482ad1b1640b6bc3dc0c905a1f17d463d24885d0",
+        "qemu-system-aarch64": "e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673",
+        "qemu-version.txt": "8f79ffd97970d85d6833a0ccc87f5d6e7182f8f52101c741dfa2fb6374670b18",
+        "qemu.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "qmp.jsonl": "93d85f676e7900ba5948fb10dff6c5a8f9f82f9c45984bb026a11ad6069d722d",
+        "result.txt": "ec5a601db3e804ab1ccb0fe1863e20dca6dcea44fee762647c2737a7f156bf0a",
+        "serial.log": "946f178cb41929a792980b47a3a56ed4910e96c424e614c8caf46cef71c15ddc",
+        "source-manifest.json": "81cb0a104df8e289b146ba2aafd37aaf1f20402594175ae30d6fabc64742d4e3"
+      }
+    }
+  ],
+  "host_test": {
+    "runner": "spark-2",
+    "raw_path": "/home/crab/Projects/AluminOS-smp-evidence/aluminos-smp-masks-host.txt",
+    "sha256": "c20bf202568c7a6300eb451f81c2e12617ee912db05c18c3735a0d0b2796f6fd",
+    "scope": "one targeted real token-policy test, not a full host suite",
+    "test": "cpu_domains_lifo_and_generation_reject_without_consuming_owner"
+  },
+  "x86": {
+    "runner": "spark-2",
+    "remote_invocation": "/home/crab/Projects/AluminOS-runs/run.HLq7JwIj/target/xtask/logs/run-1793190453503364215-3828217",
+    "result": "foundation build and image layout pass; no x86 SMP acceptance"
+  }
+}

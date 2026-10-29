@@ -1,0 +1,15 @@
+{
+  "status": "expected failure: boot succeeds without per-CPU timer/SGI evidence",
+  "remote_root": "spark-3:/home/crab/Projects/AluminOS-runs/run.9HFEqdq8/target/xtask/logs/run-1793184743555049911-3465072",
+  "command": "./scripts/remote.sh run --target aarch64 --case smp --timeout 40",
+  "guest_test_pass": true,
+  "smp_markers": [],
+  "harness_exit": 1,
+  "reason": "missing, failed, duplicate or reordered per-CPU SMP evidence",
+  "sha256": {
+    "aarch64-smp-1793184758571962035-3465072/serial.log": "bc6ffa1c4c10a81b2c963a952b6267e519b5a3ad8c081916b572177829ef4926",
+    "aarch64-smp-1793184758571962035-3465072/qmp.jsonl": "ec6397142d0efed5782728e59e0e42045e9d705df7aceacae787f0f8e2926445",
+    "aarch64-smp-1793184758571962035-3465072/command.txt": "9e293e91a007653c15dc388f87b2d40eaffe9d92ed88c55dbf5ae69fa986778f",
+    "source-manifest.json": "d1a79cc4bace9e1f428a30a1ced068c915a1289cbc3868deaf263201fefb4a10"
+  }
+}

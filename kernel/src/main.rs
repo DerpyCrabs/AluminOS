@@ -15,9 +15,9 @@ mod boot_https;
 mod network_guest;
 mod boot_store;
 mod component_runtime;
-#[cfg(any(feature = "test-threads", feature = "test-cxx"))]
+#[cfg(any(feature = "test-threads", feature = "test-cxx", feature = "test-smp-scheduler", feature = "test-smp-personality", feature = "test-smp-host"))]
 mod thread_runtime;
-#[cfg(feature = "test-cxx")]
+#[cfg(any(feature = "test-cxx", feature = "test-smp-memory"))]
 mod personality_backend;
 #[cfg(all(feature = "test-cxx", not(feature = "test-browser")))]
 mod cxx_guest;
@@ -51,6 +51,13 @@ mod heap_growth;
 #[cfg(feature = "test-text")]
 mod text_guest;
 mod frame_owner;
+mod irq_tokens;
+#[cfg(feature = "test-smp-memory")]
+mod smp_frames;
+#[cfg(feature = "test-smp-memory")]
+mod smp_threads;
+#[cfg(feature = "test-smp-memory")]
+mod smp_admission;
 #[cfg(not(feature = "test-memory"))]
 mod runtime_smoke;
 #[cfg(not(feature = "test-memory"))]
@@ -73,12 +80,56 @@ mod boot_launch;
 mod browser_resources;
 #[cfg(feature = "test-browser")]
 mod browser_owner;
+#[cfg(feature="test-browser")]
+mod executor_wake;
 #[cfg(feature = "test-browser")]
 mod browser_services;
-#[cfg(feature = "test-browser")]
+#[cfg(any(feature = "test-browser", feature = "test-smp-memory"))]
 mod native_surfaces;
 #[cfg(feature = "test-browser")]
 mod personality_threads;
+#[cfg(feature="test-browser")]
+mod thread_affinity;
+#[cfg(feature="test-browser-smp")]
+mod browser_smp;
+#[cfg(feature="native-smp")]
+mod smp_runtime;
+#[cfg(feature="test-smp-runtime")]
+mod smp_runtime_probe;
+#[cfg(feature="test-smp-browser-owner")]
+mod browser_smp_probe;
+#[cfg(feature="test-smp-browser-owner")]
+mod browser_http_probe;
+#[cfg(any(feature="test-cxx",feature="test-smp-personality"))]
+mod thread_records;
+#[cfg(feature="test-smp-personality")]
+mod smp_record_probe;
+#[cfg(feature="test-smp-host")]
+mod smp_host_probe;
+#[cfg(feature="test-smp-host")]
+mod smp_host_scheduler;
+#[cfg(feature="test-smp-host")]
+mod smp_operation_probe;
+#[cfg(feature="test-smp-host")]
+mod smp_request_probe;
+#[cfg(feature="test-smp-host")]
+mod native_operation;
+#[cfg(feature="test-smp-foreign")]
+mod smp_foreign;
+#[cfg(feature="test-smp-foreign")]
+mod smp_network_probe;
+#[cfg(any(feature="test-smp-foreign", feature="test-browser-smp"))]
+mod native_http;
+#[cfg(feature="test-browser-smp")]
+mod browser_http;
+#[cfg(feature="test-smp-foreign")]
+mod smp_http_probe;
+#[cfg(feature="test-smp-foreign")]
+mod smp_executor_probe;
+#[cfg(feature="test-smp-foreign")]
+mod smp_reservation_probe;
+#[cfg(feature="test-smp-foreign")]
+mod worker_panic;
 #[cfg(not(feature = "test-memory"))]
 mod device_smoke;
 #[cfg(not(feature = "test-memory"))]
@@ -526,6 +577,21 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         if arch::memory::owned::PREFERRED_ALIGNMENT_PAGES>1 {
             writeln!(console,"AluminOS: OWNED-VIEWS blocks=2 retained-l3-pages=512 tail-pages=1 ro/rw/unmap/backing/report=ok").expect("serial failed");
         }
+        #[cfg(all(feature="test-smp",not(feature="test-smp-host")))]
+        {
+            // SAFETY: all primary mapping tests have completed; no AP has been
+            // released. The memory image serializes all subsequent table changes
+            // and admits the initialized heap; Host/application services remain closed.
+            let result = unsafe { arch::smp::exercise(active, &runtime, &acpi, frames, &mut console) };
+            if let Err(error) = result { writeln!(console, "AluminOS: SMP FAIL {error}").ok(); }
+            writeln!(console, "AluminOS: TEST {}", if result.is_ok() {"PASS"} else {"FAIL"}).ok();
+            console.drain().ok();
+            board::exit(result.is_ok(), summary.psci);
+        }
+        #[cfg(feature="test-smp-host")]
+        // SAFETY: authentic retained owners, no MP release; Host takes ownership
+        // next and no mapping mutation runs while secondaries later join.
+        let smp_prepared=unsafe{arch::smp::prepare(active,&runtime,&acpi,frames,if cfg!(any(feature="test-smp-foreign",feature="test-browser-smp")){4096}else{256})}.expect("Host SMP preparation");
         if DISPLAY_CASE {
             use aluminos_display::DisplayOutput;
             let output = active.claim_display().expect("exclusive display claim");
@@ -567,6 +633,42 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             namespace.inventory.roots, namespace.inventory.buses, namespace.inventory.functions, namespace.inventory.reads).expect("serial failed");
         writeln!(console, "AluminOS: DMA namespace roots={} nodes={} definitions={} coherent={}",
             namespace.roots, namespace.dma_nodes, namespace.dma_definitions, namespace.dma_coherent).expect("serial failed");
+        #[cfg(feature="test-smp-foreign")]
+        // SAFETY: fresh retained native Host, immutable candidate image and boot
+        // trust/time; MP preparation has not released any secondary yet.
+        unsafe { smp_foreign::run(smp_prepared,host,frames,cxx_image,launch.as_ref().expect("foreign launch proof").https(),namespace.network.take().expect("SMP native network"),namespace.inputs.take().expect("SMP native inputs"),console,summary.psci) }
+        #[cfg(feature="test-smp-runtime")]
+        {
+            let cpus=smp_prepared.cpu_count();
+            let hooks=smp_runtime_probe::initialize(cpus);
+            writeln!(console,"AluminOS: SMP BEGIN cpus={cpus}").expect("console");
+            // SAFETY: authentic retained Host/MP owners before any AP release;
+            // only safe native probe hooks, no browser or foreign state.
+            let running=unsafe{smp_runtime::start(smp_prepared,host,hooks)};
+            smp_runtime_probe::run(running,host,frames,console,summary.psci)
+        }
+        #[cfg(all(feature="test-smp-host",not(any(feature="test-smp-foreign",feature="test-browser-smp",feature="test-smp-runtime"))))]
+        {
+            writeln!(console,"AluminOS: SMP BEGIN cpus=4").expect("serial");
+            let before=frames.availability();
+            // SAFETY: Host permanently owns the captured primary resources;
+            // native probe uses shared services on APs and device State on CPU0.
+            let result=(||->Result<(),&'static str>{
+                smp_host_scheduler::initialize()?;
+                let running=unsafe{smp_prepared.start_host(host,smp_host_probe::run)}?;
+                smp_host_probe::run(0,host,frames);
+                running.finish(&mut console)?;
+                if !smp_host_probe::passed() || before!=frames.availability(){return Err("native Host work/restoration");}
+                smp_host_scheduler::finish(&mut console)?;
+                host.dispatch().map_err(|_|"retained primary Runtime")?;
+                for cpu in 0..4{writeln!(console,"AluminOS: SMP-HOST CPU id={cpu} rounds=64 maps=64 protects=128 unmaps=64 ns={}",smp_host_probe::elapsed(cpu)).map_err(|_|"console")?;}
+                writeln!(console,"AluminOS: SMP-HOST PASS cpus=4 shared=real primary-runtime=retained").map_err(|_|"console")?;
+                Ok(())
+            })();
+            if let Err(error)=result{writeln!(console,"AluminOS: SMP-HOST FAIL {error}").ok();}
+            writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();
+            console.drain().ok();board::exit(result.is_ok(),summary.psci);
+        }
         #[cfg(feature = "test-threads")]
         {
             // SAFETY: the authentic Host/Frames are retained, unwind initialization
@@ -640,7 +742,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     proof.resources(), namespace.network.take().expect("browser native network"),
                     namespace.inputs.take().expect("browser native inputs"),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
-                    physical_pages, console, summary.psci) }
+                    physical_pages, console, summary.psci,
+                    #[cfg(feature="test-browser-smp")] smp_prepared) }
             }
             #[cfg(all(feature="test-cxx", not(feature="test-browser")))]
             unsafe {

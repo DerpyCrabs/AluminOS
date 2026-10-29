@@ -17,6 +17,8 @@ static FATAL: AtomicPtr<FatalContext> = AtomicPtr::new(ptr::null_mut());
 /// The bootstrap unwind boundary is global, so native task switching must stay
 /// outside it until panic and fatal-sink ownership become task-local.
 pub fn native_threads_allowed() -> bool {
+    #[cfg(feature="test-smp-host")]
+    if crate::native_operation::active() { return false; }
     !BOUNDARY.load(Ordering::SeqCst)
         && !PANICKING.load(Ordering::SeqCst)
         && FATAL.load(Ordering::SeqCst).is_null()
@@ -35,6 +37,8 @@ impl Drop for Scope {
 }
 
 pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    #[cfg(feature="test-smp-host")]
+    crate::native_operation::panic_if_active();
     if PANICKING.swap(true, Ordering::SeqCst) {
         fatal("recursive-panic");
     }

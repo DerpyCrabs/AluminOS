@@ -78,3 +78,29 @@ fn foreign_context_publishes_callback_depths_before_release() {
     drop(transaction);
     assert!(!admission.foreground_available());
 }
+
+#[test]
+fn independent_cpu_shared_services_ignore_cpu0_device_busy_but_observe_poison() {
+    let admission = HostAdmission::new();
+    let device = admission.enter().unwrap();
+    assert!(!admission.shared_mapping_allowed(0));
+    assert!(!admission.shared_read_allowed(0));
+    for cpu in 1..4 {
+        assert!(admission.shared_mapping_allowed(cpu));
+        assert!(admission.shared_read_allowed(cpu));
+    }
+    device.publish_foreground(false);
+    drop(device);
+    assert!(admission.shared_read_allowed(0));
+    assert!(!admission.shared_mapping_allowed(0));
+    for cpu in 1..4 { assert!(admission.shared_mapping_allowed(cpu)); }
+    admission.poison();
+    for cpu in 0..4 {
+        assert!(!admission.shared_mapping_allowed(cpu));
+        assert!(!admission.shared_read_allowed(cpu));
+    }
+    let device = admission.enter().unwrap();
+    device.publish_foreground(true);
+    drop(device);
+    assert!(!admission.foreground_available());
+}

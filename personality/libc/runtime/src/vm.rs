@@ -53,11 +53,13 @@ impl<B:NativeServices,const F:usize,const M:usize,const T:usize> Runtime<B,F,M,T
             if anonymous && (sharing!=2 || offset!=0){return Err(Error::Unsupported);}
             let immutable=!anonymous && sharing==1;
             if immutable && mode!=MappingAccess::ReadOnly{return Err(Error::Unsupported);}
-            self.state(|s|{
+            self.memory(|s|{
                 let slot=s.mappings.vacant()?;
                 let owner=if anonymous{self.backend.map_zeroed(bytes/4096,mode)?}else{
-                    let file=s.fds.file(fd)?;
-                    self.backend.map_file(file,offset as u64,size,mode,if immutable{FileView::Immutable}else{FileView::Private})?
+                    self.state(|state| {
+                        let file=state.fds.file(fd)?;
+                        self.backend.map_file(file,offset as u64,size,mode,if immutable{FileView::Immutable}else{FileView::Private})
+                    })?
                 };
                 // Do not drop a malformed native owner: foreign/native aliases
                 // may exist even on contract violation. Quarantine then fatal.
@@ -73,7 +75,7 @@ impl<B:NativeServices,const F:usize,const M:usize,const T:usize> Runtime<B,F,M,T
     /// # Safety
     /// Every foreign access has quiesced, including pointers retained by tasks.
     pub unsafe fn vm_protect(&self,pointer:*mut c_void,size:usize,prot:i32)->i32{
-        self.check();code((||{let bytes=rounded(size)?;let mode=access(prot)?;self.state(|s|{
+        self.check();code((||{let bytes=rounded(size)?;let mode=access(prot)?;self.memory(|s|{
             let i=s.mappings.exact(pointer as usize,bytes)?;
             let e=s.mappings.slots[i].as_mut().ok_or(Error::Io)?;
             if e.immutable && mode!=MappingAccess::ReadOnly{return Err(Error::Denied);}
@@ -85,7 +87,7 @@ impl<B:NativeServices,const F:usize,const M:usize,const T:usize> Runtime<B,F,M,T
     /// # Safety
     /// No foreign pointer into this view remains live after successful release.
     pub unsafe fn vm_unmap(&self,pointer:*mut c_void,size:usize)->i32{
-        self.check();code((||{let bytes=rounded(size)?;self.state(|s|{
+        self.check();code((||{let bytes=rounded(size)?;self.memory(|s|{
             let i=s.mappings.exact(pointer as usize,bytes)?;
             let e=s.mappings.slots[i].take().ok_or(Error::Io)?;
             s.mappings.index.remove(i);

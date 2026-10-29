@@ -7,6 +7,7 @@ if (($#)); then shift; fi
 target=all
 timeout=120
 image_case=
+qemu_pinning=
 browser_candidate=
 if [[ "$action" == demo ]]; then
     target=x86_64
@@ -18,23 +19,28 @@ while (($#)); do
         --target) target=${2:?missing target}; shift 2 ;;
         --case) image_case=${2:?missing case}; shift 2 ;;
         --timeout) timeout=${2:?missing timeout}; shift 2 ;;
+        --pinning) qemu_pinning=${2:?missing cpu[,cpu...]:io}; shift 2 ;;
         --browser-candidate) browser_candidate=${2:?missing id@sha256}; shift 2 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 case "$action" in demo|build|run|test|host-test|arch-check) ;; *) echo 'Use demo, build, run, test, host-test or arch-check' >&2; exit 2 ;; esac
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
-case "$image_case" in ""|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-google|browser-speedometer|mapping-benchmark|memory-compare|owner-ledger) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
+if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
 if [[ -n "$browser_candidate" ]]; then
     [[ "$browser_candidate" =~ ^[a-zA-Z0-9_-]+@[0-9a-f]{64}$ && "$target" == aarch64 ]] || { echo 'Candidate requires aarch64 and id@sha256' >&2; exit 2; }
-    case "$action:$image_case" in build:browser*|run:browser*|test:browser*|build:mapping-benchmark|run:mapping-benchmark|test:mapping-benchmark|build:memory-compare|run:memory-compare|test:memory-compare|build:owner-ledger|run:owner-ledger|test:owner-ledger) ;; *) echo 'Candidate requires a browser image build/run/test' >&2; exit 2;; esac
+    case "$action:$image_case" in build:browser*|run:browser*|test:browser*|build:mapping-benchmark|run:mapping-benchmark|test:mapping-benchmark|build:memory-compare|run:memory-compare|test:memory-compare|build:owner-ledger|run:owner-ledger|test:owner-ledger|build:smp-foreign|run:smp-foreign|test:smp-foreign|build:smp-browser-owner|run:smp-browser-owner|test:smp-browser-owner|build:smp-browser-shared|run:smp-browser-shared|test:smp-browser-shared) ;; *) echo 'Candidate requires a browser image build/run/test' >&2; exit 2;; esac
 fi
 if [[ "$action" == demo && ( "$target" != x86_64 || "$image_case" != browser ) ]]; then
     echo 'demo requires x86_64 and the complete browser image' >&2; exit 2
 fi
 if [[ ( "$image_case" == browser-google || "$image_case" == browser-speedometer || "$image_case" == mapping-benchmark || "$image_case" == memory-compare || "$image_case" == owner-ledger ) && "$target" != aarch64 ]]; then
     echo "$image_case requires explicit --target aarch64" >&2; exit 2
+fi
+if [[ ( "$image_case" == smp || "$image_case" == smp-topology || "$image_case" == smp-runtime || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-personality || "$image_case" == smp-host || "$image_case" == smp-foreign || "$image_case" == smp-browser-owner || "$image_case" == smp-browser-shared || "$image_case" == browser-google-smp || "$image_case" == browser-speedometer-smp || "$image_case" == browser-speedometer-smp-single ) && "$target" != aarch64 ]]; then
+    echo 'SMP requires explicit --target aarch64' >&2; exit 2
 fi
 if [[ "$image_case" == cxx && "$target" != x86_64 ]]; then
     echo "$image_case requires explicit --target x86_64" >&2; exit 2
@@ -54,12 +60,16 @@ run_one() {
     fi
     evidence="$root/target/remote-evidence/$runner/$(basename "$remote")"
     mkdir -p "$evidence" || return $?
-    # Values interpolated below are all allowlisted above or validated remote paths.
-    ssh -o BatchMode=yes "$runner" bash -s -- "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" <<'REMOTE' 2>&1 | tee "$evidence/session.log" || status=$?
+    # SSH joins command arguments into a remote shell string. Quote every slot,
+    # including empty optional fields, so pinning cannot shift into candidate.
+    local remote_command
+    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning"
+    ssh -o BatchMode=yes "$runner" "$remote_command" <<'REMOTE' 2>&1 | tee "$evidence/session.log" || status=$?
 set -euo pipefail
 cd "$1"
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS=4
+if [[ -n "${7:-}" ]]; then export ALUMINOS_QEMU_PINNING="$7"; else unset ALUMINOS_QEMU_PINNING; fi
 if [[ -n "${6:-}" ]]; then export ALUMINOS_ARM_BROWSER_CANDIDATE="$6"; else unset ALUMINOS_ARM_BROWSER_CANDIDATE; fi
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 # Installation is intentionally explicit, not performed by the harness.

@@ -16,7 +16,7 @@ version = 1
 "firmware/acpi/src/interrupts.rs" = 0
 "firmware/acpi/tests/interrupts.rs" = 0
 "kernel/build.rs" = 0
-"kernel/src/main.rs" = 34
+"kernel/src/main.rs" = 39 # ADR0115: generic runtime focused admission
 "kernel/src/frame_owner.rs" = 4
 "tests/architecture/src/frame_owner_tests.rs" = 0
 "xtask/src/lib.rs" = 0
@@ -49,7 +49,7 @@ version = 1
 "arch/aarch64/host_tests.rs" = 0
 "arch/x86_64/host_tests.rs" = 0
 "tests/architecture/src/lib.rs" = 0
-"arch/aarch64/memory.rs" = 16
+"arch/aarch64/memory.rs" = 18
 "arch/x86_64/memory.rs" = 16
 "tests/architecture/src/mapping_tests.rs" = 5
 "kernel/src/memory_probe.rs" = 0
@@ -72,6 +72,15 @@ version = 1
 "ui/scene/src/lib.rs" = 0
 "ui/scene/tests/scene.rs" = 0
 "kernel/src/component_runtime.rs" = 2
+"kernel/src/worker_panic.rs" = 0
+"kernel/src/smp_operation_probe.rs" = 0
+"kernel/src/smp_request_probe.rs" = 0
+"kernel/src/native_operation.rs" = 0
+"kernel/src/thread_affinity.rs" = 0
+"kernel/src/smp_runtime.rs" = 6 # ADR0115: extracted generic runtime, no unsafe growth
+"kernel/src/smp_runtime_probe.rs" = 0
+"kernel/src/browser_smp.rs" = 0 # Safe application composition over smp_runtime
+"kernel/src/browser_smp_probe.rs" = 7 # ADR0117: genuine pthread/executor probe
 "arch/x86_64/unwind.rs" = 2
 "arch/aarch64/display.rs" = 5
 "arch/x86_64/display.rs" = 3
@@ -84,7 +93,7 @@ version = 1
 "xtask/tests/display.rs" = 0
 
 # Paired IRQ/timer source review; shared policy correction separately reviewed.
-"arch/aarch64/interrupt.rs" = 33
+"arch/aarch64/interrupt.rs" = 35
 "arch/aarch64/time.rs" = 6
 "arch/x86_64/interrupt.rs" = 33
 "arch/x86_64/time.rs" = 6
@@ -107,8 +116,8 @@ version = 1
 "firmware/acpi/tests/mock_host.rs" = 25
 "firmware/acpi/examples/freestanding_link.rs" = 4
 # Persistent owned vectors and safe deferred-work queue source review.
-"arch/aarch64/runtime.rs" = 17
-"arch/x86_64/runtime.rs" = 19
+"arch/aarch64/runtime.rs" = 21
+"arch/x86_64/runtime.rs" = 20
 "tests/architecture/src/runtime_tests.rs" = 0
 "kernel/platform/src/work.rs" = 0
 "kernel/platform/tests/work.rs" = 0
@@ -120,7 +129,7 @@ version = 1
 "kernel/src/runtime_smoke.rs" = 3
 
 # Reviewed in audits/2026-10-26-native-acpi-source.md.
-"kernel/src/acpi_host.rs" = 36
+"kernel/src/acpi_host.rs" = 38 # ADR0118: retained runtime BAR volatile access
 "kernel/src/acpi_guest.rs" = 5
 "tests/architecture/src/acpi_host_tests.rs" = 0
 "firmware/acpi/src/shared.rs" = 11
@@ -193,9 +202,10 @@ version = 1
 
 # Reviewed bounded native thread smoke: audits/2026-10-26-native-thread-source.md.
 "kernel/scheduler/build.rs" = 0
-"kernel/scheduler/src/lib.rs" = 22
+# ADR0115: fixed-CPU constructor and typed Send foreign-task constructor.
+"kernel/scheduler/src/lib.rs" = 25
 "kernel/scheduler/src/model_context.rs" = 2
-"kernel/scheduler/src/tests.rs" = 16
+"kernel/scheduler/src/tests.rs" = 17
 "arch/x86_64/context.rs" = 15
 "arch/aarch64/context.rs" = 11
 "kernel/src/thread_runtime.rs" = 3
@@ -220,7 +230,7 @@ version = 1
 
 # Reviewed in audits/2026-10-26-native-text-source.md.
 "kernel/src/virtio_device.rs" = 4
-"kernel/src/net_device.rs" = 0
+"kernel/src/net_device.rs" = 1 # ADR0118: narrow initialized FixedNet Send
 "tests/net-device/handoff.rs" = 0
 "tests/net-device/packet_adapter.rs" = 1
 "xtask/src/text.rs" = 0
@@ -256,7 +266,7 @@ version = 1
 "xtask/tests/network.rs" = 0
 
 # Reviewed native C++ personality owners and ABI boundary, 2026-10-27.
-"kernel/src/personality_backend.rs" = 14
+"kernel/src/personality_backend.rs" = 15
 "arch/x86_64/personality_tls.rs" = 7
 "tests/personality-backend/helpers.rs" = 0
 "tests/personality-backend/src/lib.rs" = 0
@@ -288,19 +298,19 @@ version = 1
 "personality/browser-runtime/src/lib.rs" = 0
 "personality/browser-runtime/src/exports.rs" = 11
 "services/executor/src/queue.rs" = 0
-"services/executor/src/lib.rs" = 13
-"services/executor/tests/owner.rs" = 29
+"services/executor/src/lib.rs" = 12
+"services/executor/tests/owner.rs" = 33
 "personality/browser-runtime/tests/owner.rs" = 29
 "personality/browser-services/src/lib.rs" = 34
 "kernel/src/browser_services.rs" = 10
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 20
+"kernel/src/browser_owner.rs" = 21
 "tests/browser-services/src/lib.rs" = 20
 "personality/libc/runtime/src/vm.rs" = 7
 "personality/libc/runtime/src/range_index.rs" = 0
 
 # Thread R3 and browser image source reviews, 2026-10-27.
-"kernel/src/personality_threads.rs" = 21
+"kernel/src/personality_threads.rs" = 26
 "personality/libc/thread-runtime/src/lib.rs" = 20
 "personality/libc/thread-runtime/src/mapping.rs" = 0
 "tests/personality-threads/src/lib.rs" = 0
@@ -309,14 +319,16 @@ version = 1
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
-"kernel/src/browser_guest.rs" = 40
+"kernel/src/browser_guest.rs" = 41
 "personality/libc/runtime/src/browser.rs" = 40
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
 "services/filesystem/tests/archive.rs" = 0
 "services/http/src/client.rs" = 0
 "services/http/src/lib.rs" = 0
+"services/http/src/worker.rs" = 0
 "services/http/tests/client.rs" = 0
+"services/http/tests/worker.rs" = 0
 "services/http/tests/http.rs" = 0
 "tests/browser-activation/parser-tests.rs" = 0
 "tests/personality-backend/browser_calls.rs" = 10
@@ -419,3 +431,92 @@ version = 1
 "tests/time-performance/main.rs" = 0
 
 "tests/runtime-performance/composition/baseline-renderer.rs" = 0
+
+# ADR0115 stage-one host evidence parser; no unsafe authority.
+"xtask/src/smp.rs" = 0
+
+"arch/aarch64/smp_retirement.rs" = 1 # ADR0116: closed all-CPU live/retired probe
+"arch/aarch64/smp.rs" = 50 # ADR0115: owned primary dispatcher stack entry
+
+# ADR0116: actual numeric ownership concurrency, safe host-only test.
+"kernel/memory/tests/concurrent_frames.rs" = 0
+
+"kernel/src/smp_frames.rs" = 0
+
+# ADR0116: shared table owner and authenticated CPU-local execution boundary.
+"arch/aarch64/shared_mapping.rs" = 14
+
+# ADR0116: finite architecture-owned probes and authentic shared-view workload.
+"arch/aarch64/smp_probe.rs" = 3
+"arch/aarch64/smp_memory.rs" = 6
+
+# ADR0116: authentic registry-owned pixel intervals, architecture-only guest probe.
+"arch/aarch64/smp_surfaces.rs" = 3
+
+# ADR0116: CPU-tagged mask generations and real local DAIF ownership.
+"kernel/src/irq_tokens.rs" = 0
+"tests/architecture/src/irq_tokens_tests.rs" = 0
+"arch/aarch64/irq_local.rs" = 8
+
+"arch/aarch64/smp_masks.rs" = 1
+
+# ADR0116: production shared table owner, x86 sole-CPU facade.
+"arch/aarch64/host_mapping.rs" = 4
+"arch/x86_64/host_mapping.rs" = 6
+
+# ADR0116: real foreign buffers from the shared Host heap bridge.
+"arch/aarch64/smp_heap.rs" = 3
+
+# ADR0116: safe concurrent production file-store workload.
+"kernel/src/smp_files.rs" = 0
+
+"personality/libc/runtime/src/threads.rs" = 0
+"kernel/src/smp_threads.rs" = 0
+
+"arch/aarch64/smp_executor.rs" = 6
+
+"kernel/src/smp_waits.rs" = 0
+
+"personality/libc/runtime/src/admission.rs" = 0
+
+"kernel/src/smp_admission.rs" = 0
+
+"arch/aarch64/smp_personality.rs" = 12
+
+"kernel/scheduler/src/wait.rs" = 0
+
+"arch/aarch64/smp_scheduler.rs" = 8
+
+# ADR0117: safe reserved native thread ownership registry.
+"kernel/src/thread_records.rs" = 0
+"kernel/src/smp_record_probe.rs" = 0
+
+# ADR0115/0117: authenticated permanent home lookup, no remote Core access.
+"kernel/scheduler/src/home.rs" = 9
+
+# ADR0115: actual shared Host integration probe; no architecture operations here.
+"kernel/src/smp_host_probe.rs" = 0
+
+# ADR0115: authentic Host home construction, permanent pin retention and TP check.
+"kernel/src/smp_host_scheduler.rs" = 4
+
+# ADR0117: focused actual pthread ABI and authenticated SMP composition root.
+"personality/libc/thread-runtime/src/smp_probe.rs" = 7
+"kernel/src/smp_foreign.rs" = 26
+
+# ADR0117: shared native executor wake and actual owner-only capture test.
+"kernel/src/executor_wake.rs" = 0
+"kernel/src/smp_executor_probe.rs" = 10
+"kernel/src/smp_reservation_probe.rs" = 7
+
+# ADR0118 fixed-home initialized network capability guest probe.
+"kernel/src/smp_network_probe.rs" = 0
+"kernel/src/native_http.rs" = 0
+"kernel/src/browser_http.rs" = 5
+"kernel/src/smp_http_probe.rs" = 0
+# ADR0118 real Manager ownership adapter and its focused protocol checks.
+"services/http/src/engine.rs" = 0
+"services/http/tests/support/engine.rs" = 0
+
+# ADR0118 authenticated owner HTTP response fixture.
+"kernel/src/browser_http_probe.rs" = 10

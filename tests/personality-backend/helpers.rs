@@ -47,13 +47,13 @@ fn copied_outputs_never_change_on_failure() {
 #[test]
 fn wait_tokens_remain_pinned_until_last_waiter_returns() {
     let mut r = WaitRegistry::new(); let first = r.acquire(0x1000).unwrap(); let second = r.acquire(0x1000).unwrap();
-    assert!(Rc::ptr_eq(&first, &second)); r.release(0x1000); drop(first);
-    assert!(Rc::ptr_eq(&second, &r.find(0x1000).unwrap()));
+    assert!(Arc::ptr_eq(&first, &second)); r.release(0x1000); drop(first);
+    assert!(Arc::ptr_eq(&second, &r.find(0x1000).unwrap()));
     // A wake does not unregister: runnable-but-not-returned waiter remains live.
     let wake = r.find(0x1000).unwrap(); drop(wake);
     assert!(r.entries.iter().flatten().any(|e| e.address == 0x1000));
     r.release(0x1000); assert!(r.find(0x1000).is_none());
-    let replacement = r.acquire(0x1000).unwrap(); assert!(!Rc::ptr_eq(&second, &replacement)); drop(second);
+    let replacement = r.acquire(0x1000).unwrap(); assert!(!Arc::ptr_eq(&second, &replacement)); drop(second);
     r.release(0x1000); drop(replacement); assert!(r.entries.iter().all(Option::is_none));
 }
 #[test]
@@ -61,9 +61,9 @@ fn wait_capacity_is_bounded_and_recovered_without_aliasing_live_tokens() {
     let mut r = WaitRegistry::new(); let mut held = Vec::new();
     for i in 0..WAIT_LIMIT { held.push(r.acquire(i).unwrap()); }
     assert!(matches!(r.acquire(WAIT_LIMIT), Err(Error::Exhausted)));
-    assert!(Rc::ptr_eq(&held[1], &r.acquire(1).unwrap())); r.release(1);
-    r.release(0); let next = r.acquire(WAIT_LIMIT).unwrap(); assert!(!Rc::ptr_eq(&held[0], &next));
-    assert!(Rc::ptr_eq(&held[1], &r.find(1).unwrap()));
+    assert!(Arc::ptr_eq(&held[1], &r.acquire(1).unwrap())); r.release(1);
+    r.release(0); let next = r.acquire(WAIT_LIMIT).unwrap(); assert!(!Arc::ptr_eq(&held[0], &next));
+    assert!(Arc::ptr_eq(&held[1], &r.find(1).unwrap()));
 }
 
 #[test]
@@ -138,8 +138,8 @@ fn resource_import_limits_pristine_state_and_ancestor_permissions() {
 
 #[test]
 fn resource_import_requires_actual_exclusive_store_ownership() {
-    let mut owner = Rc::new(store());
-    let capability = Rc::clone(&owner);
+    let mut owner = Arc::new(store());
+    let capability = Arc::clone(&owner);
     assert!(matches!(exclusive(&mut owner), Err(Error::Busy)));
     assert_eq!(capability.objects.len(), 1);
     drop(capability);
@@ -185,4 +185,10 @@ fn file_mapping_uses_supplied_platform_capacity() {
     m.length=32*1024*1024;
     assert_eq!(file_view_plan(m,0,m.length as usize,MappingAccess::ReadWrite,FileView::Private,7168),Err(Error::Exhausted));
     assert_eq!(file_view_plan(m,0,m.length as usize,MappingAccess::ReadWrite,FileView::Private,8192),Ok((8192,m.length as usize)));
+}
+
+#[test]
+fn wait_registry_owners_can_cross_cpu_boundaries() {
+    fn transferable<T: Send>() {}
+    transferable::<WaitRegistry>();
 }

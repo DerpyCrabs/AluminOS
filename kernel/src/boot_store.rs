@@ -182,7 +182,7 @@ impl TableStore for Store {
 /// Kept small because both the plan and recoverable owner are stack values.
 pub(crate) const EXTENSION_WRITES: usize = 64;
 /// Larger bounded plans for native owned views; legacy callers remain at 64.
-pub(crate) const OWNED_EXTENSION_WRITES: usize = crate::arch::memory::owned::JOURNAL_WRITES;
+pub(crate) const OWNED_EXTENSION_WRITES: usize = crate::arch::paging::OWNED_JOURNAL_WRITES;
 
 /// Numeric admission only. Authentication of Pages / all-RAM exclusion remains
 /// an explicit unsafe architecture caller obligation, not a manifest inference.
@@ -304,7 +304,7 @@ impl Store {
 impl Publication {
     /// # Safety
     /// This token and writes must belong to the same retained verified owner.
-    /// Sole CPU, interrupts masked, exclusive transition, no Rust aliases into
+    /// Exclusive table-owner transaction, local interrupts masked, no Rust aliases into
     /// table storage. Caller orders completed new-page initialization before this
     /// call and performs architecture maintenance afterward even on error.
     /// All entries must be previously invalid and the plan must have passed
@@ -355,7 +355,8 @@ impl Publication {
 impl Publication {
     /// Replace inspected descriptors, preserving caller-specified hardware bits.
     /// # Safety
-    /// Same permanent owner, sole CPU, interrupts masked and stable controls. `writes` must
+    /// Same permanent owner, exclusive table transaction, local interrupts masked
+    /// and stable controls on every admitted CPU. `writes` must
     /// come from its exact change planner. No access to affected memory during
     /// this call; caller must invalidate even on error and verify actual root
     /// before releasing any backing. The architecture authenticates descriptor
@@ -396,8 +397,8 @@ impl Publication {
         }
         for w in writes {
             let offset = replacement_offset(self.physical_start, self.pages, allocated, w)?;
-            // SAFETY: entire plan checked before publication. Sole CPU cannot
-            // access these owned virtual leaves while executing this boundary.
+            // SAFETY: entire plan checked before publication. Caller excludes
+            // access to these owned virtual leaves on every CPU during change.
             unsafe {
                 let ad = self.pointer.add(offset).read_volatile() & hardware_bits;
                 self.pointer.add(offset).write_volatile(if w.value == 0 {

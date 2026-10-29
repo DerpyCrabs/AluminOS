@@ -1,0 +1,386 @@
+{
+  "status": "Owned QEMU pre-resume vCPU/emulator pinning red-green verified; Linux comparison not yet run",
+  "records": [
+    {
+      "scope": "RED wrong host core count rejected before cont",
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.qe58NVXY/target/xtask/logs/run-1793213960969168564-414862/aarch64-smp-browser-owner-1793213988489220252-414862",
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nQMP/process error: QEMU affinity verification failed before cont\n",
+      "qmp_commands": [
+        "qmp_capabilities",
+        "query-cpus-fast"
+      ],
+      "affinity": null,
+      "error": "Traceback (most recent call last):\n  File \"<string>\", line 78, in <module>\n  File \"<string>\", line 31, in apply\nValueError: actual QMP vCPU count/index mismatch\n",
+      "sha256": {
+        "serial.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "result.txt": "ab6ab094759f8e0e7cf7e1cb753c8b17f2c9226bea439336aadda971f1ae4381",
+        "command.txt": "a6ea9e7040eb07953355a051e585d5ffbfc5222e9261a50a4ba0194aebcf3828",
+        "qmp.jsonl": "62a153e842f43d40ee2c6d37d7baadbbc6f1eb02b676fbe28b697aef704018fe",
+        "affinity-request.json": "2e948ccc707f7c1b446040fb311b8d5872516c558bc737c52bc80e2a28557df3",
+        "affinity-check.txt": "4fc3570c893b7e37130574e2e6693254aaf963be3d564838a75f83842f831586",
+        "source-manifest.json": "7e42360d38bc1114e42eb6eb15f94cef78680b75af2f84bdd0f2d6f0b92d969c"
+      }
+    },
+    {
+      "scope": "GREEN pinned real BrowserOwner guest",
+      "runner": "spark-3",
+      "remote_guest": "/home/crab/Projects/AluminOS-runs/run.ZX4FkKJo/target/xtask/logs/run-1793214066283784014-435596/aarch64-smp-browser-owner-1793214093332167139-435596",
+      "result": "case=SmpBrowserOwner\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Ok(Pass)\n",
+      "qmp_commands": [
+        "qmp_capabilities",
+        "query-cpus-fast",
+        "cont"
+      ],
+      "affinity": {
+        "schema": 1,
+        "host": "spark-acb5",
+        "pid": 442241,
+        "starttime": "62747481",
+        "time_ns": 1793214093803310318,
+        "exe": "/home/crab/Projects/AluminOS-runs/run.ZX4FkKJo/target/xtask/logs/run-1793214066283784014-435596/aarch64-smp-browser-owner-1793214093332167139-435596/qemu-system-aarch64",
+        "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+        "command_sha256": "e63cf8fd49d5950258ec4066fc581bae80b6a603f985e1aeccbee527f9143250",
+        "requested": {
+          "cpus": [
+            5,
+            6,
+            7,
+            8
+          ],
+          "io": 9,
+          "parent_pid": 435596,
+          "qmp": {
+            "id": "pin-cpus",
+            "return": [
+              {
+                "cpu-index": 0,
+                "props": {
+                  "cluster-id": 0,
+                  "core-id": 0,
+                  "socket-id": 0,
+                  "thread-id": 0
+                },
+                "qom-path": "/machine/unattached/device[0]",
+                "target": "aarch64",
+                "thread-id": 442246
+              },
+              {
+                "cpu-index": 1,
+                "props": {
+                  "cluster-id": 0,
+                  "core-id": 1,
+                  "socket-id": 0,
+                  "thread-id": 0
+                },
+                "qom-path": "/machine/unattached/device[1]",
+                "target": "aarch64",
+                "thread-id": 442247
+              },
+              {
+                "cpu-index": 2,
+                "props": {
+                  "cluster-id": 0,
+                  "core-id": 2,
+                  "socket-id": 0,
+                  "thread-id": 0
+                },
+                "qom-path": "/machine/unattached/device[2]",
+                "target": "aarch64",
+                "thread-id": 442248
+              },
+              {
+                "cpu-index": 3,
+                "props": {
+                  "cluster-id": 0,
+                  "core-id": 3,
+                  "socket-id": 0,
+                  "thread-id": 0
+                },
+                "qom-path": "/machine/unattached/device[3]",
+                "target": "aarch64",
+                "thread-id": 442249
+              }
+            ]
+          }
+        },
+        "before": {
+          "442241": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "442242": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "442243": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "442244": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "442246": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "442247": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "442248": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          "442249": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ]
+        },
+        "topology": {
+          "5": {
+            "topology/thread_siblings_list": "5",
+            "topology/core_id": "5",
+            "topology/physical_package_id": "36",
+            "regs/identification/midr_el1": "0x00000000410fd851",
+            "cpufreq/cpuinfo_max_freq": "3900000",
+            "cpufreq/scaling_governor": "performance"
+          },
+          "6": {
+            "topology/thread_siblings_list": "6",
+            "topology/core_id": "6",
+            "topology/physical_package_id": "36",
+            "regs/identification/midr_el1": "0x00000000410fd851",
+            "cpufreq/cpuinfo_max_freq": "3900000",
+            "cpufreq/scaling_governor": "performance"
+          },
+          "7": {
+            "topology/thread_siblings_list": "7",
+            "topology/core_id": "7",
+            "topology/physical_package_id": "36",
+            "regs/identification/midr_el1": "0x00000000410fd851",
+            "cpufreq/cpuinfo_max_freq": "3900000",
+            "cpufreq/scaling_governor": "performance"
+          },
+          "8": {
+            "topology/thread_siblings_list": "8",
+            "topology/core_id": "8",
+            "topology/physical_package_id": "36",
+            "regs/identification/midr_el1": "0x00000000410fd851",
+            "cpufreq/cpuinfo_max_freq": "3900000",
+            "cpufreq/scaling_governor": "performance"
+          },
+          "9": {
+            "topology/thread_siblings_list": "9",
+            "topology/core_id": "9",
+            "topology/physical_package_id": "36",
+            "regs/identification/midr_el1": "0x00000000410fd851",
+            "cpufreq/cpuinfo_max_freq": "3900000",
+            "cpufreq/scaling_governor": "performance"
+          }
+        },
+        "status": "applied",
+        "phase": "before-cont",
+        "after": {
+          "442241": [
+            9
+          ],
+          "442242": [
+            9
+          ],
+          "442243": [
+            9
+          ],
+          "442244": [
+            9
+          ],
+          "442246": [
+            5
+          ],
+          "442247": [
+            6
+          ],
+          "442248": [
+            7
+          ],
+          "442249": [
+            8
+          ]
+        }
+      },
+      "error": "",
+      "sha256": {
+        "serial.log": "d1546fe2271a3be463e142d4b54a69ae59c404858206d4cce97f7fc0fc28e204",
+        "result.txt": "9d1f0583e9f642311907f8523a4d6f6d2bf2e54f9e15e118f021efb4acaf43fa",
+        "command.txt": "afad056736a376bfd7191b9e76da093d5b33ad0b3a46982dfb899e2ee2070b42",
+        "qmp.jsonl": "569ff14df3476ba623c8d7cd00f43b16ae6b988349c491b31c22aff5b9ce6524",
+        "affinity-request.json": "5a2d1a6110ee44fa9a1e1b2335a6f520a86063cd6080513efcee373f629c6ce9",
+        "affinity.json": "e7cb4833b14369b0f118d9bdadcff96e5f3dc53931a845baf17072c4e8a70655",
+        "affinity-check.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "source-manifest.json": "9530aab0f008c239f7d2ffff454efc70d21c251eaff055b1211da05c47da1f71"
+      }
+    }
+  ],
+  "configuration": {
+    "native4_vcpu_host_cores": [
+      5,
+      6,
+      7,
+      8
+    ],
+    "native1_vcpu_host_cores": [
+      5
+    ],
+    "emulator_io_core": 9
+  },
+  "limits": [
+    "Focused guest only; no full browser navigation or benchmark score.",
+    "Linux must use the same helper/QEMU binary and identical vCPU and I/O pinning before comparison.",
+    "No exclusive host-core reservation is claimed; record other host workloads with benchmarks."
+  ]
+}

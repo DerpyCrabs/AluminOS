@@ -164,7 +164,8 @@ pub unsafe trait PageLease {
     fn bytes(&self) -> usize;
 }
 
-/// Parent implementation contract. Every method is required, with no defaults.
+/// Parent implementation contract. Defaults are limited to explicitly documented
+/// single-CPU identity and alignment compatibility paths.
 ///
 /// # Safety
 /// Except compare_park/yield_now/exit_task, methods and resource destructors are
@@ -185,8 +186,18 @@ pub unsafe trait NativeServices {
     where
         Self: 'a;
     fn mask(&self) -> Self::Mask<'_>;
-    /// True only on the owning CPU outside interrupt context. Never panics.
+    /// True only on admitted CPUs outside interrupt context. Never panics.
+    /// Multi-CPU admission additionally guarantees synchronized backend state and
+    /// transferable ownership for every associated resource across those CPUs.
+    /// A sole-CPU implementation must keep rejecting all other CPUs.
     fn is_current_context(&self) -> bool;
+    /// Authenticated stable CPU slot in0..64 while context is admitted. No
+    /// migration/scheduling/reentry; None rejects entry. The default is only for
+    /// a backend whose context predicate admits one CPU. Slot identity alone
+    /// never authorizes a call or broadens the resource-transfer contract.
+    fn current_cpu(&self) -> Option<usize> {
+        self.is_current_context().then_some(0)
+    }
     type Pages: PageLease;
     type Mapping: MappingLease;
     /// Check current actual stack admission before allocating or entering native

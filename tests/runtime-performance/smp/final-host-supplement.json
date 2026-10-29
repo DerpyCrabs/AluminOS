@@ -1,0 +1,205 @@
+{
+  "records": [
+    {
+      "command": [
+        "cargo",
+        "+nightly-2026-10-26",
+        "test",
+        "--locked",
+        "-p",
+        "aluminos-acpi",
+        "--features",
+        "host-fixtures",
+        "--test",
+        "mock_host"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/0.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/0.txt",
+      "sha256": "ac832e1f2e9a1abb8fc654e3ab209fcc756aeb4e9e33b5f8051b32525fd9de87"
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/test-spcr.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/1.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/1.txt",
+      "sha256": "fb184ea57734512b1f088f9181209901b9cd46df3eb7eaa2500ea9e48dde20b5"
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/test-arch-check.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/2.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/2.txt",
+      "sha256": "812e026c7c9e759bc1fb7a6d662c50277bd0f95fb414c78ba61adcbf69ad8e7a"
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/test-memory-feature-selection.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/3.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/3.txt",
+      "sha256": "23a6a0346c00b5af400e79935a7d6dd79dd62fbe32007f31a78ab739e41b18eb"
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/test-component-evidence.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/4.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/4.txt",
+      "sha256": "33060fd73862c5e1af97335504d5b45211fce6d229657f556d8deceeadc52ce4"
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/test-dma-namespace.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/5.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/5.txt",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "python3",
+        "xtask/test_https_fixture.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/6.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/6.txt",
+      "sha256": "7247064d363919cbfe06cc096076dacbffd89616212888f28fd93ef1cc4a32b9"
+    },
+    {
+      "command": [
+        "python3",
+        "tests/browser-page/test_fixture.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/7.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/7.txt",
+      "sha256": "e37504215e3cebe1d3aaa207267b297f7fca7e35de1d4267cacd74ef961f6046"
+    },
+    {
+      "command": [
+        "python3",
+        "xtask/test_snapshot.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/8.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/8.txt",
+      "sha256": "6f283ee6225d2cef4c0127d95456a6f954c45141c92b97dd89016cb1c630e8f4"
+    },
+    {
+      "command": [
+        "python3",
+        "xtask/test_display.py"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/9.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/9.txt",
+      "sha256": "2299339565fdc7c4fedeb54e99b181ba53b821f77194926422cc7df3301ba0ee"
+    },
+    {
+      "command": [
+        "python3",
+        "xtask/test_remote_display.py"
+      ],
+      "exit": 1,
+      "log": "evidence/final-host-supplement/10.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/10.txt",
+      "sha256": "32c51f7d33b317c4f9e21dab39a5bb3153df97a457ab9ce84159f9149bc97ab0"
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/test-threads.py",
+        "--fixtures"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/11.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/11.txt",
+      "sha256": "d939d24ead4f1232e40704218a44d6fd1abbb64ac8962c432b81a0f33ca5be5e"
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/test-cxx.py",
+        "--fixtures"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/12.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/12.txt",
+      "sha256": "464b0b651bd2cac61da0aa12a9b594e0c79f4956f5c17916d77aff6855dad805"
+    },
+    {
+      "command": [
+        "cargo",
+        "+nightly-2026-10-26",
+        "test",
+        "--manifest-path",
+        "tests/text-guest/Cargo.toml",
+        "--target-dir",
+        "target/final-tests-text-guest"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/13.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/13.txt",
+      "sha256": "3bd09eb858c5943a52bc5c69a19bd0d8a19be9cfccb1e4332162dd883bbd0542"
+    },
+    {
+      "command": [
+        "cargo",
+        "+nightly-2026-10-26",
+        "test",
+        "--manifest-path",
+        "tests/boot-https/Cargo.toml",
+        "--target-dir",
+        "target/final-tests-boot-https"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/14.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/14.txt",
+      "sha256": "52ff35116eababde63633f446d3ac703188afd1987fc6d5acc9c077fe51f86d1"
+    },
+    {
+      "command": [
+        "cargo",
+        "+nightly-2026-10-26",
+        "test",
+        "--manifest-path",
+        "tests/https-guest/Cargo.toml",
+        "--target-dir",
+        "target/final-tests-https-guest"
+      ],
+      "exit": 0,
+      "log": "evidence/final-host-supplement/15.txt",
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/15.txt",
+      "sha256": "d54baa93fa6e07308a743f748d293d7c614ae0b62b38353ea340a888c02f8606"
+    }
+  ],
+  "forwarding_red_green": {
+    "remote-forwarding-red.txt": {
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/remote-forwarding-red.txt",
+      "sha256": "4e411a7f4f29a0c08d6e725071e23439dda327215ffbbf82d038db25e08d3aef",
+      "tail": "test',\n-  'aarch64',\n-  '120',\n-  'display']\n\n----------------------------------------------------------------------\nRan 2 tests in 0.037s\n\nFAILED (failures=1)\n"
+    },
+    "remote-forwarding-green.txt": {
+      "raw_log": "/home/crab/Projects/AluminOS-runs/run.GO9wMidK/evidence/final-host-supplement/remote-forwarding-green.txt",
+      "sha256": "535aec016583122ef7353c3ee36971432107fecf64b3ea827597c51c509eaed2",
+      "tail": "..\n----------------------------------------------------------------------\nRan 2 tests in 0.322s\n\nOK\n"
+    }
+  },
+  "status": "PASS after correcting SSH optional argument preservation; original forwarding failure retained",
+  "runner": "spark-2",
+  "scope": "Remaining host-fixture checks, no guest proof",
+  "change": "Quote seven positional values as a single remote shell command; preserve empty candidate/pinning slots. Expose already-existing SMP topology/shared profiles in wrapper."
+}

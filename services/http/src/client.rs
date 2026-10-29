@@ -1,9 +1,13 @@
 //! Persistent, bounded native HTTPS ownership. No foreign callbacks run here.
 //!
-//! Caller serializes access and holds its allocator/IRQ mask across construction,
-//! every call, and every drop (including returned events and rejected inputs).
-//! Deliver returned owned events later on the engine owner, outside service
-//! mutation. Call `shutdown` and deliver its events before dropping a live owner.
+//! Caller exclusively owns this state and supplies an allocator valid during
+//! construction, every call and every drop, including returned/rejected values.
+//! The SMP kernel allocator provides explicit exclusion; pure HTTP/TLS work does
+//! not require a blanket IRQ mask. Device adapters retain their own critical
+//! sections. Deliver owned events later on the engine owner, outside mutation.
+//! Normal shutdown returns terminal events. A failed owned operation must drop
+//! its entire Manager and use an independent supervisor for terminal publication;
+//! never call shutdown on partially mutated state after catching a panic.
 use crate::{Header, Response};
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use aluminos_net::NetworkDevice;
