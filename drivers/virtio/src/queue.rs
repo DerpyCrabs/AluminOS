@@ -160,6 +160,33 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
     pub fn before_doorbell(&mut self) {
         self.memory.before_doorbell();
     }
+    /// Advisory suppression only: in-flight/spurious interrupts can still arrive.
+    /// Does not mask a PCI vector, reset the device or reclaim any descriptor.
+    pub fn suppress_notifications(&mut self) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Queue); }
+        self.poisoned = true;
+        self.memory.write(self.layout.available, Width::U16, 1)?;
+        self.memory.notification_barrier();
+        self.poisoned = false;
+        Ok(())
+    }
+    /// Enable used-buffer notifications, then recheck after a full DMA barrier.
+    /// Returns true if work is already pending: the caller must not sleep on an
+    /// empty-queue assumption. No completion is consumed, preserving backpressure.
+    /// False alone does NOT authorize sleeping: the owner must also close its
+    /// IRQ epoch/park race. Transport IRQ routing must be admitted separately.
+    pub fn arm_notifications(&mut self) -> Result<bool, Error> {
+        if self.poisoned { return Err(Error::Queue); }
+        self.poisoned = true;
+        self.memory.write(self.layout.available, Width::U16, 0)?;
+        self.memory.notification_barrier();
+        let index = self.memory.read(self.layout.used + 2, Width::U16)? as u16;
+        self.memory.acquire();
+        let pending = index.wrapping_sub(self.used);
+        if pending > self.outstanding { return Err(Error::Queue); }
+        self.poisoned = false;
+        Ok(pending != 0)
+    }
     pub fn pop_used(&mut self) -> Result<Option<Completion>, Error> {
         if self.poisoned {
             return Err(Error::Queue);

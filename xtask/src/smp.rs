@@ -73,9 +73,12 @@ fn memory_markers() -> Vec<String> {
     markers.push("AluminOS: SMP-MEMORY PASS owners=0 backing=restored".into());
     markers
 }
-fn service_markers() -> [&'static str; 8] {
+fn service_markers() -> [&'static str; 11] {
     [
         "AluminOS: SMP-PERSONALITY PASS cpus=4 anonymous=1024 maps=1024 protects=2048 unmaps=1024 pins=retired state=serialized backing=restored",
+        "AluminOS: SMP-PREPARATION PASS allocator=cpu1 peer-wake=cpu0 pending=true extra-owners=2 retired=true",
+        "AluminOS: SMP-RESERVATION PASS cpus=4 reserved-per-cpu=268435456 committed-per-cpu=69632 holes=fault overlap=rejected backing-failure=retry peer-retirement=true",
+        "AluminOS: SMP-RESERVATION-RUNTIME PASS cpus=4 holes=rejected commit-failure=retry preparation-wake=true preparing-release=busy pinned-release=busy backing=restored",
         "AluminOS: SMP-PERSONALITY-ADMISSION PASS cpus=4 rounds=256 peer=independent reentry=rejected invalid=rejected restored=true",
         "AluminOS: SMP-WAIT-IDENTITY PASS cpus=4 acquisitions=2048 shared=true stale-distinct=true live=0",
         "AluminOS: SMP-TCBS PASS cpus=4 registrations=1024 peer-lookup=true duplicate=rejected full=rejected peer-remove=true live=0",
@@ -239,6 +242,7 @@ pub fn validate_host(serial:&str)->Result<(),String>{
         "AluminOS: SMP-OPERATION PASS home=2 caught=1 drops=1 success=2 unwind-peers=0,1,3 terminal=42 joined=4",
         "AluminOS: SMP-HOST PASS cpus=4 shared=real primary-runtime=retained",
         "AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered",
+        "AluminOS: SMP-HOST RD-LEASE PASS home=2 bytes=65536 duplicate=rejected stopped=rejected",
         "AluminOS: SMP-HOST-SCHEDULER PASS cpus=4 receipts=1024 home=authenticated tls=restored joined=4",
     ]{
         if serial.lines().filter(|l|*l==marker).count()!=1{return Err(format!("missing or duplicate Host SMP evidence: {marker}"));}
@@ -270,6 +274,7 @@ mod host_tests{
         s+="AluminOS: SMP-REQUESTS PASS accepted=4 terminals=4 data=1 body-identity=retained capacity=input+output panic-drops=2 cancel=peer completion=peer stale=rejected retirement=worker+delivery\n";
         s+="AluminOS: SMP-OPERATION PASS home=2 caught=1 drops=1 success=2 unwind-peers=0,1,3 terminal=42 joined=4\n";
         s+="AluminOS: SMP-HOST-SCHEDULER PASS cpus=4 receipts=1024 home=authenticated tls=restored joined=4\n";
+        s+="AluminOS: SMP-HOST RD-LEASE PASS home=2 bytes=65536 duplicate=rejected stopped=rejected\n";
         assert!(validate_host(&s).is_ok());
         assert!(validate_host(&s.replace("ns=1000","ns=0")).is_err());
         assert!(validate_host(&s.replace("maps=64","maps=63")).is_err());
@@ -361,16 +366,19 @@ mod foreign_tests{
 
 /// Real BrowserOwner construction is required in addition to SMP admission.
 pub fn validate_browser_owner(serial:&str)->Result<(),String>{
+    validate_browser_owner_mode(serial, false)
+}
+fn validate_browser_owner_mode(serial: &str, stress: bool) -> Result<(), String> {
     crate::owner_ledger::validate(serial)?;
     validate(serial)?;
     let marker="AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained";
     if serial.lines().filter(|line|*line==marker).count()!=1{return Err("missing or duplicate real SMP BrowserOwner evidence".into());}
     for required in [
         "AluminOS: SMP-HTTP-TERMINAL PASS published-before-notify=true",
-        "AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true",
+        if stress { "AluminOS: SMP-HTTP-STRESS PASS requests=10000 complete=8971 cancelled=997 shutdown=32 terminals=10000 owner=0" } else { "AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true" },
         "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true",
         "AluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished",
-        "AluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42",
+        if stress { "AluminOS: SMP-HTTP-WORKER joined cpu=2 exit=0" } else { "AluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42" },
     ] {
         if serial.lines().filter(|line| *line == required).count() != 1 {
             return Err("missing or duplicate native HTTP teardown evidence".into());
@@ -415,11 +423,20 @@ mod browser_owner_tests {
     fn boot_and_ledger_do_not_substitute_for_actual_owner_execution(){
         let mut serial=String::from("AluminOS: SMP BEGIN cpus=4\n");
         for cpu in 0..4{serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
-        serial+="AluminOS: SMP PASS cpus=4\nAluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32\nAluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true\nAluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true\nAluminOS: OWNER-LEDGER PASS\nAluminOS: TEST PASS\n";
+        serial+="AluminOS: SMP PASS cpus=4\nAluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32\nAluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true\nAluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true\nAluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true\nAluminOS: OWNER-LEDGER PASS\nAluminOS: TEST PASS\n";
         assert!(validate_browser_owner(&serial).is_err());
         serial+="AluminOS: SMP-HTTP-TERMINAL PASS published-before-notify=true\nAluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true\nAluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true\nAluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished\nAluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42\nAluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained\nAluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify=64 waits=64\nAluminOS: SMP-BROWSER-IDLE wfi=64 sgi=64\nAluminOS: SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024\nAluminOS: SMP-BROWSER-CONSOLE PASS stdout=peer diagnostic=held progress=true\n";
         for id in 0..4{serial+=&format!("AluminOS: SMP-BROWSER-WORKER id={id} home={} tls={} identity={} rounds=128\n",1+id%3,100+id,200+id);}
         assert!(validate_browser_owner(&serial).is_ok());
+        let stress_marker="AluminOS: SMP-HTTP-STRESS PASS requests=10000 complete=8971 cancelled=997 shutdown=32 terminals=10000 owner=0";
+        let stress=serial.replace("AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true",stress_marker)
+            .replace("SMP-HTTP-WORKER joined cpu=2 exit=42","SMP-HTTP-WORKER joined cpu=2 exit=0");
+        assert!(super::validate_http_stress(&stress).is_ok());
+        assert!(super::validate_http_stress(&serial).is_err());
+        for (old,new) in [("terminals=10000","terminals=9999"),("cancelled=997","cancelled=0"),("shutdown=32","shutdown=0"),("exit=0","exit=42")] {
+            assert!(super::validate_http_stress(&stress.replace(old,new)).is_err());
+        }
+        assert!(super::validate_http_stress(&(stress.clone()+stress_marker+"\n")).is_err());
         for (old,new) in [("home=3","home=0"),("tls=101","tls=100"),("identity=201","identity=200"),("waits=64","waits=63"),("remote-notify=64","remote-notify=63"),("retired=64","retired=63"),("wfi=64","wfi=63"),("sgi=64","sgi=0"),("sgi=64","sgi=65")]{assert!(validate_browser_owner(&serial.replace(old,new)).is_err());}
         for line in serial.lines().filter(|l|l.starts_with("AluminOS: SMP-BROWSER")){
             assert!(validate_browser_owner(&serial.replace(&format!("{line}\n"),"")).is_err());
@@ -502,7 +519,7 @@ pub fn validate_browser_shared(serial: &str) -> Result<(), String> {
 mod browser_shared_tests {
     #[test]
     fn shared_home_requires_real_threads_and_complete_retirement() {
-        let mut serial = String::from("AluminOS: SMP BEGIN cpus=1\nAluminOS: SMP CPU id=0 online=true timer=true sgi=true\nAluminOS: SMP PASS cpus=1\nAluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32\nAluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true\nAluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true\nAluminOS: OWNER-LEDGER PASS\nAluminOS: TEST PASS\n");
+        let mut serial = String::from("AluminOS: SMP BEGIN cpus=1\nAluminOS: SMP CPU id=0 online=true timer=true sgi=true\nAluminOS: SMP PASS cpus=1\nAluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32\nAluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true\nAluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true\nAluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true\nAluminOS: OWNER-LEDGER PASS\nAluminOS: TEST PASS\n");
         for marker in [
             "SMP-BROWSER-SHARED PASS owner=0 workers=0 executor=owner devices=retained",
             "SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024",
@@ -523,4 +540,18 @@ mod browser_shared_tests {
             assert!(super::validate_browser_shared(&(serial.clone()+line+"\n")).is_err());
         }
     }
+}
+
+
+pub fn validate_http_stress(serial: &str) -> Result<(), String> {
+    // Keep all existing real owner, pthread, IRQ, TLS and teardown requirements;
+    // this profile substitutes orderly pending shutdown for the panic injection.
+    let marker = "AluminOS: SMP-HTTP-STRESS PASS requests=10000 complete=8971 cancelled=997 shutdown=32 terminals=10000 owner=0";
+    if serial.lines().filter(|line| *line == marker).count() != 1 {
+        return Err("missing or duplicate 10k HTTP completion evidence".into());
+    }
+    if serial.contains("SMP-HTTP-OWNER-PANIC") || serial.contains("exit=42") {
+        return Err("stress profile unexpectedly took panic path".into());
+    }
+    validate_browser_owner_mode(serial, true)
 }

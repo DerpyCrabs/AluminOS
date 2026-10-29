@@ -1,5 +1,18 @@
 use xtask::{network, ImageCase};
 #[test]
+#[ignore = "explicit retained Spark guest evidence; no guest execution"]
+fn retained_stress_guest_revalidation() {
+    let directory = std::path::PathBuf::from(std::env::var_os("ALUMINOS_RETAINED_STRESS").expect("retained guest path"));
+    let read = |name: &str| std::fs::read_to_string(directory.join(name)).unwrap();
+    let serial = read("serial.log");
+    xtask::smp::validate_http_stress(&serial).unwrap();
+    network::verify_qmp_clock(&read("qmp.jsonl")).unwrap();
+    network::verify_stress_https(&serial, &read("https/requests.log"), read("https/https-nonce").trim()).unwrap();
+    let result = read("result.txt");
+    assert!(result.contains("exit=Some(0)\ntimeout=false\n"));
+    assert!(result.contains("shutdowns: [\"guest-shutdown\"], rejected_event: false"));
+}
+#[test]
 fn network_identity_and_nonce_evidence() {
     assert_eq!(ImageCase::ALL.len(), 15);
     assert_eq!(ImageCase::Network.feature(), Some("test-network"));
@@ -89,6 +102,15 @@ fn network_qmp_forbids_pause_and_unexpected_resume() {
     let quit = "{\"host-command\":{\"execute\":\"quit\",\"id\":\"display-quit\"}}\n";
     assert!(network::verify_qmp_clock(&format!("{good}{quit}")).is_ok());
     assert!(network::verify_qmp_clock(&format!("{cont}{ack}{quit}{resume}")).is_err());
+    let query = "{\"host-command\":{\"execute\":\"query-cpus-fast\",\"id\":\"pin-cpus\"}}\n";
+    let cpus = "{\"return\":[{\"cpu-index\":0,\"thread-id\":123}],\"id\":\"pin-cpus\"}\n";
+    assert!(network::verify_qmp_clock(&format!("{query}{cpus}{good}")).is_ok());
+    for bad in [format!("{query}{good}"), format!("{cpus}{good}"),
+        format!("{query}{cpus}{query}{good}"), format!("{query}{cpus}{cpus}{good}"),
+        format!("{good}{query}{cpus}"), format!("{query}{{\"id\":\"pin-cpus\",\"error\":{{}}}}\n{good}"),
+        format!("{query}{{\"id\":\"pin-cpus\",\"return\":[]}}\n{good}")] {
+        assert!(network::verify_qmp_clock(&bad).is_err(), "{bad}");
+    }
     for bad in [format!("{good}{resume}"), format!("{resume}{cont}{ack}"), format!("{cont}{ack}"), format!("{good}{cont}"), format!("{good}{{\"event\":\"STOP\"}}\n"), format!("{good}{{\"event\":\"RESET\"}}\n"), format!("{good}{{\"event\":\"MIGRATION\"}}\n"), format!("{good}garbage\n")] {
         assert!(network::verify_qmp_clock(&bad).is_err(), "{bad}");
     }
@@ -147,5 +169,20 @@ fn worker_clock_accepts_only_exact_acknowledged_input_without_pause() {
         format!("{transcript}{{\"event\":\"STOP\"}}\n"),
         format!("{transcript}{{\"event\":\"RESUME\"}}\n")] {
         assert!(network::verify_worker_qmp_clock(&bad, nonce).is_err(), "{bad}");
+    }
+}
+
+
+#[test]
+fn stress_requires_actual_complete_and_cancelled_fixture_exchanges() {
+    let nonce="0123456789abcdef0123456789abcdef";
+    let serial=format!("AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce={nonce}\nAluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true\n");
+    let baseline=format!("GET /aluminos host=aluminos.test nonce={nonce}\nRESPONSE 200 nonce={nonce}\n");
+    let complete=format!("GET /stress host=aluminos.test nonce={nonce}\nSTRESS RESPONSE 200 nonce={nonce}\n");
+    let cancel=format!("GET /stress-cancel host=aluminos.test nonce={nonce}\nPARTIAL /stress-cancel chunks=512 nonce={nonce}\n");
+    let valid=baseline.clone()+&complete.repeat(8971)+&cancel.repeat(997);
+    assert!(xtask::network::verify_stress_https(&serial,&valid,nonce).is_ok());
+    for invalid in [baseline.clone(),baseline+&complete.repeat(8971)+&cancel.repeat(996),valid.clone()+&cancel,valid.replace(nonce,"wrong-nonce")] {
+        assert!(xtask::network::verify_stress_https(&serial,&invalid,nonce).is_err());
     }
 }

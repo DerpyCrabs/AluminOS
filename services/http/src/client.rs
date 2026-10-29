@@ -154,6 +154,7 @@ struct Queued {
 }
 pub struct Manager {
     network: Network,
+    tls_cache: aluminos_tls::ClientCache,
     sessions: Vec<Session>,
     queued: VecDeque<Queued>,
     next: u64,
@@ -163,6 +164,7 @@ impl Manager {
     pub fn new(network: Network) -> Self {
         Self {
             network,
+            tls_cache: aluminos_tls::ClientCache::default(),
             sessions: Vec::with_capacity(MAX_SESSIONS),
             queued: VecDeque::new(),
             next: 1,
@@ -188,9 +190,11 @@ impl Manager {
         self.fixed_inner(route, request, trusted_roots, time, runtime, limits, now_ms, false)
     }
     /// Accept a caller-authenticated fixed Route into the same bounded FIFO as
-    /// queued DNS requests. No DNS query is made. TLS/request validation happens
+    /// queued DNS requests. No DNS query is made. TLS configuration/request validation happens
     /// before acceptance, and original deadlines/poll budgets include queue time.
     /// At most four live transports and MAX_QUEUED_REQUESTS total owned requests.
+    /// Handshake entropy and ticket selection occur only after TCP connects;
+    /// activation failures retire the accepted request with one Finish event.
     #[allow(clippy::too_many_arguments)]
     pub fn start_queued(&mut self, route: Route, request: Request,
         trusted_roots: Vec<Vec<u8>>, time: &'static dyn TimeSource,
@@ -216,7 +220,7 @@ impl Manager {
             &request.body,
         )
         .map_err(Error::Http)?;
-        let tls = Client::new(
+        let tls = self.tls_cache.prepare(
             aluminos_tls::Config {
                 trusted_roots,
                 server_name: route.server_name,
@@ -374,7 +378,7 @@ impl Manager {
             &request.body,
         )
         .map_err(Error::Http)?;
-        let tls = Client::new(
+        let tls = self.tls_cache.prepare(
             aluminos_tls::Config {
                 trusted_roots,
                 server_name: route.server_name.clone(),
@@ -484,6 +488,7 @@ impl Manager {
         })
     }
     pub fn shutdown(&mut self) -> Vec<Event> {
+        self.tls_cache.clear();
         self.fail_all(Error::Cancelled)
     }
     fn fail_all(&mut self, error: Error) -> Vec<Event> {
@@ -512,6 +517,25 @@ impl Manager {
         debug_assert!(released.is_ok());
         drop(session);
         Event::Finish { id, result }
+    }
+    /// Scheduling hint without consuming request polls or driving TLS. Local
+    /// ciphertext must be writable, not merely retained behind TCP backpressure.
+    pub fn poll_at(&mut self, now_ms: u64) -> Result<Option<u64>, Error> {
+        if now_ms < self.now { return Err(Error::InvalidTime); }
+        if !self.queued.is_empty() && self.sessions.len() < MAX_SESSIONS {
+            return Ok(Some(now_ms));
+        }
+        for session in &self.sessions {
+            if let (Transport::Connected(connection), Some(bytes)) =
+                (session.transport, session.pending.chunks.front()) {
+                // A stale handle requires normal step/error retirement; the
+                // hint itself never changes the request's terminal outcome.
+                if self.network.write_ready(connection, bytes.len()).unwrap_or(true) {
+                    return Ok(Some(now_ms));
+                }
+            }
+        }
+        self.network.poll_at(now_ms).map_err(Error::Network)
     }
     /// One bounded NetworkDevice pass, then at most one send/receive/TLS advance
     /// and one application record per session. Returned events retain no borrows.

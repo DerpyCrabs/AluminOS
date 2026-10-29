@@ -292,6 +292,8 @@ fn every_solid_alpha_matches_original_rounding() {
         CpuRenderer.render(&scene, &mut actual);
         OracleRenderer.render(&scene, &mut expected);
         assert_eq!(actual, expected, "alpha={alpha}");
+        assert!(actual.validated_pixels);
+        assert!(actual.validate_opacity().is_ok(), "alpha={alpha}");
     }
 }
 

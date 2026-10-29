@@ -5,6 +5,10 @@ use aluminos_acpi::host::Host;
 use aluminos_scheduler::{home::Homes,wait::{Notify,WaitDomain},Scheduler,RunResult};
 use crate::{arch,acpi_host::BootstrapHost,frame_owner::Frames,thread_runtime::ClockIrq};
 pub(crate) trait HomeService {
+    /// Capture before before_run drains a device notification. Idle rechecks
+    /// this read-only observation under its local mask; no service callback is
+    /// invoked in IRQ context or inside the masked WFI transition.
+    fn irq_observation(&self) -> Option<aluminos_platform::IrqObservation> { None }
     fn before_run(&mut self);
     fn after_run(&mut self);
 }
@@ -59,10 +63,11 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
     let mut service = (s.hooks.service)(scheduler, frames);
     while !STOP.load(Ordering::Acquire){
         let observed=s.domain.epoch(cpu);
+        let irq_observed=service.irq_observation();
         service.before_run();
         let result=require(scheduler.run(1));
         service.after_run();
-        if let RunResult::Idle{next_deadline}=result{require(arch::smp::idle(host,&s.domain,observed,next_deadline));}
+        if let RunResult::Idle{next_deadline}=result{require(arch::smp::idle(host,&s.domain,observed,next_deadline,irq_observed));}
     }
     FINISHED.fetch_or(1<<cpu,Ordering::Release);
     arch::smp::notify_cpu(0);
@@ -104,9 +109,9 @@ pub(crate) fn stop_joined(){
 }
 
 pub(crate) fn epoch()->u64{state().domain.epoch(0)}
-pub(crate) fn primary_idle(observed:u64,deadline:Option<u64>){
+pub(crate) fn primary_idle(observed:u64,deadline:Option<u64>,irq_observed:Option<aluminos_platform::IrqObservation>){
     let s=state();let wake=(*s.primary.lock()).expect("primary wake publication");
-    require(arch::smp::primary_idle(s.host,&s.domain,observed,deadline,wake));
+    require(arch::smp::primary_idle(s.host,&s.domain,observed,deadline,wake,irq_observed));
 }
 
 /// Enter the primary dispatcher on the same owned-stack contract as APs.

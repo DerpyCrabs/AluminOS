@@ -110,7 +110,7 @@ pub(crate) fn run(running: arch::smp::Running, host: &'static BootstrapHost, fra
             host.dispatch().expect("primary device runtime");
             if host.now_ns().saturating_sub(started)>15_000_000_000 {panic!("runtime probe timeout");}
             if let RunResult::Idle{next_deadline}=result {
-                smp_runtime::primary_idle(observed,Some(next_deadline.unwrap_or(started+15_000_000_000)));
+                smp_runtime::primary_idle(observed,Some(next_deadline.unwrap_or(started+15_000_000_000)),None);
             }
         }
         if let Err(error)=arch::smp_retirement::exercise(host,frames,&mut console) {

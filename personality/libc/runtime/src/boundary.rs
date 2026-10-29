@@ -86,7 +86,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         code((|| {
             valid(out, 1)?;
-            let p = self.memory(|s| s.memory.allocate(self.backend, size))?;
+            let p = self.allocate_memory(size, crate::memory::PAGE_BYTES)?;
             unsafe { out.write(p.as_ptr().cast()) };
             Ok(())
         })())
@@ -95,7 +95,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         code((|| {
             valid(out, 1)?;
-            let p = self.memory(|s| s.memory.allocate_aligned(self.backend, size, alignment))?;
+            let p = self.allocate_memory(size, alignment)?;
             unsafe { out.write(p.as_ptr().cast()) };
             Ok(())
         })())

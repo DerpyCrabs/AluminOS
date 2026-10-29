@@ -3,6 +3,38 @@ use super::*;
 use aluminos_http::client::{Error as ClientError, MAX_QUEUED_REQUESTS, MAX_SESSIONS};
 
 #[test]
+fn deferred_tls_activation_failure_finishes_accepted_request_once() {
+    #[derive(Debug)] struct NoEntropy;
+    impl aluminos_tls::Entropy for NoEntropy {
+        fn fill(&self, _: &mut [u8])->Result<(),aluminos_tls::EntropyError> {Err(aluminos_tls::EntropyError)}
+    }
+    static ENTROPY: NoEntropy = NoEntropy;
+    static FAILED: aluminos_tls::Runtime = aluminos_tls::Runtime::new(&ENTROPY);
+    let (network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
+    let (root, _) = fixture_config();
+    let mut manager = Manager::new(network);
+    let id = manager.start_queued(route(),request(),vec![root],&CLOCK,&FAILED,limits(),0).unwrap();
+    let mut finishes = 0;
+    for now in 0..100 {
+        for event in manager.poll(&mut wire,now) {
+            match event {
+                Event::Finish {id: actual, result} => {
+                    assert_eq!(actual,id);
+                    assert!(matches!(result,Err(ClientError::Tls(aluminos_tls::Error::Tls(rustls::Error::FailedToGetRandomBytes)))));
+                    finishes += 1;
+                }
+                _ => panic!("activation failure exposed an unexpected event"),
+            }
+        }
+        iface.poll(Instant::from_millis(now as i64),&mut peer,&mut sockets);
+    }
+    assert_eq!(finishes,1);
+    assert_eq!(manager.active(),0);
+    assert!(manager.cancel(id).is_none());
+    assert!(manager.shutdown().is_empty());
+}
+
+#[test]
 fn eight_queued_fixed_routes_promote_fifo_and_complete_over_real_tls() {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
     let (root, config) = fixture_config();

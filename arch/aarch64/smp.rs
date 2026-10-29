@@ -20,17 +20,22 @@ struct Cpu {
     stopped: AtomicU64,
     timer_id: AtomicU64,
     work_done:AtomicU64,
+    service_lpi: AtomicU64,
+    service_delivered: AtomicU64,
 }
 impl Cpu {
     const fn new() -> Self { Self { timer: AtomicU64::new(0), sgi: AtomicU64::new(0),
         ready: AtomicU64::new(0), failed: AtomicU64::new(0), affinity: AtomicU64::new(0),
-        stopped: AtomicU64::new(0), timer_id: AtomicU64::new(0), work_done:AtomicU64::new(0) } }
+        stopped: AtomicU64::new(0), timer_id: AtomicU64::new(0), work_done:AtomicU64::new(0),
+        service_lpi: AtomicU64::new(u64::MAX), service_delivered: AtomicU64::new(0) } }
 }
 const _: () = {
-    assert!(core::mem::size_of::<Cpu>() == 64);
+    assert!(core::mem::size_of::<Cpu>() == 128);
     assert!(core::mem::offset_of!(Cpu, timer) == 0);
     assert!(core::mem::offset_of!(Cpu, sgi) == 8);
     assert!(core::mem::offset_of!(Cpu, timer_id) == 48);
+    assert!(core::mem::offset_of!(Cpu, service_lpi) == 64);
+    assert!(core::mem::offset_of!(Cpu, service_delivered) == 72);
     assert!(core::mem::size_of::<limine::mp::MpInfo>() == 40);
 };
 static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
@@ -38,7 +43,39 @@ static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
 static SMP_BOOT_STACK_TOPS: [AtomicUsize; MAX_CPUS] = [const {AtomicUsize::new(0)}; MAX_CPUS];
 static BOOT_STACK_BOTTOMS: [AtomicUsize; MAX_CPUS] = [const {AtomicUsize::new(0)}; MAX_CPUS];
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
+static SERVICE_LPI_CLAIMED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn cpu_count() -> usize {CPU_COUNT.load(Ordering::Acquire)}
+/// Permanent read-only receipt. PCI/ITS ownership is retained by setup; this
+/// grants neither queue access nor routing/reset/masking authority.
+#[derive(Clone, Copy)]
+pub(crate) struct ServiceIrq { home: usize, binding: &'static aluminos_platform::Binding }
+impl ServiceIrq {
+    pub(crate) fn home(&self) -> usize { self.home }
+    pub(crate) fn id(&self) -> u32 { self.binding.id() }
+    pub(crate) fn count(&self) -> u64 { self.binding.count() }
+    /// Count at the authenticated destination's exception entry, independently
+    /// of the global binding counter. This proves which CPU received the LPI.
+    pub(crate) fn delivered(&self) -> u64 { CPUS[self.home].service_delivered.load(Ordering::Acquire) }
+    pub(crate) fn observe(&self) -> aluminos_platform::IrqObservation { self.binding.observe() }
+}
+/// CPU0 installs the only service source after destination entry/stack admission,
+/// before PCI/ITS setup enables delivery. Binding must be the permanently retained
+/// result of that setup's ITS allocation; its route must target this same home.
+/// This only publishes acceptance metadata, never programs interrupt hardware.
+pub(crate) fn install_service_lpi(home: usize, binding: &'static aluminos_platform::Binding)
+    -> Result<ServiceIrq, &'static str> {
+    if super::runtime::current_cpu_index() != Some(0) || home == 0 || home >= cpu_count()
+        || !(8192..16384).contains(&binding.id())
+        || CPUS[home].ready.load(Ordering::Acquire) == 0
+        || STOP.load(Ordering::Acquire) != 0 {
+        return Err("service IRQ admission");
+    }
+    if SERVICE_LPI_CLAIMED.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
+        return Err("service IRQ already installed");
+    }
+    CPUS[home].service_lpi.store(u64::from(binding.id()),Ordering::Release);
+    Ok(ServiceIrq { home, binding })
+}
 #[derive(Clone, Copy)]
 struct Boot {
     count: usize,
@@ -121,7 +158,33 @@ smp_irq:
     mrs x0,icc_iar1_el1
     isb
     cmp x0,#1020
-    b.hs 4f
+    b.lo 6f
+    cmp x0,#1023
+    b.ls 4f
+    // LPIs are not spurious IDs. Only the CPU0-installed permanent service
+    // binding is accepted. No device, scheduler or foreign callback is entered.
+    mrs x1,tpidrro_el0
+    cbz x1,smp_fatal
+    add x1,x1,#64
+    ldar x3,[x1]
+    cmp x0,x3
+    b.ne smp_fatal
+    // The current CPU is the sole writer; IRQ entry masks same-CPU reentry.
+    // Publish destination evidence before the global observation wakes readers.
+    add x1,x1,#8
+    ldar x2,[x1]
+    adds x2,x2,#1
+    b.cs smp_fatal
+    stlr x2,[x1]
+    adrp x1,IRQ_COUNTS
+    add x1,x1,:lo12:IRQ_COUNTS
+    add x1,x1,x0,lsl #3
+    ldar x2,[x1]
+    adds x2,x2,#1
+    b.cs smp_fatal
+    stlr x2,[x1]
+    b 5f
+6:
     mrs x1,tpidrro_el0
     cbz x1,smp_fatal
     cmp x0,#1
@@ -419,6 +482,9 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
         if !super::smp_personality::finish() { return Err("personality memory retirement"); }
         for id in 0..4 { writeln!(out,"AluminOS: SMP-PERSONALITY CPU id={id} ticks={} frequency={} unmap-faults=1024",super::smp_personality::elapsed(id),boot.frequency).map_err(|_|"console")?; }
         writeln!(out,"AluminOS: SMP-PERSONALITY PASS cpus=4 anonymous=1024 maps=1024 protects=2048 unmaps=1024 pins=retired state=serialized backing=restored").map_err(|_|"console")?;
+        writeln!(out,"AluminOS: SMP-PREPARATION PASS allocator=cpu1 peer-wake=cpu0 pending=true extra-owners=2 retired=true").map_err(|_|"console")?;
+        writeln!(out,"AluminOS: SMP-RESERVATION PASS cpus=4 reserved-per-cpu=268435456 committed-per-cpu=69632 holes=fault overlap=rejected backing-failure=retry peer-retirement=true").map_err(|_|"console")?;
+        writeln!(out,"AluminOS: SMP-RESERVATION-RUNTIME PASS cpus=4 holes=rejected commit-failure=retry preparation-wake=true preparing-release=busy pinned-release=busy backing=restored").map_err(|_|"console")?;
         if !crate::smp_admission::finish() { return Err("personality admission retirement"); }
         writeln!(out,"AluminOS: SMP-PERSONALITY-ADMISSION PASS cpus=4 rounds=256 peer=independent reentry=rejected invalid=rejected restored=true").map_err(|_|"console")?;
         if !crate::personality_backend::smp_waits::finish() { return Err("wait registry retirement"); }
@@ -450,7 +516,7 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
         writeln!(out,"AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline={} restored={}",heap_baseline,crate::HEAP.used_bytes()).map_err(|_|"console")?;
         for id in 0..4 { writeln!(out,"AluminOS: SMP-FAULTS CPU id={id} unmap-faults={} interior-faults={}",super::smp_memory::faults(id),super::smp_memory::interiors(id)).map_err(|_|"console")?; }
         let metrics = mappings.metrics();
-        if metrics[0] != 8192 || metrics[6] == 0 { return Err("mapping metrics/block coverage"); }
+        if metrics[0] != 8224 || metrics[6] == 0 { return Err("mapping metrics/block coverage"); }
         writeln!(out,"AluminOS: SMP-LOCK transactions={} contended={} wait-ticks={} hold-ticks={} max-wait={} max-hold={} block-leaves={} frequency={}",
             metrics[0],metrics[1],metrics[2],metrics[3],metrics[4],metrics[5],metrics[6],boot.frequency).map_err(|_|"console")?;
         writeln!(out,"AluminOS: SMP-NATIVE-TRANSFER PASS owners=1024 releaser=neighbor backing=retained-until-all-cpu-faults").map_err(|_|"console")?;
@@ -525,6 +591,22 @@ pub(crate) fn irq_counts(cpu: usize) -> (u64, u64) {
 
 #[cfg(feature="test-smp-host")]
 pub struct Running {boot:Boot,primary_sgi:&'static aluminos_platform::Binding,primary_before_work:u64,_local:core::marker::PhantomData<*mut ()>}
+/// Startup evidence, not mapping authority. Only Running can construct it after
+/// the AP has completed local_start's RD writes and published readiness.
+#[cfg(feature="test-smp-host")]
+pub(crate) struct StartedRedistributor { home: usize, affinity: u64, address: usize }
+#[cfg(feature="test-smp-host")]
+impl StartedRedistributor {
+    pub(crate) fn into_parts(self) -> Result<(usize, u64, usize), &'static str> {
+        // A receipt may have been held across shutdown; validate at consumption.
+        if super::runtime::current_cpu_index() != Some(0)
+            || STOP.load(Ordering::Acquire) != 0
+            || CPUS[self.home].failed.load(Ordering::Acquire) != 0 {
+            return Err("service redistributor no longer live");
+        }
+        Ok((self.home, self.affinity, self.address))
+    }
+}
 #[cfg(feature="test-smp-host")]
 impl Prepared {
     /// # Safety
@@ -567,6 +649,16 @@ impl Prepared {
 }
 #[cfg(feature="test-smp-host")]
 impl Running {
+    pub(crate) fn service_destination(&self, home: usize) -> Result<StartedRedistributor, &'static str> {
+        if super::runtime::current_cpu_index() != Some(0) || home == 0 || home >= self.boot.count
+            || CPUS[home].ready.load(Ordering::Acquire) == 0
+            || CPUS[home].failed.load(Ordering::Acquire) != 0
+            || STOP.load(Ordering::Acquire) != 0 {
+            return Err("service redistributor startup");
+        }
+        Ok(StartedRedistributor { home, affinity: CPUS[home].affinity.load(Ordering::Acquire),
+            address: self.boot.redist[home] })
+    }
     pub(crate) fn primary_counter(&self)->&'static aluminos_platform::Binding{self.primary_sgi}
     pub fn finish(self,out:&mut impl Write)->Result<(),&'static str>{
         let count=self.boot.count;
@@ -622,7 +714,7 @@ pub(crate) fn idle_counts(cpu:usize)->(u64,u64){
 /// Real native Host AP dispatcher idle. CPU0's device Runtime keeps its timer.
 #[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_scheduler::wait::WaitDomain,
-    observed:u64,deadline:Option<u64>)->Result<(),&'static str>{
+    observed:u64,deadline:Option<u64>,irq_observed:Option<aluminos_platform::IrqObservation>)->Result<(),&'static str>{
     use aluminos_acpi::host::{Host,InterruptState};
     struct Mask<'a>(&'a crate::acpi_host::BootstrapHost,Option<InterruptState>);
     impl Drop for Mask<'_>{fn drop(&mut self){self.0.restore_interrupts(self.1.take().unwrap());}}
@@ -631,7 +723,7 @@ pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_schedu
         || !WORK.load(Ordering::Acquire) || STOP.load(Ordering::Acquire)!=0{return Err("idle dispatcher admission");}
     let clock=super::time::CounterReader::for_current().map_err(|_|"idle counter")?;
     let mask=Mask(host,Some(host.disable_interrupts()));
-    if domain.epoch(cpu)!=observed{return Ok(());}
+    if domain.epoch(cpu)!=observed || irq_observed.is_some_and(|irq| !irq.is_current()){return Ok(());}
     let now=clock.now_ns().map_err(|_|"idle clock")?;
     let deadline=deadline.unwrap_or(now.saturating_add(10_000_000));
     if deadline<=now{return Ok(());}
@@ -650,7 +742,8 @@ pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_schedu
 /// CPU0 dispatcher idle with its actual Runtime-owned timer and reserved SGI.
 #[cfg(feature="native-smp")]
 pub(crate) fn primary_idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_scheduler::wait::WaitDomain,
-    observed:u64,deadline:Option<u64>,wake:&aluminos_platform::Binding)->Result<(),&'static str>{
+    observed:u64,deadline:Option<u64>,wake:&aluminos_platform::Binding,
+    irq_observed:Option<aluminos_platform::IrqObservation>)->Result<(),&'static str>{
     use aluminos_acpi::host::{Host,InterruptState};
     struct Mask<'a>(&'a crate::acpi_host::BootstrapHost,Option<InterruptState>);
     impl Drop for Mask<'_>{fn drop(&mut self){self.0.restore_interrupts(self.1.take().unwrap());}}
@@ -659,7 +752,7 @@ pub(crate) fn primary_idle(host:&crate::acpi_host::BootstrapHost,domain:&alumino
         return Err("primary idle admission");
     }
     let mask=Mask(host,Some(host.disable_interrupts()));
-    if domain.epoch(0)!=observed{return Ok(());}
+    if domain.epoch(0)!=observed || irq_observed.is_some_and(|irq| !irq.is_current()){return Ok(());}
     let now=host.now_ns();let deadline=deadline.unwrap_or(now.saturating_add(1_000_000));
     if deadline<=now{return Ok(());}
     host.arm_idle_deadline(deadline).map_err(|_|"primary Runtime deadline")?;

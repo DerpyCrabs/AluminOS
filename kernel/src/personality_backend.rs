@@ -406,6 +406,15 @@ mod production {
         Owned(ManuallyDrop<arch::memory::owned::OwnedMapping>, VmAdmission, fn()->!),
     }
     pub struct NativePages { host: &'static BootstrapHost, backing: PageBacking, bytes: usize }
+    pub struct NativeReservation(arch::memory::owned::OwnedReservation);
+    // SAFETY: authentic affine native VA capability. Vacant ranges are unmapped;
+    // committed queries reflect retained initialized Pages and healthy mappings.
+    unsafe impl ReservationLease for NativeReservation {
+        fn base(&self) -> NonNull<u8> { NonNull::new(self.0.address() as *mut u8).expect("owned reservation address") }
+        fn bytes(&self) -> usize { self.0.bytes() as usize }
+        fn committed(&self, offset: usize, bytes: usize) -> bool { self.0.contains_committed(offset as u64, bytes as u64) }
+        fn vacant(&self, offset: usize, bytes: usize) -> bool { self.0.can_commit(offset as u64, bytes as u64) }
+    }
     // SAFETY: exclusive real Frames lease, initialized once; no slices retained
     // or reconstructed while foreign code owns bytes. Pointer survives moves.
     unsafe impl PageLease for NativePages {
@@ -532,6 +541,7 @@ mod production {
             fn transferable<T: Send>() {}
             transferable::<NativeMapping>();
             transferable::<NativePages>();
+            transferable::<NativeReservation>();
             self.check();
             if self.vm.is_some(){return Err(Error::Busy);}
             if !(admission.current_stack)(){return Err(Error::Denied);}
@@ -632,6 +642,44 @@ mod production {
     // explicit in unsafe construction/registration, not fabricated authorities.
     unsafe impl NativeServices for Backend {
         type Pages = NativePages;
+        type Reservation = NativeReservation;
+        fn reserve_address_space(&self, bytes: usize, alignment: usize) -> Result<NativeReservation> {
+            if !arch::memory::owned::RESERVATIONS_SUPPORTED { return Err(Error::Unsupported); }
+            let admission = self.vm_admitted()?;
+            if !admission.anonymous { return Err(Error::Unsupported); }
+            let _mask = IrqMask::new(self.host);
+            self.host.reserve_owned(bytes as u64, alignment as u64).map(NativeReservation).map_err(|_| Error::Exhausted)
+        }
+        fn prepare_commit_metadata(&self, owner: &mut NativeReservation, offset: usize, bytes: usize) -> Result<()> {
+            self.vm_admitted()?; let _mask = IrqMask::new(self.host);
+            if !owner.0.can_commit(offset as u64, bytes as u64) { return Err(Error::Invalid); }
+            owner.0.prepare_commit(offset as u64, bytes as u64).map_err(|_| Error::Exhausted)
+        }
+        fn prepare_commit_pages(&self, count: usize) -> Result<NativePages> {
+            self.vm_admitted()?; let _mask = IrqMask::new(self.host);
+            if count == 0 || count as u64 > arch::memory::owned::MAX_PAGES { return Err(Error::Invalid); }
+            let bytes = count.checked_mul(4096).ok_or(Error::Overflow)?;
+            let pages = self.frames.allocate_view(count as u64).map_err(|_| Error::Exhausted)?;
+            Ok(NativePages { host: self.host, backing: PageBacking::Frames(ManuallyDrop::new(pages)), bytes })
+        }
+        fn commit_address_space(&self, owner: &mut NativeReservation, offset: usize, pages: NativePages) -> Result<()> {
+            self.vm_admitted()?; let _mask = IrqMask::new(self.host);
+            let mut pages = ManuallyDrop::new(pages);
+            if !core::ptr::eq(pages.host, self.host) { backend_failure!(self.hooks.fatal); }
+            let backing = match &mut pages.backing {
+                // SAFETY: consumed prepared owner, destructor disabled before
+                // extraction. The native reservation takes sole backing ownership.
+                PageBacking::Frames(backing) => unsafe { ManuallyDrop::take(backing) },
+                PageBacking::Owned(..) => backend_failure!(self.hooks.fatal),
+            };
+            self.host.commit_owned(&mut owner.0, offset as u64, backing).unwrap_or_else(|_| backend_failure!(self.hooks.fatal));
+            Ok(())
+        }
+        fn release_address_space(&self, owner: NativeReservation) -> Result<()> {
+            self.vm_admitted()?; let _mask = IrqMask::new(self.host);
+            self.host.retire_reserved(owner.0).unwrap_or_else(|_| backend_failure!(self.hooks.fatal)).release();
+            Ok(())
+        }
         type Mapping = NativeMapping;
         fn map_zeroed(&self,count:usize,access:MappingAccess)->Result<NativeMapping>{
             #[cfg(not(feature="test-cxx"))]

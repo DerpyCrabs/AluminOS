@@ -44,3 +44,25 @@ fn table_policy_arm_rejects_unsupported_its_extents() {
         assert!(!valid(base, physical, len), "{base:x}/{physical:x}/{len}");
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn its_target_uses_authenticated_destination_not_bootstrap_cpu() {
+    use arm_interrupt::its_target_address as target;
+    // Aff3/Aff2/Aff1/Aff0 packing and Processor_Number are independent.
+    let affinity = 0x12_0034_5678u64;
+    let rdtyper = (0x1234_5678u64 << 32) | (37 << 8) | 1;
+    assert_eq!(target(1 << 19, rdtyper, 0x80e0000, affinity), Ok(0x80e0000));
+    assert_eq!(target(0, rdtyper, 0x80e0000, affinity), Ok(37 << 16));
+    // An authentic CPU0 descriptor is still the wrong destination for CPU2.
+    assert_eq!(target(1 << 19, 1, 0x80a0000, 2), Err(Error::InvalidResource));
+    for (rd, pa, aff) in [
+        (rdtyper & !1, 0x80e0000, affinity),
+        (rdtyper, 0x80e0001, affinity),
+        (rdtyper, 1 << 48, affinity),
+        (rdtyper, 0x80e0000, affinity | (1 << 24)),
+        (rdtyper ^ (1 << 32), 0x80e0000, affinity),
+    ] {
+        assert_eq!(target(1 << 19, rd, pa, aff), Err(Error::InvalidResource));
+    }
+}

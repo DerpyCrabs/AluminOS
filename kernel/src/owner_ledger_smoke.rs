@@ -3,6 +3,11 @@ use crate::personality_backend::Backend;
 use aluminos_libc_native_runtime::{activation::Runtime, memory::Ledger};
 use aluminos_native_services::{Error, NativeServices, Result};
 use core::{ffi::c_void,fmt::Arguments,ptr};
+unsafe extern "C" {
+    fn aluminos_libc_v1_AnonReserve(size: usize, alignment: usize, out: *mut *mut c_void) -> i32;
+    fn aluminos_libc_v1_AnonCommit(pointer: *mut c_void, size: usize) -> i32;
+    fn aluminos_libc_v1_AnonRelease(pointer: *mut c_void, size: usize) -> i32;
+}
 
 pub fn run<const F:usize,const M:usize,const T:usize>(backend:&Backend,runtime:&Runtime<Backend,F,M,T>,mut emit:impl FnMut(Arguments<'_>))->Result<()> {
     emit(format_args!("AluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32"));
@@ -63,5 +68,29 @@ pub fn run<const F:usize,const M:usize,const T:usize>(backend:&Backend,runtime:&
         assert_eq!(runtime.anon_free(p,4097),0);
     }
     emit(format_args!("AluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true"));
+    // SAFETY: actual production C exports return an affine reservation. Only
+    // successful committed extents are read/written; hole wake must reject
+    // before reference construction. All users end before exact release.
+    unsafe {
+        let mut p = ptr::null_mut();
+        assert_eq!(aluminos_libc_v1_AnonReserve(64 * 1024 * 1024, 256 * 1024 * 1024, &mut p), 0);
+        assert_eq!(p as usize % (256 * 1024 * 1024), 0);
+        assert_eq!(runtime.futex_wake(p.cast(), false), 22);
+        assert_eq!(aluminos_libc_v1_AnonCommit(p, 65536), 0);
+        assert_eq!(p.cast::<u8>().read_volatile(), 0);
+        p.cast::<u8>().write_volatile(0x53);
+        let next = p.cast::<u8>().add(65536).cast::<c_void>();
+        assert_eq!(runtime.futex_wake(next.cast(), false), 22);
+        assert_eq!(aluminos_libc_v1_AnonCommit(p, 4096), 22);
+        assert_eq!(aluminos_libc_v1_AnonCommit(next, 4096), 0);
+        assert_eq!(next.cast::<u8>().read_volatile(), 0);
+        assert_eq!(p.cast::<u8>().read_volatile(), 0x53);
+        assert_eq!(runtime.futex_wait(next.cast(), -1, ptr::null()), 11);
+        assert_eq!(runtime.futex_wake(next.cast(), false), 0);
+        assert_eq!(aluminos_libc_v1_AnonRelease(p, 4096), 22);
+        assert_eq!(aluminos_libc_v1_AnonRelease(p, 64 * 1024 * 1024), 0);
+        assert_eq!(aluminos_libc_v1_AnonRelease(p, 64 * 1024 * 1024), 22);
+    }
+    emit(format_args!("AluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true"));
     Ok(())
 }

@@ -88,6 +88,8 @@ fn chunked(cancel: bool) {
                     assert!(before > 128, "fragmented response needs more than consumer queue capacity");
                     assert!(engine.flush(&mut supervisor, 64).unwrap().blocked);
                     assert_eq!(engine.pending(), before);
+                    for _ in 0..100 { assert_eq!(engine.poll_at(t), Ok(None)); }
+                    assert_eq!(engine.pending(), before, "hints preserve the retained batch");
                     delayed = true;
                     if cancel {
                         assert!(supervisor.cancel(key));
@@ -134,4 +136,13 @@ fn chunked(cancel: bool) {
     assert_eq!(headers, 1);
     if cancel { assert!(bodies.is_empty()); } else { assert_eq!(bodies, vec![b'a'; 512]); }
     assert_eq!((engine.active(), engine.pending(), supervisor.active()), (0, 0, 0));
+}
+#[test]
+fn readiness_clock_failure_invalidates_engine_until_drop() {
+    let (network, ..) = setup();
+    let mut engine = Engine::new(network);
+    assert_eq!(engine.poll_at(10), Ok(None));
+    assert_eq!(engine.poll_at(9), Err(aluminos_http::engine::Error::Failed));
+    assert!(!engine.ready());
+    assert_eq!(engine.poll_at(11), Err(aluminos_http::engine::Error::Failed));
 }

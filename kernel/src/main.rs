@@ -656,8 +656,25 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             let result=(||->Result<(),&'static str>{
                 smp_host_scheduler::initialize()?;
                 let running=unsafe{smp_prepared.start_host(host,smp_host_probe::run)}?;
+                if running.service_destination(0).is_ok() || running.service_destination(usize::MAX).is_ok() {
+                    return Err("invalid service destination admitted");
+                }
+                let (_, affinity, address)=running.service_destination(2)?.into_parts()?;
+                let rd=host.take_service_redistributor(running.service_destination(2)?)
+                    .map_err(|_|"service RD lease")?;
+                if rd.home!=2 || rd.affinity!=affinity || rd.frame.virtual_base()!=address
+                    || rd.frame.len()!=65536 || rd.frame.physical()==0 || rd.frame.physical()%65536!=0 {
+                    return Err("service RD identity/extent");
+                }
+                if host.take_service_redistributor(running.service_destination(2)?).is_ok() {
+                    return Err("service RD lease duplicated");
+                }
+                let stale=running.service_destination(2)?;
                 smp_host_probe::run(0,host,frames);
                 running.finish(&mut console)?;
+                if stale.into_parts().is_ok() {return Err("service destination survived shutdown");}
+                writeln!(console,"AluminOS: SMP-HOST RD-LEASE PASS home=2 bytes=65536 duplicate=rejected stopped=rejected")
+                    .map_err(|_|"console")?;
                 if !smp_host_probe::passed() || before!=frames.availability(){return Err("native Host work/restoration");}
                 smp_host_scheduler::finish(&mut console)?;
                 host.dispatch().map_err(|_|"retained primary Runtime")?;

@@ -14,9 +14,15 @@ fn rounded(size:usize)->Result<usize>{
 fn access(prot:i32)->Result<MappingAccess>{match prot{1=>Ok(MappingAccess::ReadOnly),3=>Ok(MappingAccess::ReadWrite),0|2|4..=7=>Err(Error::Unsupported),_=>Err(Error::Invalid)}}
 struct Entry<P>{owner:ManuallyDrop<P>,pins:usize,immutable:bool,healthy:bool}
 /// Dropping the table deliberately retains live foreign mappings.
-pub(crate) struct Mappings<P:MappingLease,const N:usize>{slots:[Option<Entry<P>>;N],index:RangeIndex<N>}
+pub(crate) struct Mappings<P:MappingLease,const N:usize>{slots:[Option<Entry<P>>;N],index:RangeIndex<N>,pending:usize}
 impl<P:MappingLease,const N:usize> Mappings<P,N>{
-    pub fn new()->Self{Self{slots:core::array::from_fn(|_|None),index:RangeIndex::new()}}
+    pub fn new()->Self{Self{slots:core::array::from_fn(|_|None),index:RangeIndex::new(),pending:0}}
+    pub(crate) fn reserve(&mut self)->Result<()> {
+        if self.index.len()+self.pending>=N{return Err(Error::Exhausted);}
+        self.pending+=1;Ok(())
+    }
+    pub(crate) fn cancel_reservation(&mut self){self.pending=self.pending.checked_sub(1).expect("mapping reservation");}
+    #[cfg(test)]
     fn vacant(&self)->Result<usize>{self.index.vacant()}
     fn exact(&self,address:usize,bytes:usize)->Result<usize>{
         if address==0 || address%4096!=0{return Err(Error::Invalid);}
@@ -53,23 +59,23 @@ impl<B:NativeServices,const F:usize,const M:usize,const T:usize> Runtime<B,F,M,T
             if anonymous && (sharing!=2 || offset!=0){return Err(Error::Unsupported);}
             let immutable=!anonymous && sharing==1;
             if immutable && mode!=MappingAccess::ReadOnly{return Err(Error::Unsupported);}
-            self.memory(|s|{
-                let slot=s.mappings.vacant()?;
-                let owner=if anonymous{self.backend.map_zeroed(bytes/4096,mode)?}else{
-                    self.state(|state| {
-                        let file=state.fds.file(fd)?;
-                        self.backend.map_file(file,offset as u64,size,mode,if immutable{FileView::Immutable}else{FileView::Private})
-                    })?
-                };
-                // Do not drop a malformed native owner: foreign/native aliases
-                // may exist even on contract violation. Quarantine then fatal.
-                let owner=ManuallyDrop::new(owner);
-                if owner.bytes()!=bytes || owner.base().as_ptr() as usize%4096!=0 || owner.access()!=mode{self.backend.fatal();}
-                let pointer=owner.base().as_ptr().cast();
-                if s.mappings.index.insert(pointer as usize,bytes)!=Ok(slot){self.backend.fatal();}
+            let reservation=self.reserve_memory(crate::activation::MemoryKind::Mapping)?;
+            let owner=if anonymous{self.backend.map_zeroed(bytes/4096,mode)?}else{
+                self.state(|state| {
+                    let file=state.fds.file(fd)?;
+                    self.backend.map_file(file,offset as u64,size,mode,if immutable{FileView::Immutable}else{FileView::Private})
+                })?
+            };
+            // Do not drop a malformed native owner: foreign/native aliases
+            // may exist even on contract violation. Quarantine then fatal.
+            let owner=ManuallyDrop::new(owner);
+            if owner.bytes()!=bytes || owner.base().as_ptr() as usize%4096!=0 || owner.access()!=mode{self.backend.fatal();}
+            let pointer=owner.base().as_ptr().cast();
+            reservation.publish(|s|{
+                let slot=s.mappings.index.insert(pointer as usize,bytes).unwrap_or_else(|_|self.backend.fatal());
                 s.mappings.slots[slot]=Some(Entry{owner,pins:0,immutable,healthy:true});
-                unsafe{out.write(pointer);}Ok(())
-            })
+            });
+            unsafe{out.write(pointer);}Ok(())
         })())
     }
     /// # Safety

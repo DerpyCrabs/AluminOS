@@ -296,7 +296,7 @@ fn smp_launch_is_explicit_arm_only_and_does_not_relax_old_contracts() {
 #[test]
 fn foreign_smp_network_profile_is_explicit_and_preserves_one_cpu_contracts() {
     let p=Path::new("/fixture");
-    for case in [ImageCase::SmpForeign,ImageCase::SmpBrowserOwner,ImageCase::BrowserGoogleSmp,ImageCase::BrowserSpeedometerSmp] {
+    for case in [ImageCase::SmpForeign,ImageCase::SmpHttpStress,ImageCase::SmpBrowserOwner,ImageCase::BrowserGoogleSmp,ImageCase::BrowserSpeedometerSmp] {
     let args=xtask::qemu_args_for_case(Arch::Aarch64,p,p,p,case);
     assert!(case.is_smp() && case.is_browser() && case.is_smp_browser());
     assert_ne!(case.is_runtime_benchmark(),case.is_diagnostic_browser());
@@ -318,7 +318,7 @@ fn foreign_smp_network_profile_is_explicit_and_preserves_one_cpu_contracts() {
 
 #[test]
 fn shared_smp_browser_keeps_one_cpu_network_contract() {
-    for case in [ImageCase::SmpBrowserShared,ImageCase::BrowserSpeedometerSmpSingle] {
+    for case in [ImageCase::SmpBrowserShared,ImageCase::BrowserSpeedometerSmpSingle,ImageCase::BrowserGoogleSmpSingle] {
         let args=xtask::qemu_args_for_case(Arch::Aarch64,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),case);
         assert!(case.is_smp() && case.is_smp_browser() && case.is_shared_smp());
         assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&args).is_ok());

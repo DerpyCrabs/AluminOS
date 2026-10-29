@@ -27,6 +27,7 @@ unsafe impl NativeServices for Model{
     fn protect_mapping(&self,view:&mut View,mode:MappingAccess)->Result<()>{if self.fail_protect.get(){return Err(Error::Io);}view.mode=mode;Ok(())}
     fn release_mapping(&self,view:View)->Result<()>{self.released.set(self.released.get()+1);drop(std::mem::ManuallyDrop::into_inner(view.pages));Ok(())}
     type Pages=Pages;type OwnedFile=Cap;type Directory=DirectoryData;
+    type Reservation=NoReservation;
     fn allocate_pages(&self,n:usize)->Result<Pages>{let size=n.checked_mul(4096).ok_or(Error::Overflow)?;let layout=std::alloc::Layout::from_size_align(size,4096).map_err(|_|Error::Invalid)?;let pointer=NonNull::new(unsafe{std::alloc::alloc_zeroed(layout)}).ok_or(Error::Exhausted)?;Ok(Pages{pointer,size})}
     fn open(&self,path:&[u8],o:OpenOptions)->Result<Cap>{let p=self.store.borrow().resolve("/",path)?;let index=self.store.borrow_mut().open(&p,o,now(3))?;Ok(Cap{store:Rc::clone(&self.store),index,access:o.access})}
     fn relative_open(&self,cap:&Cap,path:&[u8],o:OpenOptions)->Result<Cap>{self.validate(cap)?;self.relative_calls.set(self.relative_calls.get()+1);let index=self.store.borrow_mut().relative_open(cap.index,path,o,now(3))?;Ok(Cap{store:Rc::clone(&self.store),index,access:o.access})}

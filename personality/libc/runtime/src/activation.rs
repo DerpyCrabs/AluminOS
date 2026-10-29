@@ -121,6 +121,41 @@ pub struct Config {
 pub(crate) struct MemoryState<B: NativeServices, const M: usize> {
     pub memory: Ledger<B::Pages, M>,
     pub mappings: crate::vm::Mappings<B::Mapping, M>,
+    pub reservations: crate::reservations::Reservations<B::Reservation, M>,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum MemoryKind { Anonymous, Mapping, Reservation }
+/// Bound to the exact immortal Runtime. No slot/address is exposed before
+/// publication; Drop returns capacity on every ordinary preparation failure.
+pub(crate) struct MemoryReservation<'a, B: NativeServices + 'static,
+    const F: usize, const M: usize, const T: usize> {
+    runtime: &'a Runtime<B,F,M,T>, kind: MemoryKind, active: bool,
+}
+impl MemoryKind {
+    fn cancel<B: NativeServices, const M: usize>(self, state: &mut MemoryState<B,M>) {
+        match self {
+            Self::Anonymous => state.memory.cancel_reservation(),
+            Self::Mapping => state.mappings.cancel_reservation(),
+            Self::Reservation => state.reservations.cancel_reservation(),
+        }
+    }
+}
+impl<B: NativeServices, const F: usize, const M: usize, const T: usize>
+    MemoryReservation<'_,B,F,M,T> {
+    pub(crate) fn publish<R>(mut self, publish: impl FnOnce(&mut MemoryState<B,M>) -> R) -> R {
+        let runtime = self.runtime;
+        runtime.memory(|state| {
+            self.kind.cancel(state);
+            self.active = false;
+            publish(state)
+        })
+    }
+}
+impl<B: NativeServices, const F: usize, const M: usize, const T: usize>
+    Drop for MemoryReservation<'_,B,F,M,T> {
+    fn drop(&mut self) {
+        if self.active { self.runtime.memory(|state| self.kind.cancel(state)); }
+    }
 }
 pub(crate) struct State<B: NativeServices, const F: usize> {
     pub fds: Descriptors<B::OwnedFile, F, B::Directory>,
@@ -137,6 +172,7 @@ pub struct Runtime<B: NativeServices + 'static, const F: usize, const M: usize, 
     admission: crate::admission::Admission,
     state: spin::Mutex<State<B, F>>,
     memory: spin::Mutex<MemoryState<B, M>>,
+    memory_admission: crate::admission::Admission,
     threads: crate::threads::Registry<T>,
 }
 // All shared metadata has mutex exclusion; local reentry has a separate guard.
@@ -187,8 +223,10 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             backend,
             config,
             admission: crate::admission::Admission::new(),
+            memory_admission: crate::admission::Admission::new(),
             memory: spin::Mutex::new(MemoryState {
                 memory: Ledger::default(), mappings: crate::vm::Mappings::new(),
+                reservations: crate::reservations::Reservations::new(),
             }),
             threads: crate::threads::Registry::new(),
             state: spin::Mutex::new(State {
@@ -221,17 +259,42 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     pub(crate) fn memory<R>(&self, f: impl FnOnce(&mut MemoryState<B, M>) -> R) -> R {
         self.check();
         let _mask = self.backend.mask();
+        let _entry = self.memory_admission.enter(self.cpu()).unwrap_or_else(|_| self.backend.fatal());
         let mut memory = self.memory.lock();
         f(&mut memory)
+    }
+    pub(crate) fn reserve_memory(&self, kind: MemoryKind) -> Result<MemoryReservation<'_,B,F,M,T>> {
+        self.memory(|state| match kind {
+            MemoryKind::Anonymous => state.memory.reserve(),
+            MemoryKind::Mapping => state.mappings.reserve(),
+            MemoryKind::Reservation => state.reservations.reserve(),
+        })?;
+        Ok(MemoryReservation { runtime: self, kind, active: true })
+    }
+    pub(crate) fn allocate_memory(&self, size: usize, alignment: usize) -> Result<core::ptr::NonNull<u8>> {
+        let plan = crate::memory::Plan::new(size, alignment)?;
+        let reservation = self.reserve_memory(MemoryKind::Anonymous).map_err(|error| {
+            self.backend.diagnostic(b"AluminOS: libc anonymous allocation ledger full\n");
+            error
+        })?;
+        let owner = plan.prepare(self.backend)?;
+        Ok(reservation.publish(|state| state.memory.publish(self.backend, owner, plan)))
     }
     /// Pins span the backend operation, but metadata locks and masks do not.
     pub(crate) fn with_pinned_memory<R>(&self, address: usize, bytes: usize,
         operation: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
-        let (pin, vm_pin) = self.memory(|s| {
+        let (pin, vm_pin, reserved_pin) = self.memory(|s| {
             let pin = s.memory.pin(address, bytes)?;
             match s.mappings.pin(address, bytes) {
-                Ok(vm_pin) => Ok((pin, vm_pin)),
+                Ok(vm_pin) => match s.reservations.pin(address, bytes) {
+                    Ok(reserved_pin) => Ok((pin, vm_pin, reserved_pin)),
+                    Err(error) => {
+                        if let Some(index) = pin { s.memory.unpin(index)?; }
+                        if let Some(index) = vm_pin { s.mappings.unpin(index)?; }
+                        Err(error)
+                    }
+                },
                 Err(error) => { if let Some(index) = pin { s.memory.unpin(index)?; } Err(error) }
             }
         })?;
@@ -239,6 +302,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         let unpinned = self.memory(|s| {
             if let Some(index) = pin { s.memory.unpin(index)?; }
             if let Some(index) = vm_pin { s.mappings.unpin(index)?; }
+            if let Some(index) = reserved_pin { s.reservations.unpin(index)?; }
             Ok::<(), Error>(())
         });
         if unpinned.is_err() { self.backend.fatal(); }

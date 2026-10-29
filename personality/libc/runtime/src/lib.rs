@@ -14,6 +14,7 @@ mod exports;
 pub mod lifecycle;
 pub mod memory;
 mod range_index;
+mod reservations;
 pub mod native;
 pub mod services;
 pub mod threads;

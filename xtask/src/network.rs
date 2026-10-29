@@ -48,19 +48,22 @@ pub fn write_modules(directory: &Path, fat: &Path) -> io::Result<()> {
     fs::write(fat.join("https-root.der"), root)?;
     fs::write(fat.join("https-nonce"), nonce)
 }
-pub const SPEEDOMETER_ROOT: &str = "/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5/Speedometer2.0";
+pub const SPEEDOMETER_ROOT: &str = "/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0";
 pub const SPEEDOMETER_REVISION: &str = "67c14ad5dc159daa71b48d3a5a6d354edd87d7b2";
 pub const SPEEDOMETER_MANIFEST: &str = "72aaeb45e871aacc65a3cc062254be8f6c23a4cb5f8e201f86292d18b8415c2f";
+pub const SPEEDOMETER_SHARED_MANIFEST: &str = "2e4bafb8ad4ff50289f08294c0ac8c70cc197c8fd38a20da9613fe151d5ac2dd";
 pub const SPEEDOMETER_URL: &str = "https://aluminos.test/speedometer/";
 pub fn speedometer_ready(value:&serde_json::Value,pid:u32)->bool {
     value["pid"].as_u64()==Some(pid.into()) && value["root"]==SPEEDOMETER_ROOT
         && value["revision"]==SPEEDOMETER_REVISION && value["manifest_sha256"]==SPEEDOMETER_MANIFEST
         && value["files"]==563 && value["bind"]=="127.0.0.1:8443"
         && value["max_clients"]==4 && value["timeout_seconds"]==10
+        && value["shared_files"]==1 && value["shared_manifest_sha256"]==SPEEDOMETER_SHARED_MANIFEST
 }
 pub struct Fixture { child: Child, directory: PathBuf }
 impl Fixture {
     pub fn start(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve") }
+    pub fn start_stress(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_stress") }
     pub fn start_worker(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_worker") }
     fn start_mode(directory: &Path, mode: &str) -> io::Result<Self> {
         let ready = directory.join("ready");
@@ -86,19 +89,23 @@ impl Fixture {
         let ready = directory.join("ready.json");
         if ready.exists() { return Err(io::Error::other("Speedometer log directory already used")); }
         fs::copy(server,directory.join("speedometer-server.py"))?;
-        for name in ["prepared.json","files.sha256"] {
+        for name in ["prepared.json","files.sha256","shared-files.sha256"] {
             fs::copy(root.parent().unwrap().join(name),directory.join(name))?;
         }
+        let page_load = std::env::var("ALUMINOS_PAGE_LOAD").ok().as_deref() == Some("1");
         fs::write(directory.join("speedometer-config.json"),serde_json::to_vec_pretty(&serde_json::json!({
             "url":SPEEDOMETER_URL,"root":SPEEDOMETER_ROOT,"revision":SPEEDOMETER_REVISION,
             "version":"2.0","enabled_suites":16,"total_steps":480,"start":"physical Start Test button",
             "iterations":10,"iterations_source":"unmodified upstream default",
-            "default_timeout_seconds":120,"outcome":"unverified","server":server,
+            "default_timeout_seconds":120,"outcome":"unverified","server":server,"blank_page":page_load,
             "argv":[root,directory,directory]}))?)?;
         let pin = Command::new("sha256sum").arg(server).output()?;
         if !pin.status.success() { return Err(io::Error::other("server source hashing failed")); }
         fs::write(directory.join("speedometer-server.sha256"),pin.stdout)?;
-        let child = Command::new("python3").arg(server).arg(root).arg(directory).arg(directory)
+        let mut command = Command::new("python3");
+        command.arg(server).arg(root).arg(directory).arg(directory);
+        if page_load { command.arg("--blank-page"); }
+        let child = command
             .stdin(Stdio::null()).stdout(fs::File::create(directory.join("server.stdout.log"))?)
             .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
         let mut fixture = Self { child,directory:directory.to_owned() };
@@ -199,16 +206,28 @@ impl ClockWindow {
 /// The initial RESUME may arrive before or after cont's response.
 pub fn verify_qmp_clock(transcript: &str) -> Result<(), String> {
     let (mut cont, mut resume, mut acknowledged, mut quit) = (false, false, false, false);
+    let (mut pin_query, mut pin_ack) = (false, false);
     if !transcript.ends_with('\n') { return Err("truncated QMP clock evidence".into()); }
     for line in transcript.lines() {
         let value: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("invalid QMP clock evidence: {e}"))?;
         if let Some(command) = value.get("host-command") {
             match command["execute"].as_str() {
-                Some("cont") if !cont && command["id"] == "start" => cont = true,
+                Some("cont") if !cont && (!pin_query || pin_ack) && command["id"] == "start" => cont = true,
+                Some("query-cpus-fast") if !cont && !pin_query
+                    && command == &serde_json::json!({"execute":"query-cpus-fast","id":"pin-cpus"}) => pin_query = true,
                 Some("quit") if resume && acknowledged && !quit => quit = true,
                 Some("qmp_capabilities" | "screendump") => (),
                 _ => return Err("unexpected command in network QMP clock evidence".into()),
             }
+        }
+        // Read-only CPU discovery occurs while the VM is still stopped. The
+        // pinning path independently authenticates TIDs/affinity before cont.
+        if value["id"] == "pin-cpus" {
+            if !pin_query || pin_ack || cont || value.get("error").is_some()
+                || !value["return"].as_array().is_some_and(|cpus| !cpus.is_empty()) {
+                return Err("unexpected pre-start CPU query acknowledgment".into());
+            }
+            pin_ack = true;
         }
         if value["id"] == "start" && value.get("return").is_some() {
             if !cont || acknowledged { return Err("unexpected cont acknowledgment".into()); }
@@ -275,4 +294,24 @@ pub fn verify_worker_qmp_clock(transcript: &str, nonce: &str) -> Result<(), Stri
 
 pub fn verify_shared_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
     verify_https_before(serial, server, nonce, "AluminOS: SMP-HTTP-OWNER PASS worker=0 owner=0 headers=1 bytes=54 finish=1 nested=true")
+}
+
+
+pub fn verify_stress_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
+    let mut baseline = String::new();
+    let mut counts = [0usize; 5];
+    for line in server.lines() {
+        let records = [format!("GET /stress host=aluminos.test nonce={nonce}"),
+            format!("STRESS RESPONSE 200 nonce={nonce}"),
+            format!("GET /stress-cancel host=aluminos.test nonce={nonce}"),
+            format!("PARTIAL /stress-cancel chunks=512 nonce={nonce}"),
+            format!("PENDING nonce={nonce}")];
+        if let Some(i) = records.iter().position(|record| record == line) { counts[i] += 1; }
+        else { baseline.push_str(line); baseline.push('\n'); }
+    }
+    if counts[..4] != [8971,8971,997,997] || counts[4] > 32 {
+        return Err(format!("incomplete actual stress HTTPS requests: {counts:?}"));
+    }
+    verify_https_before(serial, &baseline, nonce,
+        "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true")
 }

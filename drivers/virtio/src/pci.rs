@@ -65,6 +65,14 @@ pub struct Modern<T: Transport> {
     ready: bool,
     kind: DeviceKind,
 }
+impl<T: crate::InterruptSetup> Modern<T> {
+    pub(crate) fn prepare_interrupts(&mut self, route: &T::Route) -> Result<u16, Error> {
+        self.backend.prepare_interrupts(route)
+    }
+    pub(crate) fn activate_interrupts(&mut self) -> Result<(), Error> {
+        self.backend.activate_interrupts()
+    }
+}
 impl<T: Transport> Modern<T> {
     pub fn discover(backend: T) -> Result<Self, Error> {
         Self::discover_device(backend, DeviceKind::Input)
@@ -283,6 +291,66 @@ impl<T: Transport> Modern<T> {
             return Err(Error::Status);
         }
         self.ready = true;
+        Ok(())
+    }
+    /// Bind this network queue pair while PCI MSI-X is enabled and function
+    /// masked. The bootstrap transport authenticates configuration access; this
+    /// does not expose the backend or enable PCI interrupts. The caller retains
+    /// the function mask until its table entry and interrupt consumer are ready.
+    /// Virtio 1.3 §4.1.5.1.2 requires readback for every event assignment.
+    pub(crate) fn route_network_interrupts(&mut self, vector: u16) -> Result<(), Error> {
+        if self.kind != DeviceKind::Network || !self.ready || self.status()? != 15 {
+            return Err(Error::Status);
+        }
+        if self.backend.config_read(6, Width::U16)? & 0x10 == 0 {
+            return Err(Error::Capability);
+        }
+        let mut next = self.backend.config_read(0x34, Width::U8)? as usize;
+        let mut seen = [false; 256];
+        let mut control = None;
+        while next != 0 {
+            if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
+                return Err(Error::Capability);
+            }
+            seen[next] = true;
+            let kind = self.backend.config_read(next, Width::U8)?;
+            if kind == 0x11 {
+                if next > 0xf4 || control.is_some() { return Err(Error::Capability); }
+                control = Some(self.backend.config_read(next + 2, Width::U16)?);
+            } else if kind == 5 && self.backend.config_read(next + 2, Width::U16)? & 1 != 0 {
+                return Err(Error::Status);
+            }
+            next = self.backend.config_read(next + 1, Width::U8)? as usize;
+        }
+        let control = control.ok_or(Error::Capability)?;
+        if control & 0xc000 != 0xc000 || u64::from(vector) > control & 0x7ff {
+            return Err(Error::Capability);
+        }
+        // No partially replaced route: preflight both queues and config before
+        // assigning any event. A failure thereafter must quarantine the driver.
+        if self.common.read(&mut *self.backend, 16, Width::U16)? != 0xffff {
+            return Err(Error::Status);
+        }
+        for queue in 0..2 {
+            self.common.write(&mut *self.backend, 22, Width::U16, queue)?;
+            if self.common.read(&mut *self.backend, 28, Width::U16)? != 1
+                || self.common.read(&mut *self.backend, 26, Width::U16)? != 0xffff {
+                return Err(Error::Queue);
+            }
+        }
+        for queue in 0..2 {
+            self.common.write(&mut *self.backend, 22, Width::U16, queue)?;
+            self.common.write(&mut *self.backend, 26, Width::U16, u64::from(vector))?;
+            if self.common.read(&mut *self.backend, 26, Width::U16)? != u64::from(vector) {
+                return Err(Error::Queue);
+            }
+        }
+        // A shared vector may report either queues or a configuration change.
+        // The network driver's generation check handles the latter as failure.
+        self.common.write(&mut *self.backend, 16, Width::U16, u64::from(vector))?;
+        if self.common.read(&mut *self.backend, 16, Width::U16)? != u64::from(vector) {
+            return Err(Error::Config);
+        }
         Ok(())
     }
     pub fn notify(&mut self, queue: u16, offset: u64) -> Result<(), Error> {

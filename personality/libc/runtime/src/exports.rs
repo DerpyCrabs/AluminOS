@@ -7,6 +7,18 @@ macro_rules! export_runtime {
         pub static $slot: $crate::activation::Activation<$backend, $fds, $pages, $tcbs> =
             $crate::activation::Activation::new($fatal);
         #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_AnonReserve(size: usize, alignment: usize, out: *mut *mut core::ffi::c_void) -> i32 {
+            unsafe { $slot.get().anon_reserve(size, alignment, out) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_AnonCommit(pointer: *mut core::ffi::c_void, size: usize) -> i32 {
+            unsafe { $slot.get().anon_commit(pointer, size) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_AnonRelease(pointer: *mut core::ffi::c_void, size: usize) -> i32 {
+            unsafe { $slot.get().anon_release(pointer, size) }
+        }
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn aluminos_libc_v1_VmMap(hint: *mut core::ffi::c_void, size: usize, prot: i32, flags: i32, fd: i32, offset: i64, out: *mut *mut core::ffi::c_void) -> i32 {
             unsafe { $slot.get().vm_map(hint, size, prot, flags, fd, offset, out) }
         }

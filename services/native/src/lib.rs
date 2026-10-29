@@ -164,6 +164,28 @@ pub unsafe trait PageLease {
     fn bytes(&self) -> usize;
 }
 
+/// Affine address-space owner, distinct from accessible PageLease backing.
+/// # Safety
+/// Base/length are stable, exclusive and page aligned. Uncommitted addresses
+/// cannot be accessed. committed() is true only for fully accessible RW backing;
+/// vacant() admits only disjoint page ranges within this owner. Queries never
+/// allocate, schedule or reenter. Drop retains any still-published resources.
+pub unsafe trait ReservationLease {
+    fn base(&self) -> NonNull<u8>;
+    fn bytes(&self) -> usize;
+    fn committed(&self, offset: usize, bytes: usize) -> bool;
+    fn vacant(&self, offset: usize, bytes: usize) -> bool;
+}
+/// Uninhabited capability for backends which do not implement reservations.
+pub enum NoReservation {}
+// SAFETY: this type has no constructors or values and grants no authority.
+unsafe impl ReservationLease for NoReservation {
+    fn base(&self) -> NonNull<u8> { match *self {} }
+    fn bytes(&self) -> usize { match *self {} }
+    fn committed(&self, _: usize, _: usize) -> bool { match *self {} }
+    fn vacant(&self, _: usize, _: usize) -> bool { match *self {} }
+}
+
 /// Parent implementation contract. Defaults are limited to explicitly documented
 /// single-CPU identity and alignment compatibility paths.
 ///
@@ -199,6 +221,19 @@ pub unsafe trait NativeServices {
         self.is_current_context().then_some(0)
     }
     type Pages: PageLease;
+    type Reservation: ReservationLease;
+    fn reserve_address_space(&self, _bytes: usize, _alignment: usize) -> Result<Self::Reservation> { Err(Error::Unsupported) }
+    /// Reserve bounded owner metadata only, before preparing physical backing.
+    /// Failure preserves all mappings and leaves the reservation retryable.
+    fn prepare_commit_metadata(&self, _owner: &mut Self::Reservation, _offset: usize, _bytes: usize) -> Result<()> { Err(Error::Unsupported) }
+    /// Prepare fresh-zero backing without retaining a runtime ledger lock.
+    fn prepare_commit_pages(&self, _pages: usize) -> Result<Self::Pages> { Err(Error::Unsupported) }
+    /// Consume prepared backing into a vacant extent of the authentic owner.
+    /// Existing committed bytes remain stable, including across scoped pins.
+    /// Publication failure quarantines; no possibly mapped backing is released.
+    fn commit_address_space(&self, _owner: &mut Self::Reservation, _offset: usize, _pages: Self::Pages) -> Result<()> { Err(Error::Unsupported) }
+    /// Caller quiesces all accesses/pins. Return backing only after full revoke.
+    fn release_address_space(&self, _owner: Self::Reservation) -> Result<()> { Err(Error::Unsupported) }
     type Mapping: MappingLease;
     /// Check current actual stack admission before allocating or entering native
     /// mapping code. Non-scheduling, non-reentrant, IRQ-safe, never libc-backed.

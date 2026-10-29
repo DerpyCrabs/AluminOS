@@ -69,3 +69,29 @@ followed that review. The final capture visibly shows30.99, and retained origina
 JSON proves10iterations/16suites/480steps. The native-only profile spans setup to
 shutdown; its finish file follows the result file, so SIGTERM is not by itself
 an early-cutoff finding. All78 frozen input hashes match after completion.
+
+## Goal1b follow-up
+
+**Historical evidence, not current Goal1b acceptance.** Subsequent audit found
+an incomplete fixture, unequal timing endpoints, unverified profile clock and
+different VM backing preparation. Those defects are recorded in COMPARISON.md;
+the retained 60-load table and 31.02 control below must not qualify the current
+candidate. Corrected observation, complete fixtures, fresh Linux VMs and bounded
+TLS resumption require new matrices and a new official Speedometer control.
+The earlier independent source review does not cover these subsequent changes.
+
+The preceding six-stage record describes its original reviewed snapshot. The
+[Goal1b comparison](../page-load/COMPARISON.md) adds the real10,000-request guest,
+60 visually accepted page loads from62 attempts, observed-navigation per-CPU
+profiles, and one final native4 Speedometer control at31.02runs/min. All classified
+native4 network/TLS samples are on CPU2. Frozen ImageCodec remains owner-local
+because its archive ABI creates no decoder thread.
+
+Exact navigation exposed the separately documented ADR0097 retained-reader
+failure. Its OS snapshot-at-replacement correction preserves the ownership guard
+and frozen archives; focused tests and real guest qualification cover the new
+change. The prior independent review is not claimed to cover that later correction.
+ADR0108's stale draft-status statement is corrected; its multi-CPU cross-reference
+and ADR0116's VAAE1IS wording remain explicit. Two rejected Google resource loads
+and their unresolved connection cause remain recorded, rather than being replaced
+silently. No default artifact is promoted.

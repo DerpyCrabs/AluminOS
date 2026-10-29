@@ -14,8 +14,10 @@ fn speedometer_inherits_exact_arm_diagnostic_profile() {
 #[test]
 fn speedometer_requires_full_ready_identity_and_never_accepts_benchmark() {
     let mut ready=serde_json::json!({"pid":123,"root":network::SPEEDOMETER_ROOT,"revision":network::SPEEDOMETER_REVISION,"manifest_sha256":network::SPEEDOMETER_MANIFEST,"files":563,"bind":"127.0.0.1:8443","max_clients":4,"timeout_seconds":10});
+    ready["shared_files"]=serde_json::json!(1);
+    ready["shared_manifest_sha256"]=serde_json::json!(network::SPEEDOMETER_SHARED_MANIFEST);
     assert!(network::speedometer_ready(&ready,123));assert!(!network::speedometer_ready(&ready,124));
-    for field in ["root","revision","manifest_sha256","files","bind","max_clients","timeout_seconds"] {
+    for field in ["root","revision","manifest_sha256","files","bind","max_clients","timeout_seconds","shared_files","shared_manifest_sha256"] {
         let old=ready[field].take();ready[field]=serde_json::json!("wrong");assert!(!network::speedometer_ready(&ready,123));ready[field]=old;
     }
     assert_eq!(network::SPEEDOMETER_URL,"https://aluminos.test/speedometer/");

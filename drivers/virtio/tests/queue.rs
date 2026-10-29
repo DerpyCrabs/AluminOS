@@ -8,6 +8,9 @@ struct State {
     bytes: Vec<u8>,
     log: Vec<&'static str>,
     dropped: bool,
+    complete_at_barrier: Option<(usize, u16)>,
+    fail_read: bool,
+    fail_write: bool,
 }
 struct Memory(Rc<RefCell<State>>);
 impl Drop for Memory {
@@ -23,7 +26,9 @@ unsafe impl QueueMemory for Memory {
         0x1000
     }
     fn read(&mut self, offset: usize, width: Width) -> Result<u64, Error> {
-        let s = self.0.borrow();
+        let mut s = self.0.borrow_mut();
+        s.log.push("read");
+        if s.fail_read { return Err(Error::Backend); }
         let mut b = [0; 8];
         b[..width.bytes()].copy_from_slice(&s.bytes[offset..offset + width.bytes()]);
         Ok(u64::from_le_bytes(b))
@@ -31,6 +36,7 @@ unsafe impl QueueMemory for Memory {
     fn write(&mut self, offset: usize, width: Width, value: u64) -> Result<(), Error> {
         let mut s = self.0.borrow_mut();
         s.log.push("write");
+        if s.fail_write { return Err(Error::Backend); }
         s.bytes[offset..offset + width.bytes()]
             .copy_from_slice(&value.to_le_bytes()[..width.bytes()]);
         Ok(())
@@ -43,6 +49,15 @@ unsafe impl QueueMemory for Memory {
     }
     fn before_doorbell(&mut self) {
         self.0.borrow_mut().log.push("doorbell");
+    }
+    fn notification_barrier(&mut self) {
+        let mut s = self.0.borrow_mut();
+        s.log.push("notification-barrier");
+        // Model completion publication racing with notification enable. The
+        // descriptor body is prepared by the test before this index release.
+        if let Some((offset, index)) = s.complete_at_barrier.take() {
+            s.bytes[offset..offset+2].copy_from_slice(&index.to_le_bytes());
+        }
     }
 }
 fn queue() -> (SplitQueue<Memory, 4>, Rc<RefCell<State>>, Layout) {
@@ -93,7 +108,9 @@ fn wraps_indices_without_confusing_empty_and_full() {
     let (mut q, s, l) = queue();
     for n in 1u32..=65538 {
         q.submit(0, 8, true).unwrap();
+        assert!(!q.arm_notifications().unwrap());
         used(&s, l, n as u16, 0, 8);
+        assert!(q.arm_notifications().unwrap());
         assert_eq!(q.pop_used().unwrap().unwrap().id, 0);
     }
 }
@@ -127,4 +144,51 @@ fn cpu_cannot_touch_inflight_buffers() {
     assert_eq!(q.write_buffer(0, 0, Width::U16, 3), Err(Error::Bounds));
     assert_eq!(q.submit(0, 8, true), Err(Error::Queue));
     assert_eq!(q.write_buffer(1, 7, Width::U16, 3), Err(Error::Bounds));
+}
+
+#[test]
+fn notification_recheck_retains_racing_completion() {
+    let (mut q, s, l) = queue();
+    q.submit(0, 8, true).unwrap();
+    used(&s, l, 1, 0, 8);
+    {
+        let mut state = s.borrow_mut();
+        state.bytes[l.used+2..l.used+4].copy_from_slice(&0u16.to_le_bytes());
+        state.complete_at_barrier = Some((l.used+2, 1));
+        state.log.clear();
+    }
+    assert!(q.arm_notifications().unwrap(), "must observe completion racing with enable");
+    assert_eq!(s.borrow().log, ["write", "notification-barrier", "read", "acquire"]);
+    assert_eq!(q.read_buffer(0, 0, Width::U16), Err(Error::Bounds));
+    assert!(q.arm_notifications().unwrap(), "recheck must not consume completion");
+    assert_eq!(q.pop_used().unwrap().unwrap().id, 0);
+    assert!(!q.arm_notifications().unwrap());
+    assert_eq!(&s.borrow().bytes[l.available..l.available+2], &[0, 0]);
+    q.suppress_notifications().unwrap();
+    assert_eq!(&s.borrow().bytes[l.available..l.available+2], &[1, 0]);
+}
+
+#[test]
+fn notification_failures_quarantine_without_further_access() {
+    for failure in 0..4 {
+        let (mut q, s, l) = queue();
+        q.submit(0, 8, true).unwrap();
+        match failure {
+            0 | 3 => s.borrow_mut().fail_write = true,
+            1 => s.borrow_mut().fail_read = true,
+            _ => used(&s, l, 2, 0, 8), // impossible used-index advance
+        }
+        if failure == 3 { assert_eq!(q.suppress_notifications(), Err(Error::Backend)); }
+        else { assert!(q.arm_notifications().is_err()); }
+        s.borrow_mut().fail_write = false;
+        s.borrow_mut().fail_read = false;
+        s.borrow_mut().log.clear();
+        assert_eq!(q.arm_notifications(), Err(Error::Queue));
+        assert_eq!(q.suppress_notifications(), Err(Error::Queue));
+        assert_eq!(q.pop_used(), Err(Error::Queue));
+        assert_eq!(q.submit(1, 8, true), Err(Error::Queue));
+        assert!(s.borrow().log.is_empty());
+        drop(q);
+        assert!(!s.borrow().dropped);
+    }
 }

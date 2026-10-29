@@ -116,6 +116,10 @@ impl BrowserOwner {
     }
     #[cfg(feature="test-smp-browser-owner")]
     pub(crate) fn probe_runtime(&self)->&'static OwnerRuntime{self.runtime.get()}
+    #[cfg(feature="test-smp-http-stress")]
+    pub(crate) fn probe_http_retirement(&self) -> (usize, usize, bool, bool) {
+        self.state(|s| s.probe_http_retirement())
+    }
     #[track_caller]
     pub fn die(&self) -> ! {
         crate::browser_guest::native_failure(format_args!("owner-failure at={}", core::panic::Location::caller()));
@@ -246,6 +250,8 @@ impl BrowserOwner {
             ChromeHandoff::Close=>Ok(Dispatch::Completed),
             ChromeHandoff::Forward(command)=>crate::browser_input::dispatch(*command),
             ChromeHandoff::Navigate(url)=>{
+                #[cfg(feature="test-page-load")]
+                crate::browser_guest::native_failure(format_args!("page-load-navigation ns={}", self.host.now_ns()));
                 let result=crate::browser_input::navigate(url);
                 if matches!(result,Ok(Dispatch::Completed)) {
                     crate::browser_guest::native_failure(format_args!("url navigate={url} accepted"));
@@ -472,6 +478,7 @@ unsafe impl NativeServices for BrowserOwner {
         self.die()
     }
 }
+
 unsafe impl Services for BrowserOwner {
     unsafe fn start(&self, r: *const Request) -> u32 {
         self.assert_owner();
@@ -551,6 +558,11 @@ pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32)
     let owner = SERVICES.get();
     owner.assert_owner();
     if !owner.state(|s| s.accepts_view(view)) { owner.die(); }
+    // The frozen adapter can acknowledge an obsolete bitmap ID without
+    // presenting it during backing-store replacement. Retire the scene's old
+    // reader before creating the new stores; preserve its pixels independently.
+    // Owner-only State and its allocator mask exclude presentation/reentry.
+    owner.state(|s| s.replace_backing_stores(view).unwrap_or_else(|_| owner.die()));
     if cfg!(feature = "test-browser-google") {
         let _mask = owner.irq_mask();
         crate::browser_guest::native_failure(format_args!("surface-create view={view} width={width} height={height} heap-used={} heap-capacity={}", crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()));
@@ -602,6 +614,8 @@ pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
         let compose=COMPOSE.fetch_add(composed.saturating_sub(started),Ordering::Relaxed)+composed.saturating_sub(started);
         let scanout=SCANOUT.fetch_add(finished.saturating_sub(composed),Ordering::Relaxed)+finished.saturating_sub(composed);
         let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
+        #[cfg(feature="test-page-load")]
+        crate::browser_guest::native_failure(format_args!("page-load-paint ns={finished} count={count}"));
         if count%64==0 { crate::browser_guest::native_failure(format_args!("native-presentation count={count} compose-total-ns={compose} scanout-total-ns={scanout}")); }
     }
 }

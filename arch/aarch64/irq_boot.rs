@@ -10,6 +10,7 @@ pub enum Error {
     AlreadyClaimed,
     Mapping(&'static str),
     Controller(aluminos_platform::Error),
+    Its { phase: &'static str, cause: aluminos_platform::Error, values: [u64;4] },
     Timer(aluminos_platform::Error),
     Binding(aluminos_platform::Error),
     Mmio(aluminos_platform::Error),
@@ -105,6 +106,23 @@ pub struct Evidence {
 pub use hardware::smoke;
 #[cfg(not(test))]
 pub(crate) use hardware::{Prepared, prepare};
+#[cfg(all(not(test), feature="test-smp-host"))]
+pub(crate) use hardware::{ServiceRedistributor, ServiceRoute};
+
+/// Numeric partition check only. The mapping owner additionally requires a
+/// completed MADT/MP-authenticated startup receipt before issuing a lease.
+pub(crate) fn service_rd_offset(base: usize, len: usize, primary: usize, address: usize)
+    -> Result<usize, Error> {
+    let offset = address.checked_sub(base).ok_or(Error::InvalidRange)?;
+    let end = offset.checked_add(65536).ok_or(Error::InvalidRange)?;
+    let primary_end = primary.checked_add(131072).ok_or(Error::InvalidRange)?;
+    if base.checked_add(len).is_none() || offset % 65536 != 0
+        || end > len || primary_end > len
+        || (offset < primary_end && primary < end) {
+        return Err(Error::InvalidRange);
+    }
+    Ok(offset)
+}
 
 #[derive(Debug)]
 pub struct Selection {
@@ -215,6 +233,7 @@ mod hardware {
     use aluminos_platform::{Binding, InterruptController, Timer};
     use core::{
         arch::asm,
+        mem::ManuallyDrop,
         ptr::NonNull,
         sync::atomic::{AtomicBool, Ordering},
     };
@@ -400,11 +419,120 @@ mod hardware {
     /// Retains the exact controller/clock initialized and tested below. No second
     /// initialization path or safe constructor can mint this persistent ownership.
     pub(crate) struct Prepared {
-        pub(crate) controller: interrupt::Controller<Claim, interrupt::MmioRegion<Claim>>,
+        pub(crate) controller: interrupt::Controller<Claim, Claim>,
+        // Only the bounded primary token can access CPU0's frames. The full
+        // mapping is retained here without a register-access API, then consumed
+        // once into the service RD token. AP startup uses its separately audited
+        // raw handoff and relinquishes RD configuration before publishing ready.
+        redistributors: Option<ManuallyDrop<interrupt::MmioRegion<Claim>>>,
+        primary_offset: usize,
+        #[cfg(feature="test-smp-host")]
+        service_its: Option<interrupt::Its<crate::acpi_host::ItsMapping,
+            crate::frame_owner::Pages<'static>, ManuallyDrop<interrupt::MmioRegion<Claim>>>>,
         pub(crate) clock: Clock,
         pub(crate) _timer_irq: Binding,
         pub(crate) reserved_mmio: [Range; 2],
         pub(crate) reserved_ports: &'static [Range],
+    }
+    #[cfg(feature="test-smp-host")]
+    pub(crate) struct ServiceRedistributor {
+        pub(crate) frame: interrupt::MmioRegion<ManuallyDrop<interrupt::MmioRegion<Claim>>>,
+        pub(crate) affinity: u64,
+        pub(crate) home: usize,
+    }
+    /// Completed fixed-target route. Only read-only notification state and the
+    /// device's MSI programming values leave the CPU0-owned controller.
+    #[cfg(feature="test-smp-host")]
+    pub(crate) struct ServiceRoute {
+        pub(crate) notification: super::super::smp::ServiceIrq,
+        pub(crate) message: aluminos_platform::MsiMessage,
+    }
+    #[cfg(feature="test-smp-host")]
+    fn service_table(frames: &'static crate::frame_owner::Frames, pages: u64,
+        _proof: &crate::acpi_host::ItsMapping)
+        -> Result<interrupt::TableMemory<crate::frame_owner::Pages<'static>>, Error> {
+        let owner=frames.allocate(pages,16).map_err(|_|Error::Capacity)?;
+        let physical=owner.range().start().get();
+        let base=NonNull::new(core::ptr::with_exposed_provenance_mut(owner.address()))
+            .ok_or(Error::InvalidRange)?;
+        let len=usize::try_from(pages.checked_mul(4096).ok_or(Error::InvalidRange)?)
+            .map_err(|_|Error::InvalidRange)?;
+        if !interrupt::its_table_extent_is_valid(owner.address(),physical,len) {
+            return Err(Error::InvalidRange);
+        }
+        // SAFETY: real exclusive Frames allocation with permanent Normal-WB
+        // inner-shareable HHDM, aligned VA/PA and no outstanding slice borrow.
+        // The dedicated mapping retains the admitted virt/KVM ITS coherence
+        // proof. Initialization consumes all tables before publishing any pointer.
+        unsafe { interrupt::TableMemory::new(owner,base,physical,len) }.map_err(Error::Mmio)
+    }
+    #[cfg(feature="test-smp-host")]
+    impl Prepared {
+        pub(crate) fn initialize_service_its(&mut self, mapping: crate::acpi_host::ItsMapping,
+            target: ServiceRedistributor, frames: &'static crate::frame_owner::Frames)
+            -> Result<ServiceRoute, Error> {
+            if self.service_its.is_some() { return Err(Error::AlreadyClaimed); }
+            let device=mapping.device_id();
+            // BASER entries are at most 32 bytes in the supported direct format.
+            // Bound allocation before any hardware publication; one event suffices
+            // for the fixed worker's RX/TX notification, with a two-event ITT.
+            let device_bytes=(u64::from(device)+1).checked_mul(32).ok_or(Error::InvalidRange)?;
+            let device_pages=device_bytes.div_ceil(65536).checked_mul(16).ok_or(Error::InvalidRange)?;
+            if device_pages>4096 { return Err(Error::Capacity); }
+            let memory=interrupt::ItsMemory {
+                commands:service_table(frames,16,&mapping)?,
+                devices:service_table(frames,device_pages,&mapping)?,
+                collections:service_table(frames,16,&mapping)?,
+                itt:service_table(frames,16,&mapping)?,
+                properties:service_table(frames,16,&mapping)?,
+                pending:service_table(frames,16,&mapping)?,
+            };
+            let physical=mapping.physical();
+            let base=NonNull::new(core::ptr::with_exposed_provenance_mut(mapping.address()))
+                .ok_or(Error::InvalidRange)?;
+            // SAFETY: dedicated Host claim proves exclusive authentic 128 KiB
+            // Device mapping; its real permanent owner is consumed here.
+            let regs=unsafe { interrupt::MmioRegion::new(mapping,base,physical,131072) }
+                .map_err(Error::Mmio)?;
+            // SAFETY: Runtime checked installed CPU0 foreground and masked IRQs.
+            // Owned source proves MADT/IORT/requester and coherent direct virt/KVM
+            // transport, with MSI/MSI-X still disabled. Target startup finished;
+            // no AP writes RD after readiness. Bootstrap rejected enabled LPIs
+            // on every RD, and this is the sole service route. All resources enter
+            // Its's permanent retention before hardware publication or failure.
+            let mut its=unsafe { interrupt::Its::initialize(&mut self.controller,target.frame,
+                target.affinity,regs,memory,device,1) }.map_err(|e|Error::Its {
+                    phase:e.phase,cause:e.cause,values:e.values })?;
+            let (binding,message)=its.allocate_msi().map_err(Error::Binding)?;
+            let binding=alloc::boxed::Box::leak(alloc::boxed::Box::new(binding));
+            let notification=super::super::smp::install_service_lpi(target.home,binding)
+                .map_err(|_|Error::Unsupported)?;
+            its.unmask(binding).map_err(Error::Binding)?;
+            self.service_its=Some(its);
+            Ok(ServiceRoute { notification,message })
+        }
+        pub(crate) fn take_service_redistributor(&mut self,
+            started: super::super::smp::StartedRedistributor)
+            -> Result<ServiceRedistributor, Error> {
+            let (home, affinity, address) = started.into_parts().map_err(|_| Error::Unsupported)?;
+            let region = self.redistributors.as_ref().ok_or(Error::AlreadyClaimed)?;
+            let offset = service_rd_offset(region.virtual_base(), region.len(),
+                self.primary_offset, address)?;
+            let physical = region.physical().checked_add(offset as u64)
+                .ok_or(Error::InvalidRange)?;
+            let base = NonNull::new(core::ptr::with_exposed_provenance_mut(address))
+                .ok_or(Error::InvalidRange)?;
+            let owner = self.redistributors.take().ok_or(Error::AlreadyClaimed)?;
+            // SAFETY: the actual retained mapping owner is consumed, not recreated
+            // from numeric evidence. Startup receipt authenticates the destination
+            // and completion of all AP RD writes. The checked RD extent excludes
+            // CPU0's RD/SGI pair and every other PE's disjoint frame. Runtime calls
+            // only on CPU0 under its foreground/mask guard; no second lease exists.
+            // ManuallyDrop preserves backing on any constructor/setup failure.
+            let frame = unsafe { interrupt::MmioRegion::new(owner, base, physical, 65536) }
+                .map_err(Error::Mmio)?;
+            Ok(ServiceRedistributor { frame, affinity, home })
+        }
     }
     struct Mask;
     impl Drop for Mask {
@@ -484,7 +612,8 @@ mod hardware {
                 {
                     return Err(Error::InvalidRange);
                 }
-                if (region.read32(offset as usize + 0xffe8) >> 4) & 15 != 3 {
+                if (region.read32(offset as usize + 0xffe8) >> 4) & 15 != 3
+                    || region.read32(offset as usize) & 1 != 0 {
                     return Err(Error::Unsupported);
                 }
                 let (matches, next, last) = redistributor_step(
@@ -502,9 +631,12 @@ mod hardware {
                 }
             }
             let offset = found.ok_or(Error::Unsupported)?;
-            // Retain the entire discovered mapping inside the selected-frame token.
+            // Partition CPU0 access from the retained full mapping. Claim is
+            // private and the primary range is selected by the authenticated scan.
+            // No full-region register access is exposed after this point.
+            let region = ManuallyDrop::new(region);
             let redist = interrupt::MmioRegion::new(
-                region,
+                Claim { _range: Range { start: selected.redistributors.start + offset, len: 131072 } },
                 NonNull::new(core::ptr::with_exposed_provenance_mut(
                     (SECOND_VA + offset) as usize,
                 ))
@@ -535,6 +667,10 @@ mod hardware {
             Ok((
                 Prepared {
                     controller,
+                    redistributors: Some(region),
+                    primary_offset: offset as usize,
+                    #[cfg(feature="test-smp-host")]
+                    service_its: None,
                     clock: timer,
                     _timer_irq: binding,
                     reserved_mmio: selected.reserved_mmio(),

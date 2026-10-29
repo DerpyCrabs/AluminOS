@@ -202,6 +202,24 @@ mod hardware {
         pub fn reserved_mmio(&self) -> &[irq_boot::Range] {
             &self.prepared.reserved_mmio
         }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn take_service_redistributor(&mut self,
+            started: super::super::smp::StartedRedistributor)
+            -> Result<irq_boot::ServiceRedistributor, Error> {
+            let _mask = LocalMask::new();
+            self.check()?;
+            self.prepared.take_service_redistributor(started).map_err(Error::Boot)
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn initialize_service_its(&mut self, mapping: crate::acpi_host::ItsMapping,
+            target: irq_boot::ServiceRedistributor, frames: &'static crate::frame_owner::Frames)
+            -> Result<irq_boot::ServiceRoute, Error> {
+            let _mask=LocalMask::new();
+            self.check()?;
+            let result=self.prepared.initialize_service_its(mapping,target,frames).map_err(Error::Boot);
+            if result.is_err() { self.poisoned=true; }
+            result
+        }
         /// Architecture-owned port reservations; caller separately excludes serial.
         pub fn reserved_ports(&self) -> &[irq_boot::Range] {
             self.prepared.reserved_ports

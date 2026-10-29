@@ -36,6 +36,12 @@ fn fixture_with_curves(
     p384_root: bool,
     p384_leaf: bool,
 ) -> (Vec<u8>, rustls::ServerConnection) {
+    let (root, config) = fixture_config(bad_signature, fragment_size, p384_root, p384_leaf);
+    (root, rustls::ServerConnection::new(config).unwrap())
+}
+fn fixture_config(
+    bad_signature: bool, fragment_size: Option<usize>, p384_root: bool, p384_leaf: bool,
+) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     let root_key = if p384_root {
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap()
     } else {
@@ -84,7 +90,7 @@ fn fixture_with_curves(
     config.max_fragment_size = fragment_size;
     (
         root.der().to_vec(),
-        rustls::ServerConnection::new(Arc::new(config)).unwrap(),
+        Arc::new(config),
     )
 }
 fn now() -> u64 {
@@ -93,8 +99,95 @@ fn now() -> u64 {
         .unwrap()
         .as_secs()
 }
+#[test]
+fn cache_resumes_only_the_same_authenticated_configuration() {
+    let (root, server_config) = fixture_config(false, None, false, false);
+    let time: &'static Clock = Box::leak(Box::new(Clock(now())));
+    let other_time: &'static Clock = Box::leak(Box::new(Clock(now())));
+    let mut cache = aluminos_tls::ClientCache::default();
+    let config = |time| Config { trusted_roots: vec![root.clone()], server_name: "localhost".into(), time };
+    for (clock, expected) in [(time, rustls::HandshakeKind::Full),
+        (time, rustls::HandshakeKind::Resumed), (other_time, rustls::HandshakeKind::Full)] {
+        let mut client = cache.connect(config(clock), &RUNTIME).unwrap();
+        let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+        exchange(&mut client, &mut server).unwrap();
+        assert_eq!(client.state(), State::Connected);
+        assert_eq!(server.handshake_kind(), Some(expected));
+        assert!(!server.is_handshaking());
+    }
+    // A valid but unrelated trust root must not inherit the prior ticket.
+    let (wrong_root, _) = fixture();
+    let mut client = cache.connect(Config { trusted_roots: vec![wrong_root],
+        server_name: "localhost".into(), time }, &RUNTIME).unwrap();
+    let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+    assert!(exchange(&mut client, &mut server).is_err());
+    cache.clear();
+    let mut client = cache.connect(config(time), &RUNTIME).unwrap();
+    let mut server = rustls::ServerConnection::new(server_config).unwrap();
+    exchange(&mut client, &mut server).unwrap();
+    assert_eq!(server.handshake_kind(), Some(rustls::HandshakeKind::Full));
+}
 #[derive(Debug)]
 struct Clock(u64);
+#[test]
+fn prepared_connections_use_tickets_arriving_after_request_acceptance() {
+    let (root, server_config) = fixture_config(false, None, false, false);
+    let time = Box::leak(Box::new(Clock(now())));
+    let mut cache = aluminos_tls::ClientCache::default();
+    let config = || Config { trusted_roots:vec![root.clone()],server_name:"localhost".into(),time };
+    let queued: Vec<_> = (0..9).map(|_|cache.prepare(config(),&RUNTIME).unwrap()).collect();
+    // A cancelled prepared request must not take a newly received ticket.
+    let cancelled = cache.prepare(config(),&RUNTIME).unwrap();
+    let mut first = cache.connect(config(),&RUNTIME).unwrap();
+    exchange(&mut first,&mut rustls::ServerConnection::new(server_config.clone()).unwrap()).unwrap();
+    drop(cancelled);
+    for mut client in queued {
+        let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+        exchange(&mut client,&mut server).unwrap();
+        assert_eq!(server.handshake_kind(),Some(rustls::HandshakeKind::Resumed));
+    }
+}
+#[test]
+fn cache_bounds_tickets_and_consumes_them_before_connections_run() {
+    let (root, mut server_config) = fixture_config(false, None, false, false);
+    Arc::get_mut(&mut server_config).unwrap().send_tls13_tickets = 32;
+    let time = Box::leak(Box::new(Clock(now())));
+    let mut cache = aluminos_tls::ClientCache::default();
+    let config = || Config { trusted_roots: vec![root.clone()], server_name: "localhost".into(), time };
+    let mut first = cache.connect(config(), &RUNTIME).unwrap();
+    exchange(&mut first, &mut rustls::ServerConnection::new(server_config.clone()).unwrap()).unwrap();
+    // Consume all cached tickets before any server can replenish them. The
+    // ninth connection must do full authentication, despite 32 issued tickets.
+    let clients: Vec<_> = (0..9).map(|_|cache.connect(config(), &RUNTIME).unwrap()).collect();
+    for (index, mut client) in clients.into_iter().enumerate() {
+        let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+        exchange(&mut client, &mut server).unwrap();
+        assert_eq!(server.handshake_kind(), Some(if index < 8 {
+            rustls::HandshakeKind::Resumed
+        } else { rustls::HandshakeKind::Full }));
+    }
+}
+
+#[test]
+fn cache_evicts_old_configuration_and_expired_ticket_falls_back_to_full() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Debug)] struct MovingClock(AtomicU64);
+    impl TimeSource for MovingClock { fn unix_time(&self)->Option<u64> {Some(self.0.load(Ordering::Relaxed))} }
+    let (root, server_config) = fixture_config(false, None, false, false);
+    let mut cache = aluminos_tls::ClientCache::default();
+    let clock: &'static MovingClock = Box::leak(Box::new(MovingClock(AtomicU64::new(now()))));
+    let connect = |cache: &mut aluminos_tls::ClientCache, time| {
+        let mut client = cache.connect(Config {trusted_roots:vec![root.clone()],server_name:"localhost".into(),time},&RUNTIME).unwrap();
+        let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+        exchange(&mut client,&mut server).unwrap();
+        server.handshake_kind().unwrap()
+    };
+    assert_eq!(connect(&mut cache, clock),rustls::HandshakeKind::Full);
+    clock.0.fetch_add(8*24*60*60,Ordering::Relaxed); // beyond TLS 1.3 maximum ticket lifetime
+    assert_eq!(connect(&mut cache, clock),rustls::HandshakeKind::Full);
+    for _ in 0..8 { assert_eq!(connect(&mut cache,Box::leak(Box::new(Clock(now())))),rustls::HandshakeKind::Full); }
+    assert_eq!(connect(&mut cache, clock),rustls::HandshakeKind::Full);
+}
 impl TimeSource for Clock {
     fn unix_time(&self) -> Option<u64> {
         Some(self.0)
@@ -220,6 +313,18 @@ impl Entropy for FailedEntropy {
 }
 static FAILED_ENTROPY: FailedEntropy = FailedEntropy;
 static FAILED_RUNTIME: Runtime = Runtime::new(&FAILED_ENTROPY);
+#[test]
+fn prepared_entropy_failure_is_terminal_and_does_not_emit_client_hello() {
+    let (root, _) = fixture();
+    let mut cache = aluminos_tls::ClientCache::default();
+    let mut client = cache.prepare(Config {trusted_roots:vec![root],server_name:"localhost".into(),
+        time:Box::leak(Box::new(Clock(now())))}, &FAILED_RUNTIME).unwrap();
+    let failure = client.advance_preserving(EncryptedInput(vec![])).unwrap_err();
+    assert!(matches!(failure.error,aluminos_tls::Error::Tls(rustls::Error::FailedToGetRandomBytes)));
+    assert!(failure.plaintext.0.is_empty());
+    assert_eq!(client.state(),State::Failed);
+    assert_eq!(client.advance(EncryptedInput(vec![])).unwrap_err(),aluminos_tls::Error::Closed);
+}
 #[test]
 fn entropy_failure_is_terminal() {
     let (root, _) = fixture();

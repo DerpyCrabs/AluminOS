@@ -233,7 +233,7 @@ fn home_with_primary(cpu:usize,host:&'static BootstrapHost,frames:&'static Frame
         }
         if OWNER_RETURNED.load(Ordering::Acquire)&&REAPED.load(Ordering::Acquire)==4{break;}
         if cpu==0{require(host.dispatch());}
-        else if let aluminos_scheduler::RunResult::Idle{next_deadline}=result{require(arch::smp::idle(host,&s.domain,observed,next_deadline));}
+        else if let aluminos_scheduler::RunResult::Idle{next_deadline}=result{require(arch::smp::idle(host,&s.domain,observed,next_deadline,None));}
         if host.now_ns().saturating_sub(started)>30_000_000_000{diagnostic(format_args!("AluminOS: SMP-FOREIGN timeout cpu={cpu} reaped={}",REAPED.load(Ordering::Acquire)));fatal();}
     }
     FINISHED.fetch_or(1<<cpu,Ordering::Release);

@@ -13,11 +13,14 @@ import socketserver
 import ssl
 import stat
 import threading
+import time
 from urllib.parse import unquote_to_bytes, urlsplit
 
 REVISION = '67c14ad5dc159daa71b48d3a5a6d354edd87d7b2'
 # The pinned preparer's exact manifest is the serving authority.
 MANIFEST_SHA256 = '72aaeb45e871aacc65a3cc062254be8f6c23a4cb5f8e201f86292d18b8415c2f'
+SHARED_MANIFEST_SHA256 = '2e4bafb8ad4ff50289f08294c0ac8c70cc197c8fd38a20da9613fe151d5ac2dd'
+STATISTICS_SHA256 = '7dea4fca2a81db14e9f432148b2fb740f476356c7032224f14596d4dca744bfa'
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_CLIENTS = 4
 SOCKET_TIMEOUT = 10
@@ -82,6 +85,33 @@ def relative_path(target):
     return parts
 
 
+def authenticate_shared(root):
+    shared = root.parent/'shared'
+    manifest = (root.parent/'shared-files.sha256').read_bytes()
+    if digest(manifest) != SHARED_MANIFEST_SHA256:
+        raise ValueError('shared resource manifest mismatch')
+    prepared = json.loads((root.parent/'prepared.json').read_text())
+    if prepared.get('shared_manifest_sha256') != SHARED_MANIFEST_SHA256:
+        raise ValueError('missing shared resource provenance')
+    if shared.is_symlink() or not shared.is_dir() or sorted(p.name for p in shared.iterdir()) != ['statistics.js']:
+        raise ValueError('unexpected shared resource tree')
+    fd = os.open(shared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    files = {'statistics.js': STATISTICS_SHA256}
+    try:
+        read_file(fd, files, ['statistics.js'])
+    finally:
+        os.close(fd)
+    return shared, files
+
+
+def read_request(root_fd, files, shared_fd, shared_files, target):
+    # Only this exact additional upstream URL is admitted; no parent traversal.
+    if target == '/resources/statistics.js':
+        relative, data, sha = read_file(shared_fd, shared_files, ['statistics.js'])
+        return 'shared/'+relative, data, sha
+    return read_file(root_fd, files, relative_path(target))
+
+
 def content_type(name):
     suffix = Path(name).suffix.lower()
     if suffix in ('.js', '.mjs'):
@@ -125,15 +155,18 @@ def read_file(root_fd, files, parts):
         os.close(directory)
 
 
-def serve(root, tls_directory, log_directory):
+def serve(root, tls_directory, log_directory, blank_page=False):
     root, files = authenticate(root)  # Authenticate all bytes before socket bind.
+    shared, shared_files = authenticate_shared(root)
     tls_directory, log_directory = Path(tls_directory), Path(log_directory)
     log_directory.mkdir(parents=True, exist_ok=True)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(tls_directory / 'server.pem', tls_directory / 'server.key')
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    shared_fd = os.open(shared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     lock = threading.Lock()
+    connection_timing = threading.local()
     log = (log_directory / 'requests.jsonl').open('x', buffering=1)
     def record(value):
         with lock:
@@ -143,6 +176,7 @@ def serve(root, tls_directory, log_directory):
         def log_message(self, *args):
             pass
         def respond(self, status, data=b'', mime='text/plain', relative=None, sha=None):
+            response_begin = time.monotonic_ns()
             self.close_connection = True
             self.send_response(status)
             self.send_header('Content-Type', mime)
@@ -152,15 +186,26 @@ def serve(root, tls_directory, log_directory):
             self.end_headers()
             if self.command != 'HEAD':
                 self.wfile.write(data)
+            response_end = time.monotonic_ns()
             record(dict(method=self.command, target=self.path, host=self.headers.get_all('Host'),
-                        path=relative, status=status, length=len(data), sha256=sha))
+                        path=relative, status=status, length=len(data), sha256=sha,
+                        clock='CLOCK_MONOTONIC', peer=list(self.client_address),
+                        tls_begin_ns=connection_timing.begin, tls_end_ns=connection_timing.end,
+                        tls_version=self.connection.version(), tls_cipher=self.connection.cipher(),
+                        tls_session_reused=self.connection.session_reused,
+                        request_begin_ns=self.request_begin_ns,
+                        response_begin_ns=response_begin, response_end_ns=response_end))
         def do_GET(self):
+            self.request_begin_ns = time.monotonic_ns()
+            if blank_page and self.path == '/page-load-blank' and self.headers.get_all('Host') == ['aluminos.test']:
+                data=b'<!doctype html><title>Ready</title>'
+                self.respond(200,data,'text/html; charset=utf-8',relative='fixture:page-load-blank',sha=digest(data))
+                return
             if self.headers.get_all('Host') != ['aluminos.test']:
                 self.respond(400)
                 return
             try:
-                parts = relative_path(self.path)
-                relative, data, sha = read_file(root_fd, files, parts)
+                relative, data, sha = read_request(root_fd, files, shared_fd, shared_files, self.path)
             except (ValueError, UnicodeError):
                 self.respond(400)
             except (FileNotFoundError, NotADirectoryError):
@@ -201,7 +246,9 @@ def serve(root, tls_directory, log_directory):
                     deadline.daemon = True
                     deadline.start()
                     try:
+                        connection_timing.begin = time.monotonic_ns()
                         secure.do_handshake()
+                        connection_timing.end = time.monotonic_ns()
                         self.finish_request(secure, client_address)
                     finally:
                         deadline.cancel()
@@ -213,10 +260,11 @@ def serve(root, tls_directory, log_directory):
     try:
         with Server(('127.0.0.1', 8443), Handler) as server:
             (log_directory / 'ready.json').write_text(json.dumps(dict(pid=os.getpid(), bind='127.0.0.1:8443',
-                root=str(root), revision=REVISION, manifest_sha256=MANIFEST_SHA256, files=len(files), max_clients=MAX_CLIENTS, timeout_seconds=SOCKET_TIMEOUT)) + '\n')
+                root=str(root), revision=REVISION, manifest_sha256=MANIFEST_SHA256, shared_manifest_sha256=SHARED_MANIFEST_SHA256, files=len(files), shared_files=len(shared_files), max_clients=MAX_CLIENTS, timeout_seconds=SOCKET_TIMEOUT)) + '\n')
             server.serve_forever(poll_interval=0.05)
     finally:
         os.close(root_fd)
+        os.close(shared_fd)
         log.close()
 
 
@@ -225,5 +273,6 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     parser.add_argument('tls_directory', type=Path)
     parser.add_argument('log_directory', type=Path)
+    parser.add_argument('--blank-page', action='store_true')
     args = parser.parse_args()
-    serve(args.root, args.tls_directory, args.log_directory)
+    serve(args.root, args.tls_directory, args.log_directory, args.blank_page)

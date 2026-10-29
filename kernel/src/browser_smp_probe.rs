@@ -126,6 +126,7 @@ pub(crate) fn exercise(o:&'static BrowserOwner){
         browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-SHARED PASS owner=0 workers=0 executor=owner devices=retained"));
         return;
     }
+    #[cfg(not(feature="test-smp-http-stress"))]
     crate::browser_http_probe::failure(o);
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"));
 }

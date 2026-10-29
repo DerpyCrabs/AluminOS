@@ -43,6 +43,16 @@ impl Engine {
     pub fn live(&self) -> usize { self.entries.iter().filter(|e| e.request.is_some()).count() }
     pub fn diagnostics(&self) -> Diagnostics { self.diagnostics }
     pub fn ready(&self) -> bool { !self.failed && self.pending.is_empty() }
+    /// Readiness is queried on the owned worker, outside Supervisor exclusion.
+    /// A retained output batch forbids further Manager work until it is drained.
+    pub fn poll_at(&mut self, now_ms: u64) -> Result<Option<u64>, Error> {
+        self.checked()?;
+        if !self.pending.is_empty() { return Ok(None); }
+        match self.manager.poll_at(now_ms) {
+            Ok(deadline) => Ok(deadline),
+            Err(_) => self.fail(Error::Failed),
+        }
+    }
     fn fail<T>(&mut self, error: Error) -> Result<T, Error> { self.failed = true; Err(error) }
     fn checked(&self) -> Result<(), Error> { if self.failed { Err(Error::Failed) } else { Ok(()) } }
     /// Consumes an already accepted request. Any Engine Error invalidates this

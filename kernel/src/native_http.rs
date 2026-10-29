@@ -31,6 +31,7 @@ impl Entropy for Random {
 }
 struct Owned {
     engine: Engine, net: FixedNet,
+    poll_at: Option<u64>,
     #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))]
     _witness: Witness,
 }
@@ -81,7 +82,7 @@ impl Worker {
         let now = host.now_ns() / 1_000_000;
         let owned = crate::native_operation::run_owned(scheduler, move || {
             let network = aluminos_network::Network::new(config, &net, now).map_err(|_| Failed)?;
-            Ok(Owned { engine: Engine::new(network), net,
+            Ok(Owned { engine: Engine::new(network), net, poll_at: Some(now),
                 #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))] _witness: Witness(host),
             })
         }).map_err(|_| Failed)??;
@@ -112,6 +113,7 @@ impl Worker {
                     panic!("injected real HTTP owner failure");
                 }
             }.map_err(|_| Failed)?;
+            owned.poll_at = owned.engine.poll_at(now).map_err(|_| Failed)?;
             Ok(owned)
         }).map_err(|_| Failed)?;
         self.owned = Some(result?);
@@ -156,6 +158,12 @@ impl Worker {
         self.owned.as_ref().map(|o| (o.engine.active(), o.engine.pending(), o.engine.live()))
     }
     pub(crate) fn quiescent(&self) -> bool { self.owned.as_ref().is_some_and(|o| o.engine.active() == 0 && o.engine.pending() == 0) }
+    pub(crate) fn poll_at(&self) -> Option<u64> { self.owned.as_ref().and_then(|o| o.poll_at) }
+    pub(crate) fn prepare_wait(&mut self, arm: bool) -> Result<bool, Failed> {
+        let result = self.owned.as_mut().ok_or(Failed)?.net.prepare_wait(arm).map_err(|_| Failed);
+        if result.is_err() { drop(self.owned.take()); self.supervisor.lock().fail(); }
+        result
+    }
     pub(crate) fn finish(mut self) -> Result<FixedNet, Failed> {
         if crate::arch::runtime::current_cpu_index() != Some(self.clock.home) { return Err(Failed); }
         let owned = self.owned.take().ok_or(Failed)?;

@@ -162,4 +162,76 @@ mod tests {
         }
         worker.join().unwrap(); domain.unregister(owner);
     }
+
+    // Proposed counter-only IRQ -> foreground wake protocol. Exercise the real
+    // registration/wake arbitration, without calling a locking API from IRQ.
+    // The masked-WFI case models the architectural pending-interrupt guarantee;
+    // this test does not establish hardware delivery or DMA ordering.
+    fn deferred_irq_round(arrival: usize, recheck_irq_before_idle: bool) -> bool {
+        let domain = WaitDomain::new(1, 3, Arc::new(Signals(AtomicU64::new(0)))).unwrap();
+        let owner = id();
+        let token = WaitToken::new().unwrap();
+        let irq = AtomicU64::new(0);
+        domain.register(owner, 2).unwrap();
+        // Worker snapshots before queue drain/arm/recheck; initially no work.
+        let worker_observed = irq.load(Ordering::Acquire);
+        let deliver = || { irq.store(1, Ordering::Release); };
+        if arrival == 0 { deliver(); }
+        let parked = domain.park(owner, &token, None, 0, &mut || {
+            let unchanged = irq.load(Ordering::Acquire) == worker_observed;
+            // Arrival after predicate read, before registration is committed.
+            if arrival == 1 { deliver(); }
+            unchanged
+        });
+        if parked == Err(WaitResult::Changed) {
+            domain.unregister(owner);
+            return true;
+        }
+        assert_eq!(parked, Ok(()));
+        if arrival == 2 { deliver(); }
+        // Dispatcher snapshot precedes foreground drain AND scheduler dispatch.
+        let domain_observed = domain.epoch(2);
+        let dispatch_irq = irq.load(Ordering::Acquire);
+        if arrival == 3 { deliver(); }
+        if dispatch_irq != 0 { domain.wake(&token, true); }
+        if arrival == 4 { deliver(); }
+        if domain.result(owner, 0) == Some(WaitResult::Woken) {
+            domain.unregister(owner);
+            return true;
+        }
+        if arrival == 5 { deliver(); }
+        // Local mask now spans the last checks and WFI. An IRQ already
+        // serviced after drain must force another iteration; no future IRQ is
+        // required and no periodic deadline is available in this test.
+        let retry = domain.epoch(2) != domain_observed
+            || (recheck_irq_before_idle && irq.load(Ordering::Acquire) != dispatch_irq);
+        let woke_from_pending_irq = arrival == 6;
+        if woke_from_pending_irq { deliver(); } // delivery after mask restores
+        let progress = if retry || woke_from_pending_irq {
+            if irq.load(Ordering::Acquire) != 0 { domain.wake(&token, true); }
+            domain.result(owner, 0) == Some(WaitResult::Woken)
+        } else { false };
+        if !progress { // model cleanup only, not part of the observed protocol
+            domain.wake(&token, true);
+            assert_eq!(domain.result(owner, 0), Some(WaitResult::Woken));
+        }
+        domain.unregister(owner);
+        progress
+    }
+
+    #[test]
+    fn counter_only_irq_foreground_wake_covers_all_park_idle_windows() {
+        for arrival in 0..7 {
+            assert!(deferred_irq_round(arrival, true), "lost IRQ at window {arrival}");
+        }
+    }
+
+    #[test]
+    fn domain_epoch_alone_does_not_close_deferred_irq_idle_race() {
+        // Counterexamples distinguish the planned extra idle check from the
+        // existing wait-domain-only check, without a timer hiding the loss.
+        for arrival in [3, 4, 5] {
+            assert!(!deferred_irq_round(arrival, false), "counterexample missing at {arrival}");
+        }
+    }
 }

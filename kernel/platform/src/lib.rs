@@ -48,6 +48,37 @@ impl Binding {
     pub fn count(&self) -> u64 {
         IRQ_COUNTS[self.id as usize].load(Ordering::Acquire)
     }
+    /// Read-only observation of this permanently installed route. Capture before
+    /// foreground notification draining and recheck under the idle CPU's mask.
+    pub fn observe(&self) -> IrqObservation {
+        IrqObservation { id: self.id, count: self.count() }
+    }
+}
+/// Confers no routing, masking or counter-write authority. The binding contract
+/// retains the route/counter permanently, so an observation cannot dangle.
+#[derive(Clone, Copy)]
+pub struct IrqObservation { id: u32, count: u64 }
+impl IrqObservation {
+    pub fn is_current(&self) -> bool {
+        IRQ_COUNTS[self.id as usize].load(Ordering::Acquire) == self.count
+    }
+}
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    #[test]
+    fn delivered_irq_invalidates_prior_idle_observation() {
+        // Private model identity, no hardware route or public construction.
+        let binding = Binding { id: 16383 };
+        IRQ_COUNTS[16383].store(0, Ordering::Release);
+        let before = binding.observe();
+        assert!(before.is_current());
+        IRQ_COUNTS[16383].store(1, Ordering::Release);
+        assert!(!before.is_current());
+        let after = binding.observe();
+        assert!(after.is_current());
+        assert!(!before.is_current());
+    }
 }
 // Assembly touches only atomic counter storage, never Rust component state.
 #[unsafe(no_mangle)]

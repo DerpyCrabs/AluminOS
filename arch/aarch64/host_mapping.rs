@@ -1,9 +1,18 @@
 //! Host-facing mapping ownership; see ADR0116.
-use super::{Active, owned::{Access, Layout, OwnedMapping}};
+use super::{Active, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
 use crate::{arch::runtime::{Runtime, Error}, frame_owner::Pages};
 use aluminos_memory::{Mapping, tables::InspectionReport};
 pub(crate) struct HostMappings(super::shared::SharedMappings);
 impl HostMappings {
+    pub(crate) fn reserve(&self, bytes: u64, alignment: u64) -> Result<OwnedReservation, Error> {
+        self.0.admit_current().map_err(Error::OwnedMemory)?.reserve(bytes, alignment).map_err(Error::OwnedMemory)
+    }
+    pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
+        self.0.admit_current().map_err(Error::OwnedMemory)?.commit(owner, offset, pages).map_err(Error::OwnedMemory)
+    }
+    pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
+        self.0.admit_current().map_err(Error::OwnedMemory)?.retire(owner).map_err(Error::OwnedMemory)
+    }
     #[cfg(feature="test-smp-memory")]
     pub(crate) fn metrics(&self) -> [u64; 7] { self.0.metrics() }
     /// # Safety

@@ -11,11 +11,24 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::net::UnixListener,
+    os::{fd::AsRawFd, unix::net::{UnixListener, UnixStream}},
     path::Path,
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+// Wake on a QMP response, but retain the outer loop's deadline/serial checks.
+// POLLHUP/ERR also wake the pump, which owns transport lifecycle validation.
+fn wait_for_qmp(stream: &UnixStream) -> io::Result<()> {
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one initialized, writable pollfd; the borrowed stream keeps its
+    // descriptor alive throughout this synchronous call. No pointer is retained.
+    if unsafe { libc::poll(&mut fd, 1, 10) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+    }
+    Ok(())
+}
 
 fn parse_pinning(spec:&str)->io::Result<(Vec<usize>,usize)>{
     let (cores,io)=spec.split_once(':').ok_or_else(||io::Error::other("pinning must be cpu[,cpu...]:io"))?;
@@ -408,6 +421,16 @@ fn run_inner(
     let started = Instant::now();
     let control = log_path.with_file_name("google-input.jsonl");
     if google_diagnostic {fs::write(&control, "")?;}
+    let page_load = std::env::var("ALUMINOS_PAGE_LOAD").ok().as_deref() == Some("1");
+    let page_clock_origin = if page_load { Some(crate::host_clock::monotonic_ns()?) } else { None };
+    let page_elapsed = || -> io::Result<u64> {
+        crate::host_clock::monotonic_ns()?.checked_sub(page_clock_origin.ok_or_else(||io::Error::other("missing page clock"))?)
+            .ok_or_else(||io::Error::other("page monotonic clock regressed"))
+    };
+    if page_load && !google_diagnostic { return Err(io::Error::other("page-load capture requires diagnostic browser")); }
+    let capture_interval = if page_load { Duration::from_millis(10) } else { Duration::from_secs(5) };
+    let mut page_capture_begin = None;
+    let mut page_navigation_action = None;
     let mut control_sent = 0usize;
     let mut stream = None;
     let mut protocol = Protocol {
@@ -427,11 +450,12 @@ fn run_inner(
         Some(nonce)
     } else { None };
     let mut shots = 0u64;
-    let mut next_shot = Instant::now() + if google_diagnostic {Duration::from_secs(5)} else {Duration::ZERO};
+    let mut next_shot = Instant::now() + if google_diagnostic {capture_interval} else {Duration::ZERO};
     let mut google_stopping = false;
     let mut google_acknowledged = false;
     let result = (|| {
         loop {
+            let mut page_capture_end = None;
             if stream.is_none() {
                 match listener.accept() {
                     Ok((connection, _)) => {
@@ -444,6 +468,10 @@ fn run_inner(
             }
             if let Some(connection) = &mut stream {
                 protocol.pump(connection, &mut log)?;
+                if page_load && protocol.input_ack.as_deref().is_some_and(|id| id.starts_with("browser-google-shot-")) {
+                    // Timestamp receipt before copying pixels or reading serial.
+                    page_capture_end = Some(page_elapsed()?);
+                }
                 if protocol.stage==5 {
                     let (cpus,io)=pinning.as_ref().expect("requested pinning");
                     let request=log_path.with_file_name("affinity-request.json");
@@ -509,7 +537,7 @@ fn run_inner(
                                 speedometer_result_captured = true;
                             }
                         }
-                        let stop_requested = fatal || speedometer_result_captured;
+                        let stop_requested = fatal || speedometer_result_captured || (page_load && log_path.with_file_name("page-load-stop").exists());
                         if let Some(id) = protocol.input_ack.take() {
                             if id.starts_with("browser-google-input-") {
                                 // Actual input ACK is retained in qmp.jsonl; never acceptance.
@@ -519,12 +547,27 @@ fn run_inner(
                                     .ok_or_else(||io::Error::other("unexpected Google capture ACK"))?;
                                 let path = log_path.with_file_name(format!("browser-google-{index:03}.ppm"));
                                 fs::copy(&path,screenshot)?;
+                                if page_load {
+                                    let stamp = |prefix: &str| serial.lines().rev().find_map(|line| {
+                                        line.strip_prefix(prefix)?.split_whitespace().next()?.parse::<u64>().ok()
+                                    });
+                                    let entry = stamp("AluminOS: browser-native page-load-navigation ns=");
+                                    let paint = stamp("AluminOS: browser-native page-load-paint ns=");
+                                    let record = json!({"index":index,"capture_elapsed_ns":page_capture_end.ok_or_else(||io::Error::other("missing capture receipt timestamp"))?,
+                                        "observer":"qmp-readable-v1",
+                                        "clock":"CLOCK_MONOTONIC", "clock_origin_ns":page_clock_origin,
+                                        "capture_begin_elapsed_ns":page_capture_begin.take().ok_or_else(||io::Error::other("missing page capture start"))?,
+                                        "navigation_action_elapsed_ns":page_navigation_action,
+                                        "navigation_ns":entry,"paint_ns":paint,"file":path});
+                                    let mut samples = fs::OpenOptions::new().create(true).append(true).open(log_path.with_file_name("page-load-samples.jsonl"))?;
+                                    writeln!(samples,"{record}")?;
+                                }
                                 google_acknowledged = true;
-                                next_shot = Instant::now() + Duration::from_secs(5);
+                                next_shot = Instant::now() + capture_interval;
                             }
                         }
                         let failed = std::mem::take(&mut protocol.google_capture_failed);
-                        if failed { next_shot = Instant::now() + Duration::from_secs(5); }
+                        if failed { next_shot = Instant::now() + capture_interval; }
                         if google_stopping && (google_acknowledged || failed) {
                             protocol.evidence.quit_requested = true;
                             protocol.pending = Some("display-quit".into());
@@ -536,6 +579,7 @@ fn run_inner(
                             google_stopping = stop_requested;
                             google_acknowledged = false;
                             protocol.pending = Some(id.clone());
+                            if page_load { page_capture_begin = Some(page_elapsed()?); }
                             Protocol::send(connection,&mut log,&json!({"execute":"screendump","arguments":{"filename":path},"id":id}))?;
                         } else if !fatal {
                             // Host experiment control: newline-committed QMP input event arrays.
@@ -549,6 +593,12 @@ fn run_inner(
                                 let id = format!("browser-google-input-{control_sent}");
                                 control_sent += 1;
                                 protocol.pending = Some(id.clone());
+                                if page_load && events.as_array().unwrap().iter().any(|event|
+                                    event["type"] == "key" && event["data"]["down"] == true
+                                    && event["data"]["key"]["data"] == "ret") {
+                                    if page_navigation_action.is_some() { return Err(io::Error::other("multiple measured navigation actions")); }
+                                    page_navigation_action = Some(page_elapsed()?);
+                                }
                                 Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","arguments":{"events":events},"id":id}))?;
                             }
                         }
@@ -900,7 +950,12 @@ fn run_inner(
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if page_load && page_navigation_action.is_some() && protocol.pending.is_some() {
+                if let Some(connection) = &stream { wait_for_qmp(connection)?; }
+            } else {
+                // Preserve pre-navigation physical-input pacing and all other modes.
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     })();
     if result.is_err() {
@@ -913,6 +968,25 @@ fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn page_observer_wait_handles_idle_response_and_peer_close() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let started = Instant::now();
+        wait_for_qmp(&reader).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(10));
+        let mut byte = [0];
+        assert_eq!(reader.read(&mut byte).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        writer.write_all(b"reply").unwrap();
+        wait_for_qmp(&reader).unwrap();
+        let mut reply = [0; 5];
+        reader.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"reply");
+        drop(writer);
+        wait_for_qmp(&reader).unwrap();
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    }
+
     struct ResetAfter(std::io::Cursor<Vec<u8>>);
     impl Read for ResetAfter {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {

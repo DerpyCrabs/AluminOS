@@ -91,6 +91,20 @@ fn dma_owner_backends_have_identical_surface_and_real_barriers() {
 mod q35;
 #[path = "../../../board/qemu-virt/dma.rs"]
 mod virt;
+
+#[test]
+fn its_discovery_requires_unique_matching_aligned_controller() {
+    use aluminos_acpi::interrupts::Entry::GicIts;
+    let valid=GicIts { id: 7, address: 0x0808_0000 };
+    assert_eq!(virt::its_address(7,[valid]),Some(0x0808_0000));
+    assert_eq!(virt::its_address(8,[valid]),None);
+    assert_eq!(virt::its_address(7,[]),None);
+    assert_eq!(virt::its_address(7,[valid,valid]),None);
+    assert_eq!(virt::its_address(7,[valid,GicIts{id:8,address:0x0900_0000}]),None);
+    for address in [0, 0x0808_0001, (1u64<<40)-65536, u64::MAX-65535] {
+        assert_eq!(virt::its_address(7,[GicIts{id:7,address}]),None);
+    }
+}
 #[test]
 fn dma_owner_board_contract_inventory_fails_closed() {
     assert!(virt::supported_inventory(true, false, false, false));

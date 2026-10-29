@@ -65,6 +65,8 @@ pub(crate) fn mapped_extent(
 
 #[cfg(not(test))]
 pub use native::{CpuBuffer, DeviceBuffer, Domain};
+#[cfg(all(not(test), feature="test-smp-host"))]
+pub(crate) use native::ItsSource;
 #[cfg(not(test))]
 mod native {
     use super::*;
@@ -83,6 +85,36 @@ mod native {
         platform: Platform<'d>,
         namespace: NamespaceDma<'d>,
         pending: PendingDomain,
+    }
+    /// Retains the actual admitted requester and board/firmware proof. No
+    /// caller-provided address, DeviceID, or copied PendingDomain can mint this.
+    #[cfg(feature="test-smp-host")]
+    pub(crate) struct ItsSource {
+        domain: &'static Domain<'static, 'static>,
+        address: u64,
+        device_id: u32,
+    }
+    #[cfg(feature="test-smp-host")]
+    impl ItsSource {
+        pub(crate) fn check(&self, host: &crate::acpi_host::BootstrapHost) -> Result<(), Error> {
+            if !self.domain.device.belongs_to(host) { return Err(Error::Device); }
+            // Configuration authority must still be live. An already initialized
+            // NIC may bus-master; DMA-off admission is not repeated or relaxed.
+            self.domain.device.config_read(4, aluminos_acpi::host::Width::U16)
+                .map_err(|_| Error::Device)?;
+            crate::virtio_device::interrupts_disabled(|offset, width| {
+                let width=match width {
+                    aluminos_virtio::Width::U8=>aluminos_acpi::host::Width::U8,
+                    aluminos_virtio::Width::U16=>aluminos_acpi::host::Width::U16,
+                    aluminos_virtio::Width::U32=>aluminos_acpi::host::Width::U32,
+                };
+                self.domain.device.config_read(offset,width).map(u64::from)
+                    .map_err(|_|aluminos_virtio::Error::Backend)
+            }).map_err(|_|Error::Device)?;
+            Ok(())
+        }
+        pub(crate) fn address(&self) -> u64 { self.address }
+        pub(crate) fn device_id(&self) -> u32 { self.device_id }
     }
     impl<'d, 'h> Domain<'d, 'h> {
         pub fn admit(device: &'d Device<'h>, platform: Platform<'d>) -> Result<Self, Error> {
@@ -165,6 +197,16 @@ mod native {
         /// ITS DeviceID is interrupt evidence ONLY, never used for buffer addresses.
         pub fn evidence(&self) -> &PendingDomain {
             &self.pending
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn its_source(&'static self) -> Result<ItsSource, Error>
+            where 'd: 'static, 'h: 'static {
+            let dma::Topology::ItsOnly(route) = self.pending.topology else {
+                return Err(Error::Platform);
+            };
+            Ok(ItsSource { domain: self,
+                address: self.platform.its_address(route.its_identifier)?,
+                device_id: route.device_id })
         }
         pub fn map_owned<'b, 'p>(
             &'b self,

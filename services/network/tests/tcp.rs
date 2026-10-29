@@ -34,6 +34,7 @@ impl NetworkDevice for Wire {
     fn poll(&mut self, budget: usize, sink: &mut dyn FrameSink) -> Result<usize, DriverError> {
         let mut count = 0;
         for _ in 0..budget {
+            if !sink.can_receive() { break; }
             let Some(bytes) = self.input.borrow_mut().pop_front() else {
                 break;
             };
@@ -148,6 +149,10 @@ fn actual_arp_tcp_handshake_bytes_backpressure_and_close() {
         n.poll(&mut w, t).unwrap();
     }
     assert_eq!(w.sent, 0);
+    for _ in 0..100 {
+        assert!(n.poll_at(9).unwrap().is_some_and(|at| at <= 9));
+    }
+    assert_eq!(w.sent, 0, "readiness must not transmit behind a busy driver");
     assert_eq!(n.state(c), Ok(State::Connecting));
     w.busy = false;
     for t in 10..50 {
@@ -160,7 +165,10 @@ fn actual_arp_tcp_handshake_bytes_backpressure_and_close() {
         tcp::State::Established
     );
     let request = vec![0x5a; BUFFER_BYTES];
+    assert_eq!(n.write_ready(c, request.len()), Ok(true));
     n.write(c, request.clone()).unwrap();
+    assert_eq!(n.write_ready(c, 1), Ok(false));
+    assert!(n.poll_at(49).unwrap().is_some_and(|at| at <= 49));
     let rejected = n.write(c, vec![1, 2, 3]).unwrap_err();
     assert_eq!(rejected.error, Error::WouldBlock);
     assert_eq!(rejected.bytes, vec![1, 2, 3]);

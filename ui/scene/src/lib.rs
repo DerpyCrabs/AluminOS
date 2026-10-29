@@ -199,14 +199,22 @@ pub enum PixelFormat {
 /// Reusable owned CPU storage. Stride is bytes per row, including padding.
 /// Explicit RGBA/BGRA byte order is independent of host endianness. Construction checks all
 /// size arithmetic and reports storage reservation failure. Zero sizes are legal.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Frame {
     width: u32,
     height: u32,
     stride: usize,
     bytes: Vec<u8>,
     format: PixelFormat,
+    validated_pixels: bool,
 }
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.stride == other.stride
+            && self.format == other.format && self.bytes == other.bytes
+    }
+}
+impl Eq for Frame {}
 
 impl Frame {
     pub fn new(width: u32, height: u32, stride: usize) -> Result<Self> {
@@ -238,6 +246,7 @@ impl Frame {
             stride,
             bytes,
             format,
+            validated_pixels: true, // newly zeroed pixels are premultiplied
         })
     }
     /// Consume this frame into immutable retained storage without copying pixels.
@@ -251,8 +260,15 @@ impl Frame {
     }
     // Only after validate_opacity, with no intervening pixel mutation. Kept
     // private so callers cannot assert opacity for unvalidated storage.
-    fn freeze_validated(self, opaque: bool) -> Image {
+    fn freeze_validated(mut self, opaque: bool) -> Image {
+        self.validated_pixels = true;
         Image { frame: Arc::new(self), opaque }
+    }
+    /// Validate visible pixels unless their exclusive construction already
+    /// proves the invariant. Mutable byte access always revokes this fact.
+    /// Immutable sharing cannot change it and grants no writer capability.
+    pub fn validate_pixels(&self) -> Result<()> {
+        if self.validated_pixels { Ok(()) } else { self.validate_opacity().map(|_| ()) }
     }
     // Derive this fact only from visible, validated pixels. Padding is ignored.
     fn validate_opacity(&self) -> Result<bool> {
@@ -289,6 +305,7 @@ impl Frame {
     }
     /// Backends must preserve premultiplied channel invariants in visible pixels.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
+        self.validated_pixels = false;
         &mut self.bytes
     }
 }
@@ -364,6 +381,7 @@ impl Bounds {
 
 impl Renderer for CpuRenderer {
     fn render(&mut self, scene: &Scene, frame: &mut Frame) {
+        frame.validated_pixels = false;
         frame.bytes.fill(0);
         frame.format = PixelFormat::Rgba8Premultiplied;
         let screen = Bounds::rect(0, 0, frame.width, frame.height);
@@ -438,6 +456,9 @@ impl Renderer for CpuRenderer {
                 pending.push((*child, x, y, clip));
             }
         }
+        // Zero background, premultiplied solids, validated immutable images and
+        // source-over preserve channel <= alpha. No mutable bytes escaped.
+        frame.validated_pixels = true;
     }
 }
 
@@ -487,6 +508,27 @@ mod composition_oracle;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_validation_proof_is_revoked_by_mutation_and_restored_by_composition() {
+        let mut frame = Frame::new(2, 1, 12).unwrap();
+        let untouched = Frame::new(2, 1, 12).unwrap();
+        assert!(frame.validated_pixels);
+        frame.bytes_mut();
+        assert!(!frame.validated_pixels);
+        assert_eq!(frame, untouched); // cached knowledge is not pixel identity
+        frame.bytes_mut()[0] = 1; // RGB > alpha
+        assert_eq!(frame.validate_pixels(), Err(Error::InvalidPremultipliedPixel));
+        CpuRenderer.render(&Scene::new(), &mut frame);
+        assert!(frame.validated_pixels);
+        assert!(frame.validate_opacity().is_ok()); // independent full scan
+        assert!(frame.validate_pixels().is_ok());
+        let mut recovered = frame.freeze().unwrap().try_into_frame().unwrap();
+        assert!(recovered.validated_pixels);
+        recovered.bytes_mut()[4] = 1;
+        assert!(recovered.validate_pixels().is_err());
+        assert!(recovered.freeze().is_err());
+    }
 
     #[test]
     fn replacing_and_removing_nodes_release_retained_pixels() {

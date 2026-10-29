@@ -79,12 +79,23 @@ and explicit TLS server name independent of the numeric endpoint.
 
 The private smoltcp Device adapter uses the actual aluminos-net NetworkDevice
 contract. RX callback bytes are copied into owned Frame values. Each RX/TX queue
-holds at most eight 1514-byte frames. Excess RX is dropped as Ethernet loss;
-there is no fabricated input or fabricated peer response. Software checksums are
+holds at most eight 1514-byte frames. The adapter advertises RX readiness through
+`FrameSink::can_receive`; a compliant driver leaves excess completions pending
+instead of consuming and dropping them. The defensive queue bound remains even
+for a noncompliant producer. There is no fabricated input or peer response. Software checksums are
 left enabled. Each service poll calls driver.poll with budget 16, issues at most
 16 stack tokens, and attempts at most eight driver transmits. Token exhaustion
 bounds upstream poll loops even with queued stream data. NetworkDevice must
 honor its own bounded poll contract.
+
+The 2026-10-29 correction replaces the original intentional staging overflow
+loss: concurrent page requests exposed a roughly 1.6-second TCP retransmission
+pause. RX backpressure preserves the existing memory bounds, completion budget,
+DMA publication and fixed service owner. TX reclamation remains independent of
+RX readiness to avoid a full RX/full TX deadlock. Focused regression and one
+page-load diagnostic are recorded in
+[`wait-diagnostic01/findings.json`](/home/crab/Projects/AluminOS-evidence/cleanup-2026-10-29/page-load/investigation/wait-diagnostic01/findings.json);
+this is not full benchmark or final lifecycle acceptance.
 
 A TX token reserves available CPU queue space. Driver Busy retains the exact
 front frame for the next poll; it never signals peer delivery. Hard errors are

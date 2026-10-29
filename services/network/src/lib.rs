@@ -335,6 +335,22 @@ impl Network {
             }
         })
     }
+    /// Readiness hint only: no queue mutation, delivery claim or buffer transfer.
+    pub fn write_ready(&self, id: Connection, bytes: usize) -> Result<bool, Error> {
+        let socket = self.sockets.get::<tcp::Socket>(self.entries[self.index(id)?].socket);
+        Ok(socket.may_send() && socket.can_send()
+            && bytes <= socket.send_capacity() - socket.send_queue())
+    }
+    /// Soft stack deadline; callers must also arrange ingress notification or a
+    /// finite device poll. Persistent driver Busy may keep this immediately due.
+    pub fn poll_at(&mut self, now_ms: u64) -> Result<Option<u64>, Error> {
+        let now = self.time(now_ms)?;
+        if !self.adapter.rx.is_empty() || !self.adapter.tx.is_empty() {
+            return Ok(Some(now_ms));
+        }
+        Ok(self.interface.poll_at(now, &self.sockets)
+            .map(|at| at.total_millis().max(0) as u64))
+    }
     /// All-or-nothing local enqueue, not a delivery acknowledgement. Failure retains ownership.
     pub fn write(&mut self, id: Connection, bytes: Vec<u8>) -> Result<(), WriteError> {
         let result = (|| {

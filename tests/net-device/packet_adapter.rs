@@ -34,6 +34,9 @@ unsafe impl QueueMemory for Scalars {
     fn before_doorbell(&mut self) {
         self.0.before_doorbell()
     }
+    fn notification_barrier(&mut self) {
+        self.0.notification_barrier()
+    }
 }
 #[test]
 fn native_scalar_packet_copy_excludes_padding_and_obeys_live_ownership() {

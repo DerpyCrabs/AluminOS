@@ -46,6 +46,8 @@ impl Drop for File {
 }
 pub struct Backend {
     pub aligned_request: Cell<Option<(usize,usize)>>,
+    pub allocation_hook: Cell<Option<fn(&Backend)>>,
+    pub mapping_hook: Cell<Option<fn(&Backend)>>,
     pub bad_alignment: Cell<bool>,
     pub bad_size: Cell<bool>,
     pub depth: Cell<usize>,
@@ -68,6 +70,8 @@ impl Backend {
     pub fn new() -> Self {
         Self {
             aligned_request: Cell::new(None),
+            allocation_hook: Cell::new(None),
+            mapping_hook: Cell::new(None),
             bad_alignment: Cell::new(false),
             bad_size: Cell::new(false),
             depth: Cell::new(0),
@@ -100,8 +104,12 @@ unsafe impl NativeServices for Backend {
         self.context.get()
     }
     type Pages = Pages;
+    type Reservation = NoReservation;
     type Mapping = UnavailableMapping;
-    fn map_zeroed(&self,_:usize,_:MappingAccess)->Result<Self::Mapping>{Err(Error::Unsupported)}
+    fn map_zeroed(&self,_:usize,_:MappingAccess)->Result<Self::Mapping>{
+        if let Some(hook)=self.mapping_hook.take(){hook(self);}
+        Err(Error::Unsupported)
+    }
     fn map_file(&self,_:&Self::OwnedFile,_:u64,_:usize,_:MappingAccess,_:FileView)->Result<Self::Mapping>{Err(Error::Unsupported)}
     fn protect_mapping(&self,_:&mut Self::Mapping,_:MappingAccess)->Result<()>{Err(Error::Unsupported)}
     fn release_mapping(&self,_:Self::Mapping)->Result<()>{Err(Error::Unsupported)}
@@ -129,6 +137,7 @@ unsafe impl NativeServices for Backend {
         self.allocate_aligned_pages(count, 1)
     }
     fn allocate_aligned_pages(&self, count: usize, alignment_pages: usize) -> Result<Pages> {
+        if let Some(hook)=self.allocation_hook.take(){hook(self);}
         if !alignment_pages.is_power_of_two() { return Err(Error::Invalid); }
         self.aligned_request.set(Some((count,alignment_pages)));
         let alignment = alignment_pages.checked_mul(4096).ok_or(Error::Overflow)?;

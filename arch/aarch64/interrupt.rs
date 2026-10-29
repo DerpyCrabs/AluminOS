@@ -1,4 +1,4 @@
-//! Bootstrap GICv3 + physical LPIs/ITS, restricted to one CPU and one requester.
+//! Bootstrap-owned GICv3 + physical LPIs/ITS, one destination PE and one requester.
 use aluminos_platform::OrderingBackend;
 use aluminos_platform::{Binding, Error, InterruptController, MsiMessage, Polarity, Trigger};
 use core::{
@@ -372,8 +372,15 @@ pub struct ItsMemory<O> {
     pub properties: TableMemory<O>,
     pub pending: TableMemory<O>,
 }
-pub struct Its<I, O> {
+#[derive(Clone, Copy, Debug)]
+pub struct ItsInitError {
+    pub phase: &'static str,
+    pub cause: Error,
+    pub values: [u64; 4],
+}
+pub struct Its<I, O, R> {
     regs: ManuallyDrop<MmioRegion<I>>,
+    redist: ManuallyDrop<MmioRegion<R>>,
     memory: ManuallyDrop<ItsMemory<O>>,
     target: u64,
     writer: u64,
@@ -417,22 +424,50 @@ pub fn its_table_extent_is_valid(base: usize, physical: u64, len: usize) -> bool
             .is_some_and(|end| end <= 1 << 48)
 }
 
-impl<I, O> Its<I, O> {
+/// Validate the selected PE independently from the configuring bootstrap PE.
+/// Numeric validation only: caller still needs the discovered mapping owner.
+pub fn its_target_address(typer: u64, rdtyper: u64, physical: u64, affinity: u64)
+    -> Result<u64, Error> {
+    if affinity & !0xff00_ffffff != 0 || physical & 65535 != 0 || physical >> 48 != 0 {
+        return Err(Error::InvalidResource);
+    }
+    let packed = (affinity & 0xffffff) | ((affinity >> 8) & 0xff000000);
+    if rdtyper >> 32 != packed || rdtyper & 1 == 0 {
+        return Err(Error::InvalidResource);
+    }
+    Ok(if typer & (1 << 19) != 0 { physical }
+        else { ((rdtyper >> 8) & 65535) << 16 })
+}
+
+impl<I, O, R> Its<I, O, R> {
     /// # Safety
-    /// All parent Controller contracts hold. IORT has resolved this PCI requester's
+    /// Called on the installed bootstrap foreground with local IRQs masked.
+    /// Controller stays bootstrap-owned. `redist` owns the selected PE's RD frame,
+    /// independently authenticated against MADT/MP affinity; its startup has
+    /// finished and no CPU can concurrently configure its LPI registers. Keep
+    /// the selected PE, entry/stack and all mappings retained for the route's life.
+    /// The region must not duplicate any existing LPI configuration authority;
+    /// its LPIs are disabled and shared property-table requirements are satisfied.
+    /// IORT has resolved this PCI requester's
     /// DeviceID to this discovered ITS, with no translation/remapping domain. Caller
     /// has proven coherent table walkers and direct PCI MSI writes to TRANSLATER.
     /// No devices issue messages until successful return; hardware initially quiescent.
     /// These resources remain permanently pinned; failure requires reboot, not reuse.
-    pub unsafe fn initialize<D, R>(
-        controller: &mut Controller<D, R>,
+    pub unsafe fn initialize<D, B>(
+        controller: &mut Controller<D, B>,
+        redist: MmioRegion<R>,
+        affinity: u64,
         regs: MmioRegion<I>,
         memory: ItsMemory<O>,
         device: u32,
         event_bits: u8,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, ItsInitError> {
+        let mut phase="owned-extents";
+        let mut values=[0;4];
+        let result=(|| {
         let mut s = Self {
             regs: ManuallyDrop::new(regs),
+            redist: ManuallyDrop::new(redist),
             memory: ManuallyDrop::new(memory),
             target: 0,
             writer: 0,
@@ -441,7 +476,7 @@ impl<I, O> Its<I, O> {
             next: 0,
             poisoned: false,
         };
-        if s.regs.len() < 0x20000 || !(1..=13).contains(&event_bits) {
+        if s.regs.len() < 0x20000 || s.redist.len() != 65536 || !(1..=13).contains(&event_bits) {
             return Err(Error::InvalidResource);
         }
         for table in [
@@ -457,15 +492,29 @@ impl<I, O> Its<I, O> {
             }
         }
         unsafe {
-            if (s.regs.read32(0xffe8) >> 4) & 15 != 3 || s.regs.read32(0) & 1 != 0 {
+            phase="bootstrap-context";
+            let daif: u64;
+            asm!("mrs {}, daif", out(reg) daif, options(nostack, preserves_flags));
+            if !is_foreground_context() || daif & 0x80 == 0 {
                 return Err(Error::Unsupported);
             }
+            phase="component-identity";
+            values=[u64::from(s.regs.read32(0xffe8)),u64::from(s.regs.read32(0)),
+                u64::from(s.redist.read32(0xffe8)),0];
+            if (values[0] >> 4) & 15 != 3 || values[1] & 1 != 0
+                || (values[2] >> 4) & 15 != 3 {
+                return Err(Error::Unsupported);
+            }
+            phase="ITS-quiescent";
             s.wait_quiet()?;
-            if controller.redist.read32(0) & 1 != 0 {
+            if s.redist.read32(0) & 1 != 0 {
                 return Err(Error::Busy);
             }
             let typer = s.regs.read64(8);
-            let rdtyper = controller.redist.read64(8);
+            let rdtyper = s.redist.read64(8);
+            phase="target-and-LPI-capabilities";
+            values=[typer,rdtyper,u64::from(controller.dist.read32(4)),affinity];
+            s.target = its_target_address(typer, rdtyper, s.redist.physical(), affinity)?;
             if typer & 1 == 0
                 || rdtyper & 1 == 0
                 || controller.dist.read32(4) & (1 << 17) == 0
@@ -476,19 +525,13 @@ impl<I, O> Its<I, O> {
             let devbits = ((typer >> 13) & 31) + 1;
             let idbits = ((typer >> 8) & 31) + 1;
             let ittesize = ((typer >> 4) & 15) + 1;
+            phase="device-event-capacity";
+            values=[u64::from(device),devbits,u64::from(event_bits),idbits];
             if (device as u64) >= (1u64 << devbits) || event_bits as u64 > idbits {
                 return Err(Error::Unsupported);
             }
             if (s.memory.itt.len() as u64) < (1u64 << event_bits) * ittesize {
                 return Err(Error::InvalidResource);
-            }
-            s.target = if typer & (1 << 19) != 0 {
-                controller.redist.physical()
-            } else {
-                ((rdtyper >> 8) & 65535) << 16
-            };
-            if s.target & 65535 != 0 || s.target >> 48 != 0 {
-                return Err(Error::Unsupported);
             }
             s.memory.commands.zero();
             s.memory.devices.zero();
@@ -501,6 +544,8 @@ impl<I, O> Its<I, O> {
             for index in 0..8 {
                 let off = 0x100 + index * 8;
                 let old = s.regs.read64(off);
+                phase="BASER-format";
+                values=[off as u64,old,0,0];
                 let kind = (old >> 56) & 7;
                 let (pa, len, entries) = match kind {
                     0 => continue,
@@ -534,17 +579,22 @@ impl<I, O> Its<I, O> {
                 if pages > 256 || pages * 65536 > len as u64 {
                     return Err(Error::InvalidResource);
                 }
-                // Direct, valid, InnerShareable, inner/outer WB RaWa, 64 KiB pages.
+                // Direct, valid, InnerShareable, inner WB RaWa, outer SameAsInner,
+                // 64 KiB pages. KVM canonicalizes explicit outer cache policies
+                // to SameAsInner; request that equivalent policy explicitly and
+                // retain strict readback for every field.
                 let value = (old & 0x071f_0000_0000_0000)
                     | (1 << 63)
                     | (7 << 59)
-                    | (7 << 53)
                     | (1 << 10)
                     | (2 << 8)
                     | pa
                     | (pages - 1);
                 s.regs.write64(off, value);
-                if s.regs.read64(off) != value {
+                phase="BASER-readback";
+                let actual=s.regs.read64(off);
+                values=[off as u64,old,value,actual];
+                if actual != value {
                     return Err(Error::Unsupported);
                 }
             }
@@ -552,47 +602,67 @@ impl<I, O> Its<I, O> {
                 return Err(Error::Unsupported);
             }
             // Collection storage may be entirely internal; HCC must cover collection 0.
+            phase="collection-capacity";
             if !found_collection && ((typer >> 24) & 255) == 0 {
                 return Err(Error::Unsupported);
             }
             let cb =
-                (1 << 63) | (7 << 59) | (7 << 53) | (1 << 10) | s.memory.commands.physical() | 15;
+                (1 << 63) | (7 << 59) | (1 << 10) | s.memory.commands.physical() | 15;
             s.regs.write64(0x80, cb);
-            if s.regs.read64(0x80) != cb {
+            phase="CBASER-readback";
+            let actual=s.regs.read64(0x80);
+            values=[0x80,0,cb,actual];
+            if actual != cb {
                 return Err(Error::Unsupported);
             }
             s.regs.write64(0x88, 0);
-            if s.regs.read64(0x90) != 0 {
+            phase="CREADR-initial";
+            values=[0x90,0,0,s.regs.read64(0x90)];
+            if values[3] != 0 {
                 return Err(Error::Unsupported);
             }
             // 14 INTID bits: 8192 property bytes and 2048 pending bytes, both in
             // retained 64KiB zeroed allocations. PTZ only on this first publication.
-            let prop = s.memory.properties.physical() | (7 << 7) | (1 << 10) | (7 << 56) | 13;
-            let pend = s.memory.pending.physical() | (7 << 7) | (1 << 10) | (7 << 56) | (1 << 62);
-            controller.redist.write64(0x70, prop);
-            controller.redist.write64(0x78, pend);
-            if controller.redist.read64(0x70) != prop
-                || controller.redist.read64(0x78) & !(1 << 62) != pend & !(1 << 62)
-            {
+            let prop = s.memory.properties.physical() | (7 << 7) | (1 << 10) | 13;
+            let pend = s.memory.pending.physical() | (7 << 7) | (1 << 10) | (1 << 62);
+            s.redist.write64(0x70, prop);
+            s.redist.write64(0x78, pend);
+            phase="PROPBASER-readback";
+            values=[0x70,0,prop,s.redist.read64(0x70)];
+            if values[3] != prop { return Err(Error::Unsupported); }
+            phase="PENDBASER-readback";
+            values=[0x78,0,pend,s.redist.read64(0x78)];
+            if values[3] & !(1 << 62) != pend & !(1 << 62) {
                 return Err(Error::Unsupported);
             }
-            controller
-                .redist
-                .write32(0, controller.redist.read32(0) | 1);
-            controller.wait_r(0, 8, 0)?;
-            if controller.redist.read32(0) & 1 == 0 {
+            phase="EnableLPIs";
+            s.redist.write32(0, s.redist.read32(0) | 1);
+            let mut ready = false;
+            for _ in 0..LIMIT {
+                if s.redist.read32(0) & 8 == 0 { ready = true; break; }
+                core::hint::spin_loop();
+            }
+            if !ready { return Err(Error::Timeout); }
+            if s.redist.read32(0) & 1 == 0 {
                 return Err(Error::Unsupported);
             }
             s.regs.write32(0, 1);
+            phase="ITS-enable";
             if s.regs.read32(0) & 1 == 0 {
                 return Err(Error::Unsupported);
             }
         }
+        phase="MAPC";
         s.command([0x09, 0, s.target | (1 << 63), 0])?;
+        phase="MAPD";
         s.command(mapd(device, s.memory.itt.physical(), event_bits)?)?;
+        phase="INVALL";
         s.command([0x0d, 0, 0, 0])?;
+        phase="SYNC";
         s.sync()?;
         Ok(s)
+        })();
+        result.map_err(|cause|ItsInitError { phase,cause,values })
     }
     fn wait_quiet(&self) -> Result<(), Error> {
         for _ in 0..LIMIT {

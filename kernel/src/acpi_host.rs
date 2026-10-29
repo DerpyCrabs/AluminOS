@@ -387,6 +387,8 @@ impl FunctionClaim {
 pub use native::{BootstrapHost, Config};
 #[cfg(not(test))]
 pub(crate) use native::{FunctionToken, HostHeap, RuntimeDevice};
+#[cfg(all(not(test), feature="test-smp-host"))]
+pub(crate) use native::ItsMapping;
 #[cfg(not(test))]
 mod native {
     use super::*;
@@ -456,6 +458,8 @@ mod native {
         irq: Option<Irq>,
         irq_id: usize,
         maps: [Option<CachedMap>; MAPS],
+        #[cfg(feature="test-smp-host")]
+        its_claim: Option<Span>,
         next_va: u64,
         leases: Pool<Lease, OBJECTS>,
         pci: Pool<NonZeroUsize, OBJECTS>,
@@ -669,6 +673,8 @@ mod native {
                     irq: None,
                     irq_id: 0,
                     maps: [None; MAPS],
+                    #[cfg(feature="test-smp-host")]
+                    its_claim: None,
                     next_va,
                     leases: Pool::new(),
                     pci: Pool::new(),
@@ -693,6 +699,28 @@ mod native {
             self.with(|s| self.active.present(frame))
         }
         /// Native whole-allocation virtual view; all POSIX policy stays outside Host.
+        #[cfg(feature="test-cxx")]
+        pub fn reserve_owned(&self, bytes: u64, alignment: u64) -> Result<crate::arch::memory::owned::OwnedReservation> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            // Finite VA admission failure is recoverable. Unexpected native
+            // table failures already poison the independently owned service.
+            self.active.reserve(bytes, alignment).map_err(|_| HostError::Denied)
+        }
+        #[cfg(feature="test-cxx")]
+        pub fn commit_owned(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
+            offset: u64, pages: crate::frame_owner::Pages<'static>) -> Result<()> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.commit(owner, offset, pages).map_err(|_| { self.admission.poison(); HostError::Denied })
+        }
+        #[cfg(feature="test-cxx")]
+        pub fn retire_reserved(&self, owner: crate::arch::memory::owned::OwnedReservation)
+            -> Result<crate::arch::memory::owned::RetiredReservation> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.retire(owner).map_err(|_| { self.admission.poison(); HostError::Denied })
+        }
         #[cfg(any(feature = "test-cxx",feature="test-smp-host"))]
         pub fn map_owned(&self, pages: crate::frame_owner::Pages<'static>,
             layout: crate::arch::memory::owned::Layout,
@@ -877,6 +905,50 @@ mod native {
         #[cfg(feature="native-smp")]
         pub(crate) fn arm_idle_deadline(&self,deadline:u64)->Result<()> {
             self.with(|s|s.runtime.arm_timer(deadline).map_err(runtime_error))
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn take_service_redistributor(&self,
+            started: crate::arch::smp::StartedRedistributor)
+            -> Result<crate::arch::irq_boot::ServiceRedistributor> {
+            self.with(|s|s.runtime.take_service_redistributor(started).map_err(runtime_error))
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn map_its(&'static self, source: crate::dma::ItsSource) -> Result<ItsMapping> {
+            if crate::arch::runtime::current_cpu_index()!=Some(0)
+                || crate::arch::runtime::host_mask_depth()==0 {
+                return Err(HostError::Denied);
+            }
+            source.check(self).map_err(|_|HostError::Denied)?;
+            self.with(|s| {
+                let physical=Span::new(source.address(),131072)?;
+                if s.its_claim.is_some() || s.irq_depth!=0 || s.work_depth!=0
+                    || s.maps.iter().flatten().any(|m|m.physical.overlaps(physical))
+                    || s.config.mmio.iter().chain(s.ecam.iter().flatten()).any(|r|r.overlaps(physical))
+                    || s.claimed(physical) {
+                    return Err(HostError::Denied);
+                }
+                // Reuse the existing RAM/exclusion, VA and actual page-table
+                // publication checks. The window comes only from owned proof.
+                let result=s.map_with_window(&self.active,physical.start,131072,Some(physical));
+                // Close all generic access, including the retained lease, before
+                // returning a dedicated owner. A failed attempt is never retried.
+                s.its_claim=Some(physical);
+                let lease=match result { Ok(lease)=>lease, Err(error)=>{
+                    s.poisoned=true; return Err(error);
+                }};
+                let address=s.leases.get(lease)?.pointer;
+                Ok(ItsMapping { source, address, _host:self, _lease:lease })
+            })
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn initialize_service_its(&self, mapping: ItsMapping,
+            target: crate::arch::irq_boot::ServiceRedistributor, frames: &'static crate::frame_owner::Frames)
+            -> core::result::Result<crate::arch::irq_boot::ServiceRoute, crate::arch::runtime::Error> {
+            self.with(|s| {
+                let result=s.runtime.initialize_service_its(mapping,target,frames);
+                if result.is_err() { s.poisoned=true; }
+                result
+            })
         }
         fn delay(&self, ns: u64, progress: bool) {
             let start = self.now_ns();
@@ -1100,6 +1172,8 @@ mod native {
             self.claimed_except(span, None)
         }
         fn claimed_except(&self, span: Span, except: Option<NonZeroUsize>) -> bool {
+            #[cfg(feature="test-smp-host")]
+            if self.its_claim.is_some_and(|r|r.overlaps(span)) { return true; }
             self.devices
                 .iter()
                 .any(|(id, d)| Some(id) != except && d.conflicts(span))
@@ -1111,6 +1185,22 @@ mod native {
             }
             Ok(NativeConfig(self.leases.get(d.lease)?.pointer))
         }
+    }
+    /// Exclusive dedicated ITS mapping, backed by the permanently retained Host
+    /// lease/page tables and the real requester/board proof. No generic Host MMIO
+    /// operation can access this claim. Architecture consumes it into MmioRegion.
+    #[cfg(feature="test-smp-host")]
+    pub(crate) struct ItsMapping {
+        source: crate::dma::ItsSource,
+        address: usize,
+        _host: &'static BootstrapHost,
+        _lease: NonZeroUsize,
+    }
+    #[cfg(feature="test-smp-host")]
+    impl ItsMapping {
+        pub(crate) fn address(&self) -> usize { self.address }
+        pub(crate) fn physical(&self) -> u64 { self.source.address() }
+        pub(crate) fn device_id(&self) -> u32 { self.source.device_id() }
     }
     /// Immutable snapshot of authentic retained mappings. It cannot be built from
     /// addresses by a caller. Only fixed-home checked scalar MMIO is exposed.
@@ -1465,6 +1555,32 @@ mod native {
                     s.devices.get_mut(id)?.healthy = false;
                     crate::pci_device::quarantine_decode(&mut c, command, &mut s.poisoned);
                 }
+                result
+            })
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn device_prepare_msix(&self, token: &FunctionToken) -> Result<crate::pci_device::MsixLayout> {
+            if crate::arch::runtime::current_cpu_index() != Some(0)
+                || crate::arch::runtime::host_mask_depth() == 0 { return Err(HostError::Denied); }
+            self.with(|s| {
+                let mut config = s.device_config(token.0)?;
+                let device = s.devices.get(token.0)?;
+                let bars = core::array::from_fn(|i| device.bars[i]
+                    .filter(|b| b.lease.is_some() && device.borrowed_bars & (1 << i) != 0)
+                    .map(|b| b.physical.bytes()));
+                let result = crate::pci_device::prepare_msix(&mut config, bars);
+                if result.is_err() { s.devices.get_mut(token.0)?.healthy = false; }
+                result
+            })
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn device_activate_msix(&self, token: &FunctionToken, layout: &crate::pci_device::MsixLayout) -> Result<()> {
+            if crate::arch::runtime::current_cpu_index() != Some(0)
+                || crate::arch::runtime::host_mask_depth() == 0 { return Err(HostError::Denied); }
+            self.with(|s| {
+                let mut config = s.device_config(token.0)?;
+                let result = crate::pci_device::activate_msix(&mut config, layout);
+                if result.is_err() { s.devices.get_mut(token.0)?.healthy = false; }
                 result
             })
         }

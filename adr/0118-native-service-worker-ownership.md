@@ -1,13 +1,18 @@
 # ADR0118: owned native service work on fixed CPUs
 
-Status: accepted for the documented ARM/KVM scope on2026-10-29 after independent
-source/design review and final six-stage evidence reconciliation. See
+Status: the original six-stage ARM/KVM snapshot was accepted on2026-10-29 after independent
+source/design review and evidence reconciliation. Current Goal1b/performance
+candidate acceptance remains pending; later IRQ, allocator, observer and TLS
+changes are not covered by that original disposition. See
 [audit](../audits/2026-10-29-smp-final-source.md) and
 [acceptance](../tests/runtime-performance/smp/ACCEPTANCE.md).
-Native4=30.99, Linux4=30.20, native1=31.48runs/min; no artifact promotion.
+Prior six-stage controls: native4=30.99, Linux4=30.20, native1=31.48runs/min.
+The historical Goal1b control below recorded native4=31.02; it is not the current
+candidate's regression control. No artifact promotion.
 Presentation-specific contention remains unmeasured. Owned native Rust worker
 failure is isolated; arbitrary foreign/masked panic remains fail-stop. Frozen
-owner-local decoder work is allowed, ADR0119 is withdrawn, and x86 remains oneCPU.
+ImageCodec creates no decoder thread: owner-local decode is an archive-ABI
+limitation, not a placement policy. ADR0119 is withdrawn, and x86 remains oneCPU.
 
 ## Problem and selected boundary
 
@@ -652,3 +657,61 @@ owner source notification. The owner tests finished during retirement; notifying
 first permits an early wake to observe false with no later wake. A focused guest
 asserts the actual final-notification boundary on the owned worker failure path
 before reordering all three normal/error exits. No new unsafe or ABI is needed.
+
+## Goal 1b follow-up qualification (2026-10-29)
+
+The existing implementation's newly requested qualification gates now pass on
+spark-3. The dedicated `smp-http-stress` profile extends the
+closest real BrowserOwner callback fixture, leaving the production archives
+and scheduler policy unchanged. Its one additional unsafe lexical block calls
+the existing synchronous request-copy ABI with stack-owned descriptors; no
+pointer is transferred to the service CPU. The callback descriptor reads retain
+the existing proof and budget. No unsafe Send qualification is added.
+
+The guest completes10,000 requests:8,971 successful bodies,997 cancellations
+after live headers and32 pending requests terminated during shutdown. Exactly
+10,000 terminal callbacks run on CPU0; the CPU2 worker joins exit0. The original
+owned-operation panic fixture remains separate. See
+[stress evidence](../tests/runtime-performance/smp/goal1b-stress.json).
+
+The page-load matrix has ten visually accepted trials per page/configuration
+(60 accepted/62 attempted). Two native4 Google loads with a failed visible logo
+are explicitly rejected and retained; their low-level connection failure cause
+is unresolved, so no zero-failure reliability claim is made. Native4 network/TLS
+classified samples occur on CPU2, while native1 uses CPU0. Frozen ImageCodec has
+no decoder thread and remains owner-local as an archive-ABI limitation.
+
+Exact navigation also required the OS reader-retirement correction in ADR0097;
+its copy at backing-store replacement is included in every final native timing.
+The frozen archives remain unchanged. Final native4 Speedometer regression
+control:31.02runs/min,10iterations/16suites/480steps, compared with prior30.99.
+This is one control observation, not a multicore performance claim. Full
+medians/p90, per-CPU attribution, rejected attempts, input rehashes and remaining
+measurement limits are in the
+[Goal1b comparison](../tests/runtime-performance/page-load/COMPARISON.md).
+
+### Subsequent IRQ-driven service work (2026-10-29)
+
+The historical matrix and control above do not qualify the current performance
+candidate or prove superiority over Linux. The active comparison requires fresh
+QMP-Enter/display timing, clock/profile alignment and comparable backing/cold
+state; retained older samples must not be substituted for that evidence.
+
+Native4 now configures a shared RX/TX/config MSI-X vector on CPU0 through the
+original admitted Device and BAR owners, then transfers the same narrow runtime
+capability to CPU2. The complete table/PBA extents and register exclusions are
+checked before enabling MSI-X under MASKALL. All table writes and event mappings
+are read back before removing masks. No Device or Host gains Send. Runtime
+configuration stays revoked and failures retain/quarantine all backing.
+
+The permanently installed AP handler updates counters only. Foreground dispatch
+wakes the worker on a changed IRQ observation; the worker also tests its
+pre-drive observation inside the wait predicate. Queue notification arming uses
+the full DMA barrier and recheck; blocked output suppresses notification until
+owner acknowledgment. The finite10ms fallback remains during qualification.
+Native1 remains polling, so these pilots cannot establish pure SMP scaling.
+
+The first page-load pilot confirms actual service LPI delivery on CPU2 and a
+complete fixture index. It is one timing observation, not a median/p90 result or
+an official Speedometer run. Detailed evidence and open gates are in
+[MSI-X wake investigation](/home/crab/Projects/AluminOS-evidence/cleanup-2026-10-29/page-load/investigation/msix-wake01/review.json).

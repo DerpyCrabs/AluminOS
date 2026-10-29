@@ -314,7 +314,9 @@ static TLS_CLOCK:TlsClock = TlsClock;
 static TLS_ENTROPY:TlsEntropy = TlsEntropy;
 static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
 
-pub const INITIAL_URL: &str = if cfg!(feature="test-browser-speedometer") {
+pub const INITIAL_URL: &str = if cfg!(feature="test-page-load") {
+    "https://aluminos.test/page-load-blank"
+} else if cfg!(feature="test-browser-speedometer") {
     "https://aluminos.test/speedometer/"
 } else if cfg!(feature="test-browser-google") {
     "https://www.google.com/"
@@ -347,6 +349,12 @@ fn setup(boot: Boot) -> Started {
         fatal();
     }
     stage("resources");
+    #[cfg(feature="test-browser-smp")]
+    if crate::browser_smp::homes().cpu_count()>2 {
+        let destination=require(running.service_destination(2));
+        let (home,intid)=require(device.prepare_irq(destination,frames));
+        with_console(|c| { writeln!(c,"AluminOS: NET-IRQ ITS-READY home={home} intid={intid} source=enabled").ok(); });
+    }
     let permissions = Permissions {read:true,write:true,execute:true};
     let mut backend = require(unsafe {Backend::new(host,frames,scheduler_access(),
         require(AssignedComponentId::new(1)), PermissionPolicy {root:permissions,
@@ -635,6 +643,8 @@ pub unsafe fn run(
         #[cfg(feature="test-browser-smp")]
         let observed=crate::browser_smp::epoch();
         #[cfg(feature="test-browser-smp")]
+        let irq_observed=home_services.irq_observation();
+        #[cfg(feature="test-browser-smp")]
         home_services.before_run();
         let result = require(scheduler.run(1));
         if TERMINAL.load(Ordering::Acquire) {
@@ -657,7 +667,7 @@ pub unsafe fn run(
             // Host stall services clock/IRQ; repeat bounded intervals so native
             // event delivery stays live even without a scheduler deadline.
             #[cfg(feature="test-browser-smp")]
-            crate::browser_smp::primary_idle(observed,next_deadline);
+            crate::browser_smp::primary_idle(observed,next_deadline,irq_observed);
             #[cfg(not(feature="test-browser-smp"))]
             {
                 let now=host.now_ns();

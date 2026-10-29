@@ -58,7 +58,12 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
     let archive = cache.join("limine-binary.tar.xz");
     if !archive.exists() {
         let part = cache.join(format!("download-{}.part", std::process::id()));
-        checked(
+        if let Some(source) = std::env::var_os("ALUMINOS_LIMINE_ARCHIVE") {
+            // Reuse authenticated bytes when the release server is unavailable.
+            // The copied build input is verified again below before publication.
+            verify(Path::new(&source), pin("limine_sha256"))?;
+            fs::copy(source, &part)?;
+        } else { checked(
             Command::new("curl")
                 .args([
                     "--fail",
@@ -71,7 +76,7 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
                 ])
                 .arg(&part)
                 .arg(pin("limine_url")),
-        )?;
+        )?; }
         verify(&part, pin("limine_sha256"))?;
         fs::rename(part, &archive)?;
     }
@@ -115,6 +120,10 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
         .arg(arch.triple());
     // Separate build trees prevent feature-unification or stale artifact confusion.
     cmd.arg("--target-dir").arg(output.join("cargo"));
+    if std::env::var("ALUMINOS_PAGE_LOAD").ok().as_deref() == Some("1") {
+        if !case.is_diagnostic_browser() { return Err("page-load metrics require diagnostic browser".into()); }
+        cmd.args(["--features", "test-page-load"]);
+    }
     if let Some(feature) = case.feature() {
         cmd.args(["--features", feature]);
     }
@@ -466,7 +475,7 @@ fn boot(
     fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
     let version = Command::new(&binary).arg("--version").output()?;
     fs::write(logs.join("qemu-version.txt"), version.stdout)?;
-    let mut https_fixture = if case.uses_network() && (!case.is_runtime_benchmark() || matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpBrowserShared)) {
+    let mut https_fixture = if case.uses_network() && (!case.is_runtime_benchmark() || matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress | ImageCase::SmpBrowserShared)) {
         let directory = logs.join("https");
         fs::create_dir(&directory)?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
@@ -475,9 +484,10 @@ fn boot(
         Some(if case.is_speedometer() {
             xtask::network::Fixture::start_speedometer(&root.join("toolchains/speedometer-2.0/server.py"), &directory)?
         } else if case == ImageCase::SmpForeign { xtask::network::Fixture::start_worker(&directory)? }
+        else if case == ImageCase::SmpHttpStress { xtask::network::Fixture::start_stress(&directory)? }
         else { xtask::network::Fixture::start(&directory)? })
     } else { None };
-    if case.is_runtime_benchmark() && !matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpBrowserShared) {
+    if case.is_runtime_benchmark() && !matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress | ImageCase::SmpBrowserShared) {
         fs::create_dir(logs.join("https"))?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
             fs::copy(fat.parent().unwrap().join("https").join(name), logs.join("https").join(name))?;
@@ -599,7 +609,7 @@ fn boot(
             .and_then(|v| xtask::smp::validate_foreign(&serial).map(|()| v))
     } else if case.is_runtime_benchmark() {
         classify(arch, completion.status.code(), &serial, completion.timed_out, &lifecycle)
-            .and_then(|v| (if case == ImageCase::SmpBrowserShared { xtask::smp::validate_browser_shared(&serial) } else if case == ImageCase::SmpBrowserOwner { xtask::smp::validate_browser_owner(&serial) } else if case == ImageCase::SmpForeign { xtask::smp::validate_foreign(&serial) } else if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
+            .and_then(|v| (if case == ImageCase::SmpBrowserShared { xtask::smp::validate_browser_shared(&serial) } else if case == ImageCase::SmpHttpStress { xtask::smp::validate_http_stress(&serial) } else if case == ImageCase::SmpBrowserOwner { xtask::smp::validate_browser_owner(&serial) } else if case == ImageCase::SmpForeign { xtask::smp::validate_foreign(&serial) } else if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
     } else if case.is_diagnostic_browser() {
         if case.is_speedometer() { xtask::browser::classify_speedometer_diagnostic(&serial) }
         else { xtask::browser::classify_google_diagnostic(&serial) }
@@ -649,6 +659,7 @@ fn boot(
             verdict = verdict.and_then(|v| {
                 let result=if case==ImageCase::SmpForeign {xtask::network::verify_worker_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::SmpBrowserShared {xtask::network::verify_shared_https(&serial,&evidence,&nonce)}
+                    else if case==ImageCase::SmpHttpStress {xtask::network::verify_stress_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::SmpBrowserOwner {xtask::network::verify_owner_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::Browser && arch==Arch::Aarch64 {xtask::browser::verify_startup_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::Browser {xtask::browser::verify_https(&serial,&evidence,&nonce)}
@@ -989,7 +1000,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );

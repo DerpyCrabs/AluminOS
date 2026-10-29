@@ -1,5 +1,5 @@
 //! Sole-CPU mapping facade; ADR0116 and HACKS X86-SMP-DEFERRED.
-use super::{Active, owned::{Access, Layout, OwnedMapping}};
+use super::{Active, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
 use crate::{arch::runtime::{Runtime, Error, MappingContext}, frame_owner::Pages};
 use aluminos_memory::{Mapping, tables::InspectionReport};
 use core::cell::{Cell, RefCell};
@@ -9,6 +9,15 @@ pub(crate) struct HostMappings {
     poisoned: Cell<bool>,
 }
 impl HostMappings {
+    pub(crate) fn reserve(&self, _: u64, _: u64) -> Result<OwnedReservation, Error> {
+        Err(Error::OwnedMemory("reservation unsupported"))
+    }
+    pub(crate) fn commit(&self, owner: &mut OwnedReservation, _: u64, _: Pages<'static>) -> Result<(), Error> {
+        match *owner {}
+    }
+    pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
+        match owner {}
+    }
     /// # Safety
     /// Permanent exclusive owner; no concurrent CPU, IRQ or surviving borrower.
     /// Runtime belongs to this same retained Active and sole execution CPU.

@@ -53,6 +53,10 @@ pub unsafe trait QueueMemory {
     fn publish(&mut self);
     fn acquire(&mut self);
     fn before_doorbell(&mut self);
+    /// Order notification-control stores before subsequent used-ring loads
+    /// across the coherent DMA domain. Requires a full store-to-load barrier;
+    /// publish (store-only) followed by acquire (load-only) is insufficient.
+    fn notification_barrier(&mut self);
 }
 
 /// PCI/DMA adapter boundary. Values are host integers; register wire order is LE.
@@ -62,7 +66,9 @@ pub unsafe trait QueueMemory {
 /// borrowed backing owners must outlive the driver, including its quarantine.
 /// Backing borrows must refer to permanently retained owners; merely forgetting
 /// a borrowed adapter does not extend its owners' lifetimes. Memory decode must
-/// already be enabled using Device::enable_memory, MSI/MSI-X disabled.
+/// already be enabled using Device::enable_memory, MSI/MSI-X disabled at
+/// construction. Only an authenticated InterruptSetup transaction may enable
+/// MSI-X later, before runtime ownership transfer.
 /// No other actor may reset, reconfigure, submit or access these queues. Config
 /// and BAR methods must use the genuine bounded handles (no reconstructed MMIO).
 /// `allocate` returns zeroed, published storage for this same requester and retains
@@ -77,4 +83,14 @@ pub unsafe trait Transport {
     fn bar_write(&mut self, bar: u8, offset: u64, width: Width, value: u64) -> Result<(), Error>;
     fn allocate(&mut self, layout: queue::Layout) -> Result<Self::Memory, Error>;
     fn enable_dma(&mut self) -> Result<(), Error>;
+}
+/// Optional bootstrap interrupt setup. The associated route is supplied by the
+/// platform's authentic controller admission, not a generic numeric message.
+/// Each method must reject runtime/peer access and retain all owners on failure.
+/// prepare leaves the PCI function masked and programs/readbacks its table;
+/// activate removes that mask only after the core confirms event assignments.
+pub trait InterruptSetup: Transport {
+    type Route;
+    fn prepare_interrupts(&mut self, route: &Self::Route) -> Result<u16, Error>;
+    fn activate_interrupts(&mut self) -> Result<(), Error>;
 }

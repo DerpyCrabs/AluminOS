@@ -34,7 +34,11 @@ mod native {
         let _mask = Mask::new(host);
         let mut backend = prepare(host, device, frames, interpreter, launch)?;
         let runtime = backend.runtime_candidate()?;
-        Driver::initialize(backend, 100_000).map(|driver| NativeNet { host, driver, runtime })
+        #[cfg(feature="test-smp-host")]
+        let irq_source=Some(backend.its_source()?);
+        Driver::initialize(backend, 100_000).map(|driver| NativeNet { host, driver, runtime,
+            #[cfg(feature="test-smp-host")] irq_source,
+            #[cfg(feature="test-smp-host")] irq_route:None })
     }
 
     /// Bounded queue owner; no shutdown/reclamation or transport escape API.
@@ -42,12 +46,48 @@ mod native {
         host: &'static BootstrapHost,
         driver: Driver<Backend, 64>,
         runtime: Arc<RuntimeDevice>,
+        #[cfg(feature="test-smp-host")]
+        irq_source: Option<crate::dma::ItsSource>,
+        #[cfg(feature="test-smp-host")]
+        irq_route: Option<crate::arch::irq_boot::ServiceRoute>,
+    }
+    #[cfg(feature="test-smp-host")]
+    #[derive(Debug)]
+    pub(crate) enum IrqPrepareError {
+        State,
+        Mapping(aluminos_acpi::host::HostError),
+        Destination(aluminos_acpi::host::HostError),
+        Route(crate::arch::runtime::Error),
+        Device(aluminos_net::Error),
     }
     impl NativeNet {
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn prepare_irq(&mut self, destination: crate::arch::smp::StartedRedistributor,
+            frames: &'static Frames) -> Result<(usize,u32), IrqPrepareError> {
+            let _mask=Mask::new(self.host);
+            let result=(|| {
+            if !self.runtime.boot() || self.irq_route.is_some() { return Err(IrqPrepareError::State); }
+            let source=self.irq_source.take().ok_or(IrqPrepareError::State)?;
+            let mapping=self.host.map_its(source).map_err(IrqPrepareError::Mapping)?;
+            let target=self.host.take_service_redistributor(destination).map_err(IrqPrepareError::Destination)?;
+            let route=self.host.initialize_service_its(mapping,target,frames).map_err(IrqPrepareError::Route)?;
+            let identity=(route.notification.home(),route.notification.id());
+            self.driver.enable_interrupts(&route).map_err(IrqPrepareError::Device)?;
+            self.irq_route=Some(route);
+            Ok(identity)
+            })();
+            if result.is_err() { self.runtime.quarantine(); }
+            result
+        }
         /// One-way transfer of the initialized polling device. No reset/reclaim
         /// or affine transport access survives on the returned private wrapper.
         pub(crate) fn into_fixed(self, home: usize) -> Result<FixedNet, Error> {
             let _mask = Mask::new(self.host);
+            #[cfg(feature="test-smp-host")]
+            if self.irq_route.as_ref().is_some_and(|r|r.notification.home()!=home) {
+                self.runtime.quarantine();
+                return Err(Error::Backend);
+            }
             if self.runtime.transfer(home).is_err() {
                 self.runtime.quarantine();
                 return Err(Error::Backend);
@@ -55,6 +95,10 @@ mod native {
             Ok(FixedNet { net: self, home })
         }
         pub fn diagnostic(&self) -> [u64; 3] { self.driver.diagnostic() }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn irq(&self) -> Option<crate::arch::smp::ServiceIrq> {
+            self.irq_route.as_ref().map(|r| r.notification)
+        }
     }
     /// Exclusively owned runtime network authority. Private affine fields keep
     /// this !Sync. Sending is allowed; use on any CPU except its selected home is denied.
@@ -79,6 +123,13 @@ mod native {
         #[cfg(feature="test-smp-foreign")]
         pub(crate) fn probe_quarantine(&self) { self.net.runtime.quarantine(); }
         pub(crate) fn diagnostic(&self) -> [u64; 3] { self.net.driver.diagnostic() }
+        pub(crate) fn prepare_wait(&mut self, arm: bool) -> Result<bool, aluminos_net::Error> {
+            self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
+            let _mask = Mask::new(self.net.host);
+            let result = self.net.driver.prepare_wait(arm);
+            if result.is_err() { self.net.runtime.quarantine(); }
+            result
+        }
     }
     #[cfg(feature="test-smp-foreign")]
     static DROP_DENIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

@@ -41,6 +41,9 @@ unsafe impl QueueMemory for Memory {
     fn before_doorbell(&mut self) {
         self.log.borrow_mut().push("barrier");
     }
+    fn notification_barrier(&mut self) {
+        self.log.borrow_mut().push("notification-barrier");
+    }
 }
 pub fn read(b: &[u8], o: usize, w: Width) -> u64 {
     let mut a = [0; 8];
@@ -58,6 +61,7 @@ pub struct Queue {
     pub consumed: u16,
     pub used: u16,
     pub notify_off: u16,
+    pub vector: u16,
 }
 pub struct Model {
     pub cfg: [u8; 256],
@@ -83,6 +87,8 @@ pub struct Model {
     pub dma: bool,
     pub notifications: Vec<u16>,
     pub led_events: Vec<(u16, u16, u32)>,
+    pub reject_vector: Option<u16>,
+    pub vector_writes: Vec<(u16, u16)>,
 }
 pub struct Backend(pub Rc<RefCell<Model>>);
 impl Drop for Backend {
@@ -132,6 +138,8 @@ pub fn model() -> (Backend, Rc<RefCell<Model>>) {
         dma: false,
         notifications: vec![],
         led_events: vec![],
+        reject_vector: None,
+        vector_writes: vec![],
     };
     write(&mut m.cfg, 0, Width::U16, 0x1af4);
     write(&mut m.cfg, 2, Width::U16, 0x1052);
@@ -193,6 +201,7 @@ unsafe impl Transport for Backend {
                 u64::from(m.generation)
             }
             24 => u64::from(m.queues[q].size),
+            26 => u64::from(m.queues[q].vector),
             28 => u64::from(m.queues[q].enabled),
             30 => u64::from(m.queues[q].notify_off),
             0x200 => {
@@ -235,6 +244,13 @@ unsafe impl Transport for Backend {
             }
             22 => m.selected = v as usize,
             24 => m.queues[q].size = v as u16,
+            16 | 26 => {
+                let event = if o == 16 { u16::MAX } else { q as u16 };
+                m.vector_writes.push((event, v as u16));
+                let value = if m.reject_vector == Some(event) && v != 0xffff { 0xffff } else { v };
+                if o == 16 { write(&mut m.common, 16, w, value); }
+                else { m.queues[q].vector = value as u16; }
+            }
             28 => {
                 assert!(m.dma);
                 m.queues[q].enabled = v == 1;

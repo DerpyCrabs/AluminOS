@@ -48,6 +48,9 @@ impl Frame {
     }
 }
 pub trait FrameSink {
+    /// Whether one more frame can be retained. Checked before consuming an RX
+    /// completion; false leaves it owned by the driver until a later poll.
+    fn can_receive(&self) -> bool { true }
     /// Synchronous CPU-only borrow, valid during this call; do not reenter driver.
     fn receive(&mut self, frame: FrameRef<'_>);
 }
@@ -58,5 +61,7 @@ pub trait NetworkDevice {
     fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), Error>;
     /// Process at most `budget` total RX and TX completions, capped by queue limits.
     /// Returns completions consumed, including TX reclamation. Zero does no I/O.
+    /// Check sink readiness before each RX completion; TX reclamation must still
+    /// progress when the sink is full (within the same total completion budget).
     fn poll(&mut self, budget: usize, sink: &mut dyn FrameSink) -> Result<usize, Error>;
 }

@@ -26,12 +26,12 @@ while (($#)); do
 done
 case "$action" in demo|build|run|test|host-test|arch-check) ;; *) echo 'Use demo, build, run, test, host-test or arch-check' >&2; exit 2 ;; esac
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
-case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
 if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
 if [[ -n "$browser_candidate" ]]; then
     [[ "$browser_candidate" =~ ^[a-zA-Z0-9_-]+@[0-9a-f]{64}$ && "$target" == aarch64 ]] || { echo 'Candidate requires aarch64 and id@sha256' >&2; exit 2; }
-    case "$action:$image_case" in build:browser*|run:browser*|test:browser*|build:mapping-benchmark|run:mapping-benchmark|test:mapping-benchmark|build:memory-compare|run:memory-compare|test:memory-compare|build:owner-ledger|run:owner-ledger|test:owner-ledger|build:smp-foreign|run:smp-foreign|test:smp-foreign|build:smp-browser-owner|run:smp-browser-owner|test:smp-browser-owner|build:smp-browser-shared|run:smp-browser-shared|test:smp-browser-shared) ;; *) echo 'Candidate requires a browser image build/run/test' >&2; exit 2;; esac
+    case "$action:$image_case" in build:browser*|run:browser*|test:browser*|build:mapping-benchmark|run:mapping-benchmark|test:mapping-benchmark|build:memory-compare|run:memory-compare|test:memory-compare|build:owner-ledger|run:owner-ledger|test:owner-ledger|build:smp-foreign|run:smp-foreign|test:smp-foreign|build:smp-http-stress|run:smp-http-stress|test:smp-http-stress|build:smp-browser-owner|run:smp-browser-owner|test:smp-browser-owner|build:smp-browser-shared|run:smp-browser-shared|test:smp-browser-shared) ;; *) echo 'Candidate requires a browser image build/run/test' >&2; exit 2;; esac
 fi
 if [[ "$action" == demo && ( "$target" != x86_64 || "$image_case" != browser ) ]]; then
     echo 'demo requires x86_64 and the complete browser image' >&2; exit 2
@@ -39,7 +39,7 @@ fi
 if [[ ( "$image_case" == browser-google || "$image_case" == browser-speedometer || "$image_case" == mapping-benchmark || "$image_case" == memory-compare || "$image_case" == owner-ledger ) && "$target" != aarch64 ]]; then
     echo "$image_case requires explicit --target aarch64" >&2; exit 2
 fi
-if [[ ( "$image_case" == smp || "$image_case" == smp-topology || "$image_case" == smp-runtime || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-personality || "$image_case" == smp-host || "$image_case" == smp-foreign || "$image_case" == smp-browser-owner || "$image_case" == smp-browser-shared || "$image_case" == browser-google-smp || "$image_case" == browser-speedometer-smp || "$image_case" == browser-speedometer-smp-single ) && "$target" != aarch64 ]]; then
+if [[ ( "$image_case" == smp || "$image_case" == smp-topology || "$image_case" == smp-runtime || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-personality || "$image_case" == smp-host || "$image_case" == smp-foreign || "$image_case" == smp-http-stress || "$image_case" == smp-browser-owner || "$image_case" == smp-browser-shared || "$image_case" == browser-google-smp-single || "$image_case" == browser-google-smp || "$image_case" == browser-speedometer-smp || "$image_case" == browser-speedometer-smp-single ) && "$target" != aarch64 ]]; then
     echo 'SMP requires explicit --target aarch64' >&2; exit 2
 fi
 if [[ "$image_case" == cxx && "$target" != x86_64 ]]; then

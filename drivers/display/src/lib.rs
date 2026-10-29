@@ -223,13 +223,7 @@ pub fn present_words(
     if frame.stride() < row || frame.bytes().len() != len {
         return Err(Error::InvalidFrame);
     }
-    for source in frame.bytes().chunks_exact(frame.stride()) {
-        for pixel in source[..row].chunks_exact(4) {
-            if pixel[0] > pixel[3] || pixel[1] > pixel[3] || pixel[2] > pixel[3] {
-                return Err(Error::InvalidFrame);
-            }
-        }
-    }
+    frame.validate_pixels().map_err(|_| Error::InvalidFrame)?;
     for (y, source) in frame.bytes().chunks_exact(frame.stride()).enumerate() {
         for (x, pixel) in source[..row].chunks_exact(4).enumerate() {
             let word = (u32::from(pixel[0]) << info.shifts[0])

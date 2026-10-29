@@ -15,6 +15,7 @@ pub(crate) struct Channel {
     epoch: AtomicU64,
     token: WaitToken,
     finished: AtomicBool,
+    irq: Option<crate::arch::smp::ServiceIrq>,
 }
 struct Job { channel: Arc<Channel>, host: &'static BootstrapHost, net: FixedNet, config: aluminos_network::Config, stamp: u64 }
 static JOB: spin::Mutex<Option<Job>> = spin::Mutex::new(None);
@@ -23,7 +24,7 @@ impl Channel {
     pub(crate) fn launch(host: &'static BootstrapHost, net: NativeNet, config: aluminos_network::Config, home: usize, stamp: u64) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
         let channel = Arc::new(Self { supervisor: Arc::new(spin::Mutex::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
-            owner: spin::Mutex::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false) });
+            owner: spin::Mutex::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.irq() });
         *JOB.lock() = Some(Job { channel: channel.clone(), host, net: net.into_fixed(home).map_err(|_| ())?, config, stamp });
         crate::browser_smp::notify_home(home);
         Ok(channel)
@@ -64,9 +65,17 @@ impl Channel {
         self.wake_worker();
     }
     pub(crate) fn retired(&self) -> bool { self.supervisor.lock().retired() }
+    #[cfg(feature="test-smp-http-stress")]
+    pub(crate) fn probe_retirement(&self) -> (usize, usize, bool, bool) {
+        let supervisor = self.supervisor.lock();
+        (supervisor.active(), supervisor.pending(), supervisor.cancellation().is_some(), supervisor.retired())
+    }
     pub(crate) fn finished(&self) -> bool { self.finished.load(Ordering::Acquire) }
+    pub(crate) fn irq_observation(&self) -> Option<aluminos_platform::IrqObservation> { self.irq.map(|i| i.observe()) }
+    pub(crate) fn irq_wake(&self) { if !self.finished() { self.wake_worker(); } }
+    pub(crate) fn irq_counts(&self) -> Option<(usize, u64, u64)> { self.irq.map(|i| (i.home(), i.count(), i.delivered())) }
 }
-pub(crate) fn spawn(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Option<JoinHandle> {
+pub(crate) fn spawn(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Option<(JoinHandle, Arc<Channel>)> {
     let job = {
         let mut pending = JOB.lock();
         if crate::arch::runtime::current_cpu_index() != Some(pending.as_ref()?.net.home()) { return None; }
@@ -75,7 +84,8 @@ pub(crate) fn spawn(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, f
     let _mask = crate::virtio_device::Mask::new(job.host);
     let stack = PageStack::allocate(frames, 256).expect("HTTP stack");
     let tls = ProbeTls::allocate(frames, job.net.home()).expect("HTTP TLS");
-    Some(scheduler.spawn(Box::new(stack), Box::new(tls), Task::new(move |thread| run(job, scheduler, thread))).expect("HTTP task"))
+    let channel = job.channel.clone();
+    Some((scheduler.spawn(Box::new(stack), Box::new(tls), Task::new(move |thread| run(job, scheduler, thread))).expect("HTTP task"), channel))
 }
 fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -> Exit {
     let Job { channel, host, net, config, stamp } = job;
@@ -83,8 +93,10 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
         Ok(worker) => worker,
         Err(_) => { channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
     };
+    let mut ready_polls = 0u8;
     loop {
         let observed = channel.epoch.load(Ordering::Acquire);
+        let irq_observed = channel.irq_observation();
         #[cfg(feature="test-smp-browser-owner")]
         if crate::browser_http_probe::panic_requested() { worker.probe_fail_next(); }
         let result = match worker.drive(scheduler) {
@@ -100,13 +112,32 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
             drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(0);
         }
         if result.published != 0 || cancelling || (pending && !result.blocked) {
+            ready_polls = 0;
             thread.yield_now(); continue;
         }
-        // Existing browser networking used a finite10ms poll. Publication and
-        // acknowledgments wake immediately; this deadline bounds device polling.
+        let now = host.now_ns();
+        let due = worker.poll_at().and_then(|ms| ms.checked_mul(1_000_000));
+        // Drain ready stack/TLS work with a yield between bounded operations.
+        // Eight immediate polls cap a persistent Busy/immediate-deadline loop;
+        // external ingress still has the existing finite 10ms fallback.
+        if !result.blocked && !worker.quiescent() && due.is_some_and(|at| at <= now)
+            && ready_polls < 8 {
+            ready_polls += 1;
+            thread.yield_now(); continue;
+        }
+        ready_polls = 0;
         let deadline = if result.blocked || worker.quiescent() { None }
-            else { Some(host.now_ns().checked_add(10_000_000).expect("HTTP deadline")) };
-        thread.wait(&channel.token, deadline, &mut || channel.epoch.load(Ordering::Acquire) == observed);
+            else {
+                let cap = now.checked_add(10_000_000).expect("HTTP deadline");
+                Some(due.filter(|at| *at > now).map_or(cap, |at| at.min(cap)))
+            };
+        match worker.prepare_wait(!result.blocked && !worker.quiescent()) {
+            Ok(true) => { thread.yield_now(); continue; }
+            Ok(false) => (),
+            Err(_) => { drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
+        }
+        thread.wait(&channel.token, deadline, &mut || channel.epoch.load(Ordering::Acquire) == observed
+            && irq_observed.is_none_or(|irq| irq.is_current()));
     }
 }
 struct Capture {

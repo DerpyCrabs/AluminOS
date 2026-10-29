@@ -127,6 +127,18 @@ impl Desktop {
         node.content = Content::Image(image);
         self.scene.update(window.content, node)
     }
+    /// Preserve the displayed pixels while retiring an application's backing
+    /// allocation. This is an ownership transition, not a presentation: geometry,
+    /// format and scene contents stay identical, with independently owned bytes.
+    pub fn snapshot_content(&mut self, id: WindowId) -> Result<(), Error> {
+        let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
+        let mut node = self.scene.get(window.content)?.clone();
+        let Content::Image(image) = &node.content else { return Ok(()); };
+        let mut snapshot = Frame::new_with_format(image.width(), image.height(), image.stride(), image.format())?;
+        snapshot.bytes_mut().copy_from_slice(image.bytes());
+        node.content = Content::Image(snapshot.freeze()?);
+        self.scene.update(window.content, node)
+    }
     /// Native shell chrome within the existing title strip, below the pointer.
     /// The outer margins remain available for system window dragging.
     pub fn set_title_content(&mut self,id:WindowId,image:Image)->Result<(),Error> {

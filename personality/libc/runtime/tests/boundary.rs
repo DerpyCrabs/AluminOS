@@ -107,6 +107,24 @@ fn parked() {
     );
     nested();
 }
+fn preparing_with_full_reservation(b: &Backend) {
+    // A synchronous interleaving at the real backend boundary: both the mask
+    // and ledger lock must have ended before the slow allocation begins.
+    assert_eq!(b.depth.get(), 0);
+    // SAFETY: the test retains owners[0], containing an initialized i32, until
+    // this synchronous allocation hook returns and all wake operations finish.
+    assert_eq!(unsafe { aluminos_libc_v1_FutexWake(PIN.load(Ordering::Relaxed) as *mut i32, true) }, 2);
+    let mut untouched = 1usize as *mut c_void;
+    // SAFETY: output is a private writable local; the sentinel is never read
+    // through as a pointer and must remain unchanged on allocation failure.
+    assert_eq!(unsafe { aluminos_libc_v1_AnonAllocate(4096, &mut untouched) }, 12);
+    assert_eq!(untouched as usize, 1);
+}
+fn preparing_mapping(b: &Backend) {
+    assert_eq!(b.depth.get(), 0);
+    // SAFETY: same retained initialized word as the anonymous preparation hook.
+    assert_eq!(unsafe { aluminos_libc_v1_FutexWake(PIN.load(Ordering::Relaxed) as *mut i32, true) }, 2);
+}
 #[test]
 fn c_boundary_semantics() {
     unsafe {
@@ -277,6 +295,35 @@ fn c_boundary_semantics() {
         assert_eq!(aluminos_libc_v1_AnonFree(aligned, 8192), 22);
         assert_eq!(aluminos_libc_v1_AnonFree(aligned, 4097), 0);
         assert_eq!(aluminos_libc_v1_AnonFree(aligned, 4097), 22);
+        // Reserve the last anonymous slot, then interleave a wake and another
+        // allocation from inside backend preparation. Failure must roll back
+        // its reservation; retries may not gradually consume capacity.
+        b.hook.set(None);
+        let mut owners = [ptr::null_mut(); 15];
+        for owner in &mut owners { assert_eq!(aluminos_libc_v1_AnonAllocate(4096, owner), 0); }
+        (owners[0] as *mut i32).write(0);
+        PIN.store(owners[0] as usize, Ordering::Relaxed);
+        for _ in 0..32 {
+            b.allocation_hook.set(Some(preparing_with_full_reservation));
+            b.fail.set(true);
+            let mut untouched = 1usize as *mut c_void;
+            assert_eq!(aluminos_libc_v1_AnonAllocate(4096, &mut untouched), 12);
+            assert_eq!(untouched as usize, 1);
+            b.fail.set(false);
+        }
+        let mut last = ptr::null_mut();
+        b.allocation_hook.set(Some(preparing_with_full_reservation));
+        assert_eq!(aluminos_libc_v1_AnonAllocate(4096, &mut last), 0);
+        // The synthetic mapper returns Unsupported. Repeated errors must free
+        // mapping capacity and permit a real pin/wake during its preparation.
+        for _ in 0..32 {
+            b.mapping_hook.set(Some(preparing_mapping));
+            let mut untouched = 1usize as *mut c_void;
+            assert_eq!(r.vm_map(ptr::null_mut(),4096,3,0x22,-1,0,&mut untouched),95);
+            assert_eq!(untouched as usize,1);
+        }
+        assert_eq!(aluminos_libc_v1_AnonFree(last,4096),0);
+        for owner in owners { assert_eq!(aluminos_libc_v1_AnonFree(owner,4096),0); }
         assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 2, &mut read), 22);
         assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 0, &mut read), 0);
         aluminos_libc_v1_Yield();

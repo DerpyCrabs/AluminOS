@@ -130,8 +130,14 @@ mod native {
         frames: &'static Frames,
         bars: [Option<ManuallyDrop<Bar<'static>>>; 6],
         runtime: Option<Arc<RuntimeDevice>>,
+        #[cfg(feature="test-smp-host")]
+        msix: Option<crate::pci_device::MsixLayout>,
     }
     impl Backend {
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn its_source(&self) -> Result<crate::dma::ItsSource, Error> {
+            self.domain.its_source().map_err(|_|Error::Backend)
+        }
         // Only NativeNet requests this after exclusive transport preparation.
         pub(crate) fn runtime_candidate(&mut self) -> Result<Arc<RuntimeDevice>, Error> {
             if self.runtime.is_some() { return Err(Error::Backend); }
@@ -182,12 +188,50 @@ mod native {
             frames,
             bars,
             runtime: None,
+            #[cfg(feature="test-smp-host")]
+            msix: None,
         };
         interrupts_disabled(|o, w| backend.config_read(o, w))?;
         device.enable_memory().map_err(|_| Error::Backend)?;
         Ok(backend)
     }
 
+    #[cfg(feature="test-smp-host")]
+    impl aluminos_virtio::InterruptSetup for Backend {
+        type Route = crate::arch::irq_boot::ServiceRoute;
+        fn prepare_interrupts(&mut self, route: &Self::Route) -> Result<u16, Error> {
+            if self.runtime().is_some() || self.msix.is_some()
+                || crate::arch::runtime::current_cpu_index() != Some(0) {
+                return Err(Error::Backend);
+            }
+            let layout = self.device.prepare_msix().map_err(|_| Error::Backend)?;
+            let bar = layout.table_bar;
+            let base = layout.table_offset;
+            // Every entry is masked, including unused stale entries. Existing
+            // bounded BAR access supplies volatile operations and ISA barriers.
+            for index in 0..layout.entries {
+                let offset = base + u64::from(index) * 16 + 12;
+                self.bar_write(bar, offset, Width::U32, 1)?;
+                if self.bar_read(bar, offset, Width::U32)? != 1 { return Err(Error::Config); }
+            }
+            for (offset, value) in [(0, route.message.address as u32),
+                (4, (route.message.address >> 32) as u32), (8, route.message.data)] {
+                self.bar_write(bar, base + offset, Width::U32, u64::from(value))?;
+                if self.bar_read(bar, base + offset, Width::U32)? != u64::from(value) { return Err(Error::Config); }
+            }
+            self.msix = Some(layout);
+            Ok(0)
+        }
+        fn activate_interrupts(&mut self) -> Result<(), Error> {
+            if self.runtime().is_some() || crate::arch::runtime::current_cpu_index() != Some(0) {
+                return Err(Error::Backend);
+            }
+            let layout = self.msix.take().ok_or(Error::Status)?;
+            self.bar_write(layout.table_bar, layout.table_offset + 12, Width::U32, 0)?;
+            if self.bar_read(layout.table_bar, layout.table_offset + 12, Width::U32)? != 0 { return Err(Error::Config); }
+            self.device.activate_msix(&layout).map_err(|_| Error::Backend)
+        }
+    }
     // SAFETY: actual owners are leaked permanently before this private adapter
     // is built. Bars are exclusive native handles, Domain authenticates Device,
     // and core exclusively controls configuration/queues. All allocation is IRQ
@@ -315,6 +359,11 @@ mod native {
             crate::arch::dma::acquire();
         }
         fn before_doorbell(&mut self) {
+            self.0.before_doorbell();
+        }
+        fn notification_barrier(&mut self) {
+            // Existing full hardware barrier: ARM DSB SY / x86 MFENCE.
+            // Neither a new MMIO access nor an escape of device authority.
             self.0.before_doorbell();
         }
     }

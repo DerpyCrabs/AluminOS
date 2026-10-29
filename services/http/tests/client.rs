@@ -36,6 +36,7 @@ impl NetworkDevice for Wire {
         if self.fault { return Err(DriverError::Device); }
         let mut count = 0;
         for _ in 0..budget {
+            if !sink.can_receive() { break; }
             let Some(bytes) = self.input.borrow_mut().pop_front() else {
                 break;
             };
@@ -204,6 +205,8 @@ fn timeout_stalled_clock_backward_clock_and_device_failure_finish_once() {
     let (network, mut wire, ..) = setup(); let (root, _) = fixture(); let mut m = Manager::new(network);
     let mut cap = limits(); cap.max_polls = 2;
     let id = m.start(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, cap, 0).unwrap();
+    for _ in 0..100 { assert!(m.poll_at(0).unwrap().is_some()); }
+    assert_eq!(wire.sent, 0, "readiness does not drive the device or TLS");
     assert!(m.poll(&mut wire, 0).is_empty()); assert!(m.poll(&mut wire, 0).is_empty());
     assert_eq!(m.poll(&mut wire, 0), vec![Event::Finish { id, result: Err(aluminos_http::client::Error::Timeout) }]);
     let id = start(&mut m, &root, 1);

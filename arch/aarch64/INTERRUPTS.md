@@ -51,12 +51,27 @@ remain stable without wrap. Cancel cannot retract an already pending IRQ.
 
 ## ITS / LPI ownership and ordering
 
-`Its::initialize(&mut controller, its_mmio, ItsMemory { commands, devices,
+`Its::initialize(&mut controller, target_rd_frame, target_affinity, its_mmio, ItsMemory { commands, devices,
 collections, itt, properties, pending }, device_id, event_bits)` is unsafe.
 IORT must resolve the PCI requester to **this** discovered ITS and DeviceID.
 A separate DMA-domain proof must establish coherent direct accesses; raw IORT
 bytes and heap addresses are not proof. Only one requester/collection is
-supported. Keep all MSI sources disabled until initialization succeeds.
+supported. The controller stays on the bootstrap CPU; the separately owned
+64 KiB target RD frame is retained by ITS even on error. Its hardware affinity
+must match the MADT/MP-authenticated target. CPU0 configures it with IRQs masked,
+after target startup finishes; the target cannot concurrently change its LPI
+registers. This separates the notification destination from the configuring CPU.
+The caller must prove the RD ownership partition and any property-table sharing
+requirements; a numeric affinity or matching TYPER alone does not grant ownership.
+For the native SMP path, `Running::service_destination` provides private startup
+evidence. The CPU0 Host/Runtime guard consumes it through
+`take_service_redistributor`: the retained full GICR mapping moves into one
+bounded RD-frame token, excluding the separately owned CPU0 RD/SGI pair.
+The mapping cannot issue a second lease. Consumption rechecks shutdown and
+failed-CPU state, so retaining startup evidence does not bypass retirement.
+The full mapping remains pinned even if the resulting token is dropped; the
+other CPUs' existing SGI/PPI and startup contracts remain in force.
+Keep all MSI sources disabled until initialization succeeds.
 
 Each table buffer is 64 KiB aligned, VA and PA, contiguous owned physical RAM,
 Normal-WB/inner-shareable, and a multiple of 64 KiB. Minimum sizes: command
@@ -73,6 +88,39 @@ and issues MAPC/MAPD/INVALL/SYNC. BASER tables are direct with 64 KiB pages;
 unsupported types, indirect-only implementations, insufficient extents, unknown
 cache domains or coerced attributes fail explicitly. **GIC Shareability=01 is
 InnerShareable; this is not the page-table SH=11 encoding.**
+Table registers request inner WB RaWa and outer SameAsInner (encoding zero).
+This explicitly selects the same effective WB policy while matching KVM's
+outer-cache canonicalization; no field is ignored to make readback pass.
+Initialization errors retain the failing phase and register values without
+exposing or releasing the consumed resources.
+
+The native SMP setup allocates these tables from actual aligned `Frames` owners,
+consumes the dedicated Host ITS mapping and service RD lease, and retains ITS
+inside CPU0 Runtime. It allocates one LPI, publishes the fixed AP entry binding,
+then unmasks its property. PCI MSI-X remains disabled until the transport's
+separate setup transaction; successful ITS setup alone does not prove delivery.
+
+The browser SMP transport now performs that transaction on masked CPU0 using
+the original Device/config lease and borrowed BARs. It bounds the entire MSI-X
+table and PBA, excludes their overlap with Virtio register regions, enables
+MSI-X with MASKALL, masks every entry, programs/readbacks the authentic ITS
+message, assigns/readbacks RX/TX/config events, then unmasks entry0 and removes
+MASKALL. Runtime handoff still revokes configuration; it creates no Send Device.
+The AP entry records a destination-local atomic delivery count before the
+global binding count. A read-only receipt may be copied to the worker channel;
+it grants no queue, configuration or routing access. The first actual native4
+pilot confirms INTID8192 delivery on CPU2 and a complete fixture page; evidence
+is in `tests/runtime-performance/page-load/investigation/msix-wake01`.
+
+IRQ entry calls no scheduler or device code. Foreground dispatcher snapshots
+the new IRQ observation before comparing the old one, then wakes the HTTP wait
+token on change. The worker suppresses queue notifications during bounded
+service, arms/rechecks with full DMA barriers before waiting, and includes its
+pre-drive IRQ observation in the atomic park predicate. Dispatcher WFI checks
+its own pre-dispatch observation under the local mask. Output backpressure
+suppresses notifications until completion acknowledgment; no RX descriptor is
+consumed merely to decide whether to sleep. Permanent routes and DMA backing
+remain retained after worker retirement, including late interrupts.
 
 `allocate_msi()` returns `(Binding, MsiMessage)`, initially LPI-masked. It issues
 MAPTI/INV/SYNC; `unmask/mask` publish property bytes and issue INV/SYNC. Address

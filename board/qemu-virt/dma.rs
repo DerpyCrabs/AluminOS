@@ -7,6 +7,24 @@ pub use native::Platform;
 pub(crate) fn supported_inventory(iort: bool, dmar: bool, viot: bool, ivrs: bool) -> bool {
     iort && !dmar && !viot && !ivrs
 }
+
+/// Numeric discovery only. The closed virt board admits exactly one ITS;
+/// authentic table and launch ownership must be supplied by Platform below.
+pub(crate) fn its_address<'a>(identifier: u32,
+    entries: impl IntoIterator<Item=aluminos_acpi::interrupts::Entry<'a>>)
+    -> Option<u64> {
+    let mut found = None;
+    for entry in entries {
+        if let aluminos_acpi::interrupts::Entry::GicIts { id, address } = entry {
+            if id != identifier || address == 0 || address % 65536 != 0
+                || address.checked_add(131072).is_none_or(|end| end > 1 << 40)
+                || found.replace(address).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
 #[cfg(not(test))]
 mod native {
     use crate::dma::Error;
@@ -20,6 +38,7 @@ mod native {
     /// discharge the unsafe boot contract below; board selection is not evidence.
     pub struct Platform<'a> {
         tables: DmaTables<'a>,
+        acpi: &'a aluminos_acpi::Acpi,
     }
     impl<'a> Platform<'a> {
         /// # Safety
@@ -33,6 +52,9 @@ mod native {
         /// attestation. Missing/mismatched provenance MUST NOT call this function.
         /// Keep the launch/memory path immutable for all domains, including leaks.
         /// Authentic interpreter must belong to that boot, with retained tables.
+        /// The reviewed virt/KVM GICv3 launch also supplies the emulated ITS with
+        /// coherent table access to the same guest RAM; no passthrough/vLPI table
+        /// backend or independently configured interrupt remapper is admitted.
         pub unsafe fn from_boot_contract(interpreter: &'a Interpreter<'_>) -> Result<Self, Error> {
             // DmaTables is public numeric evidence, so never accept one from caller.
             let tables = interpreter.dma_tables().map_err(|_| Error::Firmware)?;
@@ -50,7 +72,17 @@ mod native {
             ) {
                 return Err(Error::Platform);
             }
-            Ok(Self { tables })
+            Ok(Self { tables, acpi: interpreter.acpi() })
+        }
+        /// The same pinned virt/KVM launch provides the built-in virtual ITS.
+        /// Its table accesses use coherent guest RAM and its TRANSLATER is in
+        /// the direct guest physical namespace. This does not generalize the
+        /// PCI coherence result to arbitrary physical interrupt controllers.
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn its_address(&self, identifier: u32) -> Result<u64, Error> {
+            let madt = aluminos_acpi::interrupts::Madt::parse(self.acpi.madt())
+                .map_err(|_| Error::Firmware)?;
+            super::its_address(identifier, madt.entries()).ok_or(Error::Platform)
         }
         pub(crate) fn validate_device(
             &self,

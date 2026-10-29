@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import sys
 import time
+import threading
 
 
 def prepare(directory):
@@ -90,7 +91,7 @@ destination.addEventListener('focus', () => { document.getElementById('status').
 ''').encode('utf-8')
 
 
-def serve(directory, worker_gate=False):
+def serve(directory, worker_gate=False, stress_gate=False):
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
@@ -99,7 +100,29 @@ def serve(directory, worker_gate=False):
         def log_message(self, *args):
             pass
         def do_GET(self):
-            if (worker_gate or self.path == '/smp-panic') and self.path in ('/smp-cancel', '/smp-panic') and self.headers.get_all('Host') == ['aluminos.test']:
+            if os.environ.get('ALUMINOS_PAGE_LOAD') == '1' and self.path == '/page-load-blank' and self.headers.get_all('Host') == ['aluminos.test']:
+                payload=b'<!doctype html><title>Ready</title>'
+                self.send_response(200)
+                self.send_header('Content-Type','text/html; charset=utf-8')
+                self.send_header('Content-Length',str(len(payload)))
+                self.send_header('Connection','close')
+                self.end_headers()
+                self.wfile.write(payload)
+                self.close_connection=True
+                print(f'PAGE-LOAD BLANK nonce={nonce}',flush=True)
+                return
+            if self.path.startswith("/stress") and not stress_gate:
+                self.send_error(400)
+                return
+            if self.path == '/stress-pending' and self.headers.get_all('Host') == ['aluminos.test']:
+                print(f'PENDING nonce={nonce}', flush=True)
+                self.close_connection = True
+                try:
+                    self.rfile.read(1)
+                except (TimeoutError, OSError):
+                    pass
+                return
+            if (worker_gate or self.path in ('/smp-panic', '/stress-cancel')) and self.path in ('/smp-cancel', '/smp-panic', '/stress-cancel') and self.headers.get_all('Host') == ['aluminos.test']:
                 print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
                 self.send_response(200)
                 self.send_header('Transfer-Encoding', 'chunked')
@@ -116,7 +139,7 @@ def serve(directory, worker_gate=False):
                 except (TimeoutError, OSError):
                     pass
                 return
-            if self.path not in ('/aluminos', '/browser') or self.headers.get_all('Host') != ['aluminos.test']:
+            if self.path not in ('/aluminos', '/browser', '/stress') or self.headers.get_all('Host') != ['aluminos.test']:
                 self.send_error(400)
                 return
             is_browser = self.path == '/browser'
@@ -137,10 +160,25 @@ def serve(directory, worker_gate=False):
             self.end_headers()
             self.wfile.write(payload)
             self.wfile.flush()
-            print(f'{"BROWSER RESPONSE" if is_browser else "RESPONSE"} 200 nonce={nonce}', flush=True)
+            print(f'{"BROWSER RESPONSE" if is_browser else "STRESS RESPONSE" if self.path == "/stress" else "RESPONSE"} 200 nonce={nonce}', flush=True)
     # Reuse closed connections in TIME_WAIT, never a live listener. No
     # SO_REUSEPORT: an active competing fixture must still fail to bind.
-    class Server(http.server.HTTPServer):
+    class BoundedThreads(http.server.ThreadingHTTPServer):
+        slots = threading.BoundedSemaphore(32)
+        daemon_threads = True
+        def process_request(self, request, address):
+            self.slots.acquire()
+            try:
+                super().process_request(request, address)
+            except BaseException:
+                self.slots.release()
+                raise
+        def process_request_thread(self, request, address):
+            try:
+                super().process_request_thread(request, address)
+            finally:
+                self.slots.release()
+    class Server(BoundedThreads if stress_gate else http.server.HTTPServer):
         allow_reuse_address = True
         def get_request(self):
             sock, address = super().get_request()
@@ -170,4 +208,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_worker': lambda d: serve(d, True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])

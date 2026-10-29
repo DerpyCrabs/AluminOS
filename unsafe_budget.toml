@@ -21,7 +21,9 @@ version = 1
 "tests/architecture/src/frame_owner_tests.rs" = 0
 "xtask/src/lib.rs" = 0
 "xtask/src/main.rs" = 0
-"xtask/src/qmp.rs" = 0
+"services/tls/src/resumption.rs" = 0
+"xtask/src/qmp.rs" = 1
+"xtask/src/host_clock.rs" = 1
 "kernel/memory/src/lib.rs" = 1
 "kernel/memory/src/frames.rs" = 0
 "kernel/memory/tests/frames.rs" = 0
@@ -55,7 +57,7 @@ version = 1
 "kernel/src/memory_probe.rs" = 0
 "kernel/src/mapping_benchmark.rs" = 5
 "kernel/src/memory_compare.rs" = 5
-"kernel/src/owner_ledger_smoke.rs" = 6
+"kernel/src/owner_ledger_smoke.rs" = 8
 "xtask/src/owner_ledger.rs" = 0
 "xtask/src/memory_compare.rs" = 0
 "xtask/src/mapping_benchmark.rs" = 0
@@ -101,7 +103,7 @@ version = 1
 # B1 resolved and approved by audits/2026-10-26-interrupt-source-r2.md.
 "kernel/platform/src/lib.rs" = 20
 # Timer facade proposal; scoped integration review required before guest use.
-"arch/aarch64/irq_boot.rs" = 9
+"arch/aarch64/irq_boot.rs" = 13 # owned RD partition, ITS MMIO and coherent table publication
 "arch/x86_64/irq_boot.rs" = 9
 "tests/architecture/src/irq_boot_tests.rs" = 0
 
@@ -266,7 +268,7 @@ version = 1
 "xtask/tests/network.rs" = 0
 
 # Reviewed native C++ personality owners and ABI boundary, 2026-10-27.
-"kernel/src/personality_backend.rs" = 15
+"kernel/src/personality_backend.rs" = 17
 "arch/x86_64/personality_tls.rs" = 7
 "tests/personality-backend/helpers.rs" = 0
 "tests/personality-backend/src/lib.rs" = 0
@@ -274,15 +276,16 @@ version = 1
 "tests/foreign-context/src/lib.rs" = 0
 "personality/libc/runtime/src/abi.rs" = 0
 "personality/libc/runtime/src/activation.rs" = 16
+"personality/libc/runtime/src/reservations.rs" = 4
 "personality/libc/runtime/src/boundary.rs" = 45
 "personality/libc/runtime/src/descriptors.rs" = 0
-"personality/libc/runtime/src/exports.rs" = 220
+"personality/libc/runtime/src/exports.rs" = 229
 "personality/libc/runtime/src/lib.rs" = 0
 "personality/libc/runtime/src/lifecycle.rs" = 0
 "personality/libc/runtime/src/memory.rs" = 1
 "personality/libc/runtime/src/native.rs" = 0
 "personality/libc/runtime/src/services.rs" = 0
-"personality/libc/runtime/tests/boundary.rs" = 16
+"personality/libc/runtime/tests/boundary.rs" = 19
 "personality/libc/runtime/tests/core.rs" = 7
 "personality/libc/runtime/tests/aligned_allocation.rs" = 10
 "personality/libc/runtime/tests/support/mod.rs" = 4
@@ -351,7 +354,7 @@ version = 1
 "tests/browser-interaction/src/lib.rs" = 30
 
 # ADR0084: unchanged native contract moved inward; no new unsafe operations.
-"services/native/src/lib.rs" = 4
+"services/native/src/lib.rs" = 6
 "personality/libc/runtime/tests/native_contract.rs" = 0
 
 "ui/desktop/tests/resize.rs" = 0
@@ -380,6 +383,7 @@ version = 1
 # owned-view evidence); exact ceilings, no reserve and no runtime exemption.
 "arch/aarch64/cxx_image.rs" = 11
 "arch/aarch64/mapping_owner.rs" = 8
+"arch/aarch64/reserved_mapping.rs" = 4
 "arch/aarch64/owned_ranges.rs" = 0
 "arch/aarch64/personality_tls.rs" = 7
 "kernel/src/owned_view_smoke.rs" = 5
@@ -444,7 +448,7 @@ version = 1
 "kernel/src/smp_frames.rs" = 0
 
 # ADR0116: shared table owner and authenticated CPU-local execution boundary.
-"arch/aarch64/shared_mapping.rs" = 14
+"arch/aarch64/shared_mapping.rs" = 16
 
 # ADR0116: finite architecture-owned probes and authentic shared-view workload.
 "arch/aarch64/smp_probe.rs" = 3
@@ -481,7 +485,7 @@ version = 1
 
 "kernel/src/smp_admission.rs" = 0
 
-"arch/aarch64/smp_personality.rs" = 12
+"arch/aarch64/smp_personality.rs" = 24
 
 "kernel/scheduler/src/wait.rs" = 0
 
@@ -519,4 +523,4 @@ version = 1
 "services/http/tests/support/engine.rs" = 0
 
 # ADR0118 authenticated owner HTTP response fixture.
-"kernel/src/browser_http_probe.rs" = 10
+"kernel/src/browser_http_probe.rs" = 11

@@ -30,6 +30,9 @@ unsafe impl QueueMemory for Scalars {
     fn before_doorbell(&mut self) {
         self.0.before_doorbell()
     }
+    fn notification_barrier(&mut self) {
+        self.0.notification_barrier()
+    }
 }
 unsafe impl Transport for NetBackend {
     type Memory = Scalars;
@@ -94,6 +97,123 @@ impl FrameSink for Sink {
         self.0.push(Frame::copy_from(frame));
     }
 }
+fn masked_msix(m: &mut Model, control: u16) {
+    m.cfg[0x89] = 0xa0;
+    m.cfg[0xa0] = 0x11;
+    write(&mut m.cfg, 0xa2, Width::U16, u64::from(control));
+    m.vector_writes.clear();
+}
+impl aluminos_virtio::InterruptSetup for NetBackend {
+    type Route = ();
+    fn prepare_interrupts(&mut self, _: &()) -> Result<u16, Error> {
+        let mut m = self.0.0.borrow_mut();
+        masked_msix(&mut m, 0xc000);
+        m.log.borrow_mut().push("msix-prepare");
+        Ok(0)
+    }
+    fn activate_interrupts(&mut self) -> Result<(), Error> {
+        let mut m = self.0.0.borrow_mut();
+        assert_eq!(m.vector_writes, [(0, 0), (1, 0), (u16::MAX, 0)]);
+        m.log.borrow_mut().push("msix-activate");
+        write(&mut m.cfg, 0xa2, Width::U16, 0x8000);
+        Ok(())
+    }
+}
+#[test]
+fn msix_activation_follows_all_readbacks_and_is_skipped_on_failure() {
+    for reject in [None, Some(0), Some(1), Some(u16::MAX)] {
+        let (b, m) = net_model();
+        let mut d = Driver::<_, 8>::initialize(b, 4).unwrap();
+        m.borrow_mut().reject_vector = reject;
+        assert_eq!(d.enable_interrupts(&()).is_ok(), reject.is_none());
+        assert_eq!(m.borrow().log.borrow().contains(&"msix-activate"), reject.is_none());
+        let count = m.borrow().log.borrow().iter().filter(|&&s| s == "msix-prepare").count();
+        assert!(d.enable_interrupts(&()).is_err());
+        assert_eq!(m.borrow().log.borrow().iter().filter(|&&s| s == "msix-prepare").count(), count);
+    }
+}
+#[test]
+fn msix_arm_rechecks_without_consuming_and_backpressure_suppresses() {
+    let (b, m) = net_model();
+    let mut d = Driver::<_, 8>::initialize(b, 4).unwrap();
+    d.enable_interrupts(&()).unwrap();
+    assert!(!d.prepare_wait(true).unwrap());
+    receive(&mut m.borrow_mut(), 0, &[0x44; 60], 1);
+    assert!(d.prepare_wait(true).unwrap());
+    assert!(d.prepare_wait(true).unwrap()); // neither call consumes RX
+    assert!(!d.prepare_wait(false).unwrap());
+    {
+        let m = m.borrow();
+        for (layout, storage) in &m.regions {
+            assert_eq!(read(&storage.borrow().bytes, layout.available, Width::U16), 1);
+        }
+    }
+    let mut sink = Sink::default();
+    assert_eq!(d.poll(8, &mut sink).unwrap(), 1);
+    assert_eq!(sink.0.len(), 1);
+    assert!(!d.prepare_wait(true).unwrap());
+}
+#[test]
+fn msix_routes_both_queues_and_configuration_with_shared_vector() {
+    let (b, m) = net_model();
+    let mut d = Driver::<_, 8>::initialize(b, 4).unwrap();
+    masked_msix(&mut m.borrow_mut(), 0xc001);
+    d.route_interrupts(1).unwrap();
+    assert_eq!(m.borrow().vector_writes, [(0, 1), (1, 1), (u16::MAX, 1)]);
+    // ISR is unused under MSI-X; generation still detects configuration changes.
+    m.borrow_mut().isr = 2;
+    assert!(d.poll(8, &mut Sink::default()).is_ok());
+    assert_eq!(m.borrow().isr, 2);
+    m.borrow_mut().generation = 1;
+    assert_eq!(d.poll(8, &mut Sink::default()), Err(aluminos_net::Error::Protocol));
+    assert_ne!(m.borrow().status & 128, 0);
+}
+#[test]
+fn msix_rejects_unmasked_disabled_out_of_range_and_malformed_before_assignment() {
+    for case in 0..7 {
+        let (b, m) = net_model();
+        let mut d = Driver::<_, 8>::initialize(b, 4).unwrap();
+        {
+            let mut m = m.borrow_mut();
+            masked_msix(&mut m, match case { 0 => 1, 1 => 0x8001, 2 => 0x4001, _ => 0xc001 });
+            match case {
+                4 => m.cfg[0xa1] = 0xa0, // capability cycle
+                5 => { m.cfg[0xa1] = 0xb0; m.cfg[0xb0] = 0x11; } // duplicate
+                6 => { m.cfg[0xa1] = 0xb0; m.cfg[0xb0] = 5; m.cfg[0xb2] = 1; } // live MSI
+                _ => (),
+            }
+        }
+        assert!(d.route_interrupts(if case == 3 { 2 } else { 0 }).is_err(), "case {case}");
+        assert!(m.borrow().vector_writes.is_empty(), "case {case}");
+        assert_ne!(m.borrow().status & 128, 0);
+    }
+}
+#[test]
+fn msix_failed_readback_at_each_event_is_sticky_and_stops_assignment() {
+    for (index, event) in [0, 1, u16::MAX].into_iter().enumerate() {
+        let (b, m) = net_model();
+        let mut d = Driver::<_, 8>::initialize(b, 4).unwrap();
+        masked_msix(&mut m.borrow_mut(), 0xc000);
+        m.borrow_mut().reject_vector = Some(event);
+        assert!(d.route_interrupts(0).is_err());
+        assert_eq!(m.borrow().vector_writes.len(), index + 1);
+        m.borrow_mut().reject_vector = None;
+        assert!(d.route_interrupts(0).is_err());
+        assert_eq!(m.borrow().vector_writes.len(), index + 1);
+        assert!(d.poll(8, &mut Sink::default()).is_err());
+        assert_ne!(m.borrow().status & 128, 0);
+        assert!(!m.borrow().backend_dropped);
+    }
+}
+#[test]
+fn msix_existing_assignment_cannot_be_replaced() {
+    let (b, m) = net_model();
+    let mut d = Driver::<_, 8>::initialize(b, 4).unwrap();
+    masked_msix(&mut m.borrow_mut(), 0xc000);
+    m.borrow_mut().queues[1].vector = 0;
+    assert!(d.route_interrupts(0).is_err());
+    assert!(m.borrow().vector_writes.is_empty());
+}
 #[test]
 fn modern_header_odd_frame_bounded_poll_and_tx_backpressure() {
     let (b, m) = net_model();
@@ -127,6 +247,34 @@ fn modern_header_odd_frame_bounded_poll_and_tx_backpressure() {
     drop(parts);
     assert!(m.borrow().backend_dropped);
     assert!(m.borrow().regions.iter().all(|(_, s)| s.borrow().dropped));
+}
+#[test]
+fn full_sink_retains_rx_in_order_while_tx_reclamation_progresses() {
+    struct Bounded { frames: Vec<Frame>, limit: usize }
+    impl FrameSink for Bounded {
+        fn can_receive(&self) -> bool { self.frames.len() < self.limit }
+        fn receive(&mut self, f: FrameRef<'_>) {
+            assert!(self.can_receive(), "driver consumed RX without capacity");
+            self.frames.push(Frame::copy_from(f));
+        }
+    }
+    let (b, m) = net_model();
+    let mut d = Driver::<_, 8>::initialize(b, 4).unwrap();
+    let mut sink = Bounded { frames: Vec::new(), limit: 1 };
+    receive(&mut m.borrow_mut(), 0, &[0x31; 60], 1);
+    receive(&mut m.borrow_mut(), 1, &[0x32; 60], 1);
+    assert_eq!(d.poll(16, &mut sink).unwrap(), 1);
+    assert_eq!(d.poll(16, &mut sink).unwrap(), 0);
+    for _ in 0..4 { d.transmit(FrameRef::new(&[0x44; 60]).unwrap()).unwrap(); }
+    assert_eq!(d.transmit(FrameRef::new(&[0x44; 60]).unwrap()), Err(aluminos_net::Error::Busy));
+    m.borrow_mut().complete(1, 0, 0);
+    assert_eq!(d.poll(16, &mut sink).unwrap(), 1, "TX reclaimed despite full RX sink");
+    d.transmit(FrameRef::new(&[0x44; 60]).unwrap()).unwrap();
+    sink.limit = 2;
+    assert_eq!(d.poll(16, &mut sink).unwrap(), 1);
+    assert_eq!(sink.frames[0].as_ref().bytes(), &[0x31; 60]);
+    assert_eq!(sink.frames[1].as_ref().bytes(), &[0x32; 60]);
+    assert_eq!(d.poll(16, &mut sink).unwrap(), 0);
 }
 #[test]
 fn malformed_rx_tx_and_changed_configuration_fail_closed() {

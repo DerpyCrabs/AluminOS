@@ -8,6 +8,19 @@ use core::mem::ManuallyDrop;
 
 /// Preferred physical/virtual leaf alignment; exact-size allocation may fall back.
 pub const PREFERRED_ALIGNMENT_PAGES: u64 = 1;
+pub const RESERVATIONS_SUPPORTED: bool = false;
+/// This architecture has no reservation constructor yet; eager owners remain
+/// available. Uninhabited types keep unsupported capability paths explicit.
+pub enum OwnedReservation {}
+pub enum RetiredReservation {}
+impl OwnedReservation {
+    pub fn address(&self) -> u64 { match *self {} }
+    pub fn bytes(&self) -> u64 { match *self {} }
+    pub fn contains_committed(&self, _: u64, _: u64) -> bool { match *self {} }
+    pub fn can_commit(&self, _: u64, _: u64) -> bool { match *self {} }
+    pub(crate) fn prepare_commit(&mut self, _: u64, _: u64) -> Result<(), &'static str> { match *self {} }
+}
+impl RetiredReservation { pub fn release(self) { match self {} } }
 /// Bounded owned journal including ancestors and base-page fallback.
 pub const JOURNAL_WRITES: usize = super::super::paging::OWNED_JOURNAL_WRITES;
 pub(super) const WINDOW_START: u64 = 0x0000_0400_0000_0000;

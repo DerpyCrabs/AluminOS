@@ -29,7 +29,8 @@ path = "drivers/serial"
 allow = []
 [[layer]]
 path = "xtask"
-allow = ["serde_json"]
+# Host-only CLOCK_MONOTONIC timestamps for matching QMP observations to perf.
+allow = ["serde_json", "libc"]
 
 # Source-only quarantine, not blanket permission for firmware/ or foreign code.
 [[vendor]]
@@ -117,7 +118,7 @@ allow = ["drivers/net", "smoltcp"]
 
 [[layer]]
 path = "services/tls"
-allow = ["rustls", "chacha20poly1305", "sha2", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "rcgen", "getrandom"]
+allow = ["rustls", "chacha20poly1305", "sha2", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "spin", "rcgen", "getrandom"]
 
 [[layer]]
 path = "tests/boot-https"

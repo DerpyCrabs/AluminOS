@@ -6,6 +6,74 @@ use aluminos_acpi::{
     pci::{ResourceKind, Window},
 };
 use device::*;
+struct MsixConfig { bytes: [u8; 256], writes: Vec<(usize, u32)>, ignore_write: bool }
+impl MsixConfig {
+    fn new() -> Self {
+        let mut c = Self { bytes: [0; 256], writes: vec![], ignore_write: false };
+        c.put(4, 0x406); c.put(6, 0x10); c.bytes[0x34] = 0x40;
+        c.bytes[0x40] = 0x11; c.put(0x42, 2);
+        c.put(0x44, 0x100); c.put(0x48, 0x200);
+        c
+    }
+    fn put(&mut self, offset: usize, value: u32) { self.bytes[offset..offset+4].copy_from_slice(&value.to_le_bytes()); }
+}
+impl Configuration for MsixConfig {
+    fn read8(&mut self, offset: usize) -> Result<u8> { self.bytes.get(offset).copied().ok_or(HostError::Invalid) }
+    fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
+        let mut value = [0; 4]; let n = if short { 2 } else { 4 };
+        value[..n].copy_from_slice(self.bytes.get(offset..offset+n).ok_or(HostError::Invalid)?);
+        Ok(u32::from_le_bytes(value))
+    }
+    fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
+        assert!(short); self.writes.push((offset, value));
+        if !self.ignore_write { self.bytes[offset..offset+2].copy_from_slice(&(value as u16).to_le_bytes()); }
+        Ok(())
+    }
+}
+#[test]
+fn msix_prepare_masks_before_table_and_activation_checks_state() {
+    let mut c = MsixConfig::new();
+    let layout = prepare_msix(&mut c, [Some(0x1000), None, None, None, None, None]).unwrap();
+    assert_eq!((layout.table_bar, layout.table_offset, layout.entries), (0, 0x100, 3));
+    assert_eq!(c.writes, [(0x42, 0xc002)]);
+    activate_msix(&mut c, &layout).unwrap();
+    assert_eq!(c.writes, [(0x42, 0xc002), (0x42, 0x8002)]);
+    assert!(activate_msix(&mut c, &layout).is_err());
+    assert_eq!(c.writes.len(), 2);
+}
+#[test]
+fn msix_rejects_bad_extents_aliases_and_capabilities_before_mutation() {
+    for case in 0..10 {
+        let mut c = MsixConfig::new();
+        match case {
+            0 => c.put(0x44, 0xff0), // table overrun
+            1 => c.put(0x48, 0x1000), // PBA overrun
+            2 => c.put(0x48, 0x108), // PBA/table overlap
+            3 => c.put(0x44, 0x107), // invalid BAR
+            4 => c.put(0x42, 0x8002), // already enabled
+            5 => c.bytes[0x41] = 0x40, // cycle
+            6 => { c.bytes[0x41] = 0x50; c.bytes[0x50] = 0x11; }
+            7 => { c.bytes[0x41] = 0x50; c.bytes[0x50] = 5; c.bytes[0x52] = 1; }
+            8 => {
+                c.bytes[0x41] = 0x50; c.bytes[0x50] = 9; c.bytes[0x52] = 16; c.bytes[0x53] = 1;
+                c.put(0x58, 0x110); c.put(0x5c, 16); // virtio common/table overlap
+            }
+            9 => c.bytes[4] = 2, // missing bus master and INTx disable
+            _ => unreachable!(),
+        }
+        assert!(prepare_msix(&mut c, [Some(0x1000), None, None, None, None, None]).is_err(), "case {case}");
+        assert!(c.writes.is_empty(), "case {case}");
+    }
+}
+#[test]
+fn msix_requires_configuration_write_readback_at_both_transitions() {
+    let bars = [Some(0x1000), None, None, None, None, None];
+    let mut c = MsixConfig::new(); c.ignore_write = true;
+    assert!(prepare_msix(&mut c, bars).is_err());
+    let mut c = MsixConfig::new(); let layout = prepare_msix(&mut c, bars).unwrap();
+    c.ignore_write = true;
+    assert!(activate_msix(&mut c, &layout).is_err());
+}
 struct Config {
     command: u16,
     bars: [u32; 6],

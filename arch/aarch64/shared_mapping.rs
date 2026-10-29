@@ -1,6 +1,6 @@
 //! Serialized table ownership with CPU-local execution guards (ADR0116).
 //! No Host/Runtime reference or mutable table reference leaves this adapter.
-use super::{Active, State, capture, capture_runtime, owned::{Access, Layout, OwnedMapping}};
+use super::{Active, State, capture, capture_runtime, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
 use crate::frame_owner::Pages;
 use core::{arch::asm, cell::UnsafeCell, marker::PhantomData,
     sync::atomic::{AtomicBool, AtomicU64, Ordering}};
@@ -56,6 +56,24 @@ pub(crate) struct LocalMapping<'a> {
     _local: PhantomData<*mut ()>,
 }
 impl LocalMapping<'_> {
+    pub(crate) fn reserve(&mut self, bytes: u64, alignment: u64) -> Result<OwnedReservation, &'static str> {
+        self.transaction(|active| active.reserve_owned_inner(bytes, alignment))?
+    }
+    pub(crate) fn commit(&mut self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), &'static str> {
+        owner.prepare_commit(offset, pages.range().page_count() * 4096)?;
+        self.transaction(|active| {
+            // SAFETY: current authenticated table transaction; prepared exclusive
+            // capability and consumed initialized Pages, with no new byte alias.
+            unsafe { active.commit_owned_inner(owner, offset, pages) }
+        })
+    }
+    pub(crate) fn retire(&mut self, owner: OwnedReservation) -> Result<RetiredReservation, &'static str> {
+        self.transaction(|active| {
+            // SAFETY: affine owner consumed within the same local/table boundary
+            // as whole mappings; physical backing stays retained after revocation.
+            unsafe { active.retire_reserved_inner(owner) }
+        })
+    }
     pub(crate) fn map(&mut self, pages: Pages<'static>, layout: Layout) -> Result<OwnedMapping, &'static str> {
         self.map_profiled(pages, layout, None)
     }

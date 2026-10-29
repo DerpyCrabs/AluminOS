@@ -3,6 +3,22 @@ mod arm;
 #[path = "../../../arch/x86_64/irq_boot.rs"]
 mod x86;
 
+#[test]
+fn service_rd_partition_excludes_primary_and_preserves_exact_bounds() {
+    use arm::{Error, service_rd_offset as offset};
+    let base = 0x5100_0000;
+    assert_eq!(offset(base, 0x80000, 0, base + 0x40000), Ok(0x40000));
+    assert_eq!(offset(base, 0x80000, 0x40000, base), Ok(0));
+    assert_eq!(offset(base, 0x80000, 0, base + 0x70000), Ok(0x70000));
+    for address in [base - 0x10000, base, base + 0x10000,
+        base + 0x40001, base + 0x80000] {
+        assert_eq!(offset(base, 0x80000, 0, address), Err(Error::InvalidRange));
+    }
+    assert!(offset(base, 0x80000, usize::MAX, base + 0x40000).is_err());
+    assert!(offset(usize::MAX - 0xffff, 0x80000, 0, usize::MAX - 0xffff).is_err());
+    assert!(offset(base, 0x48000, 0, base + 0x40000).is_err());
+}
+
 macro_rules! ranges {
     ($name:ident, $arch:ident) => {
         #[test]

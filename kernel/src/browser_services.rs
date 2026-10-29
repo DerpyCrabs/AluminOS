@@ -49,6 +49,7 @@ pub(crate) struct State {
     pub desktop: Desktop,
     window: WindowId,
     view_id: u64,
+    native_content: bool,
     pub output: Frame,
     preedit: Option<Overlay>,
     pub chrome: crate::browser_chrome::Chrome,
@@ -61,6 +62,10 @@ struct Overlay {
     width:u32,frame:Frame,
 }
 impl State {
+    #[cfg(feature="test-smp-http-stress")]
+    pub(crate) fn probe_http_retirement(&self) -> (usize, usize, bool, bool) {
+        self.http.probe_retirement()
+    }
     pub fn new(i: Inputs) -> Result<Self,()> {
         let mut state=Self {
             #[cfg(not(feature="test-browser-smp"))] manager: Manager::new(i.network),
@@ -77,6 +82,7 @@ impl State {
             desktop: i.desktop,
             window: i.window,
             view_id: i.view_id,
+            native_content: false,
             output: i.output,
             preedit:None, font:Some(aluminos_font::Font::embedded().map_err(|_|())?),
             chrome:crate::browser_chrome::Chrome::new(crate::browser_guest::INITIAL_URL),chrome_dirty:false,handoff:None,
@@ -296,9 +302,18 @@ impl State {
         { let _ = owner; self.http.shutdown(); Vec::new() }
     }
     pub fn accepts_view(&self, view: u64) -> bool { !self.stopped && view == self.view_id }
+    pub fn replace_backing_stores(&mut self, view: u64) -> Result<(), ()> {
+        if !self.accepts_view(view) { return Err(()); }
+        if self.native_content {
+            self.desktop.snapshot_content(self.window).map_err(|_| ())?;
+            self.native_content = false;
+        }
+        Ok(())
+    }
     pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
         self.desktop.set_content(self.window, image).map_err(|_| ())?;
+        self.native_content = true;
         self.render();
         Ok(())
     }
@@ -310,6 +325,7 @@ impl State {
         self.desktop
             .set_content(self.window, image)
             .map_err(|_| ())?;
+        self.native_content = false;
         self.render();
         Ok(())
     }

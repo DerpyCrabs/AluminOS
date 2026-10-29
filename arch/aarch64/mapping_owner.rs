@@ -6,6 +6,7 @@ use aluminos_memory::{PAGE_SIZE, PhysRange, VirtAddr, VirtRange};
 
 /// Preferred physical/virtual leaf alignment; exact-size allocation may fall back.
 pub const PREFERRED_ALIGNMENT_PAGES: u64 = 512;
+pub const RESERVATIONS_SUPPORTED: bool = true;
 /// Bounded owned journal including ancestors and base-page fallback.
 pub const JOURNAL_WRITES: usize = super::super::paging::OWNED_JOURNAL_WRITES;
 pub(super) const WINDOW_START: u64 = 0x0000_0400_0000_0000;
@@ -53,6 +54,11 @@ impl Layout {
 // compilation and the native mapping smoke; host tests grant no access authority.
 #[cfg(not(test))]
 pub use hardware::OwnedMapping;
+#[cfg(not(test))]
+#[path = "reserved_mapping.rs"]
+mod reserved;
+#[cfg(not(test))]
+pub use reserved::{OwnedReservation, RetiredReservation};
 #[cfg(not(test))]
 mod hardware {
 use super::*;
@@ -231,7 +237,7 @@ impl Active {
         Ok(ManuallyDrop::into_inner(owner.pages))
     }
     #[inline(never)]
-    unsafe fn change_owned(
+    pub(super) unsafe fn change_owned(
         &mut self,
         original: Mapping,
         access: Option<Permissions>,

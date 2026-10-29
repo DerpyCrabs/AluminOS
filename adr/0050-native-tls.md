@@ -26,7 +26,8 @@ provider supplies one deliberately finite set of cryptographic algorithms:
 This supports appropriately configured real HTTPS peers, including the parent's
 host reference server. It does not claim broad public-Web compatibility. RSA,
 P-384, Ed25519, AES suites, TLS 1.2, client certificates, PSK/resumption, 0-RTT,
-QUIC and post-quantum exchange are not provided. Incompatible peers fail protocol
+QUIC and post-quantum exchange are not provided by the original scope (see the
+2026-10-29 TLS 1.3 resumption extension below). Incompatible peers fail protocol
 negotiation/verification; no fallback bypass exists. ALPN offers only `http/1.1`.
 An absent ALPN selection permits ordinary HTTP/1.1; HTTP parsing belongs above TLS.
 There is no DNS resolver, TCP adapter, socket/POSIX API or native protocol bus.
@@ -246,3 +247,34 @@ rustfmt formatting. `fix.patch` records the entire production source correction.
 
 This closes the reproduced wrapper panic with executed regression evidence; it
 is not a new independent review or approval of guest HTTPS/boot trust integration.
+
+## 2026-10-29: bounded TLS 1.3 resumption for owned HTTP managers
+
+The original standalone `Client::new` behavior remains non-resuming. HTTP now
+uses an owner-held `ClientCache`: at most eight configurations, each with eight
+single-use TLS 1.3 tickets. Keys compare exact DNS name and root bytes plus
+time-source and Runtime pointer identity. Sharing the actual Rustls ClientConfig
+retains verifier/client-auth identity. Tickets are not persisted across managers
+or boots, and shutdown releases cached references. Active sessions retain their
+own configs until ordinary retirement. TLS 1.2 and early data remain disabled.
+
+A short `spin::Mutex::try_lock` transaction protects ticket ownership required
+by Rustls's Send+Sync store trait. It never waits, calls foreign code, schedules
+or allocates; busy storage gives an optional cache miss. The deployed Manager
+and all its TLS operations remain on its fixed owner/service CPU after owned
+handoff; this introduces no second CPU consumer of Manager state. Evicted secret
+destruction occurs after the guard is released. No unsafe source was added.
+
+The extension follows actual Linux fixture negotiation evidence, not merely an
+assumption about OpenSSL. Spark-3 real handshake tests cover resumption, changed
+trust rejection, clock identity, expiry, eviction and eight-ticket single-use
+bounds; existing TLS and HTTP tests pass. A freestanding native4 pilot confirms
+server-observed resumption. A follow-up separates `ClientCache::prepare` from
+activation: fixed/DNS requests validate configuration before acceptance and
+instantiate the handshake on first advance after TCP connects. This allows queued
+requests to use newly received tickets. Entropy failure at that later boundary
+is an exactly-once terminal error for the accepted request. Prepared cancellation
+does not consume a ticket; queue deadlines and FIFO promotion remain unchanged.
+See `/home/crab/Projects/AluminOS-evidence/cleanup-2026-10-29/page-load/investigation/tls-resumption01/`.
+This extension is not final performance acceptance or a claim of completed
+production security review.

@@ -23,7 +23,17 @@ pub struct Driver<T: Transport, const N: usize = 64> {
     mac: MacAddress,
     generation: u8,
     failed: bool,
+    interrupts: bool,
     diagnostic: [u64; 3],
+}
+impl<T: crate::InterruptSetup, const N: usize> Driver<T, N> {
+    /// Complete bootstrap transaction while retaining this driver's backend.
+    pub fn enable_interrupts(&mut self, route: &T::Route) -> Result<(), aluminos_net::Error> {
+        if self.failed || self.interrupts { return Err(self.fail(Error::Status)); }
+        let vector = self.transport.prepare_interrupts(route).map_err(|e| self.fail(e))?;
+        self.route_interrupts(vector)?;
+        self.transport.activate_interrupts().map_err(|e| self.fail(e))
+    }
 }
 impl<T: Transport, const N: usize> Driver<T, N> {
     pub fn initialize(backend: T, reset_attempts: usize) -> Result<Self, Error> {
@@ -60,6 +70,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
                 mac,
                 generation,
                 failed: false,
+                interrupts: false,
                 diagnostic: [0; 3],
             }),
             Err(e) => {
@@ -72,7 +83,8 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         if self.failed || self.transport.status()? != 15 {
             return Err(Error::Status);
         }
-        if self.transport.read_isr()? & 2 != 0 || self.transport.generation()? != self.generation {
+        if (!self.interrupts && self.transport.read_isr()? & 2 != 0)
+            || self.transport.generation()? != self.generation {
             return Err(Error::Config);
         }
         Ok(())
@@ -115,6 +127,10 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         }
         self.diagnostic = [1, 0, 0];
         self.healthy()?;
+        if self.interrupts {
+            self.rx.suppress_notifications()?;
+            self.tx.suppress_notifications()?;
+        }
         let mut count = 0;
         // Each pass is bounded even if a device completes buffers concurrently.
         for _ in 0..budget.min(usize::from(self.tx.layout().size)) {
@@ -127,6 +143,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         let mut received = 0;
         let mut bytes = [0; MAX_FRAME_LEN];
         for _ in 0..(budget - count).min(usize::from(self.rx.layout().size)) {
+            if !sink.can_receive() { break; }
             self.diagnostic = [3, 0, 0];
             let Some(c) = self.rx.pop_used()? else {
                 break;
@@ -164,6 +181,38 @@ impl<T: Transport, const N: usize> Driver<T, N> {
     }
     /// Last bounded RX/TX service observation; grants no DMA access authority.
     pub fn diagnostic(&self) -> [u64; 3] { self.diagnostic }
+    /// Bootstrap-only queue/event assignment under the PCI function mask.
+    /// Configuration authority is checked by the transport, never transferred
+    /// with runtime queue access. Any failed or partial assignment is sticky.
+    pub fn route_interrupts(&mut self, vector: u16) -> Result<(), aluminos_net::Error> {
+        let result = (|| {
+            if self.failed || self.interrupts { return Err(Error::Status); }
+            if self.transport.generation()? != self.generation { return Err(Error::Config); }
+            self.transport.route_network_interrupts(vector)?;
+            self.interrupts = true;
+            Ok(())
+        })();
+        result.map_err(|error| self.fail(error))
+    }
+    /// Arm both queues and recheck without consuming completions. Backpressured
+    /// callers suppress instead; they resume on output acknowledgement. A false
+    /// result still requires the owner's IRQ observation in its park predicate.
+    pub fn prepare_wait(&mut self, arm: bool) -> Result<bool, aluminos_net::Error> {
+        let result = (|| {
+            if self.failed { return Err(Error::Status); }
+            if !self.interrupts { return Ok(false); }
+            self.healthy()?;
+            if !arm {
+                self.rx.suppress_notifications()?;
+                self.tx.suppress_notifications()?;
+                return Ok(false);
+            }
+            let rx = self.rx.arm_notifications()?;
+            let tx = self.tx.arm_notifications()?;
+            Ok(rx || tx)
+        })();
+        result.map_err(|error| self.fail(error))
+    }
     /// A finite whole-device reset. Failed reset retains the entire driver.
     pub fn shutdown(mut self, attempts: usize) -> Result<Quiesced<T, N>, (Error, Self)> {
         match self.transport.reset(attempts) {

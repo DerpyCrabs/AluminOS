@@ -40,6 +40,9 @@ queue, hash report or interrupt support is negotiated.
   means publication, not host delivery. Caller owns checksums and packet content.
   `poll(budget, sink)` consumes at most budget total completions, servicing TX
   reclamation first, then RX. Each queue pass is capped by actual queue size;
+  RX checks `FrameSink::can_receive` before consuming a completion. A full sink
+  leaves the completed descriptor pending; TX reclamation still proceeds. The
+  default sink accepts frames, preserving unbounded/counter sink behavior.
   callers should budget for both queues to avoid RX starvation under continuous
   TX traffic. Poll with zero budget performs no I/O. Errors are typed native
   Device, Protocol, Busy and FrameLength, with no fd/socket/errno translation.

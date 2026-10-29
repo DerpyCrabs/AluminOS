@@ -6,6 +6,7 @@ pub fn validate(serial:&str)->Result<(),String> {
     let markers=["AluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32",
         "AluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true",
         "AluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true",
+        "AluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true",
         "AluminOS: OWNER-LEDGER PASS","AluminOS: TEST PASS"];
     let observed:Vec<_>=serial.lines().filter(|l|l.starts_with("AluminOS: OWNER-LEDGER") || *l=="AluminOS: TEST PASS").collect();
     if observed!=markers {return Err("incomplete, duplicate or reordered owner ledger evidence".into());}
@@ -19,6 +20,7 @@ mod tests {
         let lines=["AluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32",
             "AluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true",
             "AluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true",
+        "AluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true",
             "AluminOS: OWNER-LEDGER PASS","AluminOS: TEST PASS"];
         let valid=lines.join("\n")+"\n";assert!(validate(&valid).is_ok());
         for i in 0..lines.len() {

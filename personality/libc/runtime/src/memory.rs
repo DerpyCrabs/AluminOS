@@ -2,6 +2,27 @@ use crate::range_index::RangeIndex;
 use crate::native::{Error, NativeServices, PageLease, Result};
 use core::{mem::ManuallyDrop, ptr::NonNull};
 pub const PAGE_BYTES: usize = 4096;
+#[derive(Clone, Copy)]
+pub(crate) struct Plan { requested: usize, pages: usize, alignment: usize }
+impl Plan {
+    pub(crate) fn new(size: usize, alignment: usize) -> Result<Self> {
+        if alignment < PAGE_BYTES || !alignment.is_power_of_two() || size == 0 {
+            return Err(Error::Invalid);
+        }
+        if size > isize::MAX as usize { return Err(Error::Overflow); }
+        let pages = size.checked_add(PAGE_BYTES - 1).ok_or(Error::Overflow)? / PAGE_BYTES;
+        Ok(Self { requested: size, pages, alignment })
+    }
+    pub(crate) fn prepare<B: NativeServices>(&self, backend: &B) -> Result<B::Pages> {
+        let lease = backend.allocate_aligned_pages(self.pages, self.alignment / PAGE_BYTES)?;
+        if lease.bytes() != self.pages * PAGE_BYTES
+            || lease.bytes() % PAGE_BYTES != 0
+            || lease.base().as_ptr() as usize % self.alignment != 0 {
+            return Err(Error::Io);
+        }
+        Ok(lease)
+    }
+}
 struct Allocation<P> {
     lease: ManuallyDrop<P>,
     requested: usize,
@@ -14,16 +35,39 @@ struct Allocation<P> {
 pub struct Ledger<P: PageLease, const N: usize> {
     slots: [Option<Allocation<P>>; N],
     index: RangeIndex<N>,
+    pending: usize,
 }
 impl<P: PageLease, const N: usize> Default for Ledger<P, N> {
     fn default() -> Self {
         Self {
             slots: core::array::from_fn(|_| None),
             index: RangeIndex::new(),
+            pending: 0,
         }
     }
 }
 impl<P: PageLease, const N: usize> Ledger<P, N> {
+    /// Runtime's affine reservation guard owns each increment until publication
+    /// or rollback. Prepared owners have not escaped to foreign callers.
+    pub(crate) fn reserve(&mut self) -> Result<()> {
+        if self.index.len() + self.pending >= N { return Err(Error::Exhausted); }
+        self.pending += 1;
+        Ok(())
+    }
+    pub(crate) fn cancel_reservation(&mut self) {
+        self.pending = self.pending.checked_sub(1).expect("anonymous reservation");
+    }
+    pub(crate) fn publish<B: NativeServices<Pages=P>>(&mut self, backend: &B,
+        lease: P, plan: Plan) -> NonNull<u8> {
+        let pointer = lease.base();
+        // Quarantine a violating native lease before fatal, never drop an
+        // owner which may alias a published foreign allocation.
+        let lease = ManuallyDrop::new(lease);
+        let slot = self.index.insert(pointer.as_ptr() as usize, plan.requested)
+            .unwrap_or_else(|_| backend.fatal());
+        self.slots[slot] = Some(Allocation { lease, requested: plan.requested, pins: 0 });
+        pointer
+    }
     pub fn allocate<B: NativeServices<Pages = P>>(
         &mut self,
         backend: &B,
@@ -37,39 +81,14 @@ impl<P: PageLease, const N: usize> Ledger<P, N> {
         size: usize,
         alignment_bytes: usize,
     ) -> Result<NonNull<u8>> {
-        if alignment_bytes < PAGE_BYTES || !alignment_bytes.is_power_of_two() {
-            return Err(Error::Invalid);
-        }
-        if size == 0 {
-            return Err(Error::Invalid);
-        }
-        if size > isize::MAX as usize {
-            return Err(Error::Overflow);
-        }
-        let rounded = size.checked_add(PAGE_BYTES - 1).ok_or(Error::Overflow)? / PAGE_BYTES;
-        let slot = self.index.vacant().map_err(|error| {
+        let plan = Plan::new(size, alignment_bytes)?;
+        self.reserve().map_err(|error| {
             backend.diagnostic(b"AluminOS: libc anonymous allocation ledger full\n");
             error
         })?;
-        let lease = backend.allocate_aligned_pages(rounded, alignment_bytes / PAGE_BYTES)?;
-        // NativeServices/PageLease are unsafe contracts: validate sizing anyway.
-        if lease.bytes() != rounded * PAGE_BYTES
-            || lease.bytes() % PAGE_BYTES != 0
-            || lease.base().as_ptr() as usize % alignment_bytes != 0
-        {
-            return Err(Error::Io);
-        }
-        let pointer = lease.base();
-        // Authentic PageLease ranges cannot overlap. Quarantine a violating
-        // lease before fatal, never release memory that may alias a live owner.
-        let lease = ManuallyDrop::new(lease);
-        if self.index.insert(pointer.as_ptr() as usize, size) != Ok(slot) { backend.fatal(); }
-        self.slots[slot] = Some(Allocation {
-            lease,
-            requested: size,
-            pins: 0,
-        });
-        Ok(pointer)
+        let prepared = plan.prepare(backend);
+        self.cancel_reservation();
+        Ok(self.publish(backend, prepared?, plan))
     }
     /// # Safety
     /// All C/Rust accesses to this range have finished. No futex waiter, suspended

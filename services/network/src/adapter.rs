@@ -22,8 +22,10 @@ impl Adapter {
     }
 }
 impl FrameSink for Adapter {
+    fn can_receive(&self) -> bool { self.rx.len() < FRAMES }
     fn receive(&mut self, frame: FrameRef<'_>) {
-        // Ethernet loss under overload is intentional; TCP provides retransmission.
+        // Compliant drivers stop before consuming RX when the staging queue is
+        // full. Keep the finite bound even if a driver violates that contract.
         if self.rx.len() < FRAMES {
             self.rx.push_back(Frame::copy_from(frame));
         }

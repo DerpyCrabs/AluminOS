@@ -32,6 +32,83 @@ fn checked_write(c: &mut impl Configuration, offset: usize, short: bool, value: 
     }
     Ok(())
 }
+/// Validated offsets, not MMIO/configuration authority. Access still requires
+/// the original Device and its exclusively borrowed BAR under CPU0 admission.
+#[derive(Debug)]
+pub(crate) struct MsixLayout {
+    capability: usize,
+    control: u32,
+    pub(crate) table_bar: u8,
+    pub(crate) table_offset: u64,
+    pub(crate) entries: u16,
+}
+pub(crate) fn prepare_msix(c: &mut impl Configuration, bars: [Option<u64>; 6]) -> Result<MsixLayout> {
+    if c.read(4, true)? & 0x407 != 0x406 || c.read(6, true)? & 0x10 == 0 {
+        return Err(HostError::Denied);
+    }
+    let mut next = c.read8(0x34)? as usize;
+    let mut seen = [false; 256];
+    let mut selected = None;
+    let mut regions = [None; 64];
+    let mut count = 0;
+    while next != 0 {
+        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
+            return Err(HostError::Invalid);
+        }
+        seen[next] = true;
+        let kind = c.read8(next)?;
+        if kind == 5 && c.read(next + 2, true)? & 1 != 0 { return Err(HostError::Denied); }
+        if kind == 0x11 {
+            if next > 0xf4 || selected.replace(next).is_some() { return Err(HostError::Invalid); }
+        }
+        if kind == 9 {
+            let length = c.read8(next + 2)? as usize;
+            let kind = c.read8(next + 3)?;
+            if (1..=4).contains(&kind) {
+                if length < 16 || next + length > 256 { return Err(HostError::Invalid); }
+                let bar = c.read8(next + 4)?;
+                let start = u64::from(c.read(next + 8, false)?);
+                let length = u64::from(c.read(next + 12, false)?);
+                regions[count] = Some((bar, start, length));
+                count += 1;
+            }
+        }
+        next = c.read8(next + 1)? as usize;
+    }
+    let capability = selected.ok_or(HostError::Unsupported)?;
+    let control = c.read(capability + 2, true)?;
+    if control & 0x8000 != 0 { return Err(HostError::Denied); }
+    let entries = ((control & 0x7ff) + 1) as u16;
+    let table = c.read(capability + 4, false)?;
+    let pending = c.read(capability + 8, false)?;
+    let ranges = [(table, u64::from(entries) * 16), (pending, u64::from(entries).div_ceil(64) * 8)];
+    for (field, length) in ranges {
+        let bar = (field & 7) as u8;
+        let start = u64::from(field & !7);
+        let end = start.checked_add(length).ok_or(HostError::Invalid)?;
+        let limit = bars.get(bar as usize).copied().flatten().ok_or(HostError::Invalid)?;
+        if end > limit { return Err(HostError::Invalid); }
+        for &(other_bar, other_start, other_length) in regions[..count].iter().flatten() {
+            let other_end = other_start.checked_add(other_length).ok_or(HostError::Invalid)?;
+            if bar == other_bar && start < other_end && other_start < end { return Err(HostError::Denied); }
+        }
+        // Also exclude PBA/table overlap. Neither span may alias driver MMIO.
+        regions[count] = Some((bar, start, length));
+        count += 1;
+    }
+    let layout = MsixLayout { capability, control, table_bar: (table & 7) as u8,
+        table_offset: u64::from(table & !7), entries };
+    checked_write(c, capability + 2, true, control | 0xc000)?;
+    Ok(layout)
+}
+/// Only after table/event readbacks and permanent destination acceptance.
+pub(crate) fn activate_msix(c: &mut impl Configuration, layout: &MsixLayout) -> Result<()> {
+    if c.read8(layout.capability)? != 0x11
+        || c.read(layout.capability + 2, true)? != layout.control | 0xc000 {
+        return Err(HostError::Denied);
+    }
+    checked_write(c, layout.capability + 2, true, (layout.control | 0x8000) & !0x4000)
+}
 /// Only a caller holding a device reset receipt may invoke this resource step.
 /// A command readback is containment, not a substitute for device reset.
 pub(crate) fn clear_bus_master(c: &mut impl Configuration) -> Result<()> {
@@ -253,6 +330,10 @@ mod native {
         }
     }
     impl Device<'_> {
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn prepare_msix(&self) -> Result<MsixLayout> { self.host.device_prepare_msix(&self.id) }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn activate_msix(&self, layout: &MsixLayout) -> Result<()> { self.host.device_activate_msix(&self.id, layout) }
         pub fn root(&self) -> &PciRoot {
             &self.root
         }
