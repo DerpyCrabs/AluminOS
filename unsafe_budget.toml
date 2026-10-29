@@ -322,7 +322,7 @@ version = 1
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
-"kernel/src/browser_guest.rs" = 41
+"kernel/src/browser_guest.rs" = 42
 "personality/libc/runtime/src/browser.rs" = 40
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
@@ -440,7 +440,7 @@ version = 1
 "xtask/src/smp.rs" = 0
 
 "arch/aarch64/smp_retirement.rs" = 1 # ADR0116: closed all-CPU live/retired probe
-"arch/aarch64/smp.rs" = 50 # ADR0115: owned primary dispatcher stack entry
+"arch/aarch64/smp.rs" = 51 # ADR0115: owned primary dispatcher stack entry
 
 # ADR0116: actual numeric ownership concurrency, safe host-only test.
 "kernel/memory/tests/concurrent_frames.rs" = 0
@@ -524,3 +524,11 @@ version = 1
 
 # ADR0118 authenticated owner HTTP response fixture.
 "kernel/src/browser_http_probe.rs" = 11
+
+"kernel/src/deadline_probe.rs" = 6 # Native deadline measurement callbacks/Host adapter.
+
+"services/executor/tests/deadlines.rs" = 6 # Stateless test callbacks and owner transfers.
+
+"kernel/src/deadline_trace.rs" = 0 # Diagnostic phase accounting, safe only.
+
+"tests/runtime-performance/deadlines/trace_tests.rs" = 0 # Host-only accounting fixture.

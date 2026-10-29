@@ -155,3 +155,17 @@ The frozen browser logs the same Inferno `_unmounted` exceptions in prior stock
 Linux and native runs (30 per completed run). Preserve that application behavior
 and disclose it:480-step completion does not establish error-free application
 execution. No browser/workload code changed. No default artifact promotion.
+
+
+## Deadline-policy follow-up — 2026-10-30
+
+Goal 2 measured exact tickless deadlines and a 5 ms short-wait spin threshold.
+Final unmarked official runs are native1 **32.23** and native4 **32.32** runs/min,
+versus retained controls 31.48 and 30.99. Both completed 480 steps after first cold
+navigation; no artifact promotion. These are single-run historical comparisons;
+the new runs omit the controls’ 99 Hz perf recorder. Diagnostic marked scores
+are excluded. Linux VM and host KVM settings were unchanged. See the
+[deadline report](../deadlines/README.md), [official results](../deadlines/scores.md)
+and [ADR0120](../../../adr/0120-tickless-executor-deadlines.md) for latency tables,
+scored attribution, spin cost and empirical-bound limitations. Earlier results
+above remain historical evidence.

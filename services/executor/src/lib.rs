@@ -23,6 +23,12 @@ use queue::Queue;
 /// fatal terminates the component/image without unwinding on invariant failure.
 /// Ordinary quit never terminates the owner; caller lifecycle remains intact.
 pub unsafe trait NativeServices: Sync {
+    /// Opt-in diagnostic observer, compiled out for ordinary backends.
+    const TIMER_TRACE: bool = false;
+    fn timer_trace_now_ns(&self) -> u64 { self.now_ns() }
+    /// Called after run returns, using the timestamp taken immediately before
+    /// its invocation. Must be bounded, non-scheduling and non-reentrant.
+    fn timer_dispatched(&self, _deadline_ns: u64, _callback_start_ns: u64) {}
     type Mask<'a>
     where
         Self: 'a;
@@ -30,6 +36,14 @@ pub unsafe trait NativeServices: Sync {
     fn is_current_context(&self) -> bool;
     fn is_owner_thread(&self) -> bool;
     fn now_ms(&self) -> u64;
+    /// Exact monotonic time. Legacy adapters retain their millisecond clock.
+    fn now_ns(&self) -> u64 {
+        self.now_ms().checked_mul(1_000_000).unwrap_or_else(|| self.fatal())
+    }
+    /// Absolute native deadline; legacy adapters round up, never expire early.
+    fn wait_ns(&self, epoch: &AtomicU64, observed: u64, deadline: Option<u64>) {
+        self.wait(epoch, observed, deadline.map(|ns| ns / 1_000_000 + u64::from(ns % 1_000_000 != 0)));
+    }
     fn poll(&self);
     fn wait(&self, epoch: &AtomicU64, observed: u64, deadline_ms: Option<u64>);
     fn notify(&self);
@@ -43,7 +57,7 @@ pub struct Task {
     pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 // Deliberately no Drop or Send: foreign capture adoption is confined to Runtime.
-struct Capture { task: Task, native: bool }
+struct Capture { task: Task, native: bool, timer: bool }
 struct State<const N: usize> {
     queue: Queue<Capture, N>,
     depth: usize,
@@ -111,14 +125,14 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     /// Runtime must be immortal before transfer. Fatal is terminal on rejection;
     /// ownership never returns to producer and no foreign destructor runs there.
     pub unsafe fn enqueue(&'static self, task: Task) {
-        if self.adopt(task, 0, false).is_err() { self.backend.fatal(); }
+        if self.adopt(task, 0, false, false).is_err() { self.backend.fatal(); }
     }
     /// # Safety
     /// Same capture validity/transfer requirements as enqueue. On capacity
     /// rejection ownership remains entirely with the caller, including disposal.
     /// No callback/destructor executes on rejection and no epoch is published.
     pub unsafe fn try_enqueue(&'static self, task: Task) -> Result<(), Task> {
-        self.adopt(task, 0, false).map(|_| ())
+        self.adopt(task, 0, false, false).map(|_| ())
     }
     /// # Safety
     /// Same exclusive capture validity/lifetime contract as enqueue. Only the
@@ -126,7 +140,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     /// A rejected capture remains entirely owned by the caller.
     pub unsafe fn try_enqueue_native(&'static self, task: Task) -> Result<(), Task> {
         self.assert_owner_thread();
-        self.adopt(task, 0, true).map(|_| ())
+        self.adopt(task, 0, true, false).map(|_| ())
     }
     /// A native source published separately owned work. This consumes no foreign
     /// capture/queue slot; the sole owner observes that source on its next poll.
@@ -134,12 +148,12 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
         if !self.backend.is_current_context() { self.backend.fatal(); }
         self.changed();
     }
-    fn adopt(&'static self, task: Task, due: u64, native: bool) -> Result<u64, Task> {
+    fn adopt(&'static self, task: Task, due: u64, native: bool, timer: bool) -> Result<u64, Task> {
         if task.run.is_none() || task.destroy.is_none() { self.backend.fatal(); }
         let token = self.state(|s| {
             let full = if native { s.native_owned == self.native_capacity }
                 else { s.owned - s.native_owned == N - self.native_capacity };
-            let capture = Capture { task, native };
+            let capture = Capture { task, native, timer: B::TIMER_TRACE && timer };
             if full { return Err(capture); }
             match s.queue.enqueue(capture, due) {
                 Ok(token) => { s.owned += 1; if native { s.native_owned += 1; } Ok(token) }
@@ -156,12 +170,16 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     /// Same capture ownership requirements as enqueue; owner only.
     pub unsafe fn enqueue_after(&'static self, ms: u64, task: Task) -> u64 {
         self.assert_owner_thread();
-        let due = self
-            .backend
-            .now_ms()
-            .checked_add(ms)
-            .unwrap_or_else(|| self.backend.fatal());
-        self.adopt(task, due, false).unwrap_or_else(|_| self.backend.fatal())
+        let delay = ms.checked_mul(1_000_000).unwrap_or_else(|| self.backend.fatal());
+        let due = self.backend.now_ns().checked_add(delay).unwrap_or_else(|| self.backend.fatal());
+        self.adopt(task, due, false, true).unwrap_or_else(|_| self.backend.fatal())
+    }
+    /// # Safety
+    /// Same capture ownership requirements as enqueue; owner only. The backend
+    /// must implement exact now_ns/wait_ns for sub-millisecond resolution.
+    pub unsafe fn enqueue_at_ns(&'static self, deadline: u64, task: Task) -> u64 {
+        self.assert_owner_thread();
+        self.adopt(task, deadline, false, true).unwrap_or_else(|_| self.backend.fatal())
     }
     pub fn cancel_task(&self, token: u64) {
         self.assert_owner_thread();
@@ -184,12 +202,14 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
         self.assert_owner_thread();
         self.state(|s| s.queue.quitting() && s.depth == 0 && s.owned == 0)
     }
-    fn retire(&self, capture: Capture, run: bool) {
+    fn retire(&self, capture: Capture, run: bool, due: u64) {
         self.assert_owner_thread();
         if run {
+            let start = if capture.timer { self.backend.timer_trace_now_ns() } else { 0 };
             unsafe {
                 (capture.task.run.unwrap())(capture.task.capture);
             }
+            if capture.timer { self.backend.timer_dispatched(due,start); }
         }
         unsafe {
             (capture.task.destroy.unwrap())(capture.task.capture);
@@ -212,7 +232,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             return;
         }
         while let Some(entry) = self.state(|s| s.queue.take(u64::MAX)) {
-            self.retire(entry.task, false);
+            self.retire(entry.task, false, entry.due);
         }
         self.state(|s| s.depth = 0);
     }
@@ -237,13 +257,13 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             if self.quit_requested() {
                 break;
             }
-            let now = self.backend.now_ms();
+            let now = self.backend.now_ns();
             let (entry, deadline) = self.state(|s| (s.queue.take(now), s.queue.deadline()));
             if let Some(entry) = entry {
-                self.retire(entry.task, entry.run);
+                self.retire(entry.task, entry.run, entry.due);
                 break;
             }
-            self.backend.wait(&self.epoch, observed, deadline);
+            self.backend.wait_ns(&self.epoch, observed, deadline);
         }
         self.state(|s| s.depth -= 1);
         self.drain_quit_if_idle();

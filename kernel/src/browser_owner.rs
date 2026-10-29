@@ -420,6 +420,14 @@ impl BrowserOwner {
     }
 }
 unsafe impl NativeServices for BrowserOwner {
+    const TIMER_TRACE: bool = cfg!(feature="test-deadline-trace");
+    fn timer_trace_now_ns(&self)->u64 {self.host.now_ns()}
+    fn timer_dispatched(&self, due:u64, start:u64) {
+        #[cfg(feature="test-deadline-trace")]
+        crate::deadline_trace::timer(due,start);
+        #[cfg(not(feature="test-deadline-trace"))]
+        let _=(due,start);
+    }
     type Mask<'a> = IrqMask<'a>;
     fn mask(&self) -> Self::Mask<'_> {
         self.irq_mask()
@@ -434,6 +442,10 @@ unsafe impl NativeServices for BrowserOwner {
     fn now_ms(&self) -> u64 {
         self.check();
         self.host.now_ns() / 1_000_000
+    }
+    fn now_ns(&self) -> u64 {
+        self.check();
+        self.host.now_ns()
     }
     fn poll(&self) {
         #[cfg(feature="test-smp-browser-owner")] crate::browser_http_probe::progress(0);
@@ -456,9 +468,14 @@ unsafe impl NativeServices for BrowserOwner {
         }
     }
     fn wait(&self, epoch: &AtomicU64, observed: u64, deadline_ms: Option<u64>) {
+        self.wait_ns(epoch,observed,deadline_ms.map(|ms|ms.checked_mul(1_000_000).unwrap_or_else(||self.die())));
+    }
+    fn wait_ns(&self, epoch: &AtomicU64, observed: u64, deadline_ns: Option<u64>) {
         self.assert_owner();
-        let deadline = aluminos_browser_services::poll_deadline_ns(self.now_ms(), deadline_ms)
-            .unwrap_or_else(|| self.die());
+        // Explicit service-poll deadline until all input sources notify this
+        // owner. It must never round or postpone the executor's earlier timer.
+        let poll=self.host.now_ns().checked_add(10_000_000).unwrap_or_else(||self.die());
+        let deadline=deadline_ns.unwrap_or(poll).min(poll);
         // The shared native adapter arbitrates compare/registration with remote
         // wake under WaitDomain exclusion; no service borrow spans the switch.
         #[cfg(feature="test-smp-browser-owner")]

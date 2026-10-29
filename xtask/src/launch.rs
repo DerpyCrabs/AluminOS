@@ -19,12 +19,12 @@ fn validate_base_memory(arch:Arch,args:&[String],memory:&str)->Result<(), &'stat
 pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if case.is_smp() {
         if arch != Arch::Aarch64 { return Err("SMP requires ARM"); }
-        let cpus=if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime) {topology_cpus()?.to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
+        let cpus=if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {topology_cpus()?.to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
         validate_base_configuration(arch, args, "512M", &cpus)
     } else { validate_base(arch, args) }
 }
 pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
-    if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime) && arch==Arch::Aarch64 {
+    if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) && arch==Arch::Aarch64 {
         include_bytes!("../../board/qemu-virt/smp-topology-launch-contract.txt")
     } else if case.is_smp() && arch == Arch::Aarch64 {
         include_bytes!("../../board/qemu-virt/smp-launch-contract.txt")

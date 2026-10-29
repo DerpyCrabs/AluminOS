@@ -129,6 +129,14 @@ fn foreground_console(mut f:impl FnMut(&mut board::Console)) {
         core::hint::spin_loop();
     }
 }
+/// Diagnostic entry archive calls this synchronous scalar hook on the owner.
+#[cfg(feature="test-deadline-trace")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_deadline_phase_v1(active:u32) {
+    if !context_ok() || arch::runtime::current_cpu_index()!=Some(0) || active>2 {fatal();}
+    if active==2 {native_failure(format_args!("DEADLINE-TRACE READY"));return;}
+    crate::deadline_trace::phase(active==1,services().unwrap_or_else(||fatal()).host.now_ns());
+}
 fn output(bytes: &[u8]) {
     if !context_ok() { fatal(); }
     let mut failed = false;
@@ -544,7 +552,11 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
                 if status==0 && written<=observation.len() {
                     let text=core::str::from_utf8(&observation[..written]).unwrap_or_else(|_|fatal());
                     native_failure(format_args!("observation kind={kind} ns={now} bytes={written} json={text}"));
-                    if kind==1 {observed_done=true;}
+                    if kind==1 {
+                        observed_done=true;
+                        #[cfg(feature="test-deadline-trace")]
+                        crate::deadline_trace::report(native_failure);
+                    }
                 } else if status!=1 {
                     native_failure(format_args!("observation kind={kind} status={status} required={written}"));
                     if kind==1 {observed_done=true;}

@@ -124,6 +124,12 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
         if !case.is_diagnostic_browser() { return Err("page-load metrics require diagnostic browser".into()); }
         cmd.args(["--features", "test-page-load"]);
     }
+    if std::env::var("ALUMINOS_DEADLINE_TRACE").ok().as_deref() == Some("1") {
+        if !matches!(case,ImageCase::BrowserSpeedometerSmp|ImageCase::BrowserSpeedometerSmpSingle) {
+            return Err("deadline trace requires an explicit SMP Speedometer diagnostic run".into());
+        }
+        cmd.args(["--features","test-deadline-trace"]);
+    }
     if let Some(feature) = case.feature() {
         cmd.args(["--features", feature]);
     }
@@ -296,7 +302,8 @@ fn classify_image(
         }
         classify_memory_probe(arch, memory, serial)?;
     }
-    if case==ImageCase::SmpRuntime {xtask::smp::validate_runtime_retirement(serial,xtask::launch::topology_cpus()?)?;}
+    if case==ImageCase::SmpDeadlines {xtask::smp::validate_deadlines(serial,xtask::launch::topology_cpus()?)?;}
+    else if case==ImageCase::SmpRuntime {xtask::smp::validate_runtime_retirement(serial,xtask::launch::topology_cpus()?)?;}
     else if case==ImageCase::SmpTopology {xtask::smp::validate_topology(serial,xtask::launch::topology_cpus()?)?;}
     else if case.is_smp() { xtask::smp::validate(serial)?; }
     if case == ImageCase::SmpMemory { xtask::smp::validate_memory(serial)?; }
@@ -840,6 +847,9 @@ fn record_provenance(invocation: &Path) -> Result<()> {
         if key.starts_with("CARGO_TARGET_")
             || key.starts_with("CARGO_PROFILE_")
             || [
+                "ALUMINOS_DEADLINE_TRACE",
+                "ALUMINOS_TOPOLOGY_CPUS",
+                "ALUMINOS_QEMU_PINNING",
                 "RUSTFLAGS",
                 "CARGO_ENCODED_RUSTFLAGS",
                 "RUSTC",
@@ -1000,7 +1010,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );

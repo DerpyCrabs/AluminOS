@@ -906,6 +906,14 @@ mod native {
         pub(crate) fn arm_idle_deadline(&self,deadline:u64)->Result<()> {
             self.with(|s|s.runtime.arm_timer(deadline).map_err(runtime_error))
         }
+        #[cfg(feature="native-smp")]
+        pub(crate) fn cancel_idle_deadline(&self)->Result<()> {
+            self.with(|s|s.runtime.cancel_timer().map_err(runtime_error))
+        }
+        #[cfg(feature="native-smp")]
+        pub(crate) fn idle_timer_count(&self)->u64 {
+            self.with(|s|s.runtime.timer_count())
+        }
         #[cfg(feature="test-smp-host")]
         pub(crate) fn take_service_redistributor(&self,
             started: crate::arch::smp::StartedRedistributor)

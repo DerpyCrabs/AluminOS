@@ -10,6 +10,8 @@ test = false
 bench = false
 
 [features]
+test-deadline-trace = ["test-browser-speedometer"]
+test-smp-deadlines = ["test-smp-runtime", "dep:aluminos-executor"]
 test-smp-runtime = ["native-smp", "test-smp-topology"]
 test-smp-topology = ["test-smp"]
 test-smp = []

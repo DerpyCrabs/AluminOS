@@ -155,11 +155,35 @@ def read_file(root_fd, files, parts):
         os.close(directory)
 
 
-def serve(root, tls_directory, log_directory, blank_page=False):
+def deadline_diagnostic(data):
+    """Make a separately recorded diagnostic response; original files stay frozen.
+
+    Boundaries surround each scored step. They include the synchronous-to-async
+    gap (where JS cannot dispatch another timer), and marker-call overhead. This
+    is diagnostic phase attribution, not an alternative official score.
+    """
+    start = b"    self._writeMark(suite.name + '.' + test.name + '-start');"
+    end = b"        self._writeMark(suite.name + '.' + test.name + '-async-end');"
+    if data.count(start) != 1 or data.count(end) != 1:
+        raise ValueError('diagnostic boundary source mismatch')
+    return data.replace(start, b"    globalThis.__aluminos_deadline_phase(1);\n" + start).replace(
+        end, end + b"\n        globalThis.__aluminos_deadline_phase(0);")
+
+
+def serve(root, tls_directory, log_directory, blank_page=False, deadline_trace=False):
     root, files = authenticate(root)  # Authenticate all bytes before socket bind.
     shared, shared_files = authenticate_shared(root)
     tls_directory, log_directory = Path(tls_directory), Path(log_directory)
     log_directory.mkdir(parents=True, exist_ok=True)
+    diagnostic = None
+    if deadline_trace:
+        original = (root/'resources/benchmark-runner.js').read_bytes()
+        diagnostic = deadline_diagnostic(original)
+        (log_directory/'diagnostic-benchmark-runner.js').write_bytes(diagnostic)
+        (log_directory/'deadline-diagnostic.json').write_text(json.dumps(dict(
+            diagnostic_only=True, official_score=False, phases=480,
+            original_sha256=digest(original), served_sha256=digest(diagnostic),
+            boundary='before step start mark through after async end mark; marker overhead disclosed'))+'\n')
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(tls_directory / 'server.pem', tls_directory / 'server.key')
@@ -213,6 +237,8 @@ def serve(root, tls_directory, log_directory, blank_page=False):
             except OSError:
                 self.respond(403)
             else:
+                if diagnostic is not None and relative == 'resources/benchmark-runner.js':
+                    data, sha = diagnostic, digest(diagnostic)
                 self.respond(200, data, content_type(relative), relative, sha)
         do_HEAD = do_GET
     class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -260,7 +286,7 @@ def serve(root, tls_directory, log_directory, blank_page=False):
     try:
         with Server(('127.0.0.1', 8443), Handler) as server:
             (log_directory / 'ready.json').write_text(json.dumps(dict(pid=os.getpid(), bind='127.0.0.1:8443',
-                root=str(root), revision=REVISION, manifest_sha256=MANIFEST_SHA256, shared_manifest_sha256=SHARED_MANIFEST_SHA256, files=len(files), shared_files=len(shared_files), max_clients=MAX_CLIENTS, timeout_seconds=SOCKET_TIMEOUT)) + '\n')
+                root=str(root), diagnostic_deadline_trace=deadline_trace, revision=REVISION, manifest_sha256=MANIFEST_SHA256, shared_manifest_sha256=SHARED_MANIFEST_SHA256, files=len(files), shared_files=len(shared_files), max_clients=MAX_CLIENTS, timeout_seconds=SOCKET_TIMEOUT)) + '\n')
             server.serve_forever(poll_interval=0.05)
     finally:
         os.close(root_fd)
@@ -274,5 +300,6 @@ if __name__ == '__main__':
     parser.add_argument('tls_directory', type=Path)
     parser.add_argument('log_directory', type=Path)
     parser.add_argument('--blank-page', action='store_true')
+    parser.add_argument('--deadline-trace', action='store_true')
     args = parser.parse_args()
-    serve(args.root, args.tls_directory, args.log_directory, args.blank_page)
+    serve(args.root, args.tls_directory, args.log_directory, args.blank_page, args.deadline_trace)

@@ -93,11 +93,13 @@ impl Fixture {
             fs::copy(root.parent().unwrap().join(name),directory.join(name))?;
         }
         let page_load = std::env::var("ALUMINOS_PAGE_LOAD").ok().as_deref() == Some("1");
+        let deadline_trace = std::env::var("ALUMINOS_DEADLINE_TRACE").ok().as_deref() == Some("1");
         fs::write(directory.join("speedometer-config.json"),serde_json::to_vec_pretty(&serde_json::json!({
             "url":SPEEDOMETER_URL,"root":SPEEDOMETER_ROOT,"revision":SPEEDOMETER_REVISION,
             "version":"2.0","enabled_suites":16,"total_steps":480,"start":"physical Start Test button",
             "iterations":10,"iterations_source":"unmodified upstream default",
             "default_timeout_seconds":120,"outcome":"unverified","server":server,"blank_page":page_load,
+            "diagnostic_deadline_trace":deadline_trace,"official_score_eligible":!deadline_trace,
             "argv":[root,directory,directory]}))?)?;
         let pin = Command::new("sha256sum").arg(server).output()?;
         if !pin.status.success() { return Err(io::Error::other("server source hashing failed")); }
@@ -105,6 +107,7 @@ impl Fixture {
         let mut command = Command::new("python3");
         command.arg(server).arg(root).arg(directory).arg(directory);
         if page_load { command.arg("--blank-page"); }
+        if deadline_trace { command.arg("--deadline-trace"); }
         let child = command
             .stdin(Stdio::null()).stdout(fs::File::create(directory.join("server.stdout.log"))?)
             .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
@@ -114,7 +117,8 @@ impl Fixture {
             if fixture.child.try_wait()?.is_some() { return Err(io::Error::other("Speedometer server exited before authentication/readiness; see server.stderr.log")); }
             if let Ok(bytes) = fs::read(&ready) {
                 if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if !speedometer_ready(&record,fixture.child.id()) {
+                    if !speedometer_ready(&record,fixture.child.id())
+                        || record["diagnostic_deadline_trace"].as_bool()!=Some(deadline_trace) {
                         return Err(io::Error::other("Speedometer readiness identity mismatch"));
                     }
                     fs::write(directory.join("speedometer-verification.json"),bytes)?;

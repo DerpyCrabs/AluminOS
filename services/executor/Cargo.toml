@@ -8,3 +8,7 @@ license = "MIT"
 
 [dependencies]
 spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
+
+[[test]]
+name = "phase_trace"
+path = "../../tests/runtime-performance/deadlines/trace_tests.rs"

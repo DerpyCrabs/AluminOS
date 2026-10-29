@@ -391,7 +391,7 @@ pub fn qemu_args_for_case(
     let mut args = qemu_args(arch, fat, code, vars);
     if case.is_smp() {
         let cpus = args.iter().position(|a| a == "-smp").unwrap();
-        args[cpus + 1] = if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime) {launch::topology_cpus().expect("validated topology profile").to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
+        args[cpus + 1] = if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {launch::topology_cpus().expect("validated topology profile").to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
     }
     // Separate Google ARM profile: fixed memory for every other case/arch stays
     // unchanged, and launch validation authenticates this exact case selection.

@@ -636,8 +636,12 @@ impl Prepared {
         let before=binding.count();
         for cpu in &CPUS[..count]{unsafe{send_sgi(cpu.affinity.load(Ordering::Acquire));}}
         let start=ticks();
-        while binding.count()==before{
-            if ticks().wrapping_sub(start)>self.boot.frequency*3{return Err("primary SGI startup timeout");}
+        // Complete the finite per-CPU timer/SGI self-test before handing timer
+        // ownership to dispatchers, which may legitimately cancel a no-deadline
+        // compare. Idle must not supply accidental periodic self-test delivery.
+        while binding.count()==before || CPUS[1..count].iter().any(|cpu|
+            cpu.timer.load(Ordering::Acquire)==0 || cpu.sgi.load(Ordering::Acquire)==0) {
+            if ticks().wrapping_sub(start)>self.boot.frequency*3{return Err("Host timer/SGI startup timeout");}
             core::hint::spin_loop();
         }
         let primary_before_work=binding.count();
@@ -711,6 +715,58 @@ static IDLE_SGI:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
 pub(crate) fn idle_counts(cpu:usize)->(u64,u64){
     (IDLE[cpu].load(Ordering::Acquire),IDLE_SGI[cpu].load(Ordering::Acquire))
 }
+/// WFI accounting is guest wall time, not host KVM exit attribution. A return
+/// may have several pending sources; timer and SGI observations can overlap.
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+struct IdleAccounting {
+    returns: AtomicU64, elapsed: AtomicU64, late: AtomicU64, max_late: AtomicU64,
+    timer: AtomicU64,
+}
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+static IDLE_ACCOUNTING: [IdleAccounting;MAX_CPUS] = [const { IdleAccounting {
+    returns:AtomicU64::new(0),elapsed:AtomicU64::new(0),late:AtomicU64::new(0),
+    max_late:AtomicU64::new(0),timer:AtomicU64::new(0),
+}};MAX_CPUS];
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+pub(crate) fn idle_accounting(cpu:usize)->[u64;5] {
+    let s=&IDLE_ACCOUNTING[cpu];
+    [&s.returns,&s.elapsed,&s.late,&s.max_late,&s.timer].map(|n|n.load(Ordering::Relaxed))
+}
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+fn account_idle(cpu:usize,entered:u64,returned:u64,deadline:Option<u64>,timer:bool) {
+    let s=&IDLE_ACCOUNTING[cpu];
+    let late=deadline.map_or(0,|d|returned.saturating_sub(d));
+    s.returns.fetch_add(1,Ordering::Relaxed);
+    s.elapsed.fetch_add(returned.saturating_sub(entered),Ordering::Relaxed);
+    s.late.fetch_add(late,Ordering::Relaxed);s.max_late.fetch_max(late,Ordering::Relaxed);
+    if timer {s.timer.fetch_add(1,Ordering::Relaxed);}
+}
+// Calibration candidate: largest measured deadline class, 5000 us. Acceptance
+// and the retained WFI/spin comparison live in ADR0120 and deadlines/ evidence.
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+pub(crate) const SHORT_DEADLINE_SPIN_NS:u64=5_000_000;
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+static SPINS:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+static SPIN_NS:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+pub(crate) fn spin_accounting(cpu:usize)->(u64,u64) {
+    (SPINS[cpu].load(Ordering::Relaxed),SPIN_NS[cpu].load(Ordering::Relaxed))
+}
+#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+fn spin_deadline(host:&crate::acpi_host::BootstrapHost,cpu:usize,target:u64,
+    domain:&aluminos_scheduler::wait::WaitDomain,observed:u64,
+    irq_observed:Option<aluminos_platform::IrqObservation>) {
+    use aluminos_acpi::host::Host;
+    // Caller restored its authentic IRQ mask: hardware handlers remain live
+    // throughout the bounded counter poll. No scheduler/Host borrow survives.
+    let entered=host.now_ns();SPINS[cpu].fetch_add(1,Ordering::Relaxed);
+    while ticks()<target && domain.epoch(cpu)==observed
+        && irq_observed.is_none_or(|irq|irq.is_current()) {
+        core::hint::spin_loop();
+    }
+    SPIN_NS[cpu].fetch_add(host.now_ns().saturating_sub(entered),Ordering::Relaxed);
+}
 /// Real native Host AP dispatcher idle. CPU0's device Runtime keeps its timer.
 #[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_scheduler::wait::WaitDomain,
@@ -725,16 +781,33 @@ pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_schedu
     let mask=Mask(host,Some(host.disable_interrupts()));
     if domain.epoch(cpu)!=observed || irq_observed.is_some_and(|irq| !irq.is_current()){return Ok(());}
     let now=clock.now_ns().map_err(|_|"idle clock")?;
-    let deadline=deadline.unwrap_or(now.saturating_add(10_000_000));
-    if deadline<=now{return Ok(());}
-    let target=aluminos_platform::ns_to_ticks(deadline,clock.frequency()).map_err(|_|"idle deadline")?;
+    if deadline.is_some_and(|d|d<=now){return Ok(());}
+    let target=deadline.map(|d|aluminos_platform::ns_to_ticks(d,clock.frequency())).transpose().map_err(|_|"idle deadline")?;
+    if target.is_some_and(|t|t.saturating_sub(ticks())>i64::MAX as u64){return Err("idle deadline range");}
     let before=CPUS[cpu].sgi.load(Ordering::Acquire);
-    IDLE[cpu].fetch_add(1,Ordering::Release);
+    let timer_before=CPUS[cpu].timer.load(Ordering::Acquire);
     // SAFETY: admitted AP dispatcher exclusively owns its local timer/stack.
     // Mask spans epoch recheck and programming/WFI. Pending SGI wakes masked WFI;
     // only the bounded counter IRQ handler runs when the real Host mask restores.
-    unsafe{asm!("msr cntp_ctl_el0,xzr","isb","msr cntp_cval_el0,{target}","msr cntp_ctl_el0,{one}","isb","dsb sy","wfi",target=in(reg)target,one=in(reg)1u64,options(nostack));}
+    let entered=clock.now_ns().map_err(|_|"idle clock")?;
+    unsafe {
+        asm!("msr cntp_ctl_el0,xzr","isb",options(nostack));
+        if let Some(target)=target {
+            asm!("msr cntp_cval_el0,{target}","msr cntp_ctl_el0,{one}","isb",target=in(reg)target,one=in(reg)1u64,options(nostack));
+        }
+    }
+    if deadline.is_some_and(|d|d.saturating_sub(now)<=SHORT_DEADLINE_SPIN_NS) {
+        drop(mask);
+        spin_deadline(host,cpu,target.expect("finite spin deadline"),domain,observed,irq_observed);
+        return Ok(());
+    }
+    IDLE[cpu].fetch_add(1,Ordering::Release);
+    // SAFETY: same admitted dispatcher and unchanged local mask; pending IRQ
+    // terminates WFI and the authentic mask restoration admits its handler.
+    unsafe {asm!("dsb sy","wfi",options(nostack));}
+    let returned=clock.now_ns().map_err(|_|"idle clock")?;
     drop(mask);
+    account_idle(cpu,entered,returned,deadline,CPUS[cpu].timer.load(Ordering::Acquire)>timer_before);
     if CPUS[cpu].sgi.load(Ordering::Acquire)>before{IDLE_SGI[cpu].fetch_add(1,Ordering::Release);}
     Ok(())
 }
@@ -753,15 +826,29 @@ pub(crate) fn primary_idle(host:&crate::acpi_host::BootstrapHost,domain:&alumino
     }
     let mask=Mask(host,Some(host.disable_interrupts()));
     if domain.epoch(0)!=observed || irq_observed.is_some_and(|irq| !irq.is_current()){return Ok(());}
-    let now=host.now_ns();let deadline=deadline.unwrap_or(now.saturating_add(1_000_000));
-    if deadline<=now{return Ok(());}
-    host.arm_idle_deadline(deadline).map_err(|_|"primary Runtime deadline")?;
+    let now=host.now_ns();
+    if deadline.is_some_and(|d|d<=now){return Ok(());}
+    match deadline {
+        Some(d)=>host.arm_idle_deadline(d).map_err(|_|"primary Runtime deadline")?,
+        None=>host.cancel_idle_deadline().map_err(|_|"primary Runtime cancel")?,
+    }
+    if let Some(d)=deadline.filter(|d|d.saturating_sub(now)<=SHORT_DEADLINE_SPIN_NS) {
+        let clock=super::time::CounterReader::for_current().map_err(|_|"primary spin counter")?;
+        let target=aluminos_platform::ns_to_ticks(d,clock.frequency()).map_err(|_|"primary spin target")?;
+        drop(mask);
+        spin_deadline(host,0,target,domain,observed,irq_observed);
+        return Ok(());
+    }
+    let timer_before=host.idle_timer_count();
     let before=wake.count();IDLE[0].fetch_add(1,Ordering::Release);
+    let entered=host.now_ns();
     // SAFETY: admitted primary foreground, real affine Host mask; its existing
     // Runtime owns the timer and SGI. State/lock borrows ended before DSB/WFI.
     // Pending IRQ wakes masked WFI; restoration runs only counter handlers.
     unsafe{asm!("dsb sy","wfi",options(nostack));}
+    let returned=host.now_ns();
     drop(mask);
+    account_idle(0,entered,returned,deadline,host.idle_timer_count()>timer_before);
     if wake.count()>before{IDLE_SGI[0].fetch_add(1,Ordering::Release);}
     Ok(())
 }

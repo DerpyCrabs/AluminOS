@@ -80,8 +80,10 @@ mod boot_launch;
 mod browser_resources;
 #[cfg(feature = "test-browser")]
 mod browser_owner;
-#[cfg(feature="test-browser")]
+#[cfg(any(feature="test-browser", feature="test-smp-deadlines"))]
 mod executor_wake;
+#[cfg(feature="test-deadline-trace")]
+mod deadline_trace;
 #[cfg(feature = "test-browser")]
 mod browser_services;
 #[cfg(any(feature = "test-browser", feature = "test-smp-memory"))]
@@ -95,6 +97,7 @@ mod browser_smp;
 #[cfg(feature="native-smp")]
 mod smp_runtime;
 #[cfg(feature="test-smp-runtime")]
+#[cfg_attr(feature="test-smp-deadlines", path="deadline_probe.rs")]
 mod smp_runtime_probe;
 #[cfg(feature="test-smp-browser-owner")]
 mod browser_smp_probe;

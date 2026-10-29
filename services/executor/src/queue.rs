@@ -7,6 +7,7 @@ pub enum Failure {
 }
 pub struct Entry<T> {
     pub task: T,
+    pub due: u64,
     pub run: bool,
 }
 struct Slot<T> {
@@ -75,6 +76,7 @@ impl<T, const N: usize> Queue<T, N> {
         let s = self.slots[index].take()?;
         Some(Entry {
             task: s.task,
+            due: s.due,
             run: !self.quitting && !s.cancelled,
         })
     }

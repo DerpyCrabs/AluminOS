@@ -1,0 +1,183 @@
+{
+  "schema": 1,
+  "host": "spark-acb5",
+  "pid": 1119939,
+  "starttime": "72329930",
+  "time_ns": 1793309918186344895,
+  "exe": "/home/crab/Projects/AluminOS-runs/deadlines-spin.Hr8NnUzv/target/xtask/logs/run-1793309889496722860-1113691/aarch64-browser-speedometer-smp-single-1793309917734111227-1113691/qemu-system-aarch64",
+  "exe_sha256": "0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446",
+  "command_sha256": "8cf54ffa3499054f99011ac1351e849d31457baffd51048534ef5eeea03f9018",
+  "requested": {
+    "cpus": [
+      5
+    ],
+    "io": 9,
+    "parent_pid": 1113691,
+    "qmp": {
+      "id": "pin-cpus",
+      "return": [
+        {
+          "cpu-index": 0,
+          "props": {
+            "cluster-id": 0,
+            "core-id": 0,
+            "socket-id": 0,
+            "thread-id": 0
+          },
+          "qom-path": "/machine/unattached/device[0]",
+          "target": "aarch64",
+          "thread-id": 1119944
+        }
+      ]
+    }
+  },
+  "before": {
+    "1119939": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "1119940": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "1119941": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "1119943": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "1119944": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ]
+  },
+  "topology": {
+    "5": {
+      "topology/thread_siblings_list": "5",
+      "topology/core_id": "5",
+      "topology/physical_package_id": "36",
+      "regs/identification/midr_el1": "0x00000000410fd851",
+      "cpufreq/cpuinfo_max_freq": "3900000",
+      "cpufreq/scaling_governor": "performance"
+    },
+    "9": {
+      "topology/thread_siblings_list": "9",
+      "topology/core_id": "9",
+      "topology/physical_package_id": "36",
+      "regs/identification/midr_el1": "0x00000000410fd851",
+      "cpufreq/cpuinfo_max_freq": "3900000",
+      "cpufreq/scaling_governor": "performance"
+    }
+  },
+  "status": "applied",
+  "phase": "before-cont",
+  "after": {
+    "1119939": [
+      9
+    ],
+    "1119940": [
+      9
+    ],
+    "1119941": [
+      9
+    ],
+    "1119943": [
+      9
+    ],
+    "1119944": [
+      5
+    ]
+  }
+}

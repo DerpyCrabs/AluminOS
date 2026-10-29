@@ -1,0 +1,22 @@
+{
+  "argv": [
+    "/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0",
+    "/home/crab/Projects/AluminOS-runs/deadlines-spin.Hr8NnUzv/target/xtask/logs/run-1793310539689916259-1233696/aarch64-browser-speedometer-smp-1793310568957109064-1233696/https",
+    "/home/crab/Projects/AluminOS-runs/deadlines-spin.Hr8NnUzv/target/xtask/logs/run-1793310539689916259-1233696/aarch64-browser-speedometer-smp-1793310568957109064-1233696/https"
+  ],
+  "blank_page": false,
+  "default_timeout_seconds": 120,
+  "diagnostic_deadline_trace": false,
+  "enabled_suites": 16,
+  "iterations": 10,
+  "iterations_source": "unmodified upstream default",
+  "official_score_eligible": true,
+  "outcome": "unverified",
+  "revision": "67c14ad5dc159daa71b48d3a5a6d354edd87d7b2",
+  "root": "/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0",
+  "server": "/home/crab/Projects/AluminOS-runs/deadlines-spin.Hr8NnUzv/target/xtask/logs/run-1793310539689916259-1233696/source/toolchains/speedometer-2.0/server.py",
+  "start": "physical Start Test button",
+  "total_steps": 480,
+  "url": "https://aluminos.test/speedometer/",
+  "version": "2.0"
+}

@@ -1,0 +1,42 @@
+{
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/deadlines-spin.Hr8NnUzv/target/xtask/logs/run-1793310539689916259-1233696/aarch64-browser-speedometer-smp-1793310568957109064-1233696",
+  "cpus": 4,
+  "diagnostic_only": false,
+  "official_score_eligible": true,
+  "score": "32.32",
+  "unit": "runs/min",
+  "observations": {
+    "query": "",
+    "viewportWidth": 960,
+    "viewportHeight": 668,
+    "devicePixelRatio": 1,
+    "iterationCount": 10,
+    "stepCount": 480,
+    "finishedTestCount": 480,
+    "suitesCount": 16,
+    "displayUnit": "runs/min"
+  },
+  "iteration_scores": [
+    32.50418865380817,
+    32.69196139975298,
+    32.3163609845565,
+    32.21102032380986,
+    32.71745781527176,
+    32.35634957925177,
+    32.09760132427035,
+    32.22474458752824,
+    32.09973656272295,
+    31.933519348584614
+  ],
+  "result_sha256": "a57a5ab54689a080ca2af3f22e01c6fc285acd3087a41f5627d394662de17513",
+  "serial_sha256": "b8c81bd3cb4cde3f29db735395cfffc143cd8a7720155dc8374e5aa5ec543193",
+  "harness_result": "case=BrowserSpeedometerSmp\nexpected=Pass\nexit=Some(0)\ntimeout=false\nlifecycle=Lifecycle { shutdowns: [\"host-qmp-quit\"], rejected_event: false }\ndisplay=DisplayEvidence { screenshot_checked: false, quit_requested: true, quit_acknowledged: true }\ninput=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }\ntext=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }\nresult=Err(\"unverified: official Speedometer completion and metrics have not been verified\")\n",
+  "limits": [
+    "single run; no statistical significance claim",
+    "diagnostic harness classification remains unverified by design; final screenshot review recorded separately"
+  ],
+  "rendered_review": "Cold Start Test and final 32.32 screen inspected; one physical start, no reload.",
+  "baseline_score": "30.99",
+  "baseline_evidence": "tests/runtime-performance/smp/stage6-final-native4/evidence.json",
+  "change_percent": 4.291707002258804
+}

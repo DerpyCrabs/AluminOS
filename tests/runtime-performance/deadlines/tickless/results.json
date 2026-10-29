@@ -1,0 +1,116 @@
+{
+  "stage": "tickless",
+  "units": "nanoseconds except requested us",
+  "samples": 600000,
+  "remote_guest": "/home/crab/Projects/AluminOS-runs/deadlines-tickless.plbqeqtM/target/xtask/logs/run-1793307647151824850-696971/aarch64-smp-deadlines-1793307665898751565-696971",
+  "serial_sha256": "5bcd3a60386f4318f48945e741099e7fc842ce627b6ee5177cae228adb4a4625",
+  "halt_poll_ns": 500000,
+  "owner_cpu": 0,
+  "producer_cpu": 1,
+  "vcpus": 4,
+  "host_vcpu_cores": [
+    5,
+    6,
+    7,
+    8
+  ],
+  "host_helper_core": 9,
+  "memory_mib": 512,
+  "rows": [
+    {
+      "kind": "timer",
+      "us": 0,
+      "n": 100000,
+      "elapsed-p50": 720,
+      "elapsed-p99": 1104,
+      "elapsed-max": 26592,
+      "late-p50": 720,
+      "late-p99": 1104,
+      "late-max": 26592,
+      "late-total": 74120944,
+      "wfi": 0,
+      "sgi": 0
+    },
+    {
+      "kind": "timer",
+      "us": 50,
+      "n": 100000,
+      "elapsed-p50": 51488,
+      "elapsed-p99": 51552,
+      "elapsed-max": 690720,
+      "late-p50": 1488,
+      "late-p99": 1552,
+      "late-max": 640720,
+      "late-total": 150914064,
+      "wfi": 99999,
+      "sgi": 0
+    },
+    {
+      "kind": "timer",
+      "us": 200,
+      "n": 100000,
+      "elapsed-p50": 201488,
+      "elapsed-p99": 201584,
+      "elapsed-max": 756720,
+      "late-p50": 1488,
+      "late-p99": 1584,
+      "late-max": 556720,
+      "late-total": 152281024,
+      "wfi": 99999,
+      "sgi": 0
+    },
+    {
+      "kind": "timer",
+      "us": 1000,
+      "n": 100000,
+      "elapsed-p50": 1004176,
+      "elapsed-p99": 1218432,
+      "elapsed-max": 4714032,
+      "late-p50": 4176,
+      "late-p99": 218432,
+      "late-max": 3714032,
+      "late-total": 1496551952,
+      "wfi": 100000,
+      "sgi": 0
+    },
+    {
+      "kind": "timer",
+      "us": 5000,
+      "n": 100000,
+      "elapsed-p50": 5486032,
+      "elapsed-p99": 5824896,
+      "elapsed-max": 9856944,
+      "late-p50": 486032,
+      "late-p99": 824896,
+      "late-max": 4856944,
+      "late-total": 35961488016,
+      "wfi": 100000,
+      "sgi": 0
+    },
+    {
+      "kind": "remote",
+      "us": 0,
+      "n": 100000,
+      "elapsed-p50": 2992,
+      "elapsed-p99": 3152,
+      "elapsed-max": 190832,
+      "late-p50": 2992,
+      "late-p99": 3152,
+      "late-max": 190832,
+      "late-total": 299261104,
+      "wfi": 100000,
+      "sgi": 100000
+    }
+  ],
+  "wfi_accounting": [
+    "AluminOS: WFI cpu=0 entries=499998 returns=499998 elapsed-ns=659403323952 exit-late-total=36794803296 exit-late-max=4852000 timer=399998 sgi=100000",
+    "AluminOS: WFI cpu=1 entries=3 returns=3 elapsed-ns=663062304384 exit-late-total=0 exit-late-max=0 timer=0 sgi=3",
+    "AluminOS: WFI cpu=2 entries=1 returns=1 elapsed-ns=663910725312 exit-late-total=0 exit-late-max=0 timer=0 sgi=1",
+    "AluminOS: WFI cpu=3 entries=1 returns=1 elapsed-ns=663910718128 exit-late-total=0 exit-late-max=0 timer=0 sgi=1"
+  ],
+  "limits": [
+    "empirical maxima, not hard real-time bounds",
+    "idle publication does not establish host descheduling before remote send",
+    "guest timer/SGI counts are not host KVM exit counts"
+  ]
+}

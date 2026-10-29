@@ -50,6 +50,7 @@ unsafe impl NativeServices for Backend{
     fn is_current_context(&self)->bool{(self.context)()}
     fn is_owner_thread(&self)->bool{self.wake.is_owner().unwrap_or_else(|_|(self.fatal)())}
     fn now_ms(&self)->u64{self.host.now_ns()/1_000_000}
+    fn now_ns(&self)->u64{self.host.now_ns()}
     // Model a separately owned native source, with a deterministic publication
     // after its empty check. Actual HTTP/device guests run earlier in this image.
     fn poll(&self){
@@ -69,13 +70,15 @@ unsafe impl NativeServices for Backend{
         }
     }
     fn wait(&self,epoch:&AtomicU64,observed:u64,deadline_ms:Option<u64>){
+        self.wait_ns(epoch,observed,deadline_ms.map(|ms|ms.checked_mul(1_000_000).unwrap_or_else(||(self.fatal)())));
+    }
+    fn wait_ns(&self,epoch:&AtomicU64,observed:u64,deadline:Option<u64>){
         if !self.is_owner_thread(){(self.fatal)();}
         if SOURCE.load(Ordering::Acquire) && SOURCE_PUBLISHED.load(Ordering::Acquire)
             && epoch.load(Ordering::Acquire)==observed {
             crate::smp_foreign::diagnostic(format_args!("AluminOS: SMP-SOURCE FAIL publication lost after poll"));
             self.fatal();
         }
-        let deadline=deadline_ms.map(|ms|ms.checked_mul(1_000_000).unwrap_or_else(||(self.fatal)()));
         IDLE_GOAL.store(crate::arch::smp::idle_counts(1).0+1,Ordering::Relaxed);
         WAITING.store(true,Ordering::Release);
         self.wake.wait(epoch,observed,deadline).unwrap_or_else(|_|(self.fatal)());

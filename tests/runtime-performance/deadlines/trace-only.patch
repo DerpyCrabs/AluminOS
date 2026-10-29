@@ -1,0 +1,156 @@
+--- a/kernel/Cargo.toml
++++ b/kernel/Cargo.toml
+@@ -12,0 +13 @@
++test-deadline-trace = ["test-browser-speedometer"]
+--- a/kernel/src/browser_guest.rs
++++ b/kernel/src/browser_guest.rs
+@@ -130,0 +131,8 @@
++}
++/// Diagnostic entry archive calls this synchronous scalar hook on the owner.
++#[cfg(feature="test-deadline-trace")]
++#[unsafe(no_mangle)]
++pub extern "C" fn aluminos_deadline_phase_v1(active:u32) {
++    if !context_ok() || arch::runtime::current_cpu_index()!=Some(0) || active>2 {fatal();}
++    if active==2 {native_failure(format_args!("DEADLINE-TRACE READY"));return;}
++    crate::deadline_trace::phase(active==1,services().unwrap_or_else(||fatal()).host.now_ns());
+@@ -547 +555,5 @@
+-                    if kind==1 {observed_done=true;}
++                    if kind==1 {
++                        observed_done=true;
++                        #[cfg(feature="test-deadline-trace")]
++                        crate::deadline_trace::report(native_failure);
++                    }
+--- a/kernel/src/browser_owner.rs
++++ b/kernel/src/browser_owner.rs
+@@ -422,0 +423,8 @@
++    const TIMER_TRACE: bool = cfg!(feature="test-deadline-trace");
++    fn timer_trace_now_ns(&self)->u64 {self.host.now_ns()}
++    fn timer_dispatched(&self, due:u64, start:u64) {
++        #[cfg(feature="test-deadline-trace")]
++        crate::deadline_trace::timer(due,start);
++        #[cfg(not(feature="test-deadline-trace"))]
++        let _=(due,start);
++    }
+--- a/kernel/src/main.rs
++++ b/kernel/src/main.rs
+@@ -84,0 +85,2 @@
++#[cfg(feature="test-deadline-trace")]
++mod deadline_trace;
+--- a/services/executor/src/lib.rs
++++ b/services/executor/src/lib.rs
+@@ -25,0 +26,6 @@
++    /// Opt-in diagnostic observer, compiled out for ordinary backends.
++    const TIMER_TRACE: bool = false;
++    fn timer_trace_now_ns(&self) -> u64 { self.now_ns() }
++    /// Called after run returns, using the timestamp taken immediately before
++    /// its invocation. Must be bounded, non-scheduling and non-reentrant.
++    fn timer_dispatched(&self, _deadline_ns: u64, _callback_start_ns: u64) {}
+@@ -54 +60 @@
+-struct Capture { task: Task, native: bool }
++struct Capture { task: Task, native: bool, timer: bool }
+@@ -122 +128 @@
+-        if self.adopt(task, 0, false).is_err() { self.backend.fatal(); }
++        if self.adopt(task, 0, false, false).is_err() { self.backend.fatal(); }
+@@ -129 +135 @@
+-        self.adopt(task, 0, false).map(|_| ())
++        self.adopt(task, 0, false, false).map(|_| ())
+@@ -137 +143 @@
+-        self.adopt(task, 0, true).map(|_| ())
++        self.adopt(task, 0, true, false).map(|_| ())
+@@ -145 +151 @@
+-    fn adopt(&'static self, task: Task, due: u64, native: bool) -> Result<u64, Task> {
++    fn adopt(&'static self, task: Task, due: u64, native: bool, timer: bool) -> Result<u64, Task> {
+@@ -150 +156 @@
+-            let capture = Capture { task, native };
++            let capture = Capture { task, native, timer: B::TIMER_TRACE && timer };
+@@ -169 +175 @@
+-        self.adopt(task, due, false).unwrap_or_else(|_| self.backend.fatal())
++        self.adopt(task, due, false, true).unwrap_or_else(|_| self.backend.fatal())
+@@ -176 +182 @@
+-        self.adopt(task, deadline, false).unwrap_or_else(|_| self.backend.fatal())
++        self.adopt(task, deadline, false, true).unwrap_or_else(|_| self.backend.fatal())
+@@ -199 +205 @@
+-    fn retire(&self, capture: Capture, run: bool) {
++    fn retire(&self, capture: Capture, run: bool, due: u64) {
+@@ -201,0 +208 @@
++            let start = if capture.timer { self.backend.timer_trace_now_ns() } else { 0 };
+@@ -204,0 +212 @@
++            if capture.timer { self.backend.timer_dispatched(due,start); }
+@@ -227 +235 @@
+-            self.retire(entry.task, false);
++            self.retire(entry.task, false, entry.due);
+@@ -255 +263 @@
+-                self.retire(entry.task, entry.run);
++                self.retire(entry.task, entry.run, entry.due);
+--- a/services/executor/src/queue.rs
++++ b/services/executor/src/queue.rs
+@@ -9,0 +10 @@
++    pub due: u64,
+@@ -77,0 +79 @@
++            due: s.due,
+--- a/toolchains/speedometer-2.0/server.py
++++ b/toolchains/speedometer-2.0/server.py
+@@ -158 +158,16 @@
+-def serve(root, tls_directory, log_directory, blank_page=False):
++def deadline_diagnostic(data):
++    """Make a separately recorded diagnostic response; original files stay frozen.
++
++    Boundaries surround each scored step. They include the synchronous-to-async
++    gap (where JS cannot dispatch another timer), and marker-call overhead. This
++    is diagnostic phase attribution, not an alternative official score.
++    """
++    start = b"    self._writeMark(suite.name + '.' + test.name + '-start');"
++    end = b"        self._writeMark(suite.name + '.' + test.name + '-async-end');"
++    if data.count(start) != 1 or data.count(end) != 1:
++        raise ValueError('diagnostic boundary source mismatch')
++    return data.replace(start, b"    globalThis.__aluminos_deadline_phase(1);\n" + start).replace(
++        end, end + b"\n        globalThis.__aluminos_deadline_phase(0);")
++
++
++def serve(root, tls_directory, log_directory, blank_page=False, deadline_trace=False):
+@@ -162,0 +178,9 @@
++    diagnostic = None
++    if deadline_trace:
++        original = (root/'resources/benchmark-runner.js').read_bytes()
++        diagnostic = deadline_diagnostic(original)
++        (log_directory/'diagnostic-benchmark-runner.js').write_bytes(diagnostic)
++        (log_directory/'deadline-diagnostic.json').write_text(json.dumps(dict(
++            diagnostic_only=True, official_score=False, phases=480,
++            original_sha256=digest(original), served_sha256=digest(diagnostic),
++            boundary='before step start mark through after async end mark; marker overhead disclosed'))+'\n')
+@@ -215,0 +240,2 @@
++                if diagnostic is not None and relative == 'resources/benchmark-runner.js':
++                    data, sha = diagnostic, digest(diagnostic)
+@@ -263 +289 @@
+-                root=str(root), revision=REVISION, manifest_sha256=MANIFEST_SHA256, shared_manifest_sha256=SHARED_MANIFEST_SHA256, files=len(files), shared_files=len(shared_files), max_clients=MAX_CLIENTS, timeout_seconds=SOCKET_TIMEOUT)) + '\n')
++                root=str(root), diagnostic_deadline_trace=deadline_trace, revision=REVISION, manifest_sha256=MANIFEST_SHA256, shared_manifest_sha256=SHARED_MANIFEST_SHA256, files=len(files), shared_files=len(shared_files), max_clients=MAX_CLIENTS, timeout_seconds=SOCKET_TIMEOUT)) + '\n')
+@@ -276,0 +303 @@
++    parser.add_argument('--deadline-trace', action='store_true')
+@@ -278 +305 @@
+-    serve(args.root, args.tls_directory, args.log_directory, args.blank_page)
++    serve(args.root, args.tls_directory, args.log_directory, args.blank_page, args.deadline_trace)
+--- a/xtask/src/main.rs
++++ b/xtask/src/main.rs
+@@ -125,0 +126,6 @@
++    }
++    if std::env::var("ALUMINOS_DEADLINE_TRACE").ok().as_deref() == Some("1") {
++        if !matches!(case,ImageCase::BrowserSpeedometerSmp|ImageCase::BrowserSpeedometerSmpSingle) {
++            return Err("deadline trace requires an explicit SMP Speedometer diagnostic run".into());
++        }
++        cmd.args(["--features","test-deadline-trace"]);
+@@ -843,0 +850,3 @@
++                "ALUMINOS_DEADLINE_TRACE",
++                "ALUMINOS_TOPOLOGY_CPUS",
++                "ALUMINOS_QEMU_PINNING",
+--- a/xtask/src/network.rs
++++ b/xtask/src/network.rs
+@@ -95,0 +96 @@
++        let deadline_trace = std::env::var("ALUMINOS_DEADLINE_TRACE").ok().as_deref() == Some("1");
+@@ -100,0 +102 @@
++            "diagnostic_deadline_trace":deadline_trace,"official_score_eligible":!deadline_trace,
+@@ -107,0 +110 @@
++        if deadline_trace { command.arg("--deadline-trace"); }
+@@ -117 +120,2 @@
+-                    if !speedometer_ready(&record,fixture.child.id()) {
++                    if !speedometer_ready(&record,fixture.child.id())
++                        || record["diagnostic_deadline_trace"].as_bool()!=Some(deadline_trace) {

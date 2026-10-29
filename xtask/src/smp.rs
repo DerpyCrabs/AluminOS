@@ -555,3 +555,57 @@ pub fn validate_http_stress(serial: &str) -> Result<(), String> {
     }
     validate_browser_owner_mode(serial, true)
 }
+
+/// Reject incomplete/malformed deadline evidence; values are real guest ns.
+pub fn validate_deadlines(serial: &str, cpus: usize) -> Result<(), String> {
+    validate_topology(serial,cpus)?;
+    let rows: Vec<_> = serial.lines().filter(|s|s.starts_with("AluminOS: DEADLINE ")).collect();
+    if rows.len()!=7 || rows[6]!="AluminOS: DEADLINE PASS samples=600000 owner=0 producer=1 early=0" {
+        return Err("missing or duplicate deadline evidence".into());
+    }
+    for (index,row) in rows[..6].iter().enumerate() {
+        let fields: std::collections::BTreeMap<_,_> = row.split_whitespace().skip(2)
+            .map(|s|s.split_once('=').ok_or("malformed deadline field")).collect::<Result<_,_>>()?;
+        if fields.len()!=12 || fields.get("kind")!=Some(&if index==5 {"remote"} else {"timer"}) {
+            return Err("unexpected deadline fields".into());
+        }
+        let value=|key: &str|fields.get(key).ok_or("missing deadline field")?.parse::<u64>().map_err(|_|"invalid deadline value");
+        if value("us")? != [0,50,200,1000,5000,0][index] || value("n")?!=100_000 {
+            return Err("incomplete deadline class".into());
+        }
+        for prefix in ["elapsed","late"] {
+            let p50=value(&format!("{prefix}-p50"))?;let p99=value(&format!("{prefix}-p99"))?;let max=value(&format!("{prefix}-max"))?;
+            if p50>p99 || p99>max {return Err("unordered deadline quantiles".into());}
+        }
+        let max=value("late-max")?;
+        if value("late-total")?<max || u128::from(value("late-total")?)>u128::from(max)*100_000 {
+            return Err("invalid deadline total".into());
+        }
+        if index==5 && (value("wfi")?<100_000 || value("sgi")?==0) {return Err("remote owner did not idle/wake".into());}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    #[test]
+    fn rejects_missing_classes_samples_and_unparked_remote() {
+        let mut serial="AluminOS: SMP BEGIN cpus=4\n".to_owned();
+        for cpu in 0..4 {serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
+        serial+="AluminOS: SMP PASS cpus=4\n";
+        assert!(validate_deadlines(&serial,4).is_err());
+        for (i,us) in [0,50,200,1000,5000,0].into_iter().enumerate() {
+            serial+=&format!("AluminOS: DEADLINE kind={} us={us} n=100000 elapsed-p50=1 elapsed-p99=2 elapsed-max=3 late-p50=1 late-p99=2 late-max=3 late-total=200000 wfi=100000 sgi=100000\n",if i==5 {"remote"} else {"timer"});
+        }
+        serial+="AluminOS: DEADLINE PASS samples=600000 owner=0 producer=1 early=0\n";
+        assert!(validate_deadlines(&serial,4).is_ok());
+        for (old,new) in [("n=100000","n=99999"),("us=50 ","us=51 "),("late-p99=2","late-p99=4"),("late-total=200000","late-total=400000"),("wfi=100000","wfi=99999"),("sgi=100000","sgi=0")] {
+            assert!(validate_deadlines(&serial.replace(old,new),4).is_err());
+        }
+        for row in serial.lines().filter(|s|s.starts_with("AluminOS: DEADLINE ")) {
+            assert!(validate_deadlines(&serial.replace(&format!("{row}\n"),""),4).is_err());
+            assert!(validate_deadlines(&(serial.clone()+row+"\n"),4).is_err());
+        }
+    }
+}
