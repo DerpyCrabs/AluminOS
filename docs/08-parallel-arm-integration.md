@@ -147,10 +147,10 @@ reproduction, negative controls and retained failures are in
 [the audio record](../drivers/audio/VERIFICATION.md). Coordinator review files
 are under `target/parallel-arm-integration/audio-review/`.
 
-This is device playback acceptance, not browser media acceptance. Combined
-browser/audio launch, genuine decoder-to-PCM binding, backpressure/scheduling and
-actual derp media controls remain open. No native component gained a process,
-address space or service protocol.
+This was device playback acceptance. The subsequent decoded-WAV consumer below
+qualifies a browser/audio flow; actual derp media controls and combined shell/app
+qualification remain open. No native component gained a process, address space
+or service protocol.
 
 ## Integrated app regression coverage
 
@@ -192,3 +192,20 @@ policy pass; output is retained under
 adapter dependency, not factory/quiescence or app guest acceptance. Foreign work
 must run after the native borrow ends, and failed view creation must roll back
 the unpublished native window without relying on a nonexistent producer.
+
+The genuine browser PCM checkpoint (`3f94b90`) is integrated after parent review
+of the callback worker, twelve unsafe FFI/owner sites, immutable staged PCM,
+device retirement and explicit single-CPU profiles. Parent authenticated the
+frozen v6 object/source/compiler and all descriptor archive/bridge/resource
+hashes, inspected the Ended capture, read real HTTPS source delivery plus
+physical-click/clean-quit evidence, and independently verified19460audible stereo
+frames at440Hz. Exact reproduction, the2GiB OOM, original-hook negative and
+startup-fidelity red remain in [the consumer record](../personality/browser-audio/README.md).
+Coordinator copies are under `target/parallel-arm-integration/browser-audio-review/`.
+
+Parent corrections (`71376d5`) prevent an inherited object path from defeating
+the original-hook negative and make both new fixture contracts consistently
+declare18443. Both ARM regressions fail before correction; the complete xtask
+suite, object freeze, Busy-retention/mutation, waveform controls and source policy
+pass afterward. This is scoped decoded-WAV qualification; native app media,
+discard/destruction and the integrated shell/app guest remain open.
