@@ -1,6 +1,7 @@
 # Ladybird desktop embedding and retained UI composition
 
-Status: implementation checkpoint, pending independent review. Factory retirement,
+Status: scoped source review accepted; physical composition/move/resize verified.
+Factory retirement,
 additional windows, native applications and complete browser chrome are not yet
 accepted. This does not change the single process/address space/privilege model.
 
@@ -70,3 +71,14 @@ The current NativeBridge metadata is a one-window bootstrap. Creation, closing,
 application launch and navigation methods explicitly return false. Dynamic
 metadata, full lifecycle, app installation/usage and combined
 media/display qualification remain required. No complete shell claim follows.
+
+Parent review authenticated the gesture guest's ShellView, native bridge, input
+and desktop sources against this checkpoint and inspected its resized scanout.
+The pinned Navigable owns RenderingThread by value; its destructor joins the
+renderer, supporting the retirement contract above without proving the pending
+guest close case. Parent ARM checks passed seven output tests, eighteen input
+tests, two scanout-oracle tests and all four embedding object compilations.
+The input review reproduced generic Busy dropping a queued key; corrected status
+mapping retains it, makes resize failure strict and synchronizes native title
+focus to keyboard routing outside the Desktop borrow. Raw parent review data is
+under ignored target/parallel-arm-integration/shell-embedding-review/.

@@ -12,7 +12,9 @@ pub extern "C" fn aluminos_shell_snapshot_v1()->Snapshot {
 pub extern "C" fn aluminos_shell_focus_v1(id:u64)->u32 {
  let owner=shell_owner();owner.assert_owner();
  if id!=1{return 0;}
- owner.state(|s|{let w=s.browser_window();if s.desktop.focus_window(w).is_err(){return 0;}s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");1})
+ let window=owner.state(|s|{let w=s.browser_window();s.desktop.focus_window(w).ok()?;s.shell_revision=s.shell_revision.checked_add(1)?;Some(w)});
+ let Some(window)=window else{return 0;};
+ owner.shell_focus_view(window);1
 }
 unsafe extern "C" {
  fn aluminos_shell_v1_start_desktop(view:u64,html:*const u8,length:usize)->u32;
@@ -116,5 +118,5 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
   Command::ViewPointer{kind,x,y,button,buttons,modifiers,dx,dy,..}=>aluminos_shell_v1_pointer(view,kind,x,y,button,buttons,modifiers,dx,dy),
   Command::ViewKey{key,state,modifiers,..}=>aluminos_shell_v1_key(view,u32::from(state!=aluminos_input::KeyState::Released),crate::browser_input::browser_key(key),crate::browser_input::browser_modifiers(modifiers),if state!=aluminos_input::KeyState::Released{scalar(key,modifiers)}else{0},u32::from(state==aluminos_input::KeyState::Repeat)),
   Command::ViewResize{width,height,..}=>aluminos_shell_v1_resize(view,width,height),_=>unreachable!()}};
- Some(Ok(if status==0{Dispatch::Completed}else{Dispatch::Rejected(status)}))
+ Some(crate::browser_input::view_disposition(command,status))
 }

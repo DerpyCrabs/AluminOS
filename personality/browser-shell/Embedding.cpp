@@ -28,7 +28,7 @@ u32 enqueue(u64 id, Web::InputEvent event)
 {
     auto* view=find(id);
     if (!view) return 2;
-    if (view->input_event_queue().size() >= 256) return 7;
+    if (view->input_event_queue().size() >= 256) return 12;
     view->input_event_queue().enqueue(Web::QueuedInputEvent { id, move(event), 0 });
     Web::HTML::main_thread_event_loop().schedule();
     return 0;

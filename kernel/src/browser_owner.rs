@@ -137,6 +137,13 @@ impl BrowserOwner {
         self.assert_owner();self.state(|s|f(&mut s.desktop,&mut s.window_registry))
     }
     #[cfg(feature="test-browser-shell")]
+    pub(crate) fn shell_focus_view(&self,window:aluminos_desktop::WindowId) {
+        let primary=self.state(|s|s.browser_window());
+        let _mask=self.irq_mask();let mut input=self.inputs.borrow_mut();
+        let NativeSeat{routing,pending,..}=&mut *input;
+        routing.focus_view(Some(window),primary,pending);
+    }
+    #[cfg(feature="test-browser-shell")]
     pub(crate) fn shell_resize_command(&self,width:u32,height:u32) {
         let _mask=self.irq_mask();self.inputs.borrow_mut().pending.push_back(crate::browser_input::Command::Resize{width,height});
     }

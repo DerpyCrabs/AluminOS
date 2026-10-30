@@ -232,6 +232,10 @@ pub fn disposition(status:u32)->Result<Dispatch,u32> {
         other=>Err(other),
     }
 }
+pub fn view_disposition(command:Command,status:u32)->Result<Dispatch,u32> {
+    if matches!(command,Command::ViewResize{..}) && status!=0 {return Err(status);}
+    disposition(status)
+}
 /// Drain at most eight synchronous frontend calls. Each closure must end its
 /// own borrow/mask before returning; BUSY and errors retain the current command.
 /// The caller refreshes the authoritative frontend snapshot once after draining.

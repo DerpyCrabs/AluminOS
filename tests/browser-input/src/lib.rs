@@ -224,4 +224,31 @@ mod shell_routing_tests {
   assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:1,x:600,y:464,..} if *id==extra)));
   assert!(q.iter().any(|c|matches!(c,Command::ViewKey{window:Some(id),key:Key::Us('a'),..} if *id==extra)));
  }
+ #[test]
+ fn native_title_focus_redirects_keys_without_losing_shell_pointer_capture() {
+  let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();let w=d.add_window(Rect{x:32,y:72,width:960,height:640},Color::rgba(255,255,255,255)).unwrap();
+  d.set_shell_interactive_regions(vec![Rect{x:32,y:72,width:960,height:36}]).unwrap();
+  let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+  seat.batch(&mut d,w,&motion(50,90),&mut q).unwrap();
+  seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+  d.focus_window(w).unwrap();seat.focus_view(Some(w),w,&mut q);q.clear();
+  seat.batch(&mut d,w,&motion(200,200),&mut q).unwrap();
+  seat.batch(&mut d,w,&[Event::Key{key:Key::Us('a'),state:KeyState::Pressed}],&mut q).unwrap();
+  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:None,kind:2,..})),"DOM drag keeps its shell capture");
+  assert!(q.iter().any(|c|matches!(c,Command::ViewKey{window:Some(id),..} if *id==w)),"native focus changes keyboard delivery");
+ }
+ #[test]
+ fn generic_view_busy_retains_the_exact_key_and_resize_cannot_silently_reject() {
+  use core::cell::RefCell;
+  let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();let w=d.add_window(Rect{x:32,y:72,width:960,height:640},Color::rgba(255,255,255,255)).unwrap();
+  let key=Command::ViewKey{window:Some(w),key:Key::Us('a'),state:KeyState::Pressed,modifiers:0};
+  let q=RefCell::new(VecDeque::from([key]));
+  drain_commands(||q.borrow().front().copied(),|c|view_disposition(c,12),|_|{q.borrow_mut().pop_front();}).unwrap();
+  assert_eq!(q.borrow().front(),Some(&key),"Busy cannot consume a physical key");
+  drain_commands(||q.borrow().front().copied(),|c|view_disposition(c,0),|_|{q.borrow_mut().pop_front();}).unwrap();
+  assert!(q.borrow().is_empty());
+  let resize=Command::ViewResize{window:w,width:640,height:444};
+  assert_eq!(view_disposition(resize,12),Err(12));
+  assert_eq!(view_disposition(resize,1),Err(1));
+ }
 }
