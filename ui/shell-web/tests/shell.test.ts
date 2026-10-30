@@ -15,10 +15,15 @@ test('compiled shell routes controls through native identities and refreshes on 
   const calls: unknown[][] = []
   let state: ShellState = { revision: '1', output: { width: 1024, height: 768 }, focused: '9007199254740993', windows: [
     { id: '9007199254740993', viewId: '9007199254740995', title: 'Notes', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false },
+    { id: '9007199254740994', viewId: '9007199254740996', title: 'Web', url: 'https://ladybird.org', bounds: { x: 600, y: 80, width: 400, height: 300 }, role: 'browser', closing: false, canGoBack: true, canGoForward: false },
   ] }
   const bridge: ShellBridge = {
     snapshot: () => state,
     createBrowser: url => { calls.push(['createBrowser', url]); return true },
+    navigate: (id, url) => { calls.push(['navigate', id, url]); return true },
+    back: id => { calls.push(['back', id]); return true },
+    forward: id => { calls.push(['forward', id]); return true },
+    reload: id => { calls.push(['reload', id]); return true },
     focus: id => { calls.push(['focus', id]); return true },
     setBounds: (...args) => { calls.push(['setBounds', ...args]); return true },
     close: id => { calls.push(['close', id]); return true },
@@ -32,6 +37,18 @@ test('compiled shell routes controls through native identities and refreshes on 
     await import(pathToFileURL(new URL(bundle, assets).pathname).href)
     await settle()
     assert.equal(document.querySelector('.window-title')?.textContent, 'Notes')
+    const address = document.querySelector('.browser-address input') as any
+    address.value = 'https://example.com/next'
+    address.dispatchEvent(new window.Event('input', { bubbles: true }))
+    await settle()
+    document.querySelector('.browser-address')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+    await settle()
+    assert.deepEqual(calls.pop(), ['navigate', '9007199254740994', 'https://example.com/next'])
+    ;(document.querySelector('.history') as any).click()
+    assert.deepEqual(calls.pop(), ['back', '9007199254740994'])
+    assert.equal((document.querySelectorAll('.history')[1] as any).disabled, true)
+    ;(document.querySelector('.reload') as any).click()
+    assert.deepEqual(calls.pop(), ['reload', '9007199254740994'])
     ;(document.querySelector('.task') as any).click()
     assert.deepEqual(calls.pop(), ['focus', '9007199254740993'])
     ;(document.querySelector('.launcher-toggle') as any).click()

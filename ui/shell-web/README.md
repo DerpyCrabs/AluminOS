@@ -14,6 +14,20 @@ accepted. Close/flush completion remains native; no state is removed optimistica
 Window order is bottom to top. Body input belongs to the browser; the shell view
 receives panel/decorations input. Native and DOM gestures must share one owner.
 
+Browser frames expose `navigate(id,url)`, `back(id)`, `forward(id)` and
+`reload(id)` through that same bridge; the native engine owns URL/history state.
+Only address-entry drafts are frontend state. Optional `canGoBack` and
+`canGoForward` flags disable unavailable history controls. The production-bundle
+DOM regression verifies exact 64-bit identities and navigation dispatch, and
+fails against the prior bundle without browser controls.
+
+The read-only derp-workspace reference at
+`e6a69a15ae785526dd2603503f6e5ccb5658308d` informs native-owned window state,
+clipped title/control geometry, taskbar interactions and focused/unfocused chrome
+colors. Solid, CEF, its wire protocol and Linux services are not dependencies.
+Further native minimize/maximize, edge resize and workspace interactions need
+matching native policy and guest gates; no frontend-only state simulates them.
+
 Build with Node26/npm on an ARM runner:
 
 ```sh

@@ -4,8 +4,8 @@ import { desktopRegions, gestureBounds, visibleChrome, TITLE_HEIGHT, type Rect, 
 import './style.css'
 
 declare global { interface Window { aluminosShell?: ShellBridge } }
-interface Model { readonly state: ShellState | null; readonly error: string; readonly launcher: boolean; readonly address: string }
-const owner = modelOwner<Model>({ state: null, error: '', launcher: false, address: 'https://ladybird.org' })
+interface Model { readonly state: ShellState | null; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>> }
+const owner = modelOwner<Model>({ state: null, error: '', launcher: false, address: 'https://ladybird.org', drafts: {} })
 const bridge = () => {
   if (!window.aluminosShell) throw new Error('Waiting for the desktop connection')
   return window.aluminosShell
@@ -59,7 +59,18 @@ const App = view<Model>(model => {
     {list(desktopRegions(state), key, region => <div class="wallpaper" style={position(region)} />)}
     {list(chrome(state), piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)}>
       {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onPointerDown={(e: PointerEvent) => start(e, piece.item, false)} onDblClick={() => focus(piece.item.id)}>
-        <span class="window-mark">{piece.item.role === 'browser' ? '◉' : '▦'}</span><span class="window-title">{piece.item.title || (piece.item.role === 'browser' ? 'Browser' : 'Application')}</span>
+        <span class="window-mark" title={piece.item.title}>{piece.item.role === 'browser' ? '◉' : '▦'}</span>
+        {piece.item.role === 'browser' ? <div class="browser-controls" onPointerDown={(e: PointerEvent) => e.stopPropagation()}>
+          <button class="history" aria-label={`Back in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoBack === false} onClick={() => perform(() => accepted(bridge().back(piece.item.id)))}>‹</button>
+          <button class="history" aria-label={`Forward in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoForward === false} onClick={() => perform(() => accepted(bridge().forward(piece.item.id)))}>›</button>
+          <form class="browser-address" onSubmit={(e: SubmitEvent) => { e.preventDefault(); perform(() => {
+            accepted(bridge().navigate(piece.item.id, owner.read().drafts[piece.item.id] ?? piece.item.url))
+            const drafts = { ...owner.read().drafts }; delete drafts[piece.item.id]; owner.patch({ drafts }); refresh()
+          }) }}>
+            <input type="url" aria-label={`Address for ${piece.item.title || 'browser'}`} value={model.drafts[piece.item.id] ?? piece.item.url} onInput={(e: Event) => owner.patch({ drafts: { ...owner.read().drafts, [piece.item.id]: (e.target as HTMLInputElement).value } })} required />
+            <button type="button" class="reload" aria-label={`Reload ${piece.item.title || 'browser'}`} onClick={() => perform(() => accepted(bridge().reload(piece.item.id)))}>↻</button>
+          </form>
+        </div> : <span class="window-title">{piece.item.title || 'Application'}</span>}
         <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '…' : '×'}</button>
       </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} onPointerDown={(e: PointerEvent) => start(e, piece.item, true)} />}
     </div>)}

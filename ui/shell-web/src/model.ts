@@ -2,6 +2,7 @@ export interface Rect { readonly x: number; readonly y: number; readonly width: 
 export interface WindowRecord {
   readonly id: string; readonly viewId: string; readonly title: string; readonly url: string
   readonly bounds: Rect; readonly role: 'browser' | 'application'; readonly closing: boolean
+  readonly canGoBack?: boolean; readonly canGoForward?: boolean
 }
 export interface ShellState {
   readonly revision: string; readonly output: { readonly width: number; readonly height: number }
@@ -10,6 +11,10 @@ export interface ShellState {
 export interface ShellBridge {
   snapshot(): ShellState
   createBrowser(url: string): boolean
+  navigate(id: string, url: string): boolean
+  back(id: string): boolean
+  forward(id: string): boolean
+  reload(id: string): boolean
   focus(id: string): boolean
   setBounds(id: string, x: number, y: number, width: number, height: number): boolean
   close(id: string): boolean
