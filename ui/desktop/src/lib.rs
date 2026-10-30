@@ -313,6 +313,10 @@ impl Desktop {
         self.invalidate(bounds);
         Ok(())
     }
+    /// Actual bottom-to-top composition order, including focus raises/reopens.
+    pub fn ordered_window_ids(&self)->impl DoubleEndedIterator<Item=WindowId> + '_ {
+        self.windows.iter().map(|w|w.id)
+    }
     pub fn focused(&self) -> Option<WindowId> {
         self.focused
     }

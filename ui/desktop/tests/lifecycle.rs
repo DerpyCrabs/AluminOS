@@ -72,3 +72,15 @@ fn view_lookup_revokes_closed_identity_and_follows_fresh_reopen() {
  r.finish_close(&mut d,token,true).unwrap();assert_eq!(r.app_for_view(view),None);
  let fresh=r.reopen(&mut d,a).unwrap();assert_ne!(view,fresh);assert_eq!(r.app_for_view(fresh),Some(a));assert_eq!(r.app_for_view(view),None);
 }
+#[test]
+fn exported_stack_order_follows_focus_close_and_reopen() {
+ let mut d=Desktop::new(512,384).unwrap();let mut r=Registry::new(3);
+ let a=r.create(&mut d,WindowRole::Browser,bounds(),color()).unwrap();
+ let b=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
+ let wa=r.window(a).unwrap();let wb=r.window(b).unwrap();
+ assert_eq!(d.ordered_window_ids().collect::<Vec<_>>(),vec![wa,wb]);
+ r.focus(&mut d,a).unwrap();assert_eq!(d.ordered_window_ids().collect::<Vec<_>>(),vec![wb,wa]);
+ let token=r.begin_close(a).unwrap();r.finish_close(&mut d,token,true).unwrap();
+ r.reopen(&mut d,a).unwrap();let fresh=r.window(a).unwrap();assert_ne!(fresh,wa);
+ assert_eq!(d.ordered_window_ids().collect::<Vec<_>>(),vec![wb,fresh]);
+}
