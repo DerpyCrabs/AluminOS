@@ -24,6 +24,7 @@ pub unsafe trait NativeServices:Sync+'static {
     fn with_windows<R>(&self,f:impl FnOnce(&mut Windows,&mut Desktop,&mut Registry)->R)->R;
     fn request_open(&self,source:ViewId,path:String,reader:bool)->Result<(),Error>;
     /// Queue stop/drain outside all native borrows. Never invoke completion inline.
+    /// An error must admit no stop work, allowing the close handshake to cancel.
     fn request_close(&self,view:ViewId,token:u64)->Result<(),Error>;
     /// Native retained publication state, set only after producer/callback stop.
     fn producer_stopped(&self,view:ViewId)->bool;
@@ -80,7 +81,11 @@ impl<B:NativeServices> Runtime<B> {
         let (_,_,close,queued)=state.pending[index];
         if queued {return Err(Error::State);}
         if ready {
-            self.backend.request_close(ViewId(view),token)?;
+            if let Err(error)=self.backend.request_close(ViewId(view),token) {
+                self.backend.with_windows(|apps,desktop,registry|apps.finish_close(desktop,registry,close,false))?;
+                state.pending.remove(index);
+                return Err(error);
+            }
             state.pending[index].3=true;
         } else {
             self.backend.with_windows(|apps,desktop,registry|apps.finish_close(desktop,registry,close,false))?;

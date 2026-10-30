@@ -8,6 +8,7 @@ thread_local! {
     static NATIVE:Cell<bool>=const{Cell::new(false)};
     static OPENS:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};
     static CLOSES:RefCell<Vec<(ViewId,u64)>>=const{RefCell::new(Vec::new())};
+    static CLOSE_FAIL:Cell<bool>=const{Cell::new(false)};
     static STOPPED:Cell<bool>=const{Cell::new(false)};
 }
 struct Backend;
@@ -21,7 +22,10 @@ unsafe impl NativeServices for Backend {
         assert!(NATIVE.with(Cell::get));
         STATE.with(|state|{let mut state=state.borrow_mut();let (w,d,r)=state.as_mut().unwrap();f(w,d,r)})
     }
-    fn request_close(&self,view:ViewId,token:u64)->Result<(),Error>{CLOSES.with(|c|c.borrow_mut().push((view,token)));Ok(())}
+    fn request_close(&self,view:ViewId,token:u64)->Result<(),Error>{
+        if CLOSE_FAIL.with(Cell::get) {return Err(Error::Capacity);}
+        CLOSES.with(|c|c.borrow_mut().push((view,token)));Ok(())
+    }
     fn producer_stopped(&self,_view:ViewId)->bool {STOPPED.with(Cell::get)}
     fn request_open(&self,view:ViewId,path:String,_reader:bool)->Result<(),Error> {
         assert!(NATIVE.with(Cell::get));
@@ -60,6 +64,13 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     let files=[bytes("arm-notes.txt")];
     assert_eq!(unsafe{aluminos_derp_v1_copy(view,files.as_ptr(),files.len(),0)},0);
     let mut has=0;assert_eq!(unsafe{aluminos_derp_v1_has_files(view,&mut has)},0);assert_eq!(has,1);
+    let rejected=RUNTIME.begin_close(view).unwrap();
+    CLOSE_FAIL.with(|v|v.set(true));
+    assert_eq!(RUNTIME.finish_close(view,rejected,true),Err(Error::Capacity));
+    assert!(RUNTIME.live(view));
+    CLOSE_FAIL.with(|v|v.set(false));
+    let retry=RUNTIME.begin_close(view).expect("failed stop admission must restore a retryable window");
+    RUNTIME.finish_close(view,retry,false).unwrap();
     let mut close=0;assert_eq!(unsafe{aluminos_derp_v1_begin_close(view,&mut close)},0);
     assert_eq!(aluminos_derp_v1_finish_close(999,close,1),1);
     assert_eq!(aluminos_derp_v1_finish_close(view,close,0),0);

@@ -1,7 +1,8 @@
 # Derp native JavaScript boundary
 
-Status: proposed; ARM boundary tests and C++ compilation only, guest integration
-and independent review pending. No app acceptance follows from this ADR.
+Status: accepted after scoped parent source review and ARM boundary tests.
+Concrete owner/backend and in-guest integration remain unverified. No app
+acceptance follows from this ADR.
 
 The UI-only ShellView installs derpDesktop through ordinary JS NativeFunctions.
 The unchanged browser never installs these bindings. Typed C++ callbacks convert
@@ -40,3 +41,11 @@ regression. Unsafe covers the NativeServices contract/Sync proof, admitted state
 UTF-8 input and output ranges, and C ABI exports. Tests use the actual exports,
 owner/reentry rejection, bad buffers, clipboard ownership, flush tokens and
 retired identity. These ARM Linux tests are not guest binding acceptance.
+
+Parent review found a failed stop-queue admission left the window Closing and
+prevented retry. If request_close returns an error without admitting work, the
+runtime now cancels the policy/shell handshake and removes the pending token.
+An ARM actual-export regression fails before this fix and passes after it. Data
+is retained in `target/parallel-arm-integration/derp-boundary-review/`. Review
+scope and remaining obligations are recorded in
+[the boundary review](../audits/2026-10-31-derp-language-boundary.md).

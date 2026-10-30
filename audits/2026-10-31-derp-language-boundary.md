@@ -1,0 +1,45 @@
+# Scoped derp language-boundary review
+
+Reviewer: parent, independently of the worker author. Scope: generic binding
+factory `7ba89d6` and derp boundary `3407ae1`, with the parent stop-admission fix.
+This is not a full milestone audit or in-guest app acceptance.
+
+The native service interface owns typed Windows/Desktop/Registry borrows. It
+adds no process, address space, daemon, native byte protocol, POSIX shape or
+framebuffer access. C ABI structures are a language boundary in the same image,
+not transport between native services. View admission and monotonic close tokens
+preserve lifecycle identity, not security separation.
+
+Reviewed unsafe sites cover the owner-gated UnsafeCell, Sync contract, bounded
+borrowed UTF-8/array ranges and caller-owned output buffers, plus exports and
+tests. Output capacity is checked before consuming ready; copies do not retain
+foreign pointers. The actual owner and valid aligned/nonaliasing C++ ranges are
+unsafe backend/caller obligations. Exact budgets remain34 runtime/12 test tokens;
+the parent fix adds no unsafe operations. Concrete kernel ownership still needs
+verification when its adapter exists.
+
+The native allocator mask ends before the reentry gate releases. No JS callback,
+event-loop pump or synchronous network poll may span a native borrow. JS callback
+references live in traced object properties; long-lived native function captures
+contain numeric identities/tokens, static names and function pointers. Ordinary
+browser views do not install derp bindings; engine archives remain unchanged.
+
+Close waits for asynchronous flush using Promise.all. Successful flush queues
+owned stop work; only a non-JS completion after native producer-stop proof can
+remove the retained window. Surface/DMA retirement remains embedding-owned. The
+parent reproduced a queue-full failure that left Closing state behind, then
+added cancellation on failed admission and an ARM retry regression. The native
+queue's error contract must mean no stop work was admitted.
+
+Read worker owner-check and synchronous-removal negative controls, queued-close
+tests and ARM compile evidence. Parent ran the updated actual-export test on
+ARM spark-3 in `~/Projects/AluminOS-parent-apps-review` using separate red/green
+target directories; the retry case fails before the fix and the full boundary
+test passes after it. Coordinator raw data stays under ignored
+`target/parallel-arm-integration/derp-boundary-review/`.
+
+Open: concrete kernel adapter, genuine JS callback/GC behavior in a live app,
+native close/drain and retained-reader proof, launch metadata resolution, paste,
+picker/export, restart and media consumer integration. Host fixtures prove none
+of these guest outcomes. No Linux-relative performance claim or complete
+I1–I12 audit is made.
