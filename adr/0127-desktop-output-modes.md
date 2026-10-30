@@ -1,6 +1,6 @@
 # Display mode changes in the browser owner
 
-Status: proposed; parent review pending.
+Status: accepted after scoped parent source and ARM guest evidence review.
 
 The native browser owner consumes Display::poll_mode_change before device input.
 A changed mode allocates a new output Frame, reflows the retained desktop, retires
@@ -40,3 +40,8 @@ replay is a passing gate. All failed builds/replays remain archived.
 The explicit unchanged candidate descriptor is osrasterinterface01 at
 `d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c`.
 The runner admission change does not relax any archive/resource/evidence pin.
+
+Parent inspected source/boot hashes, all four output markers/capture sizes and
+the actual1280x720 Google render. This proves output/viewport adaptation within
+the replay scope, not shell embedding or arbitrary-page interaction. Coordinator
+review artifacts: `target/parallel-arm-integration/browser-mode-review/`.
