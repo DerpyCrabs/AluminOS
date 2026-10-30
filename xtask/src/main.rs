@@ -50,12 +50,15 @@ fn root() -> PathBuf {
         .unwrap()
         .to_owned()
 }
+fn runner_allowed(host: &str) -> bool {
+    ["spark-13c3", "spark-a862", "spark-acb5"].contains(&host)
+}
 fn enforce_runner() -> Result<()> {
     let hostname = String::from_utf8(Command::new("hostname").output()?.stdout)?;
     let host = hostname.trim();
-    if !["spark-a862", "spark-acb5"].contains(&host) {
+    if !runner_allowed(host) {
         return Err(
-            format!("unsupported runner {host}; build/test require spark-2 or spark-3").into(),
+            format!("unsupported runner {host}; build/test require an authorized Spark").into(),
         );
     }
     Ok(())
@@ -1416,6 +1419,19 @@ mod x86_smp_config_tests {
                 assert_eq!(config.lines().filter(|line|line.contains("module_string: aluminos-launch-")).collect::<Vec<_>>(),
                     [format!("    module_string: aluminos-launch-v{version}")]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod runner_regression {
+    #[test]
+    fn authorized_sparks_only() {
+        for host in ["spark-13c3", "spark-a862", "spark-acb5"] {
+            assert!(super::runner_allowed(host), "{host}");
+        }
+        for host in ["", "desktop", "spark-1", "spark-13c3.example", "spark-13c3\n"] {
+            assert!(!super::runner_allowed(host), "{host:?}");
         }
     }
 }

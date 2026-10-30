@@ -65,6 +65,8 @@ pub struct Queue {
 }
 pub struct Model {
     pub gpu_scanouts: u32,
+    pub gpu_events: u32,
+    pub gpu_mode: (u32, u32),
     pub gpu_fault: u8,
     pub gpu_commands: Vec<u32>,
     pub gpu_cursor_response_bytes: u32,
@@ -122,6 +124,8 @@ fn bitmap(codes: &[u16]) -> Vec<u8> {
 pub fn model() -> (Backend, Rc<RefCell<Model>>) {
     let mut m = Model {
         gpu_scanouts: 1,
+        gpu_events: 0,
+        gpu_mode: (1024, 768),
         gpu_fault: 0,
         gpu_commands: vec![],
         gpu_cursor_response_bytes: 24,
@@ -217,7 +221,7 @@ unsafe impl Transport for Backend {
         let mut m = self.0.borrow_mut();
         let q = m.selected;
         if read(&m.cfg, 2, Width::U16) == 0x1050 && (0x300..0x310).contains(&o) {
-            return Ok(if o == 0x308 { u64::from(m.gpu_scanouts) } else { 0 });
+            return Ok(if o == 0x308 { u64::from(m.gpu_scanouts) } else if o == 0x300 { u64::from(m.gpu_events) } else { 0 });
         }
         Ok(match o {
             4 => {
@@ -306,6 +310,7 @@ unsafe impl Transport for Backend {
                     m.consume_status();
                 }
             }
+            0x304 if read(&m.cfg, 2, Width::U16) == 0x1050 => m.gpu_events &= !(v as u32),
             0x300 => m.device_select = v as u8,
             0x301 => m.subselect = v as u8,
             _ => write(&mut m.common, o as usize, w, v),
@@ -390,8 +395,8 @@ impl Model {
         write(b, response + 8, Width::U32, fence_low + u64::from(self.gpu_fault == 2));
         write(b, response + 12, Width::U32, fence_high);
         if kind == 0x100 {
-        write(b, response + 32, Width::U32, 1024);
-        write(b, response + 36, Width::U32, 768);
+        write(b, response + 32, Width::U32, self.gpu_mode.0 as u64);
+        write(b, response + 36, Width::U32, self.gpu_mode.1 as u64);
         write(b, response + 40, Width::U32, 1);
         }
         let len = if qi == 1 { self.gpu_cursor_response_bytes } else if self.gpu_fault == 3 || kind != 0x100 { 24 } else { 408 };

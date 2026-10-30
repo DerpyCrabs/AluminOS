@@ -132,3 +132,14 @@ damaged visible pixels into packed backing, with every copied byte reported.
 Legacy Frame presentation similarly packs visible rows. Cropped Image spans
 need not include padding after the final row. Packed browser Images retain
 their original allocation and zero-copy path; this adapter is not zero-copy.
+
+## Dynamic output modes
+
+Virtio 1.2 §5.7.4.1–2: events_read is read-only; only bit 0 DISPLAY is written
+into events_clear. Clear precedes fenced GET_DISPLAY_INFO (§5.7.6.5) so events
+during that query survive. Unknown event bits are preserved. Failure is sticky
+and retains queue/backing ownership. Enabled selected-scanout geometry changes
+require full repaint before incremental presentation; unchanged events do not
+reallocate. Disabled output preserves the last valid viewport (ADR0123).
+The fixed-output Display default does no device work. The no-event GPU poll
+performs scalar status/events reads and issues no control command.

@@ -528,3 +528,38 @@ fn backing_payload_compacts_only_adjacent_certified_ranges() {
         device.retire(resource,8).unwrap();assert!(pool.begin_write(id).is_ok());
     }
 }
+
+#[test]
+fn display_event_resize_requires_full_repaint_and_acknowledges_only_display() {
+    use aluminos_virtio::gpu::RetainedDisplay;
+    use aluminos_display::Display;
+    let (b,m)=gpu_model();
+    let driver=Driver::initialize(b,8).unwrap();
+    let device=ScanoutDevice::new(driver,0).unwrap();
+    let mut display=RetainedDisplay::new(device,2,2,8).unwrap();
+    assert_eq!(display.poll_mode_change().unwrap(),None);
+    m.borrow_mut().gpu_mode=(4,3);
+    m.borrow_mut().gpu_events=0x81;
+    let mode=display.poll_mode_change().unwrap().unwrap();
+    assert_eq!((mode.width(),mode.height()),(4,3));
+    assert_eq!(m.borrow().gpu_events,0x80);
+    assert_eq!(display.info(),mode);
+    assert_eq!(display.poll_mode_change().unwrap(),None);
+    let image=aluminos_scene::Frame::new(4,3,16).unwrap().freeze().unwrap();
+    assert!(display.present_image(image.clone(),&[Rect{x:0,y:0,width:1,height:1}]).is_err());
+    display.present_image(image,&[Rect{x:0,y:0,width:4,height:3}]).unwrap();
+    m.borrow_mut().gpu_events=1;
+    assert_eq!(display.poll_mode_change().unwrap(),None);
+}
+
+#[test]
+fn display_event_failure_is_sticky_and_keeps_backing() {
+    let (b,m)=gpu_model();
+    let mut driver=Driver::initialize(b,8).unwrap();
+    m.borrow_mut().gpu_events=1;
+    m.borrow_mut().gpu_fault=2;
+    assert_eq!(driver.poll_display_change(8),Err(Error::Config));
+    assert_eq!(driver.poll_display_change(8),Err(Error::Status));
+    assert!(!m.borrow().backend_dropped);
+    assert!(m.borrow().regions.iter().all(|(_,s)|!s.borrow().dropped));
+}

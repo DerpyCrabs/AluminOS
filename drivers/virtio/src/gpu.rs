@@ -191,6 +191,20 @@ impl<T: Transport> Driver<T> {
         result
     }
 
+    /// Clear before querying: an event arriving during GET_DISPLAY_INFO remains
+    /// pending for the next poll. Never clear unknown device event bits.
+    pub fn poll_display_change(&mut self, budget: usize) -> Result<Option<[Scanout; 16]>, Error> {
+        if self.failed { return Err(Error::Status); }
+        let result = (|| {
+            if self.transport.status()? != 15 { return Err(Error::Status); }
+            if self.transport.device_read(0, Width::U32)? & 1 == 0 { return Ok(None); }
+            self.transport.clear_gpu_display_event()?;
+            self.display_info(budget).map(Some)
+        })();
+        if result.is_err() { self.failed = true; self.transport.fail(); }
+        result
+    }
+
     pub fn display_info(&mut self, poll_budget: usize) -> Result<[Scanout; 16], Error> {
         let mut response = [0; DISPLAY_WORDS];
         self.command(0x100, &[], 0x1101, &mut response, poll_budget)?;
@@ -505,16 +519,30 @@ pub struct RetainedDisplay<T: SurfaceTransport> {
     cursor: Option<(ResourceId, u32, u32)>,
     cursor_position: Option<(u32, u32)>,
     budget: usize,
+    repaint: bool,
 }
 impl<T: SurfaceTransport> RetainedDisplay<T> {
     pub fn new(device: ScanoutDevice<T>, width: u32, height: u32, budget: usize)
         -> Result<Self, aluminos_display::Error> {
         if budget == 0 { return Err(aluminos_display::Error::InvalidGeometry); }
         Ok(Self { device, info: aluminos_display::DisplayInfo::packed_rgba(width, height)?,
-            resource: None, cursor: None, cursor_position: None, budget })
+            resource: None, cursor: None, cursor_position: None, budget, repaint: true })
     }
 }
 impl<T: SurfaceTransport> aluminos_display::Display for RetainedDisplay<T> {
+    fn poll_mode_change(&mut self) -> Result<Option<aluminos_display::DisplayInfo>, aluminos_display::Error> {
+        use aluminos_display::Error as E;
+        let Some(modes) = self.device.driver.poll_display_change(self.budget).map_err(|_| E::Device)? else { return Ok(None); };
+        let mode = modes[self.device.scanout as usize];
+        // Preserve the last usable viewport while disconnected.
+        if !mode.enabled { return Ok(None); }
+        let info = aluminos_display::DisplayInfo::packed_rgba(mode.width, mode.height)?;
+        if info == self.info { return Ok(None); }
+        if self.cursor_position.is_some() { self.move_cursor(None)?; }
+        self.info = info;
+        self.repaint = true;
+        Ok(Some(info))
+    }
     fn cursor_plane(&self) -> bool { true }
     fn install_cursor(&mut self, image: Image, hot_x: u32, hot_y: u32) -> Result<(), aluminos_display::Error> {
         if self.cursor.is_some() || hot_x >= 64 || hot_y >= 64 { return Err(aluminos_display::Error::InvalidFrame); }
@@ -560,7 +588,7 @@ impl<T: SurfaceTransport> aluminos_display::Display for RetainedDisplay<T> {
         let replace = self.resource.is_none_or(|(_, format,w,h)| (format,w,h) != (image.format(),image.width(),image.height()));
         if image.width() < full.width || image.height() < full.height
             || damage.iter().any(|r| !r.valid(full.width, full.height))
-            || (replace && !damage.contains(&full)) { return Err(E::InvalidFrame); }
+            || ((replace || self.repaint) && !damage.contains(&full)) { return Err(E::InvalidFrame); }
         if damage.is_empty() { return Ok(aluminos_display::Presentation::default()); }
         if image.stride() as u64 != u64::from(image.width())*4 {
             // virtio 2D has an implicit packed resource stride. Arbitrary Image
@@ -598,6 +626,7 @@ impl<T: SurfaceTransport> aluminos_display::Display for RetainedDisplay<T> {
         let id = self.resource.ok_or(E::Device)?.0;
         self.device.present_view(id, damage, full, self.budget).map_err(|_| E::Device)?;
         self.device.detach_image(id, self.budget).map_err(|_| E::Device)?;
+        self.repaint = false;
         Ok(aluminos_display::Presentation { copied_bytes: 0 })
     }
 }

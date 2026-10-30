@@ -200,6 +200,9 @@ pub enum CachePolicy {
 /// Safe presentation boundary. Implementors own writes and completion/flushes.
 /// Geometry and reported policy alone never authorize a hardware access.
 pub trait Display {
+    /// Poll host output changes. On Some, rebuild the viewport and present full
+    /// damage before incremental updates. Fixed outputs return None.
+    fn poll_mode_change(&mut self) -> Result<Option<DisplayInfo>, Error> { Ok(None) }
     /// Optional independent cursor plane; absence uses the scene cursor.
     fn cursor_plane(&self) -> bool { false }
     /// Install one immutable 64x64 shape. Position updates never mutate scanout.

@@ -405,6 +405,11 @@ impl<T: Transport> Modern<T> {
     pub fn device_read(&mut self, offset: u64, width: Width) -> Result<u64, Error> {
         self.device.read(&mut *self.backend, offset, width)
     }
+    /// GPU event acknowledgement (virtio 1.2 section 5.7.4).
+    pub(crate) fn clear_gpu_display_event(&mut self) -> Result<(), Error> {
+        if self.kind != DeviceKind::Gpu { return Err(Error::Unsupported); }
+        self.device.write(&mut *self.backend, 4, Width::U32, 1)
+    }
     /// # Safety
     /// A successful reset on THIS instance must remain in effect. Do not restore
     /// bus mastering/queues until all its memory has been reclaimed or retained.

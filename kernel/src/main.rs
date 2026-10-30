@@ -788,6 +788,21 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             console.drain().expect("serial drain failed");
             // The display harness captures real scanout then explicitly quits
             // QEMU. This halt is not reported as a guest shutdown.
+            #[cfg(all(feature="test-gpu",not(feature="test-browser")))]
+            loop {
+                use aluminos_display::Display;
+                let output=namespace.gpu.as_mut().expect("GPU owner");
+                if let Some(info)=output.poll_mode_change().expect("GPU mode event") {
+                    let mut frame=aluminos_scene::Frame::new(info.width(),info.height(),info.pitch()).expect("mode frame");
+                    for pixel in frame.bytes_mut().chunks_exact_mut(4) { pixel.copy_from_slice(&[40,80,120,255]); }
+                    let image=frame.freeze().expect("mode image");
+                    output.present_image(image,&[aluminos_display::DamageRect{x:0,y:0,width:info.width(),height:info.height()}]).expect("mode present");
+                    writeln!(console,"AluminOS: GPU mode width={} height={} fenced=complete",info.width(),info.height()).expect("serial");
+                    console.drain().expect("serial drain");
+                }
+                core::hint::spin_loop();
+            }
+            #[cfg(not(all(feature="test-gpu",not(feature="test-browser"))))]
             arch::halt();
         }
     }
