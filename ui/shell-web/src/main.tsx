@@ -19,7 +19,14 @@ function perform(action: () => void) {
 function refresh() {
   perform(() => {
     const state = bridge().snapshot()
-    if (owner.read().state?.revision !== state.revision) owner.patch({ state, error: '' })
+    const current = owner.read()
+    if (current.state?.revision === state.revision) return
+    if (gesture && (current.state?.output.width !== state.output.width || current.state?.output.height !== state.output.height
+      || state.focused !== gesture.id || !state.windows.some(w => w.id === gesture?.id && !w.closing))) gesture = undefined
+    const live = new Set(state.windows.map(w => w.id))
+    const entries = Object.entries(current.drafts).filter(([id]) => live.has(id))
+    const drafts = entries.length === Object.keys(current.drafts).length ? current.drafts : Object.fromEntries(entries)
+    owner.patch({ state, error: '', drafts })
   })
 }
 function accepted(ok: boolean) { if (!ok) throw new Error('The window could not complete that action') }

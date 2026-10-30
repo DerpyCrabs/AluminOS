@@ -74,7 +74,14 @@ test('compiled shell routes controls through native identities and refreshes on 
     // Only the native state event removes the window; the frontend never
     // invents successful close or creates a replacement browser texture.
     assert.ok(document.querySelector('.window-title'))
-    state = { ...state, revision: '2', focused: null, windows: [] }
+    ;(document.querySelector('.titlebar') as any).dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 7, clientX: 100, clientY: 90 }))
+    state = { ...state, revision: '2', output: { width: 800, height: 600 } }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    calls.length = 0
+    window.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 7, clientX: 200, clientY: 180 }))
+    assert.equal(calls.some(call => call[0] === 'setBounds'), false, 'output reflow cancels the old gesture')
+    state = { ...state, revision: '3', focused: null, windows: [] }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
     assert.equal(document.querySelector('.window-title'), null)

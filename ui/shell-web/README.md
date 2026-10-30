@@ -42,6 +42,12 @@ Chrome icons now use inline SVG paths and retain explicit button labels. The ARM
 production-bundle test verifies SVG namespaces and unchanged native dispatch;
 guest capture confirmation of those icons remains part of embedding acceptance.
 
+Native output changes, focus changes, closing or removal cancel an outstanding
+DOM drag so coordinates from the old state cannot move a reflowed window. Address
+drafts for removed windows are discarded. The ARM production-bundle DOM test
+reproduces a pointer move after output reflow: the prior bundle incorrectly sends
+setBounds, while the corrected frontend emits no stale geometry command.
+
 Build with Node26/npm on an ARM runner:
 
 ```sh
