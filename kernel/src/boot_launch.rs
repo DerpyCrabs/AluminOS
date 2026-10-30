@@ -47,6 +47,10 @@ pub fn capture() -> Option<Verified> {
     })
 }
 impl Verified {
+    #[cfg(feature="test-audio")]
+    pub fn sound_handoff(&self)->Option<VerifiedSoundHandoff> {
+        crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n').any(|line|line==b"sound-queues=never-initialized-before-kernel").then_some(VerifiedSoundHandoff(()))
+    }
     #[cfg(feature="test-gpu")]
     pub fn gpu_handoff(&self) -> Option<VerifiedGpuHandoff> {
         crate::board::LAUNCH_CONTRACT.split(|&b| b == b'\n')
@@ -84,3 +88,6 @@ pub struct VerifiedNetworkHandoff(());
 
 #[cfg(feature="test-gpu")]
 pub struct VerifiedGpuHandoff(());
+
+#[cfg(feature="test-audio")]
+pub struct VerifiedSoundHandoff(());

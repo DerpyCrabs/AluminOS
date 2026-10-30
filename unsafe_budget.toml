@@ -570,3 +570,6 @@ version = 1
 "apps/derp/src/lib.rs" = 0
 "apps/derp/tests/lifecycle.rs" = 0
 "kernel/src/browser_http_admission.rs" = 0
+"drivers/virtio/src/sound.rs" = 0
+"drivers/virtio/tests/sound.rs" = 0
+"drivers/audio/src/lib.rs" = 0

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aluminos-audio = { path = "../audio" }
 aluminos-input = { path = "../input" }
 aluminos-net = { path = "../net" }
 aluminos-memory = { path = "../../kernel/memory" }

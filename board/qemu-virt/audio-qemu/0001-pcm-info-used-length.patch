@@ -1,0 +1,81 @@
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -178,7 +178,7 @@
+  * @s: VirtIOSound device
+  * @cmd: The request command queue element from VirtIOSound cmdq field
+  */
+-static void virtio_snd_handle_pcm_info(VirtIOSound *s,
++static size_t virtio_snd_handle_pcm_info(VirtIOSound *s,
+                                        virtio_snd_ctrl_command *cmd)
+ {
+     uint32_t stream_id, start_id, count, size, tmp;
+@@ -200,7 +200,7 @@
+                 "%s: virtio-snd command size incorrect %zu vs \
+                 %zu\n", __func__, msg_sz, sizeof(virtio_snd_query_info));
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+-        return;
++        return sizeof(virtio_snd_hdr);
+     }
+ 
+     start_id = le32_to_cpu(req.start_id);
+@@ -220,7 +220,7 @@
+                      "number of streams, got: start_id = %u, count = %u",
+                      start_id, count);
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+-        return;
++        return sizeof(virtio_snd_hdr);
+     }
+ 
+     /*
+@@ -236,7 +236,7 @@
+                 iov_size(cmd->elem->in_sg, cmd->elem->in_num),
+                 sizeof(virtio_snd_pcm_info) * count);
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+-        return;
++        return sizeof(virtio_snd_hdr);
+     }
+ 
+     pcm_info = g_new0(virtio_snd_pcm_info, count);
+@@ -247,7 +247,7 @@
+         if (!stream) {
+             error_report("Invalid stream id: %"PRIu32, stream_id);
+             cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+-            return;
++            return sizeof(virtio_snd_hdr);
+         }
+         val = stream->info;
+         val.hdr.hda_fn_nid = cpu_to_le32(val.hdr.hda_fn_nid);
+@@ -269,6 +269,7 @@
+                  sizeof(virtio_snd_hdr),
+                  pcm_info,
+                  sizeof(virtio_snd_pcm_info) * count);
++    return sizeof(virtio_snd_hdr) + sizeof(virtio_snd_pcm_info) * count;
+ }
+ 
+ /*
+@@ -707,6 +708,7 @@
+ process_cmd(VirtIOSound *s, virtio_snd_ctrl_command *cmd)
+ {
+     uint32_t code;
++    size_t response_bytes = sizeof(virtio_snd_hdr);
+     size_t msg_sz = iov_to_buf(cmd->elem->out_sg,
+                                cmd->elem->out_num,
+                                0,
+@@ -735,7 +737,7 @@
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_NOT_SUPP);
+         break;
+     case VIRTIO_SND_R_PCM_INFO:
+-        virtio_snd_handle_pcm_info(s, cmd);
++        response_bytes = virtio_snd_handle_pcm_info(s, cmd);
+         break;
+     case VIRTIO_SND_R_PCM_START:
+         virtio_snd_handle_pcm_start_stop(s, cmd, true);
+@@ -769,7 +771,7 @@
+                  0,
+                  &cmd->resp,
+                  sizeof(virtio_snd_hdr));
+-    virtqueue_push(cmd->vq, cmd->elem, sizeof(virtio_snd_hdr));
++    virtqueue_push(cmd->vq, cmd->elem, response_bytes);
+     virtio_notify(VIRTIO_DEVICE(s), cmd->vq);
+ }
+ 

@@ -420,6 +420,10 @@ pub fn qemu_args_for_case(
         args.extend(["-device", "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
             "-device", "virtio-tablet-pci,disable-legacy=on,disable-modern=off"].map(str::to_owned));
     }
+    if case==ImageCase::Audio {
+        args.extend(["-audiodev".into(),format!("wav,id=audio0,path={}",fat.parent().unwrap().join("audio.wav").display()),
+            "-device".into(),"virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off".into()]);
+    }
     if case.uses_network() {
         if arch == Arch::X86_64 {
             let cpu = args.iter().position(|a| a == "-cpu").unwrap();

@@ -151,3 +151,31 @@ extent are merged into their exact union before TRANSFER_TO_HOST_2D and FLUSH
 (§5.7.6.2). No gap/overlap is added, no pixel changes ownership and every command
 still completes its matching fence before returning. Input damage is fully
 validated before merging. Linear traversal uses no scratch allocation.
+
+## Sound playback (virtio 1.2 §5.14)
+
+Device ID 25 (PCI1059). Negotiate VERSION_1 only, no shared-memory or event
+features. Configure control/event/TX/RX queues, each with two retained descriptors;
+only control and output TX currently submit requests. Query generation-stable
+stream count and PCM_INFO (§5.14.6.6.2), select an output advertising S16 stereo
+48000Hz. SET_PARAMS uses 1920-byte periods, 7680-byte buffer, no optional features.
+PREPARE/START/STOP/RELEASE follow §5.14.6.6.1's state transitions.
+
+§5.14.6.8: TX includes stream ID and exactly480 stereo frames; response includes
+status and latency_bytes. Successful descriptor completion retires the copied
+DMA bytes; no audible presentation-time guarantee is made. Every publication
+uses the existing real DMA/MMIO barrier hooks; used indexes acquire before
+payload reads. Exact writable completion lengths and OK status are mandatory.
+Timeout, short/error responses and transport faults poison the driver and retain
+all transport/queue owners. A malformed caller period returns before publication.
+
+Only playback is implemented. Jacks, channel maps, capture, PCM notifications,
+rate conversion, mixing and browser decoder integration remain separate work.
+The native Playback trait is the direct-call consumer boundary; no native fd,
+ALSA API, daemon or socket transport is added.
+
+QEMU8.2 reports a short used length for PCM_INFO despite writing the full info.
+The private audio-only QEMU patch reports the actual written size; the driver
+continues rejecting short completions. Distro and existing network/GPU pins stay
+unchanged. The ARM diagnostic freezes a separate audio launch and requires a
+host WAV capture with real PCM, not only a guest success marker.

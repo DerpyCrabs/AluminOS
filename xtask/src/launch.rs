@@ -32,6 +32,18 @@ fn gpu_framebuffer_baseline(arch: Arch, args: &[String]) -> Result<Vec<String>, 
         Ok(baseline)
 }
 pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
+    if case==ImageCase::Audio {
+        if arch!=Arch::Aarch64 {return Err("audio ARM only");}
+        let mut baseline=args.to_vec();
+        let index=baseline.iter().position(|v|v=="-audiodev").ok_or("missing WAV backend")?;
+        let backend=baseline.get(index+1).ok_or("missing WAV value")?;
+        if !backend.starts_with("wav,id=audio0,path=/") || !backend.ends_with("/audio.wav") || backend.matches(',').count()!=2 {return Err("changed WAV backend");}
+        baseline.drain(index..index+2);
+        let index=baseline.iter().position(|v|v=="virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off").ok_or("missing sound device")?;
+        if index==0 || baseline[index-1]!="-device" {return Err("invalid sound option");}
+        baseline.drain(index-1..=index);
+        return validate_base(arch,&baseline);
+    }
     if case == ImageCase::Gpu {
         let baseline = gpu_framebuffer_baseline(arch, args)?;
         return validate_base(arch, &baseline);
@@ -53,6 +65,7 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
     } else { validate_base(arch, args) }
 }
 pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case==ImageCase::Audio {return include_bytes!("../../board/qemu-virt/audio-launch-contract.txt");}
     if case == ImageCase::Gpu { return match arch {
         Arch::Aarch64 => include_bytes!("../../board/qemu-virt/gpu-launch-contract.txt"),
         Arch::X86_64 => include_bytes!("../../board/qemu-q35/gpu-launch-contract.txt"),

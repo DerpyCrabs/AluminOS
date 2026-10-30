@@ -33,6 +33,7 @@ pub enum DeviceKind {
     Input,
     Network,
     Gpu,
+    Sound,
 }
 impl DeviceKind {
     fn pci_id(self) -> u64 {
@@ -40,6 +41,7 @@ impl DeviceKind {
             Self::Input => 0x1052,
             Self::Network => 0x1041,
             Self::Gpu => 0x1050,
+            Self::Sound => 0x1059,
         }
     }
     fn config_len(self) -> u64 {
@@ -47,11 +49,12 @@ impl DeviceKind {
             Self::Input => 136,
             Self::Network => 6,
             Self::Gpu => 16,
+            Self::Sound => 12,
         }
     }
     fn features_low(self) -> u64 {
         match self {
-            Self::Input | Self::Gpu => 0,
+            Self::Input | Self::Gpu | Self::Sound => 0,
             Self::Network => 1 << 5,
         }
     }

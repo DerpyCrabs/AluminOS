@@ -64,6 +64,10 @@ pub struct Queue {
     pub vector: u16,
 }
 pub struct Model {
+    pub sound_samples: Vec<u8>,
+    pub sound_fail: bool,
+    pub sound_status: u32,
+    pub sound_short_info: bool,
     pub gpu_scanouts: u32,
     pub gpu_events: u32,
     pub gpu_mode: (u32, u32),
@@ -83,7 +87,7 @@ pub struct Model {
     pub gpu_format: u32,
     pub cfg: [u8; 256],
     pub common: [u8; 56],
-    pub queues: [Queue; 2],
+    pub queues: Vec<Queue>,
     pub selected: usize,
     pub regions: Vec<(Layout, Rc<RefCell<Storage>>)>,
     pub log: Rc<RefCell<Vec<&'static str>>>,
@@ -123,6 +127,10 @@ fn bitmap(codes: &[u16]) -> Vec<u8> {
 }
 pub fn model() -> (Backend, Rc<RefCell<Model>>) {
     let mut m = Model {
+        sound_samples: vec![],
+        sound_fail: false,
+        sound_status: 0x8000,
+        sound_short_info: false,
         gpu_scanouts: 1,
         gpu_events: 0,
         gpu_mode: (1024, 768),
@@ -142,7 +150,7 @@ pub fn model() -> (Backend, Rc<RefCell<Model>>) {
         gpu_format: 0,
         cfg: [0; 256],
         common: [0; 56],
-        queues: [
+        queues: vec![
             Queue {
                 size: 8,
                 ..Queue::default()
@@ -223,6 +231,9 @@ unsafe impl Transport for Backend {
         if read(&m.cfg, 2, Width::U16) == 0x1050 && (0x300..0x310).contains(&o) {
             return Ok(if o == 0x308 { u64::from(m.gpu_scanouts) } else if o == 0x300 { u64::from(m.gpu_events) } else { 0 });
         }
+        if read(&m.cfg, 2, Width::U16) == 0x1059 && (0x300..0x30c).contains(&o) {
+            return Ok(if o == 0x304 { 1 } else { 0 });
+        }
         Ok(match o {
             4 => {
                 if read(&m.common, 0, Width::U32) == 1 {
@@ -231,7 +242,7 @@ unsafe impl Transport for Backend {
                     0
                 }
             }
-            18 => 2,
+            18 => m.queues.len() as u64,
             20 => u64::from(m.status),
             21 => {
                 if m.generation_unstable {
@@ -296,7 +307,7 @@ unsafe impl Transport for Backend {
             }
             32 | 40 | 48 => m.queues[q].addresses[((o - 32) / 8) as usize] = v,
             36 | 44 | 52 => m.queues[q].addresses[((o - 36) / 8) as usize] |= v << 32,
-            0x100 | 0x102 => {
+            0x100 | 0x102 | 0x104 | 0x106 => {
                 assert_eq!(m.status, 15);
                 assert_eq!(m.log.borrow().last(), Some(&"barrier"));
                 m.log.borrow_mut().push("notify");
@@ -306,6 +317,8 @@ unsafe impl Transport for Backend {
                 m.notifications.push(v as u16);
                 if read(&m.cfg, 2, Width::U16) == 0x1050 {
                     m.consume_gpu(v as usize);
+                } else if read(&m.cfg, 2, Width::U16) == 0x1059 {
+                    m.consume_sound(v as usize);
                 } else if v == 1 {
                     m.consume_status();
                 }
@@ -344,6 +357,33 @@ unsafe impl Transport for Backend {
     }
 }
 impl Model {
+    fn consume_sound(&mut self, qi: usize) {
+        let (layout, storage)=&self.regions[qi];
+        let mut storage=storage.borrow_mut(); let b=&mut storage.bytes;
+        let q=&mut self.queues[qi];
+        let slot=layout.available+4+usize::from(q.consumed%layout.size)*2;
+        let head=read(b,slot,Width::U16) as usize;
+        let tail=read(b,head*16+14,Width::U16) as usize;
+        let request=layout.buffers+head*layout.stride;
+        let response=layout.buffers+tail*layout.stride;
+        let length=read(b,head*16+8,Width::U32) as usize;
+        let code=read(b,request,Width::U32);
+        q.consumed=q.consumed.wrapping_add(1);
+        if self.sound_fail { return; }
+        let mut len=if qi==2 {8} else {4};
+        write(b,response,Width::U32,u64::from(self.sound_status));
+        if qi==0 && code==0x100 {
+            // info header + features + u64 formats/rates + direction/channels.
+            write(b,response+12,Width::U32,1<<5);
+            write(b,response+20,Width::U32,1<<7);
+            write(b,response+28,Width::U8,0);
+            write(b,response+29,Width::U8,1);
+            write(b,response+30,Width::U8,2);
+            len=if self.sound_short_info {4} else {36};
+        }
+        if qi==2 { self.sound_samples.extend_from_slice(&b[request+4..request+length]); }
+        drop(storage); self.complete(qi,head as u32,len);
+    }
     fn consume_gpu(&mut self, qi: usize) {
         let (layout, storage) = &self.regions[qi];
         let mut storage = storage.borrow_mut();

@@ -1,0 +1,77 @@
+# ARM native PCM platform gate
+
+Scope: direct native Playback trait and virtio-snd output, not browser media or
+whole audio/device milestone acceptance. ADR0126 remains proposed for review.
+
+Runner: spark1 (`spark-13c3`), aarch64, two build jobs, 512MiB/one-vCPU KVM.
+Dedicated deployed source: `/home/crab/Projects/AluminOS-platform-d72254c1`.
+No personal services restarted, no other source or runner trees modified.
+
+Commands from that remote checkout:
+
+```
+export PATH=$HOME/.cargo/bin:$PWD/target/platform-bin:$PATH
+export CARGO_BUILD_JOBS=2
+cargo test -p aluminos-virtio -p aluminos-display -p aluminos-audio
+cargo test -p xtask --test launch
+python3 scripts/test-audio-capture-regression.py
+export ALUMINOS_AUDIO_QEMU=$PWD/target/audio-qemu-3/build/qemu-system-aarch64
+cargo xtask run --target aarch64 --case audio --timeout 120
+```
+
+The sound model first failed with the missing sound module; four final sound
+regressions cover state/order, exact PCM bytes, invalid periods, restart after
+release, timeout retention, short PCM_INFO and device error responses. Capture
+negative controls reject silence, wrong rate/channel count, identical channels
+and wrong tone. Launch checks reject another device/backend or unreviewed audio
+options. Bootstrap source policy passes. No unsafe budget increase; the three
+new Rust files have zero budgets.
+
+Actual guest GREEN: frozen run
+`target/xtask/logs/run-1793397331678848172-3759282`, boot evidence child
+`aarch64-audio-1793397351684335909-3759282`; full source manifest, command, hashes,
+serial, QMP, checked panel scanout and clean quit preserved. Guest uses the native
+trait and reports 11520 submitted stereo48kHz frames in24 completed periods.
+`build/aarch64/audio/audio.wav` contains10584 resampled stereo44100Hz frames,
+479 zero crossings of the1kHz tone and opposite channels within8LSB. The separate
+host verifier checks actual samples; this is not a serial-only sound test.
+
+Retained failed guest runs under target/xtask/logs:
+
+- `run-1793396893161018875-3721632`: cold claim denied because firmware had
+  enabled bus mastering. Fixed by a separate typed sound idle/reset handoff.
+- `run-1793396964543003237-3726137`: byte-wide queue access rejected by the
+  native aligned scalar adapter. Fixed by aligned U32 payload access.
+- `run-1793397013758500102-3729490`: strict PCM_INFO completion rejected QEMU's
+  four-byte used length. Private QEMU correction described in audio-qemu README
+  and ADR0126. Driver validation remains strict.
+
+Local failed/successful command logs and copies of the WAV/green boot evidence
+are under ignored `artifacts/platform/`. Remote source/build/proof archives stay
+in the dedicated tree. Nothing was deleted to improve the acceptance claim.
+
+## Actual inventory and necessary gaps
+
+The audio launch's QMP query-pci returns five functions, archived under remote
+`target/audio-inventory/pci.json` with exact argv. This inventory-only replay was
+paused before boot; it is not an extra guest behavior test.
+
+| PCI identity | Function | Native support |
+| --- | --- | --- |
+| 1b36:0008 | QEMU PCIe host bridge | ACPI/ECAM enumeration |
+| 1af4:1052 (two) | keyboard and tablet | Existing input drivers; real ARM input interaction gate passes |
+| 1af4:1059 | sound output | New bounded PCM playback; actual WAV gate passes |
+| 1af4:1001 | boot virtio block device | Firmware boot media only; no native block/filesystem driver |
+
+GPU profile instead includes1af4:1050; its dynamic resize and damage gates are in
+`tests/virtio-gpu/PLATFORM-SPARK1.md`. Browser network profiles add1af4:1041 with
+existing native networking. Fixed PL011/GIC/timer platform devices are separate
+from PCI and retained through ACPI admission.
+
+Block persistence is not required by current derp server file flows: the host
+backend owns those files. No unused block/USB/NVMe controller was added. Native
+block persistence, sound capture, arbitrary formats/rates, asynchronous audio
+backpressure/mixing and browser codec/PCM consumer integration remain open.
+The audio profile is a separate diagnostic; enabling sound in a browser launch
+needs an explicit combined board contract and owner composition. The trait has
+one backend; a second audio backend/conformance milestone is not claimed.

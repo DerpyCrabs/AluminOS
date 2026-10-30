@@ -27,3 +27,6 @@ OVMF_CODE_4M.no-net.fd=6e527194bc808337734b2a9aaf2664e509f0668d0a6c29790857a8c0c
 
 # Goal1c explicit four-CPU single-thread deadline candidate (board patch0005).
 qemu_smp_binary=588251a9f278946869b9f74f7a65854c377f86021cf244fb9a389ed657ecb37c
+
+# Private ARM sound PCM_INFO used-length correction, ADR0126.
+qemu_arm_audio_binary=cc0d959b6f607a5d0fd92eb5fd99c2bc15d1b2633d31c527438f786e1d7ebc1f

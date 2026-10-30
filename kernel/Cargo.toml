@@ -39,6 +39,7 @@ test-smp-memory = ["test-smp", "dep:aluminos-executor", "dep:aluminos-libc-nativ
 test-fail = []
 test-component-fatal = []
 test-display = []
+test-audio = ["test-display"]
 test-gpu = ["test-display"]
 test-browser-gpu-smp = ["test-browser-gpu", "test-browser-smp"]
 test-browser-gpu = ["test-gpu", "test-browser-scanout"]
@@ -64,6 +65,7 @@ test-memory-execute-data = ["test-memory"]
 test-memory-retired-alias = ["test-memory"]
 
 [dependencies]
+aluminos-audio = { path = "../drivers/audio" }
 # ADR0116: shared native ownership registries.
 spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
 aluminos-native-services = { path = "../services/native", optional = true }

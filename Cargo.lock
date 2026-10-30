@@ -23,6 +23,10 @@ name = "aluminos-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "aluminos-audio"
+version = "0.1.0"
+
+[[package]]
 name = "aluminos-browser-interaction"
 version = "0.1.0"
 dependencies = [
@@ -101,6 +105,7 @@ name = "aluminos-kernel"
 version = "0.1.0"
 dependencies = [
  "aluminos-acpi",
+ "aluminos-audio",
  "aluminos-browser-interaction",
  "aluminos-browser-runtime",
  "aluminos-browser-services",
@@ -235,6 +240,7 @@ dependencies = [
 name = "aluminos-virtio"
 version = "0.1.0"
 dependencies = [
+ "aluminos-audio",
  "aluminos-display",
  "aluminos-input",
  "aluminos-memory",

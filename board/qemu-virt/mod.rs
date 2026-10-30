@@ -34,6 +34,7 @@ pub fn exit(_passed: bool, psci: Psci) -> ! {
 
 #[cfg(all(not(feature="test-network"), not(feature="test-smp")))]
 #[cfg(not(feature="test-gpu"))]
+#[cfg(not(feature="test-audio"))]
 #[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
 #[cfg(all(feature="test-network", not(feature="test-browser-google"), not(feature="test-smp")))]
@@ -72,3 +73,6 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-smp-launch-contra
 
 /// Finite focused native-runtime gate budget; TCG is protocol evidence only.
 pub(crate) const SMP_RUNTIME_TEST_BUDGET_NS:u64=15_000_000_000;
+
+#[cfg(feature="test-audio")]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("audio-launch-contract.txt");

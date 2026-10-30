@@ -484,7 +484,10 @@ fn boot(
         binary
     } else {
         let binary = logs.join("qemu-system-aarch64");
-        let (input, binary_pin) = if case.uses_network() {
+        let (input, binary_pin) = if case==ImageCase::Audio {
+            (env::var_os("ALUMINOS_AUDIO_QEMU").map(PathBuf::from)
+                .ok_or("audio requires ALUMINOS_AUDIO_QEMU pinned private binary")?, "qemu_arm_audio_binary")
+        } else if case.uses_network() {
             fs::write(logs.join("libslirp.sha256"), verify(
                 Path::new("/home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu/libslirp.so.0.4.0"),
                 pin("qemu_arm_network_slirp"))?)?;
@@ -764,6 +767,10 @@ fn boot(
             completion.timed_out
         ),
     )?;
+    if case==ImageCase::Audio && verdict.is_ok() {
+        checked(Command::new("python3").arg(root.join("scripts/test-audio-capture.py"))
+            .arg(fat.parent().unwrap().join("audio.wav")))?;
+    }
     let actual = verdict.map_err(|e| format!("{e}; logs: {}", logs.display()))?;
     if actual != expected {
         return Err(format!(
@@ -982,6 +989,7 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-desktop",
                 "-p",
                 "aluminos-display",
+                "-p", "aluminos-audio",
                 "-p",
                 "aluminos-pci",
                 "-p",
@@ -1014,6 +1022,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").arg(root.join("xtask/test_https_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
+    checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_display.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
     checked(Command::new("python3").arg(root.join("scripts/test-threads.py")).arg("--fixtures"))?;
@@ -1054,7 +1063,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1069,6 +1078,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
+    if selected_case==Some(ImageCase::Audio) && target!="aarch64" {return Err("audio requires explicit ARM target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }
         if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp)) {

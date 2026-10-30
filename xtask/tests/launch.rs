@@ -380,3 +380,17 @@ fn preserved_x86_smp_browser_pins_four_cpu_network_closure() {
         assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&bad).is_err());
     }
 }
+
+#[test]
+fn audio_launch_is_arm_only_and_rejects_extra_backends_and_devices() {
+    let args=xtask::qemu_args_for_case(Arch::Aarch64,Path::new("/target/audio/fat"),Path::new("/code"),Path::new("/vars"),ImageCase::Audio);
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Audio,&args).is_ok());
+    assert!(xtask::launch::validate_base_for_case(Arch::X86_64,ImageCase::Audio,&args).is_err());
+    for extra in [vec!["-audiodev","pa,id=evil"],vec!["-device","intel-hda"],vec!["-device","virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off"]] {
+        let mut bad=args.clone();bad.extend(extra.into_iter().map(str::to_owned));
+        assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Audio,&bad).is_err());
+    }
+    let mut bad=args.clone();let at=bad.iter().position(|v|v=="-audiodev").unwrap();
+    bad[at+1]="wav,id=audio0,path=/target/audio/audio.wav,out.frequency=8000".into();
+    assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Audio,&bad).is_err());
+}
