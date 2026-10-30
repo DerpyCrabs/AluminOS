@@ -115,3 +115,14 @@ source and exact compiler command/hash. Four ARM objects compile in
 uses the committed owner-only generic realm-invocation function. The full linked
 guest gate remains pending. This checkpoint does
 not activate the kernel adapter automatically. Shell owns startup/launcher hooks.
+
+The shell image build now also compiles and links the four additive app objects
+in distinct OUT_DIR/derp, using the same explicit ARM NativeView compile command
+input as the shell. Both direct compile_commands.json and the earlier copied
+header-cache layout verify the pinned compiler hash. Integrated ARM check04 and
+actual release image native-launch-red02 linked all eight UI/app objects; engine
+archives were unchanged. Before startup/launcher wiring, the physical test waits
+for actual QMP overlay/populated-body pixels, opens the launcher, then clicks the
+Derp tile. Its expected rejection is retained in `native-launch-red02/`; no app
+view was created. `native-launch-red01/` retained an earlier premature click and
+is not treated as launcher-hook regression evidence.

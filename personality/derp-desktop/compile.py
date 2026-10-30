@@ -8,19 +8,24 @@ p.add_argument('--shell-header',type=Path,required=True)
 p.add_argument('--embedding-headers',type=Path)
 a=p.parse_args();cache=a.cache.resolve();output=a.output.resolve();source=Path(__file__).resolve().parent
 if not any(part in ('target','artifacts') for part in output.parts):raise SystemExit('output must be ignored target/ or artifacts/')
-compiler=cache/'work/host/usr/lib/llvm-19/bin/clang++'
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+commands=cache if cache.is_file() else cache/'compile_commands.json'
+entry=next(e for e in json.loads(commands.read_text()) if e['file'].endswith('/AluminOSBrowser/NativeView.cpp'))
+flags=shlex.split(entry['command'])
+if cache.is_file():
+    compiler=Path(flags[0]);working_directory=Path(entry['directory'])
+else:
+    original='/home/crab/Projects/AluminOS-closure15-normal01/work'
+    flags=[x.replace(original,str(cache/'work')) for x in flags]
+    compiler=cache/'work/host/usr/lib/llvm-19/bin/clang++'
+    flags[0]=str(compiler);working_directory=cache/'work/build/aarch64-browser'
 if sha(compiler)!='4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1':raise SystemExit('compiler hash differs from pinned ARM closure')
-entry=next(e for e in json.loads((cache/'compile_commands.json').read_text()) if e['file'].endswith('/AluminOSBrowser/NativeView.cpp'))
-original='/home/crab/Projects/AluminOS-closure15-normal01/work'
-flags=[x.replace(original,str(cache/'work')) for x in shlex.split(entry['command'])]
 if '--target=aarch64-unknown-aluminos' not in flags:raise SystemExit('ARM flags required')
-flags[0]=str(compiler)
 output.mkdir(parents=True,exist_ok=True)
 copy=output/'source/personality/derp-desktop';copy.mkdir(parents=True,exist_ok=True)
 shell=output/'source/personality/browser-shell';shell.mkdir(parents=True,exist_ok=True)
 shutil.copyfile(a.shell_header,shell/'Bindings.h')
-records={'compiler':sha(compiler),'compile_commands':sha(cache/'compile_commands.json'),'shell_header':sha(a.shell_header),'sources':{}}
+records={'compiler':sha(compiler),'compile_commands':sha(commands),'shell_header':sha(a.shell_header),'sources':{}}
 if a.embedding_headers:
     for name in ('Embedding.h','ShellView.h','Profile.h'):
         header=a.embedding_headers/name
@@ -31,4 +36,4 @@ for name in ('Bindings.h','Bindings.cpp','RustHost.cpp','AppProfile.h','AppProfi
 for name in ('Bindings','RustHost','AppProfile')+ (('GuestEntry',) if a.embedding_headers else ()):
     command=flags[:];command[command.index('-o')+1]=str(output/(name+'.o'));command[command.index('-c')+1]=str(copy/(name+'.cpp'))
     (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
-    subprocess.run(command,cwd=cache/'work/build/aarch64-browser',env=dict(os.environ,LD_LIBRARY_PATH=str(cache/'work/host/usr/lib/aarch64-linux-gnu')),check=True)
+    subprocess.run(command,cwd=working_directory,env=dict(os.environ,LD_LIBRARY_PATH=str(compiler.parents[2]/'aarch64-linux-gnu')),check=True)

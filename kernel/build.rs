@@ -128,6 +128,17 @@ fn main() {
             assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
             println!("cargo:rustc-env=ALUMINOS_SHELL_HTML={}",html.display());
             for name in ["ShellView","Bindings","Embedding","NativeBridge"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
+            // App language bindings are additive UI objects, kept separate from
+            // the shell's identically named Bindings.o and immutable archives.
+            let app_sources=sources.parent().unwrap().join("derp-desktop");
+            let app_output=output.join("derp");
+            assert!(std::process::Command::new("python3").arg(app_sources.join("compile.py"))
+                .arg(env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").unwrap()).arg(&app_output)
+                .arg("--shell-header").arg(sources.join("Bindings.h"))
+                .arg("--embedding-headers").arg(&sources).status().expect("derp compile").success());
+            for name in ["Bindings","RustHost","AppProfile","GuestEntry"] {println!("cargo:rustc-link-arg={}",app_output.join(format!("{name}.o")).display());}
+            println!("cargo:rerun-if-changed={}",sources.display());
+            println!("cargo:rerun-if-changed={}",app_sources.display());
         }
         println!("cargo:rustc-link-arg=--start-group");
         for name in &names[..archive_count] {

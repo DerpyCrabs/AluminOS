@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Physical launcher gate for the actual host-served Derp app in its native view.
+
+Requires the linked UI embedding and typed app backend. This deliberately fails
+when only a URL or the shell frontend mock succeeds. Teardown/media are separate
+required gates and are never inferred from launch.
+"""
+import argparse,importlib.util,json,os,re,signal,subprocess,time
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument('output',type=Path);p.add_argument('--origin',default='http://127.0.0.1:31983');p.add_argument('--timeout',type=int,default=100);a=p.parse_args()
+root=Path(__file__).resolve().parents[2];output=a.output.resolve()
+def load(name,path):
+    spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+oracle=load('shell_oracle',root/'scripts/shell_oracle.py')
+ppm=load('display_parser',root/'scripts/test-display.py')
+def rendered(captures,serial,popup=False):
+    if not captures:return False
+    try:
+        w,h,pixels=ppm.parse(captures[-1].read_bytes())
+        overlay=oracle.match_overlay(w,h,pixels,serial,popup=popup)
+        # Full raster population check for the ordinary client-required primary
+        # page, whose sparse text need not hit the native8x8 body sampling grid.
+        colors={pixels[(y*w+x)*3:(y*w+x)*3+3] for y in range(130,180) for x in range(50,500)}
+        return overlay and len(colors)>8
+    except (ValueError,OSError):return False
+if os.uname().machine!='aarch64':raise SystemExit('ARM runner required')
+if not any(output.is_relative_to(root/name) for name in ('target','artifacts')):raise SystemExit('checkout-root ignored output required')
+output.mkdir(parents=True,exist_ok=False)
+command=['cargo','+nightly-2026-10-26','xtask','run','--target','aarch64','--case','browser-gpu','--timeout',str(a.timeout)]
+environment=dict(os.environ,CARGO_BUILD_JOBS='4',ALUMINOS_SHELL='1',ALUMINOS_DERP_ORIGIN=a.origin,ALUMINOS_ARM_BROWSER_CANDIDATE='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c')
+(output/'command.json').write_text(json.dumps({'command':command,'origin':a.origin},indent=2))
+def click(control,x,y):
+    axis=lambda name,value:{'type':'abs','data':{'axis':name,'value':value}}
+    button=lambda down:{'type':'btn','data':{'down':down,'button':'left'}}
+    events=[[axis('x',round(x*32767/1023)),axis('y',round(y*32767/767)),button(True)],[button(False)]]
+    with control.open('a') as sink:
+        for batch in events:sink.write(json.dumps(batch)+'\n')
+process=None;boot=None;start=time.monotonic();phase=0;phase_time=start;result={'launch':False,'native_lifecycle_acceptance':False,'native_media_acceptance':False}
+try:
+    with (output/'session.log').open('w') as log:
+        process=subprocess.Popen(command,cwd=root,env=environment,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+        while time.monotonic()-start<a.timeout+180:
+            transcript=(output/'session.log').read_text()
+            if boot is None:
+                match=re.search(r'Boot evidence: (.+)',transcript)
+                if match:boot=Path(match.group(1));result['guest']=str(boot)
+            if boot:
+                serial=(boot/'serial.log').read_text(errors='replace') if (boot/'serial.log').exists() else ''
+                captures=sorted(boot.glob('browser-google-*.ppm'))
+                if phase==0 and 'shell-start status=0' in serial and rendered(captures,serial):
+                    click(boot/'google-input.jsonl',85,20);phase=1;phase_time=time.monotonic()
+                elif phase==1 and rendered(captures,serial,popup=True):
+                    # Exact1024x768 committed shell CSS: second launcher tile.
+                    click(boot/'google-input.jsonl',180,310);phase=2;phase_time=time.monotonic();result['physical_launcher_sent']=True
+                elif phase==1 and time.monotonic()-phase_time>20:
+                    raise AssertionError('physical launcher did not render popup with source/output proof')
+                elif phase==2:
+                    match=re.search(r'derp-native launch view=(\d+) status=0 producer=1',serial)
+                    if match:
+                        view=int(match[1]);assert view>=3,'singleton browser was reused'
+                        result['view']=view;result['launch']=True
+                        time.sleep(8)
+                        result['captures']=[str(path) for path in sorted(boot.glob('browser-google-*.ppm'))]
+                        break
+                    if time.monotonic()-phase_time>30:raise AssertionError('physical launcher did not instantiate an independent native app view')
+            if process.poll() is not None:raise RuntimeError('guest exited before native app gate; inspect retained session')
+            time.sleep(.2)
+        else:raise TimeoutError('native app launch gate timed out')
+except Exception as error:result['error']=str(error);raise
+finally:
+    if process and process.poll() is None:
+        os.killpg(process.pid,signal.SIGTERM)
+        try:process.wait(timeout=5)
+        except subprocess.TimeoutExpired:os.killpg(process.pid,signal.SIGKILL);process.wait()
+    result['elapsed_seconds']=round(time.monotonic()-start,3)
+    (output/'result.json').write_text(json.dumps(result,indent=2)+'\n')
