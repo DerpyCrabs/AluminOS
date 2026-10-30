@@ -41,3 +41,29 @@ remote frozen runs are retained, including missing LLVM tool / firmware input
 failures. No latency improvement or Linux comparison is claimed by mode timings.
 Shell must poll the API and rebuild its viewport on Some; this diagnostic is
 not evidence for integrated browser resizing, disconnect policy or multihead.
+
+## Exact strip submission cost
+
+Regression `adjacent_damage_strips_use_one_transfer_and_flush_without_extra_pixels`
+first failed (16 commands rather than 2), then passed alongside all 69 package
+tests. Consecutive exact adjacent strips now share one transfer and one flush;
+nonadjacent damage remains separate, with unchanged fences and DMA publication.
+
+Matched ARM/KVM guest diagnostic: 32 same-image presentations, 16 adjacent
+one-row strips per frame; identical 512MiB launch, firmware and toolchain.
+Times exclude initial full paint; include backing rebind/detach and all fences.
+
+| Viewport | Before total ms | After total ms |
+| --- | ---: | ---: |
+| 800x600 | 15.590 | 2.510 |
+| 1280x720 | 20.564 | 3.971 |
+| 640x480 | 16.678 | 2.246 |
+| 1024x768 | 19.044 | 2.465 |
+
+This is one matched diagnostic pair, not general UI latency or a Linux claim.
+Every scanout pixel was checked after each batch. Remote raw output:
+`artifacts/damage-before/` and `artifacts/damage-after/`; frozen runs respectively
+`target/xtask/logs/run-1793396660796635103-3706001` and
+`target/xtask/logs/run-1793396692134860135-3708828`. Source manifests retain exact
+before/after driver and same probe code. Initial failing regression log is local
+`artifacts/platform/damage-red.log`. No unfavorable run was removed.

@@ -143,3 +143,11 @@ require full repaint before incremental presentation; unchanged events do not
 reallocate. Disabled output preserves the last valid viewport (ADR0123).
 The fixed-output Display default does no device work. The no-event GPU poll
 performs scalar status/events reads and issues no control command.
+
+## Exact damage strips
+
+Consecutive horizontally or vertically adjacent rectangles with matching cross
+extent are merged into their exact union before TRANSFER_TO_HOST_2D and FLUSH
+(§5.7.6.2). No gap/overlap is added, no pixel changes ownership and every command
+still completes its matching fence before returning. Input damage is fully
+validated before merging. Linear traversal uses no scratch allocation.

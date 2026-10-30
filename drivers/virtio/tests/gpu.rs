@@ -563,3 +563,20 @@ fn display_event_failure_is_sticky_and_keeps_backing() {
     assert!(!m.borrow().backend_dropped);
     assert!(m.borrow().regions.iter().all(|(_,s)|!s.borrow().dropped));
 }
+
+#[test]
+fn adjacent_damage_strips_use_one_transfer_and_flush_without_extra_pixels() {
+    let (b,m)=gpu_model();
+    let mut device=ScanoutDevice::new(Driver::initialize(b,8).unwrap(),0).unwrap();
+    let image=aluminos_scene::Frame::new(16,8,64).unwrap().freeze().unwrap();
+    let id=device.attach(image,8).unwrap();
+    device.present(id,&[Rect{x:0,y:0,width:16,height:8}],8).unwrap();
+    m.borrow_mut().gpu_commands.clear();
+    let strips:Vec<_>=(0..8).map(|x|Rect{x:x*2,y:2,width:2,height:3}).collect();
+    device.present(id,&strips,8).unwrap();
+    assert_eq!(m.borrow().gpu_commands,[0x105,0x104]);
+    let model=m.borrow();
+    let (_,payload)=model.gpu_payloads.iter().rev().find(|(kind,_)|*kind==0x105).unwrap();
+    assert_eq!(&payload[..4],&[0,2,16,3]);
+    assert_eq!(payload[4],128);
+}

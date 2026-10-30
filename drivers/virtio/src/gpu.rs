@@ -282,6 +282,25 @@ pub unsafe trait SurfaceTransport: Transport {
 }
 
 pub use aluminos_display::DamageRect as Rect;
+/// Merge consecutive adjacent strips only when their union adds no pixels.
+/// Input validation precedes this iterator, so all edge sums are bounded.
+fn damage_strips(mut damage: &[Rect]) -> impl Iterator<Item = Rect> + '_ {
+    core::iter::from_fn(move || {
+        let (&first, rest) = damage.split_first()?;
+        let mut rect = first;
+        damage = rest;
+        while let Some(next) = damage.first() {
+            if rect.y == next.y && rect.height == next.height && rect.x + rect.width == next.x {
+                rect.width += next.width;
+            } else if rect.x == next.x && rect.width == next.width && rect.y + rect.height == next.y {
+                rect.height += next.height;
+            } else { break; }
+            damage = &damage[1..];
+        }
+        Some(rect)
+    })
+}
+
 /// Scoped to its ScanoutDevice, like SurfaceId is scoped to a SurfacePool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResourceId(u32);
@@ -448,7 +467,7 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
             .ok_or(Error::Bounds)?
             .backing.as_mut().ok_or(Error::Bounds)?
             .publish();
-        for rect in damage {
+        for rect in damage_strips(damage) {
             let offset = u64::from(rect.y) * stride + u64::from(rect.x) * 4;
             let [x, y, w, h] = rect.words();
             self.nodata(
@@ -462,11 +481,11 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
             self.current = Some(id);
         }
         let mut stamps = Vec::with_capacity(if self.driver.transport.flush_stamp().is_some() { damage.len() } else { 0 });
-        for rect in damage {
+        for rect in damage_strips(damage) {
             let [x, y, w, h] = rect.words();
             let stamp = self.driver.transport.flush_stamp();
             self.nodata(0x104, &[x, y, w, h, id.0, 0], budget)?;
-            if let Some(stamp) = stamp { stamps.push((stamp, *rect)); }
+            if let Some(stamp) = stamp { stamps.push((stamp, rect)); }
         }
         for (stamp, rect) in stamps { self.driver.transport.record_flush(stamp, id.0, rect); }
         self.resources

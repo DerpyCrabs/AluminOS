@@ -796,7 +796,14 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     let mut frame=aluminos_scene::Frame::new(info.width(),info.height(),info.pitch()).expect("mode frame");
                     for pixel in frame.bytes_mut().chunks_exact_mut(4) { pixel.copy_from_slice(&[40,80,120,255]); }
                     let image=frame.freeze().expect("mode image");
-                    output.present_image(image,&[aluminos_display::DamageRect{x:0,y:0,width:info.width(),height:info.height()}]).expect("mode present");
+                    output.present_image(image.clone(),&[aluminos_display::DamageRect{x:0,y:0,width:info.width(),height:info.height()}]).expect("mode present");
+                    let clock=arch::time::CounterReader::for_current().expect("GPU probe clock");
+                    let strips: alloc::vec::Vec<_>=(0..16).map(|x|aluminos_display::DamageRect {
+                        x:x*(info.width()/16), y:0, width:info.width()/16, height:1 }).collect();
+                    let start=clock.now_ns().expect("clock read");
+                    for _ in 0..32 { output.present_image(image.clone(),&strips).expect("damage strips"); }
+                    let elapsed=clock.now_ns().expect("clock read")-start;
+                    writeln!(console,"AluminOS: GPU damage rects=16 frames=32 ns={elapsed}").expect("serial");
                     writeln!(console,"AluminOS: GPU mode width={} height={} fenced=complete",info.width(),info.height()).expect("serial");
                     console.drain().expect("serial drain");
                 }
