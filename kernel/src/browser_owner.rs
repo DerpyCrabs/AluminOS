@@ -192,6 +192,18 @@ impl BrowserOwner {
         let schedule = {
             let _mask=self.irq_mask();
             let mut input=self.inputs.try_borrow_mut().unwrap_or_else(|_|self.die());
+            let mode=self.state(|s| {
+                let mode=s.poll_output().unwrap_or_else(|_|self.die());
+                if mode.is_some() {s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}
+                mode
+            });
+            if let Some(resize)=mode {
+                input.pending.retain(|command|!matches!(command,
+                    crate::browser_input::Command::Resize{..} | crate::browser_input::Command::Pointer{..} | crate::browser_input::Command::Wheel{..}));
+                let NativeSeat{routing,pending,..}=&mut *input;
+                routing.output_changed(pending);
+                pending.push_back(resize);
+            }
             if input.pending.is_empty() {
                 let mut batches=crate::browser_input::Batches::default();
                 for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}

@@ -566,3 +566,4 @@ version = 1
 
 "ui/desktop/src/shell.rs" = 0
 "ui/desktop/tests/lifecycle.rs" = 0
+"ui/desktop/tests/output.rs" = 0

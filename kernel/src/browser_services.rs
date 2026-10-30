@@ -120,6 +120,21 @@ impl State {
         self.chrome_epoch=self.chrome_epoch.checked_add(1).ok_or(())?;
         self.chrome_dirty=false;Ok(())
     }
+    /// Consume hardware output changes on the engine owner before input routing.
+    /// Foreign viewport negotiation is queued by the caller after this borrow.
+    pub fn poll_output(&mut self)->Result<Option<crate::browser_input::Command>,()> {
+        let Some(info)=self.display.poll_mode_change().map_err(|_|())? else {return Ok(None);};
+        let output=Frame::new(info.width(),info.height(),info.width() as usize*4).map_err(|_|())?;
+        self.desktop.resize_output(info.width(),info.height()).map_err(|_|())?;
+        self.scanout=None;self.scanout_source=None;self.chrome_only=false;
+        self.output=Some(output);self.output_valid=false;self.output_damage.clear();
+        self.preedit=None;self.refresh_chrome()?;
+        if self.display.cursor_plane() {self.display.move_cursor(None).map_err(|_|())?;}
+        self.render();
+        let bounds=self.desktop.bounds(self.window).ok_or(())?;
+        crate::browser_guest::native_failure(format_args!("output-mode width={} height={} viewport={}x{}",info.width(),info.height(),bounds.width,bounds.height-36));
+        Ok(Some(crate::browser_input::Command::Resize{width:bounds.width,height:bounds.height-36}))
+    }
     pub fn route_input(&mut self,seat:&mut crate::browser_input::Seat,events:&[aluminos_input::Event],pending:&mut VecDeque<crate::browser_input::Command>)->Result<bool,()> {
         let before=self.desktop.bounds(self.window);
         seat.batch(&mut self.desktop,self.window,events,pending)?;

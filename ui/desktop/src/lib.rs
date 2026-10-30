@@ -44,6 +44,7 @@ impl Capture {
 }
 pub struct Desktop {
     scene: Scene,
+    background: NodeId,
     windows: Vec<Window>,
     cursor: NodeId,
     cursor_image: Image,
@@ -73,7 +74,7 @@ impl Desktop {
             return Err(Error::InvalidFrame);
         }
         let mut scene = Scene::new();
-        scene.insert(
+        let background = scene.insert(
             None,
             solid(
                 Rect {
@@ -88,6 +89,7 @@ impl Desktop {
         let cursor = scene.insert(None, Node::group())?;
         Ok(Self {
             scene,
+            background,
             windows: Vec::new(),
             cursor,
             cursor_image: cursor_image()?,
@@ -100,6 +102,43 @@ impl Desktop {
             primary: false,
             damage: alloc::vec![Rect{x:0,y:0,width,height}],
         })
+    }
+    /// Reflow retained windows after a display mode change. Surface identities
+    /// survive; callers negotiate returned body extents with their producers.
+    /// Capture is cancelled and the pointer waits for fresh absolute reports.
+    pub fn resize_output(&mut self, width:u32, height:u32) -> Result<Vec<(WindowId,Rect)>,Error> {
+        if width==0 || height<36 || width>i32::MAX as u32 || height>i32::MAX as u32 {return Err(Error::InvalidFrame);}
+        if (width,height)==(self.width,self.height) {return Ok(Vec::new());}
+        let mut changed=Vec::new();
+        self.scene.update(self.background,solid(Rect{x:0,y:0,width,height},Color::rgba(24,28,38,255)))?;
+        for w in &mut self.windows {
+            let before=w.bounds;
+            w.bounds.width=w.bounds.width.min(width);
+            w.bounds.height=w.bounds.height.min(height);
+            w.bounds.x=w.bounds.x.min((width-w.bounds.width) as i32);
+            w.bounds.y=w.bounds.y.min((height-w.bounds.height) as i32);
+            let mut root=self.scene.get(w.id.0)?.clone();
+            root.position=Point{x:w.bounds.x,y:w.bounds.y};
+            root.clip=Some(Rect{x:0,y:0,width:w.bounds.width,height:w.bounds.height});
+            if let Content::Solid{width,height,..}=&mut root.content {*width=w.bounds.width;*height=w.bounds.height;}
+            self.scene.update(w.id.0,root)?;
+            let mut title=self.scene.get(w.title)?.clone();
+            if let Content::Solid{width,..}=&mut title.content {*width=w.bounds.width;}
+            self.scene.update(w.title,title)?;
+            let mut body=self.scene.get(w.content)?.clone();
+            body.clip=Some(Rect{x:0,y:0,width:w.bounds.width,height:w.bounds.height-36});
+            self.scene.update(w.content,body)?;
+            if let Some(handle)=w.resize_handle {
+                let mut node=self.scene.get(handle)?.clone();
+                node.position=Point{x:w.bounds.width.saturating_sub(10) as i32,y:w.bounds.height.saturating_sub(10) as i32};
+                self.scene.update(handle,node)?;
+            }
+            if before!=w.bounds {changed.push((w.id,w.bounds));}
+        }
+        self.width=width;self.height=height;
+        self.axes=[None,None];self.primary=false;self.capture=None;
+        self.scene.update(self.cursor,Node::group())?;
+        self.invalidate_all();Ok(changed)
     }
     pub fn add_window(&mut self, bounds: Rect, color: Color) -> Result<WindowId, Error> {
         if bounds.x < 0

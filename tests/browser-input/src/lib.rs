@@ -16,6 +16,17 @@ mod tests {
         Event::Absolute{axis:Axis::X,position:((u32::from(x)*65535+511)/1023)as u16},
         Event::Absolute{axis:Axis::Y,position:((u32::from(y)*65535+383)/767)as u16}]}
     #[test]
+    fn mode_change_releases_delivered_buttons_and_waits_for_fresh_pointer() {
+        let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
+        seat.batch(&mut d,w,&point(200,200),&mut q).unwrap();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();q.clear();
+        d.resize_output(640,480).unwrap();seat.output_changed(&mut q);
+        assert!(q.iter().any(|c|matches!(c,Command::Pointer{kind:1,button:1,buttons:0,..})));
+        assert_eq!(d.pointer(),None);
+        assert!(matches!(q.back(),Some(Command::Pointer{kind:3,..})));
+        q.clear();seat.output_changed(&mut q);assert!(q.is_empty());
+    }
+    #[test]
     fn clicking_the_visible_address_field_focuses_it_without_dragging_the_window() {
         let (mut d,w)=desktop();
         d.set_title_content(w,aluminos_scene::Frame::new(864,24,3456).unwrap().freeze().unwrap()).unwrap();

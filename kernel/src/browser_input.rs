@@ -25,6 +25,18 @@ pub struct Seat {
 }
 impl Seat {
     pub fn new()->Self {Self {focused:true,..Self::default()}}
+    /// End delivered DOM button state before a mode change invalidates absolute
+    /// coordinates. Keys/modifiers survive; pointer reports must become known anew.
+    pub fn output_changed(&mut self,out:&mut VecDeque<Command>) {
+        for button in [1,2,4,8,16] {
+            if self.buttons&button!=0 {
+                self.buttons&=!button;
+                out.push_back(Command::Pointer{kind:1,x:0,y:0,button,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});
+            }
+        }
+        if self.inside {out.push_back(Command::Pointer{kind:3,x:0,y:0,button:0,buttons:0,modifiers:browser_modifiers(self.modifiers())});}
+        self.inside=false;self.system_primary=false;
+    }
     fn modifiers(&self)->u32 {
         u32::from(self.held&3!=0) | (u32::from(self.caps)<<1)
             | (u32::from(self.held&12!=0)<<2) | (u32::from(self.held&48!=0)<<3)
