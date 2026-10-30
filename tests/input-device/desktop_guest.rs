@@ -36,3 +36,15 @@ fn text(s:&mut input_guest::State){for c in ['a','b'] {s.batch(&[key(c,KeyState:
  s.batch(&motion(500,255));s.batch(&[button(true)]);s.batch(&motion(620,335));s.batch(&[button(false)]);text(&mut s);
  assert!(!s.complete());
 }
+
+#[test]
+fn native_keys_close_to_previous_window_and_reopen_retained_geometry() {
+ let mut s=input_guest::State::new().unwrap();gesture(&mut s);
+ s.batch(&[key('a',KeyState::Pressed),key('a',KeyState::Released)]);
+ let f=s.render();let n=400*f.stride()+700*4;
+ assert_eq!(&f.bytes()[n..n+4],&[24,28,38,255],"closed window exposes desktop");
+ s.batch(&[key('b',KeyState::Pressed),key('b',KeyState::Released)]);
+ assert!(s.complete());
+ let f=s.render();let n=400*f.stride()+700*4;
+ assert_eq!(&f.bytes()[n..n+4],&[238,241,246,255],"reopened resized body");
+}

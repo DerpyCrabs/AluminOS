@@ -1,0 +1,77 @@
+//! Owner-local lifecycle policy. Identity is not an authorization boundary.
+//! Callers run asynchronous application cleanup outside any Desktop borrow and
+//! return its result with the exact token. Browser destruction remains caller-owned.
+use alloc::vec::Vec;
+use aluminos_scene::{Color, Rect};
+use crate::{Desktop, Error, WindowId};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppWindowId(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewId(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRole { Browser, Application, Shell }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseToken { app: AppWindowId, generation: u64 }
+struct Entry {
+    app: AppWindowId, role: WindowRole, bounds: Rect, color: Color,
+    live: Option<(WindowId, ViewId)>, closing: Option<CloseToken>,
+}
+pub struct Registry { entries: Vec<Entry>, next_app: u64, next_view: u64, next_close: u64 }
+impl Registry {
+    /// Reserve IDs below first_view for pre-existing views (e.g. legacy browser).
+    pub fn new(first_view: u64) -> Self {
+        Self { entries: Vec::new(), next_app: 1, next_view: first_view, next_close: 1 }
+    }
+    fn allocate(counter: &mut u64) -> Result<u64, Error> {
+        let value=*counter;
+        if value==0 { return Err(Error::InvalidNode); }
+        *counter=counter.checked_add(1).ok_or(Error::InvalidNode)?;
+        Ok(value)
+    }
+    pub fn create(&mut self, desktop: &mut Desktop, role: WindowRole, bounds: Rect, color: Color) -> Result<AppWindowId, Error> {
+        let app=AppWindowId(Self::allocate(&mut self.next_app)?);
+        let view=ViewId(Self::allocate(&mut self.next_view)?);
+        let window=desktop.add_window(bounds,color)?;
+        desktop.focus_window(window)?;
+        self.entries.push(Entry { app, role, bounds, color, live:Some((window,view)), closing:None });
+        Ok(app)
+    }
+    pub fn window(&self, id: AppWindowId) -> Option<WindowId> {
+        self.entries.iter().find(|e|e.app==id)?.live.map(|p|p.0)
+    }
+    pub fn view(&self, id: AppWindowId) -> Option<ViewId> {
+        self.entries.iter().find(|e|e.app==id)?.live.map(|p|p.1)
+    }
+    pub fn role(&self, id: AppWindowId) -> Option<WindowRole> {
+        Some(self.entries.iter().find(|e|e.app==id)?.role)
+    }
+    pub fn focus(&mut self, desktop: &mut Desktop, id: AppWindowId) -> Result<(), Error> {
+        desktop.focus_window(self.window(id).ok_or(Error::InvalidNode)?)
+    }
+    pub fn begin_close(&mut self, id: AppWindowId) -> Result<CloseToken, Error> {
+        let entry=self.entries.iter_mut().find(|e|e.app==id && e.live.is_some()).ok_or(Error::InvalidNode)?;
+        if entry.closing.is_some() {return Err(Error::InvalidNode);}
+        let token=CloseToken {app:id,generation:Self::allocate(&mut self.next_close)?};
+        entry.closing=Some(token);Ok(token)
+    }
+    /// true removes the retained window; false cancels close after failed flush.
+    /// The caller must stop the corresponding engine view before final removal.
+    pub fn finish_close(&mut self, desktop: &mut Desktop, token: CloseToken, ready: bool) -> Result<bool, Error> {
+        let entry=self.entries.iter_mut().find(|e|e.app==token.app && e.closing==Some(token)).ok_or(Error::InvalidNode)?;
+        if ready {
+            let window=entry.live.ok_or(Error::InvalidNode)?.0;
+            let bounds=desktop.bounds(window).ok_or(Error::InvalidNode)?;
+            desktop.remove_window(window)?;
+            entry.bounds=bounds;entry.live=None;
+        }
+        entry.closing=None;Ok(ready)
+    }
+    /// Reopening preserves app identity and geometry, but never engine identity.
+    pub fn reopen(&mut self, desktop: &mut Desktop, id: AppWindowId) -> Result<ViewId, Error> {
+        let entry=self.entries.iter_mut().find(|e|e.app==id && e.live.is_none()).ok_or(Error::InvalidNode)?;
+        let view=ViewId(Self::allocate(&mut self.next_view)?);
+        let window=desktop.add_window(entry.bounds,entry.color)?;
+        desktop.focus_window(window)?;
+        entry.live=Some((window,view));Ok(view)
+    }
+}

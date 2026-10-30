@@ -56,3 +56,26 @@ pass in Spark3 `input-integration.z80duxf6/desktop-guest-green.log`; the missing
 source baseline fails in `desktop-guest-red.log`. Tests inspect final frame pixels
 and reject key-only, missing-release and lost-report scenarios. Device polling,
 QMP injection and scanout are still pending; these are not simulated guest results.
+
+## Shell lifecycle
+
+`aluminos_desktop::shell::Registry` maps app identities to retained `WindowId`s
+and monotonic `ViewId`s. `create` always creates a distinct app; `begin_close` /
+`finish_close` implement an owner-local close handshake with stale-token rejection.
+A failed flush cancels close. `reopen` restores geometry with new window/view IDs.
+Stop the engine producer before completing a successful close; native registry
+removal alone does not retire engine work or display DMA. See ADR0124.
+
+ARM-only checkpoint verification (spark-2, nightly-2026-10-26, eight jobs):
+`cargo test --offline --locked -p aluminos-desktop -j8` passes. Behavioral red
+`guest-lifecycle-red.log` fails because `a` leaves old body pixels visible; green
+passes after native close/reopen wiring. Logs remain in dedicated remote
+`~/Projects/AluminOS-shell-ec5c1a1b/artifacts/shell/`.
+
+`cargo xtask run --target aarch64 --case input --timeout 180` passes actual KVM
+input and independent baseline/final whole-raster checks. Exact immutable run:
+`target/xtask/logs/run-1793396392135146317-2738402/`, guest evidence
+`aarch64-input-1793396411399473873-2738402/` in that dedicated remote checkout.
+Rendered final output was inspected. Initial failed host-test/firmware attempt is
+retained separately under `run-1793396279969285995-2706683/`; it is not a pass.
+No Ladybird-rendered shell or complete desktop acceptance is claimed here.

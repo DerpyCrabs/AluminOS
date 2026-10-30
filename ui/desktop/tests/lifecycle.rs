@@ -1,0 +1,43 @@
+use aluminos_desktop::{Desktop, shell::{Registry, WindowRole}};
+use aluminos_scene::{Color, Frame, Rect};
+fn bounds()->Rect {Rect{x:20,y:30,width:200,height:160}}
+fn color()->Color {Color::rgba(220,30,40,255)}
+#[test]
+fn close_is_a_revocable_handshake_and_reopen_gets_new_view() {
+    let mut d=Desktop::new(512,384).unwrap();
+    let mut r=Registry::new(10);
+    let a=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
+    let b=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
+    assert_ne!(a,b);assert_ne!(r.view(a),r.view(b));
+    let old=r.view(a).unwrap();let old_window=r.window(a).unwrap();
+    let cancel=r.begin_close(a).unwrap();
+    assert!(!r.finish_close(&mut d,cancel,false).unwrap());
+    assert_eq!(r.window(a),Some(old_window));
+    let close=r.begin_close(a).unwrap();
+    assert!(r.finish_close(&mut d,cancel,true).is_err());
+    assert!(r.finish_close(&mut d,close,true).unwrap());
+    assert!(d.bounds(old_window).is_none());assert!(r.view(a).is_none());
+    let fresh=r.reopen(&mut d,a).unwrap();assert_ne!(fresh,old);
+    assert_ne!(r.window(a),Some(old_window));
+    assert!(r.finish_close(&mut d,close,true).is_err());
+    assert!(r.reopen(&mut d,a).is_err());
+}
+#[test]
+fn focus_raises_retained_content_and_close_restores_top_focus() {
+    let mut d=Desktop::new(512,384).unwrap();let mut r=Registry::new(1);
+    let a=r.create(&mut d,WindowRole::Browser,bounds(),color()).unwrap();
+    let b=r.create(&mut d,WindowRole::Application,bounds(),Color::rgba(30,220,40,255)).unwrap();
+    r.focus(&mut d,a).unwrap();
+    let mut frame=Frame::new(512,384,2048).unwrap();d.render_pending(&mut frame).unwrap();
+    let p=100*frame.stride()+100*4;assert_eq!(&frame.bytes()[p..p+4],&[220,30,40,255]);
+    let token=r.begin_close(a).unwrap();r.finish_close(&mut d,token,true).unwrap();
+    assert_eq!(d.focused(),r.window(b));
+    d.render_pending(&mut frame).unwrap();assert_eq!(&frame.bytes()[p..p+4],&[30,220,40,255]);
+    assert!(d.render_pending(&mut frame).unwrap().is_empty());
+}
+#[test]
+fn exhausted_view_identity_does_not_create_a_window() {
+    let mut d=Desktop::new(512,384).unwrap();let mut r=Registry::new(u64::MAX);
+    assert!(r.create(&mut d,WindowRole::Browser,bounds(),color()).is_err());
+    assert_eq!(d.focused(),None);
+}

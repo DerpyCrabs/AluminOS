@@ -1,21 +1,24 @@
 //! Native input test desktop. Real device batches drive retained windows.
 //! This proves key delivery, not text composition or browser input.
 use aluminos_input::{Event,InputSink,Key,KeyState};
-use aluminos_desktop::{Desktop,WindowId};
+use aluminos_desktop::{Desktop,WindowId,shell::{Registry,AppWindowId,ViewId,WindowRole}};
 use aluminos_scene::{Color,Frame,Point,Rect};
 
-pub struct State { desktop:Desktop, frame:Frame, top:WindowId, keys:usize, releases:usize, held:[bool;2], gestures:u8, pointer_held:bool, invalid:bool }
+pub struct State { desktop:Desktop, frame:Frame, top:WindowId, registry:Registry, app:AppWindowId, first_view:ViewId, reopened:bool, keys:usize, releases:usize, held:[bool;2], gestures:u8, pointer_held:bool, invalid:bool }
 impl State {
  pub fn new()->Result<Self,aluminos_scene::Error> {
   let mut desktop=Desktop::new(1024,768)?;
-  desktop.add_window(Rect{x:96,y:112,width:520,height:360},Color::rgba(225,231,240,255))?;
-  let top=desktop.add_window(Rect{x:448,y:240,width:420,height:300},Color::rgba(238,241,246,255))?;
+  let mut registry=Registry::new(1);
+  registry.create(&mut desktop,WindowRole::Application,Rect{x:96,y:112,width:520,height:360},Color::rgba(225,231,240,255))?;
+  let app=registry.create(&mut desktop,WindowRole::Application,Rect{x:448,y:240,width:420,height:300},Color::rgba(238,241,246,255))?;
+  let top=registry.window(app).ok_or(aluminos_scene::Error::InvalidNode)?;
+  let first_view=registry.view(app).ok_or(aluminos_scene::Error::InvalidNode)?;
   desktop.set_resizable(top,true)?;
-  Ok(Self{desktop,frame:Frame::new(1024,768,4096)?,top,keys:0,releases:0,held:[false;2],gestures:0,pointer_held:false,invalid:false})
+  Ok(Self{desktop,frame:Frame::new(1024,768,4096)?,top,registry,app,first_view,reopened:false,keys:0,releases:0,held:[false;2],gestures:0,pointer_held:false,invalid:false})
  }
  pub fn render(&mut self)->&Frame {self.desktop.render(&mut self.frame);&self.frame}
  pub fn complete(&self)->bool {
-  !self.invalid && self.keys==2 && self.releases==2 && self.held==[false,false] && self.gestures==2 && !self.pointer_held
+  !self.invalid && self.reopened && self.registry.view(self.app).is_some_and(|v|v!=self.first_view) && self.keys==2 && self.releases==2 && self.held==[false,false] && self.gestures==2 && !self.pointer_held
    && self.desktop.pointer()==Some(Point{x:620,y:335})
    && self.desktop.position(self.top)==Some(Point{x:568,y:320})
    && self.desktop.bounds(self.top)==Some(Rect{x:568,y:320,width:300,height:220})
@@ -38,10 +41,21 @@ impl InputSink for State {
    }
    Event::Key{key:Key::Us(c),state} if c=='a'||c=='b'=>{
     let i=usize::from(c=='b');
+    if c=='b' && state==KeyState::Pressed && self.releases==1 && !self.invalid {
+     let result=self.registry.reopen(&mut self.desktop,self.app).and_then(|_| {
+      self.top=self.registry.window(self.app).ok_or(aluminos_scene::Error::InvalidNode)?;
+      self.desktop.set_resizable(self.top,true)
+     });
+     if result.is_err() {self.invalid=true;}else{self.reopened=true;}
+    }
     match state {
      KeyState::Pressed=>{if (self.gestures!=2||self.pointer_held)||self.releases!=i||self.held[i]||self.keys!=i||self.desktop.focused()!=Some(self.top){self.invalid=true;}self.held[i]=true;self.keys+=1;}
      KeyState::Released=>{if !self.held[i]||self.releases!=i||self.keys!=i+1{self.invalid=true;}self.held[i]=false;self.releases+=1;}
      KeyState::Repeat=>{self.invalid=true;}
+    }
+    if c=='a' && state==KeyState::Released && !self.invalid {
+     let result=self.registry.begin_close(self.app).and_then(|token|self.registry.finish_close(&mut self.desktop,token,true));
+     if result!=Ok(true) || self.desktop.focused().is_none() {self.invalid=true;}
     }
    }
    _=>{}

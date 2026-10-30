@@ -561,3 +561,6 @@ version = 1
 
 "arch/x86_64/native_math.rs" = 3 # Assembly SysV caller and authenticated startup check.
 "arch/x86_64/owned_mapping_tests.rs" = 2 # Numeric exclusive-arena publication and fault-injection model.
+
+"ui/desktop/src/shell.rs" = 0
+"ui/desktop/tests/lifecycle.rs" = 0

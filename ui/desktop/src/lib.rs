@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! System-owned window order, pointer capture and retained scene updates.
 extern crate alloc;
+pub mod shell;
 use alloc::vec::Vec;
 use aluminos_input::{Axis, Button, Event, InputSink};
 pub use aluminos_scene::Error;
@@ -253,11 +254,24 @@ impl Desktop {
         let removed=self.windows.remove(i);
         self.invalidate(removed.bounds);
         if self.focused == Some(id) {
-            self.focused = None;
+            self.focused = self.windows.last().map(|w|w.id);
         }
         if self.capture.is_some_and(|c| c.id() == id) {
             self.capture = None;
         }
+        Ok(())
+    }
+    /// Raise a retained window without recreating its subtree or surface.
+    /// A programmatic focus transition cancels any old pointer gesture.
+    pub fn focus_window(&mut self, id: WindowId) -> Result<(), Error> {
+        let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let bounds=self.windows[i].bounds;
+        self.scene.raise(id.0)?;
+        self.scene.raise(self.cursor)?;
+        self.windows[i..].rotate_left(1);
+        self.focused=Some(id);
+        self.capture=None;
+        self.invalidate(bounds);
         Ok(())
     }
     pub fn focused(&self) -> Option<WindowId> {
