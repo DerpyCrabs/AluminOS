@@ -58,3 +58,20 @@ were recompiled on ARM with the authenticated compiler/cache and current shell
 header. Raw data stays under
 `target/parallel-arm-integration/derp-resolved-boundary-review/`; the concrete
 kernel adapter and actual guest lifecycle remain outside this source review.
+
+Concrete adapter addendum: parent reviewed the fourteen production and nine
+test unsafe tokens, affine task capture transfer/rejection, caller-owned shared
+Registry, explicit NeverStarted rollback, partial-start retry and non-JS stopped
+completion. Foreign factory/stop/query calls end every Windows/Desktop borrow
+and native mask. Mutation notification ends composition borrows before touching
+render/input state; read-only requests do not redraw. The C++ adapter consumes
+the factory's producer state and rooted retirement proof rather than treating a
+failed load or suppressed publication as stopped.
+
+Parent ARM app/boundary/production-module tests, host media input tests, real
+TLS/SSE concurrency test and integrated bare kernel check pass. The kernel check
+compiles all eight additive shell/app objects with the pinned ARM closure and
+current headers. Review data is retained under the same ignored parent boundary
+review directory. The concrete adapter is linked but not activated by this
+checkpoint; actual native app launch, callback/GC and close/drain interaction
+remain required guest gates. This accepts the source scope, not full app parity.
