@@ -580,3 +580,41 @@ fn adjacent_damage_strips_use_one_transfer_and_flush_without_extra_pixels() {
     assert_eq!(&payload[..4],&[0,2,16,3]);
     assert_eq!(payload[4],128);
 }
+
+#[test]
+fn strip_compaction_preserves_pixels_outside_exact_damage_union() {
+    use aluminos_display::Display;
+    use aluminos_virtio::gpu::RetainedDisplay;
+    let rect = |x, y, width, height| Rect { x, y, width, height };
+    for (damage, transfers) in [
+        (vec![rect(1, 1, 2, 2), rect(3, 1, 2, 2)], 1),
+        (vec![rect(1, 1, 2, 2), rect(1, 3, 2, 2)], 1),
+        (vec![rect(1, 1, 2, 2), rect(4, 1, 2, 2)], 2),
+        (vec![rect(1, 1, 2, 2), rect(3, 3, 2, 2)], 2),
+        (vec![rect(3, 1, 2, 2), rect(1, 1, 2, 2)], 2),
+        (vec![rect(1, 1, 3, 2), rect(2, 1, 3, 2)], 2),
+    ] {
+        let (backend, model) = gpu_model();
+        let device = ScanoutDevice::new(Driver::initialize(backend, 8).unwrap(), 0).unwrap();
+        let mut display = RetainedDisplay::new(device, 8, 8, 8).unwrap();
+        let mut initial = aluminos_scene::Frame::new(8, 8, 32).unwrap();
+        for pixel in initial.bytes_mut().chunks_exact_mut(4) { pixel.copy_from_slice(&[5, 10, 15, 255]); }
+        display.present_image(initial.freeze().unwrap(), &[rect(0, 0, 8, 8)]).unwrap();
+        model.borrow_mut().gpu_commands.clear();
+        // Every source pixel changes; only the requested union may reach scanout.
+        let mut next = aluminos_scene::Frame::new(8, 8, 32).unwrap();
+        for pixel in next.bytes_mut().chunks_exact_mut(4) { pixel.copy_from_slice(&[80, 90, 100, 255]); }
+        display.present_image(next.freeze().unwrap(), &damage).unwrap();
+        let state = model.borrow();
+        assert_eq!(state.gpu_commands.iter().filter(|&&kind| kind == 0x105).count(), transfers, "{damage:?}");
+        assert_eq!(state.gpu_commands.iter().filter(|&&kind| kind == 0x104).count(), transfers, "{damage:?}");
+        for y in 0..8 {
+            for x in 0..8 {
+                let changed = damage.iter().any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
+                let expected = if changed { [80, 90, 100, 255] } else { [5, 10, 15, 255] };
+                let offset = (y * 8 + x) as usize * 4;
+                assert_eq!(&state.gpu_pixels[offset..offset + 4], &expected, "{damage:?} at {x},{y}");
+            }
+        }
+    }
+}

@@ -67,3 +67,18 @@ Every scanout pixel was checked after each batch. Remote raw output:
 `target/xtask/logs/run-1793396692134860135-3708828`. Source manifests retain exact
 before/after driver and same probe code. Initial failing regression log is local
 `artifacts/platform/damage-red.log`. No unfavorable run was removed.
+
+Parent review confirmed the frozen before/after source manifests differ only in
+`drivers/virtio/src/gpu.rs`, with identical probe code, and independently checked
+all captured pixels and timing records. Supplemental ARM regressions also verify
+horizontal/vertical merging, gaps, corner contact, reverse order and overlaps:
+every source pixel changes, while only the exact damage union may reach scanout.
+The pre-optimization driver fails the command-count assertion. All 20 GPU tests
+pass with the optimized driver in a fresh target directory on spark-2:
+`cargo +nightly-2026-10-26 test -p aluminos-virtio --test gpu --target-dir target/green`
+in `~/Projects/AluminOS-parent-driver-review`.
+
+Coordinator output is retained under `target/parallel-arm-integration/damage-review/`.
+This includes an intermediate stale-artifact failure: restoring an older source
+mtime with rsync left Cargo's prior binary fresh by timestamp. The final green
+run uses a separate build directory, not that cached binary.
