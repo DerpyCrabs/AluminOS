@@ -60,6 +60,10 @@ impl Registry {
     pub fn live(&self)->impl Iterator<Item=(AppWindowId,ViewId,WindowId,WindowRole,bool)> + '_ {
         self.entries.iter().filter_map(|e|e.live.map(|(w,v)|(e.app,v,w,e.role,e.closing.is_some())))
     }
+    /// Native snapshot order is the compositor's current bottom-to-top stack.
+    pub fn ordered_live<'a>(&'a self,desktop:&'a Desktop)->impl DoubleEndedIterator<Item=(AppWindowId,ViewId,WindowId,WindowRole,bool)> + 'a {
+        desktop.ordered_window_ids().filter_map(|window|self.live().find(|(_,_,w,_,_)|*w==window))
+    }
     pub fn role(&self, id: AppWindowId) -> Option<WindowRole> {
         Some(self.entries.iter().find(|e|e.app==id)?.role)
     }

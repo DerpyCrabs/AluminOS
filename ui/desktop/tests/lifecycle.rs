@@ -84,3 +84,15 @@ fn exported_stack_order_follows_focus_close_and_reopen() {
  r.reopen(&mut d,a).unwrap();let fresh=r.window(a).unwrap();assert_ne!(fresh,wa);
  assert_eq!(d.ordered_window_ids().collect::<Vec<_>>(),vec![wb,fresh]);
 }
+#[test]
+fn native_window_snapshot_uses_compositor_order_live_identity_and_close_phase() {
+ let mut d=Desktop::new(512,384).unwrap();let mut r=Registry::new(3);
+ let a=r.create(&mut d,WindowRole::Browser,bounds(),color()).unwrap();
+ let b=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
+ let va=r.view(a).unwrap();let vb=r.view(b).unwrap();r.focus(&mut d,a).unwrap();
+ let entries=r.ordered_live(&d).map(|(a,v,_,role,closing)|(a,v,role,closing)).collect::<Vec<_>>();
+ assert_eq!(entries,vec![(b,vb,WindowRole::Application,false),(a,va,WindowRole::Browser,false)]);
+ let token=r.begin_close(a).unwrap();assert!(r.ordered_live(&d).last().unwrap().4);
+ r.finish_close(&mut d,token,true).unwrap();let fresh=r.reopen(&mut d,a).unwrap();
+ assert_ne!(fresh,va);assert_eq!(r.ordered_live(&d).map(|(id,v,..)|(id,v)).collect::<Vec<_>>(),vec![(b,vb),(a,fresh)]);
+}

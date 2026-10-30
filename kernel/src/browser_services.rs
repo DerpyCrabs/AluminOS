@@ -52,7 +52,7 @@ pub(crate) struct State {
     view_id: u64,
     pub shell_view:Option<u64>,
     pub shell_revision:u64,
-    #[cfg(feature="test-browser-shell")] shell_last_proof:Option<(u64,u64)>,
+    #[cfg(feature="test-browser-shell")] shell_last_proofs:alloc::collections::BTreeMap<u64,(u64,u64)>,
     #[cfg(feature="test-browser-shell")] shell_last_overlay_proof:Option<(u64,u64)>,
     native_content: bool,
     scanout: Option<aluminos_scene::Image>,
@@ -96,7 +96,7 @@ impl State {
             window: i.window,
             view_id: i.view_id,
             shell_view:None,shell_revision:1,
-            #[cfg(feature="test-browser-shell")] shell_last_proof:None,
+            #[cfg(feature="test-browser-shell")] shell_last_proofs:alloc::collections::BTreeMap::new(),
             #[cfg(feature="test-browser-shell")] shell_last_overlay_proof:None,
             native_content: false,
             scanout: None,
@@ -230,11 +230,13 @@ impl State {
             x:r.x as u32,y:r.y as u32,width:r.width,height:r.height}));
         self.output_valid=true;
         #[cfg(feature="test-browser-shell")]
-        if let Some(proof)=self.desktop.body_proof(self.window,output) {
-            if self.shell_last_proof!=Some((proof.source,proof.output)) {
-                let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
-                crate::browser_guest::native_failure(format_args!("shell-body view=1 source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",proof.source,proof.output,proof.samples,proof.nonuniform));
-                self.shell_last_proof=Some((proof.source,proof.output));
+        for (_,view,window,_,_) in self.window_registry.ordered_live(&self.desktop) {
+            if let Some(proof)=self.desktop.body_proof(window,output) {
+                if self.shell_last_proofs.get(&view.0)!=Some(&(proof.source,proof.output)) {
+                    let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
+                    crate::browser_guest::native_failure(format_args!("shell-body view={} source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",view.0,proof.source,proof.output,proof.samples,proof.nonuniform));
+                    self.shell_last_proofs.insert(view.0,(proof.source,proof.output));
+                }
             }
         }
 
