@@ -126,3 +126,11 @@ for actual QMP overlay/populated-body pixels, opens the launcher, then clicks th
 Derp tile. Its expected rejection is retained in `native-launch-red02/`; no app
 view was created. `native-launch-red01/` retained an earlier premature click and
 is not treated as launcher-hook regression evidence.
+
+External shell compile-command and asset inputs now invalidate Cargo's cached
+build when their environment values or paths change. ARM cached-build regression
+`apps/derp/tests/build_inputs.py <ignored-output>` first builds valid inputs,
+requires each missing replacement to fail, and verifies restoration. Before the
+fix, missing compiler commands incorrectly returned success using prior objects
+(`artifacts/derp/build-inputs-red01/`). Afterward both replacements fail and both
+restorations pass (`build-inputs-green01/`). This is build-input admission evidence.

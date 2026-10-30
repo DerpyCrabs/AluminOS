@@ -121,6 +121,10 @@ fn main() {
             assert_eq!(target,"aarch64-unknown-none","shell embedding is ARM only");
             let commands=env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").expect("explicit read-only ARM closure commands required");
             let assets=env::var_os("ALUMINOS_SHELL_ASSETS").expect("explicit built EffectWeb assets required");
+            println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_COMPILE_COMMANDS");
+            println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_ASSETS");
+            println!("cargo:rerun-if-changed={}",PathBuf::from(&commands).display());
+            println!("cargo:rerun-if-changed={}",PathBuf::from(&assets).display());
             let output=PathBuf::from(env::var_os("OUT_DIR").unwrap());
             let sources=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../personality/browser-shell");
             assert!(std::process::Command::new("python3").arg(sources.join("compile.py")).arg(commands).arg(&output).status().expect("shell compile").success());
