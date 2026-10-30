@@ -130,6 +130,9 @@ impl BrowserOwner {
             self.die()
         }
     }
+    pub(crate) fn with_desktop_registry<R>(&self,f:impl FnOnce(&mut aluminos_desktop::Desktop,&mut aluminos_desktop::shell::Registry)->R)->R {
+        self.assert_owner();self.state(|s|f(&mut s.desktop,&mut s.window_registry))
+    }
     pub fn assert_owner(&self) {
         self.check();
         if !self.wake.is_owner().unwrap_or_else(|_|self.die()) {
@@ -711,3 +714,5 @@ pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
         if count%64==0 { crate::browser_guest::native_failure(format_args!("native-presentation count={count} compose-total-ns={compose} scanout-total-ns={scanout}")); }
     }
 }
+
+pub(crate) fn shell_owner()-> &'static BrowserOwner {SERVICES.get()}

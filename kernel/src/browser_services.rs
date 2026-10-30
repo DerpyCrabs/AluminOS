@@ -47,6 +47,7 @@ pub(crate) struct State {
     mapping: IdMap<NativeId>,
     stopped: bool,
     pub desktop: Desktop,
+    pub window_registry:aluminos_desktop::shell::Registry,
     window: WindowId,
     view_id: u64,
     native_content: bool,
@@ -87,6 +88,7 @@ impl State {
             mapping: IdMap::default(),
             stopped: false,
             desktop: i.desktop,
+            window_registry:aluminos_desktop::shell::Registry::new(3),
             window: i.window,
             view_id: i.view_id,
             native_content: false,
@@ -101,6 +103,8 @@ impl State {
             preedit:None, font:Some(aluminos_font::Font::embedded().map_err(|_|())?),
             chrome:crate::browser_chrome::Chrome::new(crate::browser_guest::INITIAL_URL),chrome_dirty:false,handoff:None,
         };
+        state.window_registry.adopt(&state.desktop,aluminos_desktop::shell::WindowRole::Browser,state.window,
+            aluminos_desktop::shell::ViewId(state.view_id),aluminos_scene::Color::rgba(244,246,251,255)).map_err(|_|())?;
         if state.display.cursor_plane() {
             let mut cursor = Frame::new(64,64,256).map_err(|_| ())?;
             let arrow=aluminos_desktop::cursor_image().map_err(|_|())?;
