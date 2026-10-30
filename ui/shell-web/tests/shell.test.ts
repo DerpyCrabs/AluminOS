@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readdir } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { Window } from 'happy-dom'
-import type { ShellBridge, ShellState } from '../src/model.ts'
+import type { Rect, ShellBridge, ShellState } from '../src/model.ts'
 
 test('compiled shell routes controls through native identities and refreshes on owner events', async () => {
   const window = new Window({ url: 'https://aluminos.test/shell' })
@@ -18,8 +18,17 @@ test('compiled shell routes controls through native identities and refreshes on 
   window.HTMLElement.prototype.getBoundingClientRect = function () {
     if (this.classList.contains('panel')) return new window.DOMRect(0, 0, 1024, 40)
     if (this.classList.contains('launcher')) return new window.DOMRect(14, 53, 340, 470)
+    if (this.classList.contains('chrome-slice')) return new window.DOMRect(...['left', 'top', 'width', 'height'].map(key => Number.parseFloat((this.style as any)[key])) as [number, number, number, number])
     return new window.DOMRect()
   }
+  const ordered = (value: readonly Rect[]) => value.map(r => `${r.x},${r.y},${r.width},${r.height}`).sort()
+  const chromeRegions = [
+    { x: 80, y: 80, width: 400, height: 36 }, { x: 468, y: 368, width: 12, height: 12 },
+    { x: 600, y: 80, width: 400, height: 36 }, { x: 988, y: 368, width: 12, height: 12 },
+  ]
+  const assertRegions = (extra: readonly Rect[] = []) => assert.deepEqual(ordered(regions.at(-1) as Rect[]), ordered([
+    ...chromeRegions, { x: 0, y: 0, width: 1024, height: 40 }, ...extra,
+  ]))
   let state: ShellState = { revision: '1', output: { width: 1024, height: 768 }, focused: '9007199254740993', windows: [
     { id: '9007199254740993', viewId: '9007199254740995', title: 'Notes', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false },
     { id: '9007199254740994', viewId: '9007199254740996', title: 'Web', url: 'https://ladybird.org', bounds: { x: 600, y: 80, width: 400, height: 300 }, role: 'browser', closing: false, canGoBack: true, canGoForward: false },
@@ -49,7 +58,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     for (const selector of ['.window-mark svg', '.chevron svg', '.reload svg', '.close svg']) {
       assert.equal(document.querySelector(selector)?.namespaceURI, 'http://www.w3.org/2000/svg', selector)
     }
-    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }])
+    assertRegions()
     const address = document.querySelector('.browser-address input') as any
     address.value = 'https://example.com/next'
     address.dispatchEvent(new window.Event('input', { bubbles: true }))
@@ -66,11 +75,11 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.deepEqual(calls.pop(), ['focus', '9007199254740993'])
     ;(document.querySelector('.launcher-toggle') as any).click()
     await settle()
-    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }, { x: 14, y: 53, width: 340, height: 470 }])
+    assertRegions([{ x: 14, y: 53, width: 340, height: 470 }])
     ;(document.querySelector('.app-tile') as any).click()
     await settle()
     assert.deepEqual(calls.pop(), ['createBrowser', 'https://ladybird.org'])
-    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }])
+    assertRegions()
     ;(document.querySelector('.launcher-toggle') as any).click()
     await settle()
     const derp = () => document.querySelector('[data-application="derp"]') as any
@@ -88,7 +97,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.equal(document.querySelector('.launcher'), null)
     assert.equal(document.querySelector('[role="alert"]'), null, 'accepted retry clears its previous error')
     assert.equal(document.querySelectorAll('.task').length, 2, 'admission waits for the native window snapshot')
-    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }])
+    assertRegions()
     ;(document.querySelector('.close') as any).click()
     assert.deepEqual(calls.pop(), ['close', '9007199254740993'])
     // Only the native state event removes the window; the frontend never
@@ -106,6 +115,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     await settle()
     assert.equal(document.querySelector('.window-title'), null)
     assert.equal(document.querySelectorAll('.task').length, 0)
+    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 800, height: 40 }], 'removed chrome releases its native input and mask regions')
   } finally {
     window.dispatchEvent(new window.Event('blur'))
     await window.happyDOM.close()

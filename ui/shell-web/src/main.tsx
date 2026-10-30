@@ -92,7 +92,7 @@ const App = view<Model>(model => {
   if (!state) return <main class="connection"><span class="brand">AluminOS</span><p role="status">{model.error || 'Connecting to your desktop…'}</p></main>
   return <main class="desktop" aria-label="AluminOS desktop">
     {list(desktopRegions(state), key, region => <div class="wallpaper" style={position(region)} />)}
-    {list(chrome(state), piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)}>
+    {list(chrome(state), piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)} use={promotedSurface}>
       {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onPointerDown={(e: PointerEvent) => start(e, piece.item, false)} onDblClick={() => focus(piece.item.id)}>
         <span class="window-mark" title={piece.item.title}><Icon name={piece.item.role === 'browser' ? 'browser' : 'app'} /></span>
         {piece.item.role === 'browser' ? <div class="browser-controls" onPointerDown={(e: PointerEvent) => e.stopPropagation()}>
