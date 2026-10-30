@@ -224,3 +224,15 @@ and actual final Ended (independent capture059 inspected). This explicit8GiB,
 one-vCPU launch records `-accel kvm`. The affected ARM browser/network suites,
 16 input tests, actual retained lifecycle/raster replay and source policy pass.
 The new shell feature is not enabled by the audio profile.
+
+Parent review checked the pending-DMA driver against its frozen guest source,
+replayed the six discard/reopen records, and independently verified all four
+device/lifecycle/replacement/FLAC WAV captures and final Ended renders. The
+encoded guest fixture and native bridge match the published sources; the earlier
+replacement fixture differs only in whitespace (identical Python AST). A host
+FLAC decoder reproduces the original PCM bytes exactly. The source-replacement
+classifier now also rejects zero worker IDs, wrong/missing negotiated formats
+and impossible/silent sample counters, with ARM red then green controls. Parent
+raw review output stays under ignored
+target/parallel-arm-integration/media-review/; native pending-discard method and
+combined shell/derp/video acceptance remain open.

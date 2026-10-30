@@ -253,6 +253,14 @@ fn audio_source_replacement_requires_retirement_close_and_new_worker() {
     let drained=serial.lines().filter(|s|!s.contains("discard worker")).collect::<Vec<_>>().join("\n");
     assert!(xtask::browser::classify_audio_teardown(&drained).is_ok());
     for bad in [
+        serial.replace("worker=20", "worker=0"),
+        serial.replace("worker=24", "worker=0"),
+        serial.replace(" rate=48000", ""),
+        serial.replace("rate=48000", "rate=44100"),
+        serial.replace("channels=2", "channels=1"),
+        serial.replace("nonzero=19000", "nonzero=0"),
+        serial.replace("nonzero=19000", "nonzero=19201"),
+        serial.replace("nonzero=47920", "nonzero=48961"),
         serial.replace("pending=1","pending=0"),
         serial.replace("completed=9600","completed=9120"),
         serial.lines().filter(|s|!s.contains("close worker")).collect::<Vec<_>>().join("\n"),

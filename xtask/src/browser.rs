@@ -471,6 +471,9 @@ pub fn classify_audio_teardown(serial:&str)->Result<(),String>{
         let value=|key:&str|record.split_whitespace().find_map(|field|field.strip_prefix(key)?.parse::<u64>().ok());
         if record.starts_with("begin ") {
             let worker=value("worker=").ok_or("missing callback worker")?;
+            if worker==0 || value("rate=")!=Some(48000) || value("channels=")!=Some(2) {
+                return Err("invalid replacement stream owner or format".into());
+            }
             if stage==0 {old_worker=worker;stage=1;}
             else if stage==4 && worker!=old_worker {stage=5;}
             else {return Err("unexpected stream begin during replacement".into());}
@@ -481,6 +484,10 @@ pub fn classify_audio_teardown(serial:&str)->Result<(),String>{
         } else if record.starts_with("end ") {
             let frames=value("frames=").ok_or("missing stream frames")?;
             if value("completed=")!=Some(frames) {return Err("replacement left pending device data".into());}
+            let nonzero=value("nonzero=").ok_or("missing source sample count")?;
+            if nonzero==0 || frames.checked_mul(2).is_none_or(|capacity|nonzero>capacity) {
+                return Err("invalid replacement source sample count".into());
+            }
             if (stage==1 || stage==2) && (480..18000).contains(&frames) {retired=frames;stage=3;}
             else if stage==5 && (24000..35000).contains(&frames) && value("nonzero=").is_some_and(|n|n>=47000) {stage=6;}
             else {return Err("replacement stream did not play the complete source".into());}
