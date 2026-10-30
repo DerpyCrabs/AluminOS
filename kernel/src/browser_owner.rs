@@ -423,6 +423,14 @@ impl BrowserOwner {
     fn immortal(&self) -> &'static Self {
         self.identity.get()
     }
+    /// # Safety
+    /// Task captures obey the executor's owner/callback lifetime contract. On
+    /// Err ownership remains with the caller; no capture was run or destroyed.
+    pub(crate) unsafe fn try_enqueue(&self,task:BrowserTask)->Result<(),BrowserTask> {
+        self.assert_owner();
+        // SAFETY: forwarded unchanged from the caller; rejection retains ownership.
+        unsafe {self.runtime.get().try_enqueue(task)}
+    }
     fn enqueue(&self, mut tasks: Vec<BrowserTask>) {
         // Reverse while masked so pop preserves HTTP wire/event order. Queue
         // adoption/notify occurs after dropping the service state borrow/mask.
