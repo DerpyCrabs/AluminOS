@@ -5,6 +5,7 @@ from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('cache',type=Path);p.add_argument('output',type=Path)
 p.add_argument('--shell-header',type=Path,required=True)
+p.add_argument('--embedding-headers',type=Path)
 a=p.parse_args();cache=a.cache.resolve();output=a.output.resolve();source=Path(__file__).resolve().parent
 if not any(part in ('target','artifacts') for part in output.parts):raise SystemExit('output must be ignored target/ or artifacts/')
 compiler=cache/'work/host/usr/lib/llvm-19/bin/clang++'
@@ -20,10 +21,14 @@ copy=output/'source/personality/derp-desktop';copy.mkdir(parents=True,exist_ok=T
 shell=output/'source/personality/browser-shell';shell.mkdir(parents=True,exist_ok=True)
 shutil.copyfile(a.shell_header,shell/'Bindings.h')
 records={'compiler':sha(compiler),'compile_commands':sha(cache/'compile_commands.json'),'shell_header':sha(a.shell_header),'sources':{}}
-for name in ('Bindings.h','Bindings.cpp','RustHost.cpp','AppProfile.h','AppProfile.cpp'):
+if a.embedding_headers:
+    for name in ('Embedding.h','ShellView.h','Profile.h'):
+        header=a.embedding_headers/name
+        shutil.copyfile(header,shell/name);records.setdefault('embedding_headers',{})[name]=sha(header)
+for name in ('Bindings.h','Bindings.cpp','RustHost.cpp','AppProfile.h','AppProfile.cpp')+ (('GuestEntry.cpp','GuestEntry.h') if a.embedding_headers else ()):
     shutil.copyfile(source/name,copy/name);records['sources'][name]=sha(source/name)
 (output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')
-for name in ('Bindings','RustHost','AppProfile'):
+for name in ('Bindings','RustHost','AppProfile')+ (('GuestEntry',) if a.embedding_headers else ()):
     command=flags[:];command[command.index('-o')+1]=str(output/(name+'.o'));command[command.index('-c')+1]=str(copy/(name+'.cpp'))
     (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
     subprocess.run(command,cwd=cache/'work/build/aarch64-browser',env=dict(os.environ,LD_LIBRARY_PATH=str(cache/'work/host/usr/lib/aarch64-linux-gnu')),check=True)

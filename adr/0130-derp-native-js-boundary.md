@@ -74,3 +74,44 @@ export regression fails before the fix and passes after it. Ready emits the
 host's `folder` media tag for directories. Parent ARM C++ objects and raw
 red/green results are retained in the existing parent review source and
 coordinator `target/parallel-arm-integration/derp-resolved-boundary-review/`.
+
+## Concrete composition adapter (review requested; guest acceptance open)
+
+`kernel/src/derp_native.rs`, enabled by test-browser-shell, owns one Windows
+policy and borrows BrowserOwner's shared Desktop/Registry. Shell startup calls
+initialize after owner activation, before admitting launcher requests;
+request_root admits owned work without inventing a window. poll schedules due
+nonblocking retirement checks. No extra Registry or engine singleton is created.
+
+The adapter retains at most32 owner captures and16 live app policies. A rejected
+owner capture is reclaimed under the native allocator mask, outside composition
+borrows. The active callback remains counted until executor retirement. Startup
+allocates Registry identity then immediately invokes the factory without yield.
+The explicit factory producer state alone authorizes NeverStarted rollback;
+partial initialization must stop/drain. If cleanup admission is full, policy
+rollback restores Loading and a later owner poll retries. Normal close remains
+live/Closing until the factory's renderer join and FIFO callback barrier report
+stopped. Only then does Rust commit removal and forget factory bookkeeping.
+C++ profile cookies and LocalStorage survive app close/reopen in RAM;
+SessionStorage remains per view. This adds no reboot persistence.
+
+The concrete Rust source has14 unsafe tokens: immortal owner-local state,
+NativeServices admission, authentic affine Box callback run/destruction,
+fallible owner task transfer and exact owner-only foreign calls outside native
+borrows/masks. The deterministic ARM owner test has9 tokens for its admitted
+single-thread hooks, actual task execution and factory symbol fixtures. It
+includes the production kernel module, asserts foreign calls have no native
+borrow/mask, reenters a native callback during stop, and requires delayed proof
+before removal. Three mutations fail: omitted NeverStarted rollback, omitted
+rejected-capture destruction, and omitted partial-startup cleanup retry.
+These are ARM Linux contract tests, not real renderer quiescence acceptance.
+Raw results: dedicated Spark3 `artifacts/derp/owner-adapter-regressions01/`.
+
+Compilation consumes the committed factory headers atfdd9efe, with Embedding.h
+SHA256535ad122c15af1a1bbeac06c0ab16431233a38d0d771c4cc8fbe56e9355b9a85.
+`compile.py --embedding-headers <committed-header-copy>` archives each header,
+source and exact compiler command/hash. Four ARM objects compile in
+`artifacts/derp/binder-build11/` (logbinder-compile11.log). The close wrapper
+also declares the agreed owner-only generic realm-invocation function; its shell
+implementation and full linked guest gate remain pending. This checkpoint does
+not activate the kernel adapter automatically. Shell owns startup/launcher hooks.

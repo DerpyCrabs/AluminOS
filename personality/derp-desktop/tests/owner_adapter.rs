@@ -1,0 +1,282 @@
+//! Executes the real kernel adapter with a deterministic owner/factory harness.
+//! These ARM Linux regressions prove ordering/error contracts, not guest teardown.
+extern crate alloc;
+use aluminos_desktop::{
+    Desktop,
+    shell::{Registry, WindowRole},
+};
+use aluminos_executor::Task;
+use aluminos_scene::{Color, Rect};
+use std::cell::{Cell, RefCell};
+thread_local! {
+    static COMPOSITION:RefCell<Option<(Desktop,Registry)>>=const{RefCell::new(None)};
+    static QUEUE:RefCell<Vec<Task>>=const{RefCell::new(Vec::new())};
+    static REJECT:Cell<bool>=const{Cell::new(false)};
+    static MASK:Cell<usize>=const{Cell::new(0)};
+    static BORROW:Cell<bool>=const{Cell::new(false)};
+    static NOW:Cell<u64>=const{Cell::new(0)};
+    static FACTORY:Cell<(u32,u32)>=const{Cell::new((0,1))};
+    static REJECT_AFTER_CREATE:Cell<bool>=const{Cell::new(false)};
+    static STOPPED:Cell<bool>=const{Cell::new(false)};
+    static STOPS:Cell<usize>=const{Cell::new(0)};
+    static FORGOTTEN:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
+}
+fn foreign() {
+    assert_eq!(MASK.with(Cell::get), 0);
+    assert!(!BORROW.with(Cell::get));
+}
+mod browser_guest {
+    pub fn native_failure(_: core::fmt::Arguments<'_>) {}
+}
+mod browser_owner {
+    use super::*;
+    pub struct BrowserOwner;
+    static OWNER: BrowserOwner = BrowserOwner;
+    pub struct IrqMask<'a>(core::marker::PhantomData<&'a ()>);
+    impl Drop for IrqMask<'_> {
+        fn drop(&mut self) {
+            MASK.with(|n| n.set(n.get() - 1));
+        }
+    }
+    pub fn shell_owner() -> &'static BrowserOwner {
+        &OWNER
+    }
+    impl BrowserOwner {
+        pub fn assert_owner(&self) {}
+        pub fn die(&self) -> ! {
+            panic!("adapter invariant")
+        }
+        pub fn irq_mask(&self) -> IrqMask<'_> {
+            MASK.with(|n| n.set(n.get() + 1));
+            IrqMask(core::marker::PhantomData)
+        }
+        pub fn with_desktop_registry<R>(
+            &self,
+            f: impl FnOnce(&mut Desktop, &mut Registry) -> R,
+        ) -> R {
+            let _mask = self.irq_mask();
+            assert!(!BORROW.with(|b| b.replace(true)));
+            let result = COMPOSITION.with(|s| {
+                let mut s = s.borrow_mut();
+                let (d, r) = s.as_mut().unwrap();
+                f(d, r)
+            });
+            BORROW.with(|b| assert!(b.replace(false)));
+            result
+        }
+        pub unsafe fn try_enqueue(&self, task: Task) -> Result<(), Task> {
+            if REJECT.with(Cell::get) {
+                Err(task)
+            } else {
+                QUEUE.with(|q| q.borrow_mut().push(task));
+                Ok(())
+            }
+        }
+    }
+    // SAFETY: one synchronous test thread owns all state. Hooks do not dispatch.
+    unsafe impl aluminos_browser_interaction::NativeServices for BrowserOwner {
+        type Mask = IrqMask<'static>;
+        fn is_owner(&self) -> bool {
+            true
+        }
+        fn enter_native(&self) -> Self::Mask {
+            shell_owner().irq_mask()
+        }
+        fn with_interaction<R>(
+            &self,
+            _: impl FnOnce(&mut aluminos_interaction::Interaction) -> R,
+        ) -> R {
+            panic!("unused")
+        }
+        fn fatal(&self) -> ! {
+            self.die()
+        }
+    }
+    unsafe impl aluminos_executor::NativeServices for BrowserOwner {
+        type Mask<'a> = IrqMask<'a>;
+        fn mask(&self) -> Self::Mask<'_> {
+            self.irq_mask()
+        }
+        fn is_current_context(&self) -> bool {
+            true
+        }
+        fn is_owner_thread(&self) -> bool {
+            true
+        }
+        fn now_ms(&self) -> u64 {
+            NOW.with(Cell::get)
+        }
+        fn poll(&self) {}
+        fn wait(&self, _: &core::sync::atomic::AtomicU64, _: u64, _: Option<u64>) {
+            panic!("unused")
+        }
+        fn notify(&self) {}
+        fn fatal(&self) -> ! {
+            self.die()
+        }
+    }
+}
+mod adapter {
+    include!("../../../kernel/src/derp_native.rs");
+    pub(super) fn pending() -> usize {
+        state().pending.get()
+    }
+    pub(super) fn ready(v: u64) {
+        RUNTIME.ready(v).unwrap();
+    }
+    pub(super) fn begin(v: u64) -> u64 {
+        RUNTIME.begin_close(v).unwrap()
+    }
+    pub(super) fn finish(v: u64, t: u64) -> Result<(), Error> {
+        RUNTIME.finish_close(v, t, true)
+    }
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_configure() {
+    foreign();
+}
+#[repr(C)]
+struct CreateResult {
+    status: u32,
+    producer: u32,
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_create(
+    _: u64,
+    _: u32,
+    _: u32,
+    _: *const u8,
+    _: usize,
+) -> CreateResult {
+    foreign();
+    if REJECT_AFTER_CREATE.with(Cell::get) {
+        REJECT.with(|r| r.set(true));
+    }
+    let (status, producer) = FACTORY.with(Cell::get);
+    CreateResult { status, producer }
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_stop(view: u64) -> u32 {
+    foreign();
+    STOPS.with(|n| n.set(n.get() + 1));
+    // Destruction can synchronously reenter an admitted native callback.
+    assert_eq!(adapter::aluminos_derp_v1_live(view), 1);
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_quiescent(_: u64) -> u32 {
+    foreign();
+    u32::from(STOPPED.with(Cell::get))
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_forget(view: u64) {
+    foreign();
+    assert!(STOPPED.with(Cell::get));
+    FORGOTTEN.with(|v| v.borrow_mut().push(view));
+}
+fn run_one() {
+    let task = QUEUE.with(|q| q.borrow_mut().remove(0));
+    // SAFETY: exact production adapter capture, owner-only run then retirement.
+    unsafe {
+        task.run.unwrap()(task.capture);
+        task.destroy.unwrap()(task.capture)
+    };
+    foreign();
+}
+fn live() -> Vec<u64> {
+    COMPOSITION.with(|s| {
+        s.borrow()
+            .as_ref()
+            .unwrap()
+            .1
+            .live()
+            .map(|(_, v, _, _, _)| v.0)
+            .collect()
+    })
+}
+fn tick() {
+    NOW.with(|n| n.set(n.get() + 3));
+    adapter::poll();
+}
+#[test]
+fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
+    let mut desktop = Desktop::new(1024, 768).unwrap();
+    let mut registry = Registry::new(1);
+    for role in [WindowRole::Browser, WindowRole::Shell] {
+        registry
+            .create(
+                &mut desktop,
+                role,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 900,
+                    height: 650,
+                },
+                Color::rgba(0, 0, 0, 255),
+            )
+            .unwrap();
+    }
+    COMPOSITION.with(|s| *s.borrow_mut() = Some((desktop, registry)));
+    adapter::initialize().unwrap();
+    foreign();
+    REJECT.with(|r| r.set(true));
+    assert_eq!(adapter::request_root(), Err(aluminos_derp::Error::Capacity));
+    assert_eq!(adapter::pending(), 0);
+    assert_eq!(live(), [1, 2]);
+    REJECT.with(|r| r.set(false));
+    FACTORY.with(|f| f.set((5, 0)));
+    adapter::request_root().unwrap();
+    run_one();
+    assert_eq!(adapter::pending(), 0);
+    assert_eq!(live(), [1, 2]);
+    assert_eq!(STOPS.with(Cell::get), 0);
+    FACTORY.with(|f| f.set((0, 1)));
+    adapter::request_root().unwrap();
+    run_one();
+    assert_eq!(live(), [1, 2, 4]);
+    adapter::ready(4);
+    let token = adapter::begin(4);
+    REJECT.with(|r| r.set(true));
+    assert_eq!(
+        adapter::finish(4, token),
+        Err(aluminos_derp::Error::Capacity)
+    );
+    assert_eq!(adapter::pending(), 0);
+    assert_eq!(live(), [1, 2, 4]);
+    REJECT.with(|r| r.set(false));
+    let token = adapter::begin(4);
+    adapter::finish(4, token).unwrap();
+    assert_eq!(STOPS.with(Cell::get), 0);
+    run_one();
+    assert_eq!(STOPS.with(Cell::get), 1);
+    assert_eq!(live(), [1, 2, 4]);
+    assert!(FORGOTTEN.with(|v| v.borrow().is_empty()));
+    STOPPED.with(|s| s.set(true));
+    tick();
+    run_one();
+    assert_eq!(live(), [1, 2]);
+    assert_eq!(&*FORGOTTEN.with(|v| v.borrow().clone()), &[4]);
+    // A partial factory failure is draining; rejection of its cleanup capture
+    // must restore Loading and retry, never perform a no-producer rollback.
+    STOPPED.with(|s| s.set(false));
+    FACTORY.with(|f| f.set((6, 2)));
+    REJECT_AFTER_CREATE.with(|r| r.set(true));
+    adapter::request_root().unwrap();
+    run_one();
+    assert_eq!(live(), [1, 2, 5]);
+    assert_eq!(adapter::pending(), 0);
+    REJECT_AFTER_CREATE.with(|r| r.set(false));
+    REJECT.with(|r| r.set(false));
+    tick();
+    run_one();
+    assert_eq!(adapter::pending(), 1);
+    run_one();
+    assert_eq!(live(), [1, 2, 5]);
+    STOPPED.with(|s| s.set(true));
+    tick();
+    run_one();
+    assert_eq!(live(), [1, 2]);
+    assert_eq!(adapter::pending(), 0);
+    assert_eq!(FORGOTTEN.with(|v| v.borrow().clone()), [4, 5]);
+}

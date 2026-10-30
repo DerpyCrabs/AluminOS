@@ -10,3 +10,6 @@ aluminos-derp = { path = "../../apps/derp" }
 aluminos-desktop = { path = "../../ui/desktop" }
 [dev-dependencies]
 aluminos-scene = { path = "../../ui/scene" }
+aluminos-executor = { path = "../../services/executor" }
+aluminos-browser-interaction = { path = "../browser-interaction" }
+aluminos-interaction = { path = "../../services/interaction" }

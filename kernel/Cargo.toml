@@ -44,7 +44,6 @@ test-browser-audio = ["test-browser-gpu", "test-audio"]
 test-browser-audio-large = ["test-browser-audio"]
 test-gpu = ["test-display"]
 test-browser-gpu-smp = ["test-browser-gpu", "test-browser-smp"]
-test-browser-shell = ["test-browser-gpu"]
 test-browser-gpu = ["test-gpu", "test-browser-scanout"]
 test-browser-scanout = ["test-browser-google"]
 test-input = ["test-display"]
@@ -56,6 +55,7 @@ test-mapping-benchmark = ["test-browser-google"]
 test-memory-compare = ["test-mapping-benchmark"]
 test-owner-ledger = ["test-mapping-benchmark"]
 test-browser-speedometer = ["test-browser-google"]
+test-browser-shell = ["test-browser-gpu", "dep:aluminos-derp", "dep:aluminos-derp-desktop"]
 test-browser-derp = ["test-browser-google"]
 test-browser-derp-root = ["test-browser-derp"]
 test-browser-google = ["test-browser"]
@@ -110,3 +110,6 @@ rustls = { version = "=0.23.46", default-features = false, optional = true }
 aluminos-browser-interaction = { path = "../personality/browser-interaction", optional = true }
 
 aluminos-executor = { path = "../services/executor", optional = true }
+
+aluminos-derp = { path = "../apps/derp", optional = true }
+aluminos-derp-desktop = { path = "../personality/derp-desktop", optional = true }

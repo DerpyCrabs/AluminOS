@@ -84,6 +84,8 @@ mod browser_resources;
 mod browser_owner;
 #[cfg(feature="test-browser-shell")]
 mod shell_native;
+#[cfg(feature="test-browser-shell")]
+mod derp_native;
 #[cfg(any(feature="test-browser", feature="test-smp-deadlines"))]
 mod executor_wake;
 #[cfg(feature="test-deadline-trace")]

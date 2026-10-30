@@ -20,7 +20,7 @@ host_paths = [
 
 [[layer]]
 path = "kernel"
-allow = ["spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/audio", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding"]
+allow = ["apps/derp", "personality/derp-desktop", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/audio", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -222,4 +222,4 @@ allow = []
 
 [[layer]]
 path = "personality/derp-desktop"
-allow = ["apps/derp", "ui/desktop", "ui/scene"]
+allow = ["services/executor", "personality/browser-interaction", "services/interaction", "apps/derp", "ui/desktop", "ui/scene"]

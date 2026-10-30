@@ -1,0 +1,70 @@
+#include "GuestEntry.h"
+#include "AppProfile.h"
+#include "Bindings.h"
+#include "../browser-shell/Embedding.h"
+#include <AK/HashMap.h>
+#include <aluminos/browser-v1.h>
+// Owner-only generic realm entry; implementation is supplied by browser-shell.
+extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t,uint32_t (*)(uint64_t,JS::VM&));
+namespace {
+enum class Producer : uint32_t { NeverStarted=0, Running=1, Draining=2 };
+HashMap<uint64_t,Producer> producers;
+uint64_t last_attempt=2;
+AluminOSShell::ViewProfile const& profile()
+{
+    static AluminOSShell::ViewProfile descriptor { &AluminOSDerp::app_cookies(), &AluminOSDerp::app_local_storage() };
+    return descriptor;
+}
+}
+extern "C" DerpCreateResult aluminos_derp_v1_create(uint64_t view,uint32_t width,uint32_t height,uint8_t const* url,size_t length)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    // The native Registry allocates identities; the same owner allocates then
+    // invokes this function without yielding. A retry never reuses an identity.
+    if (view<=last_attempt || producers.contains(view)) return {1,static_cast<uint32_t>(Producer::Draining)};
+    last_attempt=view;
+    if (!width || !height || width>8192 || height>8192 || !url || !length || length>8192)
+        return {1,static_cast<uint32_t>(Producer::NeverStarted)};
+    auto result=aluminos_shell_v1_open_url_result(view,width,height,url,length,AluminOSDerp::install_bindings,&profile());
+    // Only the factory's construction lifetime can prove NeverStarted.
+    auto producer=static_cast<Producer>(result.producer_state);
+    VERIFY(result.producer_state<=2);
+    if (producer!=Producer::NeverStarted) producers.set(view,producer);
+    return {result.status,result.producer_state};
+}
+extern "C" uint32_t aluminos_derp_v1_stop(uint64_t view)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    auto producer=producers.find(view);if (producer==producers.end()) return 2;
+    auto status=aluminos_shell_v1_close(view);
+    // An initialization failure is already in the factory's retiring roots.
+    if (status && !(status==2 && producer->value==Producer::Draining)) return status;
+    producer->value=Producer::Draining;
+    aluminos_shell_v1_collect_retired();return 0;
+}
+extern "C" uint32_t aluminos_derp_v1_quiescent(uint64_t view)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    auto producer=producers.find(view);if (producer==producers.end() || producer->value!=Producer::Draining) return 2;
+    aluminos_shell_v1_collect_retired();
+    return aluminos_shell_v1_stopped(view);
+}
+extern "C" void aluminos_derp_v1_forget(uint64_t view)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    VERIFY(aluminos_shell_v1_stopped(view));
+    aluminos_shell_v1_forget_stopped(view);producers.remove(view);
+}
+namespace {
+uint32_t request_close(uint64_t view,JS::VM& vm)
+{
+    auto result=AluminOSDerp::request_close(view,vm);
+    if (result.is_error()) {dbgln("Derp close callback rejected for view {}",view);return 6;}
+    return 0;
+}
+}
+extern "C" uint32_t aluminos_derp_v1_request_close(uint64_t view)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    return aluminos_shell_v1_request_close(view,request_close);
+}

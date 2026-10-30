@@ -581,3 +581,5 @@ version = 1
 "kernel/src/shell_native.rs" = 16 # ADR0128: owner-only typed shell FFI
 
 "ui/desktop/src/proof.rs" = 0
+"kernel/src/derp_native.rs" = 14 # ADR0130 concrete owner adapter / deterministic retirement harness.
+"personality/derp-desktop/tests/owner_adapter.rs" = 9 # ADR0130 concrete owner adapter / deterministic retirement harness.

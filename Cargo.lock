@@ -49,6 +49,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aluminos-derp"
+version = "0.1.0"
+dependencies = [
+ "aluminos-desktop",
+ "aluminos-scene",
+]
+
+[[package]]
+name = "aluminos-derp-desktop"
+version = "0.1.0"
+dependencies = [
+ "aluminos-derp",
+ "aluminos-desktop",
+]
+
+[[package]]
 name = "aluminos-desktop"
 version = "0.1.0"
 dependencies = [
@@ -109,6 +125,8 @@ dependencies = [
  "aluminos-browser-interaction",
  "aluminos-browser-runtime",
  "aluminos-browser-services",
+ "aluminos-derp",
+ "aluminos-derp-desktop",
  "aluminos-desktop",
  "aluminos-display",
  "aluminos-executor",
