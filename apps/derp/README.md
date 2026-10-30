@@ -68,3 +68,11 @@ required message at `/desktop`, with title `Library — Derp Media Server` and
 real SSE response. This proves app startup after the overlay, not native bridge
 installation. `worker-red03.log`, `worker-{unsupported,unexpected}-green.log`
 and `frontend-build02.log` retain regression/build data on spark-3.
+
+Parent reviewed the deterministic source overlay, pinned copy/build procedure,
+ARM failure/success logs and actual guest09 capture before integrating. The
+capture shows the real desktop-client-required page, so native integration is
+still open. Coordinator review files are under
+`target/parallel-arm-integration/derp-fallback-review/`. Reference tracked-file
+hashes for EffectWeb and derp-media-server still match the coordinator's initial
+baselines at this checkpoint.

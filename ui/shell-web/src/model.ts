@@ -10,6 +10,7 @@ export interface ShellState {
 }
 export interface ShellBridge {
   snapshot(): ShellState
+  setInteractiveRegions(regions: readonly Rect[]): boolean
   createBrowser(url: string): boolean
   navigate(id: string, url: string): boolean
   back(id: string): boolean

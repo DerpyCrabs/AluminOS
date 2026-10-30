@@ -1,5 +1,5 @@
 import { Effect } from 'effect'
-import { list, makeMount, modelOwner, view } from 'effectweb'
+import { domMount, list, makeMount, modelOwner, view } from 'effectweb'
 import { desktopRegions, gestureBounds, visibleChrome, TITLE_HEIGHT, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
 import './style.css'
 
@@ -12,7 +12,7 @@ const bridge = () => {
 }
 function perform(action: () => void) {
   Effect.runSync(Effect.try({ try: action, catch: (error) => String(error) }).pipe(
-    Effect.catch(error => Effect.sync(() => owner.patch({ error }))),
+    Effect.catch(error => Effect.sync(() => { if (owner.read().error !== error) owner.patch({ error }) })),
   ))
 }
 function refresh() {
@@ -22,6 +22,29 @@ function refresh() {
   })
 }
 function accepted(ok: boolean) { if (!ok) throw new Error('The window could not complete that action') }
+const promotedElements = new Set<HTMLElement>()
+let regionSignature = ''
+function publishRegions() {
+  const output = owner.read().state?.output
+  if (!output) return
+  const regions: Rect[] = []
+  for (const element of promotedElements) {
+    const b = element.getBoundingClientRect()
+    const x = Math.max(0, Math.floor(b.left)), y = Math.max(0, Math.floor(b.top))
+    const right = Math.min(output.width, Math.ceil(b.right)), bottom = Math.min(output.height, Math.ceil(b.bottom))
+    if (right > x && bottom > y) regions.push({ x, y, width: right - x, height: bottom - y })
+  }
+  const signature = regions.map(r => `${r.x},${r.y},${r.width},${r.height}`).join(';')
+  if (signature === regionSignature) return
+  perform(() => { accepted(bridge().setInteractiveRegions(regions)); regionSignature = signature })
+}
+const promotedSurface = domMount((element: HTMLElement) => {
+  promotedElements.add(element)
+  const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(publishRegions)
+  observer?.observe(element)
+  publishRegions()
+  return () => { observer?.disconnect(); promotedElements.delete(element); publishRegions() }
+})
 function openBrowser(url: string) { perform(() => { accepted(bridge().createBrowser(url)); owner.patch({ launcher: false }); refresh() }) }
 function focus(id: string) { perform(() => { accepted(bridge().focus(id)); refresh() }) }
 type Gesture = { readonly id: string; readonly pointer: number; readonly x: number; readonly y: number; readonly initial: Rect; readonly resize: boolean }
@@ -74,12 +97,12 @@ const App = view<Model>(model => {
         <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '…' : '×'}</button>
       </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} onPointerDown={(e: PointerEvent) => start(e, piece.item, true)} />}
     </div>)}
-    <header class="panel"><button class="launcher-toggle" aria-expanded={model.launcher} onClick={() => owner.patch({ launcher: !model.launcher })}><span class="brand-mark">A</span>AluminOS<span class="chevron">⌄</span></button>
+    <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={() => owner.patch({ launcher: !model.launcher })}><span class="brand-mark">A</span>AluminOS<span class="chevron">⌄</span></button>
       <nav class="tasks" aria-label="Open windows">{list(state.windows, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
       <span class="system-status">{state.output.width} × {state.output.height}</span>
     </header>
-    {model.launcher ? <section class="launcher" aria-label="Applications"><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open a browser and make yourself at home.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon">◉</span><span><strong>Ladybird</strong><small>Explore the web</small></span><span>↗</span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address">↗</button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
-    {model.error ? <aside class="error" role="alert"><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
+    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open a browser and make yourself at home.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon">◉</span><span><strong>Ladybird</strong><small>Explore the web</small></span><span>↗</span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address">↗</button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.error ? <aside class="error" role="alert" use={promotedSurface}><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
   </main>
 })
 Effect.runFork(Effect.scoped(Effect.gen(function* () {
@@ -90,12 +113,14 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
     window.addEventListener('pointerup', end)
     window.addEventListener('pointercancel', end)
     window.addEventListener('blur', cancel)
+    window.addEventListener('resize', publishRegions)
   }), () => Effect.sync(() => {
     window.removeEventListener('aluminos-shell-state', refresh)
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', end)
     window.removeEventListener('pointercancel', end)
     window.removeEventListener('blur', cancel)
+    window.removeEventListener('resize', publishRegions)
     gesture = undefined
   }))
   const root = document.getElementById('root')

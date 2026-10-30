@@ -14,6 +14,15 @@ accepted. Close/flush completion remains native; no state is removed optimistica
 Window order is bottom to top. Body input belongs to the browser; the shell view
 receives panel/decorations input. Native and DOM gestures must share one owner.
 
+Panel, launcher and error surfaces register their measured opaque rectangles
+through `setInteractiveRegions(rects)`. The native compositor must preserve these
+regions above browser textures and route their input to the shell, even where
+they overlap a browser body. EffectWeb DOM lifetimes unregister removed surfaces;
+measurements are rounded outward, clipped to the output and refreshed on resize.
+Identical registrations are coalesced. Opaque rectangular bounds have no external
+shadow. The ARM DOM regression checks panel-only registration, launcher promotion
+over browser content and removal after launch; the old bundle fails that gate.
+
 Browser frames expose `navigate(id,url)`, `back(id)`, `forward(id)` and
 `reload(id)` through that same bridge; the native engine owns URL/history state.
 Only address-entry drafts are frontend state. Optional `canGoBack` and

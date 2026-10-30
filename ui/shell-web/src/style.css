@@ -348,3 +348,6 @@ input:focus-visible {
   font-size: 16px;
   padding: 0 6px;
 }
+
+/* Promoted rectangles are opaque to match native mask/input bounds. */
+.launcher, .error { border-radius: 0; box-shadow: none; }

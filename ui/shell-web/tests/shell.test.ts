@@ -13,12 +13,19 @@ test('compiled shell routes controls through native identities and refreshes on 
     Object.defineProperty(globalThis, name, { value: name === 'window' ? window : name === 'document' ? document : (window as any)[name], configurable: true })
   }
   const calls: unknown[][] = []
+  const regions: unknown[] = []
+  window.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.classList.contains('panel')) return new window.DOMRect(0, 0, 1024, 40)
+    if (this.classList.contains('launcher')) return new window.DOMRect(14, 53, 340, 380)
+    return new window.DOMRect()
+  }
   let state: ShellState = { revision: '1', output: { width: 1024, height: 768 }, focused: '9007199254740993', windows: [
     { id: '9007199254740993', viewId: '9007199254740995', title: 'Notes', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false },
     { id: '9007199254740994', viewId: '9007199254740996', title: 'Web', url: 'https://ladybird.org', bounds: { x: 600, y: 80, width: 400, height: 300 }, role: 'browser', closing: false, canGoBack: true, canGoForward: false },
   ] }
   const bridge: ShellBridge = {
     snapshot: () => state,
+    setInteractiveRegions: value => { regions.push(value); return true },
     createBrowser: url => { calls.push(['createBrowser', url]); return true },
     navigate: (id, url) => { calls.push(['navigate', id, url]); return true },
     back: id => { calls.push(['back', id]); return true },
@@ -37,6 +44,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     await import(pathToFileURL(new URL(bundle, assets).pathname).href)
     await settle()
     assert.equal(document.querySelector('.window-title')?.textContent, 'Notes')
+    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }])
     const address = document.querySelector('.browser-address input') as any
     address.value = 'https://example.com/next'
     address.dispatchEvent(new window.Event('input', { bubbles: true }))
@@ -53,9 +61,11 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.deepEqual(calls.pop(), ['focus', '9007199254740993'])
     ;(document.querySelector('.launcher-toggle') as any).click()
     await settle()
+    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }, { x: 14, y: 53, width: 340, height: 380 }])
     ;(document.querySelector('.app-tile') as any).click()
     await settle()
     assert.deepEqual(calls.pop(), ['createBrowser', 'https://ladybird.org'])
+    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }])
     ;(document.querySelector('.close') as any).click()
     assert.deepEqual(calls.pop(), ['close', '9007199254740993'])
     // Only the native state event removes the window; the frontend never
