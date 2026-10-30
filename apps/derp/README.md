@@ -50,3 +50,21 @@ selection/export/download, text save, image display, audio/video decode/output
 and cross-window media focus. Registry policy tests establish none of the guest
 flows by themselves. Audio's candidate native adapter is LibMedia Audio
 PlaybackStream below AudioMixingSink; PCM driver work is a separate track.
+
+Copied app compatibility overlay:
+
+```sh
+python3 apps/derp/build.py artifacts/derp/reference --bun artifacts/bun/bun-linux-aarch64/bun
+```
+
+The adapter checks the exact source preimage/postimage, archives the previous
+frontend, applies `overlays/shared-worker-fallback.patch` with zero fuzz, runs
+the two tests in fresh ARM Bun processes (module state is intentionally shared
+within one runtime), then rebuilds the real EffectWeb frontend. Expected native
+NotSupportedError uses the app's existing page-local SSE implementation and is
+logged; unexpected constructor errors still propagate. Guest08 recorded the
+actual native scheduler exception. Guest09 renders the expected desktop-client
+required message at `/desktop`, with title `Library — Derp Media Server` and
+real SSE response. This proves app startup after the overlay, not native bridge
+installation. `worker-red03.log`, `worker-{unsupported,unexpected}-green.log`
+and `frontend-build02.log` retain regression/build data on spark-3.
