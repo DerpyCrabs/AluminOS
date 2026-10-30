@@ -100,8 +100,8 @@ and standalone driver's Busy/completion gates provide separate device evidence.
 One fixed native output and signed16-bit stereo48kHz are supported. The native
 clock is an elapsed/accounted-queue estimate, not calibrated physical-speaker
 presentation time. Generic mixing, arbitrary hardware/rates and full audio/video
-codec parity are not claimed. Live pause/drain/discard/resume and app-consumer
-lifecycle qualification remain separately tracked beyond this one-play milestone.
+codec parity are not claimed. The following lifecycle run qualifies pause/drain/
+replay/resume; pending-data discard and the derp app consumer remain open.
 
 Parent review matched the v6 compiler/object/source and archive provenance,
 independently verified the waveform and inspected the real Ended capture. It
@@ -110,3 +110,25 @@ regressions for that consistency and inherited-object removal. The complete
 xtask suite, three object-freeze tests, Busy retention/mutation and six waveform
 controls pass on ARM in the separate parent source tree. Coordinator copies and
 red/green output are under `target/parallel-arm-integration/browser-audio-review/`.
+
+## Real pause, drain and replay qualification
+
+Set `ALUMINOS_AUDIO_LIFECYCLE=1` for the additional physical-input plan. The same
+fixed0.5s WAV is preserved: play fully, replay, physically pause midstream, drain,
+physically resume and reach the second natural end. The native worker and stream
+are reused. This is not a second synthetic callback source.
+
+Actual ARM8GiB GREEN: frozen run `run-1793401357541051454-3988650`, boot child
+`aarch64-browser-audio-1793401392369805817-3988650`. Same worker20 completes three
+begin/end cycles at24960/34560/49920frames, all fully retired. Nonzero samples
+47920/67088/95840 prove both complete known clips survived the middle pause.
+The host verifies38920audible frames and440Hz half-period50.0. All28 actual
+captures are retained:021/022 visibly say Paused,023 says Playing after resume,
+and027 says Ended. These intermediate rendered states were inspected, alongside
+the physical QMP actions and waveform. Original one-play and failed runs remain.
+
+The lifecycle classifier rejects a one-cycle replay, pending device samples,
+a second full play masquerading as a midstream pause and lost source extent.
+The fixed1clip capture gate is unchanged; lifecycle explicitly requires2clips.
+Discard is deliberately distinct from drain in the implementation and staging
+contract; pending-data discard/destructor qualification remains separately open.

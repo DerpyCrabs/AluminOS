@@ -401,7 +401,9 @@ fn run_inner(
 )> {
     let speedometer_diagnostic = google_diagnostic == Some(Diagnostic::Speedometer);
     let audio_diagnostic = google_diagnostic == Some(Diagnostic::Audio);
-    let mut audio_clicked = false;
+    let audio_lifecycle=audio_diagnostic && std::env::var("ALUMINOS_AUDIO_LIFECYCLE").as_deref()==Ok("1");
+    let mut audio_phase=0u8;
+    let mut audio_action_due=None::<Instant>;
     let mut audio_page_ready = false;
     let google_diagnostic = google_diagnostic.is_some();
     let mut speedometer_result_captured = false;
@@ -450,7 +452,7 @@ fn run_inner(
             .ok_or_else(||io::Error::other("page monotonic clock regressed"))
     };
     if page_load && !google_diagnostic { return Err(io::Error::other("page-load capture requires diagnostic browser")); }
-    let capture_interval = if page_load { Duration::from_millis(10) } else { Duration::from_secs(5) };
+    let capture_interval = if page_load { Duration::from_millis(10) } else if audio_lifecycle {Duration::from_millis(100)} else { Duration::from_secs(5) };
     let mut page_capture_begin = None;
     let mut page_navigation_action = None;
     let mut control_sent = 0usize;
@@ -472,7 +474,7 @@ fn run_inner(
         Some(nonce)
     } else { None };
     let mut shots = 0u64;
-    let mut next_shot = Instant::now() + if google_diagnostic {capture_interval} else {Duration::ZERO};
+    let mut next_shot = Instant::now() + if audio_lifecycle {Duration::from_secs(5)} else if google_diagnostic {capture_interval} else {Duration::ZERO};
     let mut google_stopping = false;
     let mut google_acknowledged = false;
     let result = (|| {
@@ -559,7 +561,9 @@ fn run_inner(
                                 speedometer_result_captured = true;
                             }
                         }
-                        let stop_requested = fatal || speedometer_result_captured || (audio_diagnostic && (serial.contains("AUDIO-CONSUMER end frames=") || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
+                        let audio_ends=serial.matches("AUDIO-CONSUMER end frames=").count();
+                        let audio_begins=serial.matches("AUDIO-CONSUMER begin worker=").count();
+                        let stop_requested = fatal || speedometer_result_captured || (audio_diagnostic && ((audio_ends>=if audio_lifecycle {3}else{1}) || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
                             || (input_latency && log_path.with_file_name("input-latency-stop").exists());
                         let capture_requested = if input_latency {
                             match fs::read_to_string(log_path.with_file_name("input-latency-capture-request")) {
@@ -609,17 +613,34 @@ fn run_inner(
                                 next_shot = Instant::now() + capture_interval;
                             }
                         }
-                        if audio_diagnostic && audio_page_ready && google_acknowledged && !audio_clicked && !stop_requested {
-                            protocol.evidence.screenshot_checked=true;
-                            audio_clicked=true;
-                            protocol.pending=Some("browser-google-input-audio-click".into());
-                            Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","id":"browser-google-input-audio-click","arguments":{"events":[
-                                {"type":"abs","data":{"axis":"x","value":6400}},
-                                {"type":"abs","data":{"axis":"y","value":8106}},
-                                {"type":"btn","data":{"down":true,"button":"left"}},
-                                {"type":"btn","data":{"down":false,"button":"left"}}
-                            ]}}))?;
-                            continue;
+                        if audio_diagnostic && audio_page_ready && google_acknowledged && !stop_requested {
+                            let ready=match audio_phase {
+                                0=>true,
+                                1 if audio_lifecycle && audio_ends>=1 => {
+                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(200));Instant::now()>=*due
+                                },
+                                2 if audio_lifecycle && audio_begins>=2 => {
+                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(250));Instant::now()>=*due
+                                },
+                                3 if audio_lifecycle && audio_ends>=2 => {
+                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(200));Instant::now()>=*due
+                                },
+                                _=>false,
+                            };
+                            if ready {
+                                let x=if audio_phase==2 {16000}else{6400};
+                                let id=format!("browser-google-input-audio-action-{}",audio_phase);
+                                audio_phase+=1;audio_action_due=None;
+                                protocol.evidence.screenshot_checked=true;
+                                protocol.pending=Some(id.clone());
+                                Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","id":id,"arguments":{"events":[
+                                    {"type":"abs","data":{"axis":"x","value":x}},
+                                    {"type":"abs","data":{"axis":"y","value":8106}},
+                                    {"type":"btn","data":{"down":true,"button":"left"}},
+                                    {"type":"btn","data":{"down":false,"button":"left"}}
+                                ]}}))?;
+                                continue;
+                            }
                         }
                         let failed = std::mem::take(&mut protocol.google_capture_failed);
                         if failed { next_shot = Instant::now() + capture_interval; }

@@ -66,11 +66,12 @@ def native_audio_tone():
 
 def native_audio_page():
     return b'''<!doctype html><meta charset="utf-8"><title>Native audio fixture</title>
-<style>body{background:#18232d;color:#eff5fa;font:24px sans-serif}button{position:absolute;left:80px;top:100px;width:260px;height:80px;font:24px sans-serif}#status{position:absolute;left:80px;top:220px}</style>
-<button id="play">Play real media</button><p id="status">Ready</p>
+<style>body{background:#18232d;color:#eff5fa;font:24px sans-serif}button{position:absolute;top:100px;width:260px;height:80px;font:24px sans-serif}#play{left:80px}#pause{left:380px}#status{position:absolute;left:80px;top:220px}</style>
+<button id="play">Play real media</button><button id="pause">Pause</button><p id="status">Ready</p>
 <audio id="media" preload="auto" src="/native-tone.wav"></audio>
 <script>const media=document.getElementById('media'),status=document.getElementById('status');
 document.getElementById('play').onclick=()=>{status.textContent='Starting';media.play().then(()=>status.textContent='Playing').catch(e=>status.textContent='Error '+e.name)};
+document.getElementById('pause').onclick=()=>{media.pause();status.textContent='Paused'};
 media.onended=()=>{status.textContent='Ended';media.pause()};</script>'''
 
 

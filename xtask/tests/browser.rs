@@ -211,3 +211,18 @@ fn browser_clock_preserves_continuity_and_exact_input() {
  for bad in [s.replace("3203","3204"),s.replace("browser-action-37","browser-action-36"),s.replace("\"return\":{}","\"error\":{}"),format!("{s}{{\"event\":\"STOP\"}}\n"),format!("{s}{{\"event\":\"RESET\"}}\n"),format!("{s}{{\"event\":\"RESUME\"}}\n")] {assert!(browser::verify_qmp_clock(&bad).is_err());}
  if let Ok(path)=std::env::var("BROWSER_CLOCK_TRANSCRIPT") {let real=std::fs::read_to_string(path).unwrap();assert!(xtask::network::verify_qmp_clock(&real).is_err());browser::verify_qmp_clock(&real).unwrap();}
 }
+
+#[test]
+fn audio_lifecycle_requires_actual_midstream_pause_and_complete_retirement() {
+    let mut serial=String::new();
+    for (frames,nonzero) in [(24960,47920),(34560,67088),(49920,95840)] {
+        serial.push_str(&format!("AluminOS: browser-native AUDIO-CONSUMER begin worker=20 rate=48000 channels=2\nAluminOS: browser-native AUDIO-CONSUMER end frames={frames} completed={frames} nonzero={nonzero}\n"));
+    }
+    assert!(xtask::browser::classify_audio_lifecycle(&serial).is_ok());
+    for bad in [
+        serial.lines().take(2).collect::<Vec<_>>().join("\n"),
+        serial.replace("completed=34560","completed=34080"),
+        serial.replace("frames=34560 completed=34560","frames=49440 completed=49440"),
+        serial.replace("nonzero=95840","nonzero=80000"),
+    ] {assert!(xtask::browser::classify_audio_lifecycle(&bad).is_err());}
+}

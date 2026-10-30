@@ -788,8 +788,12 @@ fn boot(
         ),
     )?;
     if case==ImageCase::BrowserAudio && verdict.is_ok() {
-        checked(Command::new("python3").arg(root.join("scripts/test-browser-audio-capture.py"))
-            .arg(fat.parent().unwrap().join("audio.wav")))?;
+        let lifecycle=env::var("ALUMINOS_AUDIO_LIFECYCLE").as_deref()==Ok("1");
+        if lifecycle {xtask::browser::classify_audio_lifecycle(&serial)?;}
+        let mut capture=Command::new("python3");capture.arg(root.join("scripts/test-browser-audio-capture.py"))
+            .arg(fat.parent().unwrap().join("audio.wav"));
+        if lifecycle {capture.arg("2");}
+        checked(&mut capture)?;
     }
     if case==ImageCase::Audio && verdict.is_ok() {
         checked(Command::new("python3").arg(root.join("scripts/test-audio-capture.py"))

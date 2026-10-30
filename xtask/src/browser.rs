@@ -427,3 +427,20 @@ pub fn classify_audio(code:Option<i32>,serial:&str,timed_out:bool,lifecycle:&cra
     if !end || !serial.contains("AUDIO-CONSUMER begin worker=") {return Err("native audio consumer data/retirement evidence missing".into());}
     Ok(crate::Verdict::Pass)
 }
+
+pub fn classify_audio_lifecycle(serial:&str)->Result<(),String>{
+    let mut frames=Vec::new();
+    for line in serial.lines(){
+        if let Some(fields)=line.strip_prefix("AluminOS: browser-native AUDIO-CONSUMER end "){
+            let value=|key:&str|fields.split_whitespace().find_map(|field|field.strip_prefix(key)?.parse::<u64>().ok());
+            let completed=value("completed=").ok_or("missing retired lifecycle frames")?;
+            let submitted=value("frames=").ok_or("missing submitted lifecycle frames")?;
+            if submitted!=completed {return Err("lifecycle left pending device samples".into());}
+            frames.push((submitted,value("nonzero=").ok_or("missing genuine lifecycle samples")?));
+        }
+    }
+    if frames.len()!=3 || serial.matches("AUDIO-CONSUMER begin worker=").count()!=3
+        || frames[0].0<24000 || frames[1].0<=frames[0].0+2400 || frames[1].0>=frames[0].0+18000
+        || frames[2].0<47000 || frames[2].1<94000 {return Err(format!("incomplete full/replay/pause/drain/resume lifecycle: {frames:?}"));}
+    Ok(())
+}
