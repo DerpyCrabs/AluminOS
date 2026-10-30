@@ -28,6 +28,15 @@ impl Registry {
         *counter=counter.checked_add(1).ok_or(Error::InvalidNode)?;
         Ok(value)
     }
+    /// Adopt a boot-created native window into the same lifecycle registry.
+    pub fn adopt(&mut self,desktop:&Desktop,role:WindowRole,window:WindowId,view:ViewId,color:Color)->Result<AppWindowId,Error> {
+        if view.0==0 || self.entries.iter().any(|e|e.live.is_some_and(|(w,v)|w==window || v==view)) {return Err(Error::InvalidNode);}
+        let bounds=desktop.bounds(window).ok_or(Error::InvalidNode)?;
+        let next=view.0.checked_add(1).ok_or(Error::InvalidNode)?;
+        let app=AppWindowId(Self::allocate(&mut self.next_app)?);
+        self.next_view=self.next_view.max(next);
+        self.entries.push(Entry{app,role,bounds,color,live:Some((window,view)),closing:None});Ok(app)
+    }
     pub fn create(&mut self, desktop: &mut Desktop, role: WindowRole, bounds: Rect, color: Color) -> Result<AppWindowId, Error> {
         let app=AppWindowId(Self::allocate(&mut self.next_app)?);
         let view=ViewId(Self::allocate(&mut self.next_view)?);

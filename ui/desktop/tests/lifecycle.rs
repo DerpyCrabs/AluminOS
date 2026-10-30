@@ -41,3 +41,13 @@ fn exhausted_view_identity_does_not_create_a_window() {
     assert!(r.create(&mut d,WindowRole::Browser,bounds(),color()).is_err());
     assert_eq!(d.focused(),None);
 }
+#[test]
+fn adopting_boot_browser_reserves_engine_identity_before_application_launches() {
+ use aluminos_desktop::shell::ViewId;
+ let mut d=Desktop::new(512,384).unwrap();let mut r=Registry::new(3);
+ let w=d.add_window(bounds(),color()).unwrap();
+ let app=r.adopt(&d,WindowRole::Browser,w,ViewId(1),color()).unwrap();
+ assert_eq!(r.window(app),Some(w));assert_eq!(r.view(app),Some(ViewId(1)));
+ assert!(r.adopt(&d,WindowRole::Browser,w,ViewId(1),color()).is_err());
+ let next=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();assert_eq!(r.view(next),Some(ViewId(3)));
+}
