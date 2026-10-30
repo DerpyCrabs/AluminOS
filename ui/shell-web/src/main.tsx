@@ -1,0 +1,96 @@
+import { Effect } from 'effect'
+import { list, makeMount, modelOwner, view } from 'effectweb'
+import { desktopRegions, gestureBounds, visibleChrome, TITLE_HEIGHT, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
+import './style.css'
+
+declare global { interface Window { aluminosShell?: ShellBridge } }
+interface Model { readonly state: ShellState | null; readonly error: string; readonly launcher: boolean; readonly address: string }
+const owner = modelOwner<Model>({ state: null, error: '', launcher: false, address: 'https://ladybird.org' })
+const bridge = () => {
+  if (!window.aluminosShell) throw new Error('Waiting for the desktop connection')
+  return window.aluminosShell
+}
+function perform(action: () => void) {
+  Effect.runSync(Effect.try({ try: action, catch: (error) => String(error) }).pipe(
+    Effect.catch(error => Effect.sync(() => owner.patch({ error }))),
+  ))
+}
+function refresh() {
+  perform(() => {
+    const state = bridge().snapshot()
+    if (owner.read().state?.revision !== state.revision) owner.patch({ state, error: '' })
+  })
+}
+function accepted(ok: boolean) { if (!ok) throw new Error('The window could not complete that action') }
+function openBrowser(url: string) { perform(() => { accepted(bridge().createBrowser(url)); owner.patch({ launcher: false }); refresh() }) }
+function focus(id: string) { perform(() => { accepted(bridge().focus(id)); refresh() }) }
+type Gesture = { readonly id: string; readonly pointer: number; readonly x: number; readonly y: number; readonly initial: Rect; readonly resize: boolean }
+let gesture: Gesture | undefined
+function start(event: PointerEvent, item: WindowRecord, resize: boolean) {
+  if (event.button !== 0 || item.closing) return
+  event.preventDefault(); focus(item.id)
+  gesture = { id: item.id, pointer: event.pointerId, x: event.clientX, y: event.clientY, initial: item.bounds, resize }
+}
+function move(event: PointerEvent) {
+  const state = owner.read().state, g = gesture
+  if (!state || !g || g.pointer !== event.pointerId) return
+  if (!state.windows.some(w => w.id === g.id && !w.closing)) { gesture = undefined; return }
+  const r = gestureBounds(g.initial, Math.round(event.clientX - g.x), Math.round(event.clientY - g.y), g.resize, state.output)
+  perform(() => { accepted(bridge().setBounds(g.id, r.x, r.y, r.width, r.height)); refresh() })
+}
+function end(event: PointerEvent) { if (gesture?.pointer === event.pointerId) gesture = undefined }
+const position = (r: Rect) => ({ left: r.x, top: r.y, width: r.width, height: r.height })
+const key = (r: Rect) => `${r.x},${r.y},${r.width},${r.height}`
+function chrome(state: ShellState) {
+  return state.windows.flatMap((item, index) => {
+    const b = item.bounds
+    const title = { ...b, height: TITLE_HEIGHT }
+    const handle = { x: b.x + b.width - 12, y: b.y + b.height - 12, width: 12, height: 12 }
+    return [
+      ...visibleChrome(state, index, title).map(region => ({ id: `${item.id}/title/${key(region)}`, item, region, type: 'title' as const })),
+      ...visibleChrome(state, index, handle).map(region => ({ id: `${item.id}/resize/${key(region)}`, item, region, type: 'resize' as const })),
+    ]
+  })
+}
+const App = view<Model>(model => {
+  const state = model.state
+  if (!state) return <main class="connection"><span class="brand">AluminOS</span><p role="status">{model.error || 'Connecting to your desktop…'}</p></main>
+  return <main class="desktop" aria-label="AluminOS desktop">
+    {list(desktopRegions(state), key, region => <div class="wallpaper" style={position(region)} />)}
+    {list(chrome(state), piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)}>
+      {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onPointerDown={(e: PointerEvent) => start(e, piece.item, false)} onDblClick={() => focus(piece.item.id)}>
+        <span class="window-mark">{piece.item.role === 'browser' ? '◉' : '▦'}</span><span class="window-title">{piece.item.title || (piece.item.role === 'browser' ? 'Browser' : 'Application')}</span>
+        <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '…' : '×'}</button>
+      </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} onPointerDown={(e: PointerEvent) => start(e, piece.item, true)} />}
+    </div>)}
+    <header class="panel"><button class="launcher-toggle" aria-expanded={model.launcher} onClick={() => owner.patch({ launcher: !model.launcher })}><span class="brand-mark">A</span>AluminOS<span class="chevron">⌄</span></button>
+      <nav class="tasks" aria-label="Open windows">{list(state.windows, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
+      <span class="system-status">{state.output.width} × {state.output.height}</span>
+    </header>
+    {model.launcher ? <section class="launcher" aria-label="Applications"><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open a browser and make yourself at home.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon">◉</span><span><strong>Ladybird</strong><small>Explore the web</small></span><span>↗</span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address">↗</button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.error ? <aside class="error" role="alert"><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
+  </main>
+})
+Effect.runFork(Effect.scoped(Effect.gen(function* () {
+  yield* Effect.addFinalizer(() => owner.close())
+  yield* Effect.acquireRelease(Effect.sync(() => {
+    window.addEventListener('aluminos-shell-state', refresh)
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+    window.addEventListener('blur', cancel)
+  }), () => Effect.sync(() => {
+    window.removeEventListener('aluminos-shell-state', refresh)
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', end)
+    window.removeEventListener('pointercancel', end)
+    window.removeEventListener('blur', cancel)
+    gesture = undefined
+  }))
+  const root = document.getElementById('root')
+  if (!root) throw new Error('Missing shell root')
+  refresh()
+  yield* makeMount(root, App, owner.source)
+  return yield* Effect.never
+})))
+function cancel() { gesture = undefined }

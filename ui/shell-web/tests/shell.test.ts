@@ -1,0 +1,56 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readdir } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
+import { Window } from 'happy-dom'
+import type { ShellBridge, ShellState } from '../src/model.ts'
+
+test('compiled shell routes controls through native identities and refreshes on owner events', async () => {
+  const window = new Window({ url: 'https://aluminos.test/shell' })
+  const document = window.document
+  document.body.innerHTML = '<div id="root"></div>'
+  for (const name of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Text', 'Comment', 'Event', 'CustomEvent', 'MutationObserver', 'DocumentFragment']) {
+    Object.defineProperty(globalThis, name, { value: name === 'window' ? window : name === 'document' ? document : (window as any)[name], configurable: true })
+  }
+  const calls: unknown[][] = []
+  let state: ShellState = { revision: '1', output: { width: 1024, height: 768 }, focused: '9007199254740993', windows: [
+    { id: '9007199254740993', viewId: '9007199254740995', title: 'Notes', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false },
+  ] }
+  const bridge: ShellBridge = {
+    snapshot: () => state,
+    createBrowser: url => { calls.push(['createBrowser', url]); return true },
+    focus: id => { calls.push(['focus', id]); return true },
+    setBounds: (...args) => { calls.push(['setBounds', ...args]); return true },
+    close: id => { calls.push(['close', id]); return true },
+  }
+  ;(window as any).aluminosShell = bridge
+  const settle = () => new Promise(resolve => setTimeout(resolve, 15))
+  try {
+    const assets = new URL('../../dist/assets/', import.meta.url)
+    const bundle = (await readdir(assets)).find(name => name.endsWith('.js'))
+    assert.ok(bundle, 'production bundle must exist')
+    await import(pathToFileURL(new URL(bundle, assets).pathname).href)
+    await settle()
+    assert.equal(document.querySelector('.window-title')?.textContent, 'Notes')
+    ;(document.querySelector('.task') as any).click()
+    assert.deepEqual(calls.pop(), ['focus', '9007199254740993'])
+    ;(document.querySelector('.launcher-toggle') as any).click()
+    await settle()
+    ;(document.querySelector('.app-tile') as any).click()
+    await settle()
+    assert.deepEqual(calls.pop(), ['createBrowser', 'https://ladybird.org'])
+    ;(document.querySelector('.close') as any).click()
+    assert.deepEqual(calls.pop(), ['close', '9007199254740993'])
+    // Only the native state event removes the window; the frontend never
+    // invents successful close or creates a replacement browser texture.
+    assert.ok(document.querySelector('.window-title'))
+    state = { ...state, revision: '2', focused: null, windows: [] }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.equal(document.querySelector('.window-title'), null)
+    assert.equal(document.querySelectorAll('.task').length, 0)
+  } finally {
+    window.dispatchEvent(new window.Event('blur'))
+    await window.happyDOM.close()
+  }
+})

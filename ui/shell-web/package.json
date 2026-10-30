@@ -1,0 +1,21 @@
+{
+  "name": "aluminos-shell",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/model.test.ts",
+    "test:dom": "node --experimental-strip-types --test tests/shell.test.ts"
+  },
+  "dependencies": {
+    "effect": "4.1.0",
+    "effectweb": "0.15.0"
+  },
+  "devDependencies": {
+    "@effectweb/compiler": "0.15.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.5",
+    "happy-dom": "21.0.4"
+  }
+}
