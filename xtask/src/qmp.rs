@@ -1137,13 +1137,11 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
     #[test]
-    fn reset_after_retained_speedometer_quit_tail_is_transport_only() {
-        // Exact genuine completed-run QMP tail; only the subsequent reset is
-        // synthetic. This neither reruns nor reclassifies the benchmark.
-        let raw=include_str!("../../tests/arm-speedometer/evidence/2.0-completed/qmp.jsonl");
+    fn reset_after_fixture_quit_tail_is_transport_only() {
+        // Deterministic protocol fixture, independent of ignored run output.
+        // This checks transport teardown, never benchmark acceptance.
+        let tail=include_str!("../tests/fixtures/qmp-quit-tail.txt");
         let marker="{\"host-command\":{\"execute\":\"quit\",\"id\":\"display-quit\"}}\n";
-        let start=raw.rfind(marker).expect("retained explicit quit request");
-        let tail=&raw[start..];
         let mut lines=tail.split_inclusive('\n');
         let command:Value=serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(command["host-command"],json!({"execute":"quit","id":"display-quit"}));
@@ -1151,7 +1149,7 @@ mod tests {
         assert_eq!(inbound.lines().count(),2,"exact SHUTDOWN then quit ACK tail");
         let mut p=Protocol {stage:3,display:true,pending:Some("display-quit".into()),..Protocol::default()};
         p.evidence.quit_requested=true;
-        let path=std::env::temp_dir().join(format!("qmp-speedometer-tail-{}.jsonl",std::process::id()));
+        let path=std::env::temp_dir().join(format!("qmp-fixture-tail-{}.jsonl",std::process::id()));
         let mut log=fs::File::create(&path).unwrap();
         log.write_all(marker.as_bytes()).unwrap();
         let mut stream=ResetAfter(std::io::Cursor::new(inbound.into_bytes()));
@@ -1165,7 +1163,7 @@ mod tests {
         assert!(display::classify_display(Some(0),serial,false,&p.lifecycle,&p.evidence).is_err());
         assert!(browser::classify_speedometer_diagnostic("").unwrap_err().starts_with("unverified:"));
         drop(log);
-        assert_eq!(fs::read(&path).unwrap(),tail.as_bytes(),"retained tail bytes unchanged by replay");
+        assert_eq!(fs::read(&path).unwrap(),tail.as_bytes(),"fixture tail bytes unchanged by replay");
         fs::remove_file(path).unwrap();
     }
     #[test]

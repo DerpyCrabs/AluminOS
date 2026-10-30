@@ -9,7 +9,7 @@ superseded for this work. Preserve x86 source; run only ARM verification.
 | Track | Runner | Local branch | Remote source directory | Ownership |
 |---|---|---|---|---|
 | Desktop | spark-2 | `t3/ladybird-desktop-shell` | `~/Projects/AluminOS-shell-ec5c1a1b` | `ui/`, shell embedding, browser guest wiring |
-| Apps | spark-3 | `t3/7715dbfc` | `~/Projects/AluminOS-derp-7715dbfc` | derp integration and additive browser service bindings |
+| Apps | spark-3 | `t3/derp-media-app-integration` | `~/Projects/AluminOS-derp-7715dbfc` | derp integration and additive browser service bindings |
 | Platform | spark-1 | `t3/spark1-virtio-display` | Worker-selected isolated directory | drivers, board, lower runtime and platform tests |
 
 The parent owns integration and scope documentation. Coordinate shared files
@@ -66,3 +66,18 @@ prove guest acceptance.
 `~/Projects/derp-workspace` was absent at initial inspection; search known
 locations before declaring that reference unavailable. Never edit reference
 projects as a side effect of integration.
+
+## Coordinator regression: fresh-checkout QMP tests
+
+The QMP library tests included an ignored historical benchmark log at compile
+time. A source-only ARM checkout on spark-2 reproduced the missing-file compile
+failure. The test now consumes a three-message synthetic protocol fixture in
+`xtask/tests/fixtures/`, retaining the reset/quit lifecycle assertions without
+requiring or claiming a benchmark replay.
+
+On spark-2, nightly-2026-10-26, one build job:
+`cargo test -p xtask --lib qmp::tests` passes six tests; the existing real-QEMU
+smoke remains ignored. The isolated source tree is
+`~/Projects/AluminOS-parent-qmp-fixture`. Red/green output is retained on the
+coordinator under `target/parallel-arm-integration/qmp-fixture/`. This result
+proves test reproducibility and protocol regressions only, not guest UI behavior.

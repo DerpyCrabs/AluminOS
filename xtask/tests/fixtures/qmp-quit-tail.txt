@@ -1,0 +1,3 @@
+{"host-command":{"execute":"quit","id":"display-quit"}}
+{"event":"SHUTDOWN","data":{"guest":false,"reason":"host-qmp-quit"}}
+{"return":{},"id":"display-quit"}
