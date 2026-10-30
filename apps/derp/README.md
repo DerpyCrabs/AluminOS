@@ -110,3 +110,12 @@ of an unpublished native window only with explicit NeverStarted producer proof.
 `history-reopen-red.log` and `no-producer-red.log` retain failures;
 `no-producer-green02.log` records 13 ARM tests, including full desktop raster
 restoration after no-producer rollback. Draining and Running cannot use rollback.
+
+`python3 apps/derp/prepare_media.py artifacts/derp/media` provisions deterministic
+host-served text,320x180 quadrant PNG and4-second stereoS16@48kHz440Hz WAVE
+inputs. It rejects differing existing data and symlinks before writing any file;
+artifacts stay below checkout-root ignored directories. ARM waveform/PNG and
+preservation tests: `python3 apps/derp/tests/media_test.py`; symlink mutation red
+and2green retained as `artifacts/derp/media-fixtures-{red,green02}.log`.
+`media-inputs.json` records payload hashes. These inputs are not guest persistent
+storage, and their existence/resolution does not qualify native playback.
