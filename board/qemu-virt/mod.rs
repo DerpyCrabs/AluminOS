@@ -65,7 +65,7 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
 #[cfg(all(feature="test-gpu",not(feature="test-browser-gpu")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
 
-#[cfg(all(feature="test-browser-gpu",not(feature="test-browser-gpu-smp")))]
+#[cfg(all(feature="test-browser-gpu",not(feature="test-browser-gpu-smp"),not(feature="test-browser-audio")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
 
 #[cfg(feature="test-browser-gpu-smp")]
@@ -74,5 +74,11 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-smp-launch-contra
 /// Finite focused native-runtime gate budget; TCG is protocol evidence only.
 pub(crate) const SMP_RUNTIME_TEST_BUDGET_NS:u64=15_000_000_000;
 
-#[cfg(feature="test-audio")]
+#[cfg(all(feature="test-audio",not(feature="test-browser-audio")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("audio-launch-contract.txt");
+
+#[cfg(all(feature="test-browser-audio",not(feature="test-browser-audio-large")))]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-launch-contract.txt");
+
+#[cfg(feature="test-browser-audio-large")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-large-launch-contract.txt");

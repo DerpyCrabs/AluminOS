@@ -64,6 +64,11 @@ fn services() -> Option<&'static Services> {
     // SAFETY: published only once from Box::leak; never removed or freed.
     unsafe { SERVICES.load(Ordering::Acquire).as_ref() }
 }
+#[cfg(feature="test-browser-audio")]
+pub(crate) fn audio_thread_identity()->Option<(ThreadId,bool)> {
+    if !context_ok() || arch::runtime::current_cpu_index()!=Some(0){return None;}
+    let id=current_scheduler().current_id();Some((id,id==initial().id))
+}
 fn context_ok() -> bool {
     #[cfg(feature="test-browser-smp")]
     if arch::runtime::current_cpu_index().is_some_and(|cpu|cpu!=0) {
@@ -393,7 +398,9 @@ static TLS_CLOCK:TlsClock = TlsClock;
 static TLS_ENTROPY:TlsEntropy = TlsEntropy;
 static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
 
-pub const INITIAL_URL: &str = if cfg!(feature="test-browser-derp") {
+pub const INITIAL_URL: &str = if cfg!(feature="test-browser-audio") {
+    "https://aluminos.test/native-audio"
+} else if cfg!(feature="test-browser-derp") {
     "https://aluminos.test/desktop"
 } else if cfg!(feature="test-input-latency") {
     "https://aluminos.test/input-latency"
@@ -411,6 +418,7 @@ struct Boot {
     device: NativeNet, inputs:[crate::input_device::NativeInput;2], route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
     physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
+    #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] running:arch::smp::Running,
 }
 struct Entry { boot: Option<Boot> }
@@ -426,12 +434,13 @@ struct Started {
 // All allocations, temporary vectors and device moves finish here, under mask,
 // before any foreign callback or abandonable execution starts.
 fn setup(boot: Boot) -> Started {
-    let Boot {host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-smp")] running} = boot;
+    let Boot {host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
     let _mask = Mask::new(host);
     if !current_stack_admitted() {
         native_failure(format_args!("startup-stack rejected bounds={:?} sp={:#x}", mapping_stack(), context::stack_pointer()));
         fatal();
     }
+    #[cfg(feature="test-browser-audio")] crate::browser_audio::install(host,audio);
     stage("resources");
     #[cfg(feature="test-browser-smp")]
     if crate::browser_smp::homes().cpu_count()>2 {
@@ -487,6 +496,7 @@ fn setup(boot: Boot) -> Started {
     require(unsafe {children.register_initial(initial().id,initial().stack,initial().tls)});
     if CHILDREN.compare_exchange(ptr::null_mut(),children as *const _ as *mut _,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     require(THREADS.install(children));
+    #[cfg(feature="test-browser-audio")] crate::browser_audio::probe_engine_guard();
     stage("browser-owner");
     #[cfg(not(feature="test-browser-smp"))]
     let network = require(aluminos_network::Network::new(route,&mut device,host.now_ns()/1_000_000));
@@ -680,6 +690,7 @@ pub unsafe fn run(
     config:&boot_https::Config,resources:&browser_resources::Verified,device:NativeNet,inputs:[crate::input_device::NativeInput;2],
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
     console:board::Console,psci:Psci, display: Box<dyn aluminos_display::Display>,
+    #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] smp_prepared:arch::smp::Prepared,
 ) -> ! {
     let setup_mask = Mask::new(host);
@@ -739,7 +750,7 @@ pub unsafe fn run(
         stack,tls}));
     if INITIAL.compare_exchange(ptr::null_mut(),initial,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     let boot = Boot {host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
-        device,inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-smp")] running};
+        device,inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running};
     let task = unsafe {Task::foreign(Entry {boot:Some(boot)},enter)};
     // Retain initial handle; terminal Exit never joins/drops its task or owners.
     let mut handle = require(scheduler.spawn_prepared(identity,Box::new(RetainedStack(stack)),Box::new(RetainedTls(tls)),task));

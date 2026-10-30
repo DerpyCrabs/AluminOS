@@ -315,7 +315,7 @@ pub fn run_browser_qmp(arch:Arch, cmd:&mut Command, timeout:Duration,
 pub fn run_browser_google_qmp(cmd:&mut Command, timeout:Duration,
     log_path:&Path, serial:&Path, screenshot:&Path)
     ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false, Some(false), false)
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false, Some(Diagnostic::Google), false)
         .map(|(c,l,d,_,t)|(c,l,d,t))
 }
 /// Speedometer uses the same owned diagnostic capture/teardown, with strict
@@ -323,7 +323,12 @@ pub fn run_browser_google_qmp(cmd:&mut Command, timeout:Duration,
 pub fn run_browser_speedometer_qmp(cmd:&mut Command, timeout:Duration,
     log_path:&Path, serial:&Path, screenshot:&Path)
     ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
-    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(true), false)
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(Diagnostic::Speedometer), false)
+        .map(|(c,l,d,_,t)|(c,l,d,t))
+}
+pub fn run_browser_audio_qmp(cmd:&mut Command,timeout:Duration,log_path:&Path,serial:&Path,screenshot:&Path)
+    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(Diagnostic::Audio),false)
         .map(|(c,l,d,_,t)|(c,l,d,t))
 }
 fn check_browser(path:&Path, phase:&str, log_path:&Path, timeout:Duration)->io::Result<bool> {
@@ -374,6 +379,8 @@ fn check_input(path: &Path, phase: &str, log_path: &Path, timeout: Duration) -> 
     Ok(!completion.timed_out && completion.status.success())
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Diagnostic {Google,Speedometer,Audio}
 fn run_inner(
     cmd: &mut Command,
     timeout: Duration,
@@ -383,7 +390,7 @@ fn run_inner(
     preedit: Option<&Path>,
     browser_mode: bool,
     startup_only: bool,
-    google_diagnostic: Option<bool>,
+    google_diagnostic: Option<Diagnostic>,
     worker_network: bool,
 ) -> io::Result<(
     Completion,
@@ -392,7 +399,10 @@ fn run_inner(
     InputEvidence,
     TextEvidence,
 )> {
-    let speedometer_diagnostic = google_diagnostic == Some(true);
+    let speedometer_diagnostic = google_diagnostic == Some(Diagnostic::Speedometer);
+    let audio_diagnostic = google_diagnostic == Some(Diagnostic::Audio);
+    let mut audio_clicked = false;
+    let mut audio_page_ready = false;
     let google_diagnostic = google_diagnostic.is_some();
     let mut speedometer_result_captured = false;
     // Keep Unix socket paths below sockaddr_un's limit, regardless of checkout path.
@@ -549,7 +559,7 @@ fn run_inner(
                                 speedometer_result_captured = true;
                             }
                         }
-                        let stop_requested = fatal || speedometer_result_captured || (page_load && log_path.with_file_name("page-load-stop").exists())
+                        let stop_requested = fatal || speedometer_result_captured || (audio_diagnostic && (serial.contains("AUDIO-CONSUMER end frames=") || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
                             || (input_latency && log_path.with_file_name("input-latency-stop").exists());
                         let capture_requested = if input_latency {
                             match fs::read_to_string(log_path.with_file_name("input-latency-capture-request")) {
@@ -574,6 +584,12 @@ fn run_inner(
                                     writeln!(captures,"{record}")?;
                                 }
                                 fs::copy(&path,screenshot)?;
+                                if audio_diagnostic {
+                                    let pixels=fs::read(&path)?;
+                                    let header=b"P6\n1024 768\n255\n";
+                                    let offset=header.len()+(400*1024+40)*3;
+                                    audio_page_ready=pixels.starts_with(header) && pixels.get(offset..offset+3)==Some(&[24,35,45][..]);
+                                }
                                 if page_load {
                                     let stamp = |prefix: &str| serial.lines().rev().find_map(|line| {
                                         line.strip_prefix(prefix)?.split_whitespace().next()?.parse::<u64>().ok()
@@ -592,6 +608,18 @@ fn run_inner(
                                 google_acknowledged = true;
                                 next_shot = Instant::now() + capture_interval;
                             }
+                        }
+                        if audio_diagnostic && audio_page_ready && google_acknowledged && !audio_clicked && !stop_requested {
+                            protocol.evidence.screenshot_checked=true;
+                            audio_clicked=true;
+                            protocol.pending=Some("browser-google-input-audio-click".into());
+                            Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","id":"browser-google-input-audio-click","arguments":{"events":[
+                                {"type":"abs","data":{"axis":"x","value":6400}},
+                                {"type":"abs","data":{"axis":"y","value":8106}},
+                                {"type":"btn","data":{"down":true,"button":"left"}},
+                                {"type":"btn","data":{"down":false,"button":"left"}}
+                            ]}}))?;
+                            continue;
                         }
                         let failed = std::mem::take(&mut protocol.google_capture_failed);
                         if failed { next_shot = Instant::now() + capture_interval; }

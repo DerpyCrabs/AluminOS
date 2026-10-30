@@ -23,6 +23,8 @@ mod personality_backend;
 mod cxx_guest;
 #[cfg(feature = "test-browser")]
 mod browser_guest;
+#[cfg(feature="test-browser-audio")]
+mod browser_audio;
 mod copy_profile;
 #[cfg(feature="test-mapping-benchmark")]
 mod mapping_benchmark;
@@ -771,6 +773,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     namespace.inputs.take().expect("browser native inputs"),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
                     physical_pages, console, summary.psci, display,
+                    #[cfg(feature="test-browser-audio")] namespace.audio.take().expect("browser sound"),
                     #[cfg(feature="test-browser-smp")] smp_prepared) }
             }
             #[cfg(all(feature="test-cxx", not(feature="test-browser")))]
@@ -785,7 +788,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 desktop::draw(namespace.gpu.as_mut().expect("native GPU display")).expect("GPU panels");
                 writeln!(console, "AluminOS: GPU panels fenced=complete").expect("serial failed");
             }
-            #[cfg(feature="test-audio")]
+            #[cfg(all(feature="test-audio",not(feature="test-browser-audio")))]
             {
                 let audio=namespace.audio.as_mut().expect("native sound device");
                 use aluminos_audio::{Playback,QueuedPlayback};

@@ -68,6 +68,7 @@ impl Fixture {
     /// real peer handshake bounded by the existing30s guest connection budget;
     /// the independent450s whole-browser clock/lifecycle gate remains unchanged.
     pub fn start_browser(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_browser") }
+    pub fn start_audio(directory:&Path)->io::Result<Self>{Self::start_mode(directory,"serve_audio")}
     pub fn start_stress(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_stress") }
     pub fn start_worker(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_worker") }
     fn start_mode(directory: &Path, mode: &str) -> io::Result<Self> {

@@ -85,8 +85,8 @@ impl BrowserOwner {
         };
         if inputs.route.server_name != "aluminos.test"
             || inputs.route.authority != b"aluminos.test"
-            || inputs.route.endpoint.address != [10, 0, 2, 2]
-            || inputs.route.endpoint.port != 8443
+            || inputs.route.endpoint.address != crate::board::network::endpoint().address
+            || inputs.route.endpoint.port != crate::board::network::endpoint().port
             || inputs.roots.is_empty()
             || inputs.view_id == 0
         {

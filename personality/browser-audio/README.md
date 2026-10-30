@@ -1,0 +1,101 @@
+# Genuine native browser PCM consumer
+
+The pinned LibMedia PlaybackStream platform interface now has a native backend.
+Original decoder/mixer/provider code and all76 engine/dependency archives remain
+unchanged. The separate ARM platform object is frozen by SHA256; it supplies the
+weak platform factory documented by the original PlaybackStream.cpp. See proposed
+ADR0129 for ownership, worker scheduling, clock and pointer-boundary limits.
+
+Runner/source: spark1, `/home/crab/Projects/AluminOS-platform-d72254c1`, two build
+jobs. The2GiB attempt was retained;8GiB qualification was explicitly authorized
+only after the parent stopped the user's identified LLM container and confirmed
+115GiB available. No consumer VM or source directory was created on Spark3.
+The profile uses one vCPU and private fixture TCP18443; no apps backend is used.
+
+## Reproduction
+
+Read-only accepted compile headers/database were copied into `target/audio-cxx`
+from the authenticated apps cache; the compiler SHA256 is checked. Compile using
+`python3 personality/browser-audio/compile.py --cache target/audio-cxx --output
+ target/audio-cxx/NativePlaybackStream.o` (one shell line). The command/provenance
+record includes source/header/compiler/object hashes. The accepted archive
+bundle is copied byte-identically into `target/cxx-trials/osrasterinterface01`.
+The freezer requires an explicit real allocated store on spark1; it preserves
+all descriptor/archive/order/hash/symlink/output-outside-store checks.
+
+```
+export PATH=$HOME/.cargo/bin:$PWD/target/platform-bin:$PATH
+export CARGO_BUILD_JOBS=2
+export CARGO_HOME=$PWD/target/cargo-home CARGO_NET_OFFLINE=true
+export ALUMINOS_ARM_TRIAL_STORE=$PWD/target/cxx-trials
+export ALUMINOS_ARM_BROWSER_CANDIDATE=osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c
+export ALUMINOS_AUDIO_BROWSER_MEMORY=8192
+export ALUMINOS_AUDIO_QEMU=$PWD/target/audio-qemu-network/build/qemu-system-aarch64
+export ALUMINOS_AUDIO_SLIRP=$PWD/target/audio-lib/libslirp.so.0.4.0
+export ALUMINOS_AUDIO_PLATFORM=$PWD/target/audio-cxx/NativePlaybackStream-v6.o@a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113
+cargo xtask run --target aarch64 --case browser-audio --timeout 120
+```
+
+A new object build needs its own exact
+hash selection, never a bypass. The recorded private network+sound QEMU SHA256
+is37194bd1f3474a2b04fe375e3259ac8d816a690c9a49799f864bd331c4b773ee;
+its build uses audio-qemu/build.sh's explicit `enabled` third argument. The old
+sound-only and ordinary GPU/network pins remain unchanged. A private copied
+libslirp retains its existing8323b74... pin and explicit loader directory.
+
+For the genuine original-platform negative control, unset ALUMINOS_AUDIO_PLATFORM
+and set ALUMINOS_AUDIO_NEGATIVE=1. This links the original unavailable platform
+hook and must fail the audio gate. The source selection is recorded, not hidden.
+The default profile stays2GiB; only2048/8192 are accepted, with separate exact
+board contracts. TLS crates were copied read-only from a known runner into the
+dedicated Cargo home after Spark1 DNS download failures; no host DNS or service
+configuration was changed to make builds pass.
+
+## Retained actual guest evidence
+
+All paths below are under the dedicated remote source root's target/xtask/logs.
+Each retains the exact source manifest, boot image, command, firmware/QEMU hashes,
+serial, QMP, actual scanout and host capture. Local transcripts/capture copies
+remain under ignored artifacts/platform/.
+
+- 2GiB failure: `run-1793398956708390240-3856790`. Real media page fetched, then
+  accepted allocator's256MiB aligned arena request failed:65536pages required,
+ 61191free. No smaller-profile success is claimed.
+- 8GiB original-hook negative: `run-1793399513684221877-3889132`. Real page and
+ 96044-byte WAV fetched; original LibMedia reports audio output unavailable.
+- Initial genuine consumer: `run-1793399786045207551-3904727`. Genuine440Hz PCM
+  was produced, but source inspection found ignored target_latency_ms and loss
+  of startup samples. Its16532audible frames fail the later stronger extent gate.
+  Both the original weaker pass and stronger red are retained.
+- Strong GREEN: `run-1793400484784405141-3942612`, boot child
+ `aarch64-browser-audio-1793400524816308608-3942612`. Native worker18 submitted
+ 24480frames, completed24480, and received47920nonzero samples, matching the known
+  encoded source's nonzero count. Host capture passes19460audible frames,
+  stereo identity and440Hz half-period50.0. Requested100ms priming precedes the
+  first data request; playback elapsed time anchors at the first accepted period.
+  No sample-value readiness heuristic, decoder/mixer algorithm change or synthetic
+  guest tone was introduced. The host serves an actual WAV; the real media path
+  fetches/demuxes/decodes it before calling this backend.
+
+Actual engine-owner rejection, stale-token rejection and nonreused tokens are
+checked before foreign constructors. The bound callback worker alone may borrow
+the device. QMP sends a physical button click only after actual page pixels are
+captured. The final capture visibly says Ended and was inspected. Acknowledged
+host quit and waveform checks are mandatory; serial success alone cannot pass.
+
+## Regression gates and limits
+
+`cargo test -p xtask` passes on ARM. Standalone ARM checks:
+`test-freeze.py` (3 pinned-object cases), `test-period.py` (1000 bounded Busy
+attempts retain exactly one callback result, with actual drop-on-Busy mutation
+rejected), and `test-capture.py` (full known source accepted; lost start, wrong
+frequency, wrong channels, silence and rate rejected). These scripts live here
+and are included in the host gate. Generated test inputs/output stay in target/.
+The Busy model is not itself a real guest playback result; the actual PCM guest
+and standalone driver's Busy/completion gates provide separate device evidence.
+
+One fixed native output and signed16-bit stereo48kHz are supported. The native
+clock is an elapsed/accounted-queue estimate, not calibrated physical-speaker
+presentation time. Generic mixing, arbitrary hardware/rates and full audio/video
+codec parity are not claimed. Live pause/drain/discard/resume and app-consumer
+lifecycle qualification remain separately tracked beyond this one-play milestone.

@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import ssl
@@ -47,6 +48,30 @@ def prepare(directory):
     for name in ['ca.key', 'server.key']:
         (directory / name).chmod(0o600)
 
+
+
+def native_audio_tone():
+    import array, io, math, wave
+    samples=array.array('h')
+    for frame in range(24000):
+        sample=round(8192*math.sin(2*math.pi*440*frame/48000))
+        samples.extend((sample,-sample))
+    if sys.byteorder!='little':samples.byteswap()
+    output=io.BytesIO()
+    with wave.open(output,'wb') as sound:
+        sound.setnchannels(2);sound.setsampwidth(2);sound.setframerate(48000)
+        sound.writeframes(samples.tobytes())
+    return output.getvalue()
+
+
+def native_audio_page():
+    return b'''<!doctype html><meta charset="utf-8"><title>Native audio fixture</title>
+<style>body{background:#18232d;color:#eff5fa;font:24px sans-serif}button{position:absolute;left:80px;top:100px;width:260px;height:80px;font:24px sans-serif}#status{position:absolute;left:80px;top:220px}</style>
+<button id="play">Play real media</button><p id="status">Ready</p>
+<audio id="media" preload="auto" src="/native-tone.wav"></audio>
+<script>const media=document.getElementById('media'),status=document.getElementById('status');
+document.getElementById('play').onclick=()=>{status.textContent='Starting';media.play().then(()=>status.textContent='Playing').catch(e=>status.textContent='Error '+e.name)};
+media.onended=()=>{status.textContent='Ended';media.pause()};</script>'''
 
 
 def browser_page(nonce):
@@ -131,7 +156,7 @@ window.inputLatency={sequence:0,keys:0,wheels:0,scrolls:0,scrollTop:0};
 </script><meta name="fixture-nonce" content="''' + nonce + '">').encode()
 
 
-def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5):
+def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443):
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
@@ -193,6 +218,25 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5):
         do_DELETE = do_POST
         def do_GET(self):
             if self.derp_proxy(): return
+            if self.path in ('/native-audio','/native-tone.wav') and self.headers.get_all('Host')==['aluminos.test']:
+                tone=self.path=='/native-tone.wav'
+                payload=native_audio_tone() if tone else native_audio_page()
+                code=200;start=0;end=len(payload)-1
+                requested=self.headers.get('Range') if tone else None
+                if requested:
+                    match=re.fullmatch(r'bytes=(\d+)-(\d*)',requested)
+                    if not match or int(match[1])>=len(payload):self.send_error(416);return
+                    start=int(match[1]);end=min(int(match[2]) if match[2] else end,end)
+                    if end<start:self.send_error(416);return
+                    code=206
+                self.send_response(code)
+                self.send_header('Content-Type','audio/wav' if tone else 'text/html; charset=utf-8')
+                if code==206:self.send_header('Content-Range',f'bytes {start}-{end}/{len(payload)}')
+                self.send_header('Accept-Ranges','bytes')
+                self.send_header('Content-Length',str(end-start+1));self.send_header('Connection','close')
+                self.end_headers();self.wfile.write(payload[start:end+1]);self.close_connection=True
+                print(f'NATIVE AUDIO {"TONE" if tone else "PAGE"} response={code} bytes={end-start+1} nonce={nonce}',flush=True)
+                return
             if os.environ.get('ALUMINOS_PAGE_LOAD') == '1' and self.path == '/page-load-blank' and self.headers.get_all('Host') == ['aluminos.test']:
                 payload=b'<!doctype html><title>Ready</title>'
                 self.send_response(200)
@@ -285,7 +329,7 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(directory / 'server.pem', directory / 'server.key')
-    with Server(('127.0.0.1', 8443), Handler) as server:
+    with Server(('127.0.0.1', port), Handler) as server:
         (directory / 'ready').write_text(f'{os.getpid()}\n')
         server.serve_forever(poll_interval=0.05)
 
@@ -302,4 +346,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30), 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])

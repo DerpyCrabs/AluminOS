@@ -576,3 +576,4 @@ version = 1
 "personality/derp-desktop/runtime.rs" = 40 # ADR0130 owner-gated C ABI conversion and exports.
 "personality/derp-desktop/tests/boundary.rs" = 16
 "apps/derp/src/associations.rs" = 0
+"kernel/src/browser_audio.rs" = 12 # ADR0129: oneCPU retained worker ownership and direct PCM pointer ABI.

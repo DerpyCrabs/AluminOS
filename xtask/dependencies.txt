@@ -30,3 +30,5 @@ qemu_smp_binary=588251a9f278946869b9f74f7a65854c377f86021cf244fb9a389ed657ecb37c
 
 # Private ARM sound PCM_INFO used-length correction, ADR0126.
 qemu_arm_audio_binary=cc0d959b6f607a5d0fd92eb5fd99c2bc15d1b2633d31c527438f786e1d7ebc1f
+
+qemu_arm_browser_audio_binary=37194bd1f3474a2b04fe375e3259ac8d816a690c9a49799f864bd331c4b773ee

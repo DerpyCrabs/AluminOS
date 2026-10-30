@@ -5,6 +5,12 @@ use std::collections::BTreeMap;
 pub const X86_SMP_CPU: &str = "Nehalem-v1,tcg-tsc-deadline=on,tcg-tsc-deadline-smp=on,tsc-deadline=on,tsc-frequency=1000000000,enforce";
 /// Focused cold-boot profile only. Actual count remains recorded in QEMU argv
 /// and must match the independently validated per-CPU guest evidence.
+pub fn audio_memory_value(value:&str)->Result<&'static str,&'static str>{
+    match value {"2048"=>Ok("2048M"),"8192"=>Ok("8192M"),_=>Err("audio browser memory must be explicit2048 or8192MiB")}
+}
+pub fn audio_browser_memory()->Result<&'static str,&'static str>{
+    audio_memory_value(&std::env::var("ALUMINOS_AUDIO_BROWSER_MEMORY").unwrap_or_else(|_|"2048".into()))
+}
 pub fn topology_cpus() -> Result<usize, &'static str> {
     let text=std::env::var("ALUMINOS_TOPOLOGY_CPUS").unwrap_or_else(|_|"2".into());
     let cpus=text.parse::<usize>().map_err(|_|"invalid topology CPU count")?;
@@ -31,17 +37,21 @@ fn gpu_framebuffer_baseline(arch: Arch, args: &[String]) -> Result<Vec<String>, 
         }
         Ok(baseline)
 }
+fn audio_baseline(args:&[String])->Result<Vec<String>, &'static str> {
+    let mut baseline=args.to_vec();
+    let index=baseline.iter().position(|v|v=="-audiodev").ok_or("missing WAV backend")?;
+    let backend=baseline.get(index+1).ok_or("missing WAV value")?;
+    if !backend.starts_with("wav,id=audio0,path=/") || !backend.ends_with("/audio.wav") || backend.matches(',').count()!=2 {return Err("changed WAV backend");}
+    baseline.drain(index..index+2);
+    let index=baseline.iter().position(|v|v=="virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off").ok_or("missing sound device")?;
+    if index==0 || baseline[index-1]!="-device" {return Err("invalid sound option");}
+    baseline.drain(index-1..=index);
+    Ok(baseline)
+}
 pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if case==ImageCase::Audio {
         if arch!=Arch::Aarch64 {return Err("audio ARM only");}
-        let mut baseline=args.to_vec();
-        let index=baseline.iter().position(|v|v=="-audiodev").ok_or("missing WAV backend")?;
-        let backend=baseline.get(index+1).ok_or("missing WAV value")?;
-        if !backend.starts_with("wav,id=audio0,path=/") || !backend.ends_with("/audio.wav") || backend.matches(',').count()!=2 {return Err("changed WAV backend");}
-        baseline.drain(index..index+2);
-        let index=baseline.iter().position(|v|v=="virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off").ok_or("missing sound device")?;
-        if index==0 || baseline[index-1]!="-device" {return Err("invalid sound option");}
-        baseline.drain(index-1..=index);
+        let baseline=audio_baseline(args)?;
         return validate_base(arch,&baseline);
     }
     if case == ImageCase::Gpu {
@@ -133,6 +143,11 @@ pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str>
 /// Validate an explicitly selected network image and its exact memory budget.
 /// Public SMP desktop and large ARM browser profiles use separate 8GiB contracts.
 pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
+    if case==ImageCase::BrowserAudio {
+        if arch!=Arch::Aarch64 {return Err("audio browser ARM only");}
+        let base=audio_baseline(args)?;let base=gpu_framebuffer_baseline(arch,&base)?;
+        return validate_network_framebuffer(arch,case,&base);
+    }
     if case.uses_gpu() {
         let baseline = gpu_framebuffer_baseline(arch, args)?;
         return validate_network_framebuffer(arch, case, &baseline);
@@ -141,7 +156,7 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
 }
 fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
-    let memory = if case.uses_large_browser_profile() {
+    let memory = if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
         if arch != Arch::Aarch64 { return Err("large browser launch requires ARM"); }
         "8192M"
     } else { "512M" };
@@ -208,6 +223,9 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case==ImageCase::BrowserAudio {return if audio_browser_memory().expect("audio memory")=="8192M" {
+        include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt")
+    } else {include_bytes!("../../board/qemu-virt/browser-audio-launch-contract.txt")};}
     if arch==Arch::X86_64&&case==ImageCase::BrowserSmp {return include_bytes!("../../board/qemu-q35/smp-network-launch-contract.txt");}
     if case == ImageCase::BrowserGpuSmp && arch == Arch::Aarch64 {
         return include_bytes!("../../board/qemu-virt/browser-gpu-smp-launch-contract.txt");

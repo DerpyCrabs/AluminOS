@@ -406,6 +406,9 @@ pub fn qemu_args_for_case(
         let memory = args.iter().position(|a| a == "-m").unwrap();
         args[memory + 1] = "8192M".into();
     }
+    if case==ImageCase::BrowserAudio {
+        let memory=args.iter().position(|a|a=="-m").unwrap();args[memory+1]=launch::audio_browser_memory().expect("audio memory").into();
+    }
     if case.uses_display() {
         if case.uses_gpu() {
             args.extend(["-device", "virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off"].map(str::to_owned));
@@ -420,7 +423,7 @@ pub fn qemu_args_for_case(
         args.extend(["-device", "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
             "-device", "virtio-tablet-pci,disable-legacy=on,disable-modern=off"].map(str::to_owned));
     }
-    if case==ImageCase::Audio {
+    if matches!(case,ImageCase::Audio|ImageCase::BrowserAudio) {
         args.extend(["-audiodev".into(),format!("wav,id=audio0,path={}",fat.parent().unwrap().join("audio.wav").display()),
             "-device".into(),"virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off".into()]);
     }

@@ -109,6 +109,14 @@ fn main() {
             println!("cargo:rustc-link-arg=--undefined={symbol}");
         }
         println!("cargo:rustc-link-arg=--no-undefined");
+        if env::var_os("CARGO_FEATURE_TEST_BROWSER_AUDIO").is_some() {
+            assert!(target=="aarch64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_BROWSER_SMP").is_none(),"audio consumer is explicit single-CPU ARM");
+            if let Some(object)=env::var_os("ALUMINOS_AUDIO_PLATFORM_OBJECT") {
+                let object=PathBuf::from(object);assert!(object.is_absolute() && object.is_file());
+                println!("cargo:rustc-link-arg={}",object.display());
+                println!("cargo:rerun-if-changed={}",object.display());
+            } else {assert!(env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1"),"missing frozen native audio object");}
+        }
         println!("cargo:rustc-link-arg=--start-group");
         for name in &names[..archive_count] {
             println!("cargo:rustc-link-arg={}", inputs.join(name).display());
@@ -117,6 +125,8 @@ fn main() {
         println!("cargo:rustc-link-arg={}", inputs.join(names[archive_count]).display());
         println!("cargo:rerun-if-changed={}", list.display());
     }
+    println!("cargo:rerun-if-env-changed=ALUMINOS_AUDIO_PLATFORM_OBJECT");
+    println!("cargo:rerun-if-env-changed=ALUMINOS_AUDIO_NEGATIVE");
     println!("cargo:rerun-if-env-changed=ALUMINOS_CXX_INPUTS");
     println!("cargo:rerun-if-env-changed=ALUMINOS_BROWSER_INPUTS");
     assert!(!threads || (target == "x86_64-unknown-none" && !input), "thread smoke is a separate x86-64 image");

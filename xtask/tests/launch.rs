@@ -394,3 +394,18 @@ fn audio_launch_is_arm_only_and_rejects_extra_backends_and_devices() {
     bad[at+1]="wav,id=audio0,path=/target/audio/audio.wav,out.frequency=8000".into();
     assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Audio,&bad).is_err());
 }
+
+#[test]
+fn browser_audio_memory_is_explicit_and_profile_stays_closed() {
+    assert_eq!(xtask::launch::audio_memory_value("2048"),Ok("2048M"));
+    assert_eq!(xtask::launch::audio_memory_value("8192"),Ok("8192M"));
+    for value in ["0","512","4096","all","8192M",""] {assert!(xtask::launch::audio_memory_value(value).is_err());}
+    let case=ImageCase::BrowserAudio;
+    let args=xtask::qemu_args_for_case(Arch::Aarch64,Path::new("/target/audio/fat"),Path::new("/code"),Path::new("/vars"),case);
+    assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&args).is_ok());
+    for extra in [vec!["-device","intel-hda"],vec!["-audiodev","pa,id=other"],vec!["-netdev","tap,id=other"]] {
+        let mut bad=args.clone();bad.extend(extra.into_iter().map(str::to_owned));
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&bad).is_err());
+    }
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&args).is_err());
+}

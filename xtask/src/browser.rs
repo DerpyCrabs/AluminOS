@@ -408,3 +408,22 @@ pub fn capture_speedometer20_result(serial: &str) -> Result<Option<String>, Stri
     }
     Ok(captured)
 }
+
+/// A native tone consumer is accepted only with real device completion, rendered
+/// scanout and acknowledged clean host quit; the host separately verifies WAV.
+pub fn classify_audio(code:Option<i32>,serial:&str,timed_out:bool,lifecycle:&crate::Lifecycle,display:&crate::display::DisplayEvidence)->Result<crate::Verdict,String> {
+    if code!=Some(0) || timed_out || !serial.ends_with('\n') || google_fatal(serial)
+        || lifecycle.rejected_event || lifecycle.shutdowns!=["host-qmp-quit"]
+        || !display.quit_requested || !display.quit_acknowledged || !display.screenshot_checked {return Err("native audio requires clean device/guest/QMP completion".into());}
+    if serial.contains("Audio output is not available for this platform") {return Err("upstream native audio platform is unavailable (negative control)".into());}
+    if !serial.contains("AUDIO-CONSUMER owner-guard engine=denied stale=denied tokens=nonreused") {return Err("missing actual engine-owner audio guard proof".into());}
+    let mut end=false;
+    for line in serial.lines() {
+        if let Some(fields)=line.strip_prefix("AluminOS: browser-native AUDIO-CONSUMER end ") {
+            let value=|key:&str| fields.split_whitespace().find_map(|field|field.strip_prefix(key)?.parse::<u64>().ok());
+            if value("frames=").is_some_and(|frames|frames>=12000 && Some(frames)==value("completed=")) && value("nonzero=").is_some_and(|n|n>=20000) {end=true;}
+        }
+    }
+    if !end || !serial.contains("AUDIO-CONSUMER begin worker=") {return Err("native audio consumer data/retirement evidence missing".into());}
+    Ok(crate::Verdict::Pass)
+}
