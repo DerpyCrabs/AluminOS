@@ -933,6 +933,7 @@ fn architecture_check(root: &Path) -> Result<()> {
 // The explicit Browser command checks its affected host contract and policy.
 // It does not rebuild the historical dual-target suite during x86-only work.
 fn browser_host_checks(root:&Path)->Result<()> {
+    derp_host_checks(root)?;
     checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-chrome/Cargo.toml", "--target-dir"])
         .arg(root.join("target/browser-chrome")).current_dir(root))?;
     checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-interaction/Cargo.toml", "--target-dir"])
@@ -960,7 +961,22 @@ fn input_host_checks(root: &Path) -> Result<()> {
     checked(Command::new("cargo").args(["test", "--locked", "-p", "xtask", "--test", "input"]).current_dir(root))?;
     architecture_check(root)
 }
+fn derp_host_checks(root: &Path) -> Result<()> {
+    // These crates have independent workspaces, so the root package test list
+    // cannot cover their shared-registry lifecycle and native close protocol.
+    for (manifest, target) in [
+        ("apps/derp/Cargo.toml", "target/derp"),
+        ("personality/derp-desktop/Cargo.toml", "target/derp-boundary"),
+    ] {
+        checked(Command::new("cargo")
+            .args(["test", "--manifest-path", manifest, "--target-dir"])
+            .arg(root.join(target))
+            .current_dir(root))?;
+    }
+    Ok(())
+}
 fn host_checks(root: &Path) -> Result<()> {
+    derp_host_checks(root)?;
     checked(
         Command::new("rustup")
             .args([

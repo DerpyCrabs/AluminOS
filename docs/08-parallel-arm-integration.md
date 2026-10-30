@@ -17,8 +17,11 @@ before edits. Each worker commits in its isolated local worktree and deploys
 only to its dedicated remote source tree. Do not use the unmodified remote
 wrapper for these tracks: it routes every ARM run to spark-3.
 
-Spark-1 runs personal services. Provisioning must preserve them; start with two
-build jobs and a guest of at most 2 GiB given the observed available memory.
+Spark-1 runs personal services. Initially its available memory limited the guest
+to 2 GiB. At the user's request, the parent stopped its `glm53-flash-tf` LLM
+container; verified available memory increased to 115 GiB. The platform track
+may now qualify an explicit 8 GiB browser/audio guest on its own runner, retaining
+the earlier 2 GiB OOM result. Preserve other services and use two build jobs.
 Spark-2/3 builds use at most eight jobs. Use nightly-2026-10-26 and explicit
 `--target aarch64` guest cases.
 
@@ -148,3 +151,14 @@ This is device playback acceptance, not browser media acceptance. Combined
 browser/audio launch, genuine decoder-to-PCM binding, backpressure/scheduling and
 actual derp media controls remain open. No native component gained a process,
 address space or service protocol.
+
+## Integrated app regression coverage
+
+The default and explicit Browser host checks now run the independently
+workspaced `apps/derp` and `personality/derp-desktop` tests. This covers shared
+window identity, app lifecycle and the actual native C ABI, including retry
+after stop-task admission fails. On spark-3, the complete
+`cargo +nightly-2026-10-26 xtask host-test --target aarch64` command passed,
+including ten app tests and the boundary test. Raw output is retained at
+coordinator `target/parallel-arm-integration/host-checks-arm.log`; source ran in
+`~/Projects/AluminOS-parent-apps-review`. This does not establish guest app usage.
