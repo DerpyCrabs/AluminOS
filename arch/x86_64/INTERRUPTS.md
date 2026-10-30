@@ -1,4 +1,4 @@
-# Bootstrap xAPIC, IOAPIC and TSC deadline
+# Primary LAPIC, IOAPIC and TSC deadline
 
 Implementation for independent review and parent-owned guest acceptance. IRQs
 have fixed atomic counter handlers; this is not a completed uACPI callback API.
@@ -16,11 +16,13 @@ mapping authorization.
 CPL0 bootstrap CPU with IF=0, current permanent owned fatal IDT/GDT/TSS, and
 stable code/storage/stack mappings. Parent must already mask the legacy PIC,
 resolve any ACPI routing overrides, and establish direct APIC message routing
-without interrupt remapping. No EL0/ring3, SMP, x2APIC or later descriptor
-mutation is supported. Existing memory/fault verification expecting IF=0 and
+without interrupt remapping. CPL0 is retained throughout. CPUID selects x2APIC
+MSRs where offered, otherwise xAPIC UC MMIO; IOAPIC/direct MSI destinations
+remain restricted to eight-bit physical APIC IDs and reject truncation. Native
+SMP admission below is the sole supported later descriptor handoff. Existing memory/fault verification expecting IF=0 and
 its original IDT must finish before this explicit IRQ-phase handoff.
 
-The backend validates enabled xAPIC and APIC-base MSR against the supplied PA,
+The backend validates the enabled LAPIC and APIC-base MSR against the supplied PA,
 masks controller sources, copies all exception gates 0..31 unchanged (including
 IST fault paths), and installs IRQ gates 32..255 into permanent image storage.
 GSI pins (max 120) use vectors 32..151; MSI vectors 160..223; timer vector 240;
@@ -273,3 +275,54 @@ No CF8/CFC config owner currently exists here, so none is reported. Caller adds
 serial/framebuffer and any separately owned configuration ports. Getters confer
 no mapping/access authority, and unsafe ceilings remain unchanged. ADR0022
 records the focused selection test and kernel runtime-guard acceptance format.
+
+## Focused SMP handoff (Goal1c)
+
+The sole-primary Controller contract above still governs ordinary images.
+`test-smp` may terminally transfer local LAPIC/deadline programming to the
+architecture SMP owner after the existing bootstrap tests, before Host or
+foreign admission. Limine MP descriptors must match the enabled MADT UID/APIC
+set exactly. Each admitted CPU installs private GDT/TSS/exception/IRQ stacks,
+uses GS for its immutable home record and preserves FS for task TLS. CPUID
+selects x2APIC when offered, otherwise xAPIC; the pinned four-CPU TCG profile
+currently verifies xAPIC only. Timer240, wake IPI241 and spurious255 have finite
+assembly handlers, with IRQs on private IST4. No Rust or allocator runs there.
+
+The shared mapping owner uses LAPIC NMI-delivery IPIs on private IST1 to make
+progress while a peer waits for the mapping lock with IF=0. These require the
+closed board's exclusive NMI-use contract, forbid PGE/PCIDE, and ACK only after
+a complete CR3 reload. See ADR0116 for BBM ordering, failure retention and actual
+fault/negative-control gates. A maskable shootdown vector alone would deadlock.
+
+Focused schedulers use the shared Homes and WaitDomain contracts with local
+CPU-tagged LIFO IRQ tokens. Idle masks through epoch check and TSC-deadline
+programming, then executes `STI; HLT; CLI`; the STI shadow closes the pending-IPI
+window. Both hardware IF restoration and rejected foreign/stale/order tokens
+are exercised on all four CPUs. The million-wake gate is green. These terminal
+profiles do not yet retain the original device Runtime for a multi-CPU browser;
+production Host/personality/executor admission remains separate stage4 work.
+No simultaneous x86 execution or KVM concurrency is established by TCG.
+
+
+## Native four-CPU handoff (Goal1c)
+
+`arch/x86_64/smp_host.rs` retains CPU0's actual Runtime, timer binding and IRQ
+IDT, installs its private GS/NMI/wake slots with local IRQs masked, and gives
+each AP its own GDT/TSS/exception IDT, ISTs and TSC-deadline timer. All IRQ gates
+use the corresponding private IST4. FS belongs to ABI task TLS; GS remains the
+fixed CPU record throughout CPL0 execution, without SWAPGS. Native idle holds
+the same-CPU LIFO IRQ token across epoch/IRQ observation checks and deadline
+programming, then executes `STI; HLT; CLI`.
+
+Native device routing consumes an authenticated still-masked PCI/DMA source and
+a CPU0-issued live destination receipt. CPU0 reserves a genuine MSI binding,
+installs the destination's finite counter-only handler before source unmasking,
+and returns its actual MSI address/data. Vectors160–223 increment both the
+retained binding counter and a GS-relative destination counter before local
+EOI. There is no fabricated GIC redistributor/ITS on x86. ARM's neutral service
+adapter retains its original ITS ownership path.
+
+xAPIC delivery is verified under the pinned single-thread TCG closure. The
+x2APIC branch has host admission tests but no runtime hardware acceptance.
+ADR0116 defines the separate NMI-delivery-mode IPI TLB retirement protocol,
+its bounded ACK/fatal timeout, TCG limitations and required future x86 KVM run.

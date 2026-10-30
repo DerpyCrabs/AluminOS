@@ -51,3 +51,11 @@ When consumed from another workspace, carry the target-specific flags from
 `.cargo/config.toml` into that build. Cargo does not inherit dependency-local
 configuration. Keep runtime dependencies' default features disabled; host-only
 ring/rcgen/getrandom are dev dependencies.
+
+The browser explicitly supplies the versioned [Mozilla public root store](../../resources/tls/README.md).
+The provider also verifies RSA PKCS#1 v1.5 and RSA-PSS with SHA-256/384/512,
+using pinned RustCrypto `rsa =0.9.10` without std or private RSA operations.
+RSA keys are bounded to 2048–8192 bits. TLS 1.3 RSA CertificateVerify uses PSS;
+PKCS#1 v1.5 is available for certificate signatures. Full-chain tests retain
+hostname/root/signature rejection, and independent OpenSSL vectors cover all
+six algorithms. This adds neither RSA key exchange nor a verification bypass.

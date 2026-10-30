@@ -2,22 +2,14 @@
 //! No Host/Runtime reference or mutable table reference leaves this adapter.
 use super::{Active, State, capture, capture_runtime, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
 use crate::frame_owner::Pages;
-use core::{arch::asm, cell::UnsafeCell, marker::PhantomData,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering}};
+use core::{arch::asm, marker::PhantomData};
+#[path="../../kernel/src/shared_mappings.rs"]
+mod owner;
 
 pub(crate) struct SharedMappings {
-    active: UnsafeCell<&'static mut Active>,
-    locked: AtomicBool,
-    poisoned: AtomicBool,
+    owner: owner::SharedMappings<&'static mut Active>,
     expected: State,
-    metrics: [AtomicU64; 7],
 }
-// SAFETY: consumes the exclusive permanent Active borrow. All table/arena and
-// journal accesses are serialized by locked; guards never escape. Local CPU
-// controls are independently authenticated and masked for each transaction.
-// Immutable expected contains numbers only; no other Store/Publication owner
-// may access the retained arena. Hardware walks use the existing BBM protocol.
-unsafe impl Sync for SharedMappings {}
 impl SharedMappings {
     /// # Safety
     /// Every joining CPU has admitted these same roots and memory controls before
@@ -27,13 +19,13 @@ impl SharedMappings {
     pub(crate) unsafe fn new(active: &'static mut Active) -> Result<Self, &'static str> {
         if active._final_tables.is_none() { return Err("shared mapping owner poisoned"); }
         let expected = active.mapping_state;
-        Ok(Self { active: UnsafeCell::new(active), expected,
-            locked: AtomicBool::new(false), poisoned: AtomicBool::new(false),
-            metrics: [const { AtomicU64::new(0) }; 7] })
+        // SAFETY: this constructor consumes the unique retained Active; the
+        // existing authenticated local boundary remains mandatory below.
+        Ok(Self { owner: unsafe { owner::SharedMappings::new(active) }, expected })
     }
     // Read only after all workers publish DONE; fields are atomic regardless.
     pub(crate) fn metrics(&self) -> [u64; 7] {
-        core::array::from_fn(|i| self.metrics[i].load(Ordering::Acquire))
+        self.owner.metrics()
     }
     /// Authenticate the current CPU's privately registered IRQ vector and roots.
     /// No caller-provided pointer or CPU0 Runtime borrow grants this authority.
@@ -80,14 +72,14 @@ impl LocalMapping<'_> {
     pub(crate) fn map_profiled(&mut self, pages: Pages<'static>, layout: Layout,
         clock: Option<&super::MappingProfileClock>,
     ) -> Result<OwnedMapping, &'static str> {
-        let metrics = &self.shared.metrics;
+        let owner = &self.shared.owner;
         self.transaction(|active| {
             // SAFETY: transaction owns the complete journal and local boundary;
             // consumed authentic Pages supplies exclusive initialized backing.
             let before = active.report().block_leaves;
             let result = unsafe { active.map_owned_inner(pages, layout, clock) };
             if result.is_ok() {
-                metrics[6].fetch_add((active.report().block_leaves - before) as u64, Ordering::Relaxed);
+                owner.add_blocks((active.report().block_leaves - before) as u64);
             }
             result
         })
@@ -135,36 +127,13 @@ impl LocalMapping<'_> {
     }
     fn transaction<R>(&mut self, operation: impl FnOnce(&mut Active) -> Result<R, &'static str>) -> Result<R, &'static str> {
         let boundary = Boundary::enter(self)?;
-        let started = ticks();
-        let mut contended = false;
-        while self.shared.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            contended = true;
-            core::hint::spin_loop();
-        }
-        let acquired = ticks();
-        let unlock = Unlock(&self.shared.locked);
-        if self.shared.poisoned.load(Ordering::Acquire) { return Err("shared mapping poisoned"); }
-        // SAFETY: lock is exclusive, Active was permanently consumed at creation,
-        // no references escape this private operation. Interrupts cannot reenter.
-        let result = operation(unsafe { &mut **self.shared.active.get() });
-        if result.is_err() { self.shared.poisoned.store(true, Ordering::Release); }
-        let held = ticks().wrapping_sub(acquired);
-        let waited = acquired.wrapping_sub(started);
-        let metrics = &self.shared.metrics;
-        metrics[0].fetch_add(1, Ordering::Relaxed);
-        metrics[1].fetch_add(contended as u64, Ordering::Relaxed);
-        metrics[2].fetch_add(waited, Ordering::Relaxed);
-        metrics[3].fetch_add(held, Ordering::Relaxed);
-        metrics[4].fetch_max(waited, Ordering::Relaxed);
-        metrics[5].fetch_max(held, Ordering::Relaxed);
-        drop(unlock);
+        // SAFETY: same CPU-local guard as before the shared-owner extraction;
+        // private operations preserve ARM broadcast BBM and never expose Active.
+        let result=unsafe{self.shared.owner.with_local(ticks,|active|operation(active))}
+            .map_err(|error|match error {owner::Error::Poisoned=>"shared mapping poisoned",owner::Error::Operation(error)=>error});
         drop(boundary);
         result
     }
-}
-struct Unlock<'a>(&'a AtomicBool);
-impl Drop for Unlock<'_> {
-    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 struct Boundary { irq: State, fatal: State, saved: u64 }
 impl Boundary {

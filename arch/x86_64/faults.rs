@@ -123,6 +123,7 @@ struct Resources {
     nmi: Stack,
     machine_check: Stack,
     double_fault: Stack,
+    irq: Stack,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -133,20 +134,23 @@ mod hardware {
         cell::UnsafeCell,
         marker::PhantomData,
         ptr,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
     #[repr(C, align(4096))]
     struct Owned {
         claimed: AtomicBool,
+        code: AtomicU64,
         resources: UnsafeCell<Resources>,
     }
     // SAFETY: one AcqRel CAS authorizes initialization on the bootstrap CPU.
     // Afterwards only CPU descriptor/stack writes occur; no Rust references to
     // the contents are exposed. There is no reset/drop/reacquisition operation.
     unsafe impl Sync for Owned {}
-    static OWNED: Owned = Owned {
+    const FAULT_CPUS: usize = if cfg!(feature = "test-smp") { 64 } else { 1 };
+    static OWNED: [Owned; FAULT_CPUS] = [const { Owned {
         claimed: AtomicBool::new(false),
+        code: AtomicU64::new(0),
         resources: UnsafeCell::new(Resources {
             gdt: [0; GDT_ENTRIES],
             bootstrap_idt: [Gate::ZERO; 256],
@@ -155,8 +159,9 @@ mod hardware {
             nmi: Stack([0; STACK_BYTES]),
             machine_check: Stack([0; STACK_BYTES]),
             double_fault: Stack([0; STACK_BYTES]),
+            irq: Stack([0; STACK_BYTES]),
         }),
-    };
+    } }; FAULT_CPUS];
     global_asm!(
         r#"
         .section .text.aluminos_x86_fatal,"ax",@progbits
@@ -175,6 +180,7 @@ mod hardware {
 
     /// Noncloneable, !Send/!Sync evidence for this CPU; not an interrupt handle.
     pub struct Installed {
+        apic: u32,
         gdtr: Descriptor,
         idtr: Descriptor,
         cs: u16,
@@ -263,7 +269,8 @@ mod hardware {
         /// Descriptor contents have no exposed mutable Rust access after install.
         pub(crate) fn verify_current(&self) -> Result<(), Error> {
             let m = machine();
-            if !equal(m.gdtr, self.gdtr)
+            if (core::arch::x86_64::__cpuid(1).ebx >> 24) != self.apic
+                || !equal(m.gdtr, self.gdtr)
                 || !equal(m.idtr, self.idtr)
                 || m.cs != self.cs
                 || m.tr != TSS_SELECTOR
@@ -283,7 +290,51 @@ mod hardware {
     /// Half-open VIRTUAL range; parent verifies image identity/permissions/coverage.
     pub fn storage_extent() -> (u64, u64) {
         let start = ptr::addr_of!(OWNED) as u64;
-        (start, start + size_of::<Owned>() as u64)
+        (start, start + size_of::<[Owned; FAULT_CPUS]>() as u64)
+    }
+    /// Numeric private IRQ-stack bounds; no mapping/access authority is granted.
+    pub(crate) fn irq_stack_contains(cpu: usize, sp: u64) -> bool {
+        let Some(owned)=OWNED.get(cpu) else {return false;};
+        let bottom=owned.resources.get() as u64 + core::mem::offset_of!(Resources,irq) as u64;
+        bottom <= sp && sp < bottom + STACK_BYTES as u64
+    }
+    pub(crate) fn nmi_stack_contains(cpu:usize,sp:u64)->bool {
+        let Some(owned)=OWNED.get(cpu) else{return false;};
+        let bottom=owned.resources.get()as u64+core::mem::offset_of!(Resources,nmi)as u64;
+        bottom<=sp && sp<bottom+STACK_BYTES as u64
+    }
+    /// Numeric address of this CPU's permanently owned fatal/mapping vectors.
+    pub(crate) fn mapping_vectors(cpu:usize)->Result<(u64,u16),Error> {
+        let owned=OWNED.get(cpu).ok_or(Error::BootstrapState)?;
+        if owned.code.load(Ordering::Acquire)==0 {return Err(Error::BootstrapState);}
+        Ok((owned.resources.get()as u64+core::mem::offset_of!(Resources,final_idt)as u64,4095))
+    }
+    /// Authenticate private GDT/TSS/IST and current mapping IDT, IF=0.
+    pub(crate) fn verify_mapping_cpu(cpu:usize)->Result<(),Error> {
+        let owned=OWNED.get(cpu).ok_or(Error::BootstrapState)?;
+        let storage=owned.resources.get()as u64;
+        let code=owned.code.load(Ordering::Acquire);
+        if code==0 {return Err(Error::BootstrapState);}
+        let token=Installed {apic:core::arch::x86_64::__cpuid(1).ebx>>24,
+            gdtr:Descriptor{base:storage+core::mem::offset_of!(Resources,gdt)as u64,limit:511},
+            idtr:Descriptor{base:mapping_vectors(cpu)?.0,limit:4095},cs:code as u16,_cpu:PhantomData,
+            #[cfg(feature="test-memory")] probe_used:false};
+        token.verify_current()
+    }
+    /// Reserve NMI exclusively for lock-free shootdown on the closed SMP board.
+    /// # Safety
+    /// Current CPU exclusively owns this record, IF=0, valid image handler and
+    /// private GS publication installed. No request/peer NMI may be in flight
+    /// during installation. Entry preserves all state and uses this CPU's IST1.
+    pub(crate) unsafe fn install_shootdown(cpu:usize,entry:u64)->Result<(),Error> {
+        let owned=OWNED.get(cpu).ok_or(Error::BootstrapState)?;
+        let code=owned.code.load(Ordering::Acquire);
+        if code==0 {return Err(Error::BootstrapState);}
+        // SAFETY: exclusive initialization before protocol admission; permanent
+        // private IDT, no shared reference or later descriptor mutation.
+        unsafe {ptr::addr_of_mut!((*owned.resources.get()).final_idt).cast::<Gate>().add(2)
+            .write(Gate::new(entry,code as u16,1));}
+        Ok(())
     }
     /// Executable image entry; all gates terminate here without Rust/stdio/IRET.
     pub fn fatal_address() -> u64 {
@@ -307,6 +358,16 @@ mod hardware {
     /// Never re-enable interrupts, mutate resources through raw aliases, reload
     /// descriptors or execute on another CPU while relying on the returned token.
     pub unsafe fn install_fault_resources() -> Result<Installed, Error> {
+        // SAFETY: the bootstrap entry exclusively owns logical CPU zero.
+        unsafe { install_cpu(0) }
+    }
+    /// Install a distinct permanent GDT/TSS/IST on an admitted logical CPU.
+    /// # Safety
+    /// All install_fault_resources preconditions apply to this CPU. The caller
+    /// authenticates its immutable topology index and owns its private stack.
+    /// Peer CPUs use distinct entries; no returned token may migrate.
+    pub(crate) unsafe fn install_cpu(cpu: usize) -> Result<Installed, Error> {
+        let owned = OWNED.get(cpu).ok_or(Error::BootstrapState)?;
         let before = machine();
         if before.cr4 & (1 << 23) != 0
             || before.flags & (1 << 9) != 0
@@ -334,11 +395,11 @@ mod hardware {
         if !valid_boot_code(code) {
             return Err(Error::BootstrapState);
         }
-        OWNED
+        owned
             .claimed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::AlreadyInstalled)?;
-        let storage = OWNED.resources.get();
+        let storage = owned.resources.get();
         let (gdtr, bootstrap, final_idt);
         // SAFETY: exclusive one-shot claim, static permanent backing; pointer writes
         // avoid references to memory that hardware will subsequently modify.
@@ -352,6 +413,7 @@ mod hardware {
             tss.ist[0] = ptr::addr_of!((*storage).nmi) as u64 + STACK_BYTES as u64;
             tss.ist[1] = ptr::addr_of!((*storage).machine_check) as u64 + STACK_BYTES as u64;
             tss.ist[2] = ptr::addr_of!((*storage).double_fault) as u64 + STACK_BYTES as u64;
+            tss.ist[3] = ptr::addr_of!((*storage).irq) as u64 + STACK_BYTES as u64;
             ptr::write(ptr::addr_of_mut!((*storage).tss), tss);
             for vector in 0..256 {
                 ptr::write(
@@ -398,6 +460,7 @@ mod hardware {
             );
         }
         let installed = Installed {
+            apic: core::arch::x86_64::__cpuid(1).ebx >> 24,
             gdtr,
             idtr: final_idt,
             cs: before.cs,
@@ -406,9 +469,12 @@ mod hardware {
             probe_used: false,
         };
         installed.verify_current()?;
+        owned.code.store(before.cs.into(),Ordering::Release);
         Ok(installed)
     }
 }
+#[cfg(target_arch = "x86_64")]
+pub(crate) use hardware::{install_cpu,irq_stack_contains,nmi_stack_contains,mapping_vectors,verify_mapping_cpu,install_shootdown};
 #[cfg(target_arch = "x86_64")]
 pub use hardware::{Installed, fatal_address, install_fault_resources, storage_extent};
 
@@ -467,6 +533,7 @@ mod tests {
             offset_of!(Resources, nmi),
             offset_of!(Resources, machine_check),
             offset_of!(Resources, double_fault),
+            offset_of!(Resources, irq),
         ] {
             assert_eq!(offset % 4096, 0);
         }

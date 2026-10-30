@@ -97,21 +97,7 @@ mod native {
     #[cfg(feature="test-smp-host")]
     impl ItsSource {
         pub(crate) fn check(&self, host: &crate::acpi_host::BootstrapHost) -> Result<(), Error> {
-            if !self.domain.device.belongs_to(host) { return Err(Error::Device); }
-            // Configuration authority must still be live. An already initialized
-            // NIC may bus-master; DMA-off admission is not repeated or relaxed.
-            self.domain.device.config_read(4, aluminos_acpi::host::Width::U16)
-                .map_err(|_| Error::Device)?;
-            crate::virtio_device::interrupts_disabled(|offset, width| {
-                let width=match width {
-                    aluminos_virtio::Width::U8=>aluminos_acpi::host::Width::U8,
-                    aluminos_virtio::Width::U16=>aluminos_acpi::host::Width::U16,
-                    aluminos_virtio::Width::U32=>aluminos_acpi::host::Width::U32,
-                };
-                self.domain.device.config_read(offset,width).map(u64::from)
-                    .map_err(|_|aluminos_virtio::Error::Backend)
-            }).map_err(|_|Error::Device)?;
-            Ok(())
+            self.domain.check_service_source(host)
         }
         pub(crate) fn address(&self) -> u64 { self.address }
         pub(crate) fn device_id(&self) -> u32 { self.device_id }
@@ -193,6 +179,26 @@ mod native {
         }
         pub fn requester(&self) -> aluminos_pci::Address {
             self.device.address()
+        }
+        /// Authenticate an actual still-affine PCI source before route setup.
+        /// No numeric requester ID grants config or MSI programming authority.
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn check_service_source(&self,host:&crate::acpi_host::BootstrapHost)->Result<(),Error>{
+            if !self.device.belongs_to(host) { return Err(Error::Device); }
+            // Configuration authority must still be live. An already initialized
+            // NIC may bus-master; DMA-off admission is not repeated or relaxed.
+            self.device.config_read(4, aluminos_acpi::host::Width::U16)
+                .map_err(|_| Error::Device)?;
+            crate::virtio_device::interrupts_disabled(|offset, width| {
+                let width=match width {
+                    aluminos_virtio::Width::U8=>aluminos_acpi::host::Width::U8,
+                    aluminos_virtio::Width::U16=>aluminos_acpi::host::Width::U16,
+                    aluminos_virtio::Width::U32=>aluminos_acpi::host::Width::U32,
+                };
+                self.device.config_read(offset,width).map(u64::from)
+                    .map_err(|_|aluminos_virtio::Error::Backend)
+            }).map_err(|_|Error::Device)?;
+            Ok(())
         }
         /// ITS DeviceID is interrupt evidence ONLY, never used for buffer addresses.
         pub fn evidence(&self) -> &PendingDomain {

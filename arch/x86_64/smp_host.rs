@@ -1,0 +1,453 @@
+//! Retained primary Runtime and shared native Home admission. ADR0115/0116.
+use super::*;
+use crate::{acpi_host::BootstrapHost, frame_owner::Frames};
+use alloc::{boxed::Box, vec::Vec};
+use aluminos_acpi::host::Host;
+use core::marker::PhantomData;
+static WORK: AtomicBool = AtomicBool::new(false);
+static BOTTOMS: [AtomicUsize; CAPACITY] = [const { AtomicUsize::new(0) }; CAPACITY];
+static PRIMARY_ENTERED: AtomicBool = AtomicBool::new(false);
+static IDLE: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
+static IDLE_IPI: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
+pub(super) fn work_started() -> bool {
+    WORK.load(Ordering::Acquire)
+}
+pub(crate) struct Prepared {
+    boot: Boot,
+    ordered: Vec<&'static limine::mp::MpInfo>,
+    _local: PhantomData<*mut ()>,
+}
+pub(crate) struct Running {
+    boot: &'static Boot,
+    wake: &'static aluminos_platform::Binding,
+    _local: PhantomData<*mut ()>,
+}
+/// CPU0-issued, finite destination receipt after MP/local-controller join.
+/// Numeric readback supplies no MMIO or controller programming authority.
+pub(crate) struct ServiceDestination {
+    home: usize,
+}
+pub(crate) type StartedRedistributor = ServiceDestination;
+impl ServiceDestination {
+    pub(crate) fn home(&self) -> usize {
+        self.home
+    }
+    pub(crate) fn into_parts(self) -> Result<(usize, u64, usize), &'static str> {
+        if current_cpu_index() != Some(0)
+            || !WORK.load(Ordering::Acquire)
+            || STOP.load(Ordering::Acquire)
+            || self.home == 0
+            || self.home >= cpu_count()
+            || CPUS[self.home].ready.load(Ordering::Acquire) == 0
+            || CPUS[self.home].failed.load(Ordering::Acquire) != 0
+        {
+            return Err("service destination no longer live");
+        }
+        Ok((
+            self.home,
+            CPUS[self.home].apic.load(Ordering::Acquire),
+            CPUS[self.home].lapic.load(Ordering::Acquire) as usize,
+        ))
+    }
+}
+pub(super) fn destination(home: usize) -> Result<ServiceDestination, &'static str> {
+    let result = ServiceDestination { home };
+    if current_cpu_index() != Some(0)
+        || !WORK.load(Ordering::Acquire)
+        || STOP.load(Ordering::Acquire)
+        || home == 0
+        || home >= cpu_count()
+        || CPUS[home].ready.load(Ordering::Acquire) == 0
+        || CPUS[home].failed.load(Ordering::Acquire) != 0
+    {
+        return Err("service destination admission");
+    }
+    Ok(result)
+}
+/// # Safety
+/// Authentic retained owners, CPU0 foreground before any AP/foreign entry. No
+/// mutation during subsequent join; Host consumes Active before start_host.
+pub(crate) unsafe fn prepare(
+    active: &mut Active,
+    runtime: &Runtime,
+    acpi: &aluminos_acpi::Acpi,
+    frames: &'static Frames,
+    stack_pages: u64,
+) -> Result<Prepared, &'static str> {
+    if PREPARED.swap(true, Ordering::AcqRel) {
+        return Err("MP preparation repeated");
+    }
+    if !(256..=4096).contains(&stack_pages) {
+        return Err("dispatcher stack bound");
+    }
+    let response = MP.response().ok_or("Limine MP response")?;
+    let mp = response.cpus();
+    if mp.len() != 4 {
+        return Err("native x86 profile requires four CPUs");
+    }
+    let madt = aluminos_acpi::interrupts::Madt::parse(acpi.madt()).map_err(|_| "MADT")?;
+    let processors: Vec<_> = mp
+        .iter()
+        .map(|cpu| Processor {
+            uid: cpu.processor_id,
+            apic: cpu.lapic_id,
+        })
+        .collect();
+    let topology = Topology::reconcile(response.bsp_lapic_id, &processors, madt.entries())
+        .map_err(|_| "Limine/MADT topology")?;
+    let (lapic, physical) = runtime
+        .secondary_lapic_region()
+        .map_err(|_| "LAPIC mapping")?;
+    let boot = Boot {
+        roots: active.secondary_boot()?,
+        count: mp.len(),
+        lapic,
+        physical,
+        hz: runtime.frequency_hz(),
+        root: active.roots()[0],
+        tlb: Box::leak(Box::new(super::super::shootdown::Shootdown::new(mp.len()))),
+        frames,
+        host: None,
+        entry: None,
+        primary_timer: runtime.timer_count(),
+    };
+    let mut ordered = Vec::with_capacity(boot.count);
+    for (cpu, processor) in topology.cpus().iter().enumerate() {
+        ordered.push(
+            mp.iter()
+                .copied()
+                .find(|info| info.lapic_id == processor.apic)
+                .ok_or("MP identity")?,
+        );
+        CPUS[cpu]
+            .apic
+            .store(processor.apic.into(), Ordering::Release);
+        let mut pages = frames
+            .allocate(stack_pages, 1)
+            .map_err(|_| "dispatcher stack")?;
+        let bytes = pages.as_bytes_mut();
+        let bottom = bytes.as_mut_ptr() as usize;
+        BOTTOMS[cpu].store(bottom, Ordering::Release);
+        X86_SMP_STACKS[cpu].store(bottom + bytes.len(), Ordering::Release);
+        core::mem::forget(pages);
+    }
+    PREPARED_COUNT.store(boot.count, Ordering::Release);
+    Ok(Prepared {
+        boot,
+        ordered,
+        _local: PhantomData,
+    })
+}
+impl Prepared {
+    pub(crate) fn cpu_count(&self) -> usize {
+        self.boot.count
+    }
+    /// # Safety
+    /// Host permanently owns this preparation's Active/Runtime. No mutable device
+    /// borrow, mask or foreign callback spans join. Entry uses shared services
+    /// and its own fixed home; IRQ/NMI assembly never calls Rust.
+    pub(crate) unsafe fn start_host(
+        mut self,
+        host: &'static BootstrapHost,
+        entry: fn(usize, &'static BootstrapHost, &'static Frames),
+    ) -> Result<Running, &'static str> {
+        if super::super::runtime::current_cpu_index() != Some(0)
+            || super::super::runtime::host_mask_depth() != 0
+            || !super::super::interrupt::is_foreground_context()
+        {
+            return Err("primary Host admission");
+        }
+        self.boot.host = Some(host);
+        self.boot.entry = Some(entry);
+        // SAFETY: sole writer publishes the immutable permanent Boot once.
+        unsafe {
+            core::ptr::addr_of_mut!(BOOT).write(MaybeUninit::new(self.boot));
+        }
+        PUBLISHED.store(true, Ordering::Release);
+        // SAFETY: initialized above, immutable for all handlers' lifetime.
+        let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
+        // SAFETY: primary retains Runtime's IDT/device stubs and timer ownership;
+        // the private GS/NMI/wake slots are installed with local IRQs masked.
+        unsafe {
+            asm!("cli", options(nostack));
+            local_start(0, boot)
+        }?;
+        // SAFETY: vector241 was reserved and installed permanently by local_start;
+        // its CPU0 entry publishes the corresponding shared IRQ counter.
+        let wake = Box::leak(Box::new(unsafe {
+            aluminos_platform::Binding::new(u32::from(IPI))
+        }));
+        for (cpu, info) in self.ordered.iter().enumerate().skip(1) {
+            info.bootstrap(x86_smp_entry, cpu as u64);
+        }
+        let start = ticks();
+        while CPUS[..boot.count]
+            .iter()
+            .any(|c| c.ready.load(Ordering::Acquire) == 0)
+        {
+            if CPUS[..boot.count]
+                .iter()
+                .any(|c| c.failed.load(Ordering::Acquire) != 0)
+            {
+                return Err("native AP rejected");
+            }
+            if ticks().wrapping_sub(start) > boot.hz * 10 {
+                return Err("native AP join timeout");
+            }
+            core::hint::spin_loop();
+        }
+        let before = wake.count();
+        for cpu in 0..boot.count {
+            unsafe { notify(0, cpu, boot) }?;
+        }
+        let start = ticks();
+        while wake.count() == before
+            || CPUS[1..boot.count]
+                .iter()
+                .any(|c| c.timer.load(Ordering::Acquire) == 0 || c.ipi.load(Ordering::Acquire) == 0)
+        {
+            if ticks().wrapping_sub(start) > boot.hz * 10 {
+                return Err("native local timer/IPI proof");
+            }
+            core::hint::spin_loop();
+        }
+        // Every root holder now has NMI retirement, private local IRQ resources
+        // and the same coherent roots. Release precedes any AP Host service.
+        ALL_ADMITTED.store(true, Ordering::Release);
+        WORK.store(true, Ordering::Release);
+        Ok(Running {
+            boot,
+            wake,
+            _local: PhantomData,
+        })
+    }
+}
+impl Running {
+    pub(crate) fn primary_counter(&self) -> &'static aluminos_platform::Binding {
+        self.wake
+    }
+    pub(crate) fn service_destination(
+        &self,
+        home: usize,
+    ) -> Result<ServiceDestination, &'static str> {
+        destination(home)
+    }
+    pub(crate) fn report_start(&self, out: &mut impl Write) -> Result<(), &'static str> {
+        if !WORK.load(Ordering::Acquire) || STOP.load(Ordering::Acquire) {
+            return Err("native startup no longer live");
+        }
+        for cpu in 0..self.boot.count {
+            if CPUS[cpu].ready.load(Ordering::Acquire) != 1
+                || CPUS[cpu].timer.load(Ordering::Acquire) == 0
+                || CPUS[cpu].ipi.load(Ordering::Acquire) == 0
+                || !super::super::faults::irq_stack_contains(
+                    cpu,
+                    CPUS[cpu].irq_sp.load(Ordering::Acquire),
+                )
+            {
+                return Err("native private IRQ proof");
+            }
+            writeln!(
+                out,
+                "AluminOS: X86-SMP CPU id={cpu} apic={} timer={} ipi={} mode={} irq-stack=private",
+                CPUS[cpu].apic.load(Ordering::Acquire),
+                CPUS[cpu].timer.load(Ordering::Acquire),
+                CPUS[cpu].ipi.load(Ordering::Acquire),
+                if CPUS[cpu].x2.load(Ordering::Acquire) == 0 {
+                    "xapic"
+                } else {
+                    "x2apic"
+                }
+            )
+            .map_err(|_| "console")?;
+        }
+        writeln!(out,"AluminOS: SMP-HOST STARTED cpus=4 primary-runtime=retained mappings=shared roots=admitted").map_err(|_|"console")?;
+        Ok(())
+    }
+    pub(crate) fn finish(self, out: &mut impl Write) -> Result<(), &'static str> {
+        let start = ticks();
+        while CPUS[1..self.boot.count]
+            .iter()
+            .any(|c| c.work_done.load(Ordering::Acquire) == 0)
+        {
+            if ticks().wrapping_sub(start) > self.boot.hz * 10 {
+                return Err("native AP work completion");
+            }
+            core::hint::spin_loop();
+        }
+        STOP.store(true, Ordering::Release);
+        for cpu in 1..self.boot.count {
+            unsafe { notify(0, cpu, self.boot) }?;
+        }
+        let start = ticks();
+        while CPUS[1..self.boot.count]
+            .iter()
+            .any(|c| c.stopped.load(Ordering::Acquire) == 0)
+        {
+            if ticks().wrapping_sub(start) > self.boot.hz * 10 {
+                return Err("native AP stop timeout");
+            }
+            core::hint::spin_loop();
+        }
+        for cpu in 0..self.boot.count {
+            if CPUS[cpu].failed.load(Ordering::Acquire) != 0 {
+                return Err("native CPU failed");
+            }
+            writeln!(
+                out,
+                "AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true"
+            )
+            .map_err(|_| "console")?;
+        }
+        writeln!(
+            out,
+            "AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered"
+        )
+        .map_err(|_| "console")?;
+        writeln!(out, "AluminOS: SMP PASS cpus={}", self.boot.count).map_err(|_| "console")?;
+        Ok(())
+    }
+}
+#[cfg(feature = "native-smp")]
+pub(crate) fn dispatcher_stack() -> Option<(usize, usize)> {
+    let cpu = current_cpu_index()?;
+    // SAFETY: read this admitted CPU's real FS base; no dereference/TCB inference.
+    let tp = unsafe { aluminos_scheduler::context::thread_pointer() };
+    let sp = aluminos_scheduler::context::stack_pointer();
+    let bottom = BOTTOMS[cpu].load(Ordering::Acquire);
+    let top = X86_SMP_STACKS[cpu].load(Ordering::Acquire);
+    (tp == 0 && bottom != 0 && sp >= bottom && sp < top).then_some((bottom, top - bottom))
+}
+#[cfg(feature = "native-smp")]
+struct HostMask<'a>(
+    &'a BootstrapHost,
+    Option<aluminos_acpi::host::InterruptState>,
+);
+#[cfg(feature = "native-smp")]
+impl Drop for HostMask<'_> {
+    fn drop(&mut self) {
+        self.0.restore_interrupts(self.1.take().unwrap());
+    }
+}
+#[cfg(feature = "native-smp")]
+fn idle_inner(
+    host: &BootstrapHost,
+    domain: &aluminos_scheduler::wait::WaitDomain,
+    observed: u64,
+    deadline: Option<u64>,
+    irq_observed: aluminos_platform::IrqObservations,
+    primary: bool,
+) -> Result<(), &'static str> {
+    let cpu = current_cpu_index().ok_or("idle CPU")?;
+    if (cpu == 0) != primary
+        || dispatcher_stack().is_none()
+        || super::super::runtime::host_mask_depth() != 0
+        || !WORK.load(Ordering::Acquire)
+        || STOP.load(Ordering::Acquire)
+    {
+        return Err("idle dispatcher admission");
+    }
+    let mask = HostMask(host, Some(host.disable_interrupts()));
+    if domain.epoch(cpu) != observed || !irq_observed.is_current() {
+        return Ok(());
+    }
+    let now = host.now_ns();
+    if deadline.is_some_and(|d| d <= now) {
+        return Ok(());
+    }
+    if primary {
+        match deadline {
+            Some(d) => host.arm_idle_deadline(d).map_err(|_| "primary deadline")?,
+            None => host.cancel_idle_deadline().map_err(|_| "primary cancel")?,
+        }
+    } else {
+        let hz = counter_frequency().ok_or("counter")?;
+        let target = deadline
+            .map(|d| aluminos_platform::ns_to_ticks(d, hz))
+            .transpose()
+            .map_err(|_| "idle deadline")?;
+        // SAFETY: this AP exclusively owns its deadline MSR under the local mask.
+        unsafe {
+            super::super::interrupt::write_msr(0x6e0, target.unwrap_or(0));
+        }
+    }
+    let before = CPUS[cpu].ipi.load(Ordering::Acquire);
+    IDLE[cpu].fetch_add(1, Ordering::Release);
+    // SAFETY: token spans epoch recheck and real deadline. STI shadow closes the
+    // check-to-HLT window. No scheduler/Host borrow crosses the idle instruction.
+    unsafe {
+        asm!("sti", "hlt", "cli", options(nostack));
+    }
+    drop(mask);
+    if CPUS[cpu].ipi.load(Ordering::Acquire) > before {
+        IDLE_IPI[cpu].fetch_add(1, Ordering::Release);
+    }
+    Ok(())
+}
+#[cfg(feature = "native-smp")]
+pub(crate) fn idle(
+    host: &BootstrapHost,
+    domain: &aluminos_scheduler::wait::WaitDomain,
+    observed: u64,
+    deadline: Option<u64>,
+    irqs: impl Into<aluminos_platform::IrqObservations>,
+) -> Result<(), &'static str> {
+    idle_inner(host, domain, observed, deadline, irqs.into(), false)
+}
+#[cfg(feature = "native-smp")]
+pub(crate) fn primary_idle(
+    host: &BootstrapHost,
+    domain: &aluminos_scheduler::wait::WaitDomain,
+    observed: u64,
+    deadline: Option<u64>,
+    _: &aluminos_platform::Binding,
+    irqs: impl Into<aluminos_platform::IrqObservations>,
+) -> Result<(), &'static str> {
+    idle_inner(host, domain, observed, deadline, irqs.into(), true)
+}
+#[cfg(feature = "native-smp")]
+pub(crate) fn enter_primary<F: FnOnce() -> core::convert::Infallible>(
+    body: F,
+    log: fn(core::fmt::Arguments<'_>),
+) -> ! {
+    use aluminos_scheduler::context;
+    struct Entry<F> {
+        body: F,
+        log: fn(core::fmt::Arguments<'_>),
+        mask: super::super::irq_local::Token,
+    }
+    extern "C" fn enter<F: FnOnce() -> core::convert::Infallible>(pointer: usize) -> ! {
+        // SAFETY: sole Box transferred by enter_primary, consumed on owned stack.
+        let Entry { body, log, mask } = *unsafe { Box::from_raw(pointer as *mut Entry<F>) };
+        // SAFETY: same CPU/top token, no critical borrow survives the switch.
+        unsafe { super::super::irq_local::current().unwrap().restore(mask) }
+            .expect("primary mask restore");
+        log(format_args!("AluminOS: SMP-STACK restored"));
+        match body() {}
+    }
+    assert_eq!(current_cpu_index(), Some(0));
+    assert_eq!(super::super::runtime::host_mask_depth(), 0);
+    assert!(!PRIMARY_ENTERED.swap(true, Ordering::AcqRel));
+    let bottom = BOTTOMS[0].load(Ordering::Acquire);
+    let top = X86_SMP_STACKS[0].load(Ordering::Acquire);
+    assert!(bottom != 0 && top > bottom);
+    let entry = Box::new(Entry {
+        body,
+        log,
+        mask: super::super::irq_local::current()
+            .unwrap()
+            .disable()
+            .unwrap(),
+    });
+    let pointer = Box::into_raw(entry) as usize;
+    let mut outgoing = context::Context::default();
+    // SAFETY: permanent authentic stack lease; native dispatcher FS=0. Closure
+    // never returns/unwinds; old bootstrap stack and its captures stay retained.
+    let incoming = unsafe { context::Context::initialize(bottom, top, 0, enter::<F>, pointer) };
+    log(format_args!(
+        "AluminOS: SMP-STACK switching bottom={bottom:#x} top={top:#x}"
+    ));
+    // SAFETY: live disjoint contexts and locally masked transition; no migration.
+    unsafe { context::switch(&mut outgoing, &incoming) };
+    crate::component_runtime::fatal("primary dispatcher returned")
+}

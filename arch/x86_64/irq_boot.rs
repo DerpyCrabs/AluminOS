@@ -517,3 +517,24 @@ mod hardware {
         unsafe { prepare(active, acpi, image, entries).map(|(_, evidence)| evidence) }
     }
 }
+
+/// Compatibility type for the shared legacy ITS entry. No value can exist on
+/// this architecture: all corresponding operations explicitly reject the call.
+#[cfg(feature="test-smp-host")]
+pub(crate) struct ServiceRedistributor {pub(crate) home:usize,pub(crate) affinity:u64,pub(crate) frame:NoRedistributor}
+#[cfg(feature="test-smp-host")]
+pub(crate) enum NoRedistributor {}
+#[cfg(feature="test-smp-host")]
+impl NoRedistributor {
+    pub(crate) fn virtual_base(&self)->usize{match *self{}}
+    pub(crate) fn len(&self)->usize{match *self{}}
+    pub(crate) fn physical(&self)->u64{match *self{}}
+}
+#[cfg(feature="test-smp-host")]
+pub(crate) struct ServiceRoute {pub(crate) notification:super::smp::ServiceIrq,pub(crate) message:aluminos_platform::MsiMessage}
+
+#[cfg(feature="test-smp-host")]
+#[path="irq_service.rs"]
+mod service;
+#[cfg(feature="test-smp-host")]
+pub(crate) use service::{ServiceSource,service_source,prepare_service_irq,add_service_irq};

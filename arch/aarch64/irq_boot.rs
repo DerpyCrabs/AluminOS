@@ -731,3 +731,9 @@ mod hardware {
 // Same retained mapping used by prepare; never a physical discovery address.
 #[cfg(feature="test-smp")]
 pub(crate) const SECONDARY_GICR_VA: usize = 0x5100_0000;
+
+#[cfg(feature="test-smp-host")]
+#[path="irq_service.rs"]
+mod service;
+#[cfg(feature="test-smp-host")]
+pub(crate) use service::{ServiceSource,service_source,prepare_service_irq,add_service_irq};

@@ -127,8 +127,15 @@ def raster(final):
     x,y = (568,320) if final else (448,240)
     w,h = (300,220) if final else (420,300)
     if final and mode=='unresized-final': w,h=420,300
-    for a,b,w,h,c in [(96,112,520,360,(225,231,240)),(96,112,520,36,(60,86,140)),(x,y,w,h,(238,241,246)),(x,y,w,36,(60,86,140)),(x+w-10,y+h-10,8,8,(60,86,140))] + ([(620,335,7,11,(255,255,255))] if final else []):
+    for a,b,w,h,c in [(96,112,520,360,(225,231,240)),(96,112,520,36,(60,86,140)),(x,y,w,h,(238,241,246)),(x,y,w,36,(60,86,140)),(x+w-10,y+h-10,8,8,(60,86,140))]:
         for row in rows[b:b+h]: row[a*3:(a+w)*3] = bytes(c)*w
+    if final:
+        # Deterministic outlined-pointer fixture for the host oracle. The real
+        # Desktop tests and guest scanout verify the production arrow itself.
+        for dy, pattern in enumerate(['X','XX','XOX','XOOX','XOOOX','XOOOOX','XOOOOOX','XOOOOOOX']):
+            for dx, cell in enumerate(pattern):
+                color=(0,0,0) if cell=='X' else (255,255,255)
+                at=(620+dx)*3; rows[335+dy][at:at+3]=bytes(color)
     return b'P6\n1024 768\n255\n'+b''.join(rows)
 def point(x,y):
     return [{'type':'abs','data':{'axis':a,'value':round(p*32767/(n-1))}} for a,p,n in [('x',x,1024),('y',y,768)]]

@@ -1,7 +1,20 @@
-//! Single bootstrap-CPU xAPIC + IOAPIC. See INTERRUPTS.md for installation contract.
+//! Primary LAPIC (CPUID-selected xAPIC/x2APIC) and retained IOAPIC ownership.
+//! See INTERRUPTS.md for installation and native SMP handoff contracts.
 use aluminos_platform::{Error, MsiMessage, Polarity, Trigger};
 pub fn foreground_context_matches(installed_cpu: usize, current_cpu: usize, irq_depth: usize) -> bool {
     installed_cpu < 255 && installed_cpu == current_cpu && irq_depth == 0
+}
+/// Numeric LAPIC admission; no register or mapping authority is constructed.
+pub(crate) fn lapic_mode(x2_supported:bool,base:u64,physical:u64)->Result<bool,Error>{
+    if base&(1<<11)==0||base&0xffff_ffff_ffff_f000!=physical||base&(1<<10)!=0&&!x2_supported{return Err(Error::Unsupported);}
+    Ok(x2_supported)
+}
+/// IOAPIC and direct MSI routing in this closed board require an eight-bit
+/// physical destination. Full-width x2APIC IDs remain supported for IPIs.
+pub(crate) fn bootstrap_destination(raw:u32,x2:bool)->Result<u8,Error>{
+    let id=if x2{raw}else{raw>>24};
+    let id=u8::try_from(id).map_err(|_|Error::Unsupported)?;
+    if id==255{Err(Error::Unsupported)}else{Ok(id)}
 }
 pub fn msi_message(destination: u8, vector: u8) -> Result<MsiMessage, Error> {
     if !(32..=254).contains(&vector) {
@@ -53,6 +66,8 @@ mod hardware {
     }
     #[unsafe(no_mangle)]
     static IRQ_LAPIC: AtomicUsize = AtomicUsize::new(0);
+    #[unsafe(no_mangle)]
+    static IRQ_X2APIC:AtomicBool=AtomicBool::new(false);
     #[unsafe(no_mangle)]
     static IRQ_IOAPIC: AtomicUsize = AtomicUsize::new(0);
     #[unsafe(no_mangle)]
@@ -138,7 +153,14 @@ aluminos_irq_common:
     mov eax,dword ptr [rdx+0x10]
     or eax,0x10000
     mov dword ptr [rdx+0x10],eax
-3:  mov rdx,qword ptr [rip+IRQ_LAPIC]
+3:  cmp byte ptr [rip+IRQ_X2APIC],0
+    je 4f
+    mov ecx,0x80b
+    xor eax,eax
+    xor edx,edx
+    wrmsr
+    jmp 2f
+4:  mov rdx,qword ptr [rip+IRQ_LAPIC]
     mov dword ptr [rdx+0xb0],0
 2:  pop rdx
     pop rcx
@@ -168,9 +190,15 @@ aluminos_irq_stubs:
         base: u32,
         pins: u32,
         apic: u8,
+        x2:bool,
         bound: [bool; 256],
     }
     impl<L, I> Controller<L, I> {
+        #[cfg(feature="test-smp")]
+        pub(crate) fn secondary_region(&self) -> (usize,u64) {
+            (self.lapic.virtual_base(),self.lapic.physical())
+        }
+
         /// # Safety
         /// Sole CPL0 CPU, IF=0, owned permanent fault IDT/GDT/TSS installed; all image
         /// storage permanently mapped. No later descriptor changes. Stack supports an
@@ -189,6 +217,7 @@ aluminos_irq_stubs:
                 base: gsi_base,
                 pins: 0,
                 apic: 0,
+                x2:false,
                 bound: [false; 256],
             };
             if s.lapic.len() < 4096 || s.io.len() < 4096 {
@@ -206,21 +235,15 @@ aluminos_irq_stubs:
                 return Err(Error::Unsupported);
             }
             let base = unsafe { read_msr(0x1b) };
-            if base & (1 << 10) != 0
-                || base & (1 << 11) == 0
-                || base & 0xffff_ffff_ffff_f000 != s.lapic.physical()
-            {
-                return Err(Error::Unsupported);
-            }
+            let x2=lapic_mode(features.ecx&(1<<21)!=0,base,s.lapic.physical())?;
             if CLAIMED.swap(true, Ordering::AcqRel) {
                 return Err(Error::Busy);
             }
             unsafe {
-                s.apic = (s.lapic.read32(0x20) >> 24) as u8;
-                if s.apic == 255 {
-                    return Err(Error::Unsupported);
-                }
-                let version = s.lapic.read32(0x30);
+                if x2&&base&(1<<10)==0{write_msr(0x1b,base|(1<<10));}
+                s.x2=x2;
+                s.apic=bootstrap_destination(s.lapic_read(0x20),x2)?;
+                let version = s.lapic_read(0x30);
                 if version & 255 < 0x10 || (version >> 16) & 255 < 5 {
                     return Err(Error::Unsupported);
                 }
@@ -234,9 +257,9 @@ aluminos_irq_stubs:
                     s.io_write(0x11 + pin * 2, (s.apic as u32) << 24);
                 }
                 for reg in [0x320, 0x330, 0x340, 0x350, 0x360, 0x370] {
-                    s.lapic.write32(reg, 1 << 16);
+                    s.lapic_write(reg, 1 << 16);
                 }
-                s.lapic.write32(0x80, 0);
+                s.lapic_write(0x80, 0);
                 let mut old = Descriptor { limit: 0, base: 0 };
                 let cs: u16;
                 asm!("sidt [{}]",in(reg) &mut old,options(nostack,preserves_flags));
@@ -254,6 +277,7 @@ aluminos_irq_stubs:
                     ));
                 }
                 IRQ_LAPIC.store(s.lapic.virtual_base(), Ordering::Release);
+                IRQ_X2APIC.store(s.x2,Ordering::Release);
                 IRQ_IOAPIC.store(s.io.virtual_base(), Ordering::Release);
                 IRQ_IOAPIC_PINS.store(s.pins as usize, Ordering::Release);
                 let idtr = Descriptor {
@@ -261,10 +285,23 @@ aluminos_irq_stubs:
                     base: dst as u64,
                 };
                 asm!("lidt [{}]",in(reg) &idtr,options(nostack,preserves_flags));
-                s.lapic.write32(0xf0, 0x100 | SPURIOUS);
+                s.lapic_write(0xf0, 0x100 | SPURIOUS);
             }
             FOREGROUND_CPU.store(s.apic as usize, Ordering::Release);
             Ok(s)
+        }
+        /// # Safety
+        /// This CPU owns the admitted LAPIC; reg is a supported register offset.
+        unsafe fn lapic_read(&self,reg:usize)->u32{
+            // SAFETY: initialize selected the CPUID-supported hardware mode;
+            // all callers use fixed readable offsets under primary ownership.
+            unsafe{if self.x2{read_msr(0x800+(reg as u32>>4)) as u32}else{self.lapic.read32(reg)}}
+        }
+        /// # Safety
+        /// Same owner, a supported writable register, and ordered local access.
+        unsafe fn lapic_write(&self,reg:usize,value:u32){
+            // SAFETY: only fixed writable offsets; no firmware/peer programming.
+            unsafe{if self.x2{write_msr(0x800+(reg as u32>>4),value.into());}else{self.lapic.write32(reg,value);}}
         }
         unsafe fn io_read(&self, reg: u32) -> u32 {
             let _guard = IrqGuard::new();
@@ -289,7 +326,7 @@ aluminos_irq_stubs:
             }
             self.bound[TIMER as usize] = true;
             unsafe {
-                self.lapic.write32(0x320, TIMER | (2 << 17) | (1 << 16));
+                self.lapic_write(0x320, TIMER | (2 << 17) | (1 << 16));
                 Ok(Binding::new(TIMER))
             }
         }
@@ -302,6 +339,13 @@ aluminos_irq_stubs:
                 unsafe { Binding::new(v as u32) },
                 msi_message(self.apic, v as u8)?,
             ))
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn allocate_msi_to(&mut self,destination:u8)->Result<(Binding,MsiMessage),Error>{
+            if destination==255{return Err(Error::Unsupported);}
+            let (binding,_)=self.allocate_msi()?;
+            let message=msi_message(destination,binding.id() as u8)?;
+            Ok((binding,message))
         }
         fn valid(&self, b: &Binding) -> Result<u32, Error> {
             let v = b.id();
@@ -342,8 +386,7 @@ aluminos_irq_stubs:
             let v = self.valid(b)?;
             unsafe {
                 if v == TIMER {
-                    self.lapic
-                        .write32(0x320, self.lapic.read32(0x320) | (1 << 16));
+                    self.lapic_write(0x320, self.lapic_read(0x320) | (1 << 16));
                 } else if v >= 32 && v < 32 + self.pins {
                     let r = 0x10 + (v - 32) * 2;
                     self.io_write(r, self.io_read(r) | (1 << 16));
@@ -358,8 +401,7 @@ aluminos_irq_stubs:
             let v = self.valid(b)?;
             unsafe {
                 if v == TIMER {
-                    self.lapic
-                        .write32(0x320, self.lapic.read32(0x320) & !(1 << 16));
+                    self.lapic_write(0x320, self.lapic_read(0x320) & !(1 << 16));
                 } else if v >= 32 && v < 32 + self.pins {
                     let r = 0x10 + (v - 32) * 2;
                     self.io_write(r, self.io_read(r) & !(1 << 16));
@@ -371,7 +413,7 @@ aluminos_irq_stubs:
         }
         unsafe fn acknowledge(&self, _id: u32) {
             unsafe {
-                self.lapic.write32(0xb0, 0);
+                self.lapic_write(0xb0, 0);
             }
         }
     }
@@ -446,3 +488,22 @@ aluminos_irq_stubs:
 pub use hardware::{Barrier, Controller, MmioRegion, TableMemory, disable_local, enable_local, is_foreground_context};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use hardware::{read_msr, write_msr};
+
+#[cfg(test)]
+mod lapic_mode_tests{
+    use super::*;
+    #[test]
+    fn cpuid_mode_and_base_agree_before_register_access(){
+        let physical=0xfee00000;
+        assert_eq!(lapic_mode(false,physical|0x800,physical),Ok(false));
+        assert_eq!(lapic_mode(true,physical|0x800,physical),Ok(true));
+        assert_eq!(lapic_mode(true,physical|0xc00,physical),Ok(true));
+        for (supported,base,address) in [(false,physical|0xc00,physical),(true,physical,physical),(true,physical|0x800,physical+4096)]{assert!(lapic_mode(supported,base,address).is_err());}
+    }
+    #[test]
+    fn direct_device_destination_does_not_truncate_x2apic_ids(){
+        assert_eq!(bootstrap_destination(0x03000000,false),Ok(3));
+        assert_eq!(bootstrap_destination(3,true),Ok(3));
+        for id in [255,256,u32::MAX]{assert!(bootstrap_destination(id,true).is_err());}
+    }
+}

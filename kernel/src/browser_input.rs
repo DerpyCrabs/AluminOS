@@ -78,6 +78,12 @@ impl Seat {
             desktop.batch(core::slice::from_ref(event));
             match *event {
                 Event::Button{button,pressed}=>{
+                    if button==Button::Primary && pressed && desktop.focused()==Some(window)
+                        && desktop.pointer().zip(desktop.title_content_bounds(window)).is_some_and(|(p,r)|
+                            p.x>=r.x&&p.y>=r.y&&i64::from(p.x)<i64::from(r.x)+i64::from(r.width)
+                            &&i64::from(p.y)<i64::from(r.y)+i64::from(r.height)) {
+                        out.push_back(Command::AddressFocus);
+                    }
                     if button==Button::Primary && pressed {self.system_primary=desktop.pointer_capture()==Some(window);}
                     let focused=desktop.focused()==Some(window);
                     if focused!=self.focused {out.push_back(Command::Focus(focused));self.focused=focused;}

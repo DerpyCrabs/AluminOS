@@ -398,6 +398,8 @@ fn validate_browser_owner_mode(serial: &str, stress: bool) -> Result<(), String>
 }
 
 fn validate_browser_threads(serial: &str, homes: &[usize;4], remote_notify: u64) -> Result<(),String>{
+    let notification="AluminOS: SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true";
+    if serial.lines().filter(|line|*line==notification).count()!=1{return Err("missing distinct enqueue/source wake regression".into());}
     let workers:Vec<_>=serial.lines().filter(|l|l.starts_with("AluminOS: SMP-BROWSER-WORKER ")).collect();
     if workers.len()!=4{return Err("missing or duplicate actual browser workers".into());}
     let mut tls_seen=Vec::new();let mut ids=Vec::new();
@@ -425,7 +427,7 @@ mod browser_owner_tests {
         for cpu in 0..4{serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
         serial+="AluminOS: SMP PASS cpus=4\nAluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32\nAluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true\nAluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true\nAluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true\nAluminOS: OWNER-LEDGER PASS\nAluminOS: TEST PASS\n";
         assert!(validate_browser_owner(&serial).is_err());
-        serial+="AluminOS: SMP-HTTP-TERMINAL PASS published-before-notify=true\nAluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true\nAluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true\nAluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished\nAluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42\nAluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained\nAluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify=64 waits=64\nAluminOS: SMP-BROWSER-IDLE wfi=64 sgi=64\nAluminOS: SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024\nAluminOS: SMP-BROWSER-CONSOLE PASS stdout=peer diagnostic=held progress=true\n";
+        serial+="AluminOS: SMP-HTTP-TERMINAL PASS published-before-notify=true\nAluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true\nAluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true\nAluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished\nAluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42\nAluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained\nAluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify=64 waits=64\nAluminOS: SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true\nAluminOS: SMP-BROWSER-IDLE wfi=64 sgi=64\nAluminOS: SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024\nAluminOS: SMP-BROWSER-CONSOLE PASS stdout=peer diagnostic=held progress=true\n";
         for id in 0..4{serial+=&format!("AluminOS: SMP-BROWSER-WORKER id={id} home={} tls={} identity={} rounds=128\n",1+id%3,100+id,200+id);}
         assert!(validate_browser_owner(&serial).is_ok());
         let stress_marker="AluminOS: SMP-HTTP-STRESS PASS requests=10000 complete=8971 cancelled=997 shutdown=32 terminals=10000 owner=0";
@@ -437,7 +439,7 @@ mod browser_owner_tests {
             assert!(super::validate_http_stress(&stress.replace(old,new)).is_err());
         }
         assert!(super::validate_http_stress(&(stress.clone()+stress_marker+"\n")).is_err());
-        for (old,new) in [("home=3","home=0"),("tls=101","tls=100"),("identity=201","identity=200"),("waits=64","waits=63"),("remote-notify=64","remote-notify=63"),("retired=64","retired=63"),("wfi=64","wfi=63"),("sgi=64","sgi=0"),("sgi=64","sgi=65")]{assert!(validate_browser_owner(&serial.replace(old,new)).is_err());}
+        for (old,new) in [("home=3","home=0"),("tls=101","tls=100"),("identity=201","identity=200"),("waits=64","waits=63"),("sources=64","sources=63"),("remote-notify=64","remote-notify=63"),("retired=64","retired=63"),("wfi=64","wfi=63"),("sgi=64","sgi=0"),("sgi=64","sgi=65")]{assert!(validate_browser_owner(&serial.replace(old,new)).is_err());}
         for line in serial.lines().filter(|l|l.starts_with("AluminOS: SMP-BROWSER")){
             assert!(validate_browser_owner(&serial.replace(&format!("{line}\n"),"")).is_err());
             assert!(validate_browser_owner(&(serial.clone()+line+"\n")).is_err());
@@ -528,11 +530,12 @@ mod browser_shared_tests {
             "SMP-HTTP-WORKER joined cpu=0 exit=0",
             "SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished",
             "SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify=0 waits=64",
+            "SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true",
         ] {serial += &format!("AluminOS: {marker}\n");}
         assert!(super::validate_browser_shared(&serial).is_err());
         for id in 0..4 {serial += &format!("AluminOS: SMP-BROWSER-WORKER id={id} home=0 tls={} identity={} rounds=128\n",100+id,200+id);}
         assert!(super::validate_browser_shared(&serial).is_ok());
-        for (old,new) in [("home=0","home=1"),("tls=101","tls=100"),("identity=201","identity=200"),("waits=64","waits=63"),("retired=64","retired=63"),("remote-notify=0","remote-notify=64")] {
+        for (old,new) in [("home=0","home=1"),("tls=101","tls=100"),("identity=201","identity=200"),("waits=64","waits=63"),("retired=64","retired=63"),("sources=64","sources=63"),("remote-notify=0","remote-notify=64")] {
             assert!(super::validate_browser_shared(&serial.replace(old,new)).is_err());
         }
         for line in serial.lines().filter(|l|l.contains("SMP-BROWSER") || l.contains("SMP-HTTP")) {
@@ -607,5 +610,242 @@ mod deadline_tests {
             assert!(validate_deadlines(&serial.replace(&format!("{row}\n"),""),4).is_err());
             assert!(validate_deadlines(&(serial.clone()+row+"\n"),4).is_err());
         }
+    }
+}
+
+/// x86 additionally retains numerical delivery and actual private-IST evidence.
+pub fn validate_x86(serial: &str) -> Result<(), String> {
+    validate(serial)?;validate_x86_cpus(serial)
+}
+fn validate_x86_cpus(serial:&str)->Result<(),String>{
+    let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: X86-SMP ")).collect();
+    if lines.len()!=4 {return Err("missing x86 per-CPU IRQ/IST evidence".into());}
+    let mut identities=std::collections::BTreeSet::new();
+    for (cpu,line) in lines.into_iter().enumerate() {
+        let fields:Vec<_>=line.split_whitespace().collect();
+        if fields.len()!=9 || fields[..3]!=["AluminOS:","X86-SMP","CPU"]
+            || fields[3]!=format!("id={cpu}") || fields[8]!="irq-stack=private"
+            || !matches!(fields[7],"mode=xapic"|"mode=x2apic") {return Err("invalid x86 CPU evidence".into());}
+        let number=|field:&str,prefix:&str|->Result<u64,String>{field.strip_prefix(prefix).ok_or("missing field")?.parse().map_err(|_|"non-numeric IRQ evidence".into())};
+        let apic=number(fields[4],"apic=")?;
+        if apic>u64::from(u32::MAX) || !identities.insert(apic)
+            || number(fields[5],"timer=")?==0 || number(fields[6],"ipi=")?==0 {return Err("missing real x86 IRQ or duplicate APIC".into());}
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod x86_tests {
+    use super::*;
+    #[test]
+    fn x86_requires_numerical_delivery_distinct_ids_and_private_ist_on_every_cpu() {
+        let mut boot="AluminOS: SMP BEGIN cpus=4\n".to_owned();
+        for cpu in 0..4 {boot+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
+        boot+="AluminOS: SMP PASS cpus=4\n";
+        assert!(validate_x86(&boot).is_err());
+        let mut serial=boot.clone();
+        for cpu in 0..4 {serial+=&format!("AluminOS: X86-SMP CPU id={cpu} apic={cpu} timer=1 ipi=2 mode=xapic irq-stack=private\n");}
+        validate_x86(&serial).unwrap();
+        for (from,to) in [("timer=1","timer=0"),("ipi=2","ipi=0"),("irq-stack=private","irq-stack=shared"),("apic=3","apic=2"),("id=3 apic","id=2 apic"),("mode=xapic","mode=unknown")] {
+            assert!(validate_x86(&serial.replace(from,to)).is_err(),"{from}");
+        }
+        for cpu in 0..4 {
+            let prefix=format!("AluminOS: X86-SMP CPU id={cpu} ");
+            let missing=serial.lines().filter(|line|!line.starts_with(&prefix)).collect::<Vec<_>>().join("\n")+"\n";
+            assert!(validate_x86(&missing).is_err());
+        }
+    }
+}
+
+/// Every CPU must receive shootdown NMIs while ordinary IRQs remain masked;
+/// all four homes initiate an epoch, with private NMI IST evidence.
+pub fn validate_x86_tlb(serial:&str)->Result<(),String> {
+    validate_x86(serial)?;
+    let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: X86-TLB ")).collect();
+    if lines.len()!=5 || lines[4]!="AluminOS: X86-TLB PASS cpus=4 epochs=4 initiators=all masked=true" {
+        return Err("missing masked NMI shootdown completion".into());
+    }
+    for (cpu,line)in lines[..4].iter().enumerate(){
+        let fields:Vec<_>=line.split_whitespace().collect();
+        if fields.len()!=8 || fields[..3]!=["AluminOS:","X86-TLB","CPU"] || fields[3]!=format!("id={cpu}")
+            || fields[5..]!=["epochs=4","masked=true","nmi-stack=private"]
+            || fields[4].strip_prefix("nmi=").and_then(|n|n.parse::<u64>().ok()).is_none_or(|n|n<3){
+            return Err("missing real masked shootdown/private NMI stack".into());
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod x86_tlb_tests {
+    use super::*;
+    #[test]
+    fn masked_shootdown_gate_rejects_bringup_only_and_incomplete_cpu_evidence() {
+        let mut serial="AluminOS: SMP BEGIN cpus=4\n".to_owned();
+        for cpu in 0..4 {serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\nAluminOS: X86-SMP CPU id={cpu} apic={cpu} timer=1 ipi=2 mode=xapic irq-stack=private\n");}
+        serial+="AluminOS: SMP PASS cpus=4\n";
+        assert!(validate_x86_tlb(&serial).is_err());
+        for cpu in 0..4 {serial+=&format!("AluminOS: X86-TLB CPU id={cpu} nmi=3 epochs=4 masked=true nmi-stack=private\n");}
+        serial+="AluminOS: X86-TLB PASS cpus=4 epochs=4 initiators=all masked=true\n";
+        validate_x86_tlb(&serial).unwrap();
+        for (from,to)in[("nmi=3","nmi=2"),("masked=true","masked=false"),("epochs=4","epochs=3"),("nmi-stack=private","nmi-stack=shared"),("id=3 nmi","id=2 nmi")] {
+            assert!(validate_x86_tlb(&serial.replace(from,to)).is_err(),"{from}");
+        }
+        for cpu in 0..4 {
+            let prefix=format!("AluminOS: X86-TLB CPU id={cpu} ");
+            let missing=serial.lines().filter(|line|!line.starts_with(&prefix)).collect::<Vec<_>>().join("\n")+"\n";
+            assert!(validate_x86_tlb(&missing).is_err());
+        }
+    }
+}
+
+pub fn validate_x86_memory(serial:&str)->Result<(),String> {
+    validate_x86_tlb(serial)?;
+    let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: X86-MEM ")).collect();
+    if lines.len()!=6 {return Err("missing four-CPU x86 mapping/fault evidence".into());}
+    for (cpu,line)in lines[..4].iter().enumerate(){
+        let expected=format!("AluminOS: X86-MEM CPU id={cpu} allocations=256 maps=256 protects=512 unmaps=256 primed=1024 ro-faults=1024 rw-restored=1024 unmap-faults=1024");
+        if *line!=expected {return Err("incomplete x86 map/protect/unmap/fault counts".into());}
+    }
+    let wait=lines[4].strip_prefix("AluminOS: X86-MEM WAIT nmi-while-locked=")
+        .and_then(|line|line.strip_suffix(" forced-interleaving=true")).and_then(|n|n.parse::<u64>().ok());
+    if wait.is_none_or(|n|n==0){return Err("missing masked mapping-lock NMI interleaving".into());}
+    let suffix=lines[5].strip_prefix("AluminOS: X86-MEM PASS cpus=4 rounds=256 backing=restored owner=shared transactions=").ok_or("missing shared owner/backing retirement")?;
+    let (transactions,contended)=suffix.split_once(" contended=").ok_or("missing owner metrics")?;
+    if transactions.parse::<u64>().ok()!=Some(4096) || contended.parse::<u64>().ok().is_none_or(|n|n==0||n>4096){return Err("missing actual contended shared transactions".into());}
+    Ok(())
+}
+
+/// An expected-failure image must prove stale access despite a completed ACK;
+/// timeout, missing ACK, unrelated panic or a merely short workload cannot pass.
+pub fn validate_x86_negative(serial:&str)->Result<(),String> {
+    let marker="AluminOS: X86-MEM NEGATIVE detected=true cpu=2 expected=translation-fault observed=read ack=completed backing=retained";
+    if serial.lines().filter(|line|*line==marker).count()!=1
+        || serial.lines().filter(|line|line.contains("FAIL")).collect::<Vec<_>>() != ["AluminOS: SMP FAIL deliberately skipped shootdown image","AluminOS: TEST FAIL"] {
+        return Err("missing actual skipped-shootdown stale translation failure".into());
+    }
+    let base=serial.lines().filter(|line|
+        line.starts_with("AluminOS: X86-SMP ")||line.starts_with("AluminOS: X86-TLB ")
+        ||line.starts_with("AluminOS: SMP BEGIN ")||line.starts_with("AluminOS: SMP CPU ")||line.starts_with("AluminOS: SMP PASS ")
+    ).collect::<Vec<_>>().join("\n")+"\n";
+    validate_x86_tlb(&base)
+}
+#[cfg(test)]
+mod x86_memory_tests {
+    use super::*;
+    fn base()->String {
+        let mut serial="AluminOS: SMP BEGIN cpus=4\n".to_owned();
+        for cpu in 0..4 {serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\nAluminOS: X86-SMP CPU id={cpu} apic={cpu} timer=1 ipi=3 mode=xapic irq-stack=private\nAluminOS: X86-TLB CPU id={cpu} nmi=3 epochs=4 masked=true nmi-stack=private\n");}
+        serial+="AluminOS: SMP PASS cpus=4\nAluminOS: X86-TLB PASS cpus=4 epochs=4 initiators=all masked=true\n";serial
+    }
+    #[test]
+    fn x86_memory_requires_every_real_fault_and_actual_locked_nmi_interleaving() {
+        let mut serial=base();
+        for cpu in 0..4 {serial+=&format!("AluminOS: X86-MEM CPU id={cpu} allocations=256 maps=256 protects=512 unmaps=256 primed=1024 ro-faults=1024 rw-restored=1024 unmap-faults=1024\n");}
+        serial+="AluminOS: X86-MEM WAIT nmi-while-locked=33 forced-interleaving=true\nAluminOS: X86-MEM PASS cpus=4 rounds=256 backing=restored owner=shared transactions=4096 contended=32\n";
+        validate_x86_memory(&serial).unwrap();
+        assert!(validate_x86_memory(&base()).is_err());
+        for (from,to)in[("rounds=256","rounds=8"),("primed=1024","primed=1023"),("ro-faults=1024","ro-faults=0"),("rw-restored=1024","rw-restored=1023"),("unmap-faults=1024","unmap-faults=1023"),("backing=restored","backing=retained"),("transactions=4096","transactions=4095"),("contended=32","contended=0"),("nmi-while-locked=33","nmi-while-locked=0"),("forced-interleaving=true","forced-interleaving=false")] {
+            assert!(validate_x86_memory(&serial.replace(from,to)).is_err(),"{from}");
+        }
+    }
+    #[test]
+    fn negative_requires_stale_access_after_ack_instead_of_arbitrary_failure() {
+        let serial=base()+"AluminOS: X86-MEM NEGATIVE detected=true cpu=2 expected=translation-fault observed=read ack=completed backing=retained\nAluminOS: SMP FAIL deliberately skipped shootdown image\nAluminOS: TEST FAIL\n";
+        validate_x86_negative(&serial).unwrap();
+        for (from,to)in[("detected=true","detected=false"),("observed=read","observed=other"),("ack=completed","ack=timeout"),("backing=retained","backing=released"),("deliberately skipped shootdown image","unrelated failure"),("TEST FAIL","TEST PASS")] {
+            assert!(validate_x86_negative(&serial.replace(from,to)).is_err(),"{from}");
+        }
+    }
+}
+
+/// x86 gate retains correctness counts only; TCG timings are no performance proof.
+pub fn validate_x86_scheduler(serial:&str)->Result<(),String>{
+    validate_x86_tlb(serial)?;
+    let masks:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: X86-MASK ")).collect();
+    if masks.len()!=4{return Err("missing local IRQ-token hardware proof".into());}
+    for (cpu,row) in masks.iter().enumerate(){if *row!=format!("AluminOS: X86-MASK CPU id={cpu} wrong-cpu=rejected stale=rejected order=rejected if=restored depth=0"){return Err("invalid hardware IRQ-token rejection".into());}}
+    let rows:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: X86-SCHED ")).collect();
+    if rows.len()!=5{return Err("missing four x86 home scheduler rows".into());}
+    let mut idle_ipi=0u64;
+    for (cpu,line) in rows[..4].iter().enumerate(){
+        let fields:Vec<_>=line.split_whitespace().collect();
+        if fields.len()!=11||fields[..3]!=["AluminOS:","X86-SCHED","CPU"]{return Err("malformed x86 scheduler row".into());}
+        let mut values=Vec::new();
+        for (field,key) in fields[3..].iter().zip(["id=","receipts=","timed=","hlt=","hlt-ipi=","notifications=","timer-irqs=","ipi-irqs="]){
+            values.push(field.strip_prefix(key).ok_or("wrong scheduler field")?.parse::<u64>().map_err(|_|"invalid scheduler count")?);
+        }
+        if values[0]!=cpu as u64||values[1]!=250_000||values[2]!=1||values[3]==0||values[4]>values[3]||values[5]==0||values[6]==0||values[7]==0||values[4]>values[7]{return Err("inconsistent x86 home wake/deadline evidence".into());}
+        idle_ipi=idle_ipi.checked_add(values[4]).ok_or("idle overflow")?;
+    }
+    if idle_ipi==0||rows[4]!="AluminOS: X86-SCHED PASS cpus=4 homes=shared affinity=fixed tls=isolated joins=complete transfers=4 remote=3 backing=restored"{return Err("incomplete home/HLT/IPI proof".into());}
+    if serial.lines().filter(|line|line.starts_with("AluminOS: X86-WAKE ")).collect::<Vec<_>>()!=["AluminOS: X86-WAKE PASS iterations=1000000 lost=0 idle=hlt-ipi deadline=tsc-deadline"]{return Err("missing million x86 wake proof".into());}Ok(())
+}
+#[cfg(test)]
+mod x86_scheduler_tests{
+    use super::*;
+    fn serial()->String{
+        let mut serial="AluminOS: SMP BEGIN cpus=4\n".to_owned();
+        for cpu in 0..4 {serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\nAluminOS: X86-SMP CPU id={cpu} apic={cpu} timer=2 ipi=10 mode=xapic irq-stack=private\nAluminOS: X86-TLB CPU id={cpu} nmi=3 epochs=4 masked=true nmi-stack=private\n");}
+        serial+="AluminOS: SMP PASS cpus=4\nAluminOS: X86-TLB PASS cpus=4 epochs=4 initiators=all masked=true\n";
+        for cpu in 0..4{serial+=&format!("AluminOS: X86-SCHED CPU id={cpu} receipts=250000 timed=1 hlt=10 hlt-ipi=9 notifications=10 timer-irqs=1 ipi-irqs=10\n");}
+        for cpu in 0..4{serial+=&format!("AluminOS: X86-MASK CPU id={cpu} wrong-cpu=rejected stale=rejected order=rejected if=restored depth=0\n");}
+        serial+="AluminOS: X86-SCHED PASS cpus=4 homes=shared affinity=fixed tls=isolated joins=complete transfers=4 remote=3 backing=restored\nAluminOS: X86-WAKE PASS iterations=1000000 lost=0 idle=hlt-ipi deadline=tsc-deadline\n";serial
+    }
+    #[test]
+    fn every_home_must_join_and_receive_its_exact_share_with_real_timer_and_ipi(){
+        let serial=serial();validate_x86_scheduler(&serial).unwrap();
+        for (from,to) in [("receipts=250000","receipts=249999"),("timer-irqs=1","timer-irqs=0"),("hlt-ipi=9","hlt-ipi=0"),("ipi-irqs=10","ipi-irqs=0"),("transfers=4","transfers=3"),("lost=0","lost=1"),("wrong-cpu=rejected","wrong-cpu=accepted"),("depth=0","depth=1"),("backing=restored","backing=retained"),("idle=hlt-ipi","idle=spin")]{assert!(validate_x86_scheduler(&serial.replace(from,to)).is_err(),"{from}");}
+        for row in serial.lines().filter(|line|line.contains("X86-SCHED")||line.contains("X86-WAKE")||line.contains("X86-MASK")){
+            assert!(validate_x86_scheduler(&serial.replace(&format!("{row}\n"),"")).is_err());
+            assert!(validate_x86_scheduler(&(serial.clone()+row+"\n")).is_err());
+        }
+    }
+}
+
+
+/// Additional SMP proof over the unchanged preserved Browser interaction/HTTPS
+/// classifier. A successful one-CPU closure cannot supply these records.
+pub fn validate_x86_browser(serial:&str)->Result<(),String>{
+    validate_x86_cpus(serial)?;
+    for marker in ["AluminOS: SMP BEGIN cpus=4","AluminOS: SMP-HOST STARTED cpus=4 primary-runtime=retained mappings=shared roots=admitted",
+        "AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread joins=4",
+        "AluminOS: SMP-RESPONSE-CONSOLE PASS owner=0 peer=2 contended=true headers=retained",
+        "AluminOS: SMP-EXECUTOR NOTIFY source=2 owner=0 after-publication=true wake=ipi"]{
+        if serial.lines().filter(|line|*line==marker).count()!=1{return Err(format!("missing/duplicate preserved SMP evidence: {marker}"));}
+    }
+    let joined=serial.lines().position(|line|line.starts_with("AluminOS: SMP-PTHREAD-PROBE PASS ")).ok_or("missing joined fixture")?;
+    let panic=serial.lines().position(|line|line.starts_with("AluminOS: SMP-WORKER-PANIC PASS ")).ok_or("missing panic completion")?;
+    let mut fixture_homes=Vec::new();let mut ids=std::collections::BTreeSet::new();let mut fixture_tcbs=std::collections::BTreeSet::new();let mut browser_workers=0;
+    for (position,line) in serial.lines().enumerate().filter(|(_,line)|line.starts_with("AluminOS: SMP-PTHREAD ENTRY ")){
+        let f:Vec<_>=line.split_whitespace().collect();if f.len()!=8||f[7]!="tls=validated"||!matches!(f[3],"phase=fixture"|"phase=browser"){return Err("invalid actual pthread entry".into());}
+        let number=|field:&str,prefix:&str|->Result<u64,String>{field.strip_prefix(prefix).ok_or("missing pthread field")?.parse().map_err(|_|"invalid pthread number".into())};
+        let home=number(f[4],"home=")?;let id=number(f[5],"id=")?;
+        let tcb=u64::from_str_radix(f[6].strip_prefix("tcb=0x").ok_or("missing actual TCB")?,16).map_err(|_|"invalid TCB")?;
+        if !(1..=3).contains(&home)||id==0||tcb==0||!ids.insert(id){return Err("foreign home or duplicate pthread identity/TLS".into());}
+        if (f[3]=="phase=fixture" && position>=joined)||(f[3]=="phase=browser" && (position<=joined||position<=panic)){return Err("pthread entry crossed its joined phase".into());}
+        if f[3]=="phase=fixture" {if !fixture_tcbs.insert(tcb){return Err("duplicate live fixture TLS".into());}fixture_homes.push(home);} else {browser_workers+=1;}
+    }
+    // Preserve the archive's existing engine parallelism. All APs are proved by
+    // the real public-pthread fixture, with its own phase and joined footer.
+    fixture_homes.sort_unstable();
+    if fixture_homes!=[1,1,2,3]||browser_workers==0{return Err("missing all-AP pthread fixture or preserved Browser worker".into());}
+    let probe:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: SMP-PTHREAD-PROBE ")).collect();
+    if probe.len()!=1{return Err("missing or duplicate public pthread fixture".into());}
+    let count=probe[0].strip_prefix("AluminOS: SMP-PTHREAD-PROBE PASS owner=0 children=4 homes=1,2,3,1 tls=isolated mutex-turns=1024 condition-waits=").and_then(|s|s.strip_suffix(" joins=4")).and_then(|s|s.parse::<u64>().ok());
+    if count.is_none_or(|v|v==0){return Err("incomplete mlibc mutex/condition/join fixture".into());}Ok(())
+}
+
+#[cfg(test)]
+mod preserved_smp_tests{
+    use super::*;
+    #[test]
+    fn browser_requires_actual_worker_entry_tls_panic_join_and_remote_executor_notify(){
+        let mut s="AluminOS: SMP BEGIN cpus=4\nAluminOS: SMP-HOST STARTED cpus=4 primary-runtime=retained mappings=shared roots=admitted\n".to_owned();
+        for cpu in 0..4{s+=&format!("AluminOS: X86-SMP CPU id={cpu} apic={cpu} timer=2 ipi=3 mode=xapic irq-stack=private\n");}
+        for (index,home) in [1,2,3,1].into_iter().enumerate(){let id=index+1;s+=&format!("AluminOS: SMP-PTHREAD ENTRY phase=fixture home={home} id={id} tcb=0x{id}000 tls=validated\n");}
+        s+="AluminOS: SMP-PTHREAD-PROBE PASS owner=0 children=4 homes=1,2,3,1 tls=isolated mutex-turns=1024 condition-waits=30 joins=4\nAluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread joins=4\nAluminOS: SMP-PTHREAD ENTRY phase=browser home=2 id=5 tcb=0x1000 tls=validated\nAluminOS: SMP-EXECUTOR NOTIFY source=2 owner=0 after-publication=true wake=ipi\n";
+        s+="AluminOS: SMP-RESPONSE-CONSOLE PASS owner=0 peer=2 contended=true headers=retained\n";
+        validate_x86_browser(&s).unwrap();
+        for (old,new) in [("home=3 id=3","home=2 id=3"),("tcb=0x3000","tcb=0x2000"),("source=2","source=0"),("joins=4","joins=1"),("tls=validated","tls=unknown"),("timer=2","timer=0"),("condition-waits=30","condition-waits=0"),("phase=browser","phase=fixture")]{assert!(validate_x86_browser(&s.replace(old,new)).is_err(),"{old}");}
+        for row in s.lines(){assert!(validate_x86_browser(&s.replace(&format!("{row}\n"),"")).is_err(),"{row}");}
     }
 }

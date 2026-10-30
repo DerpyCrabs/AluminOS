@@ -78,6 +78,11 @@ fn context_ok() -> bool {
 fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
     let Some(s) = services() else { return false; };
     if s.console_busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        #[cfg(feature="test-worker-panic")]
+        if RESPONSE_CONSOLE_ACTIVE.load(Ordering::Acquire)
+            && arch::runtime::current_cpu_index()==Some(0) {
+            RESPONSE_CONSOLE_CONTENDED.store(true,Ordering::Release);
+        }
         return false;
     }
     // SAFETY: sole retained console owner; this atomic excludes every mutable
@@ -163,7 +168,7 @@ pub(crate) fn smp_hold_console(f:impl FnOnce()) {
 }
 pub(crate) fn response_diagnostic(completion: &aluminos_browser_services::Completion) {
     use aluminos_browser_services::Completion;
-    with_console(|c| {
+    foreground_console(|c| {
         match completion {
             Completion::Headers { cpp, status, fields, .. } => {
                 writeln!(c, "AluminOS: browser-response id={cpp} headers={status} fields={}", fields.len()).ok();
@@ -180,13 +185,61 @@ pub(crate) fn response_diagnostic(completion: &aluminos_browser_services::Comple
 #[cfg(feature="test-browser-smp")]
 pub(crate) fn native_response_diagnostic(cpp: u64, output: &aluminos_http::worker::Output) {
     use aluminos_http::worker::{Output, Data};
-    // Same best-effort response diagnostics as the local service, borrowing the
-    // retained native output without constructing/copying a foreign Completion.
-    with_console(|c| match output {
-        Output::Data(Data::Headers { status, fields }) => { writeln!(c, "AluminOS: browser-response id={cpp} headers={status} fields={}", fields.len()).ok(); }
-        Output::Data(Data::Body(bytes)) => { writeln!(c, "AluminOS: browser-response id={cpp} bytes={}", bytes.len()).ok(); }
-        Output::Terminal(terminal) => { writeln!(c, "AluminOS: browser-response id={cpp} finish={}", crate::browser_http::terminal_error(terminal)).ok(); }
+    #[cfg(feature="test-worker-panic")]
+    let probe=cpp==1 && matches!(output,Output::Data(Data::Headers{..}));
+    #[cfg(feature="test-worker-panic")]
+    if probe {
+        if !response_console_wait(&RESPONSE_CONSOLE_HELD){fatal();}
+        RESPONSE_CONSOLE_ACTIVE.store(true,Ordering::Release);
+    }
+    let mut written=false;
+    // Borrow the retained native output without constructing/copying a foreign
+    // Completion. A normal response record is required by the lifecycle gate.
+    foreground_console(|c| match output {
+        Output::Data(Data::Headers { status, fields }) => { written=writeln!(c, "AluminOS: browser-response id={cpp} headers={status} fields={}", fields.len()).is_ok(); }
+        Output::Data(Data::Body(bytes)) => { written=writeln!(c, "AluminOS: browser-response id={cpp} bytes={}", bytes.len()).is_ok(); }
+        Output::Terminal(terminal) => {
+            written=writeln!(c, "AluminOS: browser-response id={cpp} finish={}", crate::browser_http::terminal_error(terminal)).is_ok(); }
     });
+    #[cfg(feature="test-worker-panic")]
+    if probe {
+        RESPONSE_CONSOLE_ACTIVE.store(false,Ordering::Release);
+        if !response_console_wait(&RESPONSE_CONSOLE_RELEASED){fatal();}
+        if !written || !RESPONSE_CONSOLE_CONTENDED.load(Ordering::Acquire) {
+            smp_log(format_args!("AluminOS: SMP-RESPONSE-CONSOLE FAIL dropped=header"));fatal();
+        }
+        smp_log(format_args!("AluminOS: SMP-RESPONSE-CONSOLE PASS owner=0 peer=2 contended=true headers=retained"));
+    }
+    if !written {fatal();}
+}
+#[cfg(feature="test-worker-panic")]
+static RESPONSE_CONSOLE_HELD:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="test-worker-panic")]
+static RESPONSE_CONSOLE_ACTIVE:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="test-worker-panic")]
+static RESPONSE_CONSOLE_CONTENDED:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="test-worker-panic")]
+static RESPONSE_CONSOLE_RELEASED:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="test-worker-panic")]
+fn response_console_wait(flag:&AtomicBool)->bool {
+    for _ in 0..100_000_000 {
+        if flag.load(Ordering::Acquire){return true;}
+        core::hint::spin_loop();
+    }
+    false
+}
+#[cfg(feature="test-worker-panic")]
+pub(crate) fn probe_response_console_hold() {
+    // Deliberate known-point interleaving after HTTP publication/notification.
+    // The holder waits only for an atomic failed console acquisition on CPU0;
+    // neither side needs Host/personality locks, callbacks or a scheduler yield.
+    let mut attempted=false;
+    foreground_console(|_| {
+        RESPONSE_CONSOLE_HELD.store(true,Ordering::Release);
+        attempted=response_console_wait(&RESPONSE_CONSOLE_CONTENDED);
+    });
+    RESPONSE_CONSOLE_RELEASED.store(true,Ordering::Release);
+    if !attempted {fatal();}
 }
 fn stage(name: &str) {
     let ns = services().map_or(0, |s| s.host.now_ns());
@@ -282,6 +335,13 @@ pub(crate) fn smp_log(args:core::fmt::Arguments<'_>){foreground_console(|c|{writ
 pub(crate) fn smp_drain(){if let Some(children)=children(){require(children.drain_ready());}}
 #[cfg(feature="test-browser-smp")]
 pub(crate) fn smp_reap()->usize{children().map_or(0,|children|require(children.reap()))}
+#[cfg(feature="test-worker-panic")]
+pub(crate) fn smp_thread_entry(id:aluminos_scheduler::ThreadId,tcb:usize){
+    let home=arch::runtime::current_cpu_index().unwrap_or_else(||fatal());
+    if home==0||current_scheduler().current_id()!=id{fatal();}
+    require(aluminos_libc_thread_runtime::NativeServices::validate_current_tcb(children().unwrap_or_else(||fatal()),tcb));
+    smp_log(format_args!("AluminOS: SMP-PTHREAD ENTRY phase={} home={home} id={} tcb={tcb:#x} tls=validated",if crate::worker_panic::probe_done(){"browser"}else{"fixture"},id.get()));
+}
 fn mapping_stack() -> Option<StackInfo> {
     if !context_ok() { return None; }
     let i = initial();
@@ -375,10 +435,10 @@ fn setup(boot: Boot) -> Started {
     if crate::browser_smp::homes().cpu_count()>2 {
         let destination=require(running.service_destination(2));
         let (home,intid)=require(device.prepare_irq(destination,frames));
-        with_console(|c| { writeln!(c,"AluminOS: NET-IRQ ITS-READY home={home} intid={intid} source=enabled").ok(); });
+        with_console(|c| { writeln!(c,"AluminOS: NET-IRQ ROUTE-READY home={home} intid={intid} source=enabled").ok(); });
         for (index,input) in inputs.iter_mut().enumerate() {
             let (home,intid)=require(input.prepare_irq());
-            with_console(|c| {writeln!(c,"AluminOS: INPUT-IRQ ITS-READY device={index} home={home} intid={intid} source=enabled").ok();});
+            with_console(|c| {writeln!(c,"AluminOS: INPUT-IRQ ROUTE-READY device={index} home={home} intid={intid} source=enabled").ok();});
         }
     }
     #[cfg(feature="test-browser-smp")]
@@ -445,7 +505,6 @@ fn setup(boot: Boot) -> Started {
             #[cfg(not(feature="test-browser-smp"))] network,
             #[cfg(not(feature="test-browser-smp"))] device,
             #[cfg(feature="test-browser-smp")] http: http.clone(),
-            google:cfg!(feature="test-browser-google"),
             route:aluminos_http::client::Route {server_name:"aluminos.test".into(),authority:b"aluminos.test".to_vec(),endpoint},
             roots,time:&TLS_CLOCK,entropy:&TLS_RUNTIME,
             limits:aluminos_http::client::Limits {timeout_ms:60_000,max_polls:1_200_000,max_body:aluminos_http::BODY_LIMIT},
@@ -533,12 +592,22 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         board::exit(result.is_ok(), services.psci);
     }
     initialize_libc(&started);
+    #[cfg(feature="test-worker-panic")]
+    {
+        // SAFETY: initialized owner mlibc TCB with no mask or service borrow.
+        // The unchanged fixture retains records until all public pthread_join
+        // calls finish; trusted callbacks never unwind through the C ABI.
+        let report=require(unsafe{aluminos_libc_thread_runtime::smp_probe::run(crate::worker_panic::probe_cpu,smp_fatal,
+            crate::worker_panic::probe_drive,crate::worker_panic::probe_work,
+            aluminos_libc_thread_runtime::smp_probe::Expected{owner:0,homes:[1,2,3,1],outcomes:[0,42,0,0],console:None})});
+        crate::worker_panic::report_pthreads(report);
+    }
     stage("entry");
     crate::copy_profile::enable();
     let url = INITIAL_URL.as_bytes();
     let (width,height) = if cfg!(feature="test-browser-scanout") { (1024,732) } else { (960,668) };
     let result = unsafe {aluminos_browser_entry_v1_start(url.as_ptr(),url.len(),width,height,1)};
-    with_console(|c| {writeln!(c,"AluminOS: BROWSER entry-result={result} startup=ready").ok();});
+    foreground_console(|c| {writeln!(c,"AluminOS: BROWSER entry-result={result} startup=ready").ok();});
     if result != 0 {terminate_component(result as i32);}
     stage("pump");
     let mut next_copy_profile = 0u64;
@@ -642,6 +711,8 @@ pub unsafe fn run(
         // mapping mutation spans the actual AP root/scheduler admission join.
         unsafe {crate::smp_runtime::start(smp_prepared,host,crate::browser_smp::hooks())}
     };
+    #[cfg(feature="test-worker-panic")]
+    with_console(|c|require(running.report_start(c)));
     #[cfg(feature="test-browser-smp")]
     let setup_mask=Mask::new(host);
     #[cfg(feature="test-browser-smp")]

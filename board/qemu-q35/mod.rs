@@ -31,12 +31,13 @@ pub fn exit(passed: bool, _: Psci) -> ! {
     crate::arch::halt()
 }
 
+#[cfg(not(feature = "test-smp"))]
 #[cfg(not(feature = "test-network"))]
 #[cfg(not(feature="test-gpu"))]
 #[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
 
-#[cfg(feature = "test-network")]
+#[cfg(all(feature = "test-network",not(feature="test-smp")))]
 #[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
 #[cfg(feature = "test-network")]
@@ -47,3 +48,12 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
 
 #[cfg(feature="test-browser-gpu")]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
+
+#[cfg(all(feature="test-smp",not(feature="test-network")))]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-launch-contract.txt");
+
+/// Finite focused native-runtime gate budget; TCG is protocol evidence only.
+pub(crate) const SMP_RUNTIME_TEST_BUDGET_NS:u64=1_800_000_000_000;
+
+#[cfg(all(feature="test-network",feature="test-smp",not(feature="test-browser-gpu")))]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("smp-network-launch-contract.txt");

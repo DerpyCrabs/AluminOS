@@ -22,8 +22,6 @@ pub struct Inputs {
     #[cfg(not(feature="test-browser-smp"))] pub device: NativeNet,
     #[cfg(feature="test-browser-smp")] pub http: alloc::sync::Arc<crate::browser_http::Channel>,
     pub route: Route,
-    /// Boot-authorized Google HTTPS policy; fixture mapping remains separate.
-    pub google: bool,
     pub roots: Vec<Vec<u8>>,
     pub time: &'static dyn TimeSource,
     pub entropy: &'static EntropyRuntime,
@@ -41,7 +39,7 @@ pub(crate) struct State {
     #[cfg(not(feature="test-browser-smp"))] device: NativeNet,
     #[cfg(feature="test-browser-smp")] http: alloc::sync::Arc<crate::browser_http::Channel>,
     route: Route,
-    google: bool,
+    public_roots: Vec<Vec<u8>>,
     roots: Vec<Vec<u8>>,
     time: &'static dyn TimeSource,
     entropy: &'static EntropyRuntime,
@@ -81,7 +79,7 @@ impl State {
             #[cfg(not(feature="test-browser-smp"))] device: i.device,
             #[cfg(feature="test-browser-smp")] http: i.http,
             route: i.route,
-            google: i.google,
+            public_roots: aluminos_tls::public_roots().map_err(|_|())?,
             roots: i.roots,
             time: i.time,
             entropy: i.entropy,
@@ -105,10 +103,11 @@ impl State {
         };
         if state.display.cursor_plane() {
             let mut cursor = Frame::new(64,64,256).map_err(|_| ())?;
-            for y in 0..11 { for x in 0..7 {
-                let at = y * 256 + x * 4;
-                cursor.bytes_mut()[at..at+4].copy_from_slice(&[255;4]);
-            }}
+            let arrow=aluminos_desktop::cursor_image().map_err(|_|())?;
+            for y in 0..arrow.height() as usize {
+                let from=y*arrow.stride();let to=y*cursor.stride();let bytes=arrow.width() as usize*4;
+                cursor.bytes_mut()[to..to+bytes].copy_from_slice(&arrow.bytes()[from..from+bytes]);
+            }
             state.display.install_cursor(cursor.freeze().map_err(|_| ())?,0,0).map_err(|_| ())?;
             state.desktop.set_cursor_plane(true).map_err(|_| ())?;
         }
@@ -211,24 +210,9 @@ impl State {
             Ok(r) => r,
             Err(e) => return e as u32,
         };
-        // Only the exact fixture authority can use the authenticated port map.
-        // Public DNS answers supply an address, never TLS identity or authority.
-        let result = if origin.server_name == "aluminos.test" && origin.authority == b"aluminos.test" {
-            let route=Route {
-                server_name: self.route.server_name.clone(),
-                authority: self.route.authority.clone(), endpoint: self.route.endpoint,
-            };
-            self.begin(Destination::Resolved(route), request, self.roots.clone(), now)
-        } else if self.google && origin.port == 443 && google_origin(&origin.server_name) {
-            crate::browser_guest::native_failure(format_args!("https request={} host={} path={}",
-                r.id, origin.server_name, core::str::from_utf8(&request.path).unwrap_or("<invalid>")));
-            self.begin(Destination::Resolve { server_name: origin.server_name, authority: origin.authority,
-                port: origin.port, dns_server: [10,0,2,3] }, request,
-                alloc::vec![include_bytes!("../../resources/tls/gts-root-r4.der").to_vec()], now)
-        } else {
-            crate::browser_guest::native_failure(format_args!("https denied host={} port={}",origin.server_name,origin.port));
-            return 7;
-        };
+        let (destination, fixture) = crate::browser_route::destination(origin, &self.route);
+        let roots = if fixture { &self.roots } else { &self.public_roots };
+        let result = self.begin(destination, request, roots.clone(), now);
         match result {
             Ok(native) => {
                 self.mapping
@@ -248,7 +232,6 @@ impl State {
         { let _ = now; self.http.submit(Work { destination, request, roots, limits: self.limits }) }
         #[cfg(not(feature="test-browser-smp"))]
         { match destination {
-            Destination::Resolved(route) if self.google => self.manager.start_queued(route, request, roots, self.time, self.entropy, self.limits, now),
             Destination::Resolved(route) => self.manager.start(route, request, roots, self.time, self.entropy, self.limits, now),
             Destination::Resolve { server_name, authority, port, dns_server } => self.manager.start_queued_resolving(
                 server_name, authority, port, dns_server, request, roots, self.time, self.entropy, self.limits, now),
@@ -514,11 +497,4 @@ impl Delivery {
             drop(Box::from_raw(p.cast::<Self>()));
         }
     }
-}
-
-/// This experimental browser boot authorizes Google and its static assets only.
-/// DNS must match a whole label suffix; TLS still authenticates the exact host.
-fn google_origin(host: &str) -> bool {
-    ["google.com", "gstatic.com"].iter().any(|domain|
-        host == *domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.')))
 }

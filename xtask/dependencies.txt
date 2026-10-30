@@ -24,3 +24,6 @@ qemu_arm_network_binary=0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57ab
 qemu_arm_network_slirp=8323b74b15d0636350d559cdbf38ad9b8460f20580c1a45e9cad02ffe1164e0e
 
 OVMF_CODE_4M.no-net.fd=6e527194bc808337734b2a9aaf2664e509f0668d0a6c29790857a8c0cefc4cb4
+
+# Goal1c explicit four-CPU single-thread deadline candidate (board patch0005).
+qemu_smp_binary=588251a9f278946869b9f74f7a65854c377f86021cf244fb9a389ed657ecb37c

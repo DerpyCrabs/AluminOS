@@ -60,9 +60,40 @@ pub(crate) fn exercise(worker: usize, homes: &'static Homes<ClockIrq<'static>>) 
     }
     if worker == 0 { 42 } else { 0 }
 }
+#[cfg(feature="test-smp-foreign")]
 pub(crate) fn finish() {
     assert!(TERMINATED.load(Ordering::Acquire));
     // TERMINATED is published only after run_owned clears its boundary.
     // The caller has joined the worker before examining this evidence.
     crate::smp_foreign::diagnostic(format_args!("AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread"));
+}
+
+
+// Callbacks for the unchanged public-pthread fixture; real joins retain all
+// borrowed records and native failure returns through normal mlibc teardown.
+#[cfg(feature="test-worker-panic")]
+static PTHREAD_PROBE_DONE:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="test-worker-panic")]
+pub(crate) fn probe_done()->bool{PTHREAD_PROBE_DONE.load(Ordering::Acquire)}
+#[cfg(feature="test-worker-panic")]
+pub(crate) fn probe_cpu()->usize{arch::runtime::current_cpu_index().expect("pthread probe home")}
+#[cfg(feature="test-worker-panic")]
+pub(crate) fn probe_work(worker:usize)->usize{
+    match worker {1=>exercise(0,crate::browser_smp::homes()),2=>exercise(1,crate::browser_smp::homes()),_=>0}
+}
+#[cfg(feature="test-worker-panic")]
+pub(crate) fn probe_drive(){
+    // The Browser owner has no executor work before engine entry. Yield once,
+    // then let the unchanged public pthread_join park it until each child
+    // completes. A busy owner-side panic poll would add an unrelated deadline
+    // to the mutex/condition fixture under round-robin TCG.
+    crate::browser_smp::homes().current().expect("probe owner").yield_now();
+}
+#[cfg(feature="test-worker-panic")]
+pub(crate) fn report_pthreads(report:aluminos_libc_thread_runtime::smp_probe::Report){
+    assert_eq!(arch::runtime::current_cpu_index(),Some(0));assert_eq!(report.homes,[1,2,3,1]);assert_eq!(report.sync_rounds,1024);
+    assert!(report.condition_waits>0&&TERMINATED.load(Ordering::Acquire)&&PEER.load(Ordering::Acquire));assert_eq!(DROPS.load(Ordering::Acquire),1);
+    crate::browser_guest::smp_log(format_args!("AluminOS: SMP-PTHREAD-PROBE PASS owner=0 children=4 homes=1,2,3,1 tls=isolated mutex-turns=1024 condition-waits={} joins=4",report.condition_waits));
+    crate::browser_guest::smp_log(format_args!("AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread joins=4"));
+    PTHREAD_PROBE_DONE.store(true,Ordering::Release);
 }

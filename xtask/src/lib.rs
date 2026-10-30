@@ -390,12 +390,19 @@ pub fn qemu_args_for_case(
 ) -> Vec<String> {
     let mut args = qemu_args(arch, fat, code, vars);
     if case.is_smp() {
+        if arch == Arch::X86_64 {
+            let accel=args.iter().position(|arg|arg=="-accel").unwrap();
+            args[accel+1]="tcg,thread=single".into();
+            let cpu=args.iter().position(|arg|arg=="-cpu").unwrap();
+            args[cpu+1]=launch::X86_SMP_CPU.into();
+        }
         let cpus = args.iter().position(|a| a == "-smp").unwrap();
-        args[cpus + 1] = if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {launch::topology_cpus().expect("validated topology profile").to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
+        args[cpus + 1] = if arch==Arch::X86_64 {"4".into()} else if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {launch::topology_cpus().expect("validated topology profile").to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
     }
-    // Separate Google ARM profile: fixed memory for every other case/arch stays
-    // unchanged, and launch validation authenticates this exact case selection.
-    if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
+    // Public browsing needs the same 8GiB budget as the ARM diagnostic workloads.
+    // Keep small non-browser runtime gates on their original launch contracts.
+    if (arch == Arch::Aarch64 && case.uses_large_browser_profile())
+        || (arch == Arch::X86_64 && case == ImageCase::BrowserSmp) {
         let memory = args.iter().position(|a| a == "-m").unwrap();
         args[memory + 1] = "8192M".into();
     }
@@ -416,7 +423,7 @@ pub fn qemu_args_for_case(
     if case.uses_network() {
         if arch == Arch::X86_64 {
             let cpu = args.iter().position(|a| a == "-cpu").unwrap();
-            args[cpu + 1] = network::CPU.into();
+            args[cpu + 1] = if case.is_smp(){network::SMP_CPU}else{network::CPU}.into();
         }
         args.extend(["-netdev", "user,id=net0", "-device", network::DEVICE].map(str::to_owned));
     }

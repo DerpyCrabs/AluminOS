@@ -8,6 +8,21 @@ pub use aluminos_scene::Error;
 use aluminos_scene::{
     Color, Content, CpuRenderer, Frame, Image, Node, NodeId, Point, Rect, Renderer, Scene,
 };
+pub const CURSOR_WIDTH:u32=16;
+pub const CURSOR_HEIGHT:u32=24;
+/// One immutable system pointer for software composition and hardware planes.
+pub fn cursor_image()->Result<Image,Error> {
+    let rows=["X","XX","XOX","XOOX","XOOOX","XOOOOX","XOOOOOX","XOOOOOOX",
+        "XOOOOOOOX","XOOOOOOOOX","XOOOOOOOOOX","XOOOOOOOOOOX","XOOOOOOOOOOOX",
+        "XOOOOOOOOOOOOX","XOOOOXXXXXXXXXX","XOOOXOOX","XOOX XOOX","XOX  XOOX",
+        "XX    XOOX","X     XOOX","       XOOX","       XOOX","        XX",""];
+    let mut frame=Frame::new(CURSOR_WIDTH,CURSOR_HEIGHT,CURSOR_WIDTH as usize*4)?;
+    for (y,row) in rows.iter().enumerate() {for (x,cell) in row.bytes().enumerate() {
+        let color=match cell {b'X'=>[0,0,0,255],b'O'=>[255;4],_=>continue};
+        let at=y*frame.stride()+x*4;frame.bytes_mut()[at..at+4].copy_from_slice(&color);
+    }}
+    frame.freeze()
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowId(NodeId);
 struct Window {
@@ -30,6 +45,7 @@ pub struct Desktop {
     scene: Scene,
     windows: Vec<Window>,
     cursor: NodeId,
+    cursor_image: Image,
     cursor_plane: bool,
     width: u32,
     height: u32,
@@ -73,6 +89,7 @@ impl Desktop {
             scene,
             windows: Vec::new(),
             cursor,
+            cursor_image: cursor_image()?,
             cursor_plane: false,
             width,
             height,
@@ -177,9 +194,9 @@ impl Desktop {
             || body.y as u64 + u64::from(body.height) > u64::from(self.height) { return None; }
         if let Some(p) = self.pointer().filter(|_| !self.cursor_plane) {
             if i64::from(p.x) < i64::from(body.x) + i64::from(body.width)
-                && i64::from(p.x) + 7 > i64::from(body.x)
+                && i64::from(p.x) + i64::from(CURSOR_WIDTH) > i64::from(body.x)
                 && i64::from(p.y) < i64::from(body.y) + i64::from(body.height)
-                && i64::from(p.y) + 11 > i64::from(body.y) { return None; }
+                && i64::from(p.y) + i64::from(CURSOR_HEIGHT) > i64::from(body.y) { return None; }
         }
         Some(body)
     }
@@ -265,6 +282,14 @@ impl Desktop {
     pub fn bounds(&self, id: WindowId) -> Option<Rect> {
         self.windows.iter().find(|w| w.id == id).map(|w| w.bounds)
     }
+    /// Actual displayed editor extent; the remaining title still supports drag.
+    pub fn title_content_bounds(&self,id:WindowId)->Option<Rect> {
+        let w=self.windows.iter().find(|w|w.id==id)?;
+        let node=self.scene.get(w.title_content?).ok()?;
+        let Content::Image(image)=&node.content else{return None;};
+        Some(Rect{x:w.bounds.x+node.position.x,y:w.bounds.y+node.position.y,
+            width:image.width(),height:image.height()})
+    }
     /// Opt in only when the caller can handle body-size changes. Existing windows
     /// remain fixed-size. This may allocate scene storage; the caller owns the
     /// same allocator mask used for add_window/set_content.
@@ -318,9 +343,9 @@ impl Desktop {
     }
     fn invalidate_cursor(&mut self) {
         if let Ok(node)=self.scene.get(self.cursor) {
-            if let Content::Solid{width,height,..}=node.content {
-                self.invalidate(Rect{x:node.position.x,y:node.position.y,width,height});
-            }
+            let size=match &node.content {Content::Solid{width,height,..}=>Some((*width,*height)),
+                Content::Image(image)=>Some((image.width(),image.height())),_=>None};
+            if let Some((width,height))=size {self.invalidate(Rect{x:node.position.x,y:node.position.y,width,height});}
         }
     }
     pub fn render(&self, frame: &mut Frame) {
@@ -378,19 +403,12 @@ impl Desktop {
         }
         if self.cursor_plane { return; }
         self.invalidate_cursor();
-        self.invalidate(Rect{x:p.x,y:p.y,width:7,height:11});
+        self.invalidate(Rect{x:p.x,y:p.y,width:CURSOR_WIDTH,height:CURSOR_HEIGHT});
+        let mut pointer=Node::group();pointer.position=p;pointer.content=Content::Image(self.cursor_image.clone());
         self.scene
             .update(
                 self.cursor,
-                solid(
-                    Rect {
-                        x: p.x,
-                        y: p.y,
-                        width: 7,
-                        height: 11,
-                    },
-                    Color::rgba(255, 255, 255, 255),
-                ),
+                pointer,
             )
             .expect("owned cursor");
     }
@@ -418,7 +436,10 @@ impl Desktop {
             if i+1!=self.windows.len() {self.invalidate(self.windows[i].bounds);}
             self.windows[i..].rotate_left(1);
             let w = self.windows.last().expect("hit window");
-            if i64::from(p.y) - i64::from(w.bounds.y) < 36 {
+            let editor=self.title_content_bounds(w.id).is_some_and(|r|
+                p.x>=r.x&&p.y>=r.y&&i64::from(p.x)<i64::from(r.x)+i64::from(r.width)
+                &&i64::from(p.y)<i64::from(r.y)+i64::from(r.height));
+            if i64::from(p.y) - i64::from(w.bounds.y) < 36 && !editor {
                 self.capture = Some(Capture::Move {
                     id: w.id,
                     offset: Point { x: p.x - w.bounds.x, y: p.y - w.bounds.y },

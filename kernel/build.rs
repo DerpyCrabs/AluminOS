@@ -1,6 +1,5 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
-    assert!(env::var_os("CARGO_FEATURE_TEST_SMP").is_none() || env::var("TARGET").unwrap() == "aarch64-unknown-none", "SMP bring-up requires ARM");
     let cxx = env::var_os("CARGO_FEATURE_TEST_CXX").is_some();
     let browser = env::var_os("CARGO_FEATURE_TEST_BROWSER").is_some();
     assert!(!browser || cxx, "browser requires native C++ runtime");

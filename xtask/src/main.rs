@@ -9,6 +9,15 @@ use std::{
 use xtask::{classify, classify_memory_probe, qemu_args_for_case, Arch, ImageCase};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TOOLCHAIN: &str = "nightly-2026-10-26";
+fn image_feature(arch:Arch,case:ImageCase)->Option<&'static str> {
+    if arch==Arch::X86_64 && case==ImageCase::SmpMemory {Some("test-x86-smp-memory")}else{case.feature()}
+}
+fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
+    if negative && (arch != Arch::X86_64 || case != ImageCase::Cxx) {
+        return Err("softfloat negative control requires the explicit x86 Cxx smoke".into());
+    }
+    Ok(!negative && arch == Arch::X86_64 && (case == ImageCase::Cxx || case.is_browser()))
+}
 fn pin(key: &str) -> &'static str {
     include_str!("../dependencies.txt")
         .lines()
@@ -103,6 +112,14 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     fs::create_dir_all(fat.join("EFI/BOOT"))?;
     let efi = limine(root, arch)?;
     let mut cmd = Command::new("rustup");
+    // C/C++ uses the SysV SSE floating-point ABI. The upstream bare-metal
+    // softfloat target also exports libm names, with an incompatible ABI.
+    // Keep the existing non-native images on their original target.
+    let native_x86 = native_float_target(arch,case,
+        env::var("ALUMINOS_X86_SOFTFLOAT_NEGATIVE").ok().as_deref()==Some("1"))?;
+    let build_target = if native_x86 {
+        root.join("arch/x86_64/x86_64-unknown-none.json")
+    } else { PathBuf::from(arch.triple()) };
     cmd.args(["run", TOOLCHAIN, "cargo"]);
     cmd.current_dir(root)
         .args([
@@ -117,7 +134,8 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
             "--release",
             "--target",
         ])
-        .arg(arch.triple());
+        .arg(&build_target);
+    if native_x86 { cmd.arg("-Zjson-target-spec"); }
     // Separate build trees prevent feature-unification or stale artifact confusion.
     cmd.arg("--target-dir").arg(output.join("cargo"));
     if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
@@ -134,8 +152,12 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
         }
         cmd.args(["--features","test-deadline-trace"]);
     }
-    if let Some(feature) = case.feature() {
+    if let Some(feature) = image_feature(arch,case) {
         cmd.args(["--features", feature]);
+    }
+    if std::env::var("ALUMINOS_X86_SMP_NEGATIVE").ok().as_deref()==Some("1") {
+        if arch!=Arch::X86_64 || case!=ImageCase::SmpMemory {return Err("negative shootdown requires explicit x86 smp-memory image".into());}
+        cmd.args(["--features","test-x86-smp-memory-negative"]);
     }
     if case == ImageCase::Cxx {
         cmd.env("ALUMINOS_CXX_INPUTS", invocation.join("cxx-inputs"));
@@ -253,16 +275,12 @@ fn verify_closed_fat(fat: &Path, expected: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 fn limine_config(arch: Arch, case: ImageCase) -> String {
-    let mut config =
-        "timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v1\n".to_owned();
-    if xtask::launch::contract(arch).starts_with(b"AluminOS trusted launch v2\n") {
-        config=config.replace("aluminos-launch-v1", "aluminos-launch-v2");
-    }
+    let contract=if case.uses_network() {xtask::launch::network_contract_for_case(arch,case)}
+        else {xtask::launch::contract_for_case(arch,case)};
+    let version=(1..=6).find(|version|contract.starts_with(format!("AluminOS trusted launch v{version}\n").as_bytes()))
+        .expect("supported launch contract version");
+    let mut config = format!("timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v{version}\n");
     if case.uses_network() {
-        config = config.replace("aluminos-launch-v2", "aluminos-launch-v3");
-        if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
-            config = config.replace("aluminos-launch-v3", if case.is_smp_browser() && !case.is_shared_smp() {"aluminos-launch-v6"} else {"aluminos-launch-v5"});
-        }
         for (name, marker) in xtask::network::MODULES {
             config.push_str(&format!("    module_path: boot():/{name}\n    module_string: {marker}\n"));
         }
@@ -307,11 +325,11 @@ fn classify_image(
         classify_memory_probe(arch, memory, serial)?;
     }
     if case==ImageCase::SmpDeadlines {xtask::smp::validate_deadlines(serial,xtask::launch::topology_cpus()?)?;}
-    else if case==ImageCase::SmpRuntime {xtask::smp::validate_runtime_retirement(serial,xtask::launch::topology_cpus()?)?;}
+    else if case==ImageCase::SmpRuntime {xtask::smp::validate_runtime_retirement(serial,if arch==Arch::X86_64{4}else{xtask::launch::topology_cpus()?})?;}
     else if case==ImageCase::SmpTopology {xtask::smp::validate_topology(serial,xtask::launch::topology_cpus()?)?;}
-    else if case.is_smp() { xtask::smp::validate(serial)?; }
-    if case == ImageCase::SmpMemory { xtask::smp::validate_memory(serial)?; }
-    if case == ImageCase::SmpScheduler { xtask::smp::validate_scheduler(serial)?; }
+    else if case.is_smp() && case!=ImageCase::BrowserSmp { if arch==Arch::X86_64 {xtask::smp::validate_x86_tlb(serial)?;}else{xtask::smp::validate(serial)?;} }
+    if case == ImageCase::SmpMemory { if arch==Arch::X86_64 {xtask::smp::validate_x86_memory(serial)?;}else{xtask::smp::validate_memory(serial)?;} }
+    if case == ImageCase::SmpScheduler { if arch==Arch::X86_64{xtask::smp::validate_x86_scheduler(serial)?;}else{xtask::smp::validate_scheduler(serial)?;} }
     if case == ImageCase::SmpHost { xtask::smp::validate_host(serial)?; }
     if case == ImageCase::SmpPersonality { xtask::smp::validate_personality(serial)?; }
     Ok(actual)
@@ -325,7 +343,9 @@ fn boot(
     case: ImageCase,
     timeout: Duration,
 ) -> Result<()> {
-    let expected = case.expected();
+    let negative=arch==Arch::X86_64 && case==ImageCase::SmpMemory
+        && std::env::var("ALUMINOS_X86_SMP_NEGATIVE").ok().as_deref()==Some("1");
+    let expected = if negative{xtask::Verdict::Fail}else{case.expected()};
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let logs = invocation.join(format!(
         "{}-{}-{stamp}-{}",
@@ -339,8 +359,8 @@ fn boot(
         fs::copy(invocation.join(name), logs.join(name))?;
     }
     let case_provenance = format!(
-        "case={case:?}\nfeature={:?}\nexpected={expected:?}\n",
-        case.feature()
+        "case={case:?}\nfeature={:?}\nexpected={expected:?}\nnegative-shootdown={negative}\n",
+        image_feature(arch,case)
     );
     let provenance = fs::read_to_string(logs.join("provenance.txt"))?;
     fs::write(
@@ -429,7 +449,9 @@ fn boot(
     let binary = if arch == Arch::X86_64 {
         // Freeze and verify the executable and every ROM input before launch.
         // No PATH fallback can silently select TCG without deadline support.
-        let (root_variable, default_root, binary_pin) = if case.uses_network() {
+        let (root_variable, default_root, binary_pin) = if case.is_smp() {
+            ("QEMU_SMP_ROOT", "qemu-tsc-deadline-smp", "qemu_smp_binary")
+        } else if case.uses_network() {
             ("QEMU_NETWORK_ROOT", "qemu-tsc-deadline-net-header", "qemu_network_binary")
         } else {
             ("QEMU_DEADLINE_ROOT", "qemu-tsc-deadline-invtsc", "qemu_deadline_binary")
@@ -496,6 +518,7 @@ fn boot(
             xtask::network::Fixture::start_speedometer(&root.join("toolchains/speedometer-2.0/server.py"), &directory)?
         } else if case == ImageCase::SmpForeign { xtask::network::Fixture::start_worker(&directory)? }
         else if case == ImageCase::SmpHttpStress { xtask::network::Fixture::start_stress(&directory)? }
+        else if case.is_browser() { xtask::network::Fixture::start_browser(&directory)? }
         else { xtask::network::Fixture::start(&directory)? })
     } else { None };
     if case.is_runtime_benchmark() && !matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress | ImageCase::SmpBrowserShared) {
@@ -614,7 +637,10 @@ fn boot(
         }
     };
     let serial = fs::read_to_string(logs.join("serial.log"))?;
-    let mut verdict = if case == ImageCase::SmpForeign {
+    let mut verdict = if negative {
+        classify(arch,completion.status.code(),&serial,completion.timed_out,&lifecycle)
+            .and_then(|v|xtask::smp::validate_x86_negative(&serial).map(|()|v))
+    } else if case == ImageCase::SmpForeign {
         xtask::input::classify_input(arch, completion.status.code(), &serial, completion.timed_out,
             &lifecycle, &display_evidence, &input_evidence)
             .and_then(|v| xtask::smp::validate_foreign(&serial).map(|()| v))
@@ -656,6 +682,7 @@ fn boot(
             &lifecycle,
         )
     };
+    if case==ImageCase::BrowserSmp {verdict=verdict.and_then(|v|xtask::smp::validate_x86_browser(&serial).map(|()|v));}
     if let Some(fixture) = &mut https_fixture {
         if !case.is_diagnostic_browser() {
             let nonce = fs::read_to_string(fat.join("https-nonce"))?;
@@ -663,7 +690,7 @@ fn boot(
             verdict = verdict.and_then(|v| {
                 let transcript = fs::read_to_string(logs.join("qmp.jsonl")).map_err(|e| e.to_string())?;
                 let result = if case == ImageCase::SmpForeign { xtask::network::verify_worker_qmp_clock(&transcript, &nonce) }
-                    else if case == ImageCase::Browser && arch == Arch::X86_64 { xtask::browser::verify_qmp_clock(&transcript) }
+                    else if case.is_preserved_browser() && arch == Arch::X86_64 { xtask::browser::verify_qmp_clock(&transcript) }
                     else { xtask::network::verify_qmp_clock(&transcript) };
                 result.map(|()| v)
             });
@@ -672,8 +699,8 @@ fn boot(
                     else if case==ImageCase::SmpBrowserShared {xtask::network::verify_shared_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::SmpHttpStress {xtask::network::verify_stress_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::SmpBrowserOwner {xtask::network::verify_owner_https(&serial,&evidence,&nonce)}
-                    else if case==ImageCase::Browser && arch==Arch::Aarch64 {xtask::browser::verify_startup_https(&serial,&evidence,&nonce)}
-                    else if case==ImageCase::Browser {xtask::browser::verify_https(&serial,&evidence,&nonce)}
+                    else if case.is_preserved_browser() && arch==Arch::Aarch64 {xtask::browser::verify_startup_https(&serial,&evidence,&nonce)}
+                    else if case.is_preserved_browser() {xtask::browser::verify_https(&serial,&evidence,&nonce)}
                     else {xtask::network::verify_https(&serial,&evidence,&nonce)};
                 result.map(|()|v)
             });
@@ -702,8 +729,8 @@ fn boot(
         if !hashes.status.success() { return Err("baseline screenshot hashing failed".into()); }
         fs::write(logs.join("input-baseline.sha256"), hashes.stdout)?;
     }
-    if matches!(case,ImageCase::Text|ImageCase::Browser) {
-        let names=if case==ImageCase::Browser {["browser-baseline","browser-preedit"]} else {["text-baseline","text-preedit"]};
+    if matches!(case,ImageCase::Text|ImageCase::Browser|ImageCase::BrowserSmp) {
+        let names=if case.is_preserved_browser() {["browser-baseline","browser-preedit"]} else {["text-baseline","text-preedit"]};
         for name in names {
             if logs.join(format!("{name}.ppm")).is_file() {
                 let hashes = Command::new("sha256sum").current_dir(&logs).arg(format!("{name}.ppm")).output()?;
@@ -743,6 +770,9 @@ fn boot(
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts").join(script));
         if case.is_browser() && !case.is_runtime_benchmark() { parser.arg("--browser"); }
+        if script == "test-memory-takeover.py" && arch == Arch::X86_64 && case == ImageCase::BrowserSmp {
+            parser.arg("--smp-browser");
+        }
         checked(parser.arg(arch.name()).arg(logs.join("serial.log")))?;
     }
     if matches!(
@@ -971,6 +1001,7 @@ fn host_checks(root: &Path) -> Result<()> {
     ] {
         checked(Command::new("python3").arg(root.join("scripts").join(script)))?;
     }
+    checked(Command::new("python3").arg(root.join("xtask/test_memory_takeover.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_https_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
@@ -1014,7 +1045,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1029,10 +1060,16 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
-    if selected_case.is_some_and(ImageCase::is_smp) && target != "aarch64" { return Err("SMP requires explicit --target aarch64".into()); }
+    if selected_case.is_some_and(ImageCase::is_smp) {
+        if target == "all" { return Err("SMP requires one explicit architecture".into()); }
+        if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp)) {
+            return Err("x86 SMP profile has no retained Host adapter".into());
+        }
+    }
     if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" {
         return Err("diagnostic browser requires explicit --target aarch64".into());
     }
+    if selected_case==Some(ImageCase::BrowserSmp)&&target!="x86_64"{return Err("preserved SMP browser requires explicit x86_64 profile".into());}
     if demo && (target != "x86_64" || selected_case != Some(ImageCase::Browser)) {
         return Err("demo requires x86_64 and the complete browser image".into());
     }
@@ -1170,6 +1207,20 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn native_float_abi_is_explicit_and_the_negative_cannot_enter_browser_profiles() {
+        for case in [ImageCase::Cxx,ImageCase::Browser,ImageCase::BrowserSmp] {
+            assert!(native_float_target(Arch::X86_64,case,false).unwrap());
+            assert!(!native_float_target(Arch::Aarch64,case,false).unwrap());
+        }
+        assert!(!native_float_target(Arch::X86_64,ImageCase::Cxx,true).unwrap());
+        assert!(native_float_target(Arch::X86_64,ImageCase::BrowserSmp,true).is_err());
+        assert!(native_float_target(Arch::Aarch64,ImageCase::Cxx,true).is_err());
+        let spec:serde_json::Value=serde_json::from_str(include_str!("../../arch/x86_64/x86_64-unknown-none.json")).unwrap();
+        assert_ne!(spec["rustc-abi"],"softfloat");
+        assert_eq!(spec["disable-redzone"],true);
+        assert!(spec["features"].as_str().unwrap().split(',').any(|f|f=="+sse2"));
+    }
     #[test]
     fn owner_ledger_case_is_explicit_and_arm_only() {
         let parse = |args:&[&str]|parse_options(args.iter().map(|s|s.to_string()));
@@ -1350,3 +1401,21 @@ mod evidence_tests {
 #[cfg(test)]
 #[path = "../../tests/browser-harness/browser.rs"]
 mod browser_harness_tests;
+
+#[cfg(test)]
+mod x86_smp_config_tests {
+    use super::*;
+    #[test]
+    fn launch_module_marker_tracks_the_exact_selected_contract() {
+        for arch in [Arch::X86_64,Arch::Aarch64] {
+            for case in [ImageCase::Pass,ImageCase::Smp,ImageCase::Gpu,ImageCase::Network,ImageCase::BrowserGpu,ImageCase::BrowserGoogleSmp] {
+                let contract=if case.uses_network(){xtask::launch::network_contract_for_case(arch,case)}else{xtask::launch::contract_for_case(arch,case)};
+                let header=std::str::from_utf8(contract).unwrap().lines().next().unwrap();
+                let version=header.strip_prefix("AluminOS trusted launch v").unwrap();
+                let config=limine_config(arch,case);
+                assert_eq!(config.lines().filter(|line|line.contains("module_string: aluminos-launch-")).collect::<Vec<_>>(),
+                    [format!("    module_string: aluminos-launch-v{version}")]);
+            }
+        }
+    }
+}

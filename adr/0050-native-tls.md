@@ -278,3 +278,34 @@ does not consume a ticket; queue deadlines and FIFO promotion remain unchanged.
 See `/home/crab/Projects/AluminOS-evidence/cleanup-2026-10-29/page-load/investigation/tls-resumption01/`.
 This extension is not final performance acceptance or a claim of completed
 production security review.
+
+## 2026-10-30: public browser origins and RSA verification
+
+Browser origin admission no longer contains a Google/gstatic allowlist or a
+build-profile permission bit. Every parsed HTTPS DNS origin uses its requested
+port, exact TLS identity and HTTP authority. The sole special route is the
+existing exact `aluminos.test` fixture authority, whose authenticated endpoint
+and private root remain isolated. The Google diagnostic profile chooses a
+workload; it grants no networking permission.
+
+The browser explicitly supplies the versioned Mozilla public CA store described
+in `resources/tls/README.md`. This replaces the single GTS R4 public-site root.
+TLS's bounded root count grows from64 to256 to fit the complete118-root
+snapshot. Roots still enter through `Config::trusted_roots`; unrelated TLS
+clients acquire no implicit trust store.
+
+The no_std provider now verifies RSA certificate signatures with PKCS#1 v1.5
+SHA-256/384/512 and TLS 1.3 RSA-PSS signatures with digest-sized salt and the
+same hashes. It uses checksum-pinned RustCrypto rsa0.9.10 public verification,
+strict PKCS#1 DER key decoding and 2048–8192-bit bounds. No RSA private operation,
+RSA key exchange, SHA-1 fallback or certificate/name/time exception is added.
+Independent OpenSSL fixtures exercise all six algorithms and reject altered,
+truncated and mismatched inputs. An in-memory rustls TLS 1.3 server exercises
+an RSA-signed chain and RSA-PSS handshake; wrong hostname, forged chain and a
+private certificate under public-only roots fail.
+
+These changes remove artificial site restrictions. Remaining protocol scope
+(TLS 1.3, X25519, ChaCha20-Poly1305 and HTTP/1.1), browser-engine compatibility
+and external network availability still determine whether a particular site
+loads. Supporting those protocols and engine features is normal compatibility
+work, never a reason to reinstate an origin allowlist.

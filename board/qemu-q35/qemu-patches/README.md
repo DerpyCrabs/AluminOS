@@ -86,3 +86,36 @@ with `ninja -j8` (including C++ compilation), without writing to the original
 root. The build script now uses eight jobs and defaults to the new root. Its
 focused regression requires a copy of the frozen hash; `QEMU_FROZEN_BINARY`
 can locate that baseline when it is not at its original Spark2 path.
+
+## Goal1c four-CPU candidate
+
+Optional `0005-explicit-four-cpu-deadline.patch` applies to the preserved
+network/header closure (binary `6ad09891…`), not to the historical three-patch
+series. Run `bash board/qemu-q35/qemu-patches/build-smp.sh` from a synced repo
+on spark-2. It requires a new `/home/crab/qemu-tsc-deadline-smp` root and the
+existing verified `qemu-tsc-deadline-net-header` installation. Source inventory
+uses the established `toolchains/qemu/net-header/inventory.py`; staged drivers
+may supply its location through `QEMU_SOURCE_INVENTORY`. Old/new inventories,
+configuration and compiler provenance stay in the candidate's `proof/` directory.
+
+Built candidate SHA256:
+`588251a9f278946869b9f74f7a65854c377f86021cf244fb9a389ed657ecb37c`.
+Only explicit SMP profiles select it; the old one-CPU pins stay unchanged.
+Use `tcg-tsc-deadline-smp=on` alongside the existing deadline CPU properties,
+`-accel tcg,thread=single` and `-smp 4`. Any other CPU/maxcpu count with this
+property fails closed. x2APIC and icount remain unavailable in this pinned TCG
+implementation. Kernel interleaving tests therefore must use deliberate yields.
+
+Reproduce the launch-policy checks with:
+
+```sh
+python3 board/qemu-q35/qemu-patches/tests/smp-launch.py \
+  --candidate /home/crab/qemu-tsc-deadline-smp/build/qemu-system-x86_64 \
+  --baseline /home/crab/qemu-tsc-deadline-net-header/build/qemu-system-x86_64 \
+  --output target/qemu-smp-launch-policy
+```
+
+The output directory must be new. Retained successful run:
+`spark-2:/home/crab/qemu-tsc-deadline-smp/proof/launch-policy-01/` (11 cases).
+Actual kernel four-CPU delivery is a distinct gate documented under
+`tests/runtime-performance/smp/x86/`; a paused QMP launch does not establish it.

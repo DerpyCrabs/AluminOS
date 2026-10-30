@@ -86,6 +86,8 @@ mod executor_wake;
 mod deadline_trace;
 #[cfg(feature = "test-browser")]
 mod browser_services;
+#[cfg(feature="test-browser")]
+mod browser_route;
 #[cfg(any(feature = "test-browser", feature = "test-smp-memory"))]
 mod native_surfaces;
 #[cfg(feature = "test-browser")]
@@ -131,7 +133,7 @@ mod smp_http_probe;
 mod smp_executor_probe;
 #[cfg(feature="test-smp-foreign")]
 mod smp_reservation_probe;
-#[cfg(feature="test-smp-foreign")]
+#[cfg(any(feature="test-smp-foreign",feature="test-worker-panic"))]
 mod worker_panic;
 #[cfg(not(feature = "test-memory"))]
 mod device_smoke;

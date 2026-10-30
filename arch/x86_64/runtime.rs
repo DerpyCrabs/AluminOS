@@ -30,7 +30,7 @@ pub(crate) fn port_address(base: u16, bytes: usize, offset: usize, width: IoWidt
 #[cfg(not(test))]
 pub use hardware::{Binding, Error, InterruptState, PortRange, Runtime};
 #[cfg(not(test))]
-pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth, MappingContext};
+pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth, MappingContext,mapping_ticks};
 #[cfg(not(test))]
 mod hardware {
 
@@ -78,6 +78,14 @@ mod hardware {
         _cpu: PhantomData<*mut ()>,
     }
     impl Runtime {
+        /// Retained immutable mapping metadata, not another controller owner.
+        /// SMP admission must revoke this Runtime's programming before use.
+        #[cfg(feature="test-smp")]
+        pub(crate) fn secondary_lapic_region(&self) -> Result<(usize,u64),Error> {
+            self.check()?;
+            Ok(self.prepared.controller.secondary_region())
+        }
+
         /// Initialize once instead of calling irq_boot::smoke separately. Executes
         /// the identical smoke and keeps its tested controller, clock and binding.
         /// # Safety
@@ -196,6 +204,19 @@ mod hardware {
         pub fn reserved_mmio(&self) -> &[irq_boot::Range] {
             &self.prepared.reserved_mmio
         }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn allocate_service_msi(&mut self,apic:u32)->Result<(aluminos_platform::Binding,aluminos_platform::MsiMessage),Error>{
+            let _mask=LocalMask::new();self.check()?;
+            let destination=u8::try_from(apic).map_err(|_|Error::Unsupported)?;
+            if destination==255{return Err(Error::Unsupported);}
+            self.prepared.controller.allocate_msi_to(destination).map_err(Error::Interrupt)
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn take_service_redistributor(&mut self,started:super::super::smp::StartedRedistributor)->Result<irq_boot::ServiceRedistributor,Error>{let _=started;Err(Error::Unsupported)}
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn initialize_service_its(&mut self,_:crate::acpi_host::ItsMapping,_:irq_boot::ServiceRedistributor,_:&'static crate::frame_owner::Frames)->Result<irq_boot::ServiceRoute,Error>{Err(Error::Unsupported)}
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn add_service_requester(&mut self,_:crate::acpi_host::ItsRequester)->Result<irq_boot::ServiceRoute,Error>{Err(Error::Unsupported)}
         /// Architecture-owned port reservations; caller separately excludes serial.
         pub fn reserved_ports(&self) -> &[irq_boot::Range] {
             self.prepared.reserved_ports
@@ -207,7 +228,8 @@ mod hardware {
             self.prepared.clock.now_ns().map_err(Error::Clock)
         }
         pub fn counter_reader(&self) -> Option<super::super::time::CounterReader> {
-            None
+            #[cfg(feature="test-smp-host")] {Some(self.prepared.clock.counter_reader())}
+            #[cfg(not(feature="test-smp-host"))] {None}
         }
         pub fn now_ticks(&self) -> u64 {
             self.prepared.clock.now_ticks()
@@ -351,11 +373,16 @@ mod hardware {
             write_port(address, width, value)
         }
     }
-    // x86 remains one CPU under its existing bootstrap contract. The common
-    // Host interface owns opaque generations here, not in device State.
+    // Legacy bootstrap generations stay separate from admitted SMP locals.
+    // The shared Host API never lends CPU0's token stack to an admitted AP.
     static HOST_MASKS: spin::Mutex<crate::irq_tokens::Stack<u64, 64>> =
         spin::Mutex::new(crate::irq_tokens::Stack::new(0));
     pub(crate) fn disable_host_interrupts() -> Result<usize, Error> {
+        #[cfg(feature="test-smp")]
+        if super::super::smp::mappings_active() {
+            return super::super::irq_local::current().map_err(|_|Error::ChangedState)?
+                .disable().map(|token|token.into_raw()).map_err(|_|Error::ChangedState);
+        }
         let saved = mask_local();
         let token = HOST_MASKS.lock().push(saved);
         match token {
@@ -364,13 +391,26 @@ mod hardware {
         }
     }
     /// # Safety
-    /// Sole admitted x86 CPU; matching LIFO Host token and no live critical borrow.
+    /// Current admitted CPU's matching LIFO token; no live critical borrow.
     pub(crate) unsafe fn restore_host_interrupts(token: usize) -> Result<(), Error> {
+        #[cfg(feature="test-smp")]
+        if super::super::smp::mappings_active() {
+            // SAFETY: caller ended all mask-protected borrows. The local stack
+            // checks CPU, generation and order before touching actual IF.
+            return unsafe{super::super::irq_local::current().map_err(|_|Error::ChangedState)?.restore_raw(token)}
+                .map_err(|_|Error::ChangedState);
+        }
         let saved = HOST_MASKS.lock().pop(token).map_err(|_| Error::ChangedState)?;
         restore_local(saved);
         Ok(())
     }
-    pub(crate) fn host_mask_depth() -> usize { HOST_MASKS.lock().depth() }
+    pub(crate) fn host_mask_depth() -> usize {
+        #[cfg(feature="test-smp")]
+        if super::super::smp::mappings_active() {
+            return super::super::irq_local::current().and_then(|local|local.depth()).unwrap_or(usize::MAX);
+        }
+        HOST_MASKS.lock().depth()
+    }
     struct LocalMask {
         saved: u64,
     }
@@ -395,6 +435,16 @@ mod hardware {
     /// Immutable mapping boundary; no timer/controller programming ownership.
     pub(crate) struct MappingContext { boundary: Boundary, _cpu: PhantomData<*mut ()> }
     impl MappingContext {
+        pub(crate) fn owns(&self,active:&Active)->bool {active.roots()==self.boundary.irq.roots()}
+        pub(crate) fn with_local<R>(&self,operation:impl FnOnce()->R)->Result<R,Error> {
+            #[cfg(feature="test-smp")]
+            if super::super::smp::mappings_active() {
+                let guard=super::super::smp::MappingGuard::enter().map_err(|_|Error::ChangedState)?;
+                let result=operation();drop(guard);return Ok(result);
+            }
+            let guard=MappingGuard::enter_roots(&self.boundary,self.boundary.irq.roots())?;
+            let result=operation();drop(guard);Ok(result)
+        }
         pub(crate) fn with_active<R>(&self, active: &mut Active,
             f: impl FnOnce(&mut Active) -> Result<R, Error>,
         ) -> Result<R, Error> {
@@ -412,12 +462,15 @@ mod hardware {
     }
     impl<'a> MappingGuard<'a> {
         fn enter(boundary: &'a Boundary, active: &Active) -> Result<Self, Error> {
+            Self::enter_roots(boundary,active.roots())
+        }
+        fn enter_roots(boundary:&'a Boundary,roots:[u64;2])->Result<Self,Error> {
             let mask = LocalMask::new();
             let now = capture();
             if !matches_owned(
                 now.vector(),
                 boundary.irq.vector(),
-                active.roots(),
+                roots,
                 boundary.irq.roots(),
             ) || !now.same(boundary.irq)
             {
@@ -510,6 +563,12 @@ mod hardware {
             }
         }
     }
+    pub(crate) fn mapping_ticks()->u64 {
+        let (lo,hi):(u32,u32);
+        // SAFETY: same admitted architectural counter, observation only.
+        unsafe {asm!("lfence","rdtsc","lfence",out("eax")lo,out("edx")hi,options(nostack,preserves_flags));}
+        (u64::from(hi)<<32)|u64::from(lo)
+    }
     fn mask_local() -> u64 {
         let saved: u64;
         unsafe {
@@ -594,11 +653,15 @@ mod hardware {
     }
 }
 
-/// The x86 runtime retains its explicit sole-CPU contract (ADR0116).
+/// Legacy images admit CPU0; focused SMP images authenticate permanent GS homes.
 #[cfg(not(test))]
-pub(crate) fn current_cpu_index() -> Option<usize> { Some(0) }
+pub(crate) fn current_cpu_index() -> Option<usize> {
+    #[cfg(feature="test-smp")] {super::smp::current_cpu_index()}
+    #[cfg(not(feature="test-smp"))] {Some(0)}
+}
 
 /// Immutable prepared topology; per-CPU admission is checked separately.
 pub(crate) fn cpu_count() -> usize {
-    1
+    #[cfg(feature="test-smp")] {super::smp::cpu_count()}
+    #[cfg(not(feature="test-smp"))] {1}
 }

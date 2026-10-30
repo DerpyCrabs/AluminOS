@@ -315,3 +315,41 @@ mod origins {
         }
     }
 }
+#[path="../../../kernel/src/browser_route.rs"]
+mod browser_route;
+
+#[cfg(test)]
+mod routing {
+    use super::browser_route::destination;
+    use aluminos_browser_services::origin_request_path;
+    use aluminos_http::{client::Route, worker::Destination};
+    use aluminos_network::Endpoint;
+
+    #[test]
+    fn every_public_origin_keeps_its_name_authority_and_port() {
+        let fixture = Route { server_name: "aluminos.test".into(), authority: b"aluminos.test".to_vec(),
+            endpoint: Endpoint { address: [10,0,2,2], port: 8443 } };
+        for url in ["https://google.com/", "https://example.org/", "https://www.wikipedia.org/",
+            "https://unrelated.example:8443/", "https://google.com.evil/",
+            "https://aluminos.test.evil/", "https://aluminos.test:443/", "https://aluminos.test:8443/"] {
+            let (origin, _) = origin_request_path(url.as_bytes()).unwrap();
+            let expected = origin.clone();
+            let (route, private_root) = destination(origin, &fixture);
+            assert!(!private_root, "{url}");
+            match route {
+                Destination::Resolve { server_name, authority, port, dns_server } => {
+                    assert_eq!(server_name, expected.server_name);
+                    assert_eq!(authority, expected.authority);
+                    assert_eq!(port, expected.port);
+                    assert_eq!(dns_server, [10,0,2,3]);
+                }
+                _ => panic!("public origin selected fixture: {url}"),
+            }
+        }
+        let (origin, _) = origin_request_path(b"https://aluminos.test/browser").unwrap();
+        let (route, private_root) = destination(origin, &fixture);
+        assert!(private_root);
+        assert!(matches!(route, Destination::Resolved(route) if route.endpoint.address == fixture.endpoint.address && route.endpoint.port == fixture.endpoint.port
+            && route.server_name == fixture.server_name && route.authority == fixture.authority));
+    }
+}

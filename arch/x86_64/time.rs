@@ -1,10 +1,31 @@
 use aluminos_platform::Error;
-/// This platform has not admitted an independent counter capability. The empty
-/// type cannot be constructed; Runtime returns None and Host keeps its owned
-/// timer path. No fabricated clock or duplicate timer owner is supplied.
-pub enum CounterReader {}
+/// Read-only stable counter capability, admitted by the per-CPU SMP owner.
+#[derive(Clone, Copy)]
+pub struct CounterReader {
+    hz: u64,
+}
 impl CounterReader {
-    pub fn now_ns(&self) -> Result<u64, Error> { match *self {} }
+    #[cfg(feature = "test-smp")]
+    pub(crate) fn for_current() -> Result<Self, Error> {
+        super::smp::counter_frequency()
+            .map(|hz| Self { hz })
+            .ok_or(Error::Unsupported)
+    }
+    pub fn frequency(&self) -> u64 {
+        self.hz
+    }
+    pub fn now_ticks(&self) -> Result<u64, Error> {
+        #[cfg(feature = "test-smp")]
+        if super::smp::counter_frequency() == Some(self.hz)
+            || (!super::smp::mappings_active() && super::smp::current_cpu_index() == Some(0))
+        {
+            return Ok(super::smp::counter_ticks());
+        }
+        Err(Error::Unsupported)
+    }
+    pub fn now_ns(&self) -> Result<u64, Error> {
+        aluminos_platform::ticks_to_ns(self.now_ticks()?, self.hz)
+    }
 }
 pub fn cpuid_frequency(denominator: u32, numerator: u32, crystal: u32) -> Result<u64, Error> {
     if denominator == 0 || numerator == 0 || crystal == 0 {
@@ -59,6 +80,10 @@ mod hardware {
                 hz,
                 _cpu: PhantomData,
             })
+        }
+        #[cfg(feature = "test-smp-host")]
+        pub(crate) fn counter_reader(&self) -> super::CounterReader {
+            super::CounterReader { hz: self.hz }
         }
         pub fn frequency(&self) -> u64 {
             self.hz

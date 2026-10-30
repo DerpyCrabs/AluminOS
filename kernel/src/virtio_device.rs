@@ -137,8 +137,8 @@ mod native {
     }
     impl Backend {
         #[cfg(feature="test-smp-host")]
-        pub(crate) fn its_source(&self) -> Result<crate::dma::ItsSource, Error> {
-            self.domain.its_source().map_err(|_|Error::Backend)
+        pub(crate) fn service_source(&self) -> Result<crate::arch::irq_boot::ServiceSource, Error> {
+            crate::arch::irq_boot::service_source(self.domain).map_err(|_|Error::Backend)
         }
         // Only NativeNet requests this after exclusive transport preparation.
         pub(crate) fn runtime_candidate(&mut self) -> Result<Arc<RuntimeDevice>, Error> {

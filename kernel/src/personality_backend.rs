@@ -689,7 +689,7 @@ mod production {
                 self.vm_admitted()?;let _mask=IrqMask::new(self.host);
                 if count==0 || count as u64>arch::memory::owned::MAX_PAGES{return Err(Error::Invalid);}
                 let pages=self.frames.allocate_view(count as u64).map_err(|error| {
-                    #[cfg(feature="test-browser-google")]
+                    #[cfg(any(feature="test-browser-google",feature="test-worker-panic"))]
                     crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error; Error::Exhausted
                 })?;
@@ -712,7 +712,7 @@ mod production {
                     let m=s.metadata(index)?;
                     let (count,copy)=file_view_plan(m,offset,length,access,view,arch::memory::owned::MAX_PAGES)?;
                     let mut pages=self.frames.allocate_view(count as u64).map_err(|error| {
-                    #[cfg(feature="test-browser-google")]
+                    #[cfg(any(feature="test-browser-google",feature="test-worker-panic"))]
                     crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error; Error::Exhausted
                 })?;

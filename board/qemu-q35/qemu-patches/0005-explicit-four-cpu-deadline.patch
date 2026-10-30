@@ -1,0 +1,47 @@
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -1904,6 +1904,7 @@
+     CPUX86State env;
+     VMChangeStateEntry *vmsentry;
+     bool tcg_tsc_deadline;
++    bool tcg_tsc_deadline_smp;
+     uint64_t requested_tsc_hz;
+ 
+     uint64_t ucode_rev;
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -7331,9 +7331,16 @@
+     }
+ 
+ #ifndef CONFIG_USER_ONLY
++    if (cpu->tcg_tsc_deadline_smp && !cpu->tcg_tsc_deadline) {
++        error_setg(errp, "tcg-tsc-deadline-smp requires tcg-tsc-deadline");
++        return;
++    }
+     if (cpu->tcg_tsc_deadline) {
+         MachineState *ms = MACHINE(qdev_get_machine());
+-        if (!tcg_enabled() || ms->smp.max_cpus != 1 || icount_enabled() ||
++        bool topology_ok = cpu->tcg_tsc_deadline_smp ?
++            (ms->smp.cpus == 4 && ms->smp.max_cpus == 4 &&
++             !qemu_tcg_mttcg_enabled()) : ms->smp.max_cpus == 1;
++        if (!tcg_enabled() || !topology_ok || icount_enabled() ||
+             strcmp(object_get_typename(OBJECT(cpu)), "Nehalem-v1-x86_64-cpu") ||
+             cpu->hyperv_features ||
+             (env->features[FEAT_7_0_EBX] & (1U << 1) /* IA32_TSC_ADJUST */) ||
+@@ -7345,7 +7352,7 @@
+             (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM) ||
+             (cpu->requested_tsc_hz && cpu->requested_tsc_hz != 1000000000)) {
+             error_setg(errp, "tcg-tsc-deadline requires Nehalem-v1, pc-q35-8.2, system TCG, "
+-                       "one vCPU/maxcpus, xAPIC, tsc-deadline=on, 1 GHz; "
++                       "one vCPU/maxcpus or explicit 4CPU single-thread SMP opt-in, xAPIC, tsc-deadline=on, 1 GHz; "
+                        "icount/replay/nested virtualization/incoming unsupported");
+             return;
+         }
+@@ -7956,6 +7963,7 @@
+     DEFINE_PROP_UINT8("host-phys-bits-limit", X86CPU, host_phys_bits_limit, 0),
+     DEFINE_PROP_BOOL("fill-mtrr-mask", X86CPU, fill_mtrr_mask, true),
+     DEFINE_PROP_BOOL("tcg-tsc-deadline", X86CPU, tcg_tsc_deadline, false),
++    DEFINE_PROP_BOOL("tcg-tsc-deadline-smp", X86CPU, tcg_tsc_deadline_smp, false),
+     DEFINE_PROP_UINT32("level-func7", X86CPU, env.cpuid_level_func7,
+                        UINT32_MAX),
+     DEFINE_PROP_UINT32("level", X86CPU, env.cpuid_level, UINT32_MAX),

@@ -1,13 +1,17 @@
-//! Sole-CPU mapping facade; ADR0116 and HACKS X86-SMP-DEFERRED.
+//! Shared mapping facade with authenticated CPU-local vector boundaries (ADR0116).
 use super::{Active, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
 use crate::{arch::runtime::{Runtime, Error, MappingContext}, frame_owner::Pages};
 use aluminos_memory::{Mapping, tables::InspectionReport};
-use core::cell::{Cell, RefCell};
+#[path="../../kernel/src/shared_mappings.rs"]
+mod owner;
 pub(crate) struct HostMappings {
-    active: RefCell<&'static mut Active>,
+    active: owner::SharedMappings<&'static mut Active>,
     context: MappingContext,
-    poisoned: Cell<bool>,
 }
+// SAFETY: the common owner serializes every table/journal access. MappingContext
+// contains immutable numbers only and authenticates a distinct current-CPU
+// boundary for every call; no primary Runtime or CPU-local token is lent to APs.
+unsafe impl Sync for HostMappings {}
 impl HostMappings {
     pub(crate) fn reserve(&self, _: u64, _: u64) -> Result<OwnedReservation, Error> {
         Err(Error::OwnedMemory("reservation unsupported".into()))
@@ -19,17 +23,27 @@ impl HostMappings {
         match owner {}
     }
     /// # Safety
-    /// Permanent exclusive owner; no concurrent CPU, IRQ or surviving borrower.
-    /// Runtime belongs to this same retained Active and sole execution CPU.
+    /// Permanent exclusive owner, no surviving borrower. All CPUs must join the
+    /// same frozen root before parallel work. Runtime authenticates construction
+    /// on CPU0; subsequent operations use their own locally admitted boundary.
     pub(crate) unsafe fn new(active: &'static mut Active, runtime: &Runtime) -> Result<Self, &'static str> {
-        Ok(Self { active: RefCell::new(active), context: runtime.mapping_context().map_err(|_| "mapping context")?, poisoned: Cell::new(false) })
+        if active._tables.is_none(){return Err("retained mapping owner poisoned");}
+        let context=runtime.mapping_context().map_err(|_|"mapping context")?;
+        if !context.owns(active) {return Err("wrong retained mapping owner");}
+        // SAFETY: permanent unique Active; every operation below enters its
+        // authenticated local boundary before acquiring the shared owner lock.
+        Ok(Self {active:unsafe{owner::SharedMappings::new(active)},context})
     }
     fn transaction<R>(&self, f: impl FnOnce(&mut Active) -> Result<R, Error>) -> Result<R, Error> {
-        if self.poisoned.get() { return Err(Error::Poisoned); }
-        let result = self.context.with_active(&mut self.active.borrow_mut(), f);
-        if result.is_err() { self.poisoned.set(true); }
-        result
+        self.context.with_local(|| {
+            // SAFETY: authenticated local boundary remains held through lock
+            // release. Private operations expose neither Active nor local tokens.
+            unsafe{self.active.with_events(crate::arch::runtime::mapping_ticks,mapping_event,|active|f(active))}
+                .map_err(|error|match error{owner::Error::Poisoned=>Error::Poisoned,owner::Error::Operation(error)=>error})
+        })?
     }
+    pub(crate) fn metrics(&self)->[u64;7] {self.active.metrics()}
+
     pub(crate) fn map(&self, pages: Pages<'static>, layout: Layout) -> Result<OwnedMapping, Error> {
         self.transaction(|active| {
             // SAFETY: exclusive owner, authenticated local boundary, real Pages.
@@ -44,7 +58,8 @@ impl HostMappings {
     }
     pub(crate) fn unmap(&self, owner: OwnedMapping) -> Result<Pages<'static>, Error> {
         self.transaction(|active| {
-            // SAFETY: consumed owner, serialized journal and completed CR3 flush.
+            // SAFETY: consumed owner, serialized journal and completed all-home
+            // shootdown before backing or virtual reservations can be returned.
             unsafe { active.unmap_owned_inner(owner) }.map_err(Error::OwnedMemory)
         })
     }
@@ -72,4 +87,11 @@ impl HostMappings {
             unsafe { active.extend_mapping(mapping) }.map_err(Error::OwnedMemory)
         })
     }
+}
+
+fn mapping_event(event:owner::Event) {
+    #[cfg(feature="test-x86-smp-memory")]
+    crate::arch::smp::mapping_event(matches!(event,owner::Event::Acquired));
+    #[cfg(not(feature="test-x86-smp-memory"))]
+    let _=event;
 }

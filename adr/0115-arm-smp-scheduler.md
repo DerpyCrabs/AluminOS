@@ -360,3 +360,123 @@ backing. This is supplemental mapping/retirement coverage, not all-CPU post-unma
 fault proof (that remains a separate gate). New verifier must first reject an
 image which only reports topology bring-up. Test code remains safe Rust; one
 trusted main start call receives an explicit unsafe budget increment.
+
+## x86 Goal1c terminal bring-up checkpoint (2026-10-30)
+
+The q35 `smp` image now admits four CPUs through retained Limine MP0.6.5
+metadata reconciled exactly against MADT UID/APIC pairs. Logical CPU0 is the BSP.
+Only that focused profile selects the separate pinned SMP QEMU and reviewed
+`-accel tcg,thread=single -smp 4` opt-in. Existing one-CPU profiles retain their
+original executable, CPU options and launch bytes. No x86 scheduler, personality,
+executor or native service admission follows from this checkpoint.
+
+Each AP switches stacklessly to its permanent Frames-backed64KiB stack before
+Rust entry. All64 representable CPUs have distinct image-owned GDT/TSS and
+NMI/#MC/double-fault/IRQ IST storage in the SMP image; non-SMP images allocate
+one record. An AcqRel claim excludes resource reuse. The final root capability
+originates from Active's actual-root inspection and captures the primary controls,
+PAT and full bounded MTRR state. Before MOV CR3, an AP installs its private fault
+resources and verifies matching controls/cache state; only the explicitly admitted
+FP-control differences may be synchronized. PGE/PCIDE are forbidden. The shared
+root and retained metadata remain frozen for the entire terminal test.
+
+The terminal gate transfers the primary Runtime's LAPIC/deadline programming
+exclusively into the per-CPU gate, and never uses that Runtime again. It does not
+clone the primary controller. APIC register operations always address the executing
+CPU's local controller. x2APIC is selected when CPUID offers it; otherwise use
+the already-owned UC xAPIC mapping. The pinned QEMU currently exposes xAPIC only;
+x2APIC guest execution remains unverified. Every CPU separately checks deadline,
+invariant-TSC and exact CPUID.15 frequency before programming its local compare.
+
+GS_BASE identifies the CPU-private bounded IRQ record. FS_BASE remains the ABI
+TLS register under ADR0059, initially zero in this terminal image. No SWAPGS or
+user mode is admitted. IRQ entry calls no Rust/allocator/scheduler/foreign code;
+it saves all touched GPRs, counts actual delivery, records the actual IRQ SP,
+acknowledges the local APIC and IRETQs. Timer/IPI gates use private IST4. The
+supervisor verifies every observed IRQ SP lies in that CPU's IRQ stack, alongside
+nonzero numerical timer/IPI counts. AP idle uses masked STOP recheck followed by
+STI/HLT; STI's interrupt shadow closes the pending-IPI/check/HLT race. Every AP
+acknowledges stop before CPU0 reports success. Resources remain retained.
+
+`run.fuIHdzut` timed out before console because the harness labeled the new v4
+contract module as v2. QMP diagnostics located the fail-stop in early kernel
+launch admission. The generic label selection now derives from the exact selected
+contract; an executable regression covers all relevant contract versions.
+`run.OCT9R3yB` passes four real timer/IPI/IST checks. `run.PlQIX8Ul` repeats that
+gate after adding per-CPU counter capability and initial FS/GS checks. Both have
+exit33 and the stricter x86 numerical-evidence verifier. The full host suite and
+all16 default one-CPU images pass in run.HyMWEoWu. The additional preserved
+Browser closure passes in run.ZXjzD0Wp after explicit historical-source provenance
+and finite fixture-window repairs, with108 input ACKs, actual HTTPS and clean
+quit. Thus this stage1 checkpoint is green; stages2–4 remain open. See the
+[x86 evidence index](../tests/runtime-performance/smp/x86/README.md).
+
+Unsafe changes: faults10→12 for the BSP wrapper/private-index installer;
+transition4→6 for AP root entry and its checked CR3/control transfer; smp.rs30
+for retained handoff/assembly/IDT, CPU-local MMIO/MSR and terminal supervisor
+operations. Exact ceilings are recorded in unsafe_budget.toml; this checkpoint
+is not an independent soundness-review claim.
+
+## x86 fixed-home scheduler checkpoint (2026-10-30)
+
+The focused x86 gate now uses the same production Scheduler, Homes and
+WaitDomain without adding architecture cfgs to those implementations. GS is
+per-CPU identity; context switches change FS only, following ADR0059. Each CPU
+owns a LIFO IRQ-token stack authenticated against its actual GS identity and
+private IRQ IDT. Wrong CPU, stale generation and out-of-order restoration cannot
+restore IF. Assembly IRQ/NMI entries never call the scheduler or allocator.
+
+CPU0 creates all four native tasks through their bounded home queues, including
+three remote Send transfers. Each home alone installs/dispatches/joins its
+scheduler and owns its stack/TLS retirement. Native probe TLS is not an mlibc TCB.
+Idle retains the local mask across the WaitDomain epoch recheck and per-CPU
+TSC-deadline programming, then uses `STI; HLT; CLI`. STI's interrupt shadow closes
+the final check-to-halt window; restoration consumes the same local token.
+
+GREEN spark-2 `run.muaOJe1Y` proves1000000 cross-CPU receipts,250000 per home,
+zero lost wakes, real timed waits/deadline IRQs, actual HLT/IPI wakeups, isolated
+TLS, fixed scheduler identities and joined task ownership. The executable x86
+verifier requires all those counts. This was the focused stage3 checkpoint. Production Host/personality/executor
+and Browser admission are recorded in the retained-native-Host section below. Stage2's full positive and negative gates also pass (ADR0116). TCG
+counts are correctness evidence only, with no performance or x86 KVM claim.
+
+The final refinement (`run.yb8XriHh`) exercises the production architecture Host
+IRQ-token entry points, prepared topology count, genuine foreign/stale/order
+rejections on every CPU and exact task stack/TLS frame restoration. An AP that
+has not admitted its local token stack cannot fall back to CPU0's legacy stack.
+
+
+## x86 retained native Host (2026-10-30)
+
+The production adapter now retains CPU0's original Runtime, timer binding and
+IRQ IDT. Native admission patches only the private NMI/wake slots and IST4
+selection while local IRQs are masked; APs own their local IDT/GDT/TSS/IST and
+deadline resources. All roots acknowledge admission before Release publication
+of native work. The architecture's actual GS identity authenticates every local
+IRQ token, mapping call and dispatcher stack; shared Homes/WaitDomain retain
+their ARM-proven locking and Acquire/Release discipline. FS remains task TLS.
+
+The native runtime gate passes in `run.ErHU3EUb`, including eight actual joined
+tasks, cross-home mapping operations and fault-after-retirement on every home.
+The million-wake production-IRQ regression remains green in `run.5h0TY401`.
+Device routes consume authentic PCI/DMA sources and live destination receipts;
+x86 reserves real direct-MSI bindings, ARM retains its ITS ownership backend.
+The preserved four-CPU Browser closure passes in `run.SAUljzXS`, with genuine
+public pthread/TLS/joins, owned worker panic, remote executor wake, both HTTPS
+loads and the unchanged108-input/IME/raster/clean-quit gate. A prior Browser allocation failure remains retained as an unresolved observation;
+it does not recur with frame-failure diagnostics in the accepted run. The ARM
+service-adapter regression passes in `run.tXyt2yml`: genuine IRQ/HTTPS delivery,
+public pthread fixture,64 actual enqueue notifications amid64 injected source
+wakes, HTTP worker-panic peer progress and joined shutdown. Its corrected test
+counter excludes device-source wakes, and its panic-progress fixture explicitly
+wakes CPU0 as well as1/3 before requiring their dispatcher progress. Production
+scheduler/executor behavior is unchanged by those fixture corrections. No x86
+KVM concurrency claim follows.
+
+
+Final one-CPU Browser regression passes in `run.jTcsw5Yu`, and all16 default
+one-CPU guest verdicts pass in `run.0rtlOSyl`. Final four-CPU AP bring-up passes
+in `run.mRxnu2Kh` after making the assembly stack-top Acquire explicit with
+LFENCE, matching ARM's LDAR rather than deferring the publication boundary to
+the later Rust entry. The same change retires `X86-SMP-DEFERRED`; no x86 KVM or
+x2APIC runtime acceptance is inferred.

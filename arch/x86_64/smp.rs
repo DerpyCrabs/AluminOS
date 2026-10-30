@@ -1,0 +1,1210 @@
+//! Limine x86 AP admission and terminal per-CPU deadline/IPI gate (ADR0115).
+//! Focused gates admit shared mappings and fixed-home schedulers after IRQ proof.
+use super::{
+    memory::Active,
+    runtime::Runtime,
+    smp_topology::{Processor, Topology},
+};
+use core::{
+    arch::{asm, global_asm},
+    fmt::Write,
+    mem::MaybeUninit,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
+const CAPACITY: usize = super::CPU_CAPACITY;
+#[cfg(feature = "test-x86-smp-memory")]
+#[path = "smp_memory.rs"]
+mod memory_gate;
+#[cfg(feature = "test-smp-host")]
+#[path = "smp_host.rs"]
+mod native;
+#[cfg(any(feature = "test-x86-smp-memory", feature = "test-smp-runtime"))]
+#[path = "smp_probe.rs"]
+pub(super) mod probe;
+#[cfg(feature = "test-smp-host")]
+pub(crate) use native::{Prepared, Running, ServiceDestination, StartedRedistributor, prepare};
+#[cfg(feature = "native-smp")]
+pub(crate) use native::{dispatcher_stack, enter_primary, idle, primary_idle};
+const TIMER: u8 = 240;
+const IPI: u8 = 241;
+#[used]
+#[unsafe(link_section = ".requests")]
+static MP: limine::request::MpRequest = limine::request::MpRequest::new(0);
+#[repr(C, align(64))]
+struct Cpu {
+    timer: AtomicU64,
+    ipi: AtomicU64,
+    ready: AtomicU64,
+    failed: AtomicU64,
+    stopped: AtomicU64,
+    lapic: AtomicU64,
+    x2: AtomicU64,
+    apic: AtomicU64,
+    irq_sp: AtomicU64,
+    tlb_epoch: AtomicU64,
+    tlb_ack: AtomicU64,
+    root: AtomicU64,
+    nmi: AtomicU64,
+    skip_tlb: AtomicU64,
+    index: AtomicU64,
+    nmi_sp: AtomicU64,
+    fault_address: AtomicU64,
+    fault_pc: AtomicU64,
+    fault_count: AtomicU64,
+    fault_status: AtomicU64,
+    mapping_wait: AtomicU64,
+    nmi_wait: AtomicU64,
+    irq_base: AtomicU64,
+    work_done: AtomicU64,
+    service_delivered: [AtomicU64; 64],
+}
+impl Cpu {
+    const fn new() -> Self {
+        Self {
+            timer: AtomicU64::new(0),
+            ipi: AtomicU64::new(0),
+            ready: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            stopped: AtomicU64::new(0),
+            lapic: AtomicU64::new(0),
+            x2: AtomicU64::new(0),
+            apic: AtomicU64::new(0),
+            irq_sp: AtomicU64::new(0),
+            tlb_epoch: AtomicU64::new(0),
+            tlb_ack: AtomicU64::new(0),
+            root: AtomicU64::new(0),
+            nmi: AtomicU64::new(0),
+            skip_tlb: AtomicU64::new(0),
+            index: AtomicU64::new(0),
+            nmi_sp: AtomicU64::new(0),
+            fault_address: AtomicU64::new(0),
+            fault_pc: AtomicU64::new(0),
+            fault_count: AtomicU64::new(0),
+            fault_status: AtomicU64::new(0),
+            mapping_wait: AtomicU64::new(0),
+            nmi_wait: AtomicU64::new(0),
+            irq_base: AtomicU64::new(0),
+            work_done: AtomicU64::new(0),
+            service_delivered: [const { AtomicU64::new(0) }; 64],
+        }
+    }
+}
+static CPUS: [Cpu; CAPACITY] = [const { Cpu::new() }; CAPACITY];
+#[unsafe(no_mangle)]
+static X86_SMP_STACKS: [AtomicUsize; CAPACITY] = [const { AtomicUsize::new(0) }; CAPACITY];
+static PREPARED: AtomicBool = AtomicBool::new(false);
+static PUBLISHED: AtomicBool = AtomicBool::new(false);
+static NMI_PROBE: AtomicBool = AtomicBool::new(false);
+static NMI_TURN: AtomicUsize = AtomicUsize::new(0);
+static NMI_MASKED: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
+#[cfg(feature = "test-x86-smp-memory")]
+static MEMORY_WORK: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-x86-smp-memory")]
+static MEMORY_DONE: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
+static ALL_ADMITTED: AtomicBool = AtomicBool::new(false);
+static PREPARED_COUNT: AtomicUsize = AtomicUsize::new(1);
+static STOP: AtomicBool = AtomicBool::new(false);
+struct Boot {
+    roots: super::transition::SecondaryBoot,
+    count: usize,
+    lapic: usize,
+    physical: u64,
+    hz: u64,
+    root: u64,
+    tlb: &'static super::shootdown::Shootdown,
+    #[cfg(feature = "test-x86-smp-memory")]
+    maps: &'static super::memory::host::HostMappings,
+    #[cfg(any(
+        feature = "test-x86-smp-memory",
+        feature = "test-smp-scheduler",
+        feature = "test-smp-host"
+    ))]
+    frames: &'static crate::frame_owner::Frames,
+    #[cfg(feature = "test-smp-host")]
+    host: Option<&'static crate::acpi_host::BootstrapHost>,
+    #[cfg(feature = "test-smp-host")]
+    entry: Option<
+        fn(usize, &'static crate::acpi_host::BootstrapHost, &'static crate::frame_owner::Frames),
+    >,
+    primary_timer: u64,
+}
+impl Boot {
+    fn native_primary(&self, cpu: usize) -> bool {
+        #[cfg(feature = "test-smp-host")]
+        {
+            cpu == 0 && self.host.is_some()
+        }
+        #[cfg(not(feature = "test-smp-host"))]
+        {
+            let _ = cpu;
+            false
+        }
+    }
+}
+static mut BOOT: MaybeUninit<Boot> = MaybeUninit::uninit();
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Gate {
+    low: u16,
+    cs: u16,
+    ist: u8,
+    access: u8,
+    mid: u16,
+    high: u32,
+    zero: u32,
+}
+impl Gate {
+    const ZERO: Self = Self {
+        low: 0,
+        cs: 0,
+        ist: 0,
+        access: 0,
+        mid: 0,
+        high: 0,
+        zero: 0,
+    };
+    fn irq(address: u64, cs: u16) -> Self {
+        Self {
+            low: address as u16,
+            cs,
+            ist: 4,
+            access: 0x8e,
+            mid: (address >> 16) as u16,
+            high: (address >> 32) as u32,
+            zero: 0,
+        }
+    }
+}
+#[repr(C, packed)]
+struct Descriptor {
+    limit: u16,
+    base: u64,
+}
+#[repr(C, align(4096))]
+struct Idt([Gate; 256]);
+static mut IDTS: [Idt; CAPACITY] = [const { Idt([Gate::ZERO; 256]) }; CAPACITY];
+unsafe extern "C" {
+    fn x86_smp_entry(info: &limine::mp::MpInfo) -> !;
+    fn x86_smp_timer();
+    fn x86_smp_ipi();
+    fn x86_smp_spurious();
+    fn x86_smp_nmi();
+    static x86_smp_service_stubs: [i32; 64];
+}
+const _: () = {
+    assert!(core::mem::size_of::<limine::mp::MpInfo>() == 32);
+    assert!(core::mem::offset_of!(Cpu, timer) == 0);
+    assert!(core::mem::offset_of!(Cpu, ipi) == 8);
+    assert!(core::mem::offset_of!(Cpu, lapic) == 40);
+    assert!(core::mem::offset_of!(Cpu, x2) == 48);
+    assert!(core::mem::offset_of!(Cpu, irq_sp) == 64);
+    assert!(core::mem::offset_of!(Cpu, tlb_epoch) == 72);
+    assert!(core::mem::offset_of!(Cpu, tlb_ack) == 80);
+    assert!(core::mem::offset_of!(Cpu, root) == 88);
+    assert!(core::mem::offset_of!(Cpu, nmi) == 96);
+    assert!(core::mem::offset_of!(Cpu, skip_tlb) == 104);
+    assert!(core::mem::offset_of!(Cpu, index) == 112);
+    assert!(core::mem::offset_of!(Cpu, nmi_sp) == 120);
+    assert!(core::mem::offset_of!(Cpu, fault_address) == 128);
+    assert!(core::mem::offset_of!(Cpu, fault_pc) == 136);
+    assert!(core::mem::offset_of!(Cpu, fault_count) == 144);
+    assert!(core::mem::offset_of!(Cpu, fault_status) == 152);
+    assert!(core::mem::offset_of!(Cpu, mapping_wait) == 160);
+    assert!(core::mem::offset_of!(Cpu, nmi_wait) == 168);
+    assert!(core::mem::offset_of!(Cpu, service_delivered) == 192);
+};
+// No TLS or Rust runs until a private permanent stack is selected. Limine's
+// extra_argument is at24 in limine0.6.5; RDI is its genuine retained MpInfo.
+// IRQ entry is counter-only, preserves all touched GPRs and uses private IST4.
+global_asm!(r#"
+.section .text
+.global x86_smp_entry
+x86_smp_entry:
+    cli
+    mov rax,[rdi+24]
+    test rax,rax
+    jz x86_smp_fatal
+    cmp rax,{capacity}
+    jae x86_smp_fatal
+    lea rcx,[rip+X86_SMP_STACKS]
+    mov rsp,[rcx+rax*8]
+    // Acquire the Release-published permanent stack top before any stack use.
+    // Keep the ordering explicit here, as ARM does with LDAR; the later Rust
+    // PUBLISHED Acquire cannot authenticate accesses made before Rust entry.
+    lfence
+    test rsp,rsp
+    jz x86_smp_fatal
+    and rsp,-16
+    xor ebp,ebp
+    // Same baseline as the BSP, before the hardfloat Rust ABI is entered.
+    mov rax,cr0
+    and rax,-13
+    mov cr0,rax
+    mov rax,cr4
+    or rax,512
+    mov cr4,rax
+    fninit
+    sub rsp,16
+    mov dword ptr [rsp],0x1f80
+    ldmxcsr [rsp]
+    add rsp,16
+    call x86_smp_main
+x86_smp_fatal:
+    cli
+1:  hlt
+    jmp 1b
+.global x86_smp_timer
+x86_smp_timer:
+    push rax
+    xor eax,eax
+    jmp x86_smp_irq
+.global x86_smp_ipi
+x86_smp_ipi:
+    push rax
+    mov eax,8
+x86_smp_irq:
+    push rcx
+    push rdx
+    // Locked operations are Release publication even in TCG; the Rust readers
+    // still Acquire. GS remains CPU-private; FS is reserved for ABI TLS.
+    mov rdx,rsp
+    mov qword ptr gs:[64],rdx
+    lock inc qword ptr gs:[rax]
+    cmp eax,8
+    jne 7f
+    cmp qword ptr gs:[112],0
+    jne 7f
+    // Vector241 is reserved for CPU0's retained scheduler wake Binding.
+    lea rcx,[rip+IRQ_COUNTS]
+    lock inc qword ptr [rcx+241*8]
+7:  cmp qword ptr gs:[48],0
+    je 2f
+    mov ecx,0x80b
+    xor eax,eax
+    xor edx,edx
+    wrmsr
+    jmp 3f
+2:  mov rdx,qword ptr gs:[40]
+    mov dword ptr [rdx+0xb0],0
+3:  pop rdx
+    pop rcx
+    pop rax
+    iretq
+.altmacro
+.macro X86_SERVICE n
+x86_smp_service_\n:
+    push rax
+    mov eax,(160+\n)
+    jmp x86_smp_service
+.endm
+.set service_n,0
+.rept 64
+X86_SERVICE %service_n
+.set service_n,service_n+1
+.endr
+.balign 4
+.global x86_smp_service_stubs
+x86_smp_service_stubs:
+.macro X86_SERVICE_OFFSET n
+    .long x86_smp_service_\n-x86_smp_service_stubs
+.endm
+.set service_n,0
+.rept 64
+X86_SERVICE_OFFSET %service_n
+.set service_n,service_n+1
+.endr
+x86_smp_service:
+    push rcx
+    push rdx
+    mov ecx,eax
+    sub ecx,160
+    lock inc qword ptr gs:[rcx*8+192]
+    lea rcx,[rip+IRQ_COUNTS]
+    lock inc qword ptr [rcx+rax*8]
+    cmp qword ptr gs:[48],0
+    je 8f
+    mov ecx,0x80b
+    xor eax,eax
+    xor edx,edx
+    wrmsr
+    jmp 9f
+8:  mov rdx,qword ptr gs:[40]
+    mov dword ptr [rdx+0xb0],0
+9:  pop rdx
+    pop rcx
+    pop rax
+    iretq
+.global x86_smp_spurious
+x86_smp_spurious:
+    iretq
+.global x86_smp_nmi
+x86_smp_nmi:
+    push rax
+    push rcx
+    push rdx
+    mov rcx,rsp
+    mov qword ptr gs:[120],rcx
+    mov rcx,qword ptr gs:[72]
+    mov rdx,qword ptr gs:[80]
+    test rcx,rcx
+    jz x86_smp_fatal
+    test rdx,rdx
+    jz x86_smp_fatal
+    // Acquire request publication. No lock, Rust call, allocation or EOI.
+    mov rax,[rcx]
+    lfence
+    test rax,rax
+    jz x86_smp_fatal
+    cmp rax,[rdx]
+    je 5f
+    mov rcx,cr4
+    test ecx,0x20080
+    jnz x86_smp_fatal
+    mov rcx,cr3
+    cmp rcx,qword ptr gs:[88]
+    jne x86_smp_fatal
+    cmp qword ptr gs:[160],0
+    je 6f
+    lock inc qword ptr gs:[168]
+6:  cmp qword ptr gs:[104],0
+    jne 4f
+    // PGE/PCIDE are forbidden: reload invalidates the entire admitted context.
+    mov cr3,rcx
+4:  // Release ACK only after architectural completion. Explicit fence keeps
+    // this backend's contract independent of relying on a relaxed TSO access.
+    mfence
+    mov [rdx],rax
+5:  lock inc qword ptr gs:[96]
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+"#,capacity=const CAPACITY);
+fn ticks() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: x86 CPL0, architectural TSC feature was admitted by Runtime.
+    unsafe {
+        asm!("lfence","rdtsc","lfence",out("eax")lo,out("edx")hi,options(nostack,preserves_flags));
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+fn park() -> ! {
+    super::halt()
+}
+unsafe fn local_read(cpu: usize, reg: usize) -> u32 {
+    if CPUS[cpu].x2.load(Ordering::Acquire) != 0 {
+        // SAFETY: local_init validated x2APIC support/mode and register identity.
+        unsafe { super::interrupt::read_msr(0x800 + (reg as u32 >> 4)) as u32 }
+    } else {
+        // SAFETY: admitted permanent UC LAPIC mapping; no remote register access.
+        unsafe {
+            ((CPUS[cpu].lapic.load(Ordering::Acquire) as usize + reg) as *const u32).read_volatile()
+        }
+    }
+}
+unsafe fn local_write(cpu: usize, reg: usize, value: u32) {
+    if CPUS[cpu].x2.load(Ordering::Acquire) != 0 {
+        // SAFETY: local_init admitted supported writable LAPIC register.
+        unsafe {
+            super::interrupt::write_msr(0x800 + (reg as u32 >> 4), value.into());
+        }
+    } else {
+        // SAFETY: same exclusively owned local controller, permanent UC mapping.
+        unsafe {
+            ((CPUS[cpu].lapic.load(Ordering::Acquire) as usize + reg) as *mut u32)
+                .write_volatile(value);
+        }
+    }
+}
+/// Safety: private stack, owned fault resources and frozen root installed; IF=0.
+/// CPU0 terminally transfers its old Runtime's local IRQ/timer programming here.
+unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
+    CPUS[cpu].lapic.store(boot.lapic as u64, Ordering::Release);
+    let features = core::arch::x86_64::__cpuid(1);
+    if core::arch::x86_64::__cpuid(0).eax < 0x15
+        || features.ecx & (1 << 24) == 0
+        || core::arch::x86_64::__cpuid(0x8000_0000).eax < 0x8000_0007
+        || core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) == 0
+    {
+        return Err("local deadline counter capability");
+    }
+    let leaf = core::arch::x86_64::__cpuid(0x15);
+    if super::time::cpuid_frequency(leaf.eax, leaf.ebx, leaf.ecx)
+        .map_err(|_| "local counter ratio")?
+        != boot.hz
+    {
+        return Err("local counter frequency mismatch");
+    }
+
+    // SAFETY: actual Runtime-proven APIC/MSR support; no competing local owner.
+    unsafe {
+        let base = super::interrupt::read_msr(0x1b);
+        if base & 0xffff_ffff_ffff_f000 != boot.physical || base & (1 << 11) == 0 {
+            return Err("APIC base");
+        }
+        if features.ecx & (1 << 21) != 0 {
+            super::interrupt::write_msr(0x1b, base | (1 << 10));
+            CPUS[cpu].x2.store(1, Ordering::Release);
+        } else if base & (1 << 10) != 0 {
+            return Err("unsupported APIC mode");
+        }
+        let expected = CPUS[cpu].apic.load(Ordering::Acquire) as u32;
+        let actual = local_read(cpu, 0x20);
+        if (if CPUS[cpu].x2.load(Ordering::Acquire) != 0 {
+            actual
+        } else {
+            actual >> 24
+        }) != expected
+        {
+            return Err("APIC identity");
+        }
+        if !boot.native_primary(cpu) {
+            super::interrupt::write_msr(0x6e0, 0);
+            for reg in [0x320, 0x330, 0x340, 0x350, 0x360, 0x370] {
+                local_write(cpu, reg, 1 << 16);
+            }
+            local_write(cpu, 0x80, 0);
+        }
+        // No SWAPGS: all admitted execution is CPL0, no GS-based foreign TLS.
+        // Never repurpose FS; ADR0059 retains it for mlibc TCB/context switches.
+        if super::interrupt::read_msr(0xc0000100) != 0
+            || super::interrupt::read_msr(0xc0000101) != 0
+        {
+            return Err("unexpected AP FS");
+        }
+        super::interrupt::write_msr(0xc0000101, &CPUS[cpu] as *const Cpu as u64);
+        let (epoch, ack) = boot.tlb.slots(cpu);
+        CPUS[cpu]
+            .tlb_epoch
+            .store(epoch as *const AtomicU64 as u64, Ordering::Release);
+        CPUS[cpu]
+            .tlb_ack
+            .store(ack as *const AtomicU64 as u64, Ordering::Release);
+        CPUS[cpu].root.store(boot.root, Ordering::Release);
+        CPUS[cpu].index.store(cpu as u64, Ordering::Release);
+        super::faults::install_shootdown(cpu, x86_smp_nmi as *const () as u64)
+            .map_err(|_| "NMI owner")?;
+        let mut prior = Descriptor { limit: 0, base: 0 };
+        let cs: u16;
+        asm!("sidt [{}]","mov {cs:x},cs",in(reg)&mut prior,cs=out(reg)cs,options(nostack,preserves_flags));
+        if prior.limit != 4095 {
+            return Err("fault IDT extent");
+        }
+        let table = if boot.native_primary(cpu) {
+            // Retain the actual Runtime IDT address and all device stub targets.
+            // Only this masked CPU owns it; every IRQ gets its private IST4.
+            let table = prior.base as *mut Gate;
+            for vector in 32..256 {
+                (*table.add(vector)).ist = 4;
+            }
+            table
+        } else {
+            let table = core::ptr::addr_of_mut!(IDTS)
+                .cast::<Idt>()
+                .add(cpu)
+                .cast::<Gate>();
+            core::ptr::copy_nonoverlapping(prior.base as *const Gate, table, 256);
+            table
+        };
+        CPUS[cpu].irq_base.store(table as u64, Ordering::Release);
+        let mut nmi = Gate::irq(x86_smp_nmi as *const () as u64, cs);
+        nmi.ist = 1;
+        table.add(2).write(nmi);
+        if !boot.native_primary(cpu) {
+            table
+                .add(TIMER as usize)
+                .write(Gate::irq(x86_smp_timer as *const () as u64, cs));
+        } else {
+            CPUS[cpu].timer.store(boot.primary_timer, Ordering::Release);
+        }
+        table
+            .add(IPI as usize)
+            .write(Gate::irq(x86_smp_ipi as *const () as u64, cs));
+        table
+            .add(255)
+            .write(Gate::irq(x86_smp_spurious as *const () as u64, cs));
+        let descriptor = Descriptor {
+            limit: 4095,
+            base: table as u64,
+        };
+        asm!("lidt [{}]",in(reg)&descriptor,options(nostack,preserves_flags));
+        if !boot.native_primary(cpu) {
+            local_write(cpu, 0xf0, 0x100 | 255);
+            local_write(cpu, 0x320, u32::from(TIMER) | (2 << 17));
+            // Bound every wait by TSC time as well as caller's host watchdog. No TSC
+            // offsets or migration are allowed by the pinned deadline launch.
+            super::interrupt::write_msr(
+                0x6e0,
+                ticks()
+                    .checked_add(boot.hz / 100)
+                    .ok_or("deadline overflow")?,
+            );
+        }
+        CPUS[cpu].ready.store(1, Ordering::Release);
+        #[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]
+        super::irq_local::admit(cpu).map_err(|_| "local token admission")?;
+        asm!("sti", options(nostack));
+    }
+    Ok(())
+}
+unsafe fn notify(source: usize, target: usize, boot: &Boot) -> Result<(), &'static str> {
+    // SAFETY: same authenticated ICR ownership and destination contract.
+    unsafe { send(source, target, u32::from(IPI), boot) }
+}
+unsafe fn send(
+    source: usize,
+    target: usize,
+    command: u32,
+    boot: &Boot,
+) -> Result<(), &'static str> {
+    let apic = CPUS[target].apic.load(Ordering::Acquire);
+    // SAFETY: authenticated admitted destination; serialized source CPU ICR.
+    unsafe {
+        if CPUS[source].x2.load(Ordering::Acquire) != 0 {
+            super::interrupt::write_msr(0x830, (apic << 32) | u64::from(command));
+        } else {
+            if apic >= 255 {
+                return Err("xAPIC destination");
+            }
+            let start = ticks();
+            while local_read(source, 0x300) & (1 << 12) != 0 {
+                if ticks().wrapping_sub(start) > boot.hz {
+                    return Err("ICR timeout");
+                }
+                core::hint::spin_loop();
+            }
+            local_write(source, 0x310, (apic as u32) << 24);
+            local_write(source, 0x300, command);
+        }
+    }
+    Ok(())
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn x86_smp_main(info: &limine::mp::MpInfo) -> ! {
+    let cpu = info.extra_argument() as usize;
+    if !PUBLISHED.load(Ordering::Acquire) || cpu == 0 || cpu >= CAPACITY {
+        park();
+    }
+    // SAFETY: Release publication precedes Limine handoff; BOOT immutable forever.
+    let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
+    if cpu >= boot.count || u64::from(info.lapic_id) != CPUS[cpu].apic.load(Ordering::Acquire) {
+        park();
+    }
+    // SAFETY: topology-authenticated index; private stack, retained image/fault
+    // storage in both roots. No CPU mutates the shared root during admission.
+    let result = unsafe { super::faults::install_cpu(cpu) }
+        .map_err(|_| "AP fault install")
+        .and_then(|faults| unsafe { boot.roots.enter(&faults).map_err(|_| "AP root admission") })
+        .and_then(|()| unsafe { local_start(cpu, boot) });
+    if result.is_err() {
+        CPUS[cpu].failed.store(1, Ordering::Release);
+        park();
+    }
+    #[cfg(feature = "test-smp-host")]
+    if let Some(host) = boot.host {
+        while !native::work_started() {
+            core::hint::spin_loop();
+        }
+        (boot.entry.expect("native AP entry"))(cpu, host, boot.frames);
+        CPUS[cpu].work_done.store(1, Ordering::Release);
+    }
+    loop {
+        // STI's interrupt shadow makes check/STI/HLT atomic with respect to a
+        // pending maskable IPI; an already serviced wake is rechecked masked.
+        unsafe {
+            asm!("cli", options(nostack));
+        }
+        if NMI_PROBE.load(Ordering::Acquire) {
+            NMI_MASKED[cpu].store(true, Ordering::Release);
+            while NMI_PROBE.load(Ordering::Acquire) {
+                if NMI_TURN.load(Ordering::Acquire) == cpu {
+                    flush_cpu(cpu, boot);
+                    NMI_TURN.store(cpu + 1, Ordering::Release);
+                }
+                core::hint::spin_loop();
+            }
+        }
+        #[cfg(feature = "test-x86-smp-memory")]
+        if MEMORY_WORK.load(Ordering::Acquire) && !MEMORY_DONE[cpu].load(Ordering::Acquire) {
+            memory_gate::run(cpu, boot);
+            MEMORY_DONE[cpu].store(true, Ordering::Release);
+        }
+        #[cfg(feature = "test-smp-scheduler")]
+        if super::smp_scheduler::started() && !super::smp_scheduler::cpu_finished(cpu) {
+            // The scheduler owns its idle mask/deadline; initial dispatcher IF=1.
+            unsafe {
+                asm!("sti", options(nostack));
+            }
+            super::smp_scheduler::run(cpu, boot.frames);
+            unsafe {
+                asm!("cli", options(nostack));
+            }
+        }
+        if STOP.load(Ordering::Acquire) {
+            break;
+        }
+        unsafe {
+            asm!("sti", "hlt", options(nostack));
+        }
+    }
+    // SAFETY: terminal local shutdown; keep every stack/root/descriptor retained.
+    unsafe {
+        super::interrupt::write_msr(0x6e0, 0);
+    }
+    CPUS[cpu].stopped.store(1, Ordering::Release);
+    park()
+}
+/// Terminal bring-up gate through the same shared kernel entry as ARM.
+/// # Safety
+/// Authentic retained Active/Runtime/ACPI/Frames before Host/foreign admission.
+/// No previous AP release. This operation revokes further Runtime/Active use;
+/// roots stay frozen until every CPU joins. Thereafter only the consumed common
+/// mapping owner may mutate them through completed shootdowns. Errors are
+/// terminal: every root, stack, descriptor and backing lease stays retained.
+pub unsafe fn exercise(
+    active: &'static mut Active,
+    runtime: &Runtime,
+    acpi: &aluminos_acpi::Acpi,
+    frames: &'static crate::frame_owner::Frames,
+    out: &mut impl Write,
+) -> Result<(), &'static str> {
+    if PREPARED.swap(true, Ordering::AcqRel) {
+        return Err("SMP repeated");
+    }
+    let response = MP.response().ok_or("Limine MP response")?;
+    let mp = response.cpus();
+    if mp.len() != 4 {
+        return Err("stage1 requires four CPUs");
+    }
+    let madt = aluminos_acpi::interrupts::Madt::parse(acpi.madt()).map_err(|_| "MADT")?;
+    let processors: alloc::vec::Vec<_> = mp
+        .iter()
+        .map(|cpu| Processor {
+            uid: cpu.processor_id,
+            apic: cpu.lapic_id,
+        })
+        .collect();
+    let topology = Topology::reconcile(response.bsp_lapic_id, &processors, madt.entries())
+        .map_err(|_| "Limine/MADT topology")?;
+    let (lapic, physical) = runtime
+        .secondary_lapic_region()
+        .map_err(|_| "LAPIC mapping")?;
+    let roots = active.secondary_boot()?;
+    let root = active.roots()[0];
+    #[cfg(feature = "test-x86-smp-memory")]
+    // SAFETY: consume authentic unique Active before AP release; root mutation
+    // remains closed until every CPU joins and NMI retirement is qualified.
+    let maps = alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
+        super::memory::host::HostMappings::new(active, runtime)
+    }?));
+    let boot = Boot {
+        roots,
+        count: mp.len(),
+        lapic,
+        physical,
+        hz: runtime.frequency_hz(),
+        root,
+        primary_timer: runtime.timer_count(),
+        #[cfg(feature = "test-smp-host")]
+        host: None,
+        #[cfg(feature = "test-smp-host")]
+        entry: None,
+        tlb: alloc::boxed::Box::leak(alloc::boxed::Box::new(super::shootdown::Shootdown::new(
+            mp.len(),
+        ))),
+        #[cfg(feature = "test-x86-smp-memory")]
+        maps,
+        #[cfg(any(
+            feature = "test-x86-smp-memory",
+            feature = "test-smp-scheduler",
+            feature = "test-smp-host"
+        ))]
+        frames,
+    };
+    let mut ordered = [None; CAPACITY];
+    for (cpu, processor) in topology.cpus().iter().enumerate() {
+        ordered[cpu] = mp
+            .iter()
+            .copied()
+            .find(|info| info.lapic_id == processor.apic);
+        CPUS[cpu]
+            .apic
+            .store(processor.apic.into(), Ordering::Release);
+        if cpu != 0 {
+            let mut pages = frames
+                .allocate(
+                    if cfg!(any(
+                        feature = "test-x86-smp-memory",
+                        feature = "test-smp-scheduler"
+                    )) {
+                        256
+                    } else {
+                        16
+                    },
+                    1,
+                )
+                .map_err(|_| "AP stack allocation")?;
+            let bytes = pages.as_bytes_mut();
+            X86_SMP_STACKS[cpu].store(bytes.as_mut_ptr() as usize + bytes.len(), Ordering::Release);
+            core::mem::forget(pages);
+        }
+    }
+    writeln!(out, "AluminOS: SMP BEGIN cpus={}", boot.count).map_err(|_| "console")?;
+    // SAFETY: single writer, immutable before Release; owner lives to guest exit.
+    unsafe {
+        core::ptr::addr_of_mut!(BOOT).write(MaybeUninit::new(boot));
+    }
+    PREPARED_COUNT.store(topology.cpus().len(), Ordering::Release);
+    PUBLISHED.store(true, Ordering::Release);
+    // SAFETY: immutable initialized state; no Rust mutable reference can survive.
+    let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
+    for info in ordered[1..boot.count].iter().flatten() {
+        let cpu = topology
+            .cpus()
+            .iter()
+            .position(|p| p.apic == info.lapic_id)
+            .ok_or("AP identity")?;
+        // SAFETY: true Limine descriptor, permanent private stack, frozen root.
+        info.bootstrap(x86_smp_entry, cpu as u64);
+    }
+    // SAFETY: terminal exclusive transfer from primary Runtime, whose devices
+    // are still masked; CPU0 retains its actual owned GDT/TSS/IST stacks.
+    unsafe { local_start(0, boot) }?;
+    let start = ticks();
+    while CPUS[..boot.count]
+        .iter()
+        .any(|cpu| cpu.ready.load(Ordering::Acquire) == 0)
+    {
+        if CPUS[..boot.count]
+            .iter()
+            .any(|cpu| cpu.failed.load(Ordering::Acquire) != 0)
+        {
+            return Err("AP entry failed");
+        }
+        if ticks().wrapping_sub(start) > boot.hz * 10 {
+            return Err("AP entry timeout");
+        }
+        core::hint::spin_loop();
+    }
+    for cpu in 0..boot.count {
+        unsafe { notify(0, cpu, boot) }?;
+    }
+    let start = ticks();
+    while CPUS[..boot.count]
+        .iter()
+        .any(|cpu| cpu.timer.load(Ordering::Acquire) == 0 || cpu.ipi.load(Ordering::Acquire) == 0)
+    {
+        if ticks().wrapping_sub(start) > boot.hz * 10 {
+            return Err("per-CPU IRQ timeout");
+        }
+        core::hint::spin_loop();
+    }
+    ALL_ADMITTED.store(true, Ordering::Release);
+    // All destinations deliberately retain IF=0 while every home initiates an
+    // epoch. This must work without taking a mapping/service lock in the NMI.
+    unsafe {
+        asm!("cli", options(nostack));
+    }
+    NMI_PROBE.store(true, Ordering::Release);
+    for cpu in 1..boot.count {
+        unsafe { notify(0, cpu, boot) }?;
+    }
+    let start = ticks();
+    while NMI_MASKED[1..boot.count]
+        .iter()
+        .any(|flag| !flag.load(Ordering::Acquire))
+    {
+        if ticks().wrapping_sub(start) > boot.hz * 10 {
+            return Err("masked NMI rendezvous");
+        }
+        core::hint::spin_loop();
+    }
+    flush_cpu(0, boot);
+    NMI_TURN.store(1, Ordering::Release);
+    let start = ticks();
+    while NMI_TURN.load(Ordering::Acquire) != boot.count {
+        if ticks().wrapping_sub(start) > boot.hz * 20 {
+            return Err("masked shootdown turn timeout");
+        }
+        core::hint::spin_loop();
+    }
+    let start = ticks();
+    while CPUS[..boot.count]
+        .iter()
+        .any(|cpu| cpu.nmi.load(Ordering::Acquire) < (boot.count - 1) as u64)
+    {
+        if ticks().wrapping_sub(start) > boot.hz * 5 {
+            return Err("NMI completion counter timeout");
+        }
+        core::hint::spin_loop();
+    }
+    for cpu in 0..boot.count {
+        if CPUS[cpu].nmi.load(Ordering::Acquire) < (boot.count - 1) as u64
+            || !super::faults::nmi_stack_contains(cpu, CPUS[cpu].nmi_sp.load(Ordering::Acquire))
+        {
+            return Err("NMI shootdown/IST proof");
+        }
+        writeln!(
+            out,
+            "AluminOS: X86-TLB CPU id={cpu} nmi={} epochs={} masked=true nmi-stack=private",
+            CPUS[cpu].nmi.load(Ordering::Acquire),
+            boot.count
+        )
+        .map_err(|_| "console")?;
+    }
+    writeln!(
+        out,
+        "AluminOS: X86-TLB PASS cpus={} epochs={} initiators=all masked=true",
+        boot.count, boot.count
+    )
+    .map_err(|_| "console")?;
+    NMI_PROBE.store(false, Ordering::Release);
+    unsafe {
+        asm!("sti", options(nostack));
+    }
+    #[cfg(feature = "test-x86-smp-memory")]
+    {
+        memory_gate::initialize(boot);
+        MEMORY_WORK.store(true, Ordering::Release);
+        for cpu in 1..boot.count {
+            unsafe { notify(0, cpu, boot) }?;
+        }
+        memory_gate::run(0, boot);
+        MEMORY_DONE[0].store(true, Ordering::Release);
+        let start = ticks();
+        while MEMORY_DONE[..boot.count]
+            .iter()
+            .any(|done| !done.load(Ordering::Acquire))
+        {
+            if ticks().wrapping_sub(start) > boot.hz * 300 {
+                return Err("memory work completion timeout");
+            }
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(feature = "test-smp-scheduler")]
+    {
+        super::smp_scheduler::initialize(boot.frames)?;
+        for cpu in 1..boot.count {
+            unsafe { notify(0, cpu, boot) }?;
+        }
+        super::smp_scheduler::run(0, boot.frames);
+        let start = ticks();
+        while !super::smp_scheduler::finished() {
+            if ticks().wrapping_sub(start) > boot.hz * 600 {
+                return Err("scheduler completion timeout");
+            }
+            core::hint::spin_loop();
+        }
+    }
+    STOP.store(true, Ordering::Release);
+    for cpu in 1..boot.count {
+        unsafe { notify(0, cpu, boot) }?;
+    }
+    let start = ticks();
+    while CPUS[1..boot.count]
+        .iter()
+        .any(|cpu| cpu.stopped.load(Ordering::Acquire) == 0)
+    {
+        if ticks().wrapping_sub(start) > boot.hz * 10 {
+            return Err("AP stop timeout");
+        }
+        core::hint::spin_loop();
+    }
+    // SAFETY: no more local deadlines; terminal exit follows, never old Runtime.
+    unsafe {
+        asm!("cli", options(nostack));
+        super::interrupt::write_msr(0x6e0, 0);
+    }
+    for cpu in 0..boot.count {
+        if !super::faults::irq_stack_contains(cpu, CPUS[cpu].irq_sp.load(Ordering::Acquire)) {
+            return Err("IRQ outside private IST");
+        }
+        writeln!(
+            out,
+            "AluminOS: X86-SMP CPU id={cpu} apic={} timer={} ipi={} mode={} irq-stack=private",
+            CPUS[cpu].apic.load(Ordering::Acquire),
+            CPUS[cpu].timer.load(Ordering::Acquire),
+            CPUS[cpu].ipi.load(Ordering::Acquire),
+            if CPUS[cpu].x2.load(Ordering::Acquire) == 0 {
+                "xapic"
+            } else {
+                "x2apic"
+            }
+        )
+        .map_err(|_| "console")?;
+    }
+    for cpu in 0..boot.count {
+        writeln!(
+            out,
+            "AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true"
+        )
+        .map_err(|_| "console")?;
+    }
+    writeln!(out, "AluminOS: SMP PASS cpus={}", boot.count).map_err(|_| "console")?;
+    #[cfg(feature = "test-x86-smp-memory")]
+    memory_gate::report(boot, out)?;
+    #[cfg(feature = "test-smp-scheduler")]
+    super::smp_scheduler::finish(boot.frames, out)?;
+    Ok(())
+}
+
+pub(crate) fn current_cpu_index() -> Option<usize> {
+    if !PUBLISHED.load(Ordering::Acquire) {
+        return Some(0);
+    }
+    // SAFETY: admitted CPL0 MSR; only compare numeric addresses, no dereference.
+    let address = unsafe { super::interrupt::read_msr(0xc0000101) };
+    CPUS.iter().position(|cpu| {
+        cpu as *const Cpu as u64 == address && cpu.ready.load(Ordering::Acquire) != 0
+    })
+}
+fn flush_cpu(cpu: usize, boot: &Boot) {
+    struct Backend<'a> {
+        cpu: usize,
+        boot: &'a Boot,
+        start: u64,
+    }
+    impl super::shootdown::Backend for Backend<'_> {
+        fn invalidate_local(&self, cpu: usize) {
+            if cpu != self.cpu || current_cpu_index() != Some(cpu) {
+                park();
+            }
+            // SAFETY: same admitted root, PGE/PCIDE excluded at admission and
+            // retained unchanged. No global or tagged translation can survive.
+            unsafe {
+                asm!("mov cr3, {}",in(reg)self.boot.root,options(nostack,preserves_flags));
+            }
+        }
+        fn notify(&self, cpu: usize) {
+            // SAFETY: source owns ICR, target belongs to the immutable ready set.
+            if unsafe { send(self.cpu, cpu, (4 << 8) | (1 << 14), self.boot) }.is_err() {
+                self.fatal("NMI ICR timeout");
+            }
+        }
+        fn poll(&self) {
+            if ticks().wrapping_sub(self.start) > self.boot.hz * 5 {
+                self.fatal("shootdown deadline");
+            }
+            core::hint::spin_loop();
+        }
+        fn fatal(&self, _reason: &'static str) -> ! {
+            CPUS[self.cpu].failed.store(100, Ordering::Release);
+            park()
+        }
+    }
+    boot.tlb.flush(
+        cpu,
+        100_000_000,
+        &Backend {
+            cpu,
+            boot,
+            start: ticks(),
+        },
+    );
+}
+
+pub(crate) fn mappings_active() -> bool {
+    ALL_ADMITTED.load(Ordering::Acquire)
+}
+pub(crate) struct MappingGuard {
+    cpu: usize,
+    saved: u64,
+}
+impl MappingGuard {
+    pub(crate) fn enter() -> Result<Self, &'static str> {
+        if !mappings_active() {
+            return Err("SMP mapping admission closed");
+        }
+        let cpu = current_cpu_index().ok_or("mapping CPU identity")?;
+        let saved: u64;
+        let mut prior = Descriptor { base: 0, limit: 0 };
+        let root: u64;
+        // SAFETY: authenticated current CPU; capture its mask/vectors/root only.
+        unsafe {
+            asm!("pushfq","pop {saved}","cli","sidt [{prior}]","mov {root},cr3",
+            saved=out(reg)saved,prior=in(reg)&mut prior,root=out(reg)root);
+        }
+        let expected = CPUS[cpu].irq_base.load(Ordering::Acquire);
+        if prior.base != expected
+            || prior.limit != 4095
+            || CPUS[cpu].root.load(Ordering::Acquire) != root
+        {
+            park();
+        }
+        let (base, limit) =
+            super::faults::mapping_vectors(cpu).map_err(|_| "mapping fault vectors")?;
+        let descriptor = Descriptor { base, limit };
+        // SAFETY: own admitted permanent fatal/NMI vectors; no root/stack move.
+        unsafe {
+            asm!("lidt [{}]",in(reg)&descriptor,options(nostack,preserves_flags));
+        }
+        if super::faults::verify_mapping_cpu(cpu).is_err() {
+            park();
+        }
+        Ok(Self { cpu, saved })
+    }
+}
+impl Drop for MappingGuard {
+    fn drop(&mut self) {
+        if current_cpu_index() != Some(self.cpu)
+            || super::faults::verify_mapping_cpu(self.cpu).is_err()
+        {
+            park();
+        }
+        let descriptor = Descriptor {
+            limit: 4095,
+            base: CPUS[self.cpu].irq_base.load(Ordering::Acquire),
+        };
+        // SAFETY: restore only this CPU's known IRQ vectors after table lock
+        // release. Pending ordinary IRQs may run only after restoration.
+        unsafe {
+            asm!("lidt [{}]",in(reg)&descriptor,options(nostack,preserves_flags));
+            if self.saved & 512 != 0 {
+                asm!("sti", options(nostack));
+            }
+        }
+    }
+}
+/// Safety: caller owns the serialized verified publication boundary; root is
+/// the permanently shared admitted root, non-global and PCIDE disabled.
+pub(crate) unsafe fn invalidate(root: u64) {
+    if !mappings_active() {
+        park();
+    }
+    // SAFETY: immutable BOOT initialized before Release admission.
+    let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
+    if boot.root != root {
+        park();
+    }
+    let cpu = current_cpu_index().unwrap_or_else(|| park());
+    flush_cpu(cpu, boot);
+}
+
+#[cfg(feature = "test-x86-smp-memory")]
+pub(crate) fn mapping_event(acquired: bool) {
+    if !MEMORY_WORK.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = current_cpu_index().unwrap_or_else(|| park());
+    CPUS[cpu]
+        .mapping_wait
+        .store(u64::from(!acquired), Ordering::Release);
+    memory_gate::lock_event(cpu, acquired);
+}
+
+/// Numeric check only, before a local IRQ token grants mask authority.
+pub(crate) fn irq_vector_current(cpu: usize) -> bool {
+    if current_cpu_index() != Some(cpu) || cpu >= CAPACITY {
+        return false;
+    }
+    let mut descriptor = Descriptor { limit: 0, base: 0 };
+    // SAFETY: CPL0 observation of the current CPU's permanent descriptor table.
+    unsafe {
+        asm!("sidt [{}]",in(reg)&mut descriptor,options(nostack,preserves_flags));
+    }
+    descriptor.limit == 4095 && descriptor.base == CPUS[cpu].irq_base.load(Ordering::Acquire)
+}
+pub(crate) fn counter_frequency() -> Option<u64> {
+    if !ALL_ADMITTED.load(Ordering::Acquire) {
+        return None;
+    }
+    current_cpu_index()?;
+    // SAFETY: immutable Boot was Release-published before any CPU was admitted.
+    Some(unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() }.hz)
+}
+pub(crate) fn counter_ticks() -> u64 {
+    ticks()
+}
+#[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]
+pub(crate) fn notify_cpu(target: usize) {
+    let source = current_cpu_index().expect("notification source CPU");
+    // SAFETY: all destinations joined the permanent shared root/IRQ admission;
+    // only the current CPU writes its ICR. No lock, allocation or callback.
+    let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
+    if !ALL_ADMITTED.load(Ordering::Acquire) || target >= boot.count {
+        park();
+    }
+    if unsafe { notify(source, target, boot) }.is_err() {
+        park();
+    }
+}
+#[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]
+pub(crate) fn irq_counts(cpu: usize) -> (u64, u64) {
+    (
+        CPUS[cpu].timer.load(Ordering::Acquire),
+        CPUS[cpu].ipi.load(Ordering::Acquire),
+    )
+}
+#[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]
+pub(crate) fn arm_local_deadline(target: u64) {
+    let cpu = current_cpu_index().expect("deadline CPU");
+    assert!(irq_vector_current(cpu));
+    // SAFETY: terminal admission transferred this CPU's exclusive deadline MSR;
+    // caller holds its authentic IRQ token through epoch check/program/STI-HLT.
+    unsafe {
+        asm!("mfence", options(nostack, preserves_flags));
+        super::interrupt::write_msr(0x6e0, target.max(1));
+    }
+}
+
+/// Prepared topology count only; no per-CPU execution authority is returned.
+pub(crate) fn cpu_count() -> usize {
+    PREPARED_COUNT.load(Ordering::Acquire)
+}
+
+/// Permanent read-only receipt for a real destination-specific LAPIC MSI route.
+#[cfg(feature = "test-smp-host")]
+#[derive(Clone, Copy)]
+pub(crate) struct ServiceIrq {
+    home: usize,
+    binding: &'static aluminos_platform::Binding,
+}
+#[cfg(feature = "test-smp-host")]
+impl ServiceIrq {
+    pub(crate) fn home(self) -> usize {
+        self.home
+    }
+    pub(crate) fn id(self) -> u32 {
+        self.binding.id()
+    }
+    pub(crate) fn count(self) -> u64 {
+        self.binding.count()
+    }
+    pub(crate) fn delivered(self) -> u64 {
+        CPUS[self.home].service_delivered[(self.id() - 160) as usize].load(Ordering::Acquire)
+    }
+    pub(crate) fn observe(self) -> aluminos_platform::IrqObservation {
+        self.binding.observe()
+    }
+}
+#[cfg(feature = "test-smp-host")]
+pub(crate) fn install_service_msi(
+    home: usize,
+    binding: &'static aluminos_platform::Binding,
+) -> Result<ServiceIrq, &'static str> {
+    native::destination(home)?;
+    if !(160..224).contains(&binding.id()) {
+        return Err("service vector range");
+    }
+    let index = (binding.id() - 160) as usize;
+    // SAFETY: genuine reserved binding, source still MSI-X masked and target
+    // private IDT admitted. No device can deliver this vector until return and
+    // subsequent source table programming/readback; handlers never enter Rust.
+    unsafe {
+        let table = CPUS[home].irq_base.load(Ordering::Acquire) as *mut Gate;
+        let cs = (*table.add(TIMER as usize)).cs;
+        let base = core::ptr::addr_of!(x86_smp_service_stubs).cast::<i32>();
+        let address = (base as *const u8).offset(base.add(index).read() as isize) as u64;
+        table
+            .add(binding.id() as usize)
+            .write(Gate::irq(address, cs));
+        asm!("mfence", options(nostack, preserves_flags));
+    }
+    Ok(ServiceIrq { home, binding })
+}
+
+#[cfg(feature = "test-smp-host")]
+pub(crate) fn native_destination(home: usize) -> Result<ServiceDestination, &'static str> {
+    native::destination(home)
+}

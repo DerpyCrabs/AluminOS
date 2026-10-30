@@ -164,3 +164,33 @@ and increments LOC **2810 → 2860**. Updated
 and [Linux proof](../board/qemu-q35/qemu-patches/proof-invtsc/linux.log) are retained
 separately. Parent owns the x86-only OVMF/AluminOS rerun; no parent harness,
 kernel, dependency or policy files were changed here.
+
+## Goal1c separate SMP opt-in (2026-10-30)
+
+The historical pinned binary explicitly rejects `maxcpus!=1`; it cannot certify
+SMP merely by changing `-smp`. Optional board patch0005 adds a separate
+`tcg-tsc-deadline-smp=on` property to the preserved network-capable closure.
+It admits exactly four configured/max CPUs with single-thread TCG, while retaining
+the xAPIC, Nehalem-v1,1GHz, no-icount/replay/migration constraints. Without the new
+property the one-CPU restriction remains. Existing approved binaries are retained.
+The per-CPU TSC epoch, deadline MSR and APIC timer implementation are unchanged;
+no shared/global timer is substituted for local delivery.
+
+Candidate SHA256 is pinned as `qemu_smp_binary` in xtask/dependencies.txt and in
+the q35 SMP contract. The build is separate at
+`spark-2:/home/crab/qemu-tsc-deadline-smp`; source inventories prove the prior
+installation was unchanged. Eleven executable launch-policy tests negotiate QMP
+for accepted profiles and reject unreviewed counts, MTTCG and icount. Actual
+per-CPU timer/IPI/IST delivery is separately verified by the kernel `smp` image.
+These are protocol tests, not x86 concurrency or performance measurements.
+See [build details](../board/qemu-q35/qemu-patches/README.md) and
+[acceptance status](../tests/runtime-performance/smp/x86/README.md).
+
+
+The public x86 four-CPU desktop/HTTPS image now uses the separately validated
+8GiB v6 SMP network launch contract. The 512MiB image ran out of backing while
+rendering public Google after the origin allowlist was removed. Its larger
+boot table arena admits the same memory budget as the ARM browser workloads.
+The focused non-browser SMP gates and legacy one-CPU images retain their
+original memory contracts. This is a capacity change, not x86 performance or
+KVM concurrency qualification.

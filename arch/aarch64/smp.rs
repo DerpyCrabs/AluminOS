@@ -661,6 +661,11 @@ impl Prepared {
 }
 #[cfg(feature="test-smp-host")]
 impl Running {
+    pub(crate) fn report_start(&self,out:&mut impl Write)->Result<(),&'static str>{
+        if !WORK.load(Ordering::Acquire)||STOP.load(Ordering::Acquire)!=0||self.boot.primary_timer_count==0
+            ||CPUS[1..self.boot.count].iter().any(|c|c.ready.load(Ordering::Acquire)!=1||c.timer.load(Ordering::Acquire)==0||c.sgi.load(Ordering::Acquire)==0){return Err("native startup proof");}
+        writeln!(out,"AluminOS: SMP-HOST STARTED cpus={} primary-runtime=retained mappings=shared roots=admitted",self.boot.count).map_err(|_|"console")?;Ok(())
+    }
     pub(crate) fn service_destination(&self, home: usize) -> Result<StartedRedistributor, &'static str> {
         if super::runtime::current_cpu_index() != Some(0) || home == 0 || home >= self.boot.count
             || CPUS[home].ready.load(Ordering::Acquire) == 0
@@ -910,3 +915,6 @@ pub(crate) fn enter_primary<F: FnOnce() -> core::convert::Infallible>(body: F, l
     unsafe { context::switch(&mut outgoing, &incoming) };
     crate::component_runtime::fatal("primary dispatcher returned to bootstrap")
 }
+
+#[cfg(feature="test-smp-host")]
+pub(crate) type ServiceDestination=StartedRedistributor;

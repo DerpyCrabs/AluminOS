@@ -796,3 +796,151 @@ not implemented, and its temporary verifier was removed. Do not describe the
 serialization point as eliminated or its presentation cost as quantified. This
 is a disclosed performance limitation, not a newly discovered memory-safety
 failure or a requirement to alter the frozen browser/renderer.
+
+## x86 Goal 1c protocol foundation (2026-10-30; not guest acceptance)
+
+The safe numeric reconciler in `arch/x86_64/smp_topology.rs` requires exact
+agreement between enabled MADT processors and retained Limine MP descriptors,
+including both ACPI UID and full APIC ID. BSP becomes logical CPU0; sparse and
+x2APIC IDs are preserved. Disabled online-capable processors are not hotplugged.
+The reconciler alone grants no secondary admission. The terminal stage1 handoff
+is now documented in ADR0115; the normal one-CPU runtime contract is unchanged.
+
+`arch/x86_64/shootdown.rs` implements a testable serialized epoch/acknowledgement
+protocol. At this foundation checkpoint its hardware adapter was pending;
+the completed backend is documented below. Its integration uses one
+SharedMappings owner with two architecture backends: ARM broadcast TLBI and x86
+IPI retirement. No second x86 table owner may be introduced. In the ADR0108
+transaction, break descriptors before Release-publishing a new checked epoch.
+Every CPU that may cache the shared root participates, including the initiator.
+Each destination Acquire-loads that epoch, completes whole-context architectural
+invalidation, then Release-publishes its matching acknowledgement. The owner
+Acquire-observes every acknowledgement before make/metadata commit, returning
+backing or reusing VA/table storage. Where make needs a second invalidation, it
+requires another completed epoch. Delayed/coalesced IPIs cannot acknowledge a
+future epoch. Epoch overflow, overlapping transactions and bounded-wait expiry
+are terminal; serialization and backing remain retained on failure.
+
+The adapter must invalidate global translations too if the admitted root permits
+them; an ordinary CR3 reload cannot silently stand in for that contract. It must
+also solve mapping-lock progress explicitly: a remote CPU spinning on that lock
+with IF=0 cannot be required to take a maskable shootdown IPI. Neither the handler
+nor its completion path may acquire the mapping lock, allocate, dispatch or enter
+foreign code. Do not enable SMP mapping mutation before this progress property
+and actual fault-on-every-CPU gate are demonstrated.
+
+Ordering review rule: the Release epoch publishes descriptor writes; each
+Release ACK publishes completed invalidation; the corresponding Acquire loads
+are mandatory even on x86 TSO. Local IRQ masking grants no peer exclusion.
+The model tests run the same production protocol with forced delivery ordering,
+missing ACKs, stale epochs, and an ACK-without-invalidation negative backend.
+The last case deliberately passes the ACK protocol but fails the translation
+oracle, demonstrating why host protocol tests cannot certify guest shootdown.
+
+For Goal1c, the reviewed four-vCPU TCG launch must explicitly select single-thread
+round-robin execution on spark-2, with pinned deadline-capable QEMU identity.
+That launch contract is not enabled by this checkpoint. Round-robin execution
+checks protocol correctness, not simultaneous x86 execution. Force vCPU switches
+at publication, invalidation and acknowledgement points using reviewed icount
+settings or deliberate test yields; retain failing runs. ARM/KVM exercises the
+same shared locking/wait code concurrently. Performance on x86 is out of scope.
+
+**x86 concurrency under KVM is unverified.** A future x86-hardware KVM run must
+show four simultaneously runnable CPUs with reconciled topology, independent
+LAPIC/deadline/IST state, real IPI delivery, concurrent map/protect/unmap with
+revoked-access faults on every primed CPU and a skipped-shootdown negative,
+one million cross-CPU wakes without losses, HLT/IPI idle-race coverage, fixed-home
+personality/executor ownership and worker-panic progress, plus the preserved
+browser desktop/HTTPS closure. Both xAPIC and x2APIC modes require coverage;
+TCG results cannot supply that claim.
+
+## x86 shared owner and NMI-delivery IPI backend (2026-10-30)
+
+This supersedes the hardware-pending statement in the foundation checkpoint.
+Both architecture facades consume the same `kernel/src/shared_mappings.rs`
+owner: one retained table/journal value, Acquire/Release serialization, sticky
+poison, and an unsafe native transaction boundary. No references to the mutable
+owner escape it. The extraction changes no ARM privileged entry or TLBI sequence;
+ARM/KVM's full memory gate remains green (`run.KmFBsTl3`). The x86 facade
+acquires its own CPU's mask and fatal/NMI IDT before waiting for the common lock.
+It never borrows CPU0's token, GDT, TSS or vectors on an AP.
+
+The x86 backend uses LAPIC **NMI delivery mode** IPIs. A maskable vector would
+not make progress when a peer is spinning on the mapping lock with IF=0. NMI
+entry is finite assembly on the receiving CPU's private IST1, with GS retained
+as CPU-local storage and FS untouched. No Rust, lock, allocation, dispatch,
+callback or LAPIC EOI occurs in this handler. This focused q35 admission reserves
+NMI delivery for shootdown; it does not admit an NMI watchdog or another NMI
+service. It verifies the retained root and rejects CR4.PGE/PCIDE before each
+whole-context CR3 reload. A future global-page or PCID contract must replace the
+backend; plain CR3 reload is insufficient for either extension.
+
+The one owner first verifies the expected leaves including hardware A/D bits,
+breaks them to absent, publishes a checked mailbox epoch with Release, flushes
+locally, and sends IPIs to all other admitted root holders. Each handler loads
+its request with architectural acquire ordering, reloads CR3, completes MFENCE,
+and publishes the matching ACK with release ordering. The initiating safe
+protocol Acquire-observes all ACKs before make. Nonzero replacement leaves get
+a second completed epoch. Readback and metadata commit precede the return of
+backing. Failed descriptor publication also retires possible stale translations;
+an error poisons the owner. An ACK timeout (five seconds or the finite poll
+ceiling), unsupported root/control state, or epoch overflow parks fatally while
+retaining the transaction, tables and backing. No failed shootdown frees pages.
+
+Ordering review requirement: keep Acquire/Release on owner, admission, request,
+ACK and wait-domain publication, despite x86 TSO. Aligned assembly mailbox loads
+and stores carry LFENCE/MFENCE as documented beside the entry. Relaxed diagnostic
+counters never grant ownership or serve as readiness flags. The tests deliberately
+hold the first real mapping owner until another vCPU contends with IF=0; NMIs
+must complete inside that actual lock wait. This is an explicit known-point TCG
+interleaving, not simultaneous execution and not an icount claim (the pinned
+QEMU rejects icount).
+
+The masked all-home initiation gate passes; the genuine skipped-shootdown image
+also passes its negative verifier (`run.qIZvszpq`): CPU2 ACKs without CR3 reload,
+retains the primed translation and reads retired backing, while the other homes
+fault. Backing is intentionally retained even after the negative oracle. The full256-round positive gate is GREEN in `run.LbsfsAFk`: all four CPUs
+fault after unmap on every primed peer VA and reject RO writes; exact backing
+availability is restored. The one owner records4096 transactions,3072 contended
+acquisitions and10752 NMI completions during actual masked mapping-lock waits.
+The initial600s timeout and diagnostic replay remain retained; the positive
+uses an explicit1800s bound. Reproduction and archive locations are tracked in
+`tests/runtime-performance/smp/x86/README.md`. This closes the TCG stage2 protocol
+gate, with no x86 KVM concurrency claim. A later fixture review also removes an
+unnecessary dependency on FIRST_OWNER publication before a waiter records its
+arrival; a real waiter may arrive earlier on simultaneous hardware. No mapping
+or shootdown implementation changes in that correction.
+
+
+The final common-owner memory gate also passes in `run.dg3qotNi`; production
+retained-Host retirement passes in `run.ErHU3EUb`, and the four-CPU preserved
+Browser/pthread/panic closure passes in `run.SAUljzXS`. ARM/KVM's neutral service
+adapter regression passes in `run.tXyt2yml`, including actual device IRQs, HTTPS
+and peer progress during owned unwind. These extend protocol coverage; the
+unverified x86 KVM concurrency and x2APIC runtime limitations above remain.
+
+## x86 incremental owner and stable A/D values
+
+Desktop regression sampling found repeated whole-tree inspections dominating
+x86 allocation. The x86 adapter now uses the same `OwnedTables` implementation
+as ARM. Full actual-root inspection still precedes exclusive admission. Runtime
+plans verify the changed paths, exact expected words, every initialized page,
+publication readback and intention commit; arbitrary backing/encoder aliases
+remain forbidden. Publication/control/readback failures quarantine the owner.
+
+Unlike ARM with HA/HD disabled, x86 prevents hardware descriptor-value changes
+by initially setting A on **every** present ancestor and A/D on **every** leaf.
+The immutable opt-in Format also rejects any present descriptor with those bits
+cleared. These are fixed points of hardware's set-only A/D operations, as
+specified in Intel SDM Vol.3A §5.8
+([253668-085US](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf)).
+CET remains rejected, including its RO/D-bit shadow-stack interpretation. No
+access/dirty accounting or software clearing of live A/D bits is supported.
+Absent descriptors remain zero. The generic memory-owner contract is unchanged.
+
+The shared mapping lock and authenticated CPU-local mask still cover the whole
+transaction. Exact-word comparison now tolerates **no** A/D difference. Break,
+bounded NMI shootdown/ACK, make, second completed shootdown and backing-retirement
+order are unchanged. This does not turn TSO into a synchronization contract.
+Full audits remain available for diagnostics and independent host tests. x86
+KVM concurrency remains unverified under the requirements stated above.

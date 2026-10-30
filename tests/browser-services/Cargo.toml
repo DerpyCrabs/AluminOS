@@ -7,3 +7,4 @@ edition = "2024"
 aluminos-browser-services = { path = "../../personality/browser-services" }
 aluminos-browser-runtime = {path = "../../personality/browser-runtime"}
 aluminos-http = {path = "../../services/http"}
+aluminos-network = {path = "../../services/network"}

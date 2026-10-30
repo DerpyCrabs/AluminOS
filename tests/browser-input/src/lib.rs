@@ -15,6 +15,22 @@ mod tests {
     fn point(x:u16,y:u16)->[Event;2] {[
         Event::Absolute{axis:Axis::X,position:((u32::from(x)*65535+511)/1023)as u16},
         Event::Absolute{axis:Axis::Y,position:((u32::from(y)*65535+383)/767)as u16}]}
+    #[test]
+    fn clicking_the_visible_address_field_focuses_it_without_dragging_the_window() {
+        let (mut d,w)=desktop();
+        d.set_title_content(w,aluminos_scene::Frame::new(864,24,3456).unwrap().freeze().unwrap()).unwrap();
+        let before=d.bounds(w);
+        let mut seat=Seat::new();let mut q=VecDeque::new();
+        seat.batch(&mut d,w,&point(180,50),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+        assert_eq!(q.pop_front(),Some(Command::AddressFocus));
+        assert_eq!(d.pointer_capture(),None,"the editor is not a title-drag surface");
+        seat.batch(&mut d,w,&point(220,55),&mut q).unwrap();
+        assert_eq!(d.bounds(w),before);
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false},
+            Event::Key{key:Key::Us('x'),state:KeyState::Pressed}],&mut q).unwrap();
+        assert!(q.iter().any(|c|matches!(c,Command::Key{key:Key::Us('x'),state:KeyState::Pressed,..})));
+    }
     #[test] fn wheel_routes_at_pointer_without_shell_redraw() {
         let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
         let scroll=Event::Scroll{axis:Axis::Y,steps:1};

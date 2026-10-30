@@ -55,11 +55,16 @@ const SECOND:u64=1_000_000_000;
     set(Ok(4001*SECOND));assert_eq!(b.read(50+SECOND),Some((4001,0)));
     assert_eq!(a.read(5+SECOND),None);
 }
-#[test] fn x86_wrapper_retains_existing_finite_policy() {
+#[test] fn x86_wrapper_matches_the_selected_finite_host_budget() {
     let c=x86::Clock::new(1000,SECOND).unwrap();
-    for now in [0,1,SECOND,300*SECOND,300*SECOND+1,u64::MAX] {
-        assert_eq!(c.read(now),x86::wall_time(1000,now));
+    let budget=if cfg!(feature="test-browser"){450}else{300};
+    for now in [0,1,SECOND,300*SECOND,300*SECOND+1,450*SECOND,450*SECOND+1,u64::MAX] {
+        let expected=if now<=budget*SECOND {Some((1000+now/SECOND,(now%SECOND)as u32))}else{None};
+        assert_eq!(c.read(now),expected);
     }
-    assert!(x86::Clock::new(1000,300*SECOND+1).is_none());
+    assert!(x86::Clock::new(1000,budget*SECOND).is_some());
+    assert!(x86::Clock::new(1000,budget*SECOND+1).is_none());
+    assert_eq!(x86::wall_time(1000,300*SECOND),Some((1300,0)));
+    assert_eq!(x86::wall_time(1000,300*SECOND+1),None);
     assert!(x86::Clock::new(u64::MAX,SECOND).is_none());
 }

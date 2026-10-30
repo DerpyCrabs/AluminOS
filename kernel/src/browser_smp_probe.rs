@@ -10,6 +10,9 @@ static TURN:AtomicU64=AtomicU64::new(0);
 static RUN:AtomicU64=AtomicU64::new(0);
 static RETIRED:AtomicU64=AtomicU64::new(0);
 static NOTIFY:AtomicU64=AtomicU64::new(0);
+static SOURCE_NOTIFY:AtomicU64=AtomicU64::new(0);
+static ENQUEUE_ACTIVE:[AtomicBool;crate::arch::CPU_CAPACITY]=[const{AtomicBool::new(false)};crate::arch::CPU_CAPACITY];
+static SOURCE_ACTIVE:[AtomicBool;crate::arch::CPU_CAPACITY]=[const{AtomicBool::new(false)};crate::arch::CPU_CAPACITY];
 static WAITS:AtomicU64=AtomicU64::new(0);
 static IDLE_GOAL:AtomicU64=AtomicU64::new(0);
 static STDOUT_READY:AtomicBool=AtomicBool::new(false);
@@ -31,7 +34,11 @@ fn owner()->&'static BrowserOwner{
 }
 pub(crate) fn before_wait(){IDLE_GOAL.store(crate::arch::smp::idle_counts(0).0+1,Ordering::Relaxed);WAITS.fetch_add(1,Ordering::Relaxed);WAITING.store(true,Ordering::Release);}
 pub(crate) fn after_wait(){WAITING.store(false,Ordering::Release);}
-pub(crate) fn notified(){if cpu()!=0{NOTIFY.fetch_add(1,Ordering::Release);}}
+pub(crate) fn notified(){
+    let home=cpu();
+    if SOURCE_ACTIVE[home].load(Ordering::Acquire){SOURCE_NOTIFY.fetch_add(1,Ordering::Release);}
+    if home!=0&&ENQUEUE_ACTIVE[home].load(Ordering::Acquire){NOTIFY.fetch_add(1,Ordering::Release);}
+}
 fn cpu()->usize{crate::arch::runtime::current_cpu_index().unwrap_or_else(||browser_guest::smp_fatal())}
 struct Payload{sequence:u64}
 unsafe extern "C" fn run(pointer:*mut c_void){
@@ -64,9 +71,19 @@ fn produce(worker:usize)->usize{
             browser_smp::homes().current().unwrap().yield_now();
         }
         let pointer={let _mask=o.irq_mask();Box::into_raw(Box::new(Payload{sequence})).cast()};
+        let home=cpu();
+        // A real source wake may precede queue publication. It must neither be
+        // counted as an enqueue nor consume the later task's owner wake.
+        SOURCE_ACTIVE[home].store(true,Ordering::Release);
+        o.notify_input();
+        SOURCE_ACTIVE[home].store(false,Ordering::Release);
+        // enqueue's native notify is synchronous and never schedules or calls
+        // foreign code; counter-only IRQs cannot run this Rust observation hook.
+        ENQUEUE_ACTIVE[home].store(true,Ordering::Release);
         // SAFETY: actual owner queue, static authentic callbacks, exclusive Send
         // Box ownership transfer; no producer reference survives this enqueue.
         unsafe{o.probe_runtime().enqueue(Task{capture:pointer,run:Some(run),destroy:Some(destroy)});}
+        ENQUEUE_ACTIVE[home].store(false,Ordering::Release);
         TURN.store(sequence+1,Ordering::Release);
     }
     0
@@ -118,9 +135,11 @@ pub(crate) fn exercise(o:&'static BrowserOwner){
     }
     assert_eq!(RUN.load(Ordering::Acquire),64);assert_eq!(RETIRED.load(Ordering::Acquire),64);
     assert_eq!(TURN.load(Ordering::Acquire),64);assert_eq!(NOTIFY.load(Ordering::Acquire),if shared(){0}else{64});
+    assert_eq!(SOURCE_NOTIFY.load(Ordering::Acquire),64);
     assert!(WAITS.load(Ordering::Acquire)>=64);
     for id in 0..4{browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-WORKER id={id} home={} tls={} identity={} rounds=128",report.homes[id],report.tls[id],report.identities[id]));}
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify={} waits={}",NOTIFY.load(Ordering::Acquire),WAITS.load(Ordering::Acquire)));
+    browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true"));
     crate::browser_http_probe::exercise(o);
     if shared(){
         browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-SHARED PASS owner=0 workers=0 executor=owner devices=retained"));

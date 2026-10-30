@@ -14,7 +14,7 @@ const MAX_PHDRS: usize = 16;
 const MAX_SHDRS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Header, Bounds, Layout, Tls, Relocations, Changed, AlreadyAttempted, ReturnedAddress, Callbacks }
+pub enum Error { Header, Bounds, Layout, Tls, Relocations, Changed, AlreadyAttempted, ReturnedAddress, Callbacks, NativeMathAbi(u32) }
 
 /// Actual linker symbol *addresses*, not reads of the bytes at those addresses.
 /// The absolute __tls_alignment symbol is likewise its numeric address/value.
@@ -244,6 +244,11 @@ impl Prepared {
     /// does not establish these code properties or function-entry validity.
     #[cfg(target_arch = "x86_64")]
     pub unsafe fn resolve_once(&self) -> Result<usize, Error> {
+        #[cfg(all(not(test),feature="test-cxx"))]
+        // SAFETY: native startup requires initialized SSE and an owned aligned
+        // stack. IRQ entries never touch FP/SIMD. Check before any IFUNC or
+        // archive constructor runs, returning through the caller's error path.
+        unsafe { super::native_math::verify() }.map_err(Error::NativeMathAbi)?;
         use core::sync::atomic::{AtomicBool, Ordering};
         static ATTEMPTED: AtomicBool = AtomicBool::new(false);
         // SAFETY: authentic linker bounds + retained RO owner are caller duties;

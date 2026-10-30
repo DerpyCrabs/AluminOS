@@ -552,3 +552,76 @@ HTTPS server; none is presented as a repaired OS scheduler/network defect.
 The existing CPU0 startup self-SGI and timer proof remain required. No remote
 IPI or secondary-panic claim follows from the shared-home test. Full browser
 cold navigation and final paired performance acceptance remain outstanding.
+
+
+## x86 Goal1c admission boundary (2026-10-30)
+
+x86 uses the same fixed-home Homes and WaitDomain contracts as ARM. CPU0
+retains its actual device Runtime, IRQ IDT/bindings and timer; APs receive private
+controller/deadline/IST/token state. Secondary Host calls use shared health,
+read-only counter and serialized mapping owners, without borrowing mutable
+CPU0 device State. GS stays CPU-local; FS selects authentic ABI task TLS.
+
+The preserved four-CPU desktop/HTTPS closure passes in `run.SAUljzXS`, together
+with real all-AP public pthread entry, isolated mlibc TLS/identity, mutex/condition
+waits, joins, Rust owned worker panic and source2-to-owner0 executor notification.
+The scheduler's million-wake gate and all16 existing one-CPU image verdicts also
+pass. The single-owner executor compares before park through the same WaitDomain
+protocol and runs/destroys captures only on its authenticated owner. No x86 cfg
+is added to shared scheduler, executor, personality or service implementation.
+Original x86 Browser archives remain pinned; historical source fixtures name
+exact pinned bytes without rebuilding archives or fabricating provenance.
+
+**x86 concurrency under KVM is unverified.** TCG round-robin delivery and forced
+handoffs establish protocol checks only. A future x86 hardware KVM run must
+exercise simultaneous producers and owner wake/park races, retain exact
+per-home pthread TLS/stack/identity and join evidence, show peer progress during
+native worker unwind, reject stale/foreign IRQ tokens, and complete the same
+preserved desktop/HTTPS case. Both xAPIC and x2APIC delivery need evidence; no
+x86 performance result is required or claimed by Goal1c.
+
+
+## Preserved x86 archive acceptance interpretation (2026-10-30)
+
+The user confirmed that workers on CPUs1–3 means the fixed placement policy
+plus the genuine public-pthread fixture on all APs. Preserve the archive's
+existing engine execution semantics; do not add C++ Browser parallelism. Trace
+fixture entries separately from later archive-created pthread entries. Four
+fixture children must authenticate their actual FS TCB and home, retain isolated
+TLS across128 yields each, complete1024 public mutex/condition turns and four
+real pthread_join calls. The CPU2 native panic must return42 through ordinary
+mlibc teardown, with one owned destructor and CPU3 progress during unwind.
+The untouched Browser then must pass its complete desktop/HTTPS/QMP closure
+and demonstrate actual HTTP publication on home2 waking the owner on home0.
+
+The genuine pthread/panic fixture passes in `run.diCKSkvr`; that run's later
+Browser interaction fails on an allocation. The full four-CPU desktop/HTTPS
+closure and fixture both pass in `run.SAUljzXS`; the earlier allocation failure
+is retained as an unresolved observation during final regression audit.
+The executable classifier requires both phases and rejects missing/duplicate
+fixture homes, live TLS identities, joins, panic or remote wake records. It
+permits address reuse after the fixture's actual joins and retirement; a reused
+TCB address alone is not evidence of two simultaneously live TLS owners.
+
+
+The neutral service-adapter regression passes on ARM/KVM in four-CPU
+`run.tXyt2yml` and one-CPU shared-home `run.mdpLL3PM`. Its executor fixture now
+counts only synchronous notifications belonging to its enqueues and injects64
+real source wakes independently; unrelated device notifications cannot falsify
+the exact64-delivery proof. Its HTTP panic destructor explicitly wakes all
+required peers0/1/3 before waiting for their dispatcher progress, including an
+already-parked CPU0. The real thread/TLS/mutex/condition/joins and64 owner
+deliveries remain required in both modes, with remote IRQ/SGI/panic requirements
+only in the four-CPU case. No production scheduling rule or archive changes.
+
+Native x86 C/C++ images now compile core/alloc/compiler-builtins with the
+checked-in SysV SSE2 target. The upstream bare-metal softfloat ABI exported
+public math names with integer-register calling conventions, incompatible with
+the preserved archives; this corrupted bounds/gamma calculations. Native startup
+tests actual linked math symbols through an assembly SSE caller before IFUNCs
+or constructors, returning an explicit `NativeMathAbi` error on mismatch. The
+softfloat negative is executable and fails without accepting a timeout.
+BSP/AP assembly initializes FP state before any hardfloat Rust instruction.
+Cooperative switches preserve SysV control state, while data registers remain
+caller-saved; assembly IRQ/NMI handlers still touch no FP/SIMD state. No archive
+or browser worker-count change is involved. See `tests/browser-usability/`.

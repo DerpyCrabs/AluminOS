@@ -116,7 +116,7 @@ window.inputLatency={sequence:0,keys:0,wheels:0,scrolls:0,scrollTop:0};
 </script><meta name="fixture-nonce" content="''' + nonce + '">').encode()
 
 
-def serve(directory, worker_gate=False, stress_gate=False):
+def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5):
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
@@ -207,10 +207,11 @@ def serve(directory, worker_gate=False, stress_gate=False):
         allow_reuse_address = True
         def get_request(self):
             sock, address = super().get_request()
-            sock.settimeout(5)
+            sock.settimeout(handshake_timeout)
             try:
                 return context.wrap_socket(sock, server_side=True), address
-            except Exception:
+            except Exception as error:
+                print(f'TLS handshake failed: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
                 sock.close()
                 raise
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -233,4 +234,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30), 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])

@@ -328,3 +328,55 @@ fn shared_smp_browser_keeps_one_cpu_network_contract() {
         assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&bad).is_err());
     }
 }
+
+#[test]
+fn x86_smp_is_closed_four_cpu_round_robin_tcg_and_preserves_one_cpu() {
+    let path=Path::new("/owned");
+    let args=xtask::qemu_args_for_case(Arch::X86_64,path,path,path,ImageCase::Smp);
+    assert!(xtask::launch::validate_base_for_case(Arch::X86_64,ImageCase::Smp,&args).is_ok());
+    assert!(xtask::launch::validate_base(Arch::X86_64,&args).is_err());
+    for (option,value)in [("-smp","1"),("-smp","2"),("-smp","8"),("-accel","tcg"),("-accel","tcg,thread=multi"),("-cpu","host")] {
+        let mut bad=args.clone();let i=bad.iter().position(|arg|arg==option).unwrap();bad[i+1]=value.into();
+        assert!(xtask::launch::validate_base_for_case(Arch::X86_64,ImageCase::Smp,&bad).is_err());
+    }
+    for (option,value)in [("-smp","4"),("-accel","tcg,thread=single")] {
+        let mut bad=args.clone();bad.extend([option.into(),value.into()]);
+        assert!(xtask::launch::validate_base_for_case(Arch::X86_64,ImageCase::Smp,&bad).is_err());
+    }
+    for case in [ImageCase::SmpMemory,ImageCase::SmpScheduler,ImageCase::SmpRuntime] {
+        let selected=xtask::qemu_args_for_case(Arch::X86_64,path,path,path,case);
+        assert!(xtask::launch::validate_base_for_case(Arch::X86_64,case,&selected).is_ok());
+        assert_eq!(xtask::launch::contract_for_case(Arch::X86_64,case),xtask::launch::contract_for_case(Arch::X86_64,ImageCase::Smp));
+    }
+    let contract=std::str::from_utf8(xtask::launch::contract_for_case(Arch::X86_64,ImageCase::Smp)).unwrap();
+    assert!(contract.contains("cpus=4\naccel=tcg,thread=single\n"));
+    let original=std::str::from_utf8(xtask::launch::contract(Arch::X86_64)).unwrap();
+    assert!(original.contains("cpus=1\n"));
+}
+
+#[test]
+fn preserved_x86_smp_browser_pins_four_cpu_network_closure() {
+    let path=Path::new("/owned");
+    let case=ImageCase::BrowserSmp;
+    let args=xtask::qemu_args_for_case(Arch::X86_64,path,path,path,case);
+    assert!(case.is_smp_browser()&&case.is_preserved_browser());
+    assert_eq!(case.feature(),Some("test-browser-smp-probe"));
+    assert!(!ImageCase::ALL.contains(&case));
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&args).is_ok());
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::Browser,&args).is_err());
+    let contract=std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::X86_64,case)).unwrap();
+    for clause in ["memory=8192MiB","cpus=4","accel=tcg,thread=single",
+        "qemu-sha256=588251a9f278946869b9f74f7a65854c377f86021cf244fb9a389ed657ecb37c",
+        "smp-admission=limine-mp-madt-exact-set"] {
+        assert!(contract.lines().any(|line|line==clause));
+    }
+    for (option,value) in [("-smp","1"),("-smp","8"),("-accel","tcg,thread=multi"),
+        ("-accel","tcg"),("-cpu",xtask::network::CPU),("-m","512M")] {
+        let mut bad=args.clone();let i=bad.iter().position(|arg|arg==option).unwrap();bad[i+1]=value.into();
+        assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&bad).is_err(),"{option} {value}");
+    }
+    for (option,value) in [("-smp","4"),("-cpu",xtask::network::SMP_CPU),("-icount","auto")] {
+        let mut bad=args.clone();bad.extend([option.into(),value.into()]);
+        assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&bad).is_err());
+    }
+}

@@ -287,6 +287,50 @@ pub unsafe fn activate(
     Ok(actual)
 }
 
+/// Retained final-root admission capability; constructed by Active only after
+/// actual-root inspection. The complete root and all live image/stack mappings
+/// remain immutable until every admitted AP acknowledges entry.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone)]
+pub(crate) struct SecondaryBoot { state: State }
+#[cfg(target_arch = "x86_64")]
+impl SecondaryBoot {
+    pub(super) fn capture(root: u64) -> Result<Self, Error> {
+        let state = capture()?;
+        state.check(0,3)?;
+        if state.cr3 != root { return Err(Error::ChangedState); }
+        Ok(Self { state })
+    }
+    /// # Safety
+    /// Authentic Active-owned frozen root; permanent private stack, owned fatal
+    /// vectors and image covered in both roots. No mapping mutation until entry
+    /// completes on all CPUs; IF=0. No foreign/TLS-dependent code has run here.
+    pub(crate) unsafe fn enter(&self, faults: &super::faults::Installed) -> Result<(), Error> {
+        faults.verify_current().map_err(|_|Error::FaultResources)?;
+        let mut current=capture()?;
+        current.check(0,3)?;
+        // Limine APs may not yet have the primary's SIMD setup. These are the
+        // only non-paging control differences admitted, exactly as Active does.
+        let fp0=(1<<2)|(1<<3);
+        let fp4=1<<9;
+        if current.cr0 & !fp0 != self.state.cr0 & !fp0
+            || current.cr4 & !fp4 != self.state.cr4 & !fp4
+            || current.efer != self.state.efer || current.pat != self.state.pat
+            || current.mtrrs != self.state.mtrrs || current.features != self.state.features
+            || current.extended_features != self.state.extended_features
+            || current.vendor != self.state.vendor { return Err(Error::ChangedState); }
+        // SAFETY: retained owned root; both mappings cover all live resources.
+        // PGE/PCIDE are rejected, so MOV CR3 flushes all admitted translations.
+        // Copy only the explicitly checked FP bits, never cache/MSR configuration.
+        unsafe { core::arch::asm!("mov cr0, {cr0}","mov cr4, {cr4}","mov cr3, {root}",
+            cr0=in(reg) self.state.cr0,cr4=in(reg) self.state.cr4,root=in(reg) self.state.cr3,
+            options(nostack,preserves_flags)); }
+        current.cr0=self.state.cr0;current.cr4=self.state.cr4;current.cr3=self.state.cr3;
+        if capture()? != current {return Err(Error::Readback);}
+        faults.verify_current().map_err(|_|Error::FaultResources)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

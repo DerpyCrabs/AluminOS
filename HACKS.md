@@ -20,19 +20,16 @@ separate work; bootstrap heap/FS success does not establish them.
 ```json
 {
   "version": 1,
-  "hacks": [
-    {
-      "id": "X86-SMP-DEFERRED",
-      "what": "x86 remains one CPU behind shared topology, affinity and wake interfaces during ARM SMP work",
-      "why": "2026-10-28 user scope selects ARM virt/KVM on spark-3; x86 SMP is explicitly out of scope",
-      "invariants": ["I12: no x86 SMP or performance acceptance inferred"],
-      "expires": "M2",
-      "removal": "Implement and guest-verify x86 SMP before advancing past the M1 foundation",
-      "adr": "adr/0115-arm-smp-scheduler.md"
-    }
-  ]
+  "hacks": []
 }
 ```
+
+`X86-SMP-DEFERRED` is retired by Goal1c: stages1–4 pass on spark-2's pinned
+four-CPU q35 TCG closure, including the preserved Browser/public-pthread/panic
+gate. All16 default one-CPU images and the preserved one-CPU Browser also pass.
+[Verification and retained failures](tests/runtime-performance/smp/x86/README.md)
+record the exact scope. x86 concurrency under KVM and x2APIC runtime execution
+remain unverified; ADR0116 names the future hardware qualification requirements.
 
 q35 SPCR injection and barebones uACPI remain explicit platform/bootstrap choices
 in ADR-0003, not claims of a complete ACPI runtime. BOOT-ABORT retirement is

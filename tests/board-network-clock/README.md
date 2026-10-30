@@ -47,3 +47,10 @@ The ARM compile uses the genuine KVM HVC source, not the synthetic provider.
 `evidence/source-and-object.txt` retains source/object hashes and disassembly;
 `tests.log` retains7/7 passing tests and `compile.log` the successful compile.
 Primary KVM SMCCC provenance is retained in `tests/arm-wall-clock/`.
+
+Goal1c x86 Browser qualification (2026-10-30): the explicit `test-browser`
+owned Clock selects the existing host harness's450-second finite budget.
+Network/CXX owners and the legacy `wall_time` helper remain300 seconds. The
+same7 tests pass on spark-2 with and without `--cfg 'feature="test-browser"'`,
+covering both exact cutoffs, expiry by1ns and checked Unix addition. ARM's clock
+code is unchanged. Raw transcript: `target/goal1c/freezer/clock-tests.log`.

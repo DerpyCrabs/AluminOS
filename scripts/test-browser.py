@@ -2,10 +2,24 @@
 """Actual browser scanout barriers. The pinned HTTPS page owns the exact DOM comparison."""
 import sys
 from pathlib import Path
+ARROW=['X','XX','XOX','XOOX','XOOOX','XOOOOX','XOOOOOX','XOOOOOOX',
+       'XOOOOOOOX','XOOOOOOOOX','XOOOOOOOOOX','XOOOOOOOOOOX','XOOOOOOOOOOOX',
+       'XOOOOOOOOOOOOX','XOOOOXXXXXXXXXX','XOOOXOOX','XOOX XOOX','XOX  XOOX',
+       'XX    XOOX','X     XOOX','       XOOX','       XOOX','        XX','']
 # Caller prepends the unchanged production PPM parser, binding parse/pixel.
 def verify(data,phase):
     width,height,pixels=parse(data)
     def at(x,y):return pixel(width,height,pixels,x,y)
+    def blank(left,right,top,bottom,pointer=None):
+        for y in range(top,bottom):
+            for x in range(left,right):
+                expected=(255,255,255)
+                if pointer:
+                    dx,dy=x-pointer[0],y-pointer[1]
+                    if 0<=dy<len(ARROW) and 0<=dx<len(ARROW[dy]) and ARROW[dy][dx]=='X':
+                        expected=(0,0,0)
+                if at(x,y)!=expected:return False
+        return True
     for x,y,color in [(0,0,(24,28,38)),(40,40,(60,86,140)),(80,160,(220,238,255))]:
         if at(x,y)!=color:raise ValueError(f'page sample {(x,y)}={at(x,y)}')
     if phase=='resized':
@@ -29,11 +43,11 @@ def verify(data,phase):
         if blue < (40 if phase=='pinyin' else 3):raise ValueError('native preedit underline absent or too short')
     elif phase=='source-focus':
         if at(80,450)!=(230,214,255):raise ValueError('source DOM focus absent')
-        if any(at(x,y)!=(255,255,255) for y in range(310,360) for x in range(90,196)):
+        if not blank(90,196,310,360,(100,330)):
             raise ValueError('source changed before focused typing')
     elif phase=='focus':
         if at(80,450)!=(255,214,231):raise ValueError('destination DOM focus absent')
-        if any(at(x,y)!=(255,255,255) for y in range(310,360) for x in range(540,640)):
+        if not blank(540,640,310,360,(550,330)):
             raise ValueError('destination changed before focused paste')
     elif phase=='resized':
         pass  # geometry and exact live JS viewport verified above

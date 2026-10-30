@@ -73,6 +73,8 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread)->! {
     // Only Copy values; no reference to scheduler-retained context, mask, Rc or
     // owned Rust local remains when upstream destructors reach ThreadExit.
     let Entry{entry,argument,tcb}=unsafe { pointer.read() };
+    #[cfg(feature="test-worker-panic")]
+    crate::browser_guest::smp_thread_entry(_thread.id(),tcb);
     unsafe { aluminos_libc_thread_enter_v1(entry as *mut c_void,argument as *mut c_void,tcb as *mut c_void) }
 }
 struct Record {

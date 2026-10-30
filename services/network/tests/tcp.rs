@@ -379,3 +379,73 @@ fn synthetic_dns_nxdomain_is_failure_and_frees_slot() {
     assert_eq!(network.resolve_result(query, 100), Err(Error::DnsFailed));
     assert_eq!(network.cancel_resolve(query), Err(Error::InvalidQuery));
 }
+
+#[test]
+fn concurrent_dns_answers_are_demultiplexed_before_completion_is_consumed() {
+    use smoltcp::socket::udp;
+    let (mut network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
+    let server = dns_server(&mut sockets);
+    let first = network.start_resolve_ipv4([10,0,2,2], "first.example", 0).unwrap();
+    let second = network.start_resolve_ipv4([10,0,2,2], "second.example", 0).unwrap();
+    let mut requests = Vec::new();
+    let mut answered = false;
+    for t in 0..200 {
+        network.poll(&mut wire, t).unwrap();
+        iface.poll(Instant::from_millis(t as i64), &mut peer, &mut sockets);
+        let socket = sockets.get_mut::<udp::Socket>(server);
+        while socket.can_recv() {
+            let (packet, metadata) = socket.recv().unwrap();
+            requests.push((packet.to_vec(), metadata.endpoint));
+        }
+        if requests.len() == 2 && !answered {
+            // Deliver the later query first, while both slots remain live.
+            for (packet, endpoint) in requests.iter().rev() {
+                let mut response = packet.clone();
+                response[2..12].copy_from_slice(&[0x81,0x80,0,1,0,1,0,0,0,0]);
+                let octet = if packet[12] == 5 { 1 } else { 2 };
+                response.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,30,0,4,192,0,2,octet]);
+                socket.send_slice(&response, *endpoint).unwrap();
+            }
+            answered = true;
+        }
+    }
+    assert!(answered);
+    assert_eq!(network.resolve_result(second, 200), Ok(Some([192,0,2,2])));
+    assert_eq!(network.resolve_result(first, 200), Ok(Some([192,0,2,1])));
+}
+
+#[test]
+fn cancelling_or_expiring_one_dns_query_preserves_its_siblings() {
+    use smoltcp::socket::udp;
+    for timeout in [false, true] {
+        let (mut network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
+        let server = dns_server(&mut sockets);
+        let first = network.start_resolve_ipv4([10,0,2,2], "first.example", 0).unwrap();
+        let second = network.start_resolve_ipv4([10,0,2,2], "second.example", DNS_TIMEOUT_MS/2).unwrap();
+        let base = if timeout { DNS_TIMEOUT_MS } else { DNS_TIMEOUT_MS/2 };
+        if timeout { assert_eq!(network.resolve_result(first, base), Err(Error::DnsTimeout)); }
+        else { network.cancel_resolve(first).unwrap(); }
+        let mut answers = 0;
+        for t in base..base+100 {
+            network.poll(&mut wire, t).unwrap();
+            iface.poll(Instant::from_millis(t as i64), &mut peer, &mut sockets);
+            let socket = sockets.get_mut::<udp::Socket>(server);
+            while socket.can_recv() {
+                let (packet, metadata) = socket.recv().unwrap();
+                assert_eq!(&packet[12..], b"\x06second\x07example\0\0\x01\0\x01");
+                let mut response = packet.to_vec();
+                response[2..12].copy_from_slice(&[0x81,0x80,0,1,0,1,0,0,0,0]);
+                response.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,30,0,4,192,0,2,2]);
+                socket.send_slice(&response, metadata.endpoint).unwrap();
+                answers += 1;
+            }
+        }
+        assert_eq!(answers, 1);
+        assert_eq!(network.resolve_result(second, base+100), Ok(Some([192,0,2,2])));
+        assert_eq!(network.resolve_result(first, base+100), Err(Error::InvalidQuery));
+        // The last result retires the shared socket; a new query owns a fresh
+        // identity and can be cancelled without touching a freed query slot.
+        let next = network.start_resolve_ipv4([10,0,2,2], "next.example", base+100).unwrap();
+        network.cancel_resolve(next).unwrap();
+    }
+}

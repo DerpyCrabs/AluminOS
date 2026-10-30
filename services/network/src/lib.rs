@@ -84,6 +84,7 @@ struct Entry {
 }
 struct DnsEntry {
     id: DnsQuery,
+    server: [u8; 4],
     socket: SocketHandle,
     query: dns::QueryHandle,
     deadline: u64,
@@ -202,18 +203,26 @@ impl Network {
             return Err(Error::Capacity);
         }
         let next = self.next_dns.checked_add(1).ok_or(Error::Exhausted)?;
-        // Separate sockets preserve each query's explicit server. Each owns one
-        // slot and starts exactly one query; smoltcp never grows its slot vector.
-        let mut socket =
-            dns::Socket::new(&[IpAddress::Ipv4(Ipv4Address::from(server))], vec![None]);
-        let query = socket
-            .start_query(self.interface.context(), host, DnsQueryType::A)
-            .map_err(|_| Error::InvalidName)?;
+        // smoltcp dispatches DNS replies to the first socket accepting the
+        // resolver's source address, before matching the query port/ID. Queries
+        // to one resolver must therefore share its bounded query-slot array.
+        // Distinct resolvers keep distinct sockets and explicit routing policy.
+        let existing = self.dns_entries.iter().find(|e| e.server == server).map(|e| e.socket);
+        let socket = existing.unwrap_or_else(|| self.sockets.add(dns::Socket::new(
+            &[IpAddress::Ipv4(Ipv4Address::from(server))], (0..MAX_DNS_QUERIES).map(|_|None).collect::<Vec<_>>())));
+        let query = match self.sockets.get_mut::<dns::Socket>(socket)
+            .start_query(self.interface.context(), host, DnsQueryType::A) {
+            Ok(query) => query,
+            Err(_) => {
+                if existing.is_none() { self.sockets.remove(socket); }
+                return Err(Error::InvalidName);
+            }
+        };
         let id = DnsQuery(self.next_dns);
         self.next_dns = next;
-        let socket = self.sockets.add(socket);
         self.dns_entries.push(DnsEntry {
             id,
+            server,
             socket,
             query,
             deadline: now_ms + DNS_TIMEOUT_MS,
@@ -231,7 +240,8 @@ impl Network {
             .position(|e| e.id == id)
             .ok_or(Error::InvalidQuery)?;
         let entry = &self.dns_entries[index];
-        let result = if now_ms >= entry.deadline {
+        let timed_out = now_ms >= entry.deadline;
+        let result = if timed_out {
             Err(Error::DnsTimeout)
         } else {
             match self
@@ -251,9 +261,7 @@ impl Network {
                     .ok_or(Error::DnsFailed),
             }
         };
-        let entry = self.dns_entries.remove(index);
-        // Dropping the entire socket also cancels any still-pending query.
-        self.sockets.remove(entry.socket);
+        self.retire_dns(index, timed_out);
         result
     }
     /// Cancel and reclaim a query/socket. Already queued network frames cannot
@@ -264,9 +272,15 @@ impl Network {
             .iter()
             .position(|e| e.id == id)
             .ok_or(Error::InvalidQuery)?;
-        let entry = self.dns_entries.remove(index);
-        self.sockets.remove(entry.socket);
+        self.retire_dns(index, true);
         Ok(())
+    }
+    fn retire_dns(&mut self, index: usize, cancel: bool) {
+        let entry = self.dns_entries.remove(index);
+        if cancel { self.sockets.get_mut::<dns::Socket>(entry.socket).cancel_query(entry.query); }
+        if !self.dns_entries.iter().any(|e| e.socket == entry.socket) {
+            self.sockets.remove(entry.socket);
+        }
     }
     pub fn connect(&mut self, endpoint: Endpoint, now_ms: u64) -> Result<Connection, Error> {
         self.time(now_ms)?;

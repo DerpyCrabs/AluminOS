@@ -35,7 +35,7 @@ mod native {
         let _mask = Mask::new(host);
         let backend = prepare(host, device, frames, interpreter, launch)?;
         #[cfg(feature="test-smp-host")]
-        let irq_source=Some(backend.its_source()?);
+        let irq_source=Some(backend.service_source()?);
         Driver::initialize(backend, 100_000).map(|driver| NativeInput { driver,
             #[cfg(feature="test-smp-host")] host,
             #[cfg(feature="test-smp-host")] irq_source,
@@ -48,7 +48,7 @@ mod native {
         #[cfg(feature="test-smp-host")]
         host: &'static BootstrapHost,
         #[cfg(feature="test-smp-host")]
-        irq_source: Option<crate::dma::ItsSource>,
+        irq_source: Option<crate::arch::irq_boot::ServiceSource>,
         #[cfg(feature="test-smp-host")]
         irq_route: Option<crate::arch::irq_boot::ServiceRoute>,
     }
@@ -56,7 +56,7 @@ mod native {
     #[derive(Debug)]
     pub(crate) enum IrqPrepareError {
         State,
-        Route(aluminos_acpi::host::HostError),
+        Route(crate::arch::runtime::Error),
         Device(Error),
     }
     #[cfg(feature="test-smp-host")]
@@ -67,7 +67,7 @@ mod native {
             let _mask=Mask::new(self.host);
             if self.irq_route.is_some() {return Err(IrqPrepareError::State);}
             let source=self.irq_source.take().ok_or(IrqPrepareError::State)?;
-            let route=self.host.add_service_requester(source).map_err(IrqPrepareError::Route)?;
+            let route=crate::arch::irq_boot::add_service_irq(self.host,source).map_err(IrqPrepareError::Route)?;
             let identity=(route.notification.home(),route.notification.id());
             self.driver.enable_interrupts(&route).map_err(IrqPrepareError::Device)?;
             self.irq_route=Some(route);

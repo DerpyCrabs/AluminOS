@@ -126,8 +126,13 @@ unsafe extern "C" {
     fn aluminos_personality_path_allocate(bytes: usize) -> *mut c_void;
     fn aluminos_personality_path_free(pointer: *mut c_void);
 }
-fn require<T, E>(result: Result<T, E>) -> T {
-    match result { Ok(value) => value, Err(_) => fatal() }
+#[track_caller]
+fn require<T, E:core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result { Ok(value) => value, Err(error) => {
+        let location=core::panic::Location::caller();
+        with_console(|c| {writeln!(c,"AluminOS: cxx-required error={error:?} at={location}").ok();});
+        fatal()
+    } }
 }
 
 fn mapping_smoke(host: &'static BootstrapHost, frames: &'static Frames) {

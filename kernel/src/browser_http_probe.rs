@@ -16,7 +16,10 @@ pub(crate) fn owner_destroyed(host: &'static crate::acpi_host::BootstrapHost) {
     if !panic_requested() || !crate::native_operation::unwinding() { return; }
     check(crate::arch::runtime::current_cpu_index() == Some(2) && crate::arch::runtime::host_mask_depth() == 0);
     let before = [0,1,3].map(|cpu| PROGRESS[cpu].load(Ordering::Acquire));
-    crate::browser_smp::notify_home(1); crate::browser_smp::notify_home(3);
+    // CPU0 may already be parked in the nested owner dispatch. Wake every
+    // peer whose dispatcher progress this fixture requires before waiting;
+    // the final HTTP notification cannot arrive until this destructor returns.
+    for cpu in [0,1,3] { crate::browser_smp::notify_home(cpu); }
     let start = host.now_ns();
     while ![0,1,3].iter().zip(before).all(|(cpu,n)| PROGRESS[*cpu].load(Ordering::Acquire) > n) {
         check(host.now_ns().saturating_sub(start) < 5_000_000_000);
@@ -24,7 +27,11 @@ pub(crate) fn owner_destroyed(host: &'static crate::acpi_host::BootstrapHost) {
     }
     DESTROYED.store(true, Ordering::Release);
 }
-fn check(ok: bool) { if !ok { browser_guest::smp_log(format_args!("AluminOS: SMP-HTTP-OWNER FAIL callback contract")); browser_guest::smp_fatal(); } }
+#[track_caller]
+fn check(ok: bool) { if !ok {
+    browser_guest::smp_log(format_args!("AluminOS: SMP-HTTP-OWNER FAIL callback contract line={}",core::panic::Location::caller().line()));
+    browser_guest::smp_fatal();
+} }
 pub(crate) fn configure(nonce: &str) {
     let mut state = STATE.lock();
     check(nonce.len() == 32 && state.owner.is_none());

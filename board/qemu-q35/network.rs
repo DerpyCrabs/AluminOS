@@ -11,7 +11,8 @@ pub fn endpoint()->aluminos_network::Endpoint {
 }
 /// The closed v3 runner permits no reset, pause, migration, deterministic seed,
 /// replay or external TSC changes. Keep the finite fixture inside five minutes;
-/// longer-lived browser service needs a refreshed platform wall clock.
+/// the explicitly authenticated Browser owner below has its own finite450s
+/// window. Longer-lived service needs a refreshed platform wall clock.
 pub fn elapsed_ns(now_ns:u64)->Option<u64> {
     (now_ns<=300_000_000_000).then_some(now_ns)
 }
@@ -21,14 +22,23 @@ pub fn wall_time(stamp: u64, now_ns: u64) -> Option<(u64, u32)> {
     Some((stamp.checked_add(elapsed / 1_000_000_000)?, (elapsed % 1_000_000_000) as u32))
 }
 
-/// Owned wrapper retaining the existing qualified finite x86 clock policy.
+// Matches xtask::network's authenticated stamp-to-finish budgets. Browser
+// admission is a separate finite450s profile, never an unbounded wall clock.
+const OWNER_BUDGET_NS: u64 = if cfg!(feature="test-browser") {450_000_000_000} else {300_000_000_000};
+fn owner_wall_time(stamp:u64,now_ns:u64)->Option<(u64,u32)> {
+    if now_ns>OWNER_BUDGET_NS {return None;}
+    Some((stamp.checked_add(now_ns/1_000_000_000)?,(now_ns%1_000_000_000)as u32))
+}
+/// Owned wrapper retaining the qualified reset-relative x86 clock policy.
+/// Browser uses the same450s bound independently checked by its host harness;
+/// legacy network/CXX and wall_time() continue to enforce300s.
 pub struct Clock { stamp: u64 }
 impl Clock {
     pub fn new(stamp: u64, now_ns: u64) -> Option<Self> {
-        wall_time(stamp, now_ns)?;
+        owner_wall_time(stamp, now_ns)?;
         Some(Self { stamp })
     }
     pub fn read(&self, now_ns: u64) -> Option<(u64, u32)> {
-        wall_time(self.stamp, now_ns)
+        owner_wall_time(self.stamp, now_ns)
     }
 }

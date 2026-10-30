@@ -2,6 +2,7 @@
 //! hardware attestation and not a substitute for guest ACPI/domain validation.
 use crate::{Arch, ImageCase};
 use std::collections::BTreeMap;
+pub const X86_SMP_CPU: &str = "Nehalem-v1,tcg-tsc-deadline=on,tcg-tsc-deadline-smp=on,tsc-deadline=on,tsc-frequency=1000000000,enforce";
 /// Focused cold-boot profile only. Actual count remains recorded in QEMU argv
 /// and must match the independently validated per-CPU guest evidence.
 pub fn topology_cpus() -> Result<usize, &'static str> {
@@ -36,7 +37,17 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
         return validate_base(arch, &baseline);
     }
     if case.is_smp() {
-        if arch != Arch::Aarch64 { return Err("SMP requires ARM"); }
+        if arch == Arch::X86_64 {
+            if !matches!(case,ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime) { return Err("x86 SMP profile has no retained Host adapter"); }
+            let mut base=args.to_vec();
+            let accel=base.iter().position(|arg|arg=="-accel").ok_or("missing accelerator")?;
+            if base.get(accel+1).map(String::as_str)!=Some("tcg,thread=single") {return Err("x86 SMP requires reviewed single-thread TCG");}
+            base[accel+1]="tcg".into();
+            let cpu=base.iter().position(|arg|arg=="-cpu").ok_or("missing CPU")?;
+            if base.get(cpu+1).map(String::as_str)!=Some(X86_SMP_CPU) {return Err("changed SMP CPU");}
+            base[cpu+1]="Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce".into();
+            return validate_base_configuration(arch,&base,"512M","4");
+        }
         let cpus=if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {topology_cpus()?.to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
         validate_base_configuration(arch, args, "512M", &cpus)
     } else { validate_base(arch, args) }
@@ -47,6 +58,7 @@ pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
         Arch::X86_64 => include_bytes!("../../board/qemu-q35/gpu-launch-contract.txt"),
     }; }
 
+    if matches!(case,ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime) && arch == Arch::X86_64 { return include_bytes!("../../board/qemu-q35/smp-launch-contract.txt"); }
     if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) && arch==Arch::Aarch64 {
         include_bytes!("../../board/qemu-virt/smp-topology-launch-contract.txt")
     } else if case.is_smp() && arch == Arch::Aarch64 {
@@ -105,8 +117,8 @@ pub fn contract(arch:Arch)->&'static [u8] {
 pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str> {
     validate_network_memory(arch, args, "512M", "1")
 }
-/// Validate an explicitly selected network image. Only explicitly selected large ARM browser profiles use
-/// the separate 8GiB contract; existing APIs continue authenticating 512MiB.
+/// Validate an explicitly selected network image and its exact memory budget.
+/// Public SMP desktop and large ARM browser profiles use separate 8GiB contracts.
 pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if case.uses_gpu() {
         let baseline = gpu_framebuffer_baseline(arch, args)?;
@@ -120,6 +132,14 @@ fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) ->
         if arch != Arch::Aarch64 { return Err("large browser launch requires ARM"); }
         "8192M"
     } else { "512M" };
+    if arch==Arch::X86_64&&case==ImageCase::BrowserSmp {
+        let mut baseline=args.to_vec();
+        let i=baseline.iter().position(|a|a=="-accel").ok_or("missing accelerator")?;
+        if baseline.get(i+1).map(String::as_str)!=Some("tcg,thread=single"){return Err("SMP network requires reviewed single-thread TCG");}baseline[i+1]="tcg".into();
+        let i=baseline.iter().position(|a|a=="-cpu").ok_or("missing CPU")?;
+        if baseline.get(i+1).map(String::as_str)!=Some(crate::network::SMP_CPU){return Err("changed SMP network CPU");}baseline[i+1]=crate::network::CPU.into();
+        return validate_network_memory(arch,&baseline,"8192M","4");
+    }
     validate_network_memory(arch, args, memory, if case.is_smp_browser() && !case.is_shared_smp() {"4"} else {"1"})
 }
 fn validate_network_memory(arch: Arch, args: &[String], memory: &str, cpus: &str) -> Result<(), &'static str> {
@@ -175,6 +195,7 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if arch==Arch::X86_64&&case==ImageCase::BrowserSmp {return include_bytes!("../../board/qemu-q35/smp-network-launch-contract.txt");}
     if case == ImageCase::BrowserGpuSmp && arch == Arch::Aarch64 {
         return include_bytes!("../../board/qemu-virt/browser-gpu-smp-launch-contract.txt");
     }

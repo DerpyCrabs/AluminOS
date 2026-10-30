@@ -71,6 +71,8 @@ mod native {
             Ok(())
         }
         // Conservative supported software aperture, not a hardware width claim.
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn its_address(&self,_:u32)->Result<u64,Error>{Err(Error::Platform)}
         pub(crate) fn address_bits(&self) -> u8 {
             40
         }

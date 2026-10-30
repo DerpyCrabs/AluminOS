@@ -81,3 +81,7 @@ use arm as arch;
 
 #[cfg(test)]
 mod irq_tokens_tests;
+
+#[cfg(test)]
+#[path="../../../kernel/src/shared_mappings.rs"]
+mod shared_mappings;

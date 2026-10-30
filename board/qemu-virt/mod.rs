@@ -69,3 +69,6 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.t
 
 #[cfg(feature="test-browser-gpu-smp")]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-smp-launch-contract.txt");
+
+/// Finite focused native-runtime gate budget; TCG is protocol evidence only.
+pub(crate) const SMP_RUNTIME_TEST_BUDGET_NS:u64=15_000_000_000;

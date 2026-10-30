@@ -5,6 +5,8 @@
 extern crate alloc;
 mod crypto;
 mod resumption;
+mod public_roots;
+pub use public_roots::public_roots;
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::time::Duration;
 pub use crypto::{Entropy, EntropyError, Runtime};
@@ -15,6 +17,7 @@ use rustls::{
 };
 
 pub const MAX_INPUT: usize = 65536;
+pub const MAX_ROOTS: usize = 256;
 pub const MAX_PLAINTEXT: usize = 16384;
 const MAX_OUTPUT: usize = 131072;
 const MAX_STEPS: usize = 512;
@@ -27,7 +30,7 @@ pub struct Config {
     pub time: &'static dyn TimeSource,
 }
 fn validate_roots(roots: &[Vec<u8>]) -> Result<(), Error> {
-    if roots.is_empty() || roots.len() > 64 || roots.iter().any(|r|r.len() > MAX_INPUT) {
+    if roots.is_empty() || roots.len() > MAX_ROOTS || roots.iter().any(|r|r.is_empty() || r.len() > MAX_INPUT) {
         Err(Error::InvalidConfig)
     } else { Ok(()) }
 }

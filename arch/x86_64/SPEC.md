@@ -1,5 +1,19 @@
 # Owned four-level descriptor subset
 
+Native C/C++ images use the checked-in `x86_64-unknown-none.json` target with
+the SysV SSE2 floating-point ABI. Its basename retains the architecture triple;
+xtask passes the JSON path explicitly and rebuilds core/alloc/compiler-builtins
+inside the invocation's isolated target directory. The upstream target's
+`rustc-abi=softfloat` is incompatible with the preserved C++ archives, including
+public math symbols supplied by compiler-builtins. Native startup tests the
+actual linked `floorf`, `ceilf`, `powf` and `fmod` through an assembly SSE caller.
+Non-native images retain their original upstream target.
+
+BSP and AP assembly initialize CR0.EM/TS, CR4.OSFXSR, x87 and MXCSR before any
+Rust instruction can use SSE. External IRQ/NMI entries remain assembly-only and
+touch no FP/SIMD state. Cooperative switches preserve the SysV control state;
+SSE data registers are caller-saved. AVX and interrupt-time Rust remain excluded.
+
 `paging::Format::new(Snapshot)` checks a software report, never live registers.
 Private fields freeze the selected geometry/attribute meanings. This is numeric
 validation, not a capability to activate tables. The generic `TableEncoder`

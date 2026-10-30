@@ -122,8 +122,10 @@ impl Active {
         let reservation = VirtRange::new(VirtAddr::new(span.start()), span.end() - span.start())
             .map_err(|_| "owned reservation")?;
         let tables = self._tables.as_ref().ok_or("x86 mapping owner poisoned")?;
+        // The stable-A/D private tree has remained exclusive since its full
+        // admission audit. Preparation/readback still check every changed path.
         if !tables
-            .vacant(reservation)
+            .intentions_vacant(reservation)
             .map_err(|_| "owned reservation inspection")?
         {
             return Err("owned virtual reservation overlaps mapping".into());
@@ -176,16 +178,18 @@ impl Active {
         owner.healthy = false;
         for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
             // SAFETY: no safe access views exist; successful change includes CR3
-            // reload and actual-root verification before the next chunk/release.
+            // retirement, changed-path readback and actual CR3 validation before
+            // the next chunk/release.
             unsafe { self.change_owned(owner.mapping(offset, owner.access)?, None) }?;
         }
-        // Every chunk completed CR3 invalidation and actual-root inspection.
-        // Check the entire reservation, including guards, before making any VA
+        // Every chunk completed all-home invalidation and actual-entry readback.
+        // Check retained intentions for the entire reservation, including guards,
+        // before making any VA
         // reusable. The consumed affine owner proves sole retirement; Runtime
         // retains its mask and the caller has ended all foreign/stack accesses.
         let range = VirtRange::new(VirtAddr::new(owner.reservation.start()),
             owner.reservation.end() - owner.reservation.start()).map_err(|_| "owned retirement range")?;
-        if !self._tables.as_ref().ok_or("owned retirement poisoned")?.vacant(range)
+        if !self._tables.as_ref().ok_or("owned retirement poisoned")?.intentions_vacant(range)
             .map_err(|_| "owned retirement inspection")? {
             return Err("owned retirement not vacant".into());
         }
@@ -202,43 +206,54 @@ impl Active {
     ) -> Result<(), Error> {
         // This entry is private to authentic OwnedMapping methods: no safe
         // numeric caller can request removal/protection of kernel mappings.
-        self._faults
-            .verify_current()
-            .map_err(|_| "x86 fault resources changed")?;
+        self.verify_mapping_faults()?;
         let before = mapping_capture(self.mapping_snapshot)?;
         self.check_mapping_state(&before)?;
-        let tables = self._tables.take().ok_or("x86 mapping owner poisoned")?;
+        let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         let allocated = tables.report().table_pages;
-        let plan =
-            match tables.try_prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access) {
-                Ok(plan) => plan,
-                Err((error, tables)) => {
-                    let report = tables.report();
-                    self._tables = Some(tables);
-                    return Err(Error::Tables("owned change preflight", error, report));
-                }
-            };
-        let tables=plan.publish(|writes| {
+        let plan = tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access)
+            .map_err(|_|"x86 incremental owned change preflight rejected")?;
+        // SAFETY: permanent exclusive stable-A/D tree; the exact checked leaf
+        // journal is broken and globally invalidated before replacements.
+        let published=unsafe { plan.publish(|writes| {
             // SAFETY: verified same-owner leaves and checked controls, PGE and
             // PCIDE disabled. Reload even on failed publication. No nomem escape.
-            unsafe {
-                let result=self.publication.replace_bounded::<{ boot_store::OWNED_EXTENSION_WRITES }>(writes,allocated,0x60);
-                core::arch::asm!("mov cr3, {}",in(reg) self.root,options(nostack,preserves_flags));
-                result
+            {
+                use aluminos_memory::tables::{ExtensionWrite,TableId,TableError};
+                const W:usize=boot_store::OWNED_EXTENSION_WRITES;
+                if writes.len()>W {return Err(TableError::Capacity);}
+                let mut phase=[ExtensionWrite{table:TableId(0),table_address:PhysAddr::new(0),slot:0,expected:0,value:0};W];
+                for (dst,src)in phase.iter_mut().zip(writes){*dst=ExtensionWrite{value:0,..*src};}
+                // Preserve strict expected-word validation, break before make, and
+                // complete remote invalidation even when publication fails.
+                let broken=self.publication.replace_bounded::<W>(&phase[..writes.len()],allocated,0);
+                invalidate(self.root);
+                broken?;
+                let mut count=0;
+                for src in writes {if src.value!=0 {phase[count]=ExtensionWrite{expected:0,..*src};count+=1;}}
+                let made=self.publication.publish_bounded::<W>(&phase[..count],allocated);
+                invalidate(self.root);
+                made
             }
-        }).map_err(|_|"owned change publication failed; quarantined")?;
-        let after = mapping_capture(self.mapping_snapshot)?;
-        self.check_mapping_state(&after)?;
-        if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
-            return Err("owned change controls changed".into());
+        }) };
+        let report=match published {
+            Ok(report)=>report,
+            Err(_)=>{self._tables=None;return Err("owned change publication failed; quarantined".into());}
+        };
+        let completed=(||->Result<(),Error>{
+            let after = mapping_capture(self.mapping_snapshot)?;
+            self.check_mapping_state(&after)?;
+            if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
+                return Err("owned change controls changed".into());
+            }
+            self.verify_mapping_faults()?;
+            self._tables.as_ref().ok_or("owned change owner poisoned")?
+                .check_root_addresses(&[PhysAddr::new(after.root)])
+                .map_err(|_|Error::from("owned change root changed; quarantined"))
+        })();
+        if let Err(error)=completed {
+            self._tables=None;return Err(error);
         }
-        self._faults
-            .verify_current()
-            .map_err(|_| "owned change fault resources changed")?;
-        let report = tables
-            .inspect_roots(&[PhysAddr::new(after.root)])
-            .map_err(|_| "owned change readback failed")?;
-        self._tables = Some(tables);
         self.report = report;
         Ok(())
     }

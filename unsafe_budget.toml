@@ -46,13 +46,13 @@ version = 1
 "kernel/src/boot_memory.rs" = 0
 "kernel/memory/tests/boot_inputs.rs" = 0
 "arch/x86_64/cache.rs" = 0
-"arch/x86_64/faults.rs" = 10
-"arch/x86_64/transition.rs" = 4
+"arch/x86_64/faults.rs" = 14 # ADR0115 x86 private CPU installation wrapper and entry.
+"arch/x86_64/transition.rs" = 6 # ADR0115 retained AP root/control admission.
 "arch/aarch64/host_tests.rs" = 0
 "arch/x86_64/host_tests.rs" = 0
 "tests/architecture/src/lib.rs" = 0
 "arch/aarch64/memory.rs" = 18
-"arch/x86_64/memory.rs" = 16
+"arch/x86_64/memory.rs" = 20 # Stable-A/D admission to the existing exclusive journal.
 "tests/architecture/src/mapping_tests.rs" = 5
 "kernel/src/memory_probe.rs" = 0
 "kernel/src/mapping_benchmark.rs" = 5
@@ -97,7 +97,7 @@ version = 1
 # Paired IRQ/timer source review; shared policy correction separately reviewed.
 "arch/aarch64/interrupt.rs" = 36 # Additional requester admission requires retained IORT/ITS proof.
 "arch/aarch64/time.rs" = 6
-"arch/x86_64/interrupt.rs" = 33
+"arch/x86_64/interrupt.rs" = 38 # xAPIC/x2APIC register backend and mode-specific EOI.
 "arch/x86_64/time.rs" = 6
 "tests/architecture/src/interrupt_tests.rs" = 0
 # B1 resolved and approved by audits/2026-10-26-interrupt-source-r2.md.
@@ -119,7 +119,7 @@ version = 1
 "firmware/acpi/examples/freestanding_link.rs" = 4
 # Persistent owned vectors and safe deferred-work queue source review.
 "arch/aarch64/runtime.rs" = 21
-"arch/x86_64/runtime.rs" = 20
+"arch/x86_64/runtime.rs" = 22
 "tests/architecture/src/runtime_tests.rs" = 0
 "kernel/platform/src/work.rs" = 0
 "kernel/platform/tests/work.rs" = 0
@@ -290,7 +290,7 @@ version = 1
 "personality/libc/runtime/tests/aligned_allocation.rs" = 10
 "personality/libc/runtime/tests/support/mod.rs" = 4
 "kernel/src/cxx_guest.rs" = 29
-"arch/x86_64/cxx_image.rs" = 15
+"arch/x86_64/cxx_image.rs" = 16 # Native startup checks actual math ABI before IFUNCs.
 "tests/cxx-image/src/lib.rs" = 0
 
 # Scoped owned-view source review, audits/2026-10-27-owned-vm-integration-source.md.
@@ -322,7 +322,7 @@ version = 1
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
-"kernel/src/browser_guest.rs" = 42
+"kernel/src/browser_guest.rs" = 43
 "personality/libc/runtime/src/browser.rs" = 40
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
@@ -464,9 +464,9 @@ version = 1
 
 "arch/aarch64/smp_masks.rs" = 1
 
-# ADR0116: production shared table owner, x86 sole-CPU facade.
+# ADR0116: one production table owner with CPU-local architecture facades.
 "arch/aarch64/host_mapping.rs" = 4
-"arch/x86_64/host_mapping.rs" = 6
+"arch/x86_64/host_mapping.rs" = 9
 
 # ADR0116: real foreign buffers from the shared Host heap bridge.
 "arch/aarch64/smp_heap.rs" = 3
@@ -539,3 +539,25 @@ version = 1
 "tests/browser-surfaces/src/lib.rs" = 0 # Registry reader exclusion and chrome generation tests.
 
 "arch/aarch64/its_routes.rs" = 0 # Bounded numeric ITS source/event accounting.
+
+"arch/x86_64/smp_topology.rs" = 0
+"arch/x86_64/shootdown.rs" = 0
+
+"arch/x86_64/smp.rs" = 54 # ADR0115 Limine entry, owned local IRQ/IST, APIC and deadline gate.
+
+"kernel/src/shared_mappings.rs" = 12 # ADR0116 common owner, exclusive transaction and host models.
+
+"arch/x86_64/smp_memory.rs" = 1 # ADR0116 retained owned-address oracle call.
+"arch/x86_64/smp_probe.rs" = 4 # ADR0116 finite authenticated per-CPU fault probe.
+
+"arch/x86_64/irq_local.rs" = 6 # ADR0116 CPU-local LIFO token admission and IF restoration.
+"arch/x86_64/smp_scheduler.rs" = 10 # ADR0115 fixed Homes, context/TLS owners and STI-HLT idle.
+
+"arch/x86_64/smp_host.rs" = 15 # ADR0115 retained Host join, private stacks, masked context/idle.
+"arch/x86_64/smp_retirement.rs" = 1 # ADR0116 actual shared-Host retired-VA oracle.
+
+"arch/x86_64/irq_service.rs" = 0 # ADR0116 sealed PCI source and real LAPIC MSI route adapter.
+"arch/aarch64/irq_service.rs" = 0 # Neutral service entry retaining original ITS setup.
+
+"arch/x86_64/native_math.rs" = 3 # Assembly SysV caller and authenticated startup check.
+"arch/x86_64/owned_mapping_tests.rs" = 2 # Numeric exclusive-arena publication and fault-injection model.

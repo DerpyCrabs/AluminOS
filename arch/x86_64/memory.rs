@@ -1,5 +1,5 @@
 //! x86 integration of the shared builder with trusted retained boot resources.
-//! Unsafe-keyword ceiling: 16 (14 additive plus reserved-window dispatch).
+//! Unsafe-keyword ceiling: 20 (exclusive admission, local/SMP retirement boundary).
 use super::{
     faults,
     paging::{Format, Snapshot},
@@ -11,7 +11,7 @@ use crate::{
 };
 use aluminos_memory::{
     Mapping, MemoryKind, Permissions, PhysAddr,
-    tables::{InspectionReport, VerifiedTables, build},
+    tables::{InspectionReport, OwnedTables, build},
 };
 
 pub enum Error {
@@ -42,7 +42,7 @@ pub struct Active {
     owned_ranges: owned_ranges::Arena<128>,
     display: Option<super::display::Resource>,
     display_claimed: bool,
-    _tables: Option<VerifiedTables<Store, Format, TABLE_PAGES, MAP_CAPACITY>>,
+    _tables: Option<OwnedTables<Store, Format, TABLE_PAGES, MAP_CAPACITY>>,
     publication: boot_store::Publication,
     retained: &'static BootManifest,
     mapping_snapshot: Snapshot,
@@ -52,6 +52,23 @@ pub struct Active {
     root: u64,
 }
 impl Active {
+    #[cfg(feature="test-smp")]
+    pub(crate) fn secondary_boot(&self) -> Result<transition::SecondaryBoot, &'static str> {
+        let now=mapping_capture(self.mapping_snapshot).map_err(|_|"secondary controls")?;
+        self.check_mapping_state(&now).map_err(|_|"secondary mapping state")?;
+        self._tables.as_ref().ok_or("secondary root poisoned")?
+            .inspect_roots(&[PhysAddr::new(self.root)]).map_err(|_|"secondary root inspection")?;
+        transition::SecondaryBoot::capture(self.root).map_err(|_|"secondary root capability")
+    }
+
+    fn verify_mapping_faults(&self)->Result<(),Error> {
+        #[cfg(feature="test-smp")]
+        if super::smp::mappings_active() {
+            let cpu=super::smp::current_cpu_index().ok_or("mapping CPU identity")?;
+            return faults::verify_mapping_cpu(cpu).map_err(|_|"private mapping fault resources".into());
+        }
+        self._faults.verify_current().map_err(|_|"x86 fault resources changed".into())
+    }
     pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)->Option<aluminos_memory::PhysAddr> {
         self._tables.as_ref()?.normal_physical_extent(address,bytes)
     }
@@ -104,7 +121,8 @@ impl Active {
         Ok(unsafe { super::display::BootDisplay::new(self, resource) })
     }
 
-    /// Last successful actual-root inspection; historical if publication poisoned.
+    /// Last verified publication report; admission performed a full actual-root
+    /// audit. Historical only if subsequent publication poisoned the owner.
     pub fn report(&self) -> InspectionReport {
         self.report
     }
@@ -113,19 +131,21 @@ impl Active {
     }
 }
 impl Active {
-    /// Add bounded RW/NX pages; return a fresh actual-CR3 inspection report.
+    /// Add bounded RW/NX pages; return the verified incremental publication report.
     /// Preflight failure restores the exact owner. Failure after staging poisons
     /// extension/display access; permanent arena storage is never released.
     ///
     /// # Safety
-    /// Sole CPL0 bootstrap CPU with IF=0, owned fatal resources, nontrapping
+    /// Authentic CPL0 mapping CPU with IF=0, owned fatal resources, nontrapping
     /// control/MSR access, no concurrent control/cache/table changes or migration.
     /// All takeover ownership and retention obligations still hold. Authenticate
     /// backing: consume/retain Pages and forbid existing slice access before
     /// lending a new RAM alias. For Device reject ALL RAM, including unmapped RAM,
     /// authenticate MMIO ownership, and exclude incompatible physical aliases.
     /// Do extensions before lending long-lived display borrows.
-    /// No SMP/IRQ-enabled use. On publication failure retain backing and fail closed.
+    /// Either sole-CPU admission or the unique shared owner with every root holder
+    /// admitted to IPI retirement. No caller may bypass the local mapping guard
+    /// or common lock. On publication failure retain backing and fail closed.
     #[inline(never)]
     pub unsafe fn extend_mapping(&mut self, mapping: Mapping) -> Result<InspectionReport, Error> {
         if owned::overlaps_window(mapping.virtual_range()) {
@@ -141,9 +161,7 @@ impl Active {
             return Err("x86 mapping owner poisoned".into());
         }
         boot_store::extension_allowed_bounded::<W>(&self.retained, mapping)?;
-        self._faults
-            .verify_current()
-            .map_err(|_| "x86 fault resources changed")?;
+        self.verify_mapping_faults()?;
         let before = mapping_capture(self.mapping_snapshot)?;
         self.check_mapping_state(&before)?;
         let range = Range {
@@ -158,87 +176,44 @@ impl Active {
         } else {
             device_cache(&before.mtrrs, before.snapshot.pat, range)?;
         }
-        let tables = self._tables.take().ok_or("x86 mapping owner poisoned")?;
+        let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         let allocated = tables.report().table_pages;
-        self.publish_extension::<W>(
-            Self::preflight_extension::<W>(tables, mapping),
-            before,
-            allocated,
-        )
-    }
-    // Keep the generic planner's large temporaries out of the publication
-    // caller frame even under LTO; the result is written into the caller slot.
-    #[inline(never)]
-    fn preflight_extension<const W: usize>(
-        tables: VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
-        mapping: Mapping,
-    ) -> Result<
-        aluminos_memory::tables::PreparedExtension<
-            Store,
-            Format,
-            { boot_store::TABLE_PAGES },
-            MAP_CAPACITY,
-            W,
-        >,
-        (
-            aluminos_memory::tables::TableError,
-            VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
-        ),
-    > {
-        tables.try_prepare_extension::<W>(mapping)
-    }
-    #[inline(never)]
-    fn publish_extension<const W: usize>(
-        &mut self,
-        prepared: Result<
-            aluminos_memory::tables::PreparedExtension<
-                Store,
-                Format,
-                { boot_store::TABLE_PAGES },
-                MAP_CAPACITY,
-                W,
-            >,
-            (
-                aluminos_memory::tables::TableError,
-                VerifiedTables<Store, Format, { boot_store::TABLE_PAGES }, MAP_CAPACITY>,
-            ),
-        >,
-        before: MappingState,
-        allocated: usize,
-    ) -> Result<InspectionReport, Error> {
-        let plan = match prepared {
-            Ok(plan) => plan,
-            Err((error, tables)) => {
-                let report = tables.report();
-                self._tables = Some(tables);
-                return Err(Error::Tables("x86 extension preflight", error, report));
-            }
-        };
-        let tables = plan.publish(|writes| {
-            // SAFETY: sole CPU/masked, WB coherent arena and PCIDE=PGE=0 were
-            // checked above. x86 orders WB child stores before aligned parent
-            // stores. MOV CR3 (same root, no no-flush bit) serializes and flushes
-            // non-global TLB/PSC entries. No nomem compiler escape is permitted.
-            unsafe {
+        let plan=tables.prepare_extension::<W>(mapping)
+            .map_err(|_|"x86 incremental extension preflight rejected")?;
+        // SAFETY: the arena was fully inspected at admission. Stable A/D bits
+        // prevent hardware value changes; the shared owner excludes all software
+        // writers. The callback changes only the exact listed entries.
+        let published = unsafe { plan.publish(|writes| {
+            // SAFETY: masked exclusive owner, coherent WB arena, PGE/PCIDE=0.
+            // New mappings remain private until the whole journal is published
+            // and retirement completes. SMP Release epoch publishes descriptor
+            // writes to every Acquire observer; ACKs precede metadata/VA escape.
+            // Sole-CPU MOV CR3 serializes and flushes TLB/PSC. No nomem escape.
+            {
                 let result = self.publication.publish_bounded::<W>(writes, allocated);
-                core::arch::asm!("mov cr3, {}", in(reg) self.root, options(nostack, preserves_flags));
+                invalidate(self.root);
                 result
             }
-        }).map_err(|_| "x86 publication failed; owner poisoned")?;
-        let after = mapping_capture(self.mapping_snapshot)?;
-        self.check_mapping_state(&after)?;
-        if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
-            return Err("x86 controls changed during publication; owner poisoned".into());
+        }) };
+        let report=match published {
+            Ok(report)=>report,
+            Err(_)=>{self._tables=None;return Err("x86 publication failed; owner poisoned".into());}
+        };
+        let completed=(||->Result<(),Error>{
+            let after = mapping_capture(self.mapping_snapshot)?;
+            self.check_mapping_state(&after)?;
+            if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
+                return Err("x86 controls changed during publication; owner poisoned".into());
+            }
+            self.verify_mapping_faults()?;
+            self._tables.as_ref().ok_or("x86 extension owner poisoned")?
+                .check_root_addresses(&[PhysAddr::new(after.root)])
+                .map_err(|_|Error::from("x86 extension root changed; owner poisoned"))
+        })();
+        if let Err(error)=completed {
+            self._tables=None;return Err(error);
         }
-        self._faults
-            .verify_current()
-            .map_err(|_| "x86 fault resources changed; owner poisoned")?;
-        let report = tables
-            .inspect_roots(&[PhysAddr::new(after.root)])
-            .map_err(|_| "x86 extension readback failed; owner poisoned")?;
-        self._tables = Some(tables);
         self.report = report;
-        self.root = after.root;
         Ok(report)
     }
     fn check_mapping_state(&self, state: &MappingState) -> Result<(), Error> {
@@ -269,6 +244,20 @@ impl Active {
         Ok(())
     }
 }
+/// All publication paths converge here, including failed descriptor writes.
+/// # Safety
+/// The caller owns checked table publication with local IRQs masked and retains
+/// its root. PGE/PCIDE are rejected by the admitted Format on every CPU.
+unsafe fn invalidate(root:u64) {
+    #[cfg(feature="test-smp")]
+    if super::smp::mappings_active() {
+        // SAFETY: same verified owner/root; peers joined before work admission.
+        unsafe{super::smp::invalidate(root)};return;
+    }
+    // SAFETY: original sole-CPU root/mask contract; full admitted local context.
+    unsafe{core::arch::asm!("mov cr3, {}",in(reg)root,options(nostack,preserves_flags));}
+}
+
 struct MappingState {
     snapshot: Snapshot,
     root: u64,
@@ -471,6 +460,11 @@ unsafe fn takeover_inner(
         .map_err(|_| "x86 active tree inspection failed")?;
     let mapping_snapshot = after.snapshot();
     let mapping_mtrrs = mapping_mtrrs(mapping_snapshot.physical_bits)?;
+    // SAFETY: permanent contiguous private Store, full actual-root inspection
+    // above and immutable stable-A/D Format. No descriptor value can be changed
+    // by hardware; all later software writes use the serialized exact journal.
+    let tables=unsafe { OwnedTables::admit(tables) }
+        .map_err(|_|"x86 exclusive table admission")?;
     Ok(Active {
         owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::WINDOW_END),
         display: display_resource,
@@ -595,7 +589,7 @@ fn prepare_display(
         Format::new
     };
     let format =
-        constructor(validated.snapshot()).map_err(|_| "unsupported x86 descriptor state")?;
+        constructor(validated.snapshot()).map_err(|_| "unsupported x86 descriptor state")?.with_stable_ad();
     #[cfg(feature = "test-memory")]
     for (start, end, permissions) in super::memory_probe::image_extents() {
         if !covered(&manifest, start, end, permissions) {

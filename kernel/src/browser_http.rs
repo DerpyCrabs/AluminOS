@@ -16,6 +16,7 @@ pub(crate) struct Channel {
     token: WaitToken,
     finished: AtomicBool,
     irq: Option<crate::arch::smp::ServiceIrq>,
+    #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool,
 }
 struct Job { channel: Arc<Channel>, host: &'static BootstrapHost, net: FixedNet, config: aluminos_network::Config, stamp: u64 }
 static JOB: spin::Mutex<Option<Job>> = spin::Mutex::new(None);
@@ -24,7 +25,7 @@ impl Channel {
     pub(crate) fn launch(host: &'static BootstrapHost, net: NativeNet, config: aluminos_network::Config, home: usize, stamp: u64) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
         let channel = Arc::new(Self { supervisor: Arc::new(spin::Mutex::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
-            owner: spin::Mutex::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.irq() });
+            owner: spin::Mutex::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.irq(), #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool::new(false) });
         *JOB.lock() = Some(Job { channel: channel.clone(), host, net: net.into_fixed(home).map_err(|_| ())?, config, stamp });
         crate::browser_smp::notify_home(home);
         Ok(channel)
@@ -39,7 +40,16 @@ impl Channel {
     }
     fn notify_owner(&self) {
         let owner = *self.owner.lock();
-        if let Some(owner) = owner { owner.notify_http(); }
+        if let Some(owner) = owner {
+            owner.notify_http();
+            #[cfg(feature="test-worker-panic")]
+            if let Some(cpu)=crate::arch::runtime::current_cpu_index().filter(|cpu|*cpu!=0){
+                if !self.remote_notified.swap(true,Ordering::AcqRel){
+                    crate::browser_guest::probe_response_console_hold();
+                    crate::browser_guest::smp_log(format_args!("AluminOS: SMP-EXECUTOR NOTIFY source={cpu} owner=0 after-publication=true wake=ipi"));
+                }
+            }
+        }
     }
     fn notify_finished(&self) {
         #[cfg(feature="test-smp-browser-owner")]

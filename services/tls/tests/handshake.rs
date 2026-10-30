@@ -42,7 +42,15 @@ fn fixture_with_curves(
 fn fixture_config(
     bad_signature: bool, fragment_size: Option<usize>, p384_root: bool, p384_leaf: bool,
 ) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
-    let root_key = if p384_root {
+    fixture_config_with_rsa(bad_signature, fragment_size, p384_root, p384_leaf, false)
+}
+fn fixture_config_with_rsa(
+    bad_signature: bool, fragment_size: Option<usize>, p384_root: bool, p384_leaf: bool, rsa: bool,
+) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    let rsa_key = || rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+        &PrivatePkcs8KeyDer::from(include_bytes!("fixtures/rsa-2048.pk8").to_vec()),
+        &rcgen::PKCS_RSA_SHA256).unwrap();
+    let root_key = if rsa { rsa_key() } else if p384_root {
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap()
     } else {
         rcgen::KeyPair::generate().unwrap()
@@ -61,7 +69,7 @@ fn fixture_config(
         .signed_by(&intermediate_key, &issuer)
         .unwrap();
     let issuer = rcgen::Issuer::from_params(&intermediate_params, &intermediate_key);
-    let leaf_key = if p384_leaf {
+    let leaf_key = if rsa { rsa_key() } else if p384_leaf {
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap()
     } else {
         rcgen::KeyPair::generate().unwrap()
@@ -98,6 +106,23 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+#[test]
+fn rsa_certificate_chain_and_tls13_pss_authenticate_without_bypasses() {
+    let time = Box::leak(Box::new(Clock(now())));
+    for (name, bad_signature, public_roots, expected) in [
+        ("localhost", false, false, true),
+        ("wrong.example", false, false, false),
+        ("localhost", true, false, false),
+        ("localhost", false, true, false),
+    ] {
+        let (root, config) = fixture_config_with_rsa(bad_signature, None, false, false, true);
+        let roots = if public_roots { aluminos_tls::public_roots().unwrap() } else { vec![root] };
+        let mut client = Client::new(Config { trusted_roots: roots, server_name: name.into(), time }, &RUNTIME).unwrap();
+        let mut server = rustls::ServerConnection::new(config).unwrap();
+        assert_eq!(exchange(&mut client, &mut server).is_ok(), expected, "{name} bad={bad_signature} public={public_roots}");
+        assert_eq!(client.state() == State::Connected, expected);
+    }
 }
 #[test]
 fn cache_resumes_only_the_same_authenticated_configuration() {

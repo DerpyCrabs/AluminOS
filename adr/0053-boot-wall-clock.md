@@ -222,3 +222,30 @@ qualifies the raw-TSC boot elapsed-time premise and explicitly leaves numerical
 host-wall accuracy unproven where the harness has no bound. Only this Markdown
 file was written. Investigation used source/archive reads and retained build
 metadata; no builds, tests, VM runs, implementation changes or agents were run.
+
+## Goal1c preserved browser window alignment (2026-10-30)
+
+The preserved one-CPU browser closure was requalified after restoring its exact
+historical source provenance without altering archives. Its final HTTPS request
+in `run.XL7i9jtx` correctly failed `FailedToGetCurrentTime`: the board's owned
+Clock expired at300 seconds although the Browser harness already authenticated
+and bounded its complete run with a450-second window. This is retained as a
+failed run, not counted as desktop/HTTPS acceptance.
+
+For the explicit `test-browser` image only, the q35 owned Clock now uses that
+same finite450-second cutoff. Network/CXX owned clocks and the legacy
+`wall_time()` helper retain300 seconds. Timestamp-plus-RESET-relative-TSC,
+checked arithmetic, no-TSC-write/reset/pause premises, independent host
+realtime/monotonic divergence checking and leaf/CA validity over the entire
+window are unchanged. There is no refreshed-clock claim or verification bypass.
+Both exact nanosecond endpoints and one-nanosecond expiry are tested by compiling
+the genuine board file with and without `test-browser` (7/7 tests in each mode).
+The repaired browser guest is qualified separately in the x86 SMP evidence index.
+
+Final one-CPU Browser run.ZXjzD0Wp passes both prelaunch/final450s host-window
+checks and the complete desktop/HTTPS/input lifecycle. Its separate Browser TLS
+fixture permits a30s handshake, matching the unchanged guest connection budget;
+legacy fixture modes remain5s. A delayed-ClientHello negative/positive test
+checks the actual TLS server behavior without disabling certificate/hostname
+verification. This is still a finite fixture-clock qualification, not a new
+accuracy bound or refreshed production clock.

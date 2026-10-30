@@ -1,0 +1,14 @@
+{
+  "personality/libc/browser-entry/entry.cpp": {
+    "path": "toolchains/cxx/browser-interaction/fixtures/x86-entry.cpp",
+    "sha256": "9651386c5ffd5714f85801326fefb6947188f63d597e805f4903b685155dca7b",
+    "git_commit": "94f5e9496266c43f575ee41f91c1a441252cb62d",
+    "git_blob": "3e3fd3c6031944753abcb278cb7ac1a8fb65cc3a"
+  },
+  "personality/libc/browser-entry/entry.h": {
+    "path": "toolchains/cxx/browser-interaction/fixtures/x86-entry.h",
+    "sha256": "65a9c6e2d257f4fe68a0715be10c63924a5964d391ece4e0cdda0f65dfa055c2",
+    "git_commit": "94f5e9496266c43f575ee41f91c1a441252cb62d",
+    "git_blob": "c5352622619582269d24eb6490d5e52666f5bf30"
+  }
+}

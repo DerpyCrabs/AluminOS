@@ -162,3 +162,22 @@ identity and checks every copied byte. The original freeze passed on Spark2 at
 `/tmp/aluminos-browser-system-input-frozen-01` with three focused provisioner tests;
 that freeze did not establish C++ class-layout compatibility.
 No rendered-input runtime success is inferred from provisioning.
+
+## Preserved x86 source provenance (Goal1c, 2026-10-30)
+
+The shared entry.cpp/entry.h gained ARM observation exports in commit2b7c17f;
+the historical x86 archive/source lock deliberately stayed unchanged. The x86
+freezer previously rejected that current-source mismatch before any build/boot.
+Goal1c retains the original six-source `render.lock.json` and every archive hash.
+`x86-sources.lock.json` explicitly selects the exact pre-change entry source/header
+from commit94f5e9496266c43f575ee41f91c1a441252cb62d, with Git blob and SHA256
+identities. Their deterministic fixtures are consumed by the freezer and its
+executable tests. No browser object is recompiled or replaced, and the current
+shared ARM entry files are unchanged.
+
+The freezer verifies every selected byte against the original source hash.
+Other source edits still fail. It records the actual selected fixture path in
+`provenance.json`; it does not falsely label the newer shared file with an old
+hash. Tests reject absent selection, mismatched hashes, mutated snapshots,
+unknown sources and path escapes. Actual frozen archive copying remains
+hash-checked before and after copying with read-only output files.

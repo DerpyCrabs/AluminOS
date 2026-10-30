@@ -129,3 +129,44 @@ QEMU patch0003 corrected that opt-in capability without relaxing kernel checks.
 SCI, device MSI-X/LPI delivery, production callbacks and general scheduling
 remain outside this acceptance. Architecture-specific host test wiring now
 lives in `arch/*/interrupt_host.rs`; no checker exemption was added.
+
+## Goal1c terminal x86 per-CPU delivery (2026-10-30)
+
+The focused q35 `smp` image now uses distinct local LAPIC/deadline and private
+GDT/TSS/IST resources for four admitted CPUs. It is a terminal bring-up owner
+handoff after the existing primary timer/runtime tests, not a second live owner
+of those controllers and not yet the production per-CPU Runtime integration.
+Each CPU independently validates invariant-TSC, deadline support and CPUID.15
+frequency. CPU0 sends real physical-destination IPIs to every admitted CPU,
+including itself. Counter-only assembly records actual delivery and actual IRQ SP;
+all observed SPs must lie in the destination's private IST4. Normal service IRQs
+remain masked, APs allocate/dispatch nothing, and all stacks/roots stay retained.
+
+`run.PlQIX8Ul` passes this four-CPU gate under the separately pinned, explicitly
+single-thread TCG deadline candidate; all16 existing one-CPU default images and
+the full host suite pass in `run.HyMWEoWu` with their original pins. The separate
+browser regression is tracked in the x86 acceptance index. Kernel x2APIC
+selection is conditional on CPUID, but the pinned TCG exposes xAPIC only. No
+x2APIC execution, x86 KVM concurrency or performance acceptance is implied.
+See ADR0115's handoff contract and
+[the retained evidence index](../tests/runtime-performance/smp/x86/README.md).
+
+
+## Goal1c retained native IRQ ownership
+
+The native Host path retains CPU0's original Runtime, IRQ IDT, device bindings
+and timer. APs own their own LAPIC/deadline/IDT/GDT/TSS/IST resources; fixed GS
+records authenticate local IRQ tokens while FS remains task TLS (ADR0059).
+Both primary and secondary paths select x2APIC MSRs when CPUID offers them,
+otherwise the retained UC xAPIC mapping. Direct IOAPIC/MSI destinations must
+fit eight physical APIC-ID bits; truncation is rejected. Full APIC IDs remain
+available for IPIs. The TCG closure verifies xAPIC only.
+
+The neutral service API consumes authentic PCI/DMA source and live destination
+receipts. x86 reserves genuine MSI-X vectors160–223 before source enable and
+installs finite destination-local counter/EOI stubs. ARM retains its real ITS
+ownership backend. Four-CPU Browser IRQ/HTTPS and all-AP pthread/panic proof pass
+in `run.SAUljzXS`; ARM/KVM service delivery/panic regression passes in
+`run.tXyt2yml`. IPI TLB retirement uses separate private NMI IST1 and the bounded
+BBM/ACK protocol in ADR0116. No ISR calls Rust, allocates, schedules or enters
+foreign code. No x2APIC runtime, x86 KVM concurrency or performance claim follows.

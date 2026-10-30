@@ -20,6 +20,11 @@ INK = (20, 24, 32)
 SELECTION = (164, 193, 235)
 # Bounded first-line regions within body Images at window-local (0,36).
 REGIONS = ((96, 148, 180, 40), (448, 276, 180, 40))
+# Fixed pointer raster reference, independent of the guest scene renderer.
+ARROW = ['X','XX','XOX','XOOX','XOOOX','XOOOOX','XOOOOOX','XOOOOOOX',
+         'XOOOOOOOX','XOOOOOOOOX','XOOOOOOOOOX','XOOOOOOOOOOX','XOOOOOOOOOOOX',
+         'XOOOOOOOOOOOOX','XOOOOXXXXXXXXXX','XOOOXOOX','XOOX XOOX','XOX  XOOX',
+         'XX    XOOX','X     XOOX','       XOOX','       XOOX','        XX','']
 
 
 def verify(data, phase):
@@ -35,11 +40,15 @@ def verify(data, phase):
             start = (row*width+x)*3
             expected[start:start+w*3] = bytes(TITLE if row < y+36 else color)*w
     cursor = None if phase == 'baseline' else ((160, 180) if phase in ('preedit', 'pinyin') else (700, 310))
+    cursor_pixels = set()
     if cursor:
         x, y = cursor
-        for row in range(y, y+11):
-            start = (row*width+x)*3
-            expected[start:start+21] = bytes((255,255,255))*7
+        for dy, row in enumerate(ARROW):
+            for dx, cell in enumerate(row):
+                if cell not in 'XO': continue
+                at=((y+dy)*width+x+dx)*3
+                expected[at:at+3]=bytes((0,0,0) if cell=='X' else (255,255,255))
+                cursor_pixels.add((x+dx,y+dy))
     regions = [] if phase == 'baseline' else [REGIONS[0]]
     if phase == 'final':
         regions.append(REGIONS[1])
@@ -52,7 +61,7 @@ def verify(data, phase):
             i = (y*width+x)*3
             actual = tuple(pixels[i:i+3])
             reference = tuple(expected[i:i+3])
-            inside_cursor = cursor and cursor[0] <= x < cursor[0]+7 and cursor[1] <= y < cursor[1]+11
+            inside_cursor = (x,y) in cursor_pixels
             region = next((j for j, (rx,ry,rw,rh) in enumerate(regions)
                            if rx <= x < rx+rw and ry <= y < ry+rh), None)
             label = next((j for j,(rx,ry,rw,rh) in enumerate(labels)

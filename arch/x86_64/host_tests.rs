@@ -22,3 +22,10 @@ fn finite_probe_rejects_wrong_frame_and_extra_status_bits() {
         }
     }
 }
+
+#[path = "smp_topology.rs"]
+mod smp_topology;
+#[path = "shootdown.rs"]
+mod shootdown;
+#[path = "owned_mapping_tests.rs"]
+mod owned_mapping_tests;

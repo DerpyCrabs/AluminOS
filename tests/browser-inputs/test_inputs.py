@@ -24,6 +24,46 @@ class Inputs(unittest.TestCase):
             self.records.append(dict(name=name, kind=kind, source=str(source),
                                      recorded_source=str(source), sha256=hashlib.sha256(source.read_bytes()).hexdigest()))
 
+    def test_historical_source_selection_is_explicit_exact_and_truthful(self):
+        current=self.root/'shared.cpp';current.write_text('new shared implementation')
+        snapshot=self.root/'fixtures'/'frozen.cpp';snapshot.parent.mkdir();snapshot.write_text('preserved archive source')
+        sha=hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        sources={'shared.cpp':sha}
+        selection={'shared.cpp':{'path':'fixtures/frozen.cpp','sha256':sha}}
+        self.assertEqual(module.verify_sources(self.root,sources,selection),{'fixtures/frozen.cpp':sha})
+        for invalid in [{}, {'shared.cpp':dict(selection['shared.cpp'],sha256='0'*64)},
+                        {'shared.cpp':dict(selection['shared.cpp'],path='../escape')},
+                        {'other.cpp':selection['shared.cpp']}]:
+            with self.assertRaises(ValueError):module.verify_sources(self.root,sources,invalid)
+        snapshot.write_text('mutated historical source')
+        with self.assertRaises(ValueError):module.verify_sources(self.root,sources,selection)
+
+    def test_compatibility_derivative_changes_only_the_authenticated_entry(self):
+        source=self.root/'compatibility.h';source.write_text('global browser identity')
+        pin=hashlib.sha256(source.read_bytes()).hexdigest()
+        records=[dict(name=name,source='/base/'+name,recorded_source='/base/'+name,sha256='1'*64)
+                 for name in ['libaluminos-browser-entry.a','liblagom-web.a','liblagom-webview.a']]
+        layer=dict(path='build/compatibility/entry.a',base_sha256='1'*64,sha256='2'*64,
+                   sources={'compatibility.h':pin})
+        changed,provenance=module.apply_compatibility(records,self.root,layer,self.root)
+        self.assertEqual(changed[1:],records[1:])
+        self.assertEqual(records[0]['sha256'],'1'*64)
+        self.assertEqual(changed[0]['sha256'],'2'*64)
+        self.assertEqual(provenance,{'compatibility.h':pin})
+        for bad in [dict(layer,path='../escape'),dict(layer,base_sha256='0'*64),
+                    dict(layer,sources={'compatibility.h':'0'*64})]:
+            with self.assertRaises(ValueError):module.apply_compatibility(records,self.root,bad,self.root)
+
+    def test_actual_x86_entry_fixture_matches_the_original_archive_source_pin(self):
+        root=Path(sys.argv[0]).resolve().parents[2]
+        layer=root/'toolchains/cxx/browser-interaction'
+        original=json.loads((layer/'render.lock.json').read_text())['sources']
+        selection=json.loads((layer/'x86-sources.lock.json').read_text())
+        provenance=module.verify_sources(root,original,selection)
+        record=selection['personality/libc/browser-entry/entry.cpp']
+        self.assertEqual(provenance[record['path']],original['personality/libc/browser-entry/entry.cpp'])
+        self.assertNotIn('personality/libc/browser-entry/entry.cpp',provenance)
+
     def test_derivative_requires_complete_set_and_exact_base(self):
         names=['libaluminos-browser-entry.a','liblagom-web.a','liblagom-webview.a']
         records=[dict(name=n,kind='archive',source='/old/'+n,recorded_source='/old/'+n,sha256=str(i)*64) for i,n in enumerate(names)]

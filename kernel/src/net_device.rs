@@ -35,7 +35,7 @@ mod native {
         let mut backend = prepare(host, device, frames, interpreter, launch)?;
         let runtime = backend.runtime_candidate()?;
         #[cfg(feature="test-smp-host")]
-        let irq_source=Some(backend.its_source()?);
+        let irq_source=Some(backend.service_source()?);
         Driver::initialize(backend, 100_000).map(|driver| NativeNet { host, driver, runtime,
             #[cfg(feature="test-smp-host")] irq_source,
             #[cfg(feature="test-smp-host")] irq_route:None })
@@ -47,7 +47,7 @@ mod native {
         driver: Driver<Backend, 64>,
         runtime: Arc<RuntimeDevice>,
         #[cfg(feature="test-smp-host")]
-        irq_source: Option<crate::dma::ItsSource>,
+        irq_source: Option<crate::arch::irq_boot::ServiceSource>,
         #[cfg(feature="test-smp-host")]
         irq_route: Option<crate::arch::irq_boot::ServiceRoute>,
     }
@@ -62,15 +62,13 @@ mod native {
     }
     impl NativeNet {
         #[cfg(feature="test-smp-host")]
-        pub(crate) fn prepare_irq(&mut self, destination: crate::arch::smp::StartedRedistributor,
+        pub(crate) fn prepare_irq(&mut self, destination: crate::arch::smp::ServiceDestination,
             frames: &'static Frames) -> Result<(usize,u32), IrqPrepareError> {
             let _mask=Mask::new(self.host);
             let result=(|| {
             if !self.runtime.boot() || self.irq_route.is_some() { return Err(IrqPrepareError::State); }
             let source=self.irq_source.take().ok_or(IrqPrepareError::State)?;
-            let mapping=self.host.map_its(source).map_err(IrqPrepareError::Mapping)?;
-            let target=self.host.take_service_redistributor(destination).map_err(IrqPrepareError::Destination)?;
-            let route=self.host.initialize_service_its(mapping,target,frames).map_err(IrqPrepareError::Route)?;
+            let route=crate::arch::irq_boot::prepare_service_irq(self.host,source,destination,frames).map_err(IrqPrepareError::Route)?;
             let identity=(route.notification.home(),route.notification.id());
             self.driver.enable_interrupts(&route).map_err(IrqPrepareError::Device)?;
             self.irq_route=Some(route);

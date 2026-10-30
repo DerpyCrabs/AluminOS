@@ -55,7 +55,7 @@ mod tests {
   d.batch(&[Event::Absolute{axis:Axis::X,position:((100u32*65535+511)/1023)as u16},Event::Absolute{axis:Axis::Y,position:((45u32*65535+383)/767)as u16}]);
   let mut output=Frame::new(1024,768,4096).unwrap();d.render(&mut output);
   let at=|x:usize,y:usize|&output.bytes()[y*4096+x*4..y*4096+x*4+4];
-  assert_eq!(at(40,40),[60,86,140,255]);assert_eq!(at(100,45),[255,255,255,255]);
+  assert_eq!(at(40,40),[60,86,140,255]);assert_eq!(at(100,45),[0,0,0,255]);
   assert_eq!(at(100,75),[240,240,240,255]);
  }
 

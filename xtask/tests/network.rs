@@ -1,5 +1,20 @@
 use xtask::{network, ImageCase};
 #[test]
+#[ignore = "explicit retained x86 SMP Browser evidence; no guest execution"]
+fn retained_x86_smp_browser_revalidation() {
+    let directory=std::path::PathBuf::from(std::env::var_os("ALUMINOS_RETAINED_X86_BROWSER").expect("retained guest path"));
+    let read=|name:&str|std::fs::read_to_string(directory.join(name)).unwrap();
+    let serial=read("serial.log");
+    xtask::smp::validate_x86_browser(&serial).unwrap();
+    xtask::browser::verify_qmp_clock(&read("qmp.jsonl")).unwrap();
+    xtask::browser::verify_https(&serial,&read("https/requests.log"),read("https/https-nonce").trim()).unwrap();
+    let result=read("result.txt");
+    for evidence in ["exit=Some(0)\ntimeout=false\n","shutdowns: [\"host-qmp-quit\"], rejected_event: false",
+        "commands_acknowledged: 108, final_checked: true","preedit_checked: true, pinyin_checked: true","result=Ok(Pass)"] {
+        assert!(result.contains(evidence),"{evidence}");
+    }
+}
+#[test]
 #[ignore = "explicit retained Spark guest evidence; no guest execution"]
 fn retained_stress_guest_revalidation() {
     let directory = std::path::PathBuf::from(std::env::var_os("ALUMINOS_RETAINED_STRESS").expect("retained guest path"));

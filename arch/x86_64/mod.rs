@@ -1,6 +1,6 @@
 //! x86-64 bootstrap. Architectural port access stays here.
 /// Representational ceiling; online CPU count is discovered separately.
-pub(crate) const CPU_CAPACITY: usize = 1;
+pub(crate) const CPU_CAPACITY: usize = 64;
 #[cfg(feature = "test-cxx")]
 pub mod cxx_image;
 #[cfg(feature = "test-cxx")]
@@ -14,6 +14,17 @@ global_asm!(
 .section .text.entry
 .global _start
 _start:
+    cli
+    // Establish the baseline SysV SSE state before any Rust (including an
+    // inlined copy) can execute. Native images compile core with this ABI.
+    mov rax,cr0
+    and rax,-13
+    mov cr0,rax
+    mov rax,cr4
+    or rax,512
+    mov cr4,rax
+    fninit
+    ldmxcsr [rip+aluminos_initial_mxcsr]
     and rsp, -16
     call checked_kernel_entry
 2:  cli
@@ -26,6 +37,10 @@ checked_kernel_entry:
     sete dil
     movzx edi, dil
     jmp kernel_main
+.section .rodata
+.balign 4
+aluminos_initial_mxcsr:
+    .long 0x1f80
 "#
 );
 pub fn halt() -> ! {
@@ -75,6 +90,8 @@ pub mod memory_probe;
 pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::X86_64_4LVL;
 
 pub mod unwind;
+#[cfg(feature = "test-cxx")]
+mod native_math;
 
 pub mod interrupt;
 pub mod time;
@@ -83,3 +100,18 @@ pub mod runtime;
 
 #[cfg(feature = "test-network")]
 pub mod entropy;
+
+// Goal1c topology/retirement core; terminal AP admission is feature-gated below.
+mod smp_topology;
+mod shootdown;
+
+#[cfg(feature = "test-smp")]
+pub mod smp;
+
+#[cfg(feature = "test-smp")]
+pub(crate) mod irq_local;
+#[cfg(feature = "test-smp-scheduler")]
+pub(crate) mod smp_scheduler;
+
+#[cfg(feature="test-smp-runtime")]
+pub(crate) mod smp_retirement;

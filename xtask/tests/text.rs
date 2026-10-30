@@ -147,7 +147,13 @@ def raster(phase):
         if phase=='final':
             rect(451,283,8,12,(20,24,32)); rect(503,276,2,30,(0,0,0))
         x,y = (160,180) if phase in ('preedit','pinyin') else (700,310)
-        rect(x,y,7,11,(255,255,255))
+        arrow=['X','XX','XOX','XOOX','XOOOX','XOOOOX','XOOOOOX','XOOOOOOX',
+               'XOOOOOOOX','XOOOOOOOOX','XOOOOOOOOOX','XOOOOOOOOOOX','XOOOOOOOOOOOX',
+               'XOOOOOOOOOOOOX','XOOOOXXXXXXXXXX','XOOOXOOX','XOOX XOOX','XOX  XOOX',
+               'XX    XOOX','X     XOOX','       XOOX','       XOOX','        XX','']
+        for dy,row in enumerate(arrow):
+            for dx,cell in enumerate(row):
+                if cell in 'XO': rect(x+dx,y+dy,1,1,(0,0,0) if cell=='X' else (255,255,255))
     for j,(x,y) in enumerate([(99,200),(451,328)]):
         if phase in ('preedit','pinyin') and j==1: continue
         rect(x,y,12,8,(20,100,60) if phase in ('pinyin','final') else (40,80,180))

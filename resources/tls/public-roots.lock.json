@@ -1,0 +1,10 @@
+{
+  "source": "https://curl.se/ca/cacert.pem",
+  "documentation": "https://curl.se/docs/caextract.html",
+  "license": "MPL-2.0",
+  "mozilla_snapshot": "Tue Oct 20 13:32:40 2026 GMT",
+  "count": 118,
+  "pem_sha256": "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe",
+  "bundle_sha256": "3b3dc0f4853b9ff46167b6d03a1cc4dc526010994f77b41c693b1b7bc1c91015",
+  "format": "Repeated u32 little-endian DER length followed by certificate; no padding"
+}

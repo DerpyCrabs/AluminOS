@@ -2,6 +2,27 @@ use aluminos_desktop::Desktop;
 use aluminos_scene::{Color, Frame, Rect};
 
 #[test]
+fn software_pointer_has_an_outlined_arrow_and_transparent_corners() {
+    use aluminos_input::{Axis,Event,InputSink};
+    let mut desktop=Desktop::new(200,100).unwrap();
+    desktop.batch(&[
+        Event::Absolute{axis:Axis::X,position:((100u32*65535+99)/199)as u16},
+        Event::Absolute{axis:Axis::Y,position:((50u32*65535+49)/99)as u16},
+    ]);
+    let mut frame=Frame::new(200,100,800).unwrap();desktop.render(&mut frame);
+    let mut dark=0;let mut light=0;let mut background=0;
+    for y in 50..74 {for x in 100..116 {
+        let p=&frame.bytes()[y*800+x*4..y*800+x*4+4];
+        dark+=usize::from(p==[0,0,0,255]);
+        light+=usize::from(p==[255,255,255,255]);
+        background+=usize::from(p==[24,28,38,255]);
+    }}
+    assert!(dark>=12,"pointer needs a visible outline on white document backgrounds");
+    assert!(light>=12,"pointer needs a visible interior on dark backgrounds");
+    assert!(background>200,"the pointer must not be an opaque rectangular block");
+}
+
+#[test]
 fn owned_window_surface_is_clipped_below_title_and_replaced() {
     let mut desktop=Desktop::new(32,48).unwrap();
     let window=desktop.add_window(Rect{x:2,y:3,width:20,height:40},Color::rgba(0,0,0,255)).unwrap();

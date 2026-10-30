@@ -118,6 +118,15 @@ def raster(phase):
   for x in [76,520]:rect(x,320,10,10,(20,24,32))
  if phase=='chrome':
   rect(80,38,320,24,(255,255,255));rect(80,40,10,10,(20,24,32))
+ if phase in ('source-focus','focus'):
+  px,py=(100,330) if phase=='source-focus' else (550,330)
+  arrow=['X','XX','XOX','XOOX','XOOOX','XOOOOX','XOOOOOX','XOOOOOOX',
+         'XOOOOOOOX','XOOOOOOOOX','XOOOOOOOOOX','XOOOOOOOOOOX','XOOOOOOOOOOOX',
+         'XOOOOOOOOOOOOX','XOOOOXXXXXXXXXX','XOOOXOOX','XOOX XOOX','XOX  XOOX',
+         'XX    XOOX','X     XOOX','       XOOX','       XOOX','        XX','']
+  for dy,row in enumerate(arrow):
+   for dx,cell in enumerate(row):
+    if cell in 'XO':rect(px+dx,py+dy,1,1,(0,0,0) if cell=='X' else (255,255,255))
  return b'P6\n1024 768\n255\n'+data
 with socket.socket(socket.AF_UNIX) as p:
  p.connect(address);f=p.makefile('rb')

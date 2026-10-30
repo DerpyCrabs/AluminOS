@@ -29,6 +29,7 @@ pub struct Format {
     normal: u8,
     device: u8,
     framebuffer: Option<u8>,
+    stable_ad: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
@@ -70,8 +71,14 @@ impl Format {
             normal: s.normal_slot,
             device: s.device_slot,
             framebuffer: None,
+            stable_ad: false,
         })
     }
+    /// Prevent hardware descriptor-value mutation in an exclusively owned tree.
+    /// Every present ancestor starts accessed; every leaf starts accessed/dirty,
+    /// including RO leaves (CET is rejected). Hardware only sets these bits.
+    /// This mode rejects clearing either bit and provides no usage accounting.
+    pub fn with_stable_ad(mut self) -> Self { self.stable_ad=true; self }
     fn slot_bits(slot: u8) -> u64 {
         ((slot as u64 & 3) << 3) | ((slot as u64 & 4) << 5)
     }
@@ -127,7 +134,7 @@ impl TableEncoder for Format {
             return Err(TableError::Descriptor);
         }
         self.validate_physical(pa)?;
-        Ok(pa.get() | 3)
+        Ok(pa.get() | 3 | if self.stable_ad {0x20} else {0})
     }
     fn encode_leaf(&self, pa: PhysAddr, p: Permissions, k: MemoryKind) -> Result<u64, TableError> {
         self.validate_physical(pa)?;
@@ -143,7 +150,8 @@ impl TableEncoder for Format {
             | 1
             | if p.writable() { 2 } else { 0 }
             | if p.executable() { 0 } else { 1 << 63 }
-            | Self::slot_bits(slot))
+            | Self::slot_bits(slot)
+            | if self.stable_ad {0x60} else {0})
     }
     fn decode(&self, level: usize, raw: u64, c: Context) -> Result<Decoded<Context>, TableError> {
         if level > 3 {
@@ -152,6 +160,8 @@ impl TableEncoder for Format {
         if raw == 0 {
             return Ok(Decoded::Invalid);
         }
+        let stable = if level<3 {0x20} else {0x60};
+        if self.stable_ad && raw&stable!=stable {return Err(TableError::Descriptor);}
         let allowed = self.mask
             | if level < 3 {
                 0x27 | (1 << 63)
