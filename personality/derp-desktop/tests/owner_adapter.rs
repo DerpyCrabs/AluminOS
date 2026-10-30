@@ -9,6 +9,7 @@ use aluminos_executor::Task;
 use aluminos_scene::{Color, Rect};
 use std::cell::{Cell, RefCell};
 thread_local! {
+    static CHANGES:Cell<usize>=const{Cell::new(0)};
     static COMPOSITION:RefCell<Option<(Desktop,Registry)>>=const{RefCell::new(None)};
     static QUEUE:RefCell<Vec<Task>>=const{RefCell::new(Vec::new())};
     static REJECT:Cell<bool>=const{Cell::new(false)};
@@ -43,6 +44,12 @@ mod browser_owner {
     }
     impl BrowserOwner {
         pub fn assert_owner(&self) {}
+        pub fn composition_changed(&self) {
+            assert!(!BORROW.with(Cell::get));
+            assert!(adapter::native_borrows_clear());
+            COMPOSITION.with(|s| assert!(s.try_borrow_mut().is_ok()));
+            CHANGES.with(|n| n.set(n.get() + 1));
+        }
         pub fn die(&self) -> ! {
             panic!("adapter invariant")
         }
@@ -118,6 +125,9 @@ mod browser_owner {
 }
 mod adapter {
     include!("../../../kernel/src/derp_native.rs");
+    pub(super) fn native_borrows_clear() -> bool {
+        state().windows.try_borrow_mut().is_ok()
+    }
     pub(super) fn pending() -> usize {
         state().pending.get()
     }
@@ -235,7 +245,9 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     adapter::request_root().unwrap();
     run_one();
     assert_eq!(live(), [1, 2, 4]);
+    assert_eq!(CHANGES.with(Cell::get), 3);
     adapter::ready(4);
+    assert_eq!(CHANGES.with(Cell::get), 3); // Read/ready performs no redundant redraw.
     let token = adapter::begin(4);
     REJECT.with(|r| r.set(true));
     assert_eq!(
@@ -278,5 +290,6 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     run_one();
     assert_eq!(live(), [1, 2]);
     assert_eq!(adapter::pending(), 0);
+    assert_eq!(CHANGES.with(Cell::get), 12);
     assert_eq!(FORGOTTEN.with(|v| v.borrow().clone()), [4, 5]);
 }

@@ -55,8 +55,20 @@ unsafe impl NativeServices for Backend {
             &mut aluminos_desktop::shell::Registry,
         ) -> R,
     ) -> R {
-        let mut windows = state().windows.borrow_mut();
-        owner().with_desktop_registry(|desktop, registry| f(&mut windows, desktop, registry))
+        let (result, changed) = {
+            let mut windows = state().windows.borrow_mut();
+            owner().with_desktop_registry(|desktop, registry| {
+                let before: Vec<_> = registry.live().collect();
+                let focus = desktop.focused();
+                let result = f(&mut windows, desktop, registry);
+                let changed = focus != desktop.focused() || !before.into_iter().eq(registry.live());
+                (result, changed)
+            })
+        };
+        if changed {
+            owner().composition_changed();
+        }
+        result
     }
     fn request_open(
         &self,
@@ -192,6 +204,7 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
             };
             match admitted {
                 Ok((app, view, width, height)) => {
+                    owner().composition_changed();
                     // SAFETY: real engine owner, no native borrows/masks; static URL.
                     let result = unsafe {
                         aluminos_derp_v1_create(
@@ -207,16 +220,21 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                         view.0, result.status, result.producer
                     ));
                     if result.status != 0 && result.producer == 0 {
-                        let _mask = owner().irq_mask();
-                        let mut windows = state().windows.borrow_mut();
-                        let rollback = owner().with_desktop_registry(|desktop, registry| {
-                            windows.abort_unpublished(
-                                desktop,
-                                registry,
-                                app,
-                                ProducerState::NeverStarted,
-                            )
-                        });
+                        let rollback = {
+                            let _mask = owner().irq_mask();
+                            let mut windows = state().windows.borrow_mut();
+                            owner().with_desktop_registry(|desktop, registry| {
+                                windows.abort_unpublished(
+                                    desktop,
+                                    registry,
+                                    app,
+                                    ProducerState::NeverStarted,
+                                )
+                            })
+                        };
+                        if rollback.is_ok() {
+                            owner().composition_changed();
+                        }
                         crate::browser_guest::native_failure(format_args!(
                             "derp-native rollback view={} result={rollback:?}",
                             view.0

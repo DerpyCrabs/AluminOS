@@ -134,3 +134,14 @@ requires each missing replacement to fail, and verifies restoration. Before the
 fix, missing compiler commands incorrectly returned success using prior objects
 (`artifacts/derp/build-inputs-red01/`). Afterward both replacements fail and both
 restorations pass (`build-inputs-green01/`). This is build-input admission evidence.
+
+Registry mutation notifications consume owner.composition_changed (shellac3c8bf):
+open and NeverStarted rollback notify after all native borrows/masks end. Generic
+NativeServices.with_windows compares the bounded live tuples and Desktop focus,
+then notifies only after Windows/State borrows end. This also covers Closing,
+veto, stop-queue rollback and completed close, without redrawing for reads/ready.
+An outer native allocator mask may remain active; the helper makes no foreign
+call. ARM production-module regression verifies12 notifications across these
+transitions, none on reads, and borrow release before notification; disabling
+its change notification fails (`owner-notification-red.log`), restored behavior
+passes (`owner-notification-green03.log`). No unsafe budget increase.
