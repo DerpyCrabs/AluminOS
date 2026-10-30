@@ -795,8 +795,10 @@ fn boot(
         ),
     )?;
     if case==ImageCase::BrowserAudio && verdict.is_ok() {
+        if !xtask::browser::audio_ended_raster(&fs::read(logs.join("display.ppm"))?) {return Err("audio requires the actual rendered Ended state before quit".into());}
         let lifecycle=env::var("ALUMINOS_AUDIO_LIFECYCLE").as_deref()==Ok("1");
         if lifecycle {xtask::browser::classify_audio_lifecycle(&serial)?;}
+        if env::var("ALUMINOS_AUDIO_TEARDOWN").as_deref()==Ok("1") {xtask::browser::classify_audio_teardown(&serial)?;}
         let mut capture=Command::new("python3");capture.arg(root.join("scripts/test-browser-audio-capture.py"))
             .arg(fat.parent().unwrap().join("audio.wav"));
         if lifecycle {capture.arg("2");}

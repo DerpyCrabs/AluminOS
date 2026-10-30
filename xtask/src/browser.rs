@@ -409,7 +409,7 @@ pub fn capture_speedometer20_result(serial: &str) -> Result<Option<String>, Stri
     Ok(captured)
 }
 
-/// A native tone consumer is accepted only with real device completion, rendered
+/// A decoded media consumer is accepted only with real device completion, rendered
 /// scanout and acknowledged clean host quit; the host separately verifies WAV.
 pub fn classify_audio(code:Option<i32>,serial:&str,timed_out:bool,lifecycle:&crate::Lifecycle,display:&crate::display::DisplayEvidence)->Result<crate::Verdict,String> {
     if code!=Some(0) || timed_out || !serial.ends_with('\n') || google_fatal(serial)
@@ -458,4 +458,49 @@ pub fn classify_audio_lifecycle(serial:&str)->Result<(),String>{
         || frames.windows(2).any(|p|p[1].0<=p[0].0 || p[1].1<=p[0].1)
         || frames[2].0<47000 || frames[2].1<94000 {return Err(format!("incomplete full/replay/pause/drain/resume lifecycle: {frames:?}"));}
     Ok(())
+}
+
+/// Source replacement must retire the old stream before a new worker owns
+/// the output. Native counters reset only when the next stream is reserved.
+pub fn classify_audio_teardown(serial:&str)->Result<(),String>{
+    let mut stage=0;
+    let mut old_worker=0;
+    let mut retired=0;
+    for line in serial.lines(){
+        let Some(record)=line.strip_prefix("AluminOS: browser-native AUDIO-CONSUMER ") else {continue;};
+        let value=|key:&str|record.split_whitespace().find_map(|field|field.strip_prefix(key)?.parse::<u64>().ok());
+        if record.starts_with("begin ") {
+            let worker=value("worker=").ok_or("missing callback worker")?;
+            if stage==0 {old_worker=worker;stage=1;}
+            else if stage==4 && worker!=old_worker {stage=5;}
+            else {return Err("unexpected stream begin during replacement".into());}
+        } else if record.starts_with("discard ") {
+            if stage!=1 || value("worker=")!=Some(old_worker) || value("pending=")!=Some(1)
+                || !value("frames=").is_some_and(|n|(480..18000).contains(&n)) {return Err("replacement did not discard pending old-stream data".into());}
+            stage=2;
+        } else if record.starts_with("end ") {
+            let frames=value("frames=").ok_or("missing stream frames")?;
+            if value("completed=")!=Some(frames) {return Err("replacement left pending device data".into());}
+            if (stage==1 || stage==2) && (480..18000).contains(&frames) {retired=frames;stage=3;}
+            else if stage==5 && (24000..35000).contains(&frames) && value("nonzero=").is_some_and(|n|n>=47000) {stage=6;}
+            else {return Err("replacement stream did not play the complete source".into());}
+        } else if record.starts_with("close ") {
+            if stage!=3 || value("worker=")!=Some(old_worker) || value("frames=")!=Some(retired)
+                || value("completed=")!=Some(retired) {return Err("old stream was not closed after retirement".into());}
+            stage=4;
+        }
+    }
+    if stage!=6 {return Err("incomplete pending-stream replacement lifecycle".into());}
+    Ok(())
+}
+
+/// Semantic fixture indicator, independently rendered after the native end.
+/// The36px native URL row precedes the document; inspect the tile interior.
+pub fn audio_ended_raster(bytes:&[u8])->bool {
+    let header=b"P6\n1024 768\n255\n";
+    if bytes.len()!=header.len()+1024*768*3 || !bytes.starts_with(header){return false;}
+    (380..404).all(|y|(84..172).all(|x|{
+        let at=header.len()+(y*1024+x)*3;
+        bytes[at..at+3]==[32,160,96]
+    }))
 }

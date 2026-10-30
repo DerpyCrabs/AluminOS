@@ -148,3 +148,43 @@ regressions reject shuffled events, changed workers/rate and counter regression;
 the previous counter-only classifier accepted these. Nine browser harness tests
 and nine waveform controls pass after correction. This checks native lifecycle
 evidence; it does not substitute for the pending final-render gate.
+
+### Rendered final state and source replacement
+
+The rebased lifecycle run `run-1793401867749967872-4019486` passed native PCM and
+waveform gates, but parent inspection found its final display still said Playing.
+It does not qualify final visual EOF. The original run's capture indices and
+Ended state cannot be transferred to another run. The fixture now derives text
+and a semantic color tile from actual media state/events, including after a late
+play-Promise resolution. QMP requires a fresh, acknowledged post-final-drain
+Ended raster, rechecks the final capture, and the main gate verifies display.ppm.
+Persistent Playing, stale earlier Ended and final-raster regression time out in
+executable ARM protocol tests; the old controller fails early-quit assertions.
+These protocol peers are models, separate from the actual guest proof below.
+
+Fresh actual ARM8GiB GREEN: `run-1793402830570534912-4085254`, child
+`aarch64-browser-audio-1793402875028192743-4085254`. Same worker20 retires
+24480/33600/48960frames and47920/66128/95840nonzero samples. Host capture contains
+38920audible frames at440Hz/50.0half-period. Inspected actual captures012 Playing,
+017 Ended,020 replay Playing,022/023 Paused,024 resumed Playing,028/029 Ended;
+final display.ppm is Ended. `audio-ended-capture.txt` identifies the independent
+post-drain accepted capture. The earlier cache-stale host-controller run
+`run-1793402757383298541-4079494` was rejected by the stronger final raster gate
+and remains retained; it is not acceptance evidence.
+
+For separate normal source replacement, set `ALUMINOS_AUDIO_TEARDOWN=1` and
+`ALUMINOS_AUDIO_LIFECYCLE=0` with the reproduction environment above. Physical
+input plays, reloads the media source midstream, waits for native retirement and
+close, then plays the replacement. Actual GREEN:
+`run-1793402910479612986-4091385`, child
+`aarch64-browser-audio-1793402950462712091-4091385`: old worker20 retires9600frames
+and closes; new worker311 retires24480frames/47920nonzero samples. Host waveform
+passes27244audible frames/440Hz; inspected captures013 Playing,015 Ready after
+reload,018 Playing,023 Ended and final Ended. Original decoder/mixer archives,
+fixed0.5s WAV and compiled v6 platform object remain unchanged.
+
+This normal engine path drains before destruction; it is not proof of an explicit
+PlaybackStream pending-discard call. The earlier intentionally stricter
+pending-discard oracle rejected `run-1793402006275215983-4031525`; that data is
+retained. Real lower-driver pending-discard flush/reopen is independently covered
+in `drivers/audio/VERIFICATION.md`. Full shell/derp media acceptance remains open.

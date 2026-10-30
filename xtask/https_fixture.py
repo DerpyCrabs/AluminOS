@@ -66,13 +66,16 @@ def native_audio_tone():
 
 def native_audio_page():
     return b'''<!doctype html><meta charset="utf-8"><title>Native audio fixture</title>
-<style>body{background:#18232d;color:#eff5fa;font:24px sans-serif}button{position:absolute;top:100px;width:260px;height:80px;font:24px sans-serif}#play{left:80px}#pause{left:380px}#status{position:absolute;left:80px;top:220px}</style>
-<button id="play">Play real media</button><button id="pause">Pause</button><p id="status">Ready</p>
+<style>body{background:#18232d;color:#eff5fa;font:24px sans-serif}button{position:absolute;top:100px;width:260px;height:80px;font:24px sans-serif}#play{left:80px}#pause{left:380px}#replace{left:680px}#status{position:absolute;left:80px;top:220px}#phase{position:absolute;left:80px;top:340px;width:96px;height:32px;background:rgb(96,96,96)}</style>
+<button id="play">Play real media</button><button id="pause">Pause</button><button id="replace">Reload source</button><p id="status">Ready</p><div id="phase" aria-label="Media state"></div>
 <audio id="media" preload="auto" src="/native-tone.wav"></audio>
-<script>const media=document.getElementById('media'),status=document.getElementById('status');
-document.getElementById('play').onclick=()=>{status.textContent='Starting';media.play().then(()=>status.textContent='Playing').catch(e=>status.textContent='Error '+e.name)};
-document.getElementById('pause').onclick=()=>{media.pause();status.textContent='Paused'};
-media.onended=()=>{status.textContent='Ended';media.pause()};</script>'''
+<script>const media=document.getElementById('media'),status=document.getElementById('status'),phase=document.getElementById('phase');
+let started=false;
+function render(){const state=media.ended?'Ended':!started?'Ready':media.paused?'Paused':'Playing';status.textContent=state;phase.style.backgroundColor=({Ended:'rgb(32,160,96)',Ready:'rgb(96,96,96)',Paused:'rgb(224,160,32)',Playing:'rgb(32,96,224)'})[state]}
+document.getElementById('play').onclick=()=>{started=true;media.play().then(render).catch(e=>{status.textContent='Error '+e.name;phase.style.backgroundColor='rgb(224,32,32)'})};
+document.getElementById('pause').onclick=()=>{media.pause();render()};
+document.getElementById('replace').onclick=()=>{started=false;media.load();render()};
+media.onplaying=render;media.onpause=render;media.onended=()=>{media.pause();render()};</script>'''
 
 
 def browser_page(nonce):

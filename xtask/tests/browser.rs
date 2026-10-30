@@ -238,3 +238,71 @@ fn audio_lifecycle_requires_actual_midstream_pause_and_complete_retirement() {
         xtask::browser::classify_audio_lifecycle(&std::fs::read_to_string(path).unwrap()).unwrap();
     }
 }
+
+#[test]
+fn audio_source_replacement_requires_retirement_close_and_new_worker() {
+    let serial=[
+        "begin worker=20 rate=48000 channels=2",
+        "discard worker=20 pending=1 frames=9600",
+        "end frames=9600 completed=9600 nonzero=19000",
+        "close worker=20 frames=9600 completed=9600",
+        "begin worker=24 rate=48000 channels=2",
+        "end frames=24480 completed=24480 nonzero=47920",
+    ].map(|s|format!("AluminOS: browser-native AUDIO-CONSUMER {s}\n")).concat();
+    assert!(xtask::browser::classify_audio_teardown(&serial).is_ok());
+    let drained=serial.lines().filter(|s|!s.contains("discard worker")).collect::<Vec<_>>().join("\n");
+    assert!(xtask::browser::classify_audio_teardown(&drained).is_ok());
+    for bad in [
+        serial.replace("pending=1","pending=0"),
+        serial.replace("completed=9600","completed=9120"),
+        serial.lines().filter(|s|!s.contains("close worker")).collect::<Vec<_>>().join("\n"),
+        serial.replace("worker=24","worker=20"),
+        serial.replace("nonzero=47920","nonzero=30000"),
+        serial.replace("frames=24480 completed=24480","frames=48960 completed=48960"),
+    ] {assert!(xtask::browser::classify_audio_teardown(&bad).is_err());}
+    if let Ok(path)=std::env::var("BROWSER_AUDIO_TEARDOWN_SERIAL") {
+        xtask::browser::classify_audio_teardown(&std::fs::read_to_string(path).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn audio_end_requires_actual_complete_semantic_raster() {
+    let header=b"P6\n1024 768\n255\n";
+    let mut ppm=header.to_vec();ppm.resize(header.len()+1024*768*3,0);
+    assert!(!xtask::browser::audio_ended_raster(&ppm));
+    for color in [[32,96,224],[224,160,32],[32,160,96]] {
+        for y in 380..404 {for x in 84..172 {
+            let at=header.len()+(y*1024+x)*3;ppm[at..at+3].copy_from_slice(&color);
+        }}
+        assert_eq!(xtask::browser::audio_ended_raster(&ppm),color==[32,160,96]);
+    }
+    assert!(!xtask::browser::audio_ended_raster(&ppm[..ppm.len()-1]));
+    ppm[header.len()+(380*1024+84)*3]=0;
+    assert!(!xtask::browser::audio_ended_raster(&ppm));
+    if let Ok(path)=std::env::var("BROWSER_AUDIO_ENDED_RASTER") {
+        assert!(xtask::browser::audio_ended_raster(&std::fs::read(path).unwrap()));
+    }
+}
+
+#[test]
+fn audio_qmp_waits_for_fresh_ended_raster_and_times_out_other_states() {
+    use std::{fs,process::Command,time::{Duration,SystemTime,UNIX_EPOCH}};
+    let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("target/audio-qmp-regression")
+        .join(format!("{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    for mode in ["delayed","never","stale","regressed"] {
+        let dir=root.join(mode);fs::create_dir_all(&dir).unwrap();
+        let serial=dir.join("serial.log");fs::write(&serial,"").unwrap();
+        let (completion,lifecycle,display,_)=xtask::qmp::run_browser_audio_qmp(
+            Command::new("python3").args(["-c",include_str!("../fixtures/audio_qmp_peer.py"),mode]).arg(&serial),
+            Duration::from_millis(1200),&dir.join("qmp.jsonl"),&serial,&dir.join("display.ppm")).unwrap();
+        if mode=="delayed" {
+            assert!(!completion.timed_out);
+            assert!(display.quit_acknowledged);
+            assert_eq!(lifecycle.shutdowns,["host-qmp-quit"]);
+            assert!(xtask::browser::audio_ended_raster(&fs::read(dir.join("display.ppm")).unwrap()));
+        } else {
+            assert!(completion.timed_out,"{mode} must hit the bounded deadline");
+            assert!(!display.quit_requested,"{mode} must never grant acceptance");
+        }
+    }
+}
