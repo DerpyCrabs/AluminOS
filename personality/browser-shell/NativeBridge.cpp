@@ -20,6 +20,7 @@ ShellSnapshot aluminos_shell_snapshot_v1();
 struct ShellBytes {uint8_t const* data;size_t length;};
 ShellBytes aluminos_shell_initial_url_v1();
 u32 aluminos_shell_focus_v1(u64);
+u32 aluminos_shell_open_application_v1(u32);
 u32 aluminos_shell_bounds_v1(u64,i32,i32,u32,u32);
 struct ShellRegion {i32 x,y;u32 width,height;};
 u32 aluminos_shell_regions_v1(ShellRegion const*,size_t);
@@ -71,11 +72,15 @@ JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
     }
     return Value(aluminos_shell_regions_v1(data.data(),data.size())!=0);
 }
+JS::ThrowCompletionOr<Value> open_application(u64,JS::VM& vm) {
+    auto name=TRY(vm.argument(0).to_string(vm));
+    return Value(name=="derp"sv && aluminos_shell_open_application_v1(1)!=0);
+}
 JS::ThrowCompletionOr<Value> unsupported(u64,JS::VM&) {return Value(false);}
 void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
     AluminOSShell::Method const methods[]={ {"setInteractiveRegions"sv,1,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
-        {"openApplication"sv,1,unsupported},{"createBrowser"sv,1,unsupported},{"close"sv,1,unsupported},{"setBounds"sv,5,bounds},
+        {"openApplication"sv,1,open_application},{"createBrowser"sv,1,unsupported},{"close"sv,1,unsupported},{"setBounds"sv,5,bounds},
         {"navigate"sv,2,unsupported},{"back"sv,1,unsupported},{"forward"sv,1,unsupported},{"reload"sv,1,unsupported} };
     AluminOSShell::install_bindings(realm,global,view,"aluminosShell"sv,methods);
 }

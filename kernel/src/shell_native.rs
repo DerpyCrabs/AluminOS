@@ -21,7 +21,9 @@ unsafe extern "C" {
  fn aluminos_shell_v1_tick(view:u64);
 }
 pub fn start() {
- let owner=shell_owner();owner.assert_owner();owner.attach_shell(2);
+ let owner=shell_owner();owner.assert_owner();
+ crate::derp_native::initialize().expect("native application services");
+ owner.attach_shell(2);
  let html=include_bytes!(env!("ALUMINOS_SHELL_HTML"));
  // SAFETY: authenticated engine owner after ordinary startup, no native borrow;
  // immutable image-lifetime HTML and a fresh view identity.
@@ -30,6 +32,7 @@ pub fn start() {
  assert_eq!(status,0,"shell view startup");
 }
 pub fn tick() {
+ crate::derp_native::poll();
  // SAFETY: outer owner pump returned; no callback, mask or native borrow spans it.
  unsafe {aluminos_shell_v1_tick(2)}
 }
@@ -119,4 +122,13 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
   Command::ViewKey{key,state,modifiers,..}=>aluminos_shell_v1_key(view,u32::from(state!=aluminos_input::KeyState::Released),crate::browser_input::browser_key(key),crate::browser_input::browser_modifiers(modifiers),if state!=aluminos_input::KeyState::Released{scalar(key,modifiers)}else{0},u32::from(state==aluminos_input::KeyState::Repeat)),
   Command::ViewResize{width,height,..}=>aluminos_shell_v1_resize(view,width,height),_=>unreachable!()}};
  Some(crate::browser_input::view_disposition(command,status))
+}
+
+/// UI names the application role; native policy owns its root target and view.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_open_application_v1(application:u32)->u32 {
+ let owner=shell_owner();owner.assert_owner();if application!=1{return 0;}
+ let accepted=crate::derp_native::request_root().is_ok();
+ crate::browser_guest::native_failure(format_args!("shell-application kind={application} accepted={accepted}"));
+ u32::from(accepted)
 }
