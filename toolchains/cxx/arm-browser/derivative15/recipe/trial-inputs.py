@@ -51,7 +51,7 @@ def cpu_policy(descriptor, policy):
 
 
 def freeze(output, selection):
-    require(socket.gethostname().split('.')[0] == 'spark-acb5', 'Spark3 only')
+    require(socket.gethostname().split('.')[0] in ('spark-a862', 'spark-acb5'), 'Spark2/3 only')
     match = re.fullmatch(r'([a-zA-Z0-9_-]+)@([0-9a-f]{64})', selection)
     require(match is not None, 'selection must be id@sha256')
     candidate, expected = match.groups()
