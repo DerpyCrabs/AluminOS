@@ -69,12 +69,22 @@ existing native networking. Fixed PL011/GIC/timer platform devices are separate
 from PCI and retained through ACPI admission.
 
 Block persistence is not required by current derp server file flows: the host
-backend owns those files. No unused block/USB/NVMe controller was added. Native
-block persistence, sound capture, arbitrary formats/rates, asynchronous audio
-backpressure/mixing and browser codec/PCM consumer integration remain open.
-The audio profile is a separate diagnostic; enabling sound in a browser launch
-needs an explicit combined board contract and owner composition. The trait has
-one backend; a second audio backend/conformance milestone is not claimed.
+backend owns those files. No unused block/USB/NVMe controller was added. At this
+initial standalone milestone, asynchronous backpressure and browser PCM/codec
+integration were still open; the later sections and consumer README record
+subsequent qualification. Native block persistence, sound capture, arbitrary
+hardware/rates and generic mixing remain open. The trait has one backend; a
+second audio backend/conformance milestone is not claimed.
+
+The later explicit BrowserAudio contract combines GPU, network, two input
+functions and sound with the firmware boot block/host bridge. The latest real
+ARM guest on parent555492d reports seven PCI functions and exercises actual GPU
+scanout, physical input, authenticated HTTP and decoded FLAC playback. Exact
+launch and source evidence: `run-1793403849316626138-4146975`, child
+`aarch64-browser-audio-1793403888916909773-4146975`. It uses KVM, one CPU and the
+explicitly authorized8GiB memory profile; the earlier2GiB failure is retained.
+The shell feature and full derp app/video consumer are not qualified by that
+browser diagnostic. No combined ShellAudio admission was added.
 
 ## Nonblocking periods
 
