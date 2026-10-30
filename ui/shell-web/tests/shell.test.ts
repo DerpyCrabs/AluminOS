@@ -15,6 +15,8 @@ test('compiled shell routes controls through native identities and refreshes on 
   const calls: unknown[][] = []
   const regions: unknown[] = []
   let appLaunchAccepted = false
+  let focusAccepted = true
+  let nextFocusState: ShellState | undefined
   window.HTMLElement.prototype.getBoundingClientRect = function () {
     if (this.classList.contains('panel')) return new window.DOMRect(0, 0, 1024, 40)
     if (this.classList.contains('launcher')) return new window.DOMRect(14, 53, 340, 470)
@@ -42,7 +44,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     back: id => { calls.push(['back', id]); return true },
     forward: id => { calls.push(['forward', id]); return true },
     reload: id => { calls.push(['reload', id]); return true },
-    focus: id => { calls.push(['focus', id]); return true },
+    focus: id => { calls.push(['focus', id]); if (nextFocusState) { state = nextFocusState; nextFocusState = undefined }; return focusAccepted },
     setBounds: (...args) => { calls.push(['setBounds', ...args]); return true },
     close: id => { calls.push(['close', id]); return true },
   }
@@ -110,14 +112,23 @@ test('compiled shell routes controls through native identities and refreshes on 
     // Only the native state event removes the window; the frontend never
     // invents successful close or creates a replacement browser texture.
     assert.ok(document.querySelector('.window-title'))
+    calls.length = 0
+    focusAccepted = false
     ;(document.querySelector('.titlebar') as any).dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 7, clientX: 100, clientY: 90 }))
-    state = { ...state, revision: '2', output: { width: 800, height: 600 } }
+    window.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 7, clientX: 110, clientY: 110 }))
+    assert.deepEqual(calls, [['focus', '9007199254740993']], 'rejected focus cannot begin a drag')
+    focusAccepted = true
+    nextFocusState = { ...state, revision: '2', windows: state.windows.map((item, index) => index ? item : { ...item, bounds: { ...item.bounds, x: 96, y: 100 } }) }
+    ;(document.querySelector('.titlebar') as any).dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 7, clientX: 100, clientY: 90 }))
+    window.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 7, clientX: 110, clientY: 110 }))
+    assert.deepEqual(calls.pop(), ['setBounds', '9007199254740993', 106, 120, 400, 300], 'drag starts from geometry refreshed after native focus')
+    state = { ...state, revision: '3', output: { width: 800, height: 600 } }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
     calls.length = 0
     window.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 7, clientX: 200, clientY: 180 }))
     assert.equal(calls.some(call => call[0] === 'setBounds'), false, 'output reflow cancels the old gesture')
-    state = { ...state, revision: '3', focused: null, windows: [] }
+    state = { ...state, revision: '4', focused: null, windows: [] }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
     assert.equal(document.querySelector('.window-title'), null)

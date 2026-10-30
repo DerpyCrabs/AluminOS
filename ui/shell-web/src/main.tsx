@@ -12,12 +12,13 @@ const bridge = () => {
   return window.aluminosShell
 }
 function perform(action: () => void) {
-  Effect.runSync(Effect.try({ try: action, catch: (error) => String(error) }).pipe(
-    Effect.catch(error => Effect.sync(() => { if (owner.read().error !== error) owner.patch({ error }) })),
+  return Effect.runSync(Effect.try({ try: action, catch: (error) => String(error) }).pipe(
+    Effect.map(() => true),
+    Effect.catch(error => Effect.sync(() => { if (owner.read().error !== error) owner.patch({ error }); return false })),
   ))
 }
 function refresh() {
-  perform(() => {
+  return perform(() => {
     const state = bridge().snapshot()
     const current = owner.read()
     if (current.state?.revision === state.revision) return
@@ -58,13 +59,17 @@ function launch(action: () => boolean, message: string) {
 }
 function openBrowser(url: string) { launch(() => bridge().createBrowser(url), 'The browser could not be opened') }
 function openApplication() { launch(() => bridge().openApplication('derp'), 'The application could not be opened') }
-function focus(id: string) { perform(() => { accepted(bridge().focus(id)); refresh() }) }
+function focus(id: string) { return perform(() => accepted(bridge().focus(id))) && refresh() }
 type Gesture = { readonly id: string; readonly pointer: number; readonly x: number; readonly y: number; readonly initial: Rect; readonly resize: boolean }
 let gesture: Gesture | undefined
 function start(event: PointerEvent, item: WindowRecord, resize: boolean) {
   if (event.button !== 0 || item.closing) return
-  event.preventDefault(); focus(item.id)
-  gesture = { id: item.id, pointer: event.pointerId, x: event.clientX, y: event.clientY, initial: item.bounds, resize }
+  event.preventDefault(); gesture = undefined
+  if (!focus(item.id)) return
+  const state = owner.read().state
+  const current = state?.windows.find(w => w.id === item.id && !w.closing)
+  if (!current || state?.focused !== item.id) return
+  gesture = { id: item.id, pointer: event.pointerId, x: event.clientX, y: event.clientY, initial: current.bounds, resize }
 }
 function move(event: PointerEvent) {
   const state = owner.read().state, g = gesture

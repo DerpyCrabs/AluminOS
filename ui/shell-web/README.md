@@ -62,6 +62,10 @@ DOM drag so coordinates from the old state cannot move a reflowed window. Addres
 drafts for removed windows are discarded. The ARM production-bundle DOM test
 reproduces a pointer move after output reflow: the prior bundle incorrectly sends
 setBounds, while the corrected frontend emits no stale geometry command.
+Dragging also requires native focus admission and a successful snapshot refresh.
+It starts from the current focused window's refreshed bounds. ARM bundle tests
+reject the prior behavior that moved after a failed focus and used stale bounds
+when the native owner changed geometry during focus.
 
 Build with Node26/npm on an ARM runner:
 
