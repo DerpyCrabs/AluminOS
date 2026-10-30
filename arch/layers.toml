@@ -118,7 +118,7 @@ allow = ["drivers/net", "smoltcp"]
 
 [[layer]]
 path = "services/tls"
-allow = ["rustls", "chacha20poly1305", "sha2", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "spin", "rcgen", "getrandom"]
+allow = ["rustls", "chacha20poly1305", "sha2", "rsa", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "spin", "rcgen", "getrandom"]
 
 [[layer]]
 path = "tests/boot-https"
@@ -162,7 +162,7 @@ allow = ["services/network", "drivers/net", "services/tls", "rustls", "rcgen", "
 
 [[layer]]
 path = "tests/browser-services"
-allow = ["personality/browser-services", "personality/browser-runtime", "services/http"]
+allow = ["personality/browser-services", "personality/browser-runtime", "services/http", "services/network"]
 
 [[layer]]
 path = "tests/personality-threads"
