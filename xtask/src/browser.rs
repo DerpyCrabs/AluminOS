@@ -430,17 +430,32 @@ pub fn classify_audio(code:Option<i32>,serial:&str,timed_out:bool,lifecycle:&cra
 
 pub fn classify_audio_lifecycle(serial:&str)->Result<(),String>{
     let mut frames=Vec::new();
+    let mut worker=None;
+    let mut active=false;
     for line in serial.lines(){
+        if let Some(fields)=line.strip_prefix("AluminOS: browser-native AUDIO-CONSUMER begin ") {
+            let value=|key:&str|fields.split_whitespace().find_map(|field|field.strip_prefix(key)?.parse::<u64>().ok());
+            let current=value("worker=").filter(|id|*id!=0).ok_or("missing native audio worker")?;
+            if active || frames.len()>=3 || worker.is_some_and(|id|id!=current)
+                || value("rate=")!=Some(48000) || value("channels=")!=Some(2) {
+                return Err("audio lifecycle changed worker/output shape or overlapped starts".into());
+            }
+            worker=Some(current);active=true;
+        }
         if let Some(fields)=line.strip_prefix("AluminOS: browser-native AUDIO-CONSUMER end "){
+            if !active {return Err("audio lifecycle retired without an active start".into());}
             let value=|key:&str|fields.split_whitespace().find_map(|field|field.strip_prefix(key)?.parse::<u64>().ok());
             let completed=value("completed=").ok_or("missing retired lifecycle frames")?;
             let submitted=value("frames=").ok_or("missing submitted lifecycle frames")?;
             if submitted!=completed {return Err("lifecycle left pending device samples".into());}
             frames.push((submitted,value("nonzero=").ok_or("missing genuine lifecycle samples")?));
+            active=false;
         }
     }
-    if frames.len()!=3 || serial.matches("AUDIO-CONSUMER begin worker=").count()!=3
-        || frames[0].0<24000 || frames[1].0<=frames[0].0+2400 || frames[1].0>=frames[0].0+18000
+    if frames.len()!=3 || active {return Err("missing complete lifecycle pairs".into());}
+    let paused=frames[1].0.checked_sub(frames[0].0).ok_or("lifecycle frame counter regressed")?;
+    if frames[0].0<24000 || paused<=2400 || paused>=18000
+        || frames.windows(2).any(|p|p[1].0<=p[0].0 || p[1].1<=p[0].1)
         || frames[2].0<47000 || frames[2].1<94000 {return Err(format!("incomplete full/replay/pause/drain/resume lifecycle: {frames:?}"));}
     Ok(())
 }

@@ -132,3 +132,19 @@ a second full play masquerading as a midstream pause and lost source extent.
 The fixed1clip capture gate is unchanged; lifecycle explicitly requires2clips.
 Discard is deliberately distinct from drain in the implementation and staging
 contract; pending-data discard/destructor qualification remains separately open.
+
+Parent review also inspected rebased run `run-1793401867749967872-4019486`, child
+`aarch64-browser-audio-1793401912556415503-4019486`: same worker20, fully retired
+24480/33600/48960frame cycles, two full source clips and38920audible host frames.
+Actual captures show Paused then Playing after resume. Its final screendump still
+says Playing despite the third native drain; waiting for the actual final Ended
+repaint remains a separate UI-oracle correction. Do not transfer frame indices
+or visual conclusions from the earlier run. Parent review data is retained under
+`target/parallel-arm-integration/browser-audio-lifecycle-review/`.
+
+The classifier now requires ordered begin/end pairs from one nonzero worker,
+the negotiated output shape and increasing cumulative counters. ARM negative
+regressions reject shuffled events, changed workers/rate and counter regression;
+the previous counter-only classifier accepted these. Nine browser harness tests
+and nine waveform controls pass after correction. This checks native lifecycle
+evidence; it does not substitute for the pending final-render gate.

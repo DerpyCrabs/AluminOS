@@ -225,4 +225,16 @@ fn audio_lifecycle_requires_actual_midstream_pause_and_complete_retirement() {
         serial.replace("frames=34560 completed=34560","frames=49440 completed=49440"),
         serial.replace("nonzero=95840","nonzero=80000"),
     ] {assert!(xtask::browser::classify_audio_lifecycle(&bad).is_err());}
+    let lines=serial.lines().collect::<Vec<_>>();
+    for bad in [
+        serial.replacen("worker=20","worker=21",1),
+        [lines[0],lines[2],lines[1],lines[3],lines[4],lines[5]].join("\n"),
+        [lines[1],lines[0],lines[2],lines[3],lines[4],lines[5]].join("\n"),
+        serial.replacen("rate=48000","rate=44100",1),
+        serial.replace("frames=24960 completed=24960","frames=18446744073709551615 completed=18446744073709551615"),
+        serial.replace("nonzero=67088","nonzero=96000"),
+    ] {assert!(xtask::browser::classify_audio_lifecycle(&bad).is_err(),"accepted wrong owner/order/output shape: {bad}");}
+    if let Ok(path)=std::env::var("BROWSER_AUDIO_LIFECYCLE_SERIAL") {
+        xtask::browser::classify_audio_lifecycle(&std::fs::read_to_string(path).unwrap()).unwrap();
+    }
 }
