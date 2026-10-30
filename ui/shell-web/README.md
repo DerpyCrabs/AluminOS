@@ -37,6 +37,11 @@ colors. Solid, CEF, its wire protocol and Linux services are not dependencies.
 Further native minimize/maximize, edge resize and workspace interactions need
 matching native policy and guest gates; no frontend-only state simulates them.
 
+An initial Ladybird shell capture exposed missing decorative Unicode glyphs.
+Chrome icons now use inline SVG paths and retain explicit button labels. The ARM
+production-bundle test verifies SVG namespaces and unchanged native dispatch;
+guest capture confirmation of those icons remains part of embedding acceptance.
+
 Build with Node26/npm on an ARM runner:
 
 ```sh

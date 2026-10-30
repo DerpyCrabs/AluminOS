@@ -44,6 +44,9 @@ test('compiled shell routes controls through native identities and refreshes on 
     await import(pathToFileURL(new URL(bundle, assets).pathname).href)
     await settle()
     assert.equal(document.querySelector('.window-title')?.textContent, 'Notes')
+    for (const selector of ['.window-mark svg', '.chevron svg', '.reload svg', '.close svg']) {
+      assert.equal(document.querySelector(selector)?.namespaceURI, 'http://www.w3.org/2000/svg', selector)
+    }
     assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }])
     const address = document.querySelector('.browser-address input') as any
     address.value = 'https://example.com/next'

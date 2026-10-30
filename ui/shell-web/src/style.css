@@ -351,3 +351,7 @@ input:focus-visible {
 
 /* Promoted rectangles are opaque to match native mask/input bounds. */
 .launcher, .error { border-radius: 0; box-shadow: none; }
+
+.icon { display: block; width: 18px; height: 18px; flex: none; pointer-events: none; }
+.window-mark, .close, .address-row button { display: flex; align-items: center; justify-content: center; }
+.app-icon .icon { width: 28px; height: 28px; }

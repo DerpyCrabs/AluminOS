@@ -2,6 +2,7 @@ import { Effect } from 'effect'
 import { domMount, list, makeMount, modelOwner, view } from 'effectweb'
 import { desktopRegions, gestureBounds, visibleChrome, TITLE_HEIGHT, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
 import './style.css'
+import { Icon } from './Icon'
 
 declare global { interface Window { aluminosShell?: ShellBridge } }
 interface Model { readonly state: ShellState | null; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>> }
@@ -82,26 +83,26 @@ const App = view<Model>(model => {
     {list(desktopRegions(state), key, region => <div class="wallpaper" style={position(region)} />)}
     {list(chrome(state), piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)}>
       {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onPointerDown={(e: PointerEvent) => start(e, piece.item, false)} onDblClick={() => focus(piece.item.id)}>
-        <span class="window-mark" title={piece.item.title}>{piece.item.role === 'browser' ? '◉' : '▦'}</span>
+        <span class="window-mark" title={piece.item.title}><Icon name={piece.item.role === 'browser' ? 'browser' : 'app'} /></span>
         {piece.item.role === 'browser' ? <div class="browser-controls" onPointerDown={(e: PointerEvent) => e.stopPropagation()}>
-          <button class="history" aria-label={`Back in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoBack === false} onClick={() => perform(() => accepted(bridge().back(piece.item.id)))}>‹</button>
-          <button class="history" aria-label={`Forward in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoForward === false} onClick={() => perform(() => accepted(bridge().forward(piece.item.id)))}>›</button>
+          <button class="history" aria-label={`Back in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoBack === false} onClick={() => perform(() => accepted(bridge().back(piece.item.id)))}><Icon name="back" /></button>
+          <button class="history" aria-label={`Forward in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoForward === false} onClick={() => perform(() => accepted(bridge().forward(piece.item.id)))}><Icon name="forward" /></button>
           <form class="browser-address" onSubmit={(e: SubmitEvent) => { e.preventDefault(); perform(() => {
             accepted(bridge().navigate(piece.item.id, owner.read().drafts[piece.item.id] ?? piece.item.url))
             const drafts = { ...owner.read().drafts }; delete drafts[piece.item.id]; owner.patch({ drafts }); refresh()
           }) }}>
             <input type="url" aria-label={`Address for ${piece.item.title || 'browser'}`} value={model.drafts[piece.item.id] ?? piece.item.url} onInput={(e: Event) => owner.patch({ drafts: { ...owner.read().drafts, [piece.item.id]: (e.target as HTMLInputElement).value } })} required />
-            <button type="button" class="reload" aria-label={`Reload ${piece.item.title || 'browser'}`} onClick={() => perform(() => accepted(bridge().reload(piece.item.id)))}>↻</button>
+            <button type="button" class="reload" aria-label={`Reload ${piece.item.title || 'browser'}`} onClick={() => perform(() => accepted(bridge().reload(piece.item.id)))}><Icon name="reload" /></button>
           </form>
         </div> : <span class="window-title">{piece.item.title || 'Application'}</span>}
-        <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '…' : '×'}</button>
+        <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '...' : <Icon name="close" />}</button>
       </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} onPointerDown={(e: PointerEvent) => start(e, piece.item, true)} />}
     </div>)}
-    <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={() => owner.patch({ launcher: !model.launcher })}><span class="brand-mark">A</span>AluminOS<span class="chevron">⌄</span></button>
+    <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={() => owner.patch({ launcher: !model.launcher })}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
       <nav class="tasks" aria-label="Open windows">{list(state.windows, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
       <span class="system-status">{state.output.width} × {state.output.height}</span>
     </header>
-    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open a browser and make yourself at home.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon">◉</span><span><strong>Ladybird</strong><small>Explore the web</small></span><span>↗</span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address">↗</button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open a browser and make yourself at home.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
     {model.error ? <aside class="error" role="alert" use={promotedSurface}><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
   </main>
 })
