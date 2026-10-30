@@ -20,6 +20,7 @@ pub struct Driver<T: Transport> {
     notify: [u64; 4],
     stream: u32,
     budget: usize,
+    tx_pending: bool,
     state: State,
 }
 impl<T: Transport> Driver<T> {
@@ -55,6 +56,7 @@ impl<T: Transport> Driver<T> {
             notify,
             stream: 0,
             budget,
+            tx_pending: false,
             state: State::Idle,
         };
         let result = (|| {
@@ -107,49 +109,41 @@ impl<T: Transport> Driver<T> {
         if budget == 0 {
             return Err(Error::Bounds);
         }
-        let result = (|| {
-            if self.transport.status()? != 15 {
-                return Err(Error::Status);
-            }
-            let queue = &mut self.queues[index];
-            for (index, word) in request.chunks_exact(4).enumerate() {
-                queue.write_buffer(
-                    0,
-                    index * 4,
-                    Width::U32,
-                    u32::from_le_bytes(word.try_into().unwrap()) as u64,
-                )?;
-            }
-            for at in (0..response.len()).step_by(4) {
-                queue.write_buffer(1, at, Width::U32, 0)?;
-            }
-            queue.submit_request(0, request.len() as u32, 1, response.len() as u32)?;
-            queue.before_doorbell();
-            self.transport.notify(index as u16, self.notify[index])?;
-            for _ in 0..budget {
-                if let Some(done) = queue.pop_used()? {
-                    if done.id != 0 || done.len != response.len() as u32 {
-                        return Err(Error::Queue);
-                    }
-                    for (index, word) in response.chunks_exact_mut(4).enumerate() {
-                        word.copy_from_slice(
-                            &(queue.read_buffer(1, index * 4, Width::U32)? as u32).to_le_bytes(),
-                        );
-                    }
-                    if response[..4] != 0x8000u32.to_le_bytes() {
-                        return Err(Error::Config);
-                    }
-                    return Ok(());
-                }
-                core::hint::spin_loop();
-            }
-            Err(Error::Busy)
-        })();
-        if result.is_err() {
-            self.fail();
+        self.submit(index,request,response.len())?;
+        for _ in 0..budget {
+            if self.poll(index,response)?.is_some() { return Ok(()); }
+            core::hint::spin_loop();
         }
-        result
+        self.fail(); Err(Error::Busy)
     }
+    fn submit(&mut self,index:usize,request:&[u8],response_len:usize)->Result<(),Error> {
+        let result=(|| {
+            if self.state==State::Failed || self.transport.status()?!=15 {return Err(Error::Status);}
+            let queue=&mut self.queues[index];
+            for (at,word) in request.chunks_exact(4).enumerate() {
+                queue.write_buffer(0,at*4,Width::U32,u32::from_le_bytes(word.try_into().unwrap()) as u64)?;
+            }
+            for at in (0..response_len).step_by(4) {queue.write_buffer(1,at,Width::U32,0)?;}
+            queue.submit_request(0,request.len() as u32,1,response_len as u32)?;
+            queue.before_doorbell();self.transport.notify(index as u16,self.notify[index])
+        })();
+        if result.is_err(){self.fail();} result
+    }
+    fn poll(&mut self,index:usize,response:&mut [u8])->Result<Option<()>,Error> {
+        let result=(|| {
+            if self.state==State::Failed || self.transport.status()?!=15 {return Err(Error::Status);}
+            let queue=&mut self.queues[index];
+            let Some(done)=queue.pop_used()? else {return Ok(None);};
+            if done.id!=0 || done.len!=response.len() as u32 {return Err(Error::Queue);}
+            for (at,word) in response.chunks_exact_mut(4).enumerate() {
+                word.copy_from_slice(&(queue.read_buffer(1,at*4,Width::U32)? as u32).to_le_bytes());
+            }
+            if response[..4]!=0x8000u32.to_le_bytes(){return Err(Error::Config);}
+            Ok(Some(()))
+        })();
+        if result.is_err(){self.fail();} result
+    }
+
     fn control(&mut self, code: u32, budget: usize) -> Result<(), Error> {
         let mut request = [0u8; 8];
         request[..4].copy_from_slice(&code.to_le_bytes());
@@ -185,19 +179,15 @@ impl<T: Transport> Driver<T> {
     }
     /// Exactly one 10ms period (480 stereo frames). Completion releases the
     /// copied DMA buffer only after the host's PCM status has been acquired.
-    pub fn write(&mut self, samples: &[i16], budget: usize) -> Result<(), Error> {
-        if self.state != State::Running {
-            return Err(Error::Status);
+    pub fn write(&mut self,samples:&[i16],budget:usize)->Result<(),Error> {
+        use aluminos_audio::QueuedPlayback;
+        if budget==0 {return Err(Error::Bounds);}
+        self.try_write_period(samples).map_err(|e|match e {aluminos_audio::Error::Busy=>Error::Busy,aluminos_audio::Error::InvalidPeriod=>Error::Bounds,_=>Error::Status})?;
+        for _ in 0..budget {
+            if self.poll_period().map_err(|_|Error::Config)?.is_some(){return Ok(());}
+            core::hint::spin_loop();
         }
-        if samples.len() != PERIOD_BYTES / 2 {
-            return Err(Error::Bounds);
-        }
-        let mut request = [0u8; PERIOD_BYTES + 4];
-        request[..4].copy_from_slice(&self.stream.to_le_bytes());
-        for (sample, bytes) in samples.iter().zip(request[4..].chunks_exact_mut(2)) {
-            bytes.copy_from_slice(&sample.to_le_bytes());
-        }
-        self.request(2, &request, &mut [0; 8], budget)
+        self.fail();Err(Error::Busy)
     }
     pub fn stop(&mut self, budget: usize) -> Result<(), Error> {
         if self.state != State::Running {
@@ -208,6 +198,7 @@ impl<T: Transport> Driver<T> {
         Ok(())
     }
     pub fn release(&mut self, budget: usize) -> Result<(), Error> {
+        if self.tx_pending {return Err(Error::Busy);}
         if !matches!(self.state, State::Prepared | State::Stopped) {
             return Err(Error::Status);
         }
@@ -242,5 +233,26 @@ impl<T: Transport> aluminos_audio::Playback for Driver<T> {
         self.stop(self.budget)
             .and_then(|()| self.release(self.budget))
             .map_err(|_| aluminos_audio::Error::Device)
+    }
+}
+
+impl<T:Transport> aluminos_audio::QueuedPlayback for Driver<T> {
+    fn try_write_period(&mut self,samples:&[i16])->Result<(),aluminos_audio::Error> {
+        use aluminos_audio::Error as E;
+        if self.state!=State::Running {return Err(E::Device);}
+        if samples.len()!=PERIOD_BYTES/2 {return Err(E::InvalidPeriod);}
+        if self.tx_pending {return Err(E::Busy);}
+        let mut request=[0u8;PERIOD_BYTES+4];request[..4].copy_from_slice(&self.stream.to_le_bytes());
+        for (sample,bytes) in samples.iter().zip(request[4..].chunks_exact_mut(2)){bytes.copy_from_slice(&sample.to_le_bytes());}
+        self.tx_pending=true;
+        self.submit(2,&request,8).map_err(|_|E::Device)
+    }
+    fn poll_period(&mut self)->Result<Option<aluminos_audio::Completion>,aluminos_audio::Error> {
+        if self.state==State::Failed {return Err(aluminos_audio::Error::Device);}
+        if !self.tx_pending {return Ok(None);}
+        let mut response=[0u8;8];
+        if self.poll(2,&mut response).map_err(|_|aluminos_audio::Error::Device)?.is_none(){return Ok(None);}
+        self.tx_pending=false;
+        Ok(Some(aluminos_audio::Completion{frames:480,latency_frames:u32::from_le_bytes(response[4..8].try_into().unwrap())/4}))
     }
 }

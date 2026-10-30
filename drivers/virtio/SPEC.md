@@ -179,3 +179,11 @@ The private audio-only QEMU patch reports the actual written size; the driver
 continues rejecting short completions. Distro and existing network/GPU pins stay
 unchanged. The ARM diagnostic freezes a separate audio launch and requires a
 host WAV capture with real PCM, not only a guest success marker.
+
+Sound nonblocking TX retains exactly one outstanding DMA period. Busy performs
+no publication, no buffer write and no wait. poll_period performs one used-index
+acquisition; no completion leaves the period live. Successful exact8-byte PCM
+status clears pending and reports480frames plus the device latency hint. RELEASE
+rejects pending TX, including after STOP. Device failure keeps pending storage
+quarantined. The compatibility blocking method is for the platform diagnostic;
+engine owners must use the queued interface with a scheduled audio consumer.

@@ -75,3 +75,21 @@ backpressure/mixing and browser codec/PCM consumer integration remain open.
 The audio profile is a separate diagnostic; enabling sound in a browser launch
 needs an explicit combined board contract and owner composition. The trait has
 one backend; a second audio backend/conformance milestone is not claimed.
+
+## Nonblocking periods
+
+`QueuedPlayback::try_write_period` returns immediately after bounded DMA copy /
+publication, or Busy without touching the pending period. `poll_period` returns
+None until used-ring acquisition and exact status validation. Completion reports
+frames and the device latency hint; that hint is not an audible clock. RELEASE
+cannot reclaim a pending period. The synchronous compatibility method wraps this
+API; browser integration must use the queued interface and cooperative scheduling.
+
+The missing-API red is retained in local `artifacts/platform/audio-async-red.log`.
+Six ARM sound tests pass, including pending ownership/backpressure and reuse only
+after completion. Real ARM512MiB guest exercises Busy on every queued period,
+polls completion, and again passes the actual stereo WAV checker and panel/quit
+gate. Frozen run `target/xtask/logs/run-1793398059955089077-3800615`, boot evidence
+`aarch64-audio-1793398080006434491-3800615`; command log is local
+`artifacts/platform/audio-async-guest.log`. No engine-owner spin wait is required
+by the queued API; a genuine browser consumer is still being implemented.

@@ -89,3 +89,32 @@ fn short_info_and_error_status_are_not_completions() {
         assert!(m.borrow().regions.iter().all(|(_, s)| !s.borrow().dropped));
     }
 }
+
+#[test]
+fn queued_pcm_returns_immediately_and_preserves_period_until_completion() {
+    use aluminos_audio::{QueuedPlayback,Error};
+    let (b,m)=sound_model();let mut driver=Driver::initialize(b,8).unwrap();
+    driver.prepare(8).unwrap();driver.start(8).unwrap();
+    m.borrow_mut().sound_fail=true;
+    driver.try_write_period(&[7;960]).unwrap();
+    assert_eq!(driver.poll_period().unwrap(),None);
+    assert_eq!(driver.try_write_period(&[8;960]),Err(Error::Busy));
+    // A pending period is still DMA-owned. It cannot be reused or released.
+    assert!(driver.release(8).is_err());
+    assert!(!m.borrow().backend_dropped);
+    assert!(m.borrow().regions.iter().all(|(_,s)|!s.borrow().dropped));
+}
+
+#[test]
+fn queued_pcm_acquires_status_before_reusing_dma_storage() {
+    use aluminos_audio::QueuedPlayback;
+    let (b,m)=sound_model();let mut driver=Driver::initialize(b,8).unwrap();
+    driver.prepare(8).unwrap();driver.start(8).unwrap();
+    driver.try_write_period(&[37;960]).unwrap();
+    assert_eq!(driver.poll_period().unwrap().unwrap().frames,480);
+    assert_eq!(driver.poll_period().unwrap(),None);
+    driver.try_write_period(&[-37;960]).unwrap();
+    assert_eq!(driver.poll_period().unwrap().unwrap().latency_frames,0);
+    driver.stop(8).unwrap();driver.release(8).unwrap();
+    assert_eq!(m.borrow().sound_samples.len(),3840);
+}

@@ -10,6 +10,7 @@ pub struct Format {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidPeriod,
+    Busy,
     Device,
 }
 /// Exclusive output ownership. PCM is interleaved signed 16-bit samples.
@@ -21,4 +22,13 @@ pub trait Playback {
     fn begin(&mut self) -> Result<(), Error>;
     fn write_period(&mut self, samples: &[i16]) -> Result<(), Error>;
     fn end(&mut self) -> Result<(), Error>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Completion { pub frames: u16, pub latency_frames: u32 }
+/// Nonblocking DMA submission for an audio service task. Busy leaves the
+/// outstanding period untouched. None means no completion is ready yet.
+pub trait QueuedPlayback {
+    fn try_write_period(&mut self, samples: &[i16]) -> Result<(), Error>;
+    fn poll_period(&mut self) -> Result<Option<Completion>, Error>;
 }

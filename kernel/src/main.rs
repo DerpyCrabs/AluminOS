@@ -788,7 +788,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             #[cfg(feature="test-audio")]
             {
                 let audio=namespace.audio.as_mut().expect("native sound device");
-                use aluminos_audio::Playback;
+                use aluminos_audio::{Playback,QueuedPlayback};
+                let clock=arch::time::CounterReader::for_current().expect("audio clock");
                 audio.begin().expect("PCM begin");
                 let mut pcm=[0i16;960];
                 for period in 0..24 {
@@ -796,7 +797,14 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                         let sample=if (period*480+frame)%48<24 {6000} else {-6000};
                         pcm[frame*2]=sample;pcm[frame*2+1]=-sample;
                     }
-                    audio.write_period(&pcm).expect("PCM period");
+                    audio.try_write_period(&pcm).expect("PCM submit");
+                    assert_eq!(audio.try_write_period(&pcm),Err(aluminos_audio::Error::Busy));
+                    let deadline=clock.now_ns().expect("clock")+1_000_000_000;
+                    loop {
+                        if let Some(done)=audio.poll_period().expect("PCM poll") {assert_eq!(done.frames,480);break;}
+                        assert!(clock.now_ns().expect("clock")<deadline,"PCM completion timeout");
+                        core::hint::spin_loop();
+                    }
                 }
                 audio.end().expect("PCM end");
                 writeln!(console,"AluminOS: AUDIO rate=48000 channels=2 frames=11520 completed=24").expect("serial");
