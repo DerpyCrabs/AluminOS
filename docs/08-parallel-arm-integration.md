@@ -162,3 +162,12 @@ after stop-task admission fails. On spark-3, the complete
 including ten app tests and the boundary test. Raw output is retained at
 coordinator `target/parallel-arm-integration/host-checks-arm.log`; source ran in
 `~/Projects/AluminOS-parent-apps-review`. This does not establish guest app usage.
+
+The resolved-open frontend overlay (`6f26010`) is integrated after parent review
+against Qt's existing host resolver and the copied frontend's API client. Its
+optional native callable receives typed metadata after ordinary host HTTP;
+legacy Qt opening remains available. Parent matched source hashes to the ARM
+three-test result and the 835ms real frontend build, retaining the legacy-only
+negative and asset provenance under
+`target/parallel-arm-integration/derp-resolved-review/`. The native callable and
+actual guest window launch remain separate acceptance work.
