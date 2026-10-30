@@ -15,10 +15,23 @@ class RunnerTests(unittest.TestCase):
     with self.assertRaisesRegex(ValueError,'selection must be id@sha256'):
      trial.freeze(Path('/unused-output'),'invalid')
  def test_other_hosts_fail_before_output_or_store_access(self):
-  for host in ('spark-13c3','localhost','spark-a862-pretend','spark-acb5-pretend',''):
+  for host in ('localhost','spark-a862-pretend','spark-acb5-pretend',''):
    with self.subTest(host=host), tempfile.TemporaryDirectory() as tmp, patch.object(trial.socket,'gethostname',return_value=host):
     output=Path(tmp)/'output'
-    with self.assertRaisesRegex(ValueError,'Spark2/3 only'):
+    with self.assertRaisesRegex(ValueError,'allocated Spark only'):
      trial.freeze(output,'invalid')
     self.assertFalse(output.exists())
+ def test_spark1_requires_explicit_allocated_store(self):
+  with patch.dict(trial.os.environ,{},clear=True):
+   with self.assertRaisesRegex(ValueError,'Spark1 requires explicit trial store'):
+    trial.allocated_store('spark-13c3')
+ def test_explicit_store_is_real_absolute_and_has_no_fallback(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   store=Path(tmp)/'allocated';store.mkdir()
+   with patch.dict(trial.os.environ,{'ALUMINOS_ARM_TRIAL_STORE':str(store)}):
+    self.assertEqual(trial.allocated_store('spark-13c3'),store)
+   link=Path(tmp)/'link';link.symlink_to(store,target_is_directory=True)
+   for bad in ('relative',str(Path(tmp)/'absent'),str(link)):
+    with patch.dict(trial.os.environ,{'ALUMINOS_ARM_TRIAL_STORE':bad}):
+     with self.assertRaises(ValueError):trial.allocated_store('spark-13c3')
 if __name__=='__main__':unittest.main()

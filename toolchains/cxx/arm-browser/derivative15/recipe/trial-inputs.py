@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -50,13 +51,22 @@ def cpu_policy(descriptor, policy):
     return isa
 
 
+def allocated_store(host):
+    value = os.environ.get('ALUMINOS_ARM_TRIAL_STORE')
+    require(host != 'spark-13c3' or value is not None, 'Spark1 requires explicit trial store')
+    store = Path(value) if value is not None else STORE
+    require(store.is_absolute() and store.is_dir() and not store.is_symlink()
+            and store.resolve() == store, 'trial store must be a real absolute allocated directory')
+    return store
+
+
 def freeze(output, selection):
-    require(socket.gethostname().split('.')[0] in ('spark-a862', 'spark-acb5'), 'Spark2/3 only')
+    require(socket.gethostname().split('.')[0] in ('spark-13c3', 'spark-a862', 'spark-acb5'), 'allocated Spark only')
     match = re.fullmatch(r'([a-zA-Z0-9_-]+)@([0-9a-f]{64})', selection)
     require(match is not None, 'selection must be id@sha256')
     candidate, expected = match.groups()
-    require(STORE.is_dir() and not STORE.is_symlink() and STORE.resolve() == STORE, 'trial store must be a real fixed directory')
-    bundle = STORE / candidate
+    store = allocated_store(socket.gethostname().split('.')[0])
+    bundle = store / candidate
     require(bundle.is_dir() and not bundle.is_symlink() and bundle.resolve() == bundle, 'candidate bundle must be a real directory')
     # Reject even unused escaping links: bundles are self-contained evidence.
     require(not any(p.is_symlink() for p in bundle.rglob('*')), 'candidate bundle contains a symlink')
@@ -108,7 +118,7 @@ def freeze(output, selection):
     output = Path(output)
     require(not output.is_symlink() and not (output.exists() and (not output.is_dir() or any(output.iterdir()))), 'output must be new or empty')
     resolved_output = output.resolve()
-    require(not resolved_output.is_relative_to(STORE), 'output must be outside the trial store')
+    require(not resolved_output.is_relative_to(store), 'output must be outside the trial store')
     output.mkdir(parents=True, exist_ok=True)
     manifest = []
     # Copy only validated bytes with exclusive creation, then hash the copy.
