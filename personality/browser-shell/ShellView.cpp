@@ -1,0 +1,145 @@
+// UI-only embedding, forked from derivative14 NativeView. Browser sources stay unchanged.
+#include "ShellView.h"
+#include <aluminos/surface-v1.h>
+#include <aluminos/browser-v1.h>
+#include <LibGfx/Bitmap.h>
+#include <LibURL/URL.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibJS/Runtime/Realm.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/TraversableNavigable.h>
+namespace AluminOSShell {
+GC_DEFINE_ALLOCATOR(ShellView);
+ShellView::ShellView(u64 id, Gfx::Palette palette, Web::DevicePixelRect screen, InstallBindings install, ViewProfile const* profile)
+    : m_profile(profile), m_id(id), m_palette(move(palette)), m_screen(screen)
+    , m_cookies(WebView::CookieJar::create()), m_storage(WebView::StorageJar::create())
+{
+    aluminos_browser_v1_assert_owner_thread();
+    VERIFY(!m_profile || (m_profile->cookies && m_profile->local_storage));
+    m_install = install;
+}
+ShellView::~ShellView() = default;
+void ShellView::page_did_create_new_document(Web::DOM::Document& document)
+{
+    // Document construction precedes parsing scripts, so native methods exist
+    // before the shell application executes. Browser NativeView never does this.
+    if (m_install) m_install(document.realm(), document.realm().global_object(), m_id);
+}
+Web::WebIDL::ExceptionOr<void> ShellView::initialize_page(JS::VM& vm)
+{
+    VERIFY(!m_page);
+    m_page = Web::Page::create(vm, *this);
+    TRY(Web::HTML::TraversableNavigable::create_a_fresh_top_level_traversable(*m_page, URL::about_blank()));
+    // This frontend owns a displayed window. Traversables start hidden, and
+    // LibWeb excludes hidden documents from its rendering update.
+    m_page->top_level_traversable()->set_system_visibility_state(Web::HTML::VisibilityState::Visible);
+    resize(m_screen.size());
+    // Match WebContent::PageClient's rendering opportunities. Navigation and
+    // DOM edits do not themselves drive this host refresh cadence.
+    m_paint_refresh_timer = Core::Timer::create_repeating(16, [] {
+        Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
+    });
+    m_paint_refresh_timer->start();
+    return {};
+}
+void ShellView::visit_edges(JS::Cell::Visitor& visitor)
+{
+    Base::visit_edges(visitor);
+    visitor.visit(m_page);
+}
+void ShellView::resize(Web::DevicePixelSize size)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (m_screen.size()==size && page().window_size()==size) return;
+    m_screen.set_size(size);
+    page().set_window_size(size);
+    page().top_level_traversable()->set_viewport_size(page().device_to_css_size(size));
+    Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
+}
+void ShellView::close()
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!m_open) return;
+    m_open = false;
+    m_inputs.clear();
+    if (m_paint_refresh_timer) m_paint_refresh_timer->stop();
+    m_paint_refresh_timer = nullptr;
+    if (m_page && m_page->top_level_traversable_is_initialized()) {
+        m_retiring_navigable=GC::Weak<Web::HTML::Navigable>(*m_page->top_level_traversable());
+        m_page->top_level_traversable()->destroy_top_level_traversable();
+    }
+    // Keep this client rooted until the navigable is collected and its renderer
+    // has joined, then drain callbacks through an owner queue barrier.
+    m_page=nullptr;
+    m_inputs.clear();
+    m_front = nullptr;
+    m_back = nullptr;
+    on_error = nullptr; on_input_finished = nullptr; on_title = nullptr; on_url = nullptr;
+}
+void ShellView::report_finished_handling_input_event(u64 page_id, Web::EventResult result)
+{
+    if (!m_open) return;
+    VERIFY(page_id == m_id);
+    if (on_input_finished) on_input_finished(result);
+}
+void ShellView::request_file(Web::FileRequest request)
+{
+    // File browsing is unavailable until an owned resource adapter is wired.
+    // No descriptor is transferred through a service or UI interface.
+    request.on_file_request_finish(Error::from_string_literal("Shell file picker is not installed"));
+}
+void ShellView::page_did_allocate_backing_stores(i32 front_id, Gfx::ShareableBitmap front, i32 back_id, Gfx::ShareableBitmap back)
+{
+    if (!m_open) return;
+    m_front_id = front_id; m_back_id = back_id;
+    m_front = front.bitmap(); m_back = back.bitmap();
+}
+void ShellView::page_did_paint(Gfx::IntRect const&, i32 bitmap_id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!m_open) return;
+    auto bitmap = bitmap_id == m_front_id ? m_front : bitmap_id == m_back_id ? m_back : nullptr;
+    if (m_open && bitmap) {
+#ifdef ALUMINOS_NATIVE_SURFACES
+        // Registered native storage is transferred by identity. No foreign pixel
+        // snapshot, wire representation or format-conversion allocation.
+        aluminos_surface_v1_present(m_id, reinterpret_cast<uintptr_t>(bitmap->scanline_u8(0)));
+#else
+        auto copied = bitmap->clone();
+        if (copied.is_error()) {
+            if (on_error) on_error(copied.error());
+        } else {
+            auto* owner = new NonnullRefPtr<Gfx::Bitmap>(copied.release_value());
+            auto& frame = **owner;
+            VERIFY(frame.format() == Gfx::BitmapFormat::BGRA8888);
+            VERIFY(frame.alpha_type() == Gfx::AlphaType::Premultiplied);
+            aluminos_browser_v1_present({ m_id, frame.scanline_u8(0), static_cast<uint32_t>(frame.width()),
+                static_cast<uint32_t>(frame.height()), frame.pitch(), ALUMINOS_BROWSER_BGRA8888,
+                ALUMINOS_BROWSER_PREMULTIPLIED, owner,
+                [](void* p) { delete static_cast<NonnullRefPtr<Gfx::Bitmap>*>(p); } });
+        }
+#endif
+    }
+    // Native publication releases the previous retained reader before reuse.
+    // The legacy snapshot path retains its original isolation contract.
+    page().top_level_traversable()->ready_to_paint();
+}
+void ShellView::page_did_request_alert(String const&)
+{
+    if (!m_open) return;
+    if (on_error) on_error(Error::from_string_literal("Native alert UI unavailable"));
+    page().alert_closed();
+}
+void ShellView::page_did_request_confirm(String const&)
+{
+    if (!m_open) return;
+    if (on_error) on_error(Error::from_string_literal("Native confirm UI unavailable"));
+    page().confirm_closed(false);
+}
+void ShellView::page_did_request_prompt(String const&, String const&)
+{
+    if (!m_open) return;
+    if (on_error) on_error(Error::from_string_literal("Native prompt UI unavailable"));
+    page().prompt_closed({});
+}
+}

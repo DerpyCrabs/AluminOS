@@ -577,3 +577,7 @@ version = 1
 "personality/derp-desktop/tests/boundary.rs" = 16
 "apps/derp/src/associations.rs" = 0
 "kernel/src/browser_audio.rs" = 12 # ADR0129: oneCPU retained worker ownership and direct PCM pointer ABI.
+
+"kernel/src/shell_native.rs" = 16 # ADR0128: owner-only typed shell FFI
+
+"ui/desktop/src/proof.rs" = 0

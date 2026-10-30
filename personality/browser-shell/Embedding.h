@@ -1,0 +1,36 @@
+#pragma once
+#include "ShellView.h"
+#include <stddef.h>
+#include <stdint.h>
+extern "C" {
+// Engine is initialized exactly once by the unchanged browser startup first.
+// Methods run on owner, outside native borrows; installer has component lifetime.
+uint32_t aluminos_shell_v1_create(uint64_t view, uint32_t width, uint32_t height,
+    const uint8_t* html, size_t length, AluminOSShell::ShellView::InstallBindings);
+uint32_t aluminos_shell_v1_close(uint64_t view);
+uint32_t aluminos_shell_v1_resize(uint64_t view, uint32_t width, uint32_t height);
+uint32_t aluminos_shell_v1_key(uint64_t view, uint32_t down, uint32_t key, uint32_t modifiers, uint32_t scalar, uint32_t repeat);
+uint32_t aluminos_shell_v1_pointer(uint64_t view, uint32_t kind, int32_t x, int32_t y, uint32_t button, uint32_t buttons, uint32_t modifiers, int32_t wheel_x, int32_t wheel_y);
+}
+extern "C" void aluminos_shell_v1_notify(uint64_t view);
+extern "C" uint32_t aluminos_shell_v1_load_url(uint64_t view,const uint8_t* url,size_t length);
+
+extern "C" uint32_t aluminos_shell_v1_stopped(uint64_t view);
+
+extern "C" uint32_t aluminos_shell_v1_create_profile(uint64_t view,uint32_t width,uint32_t height,
+    const uint8_t* html,size_t length,AluminOSShell::ShellView::InstallBindings,AluminOSShell::ViewProfile const*);
+extern "C" uint32_t aluminos_shell_v1_open_url(uint64_t view,uint32_t width,uint32_t height,
+    const uint8_t* url,size_t length,AluminOSShell::ShellView::InstallBindings,AluminOSShell::ViewProfile const*);
+extern "C" void aluminos_shell_v1_collect_retired();
+extern "C" void aluminos_shell_v1_forget_stopped(uint64_t view);
+
+// Producer state is about THIS fresh factory attempt. The caller must own a
+// previously unused Registry ViewId; rejection never grants authority over an
+// already existing client with that ID. 0=NeverStarted,1=Running,2=Draining.
+struct AluminosShellOpenResult {uint32_t status;uint32_t producer_state;};
+extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t view,uint32_t width,uint32_t height,
+    const uint8_t* url,size_t length,AluminOSShell::ShellView::InstallBindings,AluminOSShell::ViewProfile const*);
+
+// Owner-only call into the live view's active realm. Callback is static and
+// returns its own admission/error status; no native borrow/mask may span it.
+extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t view,uint32_t (*invoke)(uint64_t,JS::VM&));

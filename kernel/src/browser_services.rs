@@ -50,6 +50,10 @@ pub(crate) struct State {
     pub window_registry:aluminos_desktop::shell::Registry,
     window: WindowId,
     view_id: u64,
+    pub shell_view:Option<u64>,
+    pub shell_revision:u64,
+    #[cfg(feature="test-browser-shell")] shell_last_proof:Option<(u64,u64)>,
+    #[cfg(feature="test-browser-shell")] shell_last_overlay_proof:Option<(u64,u64)>,
     native_content: bool,
     scanout: Option<aluminos_scene::Image>,
     scanout_source: Option<(usize, aluminos_scene::Rect)>,
@@ -91,6 +95,9 @@ impl State {
             window_registry:aluminos_desktop::shell::Registry::new(3),
             window: i.window,
             view_id: i.view_id,
+            shell_view:None,shell_revision:1,
+            #[cfg(feature="test-browser-shell")] shell_last_proof:None,
+            #[cfg(feature="test-browser-shell")] shell_last_overlay_proof:None,
             native_content: false,
             scanout: None,
             scanout_source: None,
@@ -105,6 +112,11 @@ impl State {
         };
         state.window_registry.adopt(&state.desktop,aluminos_desktop::shell::WindowRole::Browser,state.window,
             aluminos_desktop::shell::ViewId(state.view_id),aluminos_scene::Color::rgba(244,246,251,255)).map_err(|_|())?;
+        let info=state.display.info();
+        if state.output.as_ref().is_some_and(|f| (f.width(),f.height())!=(info.width(),info.height())) {
+            state.desktop.resize_output(info.width(),info.height()).map_err(|_|())?;
+            state.output=Some(Frame::new(info.width(),info.height(),info.width() as usize*4).map_err(|_|())?);
+        }
         if state.display.cursor_plane() {
             let mut cursor = Frame::new(64,64,256).map_err(|_| ())?;
             let arrow=aluminos_desktop::cursor_image().map_err(|_|())?;
@@ -116,6 +128,20 @@ impl State {
             state.desktop.set_cursor_plane(true).map_err(|_| ())?;
         }
         state.refresh_chrome()?;Ok(state)
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub fn attach_shell<W:Copy+Eq>(&mut self,view:u64,registry:&crate::native_surfaces::Registry<W>)->Result<crate::browser_input::Command,()> {
+        if view==self.view_id || self.shell_view.is_some() {return Err(());}
+        if let Some((address,_))=self.scanout_source {
+            let image=registry.image(self.view_id,address).map_err(|_|())?;
+            self.desktop.set_content(self.window,image).map_err(|_|())?;
+        }
+        self.scanout=None;self.scanout_source=None;self.shell_view=Some(view);
+        let info=self.display.info();
+        let b=aluminos_scene::Rect{x:32,y:72,width:info.width().saturating_sub(64),height:info.height().saturating_sub(128)};
+        self.desktop.set_bounds(self.window,b).map_err(|_|())?;self.desktop.focus_window(self.window).map_err(|_|())?;
+        self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
+        Ok(crate::browser_input::Command::Resize{width:b.width,height:b.height-36})
     }
     pub fn refresh_chrome(&mut self)->Result<(),()> {
         let width=self.desktop.bounds(self.window).ok_or(())?.width.saturating_sub(96).max(1);
@@ -133,6 +159,7 @@ impl State {
         self.scanout=None;self.scanout_source=None;self.chrome_only=false;
         self.output=Some(output);self.output_valid=false;self.output_damage.clear();
         self.preedit=None;self.refresh_chrome()?;
+        self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
         if self.display.cursor_plane() {self.display.move_cursor(None).map_err(|_|())?;}
         self.render();
         let bounds=self.desktop.bounds(self.window).ok_or(())?;
@@ -141,8 +168,10 @@ impl State {
     }
     pub fn route_input(&mut self,seat:&mut crate::browser_input::Seat,events:&[aluminos_input::Event],pending:&mut VecDeque<crate::browser_input::Command>)->Result<bool,()> {
         let before=self.desktop.bounds(self.window);
+        let focus_before=self.desktop.focused();
         seat.batch(&mut self.desktop,self.window,events,pending)?;
         let moved = before!=self.desktop.bounds(self.window);
+        if moved || focus_before!=self.desktop.focused() {self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;}
         if moved {self.preedit=None;self.refresh_chrome()?;}
         if self.display.cursor_plane() {
             self.display.move_cursor(self.desktop.pointer().map(|p| (p.x as u32,p.y as u32))).map_err(|_| ())?;
@@ -200,6 +229,23 @@ impl State {
         self.output_damage.extend(damage.into_iter().map(|r|aluminos_display::DamageRect{
             x:r.x as u32,y:r.y as u32,width:r.width,height:r.height}));
         self.output_valid=true;
+        #[cfg(feature="test-browser-shell")]
+        if let Some(proof)=self.desktop.body_proof(self.window,output) {
+            if self.shell_last_proof!=Some((proof.source,proof.output)) {
+                let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
+                crate::browser_guest::native_failure(format_args!("shell-body view=1 source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",proof.source,proof.output,proof.samples,proof.nonuniform));
+                self.shell_last_proof=Some((proof.source,proof.output));
+            }
+        }
+
+        #[cfg(feature="test-browser-shell")]
+        if let Some(proof)=self.desktop.overlay_proof(output) {
+            if self.shell_last_overlay_proof!=Some((proof.source,proof.output)) {
+                let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
+                crate::browser_guest::native_failure(format_args!("shell-overlay view=2 source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",proof.source,proof.output,proof.samples,proof.nonuniform));
+                self.shell_last_overlay_proof=Some((proof.source,proof.output));
+            }
+        }
         let Some(overlay)=&self.preedit else{return;};
         let Some(window)=self.desktop.bounds(self.window) else{return;};
         // The transient system preedit is clipped to the actual browser body;
@@ -359,8 +405,9 @@ impl State {
         #[cfg(feature="test-browser-smp")]
         { let _ = owner; self.http.shutdown(); Vec::new() }
     }
-    pub fn surface_layout(&self, width: u32, height: u32) -> Option<crate::native_surfaces::Layout> {
-        let bounds = self.desktop.bounds(self.window)?;
+    pub fn surface_layout(&self, view:u64, width: u32, height: u32) -> Option<crate::native_surfaces::Layout> {
+        if self.shell_view.is_some() {return None;}
+        let bounds = self.desktop.bounds(self.window_for_view(view)?)?;
         if bounds.x < 0 || bounds.y < 0 || width < bounds.width || height < bounds.height.checked_sub(36)? { return None; }
         let x = bounds.x as u32;
         let y = (bounds.y as u32).checked_add(36)?;
@@ -369,9 +416,18 @@ impl State {
         Some(crate::native_surfaces::Layout { width: info.width().max(x.checked_add(width)?),
             height: info.height().max(y.checked_add(height)?.checked_add(u32::from(x != 0))?), x, y })
     }
-    pub fn accepts_view(&self, view: u64) -> bool { !self.stopped && view == self.view_id }
+    pub fn browser_window(&self)->WindowId {self.window}
+    pub fn output_info(&self)->aluminos_display::DisplayInfo {self.display.info()}
+    pub fn window_for_view(&self,view:u64)->Option<WindowId> {
+        self.window_registry.window(self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view))?)
+    }
+    pub fn accepts_view(&self, view: u64) -> bool { !self.stopped && (self.window_for_view(view).is_some() || self.shell_view==Some(view)) }
     pub fn replace_backing_stores(&mut self, view: u64) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
+        if self.shell_view==Some(view) {return Ok(());}
+        if view!=self.view_id {
+            return self.desktop.snapshot_content(self.window_for_view(view).ok_or(())?).map_err(|_|());
+        }
         self.scanout = None;
         self.scanout_source = None;
         self.chrome_only = false;
@@ -385,6 +441,7 @@ impl State {
         registry: &crate::native_surfaces::Registry<W>, host: &crate::acpi_host::BootstrapHost, chrome_only: bool)
         -> Result<Option<(u64, u64, usize)>, ()> {
         if !self.accepts_view(view) { return Err(()); }
+        if self.shell_view.is_some() || view!=self.view_id {return Ok(None);}
         let Some(body) = self.desktop.direct_body(self.window).filter(|_| self.preedit.is_none()) else { return Ok(None); };
         let original = registry.image(view, address).map_err(|_| ())?;
         if original.width() < body.width || original.height() < body.height { return Ok(None); }
@@ -461,7 +518,13 @@ impl State {
     }
     pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
-        self.desktop.set_content(self.window, image).map_err(|_| ())?;
+        if self.shell_view==Some(view) {
+            let info=self.display.info();
+            if image.width()<info.width() || image.height()<info.height() {return Ok(());}
+            self.desktop.set_shell_content(image).map_err(|_|())?;self.render();
+            return Ok(());
+        }
+        self.desktop.set_content(self.window_for_view(view).ok_or(())?, image).map_err(|_| ())?;
         self.scanout = None;
         self.native_content = true;
         self.render();

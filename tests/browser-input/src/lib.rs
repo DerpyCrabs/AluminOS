@@ -190,3 +190,38 @@ mod delivery_timing {
         assert!(delivery.reserve(true));assert_eq!(delivery.retry_delay_ms(),0);
     }
 }
+
+#[cfg(test)]
+mod shell_routing_tests {
+ use super::routing::*;
+ use alloc::collections::VecDeque;
+ use aluminos_input::{Axis,Button,Event,Key,KeyState};
+ use aluminos_scene::{Rect,Color};
+ fn motion(x:u32,y:u32)->[Event;2] {[
+  Event::Absolute{axis:Axis::X,position:((x*65535+511)/1023)as u16},
+  Event::Absolute{axis:Axis::Y,position:((y*65535+383)/767)as u16}]}
+ #[test]
+ fn promoted_ui_input_and_wheel_are_single_report_native_commands() {
+  let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();let w=d.add_window(Rect{x:32,y:72,width:960,height:640},Color::rgba(255,255,255,255)).unwrap();
+  d.set_shell_interactive_regions(vec![Rect{x:0,y:0,width:1024,height:40},Rect{x:14,y:53,width:340,height:500}]).unwrap();
+  let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+  seat.batch(&mut d,w,&motion(100,150),&mut q).unwrap();
+  assert_eq!(q.iter().filter(|c|matches!(c,Command::ViewPointer{kind:2,..})).count(),1);
+  seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true},Event::Button{button:Button::Primary,pressed:false},Event::Scroll{axis:Axis::Y,steps:3}],&mut q).unwrap();
+  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:None,kind:4,x:100,y:150,dy:360,..})));
+  assert!(!q.iter().any(|c|matches!(c,Command::Pointer{..}|Command::Wheel{..})));
+ }
+ #[test]
+ fn extra_window_body_gets_local_pointer_keyboard_and_capture() {
+  let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();let w=d.add_window(Rect{x:0,y:40,width:900,height:700},Color::rgba(255,255,255,255)).unwrap();
+  let extra=d.add_window(Rect{x:100,y:100,width:400,height:300},Color::rgba(255,255,255,255)).unwrap();
+  let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+  seat.batch(&mut d,w,&motion(200,200),&mut q).unwrap();
+  seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+  seat.batch(&mut d,w,&motion(700,600),&mut q).unwrap();
+  seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false},Event::Key{key:Key::Us('a'),state:KeyState::Pressed}],&mut q).unwrap();
+  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:0,x:100,y:64,..} if *id==extra)));
+  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:1,x:600,y:464,..} if *id==extra)));
+  assert!(q.iter().any(|c|matches!(c,Command::ViewKey{window:Some(id),key:Key::Us('a'),..} if *id==extra)));
+ }
+}

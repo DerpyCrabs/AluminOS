@@ -136,6 +136,19 @@ impl BrowserOwner {
     pub(crate) fn with_desktop_registry<R>(&self,f:impl FnOnce(&mut aluminos_desktop::Desktop,&mut aluminos_desktop::shell::Registry)->R)->R {
         self.assert_owner();self.state(|s|f(&mut s.desktop,&mut s.window_registry))
     }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn shell_resize_command(&self,width:u32,height:u32) {
+        let _mask=self.irq_mask();self.inputs.borrow_mut().pending.push_back(crate::browser_input::Command::Resize{width,height});
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn attach_shell(&self,view:u64) {
+        self.assert_owner();
+        let resize=self.state(|s|s.attach_shell(view,&self.surfaces).unwrap_or_else(|_|self.die()));
+        let primary=self.state(|s|s.browser_window());
+        let _mask=self.irq_mask();let mut input=self.inputs.borrow_mut();
+        let NativeSeat{routing,pending,..}=&mut *input;
+        routing.enable_shell();routing.focus_view(Some(primary),primary,pending);pending.push_back(resize);
+    }
     pub fn assert_owner(&self) {
         self.check();
         if !self.wake.is_owner().unwrap_or_else(|_|self.die()) {
@@ -205,7 +218,7 @@ impl BrowserOwner {
             });
             if let Some(resize)=mode {
                 input.pending.retain(|command|!matches!(command,
-                    crate::browser_input::Command::Resize{..} | crate::browser_input::Command::Pointer{..} | crate::browser_input::Command::Wheel{..}));
+                    crate::browser_input::Command::Resize{..} | crate::browser_input::Command::ViewResize{..} | crate::browser_input::Command::ViewPointer{..} | crate::browser_input::Command::Pointer{..} | crate::browser_input::Command::Wheel{..}));
                 let NativeSeat{routing,pending,..}=&mut *input;
                 routing.output_changed(pending);
                 pending.push_back(resize);
@@ -299,6 +312,8 @@ impl BrowserOwner {
     fn dispatch_input(&self,command:crate::browser_input::Command)->Result<crate::browser_input::Dispatch,u32> {
         use crate::browser_input::{Command,Dispatch};
         use crate::browser_services::ChromeHandoff;
+        #[cfg(feature="test-browser-shell")]
+        if let Some(result)=crate::shell_native::dispatch(self,command) {return result;}
         if let Some(result)=self.chrome_handoff() {return result;}
         let active=self.state(|s|s.chrome.focused());
         if command==Command::AddressFocus {
@@ -412,7 +427,7 @@ impl BrowserOwner {
     pub fn clear_preedit(&self) {
         self.state(|s| {if s.clear_preedit(){s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}})
     }
-    fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+    pub(crate) fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         self.assert_owner();
         let _mask = self.irq_mask();
         let mut s = self.state.try_borrow_mut().unwrap_or_else(|_| self.die());
@@ -437,7 +452,7 @@ impl BrowserOwner {
         // SAFETY: forwarded unchanged from the caller; rejection retains ownership.
         unsafe {self.runtime.get().try_enqueue(task)}
     }
-    fn enqueue(&self, mut tasks: Vec<BrowserTask>) {
+    pub(crate) fn enqueue(&self, mut tasks: Vec<BrowserTask>) {
         // Reverse while masked so pop preserves HTTP wire/event order. Queue
         // adoption/notify occurs after dropping the service state borrow/mask.
         {
@@ -645,7 +660,7 @@ pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32)
         let _mask = owner.irq_mask();
         crate::browser_guest::native_failure(format_args!("surface-create view={view} width={width} height={height} heap-used={} heap-capacity={}", crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()));
     }
-    let layout = owner.state(|s| s.surface_layout(width, height));
+    let layout = owner.state(|s| s.surface_layout(view,width, height));
     if cfg!(feature="test-browser-google") {
         if let Some(layout) = layout {
             crate::browser_guest::native_failure(format_args!("surface-layout output={}x{} body={},{} {}x{} stride={}",

@@ -82,6 +82,8 @@ mod boot_launch;
 mod browser_resources;
 #[cfg(feature = "test-browser")]
 mod browser_owner;
+#[cfg(feature="test-browser-shell")]
+mod shell_native;
 #[cfg(any(feature="test-browser", feature="test-smp-deadlines"))]
 mod executor_wake;
 #[cfg(feature="test-deadline-trace")]

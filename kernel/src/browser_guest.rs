@@ -621,6 +621,8 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     let result = unsafe {aluminos_browser_entry_v1_start(url.as_ptr(),url.len(),width,height,1)};
     foreground_console(|c| {writeln!(c,"AluminOS: BROWSER entry-result={result} startup=ready").ok();});
     if result != 0 {terminate_component(result as i32);}
+    #[cfg(feature="test-browser-shell")]
+    crate::shell_native::start();
     stage("pump");
     let mut next_copy_profile = 0u64;
     #[cfg(feature="test-browser-google")]
@@ -633,6 +635,8 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         require(THREADS.get().reap());
         let before = services().unwrap_or_else(||fatal()).host.now_ns();
         let result = unsafe {aluminos_browser_entry_v1_pump(1)};
+        #[cfg(feature="test-browser-shell")]
+        crate::shell_native::tick();
         let elapsed = services().unwrap_or_else(||fatal()).host.now_ns().saturating_sub(before);
         if crate::copy_profile::ENABLED && before >= next_copy_profile {
             next_copy_profile = before.saturating_add(5_000_000_000);

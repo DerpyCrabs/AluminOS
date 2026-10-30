@@ -12,6 +12,9 @@ pub fn shell_redraw(events: &[Event]) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    ViewResize {window:WindowId,width:u32,height:u32},
+    ViewPointer { window:Option<WindowId>,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32 },
+    ViewKey { window:Option<WindowId>,key:Key,state:KeyState,modifiers:u32 },
     AddressFocus,
     Focus(bool),
     Resize { width:u32, height:u32 },
@@ -22,12 +25,20 @@ pub enum Command {
 #[derive(Default)]
 pub struct Seat {
     held:u16, caps:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
+    shell_mode:bool, view_focus:Option<WindowId>, view_capture:Option<Option<WindowId>>, view_inside:Option<Option<WindowId>>,
 }
 impl Seat {
     pub fn new()->Self {Self {focused:true,..Self::default()}}
     /// End delivered DOM button state before a mode change invalidates absolute
     /// coordinates. Keys/modifiers survive; pointer reports must become known anew.
     pub fn output_changed(&mut self,out:&mut VecDeque<Command>) {
+        if self.shell_mode {
+            let target=self.view_capture.or(self.view_inside).unwrap_or(None);
+            for button in [1,2,4,8,16] {if self.buttons&button!=0 {self.buttons&=!button;out.push_back(Command::ViewPointer{window:target,kind:1,x:0,y:0,button,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}}
+            if let Some(window)=self.view_inside {out.push_back(Command::ViewPointer{window,kind:3,x:0,y:0,button:0,buttons:0,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
+            self.view_inside=None;self.view_capture=None;self.system_primary=false;return;
+        }
+
         for button in [1,2,4,8,16] {
             if self.buttons&button!=0 {
                 self.buttons&=!button;
@@ -36,6 +47,42 @@ impl Seat {
         }
         if self.inside {out.push_back(Command::Pointer{kind:3,x:0,y:0,button:0,buttons:0,modifiers:browser_modifiers(self.modifiers())});}
         self.inside=false;self.system_primary=false;
+    }
+    pub fn enable_shell(&mut self) {self.shell_mode=true;}
+    pub fn focus_view(&mut self,window:Option<WindowId>,primary:WindowId,out:&mut VecDeque<Command>) {
+        self.view_focus=window;let focused=window==Some(primary);
+        if focused!=self.focused {out.push_back(Command::Focus(focused));self.focused=focused;}
+    }
+    fn view_pointer(&mut self,desktop:&Desktop,primary:WindowId,button:Option<(Button,bool)>,wheel:Option<(i32,i32)>,out:&mut VecDeque<Command>) {
+        let Some(p)=desktop.pointer() else{return;};
+        let hit=if desktop.shell_interactive_hit(p) || desktop.pointer_capture().is_some() {None} else {
+            desktop.ordered_window_ids().rev().find(|&id|desktop.bounds(id).is_some_and(|b|
+                p.x>=b.x && p.y>=b.y && i64::from(p.x)<i64::from(b.x)+i64::from(b.width)
+                && i64::from(p.y)<i64::from(b.y)+i64::from(b.height)))
+                .filter(|&id|desktop.bounds(id).is_some_and(|b|p.y>=b.y+36))
+        };
+        let target=self.view_capture.unwrap_or(hit);
+        let coordinate=|target:Option<WindowId>|target.and_then(|id|desktop.bounds(id)).map_or((p.x,p.y),|b|(p.x-b.x,p.y-b.y-36));
+        let (x,y)=coordinate(target);
+        let modifiers=browser_modifiers(self.modifiers());
+        if let Some((button,down))=button {
+            let bit=match button {Button::Primary=>1,Button::Secondary=>2,Button::Middle=>4,Button::Back=>8,Button::Forward=>16,_=>return};
+            if down {
+                if self.buttons==0 {self.view_capture=Some(target);}
+                self.buttons|=bit;
+                if button==Button::Primary {self.focus_view(target,primary,out);}
+            }else{if self.buttons&bit==0{return;}self.buttons&=!bit;}
+            out.push_back(Command::ViewPointer{window:target,kind:if down{0}else{1},x,y,button:bit,buttons:self.buttons,modifiers,dx:0,dy:0});
+            if self.buttons==0 {self.view_capture=None;}
+        }else{
+            if self.view_inside.is_some_and(|old|old!=target) {
+                let old=self.view_inside.unwrap();let (x,y)=coordinate(old);
+                out.push_back(Command::ViewPointer{window:old,kind:3,x,y,button:0,buttons:self.buttons,modifiers,dx:0,dy:0});
+            }
+            let (dx,dy)=wheel.unwrap_or((0,0));
+            out.push_back(Command::ViewPointer{window:target,kind:if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
+        }
+        self.view_inside=Some(target);
     }
     fn modifiers(&self)->u32 {
         u32::from(self.held&3!=0) | (u32::from(self.caps)<<1)
@@ -50,6 +97,7 @@ impl Seat {
         if key==Key::CapsLock && state==KeyState::Pressed {self.caps=!self.caps;}
     }
     fn pointer(&mut self,desktop:&Desktop,window:WindowId,button:Option<(Button,bool)>,out:&mut VecDeque<Command>) {
+        if self.shell_mode {self.view_pointer(desktop,window,button,None,out);return;}
         let Some(p)=desktop.pointer() else{return;};
         let Some(w)=desktop.bounds(window) else{return;};
         let (x,y)=(p.x-w.x,p.y-w.y-36);
@@ -58,7 +106,7 @@ impl Seat {
             self.inside=false;
             return;
         }
-        let inside=!self.system_primary && x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height.saturating_sub(36);
+        let inside=!self.system_primary && !desktop.shell_interactive_hit(p) && x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height.saturating_sub(36);
         if let Some((button,down))=button {
             let bit=match button {Button::Primary=>1,Button::Secondary=>2,Button::Middle=>4,Button::Back=>8,Button::Forward=>16,Button::Contact=>return};
             if down && inside {self.buttons|=bit;}
@@ -90,7 +138,7 @@ impl Seat {
             desktop.batch(core::slice::from_ref(event));
             match *event {
                 Event::Button{button,pressed}=>{
-                    if button==Button::Primary && pressed && desktop.focused()==Some(window)
+                    if !self.shell_mode && button==Button::Primary && pressed && desktop.focused()==Some(window)
                         && desktop.pointer().zip(desktop.title_content_bounds(window)).is_some_and(|(p,r)|
                             p.x>=r.x&&p.y>=r.y&&i64::from(p.x)<i64::from(r.x)+i64::from(r.width)
                             &&i64::from(p.y)<i64::from(r.y)+i64::from(r.height)) {
@@ -98,12 +146,16 @@ impl Seat {
                     }
                     if button==Button::Primary && pressed {self.system_primary=desktop.pointer_capture()==Some(window);}
                     let focused=desktop.focused()==Some(window);
-                    if focused!=self.focused {out.push_back(Command::Focus(focused));self.focused=focused;}
+                    if !self.shell_mode && focused!=self.focused {out.push_back(Command::Focus(focused));self.focused=focused;}
                     self.pointer(desktop,window,Some((button,pressed)),out);
                     if button==Button::Primary && !pressed {self.system_primary=false;}
                 }
                 Event::Scroll{axis,steps}=>{
-                    if !self.system_primary {
+                    if self.shell_mode {
+                        let delta=steps.saturating_mul(120);
+                        let wheel=match axis {aluminos_input::Axis::X=>(delta,0),aluminos_input::Axis::Y=>(0,delta)};
+                        self.view_pointer(desktop,window,None,Some(wheel),out);
+                    }else if !self.system_primary {
                         if let (Some(p),Some(w))=(desktop.pointer(),desktop.bounds(window)) {
                             let (x,y)=(p.x-w.x,p.y-w.y-36);
                             if x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height.saturating_sub(36) {
@@ -115,7 +167,10 @@ impl Seat {
                         }
                     }
                 }
-                Event::Key{key,state}=>{self.key(key,state);if self.focused {
+                Event::Key{key,state}=>{self.key(key,state);if self.shell_mode {
+                    if key==Key::Us('l') && state==KeyState::Pressed && self.modifiers()&(4|8|16)==4 {self.focus_view(None,window,out);}
+                    out.push_back(Command::ViewKey{window:self.view_focus,key,state,modifiers:self.modifiers()});
+                }else if self.focused {
                     if key==Key::Us('l') && state==KeyState::Pressed && self.modifiers()&(4|8|16)==4 {out.push_back(Command::AddressFocus);}
                     else {out.push_back(Command::Key{key,state,modifiers:self.modifiers()});}
                 }}
@@ -236,7 +291,7 @@ mod native {
         // SAFETY: sole authenticated owner calls outside masks/borrows after
         // entry initialization. All arguments are bounded native scalars.
         let status=unsafe {match command {
-            Command::AddressFocus=>return Err(1),
+            Command::AddressFocus|Command::ViewPointer{..}|Command::ViewKey{..}|Command::ViewResize{..}=>return Err(1),
             Command::Resize{width,height}=>aluminos_browser_entry_v1_resize(width,height),
             Command::Focus(active)=>aluminos_browser_entry_v1_interaction_focus(u32::from(active)),
             Command::Pointer{kind,x,y,button,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(kind,x,y,button,buttons,modifiers,0,0),

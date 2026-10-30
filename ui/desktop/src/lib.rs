@@ -3,6 +3,7 @@
 //! System-owned window order, pointer capture and retained scene updates.
 extern crate alloc;
 pub mod shell;
+pub mod proof;
 use alloc::vec::Vec;
 use aluminos_input::{Axis, Button, Event, InputSink};
 pub use aluminos_scene::Error;
@@ -45,6 +46,10 @@ impl Capture {
 pub struct Desktop {
     scene: Scene,
     background: NodeId,
+    shell_overlay: NodeId,
+    shell_image: Option<Image>,
+    shell_regions: Vec<(Rect,NodeId)>,
+    shell_interactive: Vec<Rect>,
     windows: Vec<Window>,
     cursor: NodeId,
     cursor_image: Image,
@@ -86,10 +91,15 @@ impl Desktop {
                 Color::rgba(24, 28, 38, 255),
             ),
         )?;
+        let shell_overlay=scene.insert(None,Node::group())?;
         let cursor = scene.insert(None, Node::group())?;
         Ok(Self {
             scene,
             background,
+            shell_overlay,
+            shell_image:None,
+            shell_regions:Vec::new(),
+            shell_interactive:Vec::new(),
             windows: Vec::new(),
             cursor,
             cursor_image: cursor_image()?,
@@ -138,7 +148,28 @@ impl Desktop {
         self.width=width;self.height=height;
         self.axes=[None,None];self.primary=false;self.capture=None;
         self.scene.update(self.cursor,Node::group())?;
+        self.refresh_shell_regions(false)?;
         self.invalidate_all();Ok(changed)
+    }
+    /// Apply native shell geometry while retaining the application's image.
+    pub fn set_bounds(&mut self,id:WindowId,bounds:Rect)->Result<(),Error> {
+        if bounds.x<0 || bounds.y<0 || bounds.width==0 || bounds.height<36
+            || u64::from(bounds.x as u32)+u64::from(bounds.width)>u64::from(self.width)
+            || u64::from(bounds.y as u32)+u64::from(bounds.height)>u64::from(self.height) {return Err(Error::InvalidNode);}
+        let w=self.windows.iter_mut().find(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let old=w.bounds;
+        let mut root=self.scene.get(id.0)?.clone();root.position=Point{x:bounds.x,y:bounds.y};
+        root.clip=Some(Rect{x:0,y:0,width:bounds.width,height:bounds.height});
+        if let Content::Solid{width,height,..}=&mut root.content {*width=bounds.width;*height=bounds.height;}
+        self.scene.update(id.0,root)?;
+        let mut title=self.scene.get(w.title)?.clone();
+        if let Content::Solid{width,..}=&mut title.content {*width=bounds.width;}
+        self.scene.update(w.title,title)?;
+        let mut body=self.scene.get(w.content)?.clone();body.clip=Some(Rect{x:0,y:0,width:bounds.width,height:bounds.height-36});
+        self.scene.update(w.content,body)?;
+        if let Some(handle)=w.resize_handle {let mut node=self.scene.get(handle)?.clone();node.position=Point{x:bounds.width.saturating_sub(10) as i32,y:bounds.height.saturating_sub(10) as i32};self.scene.update(handle,node)?;}
+        w.bounds=bounds;
+        self.refresh_shell_regions(false)?;self.invalidate(old);self.invalidate(bounds);Ok(())
     }
     pub fn add_window(&mut self, bounds: Rect, color: Color) -> Result<WindowId, Error> {
         if bounds.x < 0
@@ -177,9 +208,74 @@ impl Desktop {
         content.clip = Some(Rect { x: 0, y: 0, width: bounds.width, height: bounds.height - 36 });
         let content = self.scene.insert(Some(id.0), content)?;
         self.windows.push(Window { id, bounds, content, title, title_content: None, resize_handle: None });
+        self.scene.raise(self.shell_overlay)?;
         self.scene.raise(self.cursor)?;
         self.invalidate(bounds);
+        self.refresh_shell_regions(false)?;
         Ok(id)
+    }
+    pub fn visible_body_regions(&self,id:WindowId)->Result<Vec<Rect>,Error> {
+        let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let b=self.windows[i].bounds;
+        let mut body=alloc::vec![Rect{y:b.y+36,height:b.height-36,..b}];
+        for upper in &self.windows[i+1..] {body=subtract_regions(body,upper.bounds);}
+        for overlay in &self.shell_interactive {body=subtract_regions(body,*overlay);}
+        Ok(body)
+    }
+    pub fn body_proof(&self,id:WindowId,frame:&Frame)->Option<proof::BodyProof> {
+        let w=self.windows.iter().find(|w|w.id==id)?;
+        let Content::Image(image)=&self.scene.get(w.content).ok()?.content else{return None;};
+        proof::attest(image,frame,Rect{y:w.bounds.y+36,height:w.bounds.height-36,..w.bounds},self.visible_body_regions(id).ok()?)
+    }
+    pub fn overlay_proof(&self,frame:&Frame)->Option<proof::BodyProof> {
+        proof::attest(self.shell_image.as_ref()?,frame,Rect{x:0,y:0,width:self.width,height:self.height},self.shell_interactive.clone())
+    }
+    /// Retain UI pixels without modifying browser frames. LibWeb's outer
+    /// canvas may be opaque: exclude visible body rectangles using zero-copy
+    /// image regions, preserving upper titles that occlude lower bodies.
+    pub fn set_shell_content(&mut self,image:Image)->Result<(),Error> {
+        if image.width()<self.width || image.height()<self.height {return Err(Error::InvalidFrame);}
+        // Ladybird deliberately pads backing stores during resize. Retain only
+        // the current viewport without copying pixels or rejecting valid paints.
+        let image=image.region(0,0,self.width,self.height)?;
+        let damage=aluminos_scene::image_damage(self.shell_image.as_ref(),&image);
+        self.shell_image=Some(image);self.refresh_shell_regions(true)?;
+        for r in damage {self.invalidate(Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height});}
+        Ok(())
+    }
+    fn refresh_shell_regions(&mut self,force:bool)->Result<(),Error> {
+        let Some(image)=self.shell_image.as_ref() else{return Ok(());};
+        let mut regions=alloc::vec![Rect{x:0,y:0,width:self.width.min(image.width()),height:self.height.min(image.height())}];
+        for w in &self.windows {
+            for visible in self.visible_body_regions(w.id)? {regions=subtract_regions(regions,visible);}
+        }
+        if !force && regions.iter().eq(self.shell_regions.iter().map(|p|&p.0)) {return Ok(());}
+        for (i,r) in regions.iter().enumerate() {
+            let mut node=Node::group();node.position=Point{x:r.x,y:r.y};
+            node.content=Content::Image(image.region(r.x as u32,r.y as u32,r.width,r.height)?);
+            if let Some((old,id))=self.shell_regions.get_mut(i) {self.scene.update(*id,node)?;*old=*r;}
+            else {let id=self.scene.insert(Some(self.shell_overlay),node)?;self.shell_regions.push((*r,id));}
+        }
+        for (_,id) in self.shell_regions.drain(regions.len()..) {self.scene.remove(id)?;}
+        Ok(())
+    }
+    pub fn set_shell_interactive_regions(&mut self,regions:Vec<Rect>)->Result<(),Error> {
+        if regions.len()>64 || regions.iter().any(|r|r.x<0 || r.y<0 || r.width==0 || r.height==0
+            || u64::from(r.x as u32)+u64::from(r.width)>u64::from(self.width)
+            || u64::from(r.y as u32)+u64::from(r.height)>u64::from(self.height)) {return Err(Error::InvalidNode);}
+        if regions==self.shell_interactive {return Ok(());}
+        for r in self.shell_interactive.clone() {self.invalidate(r);}
+        for r in &regions {self.invalidate(*r);}
+        self.shell_interactive=regions;self.refresh_shell_regions(false)
+    }
+    pub fn shell_interactive_hit(&self,p:Point)->bool {
+        self.shell_interactive.iter().any(|r|p.x>=r.x && p.y>=r.y && i64::from(p.x)<i64::from(r.x)+i64::from(r.width) && i64::from(p.y)<i64::from(r.y)+i64::from(r.height))
+    }
+    /// Retire every region reader before the producer reacquires storage.
+    pub fn clear_shell_content(&mut self)->Result<(),Error> {
+        self.shell_image=None;
+        for (_,id) in self.shell_regions.drain(..) {self.scene.remove(id)?;}
+        self.invalidate_all();Ok(())
     }
     /// Transfer an immutable application surface into the retained body node.
     /// The system title, window clip, ordering and pointer policy remain owned here.
@@ -225,7 +321,7 @@ impl Desktop {
     /// Body-overlapping software overlays require ordinary composition until a
     /// separate cursor plane is available; they must not corrupt browser pixels.
     pub fn direct_body(&self, id: WindowId) -> Option<Rect> {
-        if self.windows.len() != 1 { return None; }
+        if self.windows.len() != 1 || self.shell_image.is_some() { return None; }
         let w = self.windows.iter().find(|w| w.id == id)?;
         if w.resize_handle.is_some() || w.bounds.x < 0 || w.bounds.y < 0 { return None; }
         let body = Rect { x: w.bounds.x, y: w.bounds.y.checked_add(36)?, width: w.bounds.width,
@@ -298,6 +394,7 @@ impl Desktop {
         if self.capture.is_some_and(|c| c.id() == id) {
             self.capture = None;
         }
+        self.refresh_shell_regions(false)?;
         Ok(())
     }
     /// Raise a retained window without recreating its subtree or surface.
@@ -306,10 +403,12 @@ impl Desktop {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let bounds=self.windows[i].bounds;
         self.scene.raise(id.0)?;
+        self.scene.raise(self.shell_overlay)?;
         self.scene.raise(self.cursor)?;
         self.windows[i..].rotate_left(1);
         self.focused=Some(id);
         self.capture=None;
+        self.refresh_shell_regions(false)?;
         self.invalidate(bounds);
         Ok(())
     }
@@ -395,6 +494,7 @@ impl Desktop {
     /// Render the union exactly once; the output must retain the previous pixels.
     pub fn render_pending(&mut self, frame: &mut Frame) -> Result<Vec<Rect>,Error> {
         if frame.width()!=self.width || frame.height()!=self.height {return Err(Error::InvalidFrame);}
+        self.refresh_shell_regions(false)?;
         CpuRenderer.render_damage(&self.scene,frame,&self.damage)?;
         Ok(core::mem::take(&mut self.damage))
     }
@@ -458,6 +558,7 @@ impl Desktop {
         if let Some(capture)=self.capture {
             if let Some(bounds)=self.bounds(capture.id()) {self.invalidate(bounds);}
         }
+        if self.capture.is_some() {self.refresh_shell_regions(false).expect("owned shell regions");}
         if self.cursor_plane { return; }
         self.invalidate_cursor();
         self.invalidate(Rect{x:p.x,y:p.y,width:CURSOR_WIDTH,height:CURSOR_HEIGHT});
@@ -482,6 +583,7 @@ impl Desktop {
         let Some(p) = self.pointer() else {
             return;
         };
+        if self.shell_interactive_hit(p) {self.focused=None;self.capture=None;return;}
         let hit = self.windows.iter().rposition(|w| {
             i64::from(p.x) >= i64::from(w.bounds.x)
                 && i64::from(p.y) >= i64::from(w.bounds.y)
@@ -507,7 +609,9 @@ impl Desktop {
                 self.capture = Some(Capture::Resize { id:w.id, start:p, width:w.bounds.width, height:w.bounds.height });
             }
             self.scene.raise(w.id.0).expect("owned window");
+            self.scene.raise(self.shell_overlay).expect("owned shell overlay");
             self.scene.raise(self.cursor).expect("owned cursor");
+            self.refresh_shell_regions(false).expect("owned shell regions");
         }
     }
 }
@@ -555,4 +659,20 @@ impl InputSink for Desktop {
             self.move_pointer();
         }
     }
+}
+
+fn subtract_regions(parts:Vec<Rect>,hole:Rect)->Vec<Rect> {
+    let mut out=Vec::new();
+    for p in parts {
+        let left=p.x.max(hole.x);let top=p.y.max(hole.y);
+        let right=(i64::from(p.x)+i64::from(p.width)).min(i64::from(hole.x)+i64::from(hole.width));
+        let bottom=(i64::from(p.y)+i64::from(p.height)).min(i64::from(hole.y)+i64::from(hole.height));
+        if i64::from(left)>=right || i64::from(top)>=bottom {out.push(p);continue;}
+        let pbottom=i64::from(p.y)+i64::from(p.height);let pright=i64::from(p.x)+i64::from(p.width);
+        if top>p.y {out.push(Rect{height:(top-p.y) as u32,..p});}
+        if bottom<pbottom {out.push(Rect{y:bottom as i32,height:(pbottom-bottom) as u32,..p});}
+        if left>p.x {out.push(Rect{x:p.x,y:top,width:(left-p.x) as u32,height:(bottom-i64::from(top)) as u32});}
+        if right<pright {out.push(Rect{x:right as i32,y:top,width:(pright-right) as u32,height:(bottom-i64::from(top)) as u32});}
+    }
+    out
 }

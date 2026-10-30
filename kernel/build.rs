@@ -117,6 +117,18 @@ fn main() {
                 println!("cargo:rerun-if-changed={}",object.display());
             } else {assert!(env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1"),"missing frozen native audio object");}
         }
+        if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some() {
+            assert_eq!(target,"aarch64-unknown-none","shell embedding is ARM only");
+            let commands=env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").expect("explicit read-only ARM closure commands required");
+            let assets=env::var_os("ALUMINOS_SHELL_ASSETS").expect("explicit built EffectWeb assets required");
+            let output=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            let sources=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../personality/browser-shell");
+            assert!(std::process::Command::new("python3").arg(sources.join("compile.py")).arg(commands).arg(&output).status().expect("shell compile").success());
+            let html=output.join("shell.html");
+            assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
+            println!("cargo:rustc-env=ALUMINOS_SHELL_HTML={}",html.display());
+            for name in ["ShellView","Bindings","Embedding","NativeBridge"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
+        }
         println!("cargo:rustc-link-arg=--start-group");
         for name in &names[..archive_count] {
             println!("cargo:rustc-link-arg={}", inputs.join(name).display());

@@ -155,6 +155,10 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
         }
         cmd.args(["--features", "test-browser-derp"]);
     }
+    if std::env::var("ALUMINOS_SHELL").ok().as_deref()==Some("1") {
+        if arch!=Arch::Aarch64 || case!=ImageCase::BrowserGpu {return Err("shell requires explicit ARM browser-gpu profile".into());}
+        cmd.args(["--features","test-browser-shell"]);
+    }
     if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
         if !case.is_diagnostic_browser() { return Err("input latency requires diagnostic browser".into()); }
         cmd.args(["--features", "test-input-latency"]);
