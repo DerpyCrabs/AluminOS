@@ -121,6 +121,17 @@ pub extern "C" fn aluminos_audio_v1_end(token:u64,discard:u32)->u32{
         if a.state.get()==Run::Failed{return DEVICE;}
         if a.pending.get() && discard==0{return BUSY;}
         let mut driver=a.driver.borrow_mut();
+        if discard!=0 && a.state.get()==Run::Playing {
+            crate::browser_guest::native_failure(format_args!("AUDIO-CONSUMER discard worker={} pending={} frames={}",a.owner.get().unwrap().get(),u8::from(a.pending.get()),a.submitted.get()));
+            match driver.discard(100_000_000) {
+                Ok(done)=>{
+                    if let Some(done)=done {a.completed.set(a.completed.get()+u64::from(done.frames));}
+                    a.pending.set(false);a.state.set(Run::Idle);
+                    crate::browser_guest::native_failure(format_args!("AUDIO-CONSUMER end frames={} completed={} nonzero={}",a.submitted.get(),a.completed.get(),a.nonzero.get()));return OK;
+                },
+                Err(_)=>{a.state.set(Run::Failed);return DEVICE;}
+            }
+        }
         if a.state.get()==Run::Playing{
             if driver.stop(100_000_000).is_err(){a.state.set(Run::Failed);return DEVICE;}
             a.state.set(Run::Stopping);
@@ -137,6 +148,7 @@ pub extern "C" fn aluminos_audio_v1_close(token:u64)->u32{
     let Some((thread,_))=crate::browser_guest::audio_thread_identity() else{return DEVICE;};
     if token==0 || a.token.get()!=token || a.owner.get().is_some_and(|owner|owner!=thread){return DEVICE;}
     if a.pending.get() || a.state.get()!=Run::Idle{return BUSY;}
+    if let Some(worker)=a.owner.get(){crate::browser_guest::native_failure(format_args!("AUDIO-CONSUMER close worker={} frames={} completed={}",worker.get(),a.submitted.get(),a.completed.get()));}
     a.owner.set(None);a.token.set(0);OK
 }
 #[unsafe(no_mangle)]

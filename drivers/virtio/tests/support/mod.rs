@@ -66,6 +66,9 @@ pub struct Queue {
 pub struct Model {
     pub sound_samples: Vec<u8>,
     pub sound_fail: bool,
+    pub sound_hold_tx:bool,
+    pub sound_release_flushes:bool,
+    sound_pending:Option<(u32,usize)>,
     pub sound_status: u32,
     pub sound_short_info: bool,
     pub gpu_scanouts: u32,
@@ -129,6 +132,7 @@ pub fn model() -> (Backend, Rc<RefCell<Model>>) {
     let mut m = Model {
         sound_samples: vec![],
         sound_fail: false,
+        sound_hold_tx:false,sound_release_flushes:true,sound_pending:None,
         sound_status: 0x8000,
         sound_short_info: false,
         gpu_scanouts: 1,
@@ -381,8 +385,18 @@ impl Model {
             write(b,response+30,Width::U8,2);
             len=if self.sound_short_info {4} else {36};
         }
-        if qi==2 { self.sound_samples.extend_from_slice(&b[request+4..request+length]); }
+        if qi==2 {
+            self.sound_samples.extend_from_slice(&b[request+4..request+length]);
+            if self.sound_hold_tx {self.sound_pending=Some((head as u32,response));return;}
+        }
         drop(storage); self.complete(qi,head as u32,len);
+        if qi==0 && code==0x103 && self.sound_release_flushes {
+            if let Some((head,response))=self.sound_pending.take() {
+                let mut pcm=self.regions[2].1.borrow_mut();
+                write(&mut pcm.bytes,response,Width::U32,0x8000);
+                drop(pcm);self.complete(2,head,8);
+            }
+        }
     }
     fn consume_gpu(&mut self, qi: usize) {
         let (layout, storage) = &self.regions[qi];

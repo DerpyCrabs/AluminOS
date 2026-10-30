@@ -106,3 +106,33 @@ restart after the fix. All seven sound tests pass on ARM spark-2 in the dedicate
 Coordinator red/green data: `target/parallel-arm-integration/audio-async-review/`.
 This added error-path test is model evidence; the raw guest run above predates
 the Busy preflight and covers the normal acquire-before-end path.
+
+### Pending-data discard
+
+The actual STOP-before-poll diagnostic found that a stopped device may retain
+TX until RELEASE flushes it. Refusing ordinary release while TX is driver-owned
+is correct for drain, but cannot implement discard. The new explicit
+`Driver::discard` keeps all DMA owned, sends STOP/RELEASE, then requires the TX
+used status before allowing Idle/reuse. A completed RELEASE without pending TX
+completion fails and quarantines the device; completion does not imply audibility.
+The native PlaybackStream bridge uses this operation for discard. No new raw
+pointer or unsafe site is introduced.
+
+Real ARM512MiB red: `run-1793402467944224670-4059816`, child
+`aarch64-audio-1793402488259243338-4059816`. Tone retired, STOP returned, and pending
+TX remained after the bounded1s wait. An earlier30s timeout is also retained at
+`run-1793402369732728026-4053878`. GREEN:
+`run-1793402527075727335-4064417`, child
+`aarch64-audio-1793402546664065513-4064417`: six pending STOP/release-Busy/flush/
+acquire/release cycles, then successful reopened output. The host WAV check passes
+11025frames,480crossings and stereo identity; the extra probe data is silence.
+The same sound-only private QEMU pin and two-job limit are preserved.
+
+Reproduce in the dedicated Spark1 root with the documented Cargo environment:
+`ALUMINOS_AUDIO_QEMU=$PWD/target/audio-qemu-3/build/qemu-system-aarch64 cargo xtask run --target aarch64 --case audio --timeout 30`.
+All nine ARM sound tests pass, including device-held-until-RELEASE completion and
+missing-completion quarantine. Logs remain in local ignored
+`artifacts/platform/audio-stop-pending-diagnostic-red2.log`,
+`audio-discard-guest-green1.log` and `audio-discard-tests-green.log`.
+This proves real device discard and native wiring; explicit PlaybackStream
+pending-discard control/destructor coverage is a separate consumer gate.

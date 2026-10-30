@@ -135,3 +135,43 @@ fn ending_with_unpolled_pcm_is_retryable_after_completion() {
     driver.write_period(&[-17; 960]).unwrap();
     driver.end().unwrap();
 }
+
+#[test]
+fn stopped_pending_pcm_must_be_acquired_before_release_and_reopen() {
+    use aluminos_audio::{Playback,QueuedPlayback};
+    let (backend,_)=sound_model();let mut driver=Driver::initialize(backend,8).unwrap();
+    for _ in 0..6 {
+        driver.begin().unwrap();
+        driver.try_write_period(&[17;960]).unwrap();
+        driver.stop(8).unwrap();
+        assert!(driver.release(8).is_err());
+        assert_eq!(driver.poll_period().unwrap().unwrap().frames,480);
+        driver.release(8).unwrap();
+    }
+    driver.begin().unwrap();driver.write_period(&[-17;960]).unwrap();driver.end().unwrap();
+}
+
+#[test]
+fn discard_releases_device_held_tx_before_reusing_dma() {
+    use aluminos_audio::{Playback,QueuedPlayback};
+    for flushes in [true,false] {
+        let (backend,model)=sound_model();let mut driver=Driver::initialize(backend,8).unwrap();
+        driver.begin().unwrap();
+        model.borrow_mut().sound_hold_tx=true;
+        driver.try_write_period(&[17;960]).unwrap();
+        assert_eq!(driver.poll_period().unwrap(),None);
+        model.borrow_mut().sound_release_flushes=flushes;
+        if flushes {
+            assert_eq!(driver.discard(8).unwrap().unwrap().frames,480);
+            assert_eq!(driver.poll_period().unwrap(),None);
+            model.borrow_mut().sound_hold_tx=false;
+            driver.begin().unwrap();driver.write_period(&[-17;960]).unwrap();driver.end().unwrap();
+        } else {
+            assert!(driver.discard(8).is_err());
+            assert!(driver.begin().is_err());
+            drop(driver);
+            assert!(!model.borrow().backend_dropped);
+            assert!(model.borrow().regions.iter().all(|(_,r)|!r.borrow().dropped));
+        }
+    }
+}

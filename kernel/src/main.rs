@@ -813,7 +813,27 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                         core::hint::spin_loop();
                     }
                 }
+                writeln!(console,"AluminOS: AUDIO tone retired=24").expect("serial");
                 audio.end().expect("PCM end");
+                // STOP while a TX descriptor is still driver-owned, then acquire
+                // completion before releasing its DMA memory. Reopen repeatedly.
+                for cycle in 0..6 {
+                    audio.begin().expect("discard begin");
+                    audio.try_write_period(&[0;960]).expect("discard submit");
+                    writeln!(console,"AluminOS: AUDIO discard submitted cycle={}",cycle).expect("serial");
+                    match audio.stop(10_000) {
+                        Ok(())=>writeln!(console,"AluminOS: AUDIO discard stopped cycle={}",cycle).expect("serial"),
+                        Err(e)=>{writeln!(console,"AluminOS: AUDIO discard STOP error={e:?}").ok();console.drain().ok();board::exit(false,summary.psci);}
+                    }
+                    assert!(audio.release(100_000_000).is_err(),"released pending DMA");
+                    let done=audio.discard(100_000_000).expect("discard release flush").expect("pending completion");
+                    assert_eq!(done.frames,480);
+                    writeln!(console,"AluminOS: AUDIO discard cycle={} pending-release=busy retired=480 released=1",cycle).expect("serial");
+                }
+                audio.begin().expect("reopen after discard");
+                audio.write_period(&[0;960]).expect("reopened PCM");
+                audio.end().expect("reopened end");
+                writeln!(console,"AluminOS: AUDIO discard reopened=1 cycles=6").expect("serial");
                 writeln!(console,"AluminOS: AUDIO rate=48000 channels=2 frames=11520 completed=24").expect("serial");
             }
             writeln!(console, "AluminOS: DISPLAY ready width=1024 height=768").expect("serial failed");

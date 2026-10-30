@@ -79,3 +79,12 @@ xtask suite pass. The waveform and negative data remain under coordinator
 `target/parallel-arm-integration/browser-audio-review/` and the dedicated Spark1
 run paths in the adapter README. No native process or address-space boundary
 was added, and the frozen browser algorithm archives remain unchanged.
+
+Discard uses the driver's explicit STOP/RELEASE flush operation. The device may
+retain queued I/O after STOP, so waiting for TX before RELEASE can deadlock.
+The driver retains DMA until RELEASE and the pending TX used status have both
+been acquired; a missing TX completion after successful RELEASE quarantines the
+device. The bridge accounts those retired frames without treating them as audible.
+Normal drain still acquires TX before STOP/RELEASE. Real ARM pending-discard and
+reopen evidence is recorded in `drivers/audio/VERIFICATION.md`; this alone does
+not qualify an explicit pending-discard call through the browser consumer.

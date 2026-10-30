@@ -197,6 +197,26 @@ impl<T: Transport> Driver<T> {
         self.state = State::Stopped;
         Ok(())
     }
+    /// Stop and discard queued PCM. RELEASE makes the device flush outstanding
+    /// I/O; keep its DMA storage owned until both control and TX used status are
+    /// acquired. Ordinary release still rejects an unacquired pending period.
+    pub fn discard(&mut self,budget:usize)->Result<Option<aluminos_audio::Completion>,Error> {
+        use aluminos_audio::QueuedPlayback;
+        if self.state==State::Running {self.stop(budget)?;}
+        if self.state!=State::Stopped {return Err(Error::Status);}
+        let pending=self.tx_pending;
+        self.control(0x103,budget)?;
+        let completion=if pending {
+            match self.poll_period() {
+                Ok(Some(done))=>Some(done),
+                // Virtio1.2 section5.14.6.6.5: RELEASE must not complete before
+                // every pending I/O message. Missing status is a device fault.
+                _=>{self.fail();return Err(Error::Queue);}
+            }
+        } else {None};
+        self.state=State::Idle;
+        Ok(completion)
+    }
     pub fn release(&mut self, budget: usize) -> Result<(), Error> {
         if self.tx_pending {return Err(Error::Busy);}
         if !matches!(self.state, State::Prepared | State::Stopped) {
