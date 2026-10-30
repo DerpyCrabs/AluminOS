@@ -171,3 +171,13 @@ three-test result and the 835ms real frontend build, retaining the legacy-only
 negative and asset provenance under
 `target/parallel-arm-integration/derp-resolved-review/`. The native callable and
 actual guest window launch remain separate acceptance work.
+
+Parent visual review corrected a shell diagnostic false negative: the retained
+`physical-composition01/page-146.ppm` on Spark2 shows the real Google body under
+the EffectWeb panel/title, despite zero matches for the historical exact logo
+blue. The no-UI11 capture also renders Google with a different logo palette.
+These images and pixel counts are retained under coordinator
+`target/parallel-arm-integration/shell-raster-review/`. They narrow the next
+diagnostic; they do not prove populated-body popup interaction or full shell
+lifecycle. The shell track is adding source/output comparisons with blank and
+occlusion negative controls before its embedding checkpoint is accepted.
