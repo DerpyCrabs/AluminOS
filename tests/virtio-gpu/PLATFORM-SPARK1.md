@@ -2,7 +2,7 @@
 
 Review scope: typed Display polling, GPU event acknowledgement, full repaint on
 resize, sticky failure tests, authorized spark1 harness admission and real mode
-replay. ADR0123 is proposed. This is not whole-platform acceptance.
+replay. ADR0123 passed scoped parent review. This is not whole-platform acceptance.
 
 Runner: spark-1 / spark-13c3, aarch64, nightly-2026-10-26, two Cargo jobs;
 512MiB one-vCPU KVM guests. Added crab to kvm group and installed missing distro

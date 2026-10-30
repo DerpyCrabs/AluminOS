@@ -1,6 +1,6 @@
 # ADR0123: polled typed output mode changes
 
-Status: proposed; parent review required.
+Status: accepted after scoped parent source and ARM guest evidence review.
 
 The Display owner polls `poll_mode_change` before composing a frame. Fixed boot
 framebuffers return None. Virtio GPU acknowledges only DISPLAY in events_clear

@@ -10,7 +10,7 @@ superseded for this work. Preserve x86 source; run only ARM verification.
 |---|---|---|---|---|
 | Desktop | spark-2 | `t3/ladybird-desktop-shell` | `~/Projects/AluminOS-shell-ec5c1a1b` | `ui/`, shell embedding, browser guest wiring |
 | Apps | spark-3 | `t3/derp-media-app-integration` | `~/Projects/AluminOS-derp-7715dbfc` | derp integration and additive browser service bindings |
-| Platform | spark-1 | `t3/spark1-virtio-display` | Worker-selected isolated directory | drivers, board, lower runtime and platform tests |
+| Platform | spark-1 | `t3/spark1-virtio-display` | `~/Projects/AluminOS-platform-d72254c1` | drivers, board, lower runtime and platform tests |
 
 The parent owns integration and scope documentation. Coordinate shared files
 before edits. Each worker commits in its isolated local worktree and deploys
@@ -113,3 +113,19 @@ files, TLS's existing RSA verifier dependency, and a browser-services test's
 native network dependency. Exact registration corrections (`904a429`) restore
 the bootstrap source check; all 26 policy regressions pass. This is source-policy
 evidence, not a complete runtime architecture audit.
+
+The platform mode milestone (`f309e05`) is integrated. Parent reviewed its
+specification/ADR, typed API, event acknowledgement ordering, retained resource
+and full-repaint behavior, failure tests and VNC/QMP regression script. The real
+ARM/KVM frozen driver hash matches the commit. Parent independently checked every
+captured RGB pixel at 800x600, 1280x720, 640x480 and 1024x768, inspected the
+rendered result and read the passing ARM input guest result. Exact commands,
+negative no-op-poll run and retained failures are in
+[the Spark1 record](../tests/virtio-gpu/PLATFORM-SPARK1.md). Coordinator inspection
+artifacts are under `target/parallel-arm-integration/platform-review/`.
+
+This proves driver mode switching, not live shell/browser adaptation. Shell
+consumption of the mode API, damage/performance measurements and audio output
+needed by actual media workflows remain open. A host-served media backend avoids
+a block-driver prerequisite for its ordinary server-side file operations; it
+does not establish native audio/video or picker/export support.
