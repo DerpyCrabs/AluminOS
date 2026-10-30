@@ -13,7 +13,10 @@ HTTPS page, with system IME and clipboard, verified by one command on each targe
 | aarch64 | QEMU virt | spark-3 | KVM |
 | x86-64 | QEMU q35 | spark-2 | TCG |
 
-**Current development and testing is x86-only by user instruction.** Native
+**Current development and testing is ARM-only across three DGX Sparks.** See
+[the active integration plan](docs/08-parallel-arm-integration.md) for the
+Ladybird/EffectWeb shell, derp apps and platform work. Live shell/app acceptance
+is still open. The x86 demonstration below is a historical checkpoint. Native
 Ladybird now renders the real host HTTPS page in a desktop window. The fresh
 one-command x86 demo passes: real HTTPS, visible system acute composition and
 clipboard transfer of café between two browser textareas, then clean QMP quit.

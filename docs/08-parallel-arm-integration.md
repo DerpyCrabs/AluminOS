@@ -63,9 +63,11 @@ prove guest acceptance.
 | Combined acceptance | Integrated revision boots on ARM and exercises shell, browser, derp app lifecycle and display-mode changes together; rendered result inspected | Open |
 
 `~/Projects/EffectWeb` and `~/Projects/derp-media-server` exist on the coordinator.
-`~/Projects/derp-workspace` was absent at initial inspection; search known
-locations before declaring that reference unavailable. Never edit reference
-projects as a side effect of integration.
+`~/Projects/derp-workspace` was absent at initial inspection; the user cloned it
+during this work. Parent read its shell frame/layout/taskbar and theme at revision
+`e6a69a15ae785526dd2603503f6e5ccb5658308d`. Its native-owned state and web chrome
+are design references; its Linux/Wayland/CEF/wire implementation is not an
+AluminOS dependency. Never edit reference projects as a side effect of integration.
 
 ## Coordinator regression: fresh-checkout QMP tests
 
@@ -129,3 +131,20 @@ consumption of the mode API, damage/performance measurements and audio output
 needed by actual media workflows remain open. A host-served media backend avoids
 a block-driver prerequisite for its ordinary server-side file operations; it
 does not establish native audio/video or picker/export support.
+
+The native PCM milestone (`caf190c`) is integrated after scoped parent review
+of the typed Playback contract, device/queue state and failure retention,
+distinct PCI handoff, specification references, private QEMU completion-length
+patch and separate pinned diagnostic launch. Parent checked the latest frozen
+trait/driver hashes against the commit, inspected its panel capture, read clean
+QMP shutdown and independently examined the actual host WAV: 10584 stereo
+44100Hz frames after host resampling, 10440 non-silent left samples and maximum
+channel sum magnitude1. The ARM verifier reports479 tone crossings. Full
+reproduction, negative controls and retained failures are in
+[the audio record](../drivers/audio/VERIFICATION.md). Coordinator review files
+are under `target/parallel-arm-integration/audio-review/`.
+
+This is device playback acceptance, not browser media acceptance. Combined
+browser/audio launch, genuine decoder-to-PCM binding, backpressure/scheduling and
+actual derp media controls remain open. No native component gained a process,
+address space or service protocol.

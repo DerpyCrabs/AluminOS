@@ -1,7 +1,7 @@
 # ARM native PCM platform gate
 
 Scope: direct native Playback trait and virtio-snd output, not browser media or
-whole audio/device milestone acceptance. ADR0126 remains proposed for review.
+whole audio/device milestone acceptance. ADR0126 passed scoped parent review.
 
 Runner: spark1 (`spark-13c3`), aarch64, two build jobs, 512MiB/one-vCPU KVM.
 Dedicated deployed source: `/home/crab/Projects/AluminOS-platform-d72254c1`.

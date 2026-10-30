@@ -1,6 +1,6 @@
 # 07 · DGX Spark dev/test runners
 
-Set up 2026-10-26. Three NVIDIA DGX Sparks (GB10, 20× Cortex-X925/A725, 121 GB RAM, 3.7 TB NVMe, Ubuntu 24.04, aarch64). Spark 1 also hosts personal services and inference. The user authorized QEMU setup and tests there on 2026-10-26; existing services are left running. Sparks 2 and 3 remain the build runners. Current target development/testing is x86-only by user direction.
+Set up 2026-10-26. Three NVIDIA DGX Sparks (GB10, 20× Cortex-X925/A725, 121 GB RAM, 3.7 TB NVMe, Ubuntu 24.04, aarch64). Spark 1 also hosts personal services and inference. Current user direction authorizes isolated development and ARM-only testing on all three hosts; existing services stay running. See [the current runner allocations and acceptance](08-parallel-arm-integration.md). Historical x86 instructions below describe earlier checkpoints.
 
 | Alias (from this desktop) | Host | LAN IP | Private link from Spark 1 | Role |
 |---|---|---|---|---|

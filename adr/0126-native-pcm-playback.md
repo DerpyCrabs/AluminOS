@@ -1,6 +1,6 @@
 # ADR0126: native PCM playback and strict device completion
 
-Status: proposed; parent review required.
+Status: accepted after scoped parent source and ARM guest evidence review.
 
 Provide a device-independent `drivers/audio::Playback` trait with typed direct
 calls and fixed S16 interleaved stereo48kHz/480-frame periods. The initial
