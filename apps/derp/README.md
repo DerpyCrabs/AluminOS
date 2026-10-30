@@ -76,3 +76,17 @@ still open. Coordinator review files are under
 `target/parallel-arm-integration/derp-fallback-review/`. Reference tracked-file
 hashes for EffectWeb and derp-media-server still match the coordinator's initial
 baselines at this checkpoint.
+
+The resolved-open overlay preserves legacy Qt `open(path,reader)` and optionally
+uses `openResolved(Target)` in AluminOS. The copied Effect4 frontend POSTs to the
+ordinary host `/api/desktop/resolve`, decodes metadata, then passes the owned
+semantic Target to the native callable. Native Registry remains sole window
+owner; no native command is encoded in a URL or HTTP request. ARM mapper tests
+cover actual directory metadata without suffix guessing, legacy fallback and
+invalid metadata rejection. `resolved-open-{red,green}.log` and
+`frontend-resolved-build01.log` retain source regression/build results.
+
+`run_compatibility.py` is an explicitly incomplete native acceptance diagnostic.
+Its first run (`compatibility10`) recorded real Ctrl+L/End/Backspace/Enter and
+accepted navigation to the host root, but the document stayed at `/desktop`
+until timeout. That failure is retained; root-page/input acceptance remains open.

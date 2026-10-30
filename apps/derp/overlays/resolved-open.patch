@@ -1,0 +1,26 @@
+--- a/src/desktop/bridge.ts
++++ b/src/desktop/bridge.ts
+@@ -6,6 +6,7 @@
+ }
+ 
+ export interface DesktopBridge {
++  openResolved?(target: DesktopTarget): Promise<void>
+   onPicker?(callback: (request: PickerRequest) => void): () => void
+   pick?(selection: PickerSelection): Promise<{ overwrite?: string[] }>
+   downloadBlob?(url: string, name: string): Promise<boolean>
+--- a/src/desktop/DesktopPage.tsx
++++ b/src/desktop/DesktopPage.tsx
+@@ -1,3 +1,4 @@
++import { openDesktopTarget } from './aluminos-native-open'
+ import { Button } from '@/lib/ui/button'
+ import { createDesktopMediaFocus } from './media-focus'
+ import { getPlaybackSession } from '@/features/playback/PlaybackProvider'
+@@ -156,7 +157,7 @@
+       customIcons = () => model.settings?.customIcons ?? {}
+     const editable = () => isPathEditable(directory(), editableFolders(), mediaRoots())
+     const open = (path: string, reader = false) => {
+-      if (bridge) runDesktopOperation(() => bridge.open(path, reader))
++      if (bridge) runDesktopOperation(() => openDesktopTarget(bridge, path, reader))
+     }
+     const host: FileBrowserHost = {
+       layout: 'workspace',
