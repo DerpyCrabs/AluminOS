@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readdir } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { Window } from 'happy-dom'
 import type { Rect, ShellBridge, ShellState } from '../src/model.ts'
@@ -50,11 +50,18 @@ test('compiled shell routes controls through native identities and refreshes on 
   const settle = () => new Promise(resolve => setTimeout(resolve, 15))
   try {
     const assets = new URL('../../dist/assets/', import.meta.url)
-    const bundle = (await readdir(assets)).find(name => name.endsWith('.js'))
+    const files = await readdir(assets)
+    const bundle = files.find(name => name.endsWith('.js'))
+    const stylesheet = files.find(name => name.endsWith('.css'))
     assert.ok(bundle, 'production bundle must exist')
+    assert.ok(stylesheet, 'production stylesheet must exist')
+    const style = document.createElement('style')
+    style.textContent = await readFile(new URL(stylesheet, assets), 'utf8')
+    document.head.append(style)
     await import(pathToFileURL(new URL(bundle, assets).pathname).href)
     await settle()
     assert.equal(document.querySelector('.window-title')?.textContent, 'Notes')
+    assert.match(window.getComputedStyle(document.querySelector('.resize-handle')!).backgroundColor, /^(?:#253b56|rgb\(37, 59, 86\))$/, 'promoted resize bounds paint an opaque surface above browser content')
     for (const selector of ['.window-mark svg', '.chevron svg', '.reload svg', '.close svg']) {
       assert.equal(document.querySelector(selector)?.namespaceURI, 'http://www.w3.org/2000/svg', selector)
     }

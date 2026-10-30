@@ -96,6 +96,7 @@ input:focus-visible {
     #89a4c5 74%,
     transparent 76%
   );
+  background-color: #253b56;
   cursor: nwse-resize;
   touch-action: none;
 }

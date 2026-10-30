@@ -25,6 +25,9 @@ Identical registrations are coalesced. Opaque rectangular bounds have no externa
 shadow. The ARM DOM regression checks visible title/resize registration, launcher
 promotion over browser content, popup removal after launch and chrome removal
 after the native window snapshot changes. Prior bundles fail those gates.
+The promoted resize corner has an explicit opaque background; its gradient
+does not depend on alpha exposing the retained browser. The bundle test loads
+the emitted stylesheet and checks that opacity contract as well as DOM routing.
 
 Browser frames expose `navigate(id,url)`, `back(id)`, `forward(id)` and
 `reload(id)` through that same bridge; the native engine owns URL/history state.
