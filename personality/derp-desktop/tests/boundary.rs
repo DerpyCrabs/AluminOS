@@ -1,0 +1,83 @@
+use aluminos_derp_desktop::*;
+use aluminos_derp::{Windows,Target,Kind,ViewId,Error};
+use aluminos_desktop::{Desktop,shell::Registry};
+use std::cell::{RefCell,Cell};
+thread_local! {
+    static STATE:RefCell<Option<(Windows,Desktop,Registry)>>=const{RefCell::new(None)};
+    static OWNER:Cell<bool>=const{Cell::new(true)};
+    static NATIVE:Cell<bool>=const{Cell::new(false)};
+    static OPENS:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};
+    static CLOSES:RefCell<Vec<(ViewId,u64)>>=const{RefCell::new(Vec::new())};
+    static STOPPED:Cell<bool>=const{Cell::new(false)};
+}
+struct Backend;
+struct Mask;
+impl Drop for Mask {fn drop(&mut self){NATIVE.with(|n|assert!(n.replace(false)));}}
+unsafe impl NativeServices for Backend {
+    type Mask=Mask;
+    fn is_owner(&self)->bool {OWNER.with(Cell::get)}
+    fn enter_native(&self)->Mask {NATIVE.with(|n|assert!(!n.replace(true)));Mask}
+    fn with_windows<R>(&self,f:impl FnOnce(&mut Windows,&mut Desktop,&mut Registry)->R)->R {
+        assert!(NATIVE.with(Cell::get));
+        STATE.with(|state|{let mut state=state.borrow_mut();let (w,d,r)=state.as_mut().unwrap();f(w,d,r)})
+    }
+    fn request_close(&self,view:ViewId,token:u64)->Result<(),Error>{CLOSES.with(|c|c.borrow_mut().push((view,token)));Ok(())}
+    fn producer_stopped(&self,_view:ViewId)->bool {STOPPED.with(Cell::get)}
+    fn request_open(&self,view:ViewId,path:String,_reader:bool)->Result<(),Error> {
+        assert!(NATIVE.with(Cell::get));
+        // Simulated nested callback is rejected before any native borrow.
+        assert!(!RUNTIME.live(view.0));
+        OPENS.with(|p|p.borrow_mut().push(path));Ok(())
+    }
+}
+static BACKEND:Backend=Backend;
+static RUNTIME:Runtime<Backend>=Runtime::new(&BACKEND);
+aluminos_derp_desktop::export_derp!(RUNTIME);
+fn bytes(s:&str)->Bytes {Bytes{data:s.as_ptr(),size:s.len()}}
+#[test]
+fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
+    use aluminos_desktop::shell::WindowRole;
+    // Browser shares the composition-owned registry with the apps.
+    let mut d=Desktop::new(1024,768).unwrap();let mut r=Registry::new(10);
+    let bounds=aluminos_scene::Rect{x:32,y:40,width:640,height:480};
+    r.create(&mut d,WindowRole::Browser,bounds,aluminos_scene::Color::rgba(0,0,0,255)).unwrap();
+    let mut w=Windows::new(4,"host-library").unwrap();
+    let app=w.open(&mut d,&mut r,Target::new("Media",Kind::Directory,false).unwrap(),bounds).unwrap();
+    let view=r.view(app).unwrap().0;
+    STATE.with(|s|*s.borrow_mut()=Some((w,d,r)));
+    assert_eq!(aluminos_derp_v1_live(view),1);assert_eq!(aluminos_derp_v1_live(999),0);
+    let mut storage=[0;8192];let mut output=TargetOutput{path:storage.as_mut_ptr(),capacity:1,size:0,kind:0,reader:0};
+    assert_eq!(unsafe{aluminos_derp_v1_ready(view,&mut output)},1);
+    output.capacity=storage.len();
+    assert_eq!(unsafe{aluminos_derp_v1_ready(view,&mut output)},0);
+    assert_eq!(&storage[..output.size],b"Media");assert_eq!(output.kind,0);
+    assert_eq!(unsafe{aluminos_derp_v1_ready(view,&mut output)},1);
+    let bad=[255u8];let bad=Bytes{data:bad.as_ptr(),size:1};
+    assert_eq!(unsafe{aluminos_derp_v1_open(view,bad,0)},1);
+    assert_eq!(unsafe{aluminos_derp_v1_open(view,bytes("arm-notes.txt"),0)},0);
+    OPENS.with(|p|assert_eq!(&*p.borrow(),&["arm-notes.txt"]));
+    assert!(!NATIVE.with(Cell::get));
+    let files=[bytes("arm-notes.txt")];
+    assert_eq!(unsafe{aluminos_derp_v1_copy(view,files.as_ptr(),files.len(),0)},0);
+    let mut has=0;assert_eq!(unsafe{aluminos_derp_v1_has_files(view,&mut has)},0);assert_eq!(has,1);
+    let mut close=0;assert_eq!(unsafe{aluminos_derp_v1_begin_close(view,&mut close)},0);
+    assert_eq!(aluminos_derp_v1_finish_close(999,close,1),1);
+    assert_eq!(aluminos_derp_v1_finish_close(view,close,0),0);
+    let prior=close;assert_eq!(unsafe{aluminos_derp_v1_begin_close(view,&mut close)},0);assert!(close>prior);
+    assert_eq!(aluminos_derp_v1_finish_close(view,prior,1),1);
+    assert_eq!(aluminos_derp_v1_finish_close(view,close,1),0);
+    assert_eq!(aluminos_derp_v1_live(view),1); // JS reply only queued work.
+    assert_eq!(aluminos_derp_v1_finish_close(view,close,1),1); // No duplicate stop.
+    assert_eq!(aluminos_derp_v1_finish_close(view,close,0),1); // No late veto.
+    assert_eq!(RUNTIME.complete_close_after_stop(view,close),Err(Error::State));
+    CLOSES.with(|c|assert_eq!(&*c.borrow(),&[(ViewId(view),close)]));
+    STOPPED.with(|s|s.set(true)); // Native task's actual producer-stop proof.
+    RUNTIME.complete_close_after_stop(view,close).unwrap();
+    assert_eq!(aluminos_derp_v1_live(view),0);
+    let next=STATE.with(|s|{let mut state=s.borrow_mut();let(w,d,r)=state.as_mut().unwrap();w.reopen(d,r,app).unwrap().0});
+    assert_ne!(next,view);
+    assert_eq!(unsafe{aluminos_derp_v1_copy(view,files.as_ptr(),1,0)},1);
+    OWNER.with(|o|o.set(false));assert_eq!(aluminos_derp_v1_live(next),0);
+    assert_eq!(unsafe{aluminos_derp_v1_open(next,bytes("blocked"),0)},1);
+    OWNER.with(|o|o.set(true));assert!(!NATIVE.with(Cell::get));
+}

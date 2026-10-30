@@ -1,0 +1,42 @@
+# Derp native JavaScript boundary
+
+Status: proposed; ARM boundary tests and C++ compilation only, guest integration
+and independent review pending. No app acceptance follows from this ADR.
+
+The UI-only ShellView installs derpDesktop through ordinary JS NativeFunctions.
+The unchanged browser never installs these bindings. Typed C++ callbacks convert
+through a narrow C ABI into Rust Windows and the composition-owned Registry.
+This is a language/allocator boundary, not a security or process boundary.
+
+NativeServices checks the actual owner and supplies the native allocator mask.
+An atomic gate rejects reentry before mutable state access. The mask restores
+before the gate releases. No native borrow/mask spans a JS callback, event-loop
+pump or network poll. Launch resolution queues an owned String for a native task.
+The image backend owns that task, shared Registry and service lifetime.
+
+Rust bounds UTF-8 paths at8192 bytes and clipboard arrays at1024 paths, copies
+inputs while the foreign caller lends immutable ranges, and copies ready output
+into a caller-owned8192-byte buffer. Output capacity is admitted before consuming
+the ready handshake. No native allocation owner is released by C++ or vice versa.
+The ABI relies on valid nonaliasing foreign ranges for the duration of each call,
+as existing browser bindings do. Raw pointers are not guest authority handles.
+
+Pending close tokens retain typed WindowClose values and monotonic scalar IDs.
+Wrong-view, retired-view and stale replies are rejected; flush failure preserves
+prior phase. JS finish_close(true) only queues NativeServices::request_close and leaves the
+window live/Closing. The embedding stops/drains the producer on an owner task,
+sets its native producer_stopped proof, then calls complete_close_after_stop
+(which is not exported to JS). Duplicate requests and late vetoes are rejected.
+C++ must never stop an engine recursively inside a native borrow.
+
+JS event callbacks reside in traced object properties. Native function captures
+contain numeric identity/index/token and static literal names only, never raw GC
+pointers. Promise.all waits for asynchronous before-close handlers; failure vetoes
+the close. Unsupported file transfer methods reject rather than claim success.
+Paste/import/export/pickers still need genuine service implementations and gates.
+
+The source budgets are34 unsafe tokens for the runtime/exports and12 for its
+regression. Unsafe covers the NativeServices contract/Sync proof, admitted state,
+UTF-8 input and output ranges, and C ABI exports. Tests use the actual exports,
+owner/reentry rejection, bad buffers, clipboard ownership, flush tokens and
+retired identity. These ARM Linux tests are not guest binding acceptance.

@@ -573,3 +573,6 @@ version = 1
 "drivers/virtio/src/sound.rs" = 0
 "drivers/virtio/tests/sound.rs" = 0
 "drivers/audio/src/lib.rs" = 0
+"personality/derp-desktop/runtime.rs" = 34 # ADR0130 owner-gated C ABI conversion and exports.
+"personality/derp-desktop/tests/boundary.rs" = 12
+"apps/derp/src/associations.rs" = 0

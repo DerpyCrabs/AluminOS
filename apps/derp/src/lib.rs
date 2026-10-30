@@ -123,6 +123,7 @@ impl Service {
 /// The shell Registry is the sole window/view identity and geometry backend.
 /// Policy phases record the app's loading/flush protocol, not another window.
 pub struct Windows { service:Service }
+#[derive(Clone,Copy)]
 pub struct WindowClose { policy:CloseToken, shell:aluminos_desktop::shell::CloseToken }
 impl Windows {
     pub fn new(capacity:usize,namespace:&str)->Result<Self,Error> {
@@ -169,3 +170,18 @@ impl Windows {
         Ok(view)
     }
 }
+
+impl Windows {
+    /// Native file clipboard operations share the same view-lifetime admission.
+    pub fn copy(&mut self,registry:&aluminos_desktop::shell::Registry,view:ViewId,paths:Vec<String>,cut:bool)->Result<(),Error> {
+        self.app_for_view(registry,view)?;
+        self.service.dispatch(Request::Copy{paths,transfer:if cut {Transfer::Cut}else{Transfer::Copy}})?;
+        Ok(())
+    }
+    pub fn has_files(&self,registry:&aluminos_desktop::shell::Registry,view:ViewId)->Result<bool,Error> {
+        self.app_for_view(registry,view)?;
+        Ok(self.service.clipboard.read(&self.service.namespace).is_ok())
+    }
+}
+
+pub mod associations;

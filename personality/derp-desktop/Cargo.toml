@@ -1,0 +1,12 @@
+[package]
+name = "aluminos-derp-desktop"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[lib]
+path = "runtime.rs"
+[dependencies]
+aluminos-derp = { path = "../../apps/derp" }
+aluminos-desktop = { path = "../../ui/desktop" }
+[dev-dependencies]
+aluminos-scene = { path = "../../ui/scene" }

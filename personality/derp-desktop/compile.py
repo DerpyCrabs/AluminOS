@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Compile additive derp bindings against an authenticated read-only ARM cache."""
+import argparse,hashlib,json,os,shlex,shutil,subprocess
+from pathlib import Path
+p=argparse.ArgumentParser()
+p.add_argument('cache',type=Path);p.add_argument('output',type=Path)
+p.add_argument('--shell-header',type=Path,required=True)
+a=p.parse_args();cache=a.cache.resolve();output=a.output.resolve();source=Path(__file__).resolve().parent
+if not any(part in ('target','artifacts') for part in output.parts):raise SystemExit('output must be ignored target/ or artifacts/')
+compiler=cache/'work/host/usr/lib/llvm-19/bin/clang++'
+def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+if sha(compiler)!='4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1':raise SystemExit('compiler hash differs from pinned ARM closure')
+entry=next(e for e in json.loads((cache/'compile_commands.json').read_text()) if e['file'].endswith('/AluminOSBrowser/NativeView.cpp'))
+original='/home/crab/Projects/AluminOS-closure15-normal01/work'
+flags=[x.replace(original,str(cache/'work')) for x in shlex.split(entry['command'])]
+if '--target=aarch64-unknown-aluminos' not in flags:raise SystemExit('ARM flags required')
+flags[0]=str(compiler)
+output.mkdir(parents=True,exist_ok=True)
+copy=output/'source/personality/derp-desktop';copy.mkdir(parents=True,exist_ok=True)
+shell=output/'source/personality/browser-shell';shell.mkdir(parents=True,exist_ok=True)
+shutil.copyfile(a.shell_header,shell/'Bindings.h')
+records={'compiler':sha(compiler),'compile_commands':sha(cache/'compile_commands.json'),'shell_header':sha(a.shell_header),'sources':{}}
+for name in ('Bindings.h','Bindings.cpp','RustHost.cpp'):
+    shutil.copyfile(source/name,copy/name);records['sources'][name]=sha(source/name)
+(output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')
+for name in ('Bindings','RustHost'):
+    command=flags[:];command[command.index('-o')+1]=str(output/(name+'.o'));command[command.index('-c')+1]=str(copy/(name+'.cpp'))
+    (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
+    subprocess.run(command,cwd=cache/'work/build/aarch64-browser',env=dict(os.environ,LD_LIBRARY_PATH=str(cache/'work/host/usr/lib/aarch64-linux-gnu')),check=True)

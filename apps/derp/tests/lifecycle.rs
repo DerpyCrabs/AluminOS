@@ -132,3 +132,20 @@ fn direct_target_and_namespace_admission_are_bounded() {
     assert_eq!(apps.open(forged),Err(Error::Path));
     assert!(matches!(Service::new(1,&"x".repeat(8193)),Err(Error::Namespace)));
 }
+#[test]
+fn native_launch_associations_match_the_actual_derp_manifest() {
+    let mut kind=None;
+    for line in include_str!("fixtures/applications.json").lines() {
+        let line=line.trim().trim_end_matches(',');
+        if line.starts_with("\"id\":") {
+            kind=Some(match line.split('"').nth(3).unwrap(){"image"=>Kind::Image,"video"=>Kind::Video,"audio"=>Kind::Audio,"text"=>Kind::Text,"reader"=>Kind::Reader,_=>panic!()});
+        }
+        if let Some(pattern)=line.strip_prefix("\"*.").and_then(|s|s.strip_suffix('"')) {
+            assert_eq!(associations::classify(&format!("Media/file.{pattern}"),false),Ok(kind.unwrap()));
+            assert_eq!(associations::classify(&format!("Media/FILE.{}",pattern.to_uppercase()),false),Ok(kind.unwrap()));
+        }
+    }
+    assert_eq!(associations::classify("",false),Ok(Kind::Directory));
+    assert_eq!(associations::classify("Unknown",false),Err(Error::Path));
+    assert_eq!(associations::classify("Folder",true),Ok(Kind::Directory));
+}

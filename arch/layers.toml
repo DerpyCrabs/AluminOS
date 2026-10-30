@@ -219,3 +219,7 @@ allow = ["ui/desktop", "ui/scene"]
 [[layer]]
 path = "drivers/audio"
 allow = []
+
+[[layer]]
+path = "personality/derp-desktop"
+allow = ["apps/derp", "ui/desktop", "ui/scene"]
