@@ -118,3 +118,20 @@ fn queued_pcm_acquires_status_before_reusing_dma_storage() {
     driver.stop(8).unwrap();driver.release(8).unwrap();
     assert_eq!(m.borrow().sound_samples.len(),3840);
 }
+
+#[test]
+fn ending_with_unpolled_pcm_is_retryable_after_completion() {
+    use aluminos_audio::{Playback, QueuedPlayback, Error};
+    let (backend, _) = sound_model();
+    let mut driver = Driver::initialize(backend, 8).unwrap();
+    driver.begin().unwrap();
+    driver.try_write_period(&[17; 960]).unwrap();
+    // Even if the device has finished, its used status must be acquired before
+    // STOP/RELEASE can transition the compatibility lifecycle.
+    assert_eq!(driver.end(), Err(Error::Busy));
+    assert_eq!(driver.poll_period().unwrap().unwrap().frames, 480);
+    driver.end().unwrap();
+    driver.begin().unwrap();
+    driver.write_period(&[-17; 960]).unwrap();
+    driver.end().unwrap();
+}

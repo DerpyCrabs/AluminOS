@@ -230,6 +230,9 @@ impl<T: Transport> aluminos_audio::Playback for Driver<T> {
             .map_err(|_| aluminos_audio::Error::Device)
     }
     fn end(&mut self) -> Result<(), aluminos_audio::Error> {
+        if self.tx_pending {
+            return Err(aluminos_audio::Error::Busy);
+        }
         self.stop(self.budget)
             .and_then(|()| self.release(self.budget))
             .map_err(|_| aluminos_audio::Error::Device)

@@ -93,3 +93,16 @@ gate. Frozen run `target/xtask/logs/run-1793398059955089077-3800615`, boot evide
 `aarch64-audio-1793398080006434491-3800615`; command log is local
 `artifacts/platform/audio-async-guest.log`. No engine-owner spin wait is required
 by the queued API; a genuine browser consumer is still being implemented.
+
+Parent review verified the async run's trait/driver hashes against `55a92b9`,
+read its clean panel/QMP result and reran the actual WAV verifier on ARM. A
+supplemental review found that compatibility `Playback::end` sent STOP with an
+unacquired period, then failed RELEASE, leaving a non-retryable stopped state.
+It now returns Busy before changing device state. The new regression fails with
+Device before the fix, then checks completion acquisition, successful end and
+restart after the fix. All seven sound tests pass on ARM spark-2 in the dedicated
+`~/Projects/AluminOS-parent-driver-review`, using a fresh target directory:
+`cargo +nightly-2026-10-26 test -p aluminos-virtio --test sound --target-dir target/async-end-green`.
+Coordinator red/green data: `target/parallel-arm-integration/audio-async-review/`.
+This added error-path test is model evidence; the raw guest run above predates
+the Busy preflight and covers the normal acquire-before-end path.
