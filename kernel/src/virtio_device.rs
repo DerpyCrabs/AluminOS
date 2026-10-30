@@ -130,6 +130,8 @@ mod native {
         frames: &'static Frames,
         bars: [Option<ManuallyDrop<Bar<'static>>>; 6],
         runtime: Option<Arc<RuntimeDevice>>,
+        #[cfg(feature="test-input-latency")]
+        image_map_profile: Option<(u64,u64,usize)>,
         #[cfg(feature="test-smp-host")]
         msix: Option<crate::pci_device::MsixLayout>,
     }
@@ -188,12 +190,45 @@ mod native {
             frames,
             bars,
             runtime: None,
+            #[cfg(feature="test-input-latency")] image_map_profile:None,
             #[cfg(feature="test-smp-host")]
             msix: None,
         };
         interrupts_disabled(|o, w| backend.config_read(o, w))?;
         device.enable_memory().map_err(|_| Error::Backend)?;
         Ok(backend)
+    }
+
+    // SAFETY: Domain maps the original retained heap Image under authenticated
+    // active tables and this Backend's exact requester. ImageBacking retains
+    // the Image and permanent domain, and publishes via the architecture's
+    // coherent DMA barrier. There is no alternate pixel writer or DMA alias.
+    unsafe impl aluminos_virtio::gpu::SurfaceTransport for Backend {
+        fn flush_stamp(&self) -> Option<u64> {
+            if cfg!(feature="test-input-latency") { Some(self.host.now_ns()) } else { None }
+        }
+        fn record_flush(&mut self, stamp: u64, resource: u32, rect: aluminos_virtio::gpu::Rect) {
+            // Report mapping only after the flush fences, so this diagnostic
+            // does not add serial output before the measured host endpoint.
+            #[cfg(feature="test-input-latency")]
+            if let Some((begin,end,entries))=self.image_map_profile.take() {
+                crate::browser_guest::latency_record(format_args!("input-latency stage=dma-image-map begin-ns={begin} end-ns={end} entries={entries} resource={resource}"));
+            }
+            #[cfg(feature="test-input-latency")]
+            crate::browser_guest::latency_record(format_args!("input-latency stage=flush-issued ns={stamp} resource={resource} rect={},{},{},{}",rect.x,rect.y,rect.width,rect.height));
+            let _ = (stamp, resource, rect);
+        }
+        type Backing = crate::dma::ImageBacking<'static, 'static, 'static>;
+        fn map_image(&mut self, image: aluminos_scene::Image) -> Result<Self::Backing, Error> {
+            let _mask = Mask::new(self.host);
+            #[cfg(feature="test-input-latency")]
+            let begin=self.host.now_ns();
+            let result=self.domain.map_image(self.host, image).map_err(|_| Error::Backend);
+            #[cfg(feature="test-input-latency")]
+            { self.image_map_profile=result.as_ref().ok().map(|backing|
+                (begin,self.host.now_ns(),aluminos_virtio::gpu::Backing::entries(backing).len())); }
+            result
+        }
     }
 
     #[cfg(feature="test-smp-host")]

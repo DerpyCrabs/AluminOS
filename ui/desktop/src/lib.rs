@@ -30,12 +30,14 @@ pub struct Desktop {
     scene: Scene,
     windows: Vec<Window>,
     cursor: NodeId,
+    cursor_plane: bool,
     width: u32,
     height: u32,
     axes: [Option<i32>; 2],
     focused: Option<WindowId>,
     capture: Option<Capture>,
     primary: bool,
+    damage: Vec<Rect>,
 }
 fn solid(r: Rect, color: Color) -> Node {
     Node {
@@ -71,12 +73,14 @@ impl Desktop {
             scene,
             windows: Vec::new(),
             cursor,
+            cursor_plane: false,
             width,
             height,
             axes: [None, None],
             focused: None,
             capture: None,
             primary: false,
+            damage: alloc::vec![Rect{x:0,y:0,width,height}],
         })
     }
     pub fn add_window(&mut self, bounds: Rect, color: Color) -> Result<WindowId, Error> {
@@ -117,6 +121,7 @@ impl Desktop {
         let content = self.scene.insert(Some(id.0), content)?;
         self.windows.push(Window { id, bounds, content, title, title_content: None, resize_handle: None });
         self.scene.raise(self.cursor)?;
+        self.invalidate(bounds);
         Ok(id)
     }
     /// Transfer an immutable application surface into the retained body node.
@@ -124,8 +129,74 @@ impl Desktop {
     pub fn set_content(&mut self, id: WindowId, image: Image) -> Result<(), Error> {
         let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
         let mut node = self.scene.get(window.content)?.clone();
+        let bounds=window.bounds;
+        let previous=match &node.content {Content::Image(old)=>Some(old),_=>None};
+        // Replaced geometry can expose old body pixels outside the new image.
+        let same_extent=previous.is_some_and(|old|old.width()==image.width() && old.height()==image.height());
+        let damage=aluminos_scene::image_damage(previous,&image);
         node.content = Content::Image(image);
-        self.scene.update(window.content, node)
+        self.scene.update(window.content, node)?;
+        if !same_extent {self.invalidate(Rect{y:bounds.y+36,height:bounds.height-36,..bounds});}
+        else {for r in damage {
+            let width=r.width.min(bounds.width.saturating_sub(r.x));
+            let height=r.height.min(bounds.height.saturating_sub(36).saturating_sub(r.y));
+            if width!=0 && height!=0 {
+                self.invalidate(Rect{x:bounds.x+r.x as i32,y:bounds.y+36+r.y as i32,width,height});
+            }
+        }}
+        Ok(())
+    }
+    /// Select an independent display cursor plane without changing input routing.
+    pub fn set_cursor_plane(&mut self, enabled: bool) -> Result<(), Error> {
+        self.invalidate_cursor();
+        self.cursor_plane = enabled;
+        if enabled { self.scene.update(self.cursor, Node::group())?; }
+        else { self.move_pointer(); }
+        Ok(())
+    }
+    /// Release the scene reader before an exclusive system paint interval.
+    pub fn clear_content(&mut self, id: WindowId) -> Result<(), Error> {
+        let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
+        let mut node = self.scene.get(window.content)?.clone();
+        node.content = Content::Group;
+        let bounds=window.bounds;
+        self.scene.update(window.content, node)?;
+        self.invalidate(Rect{y:bounds.y+36,height:bounds.height-36,..bounds});
+        Ok(())
+    }
+    /// A single unobscured body can occupy its original output allocation.
+    /// Body-overlapping software overlays require ordinary composition until a
+    /// separate cursor plane is available; they must not corrupt browser pixels.
+    pub fn direct_body(&self, id: WindowId) -> Option<Rect> {
+        if self.windows.len() != 1 { return None; }
+        let w = self.windows.iter().find(|w| w.id == id)?;
+        if w.resize_handle.is_some() || w.bounds.x < 0 || w.bounds.y < 0 { return None; }
+        let body = Rect { x: w.bounds.x, y: w.bounds.y.checked_add(36)?, width: w.bounds.width,
+            height: w.bounds.height.checked_sub(36)? };
+        if body.height == 0 || body.x as u64 + u64::from(body.width) > u64::from(self.width)
+            || body.y as u64 + u64::from(body.height) > u64::from(self.height) { return None; }
+        if let Some(p) = self.pointer().filter(|_| !self.cursor_plane) {
+            if i64::from(p.x) < i64::from(body.x) + i64::from(body.width)
+                && i64::from(p.x) + 7 > i64::from(body.x)
+                && i64::from(p.y) < i64::from(body.y) + i64::from(body.height)
+                && i64::from(p.y) + 11 > i64::from(body.y) { return None; }
+        }
+        Some(body)
+    }
+    /// Paint only system pixels outside the admitted body. No browser image
+    /// sampling occurs, and the caller must hold exclusive output storage.
+    pub fn paint_outside_body(&self, frame: &mut Frame, body: Rect) -> Result<(), Error> {
+        if frame.width() < self.width || frame.height() < self.height || body.x < 0 || body.y < 0
+            || body.x as u64 + u64::from(body.width) > u64::from(self.width)
+            || body.y as u64 + u64::from(body.height) > u64::from(self.height) { return Err(Error::InvalidFrame); }
+        let right = body.x as u32 + body.width;
+        let bottom = body.y as u32 + body.height;
+        CpuRenderer.render_damage(&self.scene, frame, &[
+            Rect { x: 0, y: 0, width: self.width, height: body.y as u32 },
+            Rect { x: 0, y: body.y, width: body.x as u32, height: body.height },
+            Rect { x: right as i32, y: body.y, width: self.width - right, height: body.height },
+            Rect { x: 0, y: bottom as i32, width: self.width, height: self.height - bottom },
+        ])
     }
     /// Preserve the displayed pixels while retiring an application's backing
     /// allocation. This is an ownership transition, not a presentation: geometry,
@@ -135,7 +206,11 @@ impl Desktop {
         let mut node = self.scene.get(window.content)?.clone();
         let Content::Image(image) = &node.content else { return Ok(()); };
         let mut snapshot = Frame::new_with_format(image.width(), image.height(), image.stride(), image.format())?;
-        snapshot.bytes_mut().copy_from_slice(image.bytes());
+        let row_bytes = image.width() as usize * 4;
+        for y in 0..image.height() as usize {
+            let row = y * image.stride();
+            snapshot.bytes_mut()[row..row + row_bytes].copy_from_slice(&image.bytes()[row..row + row_bytes]);
+        }
         node.content = Content::Image(snapshot.freeze()?);
         self.scene.update(window.content, node)
     }
@@ -147,6 +222,8 @@ impl Desktop {
         let mut node=Node::group();node.position=Point{x:48,y:6};node.content=Content::Image(image);
         if let Some(id)=window.title_content {self.scene.update(id,node)?;}
         else {window.title_content=Some(self.scene.insert(Some(window.title),node)?);}
+        let bounds=window.bounds;
+        self.invalidate(Rect{height:36,..bounds});
         Ok(())
     }
     pub fn remove_window(&mut self, id: WindowId) -> Result<(), Error> {
@@ -156,7 +233,8 @@ impl Desktop {
             .position(|w| w.id == id)
             .ok_or(Error::InvalidNode)?;
         self.scene.remove(id.0)?;
-        self.windows.remove(i);
+        let removed=self.windows.remove(i);
+        self.invalidate(removed.bounds);
         if self.focused == Some(id) {
             self.focused = None;
         }
@@ -191,6 +269,8 @@ impl Desktop {
     /// remain fixed-size. This may allocate scene storage; the caller owns the
     /// same allocator mask used for add_window/set_content.
     pub fn set_resizable(&mut self, id: WindowId, enabled: bool) -> Result<(), Error> {
+        let bounds=self.bounds(id).ok_or(Error::InvalidNode)?;
+        self.invalidate(bounds);
         let w = self.windows.iter_mut().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
         if enabled && w.resize_handle.is_none() {
             if w.bounds.width < 12 || w.bounds.height < 48
@@ -211,6 +291,38 @@ impl Desktop {
         }
         Ok(())
     }
+    /// Invalidate clipped output coordinates without retaining application readers.
+    pub fn invalidate(&mut self, r: Rect) {
+        let left=i64::from(r.x).max(0);let top=i64::from(r.y).max(0);
+        let right=(i64::from(r.x)+i64::from(r.width)).min(i64::from(self.width));
+        let bottom=(i64::from(r.y)+i64::from(r.height)).min(i64::from(self.height));
+        if right<=left || bottom<=top {return;}
+        let r=Rect{x:left as i32,y:top as i32,width:(right-left) as u32,height:(bottom-top) as u32};
+        if self.damage.iter().any(|old|old.x<=r.x && old.y<=r.y
+            && i64::from(old.x)+i64::from(old.width)>=right
+            && i64::from(old.y)+i64::from(old.height)>=bottom) {return;}
+        self.damage.retain(|old| !(r.x<=old.x && r.y<=old.y
+            && right>=i64::from(old.x)+i64::from(old.width)
+            && bottom>=i64::from(old.y)+i64::from(old.height)));
+        self.damage.push(r);
+        if self.damage.len()>128 {self.invalidate_all();}
+    }
+    pub fn invalidate_all(&mut self) {
+        self.damage.clear();self.damage.push(Rect{x:0,y:0,width:self.width,height:self.height});
+    }
+    /// Render the union exactly once; the output must retain the previous pixels.
+    pub fn render_pending(&mut self, frame: &mut Frame) -> Result<Vec<Rect>,Error> {
+        if frame.width()!=self.width || frame.height()!=self.height {return Err(Error::InvalidFrame);}
+        CpuRenderer.render_damage(&self.scene,frame,&self.damage)?;
+        Ok(core::mem::take(&mut self.damage))
+    }
+    fn invalidate_cursor(&mut self) {
+        if let Ok(node)=self.scene.get(self.cursor) {
+            if let Content::Solid{width,height,..}=node.content {
+                self.invalidate(Rect{x:node.position.x,y:node.position.y,width,height});
+            }
+        }
+    }
     pub fn render(&self, frame: &mut Frame) {
         CpuRenderer.render(&self.scene, frame);
     }
@@ -220,6 +332,7 @@ impl Desktop {
         };
         if let Some(capture) = self.capture {
             let id = capture.id();
+            if let Some(bounds)=self.bounds(id) {self.invalidate(bounds);}
             if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
                 match capture {
                     Capture::Move { offset, .. } => {
@@ -260,6 +373,12 @@ impl Desktop {
                 }
             }
         }
+        if let Some(capture)=self.capture {
+            if let Some(bounds)=self.bounds(capture.id()) {self.invalidate(bounds);}
+        }
+        if self.cursor_plane { return; }
+        self.invalidate_cursor();
+        self.invalidate(Rect{x:p.x,y:p.y,width:7,height:11});
         self.scene
             .update(
                 self.cursor,
@@ -296,6 +415,7 @@ impl Desktop {
         });
         self.focused = hit.map(|i| self.windows[i].id);
         if let Some(i) = hit {
+            if i+1!=self.windows.len() {self.invalidate(self.windows[i].bounds);}
             self.windows[i..].rotate_left(1);
             let w = self.windows.last().expect("hit window");
             if i64::from(p.y) - i64::from(w.bounds.y) < 36 {
@@ -341,6 +461,7 @@ impl InputSink for Desktop {
                     self.press(pressed);
                 }
                 Event::Resynchronize => {
+                    self.invalidate_cursor();
                     self.axes = [None, None];
                     self.capture = None;
                     self.primary = false;

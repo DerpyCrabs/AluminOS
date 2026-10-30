@@ -63,9 +63,50 @@ impl IrqObservation {
         IRQ_COUNTS[self.id as usize].load(Ordering::Acquire) == self.count
     }
 }
+/// Bounded read-only idle predicate for independently routed device interrupts.
+/// Adding an observation never replaces an older snapshot of the same route.
+#[derive(Clone, Copy, Default)]
+pub struct IrqObservations { entries: [Option<IrqObservation>; 8] }
+impl IrqObservations {
+    pub fn add(&mut self, observation: IrqObservation) -> bool {
+        if self.entries.iter().flatten().any(|old| old.id == observation.id) { return false; }
+        let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) else { return false; };
+        *slot = Some(observation);
+        true
+    }
+    pub fn is_current(&self) -> bool {
+        self.entries.iter().flatten().all(IrqObservation::is_current)
+    }
+}
+impl From<Option<IrqObservation>> for IrqObservations {
+    fn from(observation: Option<IrqObservation>) -> Self {
+        let mut result = Self::default();
+        if let Some(observation) = observation { assert!(result.add(observation)); }
+        result
+    }
+}
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+    #[test]
+    fn idle_set_checks_each_source_and_rejects_replacement_or_overflow() {
+        let mut observations = IrqObservations::default();
+        assert!(observations.is_current());
+        for id in 16360..16368 {
+            IRQ_COUNTS[id].store(0, Ordering::Release);
+            assert!(observations.add(Binding { id: id as u32 }.observe()));
+        }
+        assert!(observations.is_current());
+        for id in 16360..16368 {
+            IRQ_COUNTS[id].store(1, Ordering::Release);
+            assert!(!observations.is_current());
+            assert!(!observations.add(Binding { id: id as u32 }.observe()));
+            assert!(!observations.is_current());
+            IRQ_COUNTS[id].store(0, Ordering::Release);
+        }
+        assert!(!observations.add(Binding { id: 16368 }.observe()));
+        assert!(observations.is_current());
+    }
     #[test]
     fn delivered_irq_invalidates_prior_idle_observation() {
         // Private model identity, no hardware route or public construction.

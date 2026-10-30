@@ -66,3 +66,39 @@ fn its_target_uses_authenticated_destination_not_bootstrap_cpu() {
         assert_eq!(target(1 << 19, rd, pa, aff), Err(Error::InvalidResource));
     }
 }
+
+#[path="its_routes.rs"]
+mod its_routes;
+#[test]
+fn its_routes_keep_distinct_device_tables_events_and_binding_ownership() {
+    use its_routes::Routes;
+    let mut r=Routes::new(16,1,8,65536,2048).unwrap();
+    assert_eq!(r.reserve_event(0).unwrap(),(16,0,8192));
+    let (keyboard,offset)=r.reserve_device(24).unwrap();assert_eq!((keyboard,offset),(1,256));
+    let (tablet,offset)=r.reserve_device(32).unwrap();assert_eq!((tablet,offset),(2,512));
+    assert_eq!(r.reserve_event(keyboard).unwrap(),(24,0,8194));
+    assert_eq!(r.reserve_event(tablet).unwrap(),(32,0,8196));
+    assert_eq!(r.owner(8192).unwrap(),(16,0,0));
+    assert_eq!(r.owner(8194).unwrap(),(24,0,2));
+    assert!(r.owner(8195).is_err());
+    assert!(r.reserve_device(24).is_err());
+    assert!(r.reserve_device(2048).is_err());
+    assert_eq!(r.reserve_event(0).unwrap(),(16,1,8193));
+    assert!(r.reserve_event(0).is_err());
+    assert!(r.reserve_event(15).is_err());
+}
+#[test]
+fn its_routes_bound_table_capacity_and_never_reuse_slots() {
+    use its_routes::Routes;
+    assert!(Routes::new(1,0,8,65536,2048).is_err());
+    assert!(Routes::new(1,14,8,65536,2048).is_err());
+    assert!(Routes::new(1,1,0,65536,2048).is_err());
+    assert!(Routes::new(2048,1,8,65536,2048).is_err());
+    let mut r=Routes::new(1,1,16,512,2048).unwrap();
+    assert_eq!(r.reserve_device(2).unwrap(),(1,256));
+    assert!(r.reserve_device(3).is_err());
+    assert!(r.owner(8194).is_err()); // reserved DeviceID grants no binding yet
+    assert_eq!(r.reserve_event(1).unwrap(),(2,0,8194));
+    let mut r=Routes::new(1,13,8,65536,2048).unwrap();
+    assert!(r.reserve_device(2).is_err()); // all 8192 LPIs belong to source zero
+}

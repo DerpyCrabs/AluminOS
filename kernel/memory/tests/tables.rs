@@ -603,3 +603,51 @@ fn default_span_validation_checks_interior_geometry_and_physical_pages_before_wr
         assert_eq!(store.1.get(), before);
     }
 }
+
+#[test]
+fn retained_normal_translation_checks_permissions_and_exact_bounds() {
+    for permissions in [Permissions::ReadWrite, Permissions::ReadOnly, Permissions::ReadExecute] {
+        let verified = build::<_, _, 8, 16>(Store::new(8), Synthetic { split: false },
+            manifest(&[0x4000], permissions)).unwrap().verify().unwrap();
+        let base = if permissions == Permissions::ReadWrite { Some(0x100000) } else { None };
+        assert_eq!(verified.normal_physical(VirtAddr::new(0x4000)).map(PhysAddr::get), base);
+        assert_eq!(verified.normal_physical(VirtAddr::new(0x4fff)).map(PhysAddr::get), base.map(|p| p + 4095));
+        assert_eq!(verified.normal_physical(VirtAddr::new(0x3fff)), None);
+        assert_eq!(verified.normal_physical(VirtAddr::new(0x5000)), None);
+    }
+}
+
+#[test]
+fn retained_normal_extent_requires_one_complete_rw_intention() {
+    for permissions in [Permissions::ReadWrite, Permissions::ReadOnly] {
+        let mut mappings=Manifest::<16>::new();
+        mappings.insert(Mapping::new(
+            VirtRange::new(VirtAddr::new(0x4000),3*4096).unwrap(),
+            PhysRange::new(PhysAddr::new(0x100000),3*4096).unwrap(),
+            permissions,MemoryKind::Normal).unwrap()).unwrap();
+        let verified=build::<_,_,8,16>(Store::new(8),Synthetic {split:false},mappings)
+            .unwrap().verify().unwrap();
+        let expected=if permissions==Permissions::ReadWrite {Some(0x100003)} else {None};
+        assert_eq!(verified.normal_physical_extent(VirtAddr::new(0x4003),3*4096-3).map(PhysAddr::get),expected);
+        for (start,len) in [(0x4000,0),(0x3fff,2),(0x4000,3*4096+1),(0x6fff,2),(u64::MAX,2)] {
+            assert_eq!(verified.normal_physical_extent(VirtAddr::new(start),len),None);
+        }
+    }
+}
+
+#[test]
+fn retained_extent_never_bridges_a_fragment_or_device_mapping() {
+    for kind in [MemoryKind::Normal,MemoryKind::Device] {
+        let mut mappings=Manifest::<16>::new();
+        for (va,pa) in [(0x4000,0x100000),(0x5000,0x200000)] {
+            mappings.insert(Mapping::new(VirtRange::new(VirtAddr::new(va),4096).unwrap(),
+                PhysRange::new(PhysAddr::new(pa),4096).unwrap(),Permissions::ReadWrite,kind).unwrap()).unwrap();
+        }
+        let verified=build::<_,_,8,16>(Store::new(8),Synthetic {split:false},mappings)
+            .unwrap().verify().unwrap();
+        assert_eq!(verified.normal_physical_extent(VirtAddr::new(0x4fff),2),None);
+        assert_eq!(verified.normal_physical_extent(VirtAddr::new(0x4000),8192),None);
+        assert_eq!(verified.normal_physical_extent(VirtAddr::new(0x4000),4096).map(PhysAddr::get),
+            if kind==MemoryKind::Normal {Some(0x100000)} else {None});
+    }
+}

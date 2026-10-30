@@ -388,7 +388,7 @@ pub use native::{BootstrapHost, Config};
 #[cfg(not(test))]
 pub(crate) use native::{FunctionToken, HostHeap, RuntimeDevice};
 #[cfg(all(not(test), feature="test-smp-host"))]
-pub(crate) use native::ItsMapping;
+pub(crate) use native::{ItsMapping,ItsRequester};
 #[cfg(not(test))]
 mod native {
     use super::*;
@@ -689,6 +689,23 @@ mod native {
                 }),
             })
         }
+        /// Numeric translation under authenticated live mapping ownership.
+        /// The caller must separately retain allocation lifetime for DMA.
+        pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)
+            -> Result<Option<aluminos_memory::PhysAddr>> {
+            self.with(|_|self.active.normal_physical_extent(address,bytes))
+                .map_err(|_|HostError::Denied)
+        }
+        pub(crate) fn normal_physical(&self, address: aluminos_memory::VirtAddr)
+            -> Result<aluminos_memory::PhysAddr> {
+            self.with(|_| self.active.normal_physical(address))
+                .map_err(|_| HostError::Denied)?.ok_or(HostError::Denied)
+        }
+        #[cfg(feature="test-browser")]
+        pub(super) fn with_display<R>(&self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R)
+            -> core::result::Result<R, crate::arch::memory::Error> {
+            self.with(|_| self.active.with_display(operation))
+        }
         /// Present a caller-owned frame under exclusive Host state admission.
         /// No rendering, allocation, callback, or display writer escapes this call.
         #[cfg(any(feature = "test-input", feature = "test-browser"))]
@@ -949,6 +966,22 @@ mod native {
             })
         }
         #[cfg(feature="test-smp-host")]
+        pub(crate) fn add_service_requester(&self,source:crate::dma::ItsSource)
+            -> Result<crate::arch::irq_boot::ServiceRoute> {
+            if crate::arch::runtime::current_cpu_index()!=Some(0)
+                || crate::arch::runtime::host_mask_depth()==0 {return Err(HostError::Denied);}
+            source.check(self).map_err(|_|HostError::Denied)?;
+            self.with(|s| {
+                if s.irq_depth!=0 || s.work_depth!=0
+                    || s.its_claim.is_none_or(|span|span.start!=source.address()) {return Err(HostError::Denied);}
+                // This sealed receipt is created and consumed inside one masked
+                // bootstrap transaction; it cannot escape for later reuse.
+                let result=s.runtime.add_service_requester(ItsRequester{source});
+                if result.is_err() {s.poisoned=true;}
+                result.map_err(runtime_error)
+            })
+        }
+        #[cfg(feature="test-smp-host")]
         pub(crate) fn initialize_service_its(&self, mapping: ItsMapping,
             target: crate::arch::irq_boot::ServiceRedistributor, frames: &'static crate::frame_owner::Frames)
             -> core::result::Result<crate::arch::irq_boot::ServiceRoute, crate::arch::runtime::Error> {
@@ -1193,6 +1226,15 @@ mod native {
             }
             Ok(NativeConfig(self.leases.get(d.lease)?.pointer))
         }
+    }
+    /// One-shot proof checked immediately before the controller transaction.
+    /// No public constructor, clone, queue access or MMIO authority escapes.
+    #[cfg(feature="test-smp-host")]
+    pub(crate) struct ItsRequester { source:crate::dma::ItsSource }
+    #[cfg(feature="test-smp-host")]
+    impl ItsRequester {
+        pub(crate) fn address(&self)->u64 {self.source.address()}
+        pub(crate) fn device_id(&self)->u32 {self.source.device_id()}
     }
     /// Exclusive dedicated ITS mapping, backed by the permanently retained Host
     /// lease/page tables and the real requester/board proof. No generic Host MMIO
@@ -2082,4 +2124,33 @@ pub(crate) fn restore_mask(state: aluminos_acpi::host::InterruptState) -> Result
     // SAFETY: Host caller ends its critical interval. Architecture validates the
     // opaque CPU/generation/LIFO identity; rejected numbers cannot unmask IRQs.
     unsafe { crate::arch::runtime::restore_host_interrupts(state.0) }.map_err(|_| HostError::Denied)
+}
+
+/// Display-class adapter for the retained firmware mapping. Browser code owns
+/// this interface just as it owns a device-backed display; mapping admission
+/// and cache completion remain in the architecture backend.
+#[cfg(feature="test-browser")]
+pub struct HostDisplay {
+    host: &'static BootstrapHost,
+    info: aluminos_display::DisplayInfo,
+    cache: aluminos_display::CachePolicy,
+}
+#[cfg(feature="test-browser")]
+impl HostDisplay {
+    pub fn new(host: &'static BootstrapHost) -> core::result::Result<Self, aluminos_display::Error> {
+        let (info, cache) = host.with_display(|d| (d.info(), d.cache_policy())).map_err(|_| aluminos_display::Error::Device)?;
+        Ok(Self { host, info, cache })
+    }
+}
+#[cfg(feature="test-browser")]
+impl aluminos_display::Display for HostDisplay {
+    fn info(&self) -> aluminos_display::DisplayInfo { self.info }
+    fn cache_policy(&self) -> aluminos_display::CachePolicy { self.cache }
+    fn present(&mut self, frame: &aluminos_scene::Frame) -> core::result::Result<(), aluminos_display::Error> {
+        self.host.with_display(|d| d.present(frame)).map_err(|_| aluminos_display::Error::Device)?
+    }
+    fn present_image(&mut self, image: aluminos_scene::Image, damage: &[aluminos_display::DamageRect])
+        -> core::result::Result<aluminos_display::Presentation, aluminos_display::Error> {
+        self.host.with_display(|d| d.present_image(image, damage)).map_err(|_| aluminos_display::Error::Device)?
+    }
 }

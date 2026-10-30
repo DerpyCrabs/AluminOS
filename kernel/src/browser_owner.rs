@@ -146,6 +146,8 @@ impl BrowserOwner {
     #[cfg(feature="test-browser-smp")]
     pub(crate) fn notify_http(&self) { self.runtime.get().notify_source(); }
     #[cfg(feature="test-browser-smp")]
+    pub(crate) fn notify_input(&self) { self.runtime.get().notify_source(); }
+    #[cfg(feature="test-browser-smp")]
     /// Outer lifecycle only: call shutdown and stop/join all foreign producers
     /// first. Executor retirement is a snapshot, not an enqueue prohibition.
     /// An active callback/destructor makes this return false; never free its
@@ -195,21 +197,28 @@ impl BrowserOwner {
                 for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
                 if !batches.0.is_empty() {
                     #[cfg(feature="test-browser-google")]
-                    for events in &batches.0 {crate::browser_guest::native_failure(format_args!("physical-input events={events:?}"));}
+                    for events in &batches.0 {
+                        let stamp=self.host.now_ns();
+                        #[cfg(feature="test-input-latency")]
+                        crate::browser_guest::latency_record(format_args!("physical-input ns={stamp} events={events:?}"));
+                        #[cfg(not(feature="test-input-latency"))]
+                        crate::browser_guest::native_failure(format_args!("physical-input ns={stamp} events={events:?}"));
+                    }
                     let NativeSeat {routing,pending,..}=&mut *input;
                     self.state(|s| {
-                        for events in &batches.0 {s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
-                        if batches.0.iter().any(|events|crate::browser_input::shell_redraw(events)) {
+                        let mut redraw = false;
+                        for events in &batches.0 {redraw |= s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
+                        if redraw {
                             s.render();
-                            self.host.present_frame(&s.output).unwrap_or_else(|_|self.die());
+                            s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
                         }
                     });
                 }
             }
             let has_work=!input.pending.is_empty();
-            input.delivery.reserve(has_work)
+            input.delivery.reserve(has_work).then(||input.delivery.retry_delay_ms())
         };
-        if schedule {
+        if let Some(delay)=schedule {
             let task=BrowserTask {
                 capture:core::ptr::from_ref(self.immortal()).cast_mut().cast(),
                 run:Some(Self::deliver_input),destroy:Some(Self::retire_input),
@@ -217,8 +226,12 @@ impl BrowserOwner {
             // SAFETY: the capture is this immortal authenticated owner. The
             // reserved delivery is exclusive until destroy; both callbacks are
             // image-lifetime, owner-only and nonthrowing. No mask/borrow spans
-            // adoption. A short delay bounds BUSY retries and permits other work.
-            unsafe {self.runtime.get().enqueue_after(1,task);}
+            // adoption. Only BUSY retries are delayed; fresh input joins the
+            // ordinary ready queue and still obeys its bounded dispatch fairness.
+            unsafe {
+                if delay==0 {self.runtime.get().enqueue(task);}
+                else {self.runtime.get().enqueue_after(delay,task);}
+            }
         }
     }
     extern "C" fn deliver_input(capture:*mut core::ffi::c_void) {
@@ -261,7 +274,7 @@ impl BrowserOwner {
         };
         {let _mask=self.irq_mask();drop(action);}
         if matches!(result,Ok(Dispatch::Rejected(_))) {
-            self.state(|s|{s.chrome.reject();s.refresh_chrome().unwrap_or_else(|_|self.die());s.render();self.host.present_frame(&s.output).unwrap_or_else(|_|self.die());});
+            self.state(|s|{s.chrome.reject();s.refresh_chrome().unwrap_or_else(|_|self.die());s.render();s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());});
         }
         Some(result)
     }
@@ -280,7 +293,7 @@ impl BrowserOwner {
                 let mut i=self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die());
                 s.chrome.focus(&mut i).map_err(|_|15u32)?;
                 s.clear_preedit();s.refresh_chrome().map_err(|_|15u32)?;s.render();
-                self.host.present_frame(&s.output).map_err(|_|8u32)
+                s.present_output(&self.surfaces,self.host).map_err(|_|8u32)
             })?;
             return Ok(Dispatch::Completed);
         }
@@ -305,7 +318,7 @@ impl BrowserOwner {
                     let mut i=self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die());
                     s.chrome.blur(&mut i).map_err(|_|15u32)?;
                     if matches!(command,Command::Pointer{..}) {s.handoff=Some(ChromeHandoff::Forward(command));}
-                    s.refresh_chrome().map_err(|_|15u32)?;s.render();self.host.present_frame(&s.output).map_err(|_|8u32)
+                    s.refresh_chrome().map_err(|_|15u32)?;s.render();s.present_output(&self.surfaces,self.host).map_err(|_|8u32)
                 })?;
                 if let Some(result)=self.chrome_handoff() {return result;}
             }else if matches!(command,Command::Pointer{..}) {return Ok(Dispatch::Completed);}
@@ -316,7 +329,7 @@ impl BrowserOwner {
         self.state(|s| {
             if !s.chrome_dirty {return;}
             s.refresh_chrome().unwrap_or_else(|_|self.die());s.render();
-            self.host.present_frame(&s.output).unwrap_or_else(|_|self.die());
+            s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
             let d=s.chrome.display();
             // Actual editor snapshots after successful scanout publication.
             if s.chrome.focused() && d.text=="你好" && d.preedit.is_none() {
@@ -335,6 +348,10 @@ impl BrowserOwner {
             || {let _mask=self.irq_mask();self.inputs.borrow().pending.front().copied()},
             |command| {
                 let result=self.dispatch_input(command);
+                if let Ok(outcome)=result {
+                    let _mask=self.irq_mask();
+                    if !self.inputs.borrow_mut().delivery.observe(outcome) {self.die();}
+                }
                 #[cfg(feature="test-browser-google")]
                 if !matches!(result,Ok(crate::browser_input::Dispatch::Busy)) {
                     crate::browser_guest::native_failure(format_args!("input-dispatch command={command:?} result={result:?}"));
@@ -364,7 +381,7 @@ impl BrowserOwner {
     pub fn update_preedit(&self,snapshot:&crate::browser_input::Snapshot,bytes:&[u8])->Result<(),u32> {
         self.state(|s| {
             if s.update_preedit(snapshot,bytes).map_err(|_|15u32)? {
-                self.host.present_frame(&s.output).map_err(|_|8u32)?;
+                s.present_output(&self.surfaces,self.host).map_err(|_|8u32)?;
                 // Finite test-browser observation: acknowledge the complete
                 // authentic C++ snapshot only after actual native presentation.
                 if snapshot.focused!=0 && snapshot.composing!=0 && bytes==b"nihao" {
@@ -375,7 +392,7 @@ impl BrowserOwner {
         })
     }
     pub fn clear_preedit(&self) {
-        self.state(|s| {if s.clear_preedit(){self.host.present_frame(&s.output).unwrap_or_else(|_|self.die());}})
+        self.state(|s| {if s.clear_preedit(){s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}})
     }
     fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         self.assert_owner();
@@ -415,6 +432,8 @@ impl BrowserOwner {
     /// Stop producers before quit; cancellation events become queued owner tasks.
     /// Pump/drain captures before releasing C++ dependencies (owner is immortal).
     pub fn shutdown(&self) {
+        #[cfg(feature="test-browser-smp")]
+        crate::browser_smp::detach_input();
         let tasks = self.state(|s| s.shutdown(self.immortal()));
         self.enqueue(tasks)
     }
@@ -472,15 +491,31 @@ unsafe impl NativeServices for BrowserOwner {
     }
     fn wait_ns(&self, epoch: &AtomicU64, observed: u64, deadline_ns: Option<u64>) {
         self.assert_owner();
-        // Explicit service-poll deadline until all input sources notify this
-        // owner. It must never round or postpone the executor's earlier timer.
-        let poll=self.host.now_ns().checked_add(10_000_000).unwrap_or_else(||self.die());
-        let deadline=deadline_ns.unwrap_or(poll).min(poll);
+        #[cfg(feature="test-browser-smp")]
+        let interrupt_input={
+            let _mask=self.irq_mask();
+            let mut input=self.inputs.try_borrow_mut().unwrap_or_else(|_|self.die());
+            let arm=input.pending.is_empty();
+            let mut ready=false;
+            for device in &mut input.devices {
+                ready |= device.prepare_wait(arm).unwrap_or_else(|_|self.die());
+            }
+            // Arm/recheck closes the queue completion race; the notifier and
+            // WaitDomain close the remote observation/owner registration race.
+            if ready {return;}
+            input.devices.iter().all(|device|device.irq().is_some())
+        };
+        #[cfg(not(feature="test-browser-smp"))]
+        let interrupt_input=false;
+        let deadline=if interrupt_input {deadline_ns} else {
+            let poll=self.host.now_ns().checked_add(10_000_000).unwrap_or_else(||self.die());
+            Some(deadline_ns.unwrap_or(poll).min(poll))
+        };
         // The shared native adapter arbitrates compare/registration with remote
         // wake under WaitDomain exclusion; no service borrow spans the switch.
         #[cfg(feature="test-smp-browser-owner")]
         crate::browser_smp_probe::before_wait();
-        self.wake.wait(epoch,observed,Some(deadline)).unwrap_or_else(|_|self.die());
+        self.wake.wait(epoch,observed,deadline).unwrap_or_else(|_|self.die());
         #[cfg(feature="test-smp-browser-owner")]
         crate::browser_smp_probe::after_wait();
     }
@@ -527,7 +562,7 @@ unsafe impl Services for BrowserOwner {
                     s.present(f)?;
                     let composed=if cfg!(feature="test-browser-google") {self.host.now_ns()} else {0};
                     composed_ns=composed.saturating_sub(start);
-                    let result=self.host.present_frame(&s.output).map_err(|_| ());
+                    let result=s.present_output(&self.surfaces,self.host).map_err(|_| ());
                     if cfg!(feature="test-browser-google") {scanout_ns=self.host.now_ns().saturating_sub(composed);}
                     result
                 })
@@ -584,7 +619,20 @@ pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32)
         let _mask = owner.irq_mask();
         crate::browser_guest::native_failure(format_args!("surface-create view={view} width={width} height={height} heap-used={} heap-capacity={}", crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()));
     }
-    owner.surfaces("create", |s| s.create(view, width, height, owner.wake.current_id().unwrap_or_else(|_|owner.die())))
+    let layout = owner.state(|s| s.surface_layout(width, height));
+    if cfg!(feature="test-browser-google") {
+        if let Some(layout) = layout {
+            crate::browser_guest::native_failure(format_args!("surface-layout output={}x{} body={},{} {}x{} stride={}",
+                layout.width, layout.height, layout.x, layout.y, width, height, layout.width as usize * 4));
+        }
+    }
+    owner.surfaces("create", |s| {
+        let writer = owner.wake.current_id().unwrap_or_else(|_|owner.die());
+        match layout {
+            Some(layout) => s.create_in(view, width, height, layout, writer),
+            None => s.create(view, width, height, writer),
+        }
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_surface_v1_bind(handle: u64, producer: usize) {
@@ -601,6 +649,8 @@ pub extern "C" fn aluminos_surface_v1_begin(producer: usize) -> crate::native_su
 pub extern "C" fn aluminos_surface_v1_finish(handle: u64) {
     let owner = SERVICES.get();
     owner.surfaces("finish", |s| s.finish(handle, owner.wake.current_id().unwrap_or_else(|_|owner.die())));
+    #[cfg(feature="test-input-latency")]
+    crate::browser_guest::latency_record(format_args!("input-latency stage=paint-complete ns={} handle={handle}",owner.host.now_ns()));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_surface_v1_release(handle: u64) {
@@ -615,11 +665,16 @@ pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
     // producer may only reacquire after this Image is replaced/dropped.
     let started=if cfg!(feature="test-browser-google") {owner.host.now_ns()} else {0};
     let mask = owner.irq_mask();
-    let image = owner.surfaces("image", |s| s.image(view, address));
     let composed=owner.state(|s| {
+        if let Some((composed, copied, rectangles)) = s.present_surface(view, address, &owner.surfaces, owner.host, false)
+            .unwrap_or_else(|_| owner.die()) {
+            crate::browser_guest::native_failure(format_args!("surface-scanout direct=true browser-compose-bytes=0 copy-counter-delta={copied} damage-rectangles={rectangles}"));
+            return composed;
+        }
+        let image = owner.surfaces("image", |s| s.image(view, address));
         s.present_image(view, image).unwrap_or_else(|_| owner.die());
         let composed=if cfg!(feature="test-browser-google") {owner.host.now_ns()} else {0};
-        owner.host.present_frame(&s.output).unwrap_or_else(|_| owner.die());
+        s.present_output(&owner.surfaces,owner.host).unwrap_or_else(|_| owner.die());
         composed
     });
     let finished=if cfg!(feature="test-browser-google") {owner.host.now_ns()} else {0};

@@ -203,3 +203,50 @@ fn retained_update_reuses_owned_frame_and_changes_output() {
         assert_eq!(frame.bytes().as_ptr(), allocation);
     }
 }
+
+#[test]
+fn retained_bgra_damage_preserves_undamaged_pixels_and_counts_copies() {
+    use aluminos_display::{DamageRect, present_image_words};
+    use aluminos_scene::PixelFormat;
+    let mut frame = Frame::new_with_format(2, 2, 16, PixelFormat::Bgra8Premultiplied).unwrap();
+    frame.bytes_mut()[16..24].copy_from_slice(&[7, 32, 128, 255, 3, 2, 1, 255]);
+    let image = frame.freeze().unwrap();
+    let mut writes = Vec::new();
+    let result = present_image_words(validate(raw()).unwrap().info(), &image,
+        &[DamageRect { x: 1, y: 1, width: 1, height: 1 }],
+        |offset, value| writes.push((offset, value))).unwrap();
+    assert_eq!(writes, [(16, 0x010203)]);
+    assert_eq!(result.copied_bytes, 4);
+    let invalid = [DamageRect { x: 0, y: 0, width: 1, height: 1 },
+        DamageRect { x: u32::MAX, y: 0, width: 1, height: 1 }];
+    assert!(present_image_words(validate(raw()).unwrap().info(), &image, &invalid,
+        |_, _| panic!("partial write")).is_err());
+}
+
+#[test]
+fn retained_damage_is_exactly_compared_without_holding_a_writer_lease() {
+    use aluminos_scene::Frame;
+    use aluminos_display::{image_damage, DamageRect};
+    let previous = Frame::new(70,70,280).unwrap().freeze().unwrap();
+    let mut next = Frame::new(70,70,280).unwrap();
+    for (x,y) in [(1,2),(65,66)] { next.bytes_mut()[y*280+x*4..y*280+x*4+4].copy_from_slice(&[1,2,3,255]); }
+    let next = next.freeze().unwrap();
+    assert_eq!(image_damage(Some(&previous), &previous), []);
+    assert_eq!(image_damage(None, &next), [DamageRect { x:0,y:0,width:70,height:70 }]);
+    assert_eq!(image_damage(Some(&previous), &next), [
+        DamageRect { x:0,y:0,width:32,height:32 },
+        DamageRect { x:64,y:64,width:6,height:6 },
+    ]);
+    assert!(next.try_into_frame().is_ok());
+}
+
+#[test]
+fn vertically_adjacent_damage_runs_merge_without_covering_clean_tiles() {
+    use aluminos_scene::Frame;
+    use aluminos_display::{image_damage,DamageRect};
+    let previous=Frame::new(64,96,256).unwrap().freeze().unwrap();
+    let mut next=Frame::new(64,96,256).unwrap();
+    for (x,y) in [(0,0),(0,33),(33,65)] {next.bytes_mut()[y*256+x*4..y*256+x*4+4].copy_from_slice(&[1,1,1,255]);}
+    assert_eq!(image_damage(Some(&previous),&next.freeze().unwrap()),[
+        DamageRect{x:0,y:0,width:32,height:64},DamageRect{x:32,y:64,width:32,height:32}]);
+}

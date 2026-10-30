@@ -45,6 +45,7 @@ pub enum ImageCase {
     DeliberateFail,
     ComponentFatal,
     Display,
+    Gpu,
     Input,
     Threads,
     Text,
@@ -52,6 +53,9 @@ pub enum ImageCase {
     Cxx,
     Browser,
     BrowserGoogle,
+    BrowserGpu,
+    BrowserGpuSmp,
+    BrowserScanout,
     BrowserSpeedometer,
     BrowserGoogleSmp,
     BrowserGoogleSmpSingle,
@@ -63,7 +67,7 @@ pub enum ImageCase {
     Memory(MemoryCase),
 }
 impl ImageCase {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Pass,
         Self::DeliberateFail,
         Self::ComponentFatal,
@@ -74,6 +78,7 @@ impl ImageCase {
         Self::Memory(MemoryCase::ExecuteData),
         Self::Memory(MemoryCase::RetiredAlias),
         Self::Display,
+        Self::Gpu,
         Self::Input,
         Self::Threads,
         Self::Text,
@@ -98,6 +103,7 @@ impl ImageCase {
             Self::DeliberateFail => "fail",
             Self::ComponentFatal => "component-fatal",
             Self::Display => "display",
+            Self::Gpu => "gpu",
             Self::Input => "input",
             Self::Threads => "threads",
             Self::Text => "text",
@@ -105,6 +111,9 @@ impl ImageCase {
             Self::Cxx => "cxx",
             Self::Browser => "browser",
             Self::BrowserGoogle => "browser-google",
+            Self::BrowserGpu => "browser-gpu",
+            Self::BrowserGpuSmp => "browser-gpu-smp",
+            Self::BrowserScanout => "browser-scanout",
             Self::BrowserSpeedometer => "browser-speedometer",
             Self::BrowserGoogleSmp => "browser-google-smp",
             Self::BrowserGoogleSmpSingle => "browser-google-smp-single",
@@ -134,6 +143,7 @@ impl ImageCase {
             Self::DeliberateFail => Some("test-fail"),
             Self::ComponentFatal => Some("test-component-fatal"),
             Self::Display => Some("test-display"),
+            Self::Gpu => Some("test-gpu"),
             Self::Input => Some("test-input"),
             Self::Threads => Some("test-threads"),
             Self::Text => Some("test-text"),
@@ -141,6 +151,9 @@ impl ImageCase {
             Self::Cxx => Some("test-cxx"),
             Self::Browser => Some("test-browser"),
             Self::BrowserGoogle => Some("test-browser-google"),
+            Self::BrowserGpu => Some("test-browser-gpu"),
+            Self::BrowserGpuSmp => Some("test-browser-gpu-smp"),
+            Self::BrowserScanout => Some("test-browser-scanout"),
             Self::BrowserSpeedometer => Some("test-browser-speedometer"),
             Self::BrowserGoogleSmp => Some("test-browser-google-smp"),
             Self::BrowserGoogleSmpSingle => Some("test-browser-google-smp-single"),
@@ -159,16 +172,17 @@ impl ImageCase {
             }),
         }
     }
+    pub const fn uses_gpu(self) -> bool { matches!(self, Self::Gpu | Self::BrowserGpu | Self::BrowserGpuSmp) }
     pub const fn is_shared_smp(self)->bool{matches!(self,Self::BrowserGoogleSmpSingle|Self::SmpBrowserShared|Self::BrowserSpeedometerSmpSingle)}
-    pub const fn is_smp_browser(self)->bool{matches!(self,Self::SmpForeign|Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared|Self::BrowserGoogleSmp|Self::BrowserGoogleSmpSingle|Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle)}
+    pub const fn is_smp_browser(self)->bool{matches!(self,Self::BrowserGpuSmp|Self::SmpForeign|Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared|Self::BrowserGoogleSmp|Self::BrowserGoogleSmpSingle|Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle)}
     pub const fn is_speedometer(self)->bool{matches!(self,Self::BrowserSpeedometer|Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle)}
-    pub const fn is_smp(self) -> bool { matches!(self, Self::Smp | Self::SmpTopology | Self::SmpRuntime | Self::SmpDeadlines | Self::SmpMemory | Self::SmpScheduler | Self::SmpPersonality | Self::SmpHost | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
+    pub const fn is_smp(self) -> bool { matches!(self, Self::BrowserGpuSmp | Self::Smp | Self::SmpTopology | Self::SmpRuntime | Self::SmpDeadlines | Self::SmpMemory | Self::SmpScheduler | Self::SmpPersonality | Self::SmpHost | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
     pub const fn is_runtime_benchmark(self) -> bool { matches!(self, Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared) }
-    pub const fn is_diagnostic_browser(self) -> bool { matches!(self, Self::BrowserGoogle | Self::BrowserSpeedometer | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
+    pub const fn is_diagnostic_browser(self) -> bool { matches!(self, Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
     pub const fn uses_large_browser_profile(self) -> bool { self.is_diagnostic_browser() || self.is_runtime_benchmark() }
-    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
-    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
-    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
+    pub const fn is_browser(self) -> bool { matches!(self, Self::Browser | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
+    pub const fn uses_display(self) -> bool { matches!(self, Self::Display | Self::Gpu | Self::Input | Self::Threads | Self::Text | Self::Network | Self::Cxx | Self::Browser | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
+    pub const fn uses_network(self) -> bool { matches!(self, Self::Network | Self::Cxx | Self::Browser | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::SmpBrowserShared | Self::BrowserGoogleSmp | Self::BrowserGoogleSmpSingle | Self::BrowserSpeedometerSmp | Self::BrowserSpeedometerSmpSingle) }
     pub const fn expected(self) -> Verdict {
         match self {
             Self::DeliberateFail | Self::ComponentFatal => Verdict::Fail,
@@ -780,7 +794,7 @@ mod tests {
     #[test]
     fn immutable_cases_and_expected_verdicts() {
         let cases = ImageCase::ALL;
-        assert_eq!(cases.len(), 15);
+        assert_eq!(cases.len(), 16);
         let mut ids = std::collections::HashSet::new();
         for case in cases {
             assert!(ids.insert(case.id()));

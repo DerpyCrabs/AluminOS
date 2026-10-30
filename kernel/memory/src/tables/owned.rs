@@ -81,6 +81,14 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         self.ready()?;
         self.verified.inspect_roots(actual)
     }
+    pub fn normal_physical_extent(&self,address:VirtAddr,bytes:u64)->Option<PhysAddr> {
+        if !self.healthy {return None;}
+        self.verified.normal_physical_extent(address,bytes)
+    }
+    pub fn normal_physical(&self, address: VirtAddr) -> Option<PhysAddr> {
+        if !self.healthy { return None; }
+        self.verified.normal_physical(address)
+    }
     pub fn covers(&self, mapping:Mapping) -> bool { self.healthy && self.verified.covers(mapping) }
     pub fn intentions_vacant(&self, range:VirtRange) -> Result<bool,TableError> { self.ready()?; self.verified.intentions_vacant(range) }
     /// Diagnostic full inspection; never used by incremental preparation/publication.

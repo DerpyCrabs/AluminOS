@@ -1,4 +1,4 @@
-//! Bootstrap-owned GICv3 + physical LPIs/ITS, one destination PE and one requester.
+//! Bootstrap-owned GICv3 + physical LPIs/ITS, one destination PE and authenticated requesters.
 use aluminos_platform::OrderingBackend;
 use aluminos_platform::{Binding, Error, InterruptController, MsiMessage, Polarity, Trigger};
 use core::{
@@ -6,6 +6,8 @@ use core::{
     mem::ManuallyDrop,
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
+#[path="its_routes.rs"]
+mod its_routes;
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 #[unsafe(no_mangle)]
 pub(crate) static ARM_TIMER_INTID: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -384,9 +386,8 @@ pub struct Its<I, O, R> {
     memory: ManuallyDrop<ItsMemory<O>>,
     target: u64,
     writer: u64,
-    device: u32,
     event_bits: u8,
-    next: u32,
+    routes: Option<its_routes::Routes>,
     poisoned: bool,
 }
 /// Command constructors encode architectural fields; collection zero only.
@@ -471,9 +472,8 @@ impl<I, O, R> Its<I, O, R> {
             memory: ManuallyDrop::new(memory),
             target: 0,
             writer: 0,
-            device,
             event_bits,
-            next: 0,
+            routes: None,
             poisoned: false,
         };
         if s.regs.len() < 0x20000 || s.redist.len() != 65536 || !(1..=13).contains(&event_bits) {
@@ -540,6 +540,7 @@ impl<I, O, R> Its<I, O, R> {
             s.memory.properties.zero();
             s.memory.pending.zero();
             let mut found_device = false;
+            let mut device_capacity=0;
             let mut found_collection = false;
             for index in 0..8 {
                 let off = 0x100 + index * 8;
@@ -579,6 +580,7 @@ impl<I, O, R> Its<I, O, R> {
                 if pages > 256 || pages * 65536 > len as u64 {
                     return Err(Error::InvalidResource);
                 }
+                if kind==1 {device_capacity=(pages*65536/entry_bytes).min(1u64<<devbits);}
                 // Direct, valid, InnerShareable, inner WB RaWa, outer SameAsInner,
                 // 64 KiB pages. KVM canonicalizes explicit outer cache policies
                 // to SameAsInner; request that equivalent policy explicitly and
@@ -601,6 +603,7 @@ impl<I, O, R> Its<I, O, R> {
             if !found_device {
                 return Err(Error::Unsupported);
             }
+            s.routes=Some(its_routes::Routes::new(device,event_bits,ittesize,s.memory.itt.len(),device_capacity)?);
             // Collection storage may be entirely internal; HCC must cover collection 0.
             phase="collection-capacity";
             if !found_collection && ((typer >> 24) & 255) == 0 {
@@ -707,41 +710,41 @@ impl<I, O, R> Its<I, O, R> {
     }
     /// One EventID/INTID per permanently retained binding; no reuse while device lives.
     pub fn allocate_msi(&mut self) -> Result<(Binding, MsiMessage), Error> {
-        if self.next >= 1u32 << self.event_bits || self.next >= 8192 {
-            return Err(Error::Busy);
-        }
-        let event = self.next;
-        self.next += 1;
-        let id = 8192 + event;
-        unsafe {
-            self.memory.properties.write8(event as usize, 0xa2);
-        }
-        self.command(mapti(self.device, event, id)?)?;
-        self.command([0x0c | ((self.device as u64) << 32), event as u64, 0, 0])?;
+        self.allocate_source_msi(0)
+    }
+    pub(crate) fn address(&self)->u64 {self.regs.physical()}
+    /// Add an independently authenticated requester to this retained ITS owner.
+    /// No existing table or DeviceID is remapped; failed slots are never reused.
+    /// # Safety
+    /// Caller proves this requester's IORT-resolved DeviceID belongs to this
+    /// exact ITS and coherent direct-MSI domain, with all its interrupts disabled.
+    /// Run on the bootstrap foreground under its local mask, with no concurrent
+    /// controller mutation. Enable the device only after installing the returned
+    /// binding at this controller's retained destination. Failure retains owners.
+    pub unsafe fn allocate_device_msi(&mut self,device:u32)->Result<(Binding,MsiMessage),Error> {
+        if self.poisoned {return Err(Error::ChangedHardware);}
+        let (slot,offset)=self.routes.as_mut().ok_or(Error::InvalidResource)?.reserve_device(device)?;
+        // All ITT storage was zeroed before ITS publication. Disjoint reserved
+        // slots are untouched until their sole MAPD; no live table is cleared.
+        let address=self.memory.itt.physical().checked_add(offset as u64).ok_or(Error::Overflow)?;
+        self.command(mapd(device,address,self.event_bits)?)?;
         self.sync()?;
-        Ok((
-            unsafe { Binding::new(id) },
-            MsiMessage {
-                address: self.regs.physical() + 0x10040,
-                data: event,
-            },
-        ))
+        self.allocate_source_msi(slot)
+    }
+    fn allocate_source_msi(&mut self,slot:usize)->Result<(Binding,MsiMessage),Error> {
+        if self.poisoned {return Err(Error::ChangedHardware);}
+        let (device,event,id)=self.routes.as_mut().ok_or(Error::InvalidResource)?.reserve_event(slot)?;
+        unsafe {self.memory.properties.write8((id-8192) as usize,0xa2);}
+        self.command(mapti(device,event,id)?)?;
+        self.command([0x0c|((device as u64)<<32),event as u64,0,0])?;
+        self.sync()?;
+        Ok((unsafe {Binding::new(id)},MsiMessage{address:self.regs.physical()+0x10040,data:event}))
     }
     fn property(&mut self, b: &Binding, enabled: bool) -> Result<(), Error> {
-        let event = b
-            .id()
-            .checked_sub(8192)
-            .filter(|&v| v < self.next)
-            .ok_or(Error::InvalidInterrupt)?;
-        if self.poisoned {
-            return Err(Error::ChangedHardware);
-        }
-        unsafe {
-            self.memory
-                .properties
-                .write8(event as usize, 0xa2 | u8::from(enabled));
-        }
-        self.command([0x0c | ((self.device as u64) << 32), event as u64, 0, 0])?;
+        if self.poisoned {return Err(Error::ChangedHardware);}
+        let (device,event,offset)=self.routes.as_ref().ok_or(Error::InvalidResource)?.owner(b.id())?;
+        unsafe {self.memory.properties.write8(offset,0xa2|u8::from(enabled));}
+        self.command([0x0c|((device as u64)<<32),event as u64,0,0])?;
         self.sync()
     }
     pub fn mask(&mut self, b: &Binding) -> Result<(), Error> {

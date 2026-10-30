@@ -262,7 +262,7 @@ impl Frame {
     // private so callers cannot assert opacity for unvalidated storage.
     fn freeze_validated(mut self, opaque: bool) -> Image {
         self.validated_pixels = true;
-        Image { frame: Arc::new(self), opaque }
+        Image { frame: Arc::new(self), opaque, region: None }
     }
     /// Validate visible pixels unless their exclusive construction already
     /// proves the invariant. Mutable byte access always revokes this fact.
@@ -318,18 +318,24 @@ pub struct Image {
     frame: Arc<Frame>,
     // Immutable storage makes this validation-time fact stable across clones.
     opaque: bool,
+    region: Option<ImageRegion>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageRegion { offset: usize, width: u32, height: u32, length: usize }
+
 impl Image {
+    pub fn is_opaque(&self) -> bool { self.opaque }
     /// Recover the same pixel allocation only when no other Image retains it.
     pub fn try_into_frame(self) -> core::result::Result<Frame, Self> {
-        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame, opaque: self.opaque })
+        if self.region.is_some() { return Err(self); }
+        Arc::try_unwrap(self.frame).map_err(|frame| Self { frame, opaque: self.opaque, region: None })
     }
     pub fn width(&self) -> u32 {
-        self.frame.width()
+        self.region.map_or(self.frame.width(), |r| r.width)
     }
     pub fn height(&self) -> u32 {
-        self.frame.height()
+        self.region.map_or(self.frame.height(), |r| r.height)
     }
     pub fn stride(&self) -> usize {
         self.frame.stride()
@@ -337,8 +343,41 @@ impl Image {
     pub fn format(&self) -> PixelFormat {
         self.frame.format()
     }
+    /// Contiguous storage span through the final visible pixel. Regions retain
+    /// parent row stride, but need not contain padding after their last row.
     pub fn bytes(&self) -> &[u8] {
-        self.frame.bytes()
+        match self.region {
+            Some(r) => &self.frame.bytes()[r.offset..r.offset + r.length],
+            None => self.frame.bytes(),
+        }
+    }
+    /// Immutable zero-copy view. The view retains the entire allocation and
+    /// therefore excludes writes to its parent SurfacePool, including pixels
+    /// outside the view. A partial view cannot be thawed into a writable Frame.
+    pub fn region(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Self> {
+        if width == 0 || height == 0
+            || x.checked_add(width).is_none_or(|end| end > self.width())
+            || y.checked_add(height).is_none_or(|end| end > self.height()) {
+            return Err(Error::InvalidFrame);
+        }
+        if x == 0 && y == 0 && width == self.width() && height == self.height() {
+            return Ok(self.clone());
+        }
+        let offset = (y as usize).checked_mul(self.stride())
+            .and_then(|n| n.checked_add(x as usize * 4))
+            .and_then(|n| n.checked_add(self.region.map_or(0, |r| r.offset)))
+            .ok_or(Error::InvalidFrame)?;
+        let length = ((height - 1) as usize).checked_mul(self.stride())
+            .and_then(|n| n.checked_add(width as usize * 4)).ok_or(Error::InvalidFrame)?;
+        if offset.checked_add(length).is_none_or(|end| end > self.frame.bytes().len()) {
+            return Err(Error::InvalidFrame);
+        }
+        let opaque = self.opaque || (0..height as usize).all(|row| {
+            let start = offset + row * self.stride();
+            self.frame.bytes()[start..start + width as usize * 4].chunks_exact(4).all(|p| p[3] == 255)
+        });
+        Ok(Self { frame: self.frame.clone(), opaque,
+            region: Some(ImageRegion { offset, width, height, length }) })
     }
 }
 
@@ -385,6 +424,44 @@ impl Renderer for CpuRenderer {
         frame.bytes.fill(0);
         frame.format = PixelFormat::Rgba8Premultiplied;
         let screen = Bounds::rect(0, 0, frame.width, frame.height);
+        self.paint_region(scene, frame, screen);
+        frame.validated_pixels = true;
+    }
+}
+
+impl CpuRenderer {
+    /// Replace the clipped damage union, preserving pixel format, other pixels
+    /// and row padding. Regions start from transparent black.
+    pub fn render_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect]) -> Result<()> {
+        self.paint_damage(scene, frame, damage, true);
+        Ok(())
+    }
+
+    /// Source-over chrome into exclusively owned pixels, without a background
+    /// clear or copy. Each pixel in the damage union is painted exactly once.
+    /// The caller owns restoration of any chrome removed from the base image.
+    pub fn composite_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect]) -> Result<()> {
+        self.paint_damage(scene, frame, damage, false);
+        Ok(())
+    }
+
+    fn paint_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect], clear: bool) {
+        let validated = frame.validated_pixels;
+        let screen = Bounds::rect(0, 0, frame.width, frame.height);
+        for area in damage_regions(screen, damage) {
+            if clear {
+                for y in area.top..area.bottom {
+                    let row = y as usize * frame.stride;
+                    frame.bytes[row + area.left as usize * 4..row + area.right as usize * 4].fill(0);
+                }
+            }
+            self.paint_region(scene, frame, area);
+        }
+        // Untouched pixels have only their prior proof, unlike full render.
+        frame.validated_pixels = validated;
+    }
+
+    fn paint_region(&mut self, scene: &Scene, frame: &mut Frame, screen: Bounds) {
         let mut pending = Vec::new();
         for id in scene.roots.iter().rev() {
             pending.push((*id, 0i64, 0i64, screen));
@@ -415,12 +492,13 @@ impl Renderer for CpuRenderer {
                 let area = clip.intersect(Bounds::rect(x, y, *width, *height));
                 if area.left < area.right && area.top < area.bottom && color.a != 0 {
                     let alpha = u32::from(color.a);
-                    let source = [
+                    let mut source = [
                         ((u32::from(color.r) * alpha + 127) / 255) as u8,
                         ((u32::from(color.g) * alpha + 127) / 255) as u8,
                         ((u32::from(color.b) * alpha + 127) / 255) as u8,
                         color.a,
                     ];
+                    if frame.format == PixelFormat::Bgra8Premultiplied { source.swap(0, 2); }
                     let start = area.left as usize * 4;
                     let end = area.right as usize * 4;
                     for py in area.top..area.bottom {
@@ -441,14 +519,11 @@ impl Renderer for CpuRenderer {
             if let Content::Image(image) = &node.content {
                 let area = clip.intersect(Bounds::rect(x, y, image.width(), image.height()));
                 if area.left < area.right && area.top < area.bottom {
-                    // Select source byte order once per image, outside pixel loops.
-                    match image.format() {
-                        PixelFormat::Rgba8Premultiplied => {
-                            paint_image::<false>(image, frame, area, x, y)
-                        }
-                        PixelFormat::Bgra8Premultiplied => {
-                            paint_image::<true>(image, frame, area, x, y)
-                        }
+                    // Select conversion once per image, outside pixel loops.
+                    if image.format() == frame.format {
+                        paint_image::<false>(image, frame, area, x, y)
+                    } else {
+                        paint_image::<true>(image, frame, area, x, y)
                     }
                 }
             }
@@ -456,10 +531,42 @@ impl Renderer for CpuRenderer {
                 pending.push((*child, x, y, clip));
             }
         }
-        // Zero background, premultiplied solids, validated immutable images and
-        // source-over preserve channel <= alpha. No mutable bytes escaped.
-        frame.validated_pixels = true;
     }
+}
+
+/// Disjoint horizontal bands of the clipped union. Metadata only; no pixel
+/// storage or frame-size scratch allocation. This prevents double blending
+/// when independent chrome/content damage rectangles overlap.
+fn damage_regions(screen: Bounds, damage: &[Rect]) -> Vec<Bounds> {
+    let areas: Vec<_> = damage.iter().map(|r| screen.intersect(
+        Bounds::rect(i64::from(r.x), i64::from(r.y), r.width, r.height)))
+        .filter(|r| r.left < r.right && r.top < r.bottom).collect();
+    let mut edges = Vec::new();
+    for r in &areas { edges.extend_from_slice(&[r.top, r.bottom]); }
+    edges.sort_unstable();
+    edges.dedup();
+    let mut regions = Vec::new();
+    for band in edges.windows(2) {
+        let mut spans: Vec<_> = areas.iter().filter(|r| r.top <= band[0] && r.bottom >= band[1])
+            .map(|r| (r.left, r.right)).collect();
+        spans.sort_unstable();
+        let mut merged: Option<(i64, i64)> = None;
+        for (left, right) in spans {
+            match merged {
+                Some((start, end)) if left <= end => merged = Some((start, end.max(right))),
+                previous => {
+                    if let Some((start, end)) = previous {
+                        regions.push(Bounds { left: start, right: end, top: band[0], bottom: band[1] });
+                    }
+                    merged = Some((left, right));
+                }
+            }
+        }
+        if let Some((left, right)) = merged {
+            regions.push(Bounds { left, right, top: band[0], bottom: band[1] });
+        }
+    }
+    regions
 }
 
 fn blend_pixel(destination: &mut [u8], source: [u8; 4]) {
@@ -469,7 +576,7 @@ fn blend_pixel(destination: &mut [u8], source: [u8; 4]) {
     }
 }
 
-fn paint_image<const BGRA: bool>(image: &Image, frame: &mut Frame, area: Bounds, x: i64, y: i64) {
+fn paint_image<const SWAP_CHANNELS: bool>(image: &Image, frame: &mut Frame, area: Bounds, x: i64, y: i64) {
     let bytes = (area.right - area.left) as usize * 4;
     for py in area.top..area.bottom {
         let src = (py - y) as usize * image.stride() + (area.left - x) as usize * 4;
@@ -477,7 +584,7 @@ fn paint_image<const BGRA: bool>(image: &Image, frame: &mut Frame, area: Bounds,
         let source = &image.bytes()[src..src + bytes];
         let destination = &mut frame.bytes[dst..dst + bytes];
         if image.opaque {
-            if BGRA {
+            if SWAP_CHANNELS {
                 for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
                     destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
                 }
@@ -487,7 +594,7 @@ fn paint_image<const BGRA: bool>(image: &Image, frame: &mut Frame, area: Bounds,
             continue;
         }
         for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
-            let pixel = if BGRA {
+            let pixel = if SWAP_CHANNELS {
                 [source[2], source[1], source[0], source[3]]
             } else {
                 [source[0], source[1], source[2], source[3]]
@@ -576,4 +683,55 @@ mod tests {
         scene.update(id, Node::group()).unwrap();
         assert!(replaced.upgrade().is_none());
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRect { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
+impl DamageRect {
+    pub fn valid(self, width: u32, height: u32) -> bool {
+        self.width != 0 && self.height != 0
+            && self.x.checked_add(self.width).is_some_and(|v| v <= width)
+            && self.y.checked_add(self.height).is_some_and(|v| v <= height)
+    }
+    pub fn words(self) -> [u32; 4] { [self.x, self.y, self.width, self.height] }
+}
+/// Exact byte comparison of retained pixels, producing conservative dirty
+/// tiles. No hashes, pixel copies or retained references; padding is ignored.
+pub fn image_damage(previous: Option<&Image>, next: &Image) -> Vec<DamageRect> {
+    let full = DamageRect { x: 0, y: 0, width: next.width(), height: next.height() };
+    if full.width == 0 || full.height == 0 { return Vec::new(); }
+    let Some(previous) = previous.filter(|p| p.width() == next.width()
+        && p.height() == next.height() && p.format() == next.format()) else {
+        return alloc::vec![full];
+    };
+    let mut damage = Vec::new();
+    for y in (0..full.height).step_by(32) {
+        let height = 32.min(full.height - y);
+        let mut run = None;
+        for x in (0..full.width).step_by(32) {
+            let width = 32.min(full.width - x);
+            let changed = (y..y+height).any(|row| {
+                let a = row as usize * previous.stride() + x as usize * 4;
+                let b = row as usize * next.stride() + x as usize * 4;
+                previous.bytes()[a..a + width as usize * 4] != next.bytes()[b..b + width as usize * 4]
+            });
+            if changed { run.get_or_insert(x); }
+            if !changed || x + width == full.width {
+                if let Some(start) = run.take() {
+                    let end = if changed { x + width } else { x };
+                    damage.push(DamageRect { x: start, y, width: end - start, height });
+                }
+            }
+        }
+    }
+    // Merge exactly adjacent runs vertically; never bridge an undamaged tile.
+    damage.sort_unstable_by_key(|r| (r.x,r.width,r.y));
+    damage.dedup_by(|next, previous| {
+        if next.x==previous.x && next.width==previous.width && previous.y+previous.height==next.y {
+            previous.height+=next.height;
+            true
+        } else {false}
+    });
+    damage.sort_unstable_by_key(|r| (r.y,r.x));
+    damage
 }

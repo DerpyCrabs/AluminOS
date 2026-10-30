@@ -119,6 +119,17 @@ impl LocalMapping<'_> {
             unsafe { active.extend_mapping_inner::<{ crate::boot_store::EXTENSION_WRITES }>(mapping, None) }
         })
     }
+    pub(crate) fn normal_physical_extent(&mut self,address:aluminos_memory::VirtAddr,bytes:u64)
+        -> Result<Option<aluminos_memory::PhysAddr>, &'static str> {
+        self.transaction(|active|Ok(active.normal_physical_extent(address,bytes)))
+    }
+    pub(crate) fn normal_physical(&mut self, address: aluminos_memory::VirtAddr)
+        -> Result<Option<aluminos_memory::PhysAddr>, &'static str> {
+        self.transaction(|active| Ok(active.normal_physical(address)))
+    }
+    pub(crate) fn with_display<R>(&mut self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R) -> Result<R, &'static str> {
+        self.transaction(|active| active.with_display(operation))
+    }
     pub(crate) fn present(&mut self, frame: &aluminos_scene::Frame) -> Result<(), &'static str> {
         self.transaction(|active| active.present_display(frame))
     }

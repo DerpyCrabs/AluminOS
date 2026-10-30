@@ -64,6 +64,21 @@ pub struct Queue {
     pub vector: u16,
 }
 pub struct Model {
+    pub gpu_scanouts: u32,
+    pub gpu_fault: u8,
+    pub gpu_commands: Vec<u32>,
+    pub gpu_cursor_response_bytes: u32,
+    pub gpu_fences: Vec<u64>,
+    pub gpu_payloads: Vec<(u32, Vec<u32>)>,
+    pub gpu_fail_command: Option<u32>,
+    pub gpu_backing_drops: usize,
+    pub gpu_publications: usize,
+    pub gpu_image_pointer: usize,
+    pub gpu_dma_bytes: Vec<u8>,
+    pub gpu_map_fragments: Option<Vec<(u64,u32)>>,
+    pub gpu_pixels: Vec<u8>,
+    pub gpu_width: usize,
+    pub gpu_format: u32,
     pub cfg: [u8; 256],
     pub common: [u8; 56],
     pub queues: [Queue; 2],
@@ -88,6 +103,7 @@ pub struct Model {
     pub notifications: Vec<u16>,
     pub led_events: Vec<(u16, u16, u32)>,
     pub reject_vector: Option<u16>,
+    pub fail_msix_activate: bool,
     pub vector_writes: Vec<(u16, u16)>,
 }
 pub struct Backend(pub Rc<RefCell<Model>>);
@@ -105,6 +121,21 @@ fn bitmap(codes: &[u16]) -> Vec<u8> {
 }
 pub fn model() -> (Backend, Rc<RefCell<Model>>) {
     let mut m = Model {
+        gpu_scanouts: 1,
+        gpu_fault: 0,
+        gpu_commands: vec![],
+        gpu_cursor_response_bytes: 24,
+        gpu_fences: vec![],
+        gpu_payloads: vec![],
+        gpu_fail_command: None,
+        gpu_backing_drops: 0,
+        gpu_publications: 0,
+        gpu_image_pointer: 0,
+        gpu_dma_bytes: vec![],
+        gpu_map_fragments: None,
+        gpu_pixels: vec![],
+        gpu_width: 0,
+        gpu_format: 0,
         cfg: [0; 256],
         common: [0; 56],
         queues: [
@@ -139,6 +170,7 @@ pub fn model() -> (Backend, Rc<RefCell<Model>>) {
         notifications: vec![],
         led_events: vec![],
         reject_vector: None,
+        fail_msix_activate: false,
         vector_writes: vec![],
     };
     write(&mut m.cfg, 0, Width::U16, 0x1af4);
@@ -184,6 +216,9 @@ unsafe impl Transport for Backend {
         assert_eq!(b, 0);
         let mut m = self.0.borrow_mut();
         let q = m.selected;
+        if read(&m.cfg, 2, Width::U16) == 0x1050 && (0x300..0x310).contains(&o) {
+            return Ok(if o == 0x308 { u64::from(m.gpu_scanouts) } else { 0 });
+        }
         Ok(match o {
             4 => {
                 if read(&m.common, 0, Width::U32) == 1 {
@@ -265,7 +300,9 @@ unsafe impl Transport for Backend {
                     return Err(Error::Backend);
                 }
                 m.notifications.push(v as u16);
-                if v == 1 {
+                if read(&m.cfg, 2, Width::U16) == 0x1050 {
+                    m.consume_gpu(v as usize);
+                } else if v == 1 {
                     m.consume_status();
                 }
             }
@@ -302,6 +339,66 @@ unsafe impl Transport for Backend {
     }
 }
 impl Model {
+    fn consume_gpu(&mut self, qi: usize) {
+        let (layout, storage) = &self.regions[qi];
+        let mut storage = storage.borrow_mut();
+        let b = &mut storage.bytes;
+        let q = &mut self.queues[qi];
+        let slot = layout.available + 4 + usize::from(q.consumed % layout.size) * 2;
+        let head = read(b, slot, Width::U16) as usize;
+        let tail = read(b, head * 16 + 14, Width::U16) as usize;
+        assert_eq!(read(b, head * 16 + 12, Width::U16), 1);
+        assert_eq!(read(b, tail * 16 + 12, Width::U16), 2);
+        let request = layout.buffers + head * layout.stride;
+        let response = layout.buffers + tail * layout.stride;
+        let kind = read(b, request, Width::U32) as u32;
+        self.gpu_commands.push(kind);
+        assert_eq!(read(b, request + 4, Width::U32), u64::from(qi == 0));
+        assert_eq!(read(b, request + 16, Width::U32), 0);
+        assert_eq!(read(b, request + 20, Width::U32), 0);
+        let fence_low = read(b, request + 8, Width::U32);
+        let fence_high = read(b, request + 12, Width::U32);
+        self.gpu_fences.push(fence_low | fence_high << 32);
+        q.consumed = q.consumed.wrapping_add(1);
+        if self.gpu_fault == 5 { return; }
+        let request_len = read(b, head * 16 + 8, Width::U32) as usize;
+        self.gpu_payloads.push((kind, (24..request_len).step_by(4)
+            .map(|o| read(b, request + o, Width::U32) as u32).collect()));
+        if self.gpu_fail_command == Some(kind) { return; }
+        let payload = &self.gpu_payloads.last().unwrap().1;
+        match kind {
+            0x101 => {
+                self.gpu_width = payload[2] as usize;
+                self.gpu_format = payload[1];
+                self.gpu_pixels = vec![0; self.gpu_width * payload[3] as usize * 4];
+            }
+            0x105 => {
+                let offset = payload[4] as usize | ((payload[5] as u64) << 32) as usize;
+                for row in 0..payload[3] as usize {
+                    let source = offset + row * self.gpu_width * 4;
+                    let destination = ((payload[1] as usize + row) * self.gpu_width + payload[0] as usize) * 4;
+                    let len = payload[2] as usize * 4;
+                    self.gpu_pixels[destination..destination+len]
+                        .copy_from_slice(&self.gpu_dma_bytes[source..source+len]);
+                }
+            }
+            _ => {}
+        }
+
+        write(b, response, Width::U32, if self.gpu_fault == 4 { 0x1200 } else if kind == 0x100 { 0x1101 } else { 0x1100 });
+        write(b, response + 4, Width::U32, if self.gpu_fault == 1 || qi == 1 { 0 } else { 1 });
+        write(b, response + 8, Width::U32, fence_low + u64::from(self.gpu_fault == 2));
+        write(b, response + 12, Width::U32, fence_high);
+        if kind == 0x100 {
+        write(b, response + 32, Width::U32, 1024);
+        write(b, response + 36, Width::U32, 768);
+        write(b, response + 40, Width::U32, 1);
+        }
+        let len = if qi == 1 { self.gpu_cursor_response_bytes } else if self.gpu_fault == 3 || kind != 0x100 { 24 } else { 408 };
+        let head = head as u32;
+        drop(storage);
+        self.complete(qi, head, len);
+    }
     fn descriptor(&mut self, qi: usize) -> (u16, usize) {
         let (l, storage) = &self.regions[qi];
         let b = storage.borrow();
@@ -320,7 +417,11 @@ impl Model {
                 0x10000 + qi as u64 * 0x10000 + l.used as u64
             ]
         );
-        assert_eq!(read(&b.bytes, l.available, Width::U16), 1);
+        let flags=read(&b.bytes,l.available,Width::U16);
+        if self.cfg[0xa0]==0x11 && read(&self.cfg,0xa2,Width::U16)&0x8000!=0 {
+            assert!(flags<=1); // MSI-X queues may arm or suppress notifications.
+        } else {assert_eq!(flags,1);}
+
         let id = read(
             &b.bytes,
             l.available + 4 + usize::from(q.consumed % l.size) * 2,

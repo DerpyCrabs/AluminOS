@@ -37,6 +37,17 @@ impl HostMappings {
     pub(crate) fn unmap(&self, owner: OwnedMapping) -> Result<Pages<'static>, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.unmap(owner).map_err(Error::OwnedMemory)
     }
+    pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)
+        -> Result<Option<aluminos_memory::PhysAddr>, Error> {
+        self.0.admit_current().map_err(Error::OwnedMemory)?.normal_physical_extent(address,bytes).map_err(Error::OwnedMemory)
+    }
+    pub(crate) fn normal_physical(&self, address: aluminos_memory::VirtAddr)
+        -> Result<Option<aluminos_memory::PhysAddr>, Error> {
+        self.0.admit_current().map_err(Error::OwnedMemory)?.normal_physical(address).map_err(Error::OwnedMemory)
+    }
+    pub(crate) fn with_display<R>(&self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R) -> Result<R, super::Error> {
+        self.0.admit_current()?.with_display(operation)
+    }
     pub(crate) fn present(&self, frame: &aluminos_scene::Frame) -> Result<(), super::Error> {
         self.0.admit_current()?.present(frame)
     }

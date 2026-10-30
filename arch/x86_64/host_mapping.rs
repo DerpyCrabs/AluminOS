@@ -10,7 +10,7 @@ pub(crate) struct HostMappings {
 }
 impl HostMappings {
     pub(crate) fn reserve(&self, _: u64, _: u64) -> Result<OwnedReservation, Error> {
-        Err(Error::OwnedMemory("reservation unsupported"))
+        Err(Error::OwnedMemory("reservation unsupported".into()))
     }
     pub(crate) fn commit(&self, owner: &mut OwnedReservation, _: u64, _: Pages<'static>) -> Result<(), Error> {
         match *owner {}
@@ -47,6 +47,18 @@ impl HostMappings {
             // SAFETY: consumed owner, serialized journal and completed CR3 flush.
             unsafe { active.unmap_owned_inner(owner) }.map_err(Error::OwnedMemory)
         })
+    }
+    pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)
+        -> Result<Option<aluminos_memory::PhysAddr>, Error> {
+        self.transaction(|active|Ok(active.normal_physical_extent(address,bytes)))
+    }
+    pub(crate) fn normal_physical(&self, address: aluminos_memory::VirtAddr)
+        -> Result<Option<aluminos_memory::PhysAddr>, Error> {
+        self.transaction(|active| Ok(active.normal_physical(address)))
+    }
+    pub(crate) fn with_display<R>(&self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R) -> Result<R, super::Error> {
+        self.transaction(|active| active.with_display(operation).map_err(Error::OwnedMemory))
+            .map_err(|_| super::Error::Input("display mapping transaction"))
     }
     pub(crate) fn present(&self, frame: &aluminos_scene::Frame) -> Result<(), super::Error> {
         self.transaction(|active| active.present_display(frame).map_err(Error::OwnedMemory))

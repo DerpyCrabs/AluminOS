@@ -1,4 +1,4 @@
-//! Reusable split ring, one direct descriptor per fixed-size buffer. No indirect,
+//! Reusable split ring, fixed-size buffers with direct or request/response chains. No indirect,
 //! event-index, packed-ring or in-order features are negotiated by this version.
 use crate::{Error, QueueMemory, Width};
 use core::mem::ManuallyDrop;
@@ -49,6 +49,8 @@ pub struct SplitQueue<M: QueueMemory, const N: usize> {
     live: [bool; N],
     lengths: [u32; N],
     writable: [bool; N],
+    tails: [Option<u16>; N],
+    is_tail: [bool; N],
     available: u16,
     used: u16,
     outstanding: u16,
@@ -72,6 +74,8 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
             live: [false; N],
             lengths: [0; N],
             writable: [false; N],
+            tails: [None; N],
+            is_tail: [false; N],
             available: 0,
             used: 0,
             outstanding: 0,
@@ -157,6 +161,45 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
         self.poisoned = false;
         Ok(())
     }
+    /// Publish a readable request followed by a writable response. Only the
+    /// head may complete; both buffers stay inaccessible until that completion.
+    pub fn submit_request(
+        &mut self, head: u16, request_len: u32, tail: u16, response_len: u32,
+    ) -> Result<(), Error> {
+        if self.poisoned || head == tail || head >= self.layout.size
+            || tail >= self.layout.size || self.live[usize::from(head)]
+            || self.live[usize::from(tail)] || request_len == 0 || response_len == 0
+            || request_len as usize > self.layout.stride
+            || response_len as usize > self.layout.stride
+        { return Err(Error::Queue); }
+        self.poisoned = true;
+        for (id, len, flags, next) in [(head, request_len, 1, tail), (tail, response_len, 2, 0)] {
+            let offset = usize::from(id) * 16;
+            let address = self.memory.address() + self.layout.buffers as u64
+                + u64::from(id) * self.layout.stride as u64;
+            self.memory.write(offset, Width::U32, address as u32 as u64)?;
+            self.memory.write(offset + 4, Width::U32, address >> 32)?;
+            self.memory.write(offset + 8, Width::U32, u64::from(len))?;
+            self.memory.write(offset + 12, Width::U16, flags)?;
+            self.memory.write(offset + 14, Width::U16, u64::from(next))?;
+        }
+        let slot = self.layout.available + 4 + usize::from(self.available % self.layout.size) * 2;
+        self.memory.write(slot, Width::U16, u64::from(head))?;
+        self.memory.publish();
+        let next = self.available.wrapping_add(1);
+        self.memory.write(self.layout.available + 2, Width::U16, u64::from(next))?;
+        self.live[usize::from(head)] = true;
+        self.live[usize::from(tail)] = true;
+        self.tails[usize::from(head)] = Some(tail);
+        self.is_tail[usize::from(tail)] = true;
+        // The used length covers writable descriptors only (virtio 1.2 §2.7.8).
+        self.lengths[usize::from(head)] = response_len;
+        self.writable[usize::from(head)] = true;
+        self.available = next;
+        self.outstanding += 1;
+        self.poisoned = false;
+        Ok(())
+    }
     pub fn before_doorbell(&mut self) {
         self.memory.before_doorbell();
     }
@@ -207,6 +250,7 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
         let len = self.memory.read(o + 4, Width::U32)? as u32;
         if id >= u32::from(self.layout.size)
             || !self.live[id as usize]
+            || self.is_tail[id as usize]
             || len
                 > if self.writable[id as usize] {
                     self.lengths[id as usize]
@@ -215,6 +259,10 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
                 }
         {
             return Err(Error::Queue);
+        }
+        if let Some(tail) = self.tails[id as usize].take() {
+            self.live[usize::from(tail)] = false;
+            self.is_tail[usize::from(tail)] = false;
         }
         self.live[id as usize] = false;
         self.used = self.used.wrapping_add(1);

@@ -91,6 +91,31 @@ destination.addEventListener('focus', () => { document.getElementById('status').
 ''').encode('utf-8')
 
 
+def latency_page(nonce):
+    """Physical-input fixture shared by native and stock Linux browsers."""
+    return (r'''<!doctype html><meta charset="utf-8"><title>Input latency fixture</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6fb;color:#182033;font:20px sans-serif}
+#marker{position:fixed;left:0;top:0;width:24px;height:24px;background:rgb(0,0,0);z-index:2}
+main{margin:32px}h1{font-size:26px;margin:0 0 16px}textarea{display:block;width:800px;height:180px;font:24px monospace;resize:none}
+#scroll{margin-top:24px;width:800px;height:280px;overflow-y:scroll;scroll-behavior:auto;background:white;border:2px solid #567}
+.row{height:80px;padding:20px}.row:nth-child(odd){background:#dbeaff}
+#count{position:fixed;top:0;left:32px;font:16px monospace;background:#fff}
+</style><div id="marker"></div><output id="count">key=0 wheel=0 scroll-events=0 scroll=0</output>
+<main><h1>Input latency fixture</h1><textarea id="text" aria-label="Key latency"></textarea><div id="scroll" tabindex="0" aria-label="Wheel latency"></div></main>
+<script>
+const text=document.getElementById('text'), panel=document.getElementById('scroll');
+const marker=document.getElementById('marker'), count=document.getElementById('count');
+let keys=0,wheels=0,scrolls=0,sequence=0;
+for(let n=0;n<100;n++){const row=document.createElement('div');row.className='row';row.textContent='Scroll row '+n;panel.appendChild(row)}
+function stamp(kind){sequence++;marker.style.backgroundColor='rgb('+(sequence&255)+','+((sequence>>8)&255)+','+kind+')';count.textContent='key='+keys+' wheel='+wheels+' scroll-events='+scrolls+' scroll='+panel.scrollTop;window.inputLatency={sequence,keys,wheels,scrolls,scrollTop:panel.scrollTop}}
+text.addEventListener('input',()=>{keys++;stamp(64)});
+panel.addEventListener('wheel',()=>{wheels++},{passive:true});
+panel.addEventListener('scroll',()=>{scrolls++;stamp(128)});
+window.inputLatency={sequence:0,keys:0,wheels:0,scrolls:0,scrollTop:0};
+</script><meta name="fixture-nonce" content="''' + nonce + '">').encode()
+
+
 def serve(directory, worker_gate=False, stress_gate=False):
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
@@ -139,11 +164,11 @@ def serve(directory, worker_gate=False, stress_gate=False):
                 except (TimeoutError, OSError):
                     pass
                 return
-            if self.path not in ('/aluminos', '/browser', '/stress') or self.headers.get_all('Host') != ['aluminos.test']:
+            if self.path not in ('/aluminos', '/browser', '/stress', '/input-latency') or self.headers.get_all('Host') != ['aluminos.test']:
                 self.send_error(400)
                 return
-            is_browser = self.path == '/browser'
-            payload = browser_page(nonce) if is_browser else body
+            is_browser = self.path in ('/browser', '/input-latency')
+            payload = latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
             print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
             if worker_gate:
                 # Test-only coordination: the QMP owner releases the response

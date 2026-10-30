@@ -429,6 +429,8 @@ mod hardware {
         #[cfg(feature="test-smp-host")]
         service_its: Option<interrupt::Its<crate::acpi_host::ItsMapping,
             crate::frame_owner::Pages<'static>, ManuallyDrop<interrupt::MmioRegion<Claim>>>>,
+        #[cfg(feature="test-smp-host")]
+        service_home: Option<usize>,
         pub(crate) clock: Clock,
         pub(crate) _timer_irq: Binding,
         pub(crate) reserved_mmio: [Range; 2],
@@ -498,7 +500,7 @@ mod hardware {
             // Owned source proves MADT/IORT/requester and coherent direct virt/KVM
             // transport, with MSI/MSI-X still disabled. Target startup finished;
             // no AP writes RD after readiness. Bootstrap rejected enabled LPIs
-            // on every RD, and this is the sole service route. All resources enter
+            // on every RD, and this is the first service route. All resources enter
             // Its's permanent retention before hardware publication or failure.
             let mut its=unsafe { interrupt::Its::initialize(&mut self.controller,target.frame,
                 target.affinity,regs,memory,device,1) }.map_err(|e|Error::Its {
@@ -509,7 +511,23 @@ mod hardware {
                 .map_err(|_|Error::Unsupported)?;
             its.unmask(binding).map_err(Error::Binding)?;
             self.service_its=Some(its);
+            self.service_home=Some(target.home);
             Ok(ServiceRoute { notification,message })
+        }
+        pub(crate) fn add_service_requester(&mut self,source:crate::acpi_host::ItsRequester)
+            -> Result<ServiceRoute,Error> {
+            let home=self.service_home.ok_or(Error::AlreadyClaimed)?;
+            let its=self.service_its.as_mut().ok_or(Error::AlreadyClaimed)?;
+            if its.address()!=source.address() {return Err(Error::Unsupported);}
+            // SAFETY: sealed Host receipt proves the current requester's live
+            // IORT/direct-coherent-MSI domain and disabled interrupts. Runtime
+            // checked CPU0 foreground/mask. The original ITS/RD owners remain
+            // retained; only fresh disjoint ITT/LPI slots are allocated.
+            let (binding,message)=unsafe {its.allocate_device_msi(source.device_id())}.map_err(Error::Binding)?;
+            let binding=alloc::boxed::Box::leak(alloc::boxed::Box::new(binding));
+            let notification=super::super::smp::install_service_lpi(home,binding).map_err(|_|Error::Unsupported)?;
+            its.unmask(binding).map_err(Error::Binding)?;
+            Ok(ServiceRoute{notification,message})
         }
         pub(crate) fn take_service_redistributor(&mut self,
             started: super::super::smp::StartedRedistributor)
@@ -671,6 +689,8 @@ mod hardware {
                     primary_offset: offset as usize,
                     #[cfg(feature="test-smp-host")]
                     service_its: None,
+                    #[cfg(feature="test-smp-host")]
+                    service_home: None,
                     clock: timer,
                     _timer_irq: binding,
                     reserved_mmio: selected.reserved_mmio(),

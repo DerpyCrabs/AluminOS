@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 //! Safe boot-display geometry and pixel formatting; no hardware ownership.
 
+extern crate alloc;
+
 use aluminos_memory::{
     Mapping, MemoryKind, PAGE_SIZE, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,
 };
-use aluminos_scene::{Frame, PixelFormat};
+use aluminos_scene::{Frame, Image, PixelFormat};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -14,6 +16,7 @@ pub enum Error {
     Overflow,
     OutsideFramebuffer,
     InvalidFrame,
+    Device,
 }
 
 /// Untrusted scalar boot metadata. `base` is the reported HHDM virtual address.
@@ -43,6 +46,14 @@ pub struct DisplayInfo {
 }
 
 impl DisplayInfo {
+    /// Checked packed logical geometry; grants no framebuffer or DMA authority.
+    pub fn packed_rgba(width: u32, height: u32) -> Result<Self, Error> {
+        if width == 0 || height == 0 { return Err(Error::InvalidGeometry); }
+        let pitch = (width as usize).checked_mul(4).ok_or(Error::Overflow)?;
+        pitch.checked_mul(height as usize).ok_or(Error::Overflow)?;
+        Ok(Self { width, height, pitch, shifts: [0, 8, 16] })
+    }
+
     pub const fn width(&self) -> u32 {
         self.width
     }
@@ -188,10 +199,61 @@ pub enum CachePolicy {
 
 /// Safe presentation boundary. Implementors own writes and completion/flushes.
 /// Geometry and reported policy alone never authorize a hardware access.
-pub trait DisplayOutput {
+pub trait Display {
+    /// Optional independent cursor plane; absence uses the scene cursor.
+    fn cursor_plane(&self) -> bool { false }
+    /// Install one immutable 64x64 shape. Position updates never mutate scanout.
+    fn install_cursor(&mut self, _image: Image, _hot_x: u32, _hot_y: u32) -> Result<(), Error> { Err(Error::UnsupportedFormat) }
+    fn move_cursor(&mut self, _position: Option<(u32, u32)>) -> Result<(), Error> { Err(Error::UnsupportedFormat) }
     fn info(&self) -> DisplayInfo;
     fn cache_policy(&self) -> CachePolicy;
+    /// Present all visible pixels in either supported format; row padding is ignored.
     fn present(&mut self, frame: &Frame) -> Result<(), Error>;
+    /// Damage is relative to the last successfully presented image. Completion
+    /// means all device reads/flushes for these rectangles have finished. Images
+    /// may exceed output geometry; the top-left output viewport is scanned out.
+    /// Damage is bounded by output geometry, never the unused backing extent.
+    /// Row padding and cropped Images are accepted. Adapters report any pixel
+    /// copies required by their device layout in Presentation::copied_bytes.
+    fn present_image(&mut self, image: Image, damage: &[DamageRect]) -> Result<Presentation, Error>;
+}
+pub use Display as DisplayOutput;
+
+pub use aluminos_scene::{DamageRect, image_damage};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Presentation { pub copied_bytes: u64 }
+static COPY_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn debug_copy_bytes() -> u64 { COPY_BYTES.load(core::sync::atomic::Ordering::Relaxed) }
+pub fn record_copy(bytes: u64) { COPY_BYTES.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed); }
+
+/// Safe bounded hardware writer. Implementations must reject invalid offsets
+/// even when called directly, and own their mapping for the entire borrow.
+pub trait Framebuffer {
+    fn info(&self) -> DisplayInfo;
+    fn cache_policy(&self) -> CachePolicy;
+    fn write_word(&mut self, offset: usize, word: u32) -> Result<(), Error>;
+    fn complete(&mut self) -> Result<(), Error>;
+}
+impl<T: Framebuffer> Display for T {
+    fn info(&self) -> DisplayInfo { Framebuffer::info(self) }
+    fn cache_policy(&self) -> CachePolicy { Framebuffer::cache_policy(self) }
+    fn present(&mut self, frame: &Frame) -> Result<(), Error> {
+        let mut error = None;
+        present_words(Framebuffer::info(self), frame, |offset, word| {
+            if error.is_none() { error = self.write_word(offset, word).err(); }
+        })?;
+        if let Some(error) = error { return Err(error); }
+        self.complete()
+    }
+    fn present_image(&mut self, image: Image, damage: &[DamageRect]) -> Result<Presentation, Error> {
+        let mut error = None;
+        let result = present_image_words(Framebuffer::info(self), &image, damage, |offset, word| {
+            if error.is_none() { error = self.write_word(offset, word).err(); }
+        })?;
+        if let Some(error) = error { return Err(error); }
+        self.complete()?;
+        Ok(result)
+    }
 }
 
 /// Format visible pixels into aligned words without accessing hardware.
@@ -207,7 +269,6 @@ pub fn present_words(
 ) -> Result<(), Error> {
     if frame.width() != info.width
         || frame.height() != info.height
-        || frame.format() != PixelFormat::Rgba8Premultiplied
     {
         return Err(Error::InvalidFrame);
     }
@@ -226,12 +287,46 @@ pub fn present_words(
     frame.validate_pixels().map_err(|_| Error::InvalidFrame)?;
     for (y, source) in frame.bytes().chunks_exact(frame.stride()).enumerate() {
         for (x, pixel) in source[..row].chunks_exact(4).enumerate() {
-            let word = (u32::from(pixel[0]) << info.shifts[0])
+            let (r,b)=match frame.format() {
+                PixelFormat::Rgba8Premultiplied=>(pixel[0],pixel[2]),
+                PixelFormat::Bgra8Premultiplied=>(pixel[2],pixel[0]),
+            };
+            let word = (u32::from(r) << info.shifts[0])
                 | (u32::from(pixel[1]) << info.shifts[1])
-                | (u32::from(pixel[2]) << info.shifts[2]);
+                | (u32::from(b) << info.shifts[2]);
             // DisplayInfo validation proved pitch * height fits usize.
             write(y * info.pitch + x * 4, word);
         }
     }
+    record_copy(u64::from(info.width) * u64::from(info.height) * 4);
     Ok(())
+}
+
+/// Copy only damage from an already validated immutable Image. All rectangles
+/// and geometry are checked before the first callback; source padding is ignored.
+pub fn present_image_words(info: DisplayInfo, image: &Image, damage: &[DamageRect],
+    mut write: impl FnMut(usize, u32),
+) -> Result<Presentation, Error> {
+    if image.width() < info.width || image.height() < info.height
+        || damage.iter().any(|r| !r.valid(info.width, info.height))
+    { return Err(Error::InvalidFrame); }
+    let mut copied_bytes = 0u64;
+    for rect in damage {
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                let at = y as usize * image.stride() + x as usize * 4;
+                let pixel = &image.bytes()[at..at + 4];
+                let (r, b) = match image.format() {
+                    PixelFormat::Rgba8Premultiplied => (pixel[0], pixel[2]),
+                    PixelFormat::Bgra8Premultiplied => (pixel[2], pixel[0]),
+                };
+                let word = (u32::from(r) << info.shifts[0])
+                    | (u32::from(pixel[1]) << info.shifts[1]) | (u32::from(b) << info.shifts[2]);
+                write(y as usize * info.pitch + x as usize * 4, word);
+                copied_bytes = copied_bytes.saturating_add(4);
+            }
+        }
+    }
+    record_copy(copied_bytes);
+    Ok(Presentation { copied_bytes })
 }

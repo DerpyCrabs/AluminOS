@@ -192,3 +192,69 @@ fn notification_failures_quarantine_without_further_access() {
         assert!(!s.borrow().dropped);
     }
 }
+
+#[test]
+fn request_response_chain_owns_both_descriptors_until_head_completion() {
+    let (mut q, s, l) = queue();
+    q.submit_request(0, 8, 1, 4).unwrap();
+    let snapshot = s.borrow().bytes.clone();
+    let bytes = &snapshot;
+    assert_eq!(u16::from_le_bytes(bytes[12..14].try_into().unwrap()), 1);
+    assert_eq!(u16::from_le_bytes(bytes[14..16].try_into().unwrap()), 1);
+    assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 2);
+    assert_eq!(q.free_id(), Some(2));
+    assert!(q.write_buffer(1, 0, Width::U32, 0).is_err());
+    used(&s, l, 1, 0, 4);
+    assert_eq!(q.pop_used().unwrap().unwrap().len, 4);
+    assert_eq!(q.free_id(), Some(0));
+    q.write_buffer(1, 0, Width::U32, 7).unwrap();
+}
+
+#[test]
+fn request_chain_rejects_tail_completion_and_response_overrun() {
+    for (id, len) in [(1, 4), (0, 5)] {
+        let (mut q, s, l) = queue();
+        q.submit_request(0, 8, 1, 4).unwrap();
+        used(&s, l, 1, id, len);
+        assert_eq!(q.pop_used(), Err(Error::Queue));
+        assert!(q.write_buffer(0, 0, Width::U32, 0).is_err());
+    }
+}
+
+#[test]
+fn invalid_request_chain_does_not_publish() {
+    let (mut q, s, _) = queue();
+    for (head, tail, len) in [(0, 0, 4), (0, 4, 4), (0, 1, 0), (0, 1, 9)] {
+        assert!(q.submit_request(head, 8, tail, len).is_err());
+    }
+    assert!(!s.borrow().log.contains(&"publish"));
+    q.submit(1, 8, true).unwrap();
+    assert!(q.submit_request(0, 8, 1, 4).is_err());
+}
+
+#[test]
+fn failed_chain_publication_quarantines_both_buffers() {
+    let (mut q, s, _) = queue();
+    s.borrow_mut().fail_write = true;
+    assert_eq!(q.submit_request(0, 8, 1, 4), Err(Error::Backend));
+    s.borrow_mut().fail_write = false;
+    assert_eq!(q.pop_used(), Err(Error::Queue));
+    assert!(q.write_buffer(0, 0, Width::U32, 0).is_err());
+    assert!(q.write_buffer(1, 0, Width::U32, 0).is_err());
+    drop(q);
+    assert!(!s.borrow().dropped);
+}
+
+#[test]
+fn completed_chain_descriptors_can_be_reused_independently() {
+    let (mut q, s, l) = queue();
+    q.submit_request(0, 8, 1, 4).unwrap();
+    used(&s, l, 1, 0, 4);
+    q.pop_used().unwrap().unwrap();
+    q.submit(0, 8, false).unwrap();
+    q.submit(1, 8, true).unwrap();
+    used(&s, l, 2, 1, 8);
+    assert_eq!(q.pop_used().unwrap().unwrap().id, 1);
+    used(&s, l, 3, 0, 0);
+    assert_eq!(q.pop_used().unwrap().unwrap().id, 0);
+}

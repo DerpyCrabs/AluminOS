@@ -1,5 +1,5 @@
 //! First retained geometry on an output; input/window policy comes later.
-use aluminos_display::DisplayOutput;
+use aluminos_display::{DamageRect, DisplayOutput};
 use aluminos_scene::{Color, Content, CpuRenderer, Frame, Node, Point, Rect, Renderer, Scene};
 
 fn solid(width: u32, height: u32, rgb: [u8; 3]) -> Node {
@@ -19,15 +19,22 @@ pub fn draw(output: &mut impl DisplayOutput) -> Result<(), &'static str> {
     if (info.width(), info.height()) != (1024, 768) {
         return Err("unexpected display mode");
     }
-    draw_frames(|frame| output.present(frame).map_err(|_| "presentation"))
+    draw_frames(|frame, damage| {
+        let image = frame.freeze().map_err(|_| "freeze")?;
+        output.present_image(image.clone(), damage).map_err(|_| "presentation")?;
+        image.try_into_frame().map_err(|_| "display retained completed frame")
+    })
 }
 
 /// Reuse the owner's scoped display operation, including after its external
 /// one-shot handle has been dropped. The backend validates actual frame geometry.
 pub fn draw_owned(active: &mut crate::arch::memory::Active) -> Result<(), &'static str> {
-    draw_frames(|frame| active.present_display(frame).map_err(|_| "owned presentation"))
+    draw_frames(|frame, _| {
+        active.present_display(&frame).map_err(|_| "owned presentation")?;
+        Ok(frame)
+    })
 }
-fn draw_frames(mut present: impl FnMut(&Frame) -> Result<(), &'static str>) -> Result<(), &'static str> {
+fn draw_frames(mut present: impl FnMut(Frame, &[DamageRect]) -> Result<Frame, &'static str>) -> Result<(), &'static str> {
     let mut scene = Scene::new();
     scene.insert(None, solid(1024, 768, [24, 28, 38])).map_err(|_| "background")?;
     let mut panels = [None, None];
@@ -44,11 +51,12 @@ fn draw_frames(mut present: impl FnMut(&Frame) -> Result<(), &'static str>) -> R
     }
     let mut frame = Frame::new(1024, 768, 4096).map_err(|_| "frame allocation")?;
     CpuRenderer.render(&scene, &mut frame);
-    present(&frame)?;
+    frame = present(frame, &[DamageRect { x: 0, y: 0, width: 1024, height: 768 }])?;
     let id = panels[1].ok_or("second panel")?;
     let mut node = scene.get(id).map_err(|_| "retained panel")?.clone();
     node.position = Point { x: 448, y: 240 };
     scene.update(id, node).map_err(|_| "retained update")?;
-    CpuRenderer.render(&scene, &mut frame);
-    present(&frame)
+    CpuRenderer.render_damage(&scene, &mut frame, &[Rect { x: 400, y: 200, width: 468, height: 340 }])
+        .map_err(|_| "damage composition")?;
+    present(frame, &[DamageRect { x: 400, y: 200, width: 468, height: 340 }]).map(|_| ())
 }

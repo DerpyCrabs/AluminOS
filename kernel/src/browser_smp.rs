@@ -8,21 +8,77 @@ pub(crate) use crate::smp_runtime::{homes, admitted, dispatcher_stack, notify_ho
 static REAPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn reaped() -> u64 { REAPED.load(Ordering::Acquire) }
 pub(crate) fn hooks() -> Hooks { Hooks { service, log: crate::browser_guest::smp_log } }
+struct InputWake {
+    owner: &'static crate::browser_owner::BrowserOwner,
+    irqs: [crate::arch::smp::ServiceIrq;2],
+}
+static INPUT: spin::Mutex<Option<InputWake>> = spin::Mutex::new(None);
+pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
+    irqs: [crate::arch::smp::ServiceIrq;2]) {
+    assert_eq!(irqs[0].home(),irqs[1].home());
+    let home=irqs[0].home();
+    {
+        let mut input=INPUT.lock();
+        assert!(input.is_none());
+        *input=Some(InputWake {owner,irqs});
+    }
+    notify_home(home);
+}
+/// Serialize with the short Rust-only notification. No reference to the owner
+/// leaves this lock; after return a late device IRQ cannot enter its executor.
+/// Call before publishing terminal context or stopping native producers.
+pub(crate) fn detach_input() { *INPUT.lock()=None; }
 struct Services {
     scheduler: &'static Scheduler<'static, ClockIrq<'static>>,
     frames: &'static Frames,
     http: Option<(JoinHandle, Arc<crate::browser_http::Channel>)>,
     irq_seen: Option<aluminos_platform::IrqObservation>,
     irq_logged: bool,
+    input_seen: [Option<aluminos_platform::IrqObservation>;2],
+    input_logged: [bool;2],
 }
 pub(crate) fn service(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Box<dyn HomeService> {
-    Box::new(Services { scheduler, frames, http: None, irq_seen: None, irq_logged: false })
+    Box::new(Services { scheduler, frames, http: None, irq_seen: None, irq_logged: false, input_seen:[None;2], input_logged:[false;2] })
 }
 impl HomeService for Services {
     fn irq_observation(&self) -> Option<aluminos_platform::IrqObservation> {
         self.http.as_ref().and_then(|(_, channel)| channel.irq_observation())
     }
+    fn irq_observations(&self) -> aluminos_platform::IrqObservations {
+        let mut result:aluminos_platform::IrqObservations=self.irq_observation().into();
+        let home=self.scheduler.target().cpu().expect("browser scheduler home");
+        if let Some(input)=INPUT.lock().as_ref() {
+            for irq in input.irqs.iter().filter(|irq|irq.home()==home) {
+                assert!(result.add(irq.observe()));
+            }
+        }
+        result
+    }
     fn before_run(&mut self) {
+        let home=self.scheduler.target().cpu().expect("browser scheduler home");
+        let mut delivered=[None;2];
+        {
+            let input=INPUT.lock();
+            if let Some(input)=input.as_ref() {
+                for (index,irq) in input.irqs.iter().enumerate().filter(|(_,irq)|irq.home()==home) {
+                    let current=irq.observe();
+                    if self.input_seen[index].is_none_or(|old|!old.is_current()) {
+                        input.owner.notify_input();
+                    }
+                    self.input_seen[index]=Some(current);
+                    let local=irq.delivered();
+                    if !self.input_logged[index] && local!=0 {
+                        delivered[index]=Some((irq.id(),irq.count(),local));
+                        self.input_logged[index]=true;
+                    }
+                }
+            }
+        }
+        for (index,counts) in delivered.into_iter().enumerate() {
+            if let Some((id,count,local))=counts {
+                crate::browser_guest::smp_log(format_args!("AluminOS: INPUT-IRQ DELIVERED device={index} home={home} intid={id} count={count} local={local}"));
+            }
+        }
         if self.http.is_none() { self.http = crate::browser_http::spawn(self.scheduler, self.frames); }
         if let Some((_, channel)) = &self.http {
             // Snapshot before testing the old epoch: an IRQ between the test

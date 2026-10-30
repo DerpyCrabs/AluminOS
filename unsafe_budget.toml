@@ -95,7 +95,7 @@ version = 1
 "xtask/tests/display.rs" = 0
 
 # Paired IRQ/timer source review; shared policy correction separately reviewed.
-"arch/aarch64/interrupt.rs" = 35
+"arch/aarch64/interrupt.rs" = 36 # Additional requester admission requires retained IORT/ITS proof.
 "arch/aarch64/time.rs" = 6
 "arch/x86_64/interrupt.rs" = 33
 "arch/x86_64/time.rs" = 6
@@ -103,7 +103,7 @@ version = 1
 # B1 resolved and approved by audits/2026-10-26-interrupt-source-r2.md.
 "kernel/platform/src/lib.rs" = 20
 # Timer facade proposal; scoped integration review required before guest use.
-"arch/aarch64/irq_boot.rs" = 13 # owned RD partition, ITS MMIO and coherent table publication
+"arch/aarch64/irq_boot.rs" = 14 # owned RD partition, ITS MMIO and coherent table publication
 "arch/x86_64/irq_boot.rs" = 9
 "tests/architecture/src/irq_boot_tests.rs" = 0
 
@@ -149,7 +149,7 @@ version = 1
 
 "tests/architecture/src/pci_device_tests.rs" = 0
 
-"kernel/src/dma.rs" = 7
+"kernel/src/dma.rs" = 8
 
 "tests/architecture/src/dma_owner_tests.rs" = 0
 
@@ -231,7 +231,7 @@ version = 1
 "tests/text-guest/src/lib.rs" = 0
 
 # Reviewed in audits/2026-10-26-native-text-source.md.
-"kernel/src/virtio_device.rs" = 4
+"kernel/src/virtio_device.rs" = 5
 "kernel/src/net_device.rs" = 1 # ADR0118: narrow initialized FixedNet Send
 "tests/net-device/handoff.rs" = 0
 "tests/net-device/packet_adapter.rs" = 1
@@ -532,3 +532,10 @@ version = 1
 "kernel/src/deadline_trace.rs" = 0 # Diagnostic phase accounting, safe only.
 
 "tests/runtime-performance/deadlines/trace_tests.rs" = 0 # Host-only accounting fixture.
+
+"drivers/virtio/src/gpu.rs" = 1 # ADR0121: certified original-Image DMA mapper contract.
+"drivers/virtio/tests/gpu.rs" = 2 # ADR0121: simulator mapping contract and simulated DMA address.
+
+"tests/browser-surfaces/src/lib.rs" = 0 # Registry reader exclusion and chrome generation tests.
+
+"arch/aarch64/its_routes.rs" = 0 # Bounded numeric ITS source/event accounting.

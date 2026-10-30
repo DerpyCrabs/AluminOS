@@ -1,6 +1,5 @@
 //! Exclusive presentation through the retained, actually inspected CR3 mapping.
-use aluminos_display::{CachePolicy, DisplayInfo, DisplayOutput, Error, ValidatedBootDisplay, present_words};
-use aluminos_scene::Frame;
+use aluminos_display::{CachePolicy, DisplayInfo, Framebuffer, Error, ValidatedBootDisplay};
 use super::memory::Active;
 
 #[derive(Clone, Copy)]
@@ -23,16 +22,23 @@ impl<'a> BootDisplay<'a> {
         Self { _owner: owner, resource }
     }
 }
-impl DisplayOutput for BootDisplay<'_> {
+impl Framebuffer for BootDisplay<'_> {
     fn info(&self) -> DisplayInfo { self.resource.display.info() }
     fn cache_policy(&self) -> CachePolicy { CachePolicy::WriteCombining }
-    fn present(&mut self, frame: &Frame) -> Result<(), Error> {
+    fn write_word(&mut self, offset: usize, word: u32) -> Result<(), Error> {
+        let info = self.info();
+        if offset % 4 != 0 || offset >= self.resource.display.byte_len()
+            || offset % info.pitch() >= info.width() as usize * 4 {
+            return Err(Error::OutsideFramebuffer);
+        }
         let base = self.resource.display.virtual_base();
-        present_words(self.info(), frame, |offset, word| {
+
             // SAFETY: checked geometry bounds aligned stores to visible pixels
             // inside exclusively owned RW/NX pages retained by the mutable borrow.
             unsafe { ((base + offset as u64) as *mut u32).write_volatile(word); }
-        })?;
+        Ok(())
+    }
+    fn complete(&mut self) -> Result<(), Error> {
         // SAFETY: supported x86 CPU; complete WC stores before the caller's marker.
         // No nomem: compiler ordering includes the preceding volatile writes.
         unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)); }

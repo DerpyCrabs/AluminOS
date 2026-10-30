@@ -32,23 +32,26 @@ impl Region {
 pub enum DeviceKind {
     Input,
     Network,
+    Gpu,
 }
 impl DeviceKind {
     fn pci_id(self) -> u64 {
         match self {
             Self::Input => 0x1052,
             Self::Network => 0x1041,
+            Self::Gpu => 0x1050,
         }
     }
     fn config_len(self) -> u64 {
         match self {
             Self::Input => 136,
             Self::Network => 6,
+            Self::Gpu => 16,
         }
     }
     fn features_low(self) -> u64 {
         match self {
-            Self::Input => 0,
+            Self::Input | Self::Gpu => 0,
             Self::Network => 1 << 5,
         }
     }
@@ -293,13 +296,13 @@ impl<T: Transport> Modern<T> {
         self.ready = true;
         Ok(())
     }
-    /// Bind this network queue pair while PCI MSI-X is enabled and function
+    /// Bind an input or network queue pair while PCI MSI-X is enabled and function
     /// masked. The bootstrap transport authenticates configuration access; this
     /// does not expose the backend or enable PCI interrupts. The caller retains
     /// the function mask until its table entry and interrupt consumer are ready.
-    /// Virtio 1.3 §4.1.5.1.2 requires readback for every event assignment.
-    pub(crate) fn route_network_interrupts(&mut self, vector: u16) -> Result<(), Error> {
-        if self.kind != DeviceKind::Network || !self.ready || self.status()? != 15 {
+    /// Virtio 1.2 §4.1.5.1.2 requires readback for every event assignment.
+    pub(crate) fn route_pair_interrupts(&mut self, vector: u16) -> Result<(), Error> {
+        if !matches!(self.kind,DeviceKind::Network|DeviceKind::Input) || !self.ready || self.status()? != 15 {
             return Err(Error::Status);
         }
         if self.backend.config_read(6, Width::U16)? & 0x10 == 0 {
@@ -346,7 +349,7 @@ impl<T: Transport> Modern<T> {
             }
         }
         // A shared vector may report either queues or a configuration change.
-        // The network driver's generation check handles the latter as failure.
+        // Each class driver's generation check handles the latter as failure.
         self.common.write(&mut *self.backend, 16, Width::U16, u64::from(vector))?;
         if self.common.read(&mut *self.backend, 16, Width::U16)? != u64::from(vector) {
             return Err(Error::Config);
@@ -407,5 +410,18 @@ impl<T: Transport> Modern<T> {
     /// bus mastering/queues until all its memory has been reclaimed or retained.
     pub unsafe fn into_backend_quiesced(self) -> T {
         ManuallyDrop::into_inner(self.backend)
+    }
+}
+
+impl<T: crate::gpu::SurfaceTransport> Modern<T> {
+    pub(crate) fn flush_stamp(&self) -> Option<u64> { self.backend.flush_stamp() }
+    pub(crate) fn record_flush(&mut self, stamp: u64, resource: u32, rect: crate::gpu::Rect) {
+        self.backend.record_flush(stamp, resource, rect);
+    }
+    pub(crate) fn map_image(&mut self, image: aluminos_scene::Image) -> Result<T::Backing, Error> {
+        if self.kind != DeviceKind::Gpu || !self.ready || self.status()? != 15 {
+            return Err(Error::Status);
+        }
+        self.backend.map_image(image)
     }
 }

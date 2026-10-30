@@ -4,6 +4,12 @@ fn main() {
     let cxx = env::var_os("CARGO_FEATURE_TEST_CXX").is_some();
     let browser = env::var_os("CARGO_FEATURE_TEST_BROWSER").is_some();
     assert!(!browser || cxx, "browser requires native C++ runtime");
+    assert!(env::var_os("CARGO_FEATURE_TEST_BROWSER_GPU").is_none()
+        || env::var_os("CARGO_FEATURE_TEST_SMP").is_none()
+        || env::var_os("CARGO_FEATURE_TEST_BROWSER_GPU_SMP").is_some(), "GPU browser SMP requires its explicit profile");
+    assert!(env::var_os("CARGO_FEATURE_TEST_GPU").is_none()
+        || env::var_os("CARGO_FEATURE_TEST_NETWORK").is_none()
+        || env::var_os("CARGO_FEATURE_TEST_BROWSER_GPU").is_some(), "network GPU requires explicit browser GPU contract");
     let cases = [
         ("CAPACITY", "Capacity"),
         ("MALFORMED_TABLE", "MalformedTable"),

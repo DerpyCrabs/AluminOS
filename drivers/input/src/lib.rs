@@ -68,6 +68,8 @@ pub enum Event {
         axis: Axis,
         position: u16,
     },
+    /// Discrete wheel steps; positive moves content viewport right/down.
+    Scroll { axis: Axis, steps: i32 },
     /// A batch was lost. Consumer must release its held keys/buttons and discard
     /// partial pointer state; this is not a fabricated physical release event.
     Resynchronize,

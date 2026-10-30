@@ -34,12 +34,52 @@ mod native {
         }
         let _mask = Mask::new(host);
         let backend = prepare(host, device, frames, interpreter, launch)?;
-        Driver::initialize(backend, 100_000).map(|driver| NativeInput { driver })
+        #[cfg(feature="test-smp-host")]
+        let irq_source=Some(backend.its_source()?);
+        Driver::initialize(backend, 100_000).map(|driver| NativeInput { driver,
+            #[cfg(feature="test-smp-host")] host,
+            #[cfg(feature="test-smp-host")] irq_source,
+            #[cfg(feature="test-smp-host")] irq_route:None })
     }
 
     /// No backend/queue escape or shutdown/reclaim operation is exposed.
     pub struct NativeInput {
         driver: Driver<Backend, 64>,
+        #[cfg(feature="test-smp-host")]
+        host: &'static BootstrapHost,
+        #[cfg(feature="test-smp-host")]
+        irq_source: Option<crate::dma::ItsSource>,
+        #[cfg(feature="test-smp-host")]
+        irq_route: Option<crate::arch::irq_boot::ServiceRoute>,
+    }
+    #[cfg(feature="test-smp-host")]
+    #[derive(Debug)]
+    pub(crate) enum IrqPrepareError {
+        State,
+        Route(aluminos_acpi::host::HostError),
+        Device(Error),
+    }
+    #[cfg(feature="test-smp-host")]
+    impl NativeInput {
+        /// Bootstrap only; the Host authenticates this device's own ITS source
+        /// against the retained controller. Failure retains all driver owners.
+        pub(crate) fn prepare_irq(&mut self) -> Result<(usize,u32),IrqPrepareError> {
+            let _mask=Mask::new(self.host);
+            if self.irq_route.is_some() {return Err(IrqPrepareError::State);}
+            let source=self.irq_source.take().ok_or(IrqPrepareError::State)?;
+            let route=self.host.add_service_requester(source).map_err(IrqPrepareError::Route)?;
+            let identity=(route.notification.home(),route.notification.id());
+            self.driver.enable_interrupts(&route).map_err(IrqPrepareError::Device)?;
+            self.irq_route=Some(route);
+            Ok(identity)
+        }
+        pub(crate) fn irq(&self) -> Option<crate::arch::smp::ServiceIrq> {
+            self.irq_route.as_ref().map(|route|route.notification)
+        }
+        pub(crate) fn prepare_wait(&mut self,arm:bool) -> Result<bool,Error> {
+            let _mask=Mask::new(self.host);
+            self.driver.prepare_wait(arm)
+        }
     }
     impl InputSource for NativeInput {
         fn capabilities(&self) -> Capabilities {

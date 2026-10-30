@@ -47,6 +47,13 @@ pub fn capture() -> Option<Verified> {
     })
 }
 impl Verified {
+    #[cfg(feature="test-gpu")]
+    pub fn gpu_handoff(&self) -> Option<VerifiedGpuHandoff> {
+        crate::board::LAUNCH_CONTRACT.split(|&b| b == b'\n')
+            .any(|line| line == b"gpu-handoff=virtio-pci-cfg-ebs-reset-v1")
+            .then_some(VerifiedGpuHandoff(()))
+    }
+
     #[cfg(feature = "test-browser")]
     pub fn resources(&self) -> &crate::browser_resources::Verified { &self.resources }
     #[cfg(feature = "test-network")]
@@ -74,3 +81,6 @@ pub struct VerifiedInputHandoff(());
 /// Minted only by the separate network image after exact v3/v4/v5/v6 module validation,
 /// including copied trust/time/nonce inputs. The v2 path cannot construct it.
 pub struct VerifiedNetworkHandoff(());
+
+#[cfg(feature="test-gpu")]
+pub struct VerifiedGpuHandoff(());

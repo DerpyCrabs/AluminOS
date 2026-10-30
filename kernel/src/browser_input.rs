@@ -7,7 +7,7 @@ use aluminos_input::{Button, Event, InputSink, Key, KeyState};
 /// Desktop ignores key events; browser paints and preedit updates publish their
 /// own changed frames. Pointer/focus/resize/loss reports retain shell redraws.
 pub fn shell_redraw(events: &[Event]) -> bool {
-    events.iter().any(|event| !matches!(event, Event::Key { .. }))
+    events.iter().any(|event| !matches!(event, Event::Key { .. } | Event::Scroll { .. }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,7 @@ pub enum Command {
     Resize { width:u32, height:u32 },
     Pointer { kind:u32, x:i32, y:i32, button:u32, buttons:u32, modifiers:u32 },
     Key { key:Key, state:KeyState, modifiers:u32 },
+    Wheel { x:i32, y:i32, dx:i32, dy:i32, buttons:u32, modifiers:u32 },
 }
 #[derive(Default)]
 pub struct Seat {
@@ -83,6 +84,19 @@ impl Seat {
                     self.pointer(desktop,window,Some((button,pressed)),out);
                     if button==Button::Primary && !pressed {self.system_primary=false;}
                 }
+                Event::Scroll{axis,steps}=>{
+                    if !self.system_primary {
+                        if let (Some(p),Some(w))=(desktop.pointer(),desktop.bounds(window)) {
+                            let (x,y)=(p.x-w.x,p.y-w.y-36);
+                            if x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height.saturating_sub(36) {
+                                // Native discrete-wheel policy: 120 CSS pixels per notch (stock Qt Ladybird comparison policy).
+                                let delta=steps.saturating_mul(120);
+                                let (dx,dy)=match axis {aluminos_input::Axis::X=>(delta,0),aluminos_input::Axis::Y=>(0,delta)};
+                                out.push_back(Command::Wheel{x,y,dx,dy,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});
+                            }
+                        }
+                    }
+                }
                 Event::Key{key,state}=>{self.key(key,state);if self.focused {
                     if key==Key::Us('l') && state==KeyState::Pressed && self.modifiers()&(4|8|16)==4 {out.push_back(Command::AddressFocus);}
                     else {out.push_back(Command::Key{key,state,modifiers:self.modifiers()});}
@@ -121,12 +135,20 @@ pub enum Dispatch { Completed, Rejected(u32), Busy }
 /// One queued/running owner delivery. Nested polling cannot schedule another
 /// frontend call until the runtime retires the first capture, including cancel.
 #[derive(Default)]
-pub struct Delivery { outstanding:bool }
+pub struct Delivery { outstanding:bool, retry:bool }
 impl Delivery {
     pub fn reserve(&mut self,has_work:bool)->bool {
-        if !has_work || self.outstanding {return false;}
+        if !has_work {self.retry=false;return false;}
+        if self.outstanding {return false;}
         self.outstanding=true;true
     }
+    /// Record only the result of the reserved owner callback. BUSY occurs
+    /// before frontend mutation and must yield before trying the same command.
+    pub fn observe(&mut self,result:Dispatch)->bool {
+        if !self.outstanding {return false;}
+        self.retry=matches!(result,Dispatch::Busy);true
+    }
+    pub fn retry_delay_ms(&self)->u64 {u64::from(self.retry)}
     pub fn retire(&mut self)->bool {core::mem::replace(&mut self.outstanding,false)}
 }
 pub fn disposition(status:u32)->Result<Dispatch,u32> {
@@ -200,6 +222,7 @@ mod native {
             Command::Resize{width,height}=>aluminos_browser_entry_v1_resize(width,height),
             Command::Focus(active)=>aluminos_browser_entry_v1_interaction_focus(u32::from(active)),
             Command::Pointer{kind,x,y,button,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(kind,x,y,button,buttons,modifiers,0,0),
+            Command::Wheel{x,y,dx,dy,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(4,x,y,0,buttons,modifiers,dx,dy),
             Command::Key{key,state,modifiers}=>{
                 let (kind,label)=system_key(key);
                 let status=aluminos_browser_entry_v1_interaction_key(KeyEvent{key:kind,us_label:label,pressed:u32::from(state!=KeyState::Released),modifiers});

@@ -400,11 +400,16 @@ pub fn qemu_args_for_case(
         args[memory + 1] = "8192M".into();
     }
     if case.uses_display() {
+        if case.uses_gpu() {
+            args.extend(["-device", "virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off"].map(str::to_owned));
+            if arch == Arch::X86_64 { args.extend(["-vga", "none"].map(str::to_owned)); }
+        } else {
         let graphics = match arch {
             Arch::Aarch64 => ["-device", "ramfb"],
             Arch::X86_64 => ["-vga", "std"],
         };
         args.extend(graphics.map(str::to_owned));
+        }
         args.extend(["-device", "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
             "-device", "virtio-tablet-pci,disable-legacy=on,disable-modern=off"].map(str::to_owned));
     }

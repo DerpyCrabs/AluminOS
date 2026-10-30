@@ -9,7 +9,7 @@ use aluminos_acpi::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimStage {
     Inventory, Header, RootConfig, ConfigExclusivity, ConfigMap, Identity,
-    DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, NetworkReset, BusMasterClear, BarSizing, BarTranslation,
+    DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
     BarExclusions, BarMap,
 }
 

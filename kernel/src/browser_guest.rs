@@ -105,6 +105,15 @@ pub(crate) fn native_failure(args: core::fmt::Arguments<'_>) {
     // Diagnostic only. In particular, do not query Host health or task state.
     with_console(|c| { writeln!(c, "AluminOS: browser-native {args}").ok(); });
 }
+/// Measurement records must not use the try-only emergency diagnostic path.
+/// Timestamp arguments are captured before acquiring the console. The existing
+/// foreground exclusion waits for bounded serial writers, never foreign code.
+#[cfg(feature="test-input-latency")]
+pub(crate) fn latency_record(args: core::fmt::Arguments<'_>) {
+    let mut failed=false;
+    foreground_console(|c| {failed=writeln!(c,"AluminOS: browser-native {args}").is_err();});
+    if failed {fatal();}
+}
 extern "C" fn early_thread_fatal() -> ! {
     #[cfg(feature="test-smp-foreign")] { crate::smp_foreign::fatal(); }
     boundary_fatal("thread-exports")
@@ -302,6 +311,8 @@ unsafe fn unregister_tcb(tcb:*mut c_void) -> native::Result<()> {
 fn terminate_component(status:i32) -> ! {
     // Called only from a registered foreign task, with no guard or owned local.
     // run(1) ensures no second component task executes after this switch.
+    #[cfg(feature="test-browser-smp")]
+    crate::browser_smp::detach_input();
     STATUS.store(status, Ordering::Relaxed);
     TERMINAL.store(true, Ordering::Release);
     unsafe { current_scheduler().exit(Exit(status as usize)) }
@@ -322,7 +333,9 @@ static TLS_CLOCK:TlsClock = TlsClock;
 static TLS_ENTROPY:TlsEntropy = TlsEntropy;
 static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
 
-pub const INITIAL_URL: &str = if cfg!(feature="test-page-load") {
+pub const INITIAL_URL: &str = if cfg!(feature="test-input-latency") {
+    "https://aluminos.test/input-latency"
+} else if cfg!(feature="test-page-load") {
     "https://aluminos.test/page-load-blank"
 } else if cfg!(feature="test-browser-speedometer") {
     "https://aluminos.test/speedometer/"
@@ -335,6 +348,7 @@ struct Boot {
     resources: &'static [u8], roots: Vec<Vec<u8>>,
     device: NativeNet, inputs:[crate::input_device::NativeInput;2], route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
     physical_pages:u64,
+    display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-smp")] running:arch::smp::Running,
 }
 struct Entry { boot: Option<Boot> }
@@ -350,7 +364,7 @@ struct Started {
 // All allocations, temporary vectors and device moves finish here, under mask,
 // before any foreign callback or abandonable execution starts.
 fn setup(boot: Boot) -> Started {
-    let Boot {host,frames,prepared,resources,roots,mut device,inputs,route,endpoint,physical_pages,#[cfg(feature="test-browser-smp")] running} = boot;
+    let Boot {host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-smp")] running} = boot;
     let _mask = Mask::new(host);
     if !current_stack_admitted() {
         native_failure(format_args!("startup-stack rejected bounds={:?} sp={:#x}", mapping_stack(), context::stack_pointer()));
@@ -362,7 +376,13 @@ fn setup(boot: Boot) -> Started {
         let destination=require(running.service_destination(2));
         let (home,intid)=require(device.prepare_irq(destination,frames));
         with_console(|c| { writeln!(c,"AluminOS: NET-IRQ ITS-READY home={home} intid={intid} source=enabled").ok(); });
+        for (index,input) in inputs.iter_mut().enumerate() {
+            let (home,intid)=require(input.prepare_irq());
+            with_console(|c| {writeln!(c,"AluminOS: INPUT-IRQ ITS-READY device={index} home={home} intid={intid} source=enabled").ok();});
+        }
     }
+    #[cfg(feature="test-browser-smp")]
+    let input_irqs=inputs.each_ref().map(|input|input.irq());
     let permissions = Permissions {read:true,write:true,execute:true};
     let mut backend = require(unsafe {Backend::new(host,frames,scheduler_access(),
         require(AssignedComponentId::new(1)), PermissionPolicy {root:permissions,
@@ -414,9 +434,10 @@ fn setup(boot: Boot) -> Started {
             current_scheduler().target().cpu().unwrap_or(0)).ok_or("HTTP placement")).worker(1),
         require(services().unwrap().clock.read(host.now_ns()).ok_or("HTTP clock")).0));
     let mut desktop = require(aluminos_desktop::Desktop::new(1024,768));
-    let window = require(desktop.add_window(aluminos_scene::Rect {x:32,y:32,width:960,height:704},
+    let window = require(desktop.add_window(if cfg!(feature="test-browser-scanout") { aluminos_scene::Rect {x:0,y:0,width:1024,height:768} }
+        else { aluminos_scene::Rect {x:32,y:32,width:960,height:704} },
         aluminos_scene::Color::rgba(240,240,240,255)));
-    require(desktop.set_resizable(window,true));
+    require(desktop.set_resizable(window,!cfg!(feature="test-browser-scanout")));
     let output = require(aluminos_scene::Frame::new(1024,768,4096));
     let owner: &'static BrowserOwner = Box::leak(Box::new(unsafe {BrowserOwner::new(host,
         scheduler_access(),initial().id,crate::browser_owner::Hooks {context:context_ok,fatal:owner_fatal}, inputs,
@@ -428,7 +449,7 @@ fn setup(boot: Boot) -> Started {
             route:aluminos_http::client::Route {server_name:"aluminos.test".into(),authority:b"aluminos.test".to_vec(),endpoint},
             roots,time:&TLS_CLOCK,entropy:&TLS_RUNTIME,
             limits:aluminos_http::client::Limits {timeout_ms:60_000,max_polls:1_200_000,max_body:aluminos_http::BODY_LIMIT},
-            desktop,window,view_id:1,output,
+            desktop,window,view_id:1,output,display,
             #[cfg(feature="test-smp-browser-owner")] callbacks:crate::browser_http_probe::callbacks(),
             #[cfg(not(feature="test-smp-browser-owner"))] callbacks:crate::browser_services::Callbacks {
                 headers:aluminos_browser_v1_response_headers,chunk:aluminos_browser_v1_response_chunk,
@@ -440,6 +461,10 @@ fn setup(boot: Boot) -> Started {
     unsafe {owner.activate(queue)};
     #[cfg(feature="test-browser-smp")]
     http.attach(owner);
+    #[cfg(feature="test-browser-smp")]
+    if let [Some(keyboard),Some(pointer)]=input_irqs {
+        crate::browser_smp::attach_input(owner,[keyboard,pointer]);
+    }
     Started {runtime,preinit,init,owner,
         #[cfg(feature="test-browser-smp")] running,
         #[cfg(feature="test-mapping-benchmark")] backend}
@@ -511,7 +536,8 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     stage("entry");
     crate::copy_profile::enable();
     let url = INITIAL_URL.as_bytes();
-    let result = unsafe {aluminos_browser_entry_v1_start(url.as_ptr(),url.len(),960,668,1)};
+    let (width,height) = if cfg!(feature="test-browser-scanout") { (1024,732) } else { (960,668) };
+    let result = unsafe {aluminos_browser_entry_v1_start(url.as_ptr(),url.len(),width,height,1)};
     with_console(|c| {writeln!(c,"AluminOS: BROWSER entry-result={result} startup=ready").ok();});
     if result != 0 {terminate_component(result as i32);}
     stage("pump");
@@ -582,7 +608,7 @@ pub unsafe fn run(
     host:&'static BootstrapHost,frames:&'static Frames,prepared:arch::cxx_image::Prepared,
     config:&boot_https::Config,resources:&browser_resources::Verified,device:NativeNet,inputs:[crate::input_device::NativeInput;2],
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
-    console:board::Console,psci:Psci,
+    console:board::Console,psci:Psci, display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-smp")] smp_prepared:arch::smp::Prepared,
 ) -> ! {
     let setup_mask = Mask::new(host);
@@ -640,7 +666,7 @@ pub unsafe fn run(
         stack,tls}));
     if INITIAL.compare_exchange(ptr::null_mut(),initial,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     let boot = Boot {host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
-        device,inputs,route,endpoint,physical_pages,#[cfg(feature="test-browser-smp")] running};
+        device,inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-smp")] running};
     let task = unsafe {Task::foreign(Entry {boot:Some(boot)},enter)};
     // Retain initial handle; terminal Exit never joins/drops its task or owners.
     let mut handle = require(scheduler.spawn_prepared(identity,Box::new(RetainedStack(stack)),Box::new(RetainedTls(tls)),task));
@@ -655,7 +681,7 @@ pub unsafe fn run(
         #[cfg(feature="test-browser-smp")]
         let observed=crate::browser_smp::epoch();
         #[cfg(feature="test-browser-smp")]
-        let irq_observed=home_services.irq_observation();
+        let irq_observed=home_services.irq_observations();
         #[cfg(feature="test-browser-smp")]
         home_services.before_run();
         let result = require(scheduler.run(1));
@@ -668,6 +694,8 @@ pub unsafe fn run(
         // destructor; scheduler frees only its metadata under its own mask.
         // This is not child reap and does not require dispatcher mapper admission.
         if let Some(exit) = require(scheduler.try_join(&mut handle)) {
+            #[cfg(feature="test-browser-smp")]
+            crate::browser_smp::detach_input();
             TERMINAL.store(true,Ordering::Release);
             with_console(|c| {writeln!(c,"AluminOS: BROWSER unexpected-owner-exit={} owners=quarantined",exit.0).ok();c.drain().ok();});
             arch::halt();

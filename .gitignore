@@ -49,3 +49,7 @@ __pycache__/
 /toolchains/cxx/libc-jemalloc/jemalloc-5.3.0.tar.bz2
 /tests/arm-cpu-features/evidence/interface02/os-derivative.json
 /tests/arm-cpu-features/evidence/speedometer02/cxx-provenance.json
+
+# Goal 3 raw run output (including the local external-archive symlink).
+# Keep test code and concise result summaries in Git, never generated trials.
+/tests/virtio-gpu/evidence

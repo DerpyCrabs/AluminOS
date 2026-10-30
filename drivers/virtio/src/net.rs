@@ -188,7 +188,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
         let result = (|| {
             if self.failed || self.interrupts { return Err(Error::Status); }
             if self.transport.generation()? != self.generation { return Err(Error::Config); }
-            self.transport.route_network_interrupts(vector)?;
+            self.transport.route_pair_interrupts(vector)?;
             self.interrupts = true;
             Ok(())
         })();

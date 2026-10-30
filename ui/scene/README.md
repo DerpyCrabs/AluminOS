@@ -21,6 +21,12 @@ Runtime wiring remains gated on component unwind/recovery acceptance.
   Scene is neither cloneable nor serializable. Borrowing serializes mutations.
 - `Renderer::render(&Scene, &mut Frame)` is object safe. `CpuRenderer` redraws
   the retained tree into existing owned storage; nodes survive frame boundaries.
+  `CpuRenderer::render_damage` clips rendering to requested rectangles in an
+  existing RGBA or BGRA frame, preserving its format, other pixels and padding.
+  `composite_damage` instead paints source-over without clearing the base pixels,
+  for chrome in an exclusively writable browser surface. Both methods partition
+  the clipped damage union into disjoint regions, avoiding repeated blending.
+  Empty damage is a no-op; removed overlays require restoration by the caller.
   `Frame::new(width, height, stride_bytes)` checks geometry and reservation;
   its accessors expose size, stride, format and bytes to render/display adapters.
 
@@ -99,3 +105,10 @@ permits only x86 library targets and disallows ARM, QEMU and local tests. Spark3
 is ARM-hosted. The older evidence above applies only to the original scene tests;
 it is not a passing result for the new tests. No guest/browser acceptance is
 claimed. Source review is required before parent guest integration.
+
+`Image::region(x,y,width,height)` creates a zero-copy immutable view with the
+parent row stride. Its byte span ends at the final visible pixel; it need not
+include padding after the last row. Readers of visible pixels must use width
+and stride, not assume `bytes().len() == height*stride`. Any region retains the
+whole allocation and excludes SurfacePool writes. Partial regions cannot be
+thawed into Frames. The full Image remains the scanout backing owner.

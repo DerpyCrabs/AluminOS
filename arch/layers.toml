@@ -82,7 +82,7 @@ allow = []
 
 [[layer]]
 path = "drivers/virtio"
-allow = ["drivers/input", "drivers/net"]
+allow = ["drivers/input", "drivers/net", "drivers/display", "kernel/memory", "ui/scene"]
 
 [[layer]]
 path = "services/interaction"
@@ -171,6 +171,10 @@ allow = ["personality/libc/thread-runtime"]
 [[layer]]
 path = "personality/browser-interaction"
 allow = ["services/interaction"]
+
+[[layer]]
+path = "tests/browser-surfaces"
+allow = ["ui/scene", "personality/browser-services", "spin"]
 
 [[layer]]
 path = "tests/browser-input"

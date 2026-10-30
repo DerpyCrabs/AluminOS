@@ -26,6 +26,7 @@ impl AbsoluteBounds {
 struct Config {
     keys: [u8; 128],
     leds: [u8; 128],
+    relative: [u8; 128],
     axes: [Option<AbsoluteBounds>; 2],
     capabilities: Capabilities,
     generation: u8,
@@ -41,9 +42,11 @@ impl Config {
             let mut keys = [0; 128];
             let mut leds = [0; 128];
             let mut abs = [0; 128];
+            let mut relative = [0; 128];
             t.input_config(0x11, 1, &mut keys)?;
             t.input_config(0x11, 0x11, &mut leds)?;
             t.input_config(0x11, 3, &mut abs)?;
+            t.input_config(0x11, 2, &mut relative)?;
             let mut axes = [None; 2];
             for axis in 0..2 {
                 if bit(&abs, axis as u16) {
@@ -70,6 +73,7 @@ impl Config {
             return Ok(Self {
                 keys,
                 leds,
+                relative,
                 axes,
                 capabilities: Capabilities {
                     keyboard,
@@ -96,6 +100,25 @@ pub struct Driver<T: Transport, const N: usize = 64> {
     discard: bool,
     failed: bool,
     resync_pending: bool,
+    interrupts: bool,
+}
+impl<T: crate::InterruptSetup, const N: usize> Driver<T,N> {
+    /// Bootstrap-only route setup under the transport's PCI function mask.
+    /// Any partial failure quarantines queues and defers input resynchronization.
+    pub fn enable_interrupts(&mut self,route:&T::Route)->Result<(),Error> {
+        let result=(|| {
+            if self.failed || self.interrupts {return Err(Error::Status);}
+            self.healthy()?;
+            let vector=self.transport.prepare_interrupts(route)?;
+            if self.transport.generation()?!=self.config.generation {return Err(Error::Config);}
+            self.transport.route_pair_interrupts(vector)?;
+            self.transport.activate_interrupts()?;
+            self.interrupts=true;
+            Ok(())
+        })();
+        if result.is_err() {self.fail(None);}
+        result
+    }
 }
 impl<T: Transport, const N: usize> Driver<T, N> {
     pub fn initialize(backend: T, reset_attempts: usize) -> Result<Self, Error> {
@@ -136,6 +159,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
                 discard: false,
                 failed: false,
                 resync_pending: false,
+                interrupts: false,
             }),
             Err(e) => {
                 transport.fail();
@@ -212,6 +236,14 @@ impl<T: Transport, const N: usize> Driver<T, N> {
                     });
                 }
             }
+        } else if kind == 2 && bit(&self.config.relative, code) && value != 0 {
+            // Virtio input uses the evdev REL_HWHEEL / REL_WHEEL units.
+            // High-resolution companion events are ignored to avoid duplication.
+            match code {
+                6 => self.push(Event::Scroll { axis: Axis::X, steps: value as i32 }),
+                8 => self.push(Event::Scroll { axis: Axis::Y, steps: (value as i32).saturating_neg() }),
+                _ => {}
+            }
         } else if kind == 3 && code < 2 {
             if let Some(bounds) = self.config.axes[usize::from(code)] {
                 self.push(Event::Absolute {
@@ -221,19 +253,34 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             }
         }
     }
+    fn healthy(&mut self)->Result<(),Error> {
+        if self.failed || self.transport.status()?!=15 {return Err(Error::Status);}
+        let isr=if self.interrupts {0} else {self.transport.read_isr()?};
+        if isr&2!=0 || self.transport.generation()?!=self.config.generation {return Err(Error::Config);}
+        Ok(())
+    }
+    /// Arm both queues, then recheck completion indexes without consuming input.
+    /// A false result still requires an IRQ observation in the owner's park
+    /// predicate. Backpressure suppresses notifications until pending input drains.
+    pub fn prepare_wait(&mut self,arm:bool)->Result<bool,Error> {
+        let result=(|| {
+            if self.failed {return Err(Error::Status);}
+            if !self.interrupts {return Ok(false);}
+            self.healthy()?;
+            if !arm {
+                self.eventq.suppress_notifications()?;
+                self.statusq.suppress_notifications()?;
+                return Ok(false);
+            }
+            let events=self.eventq.arm_notifications()?;
+            let status=self.statusq.arm_notifications()?;
+            Ok(events||status)
+        })();
+        if result.is_err() {self.fail(None);}
+        result
+    }
     fn service(&mut self, budget: usize, sink: &mut dyn InputSink) -> Result<usize, Error> {
-        if self.failed {
-            return Err(Error::Status);
-        }
-        if self.transport.status()? != 15 {
-            return Err(Error::Status);
-        }
-        let isr = self.transport.read_isr()?;
-        // Configuration mutation invalidates held state and bounds. Require reset
-        // and reinitialization instead of silently applying stale calibration.
-        if isr & 2 != 0 || self.transport.generation()? != self.config.generation {
-            return Err(Error::Config);
-        }
+        self.healthy()?;
         for _ in 0..N {
             if self.statusq.pop_used()?.is_none() {
                 break;

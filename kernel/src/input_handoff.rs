@@ -9,6 +9,7 @@ fn device_id(kind: DeviceKind) -> u16 {
     match kind {
         DeviceKind::Input => 0x1052,
         DeviceKind::Network => 0x1041,
+        DeviceKind::Gpu => 0x1050,
     }
 }
 /// Borrowed, distinct authentication: no numeric ID or input proof grants net.
@@ -16,6 +17,8 @@ fn device_id(kind: DeviceKind) -> u16 {
 #[derive(Clone, Copy)]
 pub(crate) enum FirmwareHandoff<'a> {
     Input(&'a crate::boot_launch::VerifiedInputHandoff),
+    #[cfg(feature="test-gpu")]
+    Gpu(&'a crate::boot_launch::VerifiedGpuHandoff),
     Network(&'a crate::boot_launch::VerifiedNetworkHandoff),
 }
 #[cfg(not(test))]
@@ -23,6 +26,8 @@ impl FirmwareHandoff<'_> {
     fn kind(self) -> DeviceKind {
         match self {
             Self::Input(_) => DeviceKind::Input,
+            #[cfg(feature="test-gpu")]
+            Self::Gpu(_) => DeviceKind::Gpu,
             Self::Network(_) => DeviceKind::Network,
         }
     }
@@ -35,6 +40,8 @@ impl FirmwareHandoff<'_> {
     pub(crate) fn stage(self) -> crate::pci_device::ClaimStage {
         match self {
             Self::Input(_) => crate::pci_device::ClaimStage::InputReset,
+            #[cfg(feature="test-gpu")]
+            Self::Gpu(_) => crate::pci_device::ClaimStage::GpuReset,
             Self::Network(_) => crate::pci_device::ClaimStage::NetworkReset,
         }
     }

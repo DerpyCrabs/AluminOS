@@ -366,7 +366,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             .expect("shared firmware page range"));
     let mut manifest = boot_memory::prepare_with_shared_firmware(owned_image, sections, hhdm, inputs, shared_range)
         .expect("invalid retained boot map");
-    let display_boot = if DISPLAY_CASE {
+    let display_boot = if DISPLAY_CASE && !cfg!(feature="test-gpu") {
         match boot_display::discover(&FRAMEBUFFER, hhdm, memory.entries()) {
             Ok(display) => {
                 manifest.insert(display.page_mapping()).expect("framebuffer aliases retained RAM");
@@ -595,7 +595,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // SAFETY: authentic retained owners, no MP release; Host takes ownership
         // next and no mapping mutation runs while secondaries later join.
         let smp_prepared=unsafe{arch::smp::prepare(active,&runtime,&acpi,frames,if cfg!(any(feature="test-smp-foreign",feature="test-browser-smp")){4096}else{256})}.expect("Host SMP preparation");
-        if DISPLAY_CASE {
+        if DISPLAY_CASE && !cfg!(feature="test-gpu") {
             use aluminos_display::DisplayOutput;
             let output = active.claim_display().expect("exclusive display claim");
             assert!(retained_page.as_bytes().iter().all(|&byte| byte == 0x6d));
@@ -754,6 +754,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     (entry.length % 4096 == 0).then_some(entry.length / 4096)
                         .and_then(|pages| total.checked_add(pages))
                 }).expect("classified physical page count");
+                #[cfg(feature="test-gpu")]
+                let display: alloc::boxed::Box<dyn aluminos_display::Display> = alloc::boxed::Box::new(namespace.gpu.take().expect("browser display"));
+                #[cfg(not(feature="test-gpu"))]
+                let display: alloc::boxed::Box<dyn aluminos_display::Display> = alloc::boxed::Box::new(acpi_host::HostDisplay::new(host).expect("browser display"));
                 // SAFETY: authentic retained Host/Frames, ELF capture, v3 launch
                 // and image-owned resource token; the actual network and console
                 // owners transfer once. No prior standalone TCP stack, foreign
@@ -762,7 +766,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     proof.resources(), namespace.network.take().expect("browser native network"),
                     namespace.inputs.take().expect("browser native inputs"),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
-                    physical_pages, console, summary.psci,
+                    physical_pages, console, summary.psci, display,
                     #[cfg(feature="test-browser-smp")] smp_prepared) }
             }
             #[cfg(all(feature="test-cxx", not(feature="test-browser")))]
@@ -771,6 +775,11 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // HTTPS, outside Host callbacks/catch scopes and all masks.
                 cxx_guest::run(host, frames, cxx_image,
                     launch.as_ref().expect("launch proof").https(), console, summary.psci);
+            }
+            #[cfg(all(feature="test-gpu",not(feature="test-browser")))]
+            {
+                desktop::draw(namespace.gpu.as_mut().expect("native GPU display")).expect("GPU panels");
+                writeln!(console, "AluminOS: GPU panels fenced=complete").expect("serial failed");
             }
             writeln!(console, "AluminOS: DISPLAY ready width=1024 height=768").expect("serial failed");
             writeln!(console, "AluminOS: TEST PASS").expect("serial failed");

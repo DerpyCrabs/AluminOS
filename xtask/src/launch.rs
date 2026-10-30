@@ -16,7 +16,25 @@ pub fn validate_base(arch:Arch,args:&[String])->Result<(), &'static str> {
 fn validate_base_memory(arch:Arch,args:&[String],memory:&str)->Result<(), &'static str> {
     validate_base_configuration(arch, args, memory, "1")
 }
+fn gpu_framebuffer_baseline(arch: Arch, args: &[String]) -> Result<Vec<String>, &'static str> {
+        let mut baseline = args.to_vec();
+        let gpu = baseline.iter().position(|arg| arg == "virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off")
+            .ok_or("missing GPU")?;
+        if gpu == 0 || baseline[gpu - 1] != "-device" { return Err("invalid GPU option"); }
+        if arch == Arch::Aarch64 { baseline[gpu] = "ramfb".into(); }
+        else {
+            baseline.drain(gpu - 1..=gpu);
+            let vga = baseline.iter().position(|arg| arg == "-vga").ok_or("missing VGA exclusion")?;
+            if baseline.get(vga + 1).map(String::as_str) != Some("none") { return Err("duplicate GPU"); }
+            baseline[vga + 1] = "std".into();
+        }
+        Ok(baseline)
+}
 pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
+    if case == ImageCase::Gpu {
+        let baseline = gpu_framebuffer_baseline(arch, args)?;
+        return validate_base(arch, &baseline);
+    }
     if case.is_smp() {
         if arch != Arch::Aarch64 { return Err("SMP requires ARM"); }
         let cpus=if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {topology_cpus()?.to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
@@ -24,6 +42,11 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
     } else { validate_base(arch, args) }
 }
 pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case == ImageCase::Gpu { return match arch {
+        Arch::Aarch64 => include_bytes!("../../board/qemu-virt/gpu-launch-contract.txt"),
+        Arch::X86_64 => include_bytes!("../../board/qemu-q35/gpu-launch-contract.txt"),
+    }; }
+
     if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) && arch==Arch::Aarch64 {
         include_bytes!("../../board/qemu-virt/smp-topology-launch-contract.txt")
     } else if case.is_smp() && arch == Arch::Aarch64 {
@@ -85,6 +108,13 @@ pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str>
 /// Validate an explicitly selected network image. Only explicitly selected large ARM browser profiles use
 /// the separate 8GiB contract; existing APIs continue authenticating 512MiB.
 pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
+    if case.uses_gpu() {
+        let baseline = gpu_framebuffer_baseline(arch, args)?;
+        return validate_network_framebuffer(arch, case, &baseline);
+    }
+    validate_network_framebuffer(arch, case, args)
+}
+fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
     let memory = if case.uses_large_browser_profile() {
         if arch != Arch::Aarch64 { return Err("large browser launch requires ARM"); }
@@ -145,6 +175,14 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case == ImageCase::BrowserGpuSmp && arch == Arch::Aarch64 {
+        return include_bytes!("../../board/qemu-virt/browser-gpu-smp-launch-contract.txt");
+    }
+    if case == ImageCase::BrowserGpu { return match arch {
+        Arch::Aarch64 => include_bytes!("../../board/qemu-virt/browser-gpu-launch-contract.txt"),
+        Arch::X86_64 => include_bytes!("../../board/qemu-q35/browser-gpu-launch-contract.txt"),
+    }; }
+
     if arch == Arch::Aarch64 && case.is_smp_browser() && !case.is_shared_smp() {
         include_bytes!("../../board/qemu-virt/smp-network-launch-contract.txt")
     } else if arch == Arch::Aarch64 && case.uses_large_browser_profile() {

@@ -52,6 +52,13 @@ pub struct Active {
     root: u64,
 }
 impl Active {
+    pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)->Option<aluminos_memory::PhysAddr> {
+        self._tables.as_ref()?.normal_physical_extent(address,bytes)
+    }
+    pub(crate) fn normal_physical(&self, address: aluminos_memory::VirtAddr) -> Option<aluminos_memory::PhysAddr> {
+        self._tables.as_ref()?.normal_physical(address)
+    }
+
     /// The immutable final manifest was inspected from actual CR3 at takeover.
     /// No safe API can alter those mappings while this owner is retained.
     pub fn contains_normal_ram(&self, range: aluminos_memory::PhysRange, hhdm: u64) -> bool {
@@ -82,6 +89,10 @@ impl Active {
         self.borrow_display()?.present(frame).map_err(|_| "display presentation failed".into())
     }
 
+    /// Scoped display-class access; no mapping or writer can escape.
+    pub(crate) fn with_display<R>(&mut self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R) -> Result<R, Error> {
+        Ok(operation(&mut self.borrow_display()?))
+    }
     fn borrow_display(&mut self) -> Result<super::display::BootDisplay<'_>, Error> {
         if self._tables.is_none() {
             return Err("x86 mapping owner poisoned".into());

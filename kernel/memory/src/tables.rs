@@ -227,6 +227,28 @@ impl<S, E, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
     pub fn roots(&self) -> &[TableId] {
         &self.tables.roots[..self.tables.root_count]
     }
+    /// Numeric translation within retained Normal RW intentions only. This is
+    /// not DMA authority: the native owner must authenticate active tables and
+    /// retain the allocation and mapping for the entire device access interval.
+    pub fn normal_physical(&self, address: VirtAddr) -> Option<PhysAddr> {
+        self.normal_physical_extent(address,1)
+    }
+    /// Prove the entire nonempty extent lies in one retained Normal RW
+    /// intention, hence has one contiguous physical translation. This numeric
+    /// result grants no DMA authority and does not retain allocation lifetime.
+    pub fn normal_physical_extent(&self,address:VirtAddr,bytes:u64)->Option<PhysAddr> {
+        if bytes==0 {return None;}
+        let end=address.get().checked_add(bytes)?;
+        self.tables.manifest.iter().find_map(|mapping| {
+            let range = mapping.virtual_range();
+            if mapping.kind() != crate::MemoryKind::Normal
+                || mapping.permissions() != crate::Permissions::ReadWrite
+                || address.get() < range.start().get() || end > range.end().get()
+            { return None; }
+            mapping.physical_range().start().get()
+                .checked_add(address.get() - range.start().get()).map(PhysAddr::new)
+        })
+    }
     /// Coverage in the immutable verified intentions; hardware activation and
     /// continued ownership remain the architecture owner's responsibility.
     pub fn covers(&self, requested: crate::Mapping) -> bool {

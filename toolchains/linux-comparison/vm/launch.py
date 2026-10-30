@@ -7,7 +7,12 @@ parser.add_argument("--pinning",help="vCPU host cores and separate emulator core
 parser.add_argument("--affinity-helper",type=pathlib.Path,default=pathlib.Path(__file__).resolve().parents[3]/'xtask/qemu_affinity.py')
 parser.add_argument("--affinity-evidence",type=pathlib.Path)
 parser.add_argument("--linux-desktop",action="store_true",help="Add software-only virtio GPU for resizable Linux KMS output")
+parser.add_argument("--input-latency-trace",type=pathlib.Path,help="Host-clock QMP input and virtio flush log (new file)")
 options=parser.parse_args()
+if options.input_latency_trace:
+ assert options.linux_desktop, 'latency trace requires virtio GPU desktop'
+ assert options.input_latency_trace.is_absolute() and not options.input_latency_trace.exists()
+ assert options.input_latency_trace.parent.is_dir()
 profile=options.profile
 cpus,memory={"build":("8","32768M"),"benchmark":("1","2048M"),"performance":("1","8192M"),"smp":("4","8192M")}[profile]
 if options.pinning:
@@ -44,6 +49,9 @@ if options.linux_desktop:
  ramfb_index=args.index('ramfb')
  del args[ramfb_index-1:ramfb_index+1]
  args += ['-device','virtio-gpu-pci,id=linux-display,disable-legacy=on,disable-modern=off,max_outputs=1']
+if options.input_latency_trace:
+ args += ['-trace','enable=virtio_gpu_cmd_res_flush','-trace','enable=qmp_enter_input_send_event',
+          '-msg','timestamp=on','-D',str(options.input_latency_trace)]
 env=os.environ.copy();env['LD_LIBRARY_PATH']='/home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu'
 (ROOT/f'evidence/command-{profile}.json').write_text(json.dumps({'cwd':str(ROOT/'run'),'argv':args,'environment':{'LD_LIBRARY_PATH':env['LD_LIBRARY_PATH']}},indent=2)+'\n')
 with (ROOT/f'evidence/qemu-launch-{profile}.log').open('w') as log:

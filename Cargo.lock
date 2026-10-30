@@ -234,8 +234,11 @@ dependencies = [
 name = "aluminos-virtio"
 version = "0.1.0"
 dependencies = [
+ "aluminos-display",
  "aluminos-input",
+ "aluminos-memory",
  "aluminos-net",
+ "aluminos-scene",
 ]
 
 [[package]]

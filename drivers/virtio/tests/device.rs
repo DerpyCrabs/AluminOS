@@ -311,3 +311,82 @@ fn independent_keyboard_and_tablet_configurations() {
         }
     }
 }
+
+#[test]
+fn wheel_reports_require_advertisement_and_preserve_direction() {
+    for advertised in [false, true] {
+        let (b,m)=model();
+        if advertised {m.borrow_mut().config.push((0x11,2,vec![1<<6,1|(1<<3)|(1<<4)]));}
+        let mut d=Driver::<_,8>::initialize(b,4).unwrap();
+        let mut sink=Sink::default();
+        for (code,value) in [(8,-1),(6,2),(11,120),(12,-120),(8,0)] {
+            m.borrow_mut().event(2,code,value);
+            m.borrow_mut().event(0,0,0);
+            d.poll(8,&mut sink).unwrap();
+        }
+        if advertised {assert_eq!(sink.0,vec![vec![Event::Scroll{axis:Axis::Y,steps:1}],vec![Event::Scroll{axis:Axis::X,steps:2}]]);}
+        else {assert!(sink.0.is_empty());}
+    }
+}
+
+impl aluminos_virtio::InterruptSetup for Backend {
+    type Route=();
+    fn prepare_interrupts(&mut self,_:&())->Result<u16,Error> {
+        let mut m=self.0.borrow_mut();
+        m.cfg[0x89]=0xa0;m.cfg[0xa0]=0x11;
+        write(&mut m.cfg,0xa2,Width::U16,0xc000);
+        m.vector_writes.clear();m.log.borrow_mut().push("msix-prepare");Ok(0)
+    }
+    fn activate_interrupts(&mut self)->Result<(),Error> {
+        let mut m=self.0.borrow_mut();
+        assert_eq!(m.vector_writes,[(0,0),(1,0),(u16::MAX,0)]);
+        if m.fail_msix_activate {return Err(Error::Backend);}
+        m.log.borrow_mut().push("msix-activate");
+        write(&mut m.cfg,0xa2,Width::U16,0x8000);Ok(())
+    }
+}
+#[test]
+fn input_msix_setup_is_transactional_and_failure_retains_queues() {
+    for rejected in [None,Some(0),Some(1),Some(u16::MAX)] {
+        let (b,m)=model();let mut d=Driver::<_,8>::initialize(b,4).unwrap();
+        m.borrow_mut().reject_vector=rejected;
+        assert_eq!(d.enable_interrupts(&()).is_ok(),rejected.is_none());
+        assert_eq!(m.borrow().log.borrow().contains(&"msix-activate"),rejected.is_none());
+        let attempts=m.borrow().log.borrow().iter().filter(|&&s|s=="msix-prepare").count();
+        assert!(d.enable_interrupts(&()).is_err());
+        assert_eq!(m.borrow().log.borrow().iter().filter(|&&s|s=="msix-prepare").count(),attempts);
+        drop(d);assert!(!m.borrow().backend_dropped);
+    }
+}
+#[test]
+fn input_msix_arms_and_rechecks_without_consuming_events() {
+    let (b,m)=model();let mut d=Driver::<_,8>::initialize(b,4).unwrap();
+    assert!(!d.prepare_wait(true).unwrap());
+    d.enable_interrupts(&()).unwrap();assert!(!d.prepare_wait(true).unwrap());
+    m.borrow_mut().event(1,30,1);m.borrow_mut().event(0,0,0);
+    assert!(d.prepare_wait(true).unwrap());assert!(d.prepare_wait(true).unwrap());
+    assert!(!d.prepare_wait(false).unwrap());
+    for (layout,storage) in &m.borrow().regions {
+        assert_eq!(read(&storage.borrow().bytes,layout.available,Width::U16),1);
+    }
+    let mut sink=Sink::default();assert_eq!(d.poll(8,&mut sink).unwrap(),2);
+    assert_eq!(sink.0,vec![vec![Event::Key{key:Key::Us('a'),state:KeyState::Pressed}]]);
+    assert!(!d.prepare_wait(true).unwrap());
+    // MSI-X does not use the legacy ISR, but configuration generation is checked.
+    m.borrow_mut().isr=2;assert!(d.poll(8,&mut sink).is_ok());assert_eq!(m.borrow().isr,2);
+    m.borrow_mut().generation=1;assert!(d.prepare_wait(true).is_err());
+    assert!(d.poll(8,&mut sink).is_err());assert_eq!(sink.0.last(),Some(&vec![Event::Resynchronize]));
+}
+
+#[test]
+fn input_msix_activation_failure_is_sticky_and_resynchronizes_once() {
+    let (b,m)=model();let mut d=Driver::<_,8>::initialize(b,4).unwrap();
+    m.borrow_mut().fail_msix_activate=true;
+    assert_eq!(d.enable_interrupts(&()),Err(Error::Backend));
+    assert_ne!(m.borrow().status&128,0);
+    let mut sink=Sink::default();assert!(d.poll(8,&mut sink).is_err());
+    assert!(d.poll(8,&mut sink).is_err());
+    assert_eq!(sink.0,vec![vec![Event::Resynchronize]]);
+    drop(d);assert!(!m.borrow().backend_dropped);
+    assert!(m.borrow().regions.iter().all(|(_,storage)|!storage.borrow().dropped));
+}

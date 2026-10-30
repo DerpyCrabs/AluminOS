@@ -7,6 +7,7 @@ use super::{memory::{Active, SecondaryBoot}, runtime::Runtime};
 const MAX_CPUS: usize = super::CPU_CAPACITY;
 const IRQ_BYTES: usize = 16384;
 const SGI: u32 = 1;
+const SERVICE_SLOTS: usize = 8;
 #[used]
 #[unsafe(link_section = ".requests")]
 static MP: limine::request::MpRequest = limine::request::MpRequest::new(0);
@@ -20,22 +21,23 @@ struct Cpu {
     stopped: AtomicU64,
     timer_id: AtomicU64,
     work_done:AtomicU64,
-    service_lpi: AtomicU64,
-    service_delivered: AtomicU64,
+    service_lpi: [AtomicU64; SERVICE_SLOTS],
+    service_delivered: [AtomicU64; SERVICE_SLOTS],
 }
 impl Cpu {
     const fn new() -> Self { Self { timer: AtomicU64::new(0), sgi: AtomicU64::new(0),
         ready: AtomicU64::new(0), failed: AtomicU64::new(0), affinity: AtomicU64::new(0),
         stopped: AtomicU64::new(0), timer_id: AtomicU64::new(0), work_done:AtomicU64::new(0),
-        service_lpi: AtomicU64::new(u64::MAX), service_delivered: AtomicU64::new(0) } }
+        service_lpi: [const {AtomicU64::new(u64::MAX)};SERVICE_SLOTS],
+        service_delivered: [const {AtomicU64::new(0)};SERVICE_SLOTS] } }
 }
 const _: () = {
-    assert!(core::mem::size_of::<Cpu>() == 128);
+    assert!(core::mem::size_of::<Cpu>() == 192);
     assert!(core::mem::offset_of!(Cpu, timer) == 0);
     assert!(core::mem::offset_of!(Cpu, sgi) == 8);
     assert!(core::mem::offset_of!(Cpu, timer_id) == 48);
     assert!(core::mem::offset_of!(Cpu, service_lpi) == 64);
-    assert!(core::mem::offset_of!(Cpu, service_delivered) == 72);
+    assert!(core::mem::offset_of!(Cpu, service_delivered) == 128);
     assert!(core::mem::size_of::<limine::mp::MpInfo>() == 40);
 };
 static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
@@ -43,22 +45,21 @@ static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
 static SMP_BOOT_STACK_TOPS: [AtomicUsize; MAX_CPUS] = [const {AtomicUsize::new(0)}; MAX_CPUS];
 static BOOT_STACK_BOTTOMS: [AtomicUsize; MAX_CPUS] = [const {AtomicUsize::new(0)}; MAX_CPUS];
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
-static SERVICE_LPI_CLAIMED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn cpu_count() -> usize {CPU_COUNT.load(Ordering::Acquire)}
 /// Permanent read-only receipt. PCI/ITS ownership is retained by setup; this
 /// grants neither queue access nor routing/reset/masking authority.
 #[derive(Clone, Copy)]
-pub(crate) struct ServiceIrq { home: usize, binding: &'static aluminos_platform::Binding }
+pub(crate) struct ServiceIrq { home: usize, slot: usize, binding: &'static aluminos_platform::Binding }
 impl ServiceIrq {
     pub(crate) fn home(&self) -> usize { self.home }
     pub(crate) fn id(&self) -> u32 { self.binding.id() }
     pub(crate) fn count(&self) -> u64 { self.binding.count() }
     /// Count at the authenticated destination's exception entry, independently
     /// of the global binding counter. This proves which CPU received the LPI.
-    pub(crate) fn delivered(&self) -> u64 { CPUS[self.home].service_delivered.load(Ordering::Acquire) }
+    pub(crate) fn delivered(&self) -> u64 { CPUS[self.home].service_delivered[self.slot].load(Ordering::Acquire) }
     pub(crate) fn observe(&self) -> aluminos_platform::IrqObservation { self.binding.observe() }
 }
-/// CPU0 installs the only service source after destination entry/stack admission,
+/// CPU0 installs each distinct service source after destination entry/stack admission,
 /// before PCI/ITS setup enables delivery. Binding must be the permanently retained
 /// result of that setup's ITS allocation; its route must target this same home.
 /// This only publishes acceptance metadata, never programs interrupt hardware.
@@ -70,11 +71,13 @@ pub(crate) fn install_service_lpi(home: usize, binding: &'static aluminos_platfo
         || STOP.load(Ordering::Acquire) != 0 {
         return Err("service IRQ admission");
     }
-    if SERVICE_LPI_CLAIMED.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
+    if CPUS.iter().any(|cpu|cpu.service_lpi.iter().any(|id|id.load(Ordering::Acquire)==u64::from(binding.id()))) {
         return Err("service IRQ already installed");
     }
-    CPUS[home].service_lpi.store(u64::from(binding.id()),Ordering::Release);
-    Ok(ServiceIrq { home, binding })
+    let slot=CPUS[home].service_lpi.iter().position(|id|
+        id.compare_exchange(u64::MAX,u64::from(binding.id()),Ordering::AcqRel,Ordering::Acquire).is_ok())
+        .ok_or("service IRQ capacity")?;
+    Ok(ServiceIrq { home, slot, binding })
 }
 #[derive(Clone, Copy)]
 struct Boot {
@@ -162,16 +165,21 @@ smp_irq:
     cmp x0,#1023
     b.ls 4f
     // LPIs are not spurious IDs. Only the CPU0-installed permanent service
-    // binding is accepted. No device, scheduler or foreign callback is entered.
+    // bindings are accepted. No device, scheduler or foreign callback is entered.
     mrs x1,tpidrro_el0
     cbz x1,smp_fatal
     add x1,x1,#64
-    ldar x3,[x1]
+    mov x4,#{service_slots}
+8:  ldar x3,[x1]
     cmp x0,x3
-    b.ne smp_fatal
-    // The current CPU is the sole writer; IRQ entry masks same-CPU reentry.
-    // Publish destination evidence before the global observation wakes readers.
+    b.eq 9f
     add x1,x1,#8
+    subs x4,x4,#1
+    b.ne 8b
+    b smp_fatal
+9:  // The current CPU is the sole writer; IRQ entry masks same-CPU reentry.
+    // Publish destination evidence before the global observation wakes readers.
+    add x1,x1,#{service_bytes}
     ldar x2,[x1]
     adds x2,x2,#1
     b.cs smp_fatal
@@ -210,7 +218,7 @@ smp_irq:
     ldp x0,x1,[sp]
     add sp,sp,#48
     eret
-"#, cpu_capacity=const MAX_CPUS);
+"#, cpu_capacity=const MAX_CPUS, service_slots=const SERVICE_SLOTS, service_bytes=const (SERVICE_SLOTS*8));
 fn ticks() -> u64 {
     let value;
     // SAFETY: admitted EL1 physical counter; independent of mutable Host state.
@@ -756,13 +764,13 @@ pub(crate) fn spin_accounting(cpu:usize)->(u64,u64) {
 #[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 fn spin_deadline(host:&crate::acpi_host::BootstrapHost,cpu:usize,target:u64,
     domain:&aluminos_scheduler::wait::WaitDomain,observed:u64,
-    irq_observed:Option<aluminos_platform::IrqObservation>) {
+    irq_observed:aluminos_platform::IrqObservations) {
     use aluminos_acpi::host::Host;
     // Caller restored its authentic IRQ mask: hardware handlers remain live
     // throughout the bounded counter poll. No scheduler/Host borrow survives.
     let entered=host.now_ns();SPINS[cpu].fetch_add(1,Ordering::Relaxed);
     while ticks()<target && domain.epoch(cpu)==observed
-        && irq_observed.is_none_or(|irq|irq.is_current()) {
+        && irq_observed.is_current() {
         core::hint::spin_loop();
     }
     SPIN_NS[cpu].fetch_add(host.now_ns().saturating_sub(entered),Ordering::Relaxed);
@@ -770,7 +778,8 @@ fn spin_deadline(host:&crate::acpi_host::BootstrapHost,cpu:usize,target:u64,
 /// Real native Host AP dispatcher idle. CPU0's device Runtime keeps its timer.
 #[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_scheduler::wait::WaitDomain,
-    observed:u64,deadline:Option<u64>,irq_observed:Option<aluminos_platform::IrqObservation>)->Result<(),&'static str>{
+    observed:u64,deadline:Option<u64>,irq_observed:impl Into<aluminos_platform::IrqObservations>)->Result<(),&'static str>{
+    let irq_observed=irq_observed.into();
     use aluminos_acpi::host::{Host,InterruptState};
     struct Mask<'a>(&'a crate::acpi_host::BootstrapHost,Option<InterruptState>);
     impl Drop for Mask<'_>{fn drop(&mut self){self.0.restore_interrupts(self.1.take().unwrap());}}
@@ -779,7 +788,7 @@ pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_schedu
         || !WORK.load(Ordering::Acquire) || STOP.load(Ordering::Acquire)!=0{return Err("idle dispatcher admission");}
     let clock=super::time::CounterReader::for_current().map_err(|_|"idle counter")?;
     let mask=Mask(host,Some(host.disable_interrupts()));
-    if domain.epoch(cpu)!=observed || irq_observed.is_some_and(|irq| !irq.is_current()){return Ok(());}
+    if domain.epoch(cpu)!=observed || !irq_observed.is_current(){return Ok(());}
     let now=clock.now_ns().map_err(|_|"idle clock")?;
     if deadline.is_some_and(|d|d<=now){return Ok(());}
     let target=deadline.map(|d|aluminos_platform::ns_to_ticks(d,clock.frequency())).transpose().map_err(|_|"idle deadline")?;
@@ -816,7 +825,8 @@ pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_schedu
 #[cfg(feature="native-smp")]
 pub(crate) fn primary_idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_scheduler::wait::WaitDomain,
     observed:u64,deadline:Option<u64>,wake:&aluminos_platform::Binding,
-    irq_observed:Option<aluminos_platform::IrqObservation>)->Result<(),&'static str>{
+    irq_observed:impl Into<aluminos_platform::IrqObservations>)->Result<(),&'static str>{
+    let irq_observed=irq_observed.into();
     use aluminos_acpi::host::{Host,InterruptState};
     struct Mask<'a>(&'a crate::acpi_host::BootstrapHost,Option<InterruptState>);
     impl Drop for Mask<'_>{fn drop(&mut self){self.0.restore_interrupts(self.1.take().unwrap());}}
@@ -825,7 +835,7 @@ pub(crate) fn primary_idle(host:&crate::acpi_host::BootstrapHost,domain:&alumino
         return Err("primary idle admission");
     }
     let mask=Mask(host,Some(host.disable_interrupts()));
-    if domain.epoch(0)!=observed || irq_observed.is_some_and(|irq| !irq.is_current()){return Ok(());}
+    if domain.epoch(0)!=observed || !irq_observed.is_current(){return Ok(());}
     let now=host.now_ns();
     if deadline.is_some_and(|d|d<=now){return Ok(());}
     match deadline {

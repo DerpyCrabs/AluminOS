@@ -64,7 +64,7 @@ pub(crate) fn mapped_extent(
 }
 
 #[cfg(not(test))]
-pub use native::{CpuBuffer, DeviceBuffer, Domain};
+pub use native::{CpuBuffer, DeviceBuffer, Domain, ImageBacking};
 #[cfg(all(not(test), feature="test-smp-host"))]
 pub(crate) use native::ItsSource;
 #[cfg(not(test))]
@@ -208,6 +208,58 @@ mod native {
                 address: self.platform.its_address(route.its_identifier)?,
                 device_id: route.device_id })
         }
+        /// Map the retained Image's own bytes, never a staging allocation.
+        /// Global Frame storage is allocated by the permanent native heap; its
+        /// Image owner excludes deallocation and mutable pixel access.
+        pub(crate) fn map_image<'b>(&'b self, host: &crate::acpi_host::BootstrapHost,
+            image: aluminos_scene::Image,
+        ) -> Result<ImageBacking<'b, 'd, 'h>, Error> {
+            if !self.device.belongs_to(host) { return Err(Error::Device); }
+            let mut entries = alloc::vec::Vec::new();
+            let start = image.bytes().as_ptr() as u64;
+            let bytes = image.bytes().len();
+            if bytes == 0 || start.checked_add(bytes as u64).is_none() { return Err(Error::Bounds); }
+            entries.try_reserve_exact(bytes / 4096 + 2).map_err(|_| Error::Bounds)?;
+            // One immutable retained intention can certify all original Image
+            // bytes at once. A fragmented span falls back to page validation;
+            // bus aperture/mask/window checks still apply to every fragment.
+            let contiguous=host.normal_physical_extent(aluminos_memory::VirtAddr::new(start),bytes as u64)
+                .map_err(|_|Error::Bounds)?;
+            let mut offset = 0usize;
+            while offset < bytes {
+                let virtual_address = start + offset as u64;
+                let length = (4096 - virtual_address as usize % 4096).min(bytes - offset);
+                let physical=if let Some(base)=contiguous {
+                    aluminos_memory::PhysAddr::new(base.get().checked_add(offset as u64).ok_or(Error::Bounds)?)
+                } else {
+                    let first=host.normal_physical(aluminos_memory::VirtAddr::new(virtual_address))
+                        .map_err(|_|Error::Bounds)?;
+                    let last=host.normal_physical(aluminos_memory::VirtAddr::new(virtual_address+length as u64-1))
+                        .map_err(|_|Error::Bounds)?;
+                    if first.get().checked_add(length as u64-1)!=Some(last.get()) {return Err(Error::Bounds);}
+                    first
+                };
+                let bus = self.map_extent(physical.get(), length as u64, u64::MAX)?;
+                // SAFETY: authenticated live Normal RW mapping, retained Image
+                // allocation, this admitted requester's translation/mask/aperture.
+                let address = unsafe { DmaAddr::from_admitted_mapping(bus) };
+                entries.push(aluminos_virtio::gpu::MemoryEntry { address, length: length as u32 });
+                offset += length;
+            }
+            Ok(ImageBacking { image, entries, _domain: self })
+        }
+        fn map_extent(&self, pa: u64, bytes: u64, mask: u64) -> Result<u64, Error> {
+            let mut storage = [Window { kind: ResourceKind::Memory, bus_start: 0,
+                length: 0, translation: 0 }; 16];
+            let mut count = 0;
+            for window in self.namespace.windows() {
+                *storage.get_mut(count).ok_or(Error::Bounds)? = window;
+                count += 1;
+            }
+            let (first, end) = self.platform.aperture();
+            mapped_extent(pa, bytes, mask, self.pending.address_bits.ok_or(Error::Mask)?,
+                first, end, &storage[..count])
+        }
         pub fn map_owned<'b, 'p>(
             &'b self,
             pages: Pages<'p>,
@@ -215,27 +267,8 @@ mod native {
             mask: u64,
         ) -> Result<CpuBuffer<'b, 'd, 'h, 'p>, Error> {
             let range = pages.range();
-            let mut storage = [Window {
-                kind: ResourceKind::Memory,
-                bus_start: 0,
-                length: 0,
-                translation: 0,
-            }; 16];
-            let mut n = 0;
-            for w in self.namespace.windows() {
-                storage[n] = w;
-                n += 1;
-            }
-            let (first, end) = self.platform.aperture();
-            let bus = mapped_extent(
-                range.start().get(),
-                range.end().get() - range.start().get(),
-                mask,
-                self.pending.address_bits.ok_or(Error::Mask)?,
-                first,
-                end,
-                &storage[..n],
-            )?;
+            let bus = self.map_extent(range.start().get(),
+                range.end().get() - range.start().get(), mask)?;
             // SAFETY: domain authenticates root/RID and board memory path;
             // Pages exclusively retains actual initialized Normal WB RAM under
             // FrameOwner's verified Active (PAT/MTRR on x86, shareable on ARM).
@@ -248,6 +281,18 @@ mod native {
                 direction,
             })
         }
+    }
+    /// Retains both the immutable allocation and the admitted requester. Heap
+    /// mappings are permanent; dropping this lease releases only its Image ref.
+    pub struct ImageBacking<'b, 'd, 'h> {
+        image: aluminos_scene::Image,
+        entries: alloc::vec::Vec<aluminos_virtio::gpu::MemoryEntry>,
+        _domain: &'b Domain<'d, 'h>,
+    }
+    impl aluminos_virtio::gpu::Backing for ImageBacking<'_, '_, '_> {
+        fn image(&self) -> &aluminos_scene::Image { &self.image }
+        fn entries(&self) -> &[aluminos_virtio::gpu::MemoryEntry] { &self.entries }
+        fn publish(&mut self) { crate::arch::dma::publish(); }
     }
     /// CPU references can exist only while this state is borrowed. Publication
     /// consumes it, so Rust cannot keep a slice alive across device ownership.

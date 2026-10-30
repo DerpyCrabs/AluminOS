@@ -13,6 +13,7 @@ type NativeId = aluminos_http::worker::Key;
 type NativeId = RequestId;
 use aluminos_network::Network;
 use aluminos_scene::Frame;
+use aluminos_acpi::host::Host;
 use aluminos_tls::{Runtime as EntropyRuntime, TimeSource};
 
 /// Authenticated inputs, consumed once; this type itself does not authenticate.
@@ -31,6 +32,7 @@ pub struct Inputs {
     pub window: WindowId,
     pub view_id: u64,
     pub output: Frame,
+    pub display: Box<dyn aluminos_display::Display>,
     pub callbacks: Callbacks,
 }
 pub(crate) enum ChromeHandoff { Close, Navigate(String), Forward(crate::browser_input::Command) }
@@ -50,7 +52,14 @@ pub(crate) struct State {
     window: WindowId,
     view_id: u64,
     native_content: bool,
-    pub output: Frame,
+    scanout: Option<aluminos_scene::Image>,
+    scanout_source: Option<(usize, aluminos_scene::Rect)>,
+    chrome_only: bool,
+    chrome_epoch: u64,
+    output: Option<Frame>,
+    output_valid: bool,
+    output_damage: Vec<aluminos_display::DamageRect>,
+    pub display: Box<dyn aluminos_display::Display>,
     preedit: Option<Overlay>,
     pub chrome: crate::browser_chrome::Chrome,
     pub chrome_dirty: bool,
@@ -83,25 +92,50 @@ impl State {
             window: i.window,
             view_id: i.view_id,
             native_content: false,
-            output: i.output,
+            scanout: None,
+            scanout_source: None,
+            chrome_only: false,
+            chrome_epoch: 1,
+            output: Some(i.output),
+            output_valid: false,
+            output_damage: Vec::new(),
+            display: i.display,
             preedit:None, font:Some(aluminos_font::Font::embedded().map_err(|_|())?),
             chrome:crate::browser_chrome::Chrome::new(crate::browser_guest::INITIAL_URL),chrome_dirty:false,handoff:None,
         };
+        if state.display.cursor_plane() {
+            let mut cursor = Frame::new(64,64,256).map_err(|_| ())?;
+            for y in 0..11 { for x in 0..7 {
+                let at = y * 256 + x * 4;
+                cursor.bytes_mut()[at..at+4].copy_from_slice(&[255;4]);
+            }}
+            state.display.install_cursor(cursor.freeze().map_err(|_| ())?,0,0).map_err(|_| ())?;
+            state.desktop.set_cursor_plane(true).map_err(|_| ())?;
+        }
         state.refresh_chrome()?;Ok(state)
     }
     pub fn refresh_chrome(&mut self)->Result<(),()> {
         let width=self.desktop.bounds(self.window).ok_or(())?.width.saturating_sub(96).max(1);
         let frame=self.chrome.frame(self.font.as_ref().ok_or(())?,width)?;
         self.desktop.set_title_content(self.window,frame.freeze().map_err(|_|())?).map_err(|_|())?;
+        self.chrome_epoch=self.chrome_epoch.checked_add(1).ok_or(())?;
         self.chrome_dirty=false;Ok(())
     }
-    pub fn route_input(&mut self,seat:&mut crate::browser_input::Seat,events:&[aluminos_input::Event],pending:&mut VecDeque<crate::browser_input::Command>)->Result<(),()> {
+    pub fn route_input(&mut self,seat:&mut crate::browser_input::Seat,events:&[aluminos_input::Event],pending:&mut VecDeque<crate::browser_input::Command>)->Result<bool,()> {
         let before=self.desktop.bounds(self.window);
         seat.batch(&mut self.desktop,self.window,events,pending)?;
-        if before!=self.desktop.bounds(self.window) {self.preedit=None;self.refresh_chrome()?;}
-        Ok(())
+        let moved = before!=self.desktop.bounds(self.window);
+        if moved {self.preedit=None;self.refresh_chrome()?;}
+        if self.display.cursor_plane() {
+            self.display.move_cursor(self.desktop.pointer().map(|p| (p.x as u32,p.y as u32))).map_err(|_| ())?;
+            if !moved && self.desktop.direct_body(self.window).is_some() {
+                return Ok(false); // independent pointer plane; no changed shell pixels
+            }
+        }
+        Ok(crate::browser_input::shell_redraw(events))
     }
     pub fn clear_preedit(&mut self)->bool {
+        self.invalidate_preedit();
         let changed=self.preedit.take().is_some();if changed {self.render();}changed
     }
     pub fn update_preedit(&mut self,s:&crate::browser_input::Snapshot,bytes:&[u8])->Result<bool,()> {
@@ -117,11 +151,37 @@ impl State {
         if let Some(rect)=line.metrics.underline_rect(0..text.len()) {
             for x in 0..rect.width.min(line.frame.width()) {let offset=rect.y as usize*line.frame.stride()+x as usize*4;line.frame.bytes_mut()[offset..offset+4].copy_from_slice(&[40,80,180,255]);}
         }
+        self.invalidate_preedit();
         self.preedit=Some(Overlay {x:s.x,y:s.y,size,text:String::from(text),session:s.session,width,frame:line.frame});
         self.render();Ok(true)
     }
+    fn invalidate_preedit(&mut self) {
+        let Some(o)=&self.preedit else{return;};
+        let Some(w)=self.desktop.bounds(self.window) else{return;};
+        let left=i64::from(o.x).max(0);let top=i64::from(o.y).max(0);
+        let right=(i64::from(o.x)+i64::from(o.width.min(o.frame.width()))).min(i64::from(w.width));
+        let bottom=(i64::from(o.y)+i64::from(o.frame.height())).min(i64::from(w.height.saturating_sub(36)));
+        if right>left && bottom>top {
+            self.desktop.invalidate(aluminos_scene::Rect{x:(i64::from(w.x)+left) as i32,
+                y:(i64::from(w.y)+36+top) as i32,width:(right-left) as u32,height:(bottom-top) as u32});
+        }
+    }
     pub fn render(&mut self) {
-        self.desktop.render(&mut self.output);
+        self.chrome_epoch=self.chrome_epoch.checked_add(1).expect("chrome generation exhausted");
+        if self.scanout.is_some() && self.preedit.is_none()
+            && self.scanout_source.is_some_and(|(_, body)| self.desktop.direct_body(self.window) == Some(body)) {
+            self.chrome_only = true;
+            return;
+        }
+        self.chrome_only = false;
+        self.scanout = None;
+        if !self.output_valid {self.desktop.invalidate_all();}
+        self.invalidate_preedit();
+        let output=self.output.as_mut().expect("owned composition output");
+        let damage=self.desktop.render_pending(output).expect("owned output geometry");
+        self.output_damage.extend(damage.into_iter().map(|r|aluminos_display::DamageRect{
+            x:r.x as u32,y:r.y as u32,width:r.width,height:r.height}));
+        self.output_valid=true;
         let Some(overlay)=&self.preedit else{return;};
         let Some(window)=self.desktop.bounds(self.window) else{return;};
         // The transient system preedit is clipped to the actual browser body;
@@ -130,11 +190,11 @@ impl State {
             let vx=i64::from(overlay.x)+i64::from(x);let vy=i64::from(overlay.y)+i64::from(y);
             if vx<0 || vy<0 || vx>=i64::from(window.width) || vy>=i64::from(window.height.saturating_sub(36)){continue;}
             let dx=i64::from(window.x)+vx;let dy=i64::from(window.y)+36+vy;
-            if dx<0||dy<0||dx>=i64::from(self.output.width())||dy>=i64::from(self.output.height()){continue;}
+            if dx<0||dy<0||dx>=i64::from(output.width())||dy>=i64::from(output.height()){continue;}
             let from=y as usize*overlay.frame.stride()+x as usize*4;
-            let to=dy as usize*self.output.stride()+dx as usize*4;
+            let to=dy as usize*output.stride()+dx as usize*4;
             let src=&overlay.frame.bytes()[from..from+4];
-            let dst=&mut self.output.bytes_mut()[to..to+4];
+            let dst=&mut output.bytes_mut()[to..to+4];
             for c in 0..3 {dst[c]=(u32::from(src[c])+255-u32::from(src[3])) as u8;}dst[3]=255;
         }}
     }
@@ -301,18 +361,110 @@ impl State {
         #[cfg(feature="test-browser-smp")]
         { let _ = owner; self.http.shutdown(); Vec::new() }
     }
+    pub fn surface_layout(&self, width: u32, height: u32) -> Option<crate::native_surfaces::Layout> {
+        let bounds = self.desktop.bounds(self.window)?;
+        if bounds.x < 0 || bounds.y < 0 || width < bounds.width || height < bounds.height.checked_sub(36)? { return None; }
+        let x = bounds.x as u32;
+        let y = (bounds.y as u32).checked_add(36)?;
+        let info = self.display.info();
+        if x.checked_add(bounds.width)? > info.width() || (bounds.y as u32).checked_add(bounds.height)? > info.height() { return None; }
+        Some(crate::native_surfaces::Layout { width: info.width().max(x.checked_add(width)?),
+            height: info.height().max(y.checked_add(height)?.checked_add(u32::from(x != 0))?), x, y })
+    }
     pub fn accepts_view(&self, view: u64) -> bool { !self.stopped && view == self.view_id }
     pub fn replace_backing_stores(&mut self, view: u64) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
+        self.scanout = None;
+        self.scanout_source = None;
+        self.chrome_only = false;
         if self.native_content {
             self.desktop.snapshot_content(self.window).map_err(|_| ())?;
             self.native_content = false;
         }
         Ok(())
     }
+    pub fn present_surface<W: Copy + Eq>(&mut self, view: u64, address: usize,
+        registry: &crate::native_surfaces::Registry<W>, host: &crate::acpi_host::BootstrapHost, chrome_only: bool)
+        -> Result<Option<(u64, u64, usize)>, ()> {
+        if !self.accepts_view(view) { return Err(()); }
+        let Some(body) = self.desktop.direct_body(self.window).filter(|_| self.preedit.is_none()) else { return Ok(None); };
+        let original = registry.image(view, address).map_err(|_| ())?;
+        if original.width() < body.width || original.height() < body.height { return Ok(None); }
+        let image = original.region(0,0,body.width,body.height).map_err(|_| ())?;
+        drop(original);
+        let whole = registry.scanout_image(view, address).map_err(|_| ())?;
+        let info = self.display.info();
+        let offset = body.y as usize * whole.stride() + body.x as usize * 4;
+        if !image.is_opaque() || image.width() != body.width || image.height() != body.height
+            || whole.width() < info.width() || whole.height() < info.height()
+            || whole.bytes().get(offset..).map(|p| p.as_ptr()) != Some(image.bytes().as_ptr()) {
+            return Ok(None);
+        }
+        let repaint = !registry.chrome_current(view,address,self.chrome_epoch).map_err(|_| ())?;
+        let mut previous = self.scanout.take();
+        if previous.as_ref().is_some_and(|p| p.width()!=whole.width() || p.height()!=whole.height() || p.format()!=whole.format()) {
+            previous = None; // replacement resource requires its complete output viewport
+        }
+        if repaint && previous.as_ref().is_some_and(|p| p.bytes().as_ptr() == whole.bytes().as_ptr()) {
+            previous = None; // same immutable publication: retire every reader before chrome writes
+        }
+        drop(image);
+        drop(whole);
+        self.desktop.clear_content(self.window).map_err(|_| ())?;
+        if repaint {
+            registry.edit(view, address, self.chrome_epoch, |frame| self.desktop.paint_outside_body(frame, body)).map_err(|_| ())?;
+        }
+        let whole = registry.scanout_image(view, address).map_err(|_| ())?;
+        let damage = if chrome_only {
+            let right=body.x as u32+body.width;
+            let bottom=body.y as u32+body.height;
+            [
+                aluminos_display::DamageRect{x:0,y:0,width:info.width(),height:body.y as u32},
+                aluminos_display::DamageRect{x:0,y:body.y as u32,width:body.x as u32,height:body.height},
+                aluminos_display::DamageRect{x:right,y:body.y as u32,width:info.width()-right,height:body.height},
+                aluminos_display::DamageRect{x:0,y:bottom,width:info.width(),height:info.height()-bottom},
+            ].into_iter().filter(|r|r.width!=0 && r.height!=0).collect()
+        } else {
+            let before=previous.as_ref().map(|p|p.region(0,0,info.width(),info.height())).transpose().map_err(|_| ())?;
+            let visible=whole.region(0,0,info.width(),info.height()).map_err(|_| ())?;
+            aluminos_display::image_damage(before.as_ref(), &visible)
+        };
+        let composed = host.now_ns();
+        let copies_before = aluminos_display::debug_copy_bytes();
+        let result = self.display.present_image(whole.clone(), &damage).map_err(|_| ())?;
+        let copied = aluminos_display::debug_copy_bytes().wrapping_sub(copies_before);
+        if copied != result.copied_bytes { return Err(()); }
+        self.desktop.set_content(self.window, registry.image(view, address).map_err(|_| ())?
+            .region(0,0,body.width,body.height).map_err(|_| ())?).map_err(|_| ())?;
+        self.output_valid = false;
+        self.output_damage.clear();
+        self.scanout = Some(whole);
+        self.scanout_source = Some((address, body));
+        self.chrome_only = false;
+        self.native_content = true;
+        Ok(Some((composed, copied, damage.len())))
+    }
+    pub fn present_output<W: Copy + Eq>(&mut self, registry: &crate::native_surfaces::Registry<W>,
+        host: &crate::acpi_host::BootstrapHost) -> Result<(), ()> {
+        if self.chrome_only {
+            let (address,_)=self.scanout_source.ok_or(())?;
+            let (_,copied,rectangles)=self.present_surface(self.view_id,address,registry,host,true)?.ok_or(())?;
+            crate::browser_guest::native_failure(format_args!("surface-chrome direct=true browser-compose-bytes=0 copy-counter-delta={copied} damage-rectangles={rectangles}"));
+            Ok(())
+        } else {
+            if self.output_damage.is_empty() {return Ok(());}
+            let image=self.output.take().ok_or(())?.freeze().map_err(|_| ())?;
+            let result=self.display.present_image(image.clone(),&self.output_damage).map_err(|_| ())?;
+            crate::browser_guest::native_failure(format_args!("surface-composition damage-rectangles={} scanout-copy-bytes={}",self.output_damage.len(),result.copied_bytes));
+            self.output=Some(image.try_into_frame().map_err(|_| ())?);
+            self.output_damage.clear();
+            Ok(())
+        }
+    }
     pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
         self.desktop.set_content(self.window, image).map_err(|_| ())?;
+        self.scanout = None;
         self.native_content = true;
         self.render();
         Ok(())
@@ -326,6 +478,7 @@ impl State {
             .set_content(self.window, image)
             .map_err(|_| ())?;
         self.native_content = false;
+        self.scanout = None;
         self.render();
         Ok(())
     }

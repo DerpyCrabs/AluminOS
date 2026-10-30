@@ -33,22 +33,39 @@ pub fn exit(_passed: bool, psci: Psci) -> ! {
 }
 
 #[cfg(all(not(feature="test-network"), not(feature="test-smp")))]
+#[cfg(not(feature="test-gpu"))]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
 #[cfg(all(feature="test-network", not(feature="test-browser-google"), not(feature="test-smp")))]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
 #[cfg(all(feature="test-browser-google",not(feature="test-smp")))]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
 #[cfg(feature="test-network")]
 pub mod network;
 
 #[cfg(all(feature="test-smp",not(feature="test-network"),not(feature="test-smp-topology")))]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-launch-contract.txt");
 
 #[cfg(all(any(feature="test-smp-foreign",feature="test-browser-smp"),not(feature="test-browser-smp-single")))]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-network-launch-contract.txt");
 
 #[cfg(feature="test-smp-topology")]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-topology-launch-contract.txt");
 
 #[cfg(feature="test-browser-smp-single")]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
+
+#[cfg(all(feature="test-gpu",not(feature="test-browser-gpu")))]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
+
+#[cfg(all(feature="test-browser-gpu",not(feature="test-browser-gpu-smp")))]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
+
+#[cfg(feature="test-browser-gpu-smp")]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-smp-launch-contract.txt");

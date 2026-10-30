@@ -15,6 +15,17 @@ mod tests {
     fn point(x:u16,y:u16)->[Event;2] {[
         Event::Absolute{axis:Axis::X,position:((u32::from(x)*65535+511)/1023)as u16},
         Event::Absolute{axis:Axis::Y,position:((u32::from(y)*65535+383)/767)as u16}]}
+    #[test] fn wheel_routes_at_pointer_without_shell_redraw() {
+        let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
+        let scroll=Event::Scroll{axis:Axis::Y,steps:1};
+        seat.batch(&mut d,w,&[scroll],&mut q).unwrap();assert!(q.is_empty());
+        seat.batch(&mut d,w,&point(200,450),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&[scroll],&mut q).unwrap();
+        assert_eq!(q.pop_front(),Some(Command::Wheel{x:168,y:382,dx:0,dy:120,buttons:0,modifiers:0}));
+        assert!(!shell_redraw(&[scroll]));
+        seat.batch(&mut d,w,&point(200,40),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&[scroll],&mut q).unwrap();assert!(q.is_empty());
+    }
     #[test] fn address_chord_is_native_and_keeps_modifier_edges() {
         let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
         for (key,state) in [(Key::LeftControl,KeyState::Pressed),(Key::Us('l'),KeyState::Pressed),(Key::Us('l'),KeyState::Released),(Key::LeftControl,KeyState::Released)] {
@@ -133,4 +144,22 @@ mod tests {
         assert!(matches!(q.front(),Some(Command::Pointer{kind:3,..})),"old fixed viewport retained");
     }
 
+}
+
+#[cfg(test)]
+mod delivery_timing {
+    use super::routing::{Delivery,Dispatch};
+    #[test]
+    fn fresh_delivery_is_ready_but_busy_retry_stays_delayed() {
+        let mut delivery=Delivery::default();
+        assert!(!delivery.observe(Dispatch::Busy));
+        assert!(delivery.reserve(true));assert_eq!(delivery.retry_delay_ms(),0);
+        assert!(delivery.observe(Dispatch::Busy));
+        assert!(!delivery.reserve(true));assert!(delivery.retire());
+        assert!(delivery.reserve(true));assert_eq!(delivery.retry_delay_ms(),1);
+        assert!(delivery.observe(Dispatch::Completed));assert!(delivery.retire());
+        assert!(delivery.reserve(true));assert_eq!(delivery.retry_delay_ms(),0);
+        assert!(delivery.observe(Dispatch::Rejected(13)));assert!(delivery.retire());
+        assert!(delivery.reserve(true));assert_eq!(delivery.retry_delay_ms(),0);
+    }
 }

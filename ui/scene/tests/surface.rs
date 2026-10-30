@@ -103,3 +103,91 @@ fn image_thaw_failure_returns_original_storage() {
     drop(clone);
     assert_eq!(image.try_into_frame().unwrap().bytes().as_ptr(), pointer);
 }
+
+#[test]
+fn chrome_composites_into_exclusive_original_bgra_pages_once_per_damaged_pixel() {
+    use aluminos_scene::{Point, Rect};
+    let mut pool = SurfacePool::new(1);
+    let id = pool.create(4, 3, 20, BGRA).unwrap();
+    let frame = pool.begin_write(id).unwrap();
+    for row in frame.bytes_mut().chunks_exact_mut(20) {
+        for pixel in row[..16].chunks_exact_mut(4) { pixel.copy_from_slice(&[80, 60, 40, 255]); }
+        row[16..].fill(177);
+    }
+    pool.finish_write(id).unwrap();
+    let reader = pool.image(id).unwrap();
+    let pointer = reader.bytes().as_ptr();
+    let before = reader.bytes().to_vec();
+    assert_eq!(pool.begin_write(id).unwrap_err(), SurfaceError::RetainedReaders);
+    drop(reader);
+    let mut chrome = Scene::new();
+    chrome.insert(None, Node { content: Content::Solid { width: 4, height: 3,
+        color: Color::rgba(200, 40, 20, 128) }, ..Node::group() }).unwrap();
+    // Both source byte orders must compose into BGRA without converting the destination.
+    for (x, format, bytes) in [(0, PixelFormat::Rgba8Premultiplied, [10, 30, 50, 128]),
+                               (1, BGRA, [50, 30, 10, 128])] {
+        let mut image = Frame::new_with_format(1, 1, 4, format).unwrap();
+        image.bytes_mut().copy_from_slice(&bytes);
+        chrome.insert(None, Node { position: Point { x, y: 1 },
+            content: Content::Image(image.freeze().unwrap()), ..Node::group() }).unwrap();
+    }
+    let frame = pool.begin_write(id).unwrap();
+    CpuRenderer.composite_damage(&chrome, frame, &[
+        Rect { x: -1, y: 0, width: 3, height: 3 },
+        Rect { x: 1, y: 1, width: 3, height: 1 },
+        Rect { x: 0, y: 1, width: 4, height: 1 },
+    ]).unwrap();
+    assert_eq!(frame.bytes().as_ptr(), pointer);
+    assert_eq!(frame.format(), BGRA);
+    for y in 0..3 { for x in 0..4 {
+        let offset = y * 20 + x * 4;
+        let expected: &[u8] = if y == 1 && x < 2 { &[75, 55, 70, 255] }
+            else if x < 2 || y == 1 { &[50, 50, 120, 255] }
+            else { &before[offset..offset+4] };
+        assert_eq!(&frame.bytes()[offset..offset+4], expected, "pixel {x},{y}");
+    }}
+    for row in frame.bytes().chunks_exact(20) { assert_eq!(&row[16..], &[177; 4]); }
+    pool.finish_write(id).unwrap();
+    assert_eq!(pool.image(id).unwrap().bytes().as_ptr(), pointer);
+}
+
+#[test]
+fn image_region_keeps_original_storage_and_blocks_whole_surface_writes() {
+    let mut pool = SurfacePool::new(1);
+    let id = pool.create(4, 3, 20, BGRA).unwrap();
+    let frame = pool.begin_write(id).unwrap();
+    for (index, p) in frame.bytes_mut().chunks_exact_mut(4).enumerate() {
+        p.copy_from_slice(&[index as u8, 0, 0, 255]);
+    }
+    pool.finish_write(id).unwrap();
+    let whole = pool.image(id).unwrap();
+    let region = whole.region(1, 1, 3, 2).unwrap();
+    assert_eq!((region.width(), region.height(), region.stride()), (3, 2, 20));
+    assert_eq!(region.bytes().as_ptr(), whole.bytes()[24..].as_ptr());
+    assert_eq!(region.bytes().len(), 32);
+    let nested = region.region(2, 1, 1, 1).unwrap();
+    assert_eq!(nested.bytes(), &[13, 0, 0, 255]);
+    assert!(whole.region(3, 2, 2, 1).is_err());
+    assert!(whole.region(u32::MAX, 0, 1, 1).is_err());
+    assert!(whole.region(0, 0, 0, 1).is_err());
+    drop(whole);
+    assert_eq!(pool.begin_write(id).unwrap_err(), SurfaceError::RetainedReaders);
+    assert!(region.try_into_frame().is_err());
+    drop(nested);
+    assert!(pool.begin_write(id).is_ok());
+}
+
+#[test]
+fn cropped_image_composes_only_its_visible_rows() {
+    let mut frame = Frame::new_with_format(3, 2, 16, BGRA).unwrap();
+    frame.bytes_mut().copy_from_slice(&[
+        0,0,0,255, 0,0,20,255, 0,0,30,255, 99,99,99,99,
+        0,0,0,255, 0,0,40,255, 0,0,50,255, 99,99,99,99,
+    ]);
+    let image = frame.freeze().unwrap().region(1, 0, 2, 2).unwrap();
+    let mut scene = Scene::new();
+    scene.insert(None, Node { content: Content::Image(image), ..Node::group() }).unwrap();
+    let mut out = Frame::new(2, 2, 8).unwrap();
+    CpuRenderer.render(&scene, &mut out);
+    assert_eq!(out.bytes(), &[20,0,0,255, 30,0,0,255, 40,0,0,255, 50,0,0,255]);
+}

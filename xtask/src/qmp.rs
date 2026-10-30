@@ -414,6 +414,12 @@ fn run_inner(
     listener.set_nonblocking(true)?;
     cmd.args(["-S", "-qmp"])
         .arg(format!("unix:{},server=off", socket.display()));
+    if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
+        if !google_diagnostic { return Err(io::Error::other("input latency trace requires diagnostic browser")); }
+        cmd.args(["-trace", "enable=virtio_gpu_cmd_res_flush", "-trace", "enable=qmp_enter_input_send_event",
+            "-msg", "timestamp=on", "-D"])
+            .arg(log_path.with_file_name("input-latency.trace"));
+    }
     fs::write(log_path.with_file_name("command.txt"), format!("{cmd:?}\n"))?;
     let mut log = fs::File::create(log_path)?;
     let pinning=std::env::var("ALUMINOS_QEMU_PINNING").ok().map(|spec|parse_pinning(&spec)).transpose()?;
@@ -421,6 +427,12 @@ fn run_inner(
     let started = Instant::now();
     let control = log_path.with_file_name("google-input.jsonl");
     if google_diagnostic {fs::write(&control, "")?;}
+    let input_latency = std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1");
+    let mut latency_capture_sent = 0u64;
+    let mut latency_capture_begin = None;
+    let trace_lines = || -> io::Result<usize> {
+        Ok(fs::read(log_path.with_file_name("input-latency.trace"))?.iter().filter(|b| **b == b'\n').count())
+    };
     let page_load = std::env::var("ALUMINOS_PAGE_LOAD").ok().as_deref() == Some("1");
     let page_clock_origin = if page_load { Some(crate::host_clock::monotonic_ns()?) } else { None };
     let page_elapsed = || -> io::Result<u64> {
@@ -537,7 +549,15 @@ fn run_inner(
                                 speedometer_result_captured = true;
                             }
                         }
-                        let stop_requested = fatal || speedometer_result_captured || (page_load && log_path.with_file_name("page-load-stop").exists());
+                        let stop_requested = fatal || speedometer_result_captured || (page_load && log_path.with_file_name("page-load-stop").exists())
+                            || (input_latency && log_path.with_file_name("input-latency-stop").exists());
+                        let capture_requested = if input_latency {
+                            match fs::read_to_string(log_path.with_file_name("input-latency-capture-request")) {
+                                Ok(value) => value.trim().parse::<u64>().map_err(io::Error::other)?,
+                                Err(e) if e.kind()==io::ErrorKind::NotFound => 0,
+                                Err(e) => return Err(e),
+                            }
+                        } else {0};
                         if let Some(id) = protocol.input_ack.take() {
                             if id.starts_with("browser-google-input-") {
                                 // Actual input ACK is retained in qmp.jsonl; never acceptance.
@@ -546,6 +566,13 @@ fn run_inner(
                                     .and_then(|n| n.parse::<u64>().ok())
                                     .ok_or_else(||io::Error::other("unexpected Google capture ACK"))?;
                                 let path = log_path.with_file_name(format!("browser-google-{index:03}.ppm"));
+                                if input_latency {
+                                    let end = trace_lines()?;
+                                    let (request,begin)=latency_capture_begin.take().ok_or_else(||io::Error::other("missing latency capture start"))?;
+                                    let record=json!({"request":request,"capture_trace_begin":begin,"capture_trace_end":end,"capture":path.file_name().unwrap().to_string_lossy()});
+                                    let mut captures=fs::OpenOptions::new().create(true).append(true).open(log_path.with_file_name("input-latency-captures.jsonl"))?;
+                                    writeln!(captures,"{record}")?;
+                                }
                                 fs::copy(&path,screenshot)?;
                                 if page_load {
                                     let stamp = |prefix: &str| serial.lines().rev().find_map(|line| {
@@ -572,7 +599,7 @@ fn run_inner(
                             protocol.evidence.quit_requested = true;
                             protocol.pending = Some("display-quit".into());
                             Protocol::send(connection,&mut log,&json!({"execute":"quit","id":"display-quit"}))?;
-                        } else if stop_requested || Instant::now() >= next_shot {
+                        } else if stop_requested || (!input_latency && Instant::now() >= next_shot) || capture_requested > latency_capture_sent {
                             let path = log_path.with_file_name(format!("browser-google-{shots:03}.ppm"));
                             let id = format!("browser-google-shot-{shots}");
                             shots += 1;
@@ -580,6 +607,10 @@ fn run_inner(
                             google_acknowledged = false;
                             protocol.pending = Some(id.clone());
                             if page_load { page_capture_begin = Some(page_elapsed()?); }
+                            if input_latency {
+                                latency_capture_sent = capture_requested;
+                                latency_capture_begin = Some((capture_requested,trace_lines()?));
+                            }
                             Protocol::send(connection,&mut log,&json!({"execute":"screendump","arguments":{"filename":path},"id":id}))?;
                         } else if !fatal {
                             // Host experiment control: newline-committed QMP input event arrays.

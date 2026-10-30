@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 aluminos-input = { path = "../input" }
 aluminos-net = { path = "../net" }
+aluminos-memory = { path = "../../kernel/memory" }
+aluminos-scene = { path = "../../ui/scene" }
+aluminos-display = { path = "../display" }

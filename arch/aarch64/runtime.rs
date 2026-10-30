@@ -220,6 +220,14 @@ mod hardware {
             if result.is_err() { self.poisoned=true; }
             result
         }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn add_service_requester(&mut self,source:crate::acpi_host::ItsRequester)
+            -> Result<irq_boot::ServiceRoute,Error> {
+            let _mask=LocalMask::new();self.check()?;
+            let result=self.prepared.add_service_requester(source).map_err(Error::Boot);
+            if result.is_err() {self.poisoned=true;}
+            result
+        }
         /// Architecture-owned port reservations; caller separately excludes serial.
         pub fn reserved_ports(&self) -> &[irq_boot::Range] {
             self.prepared.reserved_ports

@@ -32,9 +32,18 @@ pub fn exit(passed: bool, _: Psci) -> ! {
 }
 
 #[cfg(not(feature = "test-network"))]
+#[cfg(not(feature="test-gpu"))]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
 
 #[cfg(feature = "test-network")]
+#[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
 #[cfg(feature = "test-network")]
 pub mod network;
+
+#[cfg(all(feature="test-gpu",not(feature="test-browser-gpu")))]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
+
+#[cfg(feature="test-browser-gpu")]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");

@@ -87,6 +87,13 @@ pub struct Active {
     probe_used: bool,
 }
 impl Active {
+    pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)->Option<aluminos_memory::PhysAddr> {
+        self._final_tables.as_ref()?.normal_physical_extent(address,bytes)
+    }
+    pub(crate) fn normal_physical(&self, address: aluminos_memory::VirtAddr) -> Option<aluminos_memory::PhysAddr> {
+        self._final_tables.as_ref()?.normal_physical(address)
+    }
+
     /// The immutable final manifest was inspected from actual TTBRs at takeover.
     /// No safe API can alter those mappings while this owner is retained.
     pub fn contains_normal_ram(&self, range: PhysRange, hhdm: u64) -> bool {
@@ -113,6 +120,10 @@ impl Active {
     pub fn present_display(&mut self, frame: &aluminos_scene::Frame) -> Result<(), Error> {
         use aluminos_display::DisplayOutput;
         self.borrow_display()?.present(frame).map_err(|_| "display presentation failed")
+    }
+    /// Scoped display-class access; no mapping or writer can escape.
+    pub(crate) fn with_display<R>(&mut self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R) -> Result<R, Error> {
+        Ok(operation(&mut self.borrow_display()?))
     }
     fn borrow_display(&mut self) -> Result<super::display::BootDisplay<'_>, Error> {
         if self._final_tables.is_none() { return Err("ARM mapping owner poisoned"); }
