@@ -4,8 +4,6 @@
 #include "../browser-shell/Embedding.h"
 #include <AK/HashMap.h>
 #include <aluminos/browser-v1.h>
-// Owner-only generic realm entry; implementation is supplied by browser-shell.
-extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t,uint32_t (*)(uint64_t,JS::VM&));
 namespace {
 enum class Producer : uint32_t { NeverStarted=0, Running=1, Draining=2 };
 HashMap<uint64_t,Producer> producers;

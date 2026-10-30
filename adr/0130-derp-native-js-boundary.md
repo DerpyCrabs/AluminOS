@@ -107,11 +107,11 @@ rejected-capture destruction, and omitted partial-startup cleanup retry.
 These are ARM Linux contract tests, not real renderer quiescence acceptance.
 Raw results: dedicated Spark3 `artifacts/derp/owner-adapter-regressions01/`.
 
-Compilation consumes the committed factory headers atfdd9efe, with Embedding.h
-SHA256535ad122c15af1a1bbeac06c0ab16431233a38d0d771c4cc8fbe56e9355b9a85.
+Compilation consumes the committed factory headers atcfcec95, with Embedding.h
+SHA25650f3e587600037f8752e548519880ea9c9334a211ebc63d4a9f8376b38824542.
 `compile.py --embedding-headers <committed-header-copy>` archives each header,
 source and exact compiler command/hash. Four ARM objects compile in
-`artifacts/derp/binder-build11/` (logbinder-compile11.log). The close wrapper
-also declares the agreed owner-only generic realm-invocation function; its shell
-implementation and full linked guest gate remain pending. This checkpoint does
+`artifacts/derp/binder-build12/` (logbinder-compile12.log). The close wrapper
+uses the committed owner-only generic realm-invocation function. The full linked
+guest gate remains pending. This checkpoint does
 not activate the kernel adapter automatically. Shell owns startup/launcher hooks.
