@@ -163,3 +163,45 @@ fn resolved_host_metadata_is_validated_and_preserved() {
     assert_eq!(Target::resolved("../escape",true,"folder",false),Err(Error::Path));
     assert_eq!(Target::resolved("",false,"text",false),Err(Error::Path));
 }
+#[test]
+fn reopened_window_is_recent_in_closed_history() {
+    let mut apps=Applications::new(1);
+    let first=apps.open(directory("first")).unwrap();
+    let close=apps.begin_close(first).unwrap();apps.finish_close(close,true).unwrap();
+    let mut second=None;
+    for i in 0..19 {
+        let app=apps.open(directory(&format!("later-{i}"))).unwrap();
+        if second.is_none(){second=Some(app);}
+        let close=apps.begin_close(app).unwrap();apps.finish_close(close,true).unwrap();
+    }
+    apps.reopen(first).unwrap();
+    let close=apps.begin_close(first).unwrap();apps.finish_close(close,true).unwrap();
+    let last=apps.open(directory("last")).unwrap();
+    let close=apps.begin_close(last).unwrap();apps.finish_close(close,true).unwrap();
+    assert_eq!(apps.reopen(second.unwrap()),Err(Error::Unknown));
+    apps.reopen(first).unwrap();
+}
+#[test]
+fn rejected_factory_without_a_producer_leaves_no_ghost_and_preserves_browser() {
+    use aluminos_desktop::{Desktop,shell::{Registry,WindowRole}};
+    use aluminos_scene::{Rect,Color};
+    let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(3);
+    let bounds=Rect{x:40,y:50,width:600,height:400};
+    let browser=registry.create(&mut desktop,WindowRole::Browser,bounds,Color::rgba(0,0,0,255)).unwrap();
+    let browser_view=registry.view(browser).unwrap();
+    let mut before=aluminos_scene::Frame::new(1024,768,4096).unwrap();desktop.render(&mut before);
+    let mut apps=Windows::new(1,"host-library").unwrap();
+    let rejected=apps.open(&mut desktop,&mut registry,directory(""),bounds).unwrap();
+    let old_view=apps.view(&registry,rejected).unwrap();
+    assert_eq!(apps.abort_unpublished(&mut desktop,&mut registry,rejected,ProducerState::Draining),Err(Error::State));
+    assert!(registry.view(rejected).is_some());
+    apps.abort_unpublished(&mut desktop,&mut registry,rejected,ProducerState::NeverStarted).unwrap();
+    assert_eq!(registry.view(rejected),None);assert_eq!(apps.app_for_view(&registry,old_view),Err(Error::Unknown));
+    assert_eq!(registry.live().count(),1);assert_eq!(registry.view(browser),Some(browser_view));
+    let mut after=aluminos_scene::Frame::new(1024,768,4096).unwrap();desktop.render(&mut after);
+    assert_eq!(after.bytes(),before.bytes(),"factory rollback must restore the actual desktop raster");
+    let retry=apps.open(&mut desktop,&mut registry,directory(""),bounds).unwrap();
+    assert_ne!(retry,rejected);assert_ne!(apps.view(&registry,retry).unwrap(),old_view);
+    apps.ready(&registry,apps.view(&registry,retry).unwrap()).unwrap();
+    assert_eq!(apps.abort_unpublished(&mut desktop,&mut registry,retry,ProducerState::NeverStarted),Err(Error::State));
+}

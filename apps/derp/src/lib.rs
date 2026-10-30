@@ -62,6 +62,9 @@ impl Applications {
         e.phase=if ready {Phase::Closed}else if was_ready {Phase::Ready}else{Phase::Loading};
         // Match the desktop client: retain the last twenty closed targets.
         if ready {
+            // Order history by the actual close, including reclosed old apps.
+            let index=self.entries.iter().position(|e|e.id==token.app).unwrap();
+            let closed=self.entries.remove(index);self.entries.push(closed);
             while self.entries.iter().filter(|e|e.phase==Phase::Closed).count()>20 {
                 let oldest=self.entries.iter().position(|e|e.phase==Phase::Closed).unwrap();
                 self.entries.remove(oldest);
@@ -199,3 +202,20 @@ impl Windows {
 }
 
 pub mod associations;
+
+/// The image factory reports this only from its actual construction lifetime.
+/// Draining is not proof of callback/paint quiescence.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ProducerState { NeverStarted, Running, Draining }
+impl Windows {
+    /// Roll back a window allocated before a factory rejected construction.
+    /// The image must prove NeverStarted; a merely closed/draining producer must
+    /// instead use the queued stop and verified completion protocol.
+    pub fn abort_unpublished(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,id:AppId,producer:ProducerState)->Result<(),Error> {
+        if producer!=ProducerState::NeverStarted || self.service.apps.entry(id)?.phase!=Phase::Loading {return Err(Error::State);}
+        let token=registry.begin_close(id).map_err(|_|Error::State)?;
+        registry.finish_close(desktop,token,true).map_err(|_|Error::State)?;
+        self.service.apps.entries.retain(|e|e.id!=id);
+        Ok(())
+    }
+}
