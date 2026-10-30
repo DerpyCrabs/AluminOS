@@ -16,11 +16,11 @@ struct Entry {
     app: AppWindowId, role: WindowRole, bounds: Rect, color: Color,
     live: Option<(WindowId, ViewId)>, closing: Option<CloseToken>,
 }
-pub struct Registry { entries: Vec<Entry>, next_app: u64, next_view: u64, next_close: u64 }
+pub struct Registry { entries: Vec<Entry>, next_app: u64, next_view: u64, next_close: u64, adopting: bool }
 impl Registry {
     /// Reserve IDs below first_view for pre-existing views (e.g. legacy browser).
     pub fn new(first_view: u64) -> Self {
-        Self { entries: Vec::new(), next_app: 1, next_view: first_view, next_close: 1 }
+        Self { entries: Vec::new(), next_app: 1, next_view: first_view, next_close: 1, adopting: true }
     }
     fn allocate(counter: &mut u64) -> Result<u64, Error> {
         let value=*counter;
@@ -29,8 +29,10 @@ impl Registry {
         Ok(value)
     }
     /// Adopt a boot-created native window into the same lifecycle registry.
+    /// Bootstrap adoption ends before managed creation or close begins, so a
+    /// retired engine identity can never enter through this compatibility path.
     pub fn adopt(&mut self,desktop:&Desktop,role:WindowRole,window:WindowId,view:ViewId,color:Color)->Result<AppWindowId,Error> {
-        if view.0==0 || self.entries.iter().any(|e|e.live.is_some_and(|(w,v)|w==window || v==view)) {return Err(Error::InvalidNode);}
+        if !self.adopting || view.0==0 || self.entries.iter().any(|e|e.live.is_some_and(|(w,v)|w==window || v==view)) {return Err(Error::InvalidNode);}
         let bounds=desktop.bounds(window).ok_or(Error::InvalidNode)?;
         let next=view.0.checked_add(1).ok_or(Error::InvalidNode)?;
         let app=AppWindowId(Self::allocate(&mut self.next_app)?);
@@ -43,6 +45,7 @@ impl Registry {
         let window=desktop.add_window(bounds,color)?;
         desktop.focus_window(window)?;
         self.entries.push(Entry { app, role, bounds, color, live:Some((window,view)), closing:None });
+        self.adopting=false;
         Ok(app)
     }
     pub fn window(&self, id: AppWindowId) -> Option<WindowId> {
@@ -61,7 +64,7 @@ impl Registry {
         let entry=self.entries.iter_mut().find(|e|e.app==id && e.live.is_some()).ok_or(Error::InvalidNode)?;
         if entry.closing.is_some() {return Err(Error::InvalidNode);}
         let token=CloseToken {app:id,generation:Self::allocate(&mut self.next_close)?};
-        entry.closing=Some(token);Ok(token)
+        entry.closing=Some(token);self.adopting=false;Ok(token)
     }
     /// true removes the retained window; false cancels close after failed flush.
     /// The caller must stop the corresponding engine view before final removal.

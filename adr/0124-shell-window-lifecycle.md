@@ -30,3 +30,10 @@ Actual ARM/KVM input guest closes on `a` release, restores the underlying focus,
 reopens on `b` with the resized geometry and a different view ID, then passes the
 existing independent full-raster oracle. This does not establish browser-view
 creation/destruction or JS native bindings, which remain separate obligations.
+
+Boot-created windows can be adopted before managed creation or close begins.
+Parent review found that unrestricted adoption could reintroduce a retired view
+ID after close. The bootstrap phase now ends on successful create or begin_close.
+The failing retired-ID regression and five passing ARM lifecycle tests are
+retained on the coordinator under `target/parallel-arm-integration/adopt-*.log`.
+This adoption policy does not establish live multiview acceptance.

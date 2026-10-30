@@ -51,3 +51,16 @@ fn adopting_boot_browser_reserves_engine_identity_before_application_launches() 
  assert!(r.adopt(&d,WindowRole::Browser,w,ViewId(1),color()).is_err());
  let next=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();assert_eq!(r.view(next),Some(ViewId(3)));
 }
+
+#[test]
+fn boot_adoption_cannot_reintroduce_a_retired_engine_identity() {
+ use aluminos_desktop::shell::ViewId;
+ let mut d=Desktop::new(512,384).unwrap();let mut r=Registry::new(3);
+ let boot=d.add_window(bounds(),color()).unwrap();
+ let app=r.adopt(&d,WindowRole::Browser,boot,ViewId(1),color()).unwrap();
+ let token=r.begin_close(app).unwrap();r.finish_close(&mut d,token,true).unwrap();
+ let replacement=d.add_window(bounds(),color()).unwrap();
+ assert!(r.adopt(&d,WindowRole::Browser,replacement,ViewId(1),color()).is_err());
+ let fresh=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
+ assert_eq!(r.view(fresh),Some(ViewId(3)));
+}
