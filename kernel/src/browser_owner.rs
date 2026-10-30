@@ -136,6 +136,20 @@ impl BrowserOwner {
     pub(crate) fn with_desktop_registry<R>(&self,f:impl FnOnce(&mut aluminos_desktop::Desktop,&mut aluminos_desktop::shell::Registry)->R)->R {
         self.assert_owner();self.state(|s|f(&mut s.desktop,&mut s.window_registry))
     }
+    /// Notify after a native Desktop/Registry mutation. Call only after the
+    /// composition closure ends; no foreign callback is made under its borrow.
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn composition_changed(&self) {
+        self.assert_owner();
+        let (focused,primary)=self.state(|s|{
+            s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
+            s.render();s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
+            (s.desktop.focused(),s.browser_window())
+        });
+        let _mask=self.irq_mask();let mut input=self.inputs.borrow_mut();
+        let NativeSeat{routing,pending,..}=&mut *input;
+        routing.focus_view(focused,primary,pending);
+    }
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn shell_focus_view(&self,window:aluminos_desktop::WindowId) {
         let primary=self.state(|s|s.browser_window());
