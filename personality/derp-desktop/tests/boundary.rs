@@ -60,8 +60,12 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     assert_eq!(unsafe{aluminos_derp_v1_ready(view,&mut output)},1);
     let bad=[255u8];let bad=Bytes{data:bad.as_ptr(),size:1};
     assert_eq!(unsafe{aluminos_derp_v1_open(view,bad,0)},1);
-    assert_eq!(unsafe{aluminos_derp_v1_open(view,bytes("arm-notes.txt"),0)},0);
-    OPENS.with(|p|assert_eq!(&*p.borrow(),&["arm-notes.txt"]));
+    unsafe {
+        assert_eq!(aluminos_derp_v1_open(view,bytes("arm-notes.txt"),0),0);
+        assert_eq!(aluminos_derp_v1_open(view,bytes(""),0),0);
+    }
+    RUNTIME.open(view,String::new(),false).expect("legacy root opening remains supported");
+    OPENS.with(|p|assert_eq!(&*p.borrow(),&["arm-notes.txt","",""]));
     assert_eq!(core::mem::size_of::<ResolvedInput>(),40);
     let mut input=ResolvedInput{path:bytes("folder.with.dot"),media_type:bytes("folder"),directory:1,reader:1};
     assert_eq!(unsafe{aluminos_derp_v1_open_resolved(view,input)},0);

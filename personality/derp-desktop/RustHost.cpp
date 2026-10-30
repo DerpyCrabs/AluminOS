@@ -21,7 +21,7 @@ static ErrorOr<AluminOSDerp::Target> ready(u64 view)
     TargetOutput output{path,sizeof(path),0,0,0};
     if (aluminos_derp_v1_ready(view,&output) || output.size>sizeof(path) || output.kind>8 || output.reader>1) return failed();
     auto text=TRY(String::from_utf8({path,output.size}));
-    StringView media[]={"directory"sv,"image"sv,"video"sv,"audio"sv,"text"sv,"book"sv,"pdf"sv,"document"sv,"other"sv};
+    StringView media[]={"folder"sv,"image"sv,"video"sv,"audio"sv,"text"sv,"book"sv,"pdf"sv,"document"sv,"other"sv};
     auto media_type=media[output.kind];
     return AluminOSDerp::Target{move(text),output.kind==0,TRY(String::from_utf8(media_type)),output.reader!=0};
 }

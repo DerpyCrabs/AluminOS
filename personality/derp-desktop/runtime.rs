@@ -57,7 +57,7 @@ impl<B:NativeServices> Runtime<B> {
     pub fn open(&self,view:u64,path:String,reader:bool)->Result<(),Error> {
         let _enter=self.enter()?;
         self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
-        Target::new(&path,Kind::Text,reader)?;
+        Target::new(&path,if path.is_empty(){Kind::Directory}else{Kind::Text},reader)?;
         self.backend.request_open(ViewId(view),path,reader)
     }
     pub fn copy(&self,view:u64,paths:Vec<String>,cut:bool)->Result<(),Error> {
@@ -143,7 +143,7 @@ impl<B:NativeServices> Runtime<B> {
         let _enter=self.enter()?;
         self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
         let path=unsafe{text(path)}?;
-        Target::new(&path,Kind::Text,reader)?;
+        Target::new(&path,if path.is_empty(){Kind::Directory}else{Kind::Text},reader)?;
         self.backend.request_open(ViewId(view),path,reader)
     }
     /// # Safety

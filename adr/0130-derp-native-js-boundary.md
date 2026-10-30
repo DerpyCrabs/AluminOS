@@ -50,7 +50,7 @@ is retained in `target/parallel-arm-integration/derp-boundary-review/`. Review
 scope and remaining obligations are recorded in
 [the boundary review](../audits/2026-10-31-derp-language-boundary.md).
 
-## Addendum: resolved host metadata (source review pending)
+## Addendum: resolved host metadata (scoped source review accepted)
 
 The optional openResolved callable accepts the app's decoded host metadata, not
 window geometry/identity. A40-byte C input lends path/media-type UTF-8 ranges
@@ -65,3 +65,12 @@ This adds6 unsafe source tokens for the new input-range adapter/export, for40
 runtime tokens total; the actual-export regression now has16 tokens. ARM tests
 reject inconsistent metadata and wrong flags and preserve parent queue rollback.
 The C++ pair compiles with exact ARM flags, but guest installation is still open.
+The parent reviewed the six-token input/export delta and the four-token test
+delta, and reran the actual-export and eleven app tests on ARM. Review also
+exposed an empty-path regression: legacy openRoot uses the open(path) entry,
+which must validate its empty path as a directory while resolved file targets
+remain nonempty. Both Rust validators now retain that contract; its ARM actual-
+export regression fails before the fix and passes after it. Ready emits the
+host's `folder` media tag for directories. Parent ARM C++ objects and raw
+red/green results are retained in the existing parent review source and
+coordinator `target/parallel-arm-integration/derp-resolved-boundary-review/`.

@@ -14,8 +14,9 @@ Reviewed unsafe sites cover the owner-gated UnsafeCell, Sync contract, bounded
 borrowed UTF-8/array ranges and caller-owned output buffers, plus exports and
 tests. Output capacity is checked before consuming ready; copies do not retain
 foreign pointers. The actual owner and valid aligned/nonaliasing C++ ranges are
-unsafe backend/caller obligations. Exact budgets remain34 runtime/12 test tokens;
-the parent fix adds no unsafe operations. Concrete kernel ownership still needs
+unsafe backend/caller obligations. The initial review covered34 runtime/12 test
+tokens; the resolved-target addendum below brings these to40/16. The parent
+stop-admission fix adds no unsafe operations. Concrete kernel ownership still needs
 verification when its adapter exists.
 
 The native allocator mask ends before the reentry gate releases. No JS callback,
@@ -43,3 +44,17 @@ native close/drain and retained-reader proof, launch metadata resolution, paste,
 picker/export, restart and media consumer integration. Host fixtures prove none
 of these guest outcomes. No Linux-relative performance claim or complete
 I1–I12 audit is made.
+
+Resolved metadata addendum: parent reviewed `2235aed`, including the new borrowed
+40-byte C input, scalar flag/UTF-8/length checks, normalized path and semantic
+kind validation before an owned Target reaches the backend. The six new unsafe
+source tokens and four test tokens extend the same caller/owner obligations;
+no borrowed ranges escape and no second Registry appears. Parent ARM regression
+found legacy openRoot rejected by the stricter nonempty-file rule; both legacy
+Rust entry paths now validate the empty root as Directory. The actual C ABI test
+fails before that fix and passes after it, along with eleven app tests. Ready's
+directory tag matches the original server's `folder`. Both additive C++ objects
+were recompiled on ARM with the authenticated compiler/cache and current shell
+header. Raw data stays under
+`target/parallel-arm-integration/derp-resolved-boundary-review/`; the concrete
+kernel adapter and actual guest lifecycle remain outside this source review.
