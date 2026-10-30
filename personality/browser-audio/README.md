@@ -188,3 +188,39 @@ PlaybackStream pending-discard call. The earlier intentionally stricter
 pending-discard oracle rejected `run-1793402006275215983-4031525`; that data is
 retained. Real lower-driver pending-discard flush/reopen is independently covered
 in `drivers/audio/VERIFICATION.md`. Full shell/derp media acceptance remains open.
+
+### Lossless encoded input
+
+Set `ALUMINOS_AUDIO_CODEC=flac`, `ALUMINOS_AUDIO_LIFECYCLE=0` and
+`ALUMINOS_AUDIO_TEARDOWN=0` for a single encoded-clip qualification. Default is
+`wav`; other codec values fail admission. The dedicated audio fixture ignores
+an unrelated derp proxy environment, copies the embedded deterministic FLAC into
+the invocation, records `https/audio-codec` and serves its actual8805bytes with
+`audio/flac` and byte-range support. Fixture provenance is in
+`xtask/fixtures/README.md`. It encodes the unchanged known0.5s source; it is not a
+synthetic guest callback or a substitute for the normal decoder.
+
+Actual ARM8GiB GREEN: `run-1793403479156197804-4125273`, child
+`aarch64-browser-audio-1793403518479552307-4125273`. HTTPS requests record the
+actual `/native-tone.flac`8805-byte response, matching fixtureSHA51104a15... .
+The unchanged original engine/decoder and v6 platform object deliver all47920
+nonzero source samples; worker12 submits/retires24480frames. Host capture passes
+19460audible frames, stereo identity and440Hz/50.0half-period; fresh final Ended
+pixels and acknowledged quit pass, and the final capture was inspected.
+
+The previous Python fixture fails the new encoded-source selection regression.
+Current real TLS tests pass exact WAV/FLAC contents, MIME and valid/invalid ranges;
+the Rust caller also passes explicit FLAC with an unrelated dead derp proxy,
+and rejects unknown codec configuration before server admission. These checks
+are wired into the host gate. This adds one encoded format result, not a general
+codec, video or app-consumer acceptance claim. Logs and private encoding data
+remain in ignored `artifacts/platform/flac-*` and the dedicated target tree.
+
+Post-shell-integration rebase check on parent555492d:
+`run-1793403849316626138-4146975`, child
+`aarch64-browser-audio-1793403888916909773-4146975` again passes exact FLAC HTTP
+source,24480retired frames/47920nonzero samples,19460audible frames/50.0half-period,
+and actual final Ended (independent capture059 inspected). This explicit8GiB,
+one-vCPU launch records `-accel kvm`. The affected ARM browser/network suites,
+16 input tests, actual retained lifecycle/raster replay and source policy pass.
+The new shell feature is not enabled by the audio profile.

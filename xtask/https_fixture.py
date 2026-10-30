@@ -64,8 +64,9 @@ def native_audio_tone():
     return output.getvalue()
 
 
-def native_audio_page():
-    return b'''<!doctype html><meta charset="utf-8"><title>Native audio fixture</title>
+def native_audio_page(codec='wav'):
+    if codec not in ('wav','flac'):raise ValueError('unsupported audio fixture codec')
+    page=b'''<!doctype html><meta charset="utf-8"><title>Native audio fixture</title>
 <style>body{background:#18232d;color:#eff5fa;font:24px sans-serif}button{position:absolute;top:100px;width:260px;height:80px;font:24px sans-serif}#play{left:80px}#pause{left:380px}#replace{left:680px}#status{position:absolute;left:80px;top:220px}#phase{position:absolute;left:80px;top:340px;width:96px;height:32px;background:rgb(96,96,96)}</style>
 <button id="play">Play real media</button><button id="pause">Pause</button><button id="replace">Reload source</button><p id="status">Ready</p><div id="phase" aria-label="Media state"></div>
 <audio id="media" preload="auto" src="/native-tone.wav"></audio>
@@ -76,6 +77,7 @@ document.getElementById('play').onclick=()=>{started=true;media.play().then(rend
 document.getElementById('pause').onclick=()=>{media.pause();render()};
 document.getElementById('replace').onclick=()=>{started=false;media.load();render()};
 media.onplaying=render;media.onpause=render;media.onended=()=>{media.pause();render()};</script>'''
+    return page.replace(b'/native-tone.wav',f'/native-tone.{codec}'.encode())
 
 
 def browser_page(nonce):
@@ -164,6 +166,8 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
+    audio_codec=(directory/'audio-codec').read_text().strip() if (directory/'audio-codec').exists() else 'wav'
+    if audio_codec not in ('wav','flac'):raise ValueError('unsupported audio fixture codec')
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def log_message(self, *args):
@@ -222,9 +226,9 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
         do_DELETE = do_POST
         def do_GET(self):
             if self.derp_proxy(): return
-            if self.path in ('/native-audio','/native-tone.wav') and self.headers.get_all('Host')==['aluminos.test']:
-                tone=self.path=='/native-tone.wav'
-                payload=native_audio_tone() if tone else native_audio_page()
+            if self.path in ('/native-audio','/native-tone.wav','/native-tone.flac') and self.headers.get_all('Host')==['aluminos.test']:
+                tone=self.path!='/native-audio'
+                payload=(directory/'native-tone.flac').read_bytes() if self.path=='/native-tone.flac' else native_audio_tone() if tone else native_audio_page(audio_codec)
                 code=200;start=0;end=len(payload)-1
                 requested=self.headers.get('Range') if tone else None
                 if requested:
@@ -234,12 +238,12 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                     if end<start:self.send_error(416);return
                     code=206
                 self.send_response(code)
-                self.send_header('Content-Type','audio/wav' if tone else 'text/html; charset=utf-8')
+                self.send_header('Content-Type','audio/flac' if self.path=='/native-tone.flac' else 'audio/wav' if tone else 'text/html; charset=utf-8')
                 if code==206:self.send_header('Content-Range',f'bytes {start}-{end}/{len(payload)}')
                 self.send_header('Accept-Ranges','bytes')
                 self.send_header('Content-Length',str(end-start+1));self.send_header('Connection','close')
                 self.end_headers();self.wfile.write(payload[start:end+1]);self.close_connection=True
-                print(f'NATIVE AUDIO {"TONE" if tone else "PAGE"} response={code} bytes={end-start+1} nonce={nonce}',flush=True)
+                print(f'NATIVE AUDIO {"TONE" if tone else "PAGE"} codec={audio_codec} path={self.path} response={code} bytes={end-start+1} nonce={nonce}',flush=True)
                 return
             if os.environ.get('ALUMINOS_PAGE_LOAD') == '1' and self.path == '/page-load-blank' and self.headers.get_all('Host') == ['aluminos.test']:
                 payload=b'<!doctype html><title>Ready</title>'

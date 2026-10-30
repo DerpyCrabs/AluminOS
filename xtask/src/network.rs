@@ -68,14 +68,25 @@ impl Fixture {
     /// real peer handshake bounded by the existing30s guest connection budget;
     /// the independent450s whole-browser clock/lifecycle gate remains unchanged.
     pub fn start_browser(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_browser") }
-    pub fn start_audio(directory:&Path)->io::Result<Self>{Self::start_mode(directory,"serve_audio")}
+    pub fn start_audio(directory:&Path)->io::Result<Self>{
+        let codec=match std::env::var("ALUMINOS_AUDIO_CODEC") {
+            Ok(value)=>value,Err(std::env::VarError::NotPresent)=>"wav".into(),
+            Err(error)=>return Err(io::Error::other(error)),
+        };
+        if !matches!(codec.as_str(),"wav"|"flac") {return Err(io::Error::other("audio codec must be wav or flac"));}
+        fs::write(directory.join("audio-codec"),format!("{codec}\n"))?;
+        fs::write(directory.join("native-tone.flac"),include_bytes!("../fixtures/native-tone.flac"))?;
+        Self::start_mode(directory,"serve_audio")
+    }
     pub fn start_stress(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_stress") }
     pub fn start_worker(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_worker") }
     fn start_mode(directory: &Path, mode: &str) -> io::Result<Self> {
         let ready = directory.join("ready");
         if ready.exists() { return Err(io::Error::other("fixture directory already used")); }
-        let child = Command::new("python3").args(["-c", include_str!("../https_fixture.py"), mode]).arg(directory)
-            .stdin(Stdio::null()).stdout(fs::File::create(directory.join("requests.log"))?)
+        let mut command=Command::new("python3");
+        command.args(["-c", include_str!("../https_fixture.py"), mode]).arg(directory);
+        if mode=="serve_audio" {command.env_remove("ALUMINOS_DERP_ORIGIN");}
+        let child = command.stdin(Stdio::null()).stdout(fs::File::create(directory.join("requests.log"))?)
             .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
         let mut fixture = Self { child, directory: directory.to_owned() };
         let started = Instant::now();

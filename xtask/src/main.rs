@@ -1073,6 +1073,7 @@ fn host_checks(root: &Path) -> Result<()> {
     }
     checked(Command::new("python3").arg(root.join("xtask/test_memory_takeover.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_https_fixture.py")))?;
+    checked(Command::new("python3").arg(root.join("xtask/test_audio_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;
