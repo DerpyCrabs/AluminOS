@@ -5,18 +5,31 @@ use alloc::{string::{String,ToString},vec::Vec};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error { Path, Capacity, Unknown, State, Empty, Namespace, Exhausted }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Kind { Directory, Image, Video, Audio, Text, Reader }
+pub enum Kind { Directory, Image, Video, Audio, Text, Reader, Pdf, Document, Other }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Target { pub path:String, pub kind:Kind, pub reader:bool }
 impl Target {
     pub fn new(path:&str,kind:Kind,reader:bool)->Result<Self,Error> {
-        if path.len()>8192 || path.starts_with('/') || path.chars().any(char::is_control)
+        if (path.is_empty() && kind!=Kind::Directory) || path.len()>8192 || path.starts_with('/') || path.chars().any(char::is_control)
             || (!path.is_empty() && path.split('/').any(|p|p.is_empty()||p=="."||p=="..")) {
             return Err(Error::Path);
         }
         Ok(Self {path:path.to_string(),kind,reader})
     }
 }
+impl Target {
+    pub fn resolved(path:&str,directory:bool,media_type:&str,reader:bool)->Result<Self,Error> {
+        let kind=match (directory,media_type) {
+            (true,"folder")=>Kind::Directory,(false,"image")=>Kind::Image,
+            (false,"video")=>Kind::Video,(false,"audio")=>Kind::Audio,
+            (false,"text")=>Kind::Text,(false,"book")=>Kind::Reader,
+            (false,"pdf")=>Kind::Pdf,(false,"document")=>Kind::Document,
+            (false,"other")=>Kind::Other,_=>return Err(Error::Path),
+        };
+        Self::new(path,kind,reader)
+    }
+}
+
 pub use aluminos_desktop::shell::{AppWindowId as AppId, ViewId};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct CloseToken { app:AppId, sequence:u64 }
@@ -136,9 +149,10 @@ impl Windows {
         self.service.apps.entries.push(Entry{id,target,phase:Phase::Loading});
         Ok(id)
     }
-    pub fn view(&self,registry:&aluminos_desktop::shell::Registry,id:AppId)->Option<ViewId> {registry.view(id)}
+    pub fn view(&self,registry:&aluminos_desktop::shell::Registry,id:AppId)->Option<ViewId> {self.service.apps.target(id).ok()?;registry.view(id)}
     pub fn app_for_view(&self,registry:&aluminos_desktop::shell::Registry,view:ViewId)->Result<AppId,Error> {
-        self.service.apps.entries.iter().find(|e|registry.view(e.id)==Some(view)).map(|e|e.id).ok_or(Error::Unknown)
+        let id=registry.app_for_view(view).ok_or(Error::Unknown)?;
+        self.service.apps.target(id)?;Ok(id)
     }
     pub fn ready(&mut self,registry:&aluminos_desktop::shell::Registry,view:ViewId)->Result<Target,Error> {
         let id=self.app_for_view(registry,view)?;self.service.apps.ready(id)

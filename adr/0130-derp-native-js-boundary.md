@@ -49,3 +49,19 @@ An ARM actual-export regression fails before this fix and passes after it. Data
 is retained in `target/parallel-arm-integration/derp-boundary-review/`. Review
 scope and remaining obligations are recorded in
 [the boundary review](../audits/2026-10-31-derp-language-boundary.md).
+
+## Addendum: resolved host metadata (source review pending)
+
+The optional openResolved callable accepts the app's decoded host metadata, not
+window geometry/identity. A40-byte C input lends path/media-type UTF-8 ranges
+and two scalar booleans for one owner call. Rust validates8192/32-byte limits,
+boolean tags, normalized path and directory/media consistency before queuing an
+owned Target. Pdf/document/other retain their exact semantic kinds; no suffix
+inference is used by this path. The existing open signature remains available.
+NativeSource remains the sole window policy/Registry owner. Host metadata HTTP
+is performed in the copied Effect4 frontend before native dispatch.
+
+This adds6 unsafe source tokens for the new input-range adapter/export, for40
+runtime tokens total; the actual-export regression now has16 tokens. ARM tests
+reject inconsistent metadata and wrong flags and preserve parent queue rollback.
+The C++ pair compiles with exact ARM flags, but guest installation is still open.

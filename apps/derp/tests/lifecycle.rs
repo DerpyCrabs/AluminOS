@@ -110,6 +110,8 @@ fn registry_is_window_authority_and_retired_views_are_rejected() {
     assert_ne!(a,browser);assert_ne!(b,browser);
     assert_ne!(windows.view(&registry,a).unwrap(),browser_view);
     assert_ne!(windows.view(&registry,b).unwrap(),browser_view);
+    assert_eq!(windows.view(&registry,browser),None);
+    assert_eq!(windows.app_for_view(&registry,browser_view),Err(Error::Unknown));
     let view=windows.view(&registry,a).unwrap();
     assert_eq!(windows.ready(&registry,view).unwrap(),directory("Media"));
     windows.focus(&mut desktop,&mut registry,b).unwrap();
@@ -148,4 +150,16 @@ fn native_launch_associations_match_the_actual_derp_manifest() {
     assert_eq!(associations::classify("",false),Ok(Kind::Directory));
     assert_eq!(associations::classify("Unknown",false),Err(Error::Path));
     assert_eq!(associations::classify("Folder",true),Ok(Kind::Directory));
+}
+#[test]
+fn resolved_host_metadata_is_validated_and_preserved() {
+    for (name,kind) in [("image",Kind::Image),("video",Kind::Video),("audio",Kind::Audio),("text",Kind::Text),("book",Kind::Reader),("pdf",Kind::Pdf),("document",Kind::Document),("other",Kind::Other)] {
+        assert_eq!(Target::resolved("unusual.name",false,name,false).unwrap().kind,kind);
+    }
+    assert_eq!(Target::resolved("folder.with.dot",true,"folder",true).unwrap().kind,Kind::Directory);
+    for (directory,media) in [(false,"folder"),(true,"pdf"),(false,"unknown")] {
+        assert_eq!(Target::resolved("x",directory,media,false),Err(Error::Path));
+    }
+    assert_eq!(Target::resolved("../escape",true,"folder",false),Err(Error::Path));
+    assert_eq!(Target::resolved("",false,"text",false),Err(Error::Path));
 }

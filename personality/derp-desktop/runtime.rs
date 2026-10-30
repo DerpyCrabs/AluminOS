@@ -10,6 +10,9 @@ use core::{cell::UnsafeCell,sync::atomic::{AtomicBool,Ordering}};
 pub struct Bytes {pub data:*const u8,pub size:usize}
 #[repr(C)]
 pub struct TargetOutput {pub path:*mut u8,pub capacity:usize,pub size:usize,pub kind:u32,pub reader:u32}
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct ResolvedInput {pub path:Bytes,pub media_type:Bytes,pub directory:u32,pub reader:u32}
 /// # Safety
 /// The actual engine owner and allocator context must be checked. with_windows
 /// borrows the ONE persistent composition's app policy, Desktop and Registry;
@@ -23,6 +26,7 @@ pub unsafe trait NativeServices:Sync+'static {
     fn enter_native(&self)->Self::Mask;
     fn with_windows<R>(&self,f:impl FnOnce(&mut Windows,&mut Desktop,&mut Registry)->R)->R;
     fn request_open(&self,source:ViewId,path:String,reader:bool)->Result<(),Error>;
+    fn request_open_resolved(&self,source:ViewId,target:Target)->Result<(),Error>;
     /// Queue stop/drain outside all native borrows. Never invoke completion inline.
     /// An error must admit no stop work, allowing the close handshake to cancel.
     fn request_close(&self,view:ViewId,token:u64)->Result<(),Error>;
@@ -119,7 +123,7 @@ pub unsafe fn text(bytes:Bytes)->Result<String,Error> {
 pub unsafe fn target(target:Target,out:&mut TargetOutput)->Result<(),Error> {
     if out.capacity<target.path.len() || (!target.path.is_empty()&&out.path.is_null()) {return Err(Error::Capacity);}
     if !target.path.is_empty() {unsafe{core::ptr::copy_nonoverlapping(target.path.as_ptr(),out.path,target.path.len())};}
-    out.size=target.path.len();out.kind=match target.kind {Kind::Directory=>0,Kind::Image=>1,Kind::Video=>2,Kind::Audio=>3,Kind::Text=>4,Kind::Reader=>5};out.reader=u32::from(target.reader);Ok(())
+    out.size=target.path.len();out.kind=match target.kind {Kind::Directory=>0,Kind::Image=>1,Kind::Video=>2,Kind::Audio=>3,Kind::Text=>4,Kind::Reader=>5,Kind::Pdf=>6,Kind::Document=>7,Kind::Other=>8};out.reader=u32::from(target.reader);Ok(())
 }
 impl<B:NativeServices> Runtime<B> {
     /// # Safety
@@ -143,6 +147,17 @@ impl<B:NativeServices> Runtime<B> {
         self.backend.request_open(ViewId(view),path,reader)
     }
     /// # Safety
+    /// Each borrowed string range remains readable/immutable until return.
+    pub unsafe fn open_resolved_bytes(&self,view:u64,input:ResolvedInput)->Result<(),Error> {
+        let _enter=self.enter()?;
+        self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
+        if input.directory>1 || input.reader>1 || input.media_type.size>32 {return Err(Error::Path);}
+        let path=unsafe{text(input.path)}?;
+        let media_type=unsafe{text(input.media_type)}?;
+        let target=Target::resolved(&path,input.directory!=0,&media_type,input.reader!=0)?;
+        self.backend.request_open_resolved(ViewId(view),target)
+    }
+    /// # Safety
     /// Array and each string range are readable and immutable until return.
     pub unsafe fn copy_bytes(&self,view:u64,paths:*const Bytes,count:usize,cut:bool)->Result<(),Error> {
         let _enter=self.enter()?;
@@ -160,6 +175,7 @@ macro_rules! export_derp {
         #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_live(view:u64)->u32 {u32::from($runtime.live(view))}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_ready(view:u64,out:*mut $crate::TargetOutput)->u32 {u32::from(unsafe{$runtime.ready_into(view,out)}.is_err())}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_open(view:u64,path:$crate::Bytes,reader:u32)->u32 {if reader>1{return 1;}u32::from(unsafe{$runtime.open_bytes(view,path,reader!=0)}.is_err())}
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_open_resolved(view:u64,input:$crate::ResolvedInput)->u32 {u32::from(unsafe{$runtime.open_resolved_bytes(view,input)}.is_err())}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_copy(view:u64,paths:*const $crate::Bytes,count:usize,cut:u32)->u32 {if cut>1{return 1;}u32::from(unsafe{$runtime.copy_bytes(view,paths,count,cut!=0)}.is_err())}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_has_files(view:u64,out:*mut u32)->u32 {
             if out.is_null(){return 1;}match $runtime.has_files(view){Ok(value)=>{unsafe{out.write(u32::from(value))};0},Err(_)=>1}

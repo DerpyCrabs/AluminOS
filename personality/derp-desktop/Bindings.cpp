@@ -18,7 +18,7 @@ void configure(Native const& native)
 {
     aluminos_browser_v1_assert_owner_thread();
     VERIFY(!host);
-    VERIFY(native.live && native.ready && native.open && native.copy && native.has_files && native.begin_close && native.finish_close);
+    VERIFY(native.live && native.ready && native.open && native.open_resolved && native.copy && native.has_files && native.begin_close && native.finish_close);
     host = &native;
 }
 static JS::Value promise(JS::VM& vm, bool success, JS::Value value = JS::js_undefined())
@@ -94,6 +94,20 @@ static JS::ThrowCompletionOr<JS::Value> open(u64 view, JS::VM& vm)
     if (path.bytes().size()>8192) return promise(vm,false);
     return promise(vm,!host->open(view,path,vm.argument(1).to_boolean()).is_error());
 }
+static JS::ThrowCompletionOr<JS::Value> open_resolved(u64 view, JS::VM& vm)
+{
+    if (!live(view) || !vm.argument(0).is_object()) return promise(vm,false);
+    auto& value=vm.argument(0).as_object();
+    auto path=TRY(value.get(key("path"sv)));
+    auto directory=TRY(value.get(key("isDirectory"sv)));
+    auto media=TRY(value.get(key("mediaType"sv)));
+    auto reader=TRY(value.get(key("reader"sv)));
+    if (!path.is_string() || !media.is_string() || !directory.is_boolean() || (!reader.is_undefined() && !reader.is_boolean())) return promise(vm,false);
+    auto text=TRY(path.to_string(vm));auto media_type=TRY(media.to_string(vm));
+    if (text.bytes().size()>8192 || media_type.bytes().size()>32) return promise(vm,false);
+    Target target{move(text),directory.as_bool(),move(media_type),reader.to_boolean()};
+    return promise(vm,!host->open_resolved(view,target).is_error());
+}
 static JS::ThrowCompletionOr<JS::Value> root(u64 view, JS::VM& vm)
 {
     return promise(vm,live(view) && !host->open(view,""sv,false).is_error());
@@ -154,7 +168,7 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     VERIFY(live(view));
     static AluminOSShell::Method const methods[] = {
         {"onOpen"sv,1,on_open},{"onBeforeClose"sv,1,on_close},
-        {"ready"sv,0,ready},{"open"sv,2,open},{"openRoot"sv,0,root},
+        {"ready"sv,0,ready},{"open"sv,2,open},{"openResolved"sv,1,open_resolved},{"openRoot"sv,0,root},
         {"copy"sv,1,copy_files},{"cut"sv,1,cut_files},{"hasFileClipboard"sv,0,has_files},
         {"close"sv,0,request_close},{"drag"sv,1,unavailable},{"paste"sv,1,unavailable},
         {"importDrop"sv,2,unavailable},{"openDrop"sv,1,unavailable},

@@ -16,6 +16,7 @@ struct Native {
     bool (*live)(u64);
     ErrorOr<Target> (*ready)(u64);
     ErrorOr<void> (*open)(u64, StringView, bool);
+    ErrorOr<void> (*open_resolved)(u64, Target const&);
     ErrorOr<void> (*copy)(u64, ReadonlySpan<String>, bool cut);
     ErrorOr<bool> (*has_files)(u64);
     ErrorOr<u64> (*begin_close)(u64);

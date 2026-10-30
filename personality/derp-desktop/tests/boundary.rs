@@ -7,6 +7,7 @@ thread_local! {
     static OWNER:Cell<bool>=const{Cell::new(true)};
     static NATIVE:Cell<bool>=const{Cell::new(false)};
     static OPENS:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};
+    static RESOLVED:RefCell<Vec<Target>>=const{RefCell::new(Vec::new())};
     static CLOSES:RefCell<Vec<(ViewId,u64)>>=const{RefCell::new(Vec::new())};
     static CLOSE_FAIL:Cell<bool>=const{Cell::new(false)};
     static STOPPED:Cell<bool>=const{Cell::new(false)};
@@ -27,6 +28,7 @@ unsafe impl NativeServices for Backend {
         CLOSES.with(|c|c.borrow_mut().push((view,token)));Ok(())
     }
     fn producer_stopped(&self,_view:ViewId)->bool {STOPPED.with(Cell::get)}
+    fn request_open_resolved(&self,_view:ViewId,target:Target)->Result<(),Error>{assert!(NATIVE.with(Cell::get));RESOLVED.with(|r|r.borrow_mut().push(target));Ok(())}
     fn request_open(&self,view:ViewId,path:String,_reader:bool)->Result<(),Error> {
         assert!(NATIVE.with(Cell::get));
         // Simulated nested callback is rejected before any native borrow.
@@ -60,6 +62,14 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     assert_eq!(unsafe{aluminos_derp_v1_open(view,bad,0)},1);
     assert_eq!(unsafe{aluminos_derp_v1_open(view,bytes("arm-notes.txt"),0)},0);
     OPENS.with(|p|assert_eq!(&*p.borrow(),&["arm-notes.txt"]));
+    assert_eq!(core::mem::size_of::<ResolvedInput>(),40);
+    let mut input=ResolvedInput{path:bytes("folder.with.dot"),media_type:bytes("folder"),directory:1,reader:1};
+    assert_eq!(unsafe{aluminos_derp_v1_open_resolved(view,input)},0);
+    RESOLVED.with(|r|assert_eq!(&*r.borrow(),&[Target::resolved("folder.with.dot",true,"folder",true).unwrap()]));
+    input.directory=0;assert_eq!(unsafe{aluminos_derp_v1_open_resolved(view,input)},1);
+    input.directory=1;input.reader=2;assert_eq!(unsafe{aluminos_derp_v1_open_resolved(view,input)},1);
+    input.reader=0;input.path=bytes("../escape");assert_eq!(unsafe{aluminos_derp_v1_open_resolved(view,input)},1);
+    RESOLVED.with(|r|assert_eq!(r.borrow().len(),1));
     assert!(!NATIVE.with(Cell::get));
     let files=[bytes("arm-notes.txt")];
     assert_eq!(unsafe{aluminos_derp_v1_copy(view,files.as_ptr(),files.len(),0)},0);
