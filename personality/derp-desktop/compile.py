@@ -20,10 +20,10 @@ copy=output/'source/personality/derp-desktop';copy.mkdir(parents=True,exist_ok=T
 shell=output/'source/personality/browser-shell';shell.mkdir(parents=True,exist_ok=True)
 shutil.copyfile(a.shell_header,shell/'Bindings.h')
 records={'compiler':sha(compiler),'compile_commands':sha(cache/'compile_commands.json'),'shell_header':sha(a.shell_header),'sources':{}}
-for name in ('Bindings.h','Bindings.cpp','RustHost.cpp'):
+for name in ('Bindings.h','Bindings.cpp','RustHost.cpp','AppProfile.h','AppProfile.cpp'):
     shutil.copyfile(source/name,copy/name);records['sources'][name]=sha(source/name)
 (output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')
-for name in ('Bindings','RustHost'):
+for name in ('Bindings','RustHost','AppProfile'):
     command=flags[:];command[command.index('-o')+1]=str(output/(name+'.o'));command[command.index('-c')+1]=str(copy/(name+'.cpp'))
     (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
     subprocess.run(command,cwd=cache/'work/build/aarch64-browser',env=dict(os.environ,LD_LIBRARY_PATH=str(cache/'work/host/usr/lib/aarch64-linux-gnu')),check=True)
