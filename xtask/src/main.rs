@@ -19,6 +19,10 @@ fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
     }
     Ok(!negative && arch == Arch::X86_64 && (case == ImageCase::Cxx || case.is_browser()))
 }
+fn audio_platform_build_env(cmd:&mut Command,invocation:&Path,negative:bool) {
+    cmd.env_remove("ALUMINOS_AUDIO_PLATFORM_OBJECT");
+    if !negative {cmd.env("ALUMINOS_AUDIO_PLATFORM_OBJECT",invocation.join("audio-platform.o"));}
+}
 fn pin(key: &str) -> &'static str {
     include_str!("../dependencies.txt")
         .lines()
@@ -139,8 +143,8 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
             "--target",
         ])
         .arg(&build_target);
-    if case==ImageCase::BrowserAudio && env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()!=Ok("1") {
-        cmd.env("ALUMINOS_AUDIO_PLATFORM_OBJECT",invocation.join("audio-platform.o"));
+    if case==ImageCase::BrowserAudio {
+        audio_platform_build_env(&mut cmd,invocation,env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1"));
     }
     if native_x86 { cmd.arg("-Zjson-target-spec"); }
     // Separate build trees prevent feature-unification or stale artifact confusion.
@@ -1276,6 +1280,15 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn audio_negative_discards_inherited_platform_object() {
+        let mut cmd=Command::new("cargo");
+        cmd.env("ALUMINOS_AUDIO_PLATFORM_OBJECT","/stale/platform.o");
+        audio_platform_build_env(&mut cmd,Path::new("/frozen"),true);
+        assert_eq!(cmd.get_envs().find(|(key,_)|*key=="ALUMINOS_AUDIO_PLATFORM_OBJECT").unwrap().1,None);
+        audio_platform_build_env(&mut cmd,Path::new("/frozen"),false);
+        assert_eq!(cmd.get_envs().find(|(key,_)|*key=="ALUMINOS_AUDIO_PLATFORM_OBJECT").unwrap().1,Some(std::ffi::OsStr::new("/frozen/audio-platform.o")));
+    }
     #[test]
     fn native_float_abi_is_explicit_and_the_negative_cannot_enter_browser_profiles() {
         for case in [ImageCase::Cxx,ImageCase::Browser,ImageCase::BrowserSmp] {

@@ -84,7 +84,7 @@ pub extern "C" fn aluminos_audio_v1_begin(token:u64)->u32{
 }
 /// # Safety
 /// The admitted compiled native PlaybackStream adapter passes its own stable,
-/// aligned960-sample stack array for the entire call. The slice is copied before
+/// aligned960-sample StagedPeriod array for the entire call. The slice is copied before
 /// return and never retained. This ABI is not a public raw DMA capability.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_audio_v1_submit(token:u64,samples:*const i16,count:usize)->u32{

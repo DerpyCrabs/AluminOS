@@ -1,6 +1,7 @@
 # ADR0129: native PlaybackStream callback worker
 
-Status: proposed; requires independent parent review and real media qualification.
+Status: accepted for the scoped ARM decoded-WAV flow and source/lifetime review.
+App integration and broader playback/teardown qualification remain open.
 
 Implement the pinned LibMedia PlaybackStream platform interface in a new OS
 adapter object. It supplies the documented weak platform factory; original
@@ -25,7 +26,7 @@ not native IPC or a serialized protocol. The explicit profile has one CPU. The
 native holder mints nonreused stream tokens, binds one non-engine foreground task,
 checks CPU/task/token before every device operation and masks the short operation
 without yielding. The engine can reserve a stream, but cannot borrow its DMA
-queue. Every submitted960-sample pointer is the admitted adapter's stable stack
+queue. Every submitted960-sample pointer is the admitted adapter's stable owned
 array during the call; native code copies it before return. No raw DMA mapping
 escapes. Failed owners/queues remain quarantined; no privilege/address-space
 boundary or Linux/ALSA service is added.
@@ -65,3 +66,16 @@ and errors preserve it; a subsequent prepare cannot pull another callback.
 Drain includes that staged data, while discard deliberately drops it. The shared
 production helper passes1000 bounded Busy retries; a drop-on-Busy mutation fails.
 Device PCM ownership and callback-result ownership remain distinct lifetimes.
+
+The parent matched the actual v6 source/object/compiler provenance and the
+descriptor's76 archives plus bridge/resource to the frozen guest manifest,
+inspected its rendered Ended state and independently checked19460audible frames
+with50.0-sample half-period. The12 unsafe sites preserve the owner/CPU/mask and
+borrowed-pointer obligations described above; this is not a full milestone audit.
+Parent review also fixed inherited direct-build object selection in the negative
+control and inconsistent fixture endpoint declarations. ARM regressions fail
+before both corrections and pass after them; source policy and the complete
+xtask suite pass. The waveform and negative data remain under coordinator
+`target/parallel-arm-integration/browser-audio-review/` and the dedicated Spark1
+run paths in the adapter README. No native process or address-space boundary
+was added, and the frozen browser algorithm archives remain unchanged.

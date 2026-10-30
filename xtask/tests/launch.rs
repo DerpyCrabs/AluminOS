@@ -397,6 +397,10 @@ fn audio_launch_is_arm_only_and_rejects_extra_backends_and_devices() {
 
 #[test]
 fn browser_audio_memory_is_explicit_and_profile_stays_closed() {
+    for contract in [include_str!("../../board/qemu-virt/browser-audio-launch-contract.txt"),include_str!("../../board/qemu-virt/browser-audio-large-launch-contract.txt")] {
+        let fields:std::collections::BTreeMap<_,_>=contract.lines().filter_map(|line|line.split_once('=')).collect();
+        assert_eq!(fields["network-host-https-endpoint"],fields["fixture-endpoint"],"the frozen contract must declare the actual audio fixture endpoint consistently");
+    }
     assert_eq!(xtask::launch::audio_memory_value("2048"),Ok("2048M"));
     assert_eq!(xtask::launch::audio_memory_value("8192"),Ok("8192M"));
     for value in ["0","512","4096","all","8192M",""] {assert!(xtask::launch::audio_memory_value(value).is_err());}

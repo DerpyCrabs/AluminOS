@@ -3,7 +3,7 @@
 The pinned LibMedia PlaybackStream platform interface now has a native backend.
 Original decoder/mixer/provider code and all76 engine/dependency archives remain
 unchanged. The separate ARM platform object is frozen by SHA256; it supplies the
-weak platform factory documented by the original PlaybackStream.cpp. See proposed
+weak platform factory documented by the original PlaybackStream.cpp. See scoped
 ADR0129 for ownership, worker scheduling, clock and pointer-boundary limits.
 
 Runner/source: spark1, `/home/crab/Projects/AluminOS-platform-d72254c1`, two build
@@ -46,6 +46,9 @@ libslirp retains its existing8323b74... pin and explicit loader directory.
 For the genuine original-platform negative control, unset ALUMINOS_AUDIO_PLATFORM
 and set ALUMINOS_AUDIO_NEGATIVE=1. This links the original unavailable platform
 hook and must fail the audio gate. The source selection is recorded, not hidden.
+The build command removes an inherited `ALUMINOS_AUDIO_PLATFORM_OBJECT` before
+choosing the frozen positive object or original-hook negative, preventing a
+stale direct-build setting from changing which control was actually linked.
 The default profile stays2GiB; only2048/8192 are accepted, with separate exact
 board contracts. TLS crates were copied read-only from a known runner into the
 dedicated Cargo home after Spark1 DNS download failures; no host DNS or service
@@ -99,3 +102,11 @@ clock is an elapsed/accounted-queue estimate, not calibrated physical-speaker
 presentation time. Generic mixing, arbitrary hardware/rates and full audio/video
 codec parity are not claimed. Live pause/drain/discard/resume and app-consumer
 lifecycle qualification remain separately tracked beyond this one-play milestone.
+
+Parent review matched the v6 compiler/object/source and archive provenance,
+independently verified the waveform and inspected the real Ended capture. It
+also corrected the new contracts' host HTTPS declaration to18443 and added
+regressions for that consistency and inherited-object removal. The complete
+xtask suite, three object-freeze tests, Busy retention/mutation and six waveform
+controls pass on ARM in the separate parent source tree. Coordinator copies and
+red/green output are under `target/parallel-arm-integration/browser-audio-review/`.
