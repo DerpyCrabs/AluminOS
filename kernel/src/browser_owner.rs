@@ -130,6 +130,9 @@ impl BrowserOwner {
             self.die()
         }
     }
+    /// Borrow the persistent composition on its engine owner under the Host mask.
+    /// The closure must not call foreign code, pump, yield or unwind. Queue owned
+    /// work only after this borrow ends; no second Desktop or Registry is created.
     pub(crate) fn with_desktop_registry<R>(&self,f:impl FnOnce(&mut aluminos_desktop::Desktop,&mut aluminos_desktop::shell::Registry)->R)->R {
         self.assert_owner();self.state(|s|f(&mut s.desktop,&mut s.window_registry))
     }

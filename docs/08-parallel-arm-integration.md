@@ -181,3 +181,14 @@ These images and pixel counts are retained under coordinator
 diagnostic; they do not prove populated-body popup interaction or full shell
 lifecycle. The shell track is adding source/output comparisons with blank and
 occlusion negative controls before its embedding checkpoint is accepted.
+
+Shared composition access (`5ec82c6`) is integrated. BrowserOwner now lends the
+existing Desktop and one persistent Registry under its owner/Host mask; the
+Registry adopts the actual boot window/view and reserves view2 for the shell.
+Parent source review matched the field/allocator/adoption statements to the
+executed no-UI11 source snapshot. Seven ARM lifecycle regressions and source
+policy pass; output is retained under
+`target/parallel-arm-integration/owner-registry-review/`. This publishes the app
+adapter dependency, not factory/quiescence or app guest acceptance. Foreign work
+must run after the native borrow ends, and failed view creation must roll back
+the unpublished native window without relying on a nonexistent producer.
