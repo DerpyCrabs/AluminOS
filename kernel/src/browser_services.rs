@@ -246,11 +246,7 @@ impl State {
         #[cfg(feature="test-browser-smp")]
         { let _ = now; self.http.submit(Work { destination, request, roots, limits: self.limits }) }
         #[cfg(not(feature="test-browser-smp"))]
-        { match destination {
-            Destination::Resolved(route) => self.manager.start(route, request, roots, self.time, self.entropy, self.limits, now),
-            Destination::Resolve { server_name, authority, port, dns_server } => self.manager.start_queued_resolving(
-                server_name, authority, port, dns_server, request, roots, self.time, self.entropy, self.limits, now),
-        } }
+        { crate::browser_http_admission::start(&mut self.manager,destination,request,roots,self.time,self.entropy,self.limits,now) }
     }
     #[cfg(feature="test-browser-smp")]
     pub(crate) fn native_completions(&mut self, owner: &'static BrowserOwner) -> Vec<aluminos_executor::Task> {

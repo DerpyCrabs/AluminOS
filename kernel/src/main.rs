@@ -88,6 +88,8 @@ mod deadline_trace;
 mod browser_services;
 #[cfg(feature="test-browser")]
 mod browser_route;
+#[cfg(all(feature="test-browser",not(feature="test-browser-smp")))]
+mod browser_http_admission;
 #[cfg(any(feature = "test-browser", feature = "test-smp-memory"))]
 mod native_surfaces;
 #[cfg(feature = "test-browser")]

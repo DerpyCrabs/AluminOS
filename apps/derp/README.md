@@ -1,0 +1,52 @@
+# Derp integration (in progress)
+
+ARM host tests on spark-3:
+
+```sh
+cargo +nightly-2026-10-26 test --manifest-path apps/derp/Cargo.toml --target-dir target/derp-tests -j4
+python3 apps/derp/tests/proxy_test.py
+python3 xtask/test_snapshot.py
+```
+
+The reference is `/home/crab/Projects/derp-media-server`, revision
+`68ce81bb259105f78ce1196a9ef4b1320b3a982d` plus its existing worktree state.
+Original files are untouched. Dedicated remote copy/build/state and retained
+failed runs are under spark-3 `~/Projects/AluminOS-derp-7715dbfc/artifacts/derp/`.
+`reference-provenance.json` records source and existing frontend asset digests;
+the copied Cargo.toml alone adds `[workspace]` for isolated builds.
+
+Red-green evidence: `history-red.log` then `lifecycle-green.log`; parent-found
+loading-veto case `phase-red.log` then `lifecycle-green02.log`; seven typed
+service tests in `service-green.log`. These run natively on ARM Linux, not in
+the AluminOS guest. They do not establish native app/window integration.
+
+Compatibility diagnostic (backend already running on its dedicated port):
+
+```sh
+ALUMINOS_DERP_ORIGIN=http://127.0.0.1:31983 \
+ALUMINOS_ARM_BROWSER_CANDIDATE=osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c \
+CARGO_BUILD_JOBS=4 cargo +nightly-2026-10-26 xtask run --target aarch64 --case browser-google --timeout 180
+```
+
+This opt-in test uses the real `/desktop` frontend and host backend through the
+fixture TLS endpoint. It does not supply `window.derpDesktop`; the native bridge
+and multiple browser views remain integration work. Do not count a successful
+URL load as media support or native acceptance.
+
+Current compatibility failures (retained, not acceptance):
+
+- guest03: real `/desktop` HTTP200, native response parser rejects missing proxy
+  framing; fixed proxy now emits length/chunk framing.
+- guest05: main JS loads, module/font fan-out hits four-transport Capacity and
+  app is blank. Production fixed-route admission now uses the existing finite
+  queue, with eight-request real-TLS regression red then green.
+- guest06: full module graph HTTP200 after fix, but rendered body remains blank.
+  Runtime error/rejection diagnostics in the ignored frontend copy are pending.
+
+Remaining required flows: native JS callable dispatch and ready/open events,
+multiple app views and independent input/focus, async document flush on close,
+reopen with retired-view rejection, server-scoped file copy/cut/paste, picker
+selection/export/download, text save, image display, audio/video decode/output
+and cross-window media focus. Registry policy tests establish none of the guest
+flows by themselves. Audio's candidate native adapter is LibMedia Audio
+PlaybackStream below AudioMixingSink; PCM driver work is a separate track.

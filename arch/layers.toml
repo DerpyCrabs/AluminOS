@@ -211,3 +211,8 @@ allow = ["spin"]
 [[layer]]
 path = "tests/mapping-performance/frame-pool"
 allow = ["kernel/memory"]
+
+# Derp app policy uses native typed values; no browser or host transport dependency.
+[[layer]]
+path = "apps/derp"
+allow = ["ui/desktop", "ui/scene"]

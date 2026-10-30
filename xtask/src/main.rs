@@ -141,6 +141,12 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     if native_x86 { cmd.arg("-Zjson-target-spec"); }
     // Separate build trees prevent feature-unification or stale artifact confusion.
     cmd.arg("--target-dir").arg(output.join("cargo"));
+    if std::env::var("ALUMINOS_DERP_ORIGIN").is_ok() {
+        if arch != Arch::Aarch64 || !case.is_diagnostic_browser() {
+            return Err("derp compatibility run requires ARM diagnostic browser".into());
+        }
+        cmd.args(["--features", "test-browser-derp"]);
+    }
     if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
         if !case.is_diagnostic_browser() { return Err("input latency requires diagnostic browser".into()); }
         cmd.args(["--features", "test-input-latency"]);

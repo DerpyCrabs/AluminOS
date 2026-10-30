@@ -567,3 +567,6 @@ version = 1
 "ui/desktop/src/shell.rs" = 0
 "ui/desktop/tests/lifecycle.rs" = 0
 "ui/desktop/tests/output.rs" = 0
+"apps/derp/src/lib.rs" = 0
+"apps/derp/tests/lifecycle.rs" = 0
+"kernel/src/browser_http_admission.rs" = 0

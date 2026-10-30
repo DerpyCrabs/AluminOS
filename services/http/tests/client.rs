@@ -1,3 +1,5 @@
+#[path="../../../kernel/src/browser_http_admission.rs"]
+mod browser_http_admission;
 use aluminos_net::{Error as DriverError, Frame, FrameRef, FrameSink, MacAddress, NetworkDevice};
 use aluminos_network::*;
 use aluminos_http::client::{Manager, Route, Request, Limits, Event};

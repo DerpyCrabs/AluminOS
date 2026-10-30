@@ -12,6 +12,21 @@ import time
 import threading
 
 
+def derp_origin(value):
+    """A dedicated host-side backend for real app compatibility experiments.
+
+    This is outside the guest and is not the native service bridge.
+    """
+    from urllib.parse import urlsplit
+    url = urlsplit(value)
+    if (url.scheme != 'http' or url.hostname != '127.0.0.1' or
+        url.username is not None or url.password is not None or
+        url.path not in ('', '/') or url.query or url.fragment or
+        url.port is None or not 1 <= url.port <= 65535):
+        raise ValueError('derp origin must be a dedicated loopback HTTP port')
+    return url.port
+
+
 def prepare(directory):
     directory = Path(directory)
     directory.mkdir(mode=0o700)
@@ -124,7 +139,60 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5):
         protocol_version = "HTTP/1.1"
         def log_message(self, *args):
             pass
+        def derp_proxy(self):
+            origin = os.environ.get('ALUMINOS_DERP_ORIGIN')
+            if origin is None:
+                return False
+            if self.headers.get_all('Host') != ['aluminos.test']:
+                self.send_error(400)
+                return True
+            import http.client
+            port = derp_origin(origin)
+            length = int(self.headers.get('Content-Length', '0'))
+            if length < 0 or length > 16 * 1024 * 1024:
+                self.send_error(413)
+                return True
+            body = self.rfile.read(length) if length else None
+            headers = {k:v for k,v in self.headers.items()
+                       if k.lower() not in ('host','connection','accept-encoding','content-length')}
+            connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+            try:
+                connection.request(self.command, self.path, body=body, headers=headers)
+                response = connection.getresponse()
+                self.send_response(response.status)
+                for key,value in response.getheaders():
+                    if key.lower() not in ('connection','transfer-encoding','content-length'):
+                        self.send_header(key,value)
+                # The guest HTTP parser requires explicit framing. read1()
+                # decodes upstream chunks, so reframe those decoded bytes.
+                chunked = response.length is None
+                if chunked:
+                    self.send_header('Transfer-Encoding', 'chunked')
+                else:
+                    self.send_header('Content-Length', str(response.length))
+                self.send_header('Connection','close')
+                self.end_headers()
+                print(f'DERP {self.command} {self.path} status={response.status}', flush=True)
+                while chunk := response.read1(65536):
+                    if chunked:
+                        self.wfile.write(f'{len(chunk):x}\r\n'.encode() + chunk + b'\r\n')
+                    else:
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+                if chunked: self.wfile.write(b'0\r\n\r\n')
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass
+            finally:
+                connection.close()
+                self.close_connection=True
+            return True
+        def do_POST(self):
+            if not self.derp_proxy(): self.send_error(405)
+        do_PUT = do_POST
+        do_PATCH = do_POST
+        do_DELETE = do_POST
         def do_GET(self):
+            if self.derp_proxy(): return
             if os.environ.get('ALUMINOS_PAGE_LOAD') == '1' and self.path == '/page-load-blank' and self.headers.get_all('Host') == ['aluminos.test']:
                 payload=b'<!doctype html><title>Ready</title>'
                 self.send_response(200)

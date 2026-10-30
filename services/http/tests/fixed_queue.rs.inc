@@ -64,8 +64,8 @@ fn eight_queued_fixed_routes_promote_fifo_and_complete_over_real_tls() {
         .map(|index| {
             let mut request = request();
             request.path = format!("/queued/{index}").into_bytes();
-            m.start_queued(
-                route(),
+            browser_http_admission::start(
+                &mut m, aluminos_http::worker::Destination::Resolved(route()),
                 request,
                 vec![root.clone()],
                 &CLOCK,

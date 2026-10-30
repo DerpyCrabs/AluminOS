@@ -393,7 +393,9 @@ static TLS_CLOCK:TlsClock = TlsClock;
 static TLS_ENTROPY:TlsEntropy = TlsEntropy;
 static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
 
-pub const INITIAL_URL: &str = if cfg!(feature="test-input-latency") {
+pub const INITIAL_URL: &str = if cfg!(feature="test-browser-derp") {
+    "https://aluminos.test/desktop"
+} else if cfg!(feature="test-input-latency") {
     "https://aluminos.test/input-latency"
 } else if cfg!(feature="test-page-load") {
     "https://aluminos.test/page-load-blank"

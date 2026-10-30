@@ -1,0 +1,171 @@
+#![no_std]
+#![forbid(unsafe_code)]
+extern crate alloc;
+use alloc::{string::{String,ToString},vec::Vec};
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Error { Path, Capacity, Unknown, State, Empty, Namespace, Exhausted }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Kind { Directory, Image, Video, Audio, Text, Reader }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Target { pub path:String, pub kind:Kind, pub reader:bool }
+impl Target {
+    pub fn new(path:&str,kind:Kind,reader:bool)->Result<Self,Error> {
+        if path.len()>8192 || path.starts_with('/') || path.chars().any(char::is_control)
+            || (!path.is_empty() && path.split('/').any(|p|p.is_empty()||p=="."||p=="..")) {
+            return Err(Error::Path);
+        }
+        Ok(Self {path:path.to_string(),kind,reader})
+    }
+}
+pub use aluminos_desktop::shell::{AppWindowId as AppId, ViewId};
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct CloseToken { app:AppId, sequence:u64 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Phase { Loading, Ready, Closing(CloseToken,bool), Closed }
+struct Entry { id:AppId, target:Target, phase:Phase }
+pub struct Applications { entries:Vec<Entry>, capacity:usize, next:u64, sequence:u64 }
+impl Applications {
+    pub fn new(capacity:usize)->Self {Self {entries:Vec::new(),capacity,next:1,sequence:1}}
+    fn entry(&mut self,id:AppId)->Result<&mut Entry,Error> {self.entries.iter_mut().find(|e|e.id==id).ok_or(Error::Unknown)}
+    pub fn open(&mut self,target:Target)->Result<AppId,Error> {
+        Target::new(&target.path,target.kind,target.reader)?;
+        if self.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=self.capacity {return Err(Error::Capacity);}
+        let id=AppId(self.next); self.next=self.next.checked_add(1).ok_or(Error::Exhausted)?;
+        self.entries.push(Entry{id,target,phase:Phase::Loading}); Ok(id)
+    }
+    pub fn ready(&mut self,id:AppId)->Result<Target,Error> {
+        let e=self.entry(id)?; if e.phase!=Phase::Loading {return Err(Error::State);}
+        e.phase=Phase::Ready; Ok(e.target.clone())
+    }
+    pub fn target(&self,id:AppId)->Result<&Target,Error> {self.entries.iter().find(|e|e.id==id).map(|e|&e.target).ok_or(Error::Unknown)}
+    pub fn begin_close(&mut self,id:AppId)->Result<CloseToken,Error> {
+        let sequence=self.sequence; self.sequence=self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
+        let e=self.entry(id)?; if matches!(e.phase,Phase::Closing(..)|Phase::Closed) {return Err(Error::State);}
+        let token=CloseToken{app:id,sequence}; e.phase=Phase::Closing(token,e.phase==Phase::Ready); Ok(token)
+    }
+    pub fn finish_close(&mut self,token:CloseToken,ready:bool)->Result<bool,Error> {
+        let e=self.entry(token.app)?; let Phase::Closing(expected,was_ready)=e.phase else {return Err(Error::State);};
+        if expected!=token {return Err(Error::State);}
+        e.phase=if ready {Phase::Closed}else if was_ready {Phase::Ready}else{Phase::Loading};
+        // Match the desktop client: retain the last twenty closed targets.
+        if ready {
+            while self.entries.iter().filter(|e|e.phase==Phase::Closed).count()>20 {
+                let oldest=self.entries.iter().position(|e|e.phase==Phase::Closed).unwrap();
+                self.entries.remove(oldest);
+            }
+        }
+        Ok(ready)
+    }
+    pub fn reopen(&mut self,id:AppId)->Result<(),Error> {
+        if !self.entries.iter().any(|e|e.id==id) {return Err(Error::Unknown);}
+        if self.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=self.capacity {return Err(Error::Capacity);}
+        let e=self.entry(id)?; if e.phase!=Phase::Closed {return Err(Error::State);}
+        e.phase=Phase::Loading; Ok(())
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Transfer { Copy, Cut }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Files { pub namespace:String, pub paths:Vec<String>, pub transfer:Transfer, pub generation:u64 }
+#[derive(Default)]
+pub struct FileClipboard { files:Option<Files>, sequence:u64 }
+impl FileClipboard {
+    pub fn set(&mut self,namespace:&str,paths:&[String],transfer:Transfer)->Result<u64,Error> {
+        if namespace.is_empty()||namespace.len()>8192 {return Err(Error::Namespace);}
+        if paths.is_empty() {return Err(Error::Empty);}
+        if paths.len()>1024 {return Err(Error::Capacity);}
+        for path in paths {Target::new(path,Kind::Text,false)?;}
+        let generation=self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
+        self.sequence=generation;
+        self.files=Some(Files {namespace:namespace.to_string(),paths:paths.to_vec(),transfer,generation}); Ok(generation)
+    }
+    pub fn read(&self,namespace:&str)->Result<&Files,Error> {
+        let files=self.files.as_ref().ok_or(Error::Empty)?;
+        if files.namespace!=namespace {return Err(Error::Namespace);} Ok(files)
+    }
+    pub fn complete(&mut self,generation:u64,success:bool) {
+        if success && self.files.as_ref().is_some_and(|f|f.generation==generation&&f.transfer==Transfer::Cut) {self.files=None;}
+    }
+}
+
+/// Direct native service dispatch. Foreign bindings convert JS arguments once,
+/// then call these typed methods on the UI owner, outside engine/native borrows.
+/// File paths name the configured host library; they are not guest file handles.
+pub enum Request {
+    Open(Target), Ready(AppId), BeginClose(AppId),
+    FinishClose(CloseToken, bool), Reopen(AppId),
+    Copy { paths:Vec<String>, transfer:Transfer }, HasFiles,
+    Clipboard, CompleteTransfer { generation:u64, success:bool },
+}
+#[derive(Debug,PartialEq,Eq)]
+pub enum Reply { Opened(AppId), Target(Target), Closing(CloseToken), Closed(bool), Files(Files), Boolean(bool), Generation(u64), Done }
+pub struct Service { pub apps:Applications, clipboard:FileClipboard, namespace:String }
+impl Service {
+    pub fn new(capacity:usize,namespace:&str)->Result<Self,Error> {
+        if namespace.is_empty() || namespace.len()>8192 || namespace.chars().any(char::is_control) {return Err(Error::Namespace);}
+        Ok(Self {apps:Applications::new(capacity),clipboard:FileClipboard::default(),namespace:namespace.to_string()})
+    }
+    pub fn dispatch(&mut self,request:Request)->Result<Reply,Error> {
+        Ok(match request {
+            Request::Open(target)=>Reply::Opened(self.apps.open(target)?),
+            Request::Ready(id)=>Reply::Target(self.apps.ready(id)?),
+            Request::BeginClose(id)=>Reply::Closing(self.apps.begin_close(id)?),
+            Request::FinishClose(token,ready)=>Reply::Closed(self.apps.finish_close(token,ready)?),
+            Request::Reopen(id)=>{self.apps.reopen(id)?;Reply::Done},
+            Request::Copy{paths,transfer}=>Reply::Generation(self.clipboard.set(&self.namespace,&paths,transfer)?),
+            Request::HasFiles=>Reply::Boolean(self.clipboard.read(&self.namespace).is_ok()),
+            Request::Clipboard=>Reply::Files(self.clipboard.read(&self.namespace)?.clone()),
+            Request::CompleteTransfer{generation,success}=>{self.clipboard.complete(generation,success);Reply::Done},
+        })
+    }
+}
+
+/// The shell Registry is the sole window/view identity and geometry backend.
+/// Policy phases record the app's loading/flush protocol, not another window.
+pub struct Windows { service:Service }
+pub struct WindowClose { policy:CloseToken, shell:aluminos_desktop::shell::CloseToken }
+impl Windows {
+    pub fn new(capacity:usize,namespace:&str)->Result<Self,Error> {
+        Ok(Self {service:Service::new(capacity,namespace)?})
+    }
+    pub fn open(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,target:Target,bounds:aluminos_scene::Rect)->Result<AppId,Error> {
+        Target::new(&target.path,target.kind,target.reader)?;
+        if self.service.apps.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=self.service.apps.capacity {return Err(Error::Capacity);}
+        let id=registry.create(desktop,aluminos_desktop::shell::WindowRole::Application,bounds,aluminos_scene::Color::rgba(255,255,255,255)).map_err(|_|Error::State)?;
+        self.service.apps.entries.push(Entry{id,target,phase:Phase::Loading});
+        Ok(id)
+    }
+    pub fn view(&self,registry:&aluminos_desktop::shell::Registry,id:AppId)->Option<ViewId> {registry.view(id)}
+    pub fn app_for_view(&self,registry:&aluminos_desktop::shell::Registry,view:ViewId)->Result<AppId,Error> {
+        self.service.apps.entries.iter().find(|e|registry.view(e.id)==Some(view)).map(|e|e.id).ok_or(Error::Unknown)
+    }
+    pub fn ready(&mut self,registry:&aluminos_desktop::shell::Registry,view:ViewId)->Result<Target,Error> {
+        let id=self.app_for_view(registry,view)?;self.service.apps.ready(id)
+    }
+    pub fn focus(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,id:AppId)->Result<(),Error> {
+        registry.focus(desktop,id).map_err(|_|Error::State)
+    }
+    pub fn begin_close(&mut self,registry:&mut aluminos_desktop::shell::Registry,view:ViewId)->Result<WindowClose,Error> {
+        let id=self.app_for_view(registry,view)?;
+        let policy=self.service.apps.begin_close(id)?;
+        match registry.begin_close(id) {
+            Ok(shell)=>Ok(WindowClose{policy,shell}),
+            Err(_)=>{self.service.apps.finish_close(policy,false)?;Err(Error::State)}
+        }
+    }
+    /// Caller stops the engine view after successful async flush and before
+    /// ready=true. A veto keeps both the retained window and prior app phase.
+    pub fn finish_close(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,token:WindowClose,ready:bool)->Result<bool,Error> {
+        let phase=self.service.apps.entry(token.policy.app)?.phase;
+        if !matches!(phase,Phase::Closing(expected,_) if expected==token.policy) {return Err(Error::State);}
+        registry.finish_close(desktop,token.shell,ready).map_err(|_|Error::State)?;
+        self.service.apps.finish_close(token.policy,ready)
+    }
+    pub fn reopen(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,id:AppId)->Result<ViewId,Error> {
+        if self.service.apps.entry(id)?.phase!=Phase::Closed {return Err(Error::State);}
+        if self.service.apps.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=self.service.apps.capacity {return Err(Error::Capacity);}
+        let view=registry.reopen(desktop,id).map_err(|_|Error::State)?;
+        self.service.apps.entry(id)?.phase=Phase::Loading;
+        Ok(view)
+    }
+}
