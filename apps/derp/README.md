@@ -90,3 +90,23 @@ invalid metadata rejection. `resolved-open-{red,green}.log` and
 Its first run (`compatibility10`) recorded real Ctrl+L/End/Backspace/Enter and
 accepted navigation to the host root, but the document stayed at `/desktop`
 until timeout. That failure is retained; root-page/input acceptance remains open.
+
+
+The root-page diagnostic (`run_compatibility.py … --root`) is separate from
+native app acceptance. On spark-3, `compatibility-root13` retained the text
+viewer timeout: the host fixture's single HTTP handler was held by SSE.
+`proxy-stream-red.log` reproduces the concurrent configuration handshake timeout;
+the fixed bounded 32-thread host fixture passes the two real TLS tests in
+`proxy-stream-green.log`. Guest transport bounds remain unchanged. Normal
+unmodified-output `compatibility-root14` then passed physical click/Enter, all
+18 module responses, actual text response and rendered “Derp ARM acceptance
+document” in arm-notes.txt (51.526 seconds). Raw captures and serial/QMP data:
+`target/xtask/logs/run-1793402167381450696-754425/` on the dedicated remote;
+driver logs/results are under `artifacts/derp/compatibility-root14*`.
+This is host-served app input/rendering evidence, without native window bindings.
+
+Lifecycle regressions also cover reopened closed-history ordering and rollback
+of an unpublished native window only with explicit NeverStarted producer proof.
+`history-reopen-red.log` and `no-producer-red.log` retain failures;
+`no-producer-green02.log` records 13 ARM tests, including full desktop raster
+restoration after no-producer rollback. Draining and Running cannot use rollback.

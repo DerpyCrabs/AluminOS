@@ -316,7 +316,7 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 super().process_request_thread(request, address)
             finally:
                 self.slots.release()
-    class Server(BoundedThreads if stress_gate else http.server.HTTPServer):
+    class Server(BoundedThreads if stress_gate or os.environ.get('ALUMINOS_DERP_ORIGIN') else http.server.HTTPServer):
         allow_reuse_address = True
         def get_request(self):
             sock, address = super().get_request()

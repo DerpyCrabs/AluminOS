@@ -154,6 +154,9 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
             return Err("derp compatibility run requires ARM diagnostic browser".into());
         }
         cmd.args(["--features", "test-browser-derp"]);
+        if std::env::var("ALUMINOS_DERP_ROOT").ok().as_deref()==Some("1") {
+            cmd.args(["--features", "test-browser-derp-root"]);
+        }
     }
     if std::env::var("ALUMINOS_SHELL").ok().as_deref()==Some("1") {
         if arch!=Arch::Aarch64 || case!=ImageCase::BrowserGpu {return Err("shell requires explicit ARM browser-gpu profile".into());}
