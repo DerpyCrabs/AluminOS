@@ -1,5 +1,26 @@
 # AluminOS · Goal for autonomous development
 
+## Active execution scope (2026-10-31)
+
+The current user request supersedes earlier target and runner restrictions:
+develop and test **ARM only**, in three parallel isolated worktrees using all
+three DGX Sparks. Preserve the single process, shared address space and privilege
+level; do not add security boundaries, Linux, Wayland or portals to the guest.
+
+The work comprises correctness and missing functionality; a Ladybird-rendered
+desktop shell with panel, decorations and composed browser content; EffectWeb
+and Effect for new web UI; derp-media-server application integration without
+editing that reference project; needed QEMU drivers and dynamic display modes;
+and measured performance and UI/UX improvements. UI-specific Ladybird embedding
+must be separate from unchanged browser-window engine behavior. Historical
+browser/benchmark semantics restrictions still apply to browser windows.
+
+The parent reviews and integrates completed worker commits, then notifies the
+other workers to rebase and repeat affected verification. Runner assignments,
+shared-file ownership and full-request acceptance are recorded in
+[the integration plan](docs/08-parallel-arm-integration.md). This scope update
+does not claim implementation or acceptance of any of those outcomes.
+
 ## Current execution instructions (2026-10-28)
 
 The active user goal is ARM/KVM SMP native execution and in-process parallel

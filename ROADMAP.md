@@ -5,6 +5,14 @@
 
 # AluminOS roadmap
 
+## Active work (2026-10-31)
+
+Three ARM-only tracks are implementing the Ladybird/EffectWeb shell,
+derp-media-server app integration, and QEMU driver/correctness/performance work.
+The [integration plan](docs/08-parallel-arm-integration.md) defines runner and
+source ownership and acceptance evidence. These outcomes remain open; the
+historical results below do not establish completion of this request.
+
 ARM SMP acceptance is complete within the user-corrected OS-only scope; see
 [the acceptance record](tests/runtime-performance/smp/ACCEPTANCE.md). CPU count comes from authenticated boot
 topology; fixed affinity is selected at spawn through caller policy, not encoded
