@@ -81,3 +81,35 @@ smoke remains ignored. The isolated source tree is
 `~/Projects/AluminOS-parent-qmp-fixture`. Red/green output is retained on the
 coordinator under `target/parallel-arm-integration/qmp-fixture/`. This result
 proves test reproducibility and protocol regressions only, not guest UI behavior.
+
+## Reviewed worker checkpoints
+
+The source snapshot fix (`4dd819b`) excludes root `artifacts/` and `.cache/`
+and all-depth Cargo `target/` output. Nested deterministic fixture directories
+remain included and retained symlinks remain rejected. Parent inspected the
+ARM red/green output and verified all three snapshot tests on spark-3. No tracked
+source currently lives under a `target/` directory.
+
+The native window lifecycle checkpoint (`6a58534`, metadata `6de822b`) restores
+focus on close, raises retained content on explicit focus, and gives reopened
+windows fresh view identities and retained geometry. Parent reviewed the diff,
+ADR0124, ARM/KVM input result, full-raster checks and the rendered capture. Merge
+`711f1dc` integrates these checkpoints. The actual guest command was
+`cargo +nightly-2026-10-26 xtask run --target aarch64 --case input --timeout 180`
+on spark-2 in the desktop source directory. Its retained run is
+`target/xtask/logs/run-1793396392135146317-2738402/` there; coordinator review
+artifacts are under `target/parallel-arm-integration/shell-review/`.
+
+This checkpoint does not implement Ladybird shell rendering or multiview. Apps
+can now bind the shared Registry while the desktop track implements embedding.
+The default ARM activation freezer has a historical source-lock mismatch;
+`tests/virtio-gpu/STATUS.md` documents the previously accepted explicit
+`osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c`
+candidate. Its use retains pin validation and does not repair the stale default
+closure or establish that a small-memory browser profile can run that bundle.
+
+Source policy initially failed four stale base registrations: two zero-unsafe
+files, TLS's existing RSA verifier dependency, and a browser-services test's
+native network dependency. Exact registration corrections (`904a429`) restore
+the bootstrap source check; all 26 policy regressions pass. This is source-policy
+evidence, not a complete runtime architecture audit.

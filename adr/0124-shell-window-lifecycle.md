@@ -1,6 +1,6 @@
 # Owner-local shell window lifecycle
 
-Status: proposed; parent review pending. Scope: native lifecycle only, not shell
+Status: accepted after scoped parent review. Scope: native lifecycle only, not shell
 UI or Ladybird multiview acceptance.
 
 The desktop shell owns geometry, z order and retained image readers. App identity
