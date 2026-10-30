@@ -54,6 +54,12 @@ impl Registry {
     pub fn view(&self, id: AppWindowId) -> Option<ViewId> {
         self.entries.iter().find(|e|e.app==id)?.live.map(|p|p.1)
     }
+    pub fn app_for_view(&self,view:ViewId)->Option<AppWindowId> {
+        self.entries.iter().find(|e|e.live.is_some_and(|(_,v)|v==view)).map(|e|e.app)
+    }
+    pub fn live(&self)->impl Iterator<Item=(AppWindowId,ViewId,WindowId,WindowRole,bool)> + '_ {
+        self.entries.iter().filter_map(|e|e.live.map(|(w,v)|(e.app,v,w,e.role,e.closing.is_some())))
+    }
     pub fn role(&self, id: AppWindowId) -> Option<WindowRole> {
         Some(self.entries.iter().find(|e|e.app==id)?.role)
     }

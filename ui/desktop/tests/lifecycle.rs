@@ -64,3 +64,11 @@ fn boot_adoption_cannot_reintroduce_a_retired_engine_identity() {
  let fresh=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
  assert_eq!(r.view(fresh),Some(ViewId(3)));
 }
+#[test]
+fn view_lookup_revokes_closed_identity_and_follows_fresh_reopen() {
+ let mut d=Desktop::new(512,384).unwrap();let mut r=Registry::new(3);
+ let a=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();let view=r.view(a).unwrap();
+ assert_eq!(r.app_for_view(view),Some(a));let token=r.begin_close(a).unwrap();
+ r.finish_close(&mut d,token,true).unwrap();assert_eq!(r.app_for_view(view),None);
+ let fresh=r.reopen(&mut d,a).unwrap();assert_ne!(view,fresh);assert_eq!(r.app_for_view(fresh),Some(a));assert_eq!(r.app_for_view(view),None);
+}
