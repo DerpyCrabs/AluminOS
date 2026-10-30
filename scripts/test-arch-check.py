@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 CHECK = pathlib.Path(__file__).with_name('arch-check.py').resolve()
-EXCLUDED_ROOTS = ('.git', 'target', '__pycache__', '.venv')
+EXCLUDED_ROOTS = ('.git', 'target', '__pycache__', '.venv', 'artifacts', '.cache')
 DEPENDENCY_TABLES = ('dependencies', 'dev-dependencies', 'build-dependencies',
                      'target.aarch64.dependencies', 'target.aarch64.dev-dependencies',
                      'target.aarch64.build-dependencies')

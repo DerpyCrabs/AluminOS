@@ -2,6 +2,7 @@
 """Conservative bootstrap source-policy lint, not an architecture proof. Python 3.11+."""
 import argparse
 import json
+import os
 import pathlib
 import re
 import sys
@@ -9,7 +10,7 @@ import tomllib
 
 # Only checkout-root output/metadata directories are exempt. The same names
 # below source directories may contain ordinary source files or whole crates.
-EXCLUDED_ROOTS = {'.git', 'target', '__pycache__', '.venv'}
+EXCLUDED_ROOTS = {'.git', 'target', '__pycache__', '.venv', 'artifacts', '.cache'}
 SOURCE = {'.rs', '.c', '.h', '.s', '.S', '.asm'}
 
 
@@ -117,8 +118,14 @@ def check(root):
             errors.append(f"{vendor['path']}: provenance lacks pinned upstream/revision")
         if not (root / vendor['license']).is_file():
             errors.append(f"{vendor['path']}: missing vendor license")
-    files = sorted(p for p in root.rglob('*') if p.is_file()
-                   and p.relative_to(root).parts[0] not in EXCLUDED_ROOTS)
+    files = []
+    for base, directories, names in os.walk(root, followlinks=False):
+        if pathlib.Path(base) == root:
+            directories[:] = [name for name in directories if name not in EXCLUDED_ROOTS]
+        files.extend(pathlib.Path(base) / name for name in names
+                     if (pathlib.Path(base) / name).is_file()
+                     and (pathlib.Path(base) != root or name not in EXCLUDED_ROOTS))
+    files.sort()
     seen = set()
     for file in files:
         rel = file.relative_to(root).as_posix()
