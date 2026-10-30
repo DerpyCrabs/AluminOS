@@ -176,6 +176,8 @@ input:focus-visible {
   left: 14px;
   width: 340px;
   max-width: calc(100% - 28px);
+  max-height: calc(100% - 67px);
+  overflow-y: auto;
   padding: 25px;
   background: #1b293c;
   border: 1px solid #405470;
@@ -212,6 +214,9 @@ input:focus-visible {
 }
 .app-tile:hover {
   background: #304c6e;
+}
+.app-tile + .app-tile {
+  margin-top: 8px;
 }
 .app-tile > span:nth-child(2) {
   flex: 1;

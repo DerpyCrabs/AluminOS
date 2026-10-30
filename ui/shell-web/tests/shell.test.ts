@@ -14,9 +14,10 @@ test('compiled shell routes controls through native identities and refreshes on 
   }
   const calls: unknown[][] = []
   const regions: unknown[] = []
+  let appLaunchAccepted = false
   window.HTMLElement.prototype.getBoundingClientRect = function () {
     if (this.classList.contains('panel')) return new window.DOMRect(0, 0, 1024, 40)
-    if (this.classList.contains('launcher')) return new window.DOMRect(14, 53, 340, 380)
+    if (this.classList.contains('launcher')) return new window.DOMRect(14, 53, 340, 470)
     return new window.DOMRect()
   }
   let state: ShellState = { revision: '1', output: { width: 1024, height: 768 }, focused: '9007199254740993', windows: [
@@ -27,6 +28,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     snapshot: () => state,
     setInteractiveRegions: value => { regions.push(value); return true },
     createBrowser: url => { calls.push(['createBrowser', url]); return true },
+    openApplication: id => { calls.push(['openApplication', id]); return appLaunchAccepted },
     navigate: (id, url) => { calls.push(['navigate', id, url]); return true },
     back: id => { calls.push(['back', id]); return true },
     forward: id => { calls.push(['forward', id]); return true },
@@ -64,10 +66,28 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.deepEqual(calls.pop(), ['focus', '9007199254740993'])
     ;(document.querySelector('.launcher-toggle') as any).click()
     await settle()
-    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }, { x: 14, y: 53, width: 340, height: 380 }])
+    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }, { x: 14, y: 53, width: 340, height: 470 }])
     ;(document.querySelector('.app-tile') as any).click()
     await settle()
     assert.deepEqual(calls.pop(), ['createBrowser', 'https://ladybird.org'])
+    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }])
+    ;(document.querySelector('.launcher-toggle') as any).click()
+    await settle()
+    const derp = () => document.querySelector('[data-application="derp"]') as any
+    assert.ok(derp(), 'the launcher exposes the native Derp application')
+    derp().click()
+    await settle()
+    assert.deepEqual(calls.pop(), ['openApplication', 'derp'])
+    assert.ok(document.querySelector('.launcher'), 'a rejected launch keeps the launcher available')
+    assert.match(document.querySelector('[role="alert"]')?.textContent ?? '', /application could not be opened/)
+    assert.equal(document.querySelectorAll('.task').length, 2, 'rejection cannot invent a window')
+    appLaunchAccepted = true
+    derp().click()
+    await settle()
+    assert.deepEqual(calls.pop(), ['openApplication', 'derp'])
+    assert.equal(document.querySelector('.launcher'), null)
+    assert.equal(document.querySelector('[role="alert"]'), null, 'accepted retry clears its previous error')
+    assert.equal(document.querySelectorAll('.task').length, 2, 'admission waits for the native window snapshot')
     assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 1024, height: 40 }])
     ;(document.querySelector('.close') as any).click()
     assert.deepEqual(calls.pop(), ['close', '9007199254740993'])

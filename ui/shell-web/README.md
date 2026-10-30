@@ -30,6 +30,15 @@ Only address-entry drafts are frontend state. Optional `canGoBack` and
 DOM regression verifies exact 64-bit identities and navigation dispatch, and
 fails against the prior bundle without browser controls.
 
+The launcher opens Derp through `openApplication('derp')`; the native app role
+chooses the root target and allocates its window. A rejected launch keeps the
+launcher available and shows an error. An accepted retry clears that error and
+closes the launcher, but creates no frontend window before the native snapshot.
+Browser launch uses the same admission/error lifecycle. The launcher scrolls
+within the current output bounds. ARM production-bundle tests cover rejected
+launch, retry and native-state ownership; physical Derp launch remains a guest
+integration gate.
+
 The read-only derp-workspace reference at
 `e6a69a15ae785526dd2603503f6e5ccb5658308d` informs native-owned window state,
 clipped title/control geometry, taskbar interactions and focused/unfocused chrome

@@ -29,7 +29,7 @@ function refresh() {
     owner.patch({ state, error: '', drafts })
   })
 }
-function accepted(ok: boolean) { if (!ok) throw new Error('The window could not complete that action') }
+function accepted(ok: boolean, message = 'The window could not complete that action') { if (!ok) throw new Error(message) }
 const promotedElements = new Set<HTMLElement>()
 let regionSignature = ''
 function publishRegions() {
@@ -53,7 +53,11 @@ const promotedSurface = domMount((element: HTMLElement) => {
   publishRegions()
   return () => { observer?.disconnect(); promotedElements.delete(element); publishRegions() }
 })
-function openBrowser(url: string) { perform(() => { accepted(bridge().createBrowser(url)); owner.patch({ launcher: false }); refresh() }) }
+function launch(action: () => boolean, message: string) {
+  perform(() => { accepted(action(), message); owner.patch({ launcher: false, error: '' }); refresh() })
+}
+function openBrowser(url: string) { launch(() => bridge().createBrowser(url), 'The browser could not be opened') }
+function openApplication() { launch(() => bridge().openApplication('derp'), 'The application could not be opened') }
 function focus(id: string) { perform(() => { accepted(bridge().focus(id)); refresh() }) }
 type Gesture = { readonly id: string; readonly pointer: number; readonly x: number; readonly y: number; readonly initial: Rect; readonly resize: boolean }
 let gesture: Gesture | undefined
@@ -109,7 +113,7 @@ const App = view<Model>(model => {
       <nav class="tasks" aria-label="Open windows">{list(state.windows, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
       <span class="system-status">{state.output.width} × {state.output.height}</span>
     </header>
-    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open a browser and make yourself at home.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
     {model.error ? <aside class="error" role="alert" use={promotedSurface}><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
   </main>
 })
