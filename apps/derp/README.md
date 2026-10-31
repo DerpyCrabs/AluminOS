@@ -744,3 +744,45 @@ engine change is involved. The host clipboard helper now rejects the read-only
 fixture before any guest input;19 oracle controls pass. Every normal new library
 also waits for actual file rows before content pointers. Clipboard parity is
 still open until the affected retry completes.
+
+## User-requested terminal checkpoint
+
+Development is paused at the explicit scope stop. Root owns final local native
+GUI startup; no worker local desktop VM was launched.
+
+Qualified finite x86 results on the original closure, normal assets and actual
+app: launch03 populated rows (104.449s including26.10s build); PNG05 physical
+open/rotation/raw320×180, real close4 with cancel/collection/FIFO, sameAppId3 +
+freshViewId5 reopen/reclose and continued shell popup (135.812s, QMPquit0).
+Original-size, rotated and reopened scanouts were inspected. No media-wide or
+reliable-readiness claim follows from this finite image flow.
+
+Clipboard06 remains a read-only-fixture negative. Corrected clipboard07 fails
+its stronger second-library wait at109.091s: view4 ready, root files200, toolbar
+and Loading, no actual rows, native clipboard read or host job. No further
+clipboard/feed guest, timer workaround, TS/native fix or green hunting follows.
+Actual x86 clipboard transfer and four-usable-app/shared-feed/primary progress
+remain UNQUALIFIED; earlier x86 host policy/feed/boundary checks remain host-only.
+The genuine in-flight failed-transfer veto and live feed unsubscribe remain open,
+as do writable editor/IME, picker/export/drag and full app audio/video obligations.
+
+Reproduction entry points from the dedicated Spark3 lane:
+`python3 -B apps/derp/run_native.py artifacts/NEW --target x86_64 --origin http://127.0.0.1:32010 --timeout 180`
+uses the explicit original closure pair, authenticated SDK and current shell
+assets described above. Accepted PNG replay:
+`python3 -B apps/derp/tests/native_interactions.py BOOT03 artifacts/NEW --target x86_64 --workflow image --origin http://127.0.0.1:32010`.
+No command is running at handback. BOOT03 is the exact retained launch03 path
+above; all writable firmware comes from its pinned frozen pristine template.
+
+Own remote root `/home/crab/Projects/AluminOS-derp-7715dbfc-x86` retains complete
+raw output. Manifest SHA256s: launch03 full244 receipts
+46b6281891d9dc4f2b4240f4bb1b06a8c3313a24c4e05c4b04c837d3ec61b73c;
+PNG05 586 receipts3291c73886ea8abc7700b41c37ac9de68b7897bcb4e6d64f0b07365ad3e91a1b;
+clipboard06 677 receipts01067694f6fdf62676a297074ece59c5762490eb557368af925e4003b84397e1;
+clipboard07 464 receipts3b2a4cccedfdae275d1ed95568878210e5848126e126a0108603125e88f2819a.
+All old loading, private-status, read-only and async66 failures remain preserved.
+`artifacts/final-user-pause-cleanup.json` records zero owned guests/backends/
+fixtures; only exact owned processes were stopped. Local inspected PNGs and
+portable test/mutation logs remain ignored under `target/derp-x86-parity/`.
+Latest host checks:5 target/fixture-forwarding controls,19 native oracle controls,
+virtual-row/readonly/ARM-status mutation reds and bootstrap source policy green.
