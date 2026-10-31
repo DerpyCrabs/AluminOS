@@ -289,3 +289,35 @@ One affected live predicate run is needed to record that successful tail through
 the full helper. The helper now freezes/hashes its new checker and positive RGB
 fixture dependencies beside the executed helper/oracle. Video/full-case flags
 remain false throughout.
+
+### Affected live helper05
+
+The corrected verifier's affected live replay passes on Spark1:
+
+```
+PYTHONDONTWRITEBYTECODE=1 python3 tests/desktop-media/run_modes.py \
+  target/xtask/logs/run-1793415488402221919-628153/aarch64-browser-desktop-media-1793415538079396701-628153 \
+  artifacts/platform/combined-modes05
+python3 tests/desktop-media/mode_oracle.py artifacts/platform/combined-modes05
+```
+
+This reuses the authenticated cf1 image; no native/frontend rebuild or change
+is inferred from the verifier correction. All four modes pass, followed by
+physical input creating native audio View4 and worker159 retiring192000frames/
+nonzero383360. The independent WAV again has176400frames/155680audible/error1/
+half-period50.0. The fresh final608x412 player passes latest128-sample body and
+448-sample overlay, true Page/content geometry and all four exact Ended crops.
+The successful wait records its exact final serial cutoff. Ordered QMP quit,
+exit0 and the standalone complete qualifier pass. Video/full-case flags stay false.
+
+Raw output, executed helper/oracle/dependencies, complete source/capture hashes
+and fresh-VARS/clock provenance are in artifacts/platform/combined-modes05/.
+Its review-proof.json records the seven frozen native source hashes, exact
+capture partitions and only-copied-boot-time FAT delta. Its frontend manifest
+confirms the unchanged authenticated66-file SHORTCUTS-only JS/CSS snapshot.
+Final PPM SHA256 is49f76b138e98040af1b3f1a353a9a2311fa8b07b1277dad14090476723e91935
+(identical rendered output to04); WAV SHA256 is
+9bdd7a8d510fd3a024c56d23d389a996b29afc3726b715c412e6047e3de83ff0.
+Full ARM host-test and its registered11 oracle controls pass. Original04's
+false result and all earlier negative data remain unchanged. Panel/title
+occlusion, video and full combined lifecycle remain separate open gates.
