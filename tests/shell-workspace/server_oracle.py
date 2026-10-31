@@ -53,9 +53,10 @@ def connected_feed(serial, requests, view):
     subscriptions = re.findall(rf'\bderp-feed subscribe view={view} channel=(\d+) subscription=(\d+)(?=\s|$)', serial)
     if len(subscriptions) != 1 or any(int(value) == 0 for value in subscriptions[0]):
         return False
-    channel = subscriptions[0][0]
+    channel, subscription = subscriptions[0]
     started = re.search(rf'\bderp-feed delivery view={view} channel={channel} epoch=([1-9]\d*) kind=0(?=\s|$)', serial)
-    if not started or not re.search(rf'\bderp-feed delivery view={view} channel={channel} epoch=[1-9]\d* kind=2(?=\s|$)', serial[started.end():]):
+    # Start carries a producer lease; Data carries this consumer subscription.
+    if not started or not re.search(rf'\bderp-feed delivery view={view} channel={channel} epoch={subscription} kind=2(?=\s|$)', serial[started.end():]):
         return False
     if re.search(rf'\bderp-feed delivery view={view} status=\d+ quarantined(?=\s|$)', serial):
         return False

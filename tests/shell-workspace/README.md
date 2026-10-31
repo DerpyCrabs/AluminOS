@@ -220,3 +220,16 @@ inspected. Escape dismisses the popup. Raw receipts and hashes are retained in
 the session's `qualification.json`; the failed first gate remains unchanged.
 This proves the bounded external connection interaction, not a GC stability
 fix, in-OS hosting, close veto or complete server-switch lifecycle.
+
+The external feed receipt now checks kind2 against the consumer subscription;
+kind0 carries a separate producer lease. It must not accept the producer lease
+as a substitute subscription. Existing URL, live-fixture, view/channel, ready,
+quarantine and real SSE200 checks remain in place. Spark3
+`artifacts/derp/external-feed-role-{red01,green01}.log` retains the rejected old
+predicate and four passing tests. `apps/derp/tests/external_feed_replay.py` checks
+14 cases against a read-only copy of the already qualified external result
+`9c2ce1bac93fe12d95f7daef0f043b492061f0903e1d13d42d205563d5e294b2`,
+including its hashed Library and Connected captures and typed Start3/Data2 for
+subscription2. Raw replay is `artifacts/derp/external-feed-replay01.json` in the
+allocated Spark3 apps tree. This starts no guest and adds no new external,
+native-hosting, stability or backend-parity acceptance.

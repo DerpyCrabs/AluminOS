@@ -35,18 +35,19 @@ class NativeServer(unittest.TestCase):
             with self.assertRaises(ValueError, msg=value): oracle.backend_origin(value)
 
     def test_feed_receipts_require_this_native_view_and_real_stream(self):
-        serial = ('derp-feed subscribe view=3 channel=1 subscription=1\n'
+        serial = ('derp-feed subscribe view=3 channel=1 subscription=2\n'
                   'derp-native launch view=3 status=0 producer=1 app=2 reopen=false\n'
                   'derp-native ready view=3\n'
-                  'derp-feed delivery view=3 channel=1 epoch=1 kind=0\n'
-                  'derp-feed delivery view=3 channel=1 epoch=1 kind=2\n')
+                  'derp-feed delivery view=3 channel=1 epoch=3 kind=0\n'
+                  'derp-feed delivery view=3 channel=1 epoch=2 kind=2\n')
         requests = 'DERP GET /api/events/stream status=200\n'
         self.assertTrue(oracle.connected_feed(serial, requests, 3))
         for invalid in (serial.replace('producer=1', 'producer=0'),
                         serial.replace('ready view=3', 'ready view=4'),
-                        serial.replace('channel=1 epoch=1 kind=2', 'channel=2 epoch=1 kind=2'),
+                        serial.replace('channel=1 epoch=2 kind=2', 'channel=2 epoch=2 kind=2'),
+                        serial.replace('epoch=2 kind=2', 'epoch=3 kind=2'),
                         serial.replace('kind=2', 'kind=1'),
-                        serial.replace('epoch=1 kind=0', 'epoch=0 kind=0'),
+                        serial.replace('epoch=3 kind=0', 'epoch=0 kind=0'),
                         serial + 'derp-feed delivery view=3 status=1 quarantined\n'):
             self.assertFalse(oracle.connected_feed(invalid, requests, 3))
         self.assertFalse(oracle.connected_feed(serial, '', 3))
