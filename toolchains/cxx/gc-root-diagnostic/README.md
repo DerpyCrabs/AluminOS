@@ -118,5 +118,34 @@ The explicit store entry is `target/gc-root-store01/gccontextinitialized01`,
 descriptor `34751c30df684e7f4ed4b6b982adc5c53180195f2bf0407f1d42d7e488dbd0ae`.
 It retains the first-stage Heap diagnostic, changes exactly four JS members,
 and leaves every other input/member/order exact. This fixes the demonstrated
-initialization exposure; its connection to the historical fatal, guest
-stability and performance remain unqualified. No default promotion follows.
+initialization exposure. The matched ARM replay below verifies bounded
+regression behavior; broader stability, other targets and performance remain
+separate gates. No default promotion follows.
+
+## Matched ARM initialization replay
+
+The predeclared pair in the parent Spark2 tree's `artifacts/gc-context-pair01/`
+uses identical source13 manifest `af58910f…`, old shell assets4607, legacy idle,
+one CPU/8GiB KVM, native inputs and the same finite/focus helper97f5363c. Both
+owned boot copies preserve every resource/TLS/runtime byte; only their kernel
+and copied clock differ. The control uses c752, the initialized case34751c30.
+
+The control completes12 extra cycles, then reproduces the fatal during cycle13.
+All five invalid-root records retain the same cell, first gathered as kind8/VM;
+the fatal-state X1 matches it. Hardware exception registers were not captured in
+this pair, and no fault instruction is inferred from LR.
+
+The initialized case completes all20 cycles, all six palette/readability checks,
+secondary retirement and fresh view4 reopening, with QEMU quit acknowledgment
+and exit0. It has zero invalid-root/fatal/assertion records. Independent offline
+replay verifies all160 clear/type phases against fresh native key completions,
+selections, changed value pixels and retained body/overlay proofs. Tiled input
+and the reopened view captures were inspected. This is one bounded matched pair,
+not a claim of universal fault elimination.
+
+Raw boots, serial, QMP, captures, timeout diagnostics and classifications remain
+under that directory. `precollection-plan.json`, `replay_context_pair.py`,
+`comparison-replay01.log` and `comparison-replay.json` retain inputs and the
+reproducer. The interrupted delegated continuation and its automatic review
+rejection remain separate from this directly executed physical UI replay; its
+completed build artifacts were independently authenticated before use.
