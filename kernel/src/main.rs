@@ -815,7 +815,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             {
                 let audio=namespace.audio.as_mut().expect("native sound device");
                 use aluminos_audio::{Playback,QueuedPlayback};
-                let clock=arch::time::CounterReader::for_current().expect("audio clock");
+                let now_ns=||aluminos_acpi::host::Host::now_ns(host);
                 audio.begin().expect("PCM begin");
                 let mut pcm=[0i16;960];
                 for period in 0..24 {
@@ -825,10 +825,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     }
                     audio.try_write_period(&pcm).expect("PCM submit");
                     assert_eq!(audio.try_write_period(&pcm),Err(aluminos_audio::Error::Busy));
-                    let deadline=clock.now_ns().expect("clock")+1_000_000_000;
+                    let deadline=now_ns()+1_000_000_000;
                     loop {
                         if let Some(done)=audio.poll_period().expect("PCM poll") {assert_eq!(done.frames,480);break;}
-                        assert!(clock.now_ns().expect("clock")<deadline,"PCM completion timeout");
+                        assert!(now_ns()<deadline,"PCM completion timeout");
                         core::hint::spin_loop();
                     }
                 }
@@ -870,12 +870,12 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     let image=frame.freeze().expect("mode image");
                     output.present_image(image.clone(),&[aluminos_display::DamageRect{x:0,y:0,width:info.width(),height:info.height()}]).expect("mode present");
                     if info.width()>=16 {
-                    let clock=arch::time::CounterReader::for_current().expect("GPU probe clock");
+                    let now_ns=||aluminos_acpi::host::Host::now_ns(host);
                     let strips: alloc::vec::Vec<_>=(0..16).map(|x|aluminos_display::DamageRect {
                         x:x*(info.width()/16), y:0, width:info.width()/16, height:1 }).collect();
-                    let start=clock.now_ns().expect("clock read");
+                    let start=now_ns();
                     for _ in 0..32 { output.present_image(image.clone(),&strips).expect("damage strips"); }
-                    let elapsed=clock.now_ns().expect("clock read")-start;
+                    let elapsed=now_ns()-start;
                     writeln!(console,"AluminOS: GPU damage rects=16 frames=32 ns={elapsed}").expect("serial");
                     }
                     writeln!(console,"AluminOS: GPU mode width={} height={} fenced=complete",info.width(),info.height()).expect("serial");

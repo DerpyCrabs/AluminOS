@@ -1131,6 +1131,7 @@ fn host_checks(root: &Path) -> Result<()> {
         "test-memory-feature-selection.py",
         "test-component-evidence.py",
         "test-replay-firmware.py",
+        "test-gpu-mode-profile.py",
         "test-dma-namespace.py",
     ] {
         checked(Command::new("python3").arg(root.join("scripts").join(script)))?;

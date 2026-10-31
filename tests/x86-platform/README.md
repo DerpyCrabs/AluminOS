@@ -56,3 +56,34 @@ unchanged `6ad09891` emulator/OVMF handoffs. Its 19 launch controls pass after a
 512MiB-vs8GiB regression red. This profile is admission only at this checkpoint;
 actual shell/mode, PCM/PlaybackStream and CPU-video consumer gates remain open.
 No ARM candidate, archive, firmware pin or launch contract changed.
+
+## Primitive GPU modes
+
+The standalone GPU diagnostic initially failed x86 compilation because it used
+the SMP-only x86 CounterReader constructor. The audio diagnostic had the same
+omission. Both now use the existing typed Host clock through a short call;
+no SMP enablement, new counter constructor, architecture timer policy or unsafe
+code was added. The actual compile red is retained in gpu.log.
+
+GPU03 completed the real Q35/TCG512MiB one-CPU panel/fence check. Its frozen boot
+is `target/xtask/logs/run-1793434210257162000-1649286/x86_64-gpu-1793434229998660319-1649286/`.
+The explicit `scripts/test-gpu-mode.py BOOT artifacts/x86-platform/gpu-modes02
+--target x86_64` then exercised actual VNC changes to800x600,1280x720,640x480
+and1024x768. Every fence acknowledgement and every RGB scanout pixel passed,
+followed by acknowledged QMP quit and exit0. These are driver tests, not shell
+Page viewport or application/media acceptance and not performance comparisons.
+
+The helper's default remains ARM/KVM. Its explicit x86 profile requires the
+matching executable, Q35/TCG, CPU options, one CPU and512MiB. Replay uses only
+the frozen pristine x86 VARS template (5d2ac383), never previous guest-written
+VARS. Two profile controls and four firmware/import controls pass, including
+crossed targets/options and changed/missing/symlink templates. The previous
+mode01 preflight rejected an incomplete deployment before VM spawn; source
+rsync now anchors /artifacts and /.cache exclusions at root while excluding
+target at all depths. GPU03 freezes the required nested firmware input rather
+than changing an existing frozen source or adding a fallback.
+
+`artifacts/x86-platform/gpu-modes02-proof.json` SHA256
+ca11caa53cf00a52deeadcb7a7dff1fca0b9e36f76cddac4888814a299c60731
+binds raw captures, serial/QMP and executed helper/main hashes, authenticated
+against the frozen source manifest. Original failures remain retained.

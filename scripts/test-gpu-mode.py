@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Replay a frozen ARM gpu launch, request VNC modes, verify fenced real scanout.
-Usage: test-gpu-mode.py BOOT_EVIDENCE NEW_IGNORED_OUTPUT
-Requires a completed cargo xtask run --target aarch64 --case gpu invocation.
-Uses private unix sockets, a fresh firmware VARS copy and <=512MiB ARM/KVM.
+"""Replay a frozen GPU launch, request VNC modes, verify fenced real scanout.
+Usage: test-gpu-mode.py BOOT_EVIDENCE NEW_IGNORED_OUTPUT [--target x86_64]
+Requires a completed explicit gpu invocation; default target remains ARM/KVM.
+Uses private unix sockets, pristine pinned VARS and512MiB/oneCPU.
 """
+import argparse
 import json
 from pathlib import Path
 import shlex
@@ -19,6 +20,17 @@ import importlib.util
 _spec = importlib.util.spec_from_file_location('replay_firmware', Path(__file__).with_name('replay_firmware.py'))
 _firmware = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_firmware)
 fresh_arm_vars = _firmware.fresh_arm_vars
+
+def validate_launch(args,target):
+    expected={'aarch64':('kvm','virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off'),
+              'x86_64':('tcg','pc-q35-8.2,acpi=on')}
+    if target not in expected or Path(args[0]).name!=f'qemu-system-{target}':
+        raise ValueError('GPU replay target differs from executable')
+    accel,machine=expected[target]
+    cpu='host' if target=='aarch64' else 'Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce'
+    for key,value in [('-accel',accel),('-machine',machine),('-cpu',cpu),('-m','512M'),('-smp','1')]:
+        if args.count(key)!=1 or args.index(key)+1>=len(args) or args[args.index(key)+1]!=value:
+            raise ValueError(f'GPU replay changed {key}')
 
 
 def exact(sock, count):
@@ -60,7 +72,9 @@ def wait_marker(serial, marker):
 
 
 def main():
-    boot, out = (Path(arg).resolve() for arg in sys.argv[1:])
+    parser=argparse.ArgumentParser();parser.add_argument('boot',type=Path);parser.add_argument('out',type=Path)
+    parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64');options=parser.parse_args()
+    boot,out=options.boot.resolve(),options.out.resolve()
     if not any(part in ('target', 'artifacts') for part in out.parts):
         raise ValueError('output must be under target/ or artifacts/')
     out.mkdir(parents=True, exist_ok=False)
@@ -71,13 +85,12 @@ def main():
     while '-qmp' in args:
         index=args.index('-qmp'); del args[index:index+2]
     args=[arg for arg in args if arg != '-S']
-    assert '-accel' in args and args[args.index('-accel')+1] == 'kvm'
-    assert args[args.index('-m')+1] == '512M'
-    assert 'aarch64' in args[0]
+    validate_launch(args,options.target)
     for i, arg in enumerate(args):
         if 'if=pflash' in arg and 'readonly=on' not in arg:
             source = arg.split('file=', 1)[1]
-            fresh_arm_vars(boot, out/'VARS.fd')
+            fresh= fresh_arm_vars if options.target=='aarch64' else _firmware.fresh_x86_vars
+            fresh(boot, out/'VARS.fd')
             args[i] = arg.replace(source, str(out/'VARS.fd'))
     qmp_path, vnc_path = out/'qmp.sock', out/'vnc.sock'
     # UNIX sockaddr_un is bounded. Output can be deeply nested in xtask paths.
@@ -133,7 +146,7 @@ def main():
             finally:
                 if process.poll() is None:
                     process.kill(); process.wait()
-    print(f'PASS: four real ARM/KVM mode switches and exact rendered pixels: {out}')
+    print(f'PASS: four real {options.target} mode switches and exact rendered pixels: {out}')
 
 
 if __name__ == '__main__':

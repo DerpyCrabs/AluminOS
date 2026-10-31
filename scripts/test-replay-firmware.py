@@ -15,6 +15,25 @@ firmware = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firmware)
 
 class ReplayFirmware(unittest.TestCase):
+    def test_x86_uses_its_pinned_frozen_template_and_preserves_written_vars(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);boot=root/'run/boot';boot.mkdir(parents=True)
+            source=boot.parent/'source'/firmware.X86_TEMPLATE;source.parent.mkdir(parents=True)
+            original=Path(__file__).resolve().parents[1]/firmware.X86_TEMPLATE
+            shutil.copyfile(original,source)
+            (boot/'VARS.fd').write_bytes(b'previous guest writes')
+            destination=root/'fresh-x86.fd';firmware.fresh_x86_vars(boot,destination)
+            self.assertEqual(hashlib.sha256(destination.read_bytes()).hexdigest(),firmware.X86_VARS_SHA256)
+            self.assertEqual((boot/'VARS.fd').read_bytes(),b'previous guest writes')
+            self.assertTrue(destination.stat().st_mode&0o200)
+            for kind in ['changed','symlink','missing']:
+                source.unlink()
+                if kind=='changed':source.write_bytes(b'not pinned')
+                if kind=='symlink':source.symlink_to(original)
+                with self.assertRaises(ValueError):firmware.fresh_x86_vars(boot,root/f'{kind}.fd')
+                self.assertFalse((root/f'{kind}.fd').exists())
+                if kind=='missing':break
+                if kind=='symlink':source.unlink();source.write_bytes(b'remove next iteration')
     def test_replay_helper_imports_leave_no_source_bytecode(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
