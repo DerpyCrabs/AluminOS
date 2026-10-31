@@ -49,15 +49,16 @@ and e189612dfbfe0887c3ba4ce7abfa8c40093b69e5ae5486de9687854ecfed4d2b.
 case, not general file names, responsive cards or media content. The fresh host
 job/files and full independent guest frame remain separate acceptance evidence.
 
-`library-row-icons.rgb.zlib` (644bytes) and `library-loading-icons.rgb.zlib`
-(50bytes) are deterministic RGB crops consumed by `LibraryRows` in
-`native_oracle_test.py`. Both decode to25×352 RGB8 at x64,y198 in1024×768 output.
-The positive is native61 `copied-listing-001.ppm`, full SHA256
-b2e7e15b07956d8a7f547cda5e7c8be895eacba519b0cc72eb90005ff2c18e81;
-its decoded crop SHA is e84af6359f98542f04e9139f4ecad7e25835ee516f9f3c320741a9c4581f99e8.
-The negative is actual x86launch02 final QMP013, full SHA256
+`library-row-icons.rgb.zlib` (1165bytes) and `library-loading-icons.rgb.zlib`
+(47bytes) are deterministic RGB crops consumed by `LibraryRows` in
+`native_oracle_test.py`. Both decode to25×314 RGB8 at x64,y236 in1024×768 output,
+below the virtual Favorites/Most Played rows. The positive is actual x86launch03
+QMP014, full SHA256
+6a0a8d8baa57ed94fe683cc641dcdaad3078f246263dc7ae5f66e28fb455d93e;
+its decoded crop SHA is0728ce4cef3d6be9740f0cc40ad415fc7ef58af133d8e22a67f489076089c1aa.
+The negative is actual x86launch02 QMP013, full SHA256
 3eebd00864cebc760f825861445061b09d01c1cf10e9617b9864c6a361896faa;
-its decoded crop SHA is ccfe7f4828448f823a0cc926ead42676f73fe1f093a6144e9818abed5d4a718a.
-These finite-list icon markers are combined with a successful actual root-files
-response and independent per-view body/overlay proofs; they do not prove any
-further window, transfer or media workflow.
+its decoded crop SHA is12fbc6d2e411d08665b880cfbb3c60cdf466dd1ae28bc31c5a7e45892918fae0.
+These finite-list icon markers are combined with an actual successful root-files
+response and independent per-view body/overlay proofs. Virtual rows alone reject;
+no further window, transfer or media workflow is proved by these crops.

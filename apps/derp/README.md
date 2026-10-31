@@ -706,9 +706,9 @@ The next affected functional gate now waits for the actual root-files200 and
 visible cyan/blue file-row pixels in the finite720px explorer icon column before
 sending content input or accepting launch. Existing per-view body, overlay,
 ready and unique-asset checks remain required. `library_content_ready` is explicit
-in the launch result. Seventeen oracle controls pass; both always-false and
+in the launch result. Eighteen oracle controls pass; both always-false and
 always-true mutations fail. Actual x86launch02 and earlier ARM64 early empty
-frames reject; the authenticated unblurred native61 row accepts. The two small
+frames reject; the authenticated populated x86launch03 row accepts. The two small
 named crops are executable fixtures, with full source hashes documented beside
 them. This is a host acceptance wait, with no app/frontend/native-service change.
 
@@ -724,3 +724,9 @@ overlay proofs. Five platform and18 oracle controls pass, and the old ARM-only
 status assumption fails its new regression. No timeout, kernel, native binding,
 frontend or frozen image change is involved. Data remains in
 `artifacts/native-x86-image04/`; this is not an app or window-lifecycle failure.
+
+The root-row ROI now starts at y236, excluding virtual Favorites/Most Played.
+A virtual-row-only frame was a real verifier red; the corrected18 controls and
+actual03 populated/02 Loading fixture crops pass. This is a stricter host oracle,
+not another guest run or app change. Source raw PNG05 and its executed old helper
+remain unchanged; its later actual image/input/stop/reopen proofs are independent.

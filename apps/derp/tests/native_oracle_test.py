@@ -177,13 +177,13 @@ class LibraryRows(unittest.TestCase):
         import zlib,hashlib
         fixtures=Path(__file__).with_name('fixtures')
         for name,expected,digest in [
-            ('library-row-icons.rgb.zlib',True,'e84af6359f98542f04e9139f4ecad7e25835ee516f9f3c320741a9c4581f99e8'),
-            ('library-loading-icons.rgb.zlib',False,'ccfe7f4828448f823a0cc926ead42676f73fe1f093a6144e9818abed5d4a718a')]:
+            ('library-row-icons.rgb.zlib',True,'0728ce4cef3d6be9740f0cc40ad415fc7ef58af133d8e22a67f489076089c1aa'),
+            ('library-loading-icons.rgb.zlib',False,'12fbc6d2e411d08665b880cfbb3c60cdf466dd1ae28bc31c5a7e45892918fae0')]:
             crop=zlib.decompress((fixtures/name).read_bytes())
-            self.assertEqual(len(crop),25*352*3);self.assertEqual(hashlib.sha256(crop).hexdigest(),digest)
+            self.assertEqual(len(crop),25*314*3);self.assertEqual(hashlib.sha256(crop).hexdigest(),digest)
             pixels=bytearray(1024*768*3)
-            for row in range(352):
-                offset=((198+row)*1024+64)*3;pixels[offset:offset+75]=crop[row*75:(row+1)*75]
+            for row in range(314):
+                offset=((236+row)*1024+64)*3;pixels[offset:offset+75]=crop[row*75:(row+1)*75]
             self.assertEqual(oracle.library_rows_rendered(1024,768,pixels,'DERP GET /api/files?virtual_browser=true&dir=&offset=0 status=200\n'),expected)
 
     def test_real_row_marker_and_root_response_are_required(self):
@@ -198,6 +198,11 @@ class LibraryRows(unittest.TestCase):
         self.assertFalse(oracle.library_rows_rendered(1024,768,bytes(1024*768*3),requests))
         self.assertFalse(oracle.library_rows_rendered(1024,768,b'',requests))
         self.assertFalse(oracle.library_rows_rendered(640,480,pixels,requests))
+        virtual_only=bytearray(1024*768*3)
+        for y in range(210,216):
+            for x in range(70,74):
+                p=(y*1024+x)*3;virtual_only[p:p+3]=bytes((22,211,238))
+        self.assertFalse(oracle.library_rows_rendered(1024,768,virtual_only,requests))
         outside=bytearray(1024*768*3)
         for y in range(286,292):
             for x in range(400,404):
