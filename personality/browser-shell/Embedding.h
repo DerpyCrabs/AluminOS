@@ -41,3 +41,8 @@ extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t view,uint32_t (*inv
 extern "C" void aluminos_shell_v1_collect_retired_at_boundary();
 
 extern "C" uint32_t aluminos_shell_v1_retirement_due();
+
+// General owner-only named callback into the active realm. Same preparation,
+// cleanup and status semantics as request_close; caller ends every native
+// borrow/mask first, owns any payload, and supplies a static callback.
+extern "C" uint32_t aluminos_shell_v1_invoke(uint64_t view,uint32_t (*invoke)(uint64_t,JS::VM&));

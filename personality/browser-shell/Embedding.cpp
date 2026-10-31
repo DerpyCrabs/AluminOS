@@ -221,7 +221,7 @@ extern "C" uint32_t aluminos_shell_v1_open_url(uint64_t id,uint32_t width,uint32
     return aluminos_shell_v1_open_url_result(id,width,height,url,length,install,profile).status;
 }
 
-extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t id,uint32_t (*invoke)(uint64_t,JS::VM&))
+extern "C" uint32_t aluminos_shell_v1_invoke(uint64_t id,uint32_t (*invoke)(uint64_t,JS::VM&))
 {
     aluminos_browser_v1_assert_owner_thread();
     auto* view=find(id);if (!view) return 2;if (!invoke) return 1;
@@ -231,4 +231,8 @@ extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t id,uint32_t (*invok
     // microtask checkpoint. No ad-hoc pumping or app-specific JS is installed.
     Web::HTML::TemporaryExecutionContext context{document->realm(),Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes};
     return invoke(id,document->realm().vm());
+}
+extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t id,uint32_t (*invoke)(uint64_t,JS::VM&))
+{
+    return aluminos_shell_v1_invoke(id,invoke);
 }
