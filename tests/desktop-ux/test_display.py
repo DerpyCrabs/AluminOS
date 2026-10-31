@@ -1,11 +1,27 @@
 """Display readiness must prove actual pixels and both native/public extents."""
 import unittest
-from display import ppm_size,validate_ready
+from display import ppm_size,validate_ready,validate_observation
 
 def frame(width,height):return f'P6\n{width} {height}\n255\n'.encode()+bytes(width*height*3)
 def tags(width,height):return f'output-mode width={width} height={height} viewport=960x604\nShell viewport view=2 width={width} height={height}\n'
 
 class DisplayAdmission(unittest.TestCase):
+    def test_already_active_initial_extent_uses_current_evidence(self):
+        serial=tags(8,6)
+        result=validate_observation(serial,frame(8,6),8,6,[8,6],len(serial))
+        self.assertEqual(result['observation_scope'],'current-initial-mode')
+        for evidence,ppm in [(serial,frame(4,3)),(serial+tags(4,3),frame(8,6)),
+                (serial+'output-suspended physical=0x0\n',frame(8,6)),
+                ('Shell viewport view=2 width=8 height=6\n',frame(8,6))]:
+            with self.subTest(evidence=evidence),self.assertRaises(ValueError):
+                validate_observation(evidence,ppm,8,6,[8,6],len(serial))
+    def test_changed_extent_requires_fresh_native_and_public_evidence(self):
+        old=tags(8,6)
+        for tail in ('','output-mode width=8 height=6\n','Shell viewport view=2 width=8 height=6\n'):
+            with self.subTest(tail=tail),self.assertRaises(ValueError):
+                validate_observation(old+tail,frame(8,6),8,6,[4,3],len(old))
+        result=validate_observation(old+tags(8,6),frame(8,6),8,6,[4,3],len(old))
+        self.assertEqual(result['observation_scope'],'post-request-mode')
     def test_actual_pixels_and_both_independent_extents_are_required(self):
         self.assertTrue(validate_ready(tags(8,6),frame(8,6),8,6)['ready'])
         for serial,ppm in [(tags(8,6),frame(4,3)),(tags(4,3),frame(8,6)),

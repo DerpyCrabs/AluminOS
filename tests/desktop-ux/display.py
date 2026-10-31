@@ -41,6 +41,18 @@ def validate_ready(serial,ppm,width,height):
     return {'requested':[width,height],'actual':list(actual),'output_mode':list(mode),'shell_viewport':list(viewport),'ready':True}
 
 
+def validate_observation(serial,ppm,width,height,initial,offset):
+    # A no-op request need not publish a new output generation. The VNC
+    # handshake authenticates this case; requested dimensions alone do not.
+    initial_mode=tuple(initial)==(width,height)
+    evidence=serial if initial_mode else serial[offset:]
+    if initial_mode and evidence.rfind('output-suspended ')>evidence.rfind('output-mode '):
+        raise ValueError('current initial output is suspended')
+    result=validate_ready(evidence,ppm,width,height)
+    result['observation_scope']='current-initial-mode' if initial_mode else 'post-request-mode'
+    return result
+
+
 def negotiate(session,width,height,timeout=45):
     if not 1<=width<=65535 or not 1<=height<=65535:raise ValueError('extent exceeds VNC u16 wire representation')
     run=Path(session.configuration['run']).resolve();out=run/'display-preflight';out.mkdir(exist_ok=False)
@@ -77,7 +89,7 @@ def negotiate(session,width,height,timeout=45):
             capture_end=time.monotonic_ns()
             result['captures'].append({'path':str(capture),'start_ns':capture_start,'end_ns':capture_end,'duration_ms':(capture_end-capture_start)/1e6})
             try:
-                checked=validate_ready(serial[offset:],capture.read_bytes(),width,height)
+                checked=validate_observation(serial,capture.read_bytes(),width,height,initial,offset)
                 result.update(checked,ready_ns=capture_end)
                 (out/'mode.json').write_text(json.dumps(result,indent=2)+'\n')
                 return peer

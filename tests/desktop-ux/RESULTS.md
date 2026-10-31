@@ -1,5 +1,17 @@
 # Desktop UX baseline: findings and next fixes
 
+The owned display preflight now distinguishes an already-active initial extent
+from a requested change. Only an exact VNC initial/requested match permits latest
+full-serial native and Page extents plus a newly captured complete PPM; a changed
+extent still requires both markers after the request. This is initial-mode proof,
+not a reconnect/generation claim. Five Spark1 controls pass via
+`python3 -B tests/desktop-ux/test_display.py`. Raw log:
+`AluminOS-perf-20261031-t3-e47bbcd0/target/display-initial01.log`.
+The same frozen memory01 eager image subsequently admitted 1920×1080 and passed
+rendered initial/second Library and Source browsing in `target/memory02/eager/`;
+the actual populated body and shell overlay were inspected. Both memory01
+preflight failures remain archived. This does not qualify the memory workload.
+
 The baseline establishes real failures and a repeatable remote workflow; it
 does not qualify the OS as complete. ARM execution belongs to the Sparks and
 x86 execution to `mind`. No guest or test executable ran on the personal
