@@ -59,7 +59,7 @@ page alone do not prove guest acceptance.
 | Bugs and glaring omissions | Concrete defects, failing regressions before fixes, passing regressions and relevant ARM guest checks after fixes | Multiple reviewed fixes; current input/lifecycle defects remain open |
 | Ladybird desktop UI | EffectWeb/Effect source and built assets; live Ladybird-rendered panel/decorations; launcher, move, resize, focus and browser chrome exercised in ARM guest | Panel, popup, move/resize verified; browser chrome/lifecycle incomplete |
 | Browser composition | Shell and browser views render together with distinct identities, correct input routing, retained content and explicit completion/reuse tests | Retained shell/browser composition verified; further-view lifecycle open |
-| derp applications | Original reference project untouched; actual copied/integrated apps launch in Ladybird windows; meaningful Linux-client integration operations verified in ARM guest | Copied app input/rendering verified; native app usage open |
+| derp applications | Original reference project untouched; actual copied/integrated apps launch in Ladybird windows; meaningful Linux-client integration operations verified in ARM guest | Native launcher/root delivery/render verified; further app usage/lifecycle open |
 | QEMU devices and resolution | Inventory-based gap assessment; needed drivers with specification coverage; mode changes exercised with rendering and input updates; executable regressions | GPU modes/input and native sound verified; combined adaptation open |
 | Performance | Reproducible matched before/after measurements of changed paths, retained raw data and failures; matched Linux guest comparison for any Linux-relative claim | Exact-damage improvement measured; no Linux-relative claim |
 | Architecture | Diff review and executable policy checks showing one process/address space/privilege level, direct typed native services, no guest Linux/Wayland/portals/security boundary | Scoped source/ownership checks pass; combined audit open |
@@ -214,8 +214,8 @@ discard/destruction and the integrated shell/app guest remain open.
 
 Main through `602768b` includes actual EffectWeb/Ladybird panel, retained browser
 composition, physical popup/title move/corner resize and the one-Registry app
-adapter. The native Derp launcher now admits owned root work; the app's physical
-ready/render/control/lifecycle gate is still open. The bootstrap native snapshot
+adapter. The native Derp launcher admits owned root work; physical ready/render
+has now passed, while control/lifecycle gates remain open. The bootstrap native snapshot
 still needs full dynamic window metadata. Rapid keyboard delivery and genuine
 renderer-stop failure/retry gates remain active shell work.
 
@@ -239,3 +239,16 @@ pass. Exact run paths and limits are in
 [device inventory](../drivers/audio/VERIFICATION.md). Parent review output stays
 under ignored target/parallel-arm-integration/{media-review,derp-boundary-review,
 shell-embedding-review}/.
+
+Native launch `native-launch-green03` on Spark3 physically opens the launcher and
+Derp tile, creates independent view3, and delivers the native root target through
+ready/onOpen. Parent strict replay finds fifteen distinct successful module
+assets, matches retained body/overlay samples to actual QMP004, and inspects the
+real Favorites/MostPlayed and PNG/text/WAV file list. All five reviewed native
+adapter/binding/factory source hashes match the frozen run. Exact guest:
+`run-1793404872370933073-1256090/`, child
+`aarch64-browser-gpu-1793404906665876967-1256090`; coordinator review is under
+ignored target/parallel-arm-integration/derp-native-launch-review/guest03/.
+This finite launch diagnostic intentionally stops before teardown. Native app
+input, further-view chrome, close veto/drain/reopen, image/media and combined
+mode-change acceptance remain open.
