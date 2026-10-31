@@ -25,3 +25,11 @@ to native app documents. Provisioned HTML still differs byte-for-byte for every
 view; production JS/CSS remain unchanged. The primary control turns green only
 after an actual ordinary HTTP response identifies CopyTarget/keep.txt as a
 12-byte text file. It is not shell navigation or normal editor acceptance.
+
+
+`scheduler-snapshot.js` is diagnostic-only finite scalar trace inspection. Its
+function is consumed by the pinned copied-source builder and the Bun regression;
+defining it installs no callback. The builder replaces the existing close-flush
+callback, so its synchronous throw tests diagnostic veto only. Overflow, a full
+trace or incomplete pending-ID set cannot prove scheduler inactivity. It changes
+neither the production frontend nor the engine's scheduling implementation.

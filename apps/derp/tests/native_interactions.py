@@ -10,7 +10,7 @@ from pathlib import Path
 root=Path(__file__).resolve().parents[3]
 def load(name,path):
  spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
-mode=load('mode',root/'scripts/test-gpu-mode.py');oracle=load('oracle',root/'scripts/shell_oracle.py');native=load('native',root/'apps/derp/native_oracle.py');ppm=load('ppm',root/'scripts/test-display.py')
+mode=load('mode',root/'scripts/test-gpu-mode.py');oracle=load('oracle',root/'scripts/shell_oracle.py');native=load('native',root/'apps/derp/native_oracle.py');scheduler=load('scheduler_oracle',root/'apps/derp/scheduler_oracle.py');ppm=load('ppm',root/'scripts/test-display.py')
 def text_row_rendered(frame):
  # The actual copied explorer uses FileText/text-cyan-500 for this fixture.
  # Body8x8 samples can match before asynchronous file rows mount; require the
@@ -21,7 +21,7 @@ def text_row_rendered(frame):
 parser=argparse.ArgumentParser()
 parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
 parser.add_argument('--origin',default='http://127.0.0.1:31983')
-parser.add_argument('--workflow',choices=('text','clipboard','feed'),default='text')
+parser.add_argument('--workflow',choices=('text','clipboard','feed','scheduler','scheduler-four'),default='text')
 parser.add_argument('--library',type=Path)
 parser.add_argument('--primary-content-probe',action='store_true')
 parser.add_argument('--feed-close-mode',choices=('chrome','shortcut'),default='chrome')
@@ -42,7 +42,7 @@ if not any(out.is_relative_to(root/name) for name in ('target','artifacts')):rai
 out.mkdir(parents=True,exist_ok=False)
 shutil.copyfile(Path(__file__),out/'executed-harness.py')
 helpers=out/'executed-helpers';helpers.mkdir()
-for helper in ('apps/derp/native_oracle.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
+for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
  source=root/helper
  if source.is_file():shutil.copyfile(source,helpers/source.name)
 https=out/'https';https.mkdir()
@@ -145,7 +145,7 @@ try:
      wait('initial',lambda frame,serial:'shell-start status=0' in serial and oracle.match_overlay(*frame,serial) and '"readyState":"complete"' in serial,timeout=60)
      primary_region=native.body_region_bounds(next(regions for identity,_,_,_,regions in oracle.proofs(text()) if identity==1))
      click(85,20);wait('launcher',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True))
-     click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and oracle.match_body(*frame,serial,view=3) and (a.workflow!='text' or text_row_rendered(frame)))
+     click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and (a.workflow=='scheduler-four' or oracle.match_body(*frame,serial,view=3)) and (a.workflow not in ('text','scheduler') or text_row_rendered(frame)))
      if a.workflow=='feed':
       result['four_usable_apps']=False;result['primary_request_progress']=False;result['leader_handoff']=False
       def key_window():
@@ -179,15 +179,24 @@ try:
       assert len(re.findall(r'derp-feed delivery view=\d+ channel=\d+ epoch=\d+ kind=0',text()))==1
       result['four_usable_apps']=True;result['app_progress']=observations
       def focus_panel(window):
-       # Exercise real task buttons and native pointer/key routing. Frame colors
-       # shared by identical apps cannot establish focus or view identity.
+       # A task click is only admission. Wait native engine focus completion
+       # BEFORE any content pointer/key; a guessed delay can undo the task raise.
+       if scheduler.focused_window(text())==window:return
        for x in [250,410,570,730,880]+list(range(210,950,30)):
-        click(x,20);point(201,330);time.sleep(.08)
-        if key_window()==window:return
-       raise TimeoutError('native task focus target')
-      # Browser's primary task is the leftmost preexisting item before changes.
-      click(250,20);point(200,400);time.sleep(.1);primary_window=key_window()
-      assert primary_window not in windows.values(),'primary task did not focus browser'
+        click(x,20);deadline=time.monotonic()+.5
+        while time.monotonic()<deadline:
+         if scheduler.focused_window(text())==window:return
+         time.sleep(.01)
+       raise TimeoutError('native task focus ACK target')
+      # The browser is the only remaining native window, distinct from all four
+      # app IDs. Shell overlay focus is None and cannot satisfy this condition.
+      click(250,20);deadline=time.monotonic()+5
+      while True:
+       primary_window=scheduler.focused_window(text())
+       if primary_window is not None and primary_window not in windows.values():break
+       if time.monotonic()>deadline:raise TimeoutError('primary task native focus ACK')
+       time.sleep(.01)
+      point(200,400);assert key_window()==primary_window,'primary input identity differs'
       before=len(requests());px,py,pw,ph=primary_region
       if a.primary_content_probe:
        probe_x,probe_y=px+pw-130,py+ph-64
@@ -228,6 +237,62 @@ try:
       before=len(requests());click(200,244)
       wait('feed-survivor-copytarget',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=CopyTarget&offset=0 status=200' in requests()[before:] and child_file(frame) and oracle.match_body(*frame,serial,view=new_leader))
       result['surviving_leader']=new_leader;result['post_handoff_progress']=True
+     elif a.workflow=='scheduler-four':
+      # Diagnostic admission is deliberately NOT ready/render acceptance.
+      result['diagnostic_only']=True;result['four_usable_apps']=False
+      for view in (4,5,6):
+       click(85,20);wait(f'scheduler-popup{view}',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True));click(180,310)
+       wait(f'scheduler-admitted{view}',lambda frame,serial:native.ready_for_view(serial,view) and oracle.match_overlay(*frame,serial))
+      until=time.monotonic()+8
+      while time.monotonic()<until:
+       frame=capture(f'scheduler-four-settle-{sequence:06}.ppm');time.sleep(.2)
+      result['diagnostic_row_icon_before_snapshot']=text_row_rendered(frame)
+      result['diagnostic_body_matches_before_snapshot']=oracle.match_body(*frame,text(),view=6)
+      bounds=native.body_region_bounds(next(r for v,_,_,_,r in oracle.proofs(text()) if v==6))
+      ax,ay,aw,ah=bounds;before=len(text());click(ax+aw-20,ay-18)
+      wait('scheduler-snapshot6',lambda frame,serial:'Derp close callback rejected for view 6: DERP-SCHED-SNAPSHOT' in serial[before:],timeout=5)
+      traces=scheduler.snapshots(text());assert any(trace['view']==6 for trace in traces),'missing/overflowed diagnostic trace'
+      (out/'scheduler-traces.json').write_text(json.dumps(traces,indent=2)+'\n')
+      result['scheduler_snapshot']=True
+      assert 'Shell retirement cancel view=6' not in text() and 'derp-native closed view=6' not in text(),'diagnostic veto failed'
+     elif a.workflow=='scheduler':
+      # Diagnostic only: finite host dwell, no guest timer or rendering mutation.
+      # The existing DesktopPage close callback snapshots before throwing
+      # through the real synchronous-veto path. It intentionally skips flush.
+      result['diagnostic_only']=True;result['scheduler_snapshot']=False
+      root_focus=scheduler.focused_window(text());assert root_focus is not None,'missing native app focus ACK'
+      root_bounds=native.body_region_bounds(next(r for v,_,_,_,r in oracle.proofs(text()) if v==3))
+      click(200,292)
+      wait('scheduler-text-delivered',lambda frame,serial:native.ready_for_view(serial,4) and 'DERP GET /api/files/text?path=arm-notes.txt status=200' in requests())
+      until=time.monotonic()+8
+      while time.monotonic()<until:
+       frame=capture(f'scheduler-settle-{sequence:06}.ppm');time.sleep(.2)
+      result['text_glyph_before_snapshot']=native.text_content_rendered(*frame)
+      bounds=native.body_region_bounds(next(r for v,_,_,_,r in oracle.proofs(text()) if v==4))
+      ax,ay,aw,ah=bounds;before=len(text());click(ax+aw-20,ay-18)
+      wait('scheduler-snapshot4',lambda frame,serial:'DERP-SCHED-SNAPSHOT' in serial[before:],timeout=5)
+      snapshots=[line for line in text().splitlines() if 'DERP-SCHED-SNAPSHOT' in line]
+      (out/'scheduler-snapshots.log').write_text('\n'.join(snapshots)+'\n')
+      assert 'derp-native closed view=4' not in text() and 'Shell retirement cancel view=4' not in text(),'diagnostic veto failed'
+      result['scheduler_snapshot']=True;result['diagnostic_veto4']=True
+      # Now veto the actual producer through the same real title-X path. Its
+      # source/lease must stay live; this is a diagnostic throw, not save parity.
+      click(410,20);deadline=time.monotonic()+5
+      while scheduler.focused_window(text())!=root_focus:
+       if time.monotonic()>deadline:raise TimeoutError('diagnostic root native focus ACK')
+       time.sleep(.01)
+      point(200,330)
+      ax,ay,aw,ah=root_bounds;before=len(text());click(ax+aw-20,ay-18)
+      wait('scheduler-veto3',lambda frame,serial:'Derp close callback rejected for view 3' in serial[before:] and 'DERP-SCHED-SNAPSHOT' in serial[before:] and oracle.match_body(*frame,serial,view=3))
+      assert 'Shell retirement cancel view=3' not in text() and 'derp-native closed view=3' not in text()
+      starts=re.findall(r'derp-feed delivery view=(\d+) channel=(\d+) epoch=(\d+) kind=0',text())
+      assert len(starts)==1 and starts[0][0]=='3','producer lease changed after diagnostic veto'
+      result['diagnostic_leader_veto']=True
+      lease=scheduler.live_diagnostic_veto(text());assert lease,'missing live lease/transport veto proof'
+      result['diagnostic_live_lease']=lease
+      traces=scheduler.snapshots(text());assert {trace['view'] for trace in traces}=={3,4},'missing/overflowed diagnostic trace'
+      (out/'scheduler-traces.json').write_text(json.dumps(traces,indent=2)+'\n')
+      (out/'scheduler-snapshots.log').write_text('\n'.join(line for line in text().splitlines() if 'DERP-SCHED-SNAPSHOT' in line)+'\n')
      elif a.workflow=='text':
       # The filename is a single-click open action. Do not also send Enter:
       # that independently opens another app and can exhaust stream admission.

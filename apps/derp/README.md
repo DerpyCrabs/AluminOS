@@ -418,3 +418,60 @@ target/parallel-arm-integration/derp-fit-review/. The bootstrap deliberately
 reports full-case unverified; the finite layout/input/close gate passes without
 granting PCM, video or full app-lifecycle acceptance. Initial lock/cache/DNS setup
 failures remain retained; no personal service or original library was changed.
+
+Native close callback rejection now includes at most8192 emitted UTF-8 bytes
+from the pinned `Value::to_string_without_side_effects()` formatter. No extra JS
+coercion is added, and status6/veto behavior stays unchanged. The emitted-byte
+limit does not bound the formatter's temporary allocation. ARM actual old-image43 reaches
+request-status6 but loses the diagnostic detail. Image44 compiles all8 C++
+objects/kernel and native app launch; actual45 exposes the scalar exception and
+keeps both view4 and producer3 live after diagnostic veto. This is a synchronous
+diagnostic callback rejection, not host failed-save parity.
+
+Raw `artifacts/derp/scheduler-close45-green/` records23.134s, actual text glyphs
+before snapshot, view4's9 lazy/import/map phases and producer3's27 scheduler
+phases(3 zero-delay admits/fires, none pending). The copied03 frontend has finite
+phase writes and replaces the EXISTING close callback with a snapshot/throw; no
+observer, timer, interval or explicit microtask drain is added. These are healthy
+DIAGNOSTIC traces, not a normal-frontend fix or proof of the stalled cause.
+Old43 and unsuccessful inline-registration42 remain retained. Corrected driver47
+passes23.734s with actual editor glyphs, real title-X veto on both views, continued
+root rendering and the SAME producer3/channel1/lease3/transport49; primary17 and
+app49 remain open with no native finish/stop/retirement. Offline replay of45 and47
+passes the same explicit live-veto predicate. This is not an async flush test.
+Four46 retains its driver NameError after snapshot; it is not a passing workflow.
+
+`diagnostic_scheduler.py` now builds this finite investigation copy from pinned
+preimages, guards every write against cache symlink escape, runs the scalar
+snapshot/parser regressions, then builds real Vite output with asset/compiler
+input provenance. It adds no timer, observer, promise continuation or checkpoint.
+It DOES wrap existing scheduler callbacks to mark firing, changes code shape and
+replaces the existing close flush callback with snapshot/throw. These timing and
+behavior differences forbid treating a healthy trace as normal-app acceptance.
+The4096-row buffer retains only scalar phase/ID/count values; snapshot reading
+never registers work or writes DOM/native objects. Trace overflow or more than32
+pending IDs poisons the snapshot; truncated/oversized JSON cannot establish
+absence of pending work. JSON cannot override the native logged view identity.
+
+Reproduce on the dedicated ARM tree (each output must be NEW):
+
+```sh
+python3 apps/derp/diagnostic_scheduler.py artifacts/derp/feed-build01/reference artifacts/derp/scheduler-diagnostic-new --bun artifacts/bun/bun-linux-aarch64/bun
+python3 apps/derp/tests/scheduler_inputs.py artifacts/derp/feed-build01/reference artifacts/derp/scheduler-inputs-new
+python3 apps/derp/tests/scheduler_oracle_test.py
+artifacts/bun/bun-linux-aarch64/bun test ./apps/derp/tests/scheduler-snapshot.test.ts
+```
+
+Actual44 frozen image (before the later Open-fit change) plus immutable03 frontend
+on owned31991 is replayed by `native_interactions.py --workflow scheduler`;47
+also waits native focus completion before content input. Raw paths are under
+`artifacts/derp/scheduler-{close43-red,close45-green,close47-green,four46}/`.
+The parser has5 ARM tests; the snapshot has3 tests/10 assertions. Retained
+`schema-red01` and `pending-red01` reject the previously accepted view override
+and incomplete pending IDs; restored checks pass. `parser-limit-red01` retains
+the removed-byte-limit mutation, and `inputs-mutation-red01` proves that removing
+the ownership guard modifies the separately owned fake reference. Restored
+input rejection preserves exact pinned bytes. Corrected four48 passes29.875s after the46 driver import failure, while still
+explicitly leaving four-usable acceptance false. Real builder06 and the current
+removed-limit/restored-five-controls mutation pass. Actual
+stalled lazy state, timer causality and a production scheduling fix remain open.

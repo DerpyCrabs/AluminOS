@@ -64,7 +64,15 @@ namespace {
 uint32_t request_close(uint64_t view,JS::VM& vm)
 {
     auto result=AluminOSDerp::request_close(view,vm);
-    if (result.is_error()) {dbgln("Derp close callback rejected for view {}",view);return 6;}
+    if (result.is_error()) {
+        // Error reporting must not call user getters/toString or retain a GC
+        // value beyond this owner call. Bound emitted UTF-8, including diagnostic
+        // scalar snapshots; close-veto behavior remains in request_close.
+        auto detail=result.error().value().to_string_without_side_effects();
+        auto text=detail.bytes_as_string_view();
+        dbgln("Derp close callback rejected for view {}: {}",view,text.substring_view(0,text.length()>8192?8192:text.length()));
+        return 6;
+    }
     return 0;
 }
 }
