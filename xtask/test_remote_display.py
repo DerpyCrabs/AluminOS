@@ -169,14 +169,16 @@ Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) f
                          'ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD']:
                 self.assertEqual(actual[name],profile[name])
             self.assertFalse(marker.exists())
-            for case in ['audio','browser-audio','browser-scanout','browser-gpu','browser-gpu-smp','browser-desktop-media']:
+            for case in ['audio','browser-audio','browser-scanout','browser-gpu','browser-gpu-smp','browser-desktop-media',
+                         'block','block-ro','block-short-used','block-bad-used-id','block-timeout']:
                 result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case',case],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual(forwarded()[3],case)
                 before = log.read_text()
-                result = subprocess.run(['bash',str(script),'run','--target','x86_64','--case',case],env=env,capture_output=True)
-                self.assertEqual(result.returncode,2)
-                self.assertEqual(log.read_text(),before)
+                for target in ['x86_64','all']:
+                    result = subprocess.run(['bash',str(script),'run','--target',target,'--case',case],env=env,capture_output=True)
+                    self.assertEqual(result.returncode,2)
+                    self.assertEqual(log.read_text(),before)
             before = log.read_text()
             for flags in [('--target','all','--runner','spark-1'),('--target','x86_64','--runner','spark-3'),
                           ('--target','aarch64','--runner','other-host')]:

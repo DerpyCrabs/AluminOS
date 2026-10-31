@@ -101,3 +101,22 @@ changed between the retained red/green frozen manifests. A separate ARM mutation
 shows suppressing an unexpected real index2 fails the observer control; the
 restored exact-known-index observer passes. Details and paths are in
 [VERIFICATION](../drivers/block/VERIFICATION.md).
+
+## Parent profile and fault review
+
+Independent ARM checks pass six block host tests, eighteen closed-launch tests,
+the modern firmware-handoff test, the production timeout-observer control and
+eight block-driver tests. The remote wrapper now admits the five explicit ARM
+block cases; its new test fails against the old wrapper and all three forwarding
+tests pass after admission, including rejection of x86/all before transport.
+
+The parent independently downloaded all five final guest disk images and checked
+every byte: the writable case changes sector17 only; read-only and fault cases
+remain identical to the initial image. All four boot FAT hashes still verify in
+each retained run. Thirteen relevant native source hashes match each frozen
+manifest; serial/results/QMP confirm guest shutdown. The actual weakened-driver
+negative differs from its green source manifest only in the block driver and
+fails because the injected short completion was accepted. Review artifacts are
+under ignored `target/parallel-arm-integration/block-profile-review/`.
+This accepts typed sector I/O and the explicitly labelled observation controls;
+filesystem integration and general persistent-storage behavior remain open.
