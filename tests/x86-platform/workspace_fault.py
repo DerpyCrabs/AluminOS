@@ -33,7 +33,9 @@ def preflight(call):
         if status.get('running') is not False:raise ValueError('stopped vCPU required')
         registers={'0':call('human-monitor-command',{'command-line':'info registers','cpu-index':0})}
         stacks=capture(call,registers)
-        if not all(stacks[name].get('complete') for name in ('RSP','RBP')):
-            raise ValueError('complete bounded stack reads required')
+        # Optimized native code may use RBP as an ordinary register. Preserve
+        # its read/error, while requiring the actual stack pointer's full read.
+        if not stacks['RSP'].get('complete'):
+            raise ValueError('complete bounded RSP stack read required')
         return {'status':status,'registers':registers,'stacks':stacks}
     finally:call('cont')

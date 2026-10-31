@@ -1121,6 +1121,10 @@ fn presentation_handoff_checks(root: &Path) -> Result<()> {
         checked(Command::new("python3").arg("-B")
             .arg(root.join("toolchains/cxx/arm-browser/presentation-handoff").join(script)))?;
     }
+    for script in ["test_workspace_pixels.py", "test_workspace_fault.py"] {
+        checked(Command::new("python3").arg("-B")
+            .arg(root.join("tests/x86-platform").join(script)))?;
+    }
     Ok(())
 }
 fn host_checks(root: &Path) -> Result<()> {

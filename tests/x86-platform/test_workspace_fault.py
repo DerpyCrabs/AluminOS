@@ -21,7 +21,7 @@ class SavedStack(unittest.TestCase):
         self.assertIn('unmapped',value['RSP']['error'])
 
     def test_explicit_preflight_stops_reads_resumes_and_rejects_partial_data(self):
-        for partial in (False,True):
+        for partial in (None, 'RSP', 'RBP'):
             calls=[]
             def call(name,args=None):
                 calls.append((name,args))
@@ -29,12 +29,13 @@ class SavedStack(unittest.TestCase):
                 if name=='human-monitor-command':
                     if args['command-line']=='info registers':return 'RSP=0000040000ff10d0 RBP=0000040000ff1170'
                     address=int(args['command-line'].split()[-1],16)
-                    if partial:return 'Cannot access memory'
+                    if partial == ('RSP' if address == 0x40000ff10d0 else 'RBP'):return 'Cannot access memory'
                     return ''.join(f'{address+i*16:016x}: 0x0000000000000000 0x0000000000000000\r\n' for i in range(16))
-            if partial:
+            if partial == 'RSP':
                 with self.assertRaisesRegex(ValueError,'complete bounded'):fault.preflight(call)
             else:
                 result=fault.preflight(call);self.assertTrue(result['stacks']['RSP']['complete'])
+                if partial == 'RBP':self.assertFalse(result['stacks']['RBP']['complete'], 'optimized RBP is not a required frame pointer')
             self.assertEqual(calls[0],('stop',None));self.assertEqual(calls[-1],('cont',None))
             self.assertEqual(len(calls),6)
             self.assertTrue(all(name in ('stop','query-status','human-monitor-command','cont') for name,args in calls))
