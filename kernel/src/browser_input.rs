@@ -201,6 +201,12 @@ pub fn view_key_event(key:Key,state:KeyState,system:u32)->(u32,u32,u32,u32,u32) 
  }else{0};
  (u32::from(state!=KeyState::Released),browser_key(key),browser_modifiers(system),scalar,u32::from(state==KeyState::Repeat))
 }
+/// Native browser views require a nonempty viewport below the shell title.
+pub fn view_content_size(width:u32,outer_height:u32)->Option<(u32,u32)> {
+ let height=outer_height.checked_sub(36)?;
+ if width==0 || height==0 || width>8192 || height>8192 {return None;}
+ Some((width,height))
+}
 /// Pinned LibWeb/UIEvents/KeyCode.h values. Text insertion always uses Interaction.
 pub fn browser_key(key:Key)->u32 {
     match key {

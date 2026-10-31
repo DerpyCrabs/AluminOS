@@ -90,3 +90,12 @@ saved geometry; NeverStarted rollback retains history, and partial producers
 retain the stop/drain requirement. Parent ARM policy, exported-boundary and
 actual owner-module tests pass, including queue rejection and failed-start retry.
 Physical shortcut/reopen acceptance remains a separate guest gate.
+
+File clipboard followup adds two bounded caller-owned output methods and a
+primitive completion export (runtime53/test18). Every path read rechecks the
+snapshot generation; no borrowed clipboard reference escapes. JavaScript uses
+an opaque decimal string for all64 generation bits. Failed or stale completions
+preserve cut state, including replacement selections, and live Closing views
+can complete pending flush work. Parent ARM exported-boundary/owner tests and
+policy pass; the retained forced-success mutation fails. Actual cross-window
+transfer remains a frontend and guest requirement.

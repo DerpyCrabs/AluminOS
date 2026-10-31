@@ -55,11 +55,12 @@ pub fn tick() {
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u32)->u32 {
  let owner=shell_owner();owner.assert_owner();
+ let Some((_,body_height))=crate::browser_input::view_content_size(width,height) else{return 0;};
  let resize=owner.state(|s|{
   let (_,_,w,_,_)=s.window_registry.live().find(|(app,_,_,_,closing)|app.0==id && !closing)?;let old=s.desktop.bounds(w)?;
   s.desktop.set_bounds(w,aluminos_scene::Rect{x,y,width,height}).ok()?;
   s.shell_revision=s.shell_revision.checked_add(1)?;
-  Some((old.width!=width||old.height!=height,w,width,height-36))
+  Some((old.width!=width||old.height!=height,w,width,body_height))
  });
  let Some((changed,window,width,height))=resize else{return 0;};
  crate::browser_guest::native_failure(format_args!("shell-bounds id={id} x={x} y={y} width={width} height={}",height+36));

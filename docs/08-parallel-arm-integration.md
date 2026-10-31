@@ -320,3 +320,20 @@ This does not qualify video or lifecycle. Actual H264/AAC playback separately
 reproduces decoded audio with black video: the pinned CPU Gfx port has no YUV
 presentation path. No strong-symbol replacement, engine archive or active pin
 change is accepted to hide that limitation. The combined case remains unverified.
+
+The reviewed UI-only retirement fix tracks each PageClient's native request IDs,
+delivers cancellation through the existing completion bridge, stops snapshotted
+public Fetch controllers, then uses normal post-pump GC/renderer join and an
+owner FIFO barrier. It changes no engine archive or private GC state. Parent
+matches five frozen native sources and pristine VARS provenance in scoped-close01,
+checks ordered removal of views3/4 and inspects the restored primary page.
+The cancellation-only negative differs from pristine37 in ShellView.cpp and
+never reaches collected/barrier/closed. Source40 run:
+`run-1793408985809508148-937372/` on Spark2. Parent ARM20 input, three shell-oracle,
+two firmware controls and the integrated bare kernel/eight C++ objects pass.
+Review also rejects unsupported or empty browser viewports before bounds mutate;
+the 36-pixel outer-height regression fails without that guard. Parent output:
+ignored target/parallel-arm-integration/shell-retirement-review/.
+This qualifies app-native-X retirement and continued primary/shell interaction;
+close veto, keyboard close/reopen, per-view Interaction/IME/clipboard, browser
+creation/navigation and combined media/mode-change gates remain separate.

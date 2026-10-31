@@ -263,3 +263,13 @@ fn ui_view_key_modifiers_are_engine_encoded_and_text_preserves_shift_caps() {
  assert_eq!(view_key_event(Key::Us('q'),KeyState::Pressed,8),(1,81,1,0,0));
  assert_eq!(view_key_event(Key::Us('q'),KeyState::Pressed,16),(1,81,8,0,0));
 }
+
+#[test]
+fn shell_bounds_admit_only_supported_nonempty_browser_viewports() {
+ use routing::view_content_size;
+ for (width,height) in [(0,100),(100,0),(100,35),(100,36),(8193,100),(100,8229)] {
+  assert_eq!(view_content_size(width,height),None,"unsupported bounds {width}x{height}");
+ }
+ assert_eq!(view_content_size(1,37),Some((1,1)));
+ assert_eq!(view_content_size(8192,8228),Some((8192,8192)));
+}
