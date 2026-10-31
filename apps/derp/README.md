@@ -347,7 +347,13 @@ four38 retains a Loading readiness failure despite complete HTTP. Primary ordina
 progress and leader veto/close/live-drain gates remain open; no full multiwindow
 or normal text-editor acceptance follows.
 
-Subsequent worker evidence below awaits independent parent review.
+The parent independently authenticated the twelve frozen native sources and
+replayed four40's source sharing, real transport/renderer/FIFO handoff and six
+body/overlay captures. Primary success and the surviving Source directory were
+visually inspected. Fourteen ARM oracle controls and the two physical-probe
+fixture contracts pass. Parent controls additionally reject a wrong old lease
+and a third SSE during retirement; both were admitted by the former checker.
+Raw parent review: ignored target/parallel-arm-integration/derp-feed-four-review/.
 
 `native_interactions.py --workflow feed --primary-content-probe` now exercises
 four native apps plus ordinary primary-browser input/HTTP, and title-X source

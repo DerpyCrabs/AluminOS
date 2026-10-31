@@ -407,9 +407,17 @@ Actual four36 has four distinct usable Source-directory views with one app SSE,
 preserving the ordinary primary SSE and existing transport bounds. Parent checks
 the frozen sources and actual per-view retained/QMP frames. Its primary Reload
 probe fails an explicitly unsupported operation, and later Loading failures
-remain preserved. Primary ordinary HTTP/input, leader veto/close, live transport
-drain and reliable lazy-view readiness are still required. Parent raw review:
+remain preserved. The subsequent four40 finite content probe also qualifies
+ordinary primary HTTP/input and title-X leader retirement/handoff: old transport
+finish and renderer collection both precede FIFO/native removal and the new
+source. Its test-only HTML delta is explicit; app JS/CSS stay unchanged. Parent
+authenticates twelve frozen native sources and six scanouts, inspects primary
+success/survivor pixels and runs14 ARM oracle plus2 fixture controls. The newer
+post-handoff directory workflow fails readiness in41 and remains unqualified.
+Leader veto, live unsubscribe drain and reliable lazy-view readiness are still
+required. Parent raw review:
 ignored target/parallel-arm-integration/{shell-input-review,derp-feed-review}/.
+The four40 review is under ignored target/parallel-arm-integration/derp-feed-four-review/.
 
 The parent independently compiled the focus repair on ARM and replayed focus71's
 exact production sources and selected-address scanout. A disconnected decoration

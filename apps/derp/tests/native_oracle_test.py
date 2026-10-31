@@ -138,5 +138,15 @@ class NativeFeedHandoff(unittest.TestCase):
         for changed in [serial.replace('browser-response id=51 finish=4\n',''),serial.replace('id=51 finish=4','id=49 finish=4'),serial.replace(start,'').replace('Shell retirement barrier',start+'Shell retirement barrier'),serial.replace('epoch=10','epoch=3'),serial.replace('browser-response id=51 finish=4\n','').replace('Shell retirement barrier view=3\n','Shell retirement barrier view=3\nbrowser-response id=51 finish=4\n'),serial+'browser-response id=18 finish=4\n',serial.replace('id=223 headers=200','id=223 headers=404'),serial.replace('collected view=3','collected view=30'),serial+'derp-feed delivery view=3 channel=1 epoch=2 kind=2\n']:
             self.assertIsNone(oracle.feed_handoff(changed,3,3,49,17),changed)
 
+    def test_wrong_old_lease_rejects(self):
+        serial=self.records()
+        self.assertIsNone(oracle.feed_handoff(serial,3,2,49,17))
+
+    def test_extra_stream_during_retirement_rejects(self):
+        serial=self.records()
+        rogue='https-admission cpp=201 path=/api/events/stream accepted-before=1\n'
+        changed=serial.replace('Shell retirement collected view=3',rogue+'Shell retirement collected view=3')
+        self.assertIsNone(oracle.feed_handoff(changed,3,3,49,17))
+
 if __name__ == '__main__':
     unittest.main()

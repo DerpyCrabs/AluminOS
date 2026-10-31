@@ -181,6 +181,9 @@ def feed_handoff(serial, old_view, old_lease, old_cpp, primary_cpp):
     if re.search(rf'\bderp-feed delivery view={old_view}(?=\s|$)', serial[cancel_at:]):
         return None
     starts = list(re.finditer(r'\bderp-feed delivery view=(\d+) channel=(\d+) epoch=(\d+) kind=0(?=\s|$)', serial))
+    original = [m for m in starts if int(m[1]) == old_view]
+    if len(original) != 1 or int(original[0][3]) != old_lease or original[0].start() >= close.start():
+        return None
     later = [m for m in starts if int(m[1]) != old_view]
     if len(later) != 1 or later[0].start() < cursor:
         return None
@@ -188,6 +191,11 @@ def feed_handoff(serial, old_view, old_lease, old_cpp, primary_cpp):
     if view not in (3,4,5,6) or lease <= old_lease or not ready_for_view(serial, view):
         return None
     if not re.search(rf'\bderp-feed subscribe view={view} channel={channel} subscription=\d+(?=\s|$)', serial):
+        return None
+    # shared_feed_sources qualifies the two original streams. A third source
+    # during retirement must not disappear merely because it precedes Start.
+    before_start = re.findall(r'\bhttps-admission cpp=(\d+) path=/api/events/stream accepted-before=\d+(?=\s|$)', serial[:start.start()])
+    if any(int(cpp) not in (old_cpp, primary_cpp) for cpp in before_start):
         return None
     streams = list(re.finditer(r'\bhttps-admission cpp=(\d+) path=/api/events/stream accepted-before=\d+(?=\s|$)', serial[start.end():]))
     if len(streams) != 1:
