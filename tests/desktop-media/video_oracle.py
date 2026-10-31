@@ -7,8 +7,10 @@ The viewport rectangle is an explicit measured physical output, not guest data.
 import argparse
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('display_parser', ROOT / 'scripts/test-display.py')
 DISPLAY = importlib.util.module_from_spec(SPEC)

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Oracle controls are synthetic scanouts, never guest video acceptance."""
+import sys
 import time
 import unittest
 from pathlib import Path
+sys.dont_write_bytecode = True
 from prepare_video import frame
 from video_oracle import qualify
 

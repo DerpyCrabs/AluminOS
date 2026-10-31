@@ -7,6 +7,7 @@ import time
 import unittest
 import wave
 from pathlib import Path
+sys.dont_write_bytecode = True
 from audio_oracle import verify
 
 ROOT = Path(__file__).resolve().parents[2]
