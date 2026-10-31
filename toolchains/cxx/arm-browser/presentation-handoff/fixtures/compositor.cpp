@@ -90,18 +90,23 @@ struct Renderer {
 #include "loop.inc"
 };
 int main() {
+    for (bool multiple_replacements : {false, true}) {
     for (bool newer_viewport : {false, true}) {
-        Surface old_front {0}, old_back {1}, next_front {2}, next_back {3};
+        Surface old_front {0}, old_back {1}, next_front {2}, next_back {3}, final_front {4}, final_back {5};
         Renderer renderer;
         renderer.m_backing_stores.front_store = {&old_front};
         renderer.m_backing_stores.back_store = {&old_back};
-        expected_producer = reinterpret_cast<uintptr_t>(&next_back);
+        expected_producer = reinterpret_cast<uintptr_t>(multiple_replacements ? &final_back : &next_back);
         int waits = 0, callbacks = 0;
         renderer.m_ready_to_paint.on_wait = [&] {
             assert(++waits == 1);
             // Main owner allocated replacement stores while the renderer was
             // waiting. Its queued old callback still decrements the task count.
             renderer.m_command_queue.values.push_back({UpdateBackingStoresCommand {{&next_front}, {&next_back}, 2, 3}});
+            if (multiple_replacements) {
+                renderer.m_command_queue.values.push_back({UpdateDisplayListCommand {2, 1}});
+                renderer.m_command_queue.values.push_back({UpdateBackingStoresCommand {{&final_front}, {&final_back}, 4, 5}});
+            }
             if (newer_viewport) {
                 renderer.m_pending_viewport_rect = {800, 600};
                 renderer.m_needs_present = true;
@@ -109,7 +114,7 @@ int main() {
             --renderer.m_queued_rasterization_tasks;
         };
         renderer.m_presentation_callback = [&](Gfx::IntRect viewport, i32 id) {
-            assert(++callbacks == 1 && id == 3);
+            assert(++callbacks == 1 && id == (multiple_replacements ? 5 : 3));
             assert(viewport.width == (newer_viewport ? 800 : 640));
             assert(viewport.height == (newer_viewport ? 600 : 480));
         };
@@ -117,6 +122,7 @@ int main() {
         assert(waits == 1 && callbacks == 1 && renderer.m_command_queue.is_empty());
         assert(renderer.m_queued_rasterization_tasks == 1);
     }
-    assert(writes == 2 && finishes == 2);
+    }
+    assert(writes == 4 && finishes == 4);
     puts("PASS compositor replacement handoff");
 }
