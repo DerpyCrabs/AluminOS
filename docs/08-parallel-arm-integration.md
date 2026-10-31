@@ -360,3 +360,17 @@ and the stricter worker-before-barrier ordering. Frozen Spark1 run:
 ignored target/parallel-arm-integration/desktop-media-handoff-review/.
 This establishes the finite audio app handoff, not normal text-editor readiness,
 clipboard/picker workflows, video or full combined-case acceptance.
+
+Normal-frontend cross-window clipboard now has scoped guest acceptance through
+the visible Paste control. Cold29-toolbar physically selects/copies in view3,
+pastes into view4, cuts there and pastes back into view3. Parent authenticates
+eight frozen native source files, pristine VARS, the actual executed harness,
+two completed host jobs and unchanged/moved payload hashes. The final directory
+scanout matches retained body/overlay and visibly contains Source plus keep.txt;
+an additional Paste creates no host request. The published harness differs from
+the executed one only by rejecting reused fixtures and keeping unique captures.
+Independent ARM checks cover those pre-VM rejections and five existing oracle
+controls. Data: ignored target/parallel-arm-integration/derp-clipboard-guest-review/;
+guest replay: artifacts/derp/native-clipboard29-toolbar/ on Spark3.
+Ctrl+V after navigation, failed-transfer close veto, four usable app views with
+primary progress, normal text-editor readiness and picker/export remain open.

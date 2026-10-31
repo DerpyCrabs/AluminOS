@@ -107,3 +107,11 @@ Bounded C++ diagnostics record only native view/count/generation/cut/result data
 after typed calls. No pointer contract, unsafe ceiling or native behavior changes.
 Parent output stays under ignored
 target/parallel-arm-integration/derp-clipboard-observation-review/.
+
+General realm invocation followup names the existing owner-only rooted-Document
+callback preparation/cleanup as `aluminos_shell_v1_invoke`; request_close delegates
+without changing its status or cleanup semantics. Callers still end every native
+borrow/mask and retain their owned payload through the static callback. Parent
+source review and integrated ARM bare-kernel/eight-object compile pass. This
+publishes a language-boundary helper, not broker/event delivery acceptance.
+Output: ignored target/parallel-arm-integration/realm-invoke-review/.
