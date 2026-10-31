@@ -397,8 +397,9 @@ late callbacks. Normal-input63 qualifies real primary/UI form edits, revision
 vetoes, cross-view accented text/clipboard, native preedit and semantic Chinese
 transfer, real secondary-browser retirement and resumed primary input. Parent
 ARM tests, exact frozen-source checks and scanout inspection pass. Chinese page
-glyphs remain tofu, and stateful CtrlL after close, contenteditable, navigation,
-history and primary close remain separate open work.
+glyphs remain tofu. Stateful CtrlL after close now has a separately verified
+native focus repair; contenteditable, navigation, history and primary close
+remain separate open work.
 
 The bounded native app feed consumer and copied Effect adapter are source-reviewed
 with independent ARM policy/boundary/owner, real Effect-finalizer and C++ checks.
@@ -409,3 +410,22 @@ probe fails an explicitly unsupported operation, and later Loading failures
 remain preserved. Primary ordinary HTTP/input, leader veto/close, live transport
 drain and reliable lazy-view readiness are still required. Parent raw review:
 ignored target/parallel-arm-integration/{shell-input-review,derp-feed-review}/.
+
+The parent independently compiled the focus repair on ARM and replayed focus71's
+exact production sources and selected-address scanout. A disconnected decoration
+focus target is repaired only during successful privileged desktop activation;
+connected editor/button focus and ordinary pages keep their existing behavior.
+Parent data: ignored target/parallel-arm-integration/shell-focus-review/.
+
+Native shell frames now reserve the panel's40px usable-area boundary, together
+with consumer suspension for unsupported physical modes. These changes were
+reviewed together: layout69 records the earlier reachable1024x64 fatal, while
+mode77 preserves logical geometry, drains reports and completes releases, then
+recovers the same supported mode with fresh output. Parent authenticates six
+frozen native sources, all four public Page/QMP mode observations, suspension
+releases, recovered pixels, fresh populated app4, both real stopped barriers and
+clean quit. The complete ARM Desktop suite,25 input regressions, all8 automatically
+discovered layout controls and bare-kernel build pass. Actual640px title/file-row
+rasters were inspected. Data: ignored target/parallel-arm-integration/shell-layout-review/.
+This qualifies output/title/input/close recovery; media/video and full-case flags
+remain false. App creation must explicitly fit its bounds before its factory.

@@ -197,3 +197,82 @@ those ignored run directories. Earlier70 selected the address but missed the
 probe due to a notification/ACK test-hook race;71 fixes the hook by examining
 each newly completed key once. CJK glyphs, contenteditable, navigation/history,
 primary close, inflight resize and normal app lazy-editor readiness remain open.
+
+Native usable-area reflow reserves40px above browser/application frames. The
+shell overlay still covers the complete output. `shell::fit_window(&Desktop,Rect)`
+returns explicit fitted native geometry; create callers must pass that geometry
+through to their factory. Reflow fits live retained frames and negotiates every
+non-closing viewport; reopen fits saved bounds to the current output. Native
+setBounds rejects geometry outside this area before mutation. Generic Desktop
+and non-shell output behavior remain unchanged.
+
+Actual Spark2 `artifacts/shell/layout68` passes the combined-profile display/title
+lifecycle gate, using frozen image invocation `run-1793417319237682507-2491497`,
+boot `aarch64-browser-desktop-media-1793417349086451645-2491497`. At640x480 the
+Library frame is(0,40,640,440), its public Page/content640x404 starts at(0,76), and
+the full title/X renders below the panel. Physical title X closes view3 through
+real collection/join/FIFO. A fresh view4 cascades to(16,56,608,408), renders actual
+library file rows (the responsive card layout), closes through its X, and leaves
+a live launcher. Four ordered VNC modes, latest native-body/fresh-shell/QMP pixel
+proofs, pristine firmware, authenticated clock-only FAT copy and clean quit0 are
+retained. This grants no media/video/full-case acceptance.
+
+```
+python3 scripts/test-shell-layout.py <combined-boot> artifacts/shell/<new-run>
+python3 tests/shell-layout/test_oracle.py
+cargo +nightly-2026-10-26 test -p aluminos-desktop --test lifecycle
+```
+
+Eleven ARM lifecycle tests,14 committed app-policy tests, actual C ABI/owner
+suites and bootstrap policy pass. The old y0 layout fails the new regression;
+three body-icon controls pass and an always-true mutation fails all3. Raw data:
+layout65-red/green, layout68-apps/boundary/policy, layout67-oracle-red. Earlier65
+fresh-view capture was header-only;67 had real populated rows but a false fixed
+row-ROI rejection, corrected for68. Initial startup failure66 remains preserved.
+Native layout is authoritative; the frontend does not repair bounds after paint.
+
+Unsupported shell geometry is suspended by the consumer. The pinned QEMU VNC
+path forwards positive sizes without a77px minimum; actual1024x64 on the layout
+checkpoint reaches the owner-failure path (`layout69-small-mode-red`). Generic
+Desktop/driver admission is unchanged. Shell reflow validates even an empty
+Registry before any Desktop mutation; the rejection regression covers64/76px,
+zero width and overflow, retained pixels, geometry, stack, focus and identities.
+
+State keeps last-supported logical DisplayInfo, Desktop geometry, viewports and
+retained leases while physical Display.info is unsupported. It hides the cursor
+and skips incompatible render/presentation, but owner/network/engine tasks,
+normal GC and retirement continue. Device reports are drained without routing or
+queue growth. Nonadopted stale input is discarded, preserving pending focus and
+release commands; held pointer/modifiers are released once. Modifier releases
+remember the original keydown view. An adopted HTML key transaction finishes
+through its existing ACK path. Busy release commands survive recovery. Native
+capture/both absolute axes reset; the next supported mode, including identical
+last-supported dimensions, fully reallocates/invalidates the output and
+negotiates every live viewport. Snapshot, creation and other geometry consumers
+use the coherent logical output during suspension.
+
+`python3 scripts/test-shell-layout.py BOOT artifacts/shell/mode77-suspension
+--suspension` passes on Spark2 with the frozen combined image
+`target/xtask/logs/run-1793422177350243673-3408127/aarch64-browser-desktop-media-1793422207795311318-3408127`.
+After the four qualified modes it holds a native title drag/Ctrl, requests64px,
+checks12 drained reports and completed releases, returns to the identical logical
+1024x768 mode, matches real Page3 viewport640x404 and fresh retained/output/QMP
+pixels, edits the real launcher field with plain unmodified'a', restores Library,
+physically closes3, opens populated4 and closes4 through collection/join/FIFO,
+then opens the live launcher and acknowledges QMP quit0. Resume, fresh library,
+close and final rasters were inspected. Primary's sparse client-required message
+is visually restored; its uniform sparse sample does not prove populated body.
+Media/video/full-case flags remain false. Initial app Open must also consume
+fit_window before factory dimensions; that adapter hunk remains apps-owned.
+
+ARM checks:25 routing, complete Desktop suite (including12 lifecycle/8 output),
+14 app policy/15 feed and exported-boundary/real-owner tests,8 layout/policy
+qualifier controls, all8 C++/bare-kernel build and bootstrap policy pass. Pending
+release loss is red before preservation; three matched Seat mutations lose
+Busy release, original modifier target or reset and fail. Always-accept suspension
+classification fails8 negative subcases. Earlier73 incorrectly demanded an
+unchanged primary ShellView marker (primary remains NativeView);74 missed cached
+identical shell proofs;75 emitted proof before its mode acknowledgement, outside
+the oracle's fresh phase.77 logs committed geometry before fully repainting and
+freshly attesting pixels. All earlier data remain preserved. No engine/archive,
+UI asset, unsafe budget or hardware-driver semantics change follows this fix.

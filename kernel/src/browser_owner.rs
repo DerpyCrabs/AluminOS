@@ -236,11 +236,13 @@ impl BrowserOwner {
             let mode=self.state(|s| {
                 let mode=s.poll_output().unwrap_or_else(|_|self.die());
                 if mode.is_some() {s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}
-                mode
+                (mode,s.output_suspended())
             });
+            let (mode,suspended)=mode;
             if let Some(resizes)=mode {
                 let NativeSeat{routing,pending,..}=&mut *input;
-                routing.replace_output_commands(pending,resizes);
+                if suspended {routing.suspend_output(pending);}
+                else {routing.replace_output_commands(pending,resizes);}
             }
             // Keep draining physical reports while DOM delivery is BUSY. The
             // device ring is smaller than the owner queue; pausing device polls
@@ -260,7 +262,12 @@ impl BrowserOwner {
                     let NativeSeat {routing,pending,..}=&mut *input;
                     self.state(|s| {
                         let mut redraw = false;
-                        for events in &batches.0 {redraw |= s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
+                        if suspended {
+                            let reports:usize=batches.0.iter().map(|events|events.len()).sum();
+                            crate::browser_guest::native_failure(format_args!("output-suspended-drain reports={reports}"));
+                        } else {
+                            for events in &batches.0 {redraw |= s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
+                        }
                         if redraw {
                             s.render();
                             s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());

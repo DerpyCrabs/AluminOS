@@ -141,3 +141,25 @@ Actual stateful D8 omission/repair and connected-guard-removal ARM controls are
 recorded in the embedding README. The explicit shell-input feature alone carries
 finite post-ACK connected-focus API assertions; it adds no engine checkpoint,
 heartbeat, private focus assignment or new Interaction service.
+
+Native frame placement now reserves40px for the panel, independently of frontend
+refresh. Reflow keeps complete titles within the remaining output and fits saved
+geometry on reopen. The shared fit_window helper returns explicit geometry for
+producer construction; it never silently changes factory extents. Native bounds
+admission uses the same policy before mutation. At640x480 a full native frame is
+640x440 at y40 and its positive content viewport is640x404. The overlay itself
+remains full-output, and retained surfaces/callback ownership are unchanged.
+ARM layout68 qualifies actual resized Library title/X, real close/join/FIFO, a
+fresh populated608px responsive library window and second physical X, then live
+shell input. Media, keyboard close, normal lazy-editor and full input remain open.
+
+A physical mode can be valid for the display driver but too small for the shell's
+40px panel,36px title and positive body. The owner therefore suspends unsupported
+shell geometry without modifying hardware admission: logical geometry/retained
+leases remain coherent, incompatible presentation/cursor stop, reports drain,
+and native releases finish while normal engine/services/GC/retirement progress.
+Recovery to even the identical last-supported dimensions resets pointer/capture,
+keeps Busy cleanup releases, fully invalidates and negotiates all live producers.
+The mode77 actual ARM64px/recovery/edit/close/fresh-view gate and mutation controls
+are recorded in the README. This accepts that scoped recovery, not every possible
+hardware mode, general performance or full shell/media completion.

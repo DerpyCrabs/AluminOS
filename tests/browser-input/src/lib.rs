@@ -332,3 +332,54 @@ fn mode_view_resize_busy_is_retryable_but_malformed_and_primary_resize_stay_stri
  for status in [1,2,7,13] {assert_eq!(view_disposition(resize,status),Err(status));}
  assert_eq!(view_disposition(Command::Resize{width:640,height:444},12),Err(12));
 }
+
+#[test]
+fn unsupported_output_drains_reports_releases_state_and_resumes_without_stale_input() {
+ use routing::*;use aluminos_input::{Axis,Button,Event,Key,KeyState};
+ use alloc::collections::VecDeque;
+ let mut d=aluminos_desktop::Desktop::new(640,480).unwrap();
+ let w=d.add_window(aluminos_scene::Rect{x:0,y:40,width:640,height:440},aluminos_scene::Color::rgba(1,2,3,255)).unwrap();
+ let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+ seat.focus_view(Some(w),w,&mut q);
+ seat.batch(&mut d,w,&[Event::Absolute{axis:Axis::X,position:16384},Event::Absolute{axis:Axis::Y,position:32768},
+  Event::Key{key:Key::LeftControl,state:KeyState::Pressed},Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+ seat.focus_view(None,w,&mut q); // Native title moved focus after modifier press.
+ // An accepted frontend task has already been removed from this owner queue;
+ // only not-yet-adopted commands are disposable here.
+ q.clear();q.push_back(Command::ViewKey{window:Some(w),key:Key::Us('z'),state:KeyState::Pressed,modifiers:4});
+ seat.suspend_output(&mut q);d.reset_pointer().unwrap();
+ assert!(!q.iter().any(|c|matches!(c,Command::ViewKey{key:Key::Us('z'),..})));
+ assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(target),kind:1,buttons:0,..} if *target==w)));
+ assert!(q.iter().any(|c|matches!(c,Command::ViewKey{window:Some(target),key:Key::LeftControl,state:KeyState::Released,modifiers:0} if *target==w)));
+ let releases=q.clone();let bounds=d.bounds(w);
+ seat.suspend_output(&mut q);assert_eq!(q,releases,"repeated suspension cannot discard undelivered releases");
+ seat.batch(&mut d,w,&[Event::Absolute{axis:Axis::X,position:65535},Event::Absolute{axis:Axis::Y,position:65535},
+  Event::Button{button:Button::Primary,pressed:false},Event::Key{key:Key::LeftShift,state:KeyState::Pressed},
+  Event::Key{key:Key::Us('x'),state:KeyState::Pressed},Event::Resynchronize],&mut q).unwrap();
+ assert_eq!(q,releases);assert_eq!(d.pointer(),None);assert_eq!(d.bounds(w),bounds);
+ let resize=Command::ViewResize{window:w,width:640,height:404};seat.replace_output_commands(&mut q,[resize]);
+ assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{kind:1,..})),"Busy release survives same-size resume");
+ assert_eq!(q.back(),Some(&resize));q.clear();
+ seat.batch(&mut d,w,&[Event::Key{key:Key::Us('a'),state:KeyState::Pressed}],&mut q).unwrap();
+ assert_eq!(q.pop_front(),Some(Command::ViewKey{window:None,key:Key::Us('a'),state:KeyState::Pressed,modifiers:0}));
+ seat.batch(&mut d,w,&[Event::Absolute{axis:Axis::X,position:32768}],&mut q).unwrap();assert_eq!(d.pointer(),None);
+ seat.batch(&mut d,w,&[Event::Absolute{axis:Axis::Y,position:32768}],&mut q).unwrap();assert!(d.pointer().is_some());
+ assert_eq!(d.pointer_capture(),None);assert_eq!(d.bounds(w),bounds);
+}
+
+#[test]
+fn suspension_preserves_queued_releases_and_focus_already_reflected_in_seat_state() {
+ use routing::*;use aluminos_input::{Axis,Button,Event,Key,KeyState};use alloc::collections::VecDeque;
+ let mut d=aluminos_desktop::Desktop::new(640,480).unwrap();
+ let w=d.add_window(aluminos_scene::Rect{x:0,y:40,width:640,height:440},aluminos_scene::Color::rgba(1,2,3,255)).unwrap();
+ let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();seat.focus_view(Some(w),w,&mut q);q.clear();
+ seat.batch(&mut d,w,&[Event::Absolute{axis:Axis::X,position:16384},Event::Absolute{axis:Axis::Y,position:32768},
+  Event::Key{key:Key::LeftControl,state:KeyState::Pressed},Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+ q.clear(); // Press commands were adopted; their physical releases are not yet.
+ seat.batch(&mut d,w,&[Event::Key{key:Key::LeftControl,state:KeyState::Released},Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
+ seat.focus_view(None,w,&mut q);
+ let required=q.iter().copied().filter(|command|matches!(command,Command::ViewKey{state:KeyState::Released,..}|Command::ViewPointer{kind:1,..}|Command::ViewFocus{..})).collect::<alloc::vec::Vec<_>>();
+ assert_eq!(required.len(),4);
+ seat.suspend_output(&mut q);
+ for command in required {assert!(q.contains(&command),"lost not-yet-delivered release/focus: {command:?}");}
+}

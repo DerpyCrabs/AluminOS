@@ -26,7 +26,8 @@ pub enum Command {
 #[derive(Default)]
 pub struct Seat {
     held:u16, caps:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
-    shell_mode:bool, view_focus_known:bool, view_focus:Option<WindowId>, view_capture:Option<Option<WindowId>>, view_inside:Option<Option<WindowId>>,
+    modifier_views:[Option<Option<WindowId>>;8],
+    output_suspended:bool, shell_mode:bool, view_focus_known:bool, view_focus:Option<WindowId>, view_capture:Option<Option<WindowId>>, view_inside:Option<Option<WindowId>>,
 }
 impl Seat {
     pub fn new()->Self {Self {focused:true,..Self::default()}}
@@ -34,10 +35,35 @@ impl Seat {
     /// key/focus commands. Resizes are the complete current producer set, not
     /// merely windows changed by the most recent output event.
     pub fn replace_output_commands(&mut self,out:&mut VecDeque<Command>,resizes:impl IntoIterator<Item=Command>) {
-        out.retain(|command|!matches!(command,Command::Resize{..}|Command::ViewResize{..}
-            |Command::ViewPointer{..}|Command::Pointer{..}|Command::Wheel{..}));
+        let resuming=core::mem::replace(&mut self.output_suspended,false);
+        out.retain(|command| (resuming && matches!(command,Command::ViewPointer{kind:1,..}|Command::Pointer{kind:1,..}))
+            || !matches!(command,Command::Resize{..}|Command::ViewResize{..}
+                |Command::ViewPointer{..}|Command::Pointer{..}|Command::Wheel{..}));
         self.output_changed(out);
         out.extend(resizes);
+    }
+    /// Unsupported output: queued commands have not been adopted by the
+    /// frontend and carry obsolete geometry. Already-adopted HTML transactions
+    /// are independent and finish normally. Release delivered pointer/modifier
+    /// state once; physical reports are drained by the owner while suspended.
+    pub fn suspend_output(&mut self,out:&mut VecDeque<Command>) {
+        if core::mem::replace(&mut self.output_suspended,true) {return;}
+        // A physical release may already have cleared held/buttons while its
+        // DOM command is still Busy. Focus commands likewise couple the seat's
+        // already-updated target to the frontend. Neither may be discarded.
+        out.retain(|command|matches!(command,Command::ViewFocus{..}|Command::Focus(_)
+            |Command::ViewKey{state:KeyState::Released,..}|Command::Key{state:KeyState::Released,..}
+            |Command::ViewPointer{kind:1,..}|Command::Pointer{kind:1,..}));
+        self.output_changed(out);
+        for (index,(bit,key)) in [(1,Key::LeftShift),(2,Key::RightShift),(4,Key::LeftControl),(8,Key::RightControl),
+            (16,Key::LeftAlt),(32,Key::RightAlt),(64,Key::LeftMeta),(128,Key::RightMeta)].into_iter().enumerate() {
+            if self.held&bit==0 {continue;}
+            let window=self.modifier_views[index].unwrap_or(self.view_focus);
+            self.key(key,KeyState::Released);
+            let modifiers=self.modifiers();
+            out.push_back(if self.shell_mode {Command::ViewKey{window,key,state:KeyState::Released,modifiers}}
+                else {Command::Key{key,state:KeyState::Released,modifiers}});
+        }
     }
     /// End delivered DOM button state before a mode change invalidates absolute
     /// coordinates. Keys/modifiers survive; pointer reports must become known anew.
@@ -109,10 +135,17 @@ impl Seat {
             | (u32::from(self.held&192!=0)<<4)
     }
     fn key(&mut self,key:Key,state:KeyState) {
-        let bit=match key {Key::LeftShift=>1,Key::RightShift=>2,Key::LeftControl=>4,
+        let bit:u16=match key {Key::LeftShift=>1,Key::RightShift=>2,Key::LeftControl=>4,
             Key::RightControl=>8,Key::LeftAlt=>16,Key::RightAlt=>32,
             Key::LeftMeta=>64,Key::RightMeta=>128,_=>0};
-        if state==KeyState::Released {self.held&=!bit;}else{self.held|=bit;}
+        if bit!=0 {
+            let index=bit.trailing_zeros() as usize;
+            if state==KeyState::Released {self.held&=!bit;self.modifier_views[index]=None;}
+            else {
+                if self.held&bit==0 {self.modifier_views[index]=Some(self.view_focus);}
+                self.held|=bit;
+            }
+        }
         if key==Key::CapsLock && state==KeyState::Pressed {self.caps=!self.caps;}
     }
     fn pointer(&mut self,desktop:&Desktop,window:WindowId,button:Option<(Button,bool)>,out:&mut VecDeque<Command>) {
@@ -149,6 +182,7 @@ impl Seat {
         }
     }
     pub fn batch(&mut self,desktop:&mut Desktop,window:WindowId,events:&[Event],out:&mut VecDeque<Command>)->Result<(),()> {
+        if self.output_suspended {return Ok(());}
         if events.iter().any(|e|matches!(e,Event::Resynchronize)){return Err(());}
         let mut start=0;
         for (i,event) in events.iter().enumerate() {

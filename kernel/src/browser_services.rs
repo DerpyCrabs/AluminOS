@@ -62,6 +62,8 @@ pub(crate) struct State {
     chrome_epoch: u64,
     output: Option<Frame>,
     output_valid: bool,
+    logical_output:aluminos_display::DisplayInfo,
+    output_suspended:bool,
     output_damage: Vec<aluminos_display::DamageRect>,
     pub display: Box<dyn aluminos_display::Display>,
     preedit: Option<Overlay>,
@@ -81,6 +83,7 @@ impl State {
         self.http.probe_retirement()
     }
     pub fn new(i: Inputs) -> Result<Self,()> {
+        let logical_output=i.display.info();
         let mut state=Self {
             #[cfg(not(feature="test-browser-smp"))] manager: Manager::new(i.network),
             #[cfg(not(feature="test-browser-smp"))] device: i.device,
@@ -107,7 +110,7 @@ impl State {
             chrome_only: false,
             chrome_epoch: 1,
             output: Some(i.output),
-            output_valid: false,
+            output_valid: false,logical_output,output_suspended:false,
             output_damage: Vec::new(),
             display: i.display,
             preedit:None, font:Some(aluminos_font::Font::embedded().map_err(|_|())?),
@@ -140,8 +143,9 @@ impl State {
             self.desktop.set_content(self.window,image).map_err(|_|())?;
         }
         self.scanout=None;self.scanout_source=None;self.shell_view=Some(view);
-        let info=self.display.info();
-        let b=aluminos_scene::Rect{x:32,y:72,width:info.width().saturating_sub(64),height:info.height().saturating_sub(128)};
+        let info=self.output_info();
+        let b=aluminos_desktop::shell::fit_window(&self.desktop,
+            aluminos_scene::Rect{x:32,y:72,width:info.width().saturating_sub(64),height:info.height().saturating_sub(128)}).map_err(|_|())?;
         self.desktop.set_bounds(self.window,b).map_err(|_|())?;self.desktop.focus_window(self.window).map_err(|_|())?;
         self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
         Ok(crate::browser_input::Command::Resize{width:b.width,height:b.height-36})
@@ -157,20 +161,39 @@ impl State {
     /// Foreign viewport negotiation is queued by the caller after this borrow.
     pub fn poll_output(&mut self)->Result<Option<Vec<crate::browser_input::Command>>,()> {
         let Some(info)=self.display.poll_mode_change().map_err(|_|())? else {return Ok(None);};
+        if self.shell_view.is_some() && aluminos_desktop::shell::validate_output(info.width(),info.height()).is_err() {
+            crate::browser_guest::native_failure(format_args!("output-suspended physical={}x{} logical={}x{}",info.width(),info.height(),self.logical_output.width(),self.logical_output.height()));
+            if self.output_suspended {return Ok(None);}
+            self.output_suspended=true;
+            self.preedit=None;self.desktop.reset_pointer().map_err(|_|())?;
+            if self.display.cursor_plane() {self.display.move_cursor(None).map_err(|_|())?;}
+            return Ok(Some(Vec::new()));
+        }
+        let resumed=self.output_suspended;
         let output=Frame::new(info.width(),info.height(),info.width() as usize*4).map_err(|_|())?;
         let viewports=if self.shell_view.is_some() {
             self.window_registry.reflow_output(&mut self.desktop,info.width(),info.height()).map_err(|_|())?
         } else {
             self.desktop.resize_output(info.width(),info.height()).map_err(|_|())?;Vec::new()
         };
+        self.logical_output=info;self.output_suspended=false;
+        // A return to the same logical dimensions still ends suspension and
+        // must discard old capture and publish a completely repainted viewport.
+        self.desktop.reset_pointer().map_err(|_|())?;
+        if resumed {crate::browser_guest::native_failure(format_args!("output-resumed width={} height={}",info.width(),info.height()));}
         self.scanout=None;self.scanout_source=None;self.chrome_only=false;
         self.output=Some(output);self.output_valid=false;self.output_damage.clear();
+        // A newly presented output must attest its current retained pixels,
+        // including recovery to an identical logical mode/hash.
+        #[cfg(feature="test-browser-shell")]
+        {self.shell_last_proofs.clear();self.shell_last_overlay_proof=None;}
+
         self.preedit=None;self.refresh_chrome()?;
         self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
         if self.display.cursor_plane() {self.display.move_cursor(None).map_err(|_|())?;}
-        self.render();
         let bounds=self.desktop.bounds(self.window).ok_or(())?;
         crate::browser_guest::native_failure(format_args!("output-mode width={} height={} viewport={}x{}",info.width(),info.height(),bounds.width,bounds.height-36));
+        self.render();
         let commands=if self.shell_view.is_some() {
             viewports.into_iter().map(|(window,bounds)|crate::browser_input::Command::ViewResize{
                 window,width:bounds.width,height:bounds.height-36
@@ -199,7 +222,7 @@ impl State {
     }
     fn preedit_viewport(&self,view:u64)->Option<(aluminos_scene::Rect,Option<WindowId>)> {
         if self.shell_view==Some(view) {
-            let info=self.display.info();return Some((aluminos_scene::Rect{x:0,y:0,width:info.width(),height:info.height()},None));
+            let info=self.output_info();return Some((aluminos_scene::Rect{x:0,y:0,width:info.width(),height:info.height()},None));
         }
         let window=if self.shell_view.is_some() {
             self.window_registry.live().find(|(_,id,_,_,closing)|id.0==view && !closing).map(|(_,_,w,_,_)|w)?
@@ -236,6 +259,7 @@ impl State {
         }
     }
     pub fn render(&mut self) {
+        if self.output_suspended {return;}
         self.chrome_epoch=self.chrome_epoch.checked_add(1).expect("chrome generation exhausted");
         if self.scanout.is_some() && self.preedit.is_none()
             && self.scanout_source.is_some_and(|(_, body)| self.desktop.direct_body(self.window) == Some(body)) {
@@ -450,13 +474,14 @@ impl State {
         if bounds.x < 0 || bounds.y < 0 || width < bounds.width || height < bounds.height.checked_sub(36)? { return None; }
         let x = bounds.x as u32;
         let y = (bounds.y as u32).checked_add(36)?;
-        let info = self.display.info();
+        let info = self.output_info();
         if x.checked_add(bounds.width)? > info.width() || (bounds.y as u32).checked_add(bounds.height)? > info.height() { return None; }
         Some(crate::native_surfaces::Layout { width: info.width().max(x.checked_add(width)?),
             height: info.height().max(y.checked_add(height)?.checked_add(u32::from(x != 0))?), x, y })
     }
     pub fn browser_window(&self)->WindowId {self.window}
-    pub fn output_info(&self)->aluminos_display::DisplayInfo {self.display.info()}
+    pub fn output_info(&self)->aluminos_display::DisplayInfo {self.logical_output}
+    pub fn output_suspended(&self)->bool {self.output_suspended}
     pub fn window_for_view(&self,view:u64)->Option<WindowId> {
         self.window_registry.window(self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view))?)
     }
@@ -487,7 +512,7 @@ impl State {
         let image = original.region(0,0,body.width,body.height).map_err(|_| ())?;
         drop(original);
         let whole = registry.scanout_image(view, address).map_err(|_| ())?;
-        let info = self.display.info();
+        let info = self.output_info();
         let offset = body.y as usize * whole.stride() + body.x as usize * 4;
         if !image.is_opaque() || image.width() != body.width || image.height() != body.height
             || whole.width() < info.width() || whole.height() < info.height()
@@ -540,6 +565,7 @@ impl State {
     }
     pub fn present_output<W: Copy + Eq>(&mut self, registry: &crate::native_surfaces::Registry<W>,
         host: &crate::acpi_host::BootstrapHost) -> Result<(), ()> {
+        if self.output_suspended {return Ok(());}
         if self.chrome_only {
             let (address,_)=self.scanout_source.ok_or(())?;
             let (_,copied,rectangles)=self.present_surface(self.view_id,address,registry,host,true)?.ok_or(())?;
@@ -558,7 +584,7 @@ impl State {
     pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
         if self.shell_view==Some(view) {
-            let info=self.display.info();
+            let info=self.output_info();
             if image.width()<info.width() || image.height()<info.height() {return Ok(());}
             self.desktop.set_shell_content(image).map_err(|_|())?;self.render();
             return Ok(());

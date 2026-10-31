@@ -146,10 +146,15 @@ impl Desktop {
             if before!=w.bounds {changed.push((w.id,w.bounds));}
         }
         self.width=width;self.height=height;
-        self.axes=[None,None];self.primary=false;self.capture=None;
-        self.scene.update(self.cursor,Node::group())?;
+        self.reset_pointer()?;
         self.refresh_shell_regions(false)?;
         self.invalidate_all();Ok(changed)
+    }
+    /// End native drag/capture without changing retained windows or output.
+    /// A resumed output requires fresh absolute reports for both axes.
+    pub fn reset_pointer(&mut self)->Result<(),Error> {
+        self.axes=[None,None];self.primary=false;self.capture=None;
+        self.scene.update(self.cursor,Node::group())?;Ok(())
     }
     /// Apply native shell geometry while retaining the application's image.
     pub fn set_bounds(&mut self,id:WindowId,bounds:Rect)->Result<(),Error> {

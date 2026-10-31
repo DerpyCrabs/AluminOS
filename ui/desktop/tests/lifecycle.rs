@@ -105,9 +105,9 @@ fn output_reflow_negotiates_each_live_view_even_after_an_unfinished_previous_mod
  let c=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
  let stopped_later=r.begin_close(c).unwrap();
  let wa=r.window(a).unwrap();let wb=r.window(b).unwrap();let wc=r.window(c).unwrap();
- let expected=vec![(wa,Rect{x:0,y:0,width:640,height:480}),(wb,Rect{x:0,y:0,width:640,height:480})];
+ let expected=vec![(wa,Rect{x:0,y:40,width:640,height:440}),(wb,Rect{x:0,y:40,width:640,height:440})];
  let first=r.reflow_output(&mut d,640,480).unwrap();assert_eq!(first,expected);
- assert_eq!(first.iter().map(|(_,b)|(b.width,b.height-36)).collect::<Vec<_>>(),vec![(640,444),(640,444)]);
+ assert_eq!(first.iter().map(|(_,b)|(b.width,b.height-36)).collect::<Vec<_>>(),vec![(640,404),(640,404)]);
  assert!(!first.iter().any(|(w,_)|*w==wc));assert!(d.bounds(wc).is_some());
  // Growth leaves window sizes unchanged. Reissue both current sizes because
  // their previous negotiations can still be queued/Busy on the engine owner.
@@ -115,4 +115,51 @@ fn output_reflow_negotiates_each_live_view_even_after_an_unfinished_previous_mod
  assert_eq!(r.reflow_output(&mut d,800,600).unwrap(),expected);
  r.finish_close(&mut d,stopped_later,false).unwrap();
  assert_eq!(r.reflow_output(&mut d,640,480).unwrap().len(),3);
+}
+
+#[test]
+fn shell_reflow_keeps_full_title_below_panel_and_reopen_refits_closed_geometry() {
+ let mut d=Desktop::new(1024,768).unwrap();let mut r=Registry::new(3);
+ let a=r.create(&mut d,WindowRole::Browser,Rect{x:32,y:72,width:960,height:640},color()).unwrap();
+ let b=r.create(&mut d,WindowRole::Application,Rect{x:48,y:88,width:720,height:520},color()).unwrap();
+ let old=r.view(b).unwrap();let token=r.begin_close(b).unwrap();r.finish_close(&mut d,token,true).unwrap();
+ let wa=r.window(a).unwrap();
+ assert_eq!(r.reflow_output(&mut d,640,480).unwrap(),vec![(wa,Rect{x:0,y:40,width:640,height:440})]);
+ let fresh=r.reopen(&mut d,b).unwrap();assert_ne!(fresh,old);
+ let b=d.bounds(r.window(b).unwrap()).unwrap();
+ assert_eq!(b,Rect{x:0,y:40,width:640,height:440});
+ assert_eq!(b.y+36,76);assert_eq!(b.height-36,404);
+}
+
+#[test]
+fn native_usable_area_fits_cascades_without_frontend_bounds_repair() {
+ use aluminos_desktop::shell::fit_window;
+ let d=Desktop::new(640,480).unwrap();
+ let full=fit_window(&d,Rect{x:-10,y:0,width:800,height:600}).unwrap();
+ assert_eq!(full,Rect{x:0,y:40,width:640,height:440});
+ let requested=Rect{x:full.x+16,y:full.y+16,width:full.width-32,height:full.height-32};
+ assert_eq!(fit_window(&d,requested),Ok(requested));assert_eq!(requested.y,56);
+ assert!(fit_window(&d,Rect{height:36,..requested}).is_err());
+ assert_ne!(fit_window(&d,Rect{y:0,..requested}).unwrap(),Rect{y:0,..requested});
+}
+
+#[test]
+fn unsupported_shell_output_rejects_without_partial_desktop_mutation() {
+ let mut d=Desktop::new(640,480).unwrap();let mut r=Registry::new(3);
+ let a=r.create(&mut d,WindowRole::Browser,Rect{x:0,y:40,width:640,height:440},color()).unwrap();
+ let b=r.create(&mut d,WindowRole::Application,Rect{x:16,y:56,width:400,height:300},color()).unwrap();
+ let closing=r.begin_close(a).unwrap();
+ let before=r.ordered_live(&d).map(|entry|(entry,d.bounds(entry.2))).collect::<Vec<_>>();
+ let focus=d.focused();let mut frame=Frame::new(640,480,2560).unwrap();d.render_pending(&mut frame).unwrap();
+ let pixels=frame.bytes().to_vec();
+ for (width,height) in [(640,64),(640,76),(0,480),(640,u32::MAX)] {
+  assert!(r.reflow_output(&mut d,width,height).is_err());
+  assert_eq!(r.ordered_live(&d).map(|entry|(entry,d.bounds(entry.2))).collect::<Vec<_>>(),before);
+  assert_eq!(d.focused(),focus);assert_eq!(r.view(b).unwrap().0,4);
+  assert!(d.render_pending(&mut frame).unwrap().is_empty());assert_eq!(frame.bytes(),pixels);
+ }
+ assert!(!r.finish_close(&mut d,closing,false).unwrap());
+ // The contract applies even when no placement would execute validation.
+ let empty=Registry::new(3);let mut empty_desktop=Desktop::new(640,480).unwrap();
+ assert!(empty.reflow_output(&mut empty_desktop,640,64).is_err());
 }

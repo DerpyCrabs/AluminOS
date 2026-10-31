@@ -10,6 +10,28 @@ pub struct AppWindowId(pub u64);
 pub struct ViewId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRole { Browser, Application, Shell }
+pub const PANEL_HEIGHT:u32=40;
+/// Native frame layout, independent of frontend DOM refresh. The overlay itself
+/// occupies the full output; ordinary/app frames keep their complete title and
+/// a positive content viewport below its panel.
+pub fn fit_window(desktop:&Desktop,bounds:Rect)->Result<Rect,Error> {
+    fit_to_output(bounds,desktop.width,desktop.height)
+}
+/// Shell geometry requires its panel, complete title and positive body.
+/// Hardware may advertise smaller modes; its consumer must suspend those.
+pub fn validate_output(width:u32,height:u32)->Result<(),Error> {
+    if width==0 || height<PANEL_HEIGHT+37 || width>i32::MAX as u32 || height>i32::MAX as u32 {
+        return Err(Error::InvalidFrame);
+    }
+    Ok(())
+}
+fn fit_to_output(bounds:Rect,width:u32,height:u32)->Result<Rect,Error> {
+    validate_output(width,height)?;
+    if bounds.width==0 || bounds.height<=36 {return Err(Error::InvalidNode);}
+    let w=bounds.width.min(width);let h=bounds.height.min(height-PANEL_HEIGHT);
+    Ok(Rect{x:bounds.x.max(0).min((width-w) as i32),
+        y:bounds.y.max(PANEL_HEIGHT as i32).min((height-h) as i32),width:w,height:h})
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseToken { app: AppWindowId, generation: u64 }
 struct Entry {
@@ -69,7 +91,15 @@ impl Registry {
     /// Busy when a second mode supersedes it. Closing producers keep their
     /// retained image until their separate stop/drain handshake completes.
     pub fn reflow_output(&self,desktop:&mut Desktop,width:u32,height:u32)->Result<Vec<(WindowId,Rect)>,Error> {
+        validate_output(width,height)?;
+        // Validate every placement before changing native output geometry.
+        let placements=self.live().filter(|(_,_,_,role,_)|*role!=WindowRole::Shell)
+            .map(|(_,_,window,_,_)|Ok((window,fit_to_output(desktop.bounds(window).ok_or(Error::InvalidNode)?,width,height)?)))
+            .collect::<Result<Vec<_>,Error>>()?;
         desktop.resize_output(width,height)?;
+        for (window,bounds) in placements {
+            if desktop.bounds(window)!=Some(bounds) {desktop.set_bounds(window,bounds)?;}
+        }
         self.ordered_live(desktop).filter_map(|(_,_,window,_,closing)|{
             if closing {None} else {Some(desktop.bounds(window).map(|b|(window,b)).ok_or(Error::InvalidNode))}
         }).collect()
@@ -101,9 +131,10 @@ impl Registry {
     /// Reopening preserves app identity and geometry, but never engine identity.
     pub fn reopen(&mut self, desktop: &mut Desktop, id: AppWindowId) -> Result<ViewId, Error> {
         let entry=self.entries.iter_mut().find(|e|e.app==id && e.live.is_none()).ok_or(Error::InvalidNode)?;
+        let bounds=if entry.role==WindowRole::Shell {entry.bounds} else {fit_window(desktop,entry.bounds)?};
         let view=ViewId(Self::allocate(&mut self.next_view)?);
-        let window=desktop.add_window(entry.bounds,entry.color)?;
+        let window=desktop.add_window(bounds,entry.color)?;
         desktop.focus_window(window)?;
-        entry.live=Some((window,view));Ok(view)
+        entry.bounds=bounds;entry.live=Some((window,view));Ok(view)
     }
 }

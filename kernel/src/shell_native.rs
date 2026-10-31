@@ -58,7 +58,9 @@ pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u
  let Some((_,body_height))=crate::browser_input::view_content_size(width,height) else{return 0;};
  let resize=owner.state(|s|{
   let (_,_,w,_,_)=s.window_registry.live().find(|(app,_,_,_,closing)|app.0==id && !closing)?;let old=s.desktop.bounds(w)?;
-  s.desktop.set_bounds(w,aluminos_scene::Rect{x,y,width,height}).ok()?;
+  let requested=aluminos_scene::Rect{x,y,width,height};
+  if aluminos_desktop::shell::fit_window(&s.desktop,requested).ok()?!=requested {return None;}
+  s.desktop.set_bounds(w,requested).ok()?;
   s.shell_revision=s.shell_revision.checked_add(1)?;
   Some((old.width!=width||old.height!=height,w,width,body_height))
  });
@@ -146,12 +148,12 @@ pub extern "C" fn aluminos_shell_new_browser_v1()->Window {
  owner.state(|s|{
   if s.window_registry.live().count()>=6 {return Window::default();}
   let o=s.output_info();let width=o.width().saturating_sub(96).min(800);let height=o.height().saturating_sub(120).min(560);
-  let bounds=aluminos_scene::Rect{x:48,y:72,width,height};
+  let Ok(bounds)=aluminos_desktop::shell::fit_window(&s.desktop,aluminos_scene::Rect{x:48,y:72,width,height}) else{return Window::default();};
   let Ok(id)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Browser,bounds,aluminos_scene::Color::rgba(255,255,255,255)) else{return Window::default();};
   let window=s.window_registry.window(id).expect("new window");s.desktop.set_resizable(window,true).expect("new window resize");
   let view=s.window_registry.view(id).expect("new view");s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
   crate::browser_guest::native_failure(format_args!("shell-created id={} view={}",id.0,view.0));
-  Window{id:id.0,view:view.0,x:bounds.x,y:bounds.y,width,height,application:0,closing:0}
+  Window{id:id.0,view:view.0,x:bounds.x,y:bounds.y,width:bounds.width,height:bounds.height,application:0,closing:0}
  })
 }
 #[unsafe(no_mangle)]

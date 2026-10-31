@@ -100,3 +100,19 @@ fn shell_retains_cropped_oversized_backing_store_after_mode_shrink() {
  assert_eq!(&f.bytes()[63*320+79*4..63*320+79*4+4],&[79,63,120,255]);
  assert!(d.set_shell_content(Frame::new(79,64,316).unwrap().freeze().unwrap()).is_err());
 }
+
+#[test]
+fn suspension_cancels_native_drag_without_changing_retained_geometry() {
+ use aluminos_input::{Axis,Button,Event,InputSink};
+ let mut d=Desktop::new(640,480).unwrap();
+ let w=d.add_window(Rect{x:20,y:60,width:400,height:300},Color::rgba(1,2,3,255)).unwrap();
+ let at=|x:u32,y:u32|[Event::Absolute{axis:Axis::X,position:(x*65535/639) as u16},Event::Absolute{axis:Axis::Y,position:(y*65535/479) as u16}];
+ d.batch(&at(100,75));d.batch(&[Event::Button{button:Button::Primary,pressed:true}]);
+ assert_eq!(d.pointer_capture(),Some(w));let bounds=d.bounds(w);let focus=d.focused();
+ d.reset_pointer().unwrap();assert_eq!(d.pointer(),None);assert_eq!(d.pointer_capture(),None);
+ d.batch(&[Event::Absolute{axis:Axis::X,position:65535}]);assert_eq!(d.pointer(),None);
+ d.batch(&[Event::Absolute{axis:Axis::Y,position:65535}]);
+ d.batch(&[Event::Button{button:Button::Primary,pressed:false}]);
+ assert_eq!(d.bounds(w),bounds);assert_eq!(d.focused(),focus);
+ let mut frame=Frame::new(640,480,2560).unwrap();d.render_pending(&mut frame).unwrap();
+}
