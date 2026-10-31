@@ -28,3 +28,19 @@ comparison failed on excluded submodule .git metadata; that failed directory
 is retained as target/qemu-audio-x86. The original authenticated source manifest
 remains unchanged. No actual sound/browser guest claim follows from this build;
 new executable pin and launch admission require parent review.
+
+## Native desktop host build
+
+The root-owned native x86 build is under `target/x86-desktop-audio-build/`.
+Its source was checked against the same network inventory; only the PCM_INFO
+source patch differs. `target/x86-desktop-audio-review/native-build-proof.json`
+records the post-build comparison and binary identity. It has GTK, KVM, TCG,
+PipeWire/PulseAudio and WAV support. No desktop guest qualification follows
+from this build alone.
+
+Configure with the same x86 target/source options, adding `--enable-gtk
+--enable-kvm --disable-libnfs`, then `ninja -j2 qemu-system-x86_64`. The first
+build's incompatible optional system libnfs API failure is retained; no source
+compatibility patch was added. The separate native binary pin is cea772a1…;
+its local libslirp identity is pinned separately from the ARM-host artifact.
+Neither original binary/pin nor any installed host package was replaced.
