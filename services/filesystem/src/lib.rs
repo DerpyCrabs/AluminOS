@@ -4,6 +4,7 @@
 //! Direct-call filesystem API and volatile RAM implementation. Requires an allocator.
 extern crate alloc;
 pub mod archive;
+pub mod resource;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
@@ -340,4 +341,13 @@ impl FileReader for RamFileSnapshot{
 impl ReadSnapshot for RamFilesystem{
     type Reader=RamFileSnapshot;
     fn read_snapshot(&mut self,path:&str)->Result<RamFileSnapshot>{match self.lookup(path)?{Node::File(bytes)=>Ok(RamFileSnapshot{bytes:bytes.clone()}),Node::Directory=>Err(Error::IsDirectory)}}
+}
+
+/// Atomic creation reserves namespace metadata and payload ownership before
+/// publishing a new file. Failure returns the exact caller Vec, with no new
+/// entry. Backends must not emulate this with create followed by fallible write.
+#[derive(Debug)]
+pub struct CreateError { pub error:Error, pub bytes:Vec<u8> }
+pub trait AtomicCreate:Filesystem {
+    fn create_file_with(&mut self,path:&str,bytes:Vec<u8>)->core::result::Result<(),CreateError>;
 }

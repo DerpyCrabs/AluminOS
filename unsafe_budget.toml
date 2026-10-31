@@ -659,3 +659,6 @@ version = 1
 "apps/derp/src/preferences.rs" = 0
 "personality/derp-desktop/preferences.rs" = 0
 "apps/derp/tests/preferences.rs" = 0
+
+"services/filesystem/src/resource.rs" = 0
+"services/filesystem/tests/resource.rs" = 7 # Exact System allocator forwarding and selected rejection.

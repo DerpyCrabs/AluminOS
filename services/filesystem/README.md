@@ -41,8 +41,9 @@ limit is checked before mutation; offset overflow is `FileTooLarge`.
 Storage is a `BTreeMap<String, Node>` with owned byte vectors. Every byte disappears
 when the instance is dropped or the machine restarts. Sparse gaps consume RAM;
 the per-file bound is not a global memory quota. File vector growth uses fallible
-reservation (`NoSpace`); map, path, and listing allocation failures follow the
-global allocator's normal failure policy. This is not an OOM-recovery guarantee.
+reservation (`NoSpace`); map and creation-path allocation failures follow the
+global allocator's normal failure policy. Directory snapshots reserve entries and
+owned names fallibly. This is not an OOM-recovery guarantee.
 
 ## Future ext4 backend
 
@@ -77,3 +78,28 @@ All checks ran with `nightly-2026-10-26` in the isolated spark-2 directory
 
 There were no local builds, QEMU runs or runtime filesystem tests. Library target
 compilation does not establish allocator availability or a booted filesystem.
+
+## Resource-backed native volume
+
+`resource::ResourceVolume::empty(max_file_len)` is an additive volatile backend
+with a virtual root and a sorted, fallibly reserved namespace. Composition may
+`install_file(path, static_bytes)` after authenticating the resource; the volume
+itself does not authenticate inputs. Parent directories must already exist.
+Static bytes remain borrowed. `ReadSnapshot` acquisition allocates and copies
+nothing, and retained versions survive write, truncate, atomic replacement,
+removal, recreation and destruction of the volume.
+
+Writes stage a private Vec and fallible Arc before publishing an overlay.
+`AtomicCreate::create_file_with` reserves the path, namespace and ownership record
+before inserting. It and `AtomicReplace` move owned bytes without copying and
+return the exact caller Vec on rejection. Failed operations preserve current
+names and bytes and remain retryable. This backend does not change the existing
+RAM/BTree creation policy or provide rename, recursive deletion or durability.
+
+Spark3 verification used `nightly-2026-10-26`, package `aluminos-filesystem`,
+`--offline --locked --target-dir target/derp-tests -j8` in
+`/home/crab/Projects/AluminOS-apps-20261031-c2806582`. The initial missing-API red,
+seven resource tests (including rejection at each allocation), preceding full
+filesystem run and source policy output are retained in ignored
+`artifacts/derp/native-volume-{red01,green02,filesystem01,policy02}.log`.
+These are component checks, not populated-app or guest-rendering acceptance.
