@@ -1,5 +1,39 @@
 # Parallel ARM desktop integration
 
+## Current four-lane continuation (2026-10-31)
+
+The latest request authorizes continuous prioritized improvements and extends
+the earlier three-lane arrangement to four GPT-6.1 Sol T3 worktree agents.
+The coordinator reviews and integrates ordinary single-parent commits on main,
+then sends each integrated SHA to remaining agents for rebase and affected
+verification. No merge commits. All four machines were reachable with KVM
+available at setup; this is infrastructure evidence, not guest acceptance.
+
+| Track | Runner | Local worktree suffix | Dedicated remote source tree |
+|---|---|---|---|
+| Performance and interactive scheduling | spark-1 | `t3-e47bbcd0` | `~/Projects/AluminOS-perf-20261031-t3-e47bbcd0` |
+| Workspace UI and themes | spark-2 | `t3-688be682` | `~/Projects/AluminOS-workspace-20261031-688be682` |
+| Derp apps and server connectivity | spark-3 | `t3-c2806582` | `~/Projects/AluminOS-apps-20261031-c2806582` |
+| QEMU devices and dynamic resolution | mind | `t3-d4420fc8` | `~/Projects/AluminOS-platform-20261031-d4420fc8` |
+
+Each lane and the coordinator have an active goal. ARM execution stays on
+Sparks; x86 execution stays on mind. Spark2 may prepare authenticated x86 inputs
+without executing x86 guests/tests. Coordinate shared files before edits.
+The apps lane owns native server-choice/feed-generation composition; the
+performance lane owns dispatcher handoff, scheduler and runtime hot paths;
+the UI lane owns shell assets/window policy; the platform lane owns drivers
+and board integration. Preserve explicit surface/DMA completion and direct
+typed native services.
+
+Initial priorities are deadline/event-safe idle handoff, real tiled/floating
+workspace and maximize/restore plus derp themes, app feed/lifecycle and genuine
+external/in-OS server selection, and inventory-based QEMU mode/input recovery.
+These priorities do not narrow the full request. The copied Linux backend is
+currently host-side; native adapters alone do not prove an in-OS server.
+Preserve raw evidence under ignored output directories and record concise
+verified results after review. Earlier allocations and acceptance below remain
+historical context until replaced by current evidence.
+
 Current user scope: 2026-10-31. This plan records acceptance and coordination,
 not implementation success. Earlier x86-only and Spark restrictions are
 superseded for this work. Current UX baseline ownership is ARM tests on the

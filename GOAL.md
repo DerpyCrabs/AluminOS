@@ -1,5 +1,33 @@
 # AluminOS · Goal for autonomous development
 
+## Active continuous improvement goal (2026-10-31, latest request)
+
+Continue four parallel T3 Code GPT-6.1 Sol implementation workflows, each in
+its own worktree and dedicated remote source tree: performance/scheduling on
+Spark1, workspace UI/themes on Spark2, derp apps/server integration on Spark3,
+and QEMU drivers/resolution on mind. The coordinator owns review and integration.
+Prioritize improvements continuously; the earlier bounded-work and pause
+instructions below are historical and do not stop this goal.
+
+Fix bugs and omissions; bring the desktop toward the reference derp workspace
+experience and support its themes; support both a genuinely in-OS server and
+an external server; close demonstrated QEMU device/display gaps; and improve
+measured performance, frame/input scheduling and explicit buffer completion.
+Ladybird rendering/input loop integration changes are authorized by this request,
+with browser semantics and reproducible native inputs preserved. Keep the
+single process, shared address space and privilege level, direct typed services
+and absence of security boundaries. Do not edit the reference
+`~/Projects/derp-media-server`.
+
+All executable tests and guests run remotely: ARM on the Sparks, x86 on mind.
+Preserve personal services and failed runs. Require executable regressions,
+actual interaction/rendered checks and matched measurements for performance
+claims. The architecture alone does not establish superiority over Linux.
+Review each batch before integrating ordinary single-parent commits on main,
+then notify remaining agents to rebase and repeat affected checks. The full
+goal remains open until integrated ARM/x86 behavior satisfies the request;
+component passes and an unavailable in-OS backend are not full acceptance.
+
 ## Active UX baseline goal (2026-10-31, latest user request)
 
 The bounded baseline is now recorded in
