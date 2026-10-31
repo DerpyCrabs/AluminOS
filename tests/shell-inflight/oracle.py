@@ -33,12 +33,14 @@ def retry(serial,view,width,height):
     return {'view':view,'token':int(token),'label':int(label),'down':int(down),'width':width,'height':height}
 
 
-def address_a(frame):
+def address_a(frame,target="aarch64"):
     width,height,pixels=frame
-    spec=json.loads((FIXTURES/'address-a.json').read_text())
+    if target not in ('aarch64','x86_64'):raise ValueError('closed glyph target required')
+    name='address-a-x86' if target=='x86_64' else 'address-a'
+    spec=json.loads((FIXTURES/(name+'.json')).read_text())
     x,y,w,h=(spec[key] for key in ('x','y','width','height'))
     if len(pixels)!=width*height*3 or x+w>width or y+h>height:return False
-    expected=(FIXTURES/'address-a.rgb8').read_bytes()
+    expected=(FIXTURES/(name+'.rgb8')).read_bytes()
     if len(expected)!=w*h*3:raise ValueError('invalid consumed glyph fixture')
     actual=b''.join(pixels[((y+row)*width+x)*3:((y+row)*width+x+w)*3] for row in range(h))
     return actual==expected

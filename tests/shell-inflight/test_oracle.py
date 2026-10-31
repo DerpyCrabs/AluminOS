@@ -28,13 +28,16 @@ class Inflight(unittest.TestCase):
             with self.subTest(text=text):self.assertIsNone(retry(text,2,800,600))
 
     def test_consumed_a_glyph_rejects_blank_mutation_and_wrong_geometry(self):
-        directory=Path(__file__).with_name('fixtures');spec=json.loads((directory/'address-a.json').read_text())
-        x,y,w,h=(spec[key] for key in ('x','y','width','height'));tile=(directory/'address-a.rgb8').read_bytes()
-        data=bytearray(800*600*3)
-        for row in range(h):data[((y+row)*800+x)*3:((y+row)*800+x+w)*3]=tile[row*w*3:(row+1)*w*3]
-        self.assertTrue(address_a((800,600,data)))
-        data[(y*800+x)*3]^=1;self.assertFalse(address_a((800,600,data)))
-        self.assertFalse(address_a((800,600,b'\xff'*(800*600*3))))
-        self.assertFalse(address_a((10,10,b'\0'*300)))
+        directory=Path(__file__).with_name('fixtures')
+        for target,name in [('aarch64','address-a'),('x86_64','address-a-x86')]:
+            spec=json.loads((directory/(name+'.json')).read_text())
+            x,y,w,h=(spec[key] for key in ('x','y','width','height'));tile=(directory/(name+'.rgb8')).read_bytes()
+            data=bytearray(800*600*3)
+            for row in range(h):data[((y+row)*800+x)*3:((y+row)*800+x+w)*3]=tile[row*w*3:(row+1)*w*3]
+            self.assertTrue(address_a((800,600,data),target))
+            data[(y*800+x)*3]^=1;self.assertFalse(address_a((800,600,data),target))
+            self.assertFalse(address_a((800,600,b'\xff'*(800*600*3)),target))
+            self.assertFalse(address_a((10,10,b'\0'*300),target))
+        with self.assertRaises(ValueError):address_a((10,10,b'\0'*300),'all')
 
 if __name__=='__main__':unittest.main()

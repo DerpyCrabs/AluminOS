@@ -144,7 +144,7 @@ def main():
                                 last=values[-1] if values else None
                                 if last and int(last[0])==view and last[3]=='1' and int(last[1]):
                                     if key in editors and int(last[1])==editors[key]:return
-                                    if key not in editors and (old is None or old[0]!=last[0] or old[1]!=last[1] or old[3]=='0'):
+                                    if old is None or old[0]!=last[0] or old[1]!=last[1] or old[3]=='0':
                                         editors[key]=int(last[1]);return
                                 if time.monotonic()>deadline:raise TimeoutError(f'actual editor focus {key}')
                                 time.sleep(.02)
@@ -210,7 +210,7 @@ def main():
                                 start=len(text());key('a',True);adopt(2,97,start);mode_request(width,height)
                                 def ui_done(frame,serial):
                                     after=serial[start:]
-                                    return frame[:2]==(width,height) and f'Shell viewport view=2 width={width} height={height}' in after and overlay(frame,after,width,height) and inflight.address_a(frame)
+                                    return frame[:2]==(width,height) and f'Shell viewport view=2 width={width} height={height}' in after and overlay(frame,after,width,height) and inflight.address_a(frame,options.target)
                                 wait(f'ui-mode-{attempt}',ui_done,20);key('a',False)
                                 proof=inflight.retry(text()[start:],2,width,height);result['ui_attempts'].append(proof)
                                 if proof:break

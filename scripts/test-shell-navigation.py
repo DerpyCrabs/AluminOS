@@ -148,7 +148,7 @@ def main():
                                 last=values[-1] if values else None
                                 if last and int(last[0])==view and last[3]=='1' and int(last[1]):
                                     if key in editors and int(last[1])==editors[key]:return
-                                    if key not in editors and (old is None or old[0]!=last[0] or old[1]!=last[1] or old[3]=='0'):
+                                    if old is None or old[0]!=last[0] or old[1]!=last[1] or old[3]=='0':
                                         editors[key]=int(last[1]);return
                                 if time.monotonic()>deadline:raise TimeoutError(f'actual editor focus {key}')
                                 time.sleep(.02)

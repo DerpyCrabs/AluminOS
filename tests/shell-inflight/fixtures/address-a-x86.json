@@ -1,0 +1,17 @@
+{
+  "x": 115,
+  "y": 51,
+  "width": 8,
+  "height": 12,
+  "format": "RGB8",
+  "target": "x86_64",
+  "native_title": [
+    0,
+    40,
+    640,
+    36
+  ],
+  "source": "Spark2 artifacts/shell/x86-parity/inflight22/ui-mode-0-130.ppm",
+  "source_sha256": "f59e57a2401fc6db67e1923a89366ad29cccf1c2eab262898c480069e91d44a2",
+  "scope": "Pinned x86 renderer of actual accepted a key during resize/Busy, excludes caret column124"
+}
