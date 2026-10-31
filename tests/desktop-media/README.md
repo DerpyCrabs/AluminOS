@@ -82,8 +82,8 @@ requires an explicit source-level reachable presentation path in LibGfx and a
 new reviewed liblagom-gfx.a candidate; if made lazy, the null-context raster
 caller in LibWeb also needs adjustment. Selecting and reviewing the upstream
 conversion implementation is still required before such a candidate is built.
-Video and close/reopen remain separate open combined gates; scoped audio controls
-are recorded below.
+Video remains a separate open combined gate. Scoped audio controls and actual
+close/reopen/device handoff are recorded below.
 
 ## Real Derp audio controls
 
@@ -114,3 +114,50 @@ Seven audio tests now include order, worker identity, incomplete retirement,
 one-source/lost-source/extra-source controls. Existing standard xtask
 registration runs these additional cases automatically. This accepts only the
 scoped real app audio controls, not video or native window close/reopen.
+
+## Real audio close/reopen and device handoff
+
+This gate uses the immutable SHORTCUTS-ONLY frontend snapshot (source07dee6a),
+not the pre-shortcut launch03 snapshot or later paste overlay. Its66-file
+provenance SHA is62526b78d6160a8b303f2c0b7ab8abe8155586b936b290695efe41fd5a1e54ef;
+served index-QGa2y46R.js SHA isac7f4c7c6bd240c827bff25e342d6597fc7d951be4d3c1c018847479a16f3ba2.
+Own backend keeps the earlier snapshot under target/desktop-media-backend/snapshots/launch03/.
+Handoff01 with that old snapshot correctly failed to trigger Ctrl+W; it is a
+frontend/input negative, not a retirement or audio regression.
+
+With the profile environment, own backend and four media inputs, run on ARM:
+
+```
+python3 tests/desktop-media/run_audio_handoff.py artifacts/audio-handoff --timeout 120
+python3 tests/desktop-media/handoff_oracle.py SERIAL REQUESTS WAV RESTORED_PPM FINAL_PPM
+python3 tests/desktop-media/test_handoff_oracle.py
+```
+
+Actual handoff02 uses frozen main62e21eaf, including reviewed retirement6a208f9:
+`target/xtask/logs/run-1793409800954704877-299686/`. Physical Ctrl+W during playback
+cancels view4 Fetch roots, collects the view, discards/retires/closes worker170,
+crosses the FIFO retirement barrier and closes the window. Fresh restored root3
+pixels match the real retained body/overlay. Physical Ctrl+Shift+T reopens SAME
+AppWindowId3 with FRESH ViewId5. Worker1386 then plays the entire host WAVE.
+The old discard reports pending0; the prior separate pending1 diagnostic retains
+its distinct scope and is not inferred from this run.
+
+The executable gate requires both actual host media GETs, ordered cancellation,
+collection/FIFO/close/reopen, distinct positive workers, complete device counters,
+real retained/scanout matches and the final play control with fully advanced seek
+track. It passes actual51840 old frames/nonzero103506 plus192000 new frames/
+nonzero383360. Independent44100Hz stereo output:224028 total frames,197713 audible,
+cancellation error1 and50.0 half-period. The audible bound includes the partial
+old source and full new source with2% resampling/discard tolerance. Restored
+library and reopened player0:04/0:04 captures were also visually inspected.
+Raw helper/control/HTTP/serial/WAV/captures remain in ignored
+artifacts/platform/combined-audio-handoff02/ and the frozen run above. Standard
+xtask host checks include the three handoff controls separately from seven audio
+and three video controls. Video and full combined acceptance remain false.
+
+The complete standard ARM host suite (`cargo +nightly-2026-10-26 xtask host-test
+--target aarch64`) passes at36813f6 plus this handoff checkpoint, including
+the registered7audio/3video/3handoff controls. The actual paused-capture
+substitution is rejected; raw suite and negative logs stay under ignored
+artifacts/platform/desktop-media-handoff-*.log. No guest rerun is inferred from
+a documentation-only rebase.
