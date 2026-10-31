@@ -631,3 +631,17 @@ zero remaining; no owned guest/proxy/HTTPS fixture remains. Failed runs, backend
 state and source caches remain on disk. The later explicit x86 parity request
 reopens only native app/binding/window/clipboard/feed work; no further async-veto
 experiments or CPU-video candidate changes are included.
+
+Bounded x86 parity continuation: `run_native.py --target x86_64` and cold
+`tests/native_interactions.py --target x86_64` retain the same real app/service
+workflow. The target pairs x86 TCG/q35/BOOTX64 with its committed contract and
+fresh frozen OVMF VARS pin; ARM retains KVM/virt/BOOTAA64 and the existing d931
+candidate. Inherited ARM candidate selection is removed from x86 launch. Four
+portable admission controls pass, including the actual launcher against fixture
+Cargo (no guest), wrong-target/accelerator rejection and unchanged/missing/linked
+firmware checks. The actual old ARM-only launcher fails the x86 forwarding
+regression. Local x86 native Rust policy/feed and exported-boundary/production
+owner suites pass; these host checks do not establish x86 guest app parity.
+Logs remain under `target/derp-x86-parity/`; actual x86 guest launch, window,
+clipboard and shared-feed acceptance are still pending the generic embedding
+and authenticated closure build.

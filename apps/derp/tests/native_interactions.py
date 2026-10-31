@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cold replay: real launcher, metadata-resolved text window and native close.
 
-Reuses an authenticated recorded ARM image and its TLS certificate, not a mock
+Reuses an authenticated recorded target image and its TLS certificate, not a mock
 bridge. All actual frames/input/HTTP/serial data stay in the new ignored output.
 """
 import argparse,hashlib,importlib.util,json,os,re,shlex,shutil,ssl,stat,subprocess,sys,tempfile,time
@@ -11,6 +11,7 @@ root=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(root/'apps/derp'))
 def load(name,path):
  spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+platform=load('native_platform',root/'apps/derp/native_platform.py')
 mode=load('mode',root/'scripts/test-gpu-mode.py');oracle=load('oracle',root/'scripts/shell_oracle.py');native=load('native',root/'apps/derp/native_oracle.py');scheduler=load('scheduler_oracle',root/'apps/derp/scheduler_oracle.py');ppm=load('ppm',root/'scripts/test-display.py')
 def text_row_rendered(frame):
  # The actual copied explorer uses FileText/text-cyan-500 for this fixture.
@@ -21,6 +22,7 @@ def text_row_rendered(frame):
             if (lambda rgb:rgb[0]<80 and rgb[1]>80 and rgb[2]>100)(pixels[(y*width+x)*3:(y*width+x)*3+3]))>=12
 parser=argparse.ArgumentParser()
 parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
+parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64')
 parser.add_argument('--origin',default='http://127.0.0.1:31983')
 parser.add_argument('--workflow',choices=('text','clipboard','feed','scheduler','scheduler-four','edit','keys','image','veto'),default='text')
 parser.add_argument('--library',type=Path)
@@ -45,12 +47,12 @@ if a.workflow in ('clipboard','keys','veto'):
  library=a.library.resolve()
  if (library/'CopyTarget/Source').exists() or (library/'MoveTarget/Source').exists():raise ValueError('fresh owned clipboard library required; preserve prior run')
  if (library/'Source/payload.txt').read_bytes()!=b'Native clipboard ARM payload\n':raise ValueError('clipboard fixture differs')
-if os.uname().machine!='aarch64':raise ValueError('ARM runner required')
+if a.target=='aarch64' and os.uname().machine!='aarch64':raise ValueError('ARM KVM runner required')
 if not any(out.is_relative_to(root/name) for name in ('target','artifacts')):raise ValueError('ignored output required')
 out.mkdir(parents=True,exist_ok=False)
 shutil.copyfile(Path(__file__),out/'executed-harness.py')
 helpers=out/'executed-helpers';helpers.mkdir()
-for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','apps/derp/key_oracle.py','apps/derp/image_oracle.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
+for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','apps/derp/key_oracle.py','apps/derp/image_oracle.py','apps/derp/native_platform.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
  source=root/helper
  if source.is_file():shutil.copyfile(source,helpers/source.name)
 https=out/'https';https.mkdir()
@@ -62,7 +64,7 @@ if args[0]=='cd':args=args[3:]
 while '-qmp' in args:
  i=args.index('-qmp');del args[i:i+2]
 args=[arg for arg in args if arg!='-S']
-assert 'aarch64' in args[0] and args[args.index('-accel')+1]=='kvm'
+platform.validate_replay(a.target,args)
 # Preserve the authenticated image. Only its generated prelaunch clock scalar
 # changes in an owned copy; refresh after compilation like xtask::run does.
 fat_args=[(i,arg) for i,arg in enumerate(args) if 'file=fat:ro:' in arg]
@@ -76,8 +78,8 @@ for line in (boot/'image.sha256').read_text().splitlines():
  if not stat.S_ISREG(source.lstat().st_mode) or source.is_symlink():raise ValueError('nonregular image input')
  if hashlib.sha256(source.read_bytes()).hexdigest()!=digest:raise ValueError(f'original image changed: {name}')
  destination=fat/relative;destination.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,destination);records[name]=digest
-assert set(records)=={'kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','boot-time','https-root.der','https-nonce','browser-resources.tar'}
-if (fat/'launch-contract').read_bytes()!=(root/'board/qemu-virt/browser-gpu-launch-contract.txt').read_bytes():raise ValueError('this replay admits only the recorded browser-gpu profile')
+assert set(records)=={'kernel','limine.conf','launch-contract','EFI/BOOT/'+platform.efi(a.target),'boot-time','https-root.der','https-nonce','browser-resources.tar'}
+if (fat/'launch-contract').read_bytes()!=(root/'board'/platform.board(a.target)/'browser-gpu-launch-contract.txt').read_bytes():raise ValueError('this replay admits only the recorded browser-gpu profile')
 if any(arg.startswith(('wav,','virtio-sound-pci')) for arg in args):raise ValueError('audio output must use its own admitted replay harness')
 now=int(time.time())
 for name in ('server.pem','ca.pem'):
@@ -90,8 +92,8 @@ old=int.from_bytes((fat/'boot-time').read_bytes(),'little');(fat/'boot-time').wr
 args[fat_index]=fat_argument.replace(str(original_fat),str(fat))
 for i,arg in enumerate(args):
  if 'if=pflash' in arg and 'readonly=on' not in arg:
-  source=arg.split('file=',1)[1];mode.fresh_arm_vars(boot,out/'VARS.fd');args[i]=arg.replace(source,str(out/'VARS.fd'))
-result={'clipboard_copy':False,'clipboard_move':False,'clipboard_cleared':False,'text_window':False,'native_close':False,'native_veto':False,'native_reopen':False,'media_acceptance':False};process=server=proxy=None;started=time.monotonic()
+  source=arg.split('file=',1)[1];platform.fresh_vars(boot,out/'VARS.fd',a.target);args[i]=arg.replace(source,str(out/'VARS.fd'))
+result={'target':a.target,'clipboard_copy':False,'clipboard_move':False,'clipboard_cleared':False,'text_window':False,'native_close':False,'native_veto':False,'native_reopen':False,'media_acceptance':False};process=server=proxy=None;started=time.monotonic()
 try:
  if a.workflow=='veto':
   origin=re.fullmatch(r'http://127\.0\.0\.1:(\d+)',a.origin)

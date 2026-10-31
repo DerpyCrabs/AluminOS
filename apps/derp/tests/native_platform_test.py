@@ -1,0 +1,77 @@
+"""Target admission and pristine replay inputs; never boots a VM."""
+import hashlib, importlib.util, json, os, subprocess, sys, tempfile, unittest
+from pathlib import Path
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location('native_platform', Path(__file__).parents[1]/'native_platform.py')
+platform = importlib.util.module_from_spec(spec); spec.loader.exec_module(platform)
+
+class Platforms(unittest.TestCase):
+    def test_target_and_emulator_must_agree(self):
+        platform.validate_replay('aarch64', ['/cache/qemu-system-aarch64', '-accel', 'kvm'])
+        platform.validate_replay('x86_64', ['/cache/qemu-system-x86_64', '-accel', 'tcg'])
+        for target, args in [('x86_64', ['qemu-system-aarch64', '-accel', 'tcg']),
+                             ('aarch64', ['qemu-system-x86_64', '-accel', 'kvm']),
+                             ('x86_64', ['qemu-system-x86_64', '-accel', 'kvm']),
+                             ('riscv64', ['qemu-system-riscv64', '-accel', 'tcg']),
+                             ('x86_64', ['qemu-system-x86_64'])]:
+            with self.subTest(target=target, args=args), self.assertRaises(ValueError):
+                platform.validate_replay(target, args)
+        self.assertEqual(platform.efi('x86_64'), 'BOOTX64.EFI')
+        self.assertEqual(platform.board('aarch64'), 'qemu-virt')
+        self.assertEqual(platform.board('x86_64'), 'qemu-q35')
+
+    def test_fresh_target_template_preserves_old_vars_and_rejects_bad_inputs(self):
+        for target in ('aarch64', 'x86_64'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); boot = root/'run/boot'; boot.mkdir(parents=True)
+                old = boot/'VARS.fd'; old.write_bytes(b'previous guest modifications')
+                template = boot.parent/'source'/platform.template(target)
+                template.parent.mkdir(parents=True); data = b'pristine '+target.encode()
+                template.write_bytes(data); digest = hashlib.sha256(data).hexdigest()
+                destination = root/'fresh.fd'
+                platform.fresh_vars(boot, destination, target, expected_sha256=digest)
+                self.assertEqual(destination.read_bytes(), data)
+                self.assertEqual(old.read_bytes(), b'previous guest modifications')
+                self.assertEqual(json.loads(destination.with_suffix('.input.json').read_text())['target'], target)
+                with self.assertRaises(FileExistsError):
+                    platform.fresh_vars(boot, destination, target, expected_sha256=digest)
+                template.write_bytes(b'wrong')
+                with self.assertRaises(ValueError):
+                    platform.fresh_vars(boot, root/'wrong.fd', target, expected_sha256=digest)
+                template.unlink(); template.symlink_to(old)
+                with self.assertRaises(ValueError):
+                    platform.fresh_vars(boot, root/'symlink.fd', target, expected_sha256=digest)
+                template.unlink()
+                with self.assertRaises(ValueError):
+                    platform.fresh_vars(boot, root/'missing.fd', target, expected_sha256=digest)
+
+    def test_actual_launcher_forwards_x86_and_removes_arm_candidate(self):
+        root = Path(__file__).resolve().parents[3]
+        (root/'target').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root/'target', prefix='native-platform-') as temporary:
+            directory = Path(temporary); binary = directory/'bin'; binary.mkdir()
+            cargo = binary/'cargo'
+            cargo.write_text('#!/usr/bin/env python3\nimport json,os,sys\n'
+                             'from pathlib import Path\n'
+                             'Path(os.environ["NATIVE_CAPTURE"]).write_text(json.dumps({"args":sys.argv[1:],"candidate":os.environ.get("ALUMINOS_ARM_BROWSER_CANDIDATE")}))\n'
+                             'sys.exit(9)\n')
+            cargo.chmod(0o755); output = directory/'run'; capture = directory/'captured.json'
+            result = subprocess.run([sys.executable, str(root/'apps/derp/run_native.py'), str(output),
+                                     '--target', 'x86_64', '--timeout', '1'], capture_output=True, text=True,
+                                    env=dict(os.environ, PATH=str(binary)+os.pathsep+os.environ['PATH'],
+                                             NATIVE_CAPTURE=str(capture), ALUMINOS_ARM_BROWSER_CANDIDATE='wrong-ambient-arm-pin'))
+            self.assertNotEqual(result.returncode, 0) # Fixture Cargo never launches a guest.
+            actual = json.loads(capture.read_text())
+            self.assertEqual(actual['args'], ['+nightly-2026-10-26','xtask','run','--target','x86_64','--case','browser-gpu','--timeout','1'])
+            self.assertIsNone(actual['candidate'])
+            self.assertEqual(json.loads((output/'command.json').read_text())['target'], 'x86_64')
+            self.assertFalse(json.loads((output/'result.json').read_text())['launch'])
+
+    def test_pins_match_both_committed_launch_contracts(self):
+        root = Path(__file__).resolve().parents[3]
+        for target in ('aarch64', 'x86_64'):
+            contract = (root/'board'/platform.board(target)/'browser-gpu-launch-contract.txt').read_text()
+            self.assertIn(platform.vars_sha256(target), contract)
+        with self.assertRaises(ValueError): platform.template('x86')
+
+if __name__ == '__main__': unittest.main()

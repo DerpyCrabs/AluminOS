@@ -5,9 +5,10 @@ Requires the linked UI embedding and typed app backend. This deliberately fails
 when only a URL or the shell frontend mock succeeds. Teardown/media are separate
 required gates and are never inferred from launch.
 """
-import argparse,importlib.util,json,os,re,signal,subprocess,time
+import argparse,importlib.util,json,os,re,signal,subprocess,sys,time
+sys.dont_write_bytecode = True
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('output',type=Path);p.add_argument('--origin',default='http://127.0.0.1:31983');p.add_argument('--timeout',type=int,default=100);a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('output',type=Path);p.add_argument('--origin',default='http://127.0.0.1:31983');p.add_argument('--timeout',type=int,default=100);p.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64');a=p.parse_args()
 root=Path(__file__).resolve().parents[2];output=a.output.resolve()
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -24,12 +25,14 @@ def rendered(captures,serial,popup=False):
         colors={pixels[(y*w+x)*3:(y*w+x)*3+3] for y in range(130,180) for x in range(50,500)}
         return overlay and len(colors)>8
     except (ValueError,OSError):return False
-if os.uname().machine!='aarch64':raise SystemExit('ARM runner required')
+if a.target=='aarch64' and os.uname().machine!='aarch64':raise SystemExit('ARM KVM runner required')
 if not any(output.is_relative_to(root/name) for name in ('target','artifacts')):raise SystemExit('checkout-root ignored output required')
 output.mkdir(parents=True,exist_ok=False)
-command=['cargo','+nightly-2026-10-26','xtask','run','--target','aarch64','--case','browser-gpu','--timeout',str(a.timeout)]
-environment=dict(os.environ,CARGO_BUILD_JOBS='4',ALUMINOS_SHELL='1',ALUMINOS_DERP_ORIGIN=a.origin,ALUMINOS_ARM_BROWSER_CANDIDATE='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c')
-(output/'command.json').write_text(json.dumps({'command':command,'origin':a.origin},indent=2))
+command=['cargo','+nightly-2026-10-26','xtask','run','--target',a.target,'--case','browser-gpu','--timeout',str(a.timeout)]
+environment=dict(os.environ,CARGO_BUILD_JOBS='4',ALUMINOS_SHELL='1',ALUMINOS_DERP_ORIGIN=a.origin)
+if a.target=='aarch64':environment['ALUMINOS_ARM_BROWSER_CANDIDATE']='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c'
+else:environment.pop('ALUMINOS_ARM_BROWSER_CANDIDATE',None)
+(output/'command.json').write_text(json.dumps({'command':command,'origin':a.origin,'target':a.target},indent=2))
 def click(control,x,y):
     axis=lambda name,value:{'type':'abs','data':{'axis':name,'value':value}}
     button=lambda down:{'type':'btn','data':{'down':down,'button':'left'}}
