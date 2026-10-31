@@ -3,6 +3,8 @@ namespace {
 struct Bytes { uint8_t const* data; size_t size; };
 struct ResolvedInput {Bytes path;Bytes media_type;uint32_t directory;uint32_t reader;};
 struct TargetOutput { uint8_t* path; size_t capacity; size_t size; uint32_t kind; uint32_t reader; };
+struct ClipboardInfo {uint64_t generation;uint32_t count;uint32_t cut;};
+static_assert(sizeof(ClipboardInfo)==16);
 extern "C" {
 uint32_t aluminos_derp_v1_live(uint64_t);
 uint32_t aluminos_derp_v1_reopen_closed(uint64_t);
@@ -11,6 +13,9 @@ uint32_t aluminos_derp_v1_open(uint64_t,Bytes,uint32_t);
 uint32_t aluminos_derp_v1_open_resolved(uint64_t,ResolvedInput);
 uint32_t aluminos_derp_v1_copy(uint64_t,Bytes const*,size_t,uint32_t);
 uint32_t aluminos_derp_v1_has_files(uint64_t,uint32_t*);
+uint32_t aluminos_derp_v1_clipboard_info(uint64_t,ClipboardInfo*);
+uint32_t aluminos_derp_v1_clipboard_item(uint64_t,uint64_t,uint32_t,TargetOutput*);
+uint32_t aluminos_derp_v1_complete_transfer(uint64_t,uint64_t,uint32_t);
 uint32_t aluminos_derp_v1_begin_close(uint64_t,uint64_t*);
 uint32_t aluminos_derp_v1_finish_close(uint64_t,uint64_t,uint32_t);
 }
@@ -47,13 +52,29 @@ static ErrorOr<void> copy(u64 view,ReadonlySpan<String> paths,bool cut)
     return {};
 }
 static ErrorOr<bool> has_files(u64 view) {uint32_t result=0;if(aluminos_derp_v1_has_files(view,&result))return failed();return result!=0;}
+static ErrorOr<AluminOSDerp::FileClipboard> file_clipboard(u64 view)
+{
+    ClipboardInfo info{};
+    if(aluminos_derp_v1_clipboard_info(view,&info) || !info.generation || !info.count || info.count>1024 || info.cut>1)return failed();
+    Vector<String> paths;
+    for(u32 i=0;i<info.count;++i){
+        uint8_t path[8192];TargetOutput output{path,sizeof(path),0,0,0};
+        if(aluminos_derp_v1_clipboard_item(view,info.generation,i,&output) || output.size>sizeof(path))return failed();
+        paths.append(TRY(String::from_utf8({path,output.size})));
+    }
+    return AluminOSDerp::FileClipboard{move(paths),info.generation,info.cut!=0};
+}
+static ErrorOr<void> complete_transfer(u64 view,u64 generation,bool success)
+{
+    if(aluminos_derp_v1_complete_transfer(view,generation,success))return failed();return {};
+}
 static ErrorOr<u64> begin_close(u64 view) {u64 token=0;if(aluminos_derp_v1_begin_close(view,&token))return failed();return token;}
 static ErrorOr<void> finish_close(u64 view,u64 token,bool ready) {if(aluminos_derp_v1_finish_close(view,token,ready))return failed();return {};}
 }
 extern "C" void aluminos_derp_v1_configure()
 {
     static AluminOSDerp::Native const host{
-        [](u64 view){return aluminos_derp_v1_live(view)!=0;},ready,open,open_resolved,reopen_closed,copy,has_files,begin_close,finish_close
+        [](u64 view){return aluminos_derp_v1_live(view)!=0;},ready,open,open_resolved,reopen_closed,copy,has_files,file_clipboard,complete_transfer,begin_close,finish_close
     };
     AluminOSDerp::configure(host);
 }

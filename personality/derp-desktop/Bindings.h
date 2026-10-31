@@ -8,6 +8,7 @@
 namespace JS { class Object; class Realm; class VM; }
 namespace AluminOSDerp {
 struct Target { String path; bool directory; String media_type; bool reader; };
+struct FileClipboard { Vector<String> paths; u64 generation; bool cut; };
 // Image-owned callbacks convert at the Rust/C++ boundary and directly borrow
 // the composition's Windows + shared Registry. No callback may pump JS while
 // a native borrow/allocator guard is live. Returned Target strings are owned.
@@ -20,6 +21,8 @@ struct Native {
     ErrorOr<void> (*reopen_closed)(u64);
     ErrorOr<void> (*copy)(u64, ReadonlySpan<String>, bool cut);
     ErrorOr<bool> (*has_files)(u64);
+    ErrorOr<FileClipboard> (*file_clipboard)(u64);
+    ErrorOr<void> (*complete_transfer)(u64,u64 generation,bool success);
     ErrorOr<u64> (*begin_close)(u64);
     ErrorOr<void> (*finish_close)(u64, u64 token, bool ready);
 };

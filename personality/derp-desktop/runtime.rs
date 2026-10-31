@@ -2,7 +2,7 @@
 //! UI-owner-only ABI conversion. Native services exchange typed owned values.
 extern crate alloc;
 use alloc::{string::String,vec::Vec};
-use aluminos_derp::{Windows,WindowClose,ViewId,Target,Kind,Error};
+use aluminos_derp::{Windows,WindowClose,ViewId,Target,Kind,Error,Transfer};
 use aluminos_desktop::{Desktop,shell::Registry};
 use core::{cell::UnsafeCell,sync::atomic::{AtomicBool,Ordering}};
 #[repr(C)]
@@ -13,6 +13,9 @@ pub struct TargetOutput {pub path:*mut u8,pub capacity:usize,pub size:usize,pub 
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct ResolvedInput {pub path:Bytes,pub media_type:Bytes,pub directory:u32,pub reader:u32}
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct ClipboardInfo {pub generation:u64,pub count:u32,pub cut:u32}
 /// # Safety
 /// The actual engine owner and allocator context must be checked. with_windows
 /// borrows the ONE persistent composition's app policy, Desktop and Registry;
@@ -73,6 +76,10 @@ impl<B:NativeServices> Runtime<B> {
     pub fn has_files(&self,view:u64)->Result<bool,Error> {
         let _enter=self.enter()?;
         self.backend.with_windows(|apps,_,registry|apps.has_files(registry,ViewId(view)))
+    }
+    pub fn complete_file_transfer(&self,view:u64,generation:u64,success:bool)->Result<(),Error> {
+        let _enter=self.enter()?;
+        self.backend.with_windows(|apps,_,registry|apps.complete_file_transfer(registry,ViewId(view),generation,success))
     }
     pub fn begin_close(&self,view:u64)->Result<u64,Error> {
         let _enter=self.enter()?;
@@ -144,6 +151,32 @@ impl<B:NativeServices> Runtime<B> {
         unsafe{target(value,out)}
     }
     /// # Safety
+    /// Output is a valid writable nonaliasing ClipboardInfo for this owner call.
+    pub unsafe fn clipboard_info_into(&self,view:u64,out:*mut ClipboardInfo)->Result<(),Error> {
+        let _enter=self.enter()?;
+        if out.is_null(){return Err(Error::Path);}
+        let info=self.backend.with_windows(|apps,_,registry|{
+            let files=apps.file_clipboard(registry,ViewId(view))?;
+            Ok(ClipboardInfo{generation:files.generation,count:u32::try_from(files.paths.len()).map_err(|_|Error::Capacity)?,cut:u32::from(files.transfer==Transfer::Cut)})
+        })?;
+        unsafe{out.write(info)};Ok(())
+    }
+    /// # Safety
+    /// Output descriptor and its buffer are valid, writable and nonaliasing.
+    /// The generation must still match the snapshot admitted by clipboard_info.
+    pub unsafe fn clipboard_item_into(&self,view:u64,generation:u64,index:u32,out:*mut TargetOutput)->Result<(),Error> {
+        let _enter=self.enter()?;
+        if out.is_null(){return Err(Error::Path);}
+        let out=unsafe{&mut *out};
+        if out.capacity<8192 || out.path.is_null(){return Err(Error::Capacity);}
+        let path=self.backend.with_windows(|apps,_,registry|{
+            let files=apps.file_clipboard(registry,ViewId(view))?;
+            if files.generation!=generation{return Err(Error::State);}
+            files.paths.get(index as usize).cloned().ok_or(Error::Path)
+        })?;
+        unsafe{target(Target{path,kind:Kind::Text,reader:false},out)}
+    }
+    /// # Safety
     /// Input range is readable, immutable and valid until return.
     pub unsafe fn open_bytes(&self,view:u64,path:Bytes,reader:bool)->Result<(),Error> {
         let _enter=self.enter()?;
@@ -178,6 +211,9 @@ impl<B:NativeServices> Runtime<B> {
 #[macro_export]
 macro_rules! export_derp {
     ($runtime:ident) => {
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_clipboard_info(view:u64,out:*mut $crate::ClipboardInfo)->u32 {u32::from(unsafe{$runtime.clipboard_info_into(view,out)}.is_err())}
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_clipboard_item(view:u64,generation:u64,index:u32,out:*mut $crate::TargetOutput)->u32 {u32::from(unsafe{$runtime.clipboard_item_into(view,generation,index,out)}.is_err())}
+        #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_complete_transfer(view:u64,generation:u64,success:u32)->u32 {if success>1{return 1;}u32::from($runtime.complete_file_transfer(view,generation,success!=0).is_err())}
         #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_reopen_closed(view:u64)->u32 {u32::from($runtime.reopen_closed(view).is_err())}
         #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_live(view:u64)->u32 {u32::from($runtime.live(view))}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_ready(view:u64,out:*mut $crate::TargetOutput)->u32 {u32::from(unsafe{$runtime.ready_into(view,out)}.is_err())}

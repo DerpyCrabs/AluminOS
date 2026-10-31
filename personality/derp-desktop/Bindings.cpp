@@ -18,7 +18,7 @@ void configure(Native const& native)
 {
     aluminos_browser_v1_assert_owner_thread();
     VERIFY(!host);
-    VERIFY(native.live && native.ready && native.open && native.open_resolved && native.reopen_closed && native.copy && native.has_files && native.begin_close && native.finish_close);
+    VERIFY(native.live && native.ready && native.open && native.open_resolved && native.reopen_closed && native.copy && native.has_files && native.file_clipboard && native.complete_transfer && native.begin_close && native.finish_close);
     host = &native;
 }
 static JS::Value promise(JS::VM& vm, bool success, JS::Value value = JS::js_undefined())
@@ -139,6 +139,28 @@ static JS::ThrowCompletionOr<JS::Value> has_files(u64 view, JS::VM& vm)
     auto result=host->has_files(view);
     return result.is_error() ? promise(vm,false) : promise(vm,true,JS::Value(result.value()));
 }
+static JS::ThrowCompletionOr<JS::Value> file_clipboard(u64 view,JS::VM& vm)
+{
+    if(!live(view))return promise(vm,false);
+    auto files=host->file_clipboard(view);if(files.is_error())return promise(vm,false);
+    auto paths=TRY(JS::Array::create(*vm.current_realm(),0));
+    for(size_t i=0;i<files.value().paths.size();++i)
+        TRY(paths->create_data_property_or_throw(i,JS::PrimitiveString::create(vm,files.value().paths[i])));
+    auto result=JS::Object::create(*vm.current_realm(),nullptr);
+    result->define_direct_property(key("paths"sv),paths,JS::default_attributes);
+    result->define_direct_property(key("generation"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,files.value().generation),JS::default_attributes);
+    result->define_direct_property(key("cut"sv),JS::Value(files.value().cut),JS::default_attributes);
+    return promise(vm,true,result);
+}
+static JS::ThrowCompletionOr<JS::Value> complete_transfer(u64 view,JS::VM& vm)
+{
+    if(!live(view) || !vm.argument(0).is_string() || !vm.argument(1).is_boolean())return promise(vm,false);
+    auto text=TRY(vm.argument(0).to_string(vm));
+    if(text.is_empty() || text.bytes().size()>20)return promise(vm,false);
+    for(auto c:text.bytes())if(c<'0' || c>'9')return promise(vm,false);
+    auto generation=text.to_number<u64>(TrimWhitespace::No);
+    return promise(vm,generation.has_value() && !host->complete_transfer(view,generation.value(),vm.argument(1).as_bool()).is_error());
+}
 static JS::ThrowCompletionOr<JS::Value> unavailable(u64,JS::VM& vm) { return promise(vm,false); }
 JS::ThrowCompletionOr<JS::Value> request_close(u64 view, JS::VM& vm)
 {
@@ -174,7 +196,7 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     static AluminOSShell::Method const methods[] = {
         {"onOpen"sv,1,on_open},{"onBeforeClose"sv,1,on_close},
         {"ready"sv,0,ready},{"open"sv,2,open},{"openResolved"sv,1,open_resolved},{"openRoot"sv,0,root},
-        {"reopenClosed"sv,0,reopen_closed},{"copy"sv,1,copy_files},{"cut"sv,1,cut_files},{"hasFileClipboard"sv,0,has_files},
+        {"reopenClosed"sv,0,reopen_closed},{"copy"sv,1,copy_files},{"cut"sv,1,cut_files},{"hasFileClipboard"sv,0,has_files},{"readFileClipboard"sv,0,file_clipboard},{"completeFileClipboard"sv,2,complete_transfer},
         {"close"sv,0,request_close},{"drag"sv,1,unavailable},{"paste"sv,1,unavailable},
         {"importDrop"sv,2,unavailable},{"openDrop"sv,1,unavailable},
     };

@@ -78,6 +78,32 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     let files=[bytes("arm-notes.txt")];
     assert_eq!(unsafe{aluminos_derp_v1_copy(view,files.as_ptr(),files.len(),0)},0);
     let mut has=0;assert_eq!(unsafe{aluminos_derp_v1_has_files(view,&mut has)},0);assert_eq!(has,1);
+    let other=STATE.with(|s|{let mut state=s.borrow_mut();let(w,d,r)=state.as_mut().unwrap();let id=w.open(d,r,Target::new("Other",Kind::Directory,false).unwrap(),bounds).unwrap();r.view(id).unwrap().0});
+    let mut info=ClipboardInfo::default();assert_eq!(core::mem::size_of::<ClipboardInfo>(),16);
+    // SAFETY: every descriptor/buffer is our initialized stack storage; null
+    // cases deliberately exercise rejection before access, never invalid ranges.
+    unsafe {
+        assert_eq!(aluminos_derp_v1_clipboard_info(other,&mut info),0);assert_eq!(info.count,1);assert_eq!(info.cut,0);
+        let initial=info.generation;assert!(initial>0);
+        assert_eq!(aluminos_derp_v1_clipboard_info(other,core::ptr::null_mut()),1);
+        assert_eq!(aluminos_derp_v1_clipboard_item(other,initial,0,&mut output),0);assert_eq!(&storage[..output.size],b"arm-notes.txt");
+        storage.fill(0);assert_eq!(aluminos_derp_v1_clipboard_item(other,initial,0,&mut output),0);assert_eq!(&storage[..output.size],b"arm-notes.txt");
+        assert_eq!(aluminos_derp_v1_clipboard_item(other,initial+1,0,&mut output),1);
+        assert_eq!(aluminos_derp_v1_clipboard_item(other,initial,1,&mut output),1);
+        output.capacity=1;assert_eq!(aluminos_derp_v1_clipboard_item(other,initial,0,&mut output),1);
+        assert_eq!(aluminos_derp_v1_copy(view,files.as_ptr(),files.len(),1),0);
+        assert_eq!(aluminos_derp_v1_clipboard_info(other,&mut info),0);assert_eq!(info.cut,1);let cut=info.generation;assert!(cut>initial);
+        assert_eq!(aluminos_derp_v1_complete_transfer(other,cut,0),0);
+        assert_eq!(aluminos_derp_v1_has_files(other,&mut has),0);assert_eq!(has,1);
+        assert_eq!(aluminos_derp_v1_copy(view,files.as_ptr(),files.len(),1),0);
+        assert_eq!(aluminos_derp_v1_complete_transfer(other,cut,1),0); // Stale completion cannot clear replacement.
+        assert_eq!(aluminos_derp_v1_clipboard_info(other,&mut info),0);assert!(info.generation>cut);
+        assert_eq!(aluminos_derp_v1_complete_transfer(other,info.generation,2),1);
+        assert_eq!(aluminos_derp_v1_complete_transfer(other,info.generation,1),0);
+        assert_eq!(aluminos_derp_v1_has_files(other,&mut has),0);assert_eq!(has,0);
+        assert_eq!(aluminos_derp_v1_clipboard_info(other,&mut info),1);
+        assert_eq!(aluminos_derp_v1_copy(view,files.as_ptr(),files.len(),0),0);
+    }
     let rejected=RUNTIME.begin_close(view).unwrap();
     CLOSE_FAIL.with(|v|v.set(true));
     assert_eq!(RUNTIME.finish_close(view,rejected,true),Err(Error::Capacity));
@@ -102,6 +128,7 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     let next=STATE.with(|s|{let mut state=s.borrow_mut();let(w,d,r)=state.as_mut().unwrap();w.reopen(d,r,app).unwrap().0});
     assert_ne!(next,view);
     assert_eq!(unsafe{aluminos_derp_v1_copy(view,files.as_ptr(),1,0)},1);
+    assert_eq!(unsafe{aluminos_derp_v1_clipboard_info(view,&mut info)},1);
     OWNER.with(|o|o.set(false));assert_eq!(aluminos_derp_v1_live(next),0);
     assert_eq!(unsafe{aluminos_derp_v1_open(next,bytes("blocked"),0)},1);
     OWNER.with(|o|o.set(true));assert!(!NATIVE.with(Cell::get));

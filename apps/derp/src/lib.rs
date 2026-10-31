@@ -233,3 +233,17 @@ impl Windows {
         self.finish_close(desktop,registry,close,true)?;Ok(())
     }
 }
+
+impl Windows {
+    /// Borrow only during a synchronous native service call; never across JS.
+    pub fn file_clipboard(&self,registry:&aluminos_desktop::shell::Registry,view:ViewId)->Result<&Files,Error> {
+        self.app_for_view(registry,view)?;
+        self.service.clipboard.read(&self.service.namespace)
+    }
+    pub fn complete_file_transfer(&mut self,registry:&aluminos_desktop::shell::Registry,view:ViewId,generation:u64,success:bool)->Result<(),Error> {
+        self.app_for_view(registry,view)?;
+        if generation==0 {return Err(Error::State);}
+        // A late completed transfer must never clear a replacement clipboard.
+        self.service.clipboard.complete(generation,success);Ok(())
+    }
+}

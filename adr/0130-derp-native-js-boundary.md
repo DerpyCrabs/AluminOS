@@ -169,3 +169,26 @@ Results: `reopen-history-red.log`, `reopen-empty-red.log`,
 `reopen-policy-green02.log`, `binder-compile14.log` in the dedicated Spark3
 artifacts/derp. Actual guest Ctrl+Shift+T waits on the generic retirement fix;
 contract tests do not establish guest reopen acceptance.
+
+## Typed file clipboard snapshot (review requested)
+
+Two owner-only output calls copy a bounded clipboard snapshot into caller-owned
+storage: a16-byte generation/count/cut descriptor and each UTF-8 path through
+the existing8192-byte TargetOutput buffer. Item reads require the same generation;
+no native reference survives a call. Live-view and host-namespace checks precede
+access. JavaScript receives owned strings and an opaque decimal generation string,
+which preserves all64 bits without Number rounding. Completion accepts only a
+scalar generation and boolean; failed or stale transfers cannot clear a newer
+cut selection. Copy selections remain available after completion.
+
+The runtime ceiling41→53 accounts for two admitted output methods/blocks, two
+unsafe C exports/forwarding blocks, and one primitive export. Tests16→18 add
+initialized caller storage and retired-view rejection. ARM actual-export tests
+cover cross-window reads, invalid generation/index/buffer, failed completion,
+replacement cut, invalid flags and retirement. Forcing failure to count as success
+fails the regression; restoration passes in
+`artifacts/derp/clipboard-boundary-{red01,green02}.log`. The four additive C++
+objects compile against the pinned ARM cache in `binder-build15/`.
+This is boundary evidence only. The copied Effect4 paste adapter and actual
+cross-window guest transfers remain pending; paste/import/export still reject
+until that adapter is installed.
