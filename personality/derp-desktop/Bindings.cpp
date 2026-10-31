@@ -347,7 +347,7 @@ static uint32_t deliver_feed(u64 view,JS::VM& vm)
 }
 namespace {
 struct ConnectionOutput {
-    u64 generation;u32 state,selected,pending,switching,error;
+    u64 generation;u32 state,selected,pending,switching,error,in_os_available;
     u8* origin;size_t capacity,size;
     u8* pending_origin;size_t pending_capacity,pending_size;
 };
@@ -378,7 +378,7 @@ JS::ThrowCompletionOr<JS::Value> get_connection(u64 view,JS::VM& vm){
             continue;
         }
         if(status)return vm.throw_completion<JS::TypeError>(connection_error(status));
-        if(out.size>origin.size()||out.pending_size>pending.size()||out.state>3||out.selected>2||out.pending>2)
+        if(out.size>origin.size()||out.pending_size>pending.size()||out.state>3||out.selected>2||out.pending>2||out.in_os_available>1)
             return vm.throw_completion<JS::TypeError>("Invalid native connection snapshot"sv);
         break;
     }
@@ -389,6 +389,7 @@ JS::ThrowCompletionOr<JS::Value> get_connection(u64 view,JS::VM& vm){
     result->define_direct_property(key("selected"sv),connection_choice(vm,out.selected,{reinterpret_cast<char const*>(origin.data()),out.size}),JS::default_attributes);
     result->define_direct_property(key("pending"sv),connection_choice(vm,out.pending,{reinterpret_cast<char const*>(pending.data()),out.pending_size}),JS::default_attributes);
     result->define_direct_property(key("switching"sv),JS::Value(out.switching!=0),JS::default_attributes);
+    result->define_direct_property(key("inOsAvailable"sv),JS::Value(out.in_os_available!=0),JS::default_attributes);
     result->define_direct_property(key("error"sv),out.error?JS::Value(JS::PrimitiveString::create(vm,connection_error(out.error))):JS::js_null(),JS::default_attributes);
     return result;
 }

@@ -338,6 +338,7 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
         assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(2,core::ptr::null_mut()),1);
         assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(2,&mut snapshot),7);
         assert_eq!(snapshot.generation,1);assert_eq!(snapshot.size,b"https://aluminos.test".len());
+        assert_eq!(snapshot.in_os_available,0);assert_eq!(core::mem::size_of_val(&snapshot),80);
         let mut bytes=vec![0x55;snapshot.size];snapshot.origin=bytes.as_mut_ptr();snapshot.capacity=1;
         assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(2,&mut snapshot),7);assert!(bytes.iter().all(|b|*b==0x55));
         snapshot.capacity=bytes.len();assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(2,&mut snapshot),0);assert_eq!(bytes,b"https://aluminos.test");

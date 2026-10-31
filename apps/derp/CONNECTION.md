@@ -145,3 +145,19 @@ The append test fails: only the new line is saved, with the original replaced.
 The exact failed result, host bytes, ordered keys, captures and helper SHA remain
 in `artifacts/derp/live-{backend02,edit02,media02}`. DOM selection was not observed;
 no append/selection or whole-editor acceptance is inferred from native key ACKs.
+
+Additive snapshot contract: `inOsAvailable` is a boolean, default false. UI must
+treat a missing property from an older bridge as false. Native composition may
+publish true only after actual authenticated frontend + typed Library + route
+installation. Preparation of a bundle alone does not set it. The transition
+increments the existing connection revision once; no timer or new event exists.
+Selection rejects `InOsUnavailable` while false. An admitted native switch uses
+the same close-veto/drain protocol and remains Connecting until a real native
+feed/dispatch completion establishes Connected. Current production still leaves
+the capability false; the installation/guest gate remains outstanding.
+
+ARM policy tests: `native-capability-{red01,green01}.log` (five connection tests),
+`native-capability-boundaries01.log` (actual default-false owner composition,
+false/true scalar conversion model and unchanged 80-byte ABI/origin offset32),
+`native-capability-policy01.log` and `native-capability-kernel01.log` (bare ARM
+kernel/native C++ link). All remain under ignored `artifacts/derp/`.

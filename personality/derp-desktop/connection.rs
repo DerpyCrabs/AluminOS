@@ -4,7 +4,7 @@ use aluminos_derp::{ViewId,connection::{Command,Origin,Failure,Snapshot,ServerCh
 #[repr(C)]
 #[derive(Default)]
 pub struct Output {
-    pub generation:u64,pub state:u32,pub selected:u32,pub pending:u32,pub switching:u32,pub error:u32,
+    pub generation:u64,pub state:u32,pub selected:u32,pub pending:u32,pub switching:u32,pub error:u32,pub in_os_available:u32,
     pub origin:*mut u8,pub capacity:usize,pub size:usize,
     pub pending_origin:*mut u8,pub pending_capacity:usize,pub pending_size:usize,
 }
@@ -34,6 +34,7 @@ impl<B:NativeServices> Runtime<B> {
         let snapshot=self.connection_snapshot(view)?;
         let out=unsafe{&mut *out};
         out.generation=snapshot.generation.0;
+        out.in_os_available=u32::from(snapshot.in_os_available);
         out.state=match snapshot.state{ConnectionState::Disconnected=>0,ConnectionState::Connecting=>1,ConnectionState::Connected=>2,ConnectionState::Failed=>3};
         out.selected=kind(snapshot.selected.as_ref());out.pending=kind(snapshot.pending.as_ref());out.switching=u32::from(snapshot.switching);out.error=snapshot.error.map_or(0,|error|error as u32);
         let origin=origin(snapshot.selected.as_ref());let pending=origin_of_pending(&snapshot);

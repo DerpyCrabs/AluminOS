@@ -581,7 +581,7 @@ version = 1
 "drivers/virtio/tests/sound.rs" = 0
 "drivers/audio/src/lib.rs" = 0
 "personality/derp-desktop/runtime.rs" = 53 # ADR0130 owner-gated C ABI conversion and exports.
-"personality/derp-desktop/tests/boundary.rs" = 18
+"personality/derp-desktop/tests/boundary.rs" = 19 # Includes caller-owned native capability scalar conversion.
 "apps/derp/src/associations.rs" = 0
 "kernel/src/browser_audio.rs" = 14 # ADR0129: 12 PCM sites + 2 test-only scalar control sites.
 

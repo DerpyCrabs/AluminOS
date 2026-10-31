@@ -36,14 +36,16 @@ pub enum ConnectionState { Disconnected, Connecting, Connected, Failed }
 pub struct Switch { generation:ConnectionGeneration, sequence:u64 }
 struct Pending { ticket:Switch, choice:Option<ServerChoice> }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Snapshot {pub generation:ConnectionGeneration,pub selected:Option<ServerChoice>,pub pending:Option<ServerChoice>,pub state:ConnectionState,pub switching:bool,pub error:Option<Failure>}
+pub struct Snapshot {pub in_os_available:bool,pub generation:ConnectionGeneration,pub selected:Option<ServerChoice>,pub pending:Option<ServerChoice>,pub state:ConnectionState,pub switching:bool,pub error:Option<Failure>}
 pub enum Command {External(Origin),InOs,Disconnect,Retry}
-pub struct Connection {revision:u64,generation:ConnectionGeneration,sequence:u64,selected:Option<ServerChoice>,state:ConnectionState,error:Option<Failure>,pending:Option<Pending>}
+pub struct Connection {in_os_available:bool,revision:u64,generation:ConnectionGeneration,sequence:u64,selected:Option<ServerChoice>,state:ConnectionState,error:Option<Failure>,pending:Option<Pending>}
 impl Connection {
-    pub fn external(origin:Origin)->Self{Self{revision:1,generation:ConnectionGeneration(1),sequence:0,selected:Some(ServerChoice::External(origin)),state:ConnectionState::Connecting,error:None,pending:None}}
+    pub fn external(origin:Origin)->Self{Self{in_os_available:false,revision:1,generation:ConnectionGeneration(1),sequence:0,selected:Some(ServerChoice::External(origin)),state:ConnectionState::Connecting,error:None,pending:None}}
     pub fn revision(&self)->u64{self.revision}
+    /// Composition calls only after actual frontend + Library route installation.
+    pub fn native_installed(&mut self){if !self.in_os_available{self.in_os_available=true;self.changed();}}
     fn changed(&mut self){self.revision=self.revision.checked_add(1).expect("connection revision exhausted");}
-    pub fn snapshot(&self)->Result<Snapshot,Failure>{Ok(Snapshot{generation:self.generation,selected:self.selected.as_ref().map(ServerChoice::try_owned).transpose()?,pending:self.pending_choice().map(ServerChoice::try_owned).transpose()?,state:self.state,switching:self.switching(),error:self.error})}
+    pub fn snapshot(&self)->Result<Snapshot,Failure>{Ok(Snapshot{in_os_available:self.in_os_available,generation:self.generation,selected:self.selected.as_ref().map(ServerChoice::try_owned).transpose()?,pending:self.pending_choice().map(ServerChoice::try_owned).transpose()?,state:self.state,switching:self.switching(),error:self.error})}
     pub fn generation(&self)->ConnectionGeneration{self.generation}
     pub fn state(&self)->ConnectionState{self.state}
     pub fn selected(&self)->Option<&ServerChoice>{self.selected.as_ref()}
@@ -54,7 +56,7 @@ impl Connection {
     pub fn can_launch(&self)->bool{!self.switching()&&matches!(self.state,ConnectionState::Connecting|ConnectionState::Connected)}
     pub fn begin(&mut self,choice:Option<ServerChoice>)->Result<Switch,Failure>{
         if self.switching(){return Err(Failure::Busy);}
-        if choice==Some(ServerChoice::InOs){if self.error!=Some(Failure::InOsUnavailable){self.error=Some(Failure::InOsUnavailable);self.changed();}return Err(Failure::InOsUnavailable);}
+        if choice==Some(ServerChoice::InOs)&&!self.in_os_available{if self.error!=Some(Failure::InOsUnavailable){self.error=Some(Failure::InOsUnavailable);self.changed();}return Err(Failure::InOsUnavailable);}
         // Reserve both namespaces before any caller begins closing windows.
         self.generation.0.checked_add(1).ok_or(Failure::Exhausted)?;
         let sequence=self.sequence.checked_add(1).ok_or(Failure::Exhausted)?;

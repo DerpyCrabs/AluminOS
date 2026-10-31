@@ -11,6 +11,7 @@ thread_local! {
     static CLOSES:RefCell<Vec<(ViewId,u64)>>=const{RefCell::new(Vec::new())};
     static CLOSE_FAIL:Cell<bool>=const{Cell::new(false)};
     static STOPPED:Cell<bool>=const{Cell::new(false)};
+    static NATIVE_AVAILABLE:Cell<bool>=const{Cell::new(false)};
 }
 struct Backend;
 struct Mask;
@@ -28,12 +29,24 @@ unsafe impl NativeServices for Backend {
         CLOSES.with(|c|c.borrow_mut().push((view,token)));Ok(())
     }
     fn producer_stopped(&self,_view:ViewId)->bool {STOPPED.with(Cell::get)}
+    fn connection_snapshot(&self,_view:ViewId)->Result<aluminos_derp::connection::Snapshot,aluminos_derp::connection::Failure>{
+        assert!(NATIVE.with(Cell::get));let mut connection=aluminos_derp::connection::Connection::external(aluminos_derp::connection::Origin::parse("https://fixture.test")?);
+        if NATIVE_AVAILABLE.with(Cell::get){connection.native_installed();}connection.snapshot()
+    }
     fn request_open_resolved(&self,_view:ViewId,target:Target)->Result<(),Error>{assert!(NATIVE.with(Cell::get));RESOLVED.with(|r|r.borrow_mut().push(target));Ok(())}
     fn request_open(&self,view:ViewId,path:String,_reader:bool)->Result<(),Error> {
         assert!(NATIVE.with(Cell::get));
         // Simulated nested callback is rejected before any native borrow.
         assert!(!RUNTIME.live(view.0));
         OPENS.with(|p|p.borrow_mut().push(path));Ok(())
+    }
+}
+#[test]
+fn caller_owned_snapshot_converts_the_installed_capability_scalar(){
+    for installed in [false,true]{NATIVE_AVAILABLE.with(|available|available.set(installed));let mut output=connection::Output::default();
+        // SAFETY: aligned local demand output, with zero-capacity buffers.
+        assert_eq!(unsafe{RUNTIME.connection_into(2,&mut output)},Err(aluminos_derp::connection::Failure::Capacity));
+        assert_eq!(output.in_os_available,u32::from(installed));assert_eq!(core::mem::size_of_val(&output),80);assert_eq!(core::mem::offset_of!(connection::Output,origin),32);
     }
 }
 static BACKEND:Backend=Backend;
