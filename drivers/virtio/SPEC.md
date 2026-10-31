@@ -22,6 +22,18 @@ This document records implemented scope, not whole-device conformance.
   owners. Only an authenticated completed reset can authorize reclaiming ring
   storage. A completed request alone cannot do so.
 
+## Block I/O
+
+Sections 4.1 and 5.2: modern PCI1042, queue0, VERSION_1 and offered RO only.
+Capacity is generation-stable and measured in512-byte sectors. One IN/OUT request
+uses a readable header/data descriptor followed by writable data/status; writes
+copy caller bytes. The driver requires the head identity, exact used length and
+OK status before returning owned data. Publication/acquisition uses the shared
+queue barriers. Bounds and RO reject before submission. Faults retain DMA.
+
+Flush, discard, multiqueue and durability are unimplemented. Native contract and
+actual qualification: [block SPEC](../block/SPEC.md), [verification](../block/VERIFICATION.md).
+
 ## GPU control path (in progress)
 
 - Sections 5.7.1–5.7.4: modern device ID 16 (PCI 0x1050), controlq 0 and cursorq
