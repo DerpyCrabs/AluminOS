@@ -10,6 +10,12 @@ use core::fmt::Write;
 mod boot_memory;
 #[cfg(feature="test-block")]
 mod block_guest;
+#[cfg(feature="test-block-fault")]
+mod block_fault;
+#[cfg(all(feature="test-block-fault",not(any(feature="test-block-short-used",feature="test-block-bad-used-id",feature="test-block-timeout"))))]
+compile_error!("block fault requires one explicit observation variant");
+#[cfg(any(all(feature="test-block-short-used",feature="test-block-bad-used-id"),all(feature="test-block-short-used",feature="test-block-timeout"),all(feature="test-block-bad-used-id",feature="test-block-timeout")))]
+compile_error!("block observation variants are mutually exclusive");
 mod boot_display;
 #[cfg(feature = "test-network")]
 mod boot_https;
@@ -721,7 +727,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         }
         #[cfg(feature="test-block")]
         {
-            let result=block_guest::run(namespace.block.as_mut().expect("modern test block"),&mut console);
+            let result=block_guest::run(namespace.block.take().expect("modern test block"),frames,&mut console);
             if let Err(error)=result {writeln!(console,"AluminOS: BLOCK FAIL {error}").ok();}
             writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();
             console.drain().ok();board::exit(result.is_ok(),summary.psci);

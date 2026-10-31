@@ -157,3 +157,53 @@ pub fn classify(serial: &str, readonly: bool) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Diagnostic-only rejection of observations made after real DMA reads. This
+/// does not establish that QEMU itself produced corrupt metadata or timed out.
+pub fn classify_fault(serial: &str, kind: &str) -> Result<(), String> {
+    let (actual, observed, error) = match kind {
+        "short-used" => (513, 512, "Device"),
+        "bad-used-id" => (0, 1, "Device"),
+        "timeout" => (1, 0, "Timeout"),
+        _ => return Err("unknown block observation fault".into()),
+    };
+    let lines: Vec<_> = serial
+        .lines()
+        .filter(|line| line.starts_with("AluminOS: BLOCK ") || line.starts_with("AluminOS: TEST "))
+        .collect();
+    if lines.len() != 7 {
+        return Err("missing/extra block fault evidence".into());
+    }
+    let count = lines[2]
+        .rsplit_once(" count=")
+        .and_then(|(_, n)| n.parse::<u32>().ok())
+        .filter(|n| (1..=100_000).contains(n))
+        .ok_or("invalid observation count")?;
+    let frames = lines[4]
+        .strip_prefix("AluminOS: BLOCK quarantine frames-before=")
+        .and_then(|s| s.split_once(' '))
+        .and_then(|(n, _)| n.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .ok_or("invalid retained frame count")?;
+    let expected = [
+        "AluminOS: BLOCK handoff initial-status=0 reset-readback=0 boot1001=unclaimed".to_owned(),
+        "AluminOS: BLOCK geometry sectors=128 bytes=512 readonly=true".into(),
+        format!(
+            "AluminOS: BLOCK injected-observation kind={kind} actual={actual} observed={observed} count={count}"
+        ),
+        format!("AluminOS: BLOCK rejected error={error} sticky=true"),
+        format!(
+            "AluminOS: BLOCK quarantine frames-before={frames} frames-after={frames} retained=true"
+        ),
+        "AluminOS: BLOCK PASS".into(),
+        "AluminOS: TEST PASS".into(),
+    ];
+    if lines
+        .iter()
+        .copied()
+        .ne(expected.iter().map(String::as_str))
+    {
+        return Err("wrong scalar/identity/order/retirement fault evidence".into());
+    }
+    Ok(())
+}

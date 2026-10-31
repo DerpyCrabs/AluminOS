@@ -1,7 +1,8 @@
 # ADR0131 · Bounded native block I/O
 
 Status: bounded design authorized; core independently reviewed. Actual read/write
-and read-only diagnostics pass; injected guest-fault qualification is pending.
+and read-only diagnostics pass; separate injected-observation guests reject
+short length, malformed id and timeout while retaining actual DMA frames.
 
 Use a direct Rust `aluminos-block` trait for one512-byte sector at a time. The
 caller gets geometry, submits a read or a copied write, then polls for an owned
@@ -42,7 +43,7 @@ VerifiedBlockHandoff token must authenticate the exact closed block profile;
 PCICFG status must already read0, and reset/readback must finish before bus
 master clear, BAR sizing/mapping and native DMA admission. Wrong premise/profile,
 nonzero initial status or missing readback must fail closed. The real diagnostic
-will report actual initial/readback status; numeric metadata confers no authority.
+reports actual initial/readback status0; numeric metadata confers no authority.
 
 Retained exact sources:
 
@@ -80,3 +81,23 @@ restoration passes. The source-policy check also passes. Review output stays
 under ignored target/parallel-arm-integration/block-core-review/.
 This accepts the bounded core only. Actual firmware handoff, native guest disk
 I/O and independent whole-image verification remain required qualification.
+
+## Diagnostic-only observed faults
+
+Three explicit test-block-* features inherit the read-only disposable disk
+profile. They read actual retained DMA scalars and execute the hardware acquire
+hook before changing an observation: exact READ length513->512, head id0->1,
+or completed used index1->0. All other actual values/offsets/widths pass through;
+no observation repairs malformed metadata or creates a successful completion.
+These hooks compile out of ordinary profiles and add zero unsafe sites. Each
+VM submits READ0 only, checks the expected error and sticky subsequent rejection,
+drops the driver, and checks the actual Frames availability tuple is unchanged.
+The independent host still compares every disk byte and all boot-image hashes.
+
+Actual ARM/KVM diagnostics pass. This qualifies handling of injected observed
+metadata/timeout, not genuine QEMU corruption or a naturally hung device. The
+weakened used-length driver fails the actual guest; only that driver source
+changed between the retained red/green frozen manifests. A separate ARM mutation
+shows suppressing an unexpected real index2 fails the observer control; the
+restored exact-known-index observer passes. Details and paths are in
+[VERIFICATION](../drivers/block/VERIFICATION.md).

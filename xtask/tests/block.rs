@@ -74,7 +74,13 @@ fn readonly_and_symlink_inputs_never_authorize_existing_disk() {
 }
 #[test]
 fn block_launch_is_explicit_closed_and_arm_only() {
-    for case in [ImageCase::Block, ImageCase::BlockReadOnly] {
+    for case in [
+        ImageCase::Block,
+        ImageCase::BlockReadOnly,
+        ImageCase::BlockShortUsed,
+        ImageCase::BlockBadId,
+        ImageCase::BlockTimeout,
+    ] {
         let args = qemu_args_for_case(
             Arch::Aarch64,
             std::path::Path::new("/own/fat"),
@@ -111,7 +117,7 @@ fn block_launch_is_explicit_closed_and_arm_only() {
             .iter()
             .position(|a| a.starts_with("if=none,id=native_block,"))
             .unwrap();
-        wrong_mode[disk] = if case == ImageCase::BlockReadOnly {
+        wrong_mode[disk] = if case.block_read_only() {
             wrong_mode[disk].replace("readonly=on", "readonly=off")
         } else {
             wrong_mode[disk].replace("readonly=off", "readonly=on")
@@ -164,4 +170,54 @@ fn serial_requires_real_handoff_bounds_and_completion_order() {
     let mut lines: Vec<_> = serial.lines().collect();
     lines.swap(5, 6);
     assert!(block::classify(&lines.join("\n"), false).is_err());
+}
+
+fn fault_serial(kind: &str) -> String {
+    let (actual, observed, error) = match kind {
+        "short-used" => (513, 512, "Device"),
+        "bad-used-id" => (0, 1, "Device"),
+        "timeout" => (1, 0, "Timeout"),
+        _ => panic!("test kind"),
+    };
+    format!(
+        "AluminOS: BLOCK handoff initial-status=0 reset-readback=0 boot1001=unclaimed\nAluminOS: BLOCK geometry sectors=128 bytes=512 readonly=true\nAluminOS: BLOCK injected-observation kind={kind} actual={actual} observed={observed} count=1\nAluminOS: BLOCK rejected error={error} sticky=true\nAluminOS: BLOCK quarantine frames-before=1024 frames-after=1024 retained=true\nAluminOS: BLOCK PASS\nAluminOS: TEST PASS\n"
+    )
+}
+#[test]
+fn observed_fault_requires_real_scalar_identity_sticky_rejection_and_retained_frames() {
+    for kind in ["short-used", "bad-used-id", "timeout"] {
+        let serial = fault_serial(kind);
+        block::classify_fault(&serial, kind).unwrap();
+        for wrong in [
+            serial.replace("initial-status=0", "initial-status=1"),
+            serial.replace("readonly=true", "readonly=false"),
+            serial.replace("count=1", "count=0"),
+            serial.replace("count=1", "count=100001"),
+            serial
+                .replace("actual=513", "actual=512")
+                .replace("actual=0", "actual=1")
+                .replace("actual=1 ", "actual=2 "),
+            serial.replace("sticky=true", "sticky=false"),
+            serial.replace("frames-after=1024", "frames-after=1025"),
+            serial.replace(
+                "frames-before=1024 frames-after=1024",
+                "frames-before=0 frames-after=0",
+            ),
+            serial.replace("BLOCK PASS", "BLOCK FAIL"),
+            format!(
+                "{serial}AluminOS: BLOCK write lba=17 submitted=512 busy=preserved completed=512\n"
+            ),
+            format!("{serial}AluminOS: BLOCK PASS\n"),
+        ] {
+            assert!(
+                block::classify_fault(&wrong, kind).is_err(),
+                "accepted {wrong}"
+            );
+        }
+        let mut lines: Vec<_> = serial.lines().collect();
+        lines.swap(2, 3);
+        assert!(block::classify_fault(&lines.join("\n"), kind).is_err());
+    }
+    assert!(block::classify_fault(&fault_serial("timeout"), "short-used").is_err());
+    assert!(block::classify_fault(&fault_serial("timeout"), "unknown").is_err());
 }

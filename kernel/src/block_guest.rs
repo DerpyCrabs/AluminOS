@@ -1,39 +1,170 @@
 //! Actual native I/O on the explicit disposable modern test disk only.
-use core::fmt::Write;
-use aluminos_block::{BlockDevice,Completion,Error};
-use aluminos_virtio::block::Driver;
 use crate::virtio_device::Backend;
-fn initial(sector:u64,index:usize)->u8{((sector*29+index as u64*7+13)%251) as u8}
-fn read(d:&mut Driver<Backend>,sector:u64)->Result<[u8;512],&'static str>{
-    d.try_read_sector(sector).map_err(|_|"read submit")?;
-    match d.wait_completion(100_000).map_err(|_|"read completion")?{Completion::Read{sector:done,data} if done==sector=>Ok(data),_=>Err("read identity")}
+use aluminos_block::{BlockDevice, Completion, Error};
+use aluminos_virtio::block::Driver;
+use core::fmt::Write;
+fn initial(sector: u64, index: usize) -> u8 {
+    ((sector * 29 + index as u64 * 7 + 13) % 251) as u8
 }
-pub fn run(d:&mut Driver<Backend>,out:&mut impl Write)->Result<(),&'static str>{
-    let (initial_status,reset_readback)=crate::input_handoff::block_status_observation().ok_or("missing actual handoff status")?;
-    if (initial_status,reset_readback)!=(0,0){return Err("block handoff status");}
+fn read(d: &mut Driver<Backend>, sector: u64) -> Result<[u8; 512], &'static str> {
+    d.try_read_sector(sector).map_err(|_| "read submit")?;
+    match d.wait_completion(100_000).map_err(|_| "read completion")? {
+        Completion::Read { sector: done, data } if done == sector => Ok(data),
+        _ => Err("read identity"),
+    }
+}
+pub fn run(
+    d: Driver<Backend>,
+    frames: &crate::frame_owner::Frames,
+    out: &mut impl Write,
+) -> Result<(), &'static str> {
+    let (initial_status, reset_readback) =
+        crate::input_handoff::block_status_observation().ok_or("missing actual handoff status")?;
+    if (initial_status, reset_readback) != (0, 0) {
+        return Err("block handoff status");
+    }
     writeln!(out,"AluminOS: BLOCK handoff initial-status={initial_status} reset-readback={reset_readback} boot1001=unclaimed").map_err(|_|"console")?;
-    let geometry=d.geometry();if geometry.sectors!=128 || geometry.read_only!=cfg!(feature="test-block-ro"){return Err("test disk geometry");}
-    writeln!(out,"AluminOS: BLOCK geometry sectors={} bytes=512 readonly={}",geometry.sectors,geometry.read_only).map_err(|_|"console")?;
-    for sector in [0,geometry.sectors-1]{
-        let data=read(d,sector)?;
-        if data.iter().enumerate().any(|(i,&b)|b!=initial(sector,i)){return Err("initial sector bytes");}
-        writeln!(out,"AluminOS: BLOCK read lba={sector} bytes=512 pattern=verified").map_err(|_|"console")?;
+    let geometry = d.geometry();
+    if geometry.sectors != 128 || geometry.read_only != cfg!(feature = "test-block-ro") {
+        return Err("test disk geometry");
     }
-    if d.try_read_sector(geometry.sectors)!=Err(Error::Bounds) || d.try_read_sector(u64::MAX)!=Err(Error::Bounds){return Err("capacity bounds");}
-    writeln!(out,"AluminOS: BLOCK bounds end=rejected overflow=rejected").map_err(|_|"console")?;
-    let mut input=[0u8;512];for (i,b) in input.iter_mut().enumerate(){*b=(i as u8).wrapping_mul(13).wrapping_add(109);}
+    writeln!(
+        out,
+        "AluminOS: BLOCK geometry sectors={} bytes=512 readonly={}",
+        geometry.sectors, geometry.read_only
+    )
+    .map_err(|_| "console")?;
+    #[cfg(feature = "test-block-fault")]
+    {
+        run_fault(d, frames, out)
+    }
+    #[cfg(not(feature = "test-block-fault"))]
+    {
+        let _ = frames;
+        run_normal(d, out)
+    }
+}
+#[cfg(not(feature = "test-block-fault"))]
+fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'static str> {
+    let geometry = d.geometry();
+    for sector in [0, geometry.sectors - 1] {
+        let data = read(&mut d, sector)?;
+        if data
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b != initial(sector, i))
+        {
+            return Err("initial sector bytes");
+        }
+        writeln!(
+            out,
+            "AluminOS: BLOCK read lba={sector} bytes=512 pattern=verified"
+        )
+        .map_err(|_| "console")?;
+    }
+    if d.try_read_sector(geometry.sectors) != Err(Error::Bounds)
+        || d.try_read_sector(u64::MAX) != Err(Error::Bounds)
+    {
+        return Err("capacity bounds");
+    }
+    writeln!(out, "AluminOS: BLOCK bounds end=rejected overflow=rejected")
+        .map_err(|_| "console")?;
+    let mut input = [0u8; 512];
+    for (i, b) in input.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(13).wrapping_add(109);
+    }
     if geometry.read_only {
-        if d.try_write_sector(17,&input)!=Err(Error::ReadOnly) || d.poll()!=Ok(None){return Err("read-only mutation");}
-        let data=read(d,17)?;if data.iter().enumerate().any(|(i,&b)|b!=initial(17,i)){return Err("read-only disk changed");}
-        writeln!(out,"AluminOS: BLOCK readonly write=rejected before-submit").map_err(|_|"console")?;
+        if d.try_write_sector(17, &input) != Err(Error::ReadOnly) || d.poll() != Ok(None) {
+            return Err("read-only mutation");
+        }
+        let data = read(&mut d, 17)?;
+        if data.iter().enumerate().any(|(i, &b)| b != initial(17, i)) {
+            return Err("read-only disk changed");
+        }
+        writeln!(out, "AluminOS: BLOCK readonly write=rejected before-submit")
+            .map_err(|_| "console")?;
     } else {
-        d.try_write_sector(17,&input).map_err(|_|"write submit")?;input.fill(0xcc);
-        if d.try_write_sector(18,&input)!=Err(Error::Busy){return Err("pending write overwritten");}
-        if d.wait_completion(100_000).map_err(|_|"write completion")?!=(Completion::Write{sector:17}){return Err("write identity");}
-        writeln!(out,"AluminOS: BLOCK write lba=17 submitted=512 busy=preserved completed=512").map_err(|_|"console")?;
-        let data=read(d,17)?;
-        if data.iter().enumerate().any(|(i,&b)|b!=(i as u8).wrapping_mul(13).wrapping_add(109)){return Err("reread bytes");}
-        writeln!(out,"AluminOS: BLOCK reread lba=17 bytes=512 pattern=verified").map_err(|_|"console")?;
+        d.try_write_sector(17, &input).map_err(|_| "write submit")?;
+        input.fill(0xcc);
+        if d.try_write_sector(18, &input) != Err(Error::Busy) {
+            return Err("pending write overwritten");
+        }
+        if d.wait_completion(100_000).map_err(|_| "write completion")?
+            != (Completion::Write { sector: 17 })
+        {
+            return Err("write identity");
+        }
+        writeln!(
+            out,
+            "AluminOS: BLOCK write lba=17 submitted=512 busy=preserved completed=512"
+        )
+        .map_err(|_| "console")?;
+        let data = read(&mut d, 17)?;
+        if data
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b != (i as u8).wrapping_mul(13).wrapping_add(109))
+        {
+            return Err("reread bytes");
+        }
+        writeln!(
+            out,
+            "AluminOS: BLOCK reread lba=17 bytes=512 pattern=verified"
+        )
+        .map_err(|_| "console")?;
     }
-    writeln!(out,"AluminOS: BLOCK PASS").map_err(|_|"console")?;Ok(())
+    writeln!(out, "AluminOS: BLOCK PASS").map_err(|_| "console")?;
+    Ok(())
+}
+
+#[cfg(feature = "test-block-fault")]
+fn run_fault(
+    mut d: Driver<Backend>,
+    frames: &crate::frame_owner::Frames,
+    out: &mut impl Write,
+) -> Result<(), &'static str> {
+    let before = frames.availability();
+    d.try_read_sector(0).map_err(|_| "fault read submit")?;
+    let result = d.wait_completion(100_000);
+    let kind = crate::block_fault::selected();
+    let expected = if matches!(kind, crate::block_fault::Kind::Timeout) {
+        Error::Timeout
+    } else {
+        Error::Device
+    };
+    if result != Err(expected) {
+        return Err("injected observation was accepted as success");
+    }
+    if d.try_read_sector(1) != Err(Error::Device) || d.poll() != Err(Error::Device) {
+        return Err("fault was not sticky");
+    }
+    let (actual, observed, count) =
+        crate::block_fault::observation().ok_or("no actual DMA fault observation")?;
+    let expected_pair = match kind {
+        crate::block_fault::Kind::ShortUsed => (513, 512),
+        crate::block_fault::Kind::BadId => (0, 1),
+        crate::block_fault::Kind::Timeout => (1, 0),
+    };
+    if (actual, observed) != expected_pair || count == 0 || count > 100_000 {
+        return Err("wrong actual/observed scalar");
+    }
+    drop(d);
+    let after = frames.availability();
+    if before != after {
+        return Err("live DMA frames reclaimed after fault/drop");
+    }
+    writeln!(out,"AluminOS: BLOCK injected-observation kind={} actual={actual} observed={observed} count={count}",kind.name()).map_err(|_|"console")?;
+    writeln!(
+        out,
+        "AluminOS: BLOCK rejected error={expected:?} sticky=true"
+    )
+    .map_err(|_| "console")?;
+    writeln!(
+        out,
+        "AluminOS: BLOCK quarantine frames-before={} frames-after={} retained=true",
+        before.1, after.1
+    )
+    .map_err(|_| "console")?;
+    writeln!(out, "AluminOS: BLOCK PASS").map_err(|_| "console")?;
+    Ok(())
 }

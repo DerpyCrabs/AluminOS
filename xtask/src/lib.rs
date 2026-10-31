@@ -430,7 +430,7 @@ pub fn qemu_args_for_case(
             "-device".into(),"virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off".into()]);
     }
     if case.is_block() {
-        args.extend(["-drive".into(),block::drive(&fat.parent().unwrap().join("block-test.raw"),case==ImageCase::BlockReadOnly),"-device".into(),block::DEVICE.into()]);
+        args.extend(["-drive".into(),block::drive(&fat.parent().unwrap().join("block-test.raw"),case.block_read_only()),"-device".into(),block::DEVICE.into()]);
     }
     if case.uses_network() {
         if arch == Arch::X86_64 {

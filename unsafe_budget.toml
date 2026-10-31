@@ -594,3 +594,5 @@ version = 1
 "kernel/src/block_guest.rs" = 0
 "xtask/src/block.rs" = 0
 "xtask/tests/block.rs" = 0
+"kernel/src/block_fault.rs" = 0
+"tests/architecture/src/block_fault_tests.rs" = 0

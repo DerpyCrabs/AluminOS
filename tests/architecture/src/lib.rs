@@ -85,3 +85,6 @@ mod irq_tokens_tests;
 #[cfg(test)]
 #[path="../../../kernel/src/shared_mappings.rs"]
 mod shared_mappings;
+
+#[cfg(test)]
+mod block_fault_tests;

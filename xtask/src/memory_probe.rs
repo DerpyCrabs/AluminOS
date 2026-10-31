@@ -49,6 +49,9 @@ pub enum ImageCase {
     Audio,
     Block,
     BlockReadOnly,
+    BlockShortUsed,
+    BlockBadId,
+    BlockTimeout,
     BrowserAudio,
     BrowserDesktopMedia,
     Input,
@@ -113,6 +116,9 @@ impl ImageCase {
             Self::Audio => "audio",
             Self::Block => "block",
             Self::BlockReadOnly => "block-ro",
+            Self::BlockShortUsed => "block-short-used",
+            Self::BlockBadId => "block-bad-used-id",
+            Self::BlockTimeout => "block-timeout",
             Self::BrowserAudio => "browser-audio",
             Self::BrowserDesktopMedia => "browser-desktop-media",
             Self::Input => "input",
@@ -159,6 +165,9 @@ impl ImageCase {
             Self::Audio => Some("test-audio"),
             Self::Block => Some("test-block"),
             Self::BlockReadOnly => Some("test-block-ro"),
+            Self::BlockShortUsed => Some("test-block-short-used"),
+            Self::BlockBadId => Some("test-block-bad-used-id"),
+            Self::BlockTimeout => Some("test-block-timeout"),
             Self::BrowserAudio => Some("test-browser-audio"),
             Self::BrowserDesktopMedia => Some("test-browser-desktop-media"),
             Self::Input => Some("test-input"),
@@ -191,7 +200,9 @@ impl ImageCase {
         }
     }
     pub const fn is_preserved_browser(self)->bool {matches!(self,Self::Browser|Self::BrowserSmp)}
-    pub const fn is_block(self)->bool {matches!(self,Self::Block|Self::BlockReadOnly)}
+    pub const fn is_block(self)->bool {matches!(self,Self::Block|Self::BlockReadOnly|Self::BlockShortUsed|Self::BlockBadId|Self::BlockTimeout)}
+    pub const fn block_read_only(self)->bool {self.is_block() && !matches!(self,Self::Block)}
+    pub const fn block_fault(self)->Option<&'static str>{match self{Self::BlockShortUsed=>Some("short-used"),Self::BlockBadId=>Some("bad-used-id"),Self::BlockTimeout=>Some("timeout"),_=>None}}
     pub const fn uses_browser_audio(self)->bool {matches!(self,Self::BrowserAudio|Self::BrowserDesktopMedia)}
     pub const fn uses_gpu(self) -> bool { matches!(self, Self::Gpu | Self::BrowserAudio | Self::BrowserDesktopMedia | Self::BrowserGpu | Self::BrowserGpuSmp) }
     pub const fn is_shared_smp(self)->bool{matches!(self,Self::BrowserGoogleSmpSingle|Self::SmpBrowserShared|Self::BrowserSpeedometerSmpSingle)}

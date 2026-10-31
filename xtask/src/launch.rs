@@ -57,7 +57,7 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
             let value=args.get(i+1).ok_or("missing argument")?;
             if args[i]=="-device" && value==crate::block::DEVICE {device+=1;}
             else if args[i]=="-drive" && value.starts_with("if=none,id=native_block,") {
-                let prefix=format!("if=none,id=native_block,format=raw,cache=directsync,aio=threads,readonly={},file=",if case==ImageCase::BlockReadOnly{"on"}else{"off"});
+                let prefix=format!("if=none,id=native_block,format=raw,cache=directsync,aio=threads,readonly={},file=",if case.block_read_only(){"on"}else{"off"});
                 let path=value.strip_prefix(&prefix).ok_or("changed test disk options")?;
                 if !path.starts_with('/') || !path.ends_with("/block-test.raw") || path.contains([',','\n']) {return Err("invalid test disk path");}disk+=1;
             }else{base.extend_from_slice(&args[i..i+2]);}i+=2;
@@ -91,6 +91,9 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
     } else { validate_base(arch, args) }
 }
 pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case==ImageCase::BlockShortUsed{return include_bytes!("../../board/qemu-virt/block-short-used-launch-contract.txt");}
+    if case==ImageCase::BlockBadId{return include_bytes!("../../board/qemu-virt/block-bad-used-id-launch-contract.txt");}
+    if case==ImageCase::BlockTimeout{return include_bytes!("../../board/qemu-virt/block-timeout-launch-contract.txt");}
     if case==ImageCase::Block{return include_bytes!("../../board/qemu-virt/block-launch-contract.txt");}
     if case==ImageCase::BlockReadOnly{return include_bytes!("../../board/qemu-virt/block-ro-launch-contract.txt");}
     if case==ImageCase::Audio {return include_bytes!("../../board/qemu-virt/audio-launch-contract.txt");}

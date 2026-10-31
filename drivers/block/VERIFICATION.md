@@ -56,6 +56,54 @@ with clean QMP guest-shutdown; neither is a compile-only or firmware-boot claim.
 Raw commands, source manifests, serial, disk images, hashes and lifecycle logs
 remain in those frozen runs. Local command logs are under ignored
 artifacts/platform/block-*. No failed run or unfavorable data was deleted.
-Guest handling of injected observed used-length/id/timeout and actual frame
-retention is still pending and will be labeled separately from real QEMU faults.
+Separate READ-only diagnostic cases now qualify rejection of injected observed
+used-length/id/timeout and actual frame retention. These are not genuine QEMU
+corrupt completions or a naturally hung backend.
 Video/browser pins, UI/app sources, wrapper/default/demo are unchanged.
+
+
+Final ordinary qualification after the shared DMA adapter refactor also passes:
+RW `run-1793413156907562629-494729`, RO `run-1793413182179286686-496576`.
+Both recheck the complete image and all four boot FAT hashes after clean quit;
+RW changes sector17 only, RO changes zero bytes, with the same hashes above.
+
+Diagnostic commands use the same ARM512MiB/one-CPU profile:
+
+```
+cargo +nightly-2026-10-26 xtask run --target aarch64 --case block-short-used --timeout 30
+cargo +nightly-2026-10-26 xtask run --target aarch64 --case block-bad-used-id --timeout 30
+cargo +nightly-2026-10-26 xtask run --target aarch64 --case block-timeout --timeout 30
+```
+
+Malformed-id run `run-1793413110078307674-491067` observes real0/injected1 once;
+timeout run `run-1793413130264431916-492545` observes real1/injected0 98555 times
+within100000 polls. Each rejects with Device/Timeout respectively, remains sticky
+on resubmit/poll, and retains the same actual Frames tuple after driver drop
+(free-pages115672 before/after). Each whole disk remains unchanged. Short-length
+qualification and the exact-source provenance are recorded below.
+
+The actual weakened-driver red is `run-1793413050314219277-486210`: only
+`drivers/virtio/src/block.rs` differs from green
+`run-1793413003274930089-482477`. Removing exact used length validation produces
+BLOCK FAIL / TEST FAIL because the short observation was accepted. Restored
+source rejects513->512, stays faulted and retains DMA. Original and failed runs
+remain preserved. A second ARM mutation broadens timeout suppression from only
+index1 to any nonzero index; the new production-observer control fails on index2.
+Six host block controls and that observer control pass after restoration.
+
+Final short-length run `run-1793413324792804719-507306` uses the guarded
+known-scalar-only observer. It rejects513->512 once, remains sticky, retains
+free-pages115672, and changes no test or boot image bytes. Across all five final
+cases, the thirteen current native source files are hash-identical to their frozen
+build manifests (including block driver, queue, native DMA adapter, guest and
+handoff). The local replay summary is
+artifacts/platform/block-final-evidence.json; original full evidence remains on
+Spark1 under each target/xtask/logs/run-* directory.
+
+Full ARM `cargo +nightly-2026-10-26 test --locked -p xtask` passes128 tests with
+7 existing ignored; the selected new platform observer control passes separately.
+`python3 scripts/arch-check.py` passes. An initial incorrect --bootstrap-only
+invocation is retained at the end of block-final-host-tests.log; the successful
+policy rerun is in block-short-used-final02.log. No passing suite was rerun for
+that command-line correction. All new native and observer-test unsafe budgets0;
+existing native DMA boundary remains5, with no new capability or raw access.

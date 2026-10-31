@@ -155,7 +155,11 @@ mod native {
         match width { Width::U8 => MemoryWidth::U8, Width::U16 => MemoryWidth::U16,
             Width::U32 => MemoryWidth::U32 }
     }
-    pub(crate) struct Memory(ManuallyDrop<DeviceBuffer<'static, 'static, 'static, 'static>>);
+    pub(crate) struct Memory {
+        buffer:ManuallyDrop<DeviceBuffer<'static,'static,'static,'static>>,
+        #[cfg(feature="test-block-fault")]
+        observer:crate::block_fault::Observer,
+    }
 
     /// The sole boot thread must own the passed Device. All borrowed backing
     /// authorities are permanently retained; IRQ masking is performed here.
@@ -348,7 +352,10 @@ mod native {
                 .map_owned(pages, Direction::Bidirectional, u64::MAX)
                 .map_err(|_| Error::Backend)?;
             buffer.as_bytes_mut().fill(0);
-            let buffer = Memory(ManuallyDrop::new(buffer.publish()));
+            let buffer = Memory {buffer:ManuallyDrop::new(buffer.publish()),
+                #[cfg(feature="test-block-fault")]
+                observer:crate::block_fault::Observer::new(layout),
+            };
             if buffer.address() % 16 != 0
                 || buffer.len() < layout.bytes
                 || buffer.address().checked_add(layout.bytes as u64).is_none()
@@ -368,23 +375,31 @@ mod native {
     // No reclaim, raw pointers, byte references or fabricated DMA addresses.
     unsafe impl QueueMemory for Memory {
         fn len(&self) -> usize {
-            self.0.len()
+            self.buffer.len()
         }
         fn address(&self) -> u64 {
-            self.0.address().get()
+            self.buffer.address().get()
         }
         fn read(&mut self, offset: usize, width: Width) -> Result<u64, Error> {
-            queue_read(offset, width, self.len(), |o| {
+            let actual=queue_read(offset, width, self.len(), |o| {
                 // SAFETY: core owns/observes this field per split-ring protocol;
                 // whole scalar bounds/alignment were checked before either half.
-                unsafe { self.0.read_u16(o) }.map_err(|_| Error::Backend)
-            })
+                unsafe { self.buffer.read_u16(o) }.map_err(|_| Error::Backend)
+            })?;
+            #[cfg(feature="test-block-fault")]
+            {
+                // Faults affect only observed metadata, after real DMA read and
+                // acquisition. SplitQueue also retains its normal acquire.
+                self.acquire();return Ok(self.observer.after_acquire(offset,width,actual));
+            }
+            #[cfg(not(feature="test-block-fault"))]
+            Ok(actual)
         }
         fn write(&mut self, offset: usize, width: Width, value: u64) -> Result<(), Error> {
             queue_write(offset, width, self.len(), value, |o, v| {
                 // SAFETY: core exclusively owns this field until its publication
                 // sequence; whole scalar bounds/alignment checked before writing.
-                unsafe { self.0.write_u16(o, v) }.map_err(|_| Error::Backend)
+                unsafe { self.buffer.write_u16(o, v) }.map_err(|_| Error::Backend)
             })
         }
         fn publish(&mut self) {
@@ -394,12 +409,12 @@ mod native {
             crate::arch::dma::acquire();
         }
         fn before_doorbell(&mut self) {
-            self.0.before_doorbell();
+            self.buffer.before_doorbell();
         }
         fn notification_barrier(&mut self) {
             // Existing full hardware barrier: ARM DSB SY / x86 MFENCE.
             // Neither a new MMIO access nor an escape of device authority.
-            self.0.before_doorbell();
+            self.buffer.before_doorbell();
         }
     }
 }

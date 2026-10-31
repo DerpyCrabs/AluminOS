@@ -89,5 +89,12 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-desktop-media-launch-con
 
 #[cfg(all(feature="test-block",not(feature="test-block-ro")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-launch-contract.txt");
-#[cfg(feature="test-block-ro")]
+#[cfg(all(feature="test-block-ro",not(feature="test-block-fault")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-ro-launch-contract.txt");
+
+#[cfg(feature="test-block-short-used")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-short-used-launch-contract.txt");
+#[cfg(feature="test-block-bad-used-id")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-bad-used-id-launch-contract.txt");
+#[cfg(feature="test-block-timeout")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-timeout-launch-contract.txt");
