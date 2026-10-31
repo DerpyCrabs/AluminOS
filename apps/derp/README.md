@@ -195,3 +195,12 @@ old write; restored5tests and the real Vite build pass in
 The helper returns the selected input count like Qt, including empty directories;
 it still waits for the actual host job before completing. No generic binding
 property was weakened. Actual clipboard transfer remains a separate guest gate.
+
+The physical text/reopen gate additionally requires the known document glyph
+region in both the first and reopened view. Its source records the independently
+reviewed cold10 full-raster SHA and RGB region `(60,176)..(296,192)` for “Derp ARM
+acceptance document”, excluding toolbar/caret. ARM replay positively matches
+cold10 and rejects the retained actual Loading-editor15 scanout:
+`artifacts/derp/text-content-replay-green01.json`. A ready callback, text HTTP200
+or nonuniform toolbar cannot satisfy this content proof. Loading15/shortcuts-only16
+and extra-Tab17 remain failed text-readiness diagnoses, with no close/reopen claim.

@@ -38,5 +38,12 @@ class NativeReopen(unittest.TestCase):
                        opened + closed.replace('view=4 ', 'view=40 ') + reopened]:
             self.assertIsNone(oracle.reopen_identity(serial, 4), serial)
 
+class NativeText(unittest.TestCase):
+    def test_plain_or_malformed_frames_cannot_prove_document_content(self):
+        self.assertFalse(oracle.text_content_rendered(800, 600, bytes(800 * 600 * 3)))
+        self.assertFalse(oracle.text_content_rendered(1024, 768, b''))
+        for color in (0, 24, 255):
+            self.assertFalse(oracle.text_content_rendered(1024, 768, bytes([color]) * (1024 * 768 * 3)))
+
 if __name__ == '__main__':
     unittest.main()

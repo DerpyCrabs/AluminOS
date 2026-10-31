@@ -125,7 +125,7 @@ try:
      # The filename is a single-click open action. Do not also send Enter:
      # that independently opens another app and can exhaust stream admission.
      click(200,292)
-     wait('text4',lambda frame,serial:native.ready_for_view(serial,4) and 'DERP GET /api/files/text?path=arm-notes.txt status=200' in requests() and oracle.match_body(*frame,serial,view=4))
+     wait('text4',lambda frame,serial:native.ready_for_view(serial,4) and 'DERP GET /api/files/text?path=arm-notes.txt status=200' in requests() and oracle.match_body(*frame,serial,view=4) and native.text_content_rendered(*frame))
      result['text_window']=True
      # Embedded viewers hide their close button. Match the original Qt window
      # shortcut through physical keys and the app's typed close/flush bridge.
@@ -142,7 +142,7 @@ try:
       identity=native.reopen_identity(serial,4)
       return (identity is not None and native.ready_for_view(serial,identity[1])
               and 'DERP GET /api/files/text?path=arm-notes.txt status=200' in requests()[reopened_requests:]
-              and oracle.match_body(*frame,serial,view=identity[1]) and oracle.match_overlay(*frame,serial))
+              and oracle.match_body(*frame,serial,view=identity[1]) and oracle.match_overlay(*frame,serial) and native.text_content_rendered(*frame))
      wait('reopened',reopened)
      app,view=native.reopen_identity(text(),4)
      result['native_reopen']=True;result['reopened_app']=app;result['reopened_view']=view
