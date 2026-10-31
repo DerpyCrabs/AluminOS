@@ -1,5 +1,6 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
+    derp_assets();
     let cxx = env::var_os("CARGO_FEATURE_TEST_CXX").is_some();
     let browser = env::var_os("CARGO_FEATURE_TEST_BROWSER").is_some();
     assert!(!browser || cxx, "browser requires native C++ runtime");
@@ -225,4 +226,27 @@ fn main() {
         println!("cargo:rerun-if-changed={}", root.join(dir).display());
     }
     println!("cargo:rerun-if-changed=build.rs");
+}
+
+/// Opt-in genuine copied frontend input. An absent bundle keeps native hosting
+/// unavailable; no host backend URL is ever substituted for this input.
+fn derp_assets(){
+    let output=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("derp-assets.rs");
+    let names=["ALUMINOS_DERP_ASSETS","ALUMINOS_DERP_ASSET_MANIFEST","ALUMINOS_DERP_ASSET_SHA256"];
+    for name in names{println!("cargo:rerun-if-env-changed={name}");}
+    let values:Vec<_>=names.iter().map(|name|env::var_os(name)).collect();
+    if values.iter().all(Option::is_none){
+        fs::write(&output,"pub const MANIFEST_SHA256:&str=\"\";\npub const ASSETS:&[(&str,&str,&[u8])]=&[];\n").unwrap();
+    }else{
+        assert!(values.iter().all(Option::is_some),"native frontend requires assets, manifest and explicit SHA256 together");
+        assert!(env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some(),"native derp assets require the existing desktop shell composition");
+        let helper=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../apps/derp/bundle.py");
+        println!("cargo:rerun-if-changed={}",helper.display());
+        for index in [0,1]{println!("cargo:rerun-if-changed={}",PathBuf::from(values[index].as_ref().unwrap()).display());}
+        let mut command=std::process::Command::new("python3");
+        command.arg("-B").arg(helper).arg("emit");
+        for value in &values{command.arg(value.as_ref().unwrap());}
+        assert!(command.arg(&output).status().expect("native frontend authentication").success(),"native frontend bundle rejected");
+    }
+    println!("cargo:rustc-env=ALUMINOS_DERP_ASSETS_TABLE={}",output.display());
 }

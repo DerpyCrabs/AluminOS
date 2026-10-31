@@ -115,3 +115,21 @@ mapping/callback integration and rendered in-OS workflows remain required.
 Media currently buffers the selected range into one owned response. Full native
 media qualification requires offset-based bounded chunk delivery with real
 backpressure/cancellation; the finite fixture receipt does not establish that.
+
+`bundle.py freeze ROOT MANIFEST` records the exact regular frontend file set;
+`bundle.py emit ROOT MANIFEST SHA256 OUT` verifies that explicit pin and copies
+authenticated bytes into owned generated inputs before emitting a Rust table.
+The optional kernel build variables `ALUMINOS_DERP_ASSETS`,
+`ALUMINOS_DERP_ASSET_MANIFEST`, `ALUMINOS_DERP_ASSET_SHA256` must be supplied
+together. No bundle leaves an empty generated table. This preparation does not
+install a route or change connection availability.
+
+Five ARM bundle controls pass in `native-bundle-controls01.log`, including
+wrong hashes, missing/extra files, symlink files/directories/manifest and altered
+generated copies. The actual 66-file normal frontend (4,901,057 bytes) is pinned
+by `artifacts/derp/native-bundle01/manifest.json`, SHA256
+`eac8af5bfb39e042481c5054578ded359b69c769965cbdaed38c5bed30ed5f42`.
+Its owned Rust table compiles on ARM; the opt-in bare ARM kernel preparation/link
+passes in `native-bundle-kernel01.log`. Assets/tables remain ignored artifacts or
+Cargo OUT_DIR. Execute the controls remotely with
+`python3 -B apps/derp/tests/native_bundle.py`.
