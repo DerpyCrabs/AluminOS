@@ -58,11 +58,22 @@ try:
                     match=re.search(r'derp-native launch view=(\d+) status=0 producer=1',serial)
                     if match:
                         view=int(match[1]);assert view>=3,'singleton browser was reused'
-                        result['view']=view;result['launch']=True
-                        time.sleep(8)
-                        result['captures']=[str(path) for path in sorted(boot.glob('browser-google-*.ppm'))]
-                        break
+                        result['view']=view;phase=3;phase_time=time.monotonic()
                     if time.monotonic()-phase_time>30:raise AssertionError('physical launcher did not instantiate an independent native app view')
+                elif phase==3:
+                    view=result['view']
+                    requests=(boot/'https/requests.log').read_text() if (boot/'https/requests.log').exists() else ''
+                    if f'derp-native ready view={view}' in serial and captures:
+                        try:w,h,pixels=ppm.parse(captures[-1].read_bytes())
+                        except (OSError,ValueError):continue
+                        if oracle.match_body(w,h,pixels,serial,view=view) and oracle.match_overlay(w,h,pixels,serial):
+                            result['launch']=True;result['ready']=True
+                            result['module_assets_200']=len(re.findall(r'DERP GET /assets/.+ status=200',requests))
+                            assert result['module_assets_200']>=10,'actual app module graph missing'
+                            assert 'https start error=Capacity' not in serial,'native HTTP fan-out regression'
+                            result['captures']=[str(path) for path in captures]
+                            break
+                    if time.monotonic()-phase_time>35:raise AssertionError('independent app view did not complete native ready and render source/output body proof')
             if process.poll() is not None:raise RuntimeError('guest exited before native app gate; inspect retained session')
             time.sleep(.2)
         else:raise TimeoutError('native app launch gate timed out')

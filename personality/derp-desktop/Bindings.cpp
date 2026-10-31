@@ -85,6 +85,7 @@ static JS::ThrowCompletionOr<JS::Value> ready(u64 view, JS::VM& vm)
     value->define_direct_property(key("mediaType"sv), JS::PrimitiveString::create(vm, target.value().media_type), JS::default_attributes);
     value->define_direct_property(key("reader"sv), JS::Value(target.value().reader), JS::default_attributes);
     TRY(emit(vm,"_open"sv,value));
+    dbgln("derp-native ready view={}",view);
     return promise(vm,true);
 }
 static JS::ThrowCompletionOr<JS::Value> open(u64 view, JS::VM& vm)
