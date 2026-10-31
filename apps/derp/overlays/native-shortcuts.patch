@@ -1,0 +1,25 @@
+--- a/src/desktop/bridge.ts
++++ b/src/desktop/bridge.ts
+@@ -6,6 +6,7 @@
+ }
+ 
+ export interface DesktopBridge {
++  reopenClosed?(): Promise<void>
+   openResolved?(target: DesktopTarget): Promise<void>
+   onPicker?(callback: (request: PickerRequest) => void): () => void
+   pick?(selection: PickerSelection): Promise<{ overwrite?: string[] }>
+--- a/src/desktop/DesktopPage.tsx
++++ b/src/desktop/DesktopPage.tsx
+@@ -1,3 +1,4 @@
++import { registerDesktopShortcuts } from './aluminos-native-shortcuts'
+ import { openDesktopTarget } from './aluminos-native-open'
+ import { Button } from '@/lib/ui/button'
+ import { createDesktopMediaFocus } from './media-focus'
+@@ -108,6 +109,7 @@
+     setStatus: (status: { pending?: boolean; error?: string }) => owner.patch({ status }),
+   }
+   const stops = [
++    registerDesktopShortcuts(bridge),
+     owner.source.subscribe((state) => presentation.patch(state)),
+     picker.source.subscribe((pickerState) => presentation.patch({ pickerState })),
+   ]

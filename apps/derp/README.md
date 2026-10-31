@@ -129,3 +129,24 @@ preservation tests: `python3 apps/derp/tests/media_test.py`; symlink mutation re
 and2green retained as `artifacts/derp/media-fixtures-{red,green02}.log`.
 `media-inputs.json` records payload hashes. These inputs are not guest persistent
 storage, and their existence/resolution does not qualify native playback.
+
+Copied app native window shortcuts now mirror Qt's Ctrl+W/Ctrl+N, with optional
+Ctrl+Shift+T only when the typed reopen service exists. The capability-gated
+helper leaves legacy Qt QShortcut ownership intact and uses the existing Effect
+operation/error path. `build.py` consumes exact staged hashes and a zero-fuzz
+shortcuts overlay, runs3 ARM Bun tests, then the real Vite build. Removed-W
+mutation fails, restored helper passes; artifacts:
+`native-shortcuts-{red,green02}.log`, `native-shortcuts-build02.log`.
+
+`tests/native_interactions.py <recorded-browser-gpu-boot> <ignored-output>`
+authenticates the recorded closed FAT entries, copies them, refreshes only the
+normal generated prelaunch clock scalar, checks certificate dates and records
+new image/clock manifests. It waits for actual rendered file rows before input;
+the sparse body grid alone can precede asynchronous rows. Cold10 proves real
+metadata POST/ready4/text GET/rendering (parent independently reviewed). Cold12
+sends physical Ctrl+W through the actual native view4 and enters stop/drain, but
+the factory did not report stopped within35seconds; repeated collection retained
+the old text surface. The result explicitly keeps native_close/veto/reopen/media
+false. Generic factory retirement remains shell-owned work. Failed04-12 data is
+retained;04-06 additionally exposed replay clock/admission setup mistakes and11
+an early file-row click. None is presented as a completed lifecycle gate.
