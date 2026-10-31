@@ -1,4 +1,4 @@
-# Native derp desktop binding (integration pending)
+# Native derp desktop binding
 
 This is additive UI-only code. `Bindings.cpp` uses shell NativeFunctions;
 `RustHost.cpp` converts those calls to the actual Rust exports in `runtime.rs`.
@@ -12,22 +12,33 @@ ARM verification on spark-3, from this checkout's dedicated deployment:
 
 ```sh
 cargo +nightly-2026-10-26 test --manifest-path personality/derp-desktop/Cargo.toml --target-dir target/derp-boundary -j4
-python3 personality/derp-desktop/compile.py artifacts/cxx artifacts/derp/binder-build --shell-header artifacts/cxx/compile-src/personality/browser-shell/Bindings.h
+python3 personality/derp-desktop/compile.py artifacts/cxx artifacts/derp/binder-build --shell-header personality/browser-shell/Bindings.h --embedding-headers personality/browser-shell
 ```
 
 The copied cache comes from Spark2's read-only `AluminOS-closure15-normal01/work`.
 Only headers/generated includes/sysroot includes and compiler shared libraries
-were copied. Original compile_commands and compiler SHA are checked; no compile
-runs on Spark2. Per-object commands and provenance stay under ignored output.
-The installer header is an explicit source input from the shell track until its
-reviewed commit lands; it is never silently substituted.
+were copied. Original compile_commands and compiler SHA are checked; the source
+cache remains read-only. Per-object commands and provenance stay under ignored
+output. Installer and factory headers come from this checkout's reviewed shell
+embedding. The kernel build compiles all four app objects beside the four shell
+objects, with separate output paths.
 
 Actual Rust export tests cover wrong-owner/reentry, bad UTF-8 and buffers,
 ready-handshake admission, owned clipboard values, stale/wrong-view tokens,
 queued stop, early completion rejection, veto and retired views. Owner-check
 and synchronous-close mutations fail on ARM; corrected tests pass. C++ compile
-passes with the exact ARM closure flags. This does not establish in-guest binding.
+passes with the exact ARM closure flags. These contract tests alone do not prove
+in-guest behavior.
 
-Still required: concrete image backend/embedding startup and guest interaction;
-async host metadata resolution for open(path); file paste/import/export/picker
-services; media decode/output and focus. Unsupported methods reject explicitly.
+The concrete image backend now initializes at shell startup and uses the single
+composition's Registry. A physically launched native app view3 delivers ready/
+onOpen and renders the real library; parent frozen-source and independent
+scanout replay are recorded in docs/08-parallel-arm-integration.md. This qualifies
+launch/root delivery/render, while dynamic window chrome and further usage remain
+open. openResolved obtains typed metadata through ordinary app HTTP, with the
+buffered Fetch framing adapter now covered by ARM red/green tests.
+
+Still required: actual metadata POST/new-view input, close veto/renderer drain/
+reopen, cross-window clipboard operations, paste/import/export/picker services,
+and combined app media/video/focus qualification. Unsupported methods reject
+explicitly rather than reporting success.
