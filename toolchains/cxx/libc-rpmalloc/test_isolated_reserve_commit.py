@@ -61,7 +61,8 @@ class IsolatedReserveControls(unittest.TestCase):
         new = dict(old, **{name:'new' for name in recipe.MEMBERS})
         recipe.verify_member_delta(old, new)
         for wrong in [old, {key:value for key,value in new.items() if key != 'unchanged.o'},
-                      dict(new, **{'extra.o':'new'}), dict(new, **{'unchanged.o':'new'})]:
+                      dict(new, **{'extra.o':'new'}), dict(new, **{'unchanged.o':'new'}),
+                      dict(reversed(list(new.items())))]:
             with self.assertRaises(ValueError):
                 recipe.verify_member_delta(old, wrong)
 

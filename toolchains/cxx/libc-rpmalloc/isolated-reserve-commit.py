@@ -76,7 +76,7 @@ def member_hashes(archive):
 
 
 def verify_member_delta(old, new):
-    if old.keys() != new.keys() or {name for name in old if old[name] != new[name]} != MEMBERS:
+    if list(old) != list(new) or {name for name in old if old[name] != new[name]} != MEMBERS:
         raise ValueError('archive delta exceeds the two allocator-port members')
 
 
