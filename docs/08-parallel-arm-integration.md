@@ -12,10 +12,12 @@ superseded for this work. Preserve x86 source; run only ARM verification.
 | Apps | spark-3 | `t3/derp-media-app-integration` | `~/Projects/AluminOS-derp-7715dbfc` | derp integration and additive browser service bindings |
 | Platform | spark-1 | `t3/spark1-virtio-display` | `~/Projects/AluminOS-platform-d72254c1` | drivers, board, lower runtime and platform tests |
 
-The parent owns integration and scope documentation. Coordinate shared files
+The parent owns integration, scope documentation and `ui/shell-web` assets.
+Coordinate shared files
 before edits. Each worker commits in its isolated local worktree and deploys
-only to its dedicated remote source tree. Do not use the unmodified remote
-wrapper for these tracks: it routes every ARM run to spark-3.
+only to its dedicated remote source tree. The reviewed remote wrapper admits
+explicit Spark runners and forwards closed profile settings literally; ongoing
+track runs continue to use their dedicated source and evidence directories.
 
 Spark-1 runs personal services. Initially its available memory limited the guest
 to 2 GiB. At the user's request, the parent stopped its `glm53-flash-tf` LLM
@@ -58,9 +60,9 @@ page alone do not prove guest acceptance.
 | Three parallel Spark workflows | Separate source trees, goals, runner allocations and actual ARM build/test runs on each host | Verified setup; all three continue |
 | Bugs and glaring omissions | Concrete defects, failing regressions before fixes, passing regressions and relevant ARM guest checks after fixes | Multiple reviewed fixes; current input/lifecycle defects remain open |
 | Ladybird desktop UI | EffectWeb/Effect source and built assets; live Ladybird-rendered panel/decorations; launcher, move, resize, focus and browser chrome exercised in ARM guest | Panel, popup, move/resize verified; browser chrome/lifecycle incomplete |
-| Browser composition | Shell and browser views render together with distinct identities, correct input routing, retained content and explicit completion/reuse tests | Retained shell/browser composition verified; further-view lifecycle open |
+| Browser composition | Shell and browser views render together with distinct identities, correct input routing, retained content and explicit completion/reuse tests | Retained composition, further-view close and shared form input/clipboard verified; navigation/history and broader editor support remain open |
 | derp applications | Original reference project untouched; actual copied/integrated apps launch in Ladybird windows; meaningful Linux-client integration operations verified in ARM guest | Native launch and text opening verified; lifecycle/other app workflows open |
-| QEMU devices and resolution | Inventory-based gap assessment; needed drivers with specification coverage; mode changes exercised with rendering and input updates; executable regressions | GPU modes, all-view viewport propagation, post-mode native media input/audio and isolated block RW/RO verified; usable-area layout and full combined lifecycle remain open |
+| QEMU devices and resolution | Inventory-based gap assessment; needed drivers with specification coverage; mode changes exercised with rendering and input updates; executable regressions | GPU modes, all-view Page viewports, usable-area titles, unsupported-mode recovery, scoped post-mode media/audio and isolated block RW/RO verified; full combined lifecycle remains open |
 | Performance | Reproducible matched before/after measurements of changed paths, retained raw data and failures; matched Linux guest comparison for any Linux-relative claim | Exact-damage improvement measured; no Linux-relative claim |
 | Architecture | Diff review and executable policy checks showing one process/address space/privilege level, direct typed native services, no guest Linux/Wayland/portals/security boundary | Scoped source/ownership checks pass; combined audit open |
 | Combined acceptance | Integrated revision boots on ARM and exercises shell, browser, derp app lifecycle and display-mode changes together; rendered result inspected | Open |
