@@ -10,6 +10,7 @@
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/TraversableNavigable.h>
+#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 namespace AluminOSShell {
@@ -80,7 +81,28 @@ void ShellView::page_did_finish_network_request(u64 id, u64, Requests::RequestTi
 }
 void ShellView::interaction_focus_will_change(Web::DOM::Document& document) {m_interaction->focus_will_change(document);}
 void ShellView::interaction_control_will_change(Web::HTML::FormAssociatedTextControlElement& control) {m_interaction->selection_or_value_will_change(control);}
-uint32_t ShellView::interaction_focus(bool active) {return m_interaction->set_window_focus(active);}
+uint32_t ShellView::interaction_focus(bool active)
+{
+    auto status=m_interaction->set_window_focus(active);
+    // View2 is the native desktop with its own installer. A removed decoration
+    // can leave its disabled button as the DOM keyboard target. Repair only
+    // this genuine successful activation; connected focus and ordinary pages
+    // retain their original behavior. Busy/stale errors never mutate DOM focus.
+    if (!status && active && m_id==2 && m_install) {
+        auto document=GC::make_root(page().focused_navigable().active_document());
+        auto focused=document?document->focused_area():nullptr;
+        if (document && &document->page().client()==this && document->is_fully_active()
+            && focused && !focused->is_connected()) {
+            auto candidate=document->query_selector(".launcher-toggle"sv);
+            if (!candidate.is_exception()) {
+                auto fallback=GC::make_root(candidate.release_value());
+                if (fallback && fallback->is_connected() && &fallback->document()==document.ptr() && fallback->is_focusable())
+                    Web::HTML::run_focusing_steps(fallback.ptr());
+            }
+        }
+    }
+    return status;
+}
 uint32_t ShellView::interaction_sync() {return m_interaction->run(InteractionState::Sync);}
 uint32_t ShellView::interaction_key(AluminosInteractionKeyEvent event) {return m_interaction->run(InteractionState::Key,event);}
 uint32_t ShellView::interaction_cancel() {return m_interaction->run(InteractionState::Cancel);}

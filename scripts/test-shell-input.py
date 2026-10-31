@@ -24,6 +24,7 @@ mode = importlib.util.module_from_spec(spec); spec.loader.exec_module(mode)
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
+    parser.add_argument('--ctrl-l',action='store_true',help='require post-close address selection and connected focus controls')
     options=parser.parse_args();boot=options.boot.resolve();out=options.output.resolve()
     if os.uname().machine != 'aarch64': raise ValueError('ARM runner required')
     if not any(out.is_relative_to(root/p) for p in ('target', 'artifacts')):
@@ -92,7 +93,7 @@ def main():
                             deadline = time.monotonic()+seconds; attempt = 0
                             while True:
                                 frame = capture(f'{name}-{attempt}.ppm'); attempt += 1
-                                if 'TEST FAIL' in text(): raise RuntimeError(text()[-3000:])
+                                if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text(): raise RuntimeError(text()[-3000:])
                                 if predicate(frame, text()): return frame
                                 if time.monotonic()>deadline: raise TimeoutError(name)
                                 time.sleep(.15)
@@ -110,8 +111,19 @@ def main():
                             key=(x,y,view)
                             previous=re.findall(r'editor-snapshot view=(\d+) editor=(\d+) generation=(\d+) focused=(\d+)',text())
                             old=previous[-1] if previous else None
+                            start=len(text())
                             click(x,y)
                             deadline=time.monotonic()+10
+                            # QMP acceptance is not guest pointer completion. In
+                            # particular a cached editor can already match while
+                            # the queued click would later collapse Ctrl+A.
+                            while not re.search(r'input-dispatch command=ViewPointer .*kind: 1,.*result=Ok\(Completed\)',text()[start:]):
+                                if time.monotonic()>deadline:raise TimeoutError('guest pointer release admission')
+                                time.sleep(.02)
+                            # Physical pacing only; no guest heartbeat/checkpoint.
+                            # Covers legacy primary pointer dispatch, which has
+                            # no completion token in the unchanged entry ABI.
+                            time.sleep(.15)
                             while True:
                                 values=re.findall(r'editor-snapshot view=(\d+) editor=(\d+) generation=(\d+) focused=(\d+)',text())
                                 last=values[-1] if values else None
@@ -172,10 +184,21 @@ def main():
                         edit(600,380,1); chord('ctrl','a'); chord('ctrl','v')
                         wait('primary-resumed',lambda f,s:loaded(f,s,1) and pixel(f,950,156,(157,49,221)))
                         (out/'normal-result.txt').write_text('PASS actual normal ARM editing, revision vetoes, shared clipboard, semantic IME commit, real close/join/FIFO and resumed primary; CJK glyph fallback unverified\n')
+                        if options.ctrl_l:
+                            chord('ctrl','spc') # Restore Latin after real IME commit.
+                            chord('ctrl','l')
+                            def selected_address(frame,serial):
+                                snapshots=re.findall(r'editor-snapshot view=(\d+) editor=(\d+) generation=(\d+) focused=(\d+) selection=(\d+)\.\.(\d+)',serial)
+                                return (snapshots and snapshots[-1][0]=='2' and snapshots[-1][3]=='1'
+                                    and tuple(map(int,snapshots[-1][4:]))==(0,33)
+                                    and 'Shell connected-focus editor=preserved selection=0..33' in serial
+                                    and 'Shell connected-focus button=preserved' in serial
+                                    and match_overlay(*frame,serial))
+                            wait('ctrl-l-browser',selected_address)
                         counts=re.findall(r'Shell interaction-notifications primary-focus=(\d+) primary-control=(\d+) ui-focus=(\d+) ui-control=(\d+) retired-focus=(\d+) retired-control=(\d+)',text())
                         assert counts and all(int(n)>0 for n in counts[-1][:5]), 'real primary forward, UI routes and retired ignore must all execute'
                         call('quit'); assert process.wait(timeout=10)==0
-                        (out/'result.txt').write_text('PASS actual ARM/KVM primary and UI revision vetoes, shared clipboard, native preedit/IME commit, close/join/FIFO and resumed primary\n')
+                        (out/'result.txt').write_text('PASS actual ARM/KVM normal input'+ (' plus post-close CtrlL and connected focus controls' if options.ctrl_l else '')+'; CJK glyph fallback unverified\n')
     finally:
         if process is not None and process.poll() is None: process.kill(); process.wait()
         if fixture is not None and fixture.poll() is None: fixture.terminate(); fixture.wait(timeout=5)

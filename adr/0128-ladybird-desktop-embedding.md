@@ -130,3 +130,14 @@ fail their corresponding revision oracle. This accepts textarea integration only
 CJK font fallback/glyphs, contenteditable, CtrlL, navigation/history, primary close,
 resize-inflight, title usability at small modes and normal app lazy-editor readiness
 remain separate requirements. No full input or shell completion follows.
+
+A successful native activation of the privileged desktop UI2 may publicly focus
+its existing enabled launcher button only when its owned fully-active Document
+has a disconnected focused area. Public unfocusing cannot repair the observed
+disabled detached button (its focusable-area guard returns); viewport focusing
+also leaves the common Document focus chain unchanged. Connected editor/button
+focus, every ordinary/primary page and stale-session/Busy rejection are preserved.
+Actual stateful D8 omission/repair and connected-guard-removal ARM controls are
+recorded in the embedding README. The explicit shell-input feature alone carries
+finite post-ACK connected-focus API assertions; it adds no engine checkpoint,
+heartbeat, private focus assignment or new Interaction service.

@@ -19,6 +19,9 @@
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#ifdef ALUMINOS_SHELL_INPUT_PROBE
+#include "FocusProbe.h"
+#endif
 namespace {
 Vector<GC::Root<AluminOSShell::ShellView>> views;
 Vector<GC::Root<AluminOSShell::ShellView>> retired_views;
@@ -419,6 +422,18 @@ extern "C" void aluminos_shell_route_control(Web::HTML::FormAssociatedTextContro
 
 void AluminOSShell::report_notification_counts()
 {
+#ifdef ALUMINOS_SHELL_INPUT_PROBE
+    // Observe each newly completed owned key at most once. Notifications may
+    // arrive while its ACK is pending, so their counter alone is insufficient.
+    static u64 examined_key_token=0;
+    if (auto* view=find(2); view && examined_key_token!=next_key_token
+        && !pending_keys.contains(2) && view->input_event_queue().is_empty()) {
+        examined_key_token=next_key_token;
+        VERIFY(!aluminos_shell_v1_invoke(2,[](u64 id,JS::VM&)->u32 {
+            probe_connected_focus(*find(id));return 0;
+        }));
+    }
+#endif
     static NotificationCounts reported;
     if (reported==notifications) return;
     reported=notifications;

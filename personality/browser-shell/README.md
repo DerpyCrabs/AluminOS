@@ -147,9 +147,9 @@ harness admission/port attempts are retained and excluded from behavior claims.
 
 Chinese transfer is semantic only: screenshots render tofu with the unchanged
 pinned fallback bundle. Fresh CtrlL62/address64 succeeds, including native editor
-selection. CtrlL60/61 and the full stateful address64 replay fail after secondary
-close/resumed-primary input; the latter does not enter the frontend handler.
-That separate failure remains under native delivery/session investigation.
+selection. CtrlL60/61 and the no-repair stateful address64 replay failed after secondary
+close/resumed-primary input: a disabled disconnected decoration button remained
+the owned desktop document focus target, so raw keys did not reach Window.
 Native navigation/history and primary close continue to reject explicitly.
 The separate finite40ms beforeinput workload exists only for a future inflight
 resize diagnostic, is not entered by the normal gate, and grants no resize
@@ -165,3 +165,35 @@ should leave it0. Review output is ignored under
 The remote wrapper forwards the explicit finite selector literally; its missing
 forwarding regression fails before the fix and passes with unset/selected/invalid
 values, leaving admission to the existing validator.
+
+Desktop activation now repairs that disconnected focus target through public
+focusing of the existing connected enabled launcher button. This runs only after
+successful native activation of reserved UI view2 with its installer, on its own
+fully-active Document. Connected focus, primary/ordinary pages, Busy and stale
+rejection are unchanged. No frontend landmark, engine algorithm, timer or manual
+checkpoint is added.
+
+ARM stateful D8 address64-stateful12 passes full normal editing/IME/retirement,
+resumed primary and actual CtrlL DOM/native selection. Its matched omission13
+changes only ShellView.cpp and fails CtrlL with an empty D8 handler array. Fresh
+address64-fresh12 passes only the fresh chord/preservation subset; its inherited
+long result label is explicitly corrected alongside the retained original.
+The publishable finite API test in FocusProbe.h runs only with the explicit
+shell-input feature, once after a completed owned key selects the33-unit primary
+address. It checks connected editor identity/selection/current shared session and
+connected reload-button focus across native deactivation/reactivation, then
+restores the editor, within the existing rooted realm invocation. It keeps no GC
+roots across calls and adds no scheduling work.
+
+Reproduce the published full gate with `ALUMINOS_SHELL=1 ALUMINOS_SHELL_INPUT=1`
+and the authenticated D8 assets, then `python3 scripts/test-shell-input.py BOOT
+artifacts/shell/focus71-normal --ctrl-l` on Spark2. Frozen image:
+`target/xtask/logs/run-1793421205173763426-3220665/aarch64-browser-gpu-1793421235027070014-3220665`.
+All normal/body/overlay/close/selection and connected-focus checks pass;23 ARM
+routing tests and bootstrap policy pass. Removing the disconnected guard in
+otherwise identical focus72 source fails the actual connected-editor assertion.
+Raw QMP, pristine VARS, exact executed helpers, sources and rasters remain in
+those ignored run directories. Earlier70 selected the address but missed the
+probe due to a notification/ACK test-hook race;71 fixes the hook by examining
+each newly completed key once. CJK glyphs, contenteditable, navigation/history,
+primary close, inflight resize and normal app lazy-editor readiness remain open.
