@@ -613,3 +613,7 @@ version = 1
 "kernel/src/browser_idle_counters.rs" = 0
 "kernel/src/browser_idle.rs" = 0
 "tests/desktop-media/idle_counters.rs" = 0
+"xtask/src/x86_inputs.rs" = 0 # Explicit host input forwarding; payload pins unchanged.
+"xtask/tests/x86_inputs.rs" = 0
+"xtask/src/x86_candidate.rs" = 0 # Closed separately authenticated candidate selection.
+"xtask/tests/x86_candidate.rs" = 0

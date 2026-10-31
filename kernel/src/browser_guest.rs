@@ -282,7 +282,7 @@ unsafe extern "C" {
     fn aluminos_libc_publish_initial_tls_v1(tcb: *mut c_void, canary: usize) -> i32;
     fn aluminos_browser_entry_v1_start(url: *const u8, length: usize, width: u32, height: u32, view_id: u64) -> u32;
     fn aluminos_browser_entry_v1_pump(count: u32) -> u32;
-    #[cfg(all(feature="test-browser-google",target_arch="aarch64"))]
+    #[cfg(all(feature="test-browser-google",aluminos_entry_observer))]
     fn aluminos_browser_entry_v1_observe(kind:u32, output:*mut u8, capacity:usize, written:*mut usize)->u32;
     fn aluminos_browser_v1_response_headers(id: u64, status: u32, headers: *const aluminos_browser_services::Header, length: usize);
     fn aluminos_browser_v1_response_chunk(id: u64, bytes: aluminos_browser_services::Bytes);
@@ -631,7 +631,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     crate::shell_native::start();
     stage("pump");
     let mut next_copy_profile = 0u64;
-    #[cfg(all(feature="test-browser-google",target_arch="aarch64"))]
+    #[cfg(all(feature="test-browser-google",aluminos_entry_observer))]
     let (observation, mut next_observation, mut observed_done) = {
         let _mask=Mask::new(services().unwrap_or_else(||fatal()).host);
         (Box::leak(alloc::vec![0u8;1024*1024].into_boxed_slice()),0u64,false)
@@ -656,7 +656,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             terminate_component(result as i32);
         }
         started.owner.refresh_input_overlay();
-        #[cfg(all(feature="test-browser-google",target_arch="aarch64"))]
+        #[cfg(all(feature="test-browser-google",aluminos_entry_observer))]
         {
             let now=services().unwrap_or_else(||fatal()).host.now_ns();
             if !observed_done && now>=next_observation {

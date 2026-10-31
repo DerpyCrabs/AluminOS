@@ -47,6 +47,12 @@ fn main() {
         format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
     });
     let target = env::var("TARGET").unwrap();
+    // The pinned ARM entry exports the legacy diagnostic observer; the
+    // original x86 entry does not. Functional shell metadata is independent.
+    println!("cargo:rustc-check-cfg=cfg(aluminos_entry_observer)");
+    if browser && target == "aarch64-unknown-none" {
+        println!("cargo:rustc-cfg=aluminos_entry_observer");
+    }
     println!("cargo:rustc-check-cfg=cfg(aluminos_arm_cxx_lse)");
     if cxx {
         let input_variable = if browser { "ALUMINOS_BROWSER_INPUTS" } else { "ALUMINOS_CXX_INPUTS" };
