@@ -1,5 +1,30 @@
 # Genuine native browser PCM consumer
 
+## Explicit x86 parity preparation
+
+The same unchanged PlaybackStream.cpp compiles for x86 against the recorded
+public weak platform factory. No symbol wrapper or replacement mixer is added.
+`compile.py --target x86_64` strictly checks the DB target and preserves its
+kernel/red-zone/CPU flags. The default remains ARM. `freeze.py --target x86_64`
+authenticates the bounded x86 ELF relocatable and explicit hash; cross-target
+objects are rejected. Existing callers retain their ARM defaults.
+
+Actual normal object on dedicated Spark1:
+`/home/crab/Projects/AluminOS-platform-x86-d72254c1/target/cxx-cache/NativePlaybackStream-x86-normal.o`,
+SHA256 e2b68f5f4966a37abdf1f6c199f89dda03168123cc6cfd09ca645f0c4de3ff33.
+Adjacent command/provenance JSON records source, compiler and header hashes;
+the original x86 compile DB is 618b8a2fed59a45cb8dea27a8329104615532868b4713c422d7e36c5229c60c1.
+Its PlaybackStream.h hash 334e012520cd4ebb78ebc075372fb9f329d2a3f612a55553baf7a7cbdc647a33
+matches the accepted platform interface. The copied compiler is 4060e277...;
+readelf confirms AMD64. Four freezer controls and two compile-selection controls
+pass after the explicit x86 freezer regression red. Original busy-period
+retention/mutation coverage also passes.
+
+The combined selector now has explicit architecture entry points, retaining
+ARM wrappers. Its x86 audio pin is distinct; x86 candidate admission stays
+unavailable until the root reviews the separate closure. These are source/object
+checks, not actual guest audio/video or combined-case acceptance.
+
 The pinned LibMedia PlaybackStream platform interface now has a native backend.
 Original decoder/mixer/provider code and all76 engine/dependency archives remain
 unchanged. The separate ARM platform object is frozen by SHA256; it supplies the

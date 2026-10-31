@@ -2,6 +2,24 @@ use std::path::Path;
 use xtask::{Arch,ImageCase};
 
 #[test]
+fn desktop_media_audio_and_candidate_selection_never_cross_architectures() {
+    use xtask::desktop_media::{self,Selection};
+    let arm=format!("/target/arm.o@{}",desktop_media::AUDIO_SHA);
+    let x86=format!("/target/x86.o@{}",desktop_media::X86_AUDIO_SHA);
+    desktop_media::validate_audio_selection_for_arch(&arm,Arch::Aarch64).unwrap();
+    desktop_media::validate_audio_selection_for_arch(&x86,Arch::X86_64).unwrap();
+    assert!(desktop_media::validate_audio_selection_for_arch(&arm,Arch::X86_64).is_err());
+    assert!(desktop_media::validate_audio_selection_for_arch(&x86,Arch::Aarch64).is_err());
+    let unavailable=Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
+        "ALUMINOS_AUDIO_PLATFORM"=>Some(x86.clone()),
+        "ALUMINOS_DERP_ORIGIN"=>Some(desktop_media::ORIGIN.into()),
+        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some("unreviewed@not-a-pin".into()),
+        _=>None,
+    }).unwrap_err();
+    assert_eq!(unavailable,"x86 desktop media candidate has not been reviewed");
+}
+
+#[test]
 fn desktop_media_has_its_own_exact_one_cpu_eight_gib_launch() {
     let case=ImageCase::BrowserDesktopMedia;
     assert_eq!(case.id(),"browser-desktop-media");

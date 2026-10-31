@@ -1148,7 +1148,7 @@ fn host_checks(root: &Path) -> Result<()> {
         checked(Command::new("python3").arg(root.join("tests/desktop-media").join(script)))?;
     }
     checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;
-    for script in ["test-freeze.py","test-period.py","test-capture.py"] {
+    for script in ["test-freeze.py","test-compile.py","test-period.py","test-capture.py"] {
         checked(Command::new("python3").arg(root.join("personality/browser-audio").join(script)))?;
     }
     checked(Command::new("python3").arg(root.join("xtask/test_display.py")))?;

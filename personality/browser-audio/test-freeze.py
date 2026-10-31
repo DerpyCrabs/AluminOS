@@ -8,6 +8,15 @@ output=root.parents[1]/'target/audio-freeze-tests'/str(time.time_ns());output.mk
 def elf(machine=183):
     data=bytearray(64);data[:6]=b'\x7fELF\x02\x01';data[16:18]=(1).to_bytes(2,'little');data[18:20]=machine.to_bytes(2,'little');return data
 class FreezeTests(unittest.TestCase):
+ def test_explicit_x86_object_and_cross_architecture_rejection(self):
+  for name,machine,target,accepted in [('x86-ok',62,'x86_64',True),('arm-as-x86',183,'x86_64',False),('x86-as-arm',62,'aarch64',False)]:
+   source=output/f'{name}.o';source.write_bytes(elf(machine));dest=output/f'{name}-frozen.o'
+   selection=f'{source}@{hashlib.sha256(source.read_bytes()).hexdigest()}'
+   if accepted:
+    module.freeze(selection,dest,target);self.assertEqual(dest.read_bytes(),source.read_bytes())
+   else:
+    with self.assertRaises(ValueError):module.freeze(selection,dest,target)
+    self.assertFalse(dest.exists())
  def test_exact_pinned_arm_object_copies(self):
   source=output/'arm.o';source.write_bytes(elf());dest=output/'frozen.o'
   module.freeze(f'{source}@{hashlib.sha256(source.read_bytes()).hexdigest()}',dest)

@@ -110,7 +110,7 @@ fn main() {
         }
         println!("cargo:rustc-link-arg=--no-undefined");
         if env::var_os("CARGO_FEATURE_TEST_BROWSER_AUDIO").is_some() {
-            assert!(target=="aarch64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_BROWSER_SMP").is_none(),"audio consumer is explicit single-CPU ARM");
+            assert!(["aarch64-unknown-none","x86_64-unknown-none"].contains(&target.as_str()) && env::var_os("CARGO_FEATURE_TEST_BROWSER_SMP").is_none(),"audio consumer requires an explicit supported single-CPU target");
             if let Some(object)=env::var_os("ALUMINOS_AUDIO_PLATFORM_OBJECT") {
                 let object=PathBuf::from(object);assert!(object.is_absolute() && object.is_file());
                 println!("cargo:rustc-link-arg={}",object.display());
