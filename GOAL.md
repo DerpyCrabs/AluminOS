@@ -2,9 +2,14 @@
 
 ## Active execution scope (2026-10-31)
 
-The current user request supersedes earlier target and runner restrictions:
-develop and test **ARM only**, in three parallel isolated worktrees using all
-three DGX Sparks. Preserve the single process, shared address space and privilege
+The latest user request supersedes the earlier ARM-only validation restriction:
+provide **x86 feature parity as well as ARM**, including the shell, apps,
+audio/video, devices and display/input behavior. The three isolated Spark lanes
+may run genuine x86 guests under TCG; the x86 desktop is the final local QEMU
+runner. Finish the bounded current tasks and parity fixes, then **pause the
+persistent goal and leave the OS running locally**, as requested. Do not resume
+unrelated performance or bootstrap experiments while completing this handoff.
+Preserve the single process, shared address space and privilege
 level; do not add security boundaries, Linux, Wayland or portals to the guest.
 
 The work comprises correctness and missing functionality; a Ladybird-rendered
@@ -18,7 +23,9 @@ browser/benchmark semantics restrictions still apply to browser windows.
 ### CPU video presentation exception (2026-10-31)
 
 The user explicitly authorized a narrowly reviewed CPU presentation port fix in
-a **new, separately built Ladybird candidate**. The current pinned CPU port
+a **new, separately built Ladybird candidate**. Use distinct authenticated
+candidates and native objects for each architecture; ARM inputs are not x86
+inputs. The current pinned CPU port
 decodes video but cannot present its YUV frames. This exception permits the
 source changes needed to convert/present those decoded frames on the CPU; it
 does not permit implementation wrappers, replacement decoders, changes to frame
