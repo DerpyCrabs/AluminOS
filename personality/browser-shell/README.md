@@ -358,8 +358,7 @@ original ARM closure (`target/arm-shell04`, `target/arm-app05`). Four controls p
 wrong-target, changed-header and changed-compiler mutations each fail. Old ARM-only
 helper, obsolete header and unconditional surface-header compile failures remain
 in `artifacts/shell/x86-parity/`. Final per-object commands/provenance and object
-headers are retained there. This is build acceptance only: actual x86 shell,
-retained snapshot handoff, input, mode, navigation and close gates remain pending.
+headers are retained there. That checkpoint qualified builds only; the subsequent runtime results follow.
 
 The original x86 closure uses the existing cloned, owned BGRA `Frame` callback.
 `State::present` now validates the live view identity before reading pixels and
@@ -383,8 +382,8 @@ Data: `artifacts/shell/x86-parity/snapshot12-red-input` and
 `run-1793435738128195529-1746026` and `run-1793435845947819863-1767741`.
 The latter also passes primary revision-veto/clipboard interactions, but its full
 input run times out with URL keys still processing. It does not qualify secondary
-input, close, navigation or modes. The bounded driver is being corrected to await
-actual x86 UI key completions before starting the document deadline.
+input, close, navigation or modes. The bounded driver now awaits actual x86 UI key completions before starting the
+document deadline; later input results below use that correction.
 
 URL factories now share only initialized/rooted client creation with the HTML
 factory. URL startup performs one `Page.load(url)`, matching NativeView; it no
@@ -400,8 +399,8 @@ resumed primary editing and connected-focus controls, then QMP quit0. Frozen run
 `Embedding.cpp` changing from the inspected white-body negative15, with identical
 executed helper bytes. Diagnostic16 also populated under different copy/paste
 and read-only tracing, so the earlier factory is not claimed to fail every time.
-All raw negatives remain. Both target C++ compiles pass; ARM runtime regression
-and x86 navigation/mode gates remain pending at this checkpoint. CJK glyphs still
+All raw negatives remain. Both target C++ compiles and the affected ARM23/KVM
+normal-input/close/CtrlL regression pass. Further x86 results follow. CJK glyphs still
 render as missing boxes; only semantic commit/clipboard parity is qualified.
 
 For explicit x86 functional replays use `--target x86_64`; ARM/KVM remains the
@@ -409,3 +408,49 @@ default. The x86 URL driver awaits each matching adopted/completed UI key token
 before the existing document deadline. Enter is outside that pacing section
 because it can move native focus to a newly created view. It does not change any
 guest timer, input algorithm, checkpoint or timeout.
+
+
+Bounded x86 parity terminal results (Spark2 dedicated source tree):
+
+- `factory17-input`: normal primary/UI/secondary input, shared clipboard,
+  preedit/semantic commit, ordered secondary close and stateful CtrlL; quit0.
+- `nav18-navigation`: both browsers' navigation/history/fresh reload and painted
+  edits, ordered secondary close, resumed primary and rejected HTTP; quit0.
+- `inflight24-inflight`: actual browser key/mode/ACK plus exactly one painted b;
+  UI resize-Busy/ACK/retry/viewport and the consumed x86 a glyph; quit0.
+- `modes26-icon`: four modes, responsive primary/secondary content, physical
+  title move/corner resize, 64px suspension/drain/release/same-size resume,
+  unmodified input and visible title-X/retirement; quit0. Per-stage capture and
+  exact checked serial boundaries are in stages.json and result.json.
+
+All paths are under `artifacts/shell/x86-parity/`. Native-source comparisons,
+executed helpers, pristine firmware provenance, frozen images/commands, QMP and
+all failed captures remain there or under the linked `target/xtask/logs/` runs.
+Earlier13/14/19/20/22/25 host-oracle/protocol negatives are not global runtime
+failures;15 is the inspected white secondary. Diagnostic16 populated, as noted.
+
+Reproduce against a fresh explicit BrowserGpu+Shell input image and original
+architecture-matching closure (no trial CPU/video candidate):
+
+```
+python3 -B scripts/test-shell-input.py BOOT artifacts/shell/NEW --target x86_64 --ctrl-l
+python3 -B scripts/test-shell-navigation.py BOOT artifacts/shell/NEW --target x86_64
+python3 -B scripts/test-shell-inflight.py BOOT artifacts/shell/NEW --target x86_64
+python3 -B scripts/test-shell-modes.py BOOT artifacts/shell/NEW --target x86_64
+python3 -B -m unittest discover -s tests/shell-replay
+python3 -B -m unittest discover -s tests/shell-inflight
+python3 -B scripts/arch-check.py
+```
+
+The mode qualifier consumes true Page viewports and latest source/output pixels,
+not backing allocation size; padded stores are a positive control. Its fixed-right
+and fixed-bottom CSS markers independently require responsive layout. The explicit
+x86 glyph reference preserves the ARM default and rejects blank, changed pixels,
+wrong geometry and actual pre-edit URL captures. A recreated-editor cache now
+requires a real focus/identity transition rather than demanding a retired DOM ID.
+
+This scope does not qualify primary close, contenteditable/general CJK fallback,
+normal app lazy-editor/clipboard/feed completeness, media/video, default promotion
+or bootstrap753. Rust unsafe ceilings and public FFI signatures do not change.
+Original engine archives/primary entry remain unchanged; x86 uses owned copied
+frames. Development pauses after this bounded handback.
