@@ -168,5 +168,22 @@ The explicit candidate is `contextinitialized-runtime01@cb26a4377a1fe6315e9c7090
 under the parent Spark2 tree's `target/gc-runtime-store01/`. Composition and
 caller/inventory controls pass; logs remain in `artifacts/gc-runtime-package01.log`
 and `artifacts/gc-runtime-package-tests02.log`. Standard trial freezing passes
-under `target/gc-runtime-freeze01/`. This uninstrumented composition
-still needs its own guest qualification before any promotion.
+under `target/gc-runtime-freeze01/`.
+
+Its separate guest gate now passes 20 cycles, all six themes, secondary retirement
+and fresh view4 reopening, with QEMU quit acknowledgment/exit0. Independent replay
+checks all 160 physical clear/type phases against native completions, selections,
+changed value pixels and retained body/overlay. The final tiled input and reopened
+view were inspected. It uses source manifest `af58910f…`, identical old assets4607,
+helper `97f5363c` and preserved TLS/resources/runtime from the matched pair; only
+the kernel and copied clock change. No default promotion follows this bounded
+uninstrumented qualification.
+
+Reproducer, plan, boots, guest captures and replay live under the parent Spark2
+tree's `artifacts/gc-runtime-replay01/`. The build invocation is
+`source/target/xtask/logs/run-1793490054069079838-153067`; kernel SHA256 is
+`4325156c0113353150132c3056f9fa4fadb3d3f46b9381fa9eb194119cadb0c4`.
+`replay_runtime.py`, `replay01.log` and `replay-result.json` verify 456 stages and
+result SHA256 `f3c231965a77e2ab06dd7f5bbb9ddda1fc1310827c4540dd9c3175eb1a6f1ae2`.
+Two host-only setup failures remain alongside the successful run; neither
+started a VM. This does not qualify x86, memory capacity or full media workflows.

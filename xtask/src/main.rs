@@ -1127,6 +1127,8 @@ fn derp_host_checks(root: &Path) -> Result<()> {
     Ok(())
 }
 fn presentation_handoff_checks(root: &Path) -> Result<()> {
+    checked(Command::new("python3").arg("-B")
+        .arg(root.join("toolchains/cxx/x86-context/test_package.py")))?;
     for script in ["test_context_package.py", "test_runtime_package.py"] {
         checked(Command::new("python3").arg("-B")
             .arg(root.join("toolchains/cxx/gc-root-diagnostic").join(script)))?;
