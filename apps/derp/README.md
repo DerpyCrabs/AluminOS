@@ -673,3 +673,7 @@ Its actual-process regression fails against the preceding helper when an ambient
 unaccepted x86 candidate reaches fixture Cargo, then passes after correction.
 ARM still selects its existing d931 input; x86 uses the original frozen closure.
 No CPU-video candidate is implicitly admitted by the new target option.
+The matching ambient `ALUMINOS_X86_TRIAL_STORE` is cleared as well: the root
+selector rejects orphan trial-store settings. Its actual-launcher mutation is
+red before clearing and all four controls pass afterward. The explicit original
+closure directory/bridge pair remains forwarded unchanged.
