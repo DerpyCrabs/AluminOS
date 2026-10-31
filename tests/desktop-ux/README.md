@@ -1,0 +1,168 @@
+# Shared desktop UX baseline
+
+Measured findings, limitations and next fixes: [RESULTS.md](RESULTS.md).
+
+`flow.py` drives ordinary desktop applications through the owned guest's QMP
+tablet and keyboard. The common workload opens a populated Library and another
+explorer, browses Source, drags/resizes a window and changes focus, opens/rotates/
+restores/reopens the PNG, attempts text editing and an exact save, attempts audio
+output and clipboard copy/move, opens a controlled HTTPS document, then attempts
+Google separately and closes known windows. Each stage records its own outcome;
+blocked and skipped stages do not count as passes.
+
+The normal frontend assets and native backend source are copied unchanged into
+an isolated runner directory. The fixture contains `Source/payload.txt`,
+`CopyTarget/keep.txt`, `MoveTarget/keep.txt`, `arm-notes.txt`, the four-quadrant
+320×180 `arm-colors.png`, and a four-second stereo `arm-tone.wav`. Preparation
+adds `fixtures/browser.html` as one standalone document under `assets/`; it does
+not inject diagnostic code into the application. The backend and TLS gateway
+are host processes owned by the runner. The user's server on port3001 and the
+reference checkout remain untouched.
+
+## Preparation and execution
+
+Run ARM tests and guests on Sparks. Run x86 tests and guests on mind. Do not run
+test binaries, expected-failure baselines or guests on the personal desktop.
+Create fresh fixture/run directories and retain earlier attempts.
+
+Place the copied backend outside another Cargo workspace so the manifest needs
+no modification. On Sparks, build with the installed pinned toolchain and its
+unchanged Cargo.lock: `cargo +nightly-2026-10-26 build --release --locked -j2`.
+Mind uses the copied private toolchain directly, without a rustup alias:
+
+```sh
+cd /home/crab/Projects/AluminOS-mind-backend-source
+ux_lane=/home/crab/Projects/AluminOS-mind
+PATH="$ux_lane/target/rust-nightly-2026-10-26/bin:$PATH" \
+RUSTC="$ux_lane/target/rust-nightly-2026-10-26/bin/rustc" \
+RUSTDOC="$ux_lane/target/rust-nightly-2026-10-26/bin/rustdoc" \
+CARGO_HOME="$ux_lane/target/cargo-home" \
+"$ux_lane/target/rust-nightly-2026-10-26/bin/cargo" build \
+  --release --locked -j2 --target-dir "$ux_lane/target/backend-build/target"
+```
+
+`toolchain-manifest.json` and the backend build log retain the exact private
+compiler hashes. Then prepare a new owned fixture:
+
+```sh
+python3 -B tests/desktop-ux/flow.py prepare-backend \
+  --backend /owned/backend-build/release/derp-media-server \
+  --frontend /owned/backend-source/dist/client \
+  --output target/desktop-ux/fixture-new --port 32500
+```
+
+Preparation writes config, immutable asset/input hashes and the backend command;
+it starts no process. `arm.py` and `run_x86.py` own backend/gateway/VM lifetime and
+cleanup. Both adapters implement `call`, `serial`, `requests`, `capture`, `alive`
+and `monotonic_ns`. Pass an explicit existing regular HTTP log file. Captures
+are absolute PPM paths inside that owned run.
+
+The shared Python API is:
+
+```python
+run(session, library, origin, output)
+run(session, library, origin, output,
+    stages='text,clipboard,browser,google')
+```
+
+The affected subset always includes initial Library readiness and cleanup.
+`workload-plan.json` lists selected and skipped stages. The equivalent CLI uses
+`flow.py run --session SESSION.json --library LIBRARY --origin ORIGIN
+--output OUTPUT --stages text,clipboard,browser,google`. Session JSON contains
+`target`, `run`, `qmp`, `serial`, and `http_log`, with PID/owner metadata supplied
+by the adapter. Attach only to a session whose owner has delegated input.
+
+The archived ARM run02 used the Spark1 deployment:
+
+```sh
+cd /home/crab/Projects/AluminOS-desktop-ux-arm-03
+python3 -B tests/desktop-ux/arm.py run \
+  --image target/desktop-ux/build02/image.json \
+  --backend target/desktop-ux/backend01 \
+  --runtime target/desktop-ux/runtime01 --output target/desktop-ux/run02
+```
+
+The archived affected x86 subset used the frozen04 deployment on mind:
+
+```sh
+cd /home/crab/Projects/AluminOS-mind
+python3 -B tests/desktop-ux/flow.py prepare-backend \
+  --backend target/backend-build/target/release/derp-media-server \
+  --frontend /home/crab/Projects/AluminOS-mind-backend-source/dist/client \
+  --output target/fixture-x86-subset04 --port 32500
+python3 -B tests/desktop-ux/run_x86.py \
+  --image target/desktop-ux/image01 --fixture target/fixture-x86-subset04 \
+  --bundle target/qemu-bundle --output target/desktop-ux/x86-subset04 \
+  --stages text,clipboard,browser,google
+```
+
+These names identify existing archives; a replay requires fresh fixture/output
+names. Preserve the wrapper's authenticated helper pins. Its executed04 snapshot
+is retained under `x86-subset04/executed/`; exact historical reproduction uses
+those helpers in their source-relative paths in an isolated checkout. The
+current runner pins the later source-only plaintext corrections, verified by
+remote controls without another guest run. Those pins are not guest-qualified
+by subset04.
+
+## Evidence and controls
+
+`result.json` retains stage outcomes and measured window identities/geometry.
+`actions.jsonl` records each instrumented action at send and completion/failure,
+so a later blocked focus or close cannot erase an earlier completed drag or
+render. QMP acceptance, optional target-specific guest ACK, HTTP progress,
+qualified pixels and exact host file bytes are distinct evidence.
+
+Captures are spaced at least one second apart. Content latency is the host
+monotonic upper bound at the first qualified sample; it has sampling uncertainty
+and includes the stated physical key pacing. Capture/parse and qualification
+costs are recorded separately. Existing verbose body/ACK proofs are optional
+additional checks. Normal runs report unavailable ACKs as null. ARM's existing
+verbose profile and x86's normal profile must be identified in comparisons.
+Actual output mode requires the display helper's PPM geometry, fresh native
+output-mode record and shell Page2 viewport; requested QEMU geometry alone is
+insufficient.
+
+Pure controls run remotely with
+`python3 -B -m unittest discover -s tests/desktop-ux -p test_oracle.py -v`.
+On mind set `ALUMINOS_UX_X86_FIXTURE_TESTS=1` to include the x86 raster fixture.
+Run `test_x86.py` and `test_remote_dispatch.py` only on mind; `test_arm.py` only
+on a Spark. `test_metrics.py`, `test_display.py` and `test_report.py` are shared
+remote controls. Use the same discovery command with the corresponding pattern.
+Controls reject wrong windows, stale frames, missing required ACKs, invalid
+latest proofs, caret-only changes, hidden focus targets, incorrect geometry and
+guest assertion failures. The x86 text fixture has separate provenance in
+`fixtures/x86-text-glyphs.json`; its known text, owned host bytes and fresh HTTP
+response were independently checked. ARM's existing glyph golden is preserved.
+Both fixtures reject blank, shifted and pixel-mutated content.
+
+The complete audio waveform check remains
+`tests/desktop-media/audio_oracle.py::check_wave`. The helper parses the actual
+WAV format and preserves/finalizes an owned live-prefix copy for that check.
+A valid header, HTTP metadata, a Pause icon or a nonzero sample alone does not
+qualify complete audio output. Google is an external-network scenario and
+requires separate page-identity review; the normal profile exposes no per-URL
+response identity.
+
+## Retained tooling corrections
+
+| Evidence | Correction |
+| --- | --- |
+| ARM `run01/vm/session.json` referenced a nonexistent HTTP log | Fail fast on a missing/nonregular configured log; pass the actual gateway log. |
+| x86 run01 drag/resize/original focus succeeded; moved icon was occluded on refocus | Choose a measured visible application-title slice outside the close control; browser focus remains window-mark-only. |
+| Normal frontend has no old private Ctrl+W/closed-history shortcut hooks | Close through the real window chrome and reopen PNG through its ordinary filename; do not claim closed-history restoration. |
+| ARM run02 text visibly matched the unchanged glyph golden at body+12,+52 | Correct the current embedded header/padding translation. Use a separately reviewed x86 raster fixture rather than sharing the ARM byte hash. |
+| x86 subset04 matched the glyph golden and fresh text GET, but the generic rich-body crop started below the only line | Qualify plaintext through its exact glyph region and optional native attestation. A save additionally requires exact host bytes, a fresh POST and at least128 changed pixels inside the editor-text region, excluding toolbar/caret-only changes. This correction is source-only. |
+| x86 run02 CopyTarget was selected and no CopyTarget GET occurred | Ordinary Escape clears explorer selection after Copy/Cut before destination navigation; clipboard ownership is retained. |
+| x86 run02 controlled document rendered, but its address field split the blue title into two12px bands | Recognize the matched native title edges and combined36px height; keep exact document-color checks. |
+| ARM run02 logged allocation failure followed by `VERIFICATION FAILED` | Recognize the fatal assertion, without treating allocation failure alone as fatal. Derive an overall failure and partial-cleanup verdict without rewriting raw results. |
+
+Historical run archives remain on Spark1 at
+`/home/crab/Projects/AluminOS-desktop-ux-arm-03/target/desktop-ux/run01` and `run02`,
+and on mind at
+`/home/crab/Projects/AluminOS-mind/target/desktop-ux/x86-baseline01` and
+`x86-baseline02`. The exported mind evidence is under
+`target/desktop-ux-mind-evidence/`. ARM run02's derived fatal classification is
+`target/desktop-ux-common/arm02-derived-classification04.json`; raw JSON is
+unchanged. Backend source/fixture manifests and smoke/cleanup evidence are under
+`target/desktop-ux-common/`. Final measured results and priorities are in
+[RESULTS.md](RESULTS.md), separate from these tooling corrections.

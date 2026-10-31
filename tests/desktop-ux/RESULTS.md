@@ -1,0 +1,138 @@
+# Desktop UX baseline: findings and next fixes
+
+The baseline establishes real failures and a repeatable remote workflow; it
+does not qualify the OS as complete. ARM execution belongs to the Sparks and
+x86 execution to `mind`. No guest or test executable ran on the personal
+desktop. Historical x86 evidence on Sparks was retained, with current x86
+execution moved to mind.
+
+## Frozen full runs
+
+Both runs used KVM, one guest CPU, 8 GiB guest RAM and **proved 1920×1080**
+scanout/public shell viewport. Both used the same copied normal application
+frontend/backend source and dataset. Host services and the reference project
+were left untouched. The exact launch, ELF loader/library closure, firmware,
+QMP device inventory, sources, assets and input hashes accompany each run.
+
+| Lane | Guest/native input | Outcome |
+|---|---|---|
+| Spark1 ARM `run02` | Kernel `d7e6ca83…`; original `osrasterinterface01@d9314e4d…`; existing verbose DesktopMedia profile | First five stages passed, then allocation failure and C++ VERIFY; failed stability baseline. |
+| mind x86 `x86-baseline02` | Kernel `a8cfe8db…`; `native-capacity-x86-02@825f8ca0…`; normal local desktop profile | Seven raw stages passed; text/copy/browser/Google stages blocked. Some were proven driver/oracle errors, separately corrected. |
+
+ARM retains its original native adapters, verbose diagnostics and existing
+heap policy. x86 uses the reviewed native-capacity derivative, automatic
+Library launch and local raster demand growth. These are **per-platform
+observations, not a cross-ISA speed ranking**.
+
+## Stability and resource findings
+
+1. **P0 — ARM exhausts physical allocation capacity and aborts.** A 256 MiB
+   aligned allocation returned `OutOfMemory`, followed by
+   `AK/ByteStringImpl.cpp:52` VERIFY. Reported free pages represented 149.33 MiB;
+   the largest free run represented 71.68 MiB. Total free space was already below
+   the request, so fragmentation alone cannot explain it. The source of that
+   large request and the lifecycle/commit policy need fixing before another
+   full ARM replay. Raising the guest RAM or weakening the fatal check is not a
+   fix. Earlier text and audio failures remain preserved; no audio media fetch
+   or native consumer begin was observed in this run.
+2. **P1 — the guest consumes approximately one CPU during normal interaction.**
+   x86's 342.999 s accounting interval reports QEMU 100.00% and vCPU 99.08%.
+   ARM's known-healthy initial-through-PNG interval reports QEMU 101.04% and
+   vCPU 99.00% across 38.112 s of samples. QEMU can exceed 100% because emulator
+   threads also execute. ARM's whole-run 43.33% includes post-fatal waiting and
+   must not be presented as better idle efficiency. The baseline establishes
+   saturation; it does not attribute all CPU to a particular timer or loop.
+3. **P1 — window startup is slow and grows with the retained workload.** On
+   x86 the second Library took 6.056 s, PNG opening 10.538 s and ordinary PNG
+   reopening 12.567 s to the first qualified sample. Later Library actions took
+   13–21 s. These are observed action-to-content upper bounds, with sparse
+   sampling and physical key pacing included; they are not population p95s.
+4. **Memory ownership/commit needs measurement before calling it a leak.**
+   ARM QEMU RSS rose 2.795→6.103 GiB during the healthy portion and peaked 8.148 GiB
+   before shutdown. x86 peak RSS was 3.501 GiB. Host RSS includes guest pages
+   and QEMU overhead, not just live engine objects. Eight ARM app view IDs
+   lacked close proof at the fatal boundary; that alone does not prove a leak.
+
+The x86 run qualified physical movement/resizing/focus, independent populated
+Libraries, PNG rotation/original-size/ordinary close-and-reopen, and the
+unchanged complete audio waveform gate. The ARM run qualified the same first
+five window/file stages before the later fatal failure. CJK, primary close,
+video, a guest-hosted server and full application acceptance are outside these
+claims. Input here uses QMP through the guest's physical keyboard/tablet device
+path; it does not qualify local GTK mouse handling or host-window scaling.
+
+## Measurement limits and tooling
+
+Captures are at least one second apart. Timings identify the first qualified
+paint, not its precise arrival. On x86, capture/parse wall time totalled 3.306 s
+and qualification wall time 43.284 s. Proc sampling median read time was 0.321 ms,
+maximum 92.996 ms, including host scheduling delay; JSON/file writes are excluded.
+Future tooling optimization should reduce full-frame Python scans with bounded
+ROI/efficient raster processing, preserving the same negative controls.
+
+An accepted QMP command, ready marker, unchanged old frame, caret movement,
+live process or clean host quit cannot override failed content or a guest fatal.
+`report.py` independently derives fatal and partial-cleanup outcomes without
+rewriting old results. In particular ARM's old raw cleanup `passed` is corrected
+to blocked; host teardown succeeded but native teardown did not.
+
+The current runner, display negotiation and guest KVM inputs are established.
+The next production work should start with the allocation/commit failure,
+then runnable/idle CPU attribution and window startup, using this workflow as
+the before/after control rather than rebuilding the test infrastructure.
+
+## Evidence and reproduction
+
+Shared preparation and controls: [README.md](README.md). Goal and acceptance:
+[GOAL.md](GOAL.md). Read-only reduction:
+
+```sh
+python3 -B tests/desktop-ux/report.py target/desktop-ux/RUN \
+  --output target/desktop-ux/report-new
+```
+
+ARM raw evidence is on Spark1 at
+`/home/crab/Projects/AluminOS-desktop-ux-arm-03/target/desktop-ux/run02`;
+local exported raw data and derived report are under
+`target/desktop-ux-arm-evidence/{run02,report02-derived}`. The fatal mapping is
+`run02/fatal-summary.json`, healthy CPU interval `run02/known-healthy-metrics.json`.
+Mind raw evidence is
+`/home/crab/Projects/AluminOS-mind/target/desktop-ux/x86-baseline02`, exported
+under `target/desktop-ux-mind-evidence/run02`. Its `executed/manifest.json`
+binds the old helpers; later corrections do not replace those files.
+
+Earlier calibration failures remain in ARM `run01` and mind `x86-baseline01`.
+The final affected x86 subset used fresh writable data and the same frozen
+kernel. It is archived on mind as `target/desktop-ux/x86-subset04` and locally
+as `target/desktop-ux-mind-evidence/subset04`.
+
+## Final affected subset: actual outcome
+
+| Action | Observation | Claim |
+|---|---|---|
+| Controlled HTTPS browser | Fresh HTTP 200, new native view 7, exact page colors and independently inspected correct URL/document; 2.013 s sampled upper bound | Passed page loading/rendering; no claim that its textarea/button were exercised. |
+| Plain text | Correct known 29-byte line, target-specific glyph fixture and fresh GET verified | Display passed by offline review. Edit/save was **not attempted**: a secondary generic paint crop missed the only line. |
+| File paste | Native Copy accepted, CopyTarget GET 200 and visibly populated target; Ctrl+V sent, no file-job POST or copied bytes | Unresolved functional workflow failure. QMP acceptance alone does not prove key delivery or identify its cause. Move was not attempted. |
+| Google | Driver could not identify the launcher URL field | Not navigated; no Google stability/network claim. |
+| Native window cleanup | Safety guard refused uncertain window order after failed stages | Incomplete/unqualified, rather than an OS close-failure claim. |
+| Host cleanup | QMP quit acknowledged, QEMU exited 0, owned backend/gateway gone | Passed owned-host teardown. |
+
+No fatal marker was found in either x86 run. Subset accounting covered 180.180 s:
+QEMU 100.28%, vCPU 99.41%, peak RSS 2.247 GiB. The failed text gate was fixed after
+the run with a single-line/blank/offset regression; it was not rewritten into a
+passing interaction and no extra guest was started. All earlier failures and
+executed helper hashes remain intact.
+
+The shared remote wrapper now dispatches x86 execution to mind and rejects
+Spark overrides. ARM-hosted SDK **cross-compilation only** may remain on Spark2;
+it executes no x86 guest or test. The Mind baseline owns its private portable
+QEMU closure and exact toolchain. General wrapper dispatch controls do not
+claim qualification of every legacy xtask profile on the new host.
+
+Final checks passed: 21 shared oracle controls on mind, 20 plus the x86-only skip
+on Spark3; three routing controls with a rejected Spark-routing mutation; three
+report controls on both remote architectures; and the source architecture/
+unsafe-budget policy. Current helper pins include the later source-only text
+fix, while the old executed helpers remain with each raw run. Read-only x86
+reports are under `target/desktop-ux-mind-evidence/derived-report01/`; final
+control logs/receipts are under `target/desktop-ux-mind-evidence/runner-checks/`.

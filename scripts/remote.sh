@@ -30,7 +30,10 @@ done
 case "$action" in demo|build|run|test|host-test|arch-check) ;; *) echo 'Use demo, build, run, test, host-test or arch-check' >&2; exit 2 ;; esac
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
-    [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]] || { echo 'Runner selection requires aarch64 and spark-1, spark-2 or spark-3' >&2; exit 2; }
+    if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
+    else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
+    fi
 fi
 case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 case "$image_case:$target" in audio:aarch64|browser-audio:aarch64|browser-scanout:aarch64|browser-gpu:aarch64|browser-gpu-smp:aarch64|browser-desktop-media:aarch64|block:aarch64|block-ro:aarch64|block-short-used:aarch64|block-bad-used-id:aarch64|block-timeout:aarch64) ;;
@@ -63,7 +66,13 @@ if [[ "$x86_smp_negative" != 0 && !( "$x86_smp_negative" == 1 && "$target" == x8
 fi
 run_one() {
     local arch=$1 runner remote status=0 evidence jobs=4
-    case "$arch" in aarch64) runner=spark-3 ;; x86_64) runner=spark-2 ;; esac
+    case "$arch" in
+        aarch64) runner=spark-3 ;;
+        x86_64)
+            # The authenticated cross-compiler SDK is ARM-hosted. Only a
+            # build may use it; x86 tests and guests execute on mind.
+            if [[ "$action" == build ]]; then runner=spark-2; else runner=mind; fi ;;
+    esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
     remote=$(ssh -o BatchMode=yes "$runner" 'mkdir -p "$HOME/Projects/AluminOS-runs"; mktemp -d "$HOME/Projects/AluminOS-runs/run.XXXXXXXX"') || return $?
@@ -98,10 +107,20 @@ if [[ -n "${7:-}" ]]; then export ALUMINOS_QEMU_PINNING="$7"; else unset ALUMINO
 if [[ -n "${6:-}" ]]; then export ALUMINOS_ARM_BROWSER_CANDIDATE="$6"; else unset ALUMINOS_ARM_BROWSER_CANDIDATE; fi
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 # Installation is intentionally explicit, not performed by the harness.
-cargo +nightly-2026-10-26 --version
+cargo_command=(cargo +nightly-2026-10-26)
+if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) ]]; then
+    [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
+    toolchain="$HOME/Projects/AluminOS-mind/target/rust-nightly-2026-10-26"
+    [[ -x "$toolchain/bin/cargo" && -x "$toolchain/bin/rustc" ]] || { echo 'Mind private toolchain is missing' >&2; exit 2; }
+    export PATH="$toolchain/bin:$PATH" RUSTC="$toolchain/bin/rustc" RUSTDOC="$toolchain/bin/rustdoc"
+    export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
+    unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
+    cargo_command=("$toolchain/bin/cargo")
+fi
+"${cargo_command[@]}" --version
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
-cargo +nightly-2026-10-26 xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
+"${cargo_command[@]}" xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
 REMOTE
     rsync -a --exclude=VARS.fd --exclude=build/ --exclude=source/ "$runner:$remote/target/xtask/logs/" "$evidence/logs/" 2>/dev/null || true
     echo "Evidence: $evidence (remote tree retained: $remote)"

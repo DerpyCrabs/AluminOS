@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""ARM-only image/provisioning lane for the shared remote desktop UX baseline.
+
+Uses the existing ARM DesktopMedia profile unchanged. No local desktop feature,
+input probe, SDK mutation, engine rebuild or cross-ISA timing equivalence claim.
+"""
+import argparse
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import time
+
+ROOT=Path(__file__).resolve().parents[2]
+PLATFORM=Path('/home/crab/Projects/AluminOS-platform-d72254c1')
+CANDIDATE='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c'
+COMPILER='4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1'
+COMMANDS='8c379556e3fe4ddc9bb50d994d832a377e8eeaec0a9bad6320f4b85a62c038a9'
+AUDIO='a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113'
+QEMU='37194bd1f3474a2b04fe375e3259ac8d816a690c9a49799f864bd331c4b773ee'
+SLIRP='8323b74b15d0636350d559cdbf38ad9b8460f20580c1a45e9cad02ffe1164e0e'
+CODE='edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943'
+VARS='b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f'
+ROM='547afbe25102dd113e6c6c20a84d135e252ad2ba0d35521c097abbe16b85c29a'
+LIMINE=PLATFORM/'target/xtask/logs/run-1793421330902986012-947199/source/target/xtask/deps/limine-12.9.4/limine-binary.tar.xz'
+
+def sha(path):
+    with Path(path).open('rb') as source:return hashlib.file_digest(source,'sha256').hexdigest()
+def record(path,value):Path(path).write_text(json.dumps(value,indent=2,sort_keys=True)+'\n')
+def ignored(path):
+    path=Path(path).resolve()
+    if not any(path.is_relative_to(ROOT/name) for name in ('target','artifacts')):raise ValueError('owned ignored output required')
+    return path
+
+def inputs(platform_root=PLATFORM):
+    base=Path(platform_root).resolve()
+    return {'candidate':base/'target/cxx-trials/osrasterinterface01/descriptor.json',
+        'compiler':base/'target/audio-cxx/work/host/usr/lib/llvm-19/bin/clang++',
+        'commands':base/'target/audio-cxx/compile_commands.json',
+        'audio':base/'target/audio-cxx/NativePlaybackStream-v6.o',
+        'qemu':base/'target/audio-qemu-network/build/qemu-system-aarch64',
+        'slirp':base/'target/audio-lib/libslirp.so.0.4.0',
+        'code':ROOT/'toolchains/firmware/arm/evidence/artifacts/AAVMF_CODE.no-net.fd',
+        'vars':ROOT/'toolchains/firmware/arm/evidence/artifacts/AAVMF_VARS.no-net.fd',
+        'rom':ROOT/'toolchains/firmware/arm/qemu-evidence/vgabios-ramfb.bin'}
+
+def inspect(assets,platform_root=PLATFORM):
+    if platform.machine()!='aarch64':raise RuntimeError('ARM lane requires an actual aarch64 host')
+    paths=inputs(platform_root)
+    expected={'candidate':CANDIDATE.split('@')[1],'compiler':COMPILER,'commands':COMMANDS,'audio':AUDIO,
+        'qemu':QEMU,'slirp':SLIRP,'code':CODE,'vars':VARS,'rom':ROM}
+    rows={}
+    for name,path in paths.items():
+        digest=sha(path)
+        if digest!=expected[name]:raise ValueError('authenticated ARM input mismatch: '+name)
+        rows[name]={'path':str(path),'sha256':digest,'bytes':path.stat().st_size}
+    assets=Path(assets).resolve()
+    if not (assets/'index.html').is_file() or any(p.is_symlink() for p in assets.rglob('*')):raise ValueError('regular exact shared shell assets required')
+    fd=os.open('/dev/kvm',os.O_RDWR)
+    try:api=fcntl.ioctl(fd,0xae00,0)
+    finally:os.close(fd)
+    if api!=12:raise RuntimeError('unexpected KVM API')
+    return {'target':'aarch64','host':platform.node(),'uname':list(platform.uname()),'host_cpus':os.cpu_count(),
+        'loadavg':Path('/proc/loadavg').read_text().strip(),'meminfo':Path('/proc/meminfo').read_text(),
+        'cpuinfo':Path('/proc/cpuinfo').read_text(),'kvm_api_version':api,'kvm_enabled_attestation':'query-kvm required at actual launch',
+        'wall_ns':time.time_ns(),'monotonic_ns':time.monotonic_ns(),'inputs':rows,
+        'shell_assets':{str(p.relative_to(assets)):sha(p) for p in sorted(assets.rglob('*')) if p.is_file()},
+        'profile':{'case':'browser-desktop-media','shell':True,'input_probe':False,'guest_mib':8192,'guest_cpus':1,
+            'accelerator':'kvm','cpu':'host','display':'none','local_desktop_feature':False,'verbose_diagnostics':True,
+            'automatic_library_launch':False,'local_desktop_raster_demand_growth':False,
+            'comparison':'per-platform current behavior; diagnostic/auto-launch/heap policy differs from x86 local desktop',
+            'native_closure':CANDIDATE,'native_adapter_capacity_delta':'ARM retains original archive adapters; x86 native-capacity derivative is not substituted'}}
+
+def build(assets,output,platform_root=PLATFORM):
+    output=ignored(output);output.mkdir(parents=True,exist_ok=False)
+    record(output/'preflight.json',inspect(assets,platform_root))
+    base=Path(platform_root).resolve();paths=inputs(base)
+    env=dict(os.environ,CARGO_BUILD_JOBS='2',CARGO_NET_OFFLINE='true',
+        CARGO_HOME='/home/crab/Projects/AluminOS-parent-idle-review/target/cargo-home',
+        PATH='/home/crab/.cargo/bin:'+str(base/'target/platform-bin')+':'+os.environ.get('PATH',''),
+        ALUMINOS_ARM_TRIAL_STORE=str(base/'target/cxx-trials'),ALUMINOS_ARM_BROWSER_CANDIDATE=CANDIDATE,
+        ALUMINOS_SHELL='1',ALUMINOS_AUDIO_BROWSER_MEMORY='8192',ALUMINOS_DERP_ORIGIN='http://127.0.0.1:31983',
+        ALUMINOS_AUDIO_QEMU=str(paths['qemu']),ALUMINOS_AUDIO_SLIRP=str(paths['slirp']),
+        ALUMINOS_AUDIO_PLATFORM=str(paths['audio'])+'@'+AUDIO,
+        ALUMINOS_SHELL_COMPILE_COMMANDS=str(paths['commands']),ALUMINOS_SHELL_ASSETS=str(Path(assets).resolve()),
+        ALUMINOS_LIMINE_ARCHIVE=str(LIMINE),ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS='0')
+    for name in ('ALUMINOS_LOCAL_DESKTOP','ALUMINOS_SHELL_INPUT','ALUMINOS_PAGE_LOAD','ALUMINOS_INPUT_LATENCY',
+        'ALUMINOS_DERP_ROOT','ALUMINOS_DEADLINE_TRACE','ALUMINOS_AUDIO_CONTROL_TEST','ALUMINOS_AUDIO_NEGATIVE',
+        'ALUMINOS_AUDIO_LIFECYCLE','ALUMINOS_AUDIO_TEARDOWN','ALUMINOS_X86_BROWSER_CANDIDATE','ALUMINOS_X86_TRIAL_STORE'):
+        env.pop(name,None)
+    command=['/home/crab/.cargo/bin/cargo','+nightly-2026-10-26','xtask','build','--target','aarch64','--case','browser-desktop-media']
+    record(output/'command.json',{'argv':command,'cwd':str(ROOT),'environment':{k:v for k,v in env.items() if k.startswith(('ALUMINOS_','CARGO_')) or k=='PATH'}})
+    before=set((ROOT/'target/xtask/logs').glob('run-*'))
+    with (output/'build.log').open('wb') as log:subprocess.run(command,cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+    created=set((ROOT/'target/xtask/logs').glob('run-*'))-before
+    if len(created)!=1:raise RuntimeError('build invocation is ambiguous')
+    invocation=created.pop();fat=invocation/'build/aarch64-browser-desktop-media/fat'
+    if not fat.is_dir():
+        candidates=list((invocation/'build').rglob('fat'))
+        if len(candidates)!=1:raise RuntimeError('built FAT is ambiguous')
+        fat=candidates[0]
+    result={'invocation':str(invocation),'fat':str(fat),'kernel_sha256':sha(fat/'kernel'),
+        'source_manifest_sha256':sha(invocation/'source-manifest.json'),
+        'fat_files':{str(p.relative_to(fat)):{'sha256':sha(p),'bytes':p.stat().st_size} for p in sorted(fat.rglob('*')) if p.is_file()},
+        'post_build_loadavg':Path('/proc/loadavg').read_text().strip(),'ready_to_launch':True,'launched':False}
+    record(output/'image.json',result);print(json.dumps(result,indent=2))
+    return result
+
+def build_command(runtime,run,fat,width=1920,height=1080):
+    runtime,run,fat=map(lambda p:Path(p).resolve(),(runtime,run,fat))
+    if not 1<=width<=0xffffffff or not 1<=height<=0xffffffff:raise ValueError('invalid GPU extent')
+    return [str(runtime/'qemu-system-aarch64'),'-machine','virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
+        '-accel','kvm','-cpu','host','-m','8192M','-smp','1','-display','none','-serial','stdio','-monitor','none','-nic','none','-no-reboot','-S',
+        '-drive',f'if=pflash,format=raw,readonly=on,file={runtime}/CODE.fd','-drive',f'if=pflash,format=raw,file={run}/VARS.fd',
+        '-drive',f'format=raw,readonly=on,file=fat:ro:{fat}',
+        '-device',f'virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres={width},yres={height}',
+        '-device','virtio-keyboard-pci,disable-legacy=on,disable-modern=off','-device','virtio-tablet-pci,disable-legacy=on,disable-modern=off',
+        '-audiodev',f'wav,id=audio0,path={run}/audio.wav','-device','virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off',
+        '-netdev','user,id=net0','-device','virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
+        '-L',str(runtime/'roms'),'-qmp',f'unix:{run}/qmp.sock,server=on,wait=off','-vnc',f'unix:{run}/vnc.sock','-name','AluminOS Spark1 isolated ARM UX']
+
+def freeze_runtime(output,platform_root=PLATFORM):
+    output=ignored(output);output.mkdir(parents=True,exist_ok=False);(output/'roms').mkdir()
+    paths=inputs(platform_root);mapping={'qemu':'qemu-system-aarch64','slirp':'libslirp.so.0','code':'CODE.fd','vars':'VARS.fd','rom':'roms/vgabios-ramfb.bin'}
+    rows={}
+    expected={'qemu':QEMU,'slirp':SLIRP,'code':CODE,'vars':VARS,'rom':ROM}
+    for key,name in mapping.items():
+        if sha(paths[key])!=expected[key]:raise ValueError('runtime input changed: '+key)
+        source=paths[key];destination=output/name;shutil.copyfile(source,destination)
+        destination.chmod(0o555 if key in ('qemu','slirp') else 0o444)
+        rows[name]={'source':str(source),'sha256':sha(destination)}
+    record(output/'manifest.json',{'architecture':'aarch64','files':rows,'libraries':'only pinned slirp copied; system host ELF closure remains recorded by ldd at launch'})
+    print(output)
+
+def load_flow():
+    spec=importlib.util.spec_from_file_location('desktop_ux_shared_flow',Path(__file__).with_name('flow.py'))
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+
+def environment(runtime):
+    env=dict(os.environ,LD_LIBRARY_PATH=str(runtime),LC_ALL='C',PYTHONDONTWRITEBYTECODE='1')
+    for key in ('DISPLAY','WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS','LD_PRELOAD','LD_AUDIT','QEMU_AUDIO_DRV','QEMU_MODULE_DIR'):
+        env.pop(key,None)
+    return env
+
+class Session:
+    """ARM lifecycle around the shared Session protocol; owns exactly one VM."""
+    def __init__(self,runtime,run,fat,http_log,width=1920,height=1080):
+        self.run=ignored(run);self.run.mkdir(parents=True,exist_ok=False)
+        self.runtime=Path(runtime).resolve();self.process=None;self.adapter=None;self.mode_peer=None;self.files=[];self.closed=False
+        manifest=json.loads((self.runtime/'manifest.json').read_text())
+        if manifest['architecture']!='aarch64':raise ValueError('ARM runtime required')
+        for name,row in manifest['files'].items():
+            path=self.runtime/name
+            if path.is_symlink() or sha(path)!=row['sha256']:raise ValueError('runtime input changed: '+name)
+        if sha(self.runtime/'qemu-system-aarch64')!=QEMU or sha(self.runtime/'libslirp.so.0')!=SLIRP:raise ValueError('wrong ARM QEMU/slirp')
+        for name,digest in [('CODE.fd',CODE),('VARS.fd',VARS),('roms/vgabios-ramfb.bin',ROM)]:
+            if sha(self.runtime/name)!=digest:raise ValueError('wrong ARM firmware/ROM')
+        for name in ('qmp.sock','vnc.sock'):
+            if len(str(self.run/name).encode())>=108:raise ValueError('owned Unix socket exceeds AF_UNIX path size')
+        shutil.copyfile(self.runtime/'VARS.fd',self.run/'VARS.fd');(self.run/'VARS.fd').chmod(0o600)
+        self.configuration={'target':'aarch64','run':str(self.run),'qmp':str(self.run/'qmp.sock'),
+            'serial':str(self.run/'serial.log'),'http_log':str(Path(http_log).resolve()),'vnc':str(self.run/'vnc.sock')}
+        argv=build_command(self.runtime,self.run,fat,width,height);record(self.run/'argv.json',argv)
+        record(self.run/'launch.json',{'host':platform.node(),'host_cpus':os.cpu_count(),'loadavg':Path('/proc/loadavg').read_text().strip(),
+            'width':width,'height':height,'guest_cpus':1,'memory_mib':8192,'cpu':'host','accelerator':'kvm',
+            'input':'QMP absolute tablet+keyboard','frontend':'headless PPM guest scanout, no host compositor/scaling',
+            'adapter_sha256':sha(__file__),'runtime_manifest_sha256':sha(self.runtime/'manifest.json'),
+            'normal_profile_asymmetries':{'verbose_diagnostics':True,'auto_library_launch':False,'local_raster_demand_growth':False}})
+        try:
+            deps=subprocess.check_output(['ldd',str(self.runtime/'qemu-system-aarch64')],env=environment(self.runtime),text=True)
+            (self.run/'ldd.txt').write_text(deps)
+            import re
+            libraries={}
+            for name in re.findall(r'(?:=> )?(/[^ \n]+)',deps):
+                path=Path(name).resolve()
+                if path.is_file():libraries[str(path)]=sha(path)
+            record(self.run/'host-libraries.json',libraries)
+            self.files=[(self.run/name).open('wb') for name in ('serial.log','stderr.log')]
+            self.process=subprocess.Popen(argv,cwd=self.run,env=environment(self.runtime),stdout=self.files[0],stderr=self.files[1],start_new_session=True)
+            self.configuration['pid']=self.process.pid
+            record(self.run/'process.json',{'pid':self.process.pid,'start_time_ticks':Path(f'/proc/{self.process.pid}/stat').read_text().split()[21]})
+            deadline=time.monotonic()+15
+            while not (self.run/'qmp.sock').exists():
+                if self.process.poll() is not None or time.monotonic()>deadline:raise RuntimeError('owned ARM QEMU startup failed: '+(self.run/'stderr.log').read_text())
+                time.sleep(.02)
+            self.adapter=load_flow().Session(self.configuration)
+            kvm=self.call('query-kvm')
+            if kvm!={'enabled':True,'present':True}:raise RuntimeError('ARM baseline requires actual enabled KVM')
+            record(self.run/'qmp-preflight.json',{'kvm':kvm,'status':self.call('query-status'),'cpus':self.call('query-cpus-fast'),
+                'mice':self.call('query-mice'),'pci':self.call('query-pci')})
+            record(self.run/'session.json',self.configuration)
+            self.call('cont')
+        except BaseException:self.close();raise
+    def call(self,name,args=None):
+        start=time.monotonic_ns()
+        with (self.run/'qmp.jsonl').open('a') as log:log.write(json.dumps({'execute':name,'arguments':args or {},'sent_ns':start})+'\n')
+        result=self.adapter.call(name,args)
+        with (self.run/'qmp.jsonl').open('a') as log:log.write(json.dumps({'return':result,'execute':name,'received_ns':time.monotonic_ns()})+'\n')
+        return result
+    def serial(self):return (self.run/'serial.log').read_text(errors='replace')
+    def requests(self):return self.adapter.requests()
+    def capture(self,name):
+        path=Path(name)
+        path=(path if path.is_absolute() else self.run/path).with_suffix('.ppm').resolve()
+        if not path.is_relative_to(self.run):raise ValueError('capture must remain inside owned run')
+        path.parent.mkdir(parents=True,exist_ok=True);self.call('screendump',{'filename':str(path),'format':'ppm'});return path
+    def alive(self):return self.process is not None and self.process.poll() is None
+    @staticmethod
+    def monotonic_ns():return time.monotonic_ns()
+    def __enter__(self):return self
+    def __exit__(self,*_):self.close()
+    def close(self):
+        if self.closed:return
+        self.closed=True;result={'qmp_quit_ack':False,'terminated':False}
+        if self.mode_peer is not None:self.mode_peer.close();self.mode_peer=None
+        if self.adapter is not None:
+            if self.alive():
+                try:self.call('quit');result['qmp_quit_ack']=True
+                except (OSError,RuntimeError,ValueError):pass
+            self.adapter.close();self.adapter=None
+        if self.process is not None:
+            if self.alive():
+                try:self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.terminate();result['terminated']=True
+                    try:self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:self.process.kill();self.process.wait()
+            result['exit_code']=self.process.returncode
+        for stream in self.files:stream.close()
+        result['loadavg']=Path('/proc/loadavg').read_text().strip();record(self.run/'cleanup.json',result)
+
+def run_flow(image_json,backend,runtime,output,width=1920,height=1080):
+    import http.client
+    import socket
+    import ssl
+    import struct
+    from urllib.parse import urlsplit
+    output=ignored(output);output.mkdir(parents=True,exist_ok=False)
+    backend=ignored(backend);image=json.loads(Path(image_json).read_text());source_fat=Path(image['fat'])
+    config=json.loads((backend/'inputs.json').read_text());origin=urlsplit(config['origin'])
+    if origin.hostname!='127.0.0.1' or origin.port in (None,3001):raise ValueError('dedicated owned loopback backend required')
+    if config['command']!=[str(backend/'backend'),'--production','--config-path',str(backend/'config.json')] or config['cwd']!=str(backend):raise ValueError('owned backend command required')
+    if sha(backend/'backend')!=config['backend']['sha256']:raise ValueError('backend bytes changed')
+    for name,digest in config['frontend'].items():
+        if sha(backend/'dist/client'/name)!=digest:raise ValueError('normal frontend changed: '+name)
+    if sha(backend/'dist/client/assets/desktop-ux.html')!=config['standalone_browser']:raise ValueError('ordinary browser document changed')
+    children=[];streams=[];cleanup=[]
+    def spawn(name,argv,cwd,env):
+        stream=(output/(name+'.log')).open('wb');streams.append(stream)
+        child=subprocess.Popen(argv,cwd=cwd,env=env,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+        children.append((name,child));return child
+    def wait(condition,label):
+        deadline=time.monotonic()+20
+        while not condition():
+            if any(child.poll() is not None for _,child in children):raise RuntimeError('owned child exited: '+label)
+            if time.monotonic()>deadline:raise TimeoutError(label)
+            time.sleep(.05)
+    for name,expected in image['fat_files'].items():
+        if sha(source_fat/name)!=expected['sha256']:raise ValueError('built image changed: '+name)
+    for port in (origin.port,18444):
+        with socket.socket() as available:available.bind(('127.0.0.1',port))
+    try:
+        env=environment(Path(runtime).resolve());env.pop('LD_LIBRARY_PATH',None);env['NODE_ENV']='production'
+        env['CONFIG_PATH']=str(backend/'config.json');env['PORT']=str(origin.port)
+        for key in ('MEDIA_DIR','EDITABLE_FOLDERS'):env.pop(key,None)
+        spawn('backend',config['command'],backend,env)
+        def app_ready():
+            try:
+                connection=http.client.HTTPConnection(origin.hostname,origin.port,timeout=1);connection.request('GET','/api/config')
+                response=connection.getresponse();response.read();connection.close();return response.status==200
+            except OSError:return False
+        wait(app_ready,'normal native ARM application backend')
+        fat=output/'fat';shutil.copytree(source_fat,fat);shutil.copytree(source_fat.parent/'https',output/'https')
+        old=int.from_bytes((fat/'boot-time').read_bytes(),'little');fresh=int(time.time())
+        (fat/'boot-time').chmod(0o600);(fat/'boot-time').write_bytes(struct.pack('<Q',fresh));(fat/'boot-time').chmod(0o444)
+        for name,row in image['fat_files'].items():
+            if name!='boot-time' and sha(fat/name)!=row['sha256']:raise ValueError('copied image changed: '+name)
+        record(output/'clock-provenance.json',{'original':old,'fresh':fresh,'only_changed_fat_file':'boot-time','image':image})
+        gateway=ROOT/'xtask/https_fixture.py';gateway_env=dict(env,ALUMINOS_APP_SERVER=config['origin'])
+        for key in ('ALUMINOS_DERP_ORIGIN','ALUMINOS_DERP_ROOT','ALUMINOS_PAGE_LOAD','ALUMINOS_AUDIO_CODEC'):gateway_env.pop(key,None)
+        spawn('gateway',['python3','-B',str(gateway),'serve_desktop_client',str(output/'https')],output,gateway_env)
+        trust=ssl.create_default_context(cafile=str(output/'https/ca.pem'))
+        def tls_ready():
+            try:
+                with socket.create_connection(('127.0.0.1',18444),timeout=1) as raw:
+                    with trust.wrap_socket(raw,server_hostname='aluminos.test'):return True
+            except OSError:return False
+        wait(tls_ready,'owned authenticated HTTPS gateway')
+        record(output/'owned-processes.json',{name:child.pid for name,child in children})
+        record(output/'executed-sources.json',{str(path.relative_to(ROOT)):sha(path) for path in
+            (Path(__file__),Path(__file__).with_name('flow.py'),Path(__file__).with_name('oracle.py'),Path(__file__).with_name('display.py'),Path(__file__).with_name('metrics.py'),gateway)})
+        flow=load_flow()
+        with Session(runtime,output/'vm',fat,output/'gateway.log',width,height) as session:
+            spec=importlib.util.spec_from_file_location('desktop_ux_display',Path(__file__).with_name('display.py'))
+            display=importlib.util.module_from_spec(spec);spec.loader.exec_module(display)
+            session.mode_peer=display.negotiate(session,width,height)
+            spec=importlib.util.spec_from_file_location('desktop_ux_arm_metrics',Path(__file__).with_name('metrics.py'))
+            metrics=importlib.util.module_from_spec(spec);spec.loader.exec_module(metrics)
+            vcpus=[cpu['thread-id'] for cpu in session.call('query-cpus-fast')]
+            with metrics.Sampler(session.process.pid,output/'vm/metrics.jsonl',vcpus):
+                result=flow.run(session,backend/'library',config['origin'],output/'vm/flow')
+        record(output/'result.json',result);return result
+    finally:
+        for name,child in reversed(children):
+            if child.poll() is None:
+                child.terminate()
+                try:child.wait(timeout=10)
+                except subprocess.TimeoutExpired:child.kill();child.wait()
+            cleanup.append({'name':name,'pid':child.pid,'exit_code':child.returncode,'proc_gone':not Path(f'/proc/{child.pid}').exists()})
+        for stream in streams:stream.close()
+        record(output/'host-cleanup.json',cleanup)
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__);sub=parser.add_subparsers(dest='mode',required=True)
+    p=sub.add_parser('inspect');p.add_argument('--assets',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    p=sub.add_parser('build');p.add_argument('--assets',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    p=sub.add_parser('runtime');p.add_argument('--output',type=Path,required=True)
+    p=sub.add_parser('run');p.add_argument('--image',type=Path,required=True);p.add_argument('--backend',type=Path,required=True);p.add_argument('--runtime',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    args=parser.parse_args()
+    if args.mode=='inspect':
+        out=ignored(args.output);out.parent.mkdir(parents=True,exist_ok=True);record(out,inspect(args.assets))
+    elif args.mode=='build':build(args.assets,args.output)
+    elif args.mode=='runtime':freeze_runtime(args.output)
+    else:print(json.dumps(run_flow(args.image,args.backend,args.runtime,args.output),indent=2))

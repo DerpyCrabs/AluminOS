@@ -1,12 +1,38 @@
 # AluminOS · Goal for autonomous development
 
+## Active UX baseline goal (2026-10-31, latest user request)
+
+The bounded baseline is now recorded in
+[tests/desktop-ux/RESULTS.md](tests/desktop-ux/RESULTS.md), with real failures and
+remaining unattempted actions separated. All owned baseline guests and services
+are stopped. This run authorizes no visible local-desktop launch.
+
+Establish a repeatable performance and stability baseline for a substantial
+desktop workflow on ARM/KVM and x86/KVM. The goal and acceptance contract are
+in [tests/desktop-ux/GOAL.md](tests/desktop-ux/GOAL.md). This authorizes the
+bounded workload, tooling validation and measurements; earlier instructions
+to stop timing experiments do not prohibit this requested baseline.
+
+**Runner ownership:** `mind` (`ssh mind`, x86-64) is the x86 test machine.
+Spark1, Spark2 and Spark3 run ARM tests only. Do not run x86 guests or executable
+x86 tests on the Sparks. Preserve their historical x86 artifacts. The user's
+local desktop is a coordinator, not a test runner; do not launch guests, run
+test binaries, change its display, or touch personal services there.
+
+Use the same ordered UX actions and immutable fixture data on both targets.
+Record architecture-specific native inputs, profile/instrumentation differences,
+QEMU/KVM, firmware, devices, geometry, clocks and backend identities explicitly.
+Verify actual interaction and rendered content; transport acceptance, readiness
+markers and caret movement alone are insufficient. Preserve failures and produce
+an actionable baseline before starting unrelated optimization work.
+
 ## Active execution scope (2026-10-31)
 
 The latest user request supersedes the earlier ARM-only validation restriction:
 provide **x86 feature parity as well as ARM**, including the shell, apps,
 audio/video, devices and display/input behavior. The three isolated Spark lanes
-may run genuine x86 guests under TCG; the x86 desktop is the final local QEMU
-runner. Finish the bounded current tasks and parity fixes, then **pause the
+are ARM-only; `mind` is the x86 KVM runner. Finish the bounded current tasks
+and parity fixes, then **pause the
 persistent goal and leave the OS running locally**, as requested. Do not resume
 unrelated performance or bootstrap experiments while completing this handoff.
 Spark1, Spark2 and Spark3 are all authorized for development, builds and tests.
@@ -93,7 +119,7 @@ acceptance. Retain honest profiles for owner-local decoder/application work.
 
 The owner's current instruction supersedes older x86-only and real-hardware
 plans below and in `docs/`. The acceptance demo must run on **both** aarch64
-QEMU virt/KVM (primary, spark-3) and x86-64 QEMU q35/TCG (spark-2), with spark-1
+QEMU virt/KVM (primary, spark-3) and x86-64 QEMU q35/KVM (`mind`), with spark-1
 also available for development, builds and tests. No real hardware, GPU
 passthrough or hypervisor work in this phase.
 Limine boots both; discovery is ACPI through uACPI, never device tree or fixed

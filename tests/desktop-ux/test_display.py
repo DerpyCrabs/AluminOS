@@ -1,0 +1,23 @@
+"""Display readiness must prove actual pixels and both native/public extents."""
+import unittest
+from display import ppm_size,validate_ready
+
+def frame(width,height):return f'P6\n{width} {height}\n255\n'.encode()+bytes(width*height*3)
+def tags(width,height):return f'output-mode width={width} height={height} viewport=960x604\nShell viewport view=2 width={width} height={height}\n'
+
+class DisplayAdmission(unittest.TestCase):
+    def test_actual_pixels_and_both_independent_extents_are_required(self):
+        self.assertTrue(validate_ready(tags(8,6),frame(8,6),8,6)['ready'])
+        for serial,ppm in [(tags(8,6),frame(4,3)),(tags(4,3),frame(8,6)),
+                ('Shell viewport view=2 width=8 height=6\n',frame(8,6)),
+                ('output-mode width=8 height=6\n',frame(8,6)),
+                (tags(8,6)+'output-mode width=4 height=3\n',frame(8,6)),
+                (tags(8,6)+'Shell viewport view=2 width=4 height=3\n',frame(8,6))]:
+            with self.subTest(serial=serial),self.assertRaises(ValueError):validate_ready(serial,ppm,8,6)
+    def test_requested_dimensions_do_not_override_the_actual_scanout(self):
+        with self.assertRaises(ValueError):validate_ready(tags(1920,1080),frame(1024,768),1920,1080)
+    def test_incomplete_or_non_ppm_captures_are_rejected(self):
+        for data in (b'',b'P6\n8 6\n255\n',frame(8,6)[:-1],frame(8,6)+b'extra',b'P3\n8 6\n255\n'):
+            with self.subTest(length=len(data)),self.assertRaises(ValueError):ppm_size(data)
+
+if __name__=='__main__':unittest.main()

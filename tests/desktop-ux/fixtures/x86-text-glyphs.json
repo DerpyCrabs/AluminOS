@@ -1,0 +1,22 @@
+{
+  "source_ppm_sha256": "ca5c1f8236049a88fd3f7ca74df1b2272af8360e59d6b9604b0b8a7f6c8d28e5",
+  "crop_sha256": "44eddc242e00bf58410705d9e6d96ae55c9d8d036e28c19d80991114e2636ae3",
+  "crop": [
+    60,
+    176,
+    236,
+    16
+  ],
+  "format": "RGB8",
+  "raw_bytes": 11328,
+  "fixture_sha256": "c51d2c9f726fedd2bf982223274f2d0f326d99953aeb20915c6052d259ddc9a7",
+  "known_line": "Derp ARM acceptance document",
+  "owned_file_bytes": 29,
+  "owned_file_sha256": "bd10b9c85a585ab17f9711019aea74e99315b0953fb896bc78dddd52ff8b590a",
+  "fresh_http": {
+    "request_offset": 14223,
+    "line": "DERP GET /api/files/text?path=arm-notes.txt status=200",
+    "count_after": 2
+  },
+  "review": "known line independently read in actual pixels; exact owned bytes and fresh GET verified; target-specific AA fixture; no editing claim"
+}

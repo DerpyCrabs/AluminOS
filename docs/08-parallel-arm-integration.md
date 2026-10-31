@@ -2,7 +2,9 @@
 
 Current user scope: 2026-10-31. This plan records acceptance and coordination,
 not implementation success. Earlier x86-only and Spark restrictions are
-superseded for this work. Preserve x86 source; run only ARM verification.
+superseded for this work. Current UX baseline ownership is ARM tests on the
+Sparks and x86/KVM tests on `mind` only; preserve historical x86 evidence.
+See [the baseline goal](../tests/desktop-ux/GOAL.md) for the current workload.
 
 ## Work ownership
 
