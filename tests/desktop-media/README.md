@@ -321,3 +321,16 @@ Final PPM SHA256 is49f76b138e98040af1b3f1a353a9a2311fa8b07b1277dad14090476723e91
 Full ARM host-test and its registered11 oracle controls pass. Original04's
 false result and all earlier negative data remain unchanged. Panel/title
 occlusion, video and full combined lifecycle remain separate open gates.
+
+Parent review independently authenticates both original Ended captures and the
+paused/partial/playing crops against the consumed RGB fixtures, plus the unchanged
+AudioViewerPane source hash. Eleven ARM controls pass. The parent downloads05's
+four mode captures, final image, WAV, serial/HTTP/QMP and provenance, checks their
+manifest hashes and seven frozen native source hashes, and runs the complete
+qualifier independently. It reports all four Page/viewports, worker159's complete
+PCM,155680audible samples, exact completed-player crops and clean owned quit.
+The final image is byte-identical to the independently inspected04 Ended render.
+Review output stays under ignored
+target/parallel-arm-integration/desktop-media-mode-review/{geometry,guest05}/.
+This is the combined mode-to-audio scope; it does not waive the remaining
+layout, lifecycle, input, video or app-parity gates.

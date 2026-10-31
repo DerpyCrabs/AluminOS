@@ -202,3 +202,27 @@ No unsafe ceiling changes. Native binder observations record bounded view,
 generation, count/cut and completion status without file paths; they run after
 native calls return, outside service borrows. These observations distinguish
 physical input admission from actual typed clipboard dispatch during guest gates.
+
+## Bounded app event policy
+
+The safe `apps/derp::feed` module owns document channels, subscription generations,
+producer leases and bounded owned event mailboxes. It does not allocate windows
+or Registry identities. Events preserve the server's type and optional
+path/oldPath/newPath fields; no native JSON transport is introduced. Full mailbox
+rejection is atomic. Caller delivery/recovery remains a separate native adapter
+obligation, including explicit handling of the rejected event.
+
+Scalar request observations rely on the pinned RequestClient's nonzero monotonic
+IDs. Observer overflow quarantines ownership; clearing known IDs is insufficient
+to authorize another producer. Live unsubscribe requires actual cancellation,
+response completion and an owner FIFO fence; full window retirement requires
+the existing producer-stopped proof. A JS acknowledgement is only a request for
+that work, and a close veto keeps the producer lease intact.
+
+Parent source review and independent ARM verification pass fourteen policy tests
+and fourteen existing app tests. Removing the native stop-proof condition fails
+the relevant ARM test; restoration passes. All new modules retain the crate's
+forbid-unsafe rule. Output stays in ignored
+target/parallel-arm-integration/derp-feed-review/. This accepts policy only;
+installed C ABI observers, owned realm delivery, cancellation/fence behavior and
+four genuinely usable windows still require independent review and guest gates.
