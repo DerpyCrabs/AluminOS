@@ -25,5 +25,18 @@ class NativeLaunch(unittest.TestCase):
         self.assertFalse(oracle.launch_prerequisites(serial + 'https start error=Capacity\n', modules(), 3))
         self.assertEqual(len(oracle.module_assets(modules() + modules())), 10)
 
+class NativeReopen(unittest.TestCase):
+    def test_completed_close_preserves_app_and_allocates_fresh_view(self):
+        opened = 'derp-native launch view=4 status=0 producer=1 app=3 reopen=false\n'
+        closed = 'derp-native closed view=4 result=Ok(())\n'
+        reopened = 'derp-native launch view=5 status=0 producer=1 app=3 reopen=true\n'
+        self.assertEqual(oracle.reopen_identity(opened + closed + reopened, 4), (3, 5))
+        for serial in [opened + reopened, opened + reopened + closed,
+                       opened + closed + reopened.replace('app=3', 'app=4'),
+                       opened + closed + reopened.replace('view=5', 'view=4'),
+                       opened + closed + reopened.replace('reopen=true', 'reopen=false'),
+                       opened + closed.replace('view=4 ', 'view=40 ') + reopened]:
+            self.assertIsNone(oracle.reopen_identity(serial, 4), serial)
+
 if __name__ == '__main__':
     unittest.main()

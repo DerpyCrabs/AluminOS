@@ -122,8 +122,9 @@ try:
      wait('initial',lambda frame,serial:'shell-start status=0' in serial and oracle.match_overlay(*frame,serial) and '"readyState":"complete"' in serial,timeout=60)
      click(85,20);wait('launcher',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True))
      click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and oracle.match_body(*frame,serial,view=3) and text_row_rendered(frame))
-     # Coordinates from the inspected native guest03 real file list.
-     click(200,292);key('ret')
+     # The filename is a single-click open action. Do not also send Enter:
+     # that independently opens another app and can exhaust stream admission.
+     click(200,292)
      wait('text4',lambda frame,serial:native.ready_for_view(serial,4) and 'DERP GET /api/files/text?path=arm-notes.txt status=200' in requests() and oracle.match_body(*frame,serial,view=4))
      result['text_window']=True
      # Embedded viewers hide their close button. Match the original Qt window
@@ -134,6 +135,23 @@ try:
      # not emit another log. Require actual close plus the current QMP pixels.
      wait('close4',lambda frame,serial:'derp-native closed view=4 result=Ok(())' in serial and oracle.match_body(*frame,serial,view=3))
      result['native_close']=True
+     reopened_requests=len(requests())
+     for name,down in [('ctrl',True),('shift',True),('t',True),('t',False),('shift',False),('ctrl',False)]:
+      call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
+     def reopened(frame,serial):
+      identity=native.reopen_identity(serial,4)
+      return (identity is not None and native.ready_for_view(serial,identity[1])
+              and 'DERP GET /api/files/text?path=arm-notes.txt status=200' in requests()[reopened_requests:]
+              and oracle.match_body(*frame,serial,view=identity[1]) and oracle.match_overlay(*frame,serial))
+     wait('reopened',reopened)
+     app,view=native.reopen_identity(text(),4)
+     result['native_reopen']=True;result['reopened_app']=app;result['reopened_view']=view
+     for name,down in [('ctrl',True),('w',True),('w',False),('ctrl',False)]:
+      call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
+     wait('reclose',lambda frame,serial:f'derp-native closed view={view} result=Ok(())' in serial and oracle.match_body(*frame,serial,view=3))
+     # A fresh popup over the surviving root proves shell input remains live.
+     click(85,20);wait('continued-popup',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True))
+     result['continued_shell_input']=True
      call('quit');assert process.wait(timeout=10)==0
 except Exception as error:result['error']=str(error);raise
 finally:
