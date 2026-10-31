@@ -1072,6 +1072,7 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_input_reports.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_memcpy.py")))?;
     architecture_check(root)
 }
 // Explicit x86 input work verifies the affected scene/guest state and QMP pump.
@@ -1166,6 +1167,7 @@ fn host_checks(root: &Path) -> Result<()> {
     }
     checked(Command::new("python3").arg(root.join("xtask/test_memory_takeover.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_https_fixture.py")))?;
+    checked(Command::new("python3").arg(root.join("xtask/test_desktop_client_gateway.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_navigation_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_audio_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_video_fixture.py")))?;
@@ -1179,8 +1181,10 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_input_reports.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_memcpy.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/native_oracle_test.py")))?;
+    checked(Command::new("python3").args(["-B"]).arg(root.join("xtask/test_native_worker_capability.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/scheduler_oracle_test.py")))?;
     for script in ["key_oracle_test.py", "image_oracle_test.py", "native_platform_test.py", "transfer_gate_test.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests").join(script)))?;
@@ -1778,10 +1782,15 @@ mod local_desktop_regression {
         let base=fields(include_str!("../../board/qemu-q35/browser-desktop-media-launch-contract.txt"));
         let actual=fields(include_str!("../../board/qemu-q35/local-desktop-launch-contract.txt"));
         for (key,value) in &base {
-            if !["qemu-sha256","libslirp-sha256","audio-backend"].contains(&key.as_str()){assert_eq!(actual.get(key),Some(value),"{key}");}
+            if !["qemu-sha256","libslirp-sha256","audio-backend","cpu","host-app-origin"].contains(&key.as_str()){assert_eq!(actual.get(key),Some(value),"{key}");}
         }
         assert_eq!(actual["qemu-sha256"],pin("qemu_x86_desktop_input_binary"));
         assert_eq!(actual["libslirp-sha256"],pin("libslirp_x86_desktop_audio_shared"));
         assert_eq!(actual["host-architecture"],"x86_64");
+        assert_eq!(actual["accelerator"],"kvm");
+        assert_eq!(actual["cpu"],"host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce");
+        assert_eq!(actual["wall-clock-policy"],"fresh-launch-stamp-plus-invariant-kvm-tsc");
+        assert_eq!(actual["default-app-server"],"http://127.0.0.1:3001");
+        assert_eq!(actual["app-server-mode"],"external-network-client-via-host-gateway");
     }
 }

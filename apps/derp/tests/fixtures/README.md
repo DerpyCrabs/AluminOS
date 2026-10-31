@@ -1,5 +1,16 @@
 # Native text oracle fixture
 
+`unmodified-worker-startup.js` contains the exact shared-worker client, playback
+subscription and application-startup excerpts from the unmodified server asset
+`/assets/index-DD3JqQWI.js` (SHA256
+`84c8d8d98bd2f9aeeb26fc5c2c966b93472120360dd79da4fecea8235f5eedb8`).
+`node --test apps/derp/tests/worker-capability.test.mjs` consumes this small
+fixture: the exposed rejecting constructor aborts before mounting; capability
+absence selects the client's existing SSE fallback and reaches mounting. The
+test supplies lifetime and mount hooks, while retaining the real startup
+generator's ordering and subscription cleanup. Full asset captures and logs
+remain under ignored `target/spark3-click-owner-regression/actual3001/`.
+
 `arm-notes-glyphs.rgb.zlib` contains the fixed 236×16 RGB document-text region
 at `(60,176)..(296,192)` from the independently inspected cold10 text capture.
 The full capture SHA256 is recorded in `native_oracle.py`; the decompressed

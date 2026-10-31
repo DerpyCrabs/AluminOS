@@ -4,6 +4,17 @@ Run host build/test work on spark-2 or spark-3, with `~/.cargo/bin` on PATH.
 Both boards may run on either approved Spark. The primary allocation is ARM on
 spark-3 and x86 on spark-2. Nothing accesses spark-1 or real hardware.
 
+The local desktop client uses `https_fixture.py serve_desktop_client <tls-dir>`
+as a **host gateway** from the native app's authenticated `https://aluminos.test`
+alias to the existing server selected by `ALUMINOS_APP_SERVER` (default
+`http://127.0.0.1:3001`). HTTP and HTTPS origins support a hostname or IP and an
+optional port; credentials, paths, queries and fragments are rejected. HTTPS
+uses the host's default certificate trust and verifies the server hostname.
+This mode starts no application backend and is not a guest-owned server.
+The separate `serve_desktop_media` acceptance fixture still requires the
+explicit loopback `ALUMINOS_DERP_ORIGIN=http://127.0.0.1:31983` contract.
+Run its gateway regressions with `python3 xtask/test_desktop_client_gateway.py`.
+
 ```
 cargo xtask build --target aarch64|x86_64|all
 cargo xtask test --target aarch64|x86_64|all --timeout 120

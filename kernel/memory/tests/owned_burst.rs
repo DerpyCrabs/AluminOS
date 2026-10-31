@@ -2,6 +2,7 @@
 #[path = "../../src/boot_memory.rs"] mod boot_memory;
 #[path = "../../src/boot_store.rs"] mod boot_store;
 #[path = "../../../arch/x86_64/paging.rs"] mod x86;
+#[path = "../../../arch/x86_64/owned_bounds.rs"] mod owned_bounds;
 use aluminos_memory::{tables::*, *};
 fn mapping(va:u64,pa:u64,pages:u64,p:Permissions)->Mapping {
     Mapping::new(VirtRange::new(VirtAddr::new(va),pages*4096).unwrap(),
@@ -22,7 +23,7 @@ fn bounded_owned_batches_preserve_legacy_limits_and_aliases() {
         Ok::<_,ManifestError>(m)
     };
     assert_eq!(fill(56).err(),Some(ManifestError::Capacity));
-    let chunk=boot_store::OWNED_EXTENSION_WRITES as u64-8;
+    let chunk=owned_bounds::CHUNK_PAGES;
     assert_eq!(fill(chunk).unwrap().iter().count(),133);
     let (start,end)=boot_store::arena_virtual_extent();
     let store=unsafe {boot_store::take(start,start,end)}.unwrap();
@@ -31,12 +32,13 @@ fn bounded_owned_batches_preserve_legacy_limits_and_aliases() {
         physical_bits:48,pat:6,normal_slot:0,device_slot:1,nx:true,pat_supported:true,
         cr0:(1<<31)|(1<<16)|1,cr4:1<<5,efer:(1<<8)|(1<<10)|(1<<11),uniform_wb_mtrrs:true,
     }).unwrap();
-    let retained=mapping(0xffff_8000_0010_0000,0x100000,1024,Permissions::ReadWrite);
+    let retained=mapping(0xffff_8000_0010_0000,0x100000,128*1024*1024/PAGE_SIZE,Permissions::ReadWrite);
     let mut manifest=Manifest::<512>::new();manifest.insert(retained).unwrap();
     // Existing leaves on either side force both destination PTs to exist:
     // these leaves must be published, not initialized in unreachable new pages.
     manifest.insert(mapping(BASE+0x1fe000,0x600000,1,Permissions::ReadWrite)).unwrap();
     manifest.insert(mapping(BASE+0x3ff000,0x601000,1,Permissions::ReadWrite)).unwrap();
+    let retained_manifest=manifest.clone();
     // Cross a PT boundary, so publication includes real ancestor writes.
     let added=mapping(BASE+0x1ff000,0x100000,chunk,Permissions::ReadWrite);
     assert!(boot_store::extension_allowed(&manifest,added).is_err());
@@ -60,6 +62,108 @@ fn bounded_owned_batches_preserve_legacy_limits_and_aliases() {
     let plan=tables.try_prepare_change::<256>(ro,None).ok().unwrap();
     let tables=plan.publish(|writes|unsafe {publication.replace_bounded::<256>(writes,allocated,0x60)}).unwrap();
     assert!(tables.covers(retained));assert!(!tables.covers(ro));tables.inspect_roots(&[root]).unwrap();
+    large_owner(tables,publication,retained,&retained_manifest,root);
+}
+
+#[inline(never)]
+fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut publication:boot_store::Publication,retained:Mapping,retained_manifest:&Manifest<512>,root:PhysAddr) {
+    // Exercise owners beyond the former fixed ceilings through the same
+    // bounded journals, including unaligned bases and both absent guard pages.
+    // These finite fixture sizes are not allocation policy.
+    // SAFETY: this test exclusively retains the genuine arena and publication
+    // token; no hardware or concurrent descriptor mutation exists.
+    let mut tables=unsafe {OwnedTables::admit(tables)}.unwrap();
+    let chunk=owned_bounds::CHUNK_PAGES;
+    let start=0x400_8000_1000;
+    for bytes in [64*1024*1024,128*1024*1024] {
+        let total=bytes/PAGE_SIZE;
+        assert_eq!(owned_bounds::allocation(total,false),Some((bytes,bytes)));
+        let mut chunks=Vec::new();
+        for offset in (0..total).step_by(chunk as usize) {
+            let pages=chunk.min(total-offset);
+            let rw=mapping(start+offset*4096,0x100000+offset*4096,pages,Permissions::ReadWrite);
+            boot_store::extension_allowed_bounded::<256>(retained_manifest,rw).unwrap();
+            let allocated=tables.report().table_pages;
+            let plan=tables.prepare_extension::<256>(rw).unwrap();
+            assert!(plan.publication_writes().count()<=boot_store::OWNED_EXTENSION_WRITES);
+            publish_large(plan,&mut publication,allocated,false);
+            chunks.push(rw);
+        }
+        assert_eq!(chunks.len() as u64,total.div_ceil(chunk));
+        assert!(tables.covers(retained));
+        assert!(tables.report().table_pages<boot_store::TABLE_PAGES);
+        for guard in [start-4096,start+bytes] {
+            assert!(tables.intentions_vacant(VirtRange::new(VirtAddr::new(guard),4096).unwrap()).unwrap());
+        }
+        tables.inspect_roots(&[root]).unwrap();
+        let mut protected=Vec::new();
+        for rw in chunks {
+            let allocated=tables.report().table_pages;
+            let plan=tables.prepare_change::<256>(rw,Some(Permissions::ReadOnly)).unwrap();
+            publish_large(plan,&mut publication,allocated,true);
+            let ro=Mapping::new(rw.virtual_range(),rw.physical_range(),Permissions::ReadOnly,MemoryKind::Normal).unwrap();
+            assert!(tables.covers(ro));protected.push(ro);
+        }
+        tables.inspect_roots(&[root]).unwrap();
+        for ro in protected {
+            let allocated=tables.report().table_pages;
+            let plan=tables.prepare_change::<256>(ro,None).unwrap();
+            publish_large(plan,&mut publication,allocated,true);
+        }
+        assert!(tables.covers(retained));
+        assert!(tables.intentions_vacant(VirtRange::new(VirtAddr::new(start),bytes).unwrap()).unwrap());
+        tables.inspect_roots(&[root]).unwrap();
+    }
+    // Address admission does not bypass finite table/intentions storage. These
+    // separated leaves eventually exhaust the real retained arena or manifest.
+    let mut exhausted=false;
+    for index in 0..512 {
+        let rw=mapping(0x402_0000_0000+index*0x200000,0x100000,1,Permissions::ReadWrite);
+        boot_store::extension_allowed_bounded::<256>(retained_manifest,rw).unwrap();
+        let allocated=tables.report().table_pages;
+        match tables.prepare_extension::<256>(rw) {
+            Ok(plan)=>publish_large(plan,&mut publication,allocated,false),
+            Err(TableError::Capacity)=>{exhausted=true;break;}
+            Err(error)=>panic!("unexpected resource admission error: {error:?}"),
+        }
+    }
+    assert!(exhausted,"finite storage must still reject resource exhaustion");
+    assert!(tables.covers(retained));
+    tables.inspect_roots(&[root]).unwrap();
+}
+
+fn publish_large(plan:OwnedPlan<'_,boot_store::Store,x86::Format,512,512,256>,publication:&mut boot_store::Publication,allocated:usize,replace:bool) {
+    // SAFETY: the exact plan and genuine arena token are exclusively retained
+    // by this synchronous fixture; both callbacks validate every expected word.
+    unsafe {plan.publish(|writes|if replace {
+        publication.replace_bounded::<256>(writes,allocated,0x60)
+    } else {
+        publication.publish_bounded::<256>(writes,allocated)
+    })}.unwrap();
+}
+
+#[test]
+fn owned_window_admits_large_frames_and_rejects_only_invalid_geometry() {
+    let pages=|bytes:u64|bytes.div_ceil(PAGE_SIZE);
+    for bytes in [3786*2053*4,64*1024*1024+1,128*1024*1024] {
+        assert!(owned_bounds::allocation(pages(bytes),false).is_some());
+    }
+    let maximum=owned_bounds::MAX_PAGES*PAGE_SIZE;
+    assert_eq!(maximum,owned_bounds::WINDOW_END-owned_bounds::WINDOW_START);
+    assert_eq!(maximum,1<<40);
+    assert_eq!((owned_bounds::WINDOW_START|owned_bounds::WINDOW_END)%PAGE_SIZE,0);
+    for bytes in [maximum-PAGE_SIZE+1,maximum-1,maximum] {
+        assert!(owned_bounds::allocation(pages(bytes),false).is_some());
+    }
+    assert_eq!(owned_bounds::allocation(0,false),None);
+    for bytes in [maximum+1,maximum+PAGE_SIZE,u64::MAX] {
+        assert_eq!(owned_bounds::allocation(pages(bytes),false),None);
+    }
+    assert_eq!(owned_bounds::allocation(u64::MAX,false),None);
+    assert_eq!(owned_bounds::allocation(u64::MAX/PAGE_SIZE,true),None);
+    assert_eq!(owned_bounds::allocation(owned_bounds::MAX_PAGES,true),None);
+    assert_eq!(owned_bounds::allocation(owned_bounds::MAX_PAGES-1,true),None);
+    assert_eq!(owned_bounds::allocation(owned_bounds::MAX_PAGES-2,true),Some((maximum-2*PAGE_SIZE,maximum)));
 }
 
 // Compile the production arena with this fixture's real x86 journal policy.

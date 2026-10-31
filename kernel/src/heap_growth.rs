@@ -15,14 +15,17 @@ pub enum Error {
     Frames(frame_owner::Error),
 }
 
-/// Add exactly `bytes` (a nonzero page multiple) to the existing allocator.
+/// Add page-rounded storage for a nonzero byte request to the existing allocator.
 /// Each call needs one contiguous physical lease; separate calls may be disjoint.
 /// No allocations can span regions. At most MAX_REGIONS additions are supported.
 /// Metadata OOM and lease failures are recoverable, without publishing a region.
 ///
 /// # Safety
-/// Call on the sole bootstrap CPU with interrupts masked, outside Host callbacks
-/// and allocator entry, with no ISR/fault/SMP allocation or reentrancy. `frames`
+/// Call on the sole bootstrap CPU or sole affine non-SMP engine after startup,
+/// with interrupts masked, outside Host callbacks and allocator entry, with no
+/// ISR/fault/SMP allocation, yield, concurrent growth or reentrancy. Native
+/// service ABI entry is permitted with no Host/allocator lock held: growth must
+/// invoke no foreign code and retain every incoming producer's ownership. `frames`
 /// must be the authentic permanently retained FrameOwner's static borrow; its
 /// verified normal WB RW/NX mappings must remain unchanged forever. `heap` must
 /// be the initialized global allocator. No aliases may access the acquired RAM.
@@ -34,11 +37,14 @@ pub unsafe fn grow(
     bytes: usize,
 ) -> Result<(), Error> {
     let page = PAGE_SIZE as usize;
-    if bytes == 0 || bytes % page != 0 || bytes > isize::MAX as usize {
-        return Err(Error::Heap(GrowError::InvalidRange));
+    let bytes=crate::heap::growth_bytes(bytes).map_err(Error::Heap)?;
+    if !heap.has_growth_slot() {
+        return Err(Error::Heap(if heap.capacity_bytes()==0 {GrowError::NotReady} else {GrowError::Capacity}));
     }
-    if heap.capacity_bytes() == 0 {
-        return Err(Error::Heap(GrowError::NotReady));
+    let count=(bytes/page) as u64;
+    let (_,free,largest)=frames.availability();
+    if count>free || count>largest {
+        return Err(Error::Frames(frame_owner::Error::Allocation(aluminos_memory::frames::FrameError::OutOfMemory)));
     }
     // Fallible owner storage and bitmap preparation use the existing heap,
     // outside its lock. Keeping the actual Pages token also keeps its lease.

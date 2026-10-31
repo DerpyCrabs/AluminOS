@@ -55,8 +55,13 @@ pub struct Frame {
 pub enum Error {
     Other = 8,
     Unsupported = 7,
+    FrameAllocation = 9,
+    InvalidPixels = 10,
 }
-pub const PIXEL_LIMIT: usize = 32 * 1024 * 1024;
+// Rust slices and allocations cannot span more thanisize::MAX bytes. Actual
+// frame admission uses checked geometry and the fallible scene allocator;
+// a fixture-sized byte or per-axis ceiling must not reject a valid display.
+pub const PIXEL_ADDRESS_LIMIT: usize = isize::MAX as usize;
 /// Finite authorized logical identity. No authority suffix, credentials, explicit
 /// port or alternate hostname can select the fixture endpoint.
 pub fn origin_path(url: &[u8]) -> Result<Vec<u8>, Error> {
@@ -275,8 +280,6 @@ pub unsafe fn copy_image(f: &Frame) -> Result<aluminos_scene::Image, Error> {
         || f.alpha_type != 1
         || f.width == 0
         || f.height == 0
-        || f.width > 8192
-        || f.height > 8192
     {
         return Err(Error::Unsupported);
     }
@@ -285,7 +288,7 @@ pub unsafe fn copy_image(f: &Frame) -> Result<aluminos_scene::Image, Error> {
         .stride
         .checked_mul(f.height as usize)
         .ok_or(Error::Other)?;
-    if f.stride < row || length > PIXEL_LIMIT {
+    if f.stride < row || length > PIXEL_ADDRESS_LIMIT {
         return Err(Error::Other);
     }
     let src = unsafe {
@@ -294,10 +297,10 @@ pub unsafe fn copy_image(f: &Frame) -> Result<aluminos_scene::Image, Error> {
                 data: f.pixels,
                 size: length,
             },
-            PIXEL_LIMIT,
+            PIXEL_ADDRESS_LIMIT,
         )?
     };
-    let mut out = aluminos_scene::Frame::new(f.width, f.height, row).map_err(|_| Error::Other)?;
+    let mut out = aluminos_scene::Frame::new(f.width, f.height, row).map_err(|_| Error::FrameAllocation)?;
     for (source, dest) in src
         .chunks_exact(f.stride)
         .zip(out.bytes_mut().chunks_exact_mut(row))
@@ -306,7 +309,7 @@ pub unsafe fn copy_image(f: &Frame) -> Result<aluminos_scene::Image, Error> {
             d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
         }
     }
-    out.freeze().map_err(|_| Error::Other)
+    out.freeze().map_err(|_| Error::InvalidPixels)
 }
 /// Implementations validate owner/context; start copies before return and never
 /// calls foreign completions inline. Present owns and releases once on owner.

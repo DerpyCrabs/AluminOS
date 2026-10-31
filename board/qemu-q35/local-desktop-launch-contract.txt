@@ -3,7 +3,8 @@ board=qemu-q35-8.2
 qemu-sha256=75421bfe321ef9a003053fa1766fa5d6481e1aadf58378884337fa229f758985
 memory=8192MiB
 cpus=1
-cpu=Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce
+accelerator=kvm
+cpu=host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce
 entropy=host-crypto-rdrand-no-seed-or-replay
 pci=direct-built-in-emulated-devices
 remappers=none
@@ -46,10 +47,12 @@ audio-backend=host-pipewire-or-owned-wav-qualification
 audio-owner=single-cpu-native-callback-worker
 fixture-endpoint=10.0.2.2:18444
 initial-url=https://aluminos.test/desktop
-host-app-origin=http://127.0.0.1:31983
+host-app-origin=runtime-configured-http-or-https
+default-app-server=http://127.0.0.1:3001
+app-server-mode=external-network-client-via-host-gateway
 shell=owned-effectweb-ladybird-view
 native-app=typed-derp-window-registry
 pcm-platform-sha256=e2b68f5f4966a37abdf1f6c199f89dda03168123cc6cfd09ca645f0c4de3ff33
 host-architecture=x86_64
-wall-clock-policy=fresh-launch-stamp-plus-stable-tcg-counter
+wall-clock-policy=fresh-launch-stamp-plus-invariant-kvm-tsc
 wall-clock-test-expiry=disabled-for-local-desktop-only

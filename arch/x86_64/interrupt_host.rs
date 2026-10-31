@@ -44,3 +44,18 @@ fn frequency_requires_all_cpuid15_operands() {
     }
 }
 
+#[test]
+fn kvm_frequency_requires_the_real_vendor_and_advertised_leaf() {
+    let vendor = [0x4b4d564b, 0x564b4d56, 0x0000004d];
+    assert_eq!(time::kvm_cpuid_frequency(vendor, 0x40000010, 3_417_600), Ok(3_417_600_000));
+    assert_eq!(time::kvm_cpuid_frequency(vendor, 0x40000010, u32::MAX), Ok(u64::from(u32::MAX)*1000));
+    for highest in [0, 0x40000001, 0x4000000f, 0x40000100, u32::MAX] {
+        assert_eq!(time::kvm_cpuid_frequency(vendor, highest, 1), Err(Error::Unsupported));
+    }
+    assert_eq!(time::kvm_cpuid_frequency(vendor, 0x40000010, 0), Err(Error::Unsupported));
+    for field in 0..3 {
+        let mut wrong=vendor;wrong[field]^=1;
+        assert_eq!(time::kvm_cpuid_frequency(wrong, 0x40000010, 1), Err(Error::Unsupported));
+    }
+}
+

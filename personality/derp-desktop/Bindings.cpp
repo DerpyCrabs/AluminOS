@@ -293,6 +293,11 @@ static uint32_t deliver_feed(u64 view,JS::VM& vm)
 void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
 {
     VERIFY(live(view));
+    // The native engine has no shared-worker agent scheduler. Advertise that
+    // absence before app scripts run so their existing EventSource fallback is
+    // selected instead of an exposed constructor which always rejects.
+    global.define_direct_property(key("SharedWorker"sv), JS::js_undefined(), JS::default_attributes);
+    dbgln("derp-native capability view={} SharedWorker=unavailable",view);
     static AluminOSShell::Method const methods[] = {
         {"onAdminFeed"sv,1,on_feed},{"feedSubscribe"sv,1,feed_subscribe},{"feedUnsubscribe"sv,2,feed_unsubscribe},{"feedOnline"sv,2,feed_online},{"feedDisconnected"sv,2,feed_disconnected},{"feedResync"sv,2,feed_resync},{"feedDrain"sv,2,feed_drain},{"feedPublish"sv,3,feed_publish},
         {"onOpen"sv,1,on_open},{"onBeforeClose"sv,1,on_close},

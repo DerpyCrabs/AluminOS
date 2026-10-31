@@ -38,10 +38,23 @@ pub fn cpuid_frequency(denominator: u32, numerator: u32, crystal: u32) -> Result
     Ok(scaled / denominator as u64)
 }
 
+/// QEMU/KVM's frequency leaf reports the invariant TSC rate in kHz. Do not
+/// interpret this vendor-specific leaf on another hypervisor or without its
+/// advertised upper bound. The caller separately requires invariant TSC and
+/// TSC-deadline support, just as for the architectural ratio leaf.
+pub fn kvm_cpuid_frequency(signature: [u32; 3], highest: u32, khz: u32) -> Result<u64, Error> {
+    if signature != [0x4b4d564b, 0x564b4d56, 0x0000004d]
+        || highest < 0x40000010 || highest >= 0x40000100 || khz == 0
+    {
+        return Err(Error::Unsupported);
+    }
+    Ok(u64::from(khz) * 1000)
+}
+
 #[cfg(target_arch = "x86_64")]
 mod hardware {
     use super::super::interrupt::{read_msr, write_msr};
-    use super::cpuid_frequency;
+    use super::{cpuid_frequency, kvm_cpuid_frequency};
     use aluminos_platform::{Error, Timer, ns_to_ticks, ticks_to_ns};
     use core::{
         arch::{asm, x86_64::__cpuid},
@@ -59,16 +72,24 @@ mod hardware {
         /// configured LVT deadline mode and owns it permanently. No other MSR owner.
         /// CPUID features are truthful; no migration or external TSC adjustment.
         pub unsafe fn initialize() -> Result<Self, Error> {
-            if __cpuid(0).eax < 0x15
-                || __cpuid(1).ecx & (1 << 24) == 0
+            if __cpuid(1).ecx & (1 << 24) == 0
                 || __cpuid(1).edx & (1 << 4) == 0
                 || __cpuid(0x8000_0000).eax < 0x8000_0007
                 || __cpuid(0x8000_0007).edx & (1 << 8) == 0
             {
                 return Err(Error::Unsupported);
             }
-            let leaf = __cpuid(0x15);
-            let hz = cpuid_frequency(leaf.eax, leaf.ebx, leaf.ecx)?;
+            let architectural = if __cpuid(0).eax >= 0x15 {
+                let leaf = __cpuid(0x15);
+                cpuid_frequency(leaf.eax, leaf.ebx, leaf.ecx)
+            } else { Err(Error::Unsupported) };
+            let hz = architectural.or_else(|_| {
+                if __cpuid(1).ecx & (1 << 31) == 0 { return Err(Error::Unsupported); }
+                let vendor = __cpuid(0x40000000);
+                // Check vendor/upper bound before reading its frequency leaf.
+                kvm_cpuid_frequency([vendor.ebx, vendor.ecx, vendor.edx], vendor.eax, 1)?;
+                kvm_cpuid_frequency([vendor.ebx, vendor.ecx, vendor.edx], vendor.eax, __cpuid(0x40000010).eax)
+            })?;
             if CLAIMED.swap(true, Ordering::AcqRel) {
                 return Err(Error::Busy);
             }

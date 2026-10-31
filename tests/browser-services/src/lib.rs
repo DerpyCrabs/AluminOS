@@ -53,6 +53,32 @@ mod tests {
         assert!(unsafe { copy_image(&f) }.is_err());
     }
     #[test]
+    fn large_desktop_resize_snapshot_preserves_owned_pixels_and_bounds() {
+        let mut pixels=vec![255;64*1024*1024+32768];
+        pixels[..4].copy_from_slice(&[3,2,1,255]);
+        let mut f=Frame {view_id:2,pixels:pixels.as_ptr(),width:4042,height:2309,
+            stride:4042*4,format:1,alpha_type:1,owner:core::ptr::null_mut(),release:None};
+        // SAFETY: every descriptor below fits this live owned buffer; invalid
+        // geometry must be rejected before access and no foreign callback runs.
+        unsafe {
+            let image=copy_image(&f).unwrap();
+            assert_eq!((image.width(),image.height()),(4042,2309));
+            assert_eq!(&image.bytes()[..4],&[1,2,3,255]);
+            pixels[0]=99;
+            assert_eq!(&image.bytes()[..4],&[1,2,3,255]);
+            drop(image);
+            f.width=8192;f.height=2049;f.stride=32768;
+            let image=copy_image(&f).expect("a real buffer above64MiB is valid, not a fixture limit");
+            assert_eq!((image.width(),image.height()),(8192,2049));
+            drop(image);
+            f.width=8193;f.height=1;f.stride=8193*4;
+            assert!(copy_image(&f).is_ok(),"valid wide images are not limited to8192 pixels");
+            f.stride=usize::MAX;
+            f.height=2;
+            assert!(copy_image(&f).is_err(),"stride multiplication overflow must reject");
+        }
+    }
+    #[test]
     fn bounded_request_and_monotonic_mapping() {
         let r = Request {
             id: 1,

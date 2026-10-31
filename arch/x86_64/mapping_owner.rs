@@ -23,16 +23,14 @@ impl OwnedReservation {
 impl RetiredReservation { pub fn release(self) { match self {} } }
 /// Bounded owned journal including ancestors and base-page fallback.
 pub const JOURNAL_WRITES: usize = super::super::paging::OWNED_JOURNAL_WRITES;
-pub(super) const WINDOW_START: u64 = 0x0000_0400_0000_0000;
-pub(super) const WINDOW_END: u64 = 0x0000_0500_0000_0000;
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
     range.start().get() < WINDOW_END && WINDOW_START < range.end().get()
 }
-// Leave eight entries for ancestors across page-table boundaries. Larger
-// bounded chunks avoid exhausting intentions merely by splitting one owner.
-const CHUNK_PAGES: u64 = boot_store::OWNED_EXTENSION_WRITES as u64 - 8;
-// The admitted whole-allocation size remains 28 MiB.
-pub const MAX_PAGES: u64 = 7168;
+#[path = "owned_bounds.rs"]
+mod bounds;
+use bounds::CHUNK_PAGES;
+pub use bounds::MAX_PAGES;
+pub(super) use bounds::{WINDOW_START, WINDOW_END};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     ReadOnly,
@@ -83,12 +81,14 @@ impl OwnedMapping {
         self.access
     }
     fn mapping(&self, offset: u64, access: Access) -> Result<Mapping, Error> {
-        let bytes = (self.length - offset).min(CHUNK_PAGES * PAGE_SIZE);
+        let bytes = self.length.checked_sub(offset).ok_or("owned offset overflow")?.min(CHUNK_PAGES * PAGE_SIZE);
+        let virtual_start = self.start.checked_add(offset).ok_or("owned virtual overflow")?;
+        let physical_start = self.pages.range().start().get().checked_add(offset).ok_or("owned backing overflow")?;
         Mapping::new(
-            VirtRange::new(VirtAddr::new(self.start + offset), bytes)
+            VirtRange::new(VirtAddr::new(virtual_start), bytes)
                 .map_err(|_| "owned virtual range")?,
             PhysRange::new(
-                PhysAddr::new(self.pages.range().start().get() + offset),
+                PhysAddr::new(physical_start),
                 bytes,
             )
             .map_err(|_| "owned backing range")?,
@@ -111,16 +111,13 @@ impl Active {
         pages: Pages<'static>,
         layout: Layout,
     ) -> Result<OwnedMapping, Error> {
-        let length = pages.range().page_count() * PAGE_SIZE;
-        if length == 0 || length / PAGE_SIZE > MAX_PAGES {
-            return Err("owned allocation exceeds bound".into());
-        }
+        let (length,bytes) = bounds::allocation(pages.range().page_count(),layout == Layout::Guarded)
+            .ok_or("owned allocation exceeds address window")?;
         let guard = if layout == Layout::Guarded {
             PAGE_SIZE
         } else {
             0
         };
-        let bytes = length.checked_add(guard * 2).ok_or("owned window overflow")?;
         let alignment=match layout {Layout::Aligned(value)=>value,_=>PAGE_SIZE};
         let span = self.owned_ranges.reserve_aligned(bytes,alignment)?;
         let reservation = VirtRange::new(VirtAddr::new(span.start()), span.end() - span.start())
@@ -134,7 +131,7 @@ impl Active {
         {
             return Err("owned virtual reservation overlaps mapping".into());
         }
-        let start = span.start() + guard;
+        let start = span.start().checked_add(guard).ok_or("owned guard overflow")?;
         // Only successfully unmapped owners return reservations. Failed maps
         // and dropped handles remain quarantined. Recheck guards before reuse.
         let mut owner = OwnedMapping {

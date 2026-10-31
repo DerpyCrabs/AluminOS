@@ -169,37 +169,43 @@ void ShellView::request_file(Web::FileRequest request)
 void ShellView::page_did_allocate_backing_stores(i32 front_id, Gfx::ShareableBitmap front, i32 back_id, Gfx::ShareableBitmap back)
 {
     if (!m_open) return;
+    if (m_id==2) dbgln("Shell stores view={} front={} back={} size={}x{}",m_id,front_id,back_id,front.bitmap()->width(),front.bitmap()->height());
     m_front_id = front_id; m_back_id = back_id;
     m_front = front.bitmap(); m_back = back.bitmap();
+    // Store replacement can supersede an already queued paint. A stable page
+    // must repaint its new stores even when no DOM or viewport change follows.
+    if (m_page && m_page->top_level_traversable_is_initialized()) {
+        m_page->top_level_traversable()->set_needs_repaint();
+        Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
+    }
 }
 void ShellView::page_did_paint(Gfx::IntRect const&, i32 bitmap_id)
 {
     aluminos_browser_v1_assert_owner_thread();
     if (!m_open) return;
     auto bitmap = bitmap_id == m_front_id ? m_front : bitmap_id == m_back_id ? m_back : nullptr;
+    if (m_id==2) dbgln("Shell paint view={} bitmap={} found={}",m_id,bitmap_id,!!bitmap);
     if (m_open && bitmap) {
 #ifdef ALUMINOS_NATIVE_SURFACES
         // Registered native storage is transferred by identity. No foreign pixel
         // snapshot, wire representation or format-conversion allocation.
         aluminos_surface_v1_present(m_id, reinterpret_cast<uintptr_t>(bitmap->scanline_u8(0)));
 #else
-        auto copied = bitmap->clone();
-        if (copied.is_error()) {
-            if (on_error) on_error(copied.error());
-        } else {
-            auto* owner = new NonnullRefPtr<Gfx::Bitmap>(copied.release_value());
-            auto& frame = **owner;
-            VERIFY(frame.format() == Gfx::BitmapFormat::BGRA8888);
-            VERIFY(frame.alpha_type() == Gfx::AlphaType::Premultiplied);
-            aluminos_browser_v1_present({ m_id, frame.scanline_u8(0), static_cast<uint32_t>(frame.width()),
-                static_cast<uint32_t>(frame.height()), frame.pitch(), ALUMINOS_BROWSER_BGRA8888,
-                ALUMINOS_BROWSER_PREMULTIPLIED, owner,
-                [](void* p) { delete static_cast<NonnullRefPtr<Gfx::Bitmap>*>(p); } });
-        }
+        // The renderer cannot reuse this store until ready_to_paint() below.
+        // Native present synchronously copies its pixels into an owned Image
+        // and releases this strong reference before returning, even on rejection.
+        auto* owner = new NonnullRefPtr<Gfx::Bitmap>(bitmap.release_nonnull());
+        auto& frame = **owner;
+        VERIFY(frame.format() == Gfx::BitmapFormat::BGRA8888);
+        VERIFY(frame.alpha_type() == Gfx::AlphaType::Premultiplied);
+        aluminos_browser_v1_present({ m_id, frame.scanline_u8(0), static_cast<uint32_t>(frame.width()),
+            static_cast<uint32_t>(frame.height()), frame.pitch(), ALUMINOS_BROWSER_BGRA8888,
+            ALUMINOS_BROWSER_PREMULTIPLIED, owner,
+            [](void* p) { delete static_cast<NonnullRefPtr<Gfx::Bitmap>*>(p); } });
 #endif
     }
     // Native publication releases the previous retained reader before reuse.
-    // The legacy snapshot path retains its original isolation contract.
+    // The snapshot adapter has completed its owned copy before this ACK.
     page().top_level_traversable()->ready_to_paint();
 }
 void ShellView::page_did_request_alert(String const&)

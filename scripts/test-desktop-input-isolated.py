@@ -32,6 +32,16 @@ def mode_geometry_matches(serial,width,height,frame_size):
         and tuple(map(int,viewports[-1]))==(width,height)
         and re.search(rf'output-mode width={width} height={height}(?=\s|$)',serial) is not None)
 
+KVM_CPU='host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
+TCG_CPU='Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce'
+def launch_profile(contract):
+    fields=dict(line.split('=',1) for line in contract.splitlines() if '=' in line)
+    accelerator=fields.get('accelerator','tcg')
+    if fields.get('cpus')!='1' or fields.get('memory')!='8192MiB':raise ValueError('closed desktop geometry required')
+    if (accelerator,fields.get('cpu')) not in (('kvm',KVM_CPU),('tcg',TCG_CPU)):
+        raise ValueError('unsupported desktop CPU/accelerator combination')
+    return accelerator,fields['cpu']
+
 class Qmp:
     def __init__(self,path,log):
         self.s=socket.socket(socket.AF_UNIX);self.s.settimeout(10);self.s.connect(str(path));self.f=self.s.makefile('rwb');self.log=log;self.seq=0
@@ -49,7 +59,10 @@ class Qmp:
             if row.get('id')==self.seq:
                 if 'error' in row:raise RuntimeError(row)
                 return row['return']
-    def close(self):self.f.close();self.s.close()
+    def close(self):
+        try:self.f.close()
+        except OSError:pass  # Guest fatal/closed socket must not skip child cleanup.
+        finally:self.s.close()
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -59,6 +72,8 @@ def main():
     p.add_argument('--expect-backlog',action='store_true')
     p.add_argument('--qemu-kind',choices=('audio','input'),default='input')
     p.add_argument('--gtk-scale',type=int,choices=(1,2),default=1)
+    p.add_argument('--startup-only',action='store_true',help='verify automatic native Library and real GTK input')
+    p.add_argument('--window-size',type=int,nargs=2,metavar=('WIDTH','HEIGHT'),help='physical guest size for isolated native-pixel startup')
     p.add_argument('--inside',action='store_true',help=argparse.SUPPRESS)
     a=p.parse_args();out=a.output.resolve();image=a.image.resolve()
     if not any(out.is_relative_to(ROOT/d) for d in ('target','artifacts')):raise ValueError('ignored output required')
@@ -81,6 +96,7 @@ def main():
     expected_qemu=pin('qemu_x86_desktop_'+a.qemu_kind+'_binary')
     assert sha(a.qemu)==expected_qemu
     assert 'qemu-sha256='+expected_qemu in (image/'fat/launch-contract').read_text()
+    accelerator,cpu=launch_profile((image/'fat/launch-contract').read_text())
     original=json.loads((image/'local-desktop-original-manifest.json').read_text())
     for name,row in original['files'].items():assert sha(image/'fat'/name)==row['sha256'],name
     save(out/'inputs.json',{'image':original,'qemu':sha(a.qemu),'backend':sha(a.backend),
@@ -122,7 +138,7 @@ def main():
         (out/'https/ready').unlink(missing_ok=True)
         spawn('fixture',[sys.executable,'-B',str(out/'fixture.py'),'serve_desktop_media',str(out/'https')],fixture_env)
         wait_for(lambda:(out/'https/ready').exists(),10,'private HTTPS fixture')
-        args=[str(a.qemu),'-machine','pc-q35-8.2,acpi=on','-accel','tcg','-cpu','Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce',
+        args=[str(a.qemu),'-machine','pc-q35-8.2,acpi=on','-accel',accelerator,'-cpu',cpu,
             '-device','isa-debug-exit,iobase=0xf4,iosize=0x04','-m','8192M','-smp','1','-display','gtk,zoom-to-fit=on','-monitor','none','-nic','none','-no-reboot',
             '-drive',f'if=pflash,format=raw,readonly=on,file={out}/CODE.fd','-drive',f'if=pflash,format=raw,file={out}/VARS.fd',
             '-drive',f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{out}/fat','-device','virtio-blk-pci,drive=esp',
@@ -136,6 +152,8 @@ def main():
             vm=subprocess.Popen(args,cwd=out,env=env,stdout=log,stderr=error);children.append(vm)
         wait_for(lambda:(out/'qmp.sock').exists(),15,'own QMP')
         q=Qmp(out/'qmp.sock',out/'qmp.jsonl')
+        result['acceleration']=q.call('query-kvm')
+        assert result['acceleration']['enabled']==(accelerator=='kvm')
         def capture(name):
             path=out/(name+'.png');q.call('screendump',{'filename':str(path),'format':'png'});return path
         def xd(*commands):return subprocess.check_output([str(xdo),*map(str,commands)],env=env,text=True).strip()
@@ -161,6 +179,49 @@ def main():
             capture(f'mode-{width}x{height}')
         def click(x,y):
             xd('mousemove','--window',window,x*a.gtk_scale,(y+27)*a.gtk_scale);time.sleep(.08);xd('click','1')
+        if a.startup_only:
+            from PIL import Image
+            from shell_oracle import match_body,match_overlay,proofs
+            def library_ready():
+                serial_text=text();image=Image.open(capture('library-wait')).convert('RGB')
+                bodies=[p for p in proofs(serial_text) if p[0]==3]
+                if not bodies:return False
+                regions=bodies[-1][4];left=min(r[0] for r in regions);top=min(r[1] for r in regions)
+                right=max(r[0]+r[2] for r in regions);bottom=max(r[1]+r[3] for r in regions)
+                # Real folder/file icons below toolbar; Loading/chrome cannot
+                # satisfy this even if an early body has been published.
+                icons=image.crop((left,max(top+110,0),min(left+70,right),bottom))
+                blue=sum(1 for r,g,b in icons.getdata() if b>100 and g>70 and r<80)
+                return ('shell-local-desktop root=Ok(())' in serial_text
+                    and 'derp-native launch view=3 status=0 producer=1' in serial_text
+                    and 'DERP GET /api/files?virtual_browser=true&dir=&offset=0 status=200' in (out/'fixture.log').read_text(errors='replace')
+                    and blue>=12 and match_body(image.width,image.height,image.tobytes(),serial_text,view=3)
+                    and match_overlay(image.width,image.height,image.tobytes(),serial_text))
+            wait_for(library_ready,60,'automatic populated native Library')
+            capture('initial-populated-library')
+            if a.window_size:
+                resize(*a.window_size)
+                wait_for(library_ready,20,'populated Library after native mode change')
+            native_image=Image.open(capture('automatic-library')).convert('RGB')
+            if a.gtk_scale==1:
+                # The GUI must display guest pixels 1:1, not interpolate a
+                # lower-resolution image. Xvfb has no compositor or WM borders;
+                # the GTK menu is exactly27 physical pixels in this profile.
+                virtual_screen('native-pixel-display')
+                geometry=dict(line.split('=',1) for line in xd('getwindowgeometry','--shell',window).splitlines())
+                x,y=int(geometry['X']),int(geometry['Y'])+27
+                screen=Image.open(out/'native-pixel-display.png').convert('RGB')
+                shown=screen.crop((x,y,x+native_image.width,y+native_image.height))
+                assert shown.tobytes()==native_image.tobytes(),'GTK enlarged, filtered or cropped native framebuffer'
+                result['host_pixels_equal_guest']=True
+            started=time.monotonic();click(136,20)
+            def popup_ready():
+                image=Image.open(capture('startup-popup')).convert('RGB')
+                return image.getpixel((20,60))==(27,41,60) and image.getpixel((20,450))==(27,41,60)
+            wait_for(popup_ready,5,'real GTK launcher click')
+            result.update(qualified=True,native_library=True,gtk_click_seconds=time.monotonic()-started)
+            q.call('quit');assert vm.wait(timeout=10)==0;result['qmp_quit_ack']=True
+            return 0
         resize(2366,1273)
         from PIL import Image
         from shell_oracle import match_body,match_overlay,proofs

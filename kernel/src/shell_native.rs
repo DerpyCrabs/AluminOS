@@ -45,6 +45,14 @@ pub fn start() {
  let status=unsafe {aluminos_shell_v1_start_desktop(2,html.as_ptr(),html.len())};
  crate::browser_guest::native_failure(format_args!("shell-start status={status}"));
  assert_eq!(status,0,"shell view startup");
+ #[cfg(feature="test-browser-local-desktop")]
+ {
+  // Use the same owned native launch as the shell's application button. The
+  // ordinary primary browser has no Derp installer and must remain alive.
+  let result=crate::derp_native::request_root();
+  crate::browser_guest::native_failure(format_args!("shell-local-desktop root={result:?}"));
+  result.expect("local desktop native library startup");
+ }
 }
 pub fn tick() {
  crate::derp_native::poll();

@@ -159,7 +159,7 @@ impl State {
     }
     /// Consume hardware output changes on the engine owner before input routing.
     /// Foreign viewport negotiation is queued by the caller after this borrow.
-    pub fn poll_output(&mut self)->Result<Option<Vec<crate::browser_input::Command>>,()> {
+    pub fn poll_output(&mut self,ensure_heap:impl FnOnce(usize)->Result<(),()>)->Result<Option<Vec<crate::browser_input::Command>>,()> {
         let Some(info)=self.display.poll_mode_change().map_err(|_|())? else {return Ok(None);};
         if self.shell_view.is_some() && aluminos_desktop::shell::validate_output(info.width(),info.height()).is_err() {
             crate::browser_guest::native_failure(format_args!("output-suspended physical={}x{} logical={}x{}",info.width(),info.height(),self.logical_output.width(),self.logical_output.height()));
@@ -170,7 +170,10 @@ impl State {
             return Ok(Some(Vec::new()));
         }
         let resumed=self.output_suspended;
-        let output=Frame::new(info.width(),info.height(),info.width() as usize*4).map_err(|_|())?;
+        let stride=(info.width() as usize).checked_mul(4).ok_or(())?;
+        let bytes=stride.checked_mul(info.height() as usize).filter(|bytes|*bytes<=isize::MAX as usize).ok_or(())?;
+        ensure_heap(bytes)?;
+        let output=Frame::new(info.width(),info.height(),stride).map_err(|_|())?;
         let viewports=if self.shell_view.is_some() {
             self.window_registry.reflow_output(&mut self.desktop,info.width(),info.height()).map_err(|_|())?
         } else {
@@ -602,7 +605,9 @@ impl State {
         if !self.accepts_view(f.view_id) {
             return Err(());
         }
-        let image = unsafe { aluminos_browser_services::copy_image(f) }.map_err(|_| ())?;
+        let image = unsafe { aluminos_browser_services::copy_image(f) }.map_err(|error| {
+            crate::browser_guest::native_failure(format_args!("frame-rejected view={} size={}x{} stride={} error={error:?} heap-used={} heap-capacity={}",f.view_id,f.width,f.height,f.stride,crate::HEAP.used_bytes(),crate::HEAP.capacity_bytes()));
+        })?;
         if f.view_id != self.view_id {
             return self.present_image(f.view_id,image);
         }

@@ -38,6 +38,9 @@ mod browser_idle;
 #[cfg(feature="test-browser-audio")]
 mod browser_audio;
 mod copy_profile;
+#[cfg(feature="test-cxx")]
+#[path="../../arch/x86_64/memory_ops.rs"]
+mod native_memory_copy;
 #[cfg(feature="test-mapping-benchmark")]
 mod mapping_benchmark;
 #[cfg(feature="test-memory-compare")]

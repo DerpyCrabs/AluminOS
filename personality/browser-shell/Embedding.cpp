@@ -3,6 +3,7 @@
 #include <AluminOSBrowser/NativeView.h>
 #endif
 #include <AK/HashTable.h>
+#include <AK/NumericLimits.h>
 #include <AK/Time.h>
 #include <AluminOSBrowser/OwnedTask.h>
 #include <aluminos/browser-v1.h>
@@ -72,9 +73,24 @@ u32 enqueue(u64 id, Web::InputEvent event)
 {
     auto* view=find(id);
     if (!view) return 2;
-    if (view->input_event_queue().size() >= 256) return ALUMINOS_INTERACTION_BUSY;
+    auto& queue=view->input_event_queue();
+    // Match the upstream WebContent ingress optimization, restricted to moves
+    // with unchanged input state. Only the still-unprocessed tail is replaced;
+    // upstream removes an event before invoking its Page handler.
+    if (auto* incoming=event.get_pointer<Web::MouseEvent>(); incoming && incoming->type==Web::MouseEvent::Type::MouseMove && !queue.is_empty()) {
+        auto& tail=queue.tail();
+        auto* previous=tail.event.get_pointer<Web::MouseEvent>();
+        if (tail.page_id==id && previous && previous->type==incoming->type
+            && previous->buttons==incoming->buttons && previous->modifiers==incoming->modifiers) {
+            if (tail.coalesced_event_count==NumericLimits<size_t>::max()) return ALUMINOS_INTERACTION_BUSY;
+            tail.event=move(event);
+            ++tail.coalesced_event_count;
+            return 0;
+        }
+    }
+    if (queue.size() >= 256) return ALUMINOS_INTERACTION_BUSY;
 
-    view->input_event_queue().enqueue(Web::QueuedInputEvent { id, move(event), 0 });
+    queue.enqueue(Web::QueuedInputEvent { id, move(event), 0 });
     Web::HTML::main_thread_event_loop().schedule();
     return 0;
 }

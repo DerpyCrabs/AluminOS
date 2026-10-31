@@ -125,6 +125,23 @@ impl BootstrapHeap {
         self.with_state(|state| if state.ready { state.capacity } else { 0 })
     }
 
+    /// Read-only contiguous-fit query; it never reserves or changes a bitmap.
+    /// The owner must prevent intervening allocations before using this result.
+    pub fn can_allocate(&self, layout: Layout) -> bool {
+        let base=self.arena.0.get() as usize;
+        self.with_state(|state| state.ready && (
+            BOOT_SHAPE.find(&state.index,&state.used,base,layout).is_some()
+            || state.regions.iter().flatten().any(|region| match region.shape {
+                Some(shape)=>shape.find(&region.index,&region.used,region.base as usize,layout).is_some(),
+                None=>find(&region.used,region.bytes/UNIT,region.base as usize,layout).is_some(),
+            })
+        ))
+    }
+
+    pub(crate) fn has_growth_slot(&self) -> bool {
+        self.with_state(|state| state.ready && state.regions.iter().any(Option::is_none))
+    }
+
     /// Publish prepared metadata atomically without allocating under the lock.
     /// On rejection metadata is released only AFTER the lock has been released.
     ///
@@ -133,8 +150,11 @@ impl BootstrapHeap {
     /// backing owner. The pointer must originate from that owner, whose normal
     /// WB RW/NX bytes remain mapped, initialized and free of external aliases.
     /// On rejection no backing is accessed, and the owner may be released.
-    /// The bootstrap init execution contract still applies: masked interrupts,
-    /// sole CPU, no ISR/fault allocation, no concurrent growth or reentrancy.
+    /// The execution contract still applies: masked interrupts, sole CPU (or
+    /// sole affine non-SMP engine after startup), no ISR/fault allocation,
+    /// concurrent growth, allocator reentry or yield. Native service ABI entry
+    /// is permitted with no Host/allocator lock held; growth invokes no foreign
+    /// code and must not reenter the service or relinquish producer ownership.
     pub(crate) unsafe fn publish(&'static self, region: Region) -> Result<(), GrowError> {
         let mut pending = Some(region);
         self.with_state(|state| {
@@ -200,6 +220,13 @@ pub enum GrowError {
     Overlap,
     Capacity,
     Metadata,
+}
+
+/// Checked page rounding for explicit demand; grants no backing authority.
+pub(crate) fn growth_bytes(bytes: usize) -> Result<usize,GrowError> {
+    bytes.checked_add(PAGE-1).map(|bytes|bytes/PAGE*PAGE)
+        .filter(|bytes|*bytes!=0 && *bytes<=isize::MAX as usize)
+        .ok_or(GrowError::InvalidRange)
 }
 
 /// Prepared numeric metadata; construction alone grants no memory authority.
@@ -286,7 +313,7 @@ fn mark(used: &mut [usize], mut start: usize, count: usize, occupied: bool) {
         start += take;
     }
 }
-fn reserve(used: &mut [usize], capacity: usize, base: usize, layout: Layout) -> Option<usize> {
+fn find(used: &[usize], capacity: usize, base: usize, layout: Layout) -> Option<usize> {
     let count = units(layout)?;
     let last = capacity.checked_sub(count)?;
     let align = layout.align().max(UNIT);
@@ -304,12 +331,17 @@ fn reserve(used: &mut [usize], capacity: usize, base: usize, layout: Layout) -> 
         let end = next_bit(used, candidate, candidate + count, true)
             .unwrap_or(candidate + count);
         if end == candidate + count {
-            mark(used, candidate, count, true);
             return Some(candidate * UNIT);
         }
         candidate = end + 1;
     }
     None
+}
+
+fn reserve(used: &mut [usize], capacity: usize, base: usize, layout: Layout) -> Option<usize> {
+    let offset=find(used,capacity,base,layout)?;
+    mark(used,offset/UNIT,units(layout)?,true);
+    Some(offset)
 }
 
 /// Summaries select a candidate; the authoritative bitmap still admits the run.

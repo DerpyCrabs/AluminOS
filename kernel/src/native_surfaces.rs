@@ -51,8 +51,8 @@ impl<W: Copy + Eq> State<W> {
         // Gfx's wrapper may describe stride*height bytes, including final row
         // padding. That entire span must remain within this allocation.
         let span = stride.checked_mul(height as usize).ok_or(Error::Invalid)?;
-        if width == 0 || height == 0 || layout.width > 8192 || layout.height > 8192
-            || bytes > aluminos_browser_services::PIXEL_LIMIT
+        if width == 0 || height == 0
+            || bytes > aluminos_browser_services::PIXEL_ADDRESS_LIMIT
             || layout.x.checked_add(width).is_none_or(|n| n > layout.width)
             || layout.y.checked_add(height).is_none_or(|n| n > layout.height)
             || offset.checked_add(span).is_none_or(|n| n > bytes) { return Err(Error::Invalid); }

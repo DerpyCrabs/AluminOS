@@ -12,18 +12,25 @@ unrelated performance or bootstrap experiments while completing this handoff.
 Preserve the single process, shared address space and privilege
 level; do not add security boundaries, Linux, Wayland or portals to the guest.
 
-Handoff: development is paused at the user's request. The current x86-64 OS is
-retained in a visible native-host QEMU/TCG window with its owned app backend and
-HTTPS fixture. Device, shell/input/navigation/mode and PNG gates have scoped
-x86 results; this is not full feature parity. Genuine audio extent, intermittent
-secondary app readiness/clipboard/feed and full media lifecycle remain open.
-Failed runs and unsupported experiments remain preserved and unpromoted.
-See `tests/x86-platform/README.md` for the running desktop and remaining limits.
+The visible handoff failed again: input/rendering froze despite isolated passes.
+No owned visible VM is running. Continue only off-desktop reproduction and the
+requested mouse/freezing repairs; do not launch another visible VM until the
+user explicitly asks. A ready marker, populated frame or isolated pass does not
+qualify the failed delivery. Preserve every failed run and keep the broader goal
+paused outside these repairs.
 
-The subsequent click/resolution report exposed gaps in the GUI handoff. The
-input/backpressure, GTK HiDPI and preferred-window fixes are qualified only in
-isolated test instances; they have deliberately not been applied to the user's
-visible VM. See `board/qemu-q35/input-qemu/README.md`. Broader goal pause remains.
+The desktop must use the user's existing local app server on port3001, with a
+configurable external HTTP(S) server. The current host gateway is a client path,
+not a guest-hosted server. Guest-hosted server support remains unfinished.
+All guest UI must be rendered by Ladybird, including currently Rust-rendered
+chrome/preedit fallbacks; those are known unmet requirements. Mouse/freezing
+comes first; UI migration is not a reason to delay that repair.
+
+KVM, actual framebuffer/display pixel equality, geometry/resource admission and
+app startup have scoped isolated results. They do not establish that the original
+freeze is fixed. Genuine audio extent, intermittent secondary app readiness,
+clipboard/feed and full media lifecycle also remain open. See
+`board/qemu-q35/input-qemu/README.md` and `tests/x86-platform/README.md`.
 
 The work comprises correctness and missing functionality; a Ladybird-rendered
 desktop shell with panel, decorations and composed browser content; EffectWeb

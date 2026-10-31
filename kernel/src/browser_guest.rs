@@ -517,7 +517,7 @@ fn setup(boot: Boot) -> Started {
         aluminos_scene::Color::rgba(240,240,240,255)));
     require(desktop.set_resizable(window,!cfg!(feature="test-browser-scanout")));
     let output = require(aluminos_scene::Frame::new(1024,768,4096));
-    let owner: &'static BrowserOwner = Box::leak(Box::new(unsafe {BrowserOwner::new(host,
+    let owner: &'static BrowserOwner = Box::leak(Box::new(unsafe {BrowserOwner::new(host,frames,
         scheduler_access(),initial().id,crate::browser_owner::Hooks {context:context_ok,fatal:owner_fatal}, inputs,
         crate::browser_services::Inputs {
             #[cfg(not(feature="test-browser-smp"))] network,

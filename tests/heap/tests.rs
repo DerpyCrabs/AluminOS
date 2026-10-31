@@ -46,6 +46,7 @@ fn layouts_alignment_and_nonoverlap() {
         for align in [1, 2, 8, 16, 32, 256, 4096, 65536] {
             for size in [1, 15, 16, 17, 63, 4097] {
                 let layout = Layout::from_size_align(size, align).unwrap();
+                assert!(HEAP.can_allocate(layout));
                 let p = HEAP.alloc(layout);
                 assert!(!p.is_null());
                 assert_eq!(p as usize % align, 0);
@@ -292,5 +293,47 @@ fn dynamic_unwind_and_failed_realloc_preserve_baseline() {
         assert_eq!(HEAP.used_bytes(), baseline);
         drop(bootstrap);
         assert_eq!(HEAP.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn contiguous_fit_query_is_read_only_and_explicit_growth_repairs_fragmentation() {
+    static HEAP: BootstrapHeap = BootstrapHeap::new();
+    let quarter=Layout::from_size_align(ARENA_BYTES/4,4096).unwrap();
+    let half=Layout::from_size_align(ARENA_BYTES/2,4096).unwrap();
+    assert!(!HEAP.can_allocate(half));
+    ready(&HEAP);
+    unsafe {
+        let blocks=[HEAP.alloc(quarter),HEAP.alloc(quarter),HEAP.alloc(quarter),HEAP.alloc(quarter)];
+        assert!(blocks.iter().all(|pointer|!pointer.is_null()));
+        HEAP.dealloc(blocks[0],quarter);HEAP.dealloc(blocks[2],quarter);
+        let used=HEAP.used_bytes();let capacity=HEAP.capacity_bytes();
+        assert_eq!(capacity-used,half.size());
+        for _ in 0..3 {
+            assert!(!HEAP.can_allocate(half));
+            assert!(HEAP.can_allocate(quarter));
+            assert_eq!((HEAP.used_bytes(),HEAP.capacity_bytes()),(used,capacity));
+        }
+        assert!(HEAP.alloc(half).is_null());
+        // The existing fixture publishes genuine retained, page-aligned host
+        // RAM. It never fabricates Frames or weakens the adapter's authority.
+        HEAP.publish(region(half.size())).unwrap();
+        assert!(HEAP.can_allocate(half));
+        let grown=HEAP.alloc(half);assert!(!grown.is_null());
+        assert!(!HEAP.can_allocate(half));
+        HEAP.dealloc(grown,half);HEAP.dealloc(blocks[1],quarter);HEAP.dealloc(blocks[3],quarter);
+        assert_eq!(HEAP.used_bytes(),0);
+    }
+}
+
+#[test]
+fn explicit_growth_rounds_demand_and_rejects_unrepresentable_extents() {
+    assert_eq!(heap::growth_bytes(1),Ok(4096));
+    assert_eq!(heap::growth_bytes(4096),Ok(4096));
+    assert_eq!(heap::growth_bytes(4097),Ok(8192));
+    let largest=(isize::MAX as usize)&!4095;
+    assert_eq!(heap::growth_bytes(largest),Ok(largest));
+    for bytes in [0,largest+1,isize::MAX as usize,usize::MAX] {
+        assert_eq!(heap::growth_bytes(bytes),Err(heap::GrowError::InvalidRange));
     }
 }

@@ -6,6 +6,7 @@ version = 1
 [budget]
 "arch/aarch64/mod.rs" = 8
 "arch/x86_64/mod.rs" = 6
+"arch/x86_64/memory_ops.rs" = 1 # ADR0134: unsafe C ABI declaration for scalar memcpy assembly.
 "board/qemu-q35/mod.rs" = 3
 "board/qemu-virt/mod.rs" = 4
 "drivers/serial/src/lib.rs" = 0
@@ -71,7 +72,7 @@ version = 1
 "arch/aarch64/memory_probe.rs" = 4
 "arch/x86_64/memory_probe.rs" = 6
 "kernel/src/heap.rs" = 7
-"tests/heap/tests.rs" = 13
+"tests/heap/tests.rs" = 14 # Genuine retained backing for fragmented fit-query/growth regression.
 "tests/heap/freestanding.rs" = 0
 "ui/scene/src/lib.rs" = 0
 "ui/scene/tests/scene.rs" = 0
@@ -297,6 +298,7 @@ version = 1
 
 # Scoped owned-view source review, audits/2026-10-27-owned-vm-integration-source.md.
 "arch/x86_64/mapping_owner.rs" = 8
+"arch/x86_64/owned_bounds.rs" = 0
 "kernel/memory/tests/removal.rs" = 6
 
 # Browser queue/services and VM source reviews, 2026-10-27; thread fixes remain separate.
@@ -309,8 +311,8 @@ version = 1
 "personality/browser-services/src/lib.rs" = 34
 "kernel/src/browser_services.rs" = 10
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 23 # ADR0065: fallible queue wrapper, same task ownership
-"tests/browser-services/src/lib.rs" = 21 # One admitted descriptor helper for Fetch framing regressions.
+"kernel/src/browser_owner.rs" = 24 # Explicit sole-engine local-desktop heap growth under IRQ mask with genuine Frames.
+"tests/browser-services/src/lib.rs" = 22 # Owned large-resize snapshot fixture; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
 "personality/libc/runtime/src/range_index.rs" = 0
 
@@ -340,7 +342,7 @@ version = 1
 "tests/personality-backend/vm-fixture.rs" = 4
 
 # Reviewed bounded owned publication: audits/2026-10-27-browser-render-capacity.md.
-"kernel/memory/tests/owned_burst.rs" = 6
+"kernel/memory/tests/owned_burst.rs" = 8 # Real-arena whole-owner incremental admission and publication regression.
 "arch/x86_64/owned_ranges.rs" = 0
 "kernel/memory/tests/virtual_reuse.rs" = 0
 

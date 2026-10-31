@@ -155,8 +155,8 @@ mod adapter {
     pub(super) fn veto(v:u64,t:u64){RUNTIME.finish_close(v,t,false).unwrap();}
     pub(super) fn producer()->Option<aluminos_derp::feed::Producer>{feed_producer()}
     fn feed_producer()->Option<aluminos_derp::feed::Producer>{feed::test_producer()}
-    pub(super) fn ready(v: u64) {
-        RUNTIME.ready(v).unwrap();
+    pub(super) fn ready(v: u64) -> aluminos_derp::Target {
+        RUNTIME.ready(v).unwrap()
     }
     pub(super) fn begin(v: u64) -> u64 {
         RUNTIME.begin_close(v).unwrap()
@@ -179,10 +179,12 @@ extern "C" fn aluminos_derp_v1_create(
     view: u64,
     width: u32,
     height: u32,
-    _: *const u8,
-    _: usize,
+    url: *const u8,
+    length: usize,
 ) -> CreateResult {
     foreign();
+    assert!(!url.is_null());
+    assert_eq!(length,b"https://aluminos.test/desktop".len());
     COMPOSITION.with(|s|{
         let s=s.borrow();let(d,r)=s.as_ref().unwrap();
         let window=r.live().find(|(_,v,_,_,_)|v.0==view).unwrap().2;
@@ -298,11 +300,17 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert!(FOCUSED.with(|f|f.borrow().is_empty()));
     FACTORY.with(|f| f.set((0, 1)));
     adapter::request_root().unwrap();
+    assert_eq!(adapter::pending(), 1);
+    assert_eq!(QUEUE.with(|q|q.borrow().len()), 1);
+    assert_eq!(live(), [1, 2], "startup remains queued until the owner runs it");
     run_one();
     assert_eq!(live(), [1, 2, 4]);
     assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4]);
     assert_eq!(CHANGES.with(Cell::get), 3);
-    adapter::ready(4);
+    let opened=adapter::ready(4);
+    assert_eq!(opened.kind,aluminos_derp::Kind::Directory);
+    assert_eq!(opened.path,"");
+    assert!(!opened.reader);
     assert_eq!(CHANGES.with(Cell::get), 3); // Read/ready performs no redundant redraw.
     let token = adapter::begin(4);
     REJECT.with(|r| r.set(true));

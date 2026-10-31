@@ -13,6 +13,44 @@ import sys
 import time
 import threading
 
+DEFAULT_APP_SERVER = 'http://127.0.0.1:3001'
+
+
+def app_server_origin(value):
+    """Validate the real server reached through the host desktop-client gateway."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    if not isinstance(value, str) or not value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError('application server must be an HTTP(S) origin')
+    url = urlsplit(value)
+    try:
+        hostname, port = url.hostname, url.port
+        if (url.scheme not in ('http', 'https') or not hostname or
+            url.username is not None or url.password is not None or
+            url.path not in ('', '/') or '?' in value or '#' in value or
+            (port is not None and not 1 <= port <= 65535)):
+            raise ValueError('application server must be an HTTP(S) origin without credentials or a path')
+        try:
+            address = ipaddress.ip_address(hostname)
+            host = f'[{address}]' if address.version == 6 else str(address)
+        except ValueError:
+            host = hostname.encode('idna').decode('ascii').lower()
+            labels = host.removesuffix('.').split('.')
+            if len(host) > 253 or any(not re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', label) for label in labels):
+                raise ValueError('invalid application server hostname')
+        # urlsplit treats an empty explicit port as absent; reject that typo.
+        if url.netloc.endswith(':'):
+            raise ValueError('application server port is empty')
+        return f'{url.scheme}://{host}' + (f':{port}' if port is not None else '')
+    except (UnicodeError, ValueError) as error:
+        raise ValueError('invalid application server origin') from error
+
+
+def serve_desktop_client(directory, port=18444):
+    """Host gateway to an existing server; this does not run a guest-owned server."""
+    origin = app_server_origin(os.environ.get('ALUMINOS_APP_SERVER', DEFAULT_APP_SERVER))
+    serve(directory, handshake_timeout=30, port=port, app_server=origin)
+
 
 def derp_origin(value):
     """A dedicated host-side backend for real app compatibility experiments.
@@ -252,7 +290,9 @@ window.inputLatency={sequence:0,keys:0,wheels:0,scrolls:0,scrollTop:0};
 </script><meta name="fixture-nonce" content="''' + nonce + '">').encode()
 
 
-def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443, shell_input=False, video=False):
+def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443, shell_input=False, video=False, app_server=None):
+    if app_server is not None:
+        app_server = app_server_origin(app_server)
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
@@ -267,14 +307,15 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
         def log_message(self, *args):
             pass
         def derp_proxy(self):
-            origin = os.environ.get('ALUMINOS_DERP_ORIGIN')
+            origin = app_server if app_server is not None else os.environ.get('ALUMINOS_DERP_ORIGIN')
             if origin is None:
                 return False
             if self.headers.get_all('Host') != ['aluminos.test']:
                 self.send_error(400)
                 return True
             import http.client
-            port = derp_origin(origin)
+            if app_server is None:
+                port = derp_origin(origin)
             length = int(self.headers.get('Content-Length', '0'))
             if length < 0 or length > 16 * 1024 * 1024:
                 self.send_error(413)
@@ -282,11 +323,22 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             body = self.rfile.read(length) if length else None
             headers = {k:v for k,v in self.headers.items()
                        if k.lower() not in ('host','connection','accept-encoding','content-length')}
-            connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+            if app_server is None:
+                connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+            else:
+                from urllib.parse import urlsplit
+                upstream = urlsplit(app_server)
+                if upstream.scheme == 'https':
+                    connection = http.client.HTTPSConnection(upstream.hostname, upstream.port, timeout=30,
+                        context=ssl.create_default_context())
+                else:
+                    connection = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=30)
+            started = False
             try:
                 connection.request(self.command, self.path, body=body, headers=headers)
                 response = connection.getresponse()
                 self.send_response(response.status)
+                started = True
                 for key,value in response.getheaders():
                     if key.lower() not in ('connection','transfer-encoding','content-length'):
                         self.send_header(key,value)
@@ -309,6 +361,11 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 if chunked: self.wfile.write(b'0\r\n\r\n')
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 pass
+            except (OSError, http.client.HTTPException):
+                if app_server is None:
+                    raise
+                if not started:
+                    self.send_error(502, 'Application server unavailable')
             finally:
                 connection.close()
                 self.close_connection=True
@@ -456,7 +513,7 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 super().process_request_thread(request, address)
             finally:
                 self.slots.release()
-    class Server(BoundedThreads if stress_gate or os.environ.get('ALUMINOS_DERP_ORIGIN') else http.server.HTTPServer):
+    class Server(BoundedThreads if stress_gate or app_server is not None or os.environ.get('ALUMINOS_DERP_ORIGIN') else http.server.HTTPServer):
         allow_reuse_address = True
         def get_request(self):
             sock, address = super().get_request()
@@ -487,4 +544,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_desktop_client':serve_desktop_client, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])

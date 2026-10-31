@@ -35,6 +35,7 @@ impl Drop for IrqMask<'_> {
 }
 pub struct BrowserOwner {
     host: &'static BootstrapHost,
+    frames: &'static crate::frame_owner::Frames,
     wake: ExecutorWake,
     hooks: Hooks,
     state: RefCell<State>,
@@ -58,7 +59,8 @@ struct NativeSeat {
 unsafe impl Sync for BrowserOwner {}
 impl BrowserOwner {
     /// # Safety
-    /// Host/scheduler/device/network/window must be the real admitted resources.
+    /// Host/Frames/scheduler/device/network/window must be the real admitted resources.
+    /// Frames and their unchanged Normal WB RW/NX mappings remain retained.
     /// Called on the registered running engine task (never dispatcher); owner is
     /// its authentic Thread::id. Context hook proves admitted fixed foreground homes, outside
     /// IRQ/panic and without migration. Local remains sole-CPU; Homes must
@@ -69,6 +71,7 @@ impl BrowserOwner {
     /// across service calls. Dispatcher drives Host timers and Scheduler::run.
     pub unsafe fn new(
         host: &'static BootstrapHost,
+        frames: &'static crate::frame_owner::Frames,
         scheduler: impl Into<Access<ClockIrq<'static>>>,
         owner: ThreadId,
         hooks: Hooks,
@@ -102,6 +105,7 @@ impl BrowserOwner {
         let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
         let result = Self {
             host,
+            frames,
             wake,
             hooks,
             state: RefCell::new(state),
@@ -213,6 +217,26 @@ impl BrowserOwner {
     pub fn callbacks(&self) -> Callbacks {
         self.callbacks
     }
+    /// Admit one contiguous raster allocation on the sole engine owner.
+    /// This is explicit local-desktop resource growth, never an allocator hook.
+    fn ensure_heap(&self, bytes: usize) -> Result<(),()> {
+        if !cfg!(all(feature="test-browser-local-desktop",not(feature="test-browser-smp"))) {return Ok(());}
+        self.assert_owner();
+        let layout=core::alloc::Layout::from_size_align(bytes,1).map_err(|_|())?;
+        let _mask=self.irq_mask();
+        if crate::HEAP.can_allocate(layout) {return Ok(());}
+        let used=crate::HEAP.used_bytes();let capacity=crate::HEAP.capacity_bytes();
+        let (_,free,largest)=self.frames.availability();
+        // SAFETY: constructor retains genuine Frames and unchanged mappings;
+        // this profile is the sole affine non-SMP engine with IRQs masked.
+        // No allocator/Host lock is held. Growth never calls foreign code,
+        // yields or reenters; an incoming service Frame remains owned until
+        // consume_frame completes and invokes its separate release callback.
+        let result=unsafe {crate::heap_growth::grow(&crate::HEAP,self.frames,bytes)};
+        let fits=result.is_ok() && crate::HEAP.can_allocate(layout);
+        crate::browser_guest::native_failure(format_args!("heap-demand bytes={bytes} used={used} capacity={capacity} frames-free={free} frames-largest={largest} growth={result:?} new-capacity={} fits={fits}",crate::HEAP.capacity_bytes()));
+        if fits {Ok(())} else {Err(())}
+    }
     /// Runtime must have been constructed with precisely this owner. Immutable
     /// one-time activation after both objects are immortal, before ABI exports.
     /// # Safety
@@ -234,7 +258,7 @@ impl BrowserOwner {
             let _mask=self.irq_mask();
             let mut input=self.inputs.try_borrow_mut().unwrap_or_else(|_|self.die());
             let mode=self.state(|s| {
-                let mode=s.poll_output().unwrap_or_else(|_|self.die());
+                let mode=s.poll_output(|bytes|self.ensure_heap(bytes)).unwrap_or_else(|_|self.die());
                 if mode.is_some() {s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}
                 (mode,s.output_suspended())
             });
@@ -678,6 +702,16 @@ unsafe impl Services for BrowserOwner {
         let mut scanout_ns=0;
         let shown = unsafe {
             aluminos_browser_services::consume_frame(f, |f| {
+                // Reject malformed descriptors before acquiring more memory;
+                // the foreign owner is released by consume_frame on every exit.
+                let row=(f.width as usize).checked_mul(4).ok_or(())?;
+                let length=f.stride.checked_mul(f.height as usize).ok_or(())?;
+                let copied=row.checked_mul(f.height as usize).ok_or(())?;
+                if f.format!=1 || f.alpha_type!=1 || f.width==0 || f.height==0
+                    || f.stride<row || length>isize::MAX as usize || f.pixels.is_null()
+                    || (f.pixels as usize).checked_add(length).is_none()
+                    || !self.state(|s|s.accepts_view(f.view_id)) {return Err(());}
+                self.ensure_heap(copied)?;
                 self.state(|s| {
                     let start=if cfg!(feature="test-browser-google") {self.host.now_ns()} else {0};
                     s.present(f)?;
