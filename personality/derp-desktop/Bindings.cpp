@@ -353,6 +353,7 @@ struct ConnectionOutput {
 };
 static_assert(sizeof(ConnectionOutput)==80);
 struct ConnectionBytes {u8 const* data;size_t size;};
+extern "C" u64 aluminos_derp_v1_connection_revision();
 extern "C" u32 aluminos_derp_v1_connection_snapshot(u64,ConnectionOutput*);
 extern "C" u32 aluminos_derp_v1_connection_command(u64,u32,ConnectionBytes);
 StringView connection_error(u32 status){
@@ -407,6 +408,7 @@ JS::ThrowCompletionOr<JS::Value> disconnect(u64 v,JS::VM& vm){return connection_
 JS::ThrowCompletionOr<JS::Value> retry(u64 v,JS::VM& vm){return connection_command(v,vm,3);}
 JS::ThrowCompletionOr<JS::Value> select_in_os(u64 v,JS::VM& vm){return connection_command(v,vm,4);}
 }
+u64 connection_revision(){return aluminos_derp_v1_connection_revision();}
 void install_connection_bindings(JS::Realm& realm,JS::Object& global,u64 view){
     static AluminOSShell::Method const methods[]={
         {"getConnection"sv,0,get_connection},{"connectExternal"sv,1,connect_external},

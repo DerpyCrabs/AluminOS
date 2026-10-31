@@ -31,3 +31,13 @@ fn disconnect_retry_and_unavailable_native_choice_report_truthfully() {
     assert!(!c.connected(g));let g=c.generation();assert!(c.failed(g,Failure::Transport));assert_eq!(c.state(),ConnectionState::Failed);
     assert_eq!(c.error(),Some(Failure::Transport));assert!(!c.can_launch());
 }
+#[test]
+fn status_revision_notifies_real_changes_without_repeated_connected_redraws() {
+    let mut c=Connection::external(Origin::parse("https://media.example").unwrap());
+    let generation=c.generation();let first=c.revision();c.connected(generation);assert!(c.revision()>first);
+    let ready=c.revision();c.connected(generation);assert_eq!(c.revision(),ready);
+    c.disconnected(generation);assert!(c.revision()>ready);let lost=c.revision();c.disconnected(generation);assert_eq!(c.revision(),lost);
+    c.begin(Some(ServerChoice::InOs)).unwrap_err();assert!(c.revision()>lost);let unavailable=c.revision();c.begin(Some(ServerChoice::InOs)).unwrap_err();assert_eq!(c.revision(),unavailable);
+    let ticket=c.begin(None).unwrap();assert!(c.revision()>unavailable);let closing=c.revision();assert!(!c.connected(ConnectionGeneration(999)));assert_eq!(c.revision(),closing);
+    c.cancel(ticket,Failure::CloseVeto);assert!(c.revision()>closing);
+}

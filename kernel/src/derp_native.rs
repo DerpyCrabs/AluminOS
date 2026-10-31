@@ -509,3 +509,11 @@ fn run_switch(ticket:Switch){
     feed::reset_after_retirement();state().switch_view.set(None);
     owner().composition_changed();
 }
+
+/// Read by the existing shell metadata tick; no redraw, allocation or JS call.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_derp_v1_connection_revision()->u64{
+    owner().assert_owner();
+    if STATE.load(Ordering::Acquire).is_null(){return 0;}
+    let _mask=owner().irq_mask();state().connection.borrow().revision()
+}

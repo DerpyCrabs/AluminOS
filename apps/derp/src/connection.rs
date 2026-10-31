@@ -38,9 +38,11 @@ struct Pending { ticket:Switch, choice:Option<ServerChoice> }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Snapshot {pub generation:ConnectionGeneration,pub selected:Option<ServerChoice>,pub pending:Option<ServerChoice>,pub state:ConnectionState,pub switching:bool,pub error:Option<Failure>}
 pub enum Command {External(Origin),InOs,Disconnect,Retry}
-pub struct Connection {generation:ConnectionGeneration,sequence:u64,selected:Option<ServerChoice>,state:ConnectionState,error:Option<Failure>,pending:Option<Pending>}
+pub struct Connection {revision:u64,generation:ConnectionGeneration,sequence:u64,selected:Option<ServerChoice>,state:ConnectionState,error:Option<Failure>,pending:Option<Pending>}
 impl Connection {
-    pub fn external(origin:Origin)->Self{Self{generation:ConnectionGeneration(1),sequence:0,selected:Some(ServerChoice::External(origin)),state:ConnectionState::Connecting,error:None,pending:None}}
+    pub fn external(origin:Origin)->Self{Self{revision:1,generation:ConnectionGeneration(1),sequence:0,selected:Some(ServerChoice::External(origin)),state:ConnectionState::Connecting,error:None,pending:None}}
+    pub fn revision(&self)->u64{self.revision}
+    fn changed(&mut self){self.revision=self.revision.checked_add(1).expect("connection revision exhausted");}
     pub fn snapshot(&self)->Result<Snapshot,Failure>{Ok(Snapshot{generation:self.generation,selected:self.selected.as_ref().map(ServerChoice::try_owned).transpose()?,pending:self.pending_choice().map(ServerChoice::try_owned).transpose()?,state:self.state,switching:self.switching(),error:self.error})}
     pub fn generation(&self)->ConnectionGeneration{self.generation}
     pub fn state(&self)->ConnectionState{self.state}
@@ -52,15 +54,15 @@ impl Connection {
     pub fn can_launch(&self)->bool{!self.switching()&&matches!(self.state,ConnectionState::Connecting|ConnectionState::Connected)}
     pub fn begin(&mut self,choice:Option<ServerChoice>)->Result<Switch,Failure>{
         if self.switching(){return Err(Failure::Busy);}
-        if choice==Some(ServerChoice::InOs){self.error=Some(Failure::InOsUnavailable);return Err(Failure::InOsUnavailable);}
+        if choice==Some(ServerChoice::InOs){if self.error!=Some(Failure::InOsUnavailable){self.error=Some(Failure::InOsUnavailable);self.changed();}return Err(Failure::InOsUnavailable);}
         // Reserve both namespaces before any caller begins closing windows.
         self.generation.0.checked_add(1).ok_or(Failure::Exhausted)?;
         let sequence=self.sequence.checked_add(1).ok_or(Failure::Exhausted)?;
         let ticket=Switch{generation:self.generation,sequence};self.sequence=sequence;
-        self.pending=Some(Pending{ticket,choice});self.error=None;Ok(ticket)
+        self.pending=Some(Pending{ticket,choice});self.error=None;self.changed();Ok(ticket)
     }
     pub fn cancel(&mut self,ticket:Switch,error:Failure)->bool{
-        if self.ticket()!=Some(ticket){return false;}self.pending=None;self.error=Some(error);true
+        if self.ticket()!=Some(ticket){return false;}self.pending=None;self.error=Some(error);self.changed();true
     }
     pub fn commit(&mut self,ticket:Switch,drained:bool)->Result<(),Failure>{
         if self.ticket()!=Some(ticket){return Err(Failure::Stale);}
@@ -69,18 +71,18 @@ impl Connection {
         let pending=self.pending.take().unwrap();
         self.generation=generation;self.error=None;
         if let Some(choice)=pending.choice{self.selected=Some(choice);self.state=ConnectionState::Connecting;}else{self.state=ConnectionState::Disconnected;}
-        Ok(())
+        self.changed();Ok(())
     }
     pub fn connected(&mut self,generation:ConnectionGeneration)->bool{
         if generation!=self.generation||self.state==ConnectionState::Disconnected{return false;}
-        self.state=ConnectionState::Connected;self.error=None;true
+        if self.state!=ConnectionState::Connected||self.error.is_some(){self.state=ConnectionState::Connected;self.error=None;self.changed();}true
     }
     pub fn failed(&mut self,generation:ConnectionGeneration,error:Failure)->bool{
         if generation!=self.generation||self.state==ConnectionState::Disconnected{return false;}
-        self.state=ConnectionState::Failed;self.error=Some(error);true
+        if self.state!=ConnectionState::Failed||self.error!=Some(error){self.state=ConnectionState::Failed;self.error=Some(error);self.changed();}true
     }
     pub fn disconnected(&mut self,generation:ConnectionGeneration)->bool{
         if generation!=self.generation||self.state==ConnectionState::Disconnected{return false;}
-        self.state=ConnectionState::Connecting;self.error=Some(Failure::Transport);true
+        if self.state!=ConnectionState::Connecting||self.error!=Some(Failure::Transport){self.state=ConnectionState::Connecting;self.error=Some(Failure::Transport);self.changed();}true
     }
 }

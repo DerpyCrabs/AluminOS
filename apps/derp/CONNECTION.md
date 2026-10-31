@@ -72,3 +72,12 @@ ignored remote artifacts directory. Earlier failures remain there: initial
 missing API, lockfile/preparation errors, an overbroad factory-error state,
 and a test fixture that assumed a fixed app URL. These are host/native contract
 and compile results; they do not qualify live server selection or native hosting.
+
+Connection revision followup: `AluminOSDerp::connection_revision()` reads a
+native scalar without allocation, rendering or JavaScript. The shell metadata
+signature should include it, so its existing tick emits `aluminos-shell-state`
+on status changes. Repeated connected/disconnected events and stale callbacks
+do not increment it. No extra event name, timer or status-only full redraw is
+needed. ARM app/owner suites, architecture policy and all four app C++ objects
+pass; logs `connection-revision-{red01,green01,owner01,architecture01}.log`
+and `connection-revision-cxx01.log` retain the check scope.
