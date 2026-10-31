@@ -99,3 +99,11 @@ preserve cut state, including replacement selections, and live Closing views
 can complete pending flush work. Parent ARM exported-boundary/owner tests and
 policy pass; the retained forced-success mutation fails. Actual cross-window
 transfer remains a frontend and guest requirement.
+
+Pending-close observation followup explicitly tests transfer completion through
+the actual export while its live window is Closing. Rejecting Closing sources
+fails that ARM regression; restoration and the production-owner test pass.
+Bounded C++ diagnostics record only native view/count/generation/cut/result data
+after typed calls. No pointer contract, unsafe ceiling or native behavior changes.
+Parent output stays under ignored
+target/parallel-arm-integration/derp-clipboard-observation-review/.
