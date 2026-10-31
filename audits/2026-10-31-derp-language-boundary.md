@@ -75,3 +75,10 @@ current headers. Review data is retained under the same ignored parent boundary
 review directory. The concrete adapter is linked but not activated by this
 checkpoint; actual native app launch, callback/GC and close/drain interaction
 remain required guest gates. This accepts the source scope, not full app parity.
+
+Activation followup wires one-time initialization before shell construction,
+nonblocking poll outside native borrows and the exact `derp` name to native
+application role1/request_root. Its one new unsafe attribute exports only a
+scalar; it adds no pointer/callback lifetime. Parent reviewed this small hook;
+the actual physical launcher regression must still demonstrate the app's own
+view and rendered content, beyond successful task admission.

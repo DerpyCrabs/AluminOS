@@ -42,7 +42,7 @@ outside State/Desktop borrows, and retirement retries. Failed initialization
 consumes its engine identity and uses the same retiring root path. Actual guest
 close/drain and startup-failure regression acceptance remain open.
 
-The kernel bridge has16 exact unsafe tokens: exported C entry attributes,
+The kernel bridge has17 exact unsafe tokens: exported C entry attributes,
 borrowed bounded region descriptors, static engine declarations, owner-only
 engine calls and ownership transfer/destruction of retirement tasks. The same
 owner, mask and no-reentry requirements as ADR0065 apply. These are native
@@ -67,8 +67,10 @@ run1793402089493177693-3826560 / aarch64-browser-gpu-1793402117834450725-3826560
 with scripts/test-shell.py. The gate requires source/scanout proofs emitted after
 each actual native geometry setter, and the resized capture was inspected.
 
-The current NativeBridge metadata is a one-window bootstrap. Creation, closing,
-application launch and navigation methods explicitly return false. Dynamic
+The current NativeBridge metadata is a one-window bootstrap. Browser creation,
+closing and navigation methods explicitly return false. The typed Derp launcher
+now admits an owned native root request after one-time service initialization;
+its actual app-view launch/render gate remains open. Dynamic
 metadata, full lifecycle, app installation/usage and combined
 media/display qualification remain required. No complete shell claim follows.
 
