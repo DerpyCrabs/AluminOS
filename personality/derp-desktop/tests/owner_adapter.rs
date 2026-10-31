@@ -10,9 +10,11 @@ use aluminos_scene::{Color, Rect};
 use std::cell::{Cell, RefCell};
 include!("support/attachment_fixture.rs");
 use std::alloc::{GlobalAlloc,Layout,System};
+thread_local! {static FAIL_INSTALL_AT:Cell<usize>=const{Cell::new(0)};}
 thread_local! {static FAIL_URL_ALLOCATION:Cell<u8>=const{Cell::new(0)};}
 struct TestAllocator;
 fn reject_url_allocation(size:usize,reallocation:bool)->bool{
+    if FAIL_INSTALL_AT.try_with(|value|{let n=value.get();if n==0{return false;}value.set(n-1);n==1}).unwrap_or(false){return true;}
     FAIL_URL_ALLOCATION.try_with(|flag|{
         let reject=match flag.get(){1=>!reallocation&&size==b"https://aluminos.test".len(),2=>reallocation&&size>=b"https://aluminos.test/desktop".len(),3=>true,_=>false};
         if reject{flag.set(0);}reject
@@ -52,7 +54,7 @@ thread_local! {
     static STOPPED:Cell<bool>=const{Cell::new(false)};
     static STOPS:Cell<usize>=const{Cell::new(0)};
     static FORGOTTEN:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
-    static LOCAL:RefCell<Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::RamFilesystem>>>=const{RefCell::new(None)};
+    static LOCAL:RefCell<Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>>>=const{RefCell::new(None)};
 }
 fn foreign() {
     assert_eq!(MASK.with(Cell::get), 0);
@@ -175,6 +177,7 @@ mod browser_owner {
     }
 }
 mod adapter {
+    static NATIVE_NOTE:&[u8]=b"native note";
     include!("../../../kernel/src/derp_native.rs");
     pub(super) fn snapshot_status(view:u64)->u32{
         let mut output=aluminos_derp_desktop::connection::Output::default();
@@ -184,9 +187,16 @@ mod adapter {
     pub(super) fn has_files(view:u64)->bool{RUNTIME.has_files(view).unwrap()}
     pub(super) fn connection()->aluminos_derp::connection::Snapshot{RUNTIME.connection_snapshot(2).unwrap()}
     pub(super) fn select(command:aluminos_derp::connection::Command)->Result<(),aluminos_derp::connection::Failure>{BACKEND.connection_command(ViewId(2),command)}
+    pub(super) fn install_resources(files:&'static[(&'static str,&'static[u8])])->Result<bool,Error>{
+        static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"native fixture")];install_local_resources(ASSETS,files)
+    }
     pub(super) fn install_native_fixture()->Result<bool,Error>{
         static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"<html>native fixture</html>")];
-        install_local_frontend(ASSETS)
+        static FILES:&[(&str,&[u8])]=&[("/notes.txt",NATIVE_NOTE),("/nested/image.PNG",b"PNG fixture")];
+        install_local_resources(ASSETS,FILES)
+    }
+    pub(super) fn installed_file_workflow(){
+        owner().state(|state|{let library=state.local.as_mut().unwrap().library();assert_eq!(library.list("").unwrap().len(),2);let reader=library.reader("notes.txt").unwrap();assert_eq!(reader.bytes(),b"native note");assert_eq!(reader.bytes().as_ptr(),NATIVE_NOTE.as_ptr());assert_eq!(library.read_text("notes.txt").unwrap().content,"native note");library.save_text("notes.txt","saved native note",None).unwrap();assert_eq!(library.read_text("notes.txt").unwrap().content,"saved native note");assert_eq!(reader.bytes(),b"native note");let image=library.reader("nested/image.PNG").unwrap();assert_eq!(image.bytes(),b"PNG fixture");});
     }
     pub(super) fn local_body()->aluminos_derp::local::Delivery{
         let generation=state().connection.borrow().generation();owner().state(|state|{let local=state.local.as_mut().unwrap();local.start(generation,&aluminos_http::client::Request{method:b"GET".to_vec(),path:b"/desktop".to_vec(),headers:vec![],body:vec![]}).unwrap();let headers=local.take().unwrap().unwrap();local.complete(headers).unwrap();local.take().unwrap().unwrap()})
@@ -603,7 +613,12 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     // boolean alone. The fixture uses the production typed owner composition.
     assert!(!adapter::connection().in_os_available);
     FAIL_URL_ALLOCATION.with(|flag|flag.set(3));let rejected=adapter::install_native_fixture();let armed=FAIL_URL_ALLOCATION.with(|flag|flag.replace(0));assert_eq!(rejected,Err(aluminos_derp::Error::Capacity));assert_eq!(armed,0);assert!(!adapter::connection().in_os_available);
-    assert!(adapter::install_native_fixture().unwrap());assert!(adapter::connection().in_os_available);
+    static INVALID_FILES:&[&[(&str,&[u8])]]=&[&[("/notes.txt",b"first"),("/notes.txt",b"duplicate")],&[("/../escape",b"bad")],&[("/",b"bad")]];
+    for files in INVALID_FILES{assert_eq!(adapter::install_resources(files),Err(aluminos_derp::Error::State));assert!(!adapter::connection().in_os_available);assert!(!browser_owner::shell_owner().state(|s|s.local_available()));}
+    let mut installed=false;let mut failures=0;
+    for allocation in 1..64{FAIL_INSTALL_AT.with(|flag|flag.set(allocation));let result=adapter::install_native_fixture();let left=FAIL_INSTALL_AT.with(|flag|flag.replace(0));if left!=0{assert_eq!(result,Ok(true));installed=true;break;}failures+=1;assert_eq!(result,Err(aluminos_derp::Error::Capacity));assert!(!adapter::connection().in_os_available);assert!(!browser_owner::shell_owner().state(|s|s.local_available()));}
+    assert!(installed);assert!(failures>=5,"rejected {failures} allocations");assert!(adapter::connection().in_os_available);
+    adapter::installed_file_workflow();
     let before=adapter::connection().generation;let closes=CLOSE_REQUESTS.with(|requests|requests.borrow().len());FAIL_URL_ALLOCATION.with(|flag|flag.set(3));let rejected=adapter::select(Command::InOs);let armed=FAIL_URL_ALLOCATION.with(|flag|flag.replace(0));assert_eq!(rejected,Err(Failure::Capacity));assert_eq!(armed,0);assert_eq!(adapter::connection().generation,before);assert!(!adapter::connection().switching);assert_eq!(CLOSE_REQUESTS.with(|requests|requests.borrow().len()),closes);
     let external=adapter::connection().generation;VETO_CONNECTION_CLOSE.with(|veto|veto.set(true));adapter::select(Command::InOs).unwrap();run_pending();assert_eq!(adapter::connection().generation,external);assert_eq!(adapter::connection().error,Some(Failure::CloseVeto));
     VETO_CONNECTION_CLOSE.with(|veto|veto.set(false));adapter::select(Command::InOs).unwrap();

@@ -16,4 +16,6 @@ fn main(){
     // Host composition tests include the actual kernel adapter. Production
     // kernel builds get their own authenticated table from kernel/build.rs.
     let assets=out.join("test-empty-assets.rs");std::fs::write(&assets,"pub const MANIFEST_SHA256:&str=\"\";pub const ASSETS:&[(&str,&str,&[u8])]=&[];\n").unwrap();println!("cargo:rustc-env=ALUMINOS_DERP_ASSETS_TABLE={}",assets.display());
+    let library=out.join("test-empty-library.rs");std::fs::write(&library,"pub const MANIFEST_SHA256:&str=\"\";pub const FILES:&[(&str,&[u8])]=&[];\n").unwrap();println!("cargo:rustc-env=ALUMINOS_DERP_LIBRARY_TABLE={}",library.display());
+
 }

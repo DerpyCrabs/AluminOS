@@ -1,6 +1,7 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
     derp_assets();
+    derp_library();
     let cxx = env::var_os("CARGO_FEATURE_TEST_CXX").is_some();
     let browser = env::var_os("CARGO_FEATURE_TEST_BROWSER").is_some();
     assert!(!browser || cxx, "browser requires native C++ runtime");
@@ -249,4 +250,26 @@ fn derp_assets(){
         assert!(command.arg(&output).status().expect("native frontend authentication").success(),"native frontend bundle rejected");
     }
     println!("cargo:rustc-env=ALUMINOS_DERP_ASSETS_TABLE={}",output.display());
+}
+
+/// Optional authenticated initial native Library files. Separate from frontend
+/// assets; absent input preserves the empty native store. All three pins are
+/// explicit and meaningful only with the genuine frontend composition.
+fn derp_library(){
+    let output=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("derp-library.rs");
+    let names=["ALUMINOS_DERP_LIBRARY","ALUMINOS_DERP_LIBRARY_MANIFEST","ALUMINOS_DERP_LIBRARY_SHA256"];
+    for name in names{println!("cargo:rerun-if-env-changed={name}");}
+    let values:Vec<_>=names.iter().map(|name|env::var_os(name)).collect();
+    if values.iter().all(Option::is_none){
+        fs::write(&output,"pub const MANIFEST_SHA256:&str=\"\";\npub const FILES:&[(&str,&[u8])]=&[];\n").unwrap();
+    }else{
+        assert!(values.iter().all(Option::is_some),"native library requires files, manifest and explicit SHA256 together");
+        assert!(env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some()&&env::var_os("ALUMINOS_DERP_ASSETS").is_some(),"native library requires the explicit authenticated frontend composition");
+        let helper=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../apps/derp/bundle.py");
+        println!("cargo:rerun-if-changed={}",helper.display());
+        for index in [0,1]{println!("cargo:rerun-if-changed={}",PathBuf::from(values[index].as_ref().unwrap()).display());}
+        let mut command=std::process::Command::new("python3");command.arg("-B").arg(helper).arg("emit").arg("--library");for value in &values{command.arg(value.as_ref().unwrap());}
+        assert!(command.arg(&output).status().expect("native library authentication").success(),"native library bundle rejected");
+    }
+    println!("cargo:rustc-env=ALUMINOS_DERP_LIBRARY_TABLE={}",output.display());
 }

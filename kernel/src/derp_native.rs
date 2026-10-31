@@ -15,6 +15,7 @@ use core::{
 mod feed;
 use aluminos_derp::connection::{Connection,ConnectionGeneration,ServerChoice,Origin,Failure,Command,Snapshot,Switch};
 mod native_assets{include!(env!("ALUMINOS_DERP_ASSETS_TABLE"));}
+mod native_library{include!(env!("ALUMINOS_DERP_LIBRARY_TABLE"));}
 struct Check {
     view: ViewId,
     token: u64,
@@ -161,7 +162,7 @@ pub(crate) fn initialize() -> Result<(), Error> {
         }));
         STATE.store(state, Ordering::Release);
         match install_local_frontend(native_assets::ASSETS){
-            Ok(true)=>crate::browser_guest::native_failure(format_args!("derp-local installed frontend-manifest={} files={} storage=volatile-native",native_assets::MANIFEST_SHA256,native_assets::ASSETS.len())),
+            Ok(true)=>crate::browser_guest::native_failure(format_args!("derp-local installed frontend-manifest={} files={} library-manifest={} library-files={} storage=volatile-native",native_assets::MANIFEST_SHA256,native_assets::ASSETS.len(),native_library::MANIFEST_SHA256,native_library::FILES.len())),
             Ok(false)=>{},
             Err(error)=>crate::browser_guest::native_failure(format_args!("derp-local installation rejected={error:?}; native choice unavailable")),
         }
@@ -171,10 +172,23 @@ pub(crate) fn initialize() -> Result<(), Error> {
     Ok(())
 }
 fn install_local_frontend(assets:&'static[(&'static str,&'static str,&'static[u8])])->Result<bool,Error>{
+    install_local_resources(assets,native_library::FILES)
+}
+fn install_local_resources(assets:&'static[(&'static str,&'static str,&'static[u8])],files:&'static[(&'static str,&'static[u8])])->Result<bool,Error>{
     if assets.is_empty(){return Ok(false);}
     let _mask=owner().irq_mask();
     if owner().state(|state|state.local_available()){return Err(Error::State);}
-    let library=aluminos_derp::native_backend::Library::new(aluminos_filesystem::RamFilesystem::empty(usize::MAX),"/",true).map_err(|error|match error{aluminos_derp::native_backend::BackendError::Capacity=>Error::Capacity,_=>Error::State})?;
+    use aluminos_filesystem::{Filesystem,Error as FsError};
+    let map_error=|error|match error{FsError::NoSpace=>Error::Capacity,_=>Error::State};
+    // Private until every resource and the frontend route have been admitted.
+    // A rejected path/allocation drops this candidate without changing service
+    // availability or publishing a partial namespace.
+    let mut volume=aluminos_filesystem::resource::ResourceVolume::empty(usize::MAX);
+    for(path,bytes)in files{
+        for(index,_)in path.match_indices('/').skip(1){let parent=&path[..index];match volume.metadata(parent){Ok(metadata)if metadata.kind==aluminos_filesystem::NodeKind::Directory=>{},Ok(_)=>return Err(Error::State),Err(FsError::NotFound)=>volume.create_dir(parent).map_err(map_error)?,Err(error)=>return Err(map_error(error))}}
+        volume.install_file(path,bytes).map_err(map_error)?;
+    }
+    let library=aluminos_derp::native_backend::Library::new(volume,"/",true).map_err(|error|match error{aluminos_derp::native_backend::BackendError::Capacity=>Error::Capacity,_=>Error::State})?;
     let route=aluminos_derp_desktop::web_route::Route::new(library,assets).map_err(|error|match error{aluminos_derp_desktop::web_route::Error::Capacity=>Error::Capacity,_=>Error::State})?;
     owner().state(|state|state.install_local(route)).map_err(|_|Error::State)?;
     // This is the sole production publication, after all three are installed.

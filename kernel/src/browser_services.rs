@@ -59,7 +59,7 @@ pub(crate) struct State {
     limits: Limits,
     mapping: IdMap<ResourceId>,
     #[cfg(feature="test-browser-shell")]
-    local:Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::RamFilesystem>>,
+    local:Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>>,
     stopped: bool,
     pub desktop: Desktop,
     pub window_registry:aluminos_desktop::shell::Registry,
@@ -523,7 +523,7 @@ impl State {
     }
     pub fn browser_window(&self)->WindowId {self.window}
     #[cfg(feature="test-browser-shell")]
-    pub(crate) fn install_local(&mut self,route:aluminos_derp_desktop::web_route::Route<aluminos_filesystem::RamFilesystem>)->Result<(),aluminos_derp_desktop::web_route::Route<aluminos_filesystem::RamFilesystem>>{
+    pub(crate) fn install_local(&mut self,route:aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>)->Result<(),aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>>{
         if self.stopped||self.local.is_some(){return Err(route);}self.local=Some(route);Ok(())
     }
     #[cfg(feature="test-browser-shell")]

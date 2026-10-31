@@ -11,7 +11,8 @@ network transport claim.
 Default builds install no native frontend and report `inOsAvailable: false`.
 With an explicit authenticated bundle, composition installs the real frontend,
 native Library and request route before publishing availability. The native
-store starts as an empty, volatile RAM root. Availability is not Connected:
+store starts as an empty, volatile root unless separate authenticated initial
+Library files are explicitly supplied. Availability is not Connected:
 connection state advances only after the genuine feed/dispatch path completes.
 Native installation and owner-composition tests are described in CONNECTION.md.
 
@@ -19,7 +20,7 @@ Supported native operations are physical listing/metadata, text read/atomic save
 media ranges, initial feed and mutation resync, configuration derived from
 the Library write policy, and volatile view/sort/column/autosave/transition
 preferences. Other preference operations, virtual collections, file jobs,
-initial file population and rendered in-OS workflows remain required work.
+rendered in-OS workflows remain required work.
 Unsupported operations fail explicitly; there is no external-server fallback.
 This is not complete copied-backend parity or live guest qualification.
 
@@ -37,7 +38,7 @@ write, truncate, removal and filesystem destruction. Opening a RAM reader
 neither allocates nor copies file bytes. Shared writers stage a fallible private
 copy; replacement allocates its Arc record before consuming caller bytes. The
 pinned nightly uses `allocator_ext` for `Arc::try_new`; filesystem code still
-forbids unsafe. Map/file creation retains its existing allocation policy.
+forbids unsafe. RAM map/file creation retains its existing allocation policy.
 `RamFilesystem::empty` provides an allocation-free root with the original path,
 root-directory and subsequent-operation invariants.
 
@@ -68,6 +69,11 @@ changes; they do not claim disk persistence. Unsupported preference operations
 return 501. Original copied defaults and supported mutation responses match the
 real server, including omission of an unspecified autosave readOnly field.
 
+The installed native composition now uses `resource::ResourceVolume`. Initial
+files borrow authenticated static bytes; file creation and private overlays
+reserve metadata/payload ownership fallibly before publication. Older readers
+retain static or owned versions. RAM/BTree allocation behavior is unchanged.
+
 ## Authenticated frontend inputs
 
 `bundle.py freeze ROOT MANIFEST` records the exact regular frontend file set.
@@ -80,6 +86,20 @@ stay under ignored artifacts or Cargo OUT_DIR.
 The actual 66-file copied frontend is 4,901,057 bytes. On Spark3 its descriptor is
 `artifacts/derp/native-bundle01/manifest.json`, SHA256
 `eac8af5bfb39e042481c5054578ded359b69c769965cbdaed38c5bed30ed5f42`.
+Optional initial Library data is separate: use `bundle.py freeze --library ROOT
+MANIFEST` and supply `ALUMINOS_DERP_LIBRARY`, `ALUMINOS_DERP_LIBRARY_MANIFEST`,
+`ALUMINOS_DERP_LIBRARY_SHA256` together. This requires the explicit frontend
+composition. Regular-file, exact-set, hash, duplicate-key and path controls apply;
+there is no `index.html` requirement for Library files. Generated `FILES` and
+frontend `ASSETS` remain separate. Installation builds a private resource volume,
+Library and route before publishing availability; rejected capacity/paths leave
+no partially installed service. No Library input preserves an empty root.
+
+The Spark3 owned three-file input is `artifacts/derp/native-library01/manifest.json`,
+SHA256 `b9d7d754df0ca3872b4540a36aae6c36d2018f07c61c8b3a17c228f19aecc7d1`
+(768,739 bytes). It copies the prior owned live fixture's PNG, WAV and text
+payloads; it does not modify the fixture or original reference.
+
 The real normal frontend schema and package lock are authenticated in the
 frontend-check receipts. The read-only original project is never modified.
 
@@ -101,6 +121,8 @@ to its ignored `artifacts/derp/` directory; failed runs are retained.
 | Bundle guards and opt-in ARM preparation/link | `native-bundle-controls01.log`, `native-install-kernel01.log` |
 | Source policy and ARM kernel/native C++ link | `native-media-policy01.log`, `native-media-kernel01.log` |
 | Native preferences, rollback at every allocation, stale drafts and generation/resync | `native-settings-green02.log`, `native-settings-core01.log` |
+| Production population composition: all allocation failures, invalid paths, static reader and saved versions | `native-population-owner-green04.log` |
+| Twelve frontend/Library bundle and actual build-function controls; populated opt-in ARM link | `native-population-bundle-green02.log`, `native-population-kernel01.log`, `native-population-policy01.log` |
 | Actual copied preference schema and 27 real server operations | `native-settings-frontend02.log`, `native-settings-server02/`, `native-settings-receipt02.json` |
 
 Earlier parser/schema setup errors, fatal directory-allocation negatives,
@@ -109,6 +131,9 @@ remain in the corresponding `*-red*`/earlier `*-green*` outputs. Logs and captur
 support these executable tests; they do not replace guest interaction gates.
 `native-settings-server01/` also retains the real-server mismatch that exposed
 the required transition-response field; server02 passes after that correction.
+Population owner green01/02/03 retain test-oracle count, static-lifetime and
+independent string-literal pointer assumptions corrected in green04. These are
+component checks, not physical Library/editor/media acceptance.
 
 ```sh
 cargo +nightly-2026-10-26 test --offline --manifest-path apps/derp/Cargo.toml \
