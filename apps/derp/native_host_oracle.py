@@ -12,9 +12,11 @@ def requests(serial,method,path):
 def response(serial,method,path,*,after=0,status=200,finished=True):
     for request in requests(serial,method,path):
         if request['offset']<after:continue
-        tail=serial[request['offset']:];cpp=request['cpp']
-        if not re.search(rf'\bbrowser-response id={cpp} headers={status}(?=\s|$)',tail):continue
-        if finished and not re.search(rf'\bbrowser-response id={cpp} finish=0(?=\s|$)',tail):continue
+        tail=serial[request['offset']:];cpp=request['cpp'];generation=request['generation'];key=request['key']
+        prefix=rf'\bderp-local dispatch cpp={cpp} generation={generation} key={key} '
+        header=re.search(prefix+rf'headers={status}(?=\s|$)',tail)
+        if header is None:continue
+        if finished and not re.search(prefix+r'finish=0(?=\s|$)',tail[header.end():]):continue
         return request
     return None
 

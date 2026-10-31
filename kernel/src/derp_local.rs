@@ -33,13 +33,25 @@ unsafe extern "C" fn run(pointer:*mut core::ffi::c_void){
     let decision=capture.owner.state(|state|state.local_decision(delivery));
     if decision==Decision::Skip{return;}
     let callbacks=capture.owner.callbacks();
+    let finish_status=if decision==Decision::CancelledFinish{6}else if delivery.failure().is_some(){8}else{0};
     // SAFETY: immutable owned buffers/descriptors outlive this synchronous
     // nonthrowing callback. The state borrow and native mask ended above.
     unsafe{match delivery.output(){
         Output::Headers{status,..}=>(callbacks.headers)(capture.cpp,u32::from(*status),capture.headers.as_ptr(),capture.headers.len()),
         Output::Body(bytes)=>(callbacks.chunk)(capture.cpp,Bytes::from_slice(bytes)),
-        Output::Finish=>(callbacks.finish)(capture.cpp,if decision==Decision::CancelledFinish{6}else if delivery.failure().is_some(){8}else{0}),
+        Output::Finish=>(callbacks.finish)(capture.cpp,finish_status),
     }}
+    // The FIFO retains this capture until run returns, even when the callback
+    // reenters cancellation. This receipt proves actual callback dispatch, not
+    // frontend decoding. No State borrow/mask or heap formatting spans it.
+    if crate::browser_diagnostics::verbose_diagnostics(){
+        let key=delivery.key();
+        match delivery.output(){
+            Output::Headers{status,..}=>crate::browser_guest::native_failure(format_args!("derp-local dispatch cpp={} generation={} key={} headers={status}",capture.cpp,key.generation().0,key.serial())),
+            Output::Finish=>crate::browser_guest::native_failure(format_args!("derp-local dispatch cpp={} generation={} key={} finish={finish_status}",capture.cpp,key.generation().0,key.serial())),
+            Output::Body(_)=>{},
+        }
+    }
 }
 unsafe extern "C" fn destroy(pointer:*mut core::ffi::c_void){
     let owner=unsafe{(*pointer.cast::<Capture>()).owner};owner.assert_owner();let _mask=owner.irq_mask();

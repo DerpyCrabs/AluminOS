@@ -10,7 +10,10 @@ pub enum Error {Capacity,Exhausted,State}
 pub enum TerminalFailure{Capacity,Storage}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Key {generation:ConnectionGeneration,id:u64}
-impl Key {pub fn generation(self)->ConnectionGeneration{self.generation}}
+impl Key {pub fn generation(self)->ConnectionGeneration{self.generation}
+    /// Local request serial within its generation; not a global browser ID.
+    pub fn serial(self)->u64{self.id}
+}
 #[derive(Debug)]
 pub enum Body {Finite(Vec<u8>),Stream(Vec<u8>)}
 #[derive(Debug)]

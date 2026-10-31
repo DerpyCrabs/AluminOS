@@ -90,3 +90,21 @@ Observed Start3/Data2 is valid for subscription2. These typed identities must
 not be equated. `native-feed-identity-green01.log` retains nine passing controls
 with the corrected consumer check. No product feed failure follows from the
 former oracle assumption; actual rendered Connected is still required.
+
+The next diagnostic image adds verbose-only `derp-local dispatch` receipts after
+actual synchronous Headers/Finish callbacks return, outside State/IRQ masks.
+They contain only browser ID, generation, local request serial and sent status;
+there is no body logging. Finish status is computed once for callback and trace.
+Skip emits nothing. The native gate now links admission and these actual local
+receipts, rejecting legacy primary-only logs, wrong keys/generations and terminal
+records preceding headers. Dispatch is not frontend-decode or saved-data proof.
+
+Spark3 `native-dispatch-red01.log` retains the missing-receipt regressions;
+`native-dispatch-green03.log` has seven actual kernel-capture tests covering
+post-callback/no-allocation/no-borrow formatting, quiet/Skip, HTTP404, nested
+cancel6, storage/allocation error8, success0 and terminal ACK retention.
+`native-dispatch-boundaries01.log` includes the four actual common-admission
+controls, `native-dispatch-oracle01.log` has ten gate controls and
+`native-dispatch-policy02.log` passes source policy. `native-dispatch-green02.log`
+retains an aborted test fixture that incorrectly assumed an empty404 carried a
+content-type/body; production response behavior was preserved.
