@@ -169,6 +169,34 @@ frozen guest directories. `comparison.json`/`comparison-exit.json` record failur
 retain all reductions/receipts. Exact orchestration and offline analysis are
 `target/{run_latency_comparison02,analyze_input02,authenticate_input02}.py`.
 
+## Dormant activity-grace design
+
+`acpi_host::primary_idle_activity` is pure bookkeeping only, with no input,
+Host State, selector or WFI integration. A fresh input receipt may withhold idle
+for at most 16ms and 4,096 fresh checks. Additional inputs within that window
+invalidate old receipts but cannot extend expiry or refill its budget. Observing
+time without input never creates a window. Receipts bind both instance and
+nonwrapping generation. Expiry equality ends the hint; budget exhaustion,
+clock regression, timestamp overflow and generation exhaustion never wrap or
+manufacture activity. Changed/foreign receipts require a fresh observation.
+NoHint/Exhausted remove only this additional veto: the existing complete
+scheduler/source/lease/architecture handshake still owns every sleep decision.
+
+Five pure cases execute in both existing host-module embeddings (10 ARM tests),
+passing in `target/idle-activity-contract02.log`. Reproduce on Spark1 with pinned
+Cargo and platform-bin tools, two jobs:
+`cargo +nightly-2026-10-26 test --manifest-path tests/architecture/Cargo.toml --lib primary_idle_activity`.
+The initial missing-C-toolchain PATH failure remains in `idle-activity-contract01.log`.
+
+The proposed later owner hook is one optional call in `NativeOwner::poll_input`
+before logging/routing, guarded by unsuspended output and an actually nonempty
+event slice. Publication must use immutable atomic bookkeeping, not mutable
+Host State access from the foreign owner context. The dispatcher alone consumes
+the grace. No hook is installed while parent owns GC/root diagnosis. A separate
+opt-in selection, fresh prospective Input03 and interactive CPU-cost measurement
+are required before any performance claim; neither event/callback semantics nor
+CPU placement may change. This design does not establish the Input02 tail cause.
+
 ## Reproduction
 
 Run only on the assigned ARM runner, with existing pinned tools and two jobs:
