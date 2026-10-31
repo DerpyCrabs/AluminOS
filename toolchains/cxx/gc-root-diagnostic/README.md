@@ -149,3 +149,24 @@ under that directory. `precollection-plan.json`, `replay_context_pair.py`,
 reproducer. The interrupted delegated continuation and its automatic review
 rejection remain separate from this directly executed physical UI replay; its
 completed build artifacts were independently authenticated before use.
+
+## Candidate without collector instrumentation
+
+`package_runtime.py` combines the pinned presentation parent55c3 with the four
+initialized JS caller occurrences from34751c30. It restores the entire original
+collector archive and verifies every other runtime input against55c3. Only
+`liblagom-js.a` differs from that parent; duplicate member names remain checked
+by occurrence. Neither SDK compilation nor default selection changes.
+
+```sh
+python3 -B toolchains/cxx/gc-root-diagnostic/test_runtime_package.py
+python3 -B toolchains/cxx/gc-root-diagnostic/package_runtime.py \
+  PRESENTATION-PARENT INITIALIZED-PARENT NEW-CANDIDATE contextinitialized-runtime01
+```
+
+The explicit candidate is `contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411`
+under the parent Spark2 tree's `target/gc-runtime-store01/`. Composition and
+caller/inventory controls pass; logs remain in `artifacts/gc-runtime-package01.log`
+and `artifacts/gc-runtime-package-tests02.log`. Standard trial freezing passes
+under `target/gc-runtime-freeze01/`. This uninstrumented composition
+still needs its own guest qualification before any promotion.
