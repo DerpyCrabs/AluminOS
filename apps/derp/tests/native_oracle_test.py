@@ -1,7 +1,10 @@
 """Reject wrong-view readiness and repeated-request substitutes for a module graph."""
+import sys
+sys.dont_write_bytecode = True
 import importlib.util
 from pathlib import Path
 import unittest
+import zlib
 
 spec = importlib.util.spec_from_file_location('native_oracle', Path(__file__).resolve().parents[1] / 'native_oracle.py')
 oracle = importlib.util.module_from_spec(spec)
@@ -39,6 +42,18 @@ class NativeReopen(unittest.TestCase):
             self.assertIsNone(oracle.reopen_identity(serial, 4), serial)
 
 class NativeText(unittest.TestCase):
+    def test_authenticated_glyph_fixture_matches_and_changed_glyphs_do_not(self):
+        glyphs = zlib.decompress((Path(__file__).parent/'fixtures/arm-notes-glyphs.rgb.zlib').read_bytes())
+        left, top, right, bottom = oracle.TEXT_REGION
+        stride = (right-left)*3
+        self.assertEqual(len(glyphs), stride*(bottom-top))
+        pixels = bytearray(1024*768*3)
+        for row, y in enumerate(range(top,bottom)):
+            pixels[(y*1024+left)*3:(y*1024+right)*3] = glyphs[row*stride:(row+1)*stride]
+        self.assertTrue(oracle.text_content_rendered(1024,768,pixels))
+        pixels[(top*1024+left)*3] ^= 1
+        self.assertFalse(oracle.text_content_rendered(1024,768,pixels))
+
     def test_plain_or_malformed_frames_cannot_prove_document_content(self):
         self.assertFalse(oracle.text_content_rendered(800, 600, bytes(800 * 600 * 3)))
         self.assertFalse(oracle.text_content_rendered(1024, 768, b''))
