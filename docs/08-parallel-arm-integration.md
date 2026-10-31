@@ -348,3 +348,15 @@ blank-startup failure from the withdrawn method assignment is retained. Original
 Qt behavior remains the fallback. Guest copy/move, close flush and multiwindow
 SSE progress remain open; these five tests establish only the adapter contract.
 Parent data: ignored target/parallel-arm-integration/derp-paste-review/.
+
+Scoped combined audio close/reopen now passes with the authenticated
+SHORTCUTS-only frontend. Physical Ctrl+W cancels view4, retires and closes its
+PCM worker before the FIFO/native-removal barrier, and restores the library.
+Ctrl+Shift+T preserves AppWindowId3 with fresh ViewId5 and a distinct worker that
+plays the full file. Parent ARM checks the actual partial-old/full-new waveform,
+both retained/scanout matches, completed player, seven frozen native source hashes
+and the stricter worker-before-barrier ordering. Frozen Spark1 run:
+`run-1793409800954704877-299686/`; parent review:
+ignored target/parallel-arm-integration/desktop-media-handoff-review/.
+This establishes the finite audio app handoff, not normal text-editor readiness,
+clipboard/picker workflows, video or full combined-case acceptance.

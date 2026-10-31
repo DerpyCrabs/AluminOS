@@ -161,3 +161,12 @@ the registered7audio/3video/3handoff controls. The actual paused-capture
 substitution is rejected; raw suite and negative logs stay under ignored
 artifacts/platform/desktop-media-handoff-*.log. No guest rerun is inferred from
 a documentation-only rebase.
+
+Parent review additionally requires old audio discard/end/close after view
+cancellation and before its FIFO barrier and native removal. The old checker
+incorrectly accepts worker-close moved after the barrier/removal; the added ARM
+regression fails before the fix, then all four handoff controls pass. The actual
+handoff02 also passes this stricter ordering, waveform and restored/final raster
+checks. Parent matches seven frozen native source hashes and inspects both
+captures. Raw review: ignored
+target/parallel-arm-integration/desktop-media-handoff-review/.

@@ -38,6 +38,11 @@ class Controls(unittest.TestCase):
  def test_reordered_retirement(self):
   lines=SERIAL.splitlines();lines[5],lines[9]=lines[9],lines[5]
   with self.assertRaises(ValueError):identity('\n'.join(lines))
+ def test_audio_must_retire_before_view_barrier_and_removal(self):
+  close='AUDIO-CONSUMER close worker=170 frames=51840 completed=51840'
+  for after in ('Shell retirement barrier view=4','derp-native closed view=4 result=Ok(())'):
+   lines=SERIAL.splitlines();lines.remove(close);lines.insert(lines.index(after)+1,close)
+   with self.subTest(after=after),self.assertRaises(ValueError):identity('\n'.join(lines))
  def test_waveform_extent_and_identity(self):
   self.assertGreater(waveform(sound('whole',5.08),103506)['audible_frames'],190000)
   for name,seconds,frequency,opposite in (('only-new',4,440,True),('lost-new',4.5,440,True),('extra-new',6,440,True),('wrong-tone',5.08,1000,True),('same-channel',5.08,440,False)):

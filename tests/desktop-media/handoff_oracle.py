@@ -41,7 +41,7 @@ def identity(serial):
  discard=marker(rf'AUDIO-CONSUMER discard worker={workers[0]} pending=[01] frames={old[0]}')
  ready_new=marker(rf'\bderp-native ready view={new_view}(?=\s|$)')
  if not (opened.start()<ready_old<begins[0].start()<cancel<collected<barrier<closed<reopened.start()<ready_new<begins[1].start()):raise ValueError('view cancellation/collection/FIFO/close/reopen ordering differs')
- if not (begins[0].start()<discard<ends[0].start()<close_audio<begins[1].start()):raise ValueError('old device worker was not retired before handoff')
+ if not (cancel<discard<ends[0].start()<close_audio<barrier):raise ValueError('old device worker was not retired before view barrier/removal')
  return {'app':app,'old_view':old_view,'new_view':new_view,'root_view':int(root[1]),'old_worker':workers[0],'new_worker':workers[1],'old_nonzero':old[2]}
 
 def waveform(path,old_nonzero):
