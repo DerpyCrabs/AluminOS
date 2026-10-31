@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Physical ARM browser chrome navigation/history/reload through public engine APIs."""
+"""Physical ARM/x86 browser chrome navigation/history/reload through public engine APIs."""
 import sys
 sys.dont_write_bytecode = True
 import argparse
@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 from urllib.parse import urlsplit
+import shell_replay
 from shell_oracle import match_body, match_overlay, proofs
 
 root = Path(__file__).resolve().parents[1]
@@ -28,12 +29,13 @@ nav=importlib.util.module_from_spec(nav_spec);nav_spec.loader.exec_module(nav)
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
+    parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64')
     options=parser.parse_args();boot=options.boot.resolve();out=options.output.resolve()
-    if os.uname().machine != 'aarch64': raise ValueError('ARM runner required')
     if not any(out.is_relative_to(root/p) for p in ('target', 'artifacts')):
         raise ValueError('ignored output required')
     out.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(__file__,out/'executed-helper.py')
+    shutil.copyfile(root/'scripts/shell_replay.py',out/'executed-replay-contract.py')
     shutil.copyfile(root/'tests/shell-navigation/oracle.py',out/'executed-navigation-oracle.py')
     clock = (boot/'clock-prelaunch.txt').read_text()
     anchors = re.findall(r'^window-start=(\d+)$', clock, re.M)
@@ -60,11 +62,11 @@ def main():
             while '-qmp' in args:
                 index = args.index('-qmp'); del args[index:index+2]
             args = [a for a in args if a != '-S']
-            assert 'aarch64' in args[0] and args[args.index('-accel')+1] == 'kvm'
+            shell_replay.validate(args,options.target)
             for i, arg in enumerate(args):
                 if 'if=pflash' in arg and 'readonly=on' not in arg:
                     old = arg.split('file=', 1)[1]
-                    mode.fresh_arm_vars(boot, out/'VARS.fd')
+                    shell_replay.firmware(boot,out/'VARS.fd',options.target)
                     args[i] = arg.replace(old, str(out/'VARS.fd'))
             with tempfile.TemporaryDirectory(prefix='aluminos-shell-input-') as sockets:
                 qmp = Path(sockets)/'qmp'
@@ -152,7 +154,7 @@ def main():
                             return match_body(*frame,serial,view=view) and match_overlay(*frame,serial)
                         call('qmp_capabilities'); call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
-                        wait('initial-browser',lambda f,s:loaded(f,s,1) and '"url":"https://aluminos.test/shell-input"' in s and pixel(f,950,132,(180,0,0)),45)
+                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
                         saved_markers={}
                         def current(view):
                             record=nav.current(text(),view)

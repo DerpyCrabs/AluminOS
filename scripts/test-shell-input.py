@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Physical ARM guest editing through the ONE native Interaction service."""
+"""Physical ARM/x86 guest editing through the ONE native Interaction service."""
 import sys
 sys.dont_write_bytecode = True
 import argparse
@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import shell_replay
 from shell_oracle import match_body, match_overlay
 
 root = Path(__file__).resolve().parents[1]
@@ -24,13 +25,14 @@ mode = importlib.util.module_from_spec(spec); spec.loader.exec_module(mode)
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
+    parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64')
     parser.add_argument('--ctrl-l',action='store_true',help='require post-close address selection and connected focus controls')
     options=parser.parse_args();boot=options.boot.resolve();out=options.output.resolve()
-    if os.uname().machine != 'aarch64': raise ValueError('ARM runner required')
     if not any(out.is_relative_to(root/p) for p in ('target', 'artifacts')):
         raise ValueError('ignored output required')
     out.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(__file__,out/'executed-helper.py')
+    shutil.copyfile(root/'scripts/shell_replay.py',out/'executed-replay-contract.py')
     clock = (boot/'clock-prelaunch.txt').read_text()
     anchors = re.findall(r'^window-start=(\d+)$', clock, re.M)
     if len(anchors) != 1 or not 0 <= time.time()-int(anchors[0]) <= 285:
@@ -56,11 +58,11 @@ def main():
             while '-qmp' in args:
                 index = args.index('-qmp'); del args[index:index+2]
             args = [a for a in args if a != '-S']
-            assert 'aarch64' in args[0] and args[args.index('-accel')+1] == 'kvm'
+            shell_replay.validate(args,options.target)
             for i, arg in enumerate(args):
                 if 'if=pflash' in arg and 'readonly=on' not in arg:
                     old = arg.split('file=', 1)[1]
-                    mode.fresh_arm_vars(boot, out/'VARS.fd')
+                    shell_replay.firmware(boot,out/'VARS.fd',options.target)
                     args[i] = arg.replace(old, str(out/'VARS.fd'))
             with tempfile.TemporaryDirectory(prefix='aluminos-shell-input-') as sockets:
                 qmp = Path(sockets)/'qmp'
@@ -152,7 +154,7 @@ def main():
                             return loaded(frame,serial,view) and tuple(data[(490*width+100)*3:(490*width+100)*3+3]) == (199,238,212)
                         call('qmp_capabilities'); call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
-                        wait('initial-browser',lambda f,s:loaded(f,s,1) and '"url":"https://aluminos.test/shell-input"' in s and pixel(f,950,132,(180,0,0)),45)
+                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
                         # Navigate the actual unchanged primary browser through its UI chrome.
                         revision_checks(1,950)
                         for code in 'caf': tap(code)
