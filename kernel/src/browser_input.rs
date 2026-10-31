@@ -13,6 +13,7 @@ pub fn shell_redraw(events: &[Event]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     ViewResize {window:WindowId,width:u32,height:u32},
+    ViewFocus {window:Option<WindowId>,active:bool},
     ViewPointer { window:Option<WindowId>,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32 },
     ViewKey { window:Option<WindowId>,key:Key,state:KeyState,modifiers:u32 },
     AddressFocus,
@@ -25,7 +26,7 @@ pub enum Command {
 #[derive(Default)]
 pub struct Seat {
     held:u16, caps:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
-    shell_mode:bool, view_focus:Option<WindowId>, view_capture:Option<Option<WindowId>>, view_inside:Option<Option<WindowId>>,
+    shell_mode:bool, view_focus_known:bool, view_focus:Option<WindowId>, view_capture:Option<Option<WindowId>>, view_inside:Option<Option<WindowId>>,
 }
 impl Seat {
     pub fn new()->Self {Self {focused:true,..Self::default()}}
@@ -59,8 +60,17 @@ impl Seat {
     }
     pub fn enable_shell(&mut self) {self.shell_mode=true;}
     pub fn focus_view(&mut self,window:Option<WindowId>,primary:WindowId,out:&mut VecDeque<Command>) {
-        self.view_focus=window;let focused=window==Some(primary);
-        if focused!=self.focused {out.push_back(Command::Focus(focused));self.focused=focused;}
+        if self.view_focus_known && self.view_focus==window {return;}
+        if self.view_focus_known {out.push_back(Command::ViewFocus{window:self.view_focus,active:false});}
+        out.push_back(Command::ViewFocus{window,active:true});
+        self.view_focus_known=true;self.view_focus=window;self.focused=window==Some(primary);
+    }
+    pub fn active_view(&self)->Option<Option<WindowId>> {self.shell_mode.then_some(self.view_focus)}
+    /// Metadata/close transitions repair a native view's focus, but must not
+    /// steal an intentional shell address/editor focus. New window activation
+    /// uses the explicit focus_view path after producer creation succeeds.
+    pub fn composition_focus(&mut self,window:Option<WindowId>,primary:WindowId,out:&mut VecDeque<Command>) {
+        if !self.view_focus_known || self.view_focus.is_some() {self.focus_view(window,primary,out);}
     }
     fn view_pointer(&mut self,desktop:&Desktop,primary:WindowId,button:Option<(Button,bool)>,wheel:Option<(i32,i32)>,out:&mut VecDeque<Command>) {
         let Some(p)=desktop.pointer() else{return;};
@@ -318,13 +328,15 @@ mod native {
         fn aluminos_browser_entry_v1_key(down:u32,key:u32,modifiers:u32,scalar:u32,repeat:u32)->u32;
         fn aluminos_browser_entry_v1_pointer(kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32)->u32;
         fn aluminos_browser_entry_v1_interaction_snapshot(out:*mut Snapshot)->u32;
+        #[cfg(feature="test-browser-shell")]
+        fn aluminos_shell_v1_interaction_snapshot(view:u64,out:*mut Snapshot)->u32;
     }
     /// One command per outer pump. BUSY keeps the command for the next pump.
     pub fn dispatch(command:Command)->Result<Dispatch,u32> {
         // SAFETY: sole authenticated owner calls outside masks/borrows after
         // entry initialization. All arguments are bounded native scalars.
         let status=unsafe {match command {
-            Command::AddressFocus|Command::ViewPointer{..}|Command::ViewKey{..}|Command::ViewResize{..}=>return Err(1),
+            Command::AddressFocus|Command::ViewPointer{..}|Command::ViewKey{..}|Command::ViewResize{..}|Command::ViewFocus{..}=>return Err(1),
             Command::Resize{width,height}=>aluminos_browser_entry_v1_resize(width,height),
             Command::Focus(active)=>aluminos_browser_entry_v1_interaction_focus(u32::from(active)),
             Command::Pointer{kind,x,y,button,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(kind,x,y,button,buttons,modifiers,0,0),
@@ -339,8 +351,7 @@ mod native {
         }};
         // Resize is a geometry contract, not an ordinary rejected edit.
         // Never silently keep native and foreign viewport dimensions different.
-        if matches!(command,Command::Resize{..}) && status!=0 {return Err(status);}
-        disposition(status)
+        view_disposition(command,status)
     }
     pub fn navigate(url:&str)->Result<Dispatch,u32> {
         // SAFETY: actual initialized owner calls outside every native borrow/mask.
@@ -351,7 +362,16 @@ mod native {
     pub fn overlay(owner:&BrowserOwner)->Result<(),u32> {
         let mut snapshot=Snapshot::empty();
         // SAFETY: exact C layout, writable call-local output, live owner frontend.
-        let status=unsafe{aluminos_browser_entry_v1_interaction_snapshot(&mut snapshot)};
+        #[cfg(feature="test-browser-shell")]
+        let view=match owner.active_input_view() {Some(view)=>view,None=>{owner.clear_preedit();return Ok(());}};
+        let status=unsafe{
+            #[cfg(feature="test-browser-shell")]
+            if view!=1 {aluminos_shell_v1_interaction_snapshot(view,&mut snapshot)}else{aluminos_browser_entry_v1_interaction_snapshot(&mut snapshot)}
+            #[cfg(not(feature="test-browser-shell"))]
+            aluminos_browser_entry_v1_interaction_snapshot(&mut snapshot)
+        };
+        #[cfg(feature="test-browser-shell")]
+        if status==0 {owner.observe_editor(&snapshot);}
         let result=if status==12 {Ok(())}else if status==0 {
             if snapshot.preedit.size>4096 || (snapshot.preedit.size!=0&&snapshot.preedit.data.is_null()) {Err(15)}else{
                 // SAFETY: trusted frontend snapshot owns this immutable range

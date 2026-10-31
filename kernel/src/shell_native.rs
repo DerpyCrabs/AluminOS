@@ -108,11 +108,13 @@ pub unsafe extern "C" fn aluminos_shell_schedule_retirement_v1(task:aluminos_bro
 unsafe extern "C" {
  fn aluminos_shell_v1_pointer(view:u64,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32)->u32;
  fn aluminos_shell_v1_key(view:u64,down:u32,key:u32,modifiers:u32,scalar:u32,repeat:u32)->u32;
+ fn aluminos_shell_v1_interaction_focus(view:u64,active:u32)->u32;
+ fn aluminos_shell_v1_dispatch_key(view:u64,key:u32,modifiers:u32,scalar:u32,repeat:u32,event:aluminos_browser_interaction::KeyEvent)->u32;
  fn aluminos_shell_v1_resize(view:u64,width:u32,height:u32)->u32;
 }
 pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser_input::Command)->Option<Result<crate::browser_input::Dispatch,u32>> {
  use crate::browser_input::{Command,Dispatch};
- let window=match command {Command::ViewPointer{window,..}|Command::ViewKey{window,..}=>window,Command::ViewResize{window,..}=>Some(window),_=>return None};
+ let window=match command {Command::ViewPointer{window,..}|Command::ViewKey{window,..}|Command::ViewFocus{window,..}=>window,Command::ViewResize{window,..}=>Some(window),_=>return None};
  let view=owner.state(|s| match window {Some(window)=>s.window_registry.live().find(|(_,_,w,_,closing)|*w==window && !closing).map(|(_,v,_,_,_)|v.0),None=>s.shell_view});
  let Some(view)=view else{return Some(Ok(Dispatch::Rejected(2)));};
  if view==1 {
@@ -120,6 +122,7 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
    Command::ViewPointer{kind:4,x,y,buttons,modifiers,dx,dy,..}=>Command::Wheel{x,y,buttons,modifiers,dx,dy},
    Command::ViewPointer{kind,x,y,button,buttons,modifiers,..}=>Command::Pointer{kind,x,y,button,buttons,modifiers},
    Command::ViewKey{key,state,modifiers,..}=>Command::Key{key,state,modifiers},
+   Command::ViewFocus{active,..}=>Command::Focus(active),
    Command::ViewResize{width,height,..}=>Command::Resize{width,height},_=>unreachable!()};
   return Some(crate::browser_input::dispatch(legacy));
  }
@@ -127,12 +130,54 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
  // numeric native identities are live and all event values are bounded by seat.
  let status=unsafe {match command {
   Command::ViewPointer{kind,x,y,button,buttons,modifiers,dx,dy,..}=>aluminos_shell_v1_pointer(view,kind,x,y,button,buttons,modifiers,dx,dy),
+  Command::ViewFocus{active,..}=>aluminos_shell_v1_interaction_focus(view,u32::from(active)),
   Command::ViewKey{key,state,modifiers,..}=>{
-   let (down,key,modifiers,scalar,repeat)=crate::browser_input::view_key_event(key,state,modifiers);
-   aluminos_shell_v1_key(view,down,key,modifiers,scalar,repeat)
+   let (kind,label)=crate::browser_input::system_key(key);
+   let (_,key,encoded,scalar,repeat)=crate::browser_input::view_key_event(key,state,modifiers);
+   aluminos_shell_v1_dispatch_key(view,key,encoded,scalar,repeat,aluminos_browser_interaction::KeyEvent{key:kind,us_label:label,pressed:u32::from(state!=aluminos_input::KeyState::Released),modifiers})
   },
   Command::ViewResize{width,height,..}=>aluminos_shell_v1_resize(view,width,height),_=>unreachable!()}};
  Some(crate::browser_input::view_disposition(command,status))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_new_browser_v1()->Window {
+ let owner=shell_owner();owner.assert_owner();
+ owner.state(|s|{
+  if s.window_registry.live().count()>=6 {return Window::default();}
+  let o=s.output_info();let width=o.width().saturating_sub(96).min(800);let height=o.height().saturating_sub(120).min(560);
+  let bounds=aluminos_scene::Rect{x:48,y:72,width,height};
+  let Ok(id)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Browser,bounds,aluminos_scene::Color::rgba(255,255,255,255)) else{return Window::default();};
+  let window=s.window_registry.window(id).expect("new window");s.desktop.set_resizable(window,true).expect("new window resize");
+  let view=s.window_registry.view(id).expect("new view");s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
+  crate::browser_guest::native_failure(format_args!("shell-created id={} view={}",id.0,view.0));
+  Window{id:id.0,view:view.0,x:bounds.x,y:bounds.y,width,height,application:0,closing:0}
+ })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_begin_browser_close_v1(id:u64)->u64 {
+ let owner=shell_owner();owner.assert_owner();
+ owner.state(|s|{
+  let Some((_,view,_,role,closing))=s.window_registry.live().find(|(app,..)|app.0==id) else{return 0;};
+  if closing || view.0==1 || role!=aluminos_desktop::shell::WindowRole::Browser {return 0;}
+  let Ok(token)=s.window_registry.begin_close(aluminos_desktop::shell::AppWindowId(id)) else{return 0;};
+  s.shell_browser_closes.push((view.0,token));s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");view.0
+ })
+}
+/// Called by the owner embedding only after its stopped FIFO barrier, or a
+/// factory rejection which created no producer (argument/immutable-resource error).
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_finish_browser_close_v1(view:u64,proof:u32)->u32 {
+ let owner=shell_owner();owner.assert_owner();if !matches!(proof,1|2){return 0;}
+ let done=owner.state(|s|{
+  let Some(index)=s.shell_browser_closes.iter().position(|(v,_)|*v==view) else{return false;};
+  let (_,token)=s.shell_browser_closes[index];
+  if s.window_registry.finish_close(&mut s.desktop,token,true)!=Ok(true) {return false;}
+  s.shell_browser_closes.remove(index);s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
+  true
+ });
+ if done {owner.composition_changed();crate::browser_guest::native_failure(format_args!("shell-closed view={view} proof={proof}"));}u32::from(done)
+
 }
 
 /// UI names the application role; native policy owns its root target and view.

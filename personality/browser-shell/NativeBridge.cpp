@@ -16,12 +16,17 @@
 #include <LibWeb/Layout/Node.h>
 #include <AK/Debug.h>
 #include <AK/StringBuilder.h>
+#include <AK/HashTable.h>
+#include <LibURL/Parser.h>
 #include <AluminOSBrowser/OwnedTask.h>
 #include <LibWeb/HTML/TraversableNavigable.h>
 extern "C" {
 struct ShellSnapshot {u64 revision,focused;u32 output_width,output_height,count;};
 struct ShellWindow {u64 id,view;i32 x,y;u32 width,height,application,closing;};
 ShellWindow aluminos_shell_window_v1(u32 index);
+ShellWindow aluminos_shell_new_browser_v1();
+u64 aluminos_shell_begin_browser_close_v1(u64 id);
+u32 aluminos_shell_finish_browser_close_v1(u64 view,u32 proof);
 u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask);
 ShellSnapshot aluminos_shell_snapshot_v1();
 struct ShellBytes {uint8_t const* data;size_t length;};
@@ -106,10 +111,29 @@ JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
     }
     return Value(aluminos_shell_regions_v1(data.data(),data.size())!=0);
 }
+HashTable<u64> browser_stops;
 ShellWindow window_by_id(u64 id) {
     auto state=aluminos_shell_snapshot_v1();
     for (u32 i=0;i<state.count;++i) {auto window=aluminos_shell_window_v1(i);if (window.id==id) return window;}
     return {};
+}
+JS::ThrowCompletionOr<Value> create_browser(u64,JS::VM& vm) {
+    auto url=TRY(vm.argument(0).to_string(vm));
+    auto parsed=URL::Parser::basic_parse(url);
+    if (!parsed.has_value() || parsed->scheme()!="https"sv || parsed->serialized_host().is_empty() || url.byte_count()>8192 || aluminos_shell_snapshot_v1().count>=6) return Value(false);
+    // The complete UTF-8 launch is owned by a native task; neither VM nor native
+    // State/Desktop borrows survive into document construction or callbacks.
+    auto task=AluminOSBrowser::owned_task([url=move(url)] {
+        auto window=aluminos_shell_new_browser_v1();if (!window.id) return;
+        auto result=aluminos_shell_v1_open_url_result(window.view,window.width,window.height-36,
+            reinterpret_cast<u8 const*>(url.bytes_as_string_view().characters_without_null_termination()),url.byte_count(),nullptr,nullptr);
+        dbgln("Shell browser startup id={} view={} status={}",window.id,window.view,result.status);
+        if (!result.status) {VERIFY(result.producer_state==1);VERIFY(aluminos_shell_focus_v1(window.id));return;}
+        auto view=aluminos_shell_begin_browser_close_v1(window.id);VERIFY(view==window.view);
+        if (result.producer_state==0) {VERIFY(aluminos_shell_finish_browser_close_v1(view,2));}
+        else {VERIFY(result.producer_state==2);browser_stops.set(view);}
+    });
+    return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
 }
 JS::ThrowCompletionOr<Value> close_window(u64,JS::VM& vm) {
     auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();if (!id.has_value()) return Value(false);
@@ -122,7 +146,20 @@ JS::ThrowCompletionOr<Value> close_window(u64,JS::VM& vm) {
         });
         return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
     }
-    return Value(false);
+    auto task=AluminOSBrowser::owned_task([id=id.value()] {
+        if (!aluminos_shell_focus_v1(id)) return;
+        auto view=aluminos_shell_begin_browser_close_v1(id);if (!view) return;
+        VERIFY(!aluminos_shell_v1_close(view));browser_stops.set(view);
+    });
+    return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
+}
+void poll_browser_stops() {
+    Vector<u64> ready;
+    for (auto view:browser_stops) {if (aluminos_shell_v1_stopped(view)) ready.append(view);}
+    for (auto view:ready) {
+        VERIFY(aluminos_shell_finish_browser_close_v1(view,1));
+        aluminos_shell_v1_forget_stopped(view);browser_stops.remove(view);
+    }
 }
 JS::ThrowCompletionOr<Value> open_application(u64,JS::VM& vm) {
     auto name=TRY(vm.argument(0).to_string(vm));
@@ -132,7 +169,7 @@ JS::ThrowCompletionOr<Value> unsupported(u64,JS::VM&) {return Value(false);}
 void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
     AluminOSShell::Method const methods[]={ {"setInteractiveRegions"sv,1,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
-        {"openApplication"sv,1,open_application},{"createBrowser"sv,1,unsupported},{"close"sv,1,close_window},{"setBounds"sv,5,bounds},
+        {"openApplication"sv,1,open_application},{"createBrowser"sv,1,create_browser},{"close"sv,1,close_window},{"setBounds"sv,5,bounds},
         {"navigate"sv,2,unsupported},{"back"sv,1,unsupported},{"forward"sv,1,unsupported},{"reload"sv,1,unsupported} };
     AluminOSShell::install_bindings(realm,global,view,"aluminosShell"sv,methods);
 }
@@ -144,10 +181,14 @@ extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const*
 }
 extern "C" void aluminos_shell_v1_tick(uint64_t view)
 {
+    poll_browser_stops();
+    AluminOSShell::report_notification_counts();
     auto data=aluminos_shell_snapshot_v1();
     refresh_metadata(data);
     if (last_revision!=metadata_revision) {
-        aluminos_shell_v1_resize(view,data.output_width,data.output_height);
+        auto status=aluminos_shell_v1_resize(view,data.output_width,data.output_height);
+        if (status==ALUMINOS_INTERACTION_BUSY) return;
+        VERIFY(!status);
         aluminos_shell_v1_notify(view);last_revision=metadata_revision;
     }
 

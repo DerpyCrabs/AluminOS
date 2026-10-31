@@ -147,6 +147,47 @@ destination.addEventListener('focus', () => { document.getElementById('status').
 ''').encode('utf-8')
 
 
+def shell_input_page(nonce):
+    """UI embedding revision hooks: final DOM state alone cannot admit edits."""
+    page = browser_page(nonce)
+    script = """<script>
+const revision = document.createElement('div');
+revision.style.cssText = 'position:fixed;right:16px;top:16px;width:40px;height:16px;background:rgb(180,0,0)';
+revision.id = 'revision-check'; document.body.append(revision);
+const transfer = document.createElement('div');
+transfer.style.cssText = 'position:fixed;right:16px;top:40px;width:40px;height:16px;background:rgb(180,0,0)';
+transfer.id = 'transfer-check'; document.body.append(transfer);
+let focusVeto = false, selectionVeto = false;
+source.addEventListener('beforeinput', event => {
+  // Bounded fixture work lets a real VNC output event overlap an adopted key.
+  // It creates no timer/checkpoint or retained task/root.
+  if (event.data === 'b') {
+    const until = performance.now() + 40;
+    for (let n = 0; n < 1000000 && performance.now() < until; ++n) {}
+  }
+  if (source.value !== '') return;
+  const focus = event.data === 'r', selection = event.data === 's';
+  if (focus) { destination.focus(); source.focus(); }
+  if (selection) {
+    const direction = source.selectionDirection;
+    source.setSelectionRange(0, 0, direction === 'backward' ? 'forward' : 'backward');
+    source.setSelectionRange(0, 0, direction);
+  }
+  if (focus || selection) setTimeout(() => {
+    if (focus) focusVeto = source.value === '';
+    if (selection) selectionVeto = source.value === '';
+    revision.style.backgroundColor = focusVeto && selectionVeto ? 'rgb(32,160,144)' : focusVeto ? 'rgb(100,160,60)' : 'rgb(180,0,0)';
+  }, 0);
+});
+function transferChanged() {
+  transfer.style.backgroundColor = source.value === '你好' && destination.value === 'caf\u00e9' ? 'rgb(17,196,139)' :
+    source.value === 'caf\u00e9' && destination.value === '你好' ? 'rgb(157,49,221)' : 'rgb(180,0,0)';
+}
+source.addEventListener('input', transferChanged); destination.addEventListener('input', transferChanged);
+</script>"""
+    return page.replace(b'</html>', script.encode('utf-8') + b'</html>')
+
+
 def latency_page(nonce):
     """Physical-input fixture shared by native and stock Linux browsers."""
     return (r'''<!doctype html><meta charset="utf-8"><title>Input latency fixture</title>
@@ -172,7 +213,7 @@ window.inputLatency={sequence:0,keys:0,wheels:0,scrolls:0,scrollTop:0};
 </script><meta name="fixture-nonce" content="''' + nonce + '">').encode()
 
 
-def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443):
+def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443, shell_input=False):
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
@@ -294,11 +335,14 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 except (TimeoutError, OSError):
                     pass
                 return
-            if self.path not in ('/aluminos', '/browser', '/stress', '/input-latency') or self.headers.get_all('Host') != ['aluminos.test']:
+            if self.path == '/shell-input' and not shell_input:
                 self.send_error(400)
                 return
-            is_browser = self.path in ('/browser', '/input-latency')
-            payload = latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
+            if self.path not in ('/aluminos', '/browser', '/stress', '/input-latency', '/shell-input') or self.headers.get_all('Host') != ['aluminos.test']:
+                self.send_error(400)
+                return
+            is_browser = self.path in ('/browser', '/input-latency', '/shell-input')
+            payload = shell_input_page(nonce) if self.path == '/shell-input' else latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
             print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
             if worker_gate:
                 # Test-only coordination: the QMP owner releases the response
@@ -364,4 +408,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_desktop_media':serve_desktop_media, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_desktop_media':serve_desktop_media, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])

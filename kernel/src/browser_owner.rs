@@ -50,6 +50,7 @@ struct NativeSeat {
     routing: crate::browser_input::Seat,
     pending: VecDeque<crate::browser_input::Command>,
     delivery: crate::browser_input::Delivery,
+    #[cfg(feature="test-browser-shell")] editor_snapshot:Option<(u64,u64,u64,u32,u32,u32,u32)>,
 }
 // SAFETY: constructor authenticates fixed foreground homes. RefCells remain
 // exclusively accessed by the fixed owner task; surfaces have mutex exclusion.
@@ -109,7 +110,7 @@ impl BrowserOwner {
             runtime,
             identity,
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
-            inputs:RefCell::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default()}),
+            inputs:RefCell::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),#[cfg(feature="test-browser-shell")] editor_snapshot:None}),
         };
         drop(mask);
         result
@@ -152,7 +153,7 @@ impl BrowserOwner {
         });
         let _mask=self.irq_mask();let mut input=self.inputs.borrow_mut();
         let NativeSeat{routing,pending,..}=&mut *input;
-        routing.focus_view(focused,primary,pending);
+        routing.composition_focus(focused,primary,pending);
     }
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn shell_focus_view(&self,window:aluminos_desktop::WindowId) {
@@ -430,12 +431,27 @@ impl BrowserOwner {
         self.flush_chrome();
         self.refresh_input_overlay();
     }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn active_input_view(&self)->Option<u64> {
+        let target={let _mask=self.irq_mask();self.inputs.borrow().routing.active_view()};
+        self.state(|s|match target {
+            None=>Some(1),Some(None)=>s.shell_view,
+            Some(Some(window))=>s.window_registry.live().find(|(_,_,w,_,closing)|*w==window && !closing).map(|(_,view,_,_,_)|view.0),
+        })
+    }
     pub fn refresh_input_overlay(&self) {
         self.assert_owner();
         if self.state(|s|s.chrome.focused()||s.handoff.is_some()) {return;}
         crate::browser_input::overlay(self).unwrap_or_else(|status| {
             crate::browser_guest::native_failure(format_args!("overlay status={status}"));self.die()
         });
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn observe_editor(&self,snapshot:&crate::browser_input::Snapshot) {
+        let key=(snapshot.view_id,snapshot.editor_id,snapshot.session.generation,snapshot.focused,snapshot.selection_start,snapshot.selection_end,snapshot.composing);
+        let changed={let _mask=self.irq_mask();let mut input=self.inputs.borrow_mut();
+            if input.editor_snapshot==Some(key) {false}else{input.editor_snapshot=Some(key);true}};
+        if changed {crate::browser_guest::native_failure(format_args!("editor-snapshot view={} editor={} generation={} focused={} selection={}..{} composing={}",key.0,key.1,key.2,key.3,key.4,key.5,key.6));}
     }
     pub fn update_preedit(&self,snapshot:&crate::browser_input::Snapshot,bytes:&[u8])->Result<(),u32> {
         self.state(|s| {

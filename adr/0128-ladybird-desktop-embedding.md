@@ -1,9 +1,9 @@
 # Ladybird desktop embedding and retained UI composition
 
-Status: scoped source review accepted; physical composition/move/resize verified.
-Factory retirement,
-additional windows, native applications and complete browser chrome are not yet
-accepted. This does not change the single process/address space/privilege model.
+Status: scoped composition, retirement and display-mode milestones reviewed.
+The new form-control input checkpoint awaits parent review; complete browser
+chrome/lifecycle and app workflows remain open. Single process, address space
+and privilege level are unchanged.
 
 The existing browser initializes the engine once and keeps its unchanged
 NativeView and entry contract. An additive ShellView PageClient uses that VM for
@@ -42,7 +42,7 @@ outside State/Desktop borrows, and retirement retries. Failed initialization
 consumes its engine identity and uses the same retiring root path. Actual guest
 close/drain and startup-failure regression acceptance remain open.
 
-The kernel bridge has17 exact unsafe tokens: exported C entry attributes,
+The kernel bridge has21 exact unsafe tokens: exported C entry attributes,
 borrowed bounded region descriptors, static engine declarations, owner-only
 engine calls and ownership transfer/destruction of retirement tasks. The same
 owner, mask and no-reentry requirements as ADR0065 apply. These are native
@@ -67,12 +67,12 @@ run1793402089493177693-3826560 / aarch64-browser-gpu-1793402117834450725-3826560
 with scripts/test-shell.py. The gate requires source/scanout proofs emitted after
 each actual native geometry setter, and the resized capture was inspected.
 
-The current NativeBridge metadata is a one-window bootstrap. Browser creation,
-closing and navigation methods explicitly return false. The typed Derp launcher
-now admits an owned native root request after one-time service initialization;
-its actual app-view launch/render gate remains open. Dynamic
-metadata, full lifecycle, app installation/usage and combined
-media/display qualification remain required. No complete shell claim follows.
+Initial embedding metadata was a one-window bootstrap with unsupported browser
+operations. Native snapshots now use actual Registry/Desktop stack state;
+application launch and retirement have separate reviewed milestones. This input
+checkpoint additionally exercises an ordinary new browser and real close.
+Navigation/history and primary close still explicitly reject. Complete browser
+chrome and application workflows remain required; there is no full shell claim.
 
 Parent review authenticated the gesture guest's ShellView, native bridge, input
 and desktop sources against this checkpoint and inspected its resized scanout.
@@ -84,3 +84,49 @@ The input review reproduced generic Busy dropping a queued key; corrected status
 mapping retains it, makes resize failure strict and synchronizes native title
 focus to keyboard routing outside the Desktop borrow. Raw parent review data is
 under ignored target/parallel-arm-integration/shell-embedding-review/.
+
+
+The UI PageClient now adapts the pinned NativeView InteractionState through the
+same system Interaction session, clipboard and IME; it creates no second service.
+Seat transitions explicitly deactivate the old view before activating the new.
+Native composition metadata preserves intentional shell editing, while successful
+window creation uses explicit native activation. Additional ordinary browsers
+have no privileged installer/profile. Their close uses the same real renderer
+join/FIFO proof before Registry removal; the primary singleton remains unchanged.
+
+The UI embedding routes exactly the existing host notification symbols
+`_ZN15AluminOSBrowser26notify_native_focus_changeERN3Web3DOM8DocumentE` and
+`_ZN15AluminOSBrowser28notify_native_control_changeERN3Web4HTML32FormAssociatedTextControlElementE`.
+Exact PageClient pointer equality in live/retired rooted UI views proves ownership.
+Live UI notifications use its adapter; retired UI notifications are ignored only
+after explicit Blur. Every other/primary callback forwards to its original
+`__real` implementation exactly once. No LibWeb editing, conversion, selection,
+scheduling or GC algorithm is replaced.
+
+UI key admission0 adopts one scalar command with monotonic token/document ID;
+Busy12 is strictly before mutation/enqueue. The host-owned HTML UserInteraction
+task revalidates live identity and document eligibility, then uses the same
+Interaction service. Its ACK is queued behind the ordinary input event and
+normal checkpoint. Later pointer/key/focus/resize commands cannot race this owned
+transaction. Close revokes the token; tasks/ACKs retain no Document/Realm/client
+roots. Existing16ms refresh may retry an already-owned Busy command, but adds no
+heartbeat or manual checkpoint. Snapshot and shell viewport revision negotiation
+retry Busy rather than advance a lost revision. Raw upstream input fallback
+retains its scalar/modifier encoding.
+
+`ALUMINOS_SHELL_INPUT=1` admits only explicit ARM BrowserGpu with shell enabled,
+no other URL diagnostic. It selects `/shell-input` in frozen source/argv and a
+finite callback probe. The ordinary Browser/Audio/combined profiles are unchanged.
+The probe sends real host focus/control notifications after a real UI view close,
+with a call-local Document root released before the normal collection; it checks
+retired routing only, never pretends those notifications arose spontaneously.
+Normal teardown still requires collection, renderer join and FIFO barrier.
+
+ARM actual normal-input63 covers primary/UI revision roundtrip vetoes, real
+café edit/copy/paste across views, native preedit overlay, semantic Chinese commit
+and clipboard transfer, late-notification ignore, real close/join/FIFO, and resumed
+primary input. Both omitted-primary-forward and omitted-UI-route actual guests
+fail their corresponding revision oracle. This accepts textarea integration only;
+CJK font fallback/glyphs, contenteditable, CtrlL, navigation/history, primary close,
+resize-inflight, title usability at small modes and normal app lazy-editor readiness
+remain separate requirements. No full input or shell completion follows.

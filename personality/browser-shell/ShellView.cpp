@@ -1,5 +1,7 @@
 // UI-only embedding, forked from derivative14 NativeView. Browser sources stay unchanged.
 #include "ShellView.h"
+#include "Interaction.h"
+#include "Embedding.h"
 #include <aluminos/surface-v1.h>
 #include <aluminos/browser-v1.h>
 #include <LibGfx/Bitmap.h>
@@ -19,6 +21,7 @@ ShellView::ShellView(u64 id, Gfx::Palette palette, Web::DevicePixelRect screen, 
     aluminos_browser_v1_assert_owner_thread();
     VERIFY(!m_profile || (m_profile->cookies && m_profile->local_storage));
     m_install = install;
+    m_interaction=make<InteractionState>(*this);
 }
 ShellView::~ShellView() = default;
 void ShellView::page_did_create_new_document(Web::DOM::Document& document)
@@ -38,7 +41,8 @@ Web::WebIDL::ExceptionOr<void> ShellView::initialize_page(JS::VM& vm)
     resize(m_screen.size());
     // Match WebContent::PageClient's rendering opportunities. Navigation and
     // DOM edits do not themselves drive this host refresh cadence.
-    m_paint_refresh_timer = Core::Timer::create_repeating(16, [] {
+    m_paint_refresh_timer = Core::Timer::create_repeating(16, [id=m_id] {
+        poll_input_key(id);
         Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
     });
     m_paint_refresh_timer->start();
@@ -48,6 +52,7 @@ void ShellView::visit_edges(JS::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_page);
+    if (m_interaction) m_interaction->visit_edges(visitor);
 }
 void ShellView::resize(Web::DevicePixelSize size)
 {
@@ -73,12 +78,20 @@ void ShellView::page_did_finish_network_request(u64 id, u64, Requests::RequestTi
     m_network_requests.remove(id);
     if (m_profile && m_profile->request_finished) m_profile->request_finished(m_id,id);
 }
+void ShellView::interaction_focus_will_change(Web::DOM::Document& document) {m_interaction->focus_will_change(document);}
+void ShellView::interaction_control_will_change(Web::HTML::FormAssociatedTextControlElement& control) {m_interaction->selection_or_value_will_change(control);}
+uint32_t ShellView::interaction_focus(bool active) {return m_interaction->set_window_focus(active);}
+uint32_t ShellView::interaction_sync() {return m_interaction->run(InteractionState::Sync);}
+uint32_t ShellView::interaction_key(AluminosInteractionKeyEvent event) {return m_interaction->run(InteractionState::Key,event);}
+uint32_t ShellView::interaction_cancel() {return m_interaction->run(InteractionState::Cancel);}
+uint32_t ShellView::interaction_snapshot(AluminosInteractionFrontendState& snapshot) {return m_interaction->run(InteractionState::Snapshot,{},0,&snapshot);}
 void ShellView::close()
 {
     aluminos_browser_v1_assert_owner_thread();
     if (!m_open) return;
-    m_open = false;
     m_inputs.clear();
+    VERIFY(m_interaction->run(InteractionState::Blur)==0);
+    m_open = false;
     if (m_paint_refresh_timer) m_paint_refresh_timer->stop();
     m_paint_refresh_timer = nullptr;
     if (m_page && m_page->top_level_traversable_is_initialized()) {
@@ -120,6 +133,7 @@ void ShellView::report_finished_handling_input_event(u64 page_id, Web::EventResu
 {
     if (!m_open) return;
     VERIFY(page_id == m_id);
+    (void)interaction_sync();
     if (on_input_finished) on_input_finished(result);
 }
 void ShellView::request_file(Web::FileRequest request)

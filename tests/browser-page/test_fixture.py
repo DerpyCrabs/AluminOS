@@ -63,5 +63,31 @@ class BrowserPage(unittest.TestCase):
                     child.terminate()
                     child.wait(timeout=5)
 
+    def test_shell_input_endpoint_is_explicit_browser_only(self):
+        for command, port, accepted in [('serve',8443,False),('serve_browser',8443,True),('serve_audio',18443,False)]:
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as temp:
+                directory=Path(temp)/'https';fixture.prepare(directory)
+                nonce=(directory/'https-nonce').read_text()
+                with (directory/'requests.log').open('w+') as log, (directory/'stderr').open('w+') as errors:
+                    child=subprocess.Popen([sys.executable,str(SCRIPT),command,str(directory)],stdout=log,stderr=errors)
+                    try:
+                        deadline=time.monotonic()+5
+                        while not (directory/'ready').exists():
+                            self.assertIsNone(child.poll());self.assertLess(time.monotonic(),deadline);time.sleep(.01)
+                        trusted=ssl.create_default_context(cafile=str(directory/'ca.pem'))
+                        for path in ['/shell-input','/browser']:
+                            with socket.create_connection(('127.0.0.1',port),timeout=3) as raw:
+                                with trusted.wrap_socket(raw,server_hostname='aluminos.test') as tls:
+                                    tls.sendall(f'GET {path} HTTP/1.1\r\nHost: aluminos.test\r\nConnection: close\r\n\r\n'.encode())
+                                    response=http.client.HTTPResponse(tls);response.begin();body=response.read()
+                                    self.assertEqual(response.status,200 if accepted or path=='/browser' else 400)
+                                    if path=='/browser':self.assertEqual(body,fixture.browser_page(nonce))
+                                    elif accepted:
+                                        self.assertEqual(body,fixture.shell_input_page(nonce))
+                                        self.assertIn(b"source.setSelectionRange(0, 0, direction)",body)
+                                        self.assertIn(b"destination.focus(); source.focus()",body)
+                    finally:
+                        child.terminate();child.wait(timeout=5)
+
 if __name__ == '__main__':
     unittest.main()

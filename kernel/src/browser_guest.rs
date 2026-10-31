@@ -400,6 +400,8 @@ static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTRO
 
 pub const INITIAL_URL: &str = if cfg!(feature="test-browser-desktop-media") {
     "https://aluminos.test/desktop"
+} else if cfg!(feature="test-browser-shell-input") {
+    "https://aluminos.test/shell-input"
 } else if cfg!(feature="test-browser-audio") {
     "https://aluminos.test/native-audio"
 } else if cfg!(feature="test-browser-derp-root") {

@@ -52,6 +52,7 @@ pub(crate) struct State {
     view_id: u64,
     pub shell_view:Option<u64>,
     pub shell_revision:u64,
+    #[cfg(feature="test-browser-shell")] pub shell_browser_closes:Vec<(u64,aluminos_desktop::shell::CloseToken)>,
     #[cfg(feature="test-browser-shell")] shell_last_proofs:alloc::collections::BTreeMap<u64,(u64,u64)>,
     #[cfg(feature="test-browser-shell")] shell_last_overlay_proof:Option<(u64,u64)>,
     native_content: bool,
@@ -70,6 +71,7 @@ pub(crate) struct State {
     font: Option<aluminos_font::Font>,
 }
 struct Overlay {
+    view:u64,viewport:aluminos_scene::Rect,
     x:i32,y:i32,size:u16,text:String,session:aluminos_browser_interaction::Session,
     width:u32,frame:Frame,
 }
@@ -96,6 +98,7 @@ impl State {
             window: i.window,
             view_id: i.view_id,
             shell_view:None,shell_revision:1,
+            #[cfg(feature="test-browser-shell")] shell_browser_closes:Vec::new(),
             #[cfg(feature="test-browser-shell")] shell_last_proofs:alloc::collections::BTreeMap::new(),
             #[cfg(feature="test-browser-shell")] shell_last_overlay_proof:None,
             native_content: false,
@@ -194,13 +197,23 @@ impl State {
         self.invalidate_preedit();
         let changed=self.preedit.take().is_some();if changed {self.render();}changed
     }
+    fn preedit_viewport(&self,view:u64)->Option<(aluminos_scene::Rect,Option<WindowId>)> {
+        if self.shell_view==Some(view) {
+            let info=self.display.info();return Some((aluminos_scene::Rect{x:0,y:0,width:info.width(),height:info.height()},None));
+        }
+        let window=if self.shell_view.is_some() {
+            self.window_registry.live().find(|(_,id,_,_,closing)|id.0==view && !closing).map(|(_,_,w,_,_)|w)?
+        } else {if view!=self.view_id {return None;}self.window};
+        let b=self.desktop.bounds(window)?;
+        Some((aluminos_scene::Rect{y:b.y+36,height:b.height-36,..b},Some(window)))
+    }
     pub fn update_preedit(&mut self,s:&crate::browser_input::Snapshot,bytes:&[u8])->Result<bool,()> {
         if s.focused==0 || s.composing==0 || s.caret_valid==0 || bytes.is_empty() {return Ok(self.clear_preedit());}
-        if s.view_id!=self.view_id || s.height<=0 || s.width<0 {return Err(());}
-        let bounds=self.desktop.bounds(self.window).ok_or(())?;
+        if s.height<=0 || s.width<0 {return Err(());}
+        let (bounds,_)=self.preedit_viewport(s.view_id).ok_or(())?;
         let text=core::str::from_utf8(bytes).map_err(|_|())?;
         let size=s.height.clamp(8,48) as u16;
-        if self.preedit.as_ref().is_some_and(|o|o.x==s.x&&o.y==s.y&&o.size==size&&o.text==text&&o.session==s.session) {return Ok(false);}
+        if self.preedit.as_ref().is_some_and(|o|o.view==s.view_id&&o.viewport==bounds&&o.x==s.x&&o.y==s.y&&o.size==size&&o.text==text&&o.session==s.session) {return Ok(false);}
         if self.font.is_none(){self.font=Some(aluminos_font::Font::embedded().map_err(|_|())?);}
         let mut line=self.font.as_ref().ok_or(())?.draw_line(text,size,aluminos_scene::Color::rgba(20,24,32,255),bounds.width).map_err(|_|())?;
         let width=line.metrics.caret_x(text.len()).ok_or(())?.max(1) as u32;
@@ -208,18 +221,18 @@ impl State {
             for x in 0..rect.width.min(line.frame.width()) {let offset=rect.y as usize*line.frame.stride()+x as usize*4;line.frame.bytes_mut()[offset..offset+4].copy_from_slice(&[40,80,180,255]);}
         }
         self.invalidate_preedit();
-        self.preedit=Some(Overlay {x:s.x,y:s.y,size,text:String::from(text),session:s.session,width,frame:line.frame});
+        self.preedit=Some(Overlay {view:s.view_id,viewport:bounds,x:s.x,y:s.y,size,text:String::from(text),session:s.session,width,frame:line.frame});
         self.render();Ok(true)
     }
     fn invalidate_preedit(&mut self) {
         let Some(o)=&self.preedit else{return;};
-        let Some(w)=self.desktop.bounds(self.window) else{return;};
+        let w=o.viewport;
         let left=i64::from(o.x).max(0);let top=i64::from(o.y).max(0);
         let right=(i64::from(o.x)+i64::from(o.width.min(o.frame.width()))).min(i64::from(w.width));
-        let bottom=(i64::from(o.y)+i64::from(o.frame.height())).min(i64::from(w.height.saturating_sub(36)));
+        let bottom=(i64::from(o.y)+i64::from(o.frame.height())).min(i64::from(w.height));
         if right>left && bottom>top {
             self.desktop.invalidate(aluminos_scene::Rect{x:(i64::from(w.x)+left) as i32,
-                y:(i64::from(w.y)+36+top) as i32,width:(right-left) as u32,height:(bottom-top) as u32});
+                y:(i64::from(w.y)+top) as i32,width:(right-left) as u32,height:(bottom-top) as u32});
         }
     }
     pub fn render(&mut self) {
@@ -233,6 +246,7 @@ impl State {
         self.scanout = None;
         if !self.output_valid {self.desktop.invalidate_all();}
         self.invalidate_preedit();
+        let overlay_geometry=self.preedit.as_ref().and_then(|o|self.preedit_viewport(o.view));
         let output=self.output.as_mut().expect("owned composition output");
         let damage=self.desktop.render_pending(output).expect("owned output geometry");
         self.output_damage.extend(damage.into_iter().map(|r|aluminos_display::DamageRect{
@@ -258,14 +272,18 @@ impl State {
             }
         }
         let Some(overlay)=&self.preedit else{return;};
-        let Some(window)=self.desktop.bounds(self.window) else{return;};
-        // The transient system preedit is clipped to the actual browser body;
-        // no document pixels or text are modified in the retained browser image.
+        let Some((window,owner))=overlay_geometry else{return;};
+        let visible=owner.and_then(|id|self.desktop.visible_body_regions(id).ok());
+        // Clip transient text to this view's actual visible body, or registered
+        // shell controls. Retained browser/shell images remain unchanged.
         for y in 0..overlay.frame.height() {for x in 0..overlay.width.min(overlay.frame.width()) {
             let vx=i64::from(overlay.x)+i64::from(x);let vy=i64::from(overlay.y)+i64::from(y);
-            if vx<0 || vy<0 || vx>=i64::from(window.width) || vy>=i64::from(window.height.saturating_sub(36)){continue;}
-            let dx=i64::from(window.x)+vx;let dy=i64::from(window.y)+36+vy;
+            if vx<0 || vy<0 || vx>=i64::from(window.width) || vy>=i64::from(window.height){continue;}
+            let dx=i64::from(window.x)+vx;let dy=i64::from(window.y)+vy;
             if dx<0||dy<0||dx>=i64::from(output.width())||dy>=i64::from(output.height()){continue;}
+            if let Some(regions)=&visible {
+                if !regions.iter().any(|r|dx>=i64::from(r.x)&&dy>=i64::from(r.y)&&dx<i64::from(r.x)+i64::from(r.width)&&dy<i64::from(r.y)+i64::from(r.height)) {continue;}
+            } else if self.shell_view==Some(overlay.view) && !self.desktop.shell_interactive_hit(aluminos_scene::Point{x:dx as i32,y:dy as i32}) {continue;}
             let from=y as usize*overlay.frame.stride()+x as usize*4;
             let to=dy as usize*output.stride()+dx as usize*4;
             let src=&overlay.frame.bytes()[from..from+4];

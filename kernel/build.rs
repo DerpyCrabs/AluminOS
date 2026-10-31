@@ -119,6 +119,11 @@ fn main() {
         }
         if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some() {
             assert_eq!(target,"aarch64-unknown-none","shell embedding is ARM only");
+            if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL_INPUT").is_some() {
+                for flag in ["TEST_BROWSER_AUDIO","TEST_BROWSER_DERP","TEST_INPUT_LATENCY","TEST_PAGE_LOAD","TEST_BROWSER_SMP"] {
+                    assert!(env::var_os(format!("CARGO_FEATURE_{flag}")).is_none(),"shell input is a separate finite diagnostic");
+                }
+            }
             let commands=env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").expect("explicit read-only ARM closure commands required");
             let assets=env::var_os("ALUMINOS_SHELL_ASSETS").expect("explicit built EffectWeb assets required");
             println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_COMPILE_COMMANDS");
@@ -127,11 +132,19 @@ fn main() {
             println!("cargo:rerun-if-changed={}",PathBuf::from(&assets).display());
             let output=PathBuf::from(env::var_os("OUT_DIR").unwrap());
             let sources=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../personality/browser-shell");
-            assert!(std::process::Command::new("python3").arg(sources.join("compile.py")).arg(commands).arg(&output).status().expect("shell compile").success());
+            let mut shell_compiler=std::process::Command::new("python3");
+            shell_compiler.arg(sources.join("compile.py")).arg(commands).arg(&output);
+            if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL_INPUT").is_some() {shell_compiler.arg("--input-probe");}
+            assert!(shell_compiler.status().expect("shell compile").success());
             let html=output.join("shell.html");
             assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
             println!("cargo:rustc-env=ALUMINOS_SHELL_HTML={}",html.display());
             for name in ["ShellView","Bindings","Embedding","NativeBridge"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
+            // Route only the existing AluminOS host notifications for UI-owned
+            // clients. Ordinary NativeView dispatch forwards to each real symbol.
+            for symbol in ["_ZN15AluminOSBrowser26notify_native_focus_changeERN3Web3DOM8DocumentE","_ZN15AluminOSBrowser28notify_native_control_changeERN3Web4HTML32FormAssociatedTextControlElementE"] {
+                println!("cargo:rustc-link-arg=--wrap={symbol}");
+            }
             // App language bindings are additive UI objects, kept separate from
             // the shell's identically named Bindings.o and immutable archives.
             let app_sources=sources.parent().unwrap().join("derp-desktop");

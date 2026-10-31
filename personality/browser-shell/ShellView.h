@@ -11,6 +11,7 @@
 namespace Web::HTML { class FormAssociatedTextControlElement; }
 
 namespace AluminOSShell {
+class InteractionState;
 // UI-only fork of the native PageClient. Browser windows retain NativeView.
 // A real in-process PageClient. Caller roots this GC object for the lifetime of
 // its view and supplies the actual system palette/viewport. No helper process.
@@ -27,6 +28,14 @@ public:
     Web::WebIDL::ExceptionOr<void> initialize_page(JS::VM&);
     void resize(Web::DevicePixelSize);
     void close();
+    void interaction_focus_will_change(Web::DOM::Document&);
+    void interaction_control_will_change(Web::HTML::FormAssociatedTextControlElement&);
+    uint32_t interaction_focus(bool);
+    uint32_t interaction_sync();
+    uint32_t interaction_key(AluminosInteractionKeyEvent);
+    uint32_t interaction_cancel();
+    uint32_t interaction_snapshot(AluminosInteractionFrontendState&);
+
     virtual ~ShellView() override;
     bool rendering_retired() const {return !m_open && !m_retiring_navigable;}
     virtual u64 id() const override { return m_id; }
@@ -89,5 +98,6 @@ private:
     i32 m_front_id { -1 }, m_back_id { -1 };
     bool m_open { true };
     InstallBindings m_install;
+    OwnPtr<InteractionState> m_interaction;
 };
 }

@@ -42,6 +42,13 @@ extern "C" void aluminos_shell_v1_collect_retired_at_boundary();
 
 extern "C" uint32_t aluminos_shell_v1_retirement_due();
 
+extern "C" uint32_t aluminos_shell_v1_interaction_focus(uint64_t view,uint32_t active);
+// 0 adopts one owned key; 12 is pre-admission BUSY and changes nothing.
+extern "C" uint32_t aluminos_shell_v1_dispatch_key(uint64_t view,uint32_t key,uint32_t modifiers,uint32_t scalar,uint32_t repeat,AluminosInteractionKeyEvent);
+extern "C" uint32_t aluminos_shell_v1_interaction_snapshot(uint64_t view,AluminosInteractionFrontendState*);
+
+namespace AluminOSShell {void report_notification_counts();void poll_input_key(uint64_t view); }
+
 // General owner-only named callback into the active realm. Same preparation,
 // cleanup and status semantics as request_close; caller ends every native
 // borrow/mask first, owns any payload, and supplies a static callback.

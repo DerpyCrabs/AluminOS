@@ -20,6 +20,13 @@ fn image_feature(arch:Arch,case:ImageCase)->Option<&'static str> {
     }
     if arch==Arch::X86_64 && case==ImageCase::SmpMemory {Some("test-x86-smp-memory")}else{case.feature()}
 }
+fn shell_input_feature(arch:Arch,case:ImageCase,selector:Option<&str>,shell:bool,other_url:bool)->Result<Option<&'static str>> {
+    let Some(selector)=selector else{return Ok(None);};
+    if selector!="1" || arch!=Arch::Aarch64 || case!=ImageCase::BrowserGpu || !shell || other_url {
+        return Err("shell input requires explicit ARM browser-gpu + ALUMINOS_SHELL=1 and no other URL diagnostic".into());
+    }
+    Ok(Some("test-browser-shell-input"))
+}
 fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
     if negative && (arch != Arch::X86_64 || case != ImageCase::Cxx) {
         return Err("softfloat negative control requires the explicit x86 Cxx smoke".into());
@@ -175,6 +182,11 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     if std::env::var("ALUMINOS_SHELL").ok().as_deref()==Some("1") {
         if arch!=Arch::Aarch64 || !matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserDesktopMedia) {return Err("shell requires explicit ARM browser-gpu or desktop-media profile".into());}
         cmd.args(["--features","test-browser-shell"]);
+    }
+    let input_selector=env::var("ALUMINOS_SHELL_INPUT").ok();
+    let other_url=["ALUMINOS_DERP_ORIGIN","ALUMINOS_DERP_ROOT","ALUMINOS_INPUT_LATENCY","ALUMINOS_PAGE_LOAD"].iter().any(|name|env::var_os(name).is_some());
+    if let Some(feature)=shell_input_feature(arch,case,input_selector.as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),other_url)? {
+        cmd.args(["--features",feature]);
     }
     if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
         if !case.is_diagnostic_browser() { return Err("input latency requires diagnostic browser".into()); }
@@ -1580,5 +1592,25 @@ mod runner_regression {
         for host in ["", "desktop", "spark-1", "spark-13c3.example", "spark-13c3\n"] {
             assert!(!super::runner_allowed(host), "{host:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shell_input_regression {
+    use super::*;
+    #[test]
+    fn finite_input_is_explicit_and_does_not_change_unselected_profiles() {
+        assert_eq!(shell_input_feature(Arch::Aarch64,ImageCase::BrowserGpu,Some("1"),true,false).unwrap(),Some("test-browser-shell-input"));
+        for arch in [Arch::Aarch64,Arch::X86_64] {for case in [ImageCase::Browser,ImageCase::BrowserGpu,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio] {
+            assert_eq!(shell_input_feature(arch,case,None,true,true).unwrap(),None);
+        }}
+    }
+    #[test]
+    fn input_rejects_wrong_host_profile_and_conflicting_url_modes() {
+        for selector in ["","0","yes","1\n"] {assert!(shell_input_feature(Arch::Aarch64,ImageCase::BrowserGpu,Some(selector),true,false).is_err());}
+        for case in [ImageCase::Browser,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio] {assert!(shell_input_feature(Arch::Aarch64,case,Some("1"),true,false).is_err());}
+        assert!(shell_input_feature(Arch::X86_64,ImageCase::BrowserGpu,Some("1"),true,false).is_err());
+        assert!(shell_input_feature(Arch::Aarch64,ImageCase::BrowserGpu,Some("1"),false,false).is_err());
+        assert!(shell_input_feature(Arch::Aarch64,ImageCase::BrowserGpu,Some("1"),true,true).is_err());
     }
 }

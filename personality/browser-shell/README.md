@@ -55,8 +55,8 @@ python3 scripts/test-shell.py <fresh-boot-evidence> artifacts/shell/<new-run> --
 python3 scripts/test-shell-oracle.py
 ```
 
-Full acceptance remains open: shared per-view system Interaction/clipboard/IME,
-physical browser creation/navigation/history/primary close, app veto/reopen,
+Full acceptance remains open beyond the accepted textarea Interaction path:
+CtrlL, contenteditable, navigation/history/primary close, app veto/reopen,
 and integrated multiview display-mode/media workflows. Navigation methods and
 primary close still explicitly reject; source compilation is not guest evidence.
 
@@ -123,3 +123,32 @@ accepts the mode propagation fix, preserving existing bounds/panel overlap.
 Observer callbacks remain null by default. Their native owner/call-local contract
 is reviewed, but no installed broker or live unsubscribe/drain is accepted yet.
 Output stays in ignored target/parallel-arm-integration/desktop-media-mode-review/.
+
+
+Normal input checkpoint: `scripts/test-shell-input.py BOOT NEW_IGNORED_OUTPUT`
+requires an actual ARM/KVM image built with `ALUMINOS_SHELL_INPUT=1 ALUMINOS_SHELL=1`
+through `cargo +nightly-2026-10-26 xtask run --target aarch64 --case browser-gpu`.
+The finite selector is frozen; `/shell-input` exists only in ordinary
+serve_browser, while `/browser` bytes/default/Audio endpoints remain unchanged.
+It exercises unchanged primary input and a newly created unprivileged browser3,
+real source/destination edits and shared clipboard, revision vetoes despite focus
+and selection-direction roundtrips, actual native preedit/semantic IME commit,
+post-close notifications, renderer collection/join/FIFO, and resumed primary.
+
+Actual Spark2 `artifacts/shell/normal-input63/result.txt` passes. Frozen image:
+`target/xtask/logs/run-1793416299876879174-2297383/aarch64-browser-gpu-1793416329385879409-2297383`.
+Executed helper, fixture, QMP, pristine VARS provenance, captures and serial are
+retained together. All8 C++ objects/kernel compile;23 ARM routing tests,2 finite
+selector tests,2 realHTTPS fixture tests and bootstrap policy pass. Primary
+__real omission fails focus-roundtrip1 in `input59-primary-negative03`; UI callback
+omission fails focus-roundtrip3 in `input59-ui-negative`. Controlled overwrite48
+is the pre-admission-ordering negative;51/60/63 normal editing passes. Failed
+harness admission/port attempts are retained and excluded from behavior claims.
+
+Chinese transfer is semantic only: screenshots render tofu with the unchanged
+pinned fallback bundle. CtrlL60/61 remains a real failed selection gate;62 proves
+actual UI DOM key=l/ctrl=true/defaultPrevented=false for parent frontend diagnosis.
+Native navigation/history and primary close continue to reject explicitly.
+The separate finite40ms beforeinput workload exists only for a future inflight
+resize diagnostic, is not entered by the normal gate, and grants no resize
+acceptance. Native usable-area reflow/title reachability is still required.

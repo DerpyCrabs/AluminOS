@@ -275,6 +275,28 @@ fn shell_bounds_admit_only_supported_nonempty_browser_viewports() {
 }
 
 #[test]
+fn shell_focus_handoff_blurs_old_view_before_activating_new_and_skips_duplicates() {
+ use routing::{Seat,Command};use alloc::collections::VecDeque;
+ let mut desktop=aluminos_desktop::Desktop::new(1024,768).unwrap();
+ let primary=desktop.add_window(aluminos_scene::Rect{x:20,y:60,width:400,height:300},aluminos_scene::Color::rgba(0,0,0,255)).unwrap();
+ let other=desktop.add_window(aluminos_scene::Rect{x:50,y:100,width:400,height:300},aluminos_scene::Color::rgba(0,0,0,255)).unwrap();
+ let mut seat=Seat::new();let mut queue=VecDeque::new();seat.enable_shell();
+ seat.focus_view(Some(primary),primary,&mut queue);
+ assert_eq!(queue.drain(..).collect::<alloc::vec::Vec<_>>(),[Command::ViewFocus{window:Some(primary),active:true}]);
+ for (old,new) in [(Some(primary),None),(None,Some(other)),(Some(other),Some(primary))] {
+  seat.focus_view(new,primary,&mut queue);seat.focus_view(new,primary,&mut queue);
+  assert_eq!(queue.drain(..).collect::<alloc::vec::Vec<_>>(),[Command::ViewFocus{window:old,active:false},Command::ViewFocus{window:new,active:true}]);
+  assert_eq!(seat.active_view(),Some(new));
+ }
+ seat.focus_view(None,primary,&mut queue);queue.clear();
+ seat.composition_focus(Some(other),primary,&mut queue);
+ assert!(queue.is_empty());assert_eq!(seat.active_view(),Some(None));
+ seat.focus_view(Some(other),primary,&mut queue);queue.clear();
+ seat.composition_focus(Some(primary),primary,&mut queue);
+ assert_eq!(queue.into_iter().collect::<alloc::vec::Vec<_>>(),[Command::ViewFocus{window:Some(other),active:false},Command::ViewFocus{window:Some(primary),active:true}]);
+}
+
+#[test]
 fn superseding_output_keeps_pending_keys_and_retries_every_current_viewport() {
  use routing::*;
  use aluminos_scene::{Color,Rect};
