@@ -24,7 +24,7 @@ def feed(serial,view):
     channel=subscriptions[0][0]
     started=re.search(rf'\bderp-feed delivery view={view} channel={channel} epoch=([1-9]\d*) kind=0(?=\s|$)',serial)
     if not started:return False
-    if not re.search(rf'\bderp-feed delivery view={view} channel={channel} epoch={started[1]} kind=2(?=\s|$)',serial[started.end():]):return False
+    if not re.search(rf'\bderp-feed delivery view={view} channel={channel} epoch={subscriptions[0][1]} kind=2(?=\s|$)',serial[started.end():]):return False
     if re.search(rf'\bderp-feed delivery view={view} status=\d+ quarantined(?=\s|$)',serial):return False
     return response(serial,'GET','/api/events/stream',finished=False) is not None
 

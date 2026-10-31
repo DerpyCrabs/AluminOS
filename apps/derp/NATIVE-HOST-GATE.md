@@ -72,3 +72,21 @@ and rejects premature dismissal/Launcher stages under the corrected oracle.
 claim, timeout and terminal audit. No failed image or data was replaced.
 A corrected guest needs a fresh reviewed capsule from the same unchanged image;
 no new OS build or native-hosting acceptance follows from this fixture fix.
+
+The corrected native-host04 run passed fresh Launcher ownership and instantiated
+one native Library view. Its inspected `native-library-086.ppm` shows the real
+PNG, original29-byte document and WAV; retained native body and overlay source
+fingerprints match. Fifty-four local admissions ran in generation2, while the
+owned outside fixture served only `/shell-input`. No app backend was used.
+The gate stopped after78.58 seconds because its assumed `browser-response`
+diagnostics cover the legacy primary entry, not these embedded callbacks.
+All subsequent completion/Connected/save/reopen/media flags remain false.
+Cleanup found no owned processes and no fatal/assertion/invalid-root record.
+The capture, raw logs and `terminal-audit.json` remain in `native-host04/capsule/`.
+
+Source inspection also corrected a feed-oracle identity error: `derp_feed.rs`
+encodes the producer lease in kind0 and the consumer subscription in kind2.
+Observed Start3/Data2 is valid for subscription2. These typed identities must
+not be equated. `native-feed-identity-green01.log` retains nine passing controls
+with the corrected consumer check. No product feed failure follows from the
+former oracle assumption; actual rendered Connected is still required.
