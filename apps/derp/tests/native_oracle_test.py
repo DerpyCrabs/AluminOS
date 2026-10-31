@@ -162,6 +162,16 @@ class NativeFeedHandoff(unittest.TestCase):
         changed=serial.replace('Shell retirement collected view=3',rogue+'Shell retirement collected view=3')
         self.assertIsNone(oracle.feed_handoff(changed,3,3,49,17))
 
+class PrimaryPopulation(unittest.TestCase):
+    def test_primary_pixels_are_independent_of_chrome_or_http(self):
+        p=bytearray(1024*768*3)
+        self.assertFalse(oracle.primary_content_rendered(1024,768,p))
+        for x in range(9):
+            at=(140*1024+60+x)*3;p[at:at+3]=bytes((x*20,120,60))
+        self.assertTrue(oracle.primary_content_rendered(1024,768,p))
+        self.assertFalse(oracle.primary_content_rendered(1024,768,b''))
+        self.assertFalse(oracle.primary_content_rendered(640,480,p))
+
 class LibraryRows(unittest.TestCase):
     def test_authenticated_populated_and_loading_crops(self):
         import zlib,hashlib

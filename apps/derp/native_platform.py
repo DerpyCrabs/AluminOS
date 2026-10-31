@@ -43,3 +43,14 @@ def fresh_vars(boot, destination, target, *, expected_sha256=None):
         'policy': 'fresh pinned template; output writable by firmware',
     }, indent=2)+'\n')
     return destination
+
+def initial_document_ready(target, serial, requests):
+    """The preserved x86 entry has no ARM diagnostic readyState export.
+
+    Callers also require independent current shell-overlay and primary-content
+    pixels before physical input; application rows have their own stronger wait.
+    """
+    _platform(target)
+    if target == 'aarch64':return '"readyState":"complete"' in serial
+    import re
+    return re.search(r'DERP GET /desktop status=200(?=\s|$)',requests) is not None

@@ -76,6 +76,13 @@ class Platforms(unittest.TestCase):
             self.assertEqual(json.loads((output/'command.json').read_text())['target'], 'x86_64')
             self.assertFalse(json.loads((output/'result.json').read_text())['launch'])
 
+    def test_x86_start_never_requires_unavailable_arm_entry_observation(self):
+        self.assertTrue(platform.initial_document_ready('x86_64','', 'DERP GET /desktop status=200\n'))
+        self.assertFalse(platform.initial_document_ready('aarch64','', 'DERP GET /desktop status=200\n'))
+        self.assertTrue(platform.initial_document_ready('aarch64','"readyState":"complete"', ''))
+        for response in ('', 'DERP GET /desktop status=500\n', 'DERP GET /desktop-other status=200\n'):
+            self.assertFalse(platform.initial_document_ready('x86_64','"readyState":"complete"',response))
+
     def test_pins_match_both_committed_launch_contracts(self):
         root = Path(__file__).resolve().parents[3]
         for target in ('aarch64', 'x86_64'):

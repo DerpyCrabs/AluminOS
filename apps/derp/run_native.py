@@ -22,8 +22,7 @@ def rendered(captures,serial,popup=False):
         overlay=oracle.match_overlay(w,h,pixels,serial,popup=popup)
         # Full raster population check for the ordinary client-required primary
         # page, whose sparse text need not hit the native8x8 body sampling grid.
-        colors={pixels[(y*w+x)*3:(y*w+x)*3+3] for y in range(130,180) for x in range(50,500)}
-        return overlay and len(colors)>8
+        return overlay and native.primary_content_rendered(w,h,pixels)
     except (ValueError,OSError):return False
 if a.target=='aarch64' and os.uname().machine!='aarch64':raise SystemExit('ARM KVM runner required')
 if not any(output.is_relative_to(root/name) for name in ('target','artifacts')):raise SystemExit('checkout-root ignored output required')

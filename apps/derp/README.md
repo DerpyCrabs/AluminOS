@@ -711,3 +711,16 @@ always-true mutations fail. Actual x86launch02 and earlier ARM64 early empty
 frames reject; the authenticated unblurred native61 row accepts. The two small
 named crops are executable fixtures, with full source hashes documented beside
 them. This is a host acceptance wait, with no app/frontend/native-service change.
+
+Cold x86PNG04 is a retained host-portability negative:80.345s, before any app
+input. Its old initial wait required the ARM-only `readyState` diagnostic even
+though the preserved x86 entry intentionally has no such export. Actual04 has
+zero readyState observations, a valid current shell-overlay match, desktop200
+and164 primary-content ROI colors. Offline replay reproduces that exact mismatch.
+The x86 initial wait now uses the same independent primary pixels and HTTP as
+the working launch helper plus overlay equality; ARM retains its original entry
+observation. Application readiness still requires actual file rows and body/
+overlay proofs. Five platform and18 oracle controls pass, and the old ARM-only
+status assumption fails its new regression. No timeout, kernel, native binding,
+frontend or frozen image change is involved. Data remains in
+`artifacts/native-x86-image04/`; this is not an app or window-lifecycle failure.
