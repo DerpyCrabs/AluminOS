@@ -5,7 +5,7 @@
   "scripts": {
     "build": "vite build",
     "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/model.test.ts tests/workspace.test.ts tests/theme.test.ts",
+    "test": "node --experimental-strip-types --test tests/model.test.ts tests/workspace.test.ts tests/theme.test.ts tests/connection.test.ts",
     "test:dom": "node --experimental-strip-types --test tests/shell.test.ts"
   },
   "dependencies": {

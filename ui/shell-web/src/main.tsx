@@ -6,19 +6,20 @@ import './themes.css'
 import { WorkspaceLayout } from './workspace'
 import { DEFAULT_THEME, readTheme, writeTheme, resolveTheme, type Theme } from './theme'
 import { Icon } from './Icon'
+import { canLaunchApplication, connectionError, connectionStatus, serverName, type ConnectionBridge, type ConnectionSnapshot } from './connection'
 
-declare global { interface Window { aluminosShell?: ShellBridge } }
-interface Model { readonly state: ShellState | null; readonly tasks: readonly WindowRecord[]; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>>; readonly theme: Theme; readonly canRestore: boolean }
-const owner = modelOwner<Model>({ state: null, tasks: [], error: '', launcher: false, address: 'https://ladybird.org', drafts: {}, theme: DEFAULT_THEME, canRestore: false })
+declare global { interface Window { aluminosShell?: ShellBridge; derpConnection?: ConnectionBridge } }
+interface Model { readonly state: ShellState | null; readonly tasks: readonly WindowRecord[]; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>>; readonly theme: Theme; readonly canRestore: boolean; readonly connection: ConnectionSnapshot | null; readonly serverOpen: boolean; readonly serverOrigin: string; readonly serverDirty: boolean; readonly serverError: string; readonly connectionReadError: string }
+const owner = modelOwner<Model>({ state: null, tasks: [], error: '', launcher: false, address: 'https://ladybird.org', drafts: {}, theme: DEFAULT_THEME, canRestore: false, connection: null, serverOpen: false, serverOrigin: '', serverDirty: false, serverError: '', connectionReadError: '' })
 const layout = new WorkspaceLayout()
 const bridge = () => {
   if (!window.aluminosShell) throw new Error('Waiting for the desktop connection')
   return window.aluminosShell
 }
-function perform(action: () => void) {
+function perform(action: () => void, failure = (error: string) => { if (owner.read().error !== error) owner.patch({ error }) }) {
   return Effect.runSync(Effect.try({ try: action, catch: (error) => String(error) }).pipe(
     Effect.map(() => true),
-    Effect.catch(error => Effect.sync(() => { if (owner.read().error !== error) owner.patch({ error }); return false })),
+    Effect.catch(error => Effect.sync(() => { failure(error); return false })),
   ))
 }
 function refresh() {
@@ -26,13 +27,15 @@ function refresh() {
     const state = bridge().snapshot()
     const current = owner.read()
     if (current.state?.revision === state.revision) return
+    const connectionState = readConnection()
+    const connection = connectionState.connection
     if (gesture && (current.state?.output.width !== state.output.width || current.state?.output.height !== state.output.height
       || state.focused !== gesture.id || !state.windows.some(w => w.id === gesture?.id && !w.closing))) gesture = undefined
     layout.reconcile(state)
     const live = new Set(state.windows.map(w => w.id))
     const entries = Object.entries(current.drafts).filter(([id]) => live.has(id))
     const drafts = entries.length === Object.keys(current.drafts).length ? current.drafts : Object.fromEntries(entries)
-    owner.patch({ state, tasks: taskWindows(current.tasks, state.windows), error: '', drafts, canRestore: layout.hasFloating() })
+    owner.patch({ state, tasks: taskWindows(current.tasks, state.windows), error: '', drafts, canRestore: layout.hasFloating(), ...connectionState, ...(!current.serverDirty ? { serverOrigin: connection?.selected?.kind === 'external' ? connection.selected.origin : current.serverOrigin } : {}) })
   })
 }
 function accepted(ok: boolean, message = 'The window could not complete that action') { if (!ok) throw new Error(message) }
@@ -59,7 +62,7 @@ function addressShortcut(event: KeyboardEvent) {
   if (address) {
     focusLauncherAddress = false
     perform(() => { address.focus(); address.select() })
-  } else owner.patch({ launcher: true })
+  } else owner.patch({ launcher: true, serverOpen: false })
 }
 function applyTheme(theme: Theme) {
   document.documentElement.setAttribute('data-theme', resolveTheme(theme, (systemPreference?.matches ?? false)))
@@ -89,9 +92,30 @@ function workspace(restore: boolean) {
   refresh(); owner.patch({ canRestore: layout.hasFloating(), ...(!ok ? { error } : {}) })
 }
 function dismissLauncher(event: KeyboardEvent) {
-  if (event.key === 'Escape' && owner.read().launcher) { event.preventDefault(); focusLauncherAddress = false; owner.patch({ launcher: false }) }
+  if (event.key === 'Escape' && (owner.read().launcher || owner.read().serverOpen)) { event.preventDefault(); focusLauncherAddress = false; owner.patch({ launcher: false, serverOpen: false }) }
 }
-function toggleLauncher() { focusLauncherAddress = false; owner.patch({ launcher: !owner.read().launcher }) }
+function toggleLauncher() { focusLauncherAddress = false; owner.patch({ launcher: !owner.read().launcher, serverOpen: false }) }
+function toggleServer() { focusLauncherAddress = false; owner.patch({ serverOpen: !owner.read().serverOpen, launcher: false }) }
+function readConnection(): { connection: ConnectionSnapshot | null; connectionReadError: string } {
+  try { return { connection: window.derpConnection?.getConnection() ?? null, connectionReadError: '' } }
+  catch (error) { return { connection: null, connectionReadError: connectionError(error) } }
+}
+function refreshConnection() {
+  const state = readConnection(), current = owner.read()
+  owner.patch({ ...state, ...(!current.serverDirty && state.connection?.selected?.kind === 'external' ? { serverOrigin: state.connection.selected.origin } : {}) })
+}
+function serverAction(action: (connection: ConnectionBridge) => ConnectionSnapshot) {
+  perform(() => {
+    if (!window.derpConnection) throw new Error('NativeConnectionError')
+    const connection = action(window.derpConnection)
+    owner.patch({ connection, serverError: '', connectionReadError: '' })
+    refresh()
+  }, error => {
+    // Rejected admission keeps the native selection. Read its error/state if
+    // available, while retaining the user's entered address for a retry.
+    owner.patch({ ...readConnection(), serverError: connectionError(error) })
+  })
+}
 function publishRegions() {
   const output = owner.read().state?.output
   if (!output) return
@@ -117,7 +141,15 @@ function launch(action: () => boolean, message: string) {
   perform(() => { accepted(action(), message); focusLauncherAddress = false; owner.patch({ launcher: false, error: '' }); refresh() })
 }
 function openBrowser(url: string) { launch(() => bridge().createBrowser(url), 'The browser could not be opened') }
-function openApplication() { launch(() => bridge().openApplication('derp'), 'The application could not be opened') }
+function openApplication() {
+  launch(() => {
+    // Old images without the optional bridge retain their existing launch path.
+    // An installed bridge must provide a fresh admissible native snapshot.
+    const state = readConnection(); owner.patch(state)
+    if (!canLaunchApplication(state.connection, window.derpConnection !== undefined)) return false
+    return bridge().openApplication('derp')
+  }, 'The application could not be opened')
+}
 function focus(id: string) { return perform(() => accepted(bridge().focus(id))) && refresh() }
 type Gesture = { readonly id: string; readonly pointer: number; readonly x: number; readonly y: number; readonly initial: Rect; readonly resize: boolean }
 let gesture: Gesture | undefined
@@ -176,10 +208,20 @@ const App = view<Model>(model => {
     </div>)}
     <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={toggleLauncher}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
       <nav class="tasks" aria-label="Open windows">{list(model.tasks, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} data-window-id={item.id} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
+      <button class="server-toggle" aria-expanded={model.serverOpen} onClick={toggleServer}>Server</button>
       <div class="workspace-actions" aria-label="Workspace layout"><button onClick={() => workspace(false)} disabled={!state.windows.some(w => !w.closing)}>Tile windows</button><button onClick={() => workspace(true)} disabled={!model.canRestore}>Restore layout</button></div>
       <span class="system-status">{state.output.width} × {state.output.height}</span>
     </header>
-    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" use={launcherAddressMount} value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><section class="theme-settings" aria-label="Appearance"><fieldset><legend>Palette</legend><div class="theme-options">{(['default', 'caffeine', 'cosmic-night'] as const).map(palette => <button type="button" data-palette={palette} aria-pressed={model.theme.palette === palette} onClick={() => selectTheme({ ...owner.read().theme, palette })}>{palette === 'cosmic-night' ? 'Cosmic Night' : palette === 'caffeine' ? 'Caffeine' : 'Default'}</button>)}</div></fieldset><fieldset><legend>Appearance</legend><div class="theme-options">{(['dark', 'light', 'system'] as const).map(mode => <button type="button" data-mode={mode} aria-pressed={model.theme.mode === mode} onClick={() => selectTheme({ ...owner.read().theme, mode })}>{mode === 'dark' ? 'Dark' : mode === 'light' ? 'Light' : 'System'}</button>)}</div></fieldset></section><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" disabled={!canLaunchApplication(model.connection, window.derpConnection !== undefined)} onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" use={launcherAddressMount} value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><section class="theme-settings" aria-label="Appearance"><fieldset><legend>Palette</legend><div class="theme-options">{(['default', 'caffeine', 'cosmic-night'] as const).map(palette => <button type="button" data-palette={palette} aria-pressed={model.theme.palette === palette} onClick={() => selectTheme({ ...owner.read().theme, palette })}>{palette === 'cosmic-night' ? 'Cosmic Night' : palette === 'caffeine' ? 'Caffeine' : 'Default'}</button>)}</div></fieldset><fieldset><legend>Appearance</legend><div class="theme-options">{(['dark', 'light', 'system'] as const).map(mode => <button type="button" data-mode={mode} aria-pressed={model.theme.mode === mode} onClick={() => selectTheme({ ...owner.read().theme, mode })}>{mode === 'dark' ? 'Dark' : mode === 'light' ? 'Light' : 'System'}</button>)}</div></fieldset></section><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.serverOpen ? <section class="server-panel" aria-label="Application server" use={promotedSurface}>
+      <h1>Application server</h1>
+      {model.connection ? <div data-connection-generation={model.connection.generation} data-connection-state={model.connection.state} aria-live="polite"><p class="connection-status"><span class="connection-dot" data-state={model.connection.switching ? 'switching' : model.connection.state} aria-hidden="true" />{connectionStatus(model.connection)}</p><p class="server-selection">{serverName(model.connection.selected)}</p></div> : <p role="status">Server controls are not available.</p>}
+      <form onSubmit={(event: SubmitEvent) => { event.preventDefault(); serverAction(connection => connection.connectExternal(owner.read().serverOrigin.trim())) }}><label for="server-origin">External server</label><input id="server-origin" type="url" value={model.serverOrigin} onInput={(event: Event) => owner.patch({ serverOrigin: (event.target as HTMLInputElement).value, serverDirty: true })} placeholder="https://media.example.com" required disabled={!model.connection || model.connection.switching} /><p class="server-hint">HTTPS with a DNS name</p><button class="connect-server" type="submit" disabled={!model.connection || model.connection.switching}>Connect</button></form>
+      <div class="server-actions"><button type="button" onClick={() => serverAction(connection => connection.retry())} disabled={!model.connection?.selected || model.connection.switching}>Retry</button><button type="button" onClick={() => serverAction(connection => connection.disconnect())} disabled={!model.connection || model.connection.switching || model.connection.state === 'disconnected'}>Disconnect</button></div>
+      <button class="in-os-server" type="button" disabled>In AluminOS (unavailable)</button>
+      {model.serverError || model.connectionReadError || model.connection?.error ? <p class="server-error" role="alert">{model.serverError || model.connectionReadError || connectionError(model.connection?.error)}</p> : null}
+      {model.connectionReadError ? <button class="refresh-server" type="button" onClick={refreshConnection}>Refresh status</button> : null}
+    </section> : null}
     {model.error ? <aside class="error" role="alert" use={promotedSurface}><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
   </main>
 })

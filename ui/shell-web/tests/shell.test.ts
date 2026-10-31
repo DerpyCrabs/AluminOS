@@ -4,6 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { Window } from 'happy-dom'
 import type { Rect, ShellBridge, ShellState } from '../src/model.ts'
+import type { ConnectionBridge, ConnectionSnapshot } from '../src/connection.ts'
 
 test('compiled shell routes controls through native identities and refreshes on owner events', async () => {
   const window = new Window({ url: 'https://aluminos.test/shell' })
@@ -22,6 +23,7 @@ test('compiled shell routes controls through native identities and refreshes on 
   let nextFocusState: ShellState | undefined
   window.HTMLElement.prototype.getBoundingClientRect = function () {
     if (this.classList.contains('panel')) return new window.DOMRect(0, 0, 1024, 40)
+    if (this.classList.contains('server-panel')) return new window.DOMRect(650, 53, 360, 450)
     if (this.classList.contains('launcher')) return new window.DOMRect(14, 53, 340, 470)
     if (this.classList.contains('chrome-slice')) return new window.DOMRect(...['left', 'top', 'width', 'height'].map(key => Number.parseFloat((this.style as any)[key])) as [number, number, number, number])
     return new window.DOMRect()
@@ -256,6 +258,106 @@ test('compiled shell routes controls through native identities and refreshes on 
     await settle()
     assert.equal(escape.defaultPrevented, true)
     assert.equal(document.querySelector('.launcher'), null, 'Escape dismisses the launcher and releases its mask')
+    let connection: ConnectionSnapshot = { generation: '9007199254740999', state: 'connected', selected: { kind: 'external', origin: 'https://old.example.com' }, pending: null, switching: false, error: null }
+    let rejectConnection = false
+    let rejectSnapshot = true
+    const connections: unknown[][] = []
+    const connectionBridge: ConnectionBridge = {
+      getConnection: () => { if (rejectSnapshot) throw new TypeError('Stale'); return connection },
+      connectExternal: origin => { connections.push(['connectExternal', origin]); if (rejectConnection) throw new TypeError('UnsupportedTransport'); return connection = { ...connection, switching: true, pending: { kind: 'external', origin } } },
+      disconnect: () => { connections.push(['disconnect']); return connection = { ...connection, switching: true, pending: null } },
+      retry: () => { connections.push(['retry']); return connection = { ...connection, state: 'connecting', error: null } },
+      selectInOs: () => { connections.push(['selectInOs']); throw new TypeError('InOsUnavailable') },
+    }
+    ;(window as any).derpConnection = connectionBridge
+    state = { ...state, revision: 'connection-start' }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    ;(document.querySelector('.server-toggle') as any).click()
+    await settle()
+    assert.equal(document.querySelector('.launcher'), null)
+    assert.equal(document.querySelectorAll('.task').length, 2, 'a failed optional server snapshot cannot stop desktop refresh')
+    assert.match(document.querySelector('.server-panel')?.textContent ?? '', /Server controls are not available/)
+    assert.match(document.querySelector('.server-error')?.textContent ?? '', /server changed/)
+    assert.equal((document.querySelector('.connect-server') as any).disabled, true)
+    ;(document.querySelector('.launcher-toggle') as any).click()
+    await settle()
+    const unknownLaunch = document.querySelector('[data-application="derp"]') as any
+    assert.equal(unknownLaunch.disabled, true, 'an installed bridge with unknown state disables launch')
+    const launchCount = calls.filter(call => call[0] === 'openApplication').length
+    unknownLaunch.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }))
+    await settle()
+    assert.equal(calls.filter(call => call[0] === 'openApplication').length, launchCount, 'the launch handler also rejects an unknown native state')
+    ;(document.querySelector('.server-toggle') as any).click()
+    await settle()
+    rejectSnapshot = false
+    ;(document.querySelector('.refresh-server') as any).click()
+    await settle()
+    assert.equal(document.querySelector('.refresh-server'), null, 'read recovery needs no timer or fabricated desktop revision')
+    ;(document.querySelector('.launcher-toggle') as any).click()
+    await settle()
+    assert.equal((document.querySelector('[data-application="derp"]') as any).disabled, false, 'native recovery restores launch admission')
+    ;(document.querySelector('.server-toggle') as any).click()
+    await settle()
+
+    assert.equal(document.querySelector('.connection-status')?.textContent, 'Connected')
+    assert.ok(document.querySelector('.connection-dot[data-state="connected"]'))
+    assert.match(window.getComputedStyle(document.querySelector('.connection-dot')!).backgroundColor, /^(?:#2f9e44|rgb\(47, 158, 68\))$/)
+    const origin = document.getElementById('server-origin') as any
+    assert.equal(origin.value, 'https://old.example.com')
+    assert.equal((document.querySelector('.in-os-server') as any).disabled, true, 'no frontend-only in-OS success is offered')
+    const typeOrigin = (value: string) => { origin.value = value; origin.dispatchEvent(new window.Event('input', { bubbles: true })) }
+    typeOrigin('http://192.0.2.1')
+    rejectConnection = true
+    document.querySelector('.server-panel form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+    await settle()
+    assert.deepEqual(connections.pop(), ['connectExternal', 'http://192.0.2.1'])
+    assert.match(document.querySelector('.server-error')?.textContent ?? '', /HTTPS.*DNS/)
+    assert.equal(document.querySelector('.server-selection')?.textContent, 'https://old.example.com')
+    assert.equal(origin.value, 'http://192.0.2.1', 'native rejection preserves the entered draft')
+    typeOrigin('https://next.example.com')
+    rejectConnection = false
+    document.querySelector('.server-panel form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+    await settle()
+    assert.deepEqual(connections.pop(), ['connectExternal', 'https://next.example.com'])
+    assert.equal(document.querySelector('.connection-status')?.textContent, 'Switching to https://next.example.com…')
+    assert.equal(document.querySelector('.server-selection')?.textContent, 'https://old.example.com', 'admission does not optimistically replace the selection')
+    assert.equal(document.querySelector('[data-connection-generation]')?.getAttribute('data-connection-generation'), '9007199254740999')
+    assert.equal((document.querySelector('.connect-server') as any).disabled, true)
+    assert.equal(origin.disabled, true)
+    ;(document.querySelector('.launcher-toggle') as any).click()
+    await settle()
+    assert.equal(document.querySelector('.server-panel'), null)
+    assert.equal((document.querySelector('[data-application="derp"]') as any).disabled, true, 'switch/drain prevents app launch')
+    ;(document.querySelector('.server-toggle') as any).click()
+    await settle()
+    connection = { ...connection, generation: '9007199254741000', state: 'failed', selected: connection.pending, pending: null, switching: false, error: 'Transport' }
+    state = { ...state, revision: 'connection-feed-failure' }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.equal(document.querySelector('.connection-status')?.textContent, 'Connection failed')
+    assert.ok(document.querySelector('.connection-dot[data-state="failed"]'))
+    assert.match(window.getComputedStyle(document.querySelector('.connection-dot')!).backgroundColor, /^(?:#d9485f|rgb\(217, 72, 95\))$/)
+    assert.equal(document.querySelector('.server-selection')?.textContent, 'https://next.example.com')
+    assert.equal(document.querySelector('[data-connection-generation]')?.getAttribute('data-connection-generation'), '9007199254741000')
+    ;(document.querySelector('.server-actions button') as any).click()
+    await settle()
+    assert.deepEqual(connections.pop(), ['retry'])
+    assert.equal(document.querySelector('.connection-status')?.textContent, 'Connecting…')
+    ;(document.querySelectorAll('.server-actions button')[1] as any).click()
+    await settle()
+    assert.deepEqual(connections.pop(), ['disconnect'])
+    assert.equal(document.querySelector('.connection-status')?.textContent, 'Disconnecting…')
+    assert.ok(document.querySelector('.connection-dot[data-state="switching"]'))
+    connection = { ...connection, state: 'disconnected', switching: false }
+    state = { ...state, revision: 'connection-disconnected' }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.equal(document.querySelector('.connection-status')?.textContent, 'Disconnected')
+    window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+    await settle()
+    assert.equal(document.querySelector('.server-panel'), null)
+    assert.equal(connections.some(call => call[0] === 'selectInOs'), false)
     state = { ...state, revision: '4', output: { width: 800, height: 600 }, focused: null, windows: [] }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()

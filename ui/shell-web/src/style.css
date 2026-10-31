@@ -393,3 +393,23 @@ button:focus-visible, input:focus-visible { outline-color: var(--ring); }
 .theme-options { display: flex; gap: 4px; }
 .theme-options button { flex: 1; padding: 7px 3px; border: 1px solid var(--border); background: var(--secondary); color: var(--foreground); font-size: 11px; }
 .theme-options button[aria-pressed='true'] { background: var(--primary); color: var(--primary-foreground); border-color: var(--ring); }
+.server-toggle { border: 1px solid var(--border); background: var(--secondary); color: var(--foreground); padding: 5px 8px; }
+.server-panel { position: absolute; top: 53px; right: 14px; width: 360px; max-width: calc(100% - 28px); max-height: calc(100% - 67px); overflow-y: auto; padding: 24px; background: var(--popover); color: var(--foreground); border: 1px solid var(--border); }
+.server-panel h1 { font-size: 20px; font-weight: normal; margin: 0 0 18px; }
+.connection-status { font-weight: bold; }
+.server-selection { overflow-wrap: anywhere; color: var(--muted-foreground); }
+.server-panel form { margin-top: 22px; }
+.server-panel label { display: block; margin-bottom: 8px; }
+.server-panel input { width: 100%; padding: 10px; background: var(--background); color: var(--foreground); border: 1px solid var(--border); }
+.server-hint { font-size: 11px; color: var(--muted-foreground); }
+.server-panel button { padding: 8px 12px; background: var(--secondary); color: var(--foreground); border: 1px solid var(--border); }
+.server-panel .connect-server { background: var(--primary); color: var(--primary-foreground); border-color: var(--ring); }
+.server-actions { display: flex; gap: 8px; margin: 12px 0; }
+.server-error { color: var(--foreground); border-left: 3px solid var(--destructive); padding-left: 10px; line-height: 1.5; }
+
+.connection-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; vertical-align: middle; }
+.connection-dot[data-state='connected'] { background: #2f9e44; }
+.connection-dot[data-state='connecting'] { background: #d99820; }
+.connection-dot[data-state='failed'] { background: #d9485f; }
+.connection-dot[data-state='disconnected'] { background: #8193ad; }
+.connection-dot[data-state='switching'] { background: #428ee8; }

@@ -155,3 +155,37 @@ integer tile coverage, opaque IDs, partial rejection, reflow clamping, theme
 format/legacy fallback, system preference and actual production DOM controls.
 Actual ARM guest results and retained failures are in
 [the workspace gate record](../../tests/shell-workspace/README.md).
+
+## Application server selector
+
+The panel's Server popup consumes the native `window.derpConnection` bridge.
+Connect, Retry and Disconnect use the returned immutable snapshot and the
+existing shell state event; the native connection revision is part of the shell
+metadata signature. No polling timer or second window/session registry is added.
+The selected server stays visible during a pending switch. Only a real native
+feed event can produce Connected; accepting an origin is not a handshake.
+In AluminOS remains visibly unavailable until the actual local backend port.
+
+External origin validation belongs to the native HTTPS/DNS authority. Admission
+errors retain the entered draft and native selection. Snapshot failure leaves
+the mandatory desktop/window refresh operational, shows unavailable, and offers
+Refresh status without inventing a desktop revision. An installed bridge with
+an unknown snapshot disables Derp launch; the launch handler also obtains a
+fresh admissible snapshot before calling native launch. Images with no optional
+connection bridge keep their existing native admission path.
+
+Fifteen model/theme/layout/connection controls and the emitted-bundle DOM test
+pass on Spark2 (`artifacts/workspace/connection-shell05.log`). The DOM test covers
+opaque generation strings, pending versus selected state, rejection, retry,
+disconnect, unknown-state disabled/guarded launch and same-revision read recovery.
+The actual ARM/KVM `server-controls01` run verifies native snapshot presentation,
+physical HTTP/IP rejection, Disconnect, Retry to Connecting, Escape and clean
+quit. Its invalid-origin and disconnected captures were inspected. The earlier
+`server-unavailable01` guest qualifies desktop survival under the real rejected
+shell-controller lookup, fixed separately in main6ab00562.
+
+A feed-backed positive external connection and app close/veto during switching
+remain separate integration gates. The bounded repeated workspace replay found
+a native GC/exception fatal; no selector or stability completion is inferred
+from the component checks above. Raw captures/registers and the parent-owned
+investigation remain under `artifacts/workspace/stability-cycles01/`.
