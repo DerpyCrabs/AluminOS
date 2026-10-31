@@ -67,3 +67,15 @@ explicit. No storage/filesystem acceptance follows from firmware boot or models.
 
 Video, frozen browser archives and normal UI/app source are outside this change.
 The parent owns any new remote-wrapper/default/demo admission after review.
+
+## Parent core review
+
+Source review checks modern framing, read-only negotiation,64-bit capacity,
+copied write ownership, acquired owned reads, strict completion/status checks
+and retained owners on failure/drop. Independent ARM verification passes eight
+block controls and the affected virtio/audio/display/network/input package
+suites (87 tests total). Removing the driver's exact used-length check fails;
+restoration passes. The source-policy check also passes. Review output stays
+under ignored target/parallel-arm-integration/block-core-review/.
+This accepts the bounded core only. Actual firmware handoff, native guest disk
+I/O and independent whole-image verification remain required qualification.

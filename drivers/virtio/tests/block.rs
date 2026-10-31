@@ -18,6 +18,9 @@ struct BlockBackend {
     base: Backend,
     state: Rc<RefCell<State>>,
 }
+// SAFETY: this single-threaded model delegates the retained in-memory queue and
+// transport owners to support::Backend; overrides expose only bounded scalars
+// and modeled completion. It never accesses physical DMA or another requester.
 unsafe impl Transport for BlockBackend {
     type Memory = Memory;
     fn config_read(&mut self, o: usize, w: Width) -> Result<u64, Error> {

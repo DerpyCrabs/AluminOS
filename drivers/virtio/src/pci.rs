@@ -202,8 +202,8 @@ impl<T: Transport> Modern<T> {
             let _ = self.set_status(s | 128);
         }
     }
-    /// Negotiate VERSION_1 and only the profile's required device features (MAC
-    /// for network). No offload, ACCESS_PLATFORM or optional queue features.
+    /// Negotiate VERSION_1, required network MAC and offered block read-only
+    /// capability. No offload, ACCESS_PLATFORM or optional queue features.
     /// A device requiring additional features must reject FEATURES_OK.
     pub fn initialize(&mut self, reset_attempts: usize) -> Result<(), Error> {
         self.reset(reset_attempts)?;
