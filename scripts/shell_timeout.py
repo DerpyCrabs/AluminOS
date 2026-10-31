@@ -5,6 +5,14 @@ import re
 import subprocess
 
 
+def attached_snapshot(stdout):
+    """Require real remote register output and successful detach, not exit0 alone."""
+    text = stdout.decode(errors='replace')
+    return (re.search(r'^x0\s+0x[0-9a-f]+\b', text, re.M) is not None
+            and re.search(r'^pc\s+0x[0-9a-f]+\b', text, re.M) is not None
+            and re.search(r'(?:Inferior .* detached|Detaching from program:)', text) is not None)
+
+
 def commands(socket, registers):
     # HMP exposes the interrupted visitor/FP even when the fatal vector switches SP.
     values = {}
@@ -43,6 +51,7 @@ def capture(call, sockets, out, registers, run=subprocess.run):
             stdout, stderr = error.stdout or b'', error.stderr or b''
         (out/'gdb.stdout').write_bytes(stdout)
         (out/'gdb.stderr').write_bytes(stderr)
+        metadata['attached_register_snapshot_and_detach'] = attached_snapshot(stdout)
     except Exception as error:
         metadata['error'] = repr(error)
     finally:

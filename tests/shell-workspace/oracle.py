@@ -45,7 +45,10 @@ def value_changed(before, after, bounds):
     width, height = after[:2]
     x, y, w, h = bounds
     left, right = x+32, min(x+w-24, width)
-    top, bottom = y+452, min(y+482, y+h, height)
+    # Long repeated values wrap below the Source label at narrow tile widths.
+    # Include the values block's next lines, still below editors and above the
+    # viewport's bottom marker; a caret in the editor is never admission proof.
+    top, bottom = y+452, min(y+560, y+h-48, height)
     if left < 0 or top < 0 or left >= right or top >= bottom:
         return False
     return sum(before[2][(py*width+px)*3:(py*width+px)*3+3] != after[2][(py*width+px)*3:(py*width+px)*3+3]

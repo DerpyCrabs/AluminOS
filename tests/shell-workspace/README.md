@@ -126,3 +126,22 @@ executed preparation and before/after provenance remain alongside the run.
 `stability-gdb01` stopped before VM launch because its first copied descriptor
 lacked the source-relative pristine firmware template. Both failures and the
 passing replay are retained; none closes the intermittent stability issue.
+
+Use `--fatal-build13-gdb --gdb-preflight --cycles 20` for the controlled live
+transport check followed by bounded stress on that immutable kernel. Preflight
+runs only after initial rendered readiness, retains its separate `gdb-preflight/`
+raw output and requires real remote x0/PC values plus detach evidence. It then
+requires guest running status and rendered physical `c` input/clear before the
+workspace sequence. No performance claims apply to debugger-paused runs. The
+fixture intentionally vetoes `x` on an empty editor; `stability-gdb20-01` retains
+that preflight-key mistake and successful transport, without starting stress.
+
+`stability-gdb20-02` passed actual GDB preflight and rendered physical input/clear,
+then13 complete extra cycles. Cycle14 primary input completed natively and
+painted a wrapped Source value, but the old30px values band missed that second
+line. Serial/observation progress and nonfatal CPU PCs continued; both preflight
+and timeout GDB snapshots succeeded with missing FP memory retained honestly.
+This is an oracle failure, not reproduction or resolution of the earlier fatal.
+The values band now includes wrapped lines while excluding editor carets and
+bottom viewport markers. Retained exact-frame original/fixed replay gives
+false/true in `wrapped-value-red-green01.json`; ten executable controls pass.

@@ -31,6 +31,15 @@ class Workspace(unittest.TestCase):
         self.assertFalse(oracle.value_changed(before, before, bounds))
         self.assertFalse(oracle.value_changed(before, (800, 600, pixels), bounds))
 
+    def test_repeated_input_accepts_wrapped_values_but_excludes_viewport_marker(self):
+        before = (1024, 768, bytes(1024*768*3)); bounds = [0, 76, 512, 692]
+        pixels = bytearray(before[2])
+        for x in range(64, 88): pixels[((76+514)*1024+x)*3:((76+514)*1024+x)*3+3] = b'abc'
+        self.assertTrue(oracle.value_changed(before, (1024, 768, pixels), bounds), 'wrapped second value line is painted content')
+        pixels = bytearray(before[2])
+        for x in range(64, 88): pixels[((768-24)*1024+x)*3:((768-24)*1024+x)*3+3] = b'abc'
+        self.assertFalse(oracle.value_changed(before, (1024, 768, pixels), bounds), 'bottom viewport marker is not value content')
+
     def fixture(self, view=1):
         width, height = 240, 200
         pixels = bytearray(b'\xf4\xf4\xfa'*(width*height))

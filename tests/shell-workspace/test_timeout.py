@@ -11,6 +11,14 @@ diagnostic = importlib.util.module_from_spec(spec); spec.loader.exec_module(diag
 
 
 class TimeoutCapture(unittest.TestCase):
+    def test_live_transport_requires_register_values_and_detach(self):
+        registers=b'x0             0x40000fec6c0  4398063208128\npc             0xffffffff8021188c\n'
+        self.assertFalse(diagnostic.attached_snapshot(b''))
+        self.assertFalse(diagnostic.attached_snapshot(registers))
+        self.assertFalse(diagnostic.attached_snapshot(b'[Inferior 1 (process 1) detached]\n'))
+        self.assertTrue(diagnostic.attached_snapshot(registers+b'[Inferior 1 (process 1) detached]\n'))
+        self.assertTrue(diagnostic.attached_snapshot(registers+b'Detaching from program: , process 1\n'))
+
     def test_read_commands_use_captured_visitor_and_fp_and_detach_last(self):
         commands = diagnostic.commands('/tmp/owned/gdb', {'0': 'X19=0000040000fec6c0 X29=0000040000fec5f0'})
         self.assertIn('x/16gx 0x40000fec6c0', commands)

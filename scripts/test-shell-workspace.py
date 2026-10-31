@@ -50,11 +50,13 @@ def main():
     parser.add_argument('--target',choices=('aarch64',),default='aarch64')
     parser.add_argument('--cycles',type=int,default=0,help='additional bounded tile/input/restore/input cycles')
     parser.add_argument('--fatal-build13-gdb',action='store_true',help='read-only ARM build13 timeout registers and known vtable/canary addresses')
+    parser.add_argument('--gdb-preflight',action='store_true',help='with build13 diagnostics, capture live regs after readiness and require resumed physical input')
     parser.add_argument('--server-controls',action='store_true',help='exercise native invalid-origin/disconnect/retry controls')
     parser.add_argument('--server-inspect',action='store_true',help='inspect the actual native server snapshot in the live popup')
     parser.add_argument('--server-unavailable',action='store_true',help='require optional server API error isolation with a live desktop')
     parser.add_argument('--appearance-only',action='store_true',help='exercise theme controls without the window layout sequence')
     options=parser.parse_args()
+    if options.gdb_preflight and not options.fatal_build13_gdb:raise ValueError('live GDB preflight requires explicit build13 diagnostic scope')
     if options.fatal_build13_gdb and options.target!='aarch64':raise ValueError('build13 diagnostic addresses require ARM')
     if not 0<=options.cycles<=20:raise ValueError('choose zero to20 bounded repeat cycles')
     boot=options.boot.resolve();out=options.output.resolve()
@@ -217,6 +219,21 @@ def main():
                         call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
                         wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
+                        if options.gdb_preflight:
+                            directory=out/'gdb-preflight';directory.mkdir()
+                            registers={'0':call('human-monitor-command',{'command-line':'info registers','cpu-index':0})}
+                            (directory/'hmp-registers.json').write_text(json.dumps(registers,indent=2)+'\n')
+                            preflight=shell_timeout.capture(call,sockets,directory,registers)
+                            if not preflight.get('attached_register_snapshot_and_detach'):
+                                raise ValueError('live debugger remote registers/detach not proven; raw capture retained')
+                            if call('query-status')['status']!='running':raise ValueError('guest did not resume after debugger detach')
+                            # The fixture deliberately vetoes x on an empty editor.
+                            edit(160,380,1);before=capture('gdb-resume-before.ppm');tap('c')
+                            wait('gdb-resumed-physical-input',lambda f,s:loaded(f,s,1) and workspace.value_changed(before,f,[32,108,960,604]))
+                            # Restore initial fixture state through the same physical editor.
+                            edited=capture('gdb-resume-edited.ppm')
+                            chord('ctrl','a');tap('backspace')
+                            wait('gdb-preflight-input-cleared',lambda f,s:loaded(f,s,1) and workspace.value_changed(edited,f,[32,108,960,604]))
                         if options.server_inspect or options.server_controls:
                             click(685,20)
                             def server_ready(frame,serial):
