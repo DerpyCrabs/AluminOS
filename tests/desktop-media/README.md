@@ -1,0 +1,78 @@
+# Explicit combined media qualification
+
+Use the separate [desktop/media profile](../../board/qemu-virt/browser-desktop-media-profile.md)
+with its exact normalv6 object, original77 closure inputs, private QEMU and1CPU8GiB.
+These tests do not change the browser implementation, pins or default/demo.
+
+`audio_oracle.py SERIAL REQUESTS WAV` requires the real Derp resolve/metadata/media
+requests, one nonzero native worker at48k stereo, complete192480-frame device
+retirement and383360 nonzero samples from the fixed four-second `arm-tone.wav`.
+The independent44100Hz host capture must retain152000–159000 audible opposite
+stereo frames at440Hz. This is scoped audio evidence; rendered controls, video
+and window lifecycle require their own actual guest gates.
+
+Run on the allocated ARM runner:
+
+```
+PYTHONDONTWRITEBYTECODE=1 python3 tests/desktop-media/test_audio_oracle.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/desktop-media/test_video_oracle.py
+python3 tests/desktop-media/prepare_video.py target/media-fixtures/motion01 \
+  --encoder /absolute/private/ffmpeg --audio /absolute/own/media/arm-tone.wav
+python3 tests/desktop-media/video_oracle.py GUEST_DIRECTORY \
+  target/media-fixtures/motion01/decoded.rgb
+```
+
+The preparer encodes32 real320x180 H.264-baseline frames with AAC audio, then
+independently decodes the result. Four ordered color phases and a moving square
+separate the video from a static poster. It preserves intermediate inputs,
+commands, encoder/input hashes and failed data, refuses existing output, and
+writes only under root target/ or artifacts/. Supply the encoder's private
+library path in its environment. No encoder is installed in the guest.
+The video oracle requires three distinct ordered phases in actual QMP scanouts,
+using the measured720x405 video rectangle at48,126. Unit-test synthetic scanouts
+verify the oracle only; they grant no guest video acceptance.
+
+## Spark1 checkpoints
+
+Dedicated tree: `/home/crab/Projects/AluminOS-platform-d72254c1`.
+Real audio run `target/xtask/logs/run-1793408100835660209-188492/` uses main9968186.
+Physical launcher and one file-row click create native view4. Real metadata/media
+requests succeed; worker109 retires the full fixed source. Independent WAV:
+176841 total frames,155680 audible, stereo cancellation error1, half-period50.0.
+The fresh final capture visibly shows `arm-tone.wav` and0:04/0:04 with play control.
+The executable audio oracle passes. Seven waveform controls and malformed native
+identity/format/order/counters/requests are rejected. A deliberately weakened
+extent checker accepts short/lost-start/extra-clip controls and fails the suite.
+Four audio and three video oracle tests pass on ARM. The preparer and independent
+32-frame decode pass; reuse of its existing directory is rejected unchanged.
+
+Real video run `target/xtask/logs/run-1793408297113234599-206127/` physically opens
+`arm-motion.mp4` in native view4 through Derp. Host media GET200 and native AAC
+PCM complete193440 frames/nonzero384075. Every playback capture has black video;
+the actual video oracle correctly fails with no observed phases. **Video remains
+red.** The host fixture hashes and decode live under target/media-fixtures/motion01/.
+Local logs/captures and the physical probe command/scripts remain under ignored
+artifacts/platform/combined-{audio,video}-open*/ and artifacts/platform/desktop-media-*.
+
+## Exact CPU presentation gap
+
+The accepted liblagom-gfx.a hash is
+`1c70439d6d5009cd7830ef9ca6bc2dab3c2eb8b9a858686c64e8fef786d86deb`.
+Its strong create_from_yuv stores planes with null SkImage. Its44-byte strong
+ensure_sk_image CPU implementation only checks whether SkImage already exists;
+ARM disassembly agrees. FFmpegVideoDecoder supplies genuine decoded YUV planes,
+and DisplayingVideoSink preserves upstream timing. DisplayListPlayerSkia's
+raster path passes that null image to Skia; it has no public conversion callback.
+The source's GPU branch requires GrDirectContext and TextureFromYUVAPixmaps.
+The accepted Skia build disables Ganesh, Graphite and GPU backends. Its
+fDisableGpuYUVConversion option belongs to GPU codec-backed image generation;
+it falls back to that codec's getPixels, and is unreachable from this planar
+video image. Public color-matrix helpers alone do not repair this call chain.
+
+No strong-symbol/link wrapper, alternate decoder/converter, synthetic display,
+engine archive change or new candidate is implemented. A CPU-port correction
+requires an explicit source-level reachable presentation path in LibGfx and a
+new reviewed liblagom-gfx.a candidate; if made lazy, the null-context raster
+caller in LibWeb also needs adjustment. Selecting and reviewing the upstream
+conversion implementation is still required before such a candidate is built.
+Media controls and close/reopen remain separate open combined gates.
