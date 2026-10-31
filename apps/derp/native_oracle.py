@@ -89,6 +89,6 @@ def saturated_stream_queue(serial, requests):
                 candidate = None
     if (not candidate or 'native' not in candidate or len(set(live.values())) < 4
             or not set(candidate['app_views']).issubset(live) or open_sse != set(candidate['open_sse'])
-            or f'DERP GET {source} status=200' in requests):
+            or re.search(rf'\bDERP GET {re.escape(source)}(?=\s|$)', requests)):
         return None
     return candidate

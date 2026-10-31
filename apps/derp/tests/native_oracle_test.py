@@ -88,7 +88,12 @@ class NativeStreamAdmission(unittest.TestCase):
                         source + 'browser-response id=124 headers=200 fields=7\n',
                         source + 'browser-response id=124 finish=1\n']:
             self.assertIsNone(oracle.saturated_stream_queue(apps + streams + changed, ''), changed)
-        self.assertIsNone(oracle.saturated_stream_queue(apps + streams + source, 'DERP GET /api/files?virtual_browser=true&dir=Source&offset=0 status=200\n'))
+        for status in (200, 404, 500):
+            self.assertIsNone(oracle.saturated_stream_queue(apps + streams + source,
+                f'DERP GET /api/files?virtual_browser=true&dir=Source&offset=0 status={status}\n'))
+        # An unrelated longer path is not the blocked request.
+        self.assertIsNotNone(oracle.saturated_stream_queue(apps + streams + source,
+            'DERP GET /api/files?virtual_browser=true&dir=Source&offset=00 status=500\n'))
 
 if __name__ == '__main__':
     unittest.main()

@@ -262,3 +262,11 @@ qualifies the raw trace; `evidence.sha256.json` authenticates its retained drive
 images, pristine firmware/clock, serial, HTTP and QMP. Earlier30/31 diagnoses are
 retained with explicit nonqualifying sidecars. App-owned typed feed sharing is
 next; no SharedWorker implementation or raised HTTP limit is claimed.
+
+Parent replay authenticates the raw serial, HTTP, firmware input and result
+against the evidence manifest; the admission source hash matches the frozen
+guest. All seven ARM oracle controls pass. Review added an exact-path host
+counterexample: any host response, including404/500, disproves the claimed
+absence of a host request. The old qualifier fails this regression; the fixed
+qualifier still identifies the actual blocked124 trace. Parent output stays in
+ignored target/parallel-arm-integration/derp-sse-review/.
