@@ -285,3 +285,14 @@ target/parallel-arm-integration/derp-native-text-review/.
 The result deliberately keeps close/veto/reopen/media false: the attempted
 coordinate opened text settings because embedded presentation has no close
 control. Actual native close and the copied shortcut adapter remain separate.
+
+Replay-input review subsequently found that the GPU, browser-mode, shell and
+app replay helpers copied the previous run's writable firmware VARS. Cold10's
+post-boot VARS hash differs from the contract's pristine template. Earlier
+captures remain scoped UI/device observations; full closed-launch interaction
+acceptance requires the corrected fresh-template repeat. All four helpers now
+copy the pinned template from the original invocation's immutable source,
+verify its hash and record new writable-copy provenance, with no fallback to
+post-run variables. ARM regressions reproduce the old copy and reject missing,
+changed or linked templates; the real frozen template also passes. Parent raw
+data stays under ignored target/parallel-arm-integration/replay-firmware-review/.

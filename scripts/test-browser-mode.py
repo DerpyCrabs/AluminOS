@@ -13,6 +13,10 @@ import struct
 import subprocess
 import sys
 import time
+import importlib.util
+
+_spec = importlib.util.spec_from_file_location('replay_firmware', Path(__file__).with_name('replay_firmware.py'))
+_firmware = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_firmware)
 
 
 def exact(sock, count):
@@ -71,7 +75,7 @@ def main():
     for i, arg in enumerate(args):
         if 'if=pflash' in arg and 'readonly=on' not in arg:
             source = arg.split('file=', 1)[1]
-            shutil.copyfile(source, out/'VARS.fd')
+            _firmware.fresh_arm_vars(boot, out/'VARS.fd')
             args[i] = arg.replace(source, str(out/'VARS.fd'))
     qmp_path, vnc_path = out/'qmp.sock', out/'vnc.sock'
     # UNIX sockaddr_un is bounded. Output can be deeply nested in xtask paths.

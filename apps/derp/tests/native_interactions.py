@@ -58,7 +58,7 @@ old=int.from_bytes((fat/'boot-time').read_bytes(),'little');(fat/'boot-time').wr
 args[fat_index]=fat_argument.replace(str(original_fat),str(fat))
 for i,arg in enumerate(args):
  if 'if=pflash' in arg and 'readonly=on' not in arg:
-  source=arg.split('file=',1)[1];shutil.copyfile(source,out/'VARS.fd');args[i]=arg.replace(source,str(out/'VARS.fd'))
+  source=arg.split('file=',1)[1];mode.fresh_arm_vars(boot,out/'VARS.fd');args[i]=arg.replace(source,str(out/'VARS.fd'))
 result={'text_window':False,'native_close':False,'native_veto':False,'native_reopen':False,'media_acceptance':False};process=server=None;started=time.monotonic()
 try:
  with (https/'requests.log').open('wb') as log:

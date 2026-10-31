@@ -150,3 +150,10 @@ the old text surface. The result explicitly keeps native_close/veto/reopen/media
 false. Generic factory retirement remains shell-owned work. Failed04-12 data is
 retained;04-06 additionally exposed replay clock/admission setup mistakes and11
 an early file-row click. None is presented as a completed lifecycle gate.
+
+Parent replay review corrected firmware VARS reuse: the harness now takes the
+hash-verified pristine template from the original frozen source, not the
+previous boot's writable VARS.fd. It records VARS.input.json beside the new
+copy and rejects missing/changed/linked templates. The same correction applies
+to the shared GPU/browser/shell replay helpers. Earlier cold captures remain
+scoped observations; the full interaction gate must repeat with this input fix.

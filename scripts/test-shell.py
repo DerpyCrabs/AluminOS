@@ -24,7 +24,7 @@ def main():
  assert 'aarch64' in args[0] and args[args.index('-accel')+1]=='kvm'
  for i,a in enumerate(args):
   if 'if=pflash' in a and 'readonly=on' not in a:
-   source=a.split('file=',1)[1];shutil.copyfile(source,out/'VARS.fd');args[i]=a.replace(source,str(out/'VARS.fd'))
+   source=a.split('file=',1)[1];mode.fresh_arm_vars(boot,out/'VARS.fd');args[i]=a.replace(source,str(out/'VARS.fd'))
  with tempfile.TemporaryDirectory(prefix='aluminos-shell-') as sockets:
   qmp=Path(sockets)/'qmp';args+=['-S','-qmp',f'unix:{qmp},server=on,wait=off']
   (out/'argv.json').write_text(json.dumps(args,indent=2)+'\n')
