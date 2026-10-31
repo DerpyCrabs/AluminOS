@@ -28,7 +28,13 @@ export function createNativeAdminFeed(bridge:FeedBridge,createStream:StreamFacto
   let producer:{lease:string;stream:Stream}|undefined
   let stopping:{lease:string;done:Promise<void>}|undefined
   const release=()=>{if(channel&&subscription){const id=subscription;bridge.feedUnsubscribe(channel,id);subscription=undefined}}
-  const acquire=()=>{if(!suspended&&refs>0&&!subscription){const result=bridge.feedSubscribe(channel);channel=result.channel;subscription=result.subscription;if(onlinePending&&online!==undefined){bridge.feedOnline(channel,online);onlinePending=false}}}
+  const acquire=()=>{
+    if(suspended||refs===0)return
+    if(!subscription){const result=bridge.feedSubscribe(channel);channel=result.channel;subscription=result.subscription}
+    // An earlier failed rollback may still own this exact subscription. Retry
+    // the pending update before returning any new reference to the caller.
+    if(onlinePending&&online!==undefined&&channel){bridge.feedOnline(channel,online);onlinePending=false}
+  }
   const stop=(lease:string)=>{
     if(stopping?.lease===lease)return
     // A queued Start can be superseded before it invokes JS. Native stop token
@@ -69,7 +75,13 @@ export function createNativeAdminFeed(bridge:FeedBridge,createStream:StreamFacto
   return {
     subscribe(){
       refs++
-      try{acquire()}catch(error){refs--;throw error}
+      try{acquire()}catch(error){
+        refs--
+        // Subscribe has not returned a release handle. Roll back what it owns;
+        // if native release also fails, retain its identity for a later retry.
+        if(refs===0)try{release()}catch(cleanup){report(cleanup)}
+        throw error
+      }
       let active=true
       return ()=>{if(!active)return;if(refs===1)release();refs--;active=false}
     },

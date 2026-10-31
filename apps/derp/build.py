@@ -63,7 +63,7 @@ for name in ('native-admin-feed','native-admin-stream'):
     if destination.exists() and destination.read_bytes()!=content:
         # Accept only the previous reviewed helper when upgrading the copy.
         previous={'native-admin-feed':'66001d1fb22f43b19a8af9e3c7ac713bd9511b97a3474ae44dcdbbd13ba414d6'}
-        if hashlib.sha256(destination.read_bytes()).hexdigest()!=previous.get(name):
+        if hashlib.sha256(destination.read_bytes()).hexdigest() not in (previous.get(name), '52e10fbceef6e94d51d690f68272d2061539e9ab4d369129dc2056c6e0dd3611' if name=='native-admin-feed' else None):
             raise SystemExit(f'unexpected existing {name} helper')
     destination.write_bytes(content)
 if hashlib.sha256(source.read_bytes()).hexdigest()=='48aae46dd22b9ad1f716e0bde2799255d5e54d602f5aff5bc1d9b1de062352c7':

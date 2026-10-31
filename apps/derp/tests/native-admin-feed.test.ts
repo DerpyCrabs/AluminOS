@@ -88,3 +88,17 @@ test('last subscriber can retry rejected release without leaking its native subs
   const feed=createNativeAdminFeed(bridge as any,()=>{throw new Error('no start expected')},()=>{})
   const release=feed.subscribe();expect(()=>release()).toThrow('queue full');release();release();expect(attempts).toBe(2)
 })
+test('pending online failure rolls back a new subscription and remains retryable',()=>{
+  let fail=true,subscribes=0,releases=0,updates=0
+  const bridge={onAdminFeed(){},feedSubscribe(){return {channel:'1',subscription:String(++subscribes)}},feedUnsubscribe(){releases++;return true},feedOnline(){updates++;if(fail)throw new RangeError('producer allocation');return true}}
+  const feed=createNativeAdminFeed(bridge as any,()=>{throw new Error('no start expected')},()=>{})
+  feed.online(true);expect(()=>feed.subscribe()).toThrow('producer allocation');expect(releases).toBe(1)
+  fail=false;const release=feed.subscribe();expect(subscribes).toBe(2);expect(updates).toBe(2);release();expect(releases).toBe(2)
+})
+test('failed online rollback retains the native identity and retries update without duplicate subscription',()=>{
+  let fail=true,subscribes=0,releases=0,updates=0;const errors:any[]=[]
+  const bridge={onAdminFeed(){},feedSubscribe(){return {channel:'1',subscription:String(++subscribes)}},feedUnsubscribe(){releases++;if(fail)throw new RangeError('release allocation');return true},feedOnline(){updates++;if(fail)throw new RangeError('producer allocation');return true}}
+  const feed=createNativeAdminFeed(bridge as any,()=>{throw new Error('no start expected')},()=>{},(error:any)=>errors.push(error))
+  feed.online(true);expect(()=>feed.subscribe()).toThrow('producer allocation');expect(releases).toBe(1);expect(String(errors[0])).toContain('release allocation')
+  fail=false;const release=feed.subscribe();expect(subscribes).toBe(1);expect(updates).toBe(2);release();release();expect(releases).toBe(2)
+})

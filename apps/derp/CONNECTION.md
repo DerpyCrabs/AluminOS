@@ -20,3 +20,10 @@ the two behavioral failures; green01 preserves an over-eager online update
 caught by the regression. These are actual copied helper/Effect contracts, not
 rendered guest acceptance. Live disconnection/reconnection and generation
 selection still require guest gates.
+
+Followup allocation-error batch: applying pending online state after subscribing
+can throw. The caller now releases the newly owned subscription on rejection;
+if rollback also fails, it reports that cleanup failure and retains the exact
+identity for a later update/release retry. No reference handle is silently lost.
+`connection-feed-online-red01.log` reproduces both cases, and
+`connection-feed-online-green01.log` records 10 ARM Bun tests/48 assertions.
