@@ -1402,7 +1402,7 @@ fn run() -> Result<()> {
     }
     if let Some(selection)=&desktop_media_selection {
         checked(Command::new("python3").arg(source.join("xtask/prepare_desktop_media.py"))
-            .arg(&selection.commands).arg(&selection.assets).arg(invocation.join("desktop-media-inputs")))?;
+            .arg(&selection.commands).arg(&selection.assets).arg(invocation.join("desktop-media-inputs")).args(["--target",&target]))?;
         fs::write(invocation.join("desktop-media-selection.json"),serde_json::to_vec_pretty(&serde_json::json!({
             "origin":selection.origin,"url":xtask::desktop_media::URL,"endpoint":"10.0.2.2:18444","memory_mib":8192,"cpus":1,"audio":selection.audio,
         }))?)?;
