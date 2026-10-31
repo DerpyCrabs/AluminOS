@@ -49,20 +49,20 @@ results and reproduction commands, not run dumps.
 
 ## Full-request acceptance
 
-All rows remain open until linked implementation and matching evidence exist.
-Compilation, host mocks, a window registry or a static web page alone do not
-prove guest acceptance.
+The full request remains open. Component evidence below does not replace the
+combined guest gate. Compilation, host mocks, a window registry or a static web
+page alone do not prove guest acceptance.
 
 | Requirement | Required evidence | State |
 |---|---|---|
-| Three parallel Spark workflows | Separate source trees, goals, runner allocations and actual ARM build/test runs on each host | In progress |
-| Bugs and glaring omissions | Concrete defects, failing regressions before fixes, passing regressions and relevant ARM guest checks after fixes | Open |
-| Ladybird desktop UI | EffectWeb/Effect source and built assets; live Ladybird-rendered panel/decorations; launcher, move, resize, focus and browser chrome exercised in ARM guest | Open |
-| Browser composition | Shell and browser views render together with distinct identities, correct input routing, retained content and explicit completion/reuse tests | Open |
-| derp applications | Original reference project untouched; actual copied/integrated apps launch in Ladybird windows; meaningful Linux-client integration operations verified in ARM guest | Open |
-| QEMU devices and resolution | Inventory-based gap assessment; needed drivers with specification coverage; mode changes exercised with rendering and input updates; executable regressions | Open |
-| Performance | Reproducible matched before/after measurements of changed paths, retained raw data and failures; matched Linux guest comparison for any Linux-relative claim | Open |
-| Architecture | Diff review and executable policy checks showing one process/address space/privilege level, direct typed native services, no guest Linux/Wayland/portals/security boundary | Open |
+| Three parallel Spark workflows | Separate source trees, goals, runner allocations and actual ARM build/test runs on each host | Verified setup; all three continue |
+| Bugs and glaring omissions | Concrete defects, failing regressions before fixes, passing regressions and relevant ARM guest checks after fixes | Multiple reviewed fixes; current input/lifecycle defects remain open |
+| Ladybird desktop UI | EffectWeb/Effect source and built assets; live Ladybird-rendered panel/decorations; launcher, move, resize, focus and browser chrome exercised in ARM guest | Panel, popup, move/resize verified; browser chrome/lifecycle incomplete |
+| Browser composition | Shell and browser views render together with distinct identities, correct input routing, retained content and explicit completion/reuse tests | Retained shell/browser composition verified; further-view lifecycle open |
+| derp applications | Original reference project untouched; actual copied/integrated apps launch in Ladybird windows; meaningful Linux-client integration operations verified in ARM guest | Copied app input/rendering verified; native app usage open |
+| QEMU devices and resolution | Inventory-based gap assessment; needed drivers with specification coverage; mode changes exercised with rendering and input updates; executable regressions | GPU modes/input and native sound verified; combined adaptation open |
+| Performance | Reproducible matched before/after measurements of changed paths, retained raw data and failures; matched Linux guest comparison for any Linux-relative claim | Exact-damage improvement measured; no Linux-relative claim |
+| Architecture | Diff review and executable policy checks showing one process/address space/privilege level, direct typed native services, no guest Linux/Wayland/portals/security boundary | Scoped source/ownership checks pass; combined audit open |
 | Combined acceptance | Integrated revision boots on ARM and exercises shell, browser, derp app lifecycle and display-mode changes together; rendered result inspected | Open |
 
 `~/Projects/EffectWeb` and `~/Projects/derp-media-server` exist on the coordinator.
@@ -209,3 +209,33 @@ declare18443. Both ARM regressions fail before correction; the complete xtask
 suite, object freeze, Busy-retention/mutation, waveform controls and source policy
 pass afterward. This is scoped decoded-WAV qualification; native app media,
 discard/destruction and the integrated shell/app guest remain open.
+
+## Current reviewed integration
+
+Main through `602768b` includes actual EffectWeb/Ladybird panel, retained browser
+composition, physical popup/title move/corner resize and the one-Registry app
+adapter. The native Derp launcher now admits owned root work; the app's physical
+ready/render/control/lifecycle gate is still open. The bootstrap native snapshot
+still needs full dynamic window metadata. Rapid keyboard delivery and genuine
+renderer-stop failure/retry gates remain active shell work.
+
+Parent ARM regressions corrected generic Busy input loss and title focus routing,
+and checked the adapter's rejected-capture cleanup, NeverStarted-only rollback,
+partial-start retry and mutation notification after composition borrows end.
+The real host SSE proxy regression passes without changing guest transport
+bounds. Reference EffectWeb and derp-media-server tracked hashes remain unchanged.
+Scoped source and language-boundary review is recorded in
+[ADR0128](../adr/0128-ladybird-desktop-embedding.md) and
+[the app audit](../audits/2026-10-31-derp-language-boundary.md).
+
+Native audio now additionally qualifies physical pause/drain/replay/resume,
+source replacement/worker handoff, explicit device pending-DMA discard/reopen
+and lossless FLAC decode with complete waveform/Ended checks. The public
+PlaybackStream pending-discard method and combined shell/derp media/video remain
+separate gates. The complete ARM xtask suite replays retained lifecycle, source
+replacement and final-raster data; nine sound tests and real TLS/range controls
+pass. Exact run paths and limits are in
+[the consumer record](../personality/browser-audio/README.md) and
+[device inventory](../drivers/audio/VERIFICATION.md). Parent review output stays
+under ignored target/parallel-arm-integration/{media-review,derp-boundary-review,
+shell-embedding-review}/.
