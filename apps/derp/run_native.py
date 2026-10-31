@@ -8,7 +8,10 @@ required gates and are never inferred from launch.
 import argparse,importlib.util,json,os,re,signal,subprocess,sys,time
 sys.dont_write_bytecode = True
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('output',type=Path);p.add_argument('--origin',default='http://127.0.0.1:31983');p.add_argument('--timeout',type=int,default=100);p.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--candidate',help='explicit ARM id@sha256; validated by the normal trial freezer');p.add_argument('output',type=Path);p.add_argument('--origin',default='http://127.0.0.1:31983');p.add_argument('--timeout',type=int,default=100);p.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64');a=p.parse_args()
+if a.candidate and (a.target!='aarch64' or not re.fullmatch(r'[A-Za-z0-9_-]+@[0-9a-f]{64}',a.candidate)):
+    p.error('--candidate requires an explicit ARM id@sha256')
+candidate=(a.candidate or 'osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c') if a.target=='aarch64' else None
 root=Path(__file__).resolve().parents[2];output=a.output.resolve()
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -32,9 +35,9 @@ environment=dict(os.environ,CARGO_BUILD_JOBS='4',ALUMINOS_SHELL='1',ALUMINOS_DER
 # This gate qualifies ordinary frozen inputs, never an ambient trial candidate.
 environment.pop('ALUMINOS_X86_BROWSER_CANDIDATE',None)
 environment.pop('ALUMINOS_X86_TRIAL_STORE',None)
-if a.target=='aarch64':environment['ALUMINOS_ARM_BROWSER_CANDIDATE']='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c'
+if a.target=='aarch64':environment['ALUMINOS_ARM_BROWSER_CANDIDATE']=candidate
 else:environment.pop('ALUMINOS_ARM_BROWSER_CANDIDATE',None)
-(output/'command.json').write_text(json.dumps({'command':command,'origin':a.origin,'target':a.target},indent=2))
+(output/'command.json').write_text(json.dumps({'command':command,'origin':a.origin,'target':a.target,'candidate':candidate,'trial_store':environment.get('ALUMINOS_ARM_TRIAL_STORE') if candidate else None},indent=2))
 def click(control,x,y):
     axis=lambda name,value:{'type':'abs','data':{'axis':name,'value':value}}
     button=lambda down:{'type':'btn','data':{'down':down,'button':'left'}}

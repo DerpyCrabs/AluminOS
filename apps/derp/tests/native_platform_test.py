@@ -76,6 +76,25 @@ class Platforms(unittest.TestCase):
             self.assertEqual(json.loads((output/'command.json').read_text())['target'], 'x86_64')
             self.assertFalse(json.loads((output/'result.json').read_text())['launch'])
 
+    def test_actual_launcher_uses_only_explicit_arm_candidate_and_retains_default(self):
+        root=Path(__file__).resolve().parents[3]
+        with tempfile.TemporaryDirectory(dir=root/'target',prefix='native-candidate-') as temporary:
+            directory=Path(temporary);binary=directory/'bin';binary.mkdir();capture=directory/'capture.json'
+            cargo=binary/'cargo';cargo.write_text('#!/usr/bin/env python3\nimport os,json\nfrom pathlib import Path\nPath(os.environ["NATIVE_CAPTURE"]).write_text(json.dumps({"candidate":os.environ.get("ALUMINOS_ARM_BROWSER_CANDIDATE"),"store":os.environ.get("ALUMINOS_ARM_TRIAL_STORE")}))\nraise SystemExit(9)\n');cargo.chmod(0o755)
+            default='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c'
+            custom='presentationhandoff01@55c3eb4425b5b7a98f0ef921a54b381af95e6fe924480dbffdd8bab1346ea0e4'
+            env=dict(os.environ,PATH=str(binary)+os.pathsep+os.environ['PATH'],NATIVE_CAPTURE=str(capture),ALUMINOS_ARM_BROWSER_CANDIDATE='ambient-unaccepted',ALUMINOS_ARM_TRIAL_STORE=str(directory/'read-only-store'))
+            for index,candidate in enumerate((None,custom)):
+                output=directory/str(index);command=[sys.executable,str(root/'apps/derp/run_native.py'),str(output),'--timeout','1']
+                if candidate:command+=['--candidate',candidate]
+                result=subprocess.run(command,capture_output=True,text=True,env=env);self.assertNotEqual(result.returncode,0)
+                self.assertEqual(json.loads(capture.read_text()),{'candidate':candidate or default,'store':str(directory/'read-only-store')})
+                self.assertEqual(json.loads((output/'command.json').read_text())['candidate'],candidate or default)
+            for target,candidate in [('aarch64','missing-hash'),('aarch64','id@'+'A'*64),('x86_64',custom)]:
+                capture.unlink(missing_ok=True);output=directory/'rejected'
+                result=subprocess.run([sys.executable,str(root/'apps/derp/run_native.py'),str(output),'--target',target,'--candidate',candidate],capture_output=True,text=True,env=env)
+                self.assertNotEqual(result.returncode,0);self.assertFalse(capture.exists());self.assertFalse(output.exists())
+
     def test_x86_start_never_requires_unavailable_arm_entry_observation(self):
         self.assertTrue(platform.initial_document_ready('x86_64','', 'DERP GET /desktop status=200\n'))
         self.assertFalse(platform.initial_document_ready('aarch64','', 'DERP GET /desktop status=200\n'))

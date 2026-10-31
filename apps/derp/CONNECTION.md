@@ -97,3 +97,10 @@ policy pass in `connection-url-allocation-green{02,03}.log` and
 The genuine native storage/editor/media core is now staged separately; see
 [NATIVE-BACKEND.md](NATIVE-BACKEND.md) for exact native/real-server checks and
 remaining frontend/guest integration. Its finite contract does not activate InOs.
+
+The native guest launcher accepts explicit ARM `--candidate id@sha256` for
+reviewed opt-in inputs. It records the choice/store and delegates authentication
+to the existing xtask trial freezer; the default remains d931. Malformed inputs
+and x86 candidate overrides reject before launch. Six ARM wrapper/platform
+controls pass in `native-candidate-green01.log`; the preceding missing-provenance
+field failure remains `native-candidate-red01.log`.
