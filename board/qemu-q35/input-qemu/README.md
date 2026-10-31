@@ -64,7 +64,9 @@ headless mode/gesture regression also passes, including responsive Page
 viewports, restoration, dragging/resizing, suspension and secondary retirement.
 Spark1/Spark3 ARM-native geometry, input and production owner/feed contracts pass.
 
-The subsequent visible handoff froze; those scoped passes did not qualify it.
+The subsequent visible handoff ignored mouse clicks; those scoped passes did
+not qualify it. The available logs do not establish a VM freeze or absence of
+guest button events: console diagnostics can omit records when busy.
 Its raw state is preserved in `target/lq-1793453236401824736/`. Current launcher
 policy uses KVM, exact GTK scale1 pixels and the existing port3001 server through
 the explicit HTTPS gateway. It never starts or reconfigures that server.
@@ -76,4 +78,5 @@ rendered directory rows and a physical click, and stopped its owned processes.
 Pending native mouse moves coalesce only across an unchanged state/target tail;
 edges and already-dequeued events remain intact. ADR0134 records the native copy
 implementation and its guarded tests. Click-to-popup was 416.502ms; this is still
-slow and the original freeze remains unreproduced. No visible VM was launched.
+slow and the original ignored-click failure remains unreproduced. No visible
+VM was launched.

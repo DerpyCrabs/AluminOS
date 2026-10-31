@@ -37,5 +37,6 @@ GTK/XTest run at 3794×2053 exercised the existing port3001 server, populated
 directory rows and a real launcher click after 1,461 guest motion reports.
 Physical press to the first popup scanout was 416.502ms, without sampling pauses.
 This remains perceptibly slow and does not qualify the unreproduced desktop
-freeze. Raw input, source, scanout and cleanup proof is retained under
+ignored-click failure. A VM freeze has not been established. Raw input, source,
+scanout and cleanup proof is retained under
 `target/early4k-repro/run05-fast-copy/`.
