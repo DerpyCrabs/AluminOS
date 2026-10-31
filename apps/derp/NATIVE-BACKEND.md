@@ -133,3 +133,30 @@ Its owned Rust table compiles on ARM; the opt-in bare ARM kernel preparation/lin
 passes in `native-bundle-kernel01.log`. Assets/tables remain ignored artifacts or
 Cargo OUT_DIR. Execute the controls remotely with
 `python3 -B apps/derp/tests/native_bundle.py`.
+
+The staged native route now joins the global browser request ID map. Its local
+capture uses the existing BrowserOwner FIFO, fallible owned allocation and
+`try_enqueue`; rejection returns the exact lease for retry. Headers/body/finish
+callbacks run after native borrows/masks end. A closing generation waits through
+capture destruction, including nested cancellation. Only the explicit selected
+InOs generation and reserved logical origin can dispatch locally; choosing the
+same origin as External still uses the network. No route is installed by this
+component yet, so production native availability remains false.
+
+ARM checks in the same remote tree: six route tests (`native-route-green02.log`),
+three tests importing the actual kernel capture code, and two tests extracting
+the exact production common `State::start` (`native-local-boundaries02.log`).
+The latter injects an actual admission allocation failure before both native and
+remote side effects and proves same-ID retry, common duplicate-ID rejection,
+stale generation rejection and no native-unavailable fallback. Capture tests
+cover nested body cancellation, callback mask/borrow exclusion, retained bytes,
+executor rejection and both capture allocation failures. Complete personality
+tests/policy and bare ARM kernel link pass in `native-local-personality01.log`,
+`native-local-policy03.log`, `native-local-kernel01.log`; later additive capability
+checks are recorded in CONNECTION.md. Transport/owner shims test composition and
+ownership here; they are not live guest or rendering evidence.
+
+Reproduce remotely with `--manifest-path tests/browser-services/Cargo.toml
+--features test-browser-shell` for the boundary suite, and personality manifest
+`--test web_route` for the route suite. Native service installation, complete app
+configuration/settings and streamed media remain active work.

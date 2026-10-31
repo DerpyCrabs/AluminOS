@@ -4,7 +4,7 @@ current_milestone = "M1"
 # Explicit host-side tooling only; firmware runtime is not exempt.
 host_paths = [
     # Retained host CMake compiler probe from the Linux comparison failure.
-    "toolchains/linux-comparison/evidence/build/vm/logs/failure-root-cross-03/CMakeFiles/3.30.5/CompilerIdC/CMakeCCompilerId.c","xtask", "scripts", "kernel/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "personality/derp-desktop/build.rs", "firmware/acpi/build.rs", "toolchains/cxx/probe",
+    "toolchains/linux-comparison/evidence/build/vm/logs/failure-root-cross-03/CMakeFiles/3.30.5/CompilerIdC/CMakeCCompilerId.c","xtask", "scripts", "kernel/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "personality/derp-desktop/build.rs", "tests/browser-services/build.rs", "firmware/acpi/build.rs", "toolchains/cxx/probe",
     # Compile-only architecture ABI/ELF fixtures, never native runtime objects.
     "personality/libc/runtime/abi/target.c", "tests/arm-libc-stat/src/lib.rs", "tests/arm-cxx-image/fixture.S",
     # Exact retained primary-source evidence (hash/provenance in test evidence).
@@ -162,7 +162,7 @@ allow = ["services/network", "drivers/net", "services/tls", "rustls", "rcgen", "
 
 [[layer]]
 path = "tests/browser-services"
-allow = ["personality/browser-services", "personality/browser-runtime", "services/http", "services/network"]
+allow = ["personality/browser-services", "personality/browser-runtime", "services/http", "services/network", "apps/derp", "personality/derp-desktop", "services/filesystem"]
 
 [[layer]]
 path = "tests/personality-threads"

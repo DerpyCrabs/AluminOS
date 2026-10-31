@@ -11,6 +11,11 @@ use aluminos_http::worker::{Destination, Work};
 type NativeId = aluminos_http::worker::Key;
 #[cfg(not(feature="test-browser-smp"))]
 type NativeId = RequestId;
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum ResourceId{
+    Remote(NativeId),
+    #[cfg(feature="test-browser-shell")] Local(aluminos_derp::local::Key),
+}
 use aluminos_network::Network;
 use aluminos_scene::Frame;
 use aluminos_acpi::host::Host;
@@ -52,7 +57,9 @@ pub(crate) struct State {
     time: &'static dyn TimeSource,
     entropy: &'static EntropyRuntime,
     limits: Limits,
-    mapping: IdMap<NativeId>,
+    mapping: IdMap<ResourceId>,
+    #[cfg(feature="test-browser-shell")]
+    local:Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::RamFilesystem>>,
     stopped: bool,
     pub desktop: Desktop,
     pub window_registry:aluminos_desktop::shell::Registry,
@@ -103,6 +110,7 @@ impl State {
             entropy: i.entropy,
             limits: i.limits,
             mapping: IdMap::default(),
+            #[cfg(feature="test-browser-shell")] local:None,
             stopped: false,
             desktop: i.desktop,
             window_registry:aluminos_desktop::shell::Registry::new(3),
@@ -332,13 +340,23 @@ impl State {
         r: &aluminos_browser_services::Request,
         now: u64,
     ) -> u32 {
-        if self.stopped || self.mapping.admit(r.id).is_err() {
-            return 7;
-        }
+        if self.stopped{return 7;}
+        if let Err(error)=self.mapping.admit(r.id){return error as u32;}
         let (origin, request) = match unsafe { aluminos_browser_services::copy_request_with_origin(r) } {
             Ok(r) => r,
             Err(e) => return e as u32,
         };
+        #[cfg(feature="test-browser-shell")]
+        if origin.server_name=="derp.in-os.aluminos.test"&&origin.port==443 {
+            if let Some(generation)=crate::derp_native::local_generation(){
+                if let Some(local)=self.local.as_mut().filter(|local|local.generation()==Some(generation)){
+                    return match local.start(generation,&request){
+                        Ok(key)=>{self.mapping.insert(r.id,ResourceId::Local(key)).unwrap_or_else(|_|owner.die());0},
+                        Err(_)=>8,
+                    };
+                }else{return 7;}
+            }
+        }
         #[cfg(all(feature="test-browser-shell",not(feature="test-browser-smp")))]
         let trace_admission=request.path.starts_with(b"/api/files?") || request.path==b"/api/events/stream";
         #[cfg(all(feature="test-browser-shell",not(feature="test-browser-smp")))]
@@ -355,7 +373,7 @@ impl State {
                     crate::browser_guest::native_failure(format_args!("https-admission cpp={} native={} accepted-after={}",r.id,native.get(),self.manager.active()));
                 }
                 self.mapping
-                    .insert(r.id, native)
+                    .insert(r.id, ResourceId::Remote(native))
                     .unwrap_or_else(|_| owner.die());
                 0
             }
@@ -379,7 +397,7 @@ impl State {
             let Some(delivery) = self.http.take() else { break; };
             let completion = delivery.completion();
             let terminal = matches!(completion.output, aluminos_http::worker::Output::Terminal(_));
-            let cpp = self.mapping.cpp(completion.key, terminal).unwrap_or_else(|| owner.die());
+            let cpp = self.mapping.cpp(ResourceId::Remote(completion.key), terminal).unwrap_or_else(|| owner.die());
             tasks.push(crate::browser_http::capture(owner, self.http.clone(), cpp, delivery));
         }
         tasks
@@ -391,9 +409,11 @@ impl State {
         while let Some(delivery) = self.http.take() {
             let completion = delivery.completion();
             let terminal = matches!(completion.output, aluminos_http::worker::Output::Terminal(_));
-            self.mapping.cpp(completion.key, terminal).unwrap_or_else(|| owner.die());
+            self.mapping.cpp(ResourceId::Remote(completion.key), terminal).unwrap_or_else(|| owner.die());
             self.http.acknowledge(delivery);
         }
+        #[cfg(feature="test-browser-shell")]
+        if !self.retire_local(owner){return false;}
         self.http.finished() && self.http.retired() && self.mapping.is_empty()
     }
     #[cfg(not(feature="test-browser-smp"))]
@@ -406,12 +426,12 @@ impl State {
         for event in events {
             let native = match &event {
                 Event::Retrying {id,error} => {
-                    let cpp=self.mapping.cpp(*id,false).unwrap_or_else(||owner.die());
+                    let cpp=self.mapping.cpp(ResourceId::Remote(*id),false).unwrap_or_else(||owner.die());
                     crate::browser_guest::native_failure(format_args!("https request={cpp} retry=1 previous={error:?} original-budget=retained"));
                     continue;
                 }
                 Event::TlsFailure {id,error} => {
-                    let cpp=self.mapping.cpp(*id,false).unwrap_or_else(||owner.die());
+                    let cpp=self.mapping.cpp(ResourceId::Remote(*id),false).unwrap_or_else(||owner.die());
                     crate::browser_guest::native_failure(format_args!("https request={cpp} terminal-tls={error:?} authenticated-http-framing=complete"));
                     continue;
                 }
@@ -421,7 +441,7 @@ impl State {
             };
             let cpp = self
                 .mapping
-                .cpp(native, matches!(event, Event::Finish { .. }))
+                .cpp(ResourceId::Remote(native), matches!(event, Event::Finish { .. }))
                 .unwrap_or_else(|| owner.die());
             if let Event::Finish {result:Err(ref e),..} = event {
                 crate::browser_guest::native_failure(format_args!("https request={cpp} error={e:?}"));
@@ -451,6 +471,7 @@ impl State {
         owner: &'static BrowserOwner,
         now: u64,
     ) -> Vec<aluminos_browser_runtime::BrowserTask> {
+        #[cfg(feature="test-browser-shell")] self.poll_local(owner);
         #[cfg(not(feature="test-browser-smp"))]
         { let events = self.manager.poll(&mut self.device, now); self.transfer(owner, events) }
         #[cfg(feature="test-browser-smp")]
@@ -464,6 +485,11 @@ impl State {
         let Some(native) = self.mapping.native(cpp) else {
             return Vec::new();
         };
+        #[cfg(feature="test-browser-shell")]
+        if let ResourceId::Local(key)=native{
+            if let Some(local)=self.local.as_mut(){local.cancel(key);}self.poll_local(owner);return Vec::new();
+        }
+        let ResourceId::Remote(native)=native else{unreachable!()};
         #[cfg(not(feature="test-browser-smp"))]
         { let event = self.manager.cancel(native).unwrap_or_else(|| owner.die()); self.transfer(owner, alloc::vec![event]) }
         #[cfg(feature="test-browser-smp")]
@@ -474,6 +500,11 @@ impl State {
         owner: &'static BrowserOwner,
     ) -> Vec<aluminos_browser_runtime::BrowserTask> {
         self.stopped = true;
+        #[cfg(feature="test-browser-shell")]
+        {
+            if let Some(local)=self.local.as_mut(){if let Some(generation)=local.generation(){local.stop(generation);}}
+            self.poll_local(owner);
+        }
         #[cfg(not(feature="test-browser-smp"))]
         { let events = self.manager.shutdown(); self.transfer(owner, events) }
         #[cfg(feature="test-browser-smp")]
@@ -491,6 +522,54 @@ impl State {
             height: info.height().max(y.checked_add(height)?.checked_add(u32::from(x != 0))?), x, y })
     }
     pub fn browser_window(&self)->WindowId {self.window}
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn install_local(&mut self,route:aluminos_derp_desktop::web_route::Route<aluminos_filesystem::RamFilesystem>)->Result<(),aluminos_derp_desktop::web_route::Route<aluminos_filesystem::RamFilesystem>>{
+        if self.stopped||self.local.is_some(){return Err(route);}self.local=Some(route);Ok(())
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn local_available(&self)->bool{!self.stopped&&self.local.is_some()}
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn local_activate(&mut self,generation:aluminos_derp::connection::ConnectionGeneration)->Result<(),aluminos_derp_desktop::web_route::Error>{
+        self.local.as_mut().ok_or(aluminos_derp_desktop::web_route::Error::Unavailable)?.activate(generation)
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn local_stop(&mut self,generation:aluminos_derp::connection::ConnectionGeneration){if let Some(local)=self.local.as_mut(){local.stop(generation);}}
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn local_retired(&self,generation:aluminos_derp::connection::ConnectionGeneration)->bool{self.local.as_ref().is_none_or(|local|local.retired(generation))}
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn local_decision(&self,delivery:&aluminos_derp::local::Delivery)->aluminos_derp::local::Decision{
+        self.local.as_ref().map_or(aluminos_derp::local::Decision::Skip,|local|local.decision(delivery))
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn local_complete(&mut self,delivery:aluminos_derp::local::Delivery){
+        self.local.as_mut().expect("retained local route").complete(delivery).unwrap_or_else(|_|panic!("local delivery identity"));
+    }
+    #[cfg(feature="test-browser-shell")]
+    fn poll_local(&mut self,owner:&'static BrowserOwner){
+        loop{
+            let delivery=match self.local.as_mut().and_then(|local|local.take().ok().flatten()){Some(delivery)=>delivery,None=>break};
+            let key=ResourceId::Local(delivery.key());let terminal=matches!(delivery.output(),aluminos_derp::local::Output::Finish);
+            let cpp=self.mapping.cpp(key,false).unwrap_or_else(||owner.die());
+            let task=match crate::derp_local::task(owner,cpp,delivery){Ok(task)=>task,Err(delivery)=>{self.local.as_mut().unwrap().return_delivery(delivery).unwrap_or_else(|_|owner.die());break;}};
+            // SAFETY: authentic owner-local capture, immutable native payload;
+            // try_enqueue never runs callbacks/destructors inline. Rejection
+            // retains the exact event for another existing owner poll.
+            match unsafe{owner.try_enqueue(task)}{
+                Ok(())=>{if terminal{self.mapping.cpp(key,true).unwrap_or_else(||owner.die());}},
+                Err(task)=>{let delivery=unsafe{crate::derp_local::reclaim(task)};self.local.as_mut().unwrap().return_delivery(delivery).unwrap_or_else(|_|owner.die());break;}
+            }
+        }
+    }
+    #[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))]
+    fn retire_local(&mut self,owner:&'static BrowserOwner)->bool{
+        // Existing caller proved executor quit and all captures destroyed.
+        while let Some(delivery)=self.local.as_mut().and_then(|local|local.take().ok().flatten()){
+            let key=ResourceId::Local(delivery.key());let terminal=matches!(delivery.output(),aluminos_derp::local::Output::Finish);
+            self.mapping.cpp(key,terminal).unwrap_or_else(||owner.die());
+            self.local.as_mut().unwrap().complete(delivery).unwrap_or_else(|_|owner.die());
+        }
+        self.local.as_ref().is_none_or(|local|local.active()==0)
+    }
     pub fn output_info(&self)->aluminos_display::DisplayInfo {self.logical_output}
     pub fn output_suspended(&self)->bool {self.output_suspended}
     pub fn window_for_view(&self,view:u64)->Option<WindowId> {

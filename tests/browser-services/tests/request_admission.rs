@@ -1,0 +1,55 @@
+#![cfg(feature="test-browser-shell")]
+//! Actual State::start composition; only remote transport/owner are stand-ins.
+use aluminos_browser_services::{IdMap,Bytes};
+use aluminos_derp::{connection::ConnectionGeneration as Generation,native_backend::Library};
+use aluminos_derp_desktop::web_route::Route as Local;
+use aluminos_filesystem::{Filesystem,RamFilesystem};
+use aluminos_http::{client::{Error,Route},worker::Destination};
+use std::{alloc::{GlobalAlloc,Layout,System},cell::Cell};
+thread_local!{static NATIVE:Cell<Option<Generation>>=const{Cell::new(None)};static REJECT:Cell<bool>=const{Cell::new(false)};}
+struct Allocator;
+fn reject()->bool{REJECT.try_with(|flag|flag.replace(false)).unwrap_or(false)}
+// SAFETY: exact System layout/pointer forwarding with one selected rejection.
+unsafe impl GlobalAlloc for Allocator{
+    unsafe fn alloc(&self,layout:Layout)->*mut u8{if reject(){core::ptr::null_mut()}else{unsafe{System.alloc(layout)}}}
+    unsafe fn realloc(&self,p:*mut u8,layout:Layout,size:usize)->*mut u8{if reject(){core::ptr::null_mut()}else{unsafe{System.realloc(p,layout,size)}}}
+    unsafe fn dealloc(&self,p:*mut u8,layout:Layout){unsafe{System.dealloc(p,layout)}}
+}
+#[global_allocator]static ALLOCATOR:Allocator=Allocator;
+mod derp_native{use super::*;pub fn local_generation()->Option<Generation>{NATIVE.with(Cell::get)}}
+mod browser_owner{pub struct BrowserOwner;impl BrowserOwner{pub fn die(&self)->!{panic!("unexpected production admission fatal")}}}
+use browser_owner::BrowserOwner;
+mod browser_guest{pub fn native_failure(_:core::fmt::Arguments){}}
+#[path="../../../kernel/src/browser_route.rs"]mod browser_route;
+#[derive(Clone,Copy,PartialEq,Eq)]struct NativeId(u64);
+impl NativeId{fn get(self)->u64{self.0}}
+struct Manager(usize);impl Manager{fn active(&self)->usize{self.0}}
+struct AdmissionState{stopped:bool,mapping:IdMap<ResourceId>,local:Option<Local<RamFilesystem>>,route:Route,roots:Vec<Vec<u8>>,public_roots:Vec<Vec<u8>>,manager:Manager}
+impl AdmissionState{
+    fn begin(&mut self,_destination:Destination,_request:aluminos_http::client::Request,_roots:Vec<Vec<u8>>,_now:u64)->Result<NativeId,Error>{self.manager.0+=1;Ok(NativeId(self.manager.0 as u64))}
+}
+fn error(_: &Error)->u32{8}
+include!(concat!(env!("OUT_DIR"),"/production_admission.rs"));
+fn state()->AdmissionState{
+    let mut fs=RamFilesystem::new(1024);fs.create_dir("/library").unwrap();static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"native frontend")];
+    let mut local=Local::new(Library::new(fs,"/library",true).unwrap(),ASSETS).unwrap();local.activate(Generation(1)).unwrap();
+    AdmissionState{stopped:false,mapping:IdMap::default(),local:Some(local),route:Route{server_name:"aluminos.test".into(),authority:b"aluminos.test".to_vec(),endpoint:aluminos_network::Endpoint{address:[10,0,2,2],port:8443}},roots:vec![],public_roots:vec![],manager:Manager(0)}
+}
+fn start(state:&mut AdmissionState,id:u64,url:&[u8])->u32{
+    let request=aluminos_browser_services::Request{id,method:Bytes::from_slice(b"GET"),url:Bytes::from_slice(url),body:Bytes::from_slice(b""),headers:core::ptr::null(),header_count:0,cache_mode:0};
+    // SAFETY: all descriptor bytes live through this synchronous copying call.
+    unsafe{state.start(&BrowserOwner,&request,0)}
+}
+#[test]
+fn actual_common_start_routes_only_explicit_native_generation_and_keeps_global_ids(){
+    let mut state=state();NATIVE.with(|native|native.set(None));
+    assert_eq!(start(&mut state,1,b"https://derp.in-os.aluminos.test/desktop"),0);assert_eq!(state.manager.active(),1);assert!(matches!(state.mapping.native(1),Some(ResourceId::Remote(_))));assert_eq!(state.local.as_ref().unwrap().active(),0);
+    NATIVE.with(|native|native.set(Some(Generation(1))));assert_eq!(start(&mut state,2,b"https://derp.in-os.aluminos.test/desktop"),0);assert!(matches!(state.mapping.native(2),Some(ResourceId::Local(_))));assert_eq!(state.manager.active(),1);assert_eq!(state.local.as_ref().unwrap().active(),1);
+    assert_eq!(start(&mut state,2,b"https://outside.test/desktop"),7);assert_eq!(state.manager.active(),1);
+    NATIVE.with(|native|native.set(Some(Generation(2))));assert_eq!(start(&mut state,3,b"https://derp.in-os.aluminos.test/desktop"),7);assert_eq!(state.manager.active(),1);
+    state.local=None;assert_eq!(start(&mut state,4,b"https://derp.in-os.aluminos.test/desktop"),7);assert_eq!(state.manager.active(),1);
+}
+#[test]
+fn actual_common_admission_allocator_failure_precedes_both_services_and_preserves_id(){
+    for native in [None,Some(Generation(1))]{let mut state=state();NATIVE.with(|selection|selection.set(native));REJECT.with(|flag|flag.set(true));let rejected=start(&mut state,1,b"https://derp.in-os.aluminos.test/desktop");let armed=REJECT.with(|flag|flag.replace(false));assert_eq!(rejected,8);assert!(!armed);assert_eq!(state.manager.active(),0);assert_eq!(state.local.as_ref().unwrap().active(),0);assert!(state.mapping.is_empty());assert_eq!(start(&mut state,1,b"https://derp.in-os.aluminos.test/desktop"),0);}
+}

@@ -467,6 +467,11 @@ fn control_view(view:ViewId)->Result<(),Failure>{
 fn current_launch(generation:ConnectionGeneration)->bool{
     let connection=state().connection.borrow();connection.generation()==generation&&connection.can_launch()
 }
+pub(crate) fn local_generation()->Option<ConnectionGeneration>{
+    if STATE.load(Ordering::Acquire).is_null(){return None;}
+    let connection=state().connection.borrow();
+    matches!(connection.selected(),Some(ServerChoice::InOs)).then_some(connection.generation())
+}
 fn selected_app_url()->Result<Owned<alloc::string::String>,Error>{
     let _mask=owner().irq_mask();
     let connection=state().connection.borrow();

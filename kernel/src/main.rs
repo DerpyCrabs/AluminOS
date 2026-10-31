@@ -106,6 +106,8 @@ mod browser_owner;
 mod shell_native;
 #[cfg(feature="test-browser-shell")]
 mod derp_native;
+#[cfg(feature="test-browser-shell")]
+mod derp_local;
 #[cfg(any(feature="test-browser", feature="test-smp-deadlines"))]
 mod executor_wake;
 #[cfg(feature="test-deadline-trace")]
