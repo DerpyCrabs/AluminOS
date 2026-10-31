@@ -15,6 +15,19 @@ and measured performance and UI/UX improvements. UI-specific Ladybird embedding
 must be separate from unchanged browser-window engine behavior. Historical
 browser/benchmark semantics restrictions still apply to browser windows.
 
+### CPU video presentation exception (2026-10-31)
+
+The user explicitly authorized a narrowly reviewed CPU presentation port fix in
+a **new, separately built Ladybird candidate**. The current pinned CPU port
+decodes video but cannot present its YUV frames. This exception permits the
+source changes needed to convert/present those decoded frames on the CPU; it
+does not permit implementation wrappers, replacement decoders, changes to frame
+scheduling or unrelated browser behavior. Preserve the original candidate and
+its evidence. Keep other engine/dependency inputs byte-identical, record every
+changed source and archive member, and qualify conversion correctness plus real
+video rendering before proposing promotion. Existing archive-identity rules
+continue to apply outside this explicit presentation exception.
+
 The parent reviews and integrates completed worker commits, then notifies the
 other workers to rebase and repeat affected verification. Runner assignments,
 shared-file ownership and full-request acceptance are recorded in
