@@ -276,6 +276,15 @@ exports, one foreign declaration block, two owner-only calls), personality/
 derp-desktop/feed.rs12 (bounded borrowed conversion and primitive exports).
 Existing runtime53, boundary18 and kernel/derp_native14 stay unchanged. Tests
 add7 in feed_boundary and4 in the production owner harness (9→13). The safe
-app policy remains forbid-unsafe. These sites require independent parent review;
+app policy remains forbid-unsafe. Parent source review of these sites is complete;
 ARM policy/boundary/owner/C++ checks do not substitute for the four-usable-view,
 primary HTTP/input, leader veto/close and actual transport-drain guest gates.
+
+Independent ARM verification passes15 feed-policy and14 existing app tests,
+the exported boundary/production-owner suites and all8 C++/bare-kernel compilation.
+Removing the consumer's observed-finish condition releases its lease prematurely
+in the actual owner-module regression; restoration passes. Removing the bounded
+resync flag loses the required invalidation and also fails. The copied frontend
+passes5 frozen-bridge,2 real Effect-finalizer and1 actual-client tests plus a Vite
+build in a separate parent-owned reference copy. Output remains ignored under
+target/parallel-arm-integration/derp-feed-review/.

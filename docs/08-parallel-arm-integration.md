@@ -389,3 +389,23 @@ controls. Data: ignored target/parallel-arm-integration/derp-clipboard-guest-rev
 guest replay: artifacts/derp/native-clipboard29-toolbar/ on Spark3.
 Ctrl+V after navigation, failed-transfer close veto, four usable app views with
 primary progress, normal text-editor readiness and picker/export remain open.
+
+The UI-only PageClient now shares the original system Interaction service,
+clipboard and IME. Primary host notifications still forward exactly once;
+owned live UI views receive their own frontend state and retired UI views ignore
+late callbacks. Normal-input63 qualifies real primary/UI form edits, revision
+vetoes, cross-view accented text/clipboard, native preedit and semantic Chinese
+transfer, real secondary-browser retirement and resumed primary input. Parent
+ARM tests, exact frozen-source checks and scanout inspection pass. Chinese page
+glyphs remain tofu, and stateful CtrlL after close, contenteditable, navigation,
+history and primary close remain separate open work.
+
+The bounded native app feed consumer and copied Effect adapter are source-reviewed
+with independent ARM policy/boundary/owner, real Effect-finalizer and C++ checks.
+Actual four36 has four distinct usable Source-directory views with one app SSE,
+preserving the ordinary primary SSE and existing transport bounds. Parent checks
+the frozen sources and actual per-view retained/QMP frames. Its primary Reload
+probe fails an explicitly unsupported operation, and later Loading failures
+remain preserved. Primary ordinary HTTP/input, leader veto/close, live transport
+drain and reliable lazy-view readiness are still required. Parent raw review:
+ignored target/parallel-arm-integration/{shell-input-review,derp-feed-review}/.

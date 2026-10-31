@@ -329,3 +329,20 @@ one source start and connected delivery are observed. This one-view gate does
 not qualify four usable views, leader handoff/veto or actual live source drain;
 those guest gates remain in progress. Original31983/31986 servers and qualified
 frontend snapshots are unchanged.
+
+Parent review independently checks the17 new unsafe sites, affine delivery,
+request ownership and native finish/fence contract. ARM policy/app and exported
+boundary/owner tests pass; omitting observed finish or the resync invalidation
+fails their corresponding regressions. A separate copied reference passes the
+five frozen-bridge, two real Effect and one native-first client tests, then builds
+the actual frontend. All8 C++ objects/bare-kernel compilation pass. Review data:
+ignored target/parallel-arm-integration/derp-feed-review/.
+
+Actual `native-feed-four36` renders Source/payload.txt and completes independent
+physical directory navigation in each native view3–6, with one shared app SSE
+beside the unchanged primary SSE. Parent matches eight frozen feed/native sources,
+replays all four body/overlay captures and inspects the populated app. This is a
+scoped four-view result: unsupported primary Reload still fails, and later
+four38 retains a Loading readiness failure despite complete HTTP. Primary ordinary
+progress and leader veto/close/live-drain gates remain open; no full multiwindow
+or normal text-editor acceptance follows.

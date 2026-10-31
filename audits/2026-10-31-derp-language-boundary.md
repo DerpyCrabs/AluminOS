@@ -126,3 +126,24 @@ or registry authority changes. Output is ignored
 target/parallel-arm-integration/derp-create-focus-review/. This publishes explicit
 focus intent; preservation of an active shell editor during unrelated metadata
 changes remains a separate input-owner policy and guest gate.
+
+Feed consumer followup: parent reviewed the5 new kernel and12 language-boundary
+unsafe tokens. Observer exports admit only owner-local scalar bookkeeping;
+borrowed UTF-8 is bounded and copied before policy admission. The two foreign
+calls use a retained owned Delivery or a revalidated request identity after every
+native borrow/mask ends. The C++ invocation payload is call-local and synchronous,
+with the existing rooted-Document callback context. No GC pointer, borrowed event
+range or native composition borrow survives in a queued task. Lease handoff
+requires observed request completion plus a later owner task, or the separately
+qualified full stopped-view proof; JavaScript requests that work only.
+
+Independent ARM policy, actual-export and production-owner suites pass. A
+consumer mutation omitting observed finish releases the producer before native
+completion and fails; restoration passes. All eight C++ objects/bare kernel and
+the copied frontend build pass, including the real Effect finalizer/retry tests.
+Eight feed/native source hashes match actual four36. Its four physical directory
+navigations have matching per-view retained/overlay/QMP captures, inspected by
+the parent. That run still fails unsupported primary Reload; later four38 retains
+an intermittent Loading failure. Primary ordinary progress, leader veto/close,
+live unsubscribe and reliable lazy-view readiness remain open guest gates.
+Output: ignored target/parallel-arm-integration/derp-feed-review/.
