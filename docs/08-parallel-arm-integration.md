@@ -307,3 +307,16 @@ the exported-boundary test and the production-owner adapter test; retained
 history-loss and empty-history mutations fail. This establishes native admission
 and rollback, not physical close/reopen acceptance. Review artifacts are under
 ignored target/parallel-arm-integration/derp-reopen-review/.
+
+Combined desktop audio now has a scoped positive observation on reviewed
+base9968186: one physical file activation creates view4, resolves and fetches
+the actual four-second arm-tone.wav, and completes192480 native PCM frames.
+Parent checks six frozen native source hashes, the normal v6 platform-object
+identity, the independent host waveform (155680 audible frames,440Hz,
+opposite stereo channels), and the final rendered player at0:04/0:04.
+Frozen Spark1 run: `run-1793408100835660209-188492/`; parent data:
+ignored target/parallel-arm-integration/desktop-media-audio-review/.
+This does not qualify video or lifecycle. Actual H264/AAC playback separately
+reproduces decoded audio with black video: the pinned CPU Gfx port has no YUV
+presentation path. No strong-symbol replacement, engine archive or active pin
+change is accepted to hide that limitation. The combined case remains unverified.

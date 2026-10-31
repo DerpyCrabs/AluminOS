@@ -82,3 +82,11 @@ application role1/request_root. Its one new unsafe attribute exports only a
 scalar; it adds no pointer/callback lifetime. Parent reviewed this small hook;
 the actual physical launcher regression must still demonstrate the app's own
 view and rendered content, beyond successful task admission.
+
+Reopen followup: the primitive export adds one unsafe attribute (runtime41),
+without pointer conversion. Admission validates the source view before an owned
+task captures the closed app identity. A fresh view reuses the shared Registry's
+saved geometry; NeverStarted rollback retains history, and partial producers
+retain the stop/drain requirement. Parent ARM policy, exported-boundary and
+actual owner-module tests pass, including queue rejection and failed-start retry.
+Physical shortcut/reopen acceptance remains a separate guest gate.
