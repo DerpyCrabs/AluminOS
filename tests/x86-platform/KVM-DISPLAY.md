@@ -148,8 +148,9 @@ offsets are in `mode-requests.jsonl` and `result.json`; final result SHA256:
 Initial-size and reconnected rasters were visually inspected. The prior source
 and failed actual run remain intact.
 
-App views and multimedia across mode changes remain separate combined-consumer
-scopes. No performance or Linux comparison is claimed.
+Stable-baseline real app views now have [a separate geometry gate](KVM-APP-GEOMETRY.md).
+Latest integrated UI and multimedia across mode changes remain separate
+combined-consumer scopes. No performance or Linux comparison is claimed.
 
 ## Stable diagnostic starting geometry
 
