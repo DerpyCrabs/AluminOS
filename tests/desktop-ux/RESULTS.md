@@ -75,6 +75,16 @@ fresh output. The exact executed orchestration is retained as
 `target/run_memory04.py`; offline receipt reduction is
 `target/summarize_memory04.py` (`comparison-replay.log`).
 
+Future failed ARM flows now request `info registers` once through the existing
+owned Session QMP peer after sampling and before teardown. The three-second I/O
+timeout is restored after success; errors are retained in
+`vm/failure-registers.json`. A failed buffered reader is retired rather than
+reused, and cleanup still reaps only its owned process. Nine Spark1 controls
+pass (`target/arm-owner-diagnostic02.log`), including an actual partial-reply
+socket pair through the production QMP adapter and poisoned-reader cleanup.
+This is transport/component verification; no new guest or memory04 registers
+were obtained, and no stall cause is established.
+
 The baseline establishes real failures and a repeatable remote workflow; it
 does not qualify the OS as complete. ARM execution belongs to the Sparks and
 x86 execution to `mind`. No guest or test executable ran on the personal

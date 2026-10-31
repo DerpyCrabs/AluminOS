@@ -1,16 +1,63 @@
 """ARM provisioning safety controls; no emulator or personal display is used."""
 import importlib.util
+import json
 import os
 import re
+import socket
+import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock,patch
 
 spec=importlib.util.spec_from_file_location('desktop_ux_arm',Path(__file__).with_name('arm.py'))
 arm=importlib.util.module_from_spec(spec);spec.loader.exec_module(arm)
 
 class ArmProvisioning(unittest.TestCase):
+    def test_real_partial_qmp_reply_times_out_and_owned_cleanup_still_reaps(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            session=arm.Session.__new__(arm.Session);session.run=Path(temporary)
+            session.closed=False;session.files=[];session.mode_peer=None
+            peer,server=socket.socketpair();peer.settimeout(10)
+            flow=arm.load_flow();adapter=flow.Session.__new__(flow.Session)
+            adapter.socket=peer;adapter.stream=peer.makefile('rwb');adapter.sequence=0;session.adapter=adapter
+            observed=[]
+            def partial_reply():
+                with server:
+                    server.settimeout(6);wire=server.makefile('rwb',buffering=0)
+                    observed.append(json.loads(wire.readline()));wire.write(b'{"return":"partial')
+                    observed.append(wire.read(1));wire.close()
+            worker=threading.Thread(target=partial_reply,daemon=True);worker.start()
+            started=time.monotonic();session.diagnose_failure(['text']);elapsed=time.monotonic()-started
+            worker.join(timeout=2);self.assertFalse(worker.is_alive());self.assertLess(elapsed,5)
+            self.assertIsNone(session.adapter);self.assertEqual(observed[0]['execute'],'human-monitor-command');self.assertEqual(observed[1],b'')
+            process=Mock();process.poll.return_value=None;process.returncode=0
+            process.wait.side_effect=[subprocess.TimeoutExpired('owned',10),0];session.process=process
+            session.close();process.terminate.assert_called_once();process.kill.assert_not_called()
+            cleanup=json.loads((session.run/'cleanup.json').read_text())
+            self.assertTrue(cleanup['terminated']);self.assertFalse(cleanup['qmp_quit_ack'])
+    def test_failure_registers_use_only_existing_peer_and_restore_timeout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            session=arm.Session.__new__(arm.Session);session.run=Path(temporary)
+            adapter=Mock();adapter.socket.gettimeout.return_value=10
+            adapter.call.return_value='PC=ffffffff80001234';session.adapter=adapter
+            session.diagnose_failure(['text-display-edit-attempt'])
+            adapter.call.assert_called_once_with('human-monitor-command',{'command-line':'info registers'})
+            self.assertEqual(adapter.socket.settimeout.call_args_list, [unittest.mock.call(3),unittest.mock.call(10)])
+            adapter.close.assert_not_called();self.assertIs(session.adapter,adapter)
+            receipt=json.loads((session.run/'failure-registers.json').read_text())
+            self.assertEqual(receipt['registers'],'PC=ffffffff80001234');self.assertFalse(receipt['transport_retired'])
+    def test_diagnostic_timeout_retires_poisoned_peer_without_reconnect(self):
+        for close_error in (None,OSError('reader poisoned')):
+            with self.subTest(close_error=close_error),tempfile.TemporaryDirectory() as temporary:
+                session=arm.Session.__new__(arm.Session);session.run=Path(temporary)
+                adapter=Mock();adapter.call.side_effect=TimeoutError('timed out');adapter.close.side_effect=close_error;session.adapter=adapter
+                session.diagnose_failure(['text'])
+                self.assertIsNone(session.adapter);adapter.close.assert_called_once();adapter.socket.close.assert_called_once()
+                receipt=json.loads((session.run/'failure-registers.json').read_text())
+                self.assertTrue(receipt['transport_retired']);self.assertIn('TimeoutError',receipt['error'])
     def test_explicit_reserve_candidate_preserves_default_and_rejects_wrong_hash(self):
         with patch.dict(os.environ,{'ALUMINOS_ARM_BROWSER_CANDIDATE':'ambient-unaccepted','ALUMINOS_ARM_TRIAL_STORE':'/ambient'}):
             selected,store=arm.selection()

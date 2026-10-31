@@ -224,6 +224,33 @@ class Session:
         if not path.is_relative_to(self.run):raise ValueError('capture must remain inside owned run')
         path.parent.mkdir(parents=True,exist_ok=True);self.call('screendump',{'filename':str(path),'format':'ppm'});return path
     def alive(self):return self.process is not None and self.process.poll() is None
+    def diagnose_failure(self,stages):
+        """Use the existing owned peer once, after measurement and before quit.
+
+        A timed-out buffered QMP reader cannot safely be reused for cleanup.
+        Retire it and let close() reap only this Session's owned process.
+        """
+        result={'stages':stages,'command':'info registers','io_timeout_seconds':3,
+                'started_ns':time.monotonic_ns(),'transport_retired':False}
+        adapter=self.adapter
+        if adapter is None:
+            result['error']='owned QMP peer unavailable'
+        else:
+            previous=adapter.socket.gettimeout()
+            try:
+                adapter.socket.settimeout(3)
+                result['registers']=self.call('human-monitor-command',{'command-line':'info registers'})
+            except (OSError,RuntimeError,ValueError) as error:
+                result['error']=f'{type(error).__name__}: {error}'
+                result['transport_retired']=True
+                try:adapter.close()
+                except (OSError,RuntimeError,ValueError) as close_error:result['close_error']=str(close_error)
+                finally:
+                    adapter.socket.close();self.adapter=None
+            finally:
+                if self.adapter is adapter:adapter.socket.settimeout(previous)
+        result['finished_ns']=time.monotonic_ns()
+        record(self.run/'failure-registers.json',result)
     @staticmethod
     def monotonic_ns():return time.monotonic_ns()
     def __enter__(self):return self
@@ -318,6 +345,8 @@ def run_flow(image_json,backend,runtime,output,width=1920,height=1080):
             vcpus=[cpu['thread-id'] for cpu in session.call('query-cpus-fast')]
             with metrics.Sampler(session.process.pid,output/'vm/metrics.jsonl',vcpus):
                 result=flow.run(session,backend/'library',config['origin'],output/'vm/flow')
+            failed=[row['stage'] for row in result['stages'] if row['status']!='passed']
+            if failed:session.diagnose_failure(failed)
         record(output/'result.json',result);return result
     finally:
         for name,child in reversed(children):
