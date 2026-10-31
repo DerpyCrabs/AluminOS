@@ -351,7 +351,12 @@ impl State {
             if let Some(generation)=crate::derp_native::local_generation(){
                 if let Some(local)=self.local.as_mut().filter(|local|local.generation()==Some(generation)){
                     return match local.start(generation,&request){
-                        Ok(key)=>{self.mapping.insert(r.id,ResourceId::Local(key)).unwrap_or_else(|_|owner.die());0},
+                        Ok(key)=>{
+                            self.mapping.insert(r.id,ResourceId::Local(key)).unwrap_or_else(|_|owner.die());
+                            #[cfg(not(feature="test-browser-smp"))]
+                            crate::browser_guest::native_failure(format_args!("derp-local admission cpp={} generation={} method={} path={} key={key:?}",r.id,generation.0,core::str::from_utf8(&request.method).unwrap_or("<non-utf8>"),core::str::from_utf8(&request.path).unwrap_or("<non-utf8>")));
+                            0
+                        },
                         Err(_)=>8,
                     };
                 }else{return 7;}

@@ -168,3 +168,14 @@ exact resolution. Run its `--example web_contract` into a fresh receipt, then
 receipt. `native_web_frontend.ts` uses pinned Bun and imports the actual copied
 frontend schemas. Result receipts record hashes and explicitly report
 `guest_hosting: false` and `full_backend_parity: false`.
+
+The existing non-SMP shell diagnostic policy now emits `derp-local admission`
+with C++ request ID, selected generation, method, path and owned local key after
+successful common admission. It uses stack `format_args` and the existing direct
+console sink, with no callback or heap formatting. This permits matching actual
+local read/save/media requests to existing browser response IDs. Spark3 actual
+production `State::start` extraction passes three controls in
+`native-local-trace-green01.log`; a fixed formatting sink keeps an armed allocator
+rejection untouched. `native-local-trace-red01.log` preserves standalone lock
+refresh rejection; red02 shows the missing trace. Policy01 also passes. These
+receipts supplement physical data/retirement/reopen gates and do not replace them.

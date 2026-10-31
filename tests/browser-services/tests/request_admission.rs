@@ -5,8 +5,9 @@ use aluminos_derp::{connection::ConnectionGeneration as Generation,native_backen
 use aluminos_derp_desktop::web_route::Route as Local;
 use aluminos_filesystem::{Filesystem,RamFilesystem};
 use aluminos_http::{client::{Error,Route},worker::Destination};
-use std::{alloc::{GlobalAlloc,Layout,System},cell::Cell};
+use std::{alloc::{GlobalAlloc,Layout,System},cell::{Cell,RefCell}};
 thread_local!{static NATIVE:Cell<Option<Generation>>=const{Cell::new(None)};static REJECT:Cell<bool>=const{Cell::new(false)};}
+thread_local!{static TRACES:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};}
 struct Allocator;
 fn reject()->bool{REJECT.try_with(|flag|flag.replace(false)).unwrap_or(false)}
 // SAFETY: exact System layout/pointer forwarding with one selected rejection.
@@ -19,7 +20,13 @@ unsafe impl GlobalAlloc for Allocator{
 mod derp_native{use super::*;pub fn local_generation()->Option<Generation>{NATIVE.with(Cell::get)}}
 mod browser_owner{pub struct BrowserOwner;impl BrowserOwner{pub fn die(&self)->!{panic!("unexpected production admission fatal")}}}
 use browser_owner::BrowserOwner;
-mod browser_guest{pub fn native_failure(_:core::fmt::Arguments){}}
+mod browser_guest{
+    pub fn native_failure(value:core::fmt::Arguments){
+        struct Fixed{bytes:[u8;2048],len:usize}
+        impl core::fmt::Write for Fixed{fn write_str(&mut self,text:&str)->core::fmt::Result{let end=self.len.checked_add(text.len()).ok_or(core::fmt::Error)?;let target=self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?;target.copy_from_slice(text.as_bytes());self.len=end;Ok(())}}
+        let mut sink=Fixed{bytes:[0;2048],len:0};super::REJECT.with(|flag|{assert!(!flag.replace(true));});let formatted=core::fmt::write(&mut sink,value);let untouched=super::REJECT.with(|flag|flag.replace(false));assert!(untouched,"trace formatting must not allocate");formatted.unwrap();let text=core::str::from_utf8(&sink.bytes[..sink.len]).unwrap().to_owned();super::TRACES.with(|traces|traces.borrow_mut().push(text));
+    }
+}
 #[path="../../../kernel/src/browser_route.rs"]mod browser_route;
 #[derive(Clone,Copy,PartialEq,Eq)]struct NativeId(u64);
 impl NativeId{fn get(self)->u64{self.0}}
@@ -52,4 +59,9 @@ fn actual_common_start_routes_only_explicit_native_generation_and_keeps_global_i
 #[test]
 fn actual_common_admission_allocator_failure_precedes_both_services_and_preserves_id(){
     for native in [None,Some(Generation(1))]{let mut state=state();NATIVE.with(|selection|selection.set(native));REJECT.with(|flag|flag.set(true));let rejected=start(&mut state,1,b"https://derp.in-os.aluminos.test/desktop");let armed=REJECT.with(|flag|flag.replace(false));assert_eq!(rejected,8);assert!(!armed);assert_eq!(state.manager.active(),0);assert_eq!(state.local.as_ref().unwrap().active(),0);assert!(state.mapping.is_empty());assert_eq!(start(&mut state,1,b"https://derp.in-os.aluminos.test/desktop"),0);}
+}
+#[test]
+fn actual_local_trace_ties_cpp_identity_generation_method_path_and_owned_key(){
+    let mut state=state();NATIVE.with(|value|value.set(Some(Generation(1))));TRACES.with(|value|value.borrow_mut().clear());assert_eq!(start(&mut state,71,b"https://derp.in-os.aluminos.test/api/files?dir="),0);let key=match state.mapping.native(71).unwrap(){ResourceId::Local(key)=>key,_=>panic!("native mapping required")};let expected=format!("derp-local admission cpp=71 generation=1 method=GET path=/api/files?dir= key={key:?}");TRACES.with(|value|assert_eq!(&*value.borrow(),&[expected]));assert_eq!(state.manager.active(),0);
+    assert_eq!(start(&mut state,71,b"https://derp.in-os.aluminos.test/other"),7);NATIVE.with(|value|value.set(Some(Generation(2))));assert_eq!(start(&mut state,72,b"https://derp.in-os.aluminos.test/stale"),7);TRACES.with(|value|assert_eq!(value.borrow().len(),1));
 }
