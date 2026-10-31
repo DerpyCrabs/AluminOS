@@ -12,7 +12,8 @@ namespace Web::HTML { class FormAssociatedTextControlElement; }
 
 namespace AluminOSShell {
 class InteractionState;
-// UI-only fork of the native PageClient. Browser windows retain NativeView.
+// UI-only fork of the native PageClient. The primary keeps NativeView unchanged;
+// additional views use this client in the same VM.
 // A real in-process PageClient. Caller roots this GC object for the lifetime of
 // its view and supplies the actual system palette/viewport. No helper process.
 class ShellView final : public Web::PageClient {

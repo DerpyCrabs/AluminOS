@@ -1,6 +1,8 @@
 """Focused harness contract checks; run only on an isolated Spark checkout."""
+import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +10,38 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 class Contract(unittest.TestCase):
+    def test_remote_shell_input_selector_is_forwarded_literally(self):
+        # Exercise the real outer wrapper without opening SSH or running Cargo.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / 'bin'
+            binary.mkdir()
+            ssh = binary / 'ssh'
+            ssh.write_text('''#!/usr/bin/env python3
+import json, os, sys
+if 'mktemp' in sys.argv[-1]:
+    print('/home/crab/Projects/AluminOS-runs/run.INPUTFORWARD' + str(os.getppid()))
+else:
+    with open(os.environ['FORWARD_CALL'], 'w') as stream:
+        json.dump({'args': sys.argv[1:], 'body': sys.stdin.read()}, stream)
+''')
+            ssh.chmod(0o755)
+            rsync = binary / 'rsync'
+            rsync.write_text('#!/bin/sh\nexit 0\n')
+            rsync.chmod(0o755)
+            for selector in (None, '1', 'invalid selector'):
+                env = {key:value for key,value in os.environ.items() if not key.startswith('ALUMINOS_')}
+                env.update(PATH=str(binary)+':'+os.environ['PATH'], FORWARD_CALL=str(root/'call'), ALUMINOS_SHELL='1')
+                if selector is not None:
+                    env['ALUMINOS_SHELL_INPUT'] = selector
+                result = subprocess.run(['bash', str(ROOT/'scripts/remote.sh'), 'build', '--target', 'aarch64', '--case', 'browser-gpu'], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                call = json.loads((root/'call').read_text())
+                settings = shlex.split(call['args'][-1])
+                forwarded = [item for item in settings if item.startswith('ALUMINOS_SHELL_INPUT=')]
+                self.assertEqual(forwarded, [] if selector is None else ['ALUMINOS_SHELL_INPUT='+selector])
+                self.assertIn('ALUMINOS_SHELL=1', settings)
+
     def test_build_environment_and_provision_order(self):
         source = (ROOT / 'xtask/src/main.rs').read_text()
         self.assertIn('cmd.env("ALUMINOS_BROWSER_INPUTS", invocation.join("browser-inputs"))', source)

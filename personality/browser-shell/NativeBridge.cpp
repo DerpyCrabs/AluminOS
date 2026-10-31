@@ -43,8 +43,8 @@ using JS::Value;
 void put(JS::Object& object,StringView name,Value value) {object.define_direct_property(Utf16FlyString::from_utf8(name),value,JS::Attribute::Enumerable);}
 struct Metadata {String title;String url;bool back=false,forward=false;};
 Metadata metadata(u64 view) {
-    // Copy non-GC metadata before any JS object allocation. Ordinary browser
-    // pages stay owned by their unchanged NativeView, not by this adapter.
+    // Copy non-GC metadata before any JS object allocation. Each browser keeps
+    // its actual PageClient ownership; this adapter only reads its metadata.
     for (auto const& candidate:Web::HTML::all_navigables()) {
         if (!candidate->is_top_level_traversable() || candidate->has_been_destroyed() || candidate->page().client().id()!=view) continue;
         auto document=candidate->active_document();if (!document) break;

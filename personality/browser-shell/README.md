@@ -146,9 +146,22 @@ is the pre-admission-ordering negative;51/60/63 normal editing passes. Failed
 harness admission/port attempts are retained and excluded from behavior claims.
 
 Chinese transfer is semantic only: screenshots render tofu with the unchanged
-pinned fallback bundle. CtrlL60/61 remains a real failed selection gate;62 proves
-actual UI DOM key=l/ctrl=true/defaultPrevented=false for parent frontend diagnosis.
+pinned fallback bundle. Fresh CtrlL62/address64 succeeds, including native editor
+selection. CtrlL60/61 and the full stateful address64 replay fail after secondary
+close/resumed-primary input; the latter does not enter the frontend handler.
+That separate failure remains under native delivery/session investigation.
 Native navigation/history and primary close continue to reject explicitly.
 The separate finite40ms beforeinput workload exists only for a future inflight
 resize diagnostic, is not entered by the normal gate, and grants no resize
 acceptance. Native usable-area reflow/title reachability is still required.
+
+Parent review matched ten native/build/fixture hashes to normal-input63, compared
+the Interaction adapter with the exact pinned primary implementation, replayed
+body/overlay proofs and inspected preedit and resumed-primary captures. Independent
+ARM23 routing,2 selector,2 realHTTPS checks and all8 C++/bare-kernel compilation
+pass. Actual omission-control captures retain selection1 where the revision veto
+should leave it0. Review output is ignored under
+`target/parallel-arm-integration/shell-input-review/`.
+The remote wrapper forwards the explicit finite selector literally; its missing
+forwarding regression fails before the fix and passes with unset/selected/invalid
+values, leaving admission to the existing validator.

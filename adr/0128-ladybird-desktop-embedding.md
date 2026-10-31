@@ -1,7 +1,7 @@
 # Ladybird desktop embedding and retained UI composition
 
 Status: scoped composition, retirement and display-mode milestones reviewed.
-The new form-control input checkpoint awaits parent review; complete browser
+The form-control input checkpoint has scoped parent review; complete browser
 chrome/lifecycle and app workflows remain open. Single process, address space
 and privilege level are unchanged.
 
