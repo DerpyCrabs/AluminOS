@@ -1,0 +1,50 @@
+# x86 constant-slot initialization derivative
+
+This offline recipe applies the shared `context_initialization.transform` to
+ExecutionContext.h e399bde5 without editing the SDK. It targets the exact
+presentation/style parent2e4d and JS0d506; it does not publish a candidate or
+change defaults. ThemeLoadDiagnostic remains an OS project object, outside JS.
+
+The actual macro inventory has three nonzero-constant translation units and
+three zero-constant callers. The allocation factory is the fourth rebuilt unit.
+Each actual x86 compile command first reproduces one exact predecessor member
+hash/index; only then does an external header overlay compile the fixed object.
+Full dependencies are authenticated before/after compilation, with only that
+header changing. No ARM flags or native-surface ABI are introduced. Packaging
+uses the shared occurrence-aware payload replacement and rebuilds the symbol
+index. Every member name/order/body and every other native input remains exact;
+Runtime/AbstractOperations is occurrence27, leaving same-named neighbors intact.
+
+Reproduce on the owned Spark2 cross tree with two compiler slots:
+
+```sh
+python3 -B toolchains/cxx/x86-context/prepare.py \
+  /home/crab/Projects/AluminOS-cxx-entry \
+  target/x86-presentation-candidates/presentationhandoff-x86-01 \
+  target/x86-context-objects01
+python3 -B toolchains/cxx/x86-context/package.py build \
+  /home/crab/Projects/AluminOS-cxx-entry \
+  target/x86-presentation-candidates/presentationhandoff-x86-01 \
+  target/x86-context-objects01 target/x86-context-draft02 contextinitialized-x86-01
+```
+
+Use fresh output names. Do not overwrite the retained runs. Current proofs live
+in that tree's `artifacts/x86-context/` and `target/x86-context-objects01/`.
+All four strong original rebuilds pass; fixed dependency counts are638,625,636,570.
+Mind host regressions use `toolchains/cxx/x86-context/test_package.py` and the
+existing actual-header `gc-root-diagnostic/test_context_initialization.py` with
+`ALUMINOS_JS_SOURCE=target/x86-context-sdk-source/LibJS`. Six package/ABI controls
+and eight original/fixed constructor/collector cases pass; logs are under the
+owned mind tree's `artifacts/platform/x86-context/`. Generated objects, source
+closures, failed setup/qualifier attempts and complete package manifests remain
+ignored. No guest qualification, theme-reopen recovery, historical-fatal closure
+or default promotion follows from source/object/package acceptance.
+
+Offline draft02 is `contextinitialized-x86-01@0008671792d128dc250a78d40fa38cbbcc079b364f1abb71937c41ec095a5ae4`,
+retained as `target/x86-context-draft02` on both owned remote trees. Independent
+mind verification and five negative controls pass (`candidate-controls01.log`):
+wrong descriptor hash, attempted accepted promotion, wrong parent/ISA and altered
+predecessor hidden by removing its evidence entry all reject. The original
+immutable descriptor remains unchanged. The complete before/after ordered
+member inventory, four object proofs and dependency closures are retained inside
+`evidence/`; no default or explicit runtime-store registration is included.
