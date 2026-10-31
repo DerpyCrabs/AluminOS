@@ -170,3 +170,64 @@ handoff02 also passes this stricter ordering, waveform and restored/final raster
 checks. Parent matches seven frozen native source hashes and inspects both
 captures. Raw review: ignored
 target/parallel-arm-integration/desktop-media-handoff-review/.
+
+## Combined native app output-mode gate
+
+The tests-only `run_modes.py BOOT NEW_IGNORED_OUTPUT` replays an authenticated
+completed browser-desktop-media image. It keeps its kernel, resources, frontend
+and media inputs, copies only the prelaunch clock scalar into a new read-only
+FAT, uses the frozen pinned pristine VARS template, and records owned QMP/VNC
+sockets, independent scanouts and a separate WAV. Its QEMU/firmware/ROM/slirp
+identities must match the closed combined contract. Use the same owned31983
+backend and authenticated SHORTCUTS-only66-file frontend/four-file media list.
+The initial `/desktop` remains browser view1; physical launcher input creates
+Library view3, and opening the tone creates fresh audio view4.
+
+```
+PYTHONDONTWRITEBYTECODE=1 python3 tests/desktop-media/test_mode_oracle.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/desktop-media/run_modes.py \
+  target/xtask/logs/run-1793409800954704877-299686/aarch64-browser-desktop-media-1793409845447678181-299686 \
+  artifacts/combined-modes
+python3 tests/desktop-media/mode_oracle.py artifacts/combined-modes
+```
+
+The gate requests800x600,1280x720,640x480,1024x768 through real VNC
+SetDesktopSize. Each requires a new guest mode acknowledgement and actual QMP
+pixel dimensions, the latest native app body proof and a new shell output proof,
+plus native source viewport agreement with measured chrome/content geometry.
+Unchanged retained body content may reuse its latest proof on output growth;
+a newer mismatching publication prevents fallback to older matching pixels.
+The40px panel may hide4px of content below the36px native title. The oracle
+accounts for that overlap instead of mistaking visible440px for native444px.
+After all four modes, physical input must open the real tone in a fresh native
+media view; actual resolve/metadata/media requests, complete native PCM and an
+independent full four-second opposite-stereo440Hz WAV must follow. Actual
+acknowledged QMP quit, no pause/resume intervention and exit0 are required.
+These are sampled retained-source/scanout comparisons, not every-pixel equality.
+
+Six ARM controls pass. Retained-content growth first fails the original oracle,
+then passes; a quit reply moved before its request also fails before ordering
+was enforced. Controls reject wrong view/viewport, stale or changed sampled
+pixels, missing mode acknowledgement, truncated rasters, wrong host media,
+missing/short PCM, absent physical input, pause and missing/reordered quit.
+
+Actual Spark1 replay `artifacts/platform/combined-modes03/` uses exactly the
+accepted62e21 handoff02 image above. Native Library view3 is physically launched,
+ready and matched to scanout.800x600 and1280x720 pass.640x480 has a genuine output
+acknowledgement and matching fresh source/scanout pixels, but Library view3 still
+has a720x484 surface while its measured native content is640x444. The updated
+oracle independently rejects this mismatch on capture
+mode-640x480-097.ppm. Original executed helper/oracle, manifests, copied FAT,
+pristine-VARS provenance, QMP transcript, HTTP logs and captures are preserved.
+The failure exits0 through acknowledged owned QMP quit. Initial01 is a harness
+identity error;02 is the corrected retained-proof growth false negative. Both
+are retained separately and grant no guest acceptance.
+
+This is a scoped red against the old native multiview resize path, reported to
+the shell owner. The parent independently confirms the current path queues only
+the primary resize. No shared owner/input/mode or engine code is changed here.
+Do not repeat the unchanged guest until the all-view resize fix is available.
+Final640/1024 mode sequence, reflow-derived tone-row input, new audio view and
+post-mode PCM remain pending that fix. Video/full combined acceptance stay false.
+The final helper's extra pin checks, recorded capture partitions and PCM branch
+are parsed/host-controlled but still require their first full positive guest run.
