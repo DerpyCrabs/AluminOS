@@ -15,6 +15,8 @@ See [the baseline goal](../tests/desktop-ux/GOAL.md) for the current workload.
 | Platform | spark-1 | `t3/spark1-virtio-display` | `~/Projects/AluminOS-platform-d72254c1` | drivers, board, lower runtime and platform tests |
 
 The parent owns integration, scope documentation and `ui/shell-web` assets.
+Apply reviewed subagent changes and create ordinary single-parent commits on
+`main`; do not integrate subagent branches using Git merge commits.
 Coordinate shared files
 before edits. Each worker commits in its isolated local worktree and deploys
 only to its dedicated remote source tree. The reviewed remote wrapper admits

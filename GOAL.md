@@ -19,6 +19,10 @@ x86 tests on the Sparks. Preserve their historical x86 artifacts. The user's
 local desktop is a coordinator, not a test runner; do not launch guests, run
 test binaries, change its display, or touch personal services there.
 
+**Subagent integration:** apply reviewed changes and create ordinary
+single-parent commits on `main`. Do not integrate subagent branches with Git
+merge commits.
+
 Use the same ordered UX actions and immutable fixture data on both targets.
 Record architecture-specific native inputs, profile/instrumentation differences,
 QEMU/KVM, firmware, devices, geometry, clocks and backend identities explicitly.
