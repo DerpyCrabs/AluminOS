@@ -182,3 +182,18 @@ rendered selection remain required gates. This component is not a complete
 copied backend or guest-hosting qualification. The initial online test attempt's
 crates.io DNS failure remains in `native-install-red01.log`; cached offline tests
 use the retained `native-install-green02-Cargo.lock` and existing pinned toolchain.
+
+Native launch inputs are explicit opt-ins: `run_native.py --native-assets ROOT
+--native-manifest MANIFEST --native-sha256 SHA` authenticates frontend assets;
+optional `--native-library ROOT --library-manifest MANIFEST --library-sha256 SHA`
+authenticates separate initial files. Both sets are all-or-none, and Library
+requires frontend. Ambient bundle variables are cleared; invalid inputs reject
+before creating output or starting Cargo. Kernel build independently repeats
+bundle authentication and owns compiled copies. `command.json` retains the
+input pins. The existing launcher interaction still qualifies External launch;
+embedding inputs alone does not qualify InOs selection or native hosting.
+
+Spark3 `artifacts/derp/native-inputs-green01.log` retains all eight transport/
+platform controls, including actual launcher explicit-input forwarding,
+ambient stripping and partial/wrong-hash rejection before Cargo. The Cargo
+transport fixture starts no VM and preserves production ARM host admission.

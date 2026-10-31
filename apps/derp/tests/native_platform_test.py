@@ -125,4 +125,19 @@ class Platforms(unittest.TestCase):
             self.assertIn(platform.vars_sha256(target), contract)
         with self.assertRaises(ValueError): platform.template('x86')
 
+class NativeInputs(unittest.TestCase):
+    def test_actual_launcher_authenticates_explicit_bundles_and_clears_ambient_inputs(self):
+        root=Path(__file__).resolve().parents[3];(root/'target').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root/'target',prefix='native-inputs-') as temporary:
+            directory=Path(temporary);binary=directory/'bin';binary.mkdir();capture=directory/'capture.json';cargo=binary/'cargo';cargo.write_text('#!/usr/bin/env python3\nimport os,json\nfrom pathlib import Path\nPath(os.environ["NATIVE_CAPTURE"]).write_text(json.dumps({k:v for k,v in os.environ.items() if k.startswith("ALUMINOS_DERP_")}))\nraise SystemExit(9)\n');cargo.chmod(0o755)
+            def bundle(name,filename):
+                assets=directory/name;assets.mkdir();(assets/filename).write_bytes(b'authenticated');manifest=directory/(name+'.json');manifest.write_text(json.dumps({'version':1,'files':{filename:hashlib.sha256(b'authenticated').hexdigest()}}));return [str(assets),str(manifest),hashlib.sha256(manifest.read_bytes()).hexdigest()]
+            frontend=bundle('frontend','index.html');library=bundle('library','note.txt');native=['--native-assets',frontend[0],'--native-manifest',frontend[1],'--native-sha256',frontend[2]];files=['--native-library',library[0],'--library-manifest',library[1],'--library-sha256',library[2]]
+            env=dict(os.environ,PATH=str(binary)+os.pathsep+os.environ['PATH'],NATIVE_CAPTURE=str(capture),ALUMINOS_DERP_ASSETS='unaccepted-ambient',ALUMINOS_DERP_LIBRARY='unaccepted-ambient');program='import os,runpy,sys; host=os.uname(); os.uname=lambda:os.uname_result((*host[:4],"aarch64")); sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name="__main__")'
+            for index,flags in enumerate(([],native,native+files)):
+                capture.unlink(missing_ok=True);output=directory/str(index);result=subprocess.run([sys.executable,'-c',program,str(root/'apps/derp/run_native.py'),str(output),'--timeout','1',*flags],capture_output=True,text=True,env=env);self.assertNotEqual(result.returncode,0);self.assertTrue(capture.exists(),result.stderr);actual=json.loads(capture.read_text());self.assertNotIn('unaccepted-ambient',actual.values());receipt=json.loads((output/'command.json').read_text())['native_inputs'];self.assertEqual('frontend' in receipt,bool(flags));self.assertEqual('library' in receipt,index==2)
+                if flags:self.assertEqual(actual['ALUMINOS_DERP_ASSET_SHA256'],frontend[2])
+                if index==2:self.assertEqual(actual['ALUMINOS_DERP_LIBRARY_SHA256'],library[2])
+            for index,flags in enumerate((native[:-2],files,native+files[:-1]+['0'*64])):
+                capture.unlink(missing_ok=True);output=directory/('reject'+str(index));result=subprocess.run([sys.executable,'-c',program,str(root/'apps/derp/run_native.py'),str(output),*flags],capture_output=True,text=True,env=env);self.assertNotEqual(result.returncode,0);self.assertFalse(capture.exists(),result.stderr);self.assertFalse(output.exists())
 if __name__ == '__main__': unittest.main()

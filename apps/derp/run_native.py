@@ -8,7 +8,11 @@ required gates and are never inferred from launch.
 import argparse,importlib.util,json,os,re,signal,subprocess,sys,time
 sys.dont_write_bytecode = True
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('--candidate',help='explicit ARM id@sha256; validated by the normal trial freezer');p.add_argument('output',type=Path);p.add_argument('--origin',default='http://127.0.0.1:31983');p.add_argument('--timeout',type=int,default=100);p.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64');a=p.parse_args()
+_inputs_spec=importlib.util.spec_from_file_location("derp_native_inputs",Path(__file__).with_name("native_inputs.py"))
+native_inputs=importlib.util.module_from_spec(_inputs_spec);_inputs_spec.loader.exec_module(native_inputs)
+p=argparse.ArgumentParser();p.add_argument('--candidate',help='explicit ARM id@sha256; validated by the normal trial freezer');p.add_argument('output',type=Path);p.add_argument('--origin',default='http://127.0.0.1:31983');p.add_argument('--timeout',type=int,default=100);p.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64');native_inputs.add_arguments(p);a=p.parse_args()
+try:native_environment,native_receipt=native_inputs.validate(a)
+except (ValueError,OSError) as error:p.error(str(error))
 if a.candidate and (a.target!='aarch64' or not re.fullmatch(r'[A-Za-z0-9_-]+@[0-9a-f]{64}',a.candidate)):
     p.error('--candidate requires an explicit ARM id@sha256')
 candidate=(a.candidate or 'osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c') if a.target=='aarch64' else None
@@ -37,12 +41,13 @@ if not any(output.is_relative_to(root/name) for name in ('target','artifacts')):
 output.mkdir(parents=True,exist_ok=False)
 command=['cargo','+nightly-2026-10-26','xtask','run','--target',a.target,'--case','browser-gpu','--timeout',str(a.timeout)]
 environment=dict(os.environ,CARGO_BUILD_JOBS='4',ALUMINOS_SHELL='1',ALUMINOS_DERP_ORIGIN=a.origin)
+native_inputs.apply(environment,native_environment)
 # This gate qualifies ordinary frozen inputs, never an ambient trial candidate.
 environment.pop('ALUMINOS_X86_BROWSER_CANDIDATE',None)
 environment.pop('ALUMINOS_X86_TRIAL_STORE',None)
 if a.target=='aarch64':environment['ALUMINOS_ARM_BROWSER_CANDIDATE']=candidate
 else:environment.pop('ALUMINOS_ARM_BROWSER_CANDIDATE',None)
-(output/'command.json').write_text(json.dumps({'command':command,'origin':a.origin,'target':a.target,'candidate':candidate,'trial_store':environment.get('ALUMINOS_ARM_TRIAL_STORE') if candidate else None},indent=2))
+(output/'command.json').write_text(json.dumps({'command':command,'origin':a.origin,'target':a.target,'candidate':candidate,'trial_store':environment.get('ALUMINOS_ARM_TRIAL_STORE') if candidate else None,'native_inputs':native_receipt},indent=2))
 def click(control,x,y):
     axis=lambda name,value:{'type':'abs','data':{'axis':name,'value':value}}
     button=lambda down:{'type':'btn','data':{'down':down,'button':'left'}}
