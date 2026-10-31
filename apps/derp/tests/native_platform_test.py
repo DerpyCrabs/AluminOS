@@ -53,21 +53,26 @@ class Platforms(unittest.TestCase):
             cargo = binary/'cargo'
             cargo.write_text('#!/usr/bin/env python3\nimport json,os,sys\n'
                              'from pathlib import Path\n'
-                             'Path(os.environ["NATIVE_CAPTURE"]).write_text(json.dumps({"args":sys.argv[1:],"candidate":os.environ.get("ALUMINOS_ARM_BROWSER_CANDIDATE"),"x86_candidate":os.environ.get("ALUMINOS_X86_BROWSER_CANDIDATE"),"x86_store":os.environ.get("ALUMINOS_X86_TRIAL_STORE")}))\n'
+                             'Path(os.environ["NATIVE_CAPTURE"]).write_text(json.dumps({"args":sys.argv[1:],"candidate":os.environ.get("ALUMINOS_ARM_BROWSER_CANDIDATE"),"x86_candidate":os.environ.get("ALUMINOS_X86_BROWSER_CANDIDATE"),"x86_store":os.environ.get("ALUMINOS_X86_TRIAL_STORE"),"entry_root":os.environ.get("ALUMINOS_X86_CXX_ENTRY_ROOT"),"bridge":os.environ.get("ALUMINOS_X86_CXX_BRIDGE_OBJECT")}))\n'
                              'sys.exit(9)\n')
             cargo.chmod(0o755); output = directory/'run'; capture = directory/'captured.json'
+            entry = directory/'original closure'; entry.mkdir()
+            bridge = entry/'allocator-bridge.o'; bridge.write_bytes(b'transport fixture; never linked')
             result = subprocess.run([sys.executable, str(root/'apps/derp/run_native.py'), str(output),
                                      '--target', 'x86_64', '--timeout', '1'], capture_output=True, text=True,
                                     env=dict(os.environ, PATH=str(binary)+os.pathsep+os.environ['PATH'],
                                              NATIVE_CAPTURE=str(capture), ALUMINOS_ARM_BROWSER_CANDIDATE='wrong-ambient-arm-pin',
                                              ALUMINOS_X86_BROWSER_CANDIDATE='unaccepted-ambient-x86-candidate',
-                                             ALUMINOS_X86_TRIAL_STORE='/unaccepted/ambient/store'))
+                                             ALUMINOS_X86_TRIAL_STORE='/unaccepted/ambient/store',
+                                             ALUMINOS_X86_CXX_ENTRY_ROOT=str(entry), ALUMINOS_X86_CXX_BRIDGE_OBJECT=str(bridge)))
             self.assertNotEqual(result.returncode, 0) # Fixture Cargo never launches a guest.
             actual = json.loads(capture.read_text())
             self.assertEqual(actual['args'], ['+nightly-2026-10-26','xtask','run','--target','x86_64','--case','browser-gpu','--timeout','1'])
             self.assertIsNone(actual['candidate'])
             self.assertIsNone(actual['x86_candidate'])
             self.assertIsNone(actual['x86_store'])
+            self.assertEqual(actual['entry_root'], str(entry))
+            self.assertEqual(actual['bridge'], str(bridge))
             self.assertEqual(json.loads((output/'command.json').read_text())['target'], 'x86_64')
             self.assertFalse(json.loads((output/'result.json').read_text())['launch'])
 
