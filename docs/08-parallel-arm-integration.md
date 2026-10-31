@@ -60,7 +60,7 @@ page alone do not prove guest acceptance.
 | Ladybird desktop UI | EffectWeb/Effect source and built assets; live Ladybird-rendered panel/decorations; launcher, move, resize, focus and browser chrome exercised in ARM guest | Panel, popup, move/resize verified; browser chrome/lifecycle incomplete |
 | Browser composition | Shell and browser views render together with distinct identities, correct input routing, retained content and explicit completion/reuse tests | Retained shell/browser composition verified; further-view lifecycle open |
 | derp applications | Original reference project untouched; actual copied/integrated apps launch in Ladybird windows; meaningful Linux-client integration operations verified in ARM guest | Native launch and text opening verified; lifecycle/other app workflows open |
-| QEMU devices and resolution | Inventory-based gap assessment; needed drivers with specification coverage; mode changes exercised with rendering and input updates; executable regressions | GPU modes/input, native sound and isolated block RW/RO verified; combined all-view adaptation has a retained failure |
+| QEMU devices and resolution | Inventory-based gap assessment; needed drivers with specification coverage; mode changes exercised with rendering and input updates; executable regressions | GPU modes, all-view viewport propagation, native sound and isolated block RW/RO verified; post-mode media/input and usable-area layout remain open |
 | Performance | Reproducible matched before/after measurements of changed paths, retained raw data and failures; matched Linux guest comparison for any Linux-relative claim | Exact-damage improvement measured; no Linux-relative claim |
 | Architecture | Diff review and executable policy checks showing one process/address space/privilege level, direct typed native services, no guest Linux/Wayland/portals/security boundary | Scoped source/ownership checks pass; combined audit open |
 | Combined acceptance | Integrated revision boots on ARM and exercises shell, browser, derp app lifecycle and display-mode changes together; rendered result inspected | Open |
@@ -235,9 +235,13 @@ The periodic source audit through `7fa1b3a` is recorded in
 Five explicit ARM block profiles now have independent driver/host tests and
 whole-disk/boot-image verification, including labelled injected-observation
 controls. This adds sector I/O, not a filesystem or general storage acceptance.
-Combined resize currently exposes a separate defect: native window bounds reflow,
-but only the primary browser receives a viewport resize. The shell track owns
-that fix and the platform retains its actual640x480 failure as regression data.
+Combined resize exposed a separate defect: native window bounds reflowed while
+only the primary browser received a viewport resize. The reviewed mode fix now
+queues every live nonclosing producer, including unchanged extents, and preserves
+Busy commands across a later mode. Four real mode-only57 captures match actual
+Page viewport observations and retained/scanout pixels. Backing size alone was
+an inadequate original oracle; the stronger controls retain that correction.
+The full post-mode media/Ended branch and panel usable-area layout remain open.
 
 Main through `6a208f9` includes the EffectWeb/Ladybird panel, retained browser
 composition, physical popup/title move/corner resize and the one-Registry app

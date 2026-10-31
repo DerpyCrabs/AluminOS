@@ -201,9 +201,18 @@ The40px panel may hide4px of content below the36px native title. The oracle
 accounts for that overlap instead of mistaking visible440px for native444px.
 After all four modes, physical input must open the real tone in a fresh native
 media view; actual resolve/metadata/media requests, complete native PCM and an
-independent full four-second opposite-stereo440Hz WAV must follow. Actual
+independent full four-second opposite-stereo440Hz WAV must follow. Before spawn,
+the host listing must contain the exact four files and two virtual rows; a
+three-file library would put the tone click on blank space. The final scanout
+must match the latest media body and shell, with the existing independent
+completed-player pixel check; PCM completion alone cannot end the test. Actual
 acknowledged QMP quit, no pause/resume intervention and exit0 are required.
 These are sampled retained-source/scanout comparisons, not every-pixel equality.
+
+Viewport proof is `Shell viewport view=N width=W height=H`, read from public
+Page::window_size after acceptance. A padded or retained surface allocation is
+not a viewport observation. Capture replay ends at serial_checked_end, the exact
+serial string checked with that capture, rather than a later mode request.
 
 Six ARM controls pass. Retained-content growth first fails the original oracle,
 then passes; a quit reply moved before its request also fails before ordering
@@ -214,10 +223,12 @@ missing/short PCM, absent physical input, pause and missing/reordered quit.
 Actual Spark1 replay `artifacts/platform/combined-modes03/` uses exactly the
 accepted62e21 handoff02 image above. Native Library view3 is physically launched,
 ready and matched to scanout.800x600 and1280x720 pass.640x480 has a genuine output
-acknowledgement and matching fresh source/scanout pixels, but Library view3 still
-has a720x484 surface while its measured native content is640x444. The updated
-oracle independently rejects this mismatch on capture
-mode-640x480-097.ppm. Original executed helper/oracle, manifests, copied FAT,
+acknowledgement and matching fresh source/scanout pixels, with a720x484 backing
+surface and measured640x444 native content. Its original oracle rejected those
+sizes on capture mode-640x480-097.ppm. Parent review subsequently identified that
+allocation equality is insufficient viewport evidence: padded stores are valid.
+The frozen run lacks a public Page observation and cannot satisfy the corrected
+oracle. Original executed helper/oracle, manifests, copied FAT,
 pristine-VARS provenance, QMP transcript, HTTP logs and captures are preserved.
 The failure exits0 through acknowledged owned QMP quit. Initial01 is a harness
 identity error;02 is the corrected retained-proof growth false negative. Both
@@ -227,7 +238,20 @@ This is a scoped red against the old native multiview resize path, reported to
 the shell owner. The parent independently confirms the current path queues only
 the primary resize. No shared owner/input/mode or engine code is changed here.
 Do not repeat the unchanged guest until the all-view resize fix is available.
-Final640/1024 mode sequence, reflow-derived tone-row input, new audio view and
-post-mode PCM remain pending that fix. Video/full combined acceptance stay false.
-The final helper's extra pin checks, recorded capture partitions and PCM branch
-are parsed/host-controlled but still require their first full positive guest run.
+The mode-only fix now queues all live producers, preserving keys and retrying
+Busy resizes. Parent independently matches five frozen native source hashes and
+replays all four actual mode-only57 captures with the true Page observations:
+720x484,720x484,640x444,640x444. Pristine firmware, ordered owned quit and exit0
+verify; the640x480 Library scanout was inspected. Source/runtime evidence is in
+the browser-shell README; parent output is ignored
+target/parallel-arm-integration/desktop-media-mode-review/guest57/.
+
+Eleven strengthened ARM controls pass, including padded backing, stale/missing
+Page observations, exact capture partitions, wrong fixture layout, latest-media
+body/Ended checks and exact host status tokens. The previous allocation oracle
+fails the new positive and negative controls. The complete ARM host suite and
+integrated kernel/eight-object check pass. This does not qualify the final
+helper's full positive media branch: new audio view, actual post-mode PCM and
+rendered player still require a fresh correctly provisioned guest. Existing
+panel/title overlap is also separate layout work. Video/full acceptance stays
+false; original failure data remains preserved.

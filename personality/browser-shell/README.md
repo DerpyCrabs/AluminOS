@@ -114,3 +114,12 @@ after close while ordinary cancellation completes. Applications own endpoint
 classification and transport-drain policy; these hooks alone prove no drain or
 SSE handoff. All8 additive objects compile on ARM with exact authenticated cache
 in `target/profile58`; actual installed observer/drain acceptance remains open.
+
+Parent review independently passes nine lifecycle and22 input tests, the complete
+ARM host suite and the integrated bare-kernel/eight-object check. The mode-only57
+source manifest matches the reviewed mode code; all four QMP captures pass the
+public-Page viewport oracle and the640x480 Library render was inspected. This
+accepts the mode propagation fix, preserving existing bounds/panel overlap.
+Observer callbacks remain null by default. Their native owner/call-local contract
+is reviewed, but no installed broker or live unsubscribe/drain is accepted yet.
+Output stays in ignored target/parallel-arm-integration/desktop-media-mode-review/.

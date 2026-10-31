@@ -9,6 +9,7 @@ def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 shell=load('combined_mode_shell',ROOT/'scripts/shell_oracle.py')
+player=load('combined_mode_player',Path(__file__).with_name('handoff_oracle.py'))
 def parse(data):
     # QMP screendump emits exactly this binary P6 header. Preserve whitespace
     # pixel bytes: consume only the three header newlines, never strip raster.
@@ -43,9 +44,11 @@ def frame(serial_before,serial_after,data,width,height,view):
         actual,samples=shell.fingerprint(pixels,w,h,regions)
         if actual==source and samples==count:overlay=proof;break
     if overlay is None:raise ValueError('no fresh shell source/output pixel match')
-    surfaces=re.findall(rf'surface-create view={view} width=(\d+) height=(\d+)(?=\s|$)',serial_before+serial_after)
-    if not surfaces:raise ValueError('no actual native app viewport')
-    viewport=tuple(map(int,surfaces[-1]))
+    # Backing stores may be padded or retained across a viewport change. Only
+    # the public Page observation after native resize attests engine geometry.
+    viewports=re.findall(rf'\bShell viewport view={view} width=(\d+) height=(\d+)(?=\s|$)',fresh)
+    if not viewports:raise ValueError('no fresh actual Page viewport observation')
+    viewport=tuple(map(int,viewports[-1]))
     for identity,source,count,nonuniform,regions in [latest]:
         if identity!=view or not nonuniform:continue
         actual,samples=shell.fingerprint(pixels,w,h,regions)
@@ -90,9 +93,38 @@ def progress(serial_before,serial_after,view):
 def host_requests(requests):
     position=0
     for marker in ('DERP POST /api/desktop/resolve status=200','DERP GET /api/audio/metadata/arm-tone.wav status=200','DERP GET /api/media/arm-tone.wav status=200'):
-        position=requests.find(marker,position)
-        if position<0:raise ValueError('missing ordered real host request: '+marker)
-        position+=len(marker)
+        matched=re.search(re.escape(marker)+r'(?=\s|$)',requests[position:])
+        if matched is None:raise ValueError('missing ordered real host request: '+marker)
+        position+=matched.end()
+
+def backend_fixture(document):
+    expected=[('Favorites',True,'folder'),('Most Played',True,'folder'),
+              ('arm-colors.png',False,'image'),('arm-motion.mp4',False,'video'),
+              ('arm-notes.txt',False,'text'),('arm-tone.wav',False,'audio')]
+    files=document.get('files') if isinstance(document,dict) else None
+    if not isinstance(files,list) or any(not isinstance(row,dict) for row in files):
+        raise ValueError('expected owned host fixture listing')
+    if [(row.get('path'),row.get('isDirectory'),row.get('type')) for row in files]!=expected:
+        raise ValueError('exact four-file fixture plus two virtual rows required')
+    if any(type(row.get('size')) is not int or row['size']<=0 for row in files[2:]):
+        raise ValueError('empty or invalid fixture media')
+
+def media_frame(serial,data,view):
+    width,height,pixels=parse(data)
+    bodies=[proof for proof in shell.proofs(serial) if proof[0]==view]
+    if not bodies or not bodies[-1][3]:raise ValueError('no latest native media body')
+    _,source,count,_,regions=bodies[-1]
+    if shell.fingerprint(pixels,width,height,regions)!=(source,count):
+        raise ValueError('latest native media body differs from actual scanout')
+    if not shell.match_overlay(width,height,pixels,serial) or not player.ended_player((width,height,pixels)):
+        raise ValueError('fresh rendered completed media player required')
+    return {'view':view,'body_samples':count,'ended':True}
+
+def capture_partition(record,next_start,total):
+    start,end=record['serial_offset'],record['serial_checked_end']
+    if any(type(o) is not int for o in (start,end,next_start,total)) or not 0<=start<end<=next_start<=total:
+        raise ValueError('invalid exact checked-capture serial partition')
+    return start,end
 
 def quit_acknowledged(packets):
     quits=[p['host-command'] for p in packets if p.get('host-command',{}).get('execute')=='quit']
@@ -120,16 +152,20 @@ def qualify(directory):
     for index,record in enumerate(records):
         path=Path(record['capture'])
         if path.is_absolute() or '..' in path.parts or (directory/path).is_symlink():raise ValueError('capture escapes owned output')
-        checked.append(frame(serial[:offsets[index]],serial[offsets[index]:offsets[index+1]],(directory/path).read_bytes(),record['width'],record['height'],view))
+        start,end=capture_partition(record,offsets[index+1],len(serial))
+        checked.append(frame(serial[:start],serial[start:end],(directory/path).read_bytes(),record['width'],record['height'],view))
     pcm=progress(serial[:offsets[0]],serial[offsets[-1]:],view)
     host_requests((directory/'https/requests.log').read_text())
     quit_acknowledged([json.loads(line) for line in (directory/'qmp.jsonl').read_text().splitlines()])
     if result['qemu_exit']!=0:raise ValueError('QEMU did not exit cleanly')
+    final_end=result['final_serial_checked_end']
+    if type(final_end) is not int or not offsets[-1]<final_end<=len(serial):raise ValueError('invalid final capture partition')
+    rendered=media_frame(serial[:final_end],(directory/'final.ppm').read_bytes(),view+1)
     audio=load('mode_wave_oracle',Path(__file__).with_name('audio_oracle.py'))
     worker,ends=audio.native_cycles(serial,1)
     if worker!=pcm['worker'] or ends[0]!=(pcm['frames'],pcm['completed'],pcm['nonzero']):raise ValueError('extra/changed PCM cycle')
     waveform=audio.check_wave(directory/'audio.wav')
-    return {'modes':checked,'pcm':pcm,'waveform':waveform,'video_acceptance':False,'full_case_acceptance':False}
+    return {'modes':checked,'pcm':pcm,'waveform':waveform,'rendered_media':rendered,'video_acceptance':False,'full_case_acceptance':False}
 
 if __name__=='__main__':
     import argparse,json

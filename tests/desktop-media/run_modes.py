@@ -5,7 +5,7 @@ Only a copied boot-time scalar, fresh pinned VARS, private sockets and separate
 capture/WAV/log paths differ. No browser, frontend or media bytes are replaced.
 Failure preserves all output; this never grants video/full-case acceptance.
 """
-import argparse,contextlib,hashlib,importlib.util,json,os,re,shlex,shutil,ssl,stat,struct,subprocess,sys,tempfile,time
+import argparse,contextlib,hashlib,importlib.util,json,os,re,shlex,shutil,ssl,stat,struct,subprocess,sys,tempfile,time,urllib.request
 from pathlib import Path
 sys.dont_write_bytecode=True
 ROOT=Path(__file__).resolve().parents[2]
@@ -28,6 +28,11 @@ def main():
   if name.endswith('.key'):(https/name).chmod(0o600)
  words=shlex.split((boot/'command.txt').read_text());assert words[:1]==['cd'] and words[2]=='&&'
  args=words[3:];env=dict(os.environ,ALUMINOS_DERP_ORIGIN='http://127.0.0.1:31983')
+ with urllib.request.urlopen(env['ALUMINOS_DERP_ORIGIN']+'/api/files?virtual_browser=true&dir=&offset=0',timeout=2) as response:
+  listing=response.read(65537)
+ if len(listing)>65536:raise ValueError('host fixture listing too large')
+ (out/'backend-input.json').write_bytes(listing)
+ oracle.backend_fixture(json.loads(listing))
  if args[0].startswith('LD_LIBRARY_PATH='):env['LD_LIBRARY_PATH']=args.pop(0).split('=',1)[1]
  assert args[args.index('-accel')+1]=='kvm' and args[args.index('-m')+1]=='8192M' and args[args.index('-smp')+1]=='1'
  assert 'aarch64' in args[0]
@@ -115,9 +120,9 @@ def main():
        while time.monotonic()<until:
         if process.poll() is not None or 'TEST FAIL' in text():raise RuntimeError('guest failed')
         try:
-         data=capture(f'{name}-{attempt:03}.ppm');value=predicate(data,text())
+         data=capture(f'{name}-{attempt:03}.ppm');checked_serial=text();value=predicate(data,checked_serial)
          if value:
-          if isinstance(value,dict):value['capture']=f'{name}-{attempt:03}.ppm'
+          if isinstance(value,dict):value.update(capture=f'{name}-{attempt:03}.ppm',serial_checked_end=len(checked_serial))
           return value
         except ValueError as error:last=str(error)
         attempt+=1;time.sleep(.2)
@@ -154,7 +159,10 @@ def main():
       if content[2]<=152 or content[3]<=244:raise ValueError('fixture tone row outside measured app viewport')
       click(content[0]+152,content[1]+244)
       wait('audio',lambda data,s:oracle.progress(identity,s[len(after_modes):],3),30)
-      result['pcm']=oracle.progress(identity,text()[len(after_modes):],3);capture('final.ppm')
+      result['pcm']=oracle.progress(identity,text()[len(after_modes):],3)
+      rendered_media=wait('ended-player',lambda data,s:oracle.media_frame(s,data,4),15)
+      shutil.copyfile(out/rendered_media['capture'],out/'final.ppm')
+      result['final_serial_checked_end']=rendered_media['serial_checked_end']
       call('quit');result['quit_acknowledged']=True;assert process.wait(timeout=10)==0
       oracle.host_requests((https/'requests.log').read_text());result['waveform']=audio.check_wave(out/'audio.wav');result['post_mode_pcm']=True
  except Exception as error:
