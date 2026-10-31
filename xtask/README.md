@@ -1,8 +1,8 @@
 # Initial host harness
 
-Run host build/test work on spark-2 or spark-3, with `~/.cargo/bin` on PATH.
-Both boards may run on either approved Spark. The primary allocation is ARM on
-spark-3 and x86 on spark-2. Nothing accesses spark-1 or real hardware.
+Run host build/test work on spark-1, spark-2 or spark-3, with `~/.cargo/bin` on PATH.
+Both boards may run on any of these Sparks in isolated work directories.
+Preserve existing personal services. No real hardware is used.
 
 The local desktop client uses `https_fixture.py serve_desktop_client <tls-dir>`
 as a **host gateway** from the native app's authenticated `https://aluminos.test`

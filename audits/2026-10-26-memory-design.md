@@ -81,7 +81,8 @@ The trusted store must guarantee that its reported PA identifies the exact retai
 
 ## Finite experiments and acceptance evidence
 
-All execution belongs on spark-3 (ARM/KVM) or spark-2 (x86/TCG); never locally or on spark-1.
+Use spark-1, spark-2 or spark-3 for isolated builds and guest execution; preserve
+existing personal services. ARM guests use KVM and x86 guests use TCG on these hosts.
 
 1. **Host boundaries with both production encoders:** canonical-hole crossings, highest supported PA, alignment/overflow, zero lengths, overlapping VA, physical RW/RX aliases, conflicting attributes, compatible aliases, 2 MiB/1 GiB/512 GiB tree boundaries, both ARM halves, exact-fit arena and one-page-short arena. Require exhaustion before activation with no published partial state. Negative decode cases include blocks/huge pages, reserved bits, wrong levels, cycles, out-of-arena and unallocated children. Supplement encode/decode round trips with fixed expected-bit fixtures so one shared encoding bug cannot self-confirm.
 2. **Register and relocation experiment:** record actual boot control state on both supported runners, image/HHDM placement, live stack coverage and firmware ranges. Unsupported state must produce a bounded failure. Derive arena sizing from the chosen manifest; approximately one leaf-table page per populated 2 MiB VA region plus intermediate/root pages, with separate aliases and transition trees counted. Test a normal and a boundary-capacity configuration, not every possible RAM size.

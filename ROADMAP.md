@@ -125,8 +125,8 @@ over real HTTPS, performs a search and completes a pinned official Speedometer
 run with retained results/configuration. Host-served HTTPS and the historical
 x86 desktop interaction are prerequisites, not current browser acceptance.
 Targets remain aarch64 QEMU virt/KVM and preserved x86-64 QEMU q35/TCG.
-Development uses spark-2/spark-3; spark-1 is additionally authorized for QEMU
-setup and tests (2026-10-26). No real hardware in this phase.
+Development, builds and tests may use spark-1, spark-2 and spark-3 in isolated
+work directories, preserving existing personal services. No real hardware in this phase.
 
 Accepted OS/interface-only milestone (2026-10-28): genuine native ARM/KVM
 Ladybird completes official Speedometer2.0 at **31.47 runs/minute**, exceeding

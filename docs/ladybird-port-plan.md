@@ -5,7 +5,8 @@ not compiled or exercised on AluminOS. **Proposed** means an untested port choic
 Scope: native aarch64 and x86_64, one address space and privilege level, existing
 C/C++ recompiled against a direct-call libc personality; native LibWebView UI.
 No Linux application runtime, guest browser, Wayland, substituted page or engine
-rewrite. Build/guest execution belongs on Spark 2/3, never Spark 1. The original research ran no builds, tests or VMs; the subsequent compile
+rewrite. Builds and guest execution may use Spark 1/2/3 in isolated work directories.
+The original research ran no builds, tests or VMs; the subsequent compile
 evidence below is separate and ran only on Spark 2.
 
 ## Compiled closure — 2026-10-26

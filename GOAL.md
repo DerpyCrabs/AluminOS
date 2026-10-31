@@ -9,6 +9,8 @@ may run genuine x86 guests under TCG; the x86 desktop is the final local QEMU
 runner. Finish the bounded current tasks and parity fixes, then **pause the
 persistent goal and leave the OS running locally**, as requested. Do not resume
 unrelated performance or bootstrap experiments while completing this handoff.
+Spark1, Spark2 and Spark3 are all authorized for development, builds and tests.
+Use isolated work/output directories and preserve existing personal services.
 Preserve the single process, shared address space and privilege
 level; do not add security boundaries, Linux, Wayland or portals to the guest.
 
@@ -67,8 +69,8 @@ The active user goal is ARM/KVM SMP native execution and in-process parallel
 Ladybird on spark-3. This supersedes the earlier x86-only restriction and the
 older requirement to implement x86 SMP before ARM consumers. Preserve x86
 sources; x86 may remain single-CPU behind shared interfaces, with an expiring
-HACKS entry. Use spark-2/spark-3 for builds (nightly-2026-10-26, at most eight
-jobs); spark-1 is authorized for QEMU setup/tests only. Ladybird/dependency
+HACKS entry. Use spark-1/spark-2/spark-3 for builds (nightly-2026-10-26, at most eight
+jobs). Ladybird/dependency
 archives, mlibc pin and official Speedometer tree must remain byte-identical.
 The six ordered red-green guest gates and comparison requirements are recorded
 in tests/runtime-performance/smp/PLAN.md. Section 8 still applies.
@@ -87,8 +89,9 @@ acceptance. Retain honest profiles for owner-local decoder/application work.
 
 The owner's current instruction supersedes older x86-only and real-hardware
 plans below and in `docs/`. The acceptance demo must run on **both** aarch64
-QEMU virt/KVM (primary, spark-3) and x86-64 QEMU q35/TCG (spark-2). Never use
-spark-1. No real hardware, GPU passthrough or hypervisor work in this phase.
+QEMU virt/KVM (primary, spark-3) and x86-64 QEMU q35/TCG (spark-2), with spark-1
+also available for development, builds and tests. No real hardware, GPU
+passthrough or hypervisor work in this phase.
 Limine boots both; discovery is ACPI through uACPI, never device tree or fixed
 probe addresses. Only `arch/aarch64`, `arch/x86_64` and board modules contain
 architecture-specific runtime code. Use 4 KiB pages. Implement both backends
