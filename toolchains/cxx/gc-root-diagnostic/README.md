@@ -72,3 +72,51 @@ diagnostic tree above. Earlier fixture failures remain alongside them. The
 opt-in store entry is `target/gc-root-store01/gcvmcontext01`, descriptor
 `4cd845e0769d95f3798b209bf68fa7ad4f8f9cd7b2a6b550d766eac185f953d0`.
 Its guest context classification remains pending; defaults stay unchanged.
+
+## Initialize constants before publishing contexts
+
+The prepared `ExecutionContext` constructor leaves constant slots untouched.
+`prepare_for_ordinary_call` publishes the context before `internal_construct`
+initializes instance elements; those operations can allocate before
+`Interpreter::run_executable` installs constants. A pre-bytecode collection can
+therefore scan stale stack bytes as values. The actual constructor, actual
+NanBoxedValue tagging and actual VM collector reproduce this with poisoned
+constant slots. Initializing constants to the existing empty value prevents
+those false roots while retaining subsequently installed valid constants and
+leaving argument initialization with the caller.
+
+`context_initialization.py` changes only that constructor's initialization bound
+and its comment, through an external header overlay. It rebuilds the four native
+callers with nonzero constant counts: Interpreter, SourceTextModule,
+AbstractOperations and the ExecutionContext allocation factory. The three other
+macro callers have pinned literal zero counts and require no semantic change.
+All four original objects match their exact archive occurrence byte for byte;
+the changed compiler dependency files prove that the overlay was actually used.
+SDK files, execution-context layout, root decoding and marking stay unchanged.
+
+```sh
+ALUMINOS_JS_SOURCE=SDK/native-source/ladybird/Libraries/LibJS \
+  python3 -B toolchains/cxx/gc-root-diagnostic/test_context_initialization.py
+python3 -B toolchains/cxx/gc-root-diagnostic/test_context_package.py
+python3 -B toolchains/cxx/gc-root-diagnostic/context_initialization.py SDK \
+  ROOT-DIAGNOSTIC-PARENT OBJECTS
+python3 -B toolchains/cxx/gc-root-diagnostic/package_context.py \
+  ROOT-DIAGNOSTIC-PARENT OBJECTS SDK NEW-CANDIDATE gccontextinitialized01
+```
+
+Packaging replaces exact member occurrences rather than every matching basename
+(`AbstractOperations.cpp.o` occurs three times). Three executable archive controls
+cover duplicate names, changed sizes/order, long names and unrelated changes.
+Actual source execution covers zero/nonzero constants, arguments and valid roots.
+Raw Spark2 results: `artifacts/gc-context-initialization02.log`,
+`artifacts/gc-context-package-controls01.log`, `artifacts/gc-context-initialized01/`
+and `artifacts/gc-context-package01.log`. The missing-path freezer attempt remains
+in `gc-context-freeze01.log`; the correct standard freezer completed under
+`target/gc-context-freeze02/`.
+
+The explicit store entry is `target/gc-root-store01/gccontextinitialized01`,
+descriptor `34751c30df684e7f4ed4b6b982adc5c53180195f2bf0407f1d42d7e488dbd0ae`.
+It retains the first-stage Heap diagnostic, changes exactly four JS members,
+and leaves every other input/member/order exact. This fixes the demonstrated
+initialization exposure; its connection to the historical fatal, guest
+stability and performance remain unqualified. No default promotion follows.
