@@ -79,26 +79,38 @@ u32 enqueue(u64 id, Web::InputEvent event)
     return 0;
 }
 }
-extern "C" uint32_t aluminos_shell_v1_create_profile(uint64_t id, uint32_t width, uint32_t height,
-    uint8_t const* html, size_t length, AluminOSShell::ShellView::InstallBindings install,AluminOSShell::ViewProfile const* profile)
+namespace {
+// Return only clients already rooted in views. No script or navigation runs
+// before publication, and every instantiated identity remains consumed.
+u32 initialize_client(u64 id,u32 width,u32 height,AluminOSShell::ShellView::InstallBindings install,
+    AluminOSShell::ViewProfile const* profile,AluminOSShell::ShellView*& output)
 {
-    aluminos_browser_v1_assert_owner_thread();
-    if (id <= last_view || !dimensions(width,height) || !html || !length || length>8*1024*1024) return 1;
-    auto text=String::from_utf8({reinterpret_cast<char const*>(html),length});
-    if (text.is_error()) return 1;
+    output=nullptr;
+    if (id<=last_view || !dimensions(width,height)) return 1;
     auto theme=Gfx::load_system_theme("/res/themes/Default.ini");
     if (theme.is_error()) return 5;
     auto palette=Gfx::Palette(Gfx::PaletteImpl::create_with_anonymous_buffer(theme.release_value()));
     auto& vm=Web::Bindings::main_thread_vm();
-    // Once an engine client exists this identity is consumed even if page
-    // initialization fails. Native Registry identities must never be recycled.
     last_view=id;
     auto view=GC::make_root(vm.heap().allocate<AluminOSShell::ShellView>(id,move(palette),
         Web::DevicePixelRect{0,0,static_cast<int>(width),static_cast<int>(height)},install,profile));
     auto result=view->initialize_page(vm);
     if (result.is_exception()) {view->close();retired_views.append(view);collection_requested=true;return 6;}
-    // Root before load: script callbacks may call the native facade immediately.
     views.append(view);
+    output=view.ptr();
+    return 0;
+}
+}
+extern "C" uint32_t aluminos_shell_v1_create_profile(uint64_t id, uint32_t width, uint32_t height,
+    uint8_t const* html, size_t length, AluminOSShell::ShellView::InstallBindings install,AluminOSShell::ViewProfile const* profile)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (id<=last_view || !dimensions(width,height) || !html || !length || length>8*1024*1024) return 1;
+    auto text=String::from_utf8({reinterpret_cast<char const*>(html),length});
+    if (text.is_error()) return 1;
+    AluminOSShell::ShellView* view=nullptr;
+    auto status=initialize_client(id,width,height,install,profile,view);
+    if (status) return status;
     view->page().load_html(text.value().bytes_as_string_view());
     return 0;
 }
@@ -361,11 +373,12 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t id
     auto text=String::from_utf8({reinterpret_cast<char const*>(url),length});if (text.is_error()) return {1,0};
     auto parsed=URL::Parser::basic_parse(text.value().bytes_as_string_view());
     if (!parsed.has_value() || parsed->scheme()!="https"sv || parsed->serialized_host().is_empty()) return {1,0};
-    constexpr StringView initial="<!doctype html><html><body></body></html>"sv;
-    auto status=aluminos_shell_v1_create_profile(id,width,height,reinterpret_cast<u8 const*>(initial.characters_without_null_termination()),initial.length(),install,profile);
+    AluminOSShell::ShellView* view=nullptr;
+    auto status=initialize_client(id,width,height,install,profile,view);
     if (status) return {status,status==6?2u:0u};
-    status=aluminos_shell_v1_load_url(id,url,length);
-    if (status) {VERIFY(!aluminos_shell_v1_close(id));return {status,2};}
+    // Match NativeView URL startup: one real navigation. load_html itself
+    // starts an asynchronous srcdoc navigation, not an inert initialization.
+    view->page().load(parsed.value());
     return {0,1};
 }
 

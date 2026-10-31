@@ -385,3 +385,27 @@ The latter also passes primary revision-veto/clipboard interactions, but its ful
 input run times out with URL keys still processing. It does not qualify secondary
 input, close, navigation or modes. The bounded driver is being corrected to await
 actual x86 UI key completions before starting the document deadline.
+
+URL factories now share only initialized/rooted client creation with the HTML
+factory. URL startup performs one `Page.load(url)`, matching NativeView; it no
+longer starts an asynchronous dummy `load_html`/srcdoc navigation first. Identity
+consumption, partial-producer quarantine, installers/profiles and the public ABI
+remain unchanged. Real HTML clients still use `load_html` after rooting.
+
+On Spark2, `factory17-input` passes the complete x86/TCG normal input + post-close
+CtrlL gate: real secondary content/café glyphs, revision vetoes, shared clipboard,
+preedit/semantic IME commit, ordered renderer retirement/FIFO/native removal,
+resumed primary editing and connected-focus controls, then QMP quit0. Frozen run:
+`run-1793437571073897702-2088631`; `source-match.json` authenticates only
+`Embedding.cpp` changing from the inspected white-body negative15, with identical
+executed helper bytes. Diagnostic16 also populated under different copy/paste
+and read-only tracing, so the earlier factory is not claimed to fail every time.
+All raw negatives remain. Both target C++ compiles pass; ARM runtime regression
+and x86 navigation/mode gates remain pending at this checkpoint. CJK glyphs still
+render as missing boxes; only semantic commit/clipboard parity is qualified.
+
+For explicit x86 functional replays use `--target x86_64`; ARM/KVM remains the
+default. The x86 URL driver awaits each matching adopted/completed UI key token
+before the existing document deadline. Enter is outside that pacing section
+because it can move native focus to a newly created view. It does not change any
+guest timer, input algorithm, checkpoint or timeout.
