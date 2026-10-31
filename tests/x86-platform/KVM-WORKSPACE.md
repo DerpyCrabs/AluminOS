@@ -140,3 +140,19 @@ helper is unchanged. Thirty combined host controls pass on the parent mind
 snapshot (`artifacts/task-idempotent-integrated01.log`), including identical
 metadata, stale/wrong-target/current-view and missing-render negatives. Actual
 guest qualification and historical fatal05 remain open.
+
+Image14 retains image03's exact Rust/native2e4d/assets4607 inputs and changes only
+Embedding's allocation-free theme error diagnostic. Its one authorized20-cycle
+mind replay stopped at `cycle-6-restored`: five complete cycles and both cycle6
+tiled inputs/native restore bounds passed (140 stages). Reopen was not reached;
+there is no theme-error conclusion. The full RSP/RBP reads identify an actual
+saved page-fault frame: error3, RIP `ffffffff80231d84`, CS28, RFLAGS10246.
+Exact ELF e76005fa disassembly identifies `GC::MarkingVisitor::visit_impl+0x24`,
+`movb $1,8(%rsi)`, with RSI `ffffffff802f9f2f` inside InitializeLexicalBinding
+code and CR2 exactly RSI+8. The unchanged direct fatal gate does not modify the
+stack/registers. Root origin and causal identity with historical05/ARM remain
+unproven; no retry or engine change followed. Admitted cycle5 input and timeout
+captures were inspected. Raw frames, disassembly, executed helper824df942 and
+classification remain on mind in `artifacts/platform/x86-workspace-theme20-14/`.
+The initial output-directory setup error occurred before any guest/fixture and
+is retained separately as `x86-workspace-theme20-14-setup{,.log}`.
