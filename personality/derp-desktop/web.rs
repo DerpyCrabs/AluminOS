@@ -29,10 +29,10 @@ fn reply(status: u16, kind: &[u8], body: Body) -> Result<Reply> {
         body,
     })
 }
-fn json(body: Output) -> Result<Reply> {
+pub(crate) fn json(body: Output) -> Result<Reply> {
     reply(200, b"application/json", Body::Finite(body.0))
 }
-fn failure(status: u16, message: &str) -> Result<Reply> {
+pub(crate) fn failure(status: u16, message: &str) -> Result<Reply> {
     let mut body = Output::new();
     body.bytes(b"{\"error\":")?;
     body.quote(message)?;

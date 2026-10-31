@@ -56,6 +56,11 @@ def main():
         for case in expected.get('textCorpus',[]):
             status,raw=request('POST','/api/files/edit',case['input']);assert status==200;assert json.loads(raw)==case['saved']
             status,raw=request('GET','/api/files/text?path=notes.txt');assert status==200;assert json.loads(raw)==case['read']
+        if 'wireSettingsBefore' in expected:
+            status,raw=request('GET','/api/settings');assert status==200;assert json.loads(raw)==expected['wireSettingsBefore']
+            for case in expected['settingsCases']:
+                status,raw=request('POST',case['path'],case['body']);assert status==200;assert json.loads(raw)==case['response']
+            status,raw=request('GET','/api/settings');assert status==200;assert json.loads(raw)==expected['wireSettingsAfter']
         result['passed']=True;result['operations']=len(responses)
     except Exception as error:result['error']=repr(error);raise
     finally:

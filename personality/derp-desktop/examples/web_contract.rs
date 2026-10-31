@@ -24,6 +24,9 @@ fn get(library: &mut Library<RamFilesystem>, request: Request, status: u16) -> V
     };
     serde_json::from_slice(&body).unwrap()
 }
+fn route_json(route:&mut aluminos_derp_desktop::web_route::Route<RamFilesystem>,request:Request,status:u16)->Value{
+    route.start(aluminos_derp::connection::ConnectionGeneration(1),&request).unwrap();let mut bytes=Vec::new();while let Some(delivery)=route.take().unwrap(){match delivery.output(){aluminos_derp::local::Output::Headers{status:actual,..}=>assert_eq!(*actual,status),aluminos_derp::local::Output::Body(body)=>bytes.extend_from_slice(body),aluminos_derp::local::Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}serde_json::from_slice(&bytes).unwrap()
+}
 fn main() {
     let mut fs = RamFilesystem::new(16 * 1024 * 1024);
     fs.create_dir("/library").unwrap();
@@ -108,8 +111,11 @@ fn main() {
     let mut route=aluminos_derp_desktop::web_route::Route::new(library,ASSETS).unwrap();let generation=aluminos_derp::connection::ConnectionGeneration(1);route.activate(generation).unwrap();
     let mut input=request("GET","/api/media/photo.png",Value::Null);input.headers.push(Header::new(b"Range",b"bytes=1-4"));route.start(generation,&input).unwrap();let mut streamed=Vec::new();
     while let Some(delivery)=route.take().unwrap(){match delivery.output(){aluminos_derp::local::Output::Headers{status,..}=>assert_eq!(*status,206),aluminos_derp::local::Output::Body(bytes)=>streamed.extend_from_slice(bytes),aluminos_derp::local::Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}assert_eq!(streamed,range);assert_eq!(route.active(),0);
+    let settings_before=route_json(&mut route,request("GET","/api/settings",Value::Null),200);let mut settings_cases=Vec::new();
+    for(path,body)in[("/api/settings/viewMode",json!({"path":"","viewMode":"list"})),("/api/settings/sortOrder",json!({"path":"","field":"size","direction":"desc"})),("/api/settings/fileColumns",json!({"scope":"media","createdDate":true,"size":false,"favorite":true,"views":false})),("/api/settings/autoSave",json!({"filePath":"notes.txt","enabled":true,"readOnly":false})),("/api/settings/autoSave",json!({"filePath":"notes.txt","enabled":false})),("/api/settings/workspaceTransition",json!({"value":"instant"}))]{let result=route_json(&mut route,request("POST",path,body.clone()),200);settings_cases.push(json!({"path":path,"body":body,"response":result}));}
+    let settings_after=route_json(&mut route,request("GET","/api/settings",Value::Null),200);
     println!(
         "{}",
-        json!({"listed":listed,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":streamed,"textCorpus":corpus,"receiptSource":"actual-local-web-route","guestHosting":false})
+        json!({"listed":listed,"wireSettingsBefore":settings_before,"wireSettingsAfter":settings_after,"settingsCases":settings_cases,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":streamed,"textCorpus":corpus,"receiptSource":"actual-local-web-route","guestHosting":false})
     );
 }

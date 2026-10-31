@@ -104,3 +104,28 @@ fn zero_length_unsatisfied_and_malformed_media_requests_finish_without_reading()
     let mut req=request("GET","/api/media/large.wav",b"");req.headers.push(aluminos_http::Header::new(b"Range",b"bytes=0-"));route.start(Generation(1),&req).unwrap();let headers=route.take().unwrap().unwrap();assert!(matches!(headers.output(),Output::Headers{status:416,..}));route.complete(headers).unwrap();finish(&mut route);assert_eq!(calls.get(),0);assert_eq!(drops.get(),2);
     route.start(Generation(1),&request("GET","/api/media/%ZZ",b"")).unwrap();let headers=route.take().unwrap().unwrap();assert!(matches!(headers.output(),Output::Headers{status:400,..}));route.complete(headers).unwrap();finish(&mut route);assert_eq!(route.active(),0);assert_eq!(calls.get(),0);
 }
+fn json_request<F:aluminos_filesystem::AtomicReplace+aluminos_filesystem::ReadSnapshot>(route:&mut Route<F>,req:&Request)->(u16,serde_json::Value){
+    let key=route.start(Generation(1),req).unwrap();let mut status=0;let mut bytes=Vec::new();while let Some(delivery)=route.take().unwrap(){assert_eq!(delivery.key(),key);match delivery.output(){Output::Headers{status:value,..}=>status=*value,Output::Body(body)=>bytes.extend_from_slice(body),Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}(status,serde_json::from_slice(&bytes).unwrap())
+}
+#[test]
+fn native_settings_match_initial_defaults_and_persist_supported_editor_preferences(){
+    let mut route=route();route.activate(Generation(1)).unwrap();let(status,settings)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(status,200);assert_eq!(settings["workspaceTransition"],"fade");assert_eq!(settings["fileColumns"]["media"],serde_json::json!({"createdDate":false,"size":true,"favorite":true,"views":true}));
+    for(path,body)in[("viewMode",br#"{"path":"","viewMode":"list"}"#.as_slice()),("sortOrder",br#"{"path":"","field":"size","direction":"desc"}"#),("autoSave",br#"{"filePath":"notes.txt","enabled":true,"readOnly":false}"#)]{let(status,result)=json_request(&mut route,&request("POST",&format!("/api/settings/{path}"),body));assert_eq!(status,200);assert_eq!(result["success"],true);}
+    let(_,settings)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(settings["viewModes"][""],"list");assert_eq!(settings["sortOrders"][""],serde_json::json!({"field":"size","direction":"desc"}));assert_eq!(settings["autoSave"]["notes.txt"],serde_json::json!({"enabled":true,"readOnly":false}));
+    let(status,_)=json_request(&mut route,&request("POST","/api/settings/viewMode",br#"{"path":"","viewMode":"invented"}"#));assert_eq!(status,400);let(_,after)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(settings,after);
+    let(status,reply)=json_request(&mut route,&request("POST","/api/settings/workspaceTransition",br#"{"value":"instant"}"#));assert_eq!(status,200);assert_eq!(reply,serde_json::json!({"success":true,"workspaceTransition":"instant"}));
+}
+#[test]
+fn each_settings_allocation_failure_aborts_request_and_preserves_current_preferences(){
+    for req in [request("POST","/api/settings/viewMode",br#"{"path":"","viewMode":"grid"}"#),request("POST","/api/settings/autoSave",br#"{"filePath":"notes.txt","enabled":true,"readOnly":false}"#)]{
+        let mut ended=false;for allocation in 1..256{
+            let mut route=route();route.activate(Generation(1)).unwrap();let(status,_)=json_request(&mut route,&request("POST","/api/settings/viewMode",br#"{"path":"","viewMode":"list"}"#));assert_eq!(status,200);let(_,before)=json_request(&mut route,&request("GET","/api/settings",b""));
+            FAIL_AT.with(|flag|flag.set(allocation));let result=route.start(Generation(1),&req);let remaining=FAIL_AT.with(|flag|flag.replace(0));if remaining!=0{assert!(result.is_ok());finish(&mut route);ended=true;break;}
+            assert_eq!(result,Err(Error::Capacity),"allocation {allocation}");assert_eq!(route.active(),0);let(_,after)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(before,after);
+        }assert!(ended,"all preparation and success-response allocations must be covered");
+    }
+}
+#[test]
+fn native_settings_change_publishes_real_resync_and_survives_client_generation(){
+    let mut route=route();route.activate(Generation(1)).unwrap();let stream=route.start(Generation(1),&request("GET","/api/events/stream",b"")).unwrap();finish(&mut route);route.start(Generation(1),&request("POST","/api/settings/autoSave",br#"{"filePath":"notes.txt","enabled":true}"#)).unwrap();let mut resync=false;while let Some(delivery)=route.take().unwrap(){if delivery.key()==stream{if let Output::Body(bytes)=delivery.output(){resync|=std::str::from_utf8(bytes).unwrap().contains("resync-required");}}route.complete(delivery).unwrap();}assert!(resync);route.stop(Generation(1));finish(&mut route);route.activate(Generation(2)).unwrap();assert_eq!(route.start(Generation(1),&request("POST","/api/settings/autoSave",br#"{"filePath":"notes.txt","enabled":false}"#)),Err(Error::Stale));let key=route.start(Generation(2),&request("GET","/api/settings",b"")).unwrap();let mut bytes=Vec::new();while let Some(delivery)=route.take().unwrap(){assert_eq!(delivery.key(),key);if let Output::Body(body)=delivery.output(){bytes.extend_from_slice(body);}route.complete(delivery).unwrap();}let settings:serde_json::Value=serde_json::from_slice(&bytes).unwrap();assert_eq!(settings["autoSave"]["notes.txt"],serde_json::json!({"enabled":true}));
+}

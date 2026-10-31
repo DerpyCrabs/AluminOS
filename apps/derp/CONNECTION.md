@@ -177,7 +177,7 @@ obsolete InOsUnavailable error, with a retained red/green regression in
 
 The actual 66-file copied frontend builds into the ARM kernel with its explicit
 manifest pin (`native-install-kernel01.log`). The native root starts empty;
-settings, initial file population, meaningful editor/media workflows and live
+remaining preferences, initial file population, meaningful editor/media workflows and live
 rendered selection remain required gates. This component is not a complete
 copied backend or guest-hosting qualification. The initial online test attempt's
 crates.io DNS failure remains in `native-install-red01.log`; cached offline tests

@@ -14,13 +14,13 @@ pub enum Error{Unavailable,Stale,NotDrained,Capacity,State}
 struct Reader<R>{key:Key,file:R,offset:u64,end:u64,done:bool}
 pub struct Route<F:AtomicReplace+ReadSnapshot>{
     library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])],
-    ledger:Ledger,streams:Vec<Key>,generation:Option<ConnectionGeneration>,last:u64,revision:u64,
+    ledger:Ledger,streams:Vec<Key>,generation:Option<ConnectionGeneration>,last:u64,revision:(u64,u64),preferences:aluminos_derp::preferences::Preferences,
     readers:Vec<Reader<F::Reader>>,
 }
 impl<F:AtomicReplace+ReadSnapshot> Route<F>{
     pub fn new(library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])])->Result<Self,Error>{
         if !assets.iter().any(|(path,_,_)|*path=="/index.html"){return Err(Error::Unavailable);}
-        let revision=library.revision();Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new()})
+        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences})
     }
     pub fn activate(&mut self,generation:ConnectionGeneration)->Result<(),Error>{
         if self.generation.is_some()||self.ledger.active()!=0{return Err(Error::NotDrained);}
@@ -58,6 +58,9 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         }
     }
     fn response(&mut self,path:&[u8],request:&Request)->Result<Reply,Error>{
+        if path==b"/api/settings"||path.starts_with(b"/api/settings/"){
+            return crate::preferences::dispatch(&mut self.preferences,request).map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State});
+        }
         if request.method==b"GET"||request.method==b"HEAD"{
             let lookup=if path==b"/desktop"||path==b"/desktop/"{b"/index.html".as_slice()}else{path};
             if let Some((_,mime,source))=self.assets.iter().find(|(path,_,_)|path.as_bytes()==lookup){
@@ -71,7 +74,7 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
     }
     pub fn cancel(&mut self,key:Key)->bool{self.ledger.cancel(key)}
     fn publish_revision(&mut self){
-        if self.revision==self.library.revision(){return;}self.revision=self.library.revision();
+        let revision=(self.library.revision(),self.preferences.revision());if self.revision==revision{return;}self.revision=revision;
         for key in &self.streams{
             let mut bytes=Vec::new();let message=b"data: {\"type\":\"resync-required\"}\n\n";
             // Failure closes the stream: reconnect re-reads native state. It

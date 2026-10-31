@@ -6,6 +6,7 @@ pub mod connection;
 pub mod web;
 pub mod web_route;
 mod web_json;
+mod preferences;
 use alloc::{string::String,vec::Vec};
 use aluminos_derp::{Windows,WindowClose,ViewId,Target,Kind,Error,Transfer};
 use aluminos_desktop::{Desktop,shell::Registry};

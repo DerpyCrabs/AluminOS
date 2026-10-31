@@ -5,6 +5,7 @@ pub mod feed;
 pub mod connection;
 pub mod native_backend;
 pub mod local;
+pub mod preferences;
 use alloc::{string::String,vec::Vec};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error { Path, Capacity, Unknown, State, Empty, Namespace, Exhausted }

@@ -16,8 +16,9 @@ connection state advances only after the genuine feed/dispatch path completes.
 Native installation and owner-composition tests are described in CONNECTION.md.
 
 Supported native operations are physical listing/metadata, text read/atomic save,
-media ranges, initial feed and mutation resync, plus configuration derived from
-the actual Library write policy. Settings, virtual collections, file jobs,
+media ranges, initial feed and mutation resync, configuration derived from
+the Library write policy, and volatile view/sort/column/autosave/transition
+preferences. Other preference operations, virtual collections, file jobs,
 initial file population and rendered in-OS workflows remain required work.
 Unsupported operations fail explicitly; there is no external-server fallback.
 This is not complete copied-backend parity or live guest qualification.
@@ -59,6 +60,14 @@ The standalone buffered wire helper remains only for finite contract callers.
 JSON/query/SSE translation stays in the app/web personality; native storage and
 app services exchange typed values.
 
+Preferences are a native typed service, with complete private drafts and stale
+draft rejection. Wire serialization, including the success reply, must finish
+before commit. Allocation rejection preserves current preferences and request
+ownership. Changes issue real native resync events and survive client-generation
+changes; they do not claim disk persistence. Unsupported preference operations
+return 501. Original copied defaults and supported mutation responses match the
+real server, including omission of an unspecified autosave readOnly field.
+
 ## Authenticated frontend inputs
 
 `bundle.py freeze ROOT MANIFEST` records the exact regular frontend file set.
@@ -91,11 +100,15 @@ to its ignored `artifacts/derp/` directory; failed runs are retained.
 | Real copied server: 19 operations including Unicode save/read/hash and actual local-route range bytes | `native-media-server01/`, `native-media-receipt01.json` (owned server exit0) |
 | Bundle guards and opt-in ARM preparation/link | `native-bundle-controls01.log`, `native-install-kernel01.log` |
 | Source policy and ARM kernel/native C++ link | `native-media-policy01.log`, `native-media-kernel01.log` |
+| Native preferences, rollback at every allocation, stale drafts and generation/resync | `native-settings-green02.log`, `native-settings-core01.log` |
+| Actual copied preference schema and 27 real server operations | `native-settings-frontend02.log`, `native-settings-server02/`, `native-settings-receipt02.json` |
 
 Earlier parser/schema setup errors, fatal directory-allocation negatives,
 whole-range-copy regression, pending-online failures and DNS-resolution failure
 remain in the corresponding `*-red*`/earlier `*-green*` outputs. Logs and captures
 support these executable tests; they do not replace guest interaction gates.
+`native-settings-server01/` also retains the real-server mismatch that exposed
+the required transition-response field; server02 passes after that correction.
 
 ```sh
 cargo +nightly-2026-10-26 test --offline --manifest-path apps/derp/Cargo.toml \
