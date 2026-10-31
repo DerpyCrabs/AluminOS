@@ -20,6 +20,11 @@ secondary app readiness/clipboard/feed and full media lifecycle remain open.
 Failed runs and unsupported experiments remain preserved and unpromoted.
 See `tests/x86-platform/README.md` for the running desktop and remaining limits.
 
+The subsequent click/resolution report exposed gaps in the GUI handoff. The
+input/backpressure, GTK HiDPI and preferred-window fixes are qualified only in
+isolated test instances; they have deliberately not been applied to the user's
+visible VM. See `board/qemu-q35/input-qemu/README.md`. Broader goal pause remains.
+
 The work comprises correctness and missing functionality; a Ladybird-rendered
 desktop shell with panel, decorations and composed browser content; EffectWeb
 and Effect for new web UI; derp-media-server application integration without
