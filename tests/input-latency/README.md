@@ -148,3 +148,16 @@ signature list to the host trace suffix. A paint is accepted only if unique
 after both the receipt and preceding flush. This is diagnostic ordering, not
 an explicit browser-frame identity. It never subtracts host and guest timestamps;
 phase percentiles must not be added to reconstruct a total percentile.
+
+`replay_cpu_cost.py MATRIX NEW_OUTPUT` independently binds a predeclared
+D/activity/D CPU matrix to its unchanged 400-event marker replays, owned QMP
+vCPU identity and raw `/proc` samples. It requires the exact predeclared reducer
+bytes and matches collector endpoints against independently decoded captures.
+It retains inner/outer tick brackets around first injection through final marker
+flush, with at most 25ms endpoint slack and explicit 2ms+100ppm clock and two-tick
+accounting uncertainty. Candidate upper bounds must fit the worse deadline
+control's lower bound plus 10 percentage points. It adds no capture, affinity,
+guest callback or sleep authority. Source/pin admission remains separate.
+Run its eight pure guards with `python3 -B tests/input-latency/test_cpu_cost.py`.
+The frozen activity03 results and raw paths are recorded in
+[IDLE-IMPLEMENTATION.md](../desktop-media/IDLE-IMPLEMENTATION.md#activity03-input-and-cpu-qualification).

@@ -214,12 +214,73 @@ ARM executions and four guard-removal negatives pass in Spark1's
 `ALUMINOS_NATIVE_IDLE_POLICY=deadline-activity` explicitly admits this feature
 only for the ARM combined profile or ARM input-latency fixture. Legacy, default
 and existing deadline selections are unchanged; native timer probes and other
-targets reject the new selector. Gated runtime compilation and the prospective
-Input03/CPU plans remain qualification gates, not outcomes. Input03 must pass
-the unchanged per-kind p50/p99 rule; interactive process/vCPU cost must stay
-within 10 percentage points of both deadline controls' worse mean, and idle CPU
-must still fall at least 50% below both legacy controls in each app state.
-This staging does not establish the Input02 tail cause or justify promotion.
+targets reject the new selector. The bounded qualification below measures that
+explicit selection. It does not establish the Input02 tail cause or justify
+default promotion.
+
+## Activity03: input and CPU qualification
+
+All three predeclared matrices completed sequentially on quiet Spark1 using
+frozen source `053ef8dc`, unchanged d931 C++ inputs, one KVM vCPU, 8GiB and
+1024×768. Full source-manifest SHA256 is
+`d99f99bb80a601ff32b59466f53a417775b608e791b48b910c4e888f2bce3085`.
+Per-arm source/native-input/pin admission receipts precede collection; no
+affinity changes, memory reruns or glyph collection occurred. The first full
+build found the optional CPU-index pattern error; its one-line `Some` fix
+passes ARM runtime compilation and image layout verification. Both build logs
+remain in `target/idle-activity-build{01,02}/`.
+
+Input03 uses the unchanged DOM marker and fixed L/activity/L order. Each run
+accepts 200 keys + 200 wheels with zero rejections; all independent pixel/trace
+replays pass. Host p50 / p99 milliseconds:
+
+| Kind | Legacy1 | Activity | Legacy2 | Fixed p50 / p99 limits |
+|---|---:|---:|---:|---:|
+| Key | 112.228 / 121.201 | 114.240 / 124.775 | 113.118 / 121.891 | 125.4298 / 135.0801 |
+| Wheel | 11.952 / 21.266 | 13.357 / 23.321 | 11.267 / 21.101 | 14.1472 / 24.3926 |
+
+All four prospective nonregression checks pass. **The original 50ms DOM-marker
+cap remains failed/unqualified for both policies**; Input01/02 failures and the
+upstream 100ms textarea debounce are unchanged. This is not first-glyph timing
+or evidence that grace uniquely caused the difference from Input02.
+
+The separate interactive CPU matrix uses D/activity/D and the same 400-event
+collector, with the read-only startup observer enabled in every arm. Its sole
+QMP owner obtains the actual vCPU0 thread before `cont`. Process / vCPU mean
+percentages are **11.847 / 9.712**, **13.029 / 11.074**, **12.111 / 9.790**.
+The bracket spans first measured injection through last accepted marker flush;
+only baseline collector captures occur inside it. Raw 5ms `/proc` samples retain
+inner/outer brackets, identity and clock/tick uncertainty. Maximum endpoint slack
+is 3.685ms against the predeclared 25ms bound. Conservative candidate upper
+bounds, **13.051% / 11.096%**, pass limits **22.078% / 19.757%** computed from
+the worse deadline control's lower bound plus 10 percentage points.
+
+The final no-input L/activity/L matrix passes all three 8s-settle/20s-measure
+states with fresh, identical four-file fixture data. Activity process / vCPU
+percentages are **8.949 / 8.899**, **9.499 / 9.549**, **9.499 / 9.449** for
+one/two/restored-one apps. Both legacy controls remain about 99.94–100.04%.
+Every process/vCPU state passes the ≥50% reduction requirement. All three
+physical selection/restore sequences, actual view retirement, pixel/overlay
+replays and QEMU exit0 pass; readable two-app and restored-one captures were
+inspected. This is bounded CPU qualification, not extended workspace stability
+or media acceptance.
+
+Raw plans, image/run indices, traces, all captures and source manifests:
+`target/latency-comparison03/`, `target/interactive-cpu03/` and
+`target/idle-comparison03/` (`runs.json`; combined images in `boots.json`).
+The six input/cost runs acknowledge owned QMP quit; their xtask exit1 retains
+the separate unexercised Google diagnostic gate. Independent cost replay and
+raw hashes are in `target/interactive-cpu03-review01/`; lifecycle and lossless
+capture-conversion receipts are in `target/qualification03-review/`. All owned
+VMs/backends are stopped. Input01/02 and memory04 remain unchanged; no default,
+allocator, full-media, first-glyph or Linux-relative promotion follows.
+
+Replay cost evidence with
+`python3 -B tests/input-latency/replay_cpu_cost.py target/interactive-cpu03 target/NEW-CPU-REPLAY`.
+Eight cost-oracle controls pass in `target/cpu-cost-controls02.log`; reproduce
+with `python3 -B tests/input-latency/test_cpu_cost.py`. The original exact
+matrix drivers remain under ignored `target/run_latency_comparison03.py` and
+`target/cpu-cost-stage/run_{cpu,noinput}03.py`; use fresh output directories.
 
 ## Reproduction
 
