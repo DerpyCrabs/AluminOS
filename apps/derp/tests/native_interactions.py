@@ -164,7 +164,7 @@ try:
      wait('initial',lambda frame,serial:'shell-start status=0' in serial and oracle.match_overlay(*frame,serial) and '"readyState":"complete"' in serial,timeout=60)
      primary_region=native.body_region_bounds(next(regions for identity,_,_,_,regions in oracle.proofs(text()) if identity==1))
      click(85,20);wait('launcher',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True))
-     click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and (a.workflow=='scheduler-four' or oracle.match_body(*frame,serial,view=3)) and (a.workflow not in ('text','scheduler','edit') or text_row_rendered(frame)))
+     click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and native.library_rows_rendered(*frame,requests()) and (a.workflow=='scheduler-four' or oracle.match_body(*frame,serial,view=3)) and (a.workflow not in ('text','scheduler','edit') or text_row_rendered(frame)))
      if a.workflow=='feed':
       result['four_usable_apps']=False;result['primary_request_progress']=False;result['leader_handoff']=False
       def key_window():

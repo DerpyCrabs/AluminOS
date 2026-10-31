@@ -42,7 +42,7 @@ def click(control,x,y):
     events=[[axis('x',round(x*32767/1023)),axis('y',round(y*32767/767)),button(True)],[button(False)]]
     with control.open('a') as sink:
         for batch in events:sink.write(json.dumps(batch)+'\n')
-process=None;boot=None;start=time.monotonic();phase=0;phase_time=start;result={'launch':False,'native_lifecycle_acceptance':False,'native_media_acceptance':False}
+process=None;boot=None;start=time.monotonic();phase=0;phase_time=start;result={'launch':False,'native_lifecycle_acceptance':False,'native_media_acceptance':False,'library_content_ready':False}
 try:
     with (output/'session.log').open('w') as log:
         process=subprocess.Popen(command,cwd=root,env=environment,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
@@ -73,8 +73,8 @@ try:
                     if native.launch_prerequisites(serial,requests,view) and captures:
                         try:w,h,pixels=ppm.parse(captures[-1].read_bytes())
                         except (OSError,ValueError):continue
-                        if oracle.match_body(w,h,pixels,serial,view=view) and oracle.match_overlay(w,h,pixels,serial):
-                            result['launch']=True;result['ready']=True
+                        if native.library_rows_rendered(w,h,pixels,requests) and oracle.match_body(w,h,pixels,serial,view=view) and oracle.match_overlay(w,h,pixels,serial):
+                            result['launch']=True;result['ready']=True;result['library_content_ready']=True
                             result['module_assets_200']=len(native.module_assets(requests))
                             result['captures']=[str(path) for path in captures]
                             break

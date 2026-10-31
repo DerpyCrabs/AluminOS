@@ -701,3 +701,13 @@ launch helper used its process-group termination path, not a native lifecycle
 or orderly-close acceptance. Earlier pre-VM setup failures (missing Cargo PATH,
 missing production flag) remain retained. Local inspected capture is
 `target/derp-x86-parity/launch02/final.png`.
+
+The next affected functional gate now waits for the actual root-files200 and
+visible cyan/blue file-row pixels in the finite720px explorer icon column before
+sending content input or accepting launch. Existing per-view body, overlay,
+ready and unique-asset checks remain required. `library_content_ready` is explicit
+in the launch result. Seventeen oracle controls pass; both always-false and
+always-true mutations fail. Actual x86launch02 and earlier ARM64 early empty
+frames reject; the authenticated unblurred native61 row accepts. The two small
+named crops are executable fixtures, with full source hashes documented beside
+them. This is a host acceptance wait, with no app/frontend/native-service change.

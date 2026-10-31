@@ -48,3 +48,16 @@ and e189612dfbfe0887c3ba4ce7abfa8c40093b69e5ae5486de9687854ecfed4d2b.
 827-byte fixture pair verifies a known blue folder icon in the finite720px list
 case, not general file names, responsive cards or media content. The fresh host
 job/files and full independent guest frame remain separate acceptance evidence.
+
+`library-row-icons.rgb.zlib` (644bytes) and `library-loading-icons.rgb.zlib`
+(50bytes) are deterministic RGB crops consumed by `LibraryRows` in
+`native_oracle_test.py`. Both decode to25×352 RGB8 at x64,y198 in1024×768 output.
+The positive is native61 `copied-listing-001.ppm`, full SHA256
+b2e7e15b07956d8a7f547cda5e7c8be895eacba519b0cc72eb90005ff2c18e81;
+its decoded crop SHA is e84af6359f98542f04e9139f4ecad7e25835ee516f9f3c320741a9c4581f99e8.
+The negative is actual x86launch02 final QMP013, full SHA256
+3eebd00864cebc760f825861445061b09d01c1cf10e9617b9864c6a361896faa;
+its decoded crop SHA is ccfe7f4828448f823a0cc926ead42676f73fe1f093a6144e9818abed5d4a718a.
+These finite-list icon markers are combined with a successful actual root-files
+response and independent per-view body/overlay proofs; they do not prove any
+further window, transfer or media workflow.

@@ -215,3 +215,15 @@ def source_folder_rendered(width,height,pixels):
     left,top,right,bottom=SOURCE_ICON_REGION
     return sum(1 for y in range(top,bottom) for x in range(left,right)
                if (lambda rgb:rgb[0]<110 and rgb[1]>65 and rgb[2]>180 and rgb[2]>rgb[1]+60)(pixels[(y*width+x)*3:(y*width+x)*3+3]))>=12
+
+def library_rows_rendered(width,height,pixels,requests):
+    """Finite720px fixture: loaded root response plus a real cyan/blue file icon.
+
+    Restrict the explorer icon column below its toolbar. Loading/spinner/chrome
+    pixels elsewhere cannot authorize input or functional app acceptance. This
+    is combined with the caller's per-view retained/output and overlay proofs.
+    """
+    if (width,height)!=(1024,768) or len(pixels)!=width*height*3:return False
+    if not re.search(r'DERP GET /api/files\?virtual_browser=true&dir=&offset=0 status=200(?=\s|$)',requests):return False
+    return sum(1 for y in range(198,550) for x in range(64,89)
+               if (lambda rgb:rgb[0]<80 and rgb[1]>80 and rgb[2]>100)(pixels[(y*width+x)*3:(y*width+x)*3+3]))>=12
