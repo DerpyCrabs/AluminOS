@@ -379,7 +379,6 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
         let backing = self.driver.transport.map_image(image)?;
         let entries = backing.entries();
         if entries.is_empty()
-            || entries.len() > (COMMAND_BYTES - 32) / 16
             || entries.iter().any(|e| {
                 e.length == 0 || e.address.get().checked_add(u64::from(e.length)).is_none()
             })
@@ -390,9 +389,10 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
         {
             return Err(Error::Bounds);
         }
+        let max_entries = (COMMAND_BYTES - 32) / 16;
         let mut payload = Vec::new();
         payload
-            .try_reserve_exact(2 + entries.len() * 4)
+            .try_reserve_exact(2 + entries.len().min(max_entries) * 4)
             .map_err(|_| Error::Backend)?;
         payload.extend_from_slice(&[id, 0]);
         for entry in entries {
@@ -409,6 +409,9 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
                     }
                 }
             }
+            // The wire limit counts encoded ranges, after adjacent certified
+            // pages have been merged. Never grow beyond the command buffer.
+            if payload[1] as usize == max_entries { return Err(Error::Bounds); }
             payload.extend_from_slice(&[
                 entry.address.get() as u32,
                 (entry.address.get() >> 32) as u32,

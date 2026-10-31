@@ -530,6 +530,31 @@ fn backing_payload_compacts_only_adjacent_certified_ranges() {
 }
 
 #[test]
+fn backing_command_limit_applies_to_compacted_ranges() {
+    let limit=(32768-32)/16;
+    for (count,adjacent,accepted) in [(4097,true,true),(limit,false,true),(limit+1,false,false)] {
+        let (b,m)=gpu_model();
+        m.borrow_mut().gpu_map_fragments=Some((0..count).map(|i|
+            (0x100000+i as u64*if adjacent {4} else {8},4)).collect());
+        let mut device=ScanoutDevice::new(Driver::initialize(b,8).unwrap(),0).unwrap();
+        let image=aluminos_scene::Frame::new(count as u32,1,count*4).unwrap().freeze().unwrap();
+        let result=device.attach(image,8);
+        assert_eq!(result.is_ok(),accepted,"count={count} adjacent={adjacent}");
+        if accepted {
+            let state=m.borrow();
+            let payload=&state.gpu_payloads.iter().find(|(kind,_)|*kind==0x106).unwrap().1;
+            assert_eq!(payload[1],if adjacent {1} else {count as u32});
+            assert_eq!(payload.len(),2+payload[1] as usize*4);
+            drop(state);
+            device.retire(result.unwrap(),8).unwrap();
+        } else {
+            assert!(m.borrow().gpu_commands.is_empty());
+            assert_eq!(m.borrow().gpu_backing_drops,1);
+        }
+    }
+}
+
+#[test]
 fn display_event_resize_requires_full_repaint_and_acknowledges_only_display() {
     use aluminos_virtio::gpu::RetainedDisplay;
     use aluminos_display::Display;
