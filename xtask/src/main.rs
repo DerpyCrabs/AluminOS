@@ -29,7 +29,7 @@ fn shell_input_feature(arch:Arch,case:ImageCase,selector:Option<&str>,shell:bool
 }
 fn derp_origin_allowed(arch:Arch,case:ImageCase)->bool {
     (arch==Arch::Aarch64 && case.is_diagnostic_browser())
-        || (arch==Arch::X86_64 && case==ImageCase::BrowserGpu)
+        || (arch==Arch::X86_64 && matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserDesktopMedia))
 }
 fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
     if negative && (arch != Arch::X86_64 || case != ImageCase::Cxx) {
@@ -1231,14 +1231,14 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
     }
     if selected_case.is_some_and(ImageCase::is_block) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("block requires one explicit target".into());}
     if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio)) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("audio requires one explicit target".into());}
-    if matches!(selected_case,Some(ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) && target!="aarch64" {return Err("video/combined candidate requires explicit reviewed target".into());}
+    if matches!(selected_case,Some(ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("video/combined requires one explicit reviewed target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }
         if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp)) {
             return Err("x86 SMP profile has no retained Host adapter".into());
         }
     }
-    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && matches!(selected_case,Some(ImageCase::BrowserGpu|ImageCase::BrowserAudio))) {
+    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && matches!(selected_case,Some(ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia))) {
         return Err("diagnostic browser requires explicit --target aarch64".into());
     }
     if selected_case==Some(ImageCase::BrowserSmp)&&target!="x86_64"{return Err("preserved SMP browser requires explicit x86_64 profile".into());}
@@ -1449,7 +1449,9 @@ mod evidence_tests {
         assert!(parse("aarch64","browser-gpu").is_ok());
         assert!(parse("all","browser-gpu").is_err());
         assert!(parse("x86_64","browser-audio").is_ok());
-        for case in ["browser-google","browser-speedometer","browser-video","browser-desktop-media"] {
+        assert!(parse("x86_64","browser-video").is_ok());
+        assert!(parse("x86_64","browser-desktop-media").is_ok());
+        for case in ["browser-google","browser-speedometer"] {
             assert!(parse("x86_64",case).is_err());
         }
     }
@@ -1712,10 +1714,10 @@ mod shell_input_regression {
 #[cfg(test)]
 mod video_case_admission {
     #[test]
-    fn video_requires_explicit_arm_before_any_provisioning() {
+    fn media_requires_one_explicit_target_before_any_provisioning() {
         let parse=|target:&str|super::parse_options(["run","--target",target,"--case","browser-video"].into_iter().map(str::to_owned));
         assert_eq!(parse("aarch64").unwrap().3,Some(xtask::ImageCase::BrowserVideo));
-        assert!(parse("x86_64").is_err());
+        assert_eq!(parse("x86_64").unwrap().3,Some(xtask::ImageCase::BrowserVideo));
         assert!(parse("all").is_err());
     }
 }
@@ -1726,7 +1728,8 @@ mod derp_origin_regression {
     #[test]
     fn native_app_origin_is_narrow_and_preserves_arm_profiles() {
         assert!(derp_origin_allowed(Arch::X86_64,ImageCase::BrowserGpu));
-        for case in [ImageCase::Browser,ImageCase::BrowserAudio,ImageCase::BrowserDesktopMedia,ImageCase::Gpu] {
+        assert!(derp_origin_allowed(Arch::X86_64,ImageCase::BrowserDesktopMedia));
+        for case in [ImageCase::Browser,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Gpu] {
             assert!(!derp_origin_allowed(Arch::X86_64,case));
         }
         for case in ImageCase::ALL {

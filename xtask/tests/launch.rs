@@ -435,7 +435,7 @@ fn preserved_x86_smp_browser_pins_four_cpu_network_closure() {
 }
 
 #[test]
-fn audio_launch_is_arm_only_and_rejects_extra_backends_and_devices() {
+fn audio_launch_preserves_arm_contract_and_rejects_extra_backends_and_devices() {
     let args=xtask::qemu_args_for_case(Arch::Aarch64,Path::new("/target/audio/fat"),Path::new("/code"),Path::new("/vars"),ImageCase::Audio);
     assert!(xtask::launch::validate_base_for_case(Arch::Aarch64,ImageCase::Audio,&args).is_ok());
     assert!(xtask::launch::validate_base_for_case(Arch::X86_64,ImageCase::Audio,&args).is_err());
