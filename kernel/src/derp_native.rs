@@ -220,12 +220,12 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                         })
                         .and_then(|(_, _, window, _, _)| desktop.bounds(window))
                         .ok_or(Error::State)?;
-                    let bounds = aluminos_scene::Rect {
+                    let bounds = aluminos_desktop::shell::fit_window(desktop, aluminos_scene::Rect {
                         x: browser.x + 16,
                         y: browser.y + 16,
                         width: browser.width.saturating_sub(32).min(720),
                         height: browser.height.saturating_sub(32).min(520),
-                    };
+                    }).map_err(|_|Error::State)?;
                     let app = windows.open(desktop, registry, target, bounds)?;
                     let view = windows.view(registry, app).ok_or(Error::State)?;
                     Ok::<_, Error>((app, view, bounds.width, bounds.height.saturating_sub(36)))

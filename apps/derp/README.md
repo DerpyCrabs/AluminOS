@@ -395,3 +395,26 @@ driver also requires a NEW ordinary directory request/render after handoff;
 reliable readiness, live unsubscribe drain, real failed-save veto, normal editor,
 Ctrl+W, picker/export or media completeness. The frozen image predates e69's
 reviewed input correction. These limitations remain work, not passing claims.
+
+The concrete Open task now fits its computed native frame to the shared usable
+area BEFORE Windows.open and producer dimension extraction. ARM production-owner
+regression fails on the old y16 frame above the40px panel, then passes with the
+fit. It also checks640px child geometry(16,56,608,408)/factory608×372 and a64px
+unsupported output: no factory/window/history or view-ID consumption occurs on
+failed fit. Native startup rollback/reopen/history and feed tests stay in the
+same executable harness. Logs: `open-fit-{red01,green01}.log`. This is model
+geometry evidence; a new affected guest/mode check remains required.
+
+The parent subsequently passes that affected ARM/KVM gate on main9ee9eec plus
+this fit change: all four Page/QMP modes,1024×64 suspension and same-size recovery,
+plain unmodified editing, Library3 close, freshly fitted populated app4 at
+(16,56,608,408)/608×372, its physical close and clean quit. Eleven frozen source
+hashes match the staged implementation and tests; actual recovered/fresh rasters
+were inspected. The unchanged77-input candidate, normalv6 object,1CPU8GiB profile
+and pristine VARS are retained. Frozen parent invocation on Spark1:
+`/home/crab/Projects/AluminOS-parent-idle-review/target/xtask/logs/run-1793424722725121172-1125339/`.
+Raw `artifacts/parent-fit/guest01/`; local review remains ignored under
+target/parallel-arm-integration/derp-fit-review/. The bootstrap deliberately
+reports full-case unverified; the finite layout/input/close gate passes without
+granting PCM, video or full app-lifecycle acceptance. Initial lock/cache/DNS setup
+failures remain retained; no personal service or original library was changed.

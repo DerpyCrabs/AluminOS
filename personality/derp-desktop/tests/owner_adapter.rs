@@ -21,6 +21,8 @@ thread_local! {
     static MASK:Cell<usize>=const{Cell::new(0)};
     static BORROW:Cell<bool>=const{Cell::new(false)};
     static NOW:Cell<u64>=const{Cell::new(0)};
+    static OUTPUT:Cell<(u32,u32)>=const{Cell::new((1024,768))};
+    static CREATED:RefCell<Vec<(u64,u32,u32)>>=const{RefCell::new(Vec::new())};
     static FACTORY:Cell<(u32,u32)>=const{Cell::new((0,1))};
     static REJECT_AFTER_CREATE:Cell<bool>=const{Cell::new(false)};
     static STOPPED:Cell<bool>=const{Cell::new(false)};
@@ -174,13 +176,22 @@ struct CreateResult {
 }
 #[unsafe(no_mangle)]
 extern "C" fn aluminos_derp_v1_create(
-    _: u64,
-    _: u32,
-    _: u32,
+    view: u64,
+    width: u32,
+    height: u32,
     _: *const u8,
     _: usize,
 ) -> CreateResult {
     foreign();
+    COMPOSITION.with(|s|{
+        let s=s.borrow();let(d,r)=s.as_ref().unwrap();
+        let window=r.live().find(|(_,v,_,_,_)|v.0==view).unwrap().2;
+        let bounds=d.bounds(window).unwrap();let(w,h)=OUTPUT.with(Cell::get);
+        assert!(bounds.x>=0&&bounds.y>=40,"app frame overlaps native panel: {bounds:?}");
+        assert!(bounds.x as u32+bounds.width<=w&&bounds.y as u32+bounds.height<=h);
+        assert_eq!((width,height),(bounds.width,bounds.height-36));
+    });
+    CREATED.with(|c|c.borrow_mut().push((view,width,height)));
     if REJECT_AFTER_CREATE.with(Cell::get) {
         REJECT.with(|r| r.set(true));
     }
@@ -413,6 +424,21 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     adapter::observed_finish(source.0,source.1);
     // Even an empty tracked set does not hand off synchronously in the callback.
     assert_eq!(adapter::producer(),Some(fresh));tick();run_pending();assert!(adapter::producer().is_none());
+
+    // Native mode geometry must be fitted before allocation AND before passing
+    // the producer its content dimensions. No frontend setBounds participates.
+    COMPOSITION.with(|s|{let mut s=s.borrow_mut();let(d,r)=s.as_mut().unwrap();r.reflow_output(d,640,480).unwrap();});
+    OUTPUT.with(|o|o.set((640,480)));adapter::request_root().unwrap();run_one();
+    assert_eq!(CREATED.with(|c|c.borrow().last().copied()),Some((11,608,372)));
+    COMPOSITION.with(|s|{let s=s.borrow();let(d,r)=s.as_ref().unwrap();let window=r.live().find(|(_,v,_,_,_)|v.0==11).unwrap().2;assert_eq!(d.bounds(window),Some(Rect{x:16,y:56,width:608,height:408}));});
+    let before=live();let history=adapter::last_closed();let factories=CREATED.with(|c|c.borrow().len());
+    let placements=COMPOSITION.with(|s|{let mut s=s.borrow_mut();let(d,r)=s.as_mut().unwrap();let saved:Vec<_>=r.live().map(|(_,_,window,_,_)|(window,d.bounds(window).unwrap())).collect();d.resize_output(64,64).unwrap();saved});
+    OUTPUT.with(|o|o.set((64,64)));adapter::request_root().unwrap();run_one();
+    assert_eq!(live(),before);assert_eq!(adapter::last_closed(),history);assert_eq!(CREATED.with(|c|c.borrow().len()),factories);assert_eq!(adapter::pending(),0);
+    // Restore retained native geometry as the reviewed suspension consumer does.
+    COMPOSITION.with(|s|{let mut s=s.borrow_mut();let(d,_)=s.as_mut().unwrap();d.resize_output(640,480).unwrap();for(window,bounds)in placements{d.set_bounds(window,bounds).unwrap();}});
+    OUTPUT.with(|o|o.set((640,480)));adapter::request_root().unwrap();run_one();
+    assert_eq!(CREATED.with(|c|c.borrow().last().copied()),Some((12,608,372)),"failed fit consumed a view identity");
 
 }
 fn run_pending(){while QUEUE.with(|q|!q.borrow().is_empty()){run_one();}}
