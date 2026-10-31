@@ -11,6 +11,7 @@ fn device_id(kind: DeviceKind) -> u16 {
         DeviceKind::Network => 0x1041,
         DeviceKind::Gpu => 0x1050,
         DeviceKind::Sound => 0x1059,
+        DeviceKind::Block => 0x1042,
     }
 }
 /// Borrowed, distinct authentication: no numeric ID or input proof grants net.

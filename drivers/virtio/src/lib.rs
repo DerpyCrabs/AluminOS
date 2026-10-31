@@ -2,6 +2,7 @@
 //! Architecture-independent modern virtio PCI transport and split queues.
 pub mod gpu;
 pub mod sound;
+pub mod block;
 pub mod input;
 pub mod net;
 pub mod pci;

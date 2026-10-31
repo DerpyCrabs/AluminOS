@@ -586,3 +586,7 @@ version = 1
 
 "xtask/src/desktop_media.rs" = 0 # Explicit host-only combined profile input selection.
 "xtask/tests/desktop_media.rs" = 0 # Closed ARM desktop/media launch regressions.
+
+"drivers/block/src/lib.rs" = 0
+"drivers/virtio/src/block.rs" = 0
+"drivers/virtio/tests/block.rs" = 1 # Native model Transport delegates retained in-memory owners.

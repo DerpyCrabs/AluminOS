@@ -34,6 +34,7 @@ pub enum DeviceKind {
     Network,
     Gpu,
     Sound,
+    Block,
 }
 impl DeviceKind {
     fn pci_id(self) -> u64 {
@@ -42,6 +43,7 @@ impl DeviceKind {
             Self::Network => 0x1041,
             Self::Gpu => 0x1050,
             Self::Sound => 0x1059,
+            Self::Block => 0x1042,
         }
     }
     fn config_len(self) -> u64 {
@@ -50,11 +52,12 @@ impl DeviceKind {
             Self::Network => 6,
             Self::Gpu => 16,
             Self::Sound => 12,
+            Self::Block => 8,
         }
     }
     fn features_low(self) -> u64 {
         match self {
-            Self::Input | Self::Gpu | Self::Sound => 0,
+            Self::Input | Self::Gpu | Self::Sound | Self::Block => 0,
             Self::Network => 1 << 5,
         }
     }
@@ -70,6 +73,7 @@ pub struct Modern<T: Transport> {
     multiplier: u32,
     ready: bool,
     kind: DeviceKind,
+    negotiated_low: u32,
 }
 impl<T: crate::InterruptSetup> Modern<T> {
     pub(crate) fn prepare_interrupts(&mut self, route: &T::Route) -> Result<u16, Error> {
@@ -171,6 +175,7 @@ impl<T: Transport> Modern<T> {
             multiplier,
             ready: false,
             kind,
+            negotiated_low: 0,
         })
     }
     pub fn reset(&mut self, attempts: usize) -> Result<(), Error> {
@@ -208,10 +213,12 @@ impl<T: Transport> Modern<T> {
         if self.common.read(&mut *self.backend, 4, Width::U32)? & 1 == 0 {
             return Err(Error::Features);
         }
-        let low = self.kind.features_low();
-        if low != 0 {
+        let mut low = self.kind.features_low();
+        if low != 0 || self.kind == DeviceKind::Block {
             self.common.write(&mut *self.backend, 0, Width::U32, 0)?;
-            if self.common.read(&mut *self.backend, 4, Width::U32)? & low != low {
+            let offered=self.common.read(&mut *self.backend, 4, Width::U32)?;
+            if self.kind == DeviceKind::Block { low |= offered & (1 << 5); }
+            if offered & low != low {
                 return Err(Error::Features);
             }
         }
@@ -224,12 +231,14 @@ impl<T: Transport> Modern<T> {
         if s != 11 {
             return Err(Error::Features);
         }
+        self.negotiated_low = low as u32;
         // No MSI-X vector is installed; backend must leave MSI/MSI-X disabled.
         self.common
             .write(&mut *self.backend, 16, Width::U16, 0xffff)?;
         self.backend.enable_dma()?;
         Ok(())
     }
+    pub(crate) fn negotiated_low(&self)->u32 { self.negotiated_low }
     pub fn allocate(&mut self, layout: crate::queue::Layout) -> Result<T::Memory, Error> {
         self.backend.allocate(layout)
     }
