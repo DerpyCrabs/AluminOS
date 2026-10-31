@@ -1055,6 +1055,7 @@ fn architecture_check(root: &Path) -> Result<()> {
 // It does not rebuild the historical dual-target suite during x86-only work.
 fn browser_host_checks(root:&Path)->Result<()> {
     derp_host_checks(root)?;
+    presentation_handoff_checks(root)?;
     checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-chrome/Cargo.toml", "--target-dir"])
         .arg(root.join("target/browser-chrome")).current_dir(root))?;
     checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-interaction/Cargo.toml", "--target-dir"])
@@ -1108,8 +1109,16 @@ fn derp_host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_open_binding_test.py")))?;
     Ok(())
 }
+fn presentation_handoff_checks(root: &Path) -> Result<()> {
+    for script in ["test_handoff.py", "test_package.py"] {
+        checked(Command::new("python3").arg("-B")
+            .arg(root.join("toolchains/cxx/arm-browser/presentation-handoff").join(script)))?;
+    }
+    Ok(())
+}
 fn host_checks(root: &Path) -> Result<()> {
     derp_host_checks(root)?;
+    presentation_handoff_checks(root)?;
     checked(
         Command::new("rustup")
             .args([
