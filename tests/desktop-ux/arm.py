@@ -312,7 +312,7 @@ def run_flow(image_json,backend,runtime,output,width=1920,height=1080):
         with Session(runtime,output/'vm',fat,output/'gateway.log',width,height) as session:
             spec=importlib.util.spec_from_file_location('desktop_ux_display',Path(__file__).with_name('display.py'))
             display=importlib.util.module_from_spec(spec);spec.loader.exec_module(display)
-            session.mode_peer=display.negotiate(session,width,height)
+            session.mode_peer=display.negotiate(session,width,height,require_shell_paint=True)
             spec=importlib.util.spec_from_file_location('desktop_ux_arm_metrics',Path(__file__).with_name('metrics.py'))
             metrics=importlib.util.module_from_spec(spec);spec.loader.exec_module(metrics)
             vcpus=[cpu['thread-id'] for cpu in session.call('query-cpus-fast')]

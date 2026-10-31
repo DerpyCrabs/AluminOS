@@ -1,11 +1,24 @@
 """Display readiness must prove actual pixels and both native/public extents."""
 import unittest
-from display import ppm_size,validate_ready,validate_observation
+from display import ppm_size,validate_ready,validate_observation,validate_shell_paint
+import oracle
 
 def frame(width,height):return f'P6\n{width} {height}\n255\n'.encode()+bytes(width*height*3)
 def tags(width,height):return f'output-mode width={width} height={height} viewport=960x604\nShell viewport view=2 width={width} height={height}\n'
 
 class DisplayAdmission(unittest.TestCase):
+    def test_shell_paint_requires_latest_matching_overlay(self):
+        pixels=frame(8,6);regions=[(0,0,8,6)]
+        value,count=oracle.fingerprint(oracle.parse_ppm(pixels),regions)
+        proof=f'shell-overlay view=2 source={value:016x} output={value:016x} samples={count} nonuniform=true regions={regions}\n'
+        result=validate_shell_paint(proof,pixels)
+        self.assertEqual(result['shell_overlay_samples'],count)
+        self.assertEqual(result['shell_overlay_fingerprint'],f'{value:016x}')
+        for serial,ppm in [('',pixels),(proof,pixels[:-1]+b'\xff'),
+                (proof+proof.replace(f'{value:016x}','0000000000000000'),pixels),
+                (proof.replace('nonuniform=true','nonuniform=false'),pixels),
+                (proof.replace('view=2','view=3'),pixels)]:
+            with self.subTest(serial=serial),self.assertRaises(ValueError):validate_shell_paint(serial,ppm)
     def test_already_active_initial_extent_uses_current_evidence(self):
         serial=tags(8,6)
         result=validate_observation(serial,frame(8,6),8,6,[8,6],len(serial))

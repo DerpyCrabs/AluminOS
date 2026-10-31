@@ -12,6 +12,19 @@ rendered initial/second Library and Source browsing in `target/memory02/eager/`;
 the actual populated body and shell overlay were inspected. Both memory01
 preflight failures remain archived. This does not qualify the memory workload.
 
+The verbose ARM workflow additionally gates the first launcher input on its
+latest view2 nonuniform overlay proof matching newly captured raster pixels.
+Missing, stale, mismatched and wrong-view proof rejects; no input retry or
+dimensions-only fallback is used. Existing x86 readiness behavior is unchanged.
+Six final Spark1 display controls pass in `target/display-painted-final01/`;
+both actual memory04 initial captures independently replay against the final
+helper (`raw-replay.json`). The executed helper differs only in a diagnostic
+field name (`shell_overlay_sha` was a 16-digit FNV fingerprint, now correctly
+`shell_overlay_fingerprint`) and explanatory docstring. Both policies passed
+their initial/second Library launches and Source browsing; the reserve Library
+capture was inspected. Six ARM admission/build-plan controls also pass in
+`target/reserve-admission-arm02-painted.log`.
+
 The baseline establishes real failures and a repeatable remote workflow; it
 does not qualify the OS as complete. ARM execution belongs to the Sparks and
 x86 execution to `mind`. No guest or test executable ran on the personal

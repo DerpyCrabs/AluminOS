@@ -2,6 +2,8 @@
 
 Protocol matches scripts/test-gpu-mode.py. A requested QEMU extent is not proof
 of the guest's active output or public shell Page viewport.
+The verbose ARM workflow additionally requires its latest painted shell overlay
+to match the scanout before any launcher input; absent proof never falls back.
 """
 import json
 from pathlib import Path
@@ -9,6 +11,7 @@ import re
 import socket
 import struct
 import time
+import oracle
 
 
 def exact(peer,count):
@@ -53,7 +56,15 @@ def validate_observation(serial,ppm,width,height,initial,offset):
     return result
 
 
-def negotiate(session,width,height,timeout=45):
+def validate_shell_paint(serial,ppm):
+    proof=oracle.latest_proof(serial,2,'overlay')
+    if proof is None:raise ValueError('initial shell overlay has not painted')
+    if oracle.fingerprint(oracle.parse_ppm(ppm),proof['regions'])!=(proof['source'],proof['count']):
+        raise ValueError('latest shell overlay does not match current scanout')
+    return {'shell_overlay_samples':proof['count'],'shell_overlay_fingerprint':f'{proof["source"]:016x}'}
+
+
+def negotiate(session,width,height,timeout=45,require_shell_paint=False):
     if not 1<=width<=65535 or not 1<=height<=65535:raise ValueError('extent exceeds VNC u16 wire representation')
     run=Path(session.configuration['run']).resolve();out=run/'display-preflight';out.mkdir(exist_ok=False)
     started=time.monotonic_ns();deadline=time.monotonic()+timeout
@@ -89,7 +100,9 @@ def negotiate(session,width,height,timeout=45):
             capture_end=time.monotonic_ns()
             result['captures'].append({'path':str(capture),'start_ns':capture_start,'end_ns':capture_end,'duration_ms':(capture_end-capture_start)/1e6})
             try:
-                checked=validate_observation(serial,capture.read_bytes(),width,height,initial,offset)
+                pixels=capture.read_bytes()
+                checked=validate_observation(serial,pixels,width,height,initial,offset)
+                if require_shell_paint:checked.update(validate_shell_paint(serial,pixels))
                 result.update(checked,ready_ns=capture_end)
                 (out/'mode.json').write_text(json.dumps(result,indent=2)+'\n')
                 return peer
