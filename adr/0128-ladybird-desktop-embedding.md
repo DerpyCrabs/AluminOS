@@ -127,7 +127,7 @@ café edit/copy/paste across views, native preedit overlay, semantic Chinese com
 and clipboard transfer, late-notification ignore, real close/join/FIFO, and resumed
 primary input. Both omitted-primary-forward and omitted-UI-route actual guests
 fail their corresponding revision oracle. This accepts textarea integration only;
-CJK font fallback/glyphs, contenteditable, CtrlL, navigation/history, primary close,
+CJK font fallback/glyphs, contenteditable and primary close,
 resize-inflight, title usability at small modes and normal app lazy-editor readiness
 remain separate requirements. No full input or shell completion follows.
 
@@ -163,3 +163,14 @@ keeps Busy cleanup releases, fully invalidates and negotiates all live producers
 The mode77 actual ARM64px/recovery/edit/close/fresh-view gate and mutation controls
 are recorded in the README. This accepts that scoped recovery, not every possible
 hardware mode, general performance or full shell/media completion.
+
+
+Browser navigation tasks own bounded UTF-8 URL bytes plus AppWindowId/ViewId,
+revalidate the same live ordinary identity after leaving the native borrow, and
+invoke the original primary entry or public Page load/traverse/reload methods.
+Application bindings/profiles are never installed through URL navigation.
+Diagnostic current-document observation is read-only and does not drive UI
+revision/events or scheduling. The navigation84 actual ARM HTTP/document/visible
+response/input/retirement gate distinguishes fresh reloads from legal cached
+history restoration, with omission/marker/ordering controls. Primary close and
+inflight resize remain separate obligations; no browser algorithm is wrapped.

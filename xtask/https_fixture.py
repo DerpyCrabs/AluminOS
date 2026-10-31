@@ -90,6 +90,25 @@ media.onplaying=render;media.onpause=render;media.onended=()=>{media.pause();ren
     return page.replace(b'/native-tone.wav',f'/native-tone.{codec}'.encode())
 
 
+def shell_navigation_page(nonce, page, visit):
+    """Finite ordinary HTML; each successful response has fresh visible pixels."""
+    if page not in ('a','b') or not 1 <= visit <= 127 or not re.fullmatch('[0-9a-f]{32}',nonce):
+        raise ValueError('invalid navigation fixture identity')
+    color=(32+visit,80+(visit*37)%160,96+(visit*53)%128)
+    payload=('''<!doctype html><meta charset="utf-8"><title>Navigation %s response %d</title>
+<style>*{box-sizing:border-box}body{margin:0;padding:32px;color:#182033;background:#f4f6fb;font:20px Arial,sans-serif}
+h1{margin:0 0 16px;font-size:32px}#marker{position:fixed;right:16px;top:16px;width:40px;height:16px;background:rgb(%d,%d,%d)}
+#edit-marker{position:fixed;right:16px;top:40px;width:40px;height:16px;background:rgb(180,0,0)}
+#identity{padding:16px;background:#dceeff;border-left:12px solid #2468c4}label{position:absolute;left:32px;top:200px}
+textarea{position:absolute;left:32px;top:230px;width:420px;height:120px;padding:12px;border:2px solid #61708a;background:white;color:#182033;font:28px Arial,sans-serif;resize:none}
+output{position:absolute;left:32px;top:390px;white-space:pre-wrap}</style>
+<div id="marker"></div><div id="edit-marker"></div><h1>Browser navigation %s</h1><div id="identity">Response %d<br>Nonce: %s</div>
+<label for="source">Real document editor</label><textarea id="source"></textarea><output id="value">Value: </output>
+<script>const source=document.getElementById('source');source.addEventListener('input',()=>{document.getElementById('value').textContent='Value: '+source.value;document.getElementById('edit-marker').style.backgroundColor=source.value==='n'?'rgb(17,196,139)':source.value==='nn'?'rgb(157,49,221)':'rgb(180,0,0)'})</script>
+''' % (page,visit,*color,page,visit,nonce)).encode('utf-8')
+    return payload,color
+
+
 def browser_page(nonce):
     if len(nonce) != 32 or any(c not in '0123456789abcdef' for c in nonce):
         raise ValueError('invalid browser nonce')
@@ -219,6 +238,8 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
     audio_codec=(directory/'audio-codec').read_text().strip() if (directory/'audio-codec').exists() else 'wav'
     if audio_codec not in ('wav','flac'):raise ValueError('unsupported audio fixture codec')
+    navigation_visit=0
+    navigation_lock=threading.Lock()
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def log_message(self, *args):
@@ -276,7 +297,22 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
         do_PATCH = do_POST
         do_DELETE = do_POST
         def do_GET(self):
+            nonlocal navigation_visit
             if self.derp_proxy(): return
+            if self.path.startswith('/shell-navigation/'):
+                if not shell_input or self.path not in ('/shell-navigation/a','/shell-navigation/b'):
+                    self.send_error(404);return
+                if self.headers.get_all('Host')!=['aluminos.test']:
+                    self.send_error(400);return
+                with navigation_lock:
+                    if navigation_visit>=127:self.send_error(503);return
+                    navigation_visit+=1;visit=navigation_visit
+                page=self.path[-1];payload,color=shell_navigation_page(nonce,page,visit)
+                self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8')
+                self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store')
+                self.send_header('Connection','close');self.end_headers();self.wfile.write(payload);self.wfile.flush()
+                print(f'NAVIGATION RESPONSE page={page} visit={visit} color={color[0]},{color[1]},{color[2]} nonce={nonce}',flush=True)
+                return
             if self.path in ('/native-audio','/native-tone.wav','/native-tone.flac') and self.headers.get_all('Host')==['aluminos.test']:
                 tone=self.path!='/native-audio'
                 payload=(directory/'native-tone.flac').read_bytes() if self.path=='/native-tone.flac' else native_audio_tone() if tone else native_audio_page(audio_codec)

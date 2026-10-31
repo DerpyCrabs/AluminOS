@@ -1034,7 +1034,9 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
     checked(Command::new("cargo").args(["test","--locked","-p","xtask","--test","browser","--lib","--bin","xtask"]).current_dir(root))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
+    checked(Command::new("python3").arg(root.join("xtask/test_navigation_fixture.py")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
+    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     architecture_check(root)
 }
 // Explicit x86 input work verifies the affected scene/guest state and QMP pump.
@@ -1128,9 +1130,11 @@ fn host_checks(root: &Path) -> Result<()> {
     }
     checked(Command::new("python3").arg(root.join("xtask/test_memory_takeover.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_https_fixture.py")))?;
+    checked(Command::new("python3").arg(root.join("xtask/test_navigation_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_audio_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
+    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/native_oracle_test.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/scheduler_oracle_test.py")))?;

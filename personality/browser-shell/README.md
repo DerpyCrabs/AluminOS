@@ -55,10 +55,10 @@ python3 scripts/test-shell.py <fresh-boot-evidence> artifacts/shell/<new-run> --
 python3 scripts/test-shell-oracle.py
 ```
 
-Full acceptance remains open beyond the accepted textarea Interaction path:
-CtrlL, contenteditable, navigation/history/primary close, app veto/reopen,
-and integrated multiview display-mode/media workflows. Navigation methods and
-primary close still explicitly reject; source compilation is not guest evidence.
+Full acceptance remains open beyond the accepted textarea/desktop CtrlL,
+scoped navigation/history/reload and display-mode paths. Contenteditable,
+primary close, app veto/reopen and complete media workflows remain separate;
+primary close still explicitly rejects.
 
 Compile in the dedicated runner tree (generated output stays ignored):
 
@@ -150,7 +150,7 @@ pinned fallback bundle. Fresh CtrlL62/address64 succeeds, including native edito
 selection. CtrlL60/61 and the no-repair stateful address64 replay failed after secondary
 close/resumed-primary input: a disabled disconnected decoration button remained
 the owned desktop document focus target, so raw keys did not reach Window.
-Native navigation/history and primary close continue to reject explicitly.
+Native navigation/history are qualified by the later navigation84 gate; primary close still rejects explicitly.
 The separate finite40ms beforeinput workload exists only for a future inflight
 resize diagnostic, is not entered by the normal gate, and grants no resize
 acceptance. Native usable-area reflow/title reachability is still required.
@@ -195,8 +195,8 @@ otherwise identical focus72 source fails the actual connected-editor assertion.
 Raw QMP, pristine VARS, exact executed helpers, sources and rasters remain in
 those ignored run directories. Earlier70 selected the address but missed the
 probe due to a notification/ACK test-hook race;71 fixes the hook by examining
-each newly completed key once. CJK glyphs, contenteditable, navigation/history,
-primary close, inflight resize and normal app lazy-editor readiness remain open.
+each newly completed key once. CJK glyphs, contenteditable, primary close,
+inflight resize and normal app lazy-editor readiness remain open; navigation/history are qualified below.
 
 Native usable-area reflow reserves40px above browser/application frames. The
 shell overlay still covers the complete output. `shell::fit_window(&Desktop,Rect)`
@@ -276,3 +276,51 @@ identical shell proofs;75 emitted proof before its mode acknowledgement, outside
 the oracle's fresh phase.77 logs committed geometry before fully repainting and
 freshly attesting pixels. All earlier data remain preserved. No engine/archive,
 UI asset, unsafe budget or hardware-driver semantics change follows this fix.
+
+
+Browser chrome now admits navigation/reload/history through owned native tasks.
+Primary navigation calls the unchanged entry_v1_navigate. Additional ordinary
+windows use the existing real-URL factory/load API; both use public Page history
+and reload. Tasks capture AppWindowId, exact ViewId and owned bounded HTTPS URL,
+then revalidate the same live non-application identity outside all native borrows.
+Applications keep their own native profile/bindings and reject these browser
+operations. URL admission rejects non-HTTPS/empty/oversized input before parsing.
+No engine archive, primary implementation, host notification or input epoch changes.
+
+The finite input diagnostic alone logs public current Document ID/readiness/URL.
+That observation has its own plain signature, creates no GC roots, and does not
+enter the product UI revision or dispatch any extra page event/task/checkpoint.
+The additive serve_browser-only /shell-navigation/a and /b return distinct visible
+per-response markers and input-value paint markers, with no timer. Existing
+/browser bytes/default and Audio/Desktop handlers are unchanged; real trusted TLS
+controls check isolation, response freshness and the pinned baseline byte hash.
+
+`python3 scripts/test-shell-navigation.py BOOT artifacts/shell/NEW` passes on
+Spark2 against the frozen image
+`target/xtask/logs/run-1793424491113791658-3839351/aarch64-browser-gpu-1793424521584923026-3839351`.
+Actual `artifacts/shell/nav84-public-page` requires primary and secondary navigate,
+back/forward, fresh reload HTTP/current document/response-specific pixels, real
+post-reload editing and painted value, ordered secondary collection/FIFO/native
+removal, resumed primary painted editing, rejected plain HTTP with unchanged
+current document, and QMP quit0. Actual n glyphs and value echoes in83 were
+inspected;84 uses identical native code plus a stronger executable retirement
+order predicate. History accepts saved document/marker restoration without GET;
+this pinned run performed new requests on traversal. It never requires a globally
+fresh identity for history, only the correct active document/content.
+
+Matched old unsupported navigation bindings in79 and final85 fail first primary
+navigation. Final84/85 frozen manifests differ only in NativeBridge.cpp: two
+early false returns reproduce the original unsupported navigation/history behavior.
+Five qualifier controls reject stale/incomplete/wrong documents, wrong response
+identity and reordered/incorrect retirement; cached-history restoration is a
+positive control. Permissive document/marker and stale-response-color mutations
+fail. Normal and diagnostic4-object compiles, all8-object/bare kernel build,
+existing HTTPS/audio fixture checks, full ARM xtask host-test and source policy
+pass (nav84-host-test.log). Default and
+explicit Browser host paths register the new TLS and qualifier tests.
+Earlier80 was a harness cache error across a new history Document;81's native
+caret-only edit gate captured before paint, so it is not rendered-edit acceptance.
+Their data and82 compiled-only candidate remain retained;83/84 require the actual
+input-value paint marker. Primary close, resize while input is inflight,
+contenteditable/general CJK fallback and normal app lazy-editor readiness remain
+unaccepted. No full shell/media completion follows this milestone.

@@ -18,6 +18,7 @@
 #include <AK/StringBuilder.h>
 #include <AK/HashTable.h>
 #include <LibURL/Parser.h>
+#include "../libc/browser-entry/entry.h"
 #include <AluminOSBrowser/OwnedTask.h>
 #include <LibWeb/HTML/TraversableNavigable.h>
 extern "C" {
@@ -41,7 +42,7 @@ namespace {
 u64 last_revision=0;
 using JS::Value;
 void put(JS::Object& object,StringView name,Value value) {object.define_direct_property(Utf16FlyString::from_utf8(name),value,JS::Attribute::Enumerable);}
-struct Metadata {String title;String url;bool back=false,forward=false;};
+struct Metadata {String title;String url;bool back=false,forward=false;u64 document=0;bool complete=false;};
 Metadata metadata(u64 view) {
     // Copy non-GC metadata before any JS object allocation. Each browser keeps
     // its actual PageClient ownership; this adapter only reads its metadata.
@@ -50,6 +51,8 @@ Metadata metadata(u64 view) {
         auto document=candidate->active_document();if (!document) break;
         auto& traversable=static_cast<Web::HTML::TraversableNavigable&>(*candidate);
         Metadata data{document->title().to_utf8(),document->url().serialize()};
+        data.document=static_cast<u64>(static_cast<i64>(document->unique_id()));
+        data.complete=document->ready_state()=="complete"sv;
         auto current=traversable.current_session_history_step();
         for (auto step:traversable.get_all_used_history_steps()) {data.back|=step<current;data.forward|=step>current;}
         return data;
@@ -60,10 +63,31 @@ u64 metadata_revision=1;
 String previous_signature;
 void refresh_metadata(ShellSnapshot const& data) {
     StringBuilder signature;signature.appendff("{}:{}:{}:{}:{};",data.revision,data.focused,data.output_width,data.output_height,data.count);
+#ifdef ALUMINOS_SHELL_INPUT_PROBE
+    StringBuilder documents;
+#endif
     for (u32 i=0;i<data.count;++i) {auto window=aluminos_shell_window_v1(i);auto m=metadata(window.view);
-        signature.appendff("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",window.id,window.view,window.x,window.y,window.width,window.height,window.application,window.closing,m.title.byte_count(),m.title,m.url.byte_count(),m.url,m.back,m.forward);}
+        signature.appendff("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",window.id,window.view,window.x,window.y,window.width,window.height,window.application,window.closing,m.title.byte_count(),m.title,m.url.byte_count(),m.url,m.back,m.forward);
+#ifdef ALUMINOS_SHELL_INPUT_PROBE
+        if (!window.application) documents.appendff("{}:{}:{}:{}:{};",window.view,m.document,m.complete,m.url.byte_count(),m.url);
+#endif
+    }
     auto next=signature.to_string_without_validation();
     if (next!=previous_signature) {previous_signature=move(next);++metadata_revision;}
+#ifdef ALUMINOS_SHELL_INPUT_PROBE
+    // Read-only finite observation. Document readiness/identity does NOT enter
+    // the UI revision or dispatch any extra event/task/checkpoint to the page.
+    static String previous_documents;
+    auto current_documents=documents.to_string_without_validation();
+    if (current_documents!=previous_documents) {
+        previous_documents=move(current_documents);
+        for (u32 i=0;i<data.count;++i) {
+            auto window=aluminos_shell_window_v1(i);if (!window.id || window.application) continue;
+            auto m=metadata(window.view);
+            dbgln("Shell browser document view={} id={} complete={} url={}",window.view,m.document,m.complete,m.url);
+        }
+    }
+#endif
 }
 JS::ThrowCompletionOr<Value> snapshot(u64,JS::VM& vm)
 {
@@ -117,10 +141,14 @@ ShellWindow window_by_id(u64 id) {
     for (u32 i=0;i<state.count;++i) {auto window=aluminos_shell_window_v1(i);if (window.id==id) return window;}
     return {};
 }
+bool browser_url(String const& url) {
+    if (!url.byte_count() || url.byte_count()>8192) return false;
+    auto parsed=URL::Parser::basic_parse(url);
+    return parsed.has_value() && parsed->scheme()=="https"sv && !parsed->serialized_host().is_empty();
+}
 JS::ThrowCompletionOr<Value> create_browser(u64,JS::VM& vm) {
     auto url=TRY(vm.argument(0).to_string(vm));
-    auto parsed=URL::Parser::basic_parse(url);
-    if (!parsed.has_value() || parsed->scheme()!="https"sv || parsed->serialized_host().is_empty() || url.byte_count()>8192 || aluminos_shell_snapshot_v1().count>=6) return Value(false);
+    if (!browser_url(url) || aluminos_shell_snapshot_v1().count>=6) return Value(false);
     // The complete UTF-8 launch is owned by a native task; neither VM nor native
     // State/Desktop borrows survive into document construction or callbacks.
     auto task=AluminOSBrowser::owned_task([url=move(url)] {
@@ -161,16 +189,50 @@ void poll_browser_stops() {
         aluminos_shell_v1_forget_stopped(view);browser_stops.remove(view);
     }
 }
+GC::Ptr<Web::HTML::TraversableNavigable> traversable(u64 view) {
+    for (auto const& candidate:Web::HTML::all_navigables()) {
+        if (candidate->is_top_level_traversable() && !candidate->has_been_destroyed() && candidate->page().client().id()==view)
+            return static_cast<Web::HTML::TraversableNavigable&>(*candidate);
+    }
+    return nullptr;
+}
+JS::ThrowCompletionOr<Value> navigate(u64,JS::VM& vm) {
+    auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();if (!id.has_value()) return Value(false);
+    auto window=window_by_id(id.value());if (!window.id || window.application || window.closing) return Value(false);
+    auto url=TRY(vm.argument(1).to_string(vm));if (!browser_url(url)) return Value(false);
+    auto task=AluminOSBrowser::owned_task([id=window.id,view=window.view,url=move(url)] {
+        auto window=window_by_id(id);if (!window.id || window.view!=view || window.application || window.closing) return;
+        auto bytes=url.bytes();
+        auto status=window.view==1?aluminos_browser_entry_v1_navigate(bytes.data(),bytes.size())
+            :aluminos_shell_v1_load_url(window.view,bytes.data(),bytes.size());
+        dbgln("Shell browser navigate view={} status={}",window.view,status);
+    });
+    return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
+}
+JS::ThrowCompletionOr<Value> history(JS::VM& vm,int delta) {
+    auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();if (!id.has_value()) return Value(false);
+    auto window=window_by_id(id.value());if (!window.id || window.application || window.closing) return Value(false);
+    auto state=metadata(window.view);if ((delta<0 && !state.back)||(delta>0 && !state.forward)) return Value(false);
+    auto task=AluminOSBrowser::owned_task([id=window.id,view=window.view,delta] {
+        auto window=window_by_id(id);if (!window.id || window.view!=view || window.application || window.closing) return;
+        auto target=traversable(window.view);if (!target) return;
+        if (delta) target->page().traverse_the_history_by_delta(delta);else target->page().reload();
+        dbgln("Shell browser history view={} delta={}",window.view,delta);
+    });
+    return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
+}
+JS::ThrowCompletionOr<Value> back(u64,JS::VM& vm) {return history(vm,-1);}
+JS::ThrowCompletionOr<Value> forward(u64,JS::VM& vm) {return history(vm,1);}
+JS::ThrowCompletionOr<Value> reload(u64,JS::VM& vm) {return history(vm,0);}
 JS::ThrowCompletionOr<Value> open_application(u64,JS::VM& vm) {
     auto name=TRY(vm.argument(0).to_string(vm));
     return Value(name=="derp"sv && aluminos_shell_open_application_v1(1)!=0);
 }
-JS::ThrowCompletionOr<Value> unsupported(u64,JS::VM&) {return Value(false);}
 void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
     AluminOSShell::Method const methods[]={ {"setInteractiveRegions"sv,1,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
         {"openApplication"sv,1,open_application},{"createBrowser"sv,1,create_browser},{"close"sv,1,close_window},{"setBounds"sv,5,bounds},
-        {"navigate"sv,2,unsupported},{"back"sv,1,unsupported},{"forward"sv,1,unsupported},{"reload"sv,1,unsupported} };
+        {"navigate"sv,2,navigate},{"back"sv,1,back},{"forward"sv,1,forward},{"reload"sv,1,reload} };
     AluminOSShell::install_bindings(realm,global,view,"aluminosShell"sv,methods);
 }
 }
