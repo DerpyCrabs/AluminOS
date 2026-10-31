@@ -677,3 +677,27 @@ The matching ambient `ALUMINOS_X86_TRIAL_STORE` is cleared as well: the root
 selector rejects orphan trial-store settings. Its actual-launcher mutation is
 red before clearing and all four controls pass afterward. The explicit original
 closure directory/bridge pair remains forwarded unchanged.
+
+First bounded x86 native-app attempt02 is terminal (source1ff7869 atop reviewed
+f4d8b8f/8838030, original76-archive closure, TCG1CPU8GiB, current normal OL shell
+bundle and unchanged66 native-feed+focus app assets). The existing launch helper
+returns its finite ready/root-delivery/render predicate true after101.847s,
+including26.05s kernel build; view3/app2,15 distinct assets, root files200 and
+native SSE200 are present. Independent final QMP013 was inspected: toolbar/Home
+and Loading/empty content, NOT a usable populated library. This does NOT accept
+x86 app workflows, clipboard, feed progress, close/reopen or media. The helper
+stops at the first matching nonuniform frame; file completion occurs near stop.
+No cause is inferred from that finite sample or from the separately reported
+shared URL-factory dummy-document bug. No extra guest or app workaround follows
+while the shell/root factory fix is pending.
+
+Raw source/build/firmware/closure/QMP/HTTP/captures remain in own Spark3 x86 lane:
+`artifacts/native-x86-launch02/` and
+`target/xtask/logs/run-1793436993888722784-2909042/x86_64-browser-gpu-1793437022284639265-2909042/`.
+The evidence manifest SHA is11c39b2f53a18d62a3935cf42295dfdb7c8ba46205bf22991ba0159991ad59c8.
+Only owned production backend PID2900713 was stopped after validating its exact
+executable/cwd; cleanup records zero remaining owned QEMU processes. The existing
+launch helper used its process-group termination path, not a native lifecycle
+or orderly-close acceptance. Earlier pre-VM setup failures (missing Cargo PATH,
+missing production flag) remain retained. Local inspected capture is
+`target/derp-x86-parity/launch02/final.png`.
