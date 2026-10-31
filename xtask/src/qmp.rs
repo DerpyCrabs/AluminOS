@@ -331,6 +331,13 @@ pub fn run_browser_audio_qmp(cmd:&mut Command,timeout:Duration,log_path:&Path,se
     run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(Diagnostic::Audio),false)
         .map(|(c,l,d,_,t)|(c,l,d,t))
 }
+/// Physical control/capture lane for the explicit combined profile. Startup and
+/// snapshots alone grant no media acceptance; the case owns its separate oracle.
+pub fn run_browser_desktop_media_qmp(cmd:&mut Command,timeout:Duration,log_path:&Path,serial:&Path,screenshot:&Path)
+    ->io::Result<(Completion,Lifecycle,DisplayEvidence,TextEvidence)> {
+    run_inner(cmd,timeout,log_path,Some((serial,screenshot)),None,None,false,false,Some(Diagnostic::DesktopMedia),false)
+        .map(|(c,l,d,_,t)|(c,l,d,t))
+}
 fn check_browser(path:&Path, phase:&str, log_path:&Path, timeout:Duration)->io::Result<bool> {
     let log=fs::File::create(log_path.with_file_name(format!("browser-{phase}-check.txt")))?;
     let source=format!("ns={{'__name__':'ppm_parser'}}\nexec({},ns)\nparse=ns['parse']\npixel=ns['pixel']\n{}",
@@ -380,7 +387,7 @@ fn check_input(path: &Path, phase: &str, log_path: &Path, timeout: Duration) -> 
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Diagnostic {Google,Speedometer,Audio}
+enum Diagnostic {Google,Speedometer,Audio,DesktopMedia}
 fn run_inner(
     cmd: &mut Command,
     timeout: Duration,
@@ -399,6 +406,7 @@ fn run_inner(
     InputEvidence,
     TextEvidence,
 )> {
+    let desktop_media_diagnostic=google_diagnostic==Some(Diagnostic::DesktopMedia);
     let speedometer_diagnostic = google_diagnostic == Some(Diagnostic::Speedometer);
     let audio_diagnostic = google_diagnostic == Some(Diagnostic::Audio);
     let audio_lifecycle=audio_diagnostic && std::env::var("ALUMINOS_AUDIO_LIFECYCLE").as_deref()==Ok("1");
@@ -442,7 +450,7 @@ fn run_inner(
     let pinning=std::env::var("ALUMINOS_QEMU_PINNING").ok().map(|spec|parse_pinning(&spec)).transpose()?;
     let mut child = cmd.spawn()?;
     let started = Instant::now();
-    let control = log_path.with_file_name("google-input.jsonl");
+    let control = log_path.with_file_name(if desktop_media_diagnostic {"desktop-media-input.jsonl"}else{"google-input.jsonl"});
     if google_diagnostic {fs::write(&control, "")?;}
     let input_latency = std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1");
     let mut latency_capture_sent = 0u64;
@@ -457,7 +465,7 @@ fn run_inner(
             .ok_or_else(||io::Error::other("page monotonic clock regressed"))
     };
     if page_load && !google_diagnostic { return Err(io::Error::other("page-load capture requires diagnostic browser")); }
-    let capture_interval = if page_load { Duration::from_millis(10) } else if audio_diagnostic {Duration::from_millis(100)} else { Duration::from_secs(5) };
+    let capture_interval = if page_load { Duration::from_millis(10) } else if audio_diagnostic {Duration::from_millis(100)} else if desktop_media_diagnostic {Duration::from_secs(1)} else { Duration::from_secs(5) };
     let mut page_capture_begin = None;
     let mut page_navigation_action = None;
     let mut control_sent = 0usize;
@@ -569,7 +577,7 @@ fn run_inner(
                         let audio_ends=serial.matches("AUDIO-CONSUMER end frames=").count();
                         let audio_begins=serial.matches("AUDIO-CONSUMER begin worker=").count();
                         let audio_target_reached=audio_ends>=if audio_lifecycle {3}else if audio_teardown || audio_controls {2}else{1};
-                        let stop_requested = fatal || speedometer_result_captured || (audio_diagnostic && ((audio_target_reached && audio_final_checked) || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
+                        let stop_requested = fatal || speedometer_result_captured || (desktop_media_diagnostic && log_path.with_file_name("desktop-media-stop").exists()) || (audio_diagnostic && ((audio_target_reached && audio_final_checked) || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
                             || (input_latency && log_path.with_file_name("input-latency-stop").exists());
                         let capture_requested = if input_latency {
                             match fs::read_to_string(log_path.with_file_name("input-latency-capture-request")) {

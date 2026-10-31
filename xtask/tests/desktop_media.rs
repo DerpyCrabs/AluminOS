@@ -1,0 +1,73 @@
+use std::path::Path;
+use xtask::{Arch,ImageCase};
+
+#[test]
+fn desktop_media_has_its_own_exact_one_cpu_eight_gib_launch() {
+    let case=ImageCase::BrowserDesktopMedia;
+    assert_eq!(case.id(),"browser-desktop-media");
+    assert_eq!(case.feature(),Some("test-browser-desktop-media"));
+    assert!(case.uses_browser_audio() && case.uses_gpu() && case.uses_network());
+    assert!(!case.is_smp());
+    assert!(!ImageCase::ALL.contains(&case));
+    let args=xtask::qemu_args_for_case(Arch::Aarch64,Path::new("/target/desktop/fat"),Path::new("/code"),Path::new("/vars"),case);
+    xtask::launch::validate_network_for_case(Arch::Aarch64,case,&args).unwrap();
+    assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,ImageCase::BrowserGpu,&args).is_err());
+    for (key,value) in [("-m","2048M"),("-smp","4")] {
+        let mut changed=args.clone();let at=changed.iter().position(|a|a==key).unwrap();changed[at+1]=value.into();
+        assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&changed).is_err());
+    }
+    let contract=std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::Aarch64,case)).unwrap();
+    for field in ["memory=8192MiB","cpus=1","network-host-https-endpoint=10.0.2.2:18444","fixture-endpoint=10.0.2.2:18444","initial-url=https://aluminos.test/desktop","host-app-origin=http://127.0.0.1:31983"] {assert!(contract.lines().any(|line|line==field),"missing {field}");}
+    assert_ne!(contract,std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::Aarch64,ImageCase::BrowserAudio)).unwrap());
+}
+
+#[test]
+fn desktop_media_rejects_unrelated_origins_and_diagnostic_audio_objects() {
+    xtask::desktop_media::validate_origin("http://127.0.0.1:31983").unwrap();
+    for origin in ["","http://127.0.0.1:31984","https://127.0.0.1:31983","http://localhost:31983","http://127.0.0.1:31983/desktop","http://user@127.0.0.1:31983"] {assert!(xtask::desktop_media::validate_origin(origin).is_err(),"accepted {origin}");}
+    xtask::desktop_media::validate_audio_selection("/target/normal.o@a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113").unwrap();
+    for audio in ["/target/controls.o@bf3f591474b2718bb3e042c7e043c357069729fadfe9b72b8417635707ea5090","normal.o@a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113",""] {assert!(xtask::desktop_media::validate_audio_selection(audio).is_err());}
+}
+
+#[test]
+fn desktop_media_requires_explicit_inputs_and_refuses_hidden_overrides() {
+    use std::collections::BTreeMap;
+    let base:BTreeMap<&str,String>=[
+        ("ALUMINOS_DERP_ORIGIN",xtask::desktop_media::ORIGIN),
+        ("ALUMINOS_AUDIO_PLATFORM","/target/normal.o@a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113"),
+        ("ALUMINOS_ARM_BROWSER_CANDIDATE",xtask::desktop_media::CANDIDATE),
+        ("ALUMINOS_ARM_TRIAL_STORE","/target/store"),
+        ("ALUMINOS_SHELL_COMPILE_COMMANDS","/target/cache/compile_commands.json"),
+        ("ALUMINOS_SHELL_ASSETS","/target/shell/dist"),
+    ].into_iter().map(|(k,v)|(k,v.into())).collect();
+    xtask::desktop_media::Selection::from_lookup(|k|base.get(k).cloned()).unwrap();
+    for missing in base.keys() {
+        assert!(xtask::desktop_media::Selection::from_lookup(|k|if k==*missing{None}else{base.get(k).cloned()}).is_err());
+    }
+    for (key,value) in [("ALUMINOS_AUDIO_CONTROL_TEST","1"),("ALUMINOS_AUDIO_NEGATIVE","1"),("ALUMINOS_DERP_ROOT","1"),("ALUMINOS_AUDIO_BROWSER_MEMORY","2048"),("ALUMINOS_SHELL_ASSETS","relative/dist")] {
+        assert!(xtask::desktop_media::Selection::from_lookup(|k|if k==key{Some(value.into())}else{base.get(k).cloned()}).is_err(),"accepted {key}");
+    }
+}
+
+#[test]
+#[ignore="explicit owned31983 backend transport probe; not native app acceptance"]
+fn desktop_media_fixture_uses_private_endpoint_and_explicit_real_origin() {
+    use std::{fs,process::Command,time::{SystemTime,UNIX_EPOCH}};
+    let directory=Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("target/desktop-media-fixture-tests")
+        .join(format!("{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir_all(directory.parent().unwrap()).unwrap();
+    xtask::network::prepare(&directory).unwrap();
+    let _fixture=xtask::network::Fixture::start_desktop_media(&directory,xtask::desktop_media::ORIGIN).unwrap();
+    let client=r#"
+import http.client,socket,ssl,sys
+from pathlib import Path
+root=Path(sys.argv[1]);trust=ssl.create_default_context(cafile=str(root/'ca.pem'))
+with socket.create_connection(('127.0.0.1',18444),timeout=3) as raw:
+ with trust.wrap_socket(raw,server_hostname='aluminos.test') as tls:
+  tls.sendall(b'GET /desktop HTTP/1.1\r\nHost: aluminos.test\r\nConnection: close\r\n\r\n')
+  response=http.client.HTTPResponse(tls);response.begin();data=response.read()
+  (root/'desktop-response.html').write_bytes(data)
+  assert response.status==200 and b'<script' in data
+"#;
+    assert!(Command::new("python3").args(["-c",client]).arg(&directory).status().unwrap().success());
+}

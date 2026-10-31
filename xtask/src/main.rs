@@ -150,8 +150,15 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
             "--target",
         ])
         .arg(&build_target);
-    if case==ImageCase::BrowserAudio {
+    if case.uses_browser_audio() {
         audio_platform_build_env(&mut cmd,invocation,env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1"));
+    }
+    if case==ImageCase::BrowserDesktopMedia {
+        let inputs=invocation.join("desktop-media-inputs");
+        let metadata:serde_json::Value=serde_json::from_slice(&fs::read(inputs.join("inputs.json"))?)?;
+        cmd.env("ALUMINOS_SHELL_COMPILE_COMMANDS",inputs.join("compile_commands.json"))
+            .env("ALUMINOS_SHELL_ASSETS",inputs.join("assets"))
+            .env("LD_LIBRARY_PATH",metadata["compiler_libraries"].as_str().ok_or("desktop compiler library path")?);
     }
     if native_x86 { cmd.arg("-Zjson-target-spec"); }
     // Separate build trees prevent feature-unification or stale artifact confusion.
@@ -166,7 +173,7 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
         }
     }
     if std::env::var("ALUMINOS_SHELL").ok().as_deref()==Some("1") {
-        if arch!=Arch::Aarch64 || case!=ImageCase::BrowserGpu {return Err("shell requires explicit ARM browser-gpu profile".into());}
+        if arch!=Arch::Aarch64 || !matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserDesktopMedia) {return Err("shell requires explicit ARM browser-gpu or desktop-media profile".into());}
         cmd.args(["--features","test-browser-shell"]);
     }
     if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
@@ -506,7 +513,7 @@ fn boot(
         binary
     } else {
         let binary = logs.join("qemu-system-aarch64");
-        let (input, binary_pin) = if case==ImageCase::BrowserAudio {
+        let (input, binary_pin) = if case.uses_browser_audio() {
             let slirp=env::var_os("ALUMINOS_AUDIO_SLIRP").map(PathBuf::from).ok_or("audio browser requires explicit copied ALUMINOS_AUDIO_SLIRP")?;
             fs::write(logs.join("libslirp.sha256"),verify(&slirp,pin("qemu_arm_network_slirp"))?)?;
             (env::var_os("ALUMINOS_AUDIO_QEMU").map(PathBuf::from).ok_or("browser audio requires pinned network-capable ALUMINOS_AUDIO_QEMU")?,"qemu_arm_browser_audio_binary")
@@ -538,7 +545,7 @@ fn boot(
         binary
     };
     let mut cmd = Command::new(&binary);
-    if case==ImageCase::BrowserAudio {
+    if case.uses_browser_audio() {
         let slirp=PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?);
         cmd.env("LD_LIBRARY_PATH",slirp.parent().ok_or("audio slirp parent")?);
     }
@@ -549,7 +556,7 @@ fn boot(
         .stderr(fs::File::create(logs.join("qemu.stderr.log"))?);
     fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
     let mut version_command=Command::new(&binary);
-    if case==ImageCase::BrowserAudio {version_command.env("LD_LIBRARY_PATH",PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?).parent().ok_or("audio slirp parent")?);}
+    if case.uses_browser_audio() {version_command.env("LD_LIBRARY_PATH",PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?).parent().ok_or("audio slirp parent")?);}
     let version = version_command.arg("--version").output()?;
     fs::write(logs.join("qemu-version.txt"), version.stdout)?;
     let mut https_fixture = if case.uses_network() && (!case.is_runtime_benchmark() || matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress | ImageCase::SmpBrowserShared)) {
@@ -562,6 +569,7 @@ fn boot(
             xtask::network::Fixture::start_speedometer(&root.join("toolchains/speedometer-2.0/server.py"), &directory)?
         } else if case == ImageCase::SmpForeign { xtask::network::Fixture::start_worker(&directory)? }
         else if case == ImageCase::SmpHttpStress { xtask::network::Fixture::start_stress(&directory)? }
+        else if case==ImageCase::BrowserDesktopMedia {xtask::network::Fixture::start_desktop_media(&directory,xtask::desktop_media::ORIGIN)?}
         else if case==ImageCase::BrowserAudio {xtask::network::Fixture::start_audio(&directory)?}
         else if case.is_browser() { xtask::network::Fixture::start_browser(&directory)? }
         else { xtask::network::Fixture::start(&directory)? })
@@ -624,7 +632,7 @@ fn boot(
         xtask::qmp::run_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl"))
             .map(|(c,l)| (c,l,xtask::display::DisplayEvidence::default(),xtask::input::InputEvidence::default(),xtask::text::TextEvidence::default()))
     } else if case.is_diagnostic_browser() {
-        let diagnostic = if case==ImageCase::BrowserAudio {xtask::qmp::run_browser_audio_qmp} else if case.is_speedometer() { xtask::qmp::run_browser_speedometer_qmp } else { xtask::qmp::run_browser_google_qmp };
+        let diagnostic = if case==ImageCase::BrowserDesktopMedia {xtask::qmp::run_browser_desktop_media_qmp} else if case==ImageCase::BrowserAudio {xtask::qmp::run_browser_audio_qmp} else if case.is_speedometer() { xtask::qmp::run_browser_speedometer_qmp } else { xtask::qmp::run_browser_google_qmp };
         diagnostic(&mut cmd,timeout,&logs.join("qmp.jsonl"),
             &logs.join("serial.log"),&logs.join("display.ppm"))
             .map(|(c,l,d,t)|(c,l,d,t.input,t))
@@ -693,7 +701,8 @@ fn boot(
         classify(arch, completion.status.code(), &serial, completion.timed_out, &lifecycle)
             .and_then(|v| (if case == ImageCase::SmpBrowserShared { xtask::smp::validate_browser_shared(&serial) } else if case == ImageCase::SmpHttpStress { xtask::smp::validate_http_stress(&serial) } else if case == ImageCase::SmpBrowserOwner { xtask::smp::validate_browser_owner(&serial) } else if case == ImageCase::SmpForeign { xtask::smp::validate_foreign(&serial) } else if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
     } else if case.is_diagnostic_browser() {
-        if case==ImageCase::BrowserAudio {xtask::browser::classify_audio(completion.status.code(),&serial,completion.timed_out,&lifecycle,&display_evidence)}
+        if case==ImageCase::BrowserDesktopMedia {Err("combined desktop media requires physical app/media/video and close/reopen evidence; not yet verified".into())}
+        else if case==ImageCase::BrowserAudio {xtask::browser::classify_audio(completion.status.code(),&serial,completion.timed_out,&lifecycle,&display_evidence)}
         else if case.is_speedometer() { xtask::browser::classify_speedometer_diagnostic(&serial) }
         else { xtask::browser::classify_google_diagnostic(&serial) }
     } else if case.is_browser() {
@@ -790,7 +799,8 @@ fn boot(
             if logs.join("speedometer-result.json").is_file() {
                 "unverified\nNative Speedometer 2.0 result schema validated and original JSON retained; actual final rendering and benchmark acceptance require review.\n"
             } else { "unverified\nOfficial Speedometer completion/result has not been verified.\n" }
-        } else { "unverified\nGoogle search interaction has not been verified.\n" };
+        } else if case==ImageCase::BrowserDesktopMedia {"unverified\nIntegrated desktop app/media/video and lifecycle acceptance remains pending.\n"}
+        else { "unverified\nGoogle search interaction has not been verified.\n" };
         fs::write(logs.join("diagnostic-outcome.txt"), message)?;
     }
     fs::write(
@@ -1129,7 +1139,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::BrowserAudio,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1144,7 +1154,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
-    if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio)) && target!="aarch64" {return Err("audio requires explicit ARM target".into());}
+    if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio|ImageCase::BrowserDesktopMedia)) && target!="aarch64" {return Err("audio requires explicit ARM target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }
         if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp)) {
@@ -1169,6 +1179,9 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
 fn run() -> Result<()> {
     let requested: Vec<String> = env::args().skip(1).collect();
     let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
+    let desktop_media_selection=if selected_case==Some(ImageCase::BrowserDesktopMedia) {
+        Some(xtask::desktop_media::Selection::from_env()?)
+    } else {None};
     let browser_candidate = match env::var("ALUMINOS_ARM_BROWSER_CANDIDATE") {
         Ok(value) => Some(value),
         Err(env::VarError::NotPresent) => None,
@@ -1263,7 +1276,14 @@ fn run() -> Result<()> {
                 .arg(invocation.join("browser-inputs")))?;
         }
     }
-    if selected_case==Some(ImageCase::BrowserAudio) {
+    if let Some(selection)=&desktop_media_selection {
+        checked(Command::new("python3").arg(source.join("xtask/prepare_desktop_media.py"))
+            .arg(&selection.commands).arg(&selection.assets).arg(invocation.join("desktop-media-inputs")))?;
+        fs::write(invocation.join("desktop-media-selection.json"),serde_json::to_vec_pretty(&serde_json::json!({
+            "origin":selection.origin,"url":xtask::desktop_media::URL,"endpoint":"10.0.2.2:18444","memory_mib":8192,"cpus":1,"audio":selection.audio,
+        }))?)?;
+    }
+    if selected_case.is_some_and(ImageCase::uses_browser_audio) {
         if env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1") {
             if env::var_os("ALUMINOS_AUDIO_PLATFORM").is_some(){return Err("negative audio must use original unavailable platform hook".into());}
             fs::write(invocation.join("audio-platform-selection.txt"),"upstream-unavailable-negative\n")?;

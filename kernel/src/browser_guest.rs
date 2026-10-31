@@ -398,7 +398,9 @@ static TLS_CLOCK:TlsClock = TlsClock;
 static TLS_ENTROPY:TlsEntropy = TlsEntropy;
 static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
 
-pub const INITIAL_URL: &str = if cfg!(feature="test-browser-audio") {
+pub const INITIAL_URL: &str = if cfg!(feature="test-browser-desktop-media") {
+    "https://aluminos.test/desktop"
+} else if cfg!(feature="test-browser-audio") {
     "https://aluminos.test/native-audio"
 } else if cfg!(feature="test-browser-derp-root") {
     "https://aluminos.test/"

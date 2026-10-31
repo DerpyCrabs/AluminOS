@@ -1,6 +1,7 @@
 pub mod smp;
 pub mod host_clock;
 pub mod browser;
+pub mod desktop_media;
 pub mod network;
 pub mod launch;
 pub mod display;
@@ -423,7 +424,7 @@ pub fn qemu_args_for_case(
         args.extend(["-device", "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
             "-device", "virtio-tablet-pci,disable-legacy=on,disable-modern=off"].map(str::to_owned));
     }
-    if matches!(case,ImageCase::Audio|ImageCase::BrowserAudio) {
+    if case==ImageCase::Audio || case.uses_browser_audio() {
         args.extend(["-audiodev".into(),format!("wav,id=audio0,path={}",fat.parent().unwrap().join("audio.wav").display()),
             "-device".into(),"virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off".into()]);
     }

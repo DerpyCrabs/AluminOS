@@ -143,7 +143,7 @@ pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str>
 /// Validate an explicitly selected network image and its exact memory budget.
 /// Public SMP desktop and large ARM browser profiles use separate 8GiB contracts.
 pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
-    if case==ImageCase::BrowserAudio {
+    if case.uses_browser_audio() {
         if arch!=Arch::Aarch64 {return Err("audio browser ARM only");}
         let base=audio_baseline(args)?;let base=gpu_framebuffer_baseline(arch,&base)?;
         return validate_network_framebuffer(arch,case,&base);
@@ -223,6 +223,7 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case==ImageCase::BrowserDesktopMedia {return include_bytes!("../../board/qemu-virt/browser-desktop-media-launch-contract.txt");}
     if case==ImageCase::BrowserAudio {return if audio_browser_memory().expect("audio memory")=="8192M" {
         include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt")
     } else {include_bytes!("../../board/qemu-virt/browser-audio-launch-contract.txt")};}

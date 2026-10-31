@@ -28,6 +28,16 @@ def derp_origin(value):
     return url.port
 
 
+def desktop_media_origin(value):
+    if derp_origin(value)!=31983:
+        raise ValueError('desktop media requires explicit loopback origin31983')
+    return 'http://127.0.0.1:31983'
+
+def serve_desktop_media(directory):
+    desktop_media_origin(os.environ.get('ALUMINOS_DERP_ORIGIN',''))
+    serve(directory,handshake_timeout=30,port=18444)
+
+
 def prepare(directory):
     directory = Path(directory)
     directory.mkdir(mode=0o700)
@@ -354,4 +364,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_desktop_media':serve_desktop_media, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])

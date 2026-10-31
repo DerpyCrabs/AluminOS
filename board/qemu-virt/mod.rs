@@ -80,5 +80,8 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("audio-launch-contract.txt");
 #[cfg(all(feature="test-browser-audio",not(feature="test-browser-audio-large")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-launch-contract.txt");
 
-#[cfg(feature="test-browser-audio-large")]
+#[cfg(all(feature="test-browser-audio-large",not(feature="test-browser-desktop-media")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-large-launch-contract.txt");
+
+#[cfg(feature="test-browser-desktop-media")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-desktop-media-launch-contract.txt");

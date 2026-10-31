@@ -78,14 +78,20 @@ impl Fixture {
         fs::write(directory.join("native-tone.flac"),include_bytes!("../fixtures/native-tone.flac"))?;
         Self::start_mode(directory,"serve_audio")
     }
+    pub fn start_desktop_media(directory:&Path,origin:&str)->io::Result<Self>{
+        crate::desktop_media::validate_origin(origin).map_err(io::Error::other)?;
+        Self::start_mode_origin(directory,"serve_desktop_media",Some(crate::desktop_media::ORIGIN))
+    }
     pub fn start_stress(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_stress") }
     pub fn start_worker(directory: &Path) -> io::Result<Self> { Self::start_mode(directory, "serve_worker") }
-    fn start_mode(directory: &Path, mode: &str) -> io::Result<Self> {
+    fn start_mode(directory: &Path, mode: &str) -> io::Result<Self> {Self::start_mode_origin(directory,mode,None)}
+    fn start_mode_origin(directory:&Path,mode:&str,origin:Option<&str>)->io::Result<Self>{
         let ready = directory.join("ready");
         if ready.exists() { return Err(io::Error::other("fixture directory already used")); }
         let mut command=Command::new("python3");
         command.args(["-c", include_str!("../https_fixture.py"), mode]).arg(directory);
         if mode=="serve_audio" {command.env_remove("ALUMINOS_DERP_ORIGIN");}
+        if let Some(origin)=origin {command.env_remove("ALUMINOS_DERP_ORIGIN").env("ALUMINOS_DERP_ORIGIN",origin);}
         let child = command.stdin(Stdio::null()).stdout(fs::File::create(directory.join("requests.log"))?)
             .stderr(fs::File::create(directory.join("server.stderr.log"))?).spawn()?;
         let mut fixture = Self { child, directory: directory.to_owned() };
