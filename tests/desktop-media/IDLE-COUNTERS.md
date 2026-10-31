@@ -4,6 +4,23 @@ The matched03 result is [idle saturation](IDLE.md), not a rendering cost ranking
 The following read-only trace identifies useful observation boundaries. None of
 the proposed hooks, features or policy changes is implemented by this document.
 
+## Active-profile correction after compile admission
+
+The original inventory below included **available SMP code**, not a proof that
+it was compiled into03. The closed BrowserDesktopMedia feature selects neither
+`test-browser-smp` nor `native-smp`. Its active primary idle branch calls
+`BootstrapHost::stall_us(50)`, which polls the native clock with `spin_loop`.
+Its HTTP/TLS work is polled on the owner rather than the separate SMP worker.
+Therefore the5ms SMP spin threshold/WFI counters and HTTP worker branches below
+are **unavailable in this profile**. No SMP feature is added to make them visible.
+Historical03 establishes idle saturation only; it attributes nothing to5ms/WFI.
+
+The approved diagnostic must explicitly report architecture-idle availability
+false, retain actual native wait outcomes without claiming parking, and count
+real `LegacyStallCalls` and `LegacyStallNs` around the existing50µs call. Those
+nanoseconds are an elapsed native wall observation, not exclusive host CPU.
+This correction does not change any profile, clock, threshold or browser input.
+
 ## Existing path
 
 1. `personality/libc/browser/CoreLoop.cpp`: Core wake publication coalesces on
