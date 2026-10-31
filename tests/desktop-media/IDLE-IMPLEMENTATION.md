@@ -69,12 +69,59 @@ or captures overlap the 20-second host sampling intervals. Timer callbacks keep
 progressing; candidate native counters record zero legacy stalls. GC, TCP/SSE,
 load and callback-count differences remain raw confounds rather than corrections.
 
-The final source still needs matched input-latency/media qualification,
+The final source still needs successful input-latency/media qualification,
 including actual stale IRQ/rearm coverage. The existing probes
 establish real timer wake and pure stale-permit/lease contracts, not arbitrary
 hardware corruption. Native timing variability, GC/SSE/load differences and
 sampling windows remain visible. No default promotion, full media/video or
 overall desktop acceptance follows from this checkpoint.
+
+## Input01: failed DOM-marker qualification
+
+The fixed unchanged 400-trial legacy/deadline/legacy collection completed with
+200 accepted keys and 200 wheels per run, zero rejections. Both policies fail
+the original **50ms DOM-marker cap**; the deadline policy remains unqualified.
+Host p50/p99 milliseconds, in legacy1/deadline/legacy2 order:
+
+| Kind | Legacy1 | Deadline | Legacy2 |
+|---|---:|---:|---:|
+| Key | 112.715 / 121.357 | 114.863 / 127.351 | 113.997 / 121.075 |
+| Wheel | 12.349 / 19.738 | 14.302 / 26.001 | 12.284 / 20.014 |
+
+Native phase p50/p99 milliseconds use each complete matched paint/flush suffix;
+all 1,200 receipts correlate. Quantiles are separate, not additive:
+
+| Kind / phase | Legacy1 | Deadline | Legacy2 |
+|---|---:|---:|---:|
+| Key receipt→paint | 103.647 / 114.421 | 106.422 / 119.279 | 103.675 / 114.385 |
+| Key paint→flush | 1.047 / 1.948 | 1.569 / 2.957 | 1.002 / 2.188 |
+| Key receipt→flush | 105.060 / 116.381 | 108.325 / 120.890 | 105.169 / 116.543 |
+| Wheel receipt→paint | 8.121 / 12.397 | 8.435 / 20.072 | 8.137 / 18.156 |
+| Wheel paint→flush | 1.380 / 1.820 | 2.438 / 5.392 | 1.456 / 3.061 |
+| Wheel receipt→flush | 9.431 / 13.655 | 11.110 / 24.491 | 9.477 / 19.531 |
+
+Added tails occur both before and after paint; these traces do not establish a
+unique hardware cause. The pinned textarea source explicitly restarts a 100ms
+user-pause timer before queuing DOM input. Authenticated source SHA256 is
+`f813027b8edcccebfe99e9674850ef0d48cc3654110b7b63ba17166599f04b2b`;
+the actual archive member SHA256 is
+`5ae9119eaced02412649e77fd5259bf40a5b23a0ae2c6f9308b3e80a253ecaee`.
+Its disassembly passes immediate100 to `Core::Timer::restart(int)`. All three
+actual LibWeb archives match the d931 prepared closure. This explains the
+endpoint's debounce, not a first-visible-glyph measurement or a cap exception.
+Neither engine timer nor fixture was changed.
+
+Raw source manifests, trials, traces, captures and independent replays remain in
+`target/latency-comparison01/`, including `runs.json`, `phase-summary.json` and
+the three `*-guest-phases.json`; source/object proof is
+`target/textarea-source02/`. The initial objdump loader failure remains in
+`target/textarea-source01/`. Collector/replay exit0 does not make the failed
+50ms gate pass; xtask exit1 also retains its separate unexercised Google gate.
+
+A separate prospective collection may use the predeclared per-kind p50 **and**
+p99 limit `max(two legacy controls)*1.10+1ms`, zero rejected400 trials, identical
+sources/pins/endpoint and no overlapping jobs. This is not applied retroactively
+to input01. Actual first-glyph proof needs a separate future endpoint.
 
 ## Reproduction
 
