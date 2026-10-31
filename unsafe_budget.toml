@@ -596,3 +596,7 @@ version = 1
 "xtask/tests/block.rs" = 0
 "kernel/src/block_fault.rs" = 0
 "tests/architecture/src/block_fault_tests.rs" = 0
+
+"apps/derp/src/feed.rs" = 0
+"apps/derp/tests/feed.rs" = 0
+"apps/derp/src/feed/requests.rs" = 0

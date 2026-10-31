@@ -270,3 +270,28 @@ counterexample: any host response, including404/500, disproves the claimed
 absence of a host request. The old qualifier fails this regression; the fixed
 qualifier still identifies the actual blocked124 trace. Parent output stays in
 ignored target/parallel-arm-integration/derp-sse-review/.
+
+The app-owned `feed` policy shares one prospective host event producer among
+bounded document channels. It admits at most16 channels and8 owned events per
+recipient; publication rejects atomically if any recipient is full. Events carry
+only the actual server's type and optional path/oldPath/newPath fields, bounded
+at128/8192 bytes. Channel, subscription and producer lease IDs are distinct and
+never reused. Windows still belong solely to the shared shell Registry.
+
+`feed::requests` tracks at most64 native SSE request IDs. The pinned
+`AluminOSBrowser/Requests/RequestClient.cpp` allocates nonzero, increasing IDs;
+reconnects retain their lease, while a new lease requires native drain plus an
+owner FIFO fence. Observer overflow quarantines ownership even after every known
+request finishes. Only full stopped-view proof can clear that quarantine.
+Unsubscribe requests stop; it does not establish transport completion. A close
+veto performs no producer-stop transition.
+
+ARM policy verification: `cargo +nightly-2026-10-26 test --manifest-path
+apps/derp/Cargo.toml --target-dir target/derp-tests --test feed -j4` (14 pass).
+Mailbox, lease, missing-stop-proof and ignored-observer-quarantine mutations all
+fail; restored suite passes. Logs remain on spark-3 under
+`artifacts/derp/feed-mutation-*-red01.log` and `feed-restored-green04.log`.
+This checkpoint is policy only: profile observer installation, cancellation and
+response completion, owned JS delivery and the four-usable-window guest gate
+remain required. The fixed4-transport starvation in `native-multiwindow33` is
+still the actual guest red baseline; no HTTP bound was increased.

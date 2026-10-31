@@ -1,6 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
+pub mod feed;
 use alloc::{string::{String,ToString},vec::Vec};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error { Path, Capacity, Unknown, State, Empty, Namespace, Exhausted }
