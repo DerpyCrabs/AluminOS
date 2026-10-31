@@ -125,3 +125,18 @@ is added. Four queue/parser controls pass; replacing the barrier with the old
 click-and-return ordering fails the actual regression (retained red01). Full
 workspace controls pass24 tests in `workspace-task-focus-all02.log`. These are
 source/host results; another guest run remains pending review.
+
+Run12 passed the actual task-focus barriers, then stopped at the legacy editor
+coordinate-cache guard. The correct primary pointer release completed, while
+its already-focused editor350/selection0..0 observation was coalesced rather
+than emitted again. CPU/presentations continued; no fatal frame was captured.
+Raw classification and hashes remain in `artifacts/platform/run12-classification.json`.
+
+The target-aware editor helper now admits that idempotent case using a fresh
+completed pointer release for the observed native window, the latest actual
+focused editor and current body/overlay proofs. It neither requires changed
+metadata nor accepts a historical/wrong-window ACK. The generic legacy editor
+helper is unchanged. Thirty combined host controls pass on the parent mind
+snapshot (`artifacts/task-idempotent-integrated01.log`), including identical
+metadata, stale/wrong-target/current-view and missing-render negatives. Actual
+guest qualification and historical fatal05 remain open.

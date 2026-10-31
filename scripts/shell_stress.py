@@ -81,3 +81,22 @@ def pointer_ready(serial,view,editor,window,*,prior=''):
     if not releases or releases[-1][0]!=str(window):return False
     snapshots=re.findall(rf'editor-snapshot view={view} editor=(\d+) generation=\d+ focused=(\d+) selection=\d+\.\.\d+',prior+serial)
     return bool(snapshots and int(snapshots[-1][0])==editor and snapshots[-1][1]=='1')
+
+
+def focus_editor(label,x,y,view,window,*,text,click,wait,admitted):
+    """Admit an idempotent click by its fresh target completion, not a change.
+
+    Native editor observations coalesce unchanged metadata. The latest focused
+    editor may therefore precede this click; its target pointer ACK must not.
+    """
+    prior=text();anchor=len(prior);click(x,y);found=[None]
+    def ready(frame,serial):
+        snapshots=re.findall(r'editor-snapshot view=(\d+) editor=(\d+) generation=\d+ focused=(\d+) selection=\d+\.\.\d+',serial)
+        if not snapshots:return False
+        actual,editor,focused=map(int,snapshots[-1])
+        if actual!=view or not editor or focused!=1:return False
+        if not pointer_ready(serial[anchor:],view,editor,window,prior=prior):return False
+        if not admitted(frame,serial):return False
+        found[0]=editor;return True
+    wait(label,ready)
+    return found[0]

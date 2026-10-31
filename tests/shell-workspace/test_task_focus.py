@@ -31,6 +31,27 @@ class QueuedTasks:
 
 
 class TaskFocus(unittest.TestCase):
+    def test_idempotent_editor_focus_needs_fresh_pointer_not_changed_metadata(self):
+        serial=[focused(3,1,350)]
+        def click(x,y):serial[0]+=released(3)
+        def wait(name,predicate):self.assertTrue(predicate('body-overlay',serial[0]))
+        editor=shell_stress.focus_editor('new-coordinate',160,380,1,3,
+            text=lambda:serial[0],click=click,wait=wait,admitted=lambda *args:True)
+        self.assertEqual(editor,350)
+        # No new editor observation was required: only its actual pointer ACK.
+        self.assertEqual(serial[0].count('editor-snapshot'),1)
+
+    def test_idempotent_focus_rejects_stale_wrong_target_and_other_current_editor(self):
+        for completion,tail,body in [('', '',True),(released(15),'',True),
+                (released(3),focused(15,3,1074),True),(released(3),'',False)]:
+            serial=[focused(3,1,350)+released(3)]
+            def click(x,y):serial[0]+=completion+tail
+            def wait(name,predicate):
+                if not predicate('body-overlay',serial[0]):raise TimeoutError(name)
+            with self.subTest(completion=completion,tail=tail,body=body),self.assertRaises(TimeoutError):
+                shell_stress.focus_editor('new-coordinate',160,380,1,3,
+                    text=lambda:serial[0],click=click,wait=wait,admitted=lambda *args:body)
+
     def test_old_order_routes_editor_to_old_secondary_and_is_rejected(self):
         queue=QueuedTasks();before=queue.serial;queue.click(200,20);queue.editor_click();queue.complete_task()
         fresh=queue.serial[len(before):]

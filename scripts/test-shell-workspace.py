@@ -400,12 +400,11 @@ def main():
                             shell_stress.activate_task(label,task_x,view,windows[view],
                                 text=text,click=click,wait=wait,admitted=admitted)
                             return windows[view]
-                        def edit_target(x,y,view):
+                        def edit_target(label,x,y,view):
                             prior=text();windows=shell_stress.window_bindings(prior)
                             if view not in windows:raise ValueError('observed native view/window binding required')
-                            anchor=len(prior);edit(x,y,view)
-                            if not shell_stress.pointer_ready(text()[anchor:],view,editors[(x,y,view)],windows[view],prior=prior):
-                                raise ValueError('actual target native pointer release/editor required')
+                            editors[(x,y,view)]=shell_stress.focus_editor(label,x,y,view,windows[view],
+                                text=text,click=click,wait=wait,admitted=lambda f,s:loaded(f,s,view))
                             return windows[view]
                         result={'primary_content':primary,'secondary_content':secondary,'stages':stages}
                         # Real title movement and corner resize precede layout changes.
@@ -438,14 +437,14 @@ def main():
                         wait('floating-geometry',lambda f,s:re.search(r'shell-bounds id=1 x=32 y=72 width=960 height=640',s[restore_start:]) and re.search(r'shell-bounds id=2 x=68 y=92 width=820 height=580',s[restore_start:]))
                         focus_task('floating-restored',420,3,lambda f,s:match_body(*f,s,view=1) and pixel(f,950,132,(100,160,60)) and placed(f,s,3,resized,(32,160,144)))
                         focus_task('primary-floating-focused',200,1,lambda f,s:loaded(f,s,1))
-                        edit_target(160,380,1);tap('s')
+                        edit_target('primary-floating-editor',160,380,1);tap('s')
                         wait('primary-floating-input',lambda f,s:match_body(*f,s,view=1) and pixel(f,950,132,(32,160,144)) and match_overlay(*f,s))
                         focus_task('secondary-floating-focused',420,3,lambda f,s:loaded(f,s,3))
-                        edit_target(160,380,3);tap('b')
+                        edit_target('secondary-floating-editor',160,380,3);tap('b')
                         wait('secondary-floating-input',lambda f,s:placed(f,s,3,resized,(32,160,144))
                             and pixel(f,resized[0]+resized[2]-40,resized[1]+72,(32,160,144)))
                         def repeat_input(label,x,y,view,body,admitted):
-                            window=edit_target(x,y,view)
+                            window=edit_target(label+'-editor',x,y,view)
                             shell_stress.bounded_input(label,view,editors[(x,y,view)],window,body,
                                 text=text,capture=capture,chord=chord,tap=tap,wait=wait,
                                 admitted=admitted,changed=workspace.value_changed)
