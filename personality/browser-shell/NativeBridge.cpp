@@ -1,5 +1,6 @@
 #include "NativeBridge.h"
 #include "Bindings.h"
+#include "../derp-desktop/GuestEntry.h"
 #include <LibJS/Runtime/Array.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Runtime/PrimitiveString.h>
@@ -14,8 +15,14 @@
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/Layout/Node.h>
 #include <AK/Debug.h>
+#include <AK/StringBuilder.h>
+#include <AluminOSBrowser/OwnedTask.h>
+#include <LibWeb/HTML/TraversableNavigable.h>
 extern "C" {
-struct ShellSnapshot {u64 revision;u32 output_width,output_height;i32 x,y;u32 width,height,focused;};
+struct ShellSnapshot {u64 revision,focused;u32 output_width,output_height,count;};
+struct ShellWindow {u64 id,view;i32 x,y;u32 width,height,application,closing;};
+ShellWindow aluminos_shell_window_v1(u32 index);
+u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask);
 ShellSnapshot aluminos_shell_snapshot_v1();
 struct ShellBytes {uint8_t const* data;size_t length;};
 ShellBytes aluminos_shell_initial_url_v1();
@@ -29,33 +36,60 @@ namespace {
 u64 last_revision=0;
 using JS::Value;
 void put(JS::Object& object,StringView name,Value value) {object.define_direct_property(Utf16FlyString::from_utf8(name),value,JS::Attribute::Enumerable);}
+struct Metadata {String title;String url;bool back=false,forward=false;};
+Metadata metadata(u64 view) {
+    // Copy non-GC metadata before any JS object allocation. Ordinary browser
+    // pages stay owned by their unchanged NativeView, not by this adapter.
+    for (auto const& candidate:Web::HTML::all_navigables()) {
+        if (!candidate->is_top_level_traversable() || candidate->has_been_destroyed() || candidate->page().client().id()!=view) continue;
+        auto document=candidate->active_document();if (!document) break;
+        auto& traversable=static_cast<Web::HTML::TraversableNavigable&>(*candidate);
+        Metadata data{document->title().to_utf8(),document->url().serialize()};
+        auto current=traversable.current_session_history_step();
+        for (auto step:traversable.get_all_used_history_steps()) {data.back|=step<current;data.forward|=step>current;}
+        return data;
+    }
+    return {};
+}
+u64 metadata_revision=1;
+String previous_signature;
+void refresh_metadata(ShellSnapshot const& data) {
+    StringBuilder signature;signature.appendff("{}:{}:{}:{}:{};",data.revision,data.focused,data.output_width,data.output_height,data.count);
+    for (u32 i=0;i<data.count;++i) {auto window=aluminos_shell_window_v1(i);auto m=metadata(window.view);
+        signature.appendff("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",window.id,window.view,window.x,window.y,window.width,window.height,window.application,window.closing,m.title.byte_count(),m.title,m.url.byte_count(),m.url,m.back,m.forward);}
+    auto next=signature.to_string_without_validation();
+    if (next!=previous_signature) {previous_signature=move(next);++metadata_revision;}
+}
 JS::ThrowCompletionOr<Value> snapshot(u64,JS::VM& vm)
 {
-    auto data=aluminos_shell_snapshot_v1();
-    auto& realm=*vm.current_realm();
-    auto result=JS::Object::create(realm,nullptr);
-    put(*result,"revision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,data.revision));
+    auto data=aluminos_shell_snapshot_v1();refresh_metadata(data);
+    struct Record {ShellWindow native;Metadata metadata;};Vector<Record> records;
+    for (u32 i=0;i<data.count;++i) {auto window=aluminos_shell_window_v1(i);if (window.id) records.append({window,metadata(window.view)});}
+    auto& realm=*vm.current_realm();auto result=JS::Object::create(realm,nullptr);
+    put(*result,"revision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,metadata_revision));
     auto output=JS::Object::create(realm,nullptr);
     put(*output,"width"sv,Value(data.output_width));put(*output,"height"sv,Value(data.output_height));put(*result,"output"sv,output);
-    auto id=JS::PrimitiveString::create(vm,"1"sv);
-    put(*result,"focused"sv,data.focused?Value(id):JS::js_null());
-    auto windows=TRY(JS::Array::create(realm,1));auto window=JS::Object::create(realm,nullptr);
-    put(*window,"id"sv,id);put(*window,"viewId"sv,id);
-    put(*window,"title"sv,JS::PrimitiveString::create(vm,"Ladybird"sv));
-    auto url=aluminos_shell_initial_url_v1();
-    put(*window,"url"sv,JS::PrimitiveString::create(vm,StringView{reinterpret_cast<char const*>(url.data),url.length}));
-    put(*window,"role"sv,JS::PrimitiveString::create(vm,"browser"sv));put(*window,"closing"sv,Value(false));
-    auto bounds=JS::Object::create(realm,nullptr);
-    put(*bounds,"x"sv,Value(data.x));put(*bounds,"y"sv,Value(data.y));put(*bounds,"width"sv,Value(data.width));put(*bounds,"height"sv,Value(data.height));
-    put(*window,"bounds"sv,bounds);TRY(windows->create_data_property_or_throw(0,window));put(*result,"windows"sv,windows);
-    return result;
+    put(*result,"focused"sv,data.focused?Value(JS::PrimitiveString::create_from_unsigned_integer(vm,data.focused)):JS::js_null());
+    auto windows=TRY(JS::Array::create(realm,records.size()));
+    for (size_t i=0;i<records.size();++i) {
+        auto const& n=records[i].native;auto const& m=records[i].metadata;auto window=JS::Object::create(realm,nullptr);
+        put(*window,"id"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,n.id));
+        put(*window,"viewId"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,n.view));
+        put(*window,"title"sv,JS::PrimitiveString::create(vm,m.title));put(*window,"url"sv,JS::PrimitiveString::create(vm,m.url));
+        put(*window,"role"sv,JS::PrimitiveString::create(vm,n.application?"application"sv:"browser"sv));put(*window,"closing"sv,Value(n.closing!=0));
+        put(*window,"canGoBack"sv,Value(m.back));put(*window,"canGoForward"sv,Value(m.forward));
+        auto bounds=JS::Object::create(realm,nullptr);
+        put(*bounds,"x"sv,Value(n.x));put(*bounds,"y"sv,Value(n.y));put(*bounds,"width"sv,Value(n.width));put(*bounds,"height"sv,Value(n.height));
+        put(*window,"bounds"sv,bounds);TRY(windows->create_data_property_or_throw(i,window));
+    }
+    put(*result,"windows"sv,windows);return result;
 }
-JS::ThrowCompletionOr<Value> focus(u64,JS::VM& vm) {auto id=TRY(vm.argument(0).to_string(vm));return Value(id=="1"sv && aluminos_shell_focus_v1(1));}
+JS::ThrowCompletionOr<Value> focus(u64,JS::VM& vm) {auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();return Value(id.has_value() && aluminos_shell_focus_v1(id.value()));}
 JS::ThrowCompletionOr<Value> bounds(u64,JS::VM& vm) {
-    auto id=TRY(vm.argument(0).to_string(vm));
+    auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();
     auto x=TRY(vm.argument(1).to_i32(vm));auto y=TRY(vm.argument(2).to_i32(vm));
     auto width=TRY(vm.argument(3).to_u32(vm));auto height=TRY(vm.argument(4).to_u32(vm));
-    return Value(id=="1"sv && aluminos_shell_bounds_v1(1,x,y,width,height));
+    return Value(id.has_value() && aluminos_shell_bounds_v1(id.value(),x,y,width,height));
 }
 JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
     auto array=TRY(vm.argument(0).to_object(vm));
@@ -72,6 +106,24 @@ JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
     }
     return Value(aluminos_shell_regions_v1(data.data(),data.size())!=0);
 }
+ShellWindow window_by_id(u64 id) {
+    auto state=aluminos_shell_snapshot_v1();
+    for (u32 i=0;i<state.count;++i) {auto window=aluminos_shell_window_v1(i);if (window.id==id) return window;}
+    return {};
+}
+JS::ThrowCompletionOr<Value> close_window(u64,JS::VM& vm) {
+    auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();if (!id.has_value()) return Value(false);
+    auto window=window_by_id(id.value());if (!window.id || window.view==1 || window.closing) return Value(false);
+    if (window.application) {
+        auto task=AluminOSBrowser::owned_task([id=window.id,view=window.view] {
+            if (!aluminos_shell_focus_v1(id)) return;
+            auto status=aluminos_derp_v1_request_close(view);
+            dbgln("Shell application close view={} request-status={}",view,status);
+        });
+        return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
+    }
+    return Value(false);
+}
 JS::ThrowCompletionOr<Value> open_application(u64,JS::VM& vm) {
     auto name=TRY(vm.argument(0).to_string(vm));
     return Value(name=="derp"sv && aluminos_shell_open_application_v1(1)!=0);
@@ -80,7 +132,7 @@ JS::ThrowCompletionOr<Value> unsupported(u64,JS::VM&) {return Value(false);}
 void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
     AluminOSShell::Method const methods[]={ {"setInteractiveRegions"sv,1,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
-        {"openApplication"sv,1,open_application},{"createBrowser"sv,1,unsupported},{"close"sv,1,unsupported},{"setBounds"sv,5,bounds},
+        {"openApplication"sv,1,open_application},{"createBrowser"sv,1,unsupported},{"close"sv,1,close_window},{"setBounds"sv,5,bounds},
         {"navigate"sv,2,unsupported},{"back"sv,1,unsupported},{"forward"sv,1,unsupported},{"reload"sv,1,unsupported} };
     AluminOSShell::install_bindings(realm,global,view,"aluminosShell"sv,methods);
 }
@@ -92,12 +144,11 @@ extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const*
 }
 extern "C" void aluminos_shell_v1_tick(uint64_t view)
 {
-    static unsigned retirement_ticks=0;
-    if ((++retirement_ticks%256)==0) aluminos_shell_v1_collect_retired();
     auto data=aluminos_shell_snapshot_v1();
-    if (last_revision!=data.revision) {
+    refresh_metadata(data);
+    if (last_revision!=metadata_revision) {
         aluminos_shell_v1_resize(view,data.output_width,data.output_height);
-        aluminos_shell_v1_notify(view);last_revision=data.revision;
+        aluminos_shell_v1_notify(view);last_revision=metadata_revision;
     }
 
 }

@@ -1,5 +1,6 @@
 #include "Embedding.h"
 #include <AK/HashTable.h>
+#include <AK/Time.h>
 #include <AluminOSBrowser/OwnedTask.h>
 #include <aluminos/browser-v1.h>
 #include <LibGfx/Palette.h>
@@ -16,6 +17,8 @@ Vector<GC::Root<AluminOSShell::ShellView>> views;
 Vector<GC::Root<AluminOSShell::ShellView>> retired_views;
 HashTable<u64> retirement_barriers;
 HashTable<u64> stopped_views;
+bool collection_requested=false;
+i64 next_collection_ms=0;
 extern "C" u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask);
 u64 last_view = 1;
 AluminOSShell::ShellView* find(u64 id)
@@ -28,7 +31,8 @@ u32 enqueue(u64 id, Web::InputEvent event)
 {
     auto* view=find(id);
     if (!view) return 2;
-    if (view->input_event_queue().size() >= 256) return 12;
+    if (view->input_event_queue().size() >= 256) return ALUMINOS_INTERACTION_BUSY;
+
     view->input_event_queue().enqueue(Web::QueuedInputEvent { id, move(event), 0 });
     Web::HTML::main_thread_event_loop().schedule();
     return 0;
@@ -51,7 +55,7 @@ extern "C" uint32_t aluminos_shell_v1_create_profile(uint64_t id, uint32_t width
     auto view=GC::make_root(vm.heap().allocate<AluminOSShell::ShellView>(id,move(palette),
         Web::DevicePixelRect{0,0,static_cast<int>(width),static_cast<int>(height)},install,profile));
     auto result=view->initialize_page(vm);
-    if (result.is_exception()) {view->close();retired_views.append(view);return 6;}
+    if (result.is_exception()) {view->close();retired_views.append(view);collection_requested=true;return 6;}
     // Root before load: script callbacks may call the native facade immediately.
     views.append(view);
     view->page().load_html(text.value().bytes_as_string_view());
@@ -62,7 +66,7 @@ extern "C" uint32_t aluminos_shell_v1_close(uint64_t id)
     aluminos_browser_v1_assert_owner_thread();
     for (size_t i=0;i<views.size();++i) {
         if (views[i]->id()!=id) continue;
-        views[i]->close();retired_views.append(views[i]);views.remove(i);return 0;
+        views[i]->close();retired_views.append(views[i]);views.remove(i);collection_requested=true;return 0;
     }
     return 2;
 }
@@ -83,6 +87,11 @@ extern "C" uint32_t aluminos_shell_v1_key(uint64_t id, uint32_t down, uint32_t k
 #undef __ENUMERATE_KEY_CODE
     default: return 1;
     }
+    auto* target_view=find(id);if (!target_view) return 2;
+    // Match the native browser's input handoff: a key is admitted only after
+    // prior focus/input has completed. BUSY must not enqueue or mutate anything.
+    // This also permits normal JS/native task cleanup between text edits.
+    if (down && !target_view->input_event_queue().is_empty()) return ALUMINOS_INTERACTION_BUSY;
     Web::KeyEvent event {};
     event.type = down ? Web::KeyEvent::Type::KeyDown : Web::KeyEvent::Type::KeyUp;
     event.key = static_cast<Web::UIEvents::KeyCode>(key);
@@ -135,20 +144,22 @@ extern "C" void aluminos_shell_v1_forget_stopped(uint64_t id)
 {
     aluminos_browser_v1_assert_owner_thread();stopped_views.remove(id);
 }
-extern "C" void aluminos_shell_v1_collect_retired()
+namespace {
+// Keep all weak-pointer reads in a separate completed frame. The boundary
+// collector must not preserve its own previous probe as a conservative root.
+[[gnu::noinline]] void schedule_retirement_barriers()
 {
-    aluminos_browser_v1_assert_owner_thread();
-    if (retired_views.is_empty()) return;
-    Web::Bindings::main_thread_vm().heap().collect_garbage();
     for (auto const& view:retired_views) {
         auto id=view->id();
         if (!view->rendering_retired() || retirement_barriers.contains(id)) continue;
+        dbgln("Shell retirement collected view={}",id);
         // Navigable finalization has joined its RenderingThread. Every deferred
         // presentation callback was therefore enqueued before this FIFO barrier.
         auto task=AluminOSBrowser::owned_task([id] {
             for (size_t i=0;i<retired_views.size();++i) {
                 if (retired_views[i]->id()!=id) continue;
                 VERIFY(retired_views[i]->rendering_retired());
+                dbgln("Shell retirement barrier view={}",id);
                 stopped_views.set(id);retirement_barriers.remove(id);retired_views.remove(i);return;
             }
             VERIFY_NOT_REACHED();
@@ -157,6 +168,29 @@ extern "C" void aluminos_shell_v1_collect_retired()
         // owner mask, outside State/Desktop borrows. Retry with a fresh task.
         if (aluminos_shell_schedule_retirement_v1(task)) retirement_barriers.set(id);
     }
+}
+}
+extern "C" void aluminos_shell_v1_collect_retired()
+{
+    aluminos_browser_v1_assert_owner_thread();
+    // Native callbacks can still have conservative references on their stacks.
+    // Request collection; actual work runs after the outer engine pump returns.
+    collection_requested=true;
+}
+extern "C" uint32_t aluminos_shell_v1_retirement_due()
+{
+    aluminos_browser_v1_assert_owner_thread();
+    return collection_requested && !retired_views.is_empty() && AK::MonotonicTime::now().milliseconds()>=next_collection_ms;
+}
+extern "C" [[clang::disable_tail_calls]] void aluminos_shell_v1_collect_retired_at_boundary()
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!collection_requested) return;
+    if (retired_views.is_empty()) {collection_requested=false;return;}
+    auto now=AK::MonotonicTime::now().milliseconds();
+    if (now<next_collection_ms) return;next_collection_ms=now+250;
+    Web::Bindings::main_thread_vm().heap().collect_garbage();
+    schedule_retirement_barriers();
 }
 extern "C" uint32_t aluminos_shell_v1_create(uint64_t id,uint32_t width,uint32_t height,
     uint8_t const* html,size_t length,AluminOSShell::ShellView::InstallBindings install)

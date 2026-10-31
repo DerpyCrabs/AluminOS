@@ -252,3 +252,14 @@ mod shell_routing_tests {
   assert_eq!(view_disposition(resize,1),Err(1));
  }
 }
+
+#[test]
+fn ui_view_key_modifiers_are_engine_encoded_and_text_preserves_shift_caps() {
+ use aluminos_input::{Key,KeyState};use routing::view_key_event;
+ assert_eq!(view_key_event(Key::Us('a'),KeyState::Pressed,4),(1,65,2,0,0),"Ctrl modifiers survive translation and suppress printable insertion");
+ assert_eq!(view_key_event(Key::Us(';'),KeyState::Pressed,1),(1,0,4,':' as u32,0));
+ assert_eq!(view_key_event(Key::Us('q'),KeyState::Repeat,2),(1,81,0,'Q' as u32,1));
+ assert_eq!(view_key_event(Key::Us('q'),KeyState::Released,3),(0,81,4,'q' as u32,0));
+ assert_eq!(view_key_event(Key::Us('q'),KeyState::Pressed,8),(1,81,1,0,0));
+ assert_eq!(view_key_event(Key::Us('q'),KeyState::Pressed,16),(1,81,8,0,0));
+}

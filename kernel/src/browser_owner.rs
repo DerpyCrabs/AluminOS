@@ -136,6 +136,10 @@ impl BrowserOwner {
     pub(crate) fn with_desktop_registry<R>(&self,f:impl FnOnce(&mut aluminos_desktop::Desktop,&mut aluminos_desktop::shell::Registry)->R)->R {
         self.assert_owner();self.state(|s|f(&mut s.desktop,&mut s.window_registry))
     }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn shell_resize_view(&self,window:aluminos_desktop::WindowId,width:u32,height:u32) {
+        let _mask=self.irq_mask();self.inputs.borrow_mut().pending.push_back(crate::browser_input::Command::ViewResize{window,width,height});
+    }
     /// Notify after a native Desktop/Registry mutation. Call only after the
     /// composition closure ends; no foreign callback is made under its borrow.
     #[cfg(feature="test-browser-shell")]
@@ -156,10 +160,6 @@ impl BrowserOwner {
         let _mask=self.irq_mask();let mut input=self.inputs.borrow_mut();
         let NativeSeat{routing,pending,..}=&mut *input;
         routing.focus_view(Some(window),primary,pending);
-    }
-    #[cfg(feature="test-browser-shell")]
-    pub(crate) fn shell_resize_command(&self,width:u32,height:u32) {
-        let _mask=self.irq_mask();self.inputs.borrow_mut().pending.push_back(crate::browser_input::Command::Resize{width,height});
     }
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn attach_shell(&self,view:u64) {
@@ -244,7 +244,10 @@ impl BrowserOwner {
                 routing.output_changed(pending);
                 pending.push_back(resize);
             }
-            if input.pending.is_empty() {
+            // Keep draining physical reports while DOM delivery is BUSY. The
+            // device ring is smaller than the owner queue; pausing device polls
+            // here loses key/release reports during a burst.
+            {
                 let mut batches=crate::browser_input::Batches::default();
                 for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
                 if !batches.0.is_empty() {

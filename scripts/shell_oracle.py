@@ -43,3 +43,15 @@ def match_overlay(width,height,pixels,serial,popup=False):
   except ValueError:continue
   if actual==source and samples==count:return True
  return False
+
+
+def retired(serial,view):
+ """Require ordered engine finalization, owner FIFO drain and native removal."""
+ markers=(f'Shell retirement collected view={view}',f'Shell retirement barrier view={view}',
+          f'derp-native closed view={view} result=Ok(())')
+ position=0
+ for marker in markers:
+  match=re.search(re.escape(marker)+r'(?:\r?\n|$)',serial[position:])
+  if match is None:return False
+  position+=match.end()
+ return True

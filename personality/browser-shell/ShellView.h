@@ -1,6 +1,7 @@
 #pragma once
 #include <LibWeb/Page/Page.h>
 #include <LibGC/Weak.h>
+#include <AK/HashTable.h>
 #include "Profile.h"
 #include <LibCore/Timer.h>
 #include <aluminos/interaction-v1.h>
@@ -20,6 +21,9 @@ public:
     using InstallBindings = void (*)(JS::Realm&, JS::Object&, u64 view_id);
     ShellView(u64 id, Gfx::Palette, Web::DevicePixelRect, InstallBindings, ViewProfile const* = nullptr);
     virtual void page_did_create_new_document(Web::DOM::Document&) override;
+    virtual void page_did_start_network_request(u64, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>) override;
+    virtual void page_did_finish_network_request(u64, u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&) override;
+
     Web::WebIDL::ExceptionOr<void> initialize_page(JS::VM&);
     void resize(Web::DevicePixelSize);
     void close();
@@ -78,6 +82,7 @@ private:
     GC::Ptr<Web::Page> m_page;
     RefPtr<Core::Timer> m_paint_refresh_timer;
     Queue<Web::QueuedInputEvent> m_inputs;
+    HashTable<u64> m_network_requests;
     NonnullOwnPtr<WebView::CookieJar> m_cookies;
     NonnullOwnPtr<WebView::StorageJar> m_storage;
     RefPtr<Gfx::Bitmap> m_front, m_back;

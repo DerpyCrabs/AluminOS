@@ -8,6 +8,8 @@
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/TraversableNavigable.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 namespace AluminOSShell {
 GC_DEFINE_ALLOCATOR(ShellView);
 ShellView::ShellView(u64 id, Gfx::Palette palette, Web::DevicePixelRect screen, InstallBindings install, ViewProfile const* profile)
@@ -56,6 +58,14 @@ void ShellView::resize(Web::DevicePixelSize size)
     page().top_level_traversable()->set_viewport_size(page().device_to_css_size(size));
     Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
 }
+void ShellView::page_did_start_network_request(u64 id, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>)
+{
+    m_network_requests.set(id);
+}
+void ShellView::page_did_finish_network_request(u64 id, u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&)
+{
+    m_network_requests.remove(id);
+}
 void ShellView::close()
 {
     aluminos_browser_v1_assert_owner_thread();
@@ -65,6 +75,29 @@ void ShellView::close()
     if (m_paint_refresh_timer) m_paint_refresh_timer->stop();
     m_paint_refresh_timer = nullptr;
     if (m_page && m_page->top_level_traversable_is_initialized()) {
+        // This pinned Document::abort leaves cancellation of document Fetches
+        // unimplemented. A UI-only view owns these producers: stop their public
+        // controllers before destroying the document and dropping the Page.
+        // Copy controllers first; stop_fetch may remove queued document tasks.
+        Vector<GC::Root<Web::Fetch::Infrastructure::FetchController>> controllers;
+        for (auto const& navigable:Web::HTML::all_navigables()) {
+            auto document=navigable->active_document();
+            if (!document || &document->page()!=m_page.ptr()) continue;
+            for (auto& record:Web::HTML::relevant_settings_object(*document).fetch_group()) {
+                if (auto controller=record.fetch_controller()) controllers.append(GC::make_root(controller));
+            }
+        }
+        // Complete only this PageClient's owned native requests through the
+        // existing bridge. ResourceLoader's completion removes its active entry;
+        // stop_fetch alone clears callbacks before that normal cleanup can run.
+        auto requests=m_network_requests.values();
+        dbgln("Shell retirement cancel view={} requests={} controllers={}",m_id,requests.size(),controllers.size());
+        for (auto id:requests) {
+            aluminos_browser_v1_request_cancel(id);
+            aluminos_browser_v1_response_finish(id,ALUMINOS_BROWSER_NETWORK_CANCELLED);
+        }
+
+        for (auto const& controller:controllers) controller->stop_fetch();
         m_retiring_navigable=GC::Weak<Web::HTML::Navigable>(*m_page->top_level_traversable());
         m_page->top_level_traversable()->destroy_top_level_traversable();
     }

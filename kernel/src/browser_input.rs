@@ -188,6 +188,19 @@ pub fn browser_modifiers(system:u32)->u32 {
 pub fn system_key(key:Key)->(u32,u32) {
     match key {Key::Us(c)=>(1,c as u32),Key::Backspace=>(3,0),Key::Escape=>(4,0),Key::Enter=>(5,0),Key::Tab=>(6,0),_=>(7,0)}
 }
+/// UI-only views use upstream KeyEvents directly, with the same modifier ABI as
+/// browser pointer/legacy key delivery. Text derives from the native US seat.
+pub fn view_key_event(key:Key,state:KeyState,system:u32)->(u32,u32,u32,u32,u32) {
+ let scalar=if system&(4|8|16)!=0 {0} else if let Key::Us(c)=key {
+  let shift=system&1!=0;
+  if c.is_ascii_alphabetic(){if shift^(system&2!=0){c.to_ascii_uppercase()as u32}else{c as u32}}
+  else if !shift {c as u32} else {
+   let plain = r#"`1234567890-=[]\;',./"#;let shifted = r#"~!@#$%^&*()_+{}|:"<>?"#;
+   plain.chars().position(|p|p==c).and_then(|i|shifted.chars().nth(i)).unwrap_or(c) as u32
+  }
+ }else{0};
+ (u32::from(state!=KeyState::Released),browser_key(key),browser_modifiers(system),scalar,u32::from(state==KeyState::Repeat))
+}
 /// Pinned LibWeb/UIEvents/KeyCode.h values. Text insertion always uses Interaction.
 pub fn browser_key(key:Key)->u32 {
     match key {

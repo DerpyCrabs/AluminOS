@@ -34,3 +34,10 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t vi
 // Owner-only call into the live view's active realm. Callback is static and
 // returns its own admission/error status; no native borrow/mask may span it.
 extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t view,uint32_t (*invoke)(uint64_t,JS::VM&));
+
+// Called only after the outer engine pump returns to its Rust owner boundary,
+// outside all JS callbacks, native borrows and allocator masks. collect_retired
+// requests work; stopped remains false until collection/join/FIFO drain finish.
+extern "C" void aluminos_shell_v1_collect_retired_at_boundary();
+
+extern "C" uint32_t aluminos_shell_v1_retirement_due();

@@ -1,24 +1,39 @@
 //! Owner-only shell bridge. Scalars cross ordinary native calls, never a protocol.
 use crate::browser_owner::shell_owner;
 #[repr(C)]
-pub struct Snapshot {pub revision:u64,pub output_width:u32,pub output_height:u32,pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub focused:u32}
+pub struct Snapshot {pub revision:u64,pub focused:u64,pub output_width:u32,pub output_height:u32,pub count:u32}
+#[repr(C)]
+#[derive(Default)]
+pub struct Window {pub id:u64,pub view:u64,pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub application:u32,pub closing:u32}
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_snapshot_v1()->Snapshot {
  let owner=shell_owner();owner.assert_owner();
- owner.state(|s|{let b=s.desktop.bounds(s.browser_window()).expect("live browser window");let o=s.output_info();
- Snapshot{revision:s.shell_revision,output_width:o.width(),output_height:o.height(),x:b.x,y:b.y,width:b.width,height:b.height,focused:u32::from(s.desktop.focused()==Some(s.browser_window()))}})
+ owner.state(|s|{let o=s.output_info();
+ let focused=s.window_registry.live().find(|(_,_,w,_,_)|Some(*w)==s.desktop.focused()).map_or(0,|(a,_,_,_,_)|a.0);
+ Snapshot{revision:s.shell_revision,focused,output_width:o.width(),output_height:o.height(),count:s.window_registry.ordered_live(&s.desktop).count() as u32}})
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
+ let owner=shell_owner();owner.assert_owner();
+ owner.state(|s|{
+  let Some((id,view,w,role,closing))=s.window_registry.ordered_live(&s.desktop).nth(index as usize) else{return Window::default();};
+  let Some(b)=s.desktop.bounds(w) else{return Window::default();};
+  Window{id:id.0,view:view.0,x:b.x,y:b.y,width:b.width,height:b.height,application:u32::from(role==aluminos_desktop::shell::WindowRole::Application),closing:u32::from(closing)}
+ })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_focus_v1(id:u64)->u32 {
  let owner=shell_owner();owner.assert_owner();
- if id!=1{return 0;}
- let window=owner.state(|s|{let w=s.browser_window();s.desktop.focus_window(w).ok()?;s.shell_revision=s.shell_revision.checked_add(1)?;Some(w)});
- let Some(window)=window else{return 0;};
- owner.shell_focus_view(window);1
+ let window=owner.state(|s|{let (_,_,w,_,_)=s.window_registry.live().find(|(app,_,_,_,closing)|app.0==id && !closing)?;
+ s.desktop.focus_window(w).ok()?;s.shell_revision=s.shell_revision.checked_add(1)?;Some(w)});
+ if let Some(window)=window {owner.shell_focus_view(window);1}else{0}
+
 }
 unsafe extern "C" {
  fn aluminos_shell_v1_start_desktop(view:u64,html:*const u8,length:usize)->u32;
  fn aluminos_shell_v1_tick(view:u64);
+ fn aluminos_shell_v1_collect_retired_at_boundary();
+ fn aluminos_shell_v1_retirement_due()->u32;
 }
 pub fn start() {
  let owner=shell_owner();owner.assert_owner();
@@ -34,21 +49,21 @@ pub fn start() {
 pub fn tick() {
  crate::derp_native::poll();
  // SAFETY: outer owner pump returned; no callback, mask or native borrow spans it.
- unsafe {aluminos_shell_v1_tick(2)}
+ unsafe {if aluminos_shell_v1_retirement_due()!=0 {aluminos_shell_v1_collect_retired_at_boundary();}aluminos_shell_v1_tick(2)}
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u32)->u32 {
- let owner=shell_owner();owner.assert_owner();if id!=1{return 0;}
+ let owner=shell_owner();owner.assert_owner();
  let resize=owner.state(|s|{
-  let w=s.browser_window();let old=s.desktop.bounds(w)?;
+  let (_,_,w,_,_)=s.window_registry.live().find(|(app,_,_,_,closing)|app.0==id && !closing)?;let old=s.desktop.bounds(w)?;
   s.desktop.set_bounds(w,aluminos_scene::Rect{x,y,width,height}).ok()?;
   s.shell_revision=s.shell_revision.checked_add(1)?;
-  Some((old.width!=width||old.height!=height,width,height-36))
+  Some((old.width!=width||old.height!=height,w,width,height-36))
  });
- let Some((changed,width,height))=resize else{return 0;};
+ let Some((changed,window,width,height))=resize else{return 0;};
  crate::browser_guest::native_failure(format_args!("shell-bounds id={id} x={x} y={y} width={width} height={}",height+36));
- if changed {owner.shell_resize_command(width,height);}1
+ if changed {owner.shell_resize_view(window,width,height);}1
 }
 #[derive(Clone,Copy)]
 #[repr(C)]
@@ -94,19 +109,11 @@ unsafe extern "C" {
  fn aluminos_shell_v1_key(view:u64,down:u32,key:u32,modifiers:u32,scalar:u32,repeat:u32)->u32;
  fn aluminos_shell_v1_resize(view:u64,width:u32,height:u32)->u32;
 }
-fn scalar(key:aluminos_input::Key,modifiers:u32)->u32 {
- if modifiers&(4|8|16)!=0{return 0;}
- let aluminos_input::Key::Us(c)=key else{return 0;};let shift=modifiers&1!=0;
- if c.is_ascii_alphabetic(){return if shift^(modifiers&2!=0){c.to_ascii_uppercase()as u32}else{c as u32};}
- if !shift{return c as u32;}
- let plain = r#"`1234567890-=[]\;',./"#; let shifted = r#"~!@#$%^&*()_+{}|:"<>?"#;
- plain.chars().position(|p|p==c).and_then(|i|shifted.chars().nth(i)).unwrap_or(c) as u32
-}
 pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser_input::Command)->Option<Result<crate::browser_input::Dispatch,u32>> {
  use crate::browser_input::{Command,Dispatch};
  let window=match command {Command::ViewPointer{window,..}|Command::ViewKey{window,..}=>window,Command::ViewResize{window,..}=>Some(window),_=>return None};
- let view=owner.state(|s| match window {Some(window)=>s.window_registry.live().find(|(_,_,w,_,_)|*w==window).map(|(_,v,_,_,_)|v.0),None=>s.shell_view});
- let Some(view)=view else{return Some(Ok(Dispatch::Completed));};
+ let view=owner.state(|s| match window {Some(window)=>s.window_registry.live().find(|(_,_,w,_,closing)|*w==window && !closing).map(|(_,v,_,_,_)|v.0),None=>s.shell_view});
+ let Some(view)=view else{return Some(Ok(Dispatch::Rejected(2)));};
  if view==1 {
   let legacy=match command {
    Command::ViewPointer{kind:4,x,y,buttons,modifiers,dx,dy,..}=>Command::Wheel{x,y,buttons,modifiers,dx,dy},
@@ -119,7 +126,10 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
  // numeric native identities are live and all event values are bounded by seat.
  let status=unsafe {match command {
   Command::ViewPointer{kind,x,y,button,buttons,modifiers,dx,dy,..}=>aluminos_shell_v1_pointer(view,kind,x,y,button,buttons,modifiers,dx,dy),
-  Command::ViewKey{key,state,modifiers,..}=>aluminos_shell_v1_key(view,u32::from(state!=aluminos_input::KeyState::Released),crate::browser_input::browser_key(key),crate::browser_input::browser_modifiers(modifiers),if state!=aluminos_input::KeyState::Released{scalar(key,modifiers)}else{0},u32::from(state==aluminos_input::KeyState::Repeat)),
+  Command::ViewKey{key,state,modifiers,..}=>{
+   let (down,key,modifiers,scalar,repeat)=crate::browser_input::view_key_event(key,state,modifiers);
+   aluminos_shell_v1_key(view,down,key,modifiers,scalar,repeat)
+  },
   Command::ViewResize{width,height,..}=>aluminos_shell_v1_resize(view,width,height),_=>unreachable!()}};
  Some(crate::browser_input::view_disposition(command,status))
 }
