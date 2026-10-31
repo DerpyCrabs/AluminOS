@@ -35,7 +35,7 @@ def sound(name, seconds=4, frequency=440, opposite=True, rate=44100):
 class Controls(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        OUTPUT.mkdir(parents=True)
+        OUTPUT.mkdir(parents=True, exist_ok=True)
         cls.full = sound('full')
 
     def test_full_source(self):
@@ -69,6 +69,44 @@ class Controls(unittest.TestCase):
                          '\n'.join(reversed(REQUESTS.splitlines()))):
             with self.subTest(requests=requests), self.assertRaises(ValueError):
                 verify(SERIAL, requests, self.full)
+
+
+LIFECYCLE = ('AUDIO-CONSUMER begin worker=7 rate=48000 channels=2\n'
+             'AUDIO-CONSUMER end frames=38880 completed=38880 nonzero=77630\n'
+             'AUDIO-CONSUMER begin worker=7 rate=48000 channels=2\n'
+             'AUDIO-CONSUMER end frames=192000 completed=192000 nonzero=383360\n'
+             'AUDIO-CONSUMER begin worker=7 rate=48000 channels=2\n'
+             'AUDIO-CONSUMER end frames=384480 completed=384480 nonzero=766720\n')
+
+
+class LifecycleControls(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        OUTPUT.mkdir(parents=True, exist_ok=True)
+        cls.full = sound('two-full', seconds=8)
+
+    def test_two_complete_sources(self):
+        self.assertEqual(verify(LIFECYCLE, REQUESTS, self.full, True)['cycles'], 3)
+
+    def test_single_or_lost_source(self):
+        for seconds in (4, 7.5, 8.5):
+            with self.subTest(seconds=seconds), self.assertRaises(ValueError):
+                verify(LIFECYCLE, REQUESTS, sound(str(seconds), seconds=seconds), True)
+
+    def test_order_identity_and_retirement(self):
+        lines = LIFECYCLE.splitlines()
+        for wrong in ('\n'.join(lines[2:4] + lines[:2] + lines[4:]),
+                      '\n'.join([lines[0], lines[2], lines[1], *lines[3:]]),
+                      LIFECYCLE.replace('worker=7', 'worker=8', 1),
+                      LIFECYCLE.replace('worker=7', 'worker=0', 1),
+                      LIFECYCLE.replace('rate=48000', 'rate=44100', 1),
+                      LIFECYCLE.replace('completed=192000', 'completed=191520'),
+                      LIFECYCLE.replace('nonzero=766720', 'nonzero=383360'),
+                      LIFECYCLE.replace('frames=38880 completed=38880 nonzero=77630',
+                                        'frames=192480 completed=192480 nonzero=383360'),
+                      LIFECYCLE + lines[0]):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                verify(wrong, REQUESTS, self.full, True)
 
 
 if __name__ == '__main__':

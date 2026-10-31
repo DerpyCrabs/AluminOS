@@ -82,4 +82,35 @@ requires an explicit source-level reachable presentation path in LibGfx and a
 new reviewed liblagom-gfx.a candidate; if made lazy, the null-context raster
 caller in LibWeb also needs adjustment. Selecting and reviewing the upstream
 conversion implementation is still required before such a candidate is built.
-Media controls and close/reopen remain separate open combined gates.
+Video and close/reopen remain separate open combined gates; scoped audio controls
+are recorded below.
+
+## Real Derp audio controls
+
+With the same profile environment and own backend containing the four prepared
+files (colors, motion, notes, tone), run:
+
+```
+PYTHONDONTWRITEBYTECODE=1 python3 tests/desktop-media/run_audio_controls.py \
+  artifacts/combined-audio-controls --timeout 120
+python3 tests/desktop-media/audio_oracle.py SERIAL REQUESTS WAV --lifecycle
+```
+
+The physical probe uses only QMP input: launcher, Derp tile, tone row, pause,
+resume, then replay. It retains separate paused and both completed captures,
+requests a fresh scanout and acknowledged quit, and records scope flags false
+for video and window lifecycle. The fixed measured file row/control coordinates
+are specific to this1024x768 acceptance fixture, not general app automation.
+
+Actual Spark1 run `target/xtask/logs/run-1793408829704053088-240198/`, frozen at
+8cb3820/c8bf64b, passes the three-pair cumulative PCM and two-source WAV oracle.
+One worker221 produces38880/38880/77630,192000/192000/383360 and
+384480/384480/766720 submitted/completed/nonzero counts. Independent WAV:
+353241 frames,311360 audible, cancellation error1, half-period50.0. The paused
+capture visibly has a partial seek position and play control; both subsequent
+fresh captures visibly show0:04/0:04. Raw controls, screenshots, serial, WAV and
+probe result are retained under artifacts/platform/combined-audio-controls01/.
+Seven audio tests now include order, worker identity, incomplete retirement,
+one-source/lost-source/extra-source controls. Existing standard xtask
+registration runs these additional cases automatically. This accepts only the
+scoped real app audio controls, not video or native window close/reopen.
