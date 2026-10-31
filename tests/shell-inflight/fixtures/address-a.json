@@ -1,0 +1,15 @@
+{
+  "x": 115,
+  "y": 52,
+  "width": 8,
+  "height": 12,
+  "format": "RGB8",
+  "native_title": [
+    0,
+    40,
+    640,
+    36
+  ],
+  "source": "Spark2 artifacts/shell/inflight89/ui-mode-0-1.ppm",
+  "scope": "Pinned EffectWeb shell address field after actual a key and 800x600 resize; excludes caret column 124"
+}

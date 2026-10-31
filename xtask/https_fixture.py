@@ -186,10 +186,16 @@ const transfer = document.createElement('div');
 transfer.style.cssText = 'position:fixed;right:16px;top:40px;width:40px;height:16px;background:rgb(180,0,0)';
 transfer.id = 'transfer-check'; document.body.append(transfer);
 let focusVeto = false, selectionVeto = false;
+let busyProof = null, busyCommits = 0;
 source.addEventListener('beforeinput', event => {
   // Bounded fixture work lets a real VNC output event overlap an adopted key.
   // It creates no timer/checkpoint or retained task/root.
   if (event.data === 'b') {
+    if (!busyProof) {
+      busyProof = document.createElement('div'); busyProof.id = 'busy-input-proof';
+      busyProof.style.cssText = 'position:fixed;right:16px;top:64px;width:40px;height:16px;background:rgb(180,0,0);pointer-events:none';
+      document.body.append(busyProof);
+    }
     const until = performance.now() + 40;
     for (let n = 0; n < 1000000 && performance.now() < until; ++n) {}
   }
@@ -212,6 +218,11 @@ function transferChanged() {
     source.value === 'caf\u00e9' && destination.value === '你好' ? 'rgb(157,49,221)' : 'rgb(180,0,0)';
 }
 source.addEventListener('input', transferChanged); destination.addEventListener('input', transferChanged);
+source.addEventListener('input', () => {
+  if (!busyProof) return;
+  ++busyCommits;
+  busyProof.style.backgroundColor = source.value === 'b' && busyCommits === 1 ? 'rgb(32,160,144)' : 'rgb(180,0,0)';
+});
 </script>"""
     return page.replace(b'</html>', script.encode('utf-8') + b'</html>')
 
