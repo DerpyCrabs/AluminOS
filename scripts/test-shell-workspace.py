@@ -393,6 +393,20 @@ def main():
                         resize_anchors={}
                         def placed(frame,serial,view,expected,color):
                             return workspace.placed(serial,frame,view,expected,color,resize_anchors.get(view,0))
+                        def focus_task(label,task_x,view,admitted):
+                            windows=shell_stress.window_bindings(text())
+                            if view not in windows:raise ValueError('observed native view/window binding required')
+                            (out/'native-window-bindings.json').write_text(json.dumps(windows,indent=2)+'\n')
+                            shell_stress.activate_task(label,task_x,view,windows[view],
+                                text=text,click=click,wait=wait,admitted=admitted)
+                            return windows[view]
+                        def edit_target(x,y,view):
+                            prior=text();windows=shell_stress.window_bindings(prior)
+                            if view not in windows:raise ValueError('observed native view/window binding required')
+                            anchor=len(prior);edit(x,y,view)
+                            if not shell_stress.pointer_ready(text()[anchor:],view,editors[(x,y,view)],windows[view],prior=prior):
+                                raise ValueError('actual target native pointer release/editor required')
+                            return windows[view]
                         result={'primary_content':primary,'secondary_content':secondary,'stages':stages}
                         # Real title movement and corner resize precede layout changes.
                         x,y,w,h=secondary
@@ -422,18 +436,17 @@ def main():
                         restore_start=len(text());resize_anchors.update({1:restore_start,3:restore_start})
                         click(875,20)
                         wait('floating-geometry',lambda f,s:re.search(r'shell-bounds id=1 x=32 y=72 width=960 height=640',s[restore_start:]) and re.search(r'shell-bounds id=2 x=68 y=92 width=820 height=580',s[restore_start:]))
-                        click(420,20)
-                        wait('floating-restored',lambda f,s:match_body(*f,s,view=1) and pixel(f,950,132,(100,160,60)) and placed(f,s,3,resized,(32,160,144)))
-                        click(200,20);edit(160,380,1);tap('s')
+                        focus_task('floating-restored',420,3,lambda f,s:match_body(*f,s,view=1) and pixel(f,950,132,(100,160,60)) and placed(f,s,3,resized,(32,160,144)))
+                        focus_task('primary-floating-focused',200,1,lambda f,s:loaded(f,s,1))
+                        edit_target(160,380,1);tap('s')
                         wait('primary-floating-input',lambda f,s:match_body(*f,s,view=1) and pixel(f,950,132,(32,160,144)) and match_overlay(*f,s))
-                        click(420,20);edit(160,380,3);tap('b')
+                        focus_task('secondary-floating-focused',420,3,lambda f,s:loaded(f,s,3))
+                        edit_target(160,380,3);tap('b')
                         wait('secondary-floating-input',lambda f,s:placed(f,s,3,resized,(32,160,144))
                             and pixel(f,resized[0]+resized[2]-40,resized[1]+72,(32,160,144)))
                         def repeat_input(label,x,y,view,body,admitted):
-                            anchor=len(text());edit(x,y,view)
-                            windows=re.findall(r'input-dispatch command=ViewPointer \{ window: Some\(WindowId\(NodeId\((\d+)\)\)\), kind: 1,.*result=Ok\(Completed\)',text()[anchor:])
-                            if not windows:raise ValueError('actual focused native pointer window required')
-                            shell_stress.bounded_input(label,view,editors[(x,y,view)],int(windows[-1]),body,
+                            window=edit_target(x,y,view)
+                            shell_stress.bounded_input(label,view,editors[(x,y,view)],window,body,
                                 text=text,capture=capture,chord=chord,tap=tap,wait=wait,
                                 admitted=admitted,changed=workspace.value_changed)
                         for cycle in range(options.cycles):
@@ -445,9 +458,9 @@ def main():
                                     lambda f,s:placed(f,s,view,body,(32,160,144)))
                             restore_start=len(text());resize_anchors.update({1:restore_start,3:restore_start});click(875,20)
                             wait(label+'-restore-admitted',lambda f,s:re.search(r'shell-bounds id=1 x=32 y=72 width=960 height=640',s[restore_start:]) and re.search(r'shell-bounds id=2 x=68 y=92 width=820 height=580',s[restore_start:]))
-                            click(420,20);wait(label+'-restored',lambda f,s:placed(f,s,3,resized,(32,160,144)) and match_body(*f,s,view=1) and pixel(f,950,132,(32,160,144)))
+                            focus_task(label+'-restored',420,3,lambda f,s:placed(f,s,3,resized,(32,160,144)) and match_body(*f,s,view=1) and pixel(f,950,132,(32,160,144)))
                             for view,task_x,body in ((1,200,primary),(3,420,resized)):
-                                click(task_x,20)
+                                focus_task(label+f'-float{view}-focused',task_x,view,lambda f,s:loaded(f,s,view))
                                 repeat_input(label+f'-float{view}',160,380,view,body,
                                     lambda f,s:match_body(*f,s,view=view) and match_overlay(*f,s))
                         result['additional_cycles']=options.cycles

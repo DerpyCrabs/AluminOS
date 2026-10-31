@@ -96,5 +96,32 @@ Seven executable controls pass on mind (`workspace-stress-controls04.log`), incl
 clipped identical prefixes, empty/nonempty cases, missing paint/body, wrong or
 historical native ACK and wrong selection. The actual run10 preflight serial also
 passes the new parser (`stress-native-parser-audit.json`). Full workspace controls
-pass20 tests (`workspace-stress-all05.log`). A corrected
-guest replay requires separate review/authorization; none has been launched.
+pass20 tests (`workspace-stress-all05.log`). The first corrected
+guest replay is recorded below. Any further replay requires separate authorization.
+
+
+`x86-workspace-bounded20-11` is the one corrected replay on main e7eefa38,
+with unchanged image03/2e4d/assets4607. Preflight and both physical resume proofs
+pass; bounded seed/clear/type passes both tiled views. It then fails strictly at
+`cycle-1-float1-selected`. Native records show the immediate editor click was
+queued against the old secondary Node15 before task activation completed for
+primary Node3. Ctrl+A later completes for Node3/editor350 with selection0..1;
+the helper correctly rejects that as proof for the captured Node15 pointer.
+Actual body and overlay proofs both pass. The CPU stays running (IF1, HLT0,
+CR2=0), with complete RSP/RBP reads; no fatal frame was captured. Both the
+selected primary and bounded tiled input captures were inspected. No retry or
+oracle weakening followed. Raw hashes and parser classification are retained
+under this run and `artifacts/platform/task-focus-run11-audit.json`.
+
+The prospective focus barrier follows `scripts/test-shell-modes.py`'s actual
+completed ViewFocus path. It binds view identities from observed completed focus
+and editor snapshots, rejects ambiguous bindings, and waits for fresh target
+activation/current focus plus rendered body/overlay admission before clicking an
+editor. Its fresh pointer release must match that target and the focused editor.
+All equivalent floating task-click/edit sequences use the barrier, including the
+base sequence and every repeated floating action; repeated tiled input also keeps
+strict target-pointer checks. No guessed sleep, retry or wrong-window admission
+is added. Four queue/parser controls pass; replacing the barrier with the old
+click-and-return ordering fails the actual regression (retained red01). Full
+workspace controls pass24 tests in `workspace-task-focus-all02.log`. These are
+source/host results; another guest run remains pending review.

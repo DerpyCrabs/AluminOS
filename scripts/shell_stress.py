@@ -40,3 +40,44 @@ def bounded_input(label, view, editor, window, bounds, *, text, capture, chord, 
         select_all(label+'-seed-selected')
     physical_change(label+'-cleared','backspace','Backspace',(0,0))
     physical_change(label+'-input','c',"Us('c')",(1,1))
+
+
+def window_bindings(serial):
+    """Bind observed view identities to completed native focus, never task indices."""
+    active=None;bindings={}
+    for line in serial.splitlines():
+        focus=re.search(r'input-dispatch command=ViewFocus \{ window: (?:Some\(WindowId\(NodeId\((\d+)\)\)\)|(None)), active: (true|false) \} result=Ok\(Completed\)',line)
+        if focus:
+            window=int(focus[1]) if focus[1] else None
+            if focus[3]=='true':active=window
+            elif active==window:active=None
+        snapshot=re.search(r'editor-snapshot view=(\d+) editor=(\d+) generation=\d+ focused=1 selection=\d+\.\.\d+',line)
+        if snapshot and active is not None and int(snapshot[2]):
+            view=int(snapshot[1])
+            if (view in bindings and bindings[view]!=active
+                or any(other!=view and window==active for other,window in bindings.items())):
+                raise ValueError('ambiguous native focus/view association')
+            bindings[view]=active
+    return bindings
+
+
+def focus_ready(serial,view,window):
+    """Fresh completed activation plus the actual target view's current focus."""
+    focus=list(re.finditer(r'input-dispatch command=ViewFocus \{ window: (?:Some\(WindowId\(NodeId\((\d+)\)\)\)|(None)), active: (true|false) \} result=Ok\(Completed\)',serial))
+    if not focus:return False
+    last=focus[-1]
+    if last[1]!=str(window) or last[3]!='true':return False
+    snapshots=re.findall(r'editor-snapshot view=(\d+) editor=(\d+) generation=\d+ focused=(\d+) selection=\d+\.\.\d+',serial[last.end():])
+    return bool(snapshots and int(snapshots[-1][0])==view and int(snapshots[-1][1])>0 and snapshots[-1][2]=='1')
+
+
+def activate_task(label,task_x,view,window,*,text,click,wait,admitted):
+    anchor=len(text());click(task_x,20)
+    wait(label,lambda frame,serial:focus_ready(serial[anchor:],view,window) and admitted(frame,serial))
+
+
+def pointer_ready(serial,view,editor,window,*,prior=''):
+    releases=re.findall(r'input-dispatch command=ViewPointer \{ window: (?:Some\(WindowId\(NodeId\((\d+)\)\)\)|(None)), kind: 1,.*result=Ok\(Completed\)',serial)
+    if not releases or releases[-1][0]!=str(window):return False
+    snapshots=re.findall(rf'editor-snapshot view={view} editor=(\d+) generation=\d+ focused=(\d+) selection=\d+\.\.\d+',prior+serial)
+    return bool(snapshots and int(snapshots[-1][0])==editor and snapshots[-1][1]=='1')
