@@ -89,6 +89,10 @@ def main():
     shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/oracle.py',out/'executed-workspace-oracle.py')
     kvm_args,kvm_env=prepare_launch(boot,out,options.target,options.mind_kvm_bundle)
+    x86_pixels=None
+    if kvm_args is not None:
+        x86_pixels=load('workspace_x86_pixels',root/'tests/x86-platform/workspace_pixels.py')
+        shutil.copyfile(root/'tests/x86-platform/workspace_pixels.py',out/'executed-x86-pixels.py')
     https = out/'https'
     (https/'ready').unlink(missing_ok=True)
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
@@ -251,7 +255,13 @@ def main():
                             chord('ctrl','a');tap('backspace')
                             wait('gdb-preflight-input-cleared',lambda f,s:loaded(f,s,1) and workspace.value_changed(edited,f,[32,108,960,604]))
                         if options.server_inspect or options.server_controls:
-                            click(685,20)
+                            if x86_pixels is not None:
+                                initial=capture('server-action-controls.ppm')
+                                if not match_overlay(*initial,text()):raise ValueError('current native overlay required')
+                                actions=x86_pixels.default_dark_actions(initial)
+                                (out/'action-controls.json').write_text(json.dumps(actions,indent=2)+'\n')
+                                click(*actions['server'])
+                            else:click(685,20)
                             def server_ready(frame,serial):
                                 overlays=geometry.shell.proofs(serial,'overlay')
                                 popup=overlays and any(x==650 and y==53 and w==360 and h>250 for x,y,w,h in overlays[-1][4])
@@ -297,10 +307,11 @@ def main():
                             click(70,20)
                             wait('appearance-open',lambda f,s:match_overlay(*f,s,popup=True))
                             capture('appearance-controls.ppm')
+                            backgrounds={'caffeine-dark':(28,25,23),'caffeine-light':(245,244,242),'caffeine-light-final':(245,244,242),'cosmic-light':(240,239,248),'cosmic-dark':(26,26,42),'default-dark':(24,24,24),'default-light':(248,247,244)}
                             def choose(name,x,y,panel,ink):
                                 offset=len(text());click(x,y)
                                 wait(name,lambda f,s:match_overlay(*f,s[offset:],popup=True)
-                                    and pixel(f,1000,10,panel) and workspace.launcher_text(f,ink))
+                                    and pixel(f,1000,10,panel) and (x86_pixels.launcher_text(f,ink,backgrounds[name]) if x86_pixels is not None else workspace.launcher_text(f,ink)))
                             choose('caffeine-dark',180,493,(41,37,36),(245,240,235))
                             choose('caffeine-light',180,558,(250,250,249),(26,24,22))
                             choose('cosmic-light',280,493,(250,250,255),(37,37,72))
