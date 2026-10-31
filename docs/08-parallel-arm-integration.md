@@ -450,3 +450,16 @@ design; it establishes neither exclusive CPU attribution nor a new scheduling
 policy or per-view comparison. Commands, limits and raw anchors are in
 tests/desktop-media/IDLE-DIAGNOSTIC.md; parent data remains ignored under
 target/parallel-arm-integration/idle-counter-review/.
+
+Public browser navigation, history and reload are now qualified in the finite
+ARM nav84 gate, including actual painted edits after reload, secondary retirement
+and resumed primary editing. Parent review authenticated the frozen sources,
+response-specific HTTP/document/pixel observations, current retained/QMP proofs
+and clean quit, and inspected the rendered glyphs. The matched old-binding85
+control differs only in NativeBridge.cpp and fails the first navigation. ARM
+oracle, HTTPS fixture, unchanged browser/audio route controls, all8 C++ objects
+and bare-kernel checks pass. Reproduce with scripts/test-shell-navigation.py;
+raw review remains under ignored
+target/parallel-arm-integration/shell-navigation-review/. The rejection predicate
+now reads the same captured serial prefix as its pixel proof. This does not
+qualify primary close, broad editor support or reliable app lazy readiness.

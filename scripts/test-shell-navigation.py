@@ -225,7 +225,7 @@ def main():
                         def rejected(frame,serial):
                             values=proofs(serial[offset:],'overlay')
                             return (values and any(x==18 and h==53 for x,y,w,h in values[-1][4])
-                                and current(1)==old and match_overlay(*frame,serial[offset:]))
+                                and nav.current(serial,1)==old and match_overlay(*frame,serial[offset:]))
                         wait('reject-plain-http',rejected)
                         call('quit');assert process.wait(timeout=10)==0
                         (out/'result.json').write_text(json.dumps({'navigation':True,'history':True,'reload':True,
