@@ -74,6 +74,7 @@ class Controls(unittest.TestCase):
   paint(209,410,220)
   paused=f'P6\n{width} {height}\n255\n'.encode()+pixels
   for serial,raster in [(body+overlay,paused),(body,data),(body.replace('view=5','view=50')+overlay,data),
+                        (record('body',5,[])+overlay,data),
                         (body+record('body',5,[(48,124,720,484)],bytearray(len(pixels)))+overlay,data)]:
    with self.assertRaises(ValueError):media_frame(serial,raster,5)
  def test_quit_requires_acknowledgement_and_no_pause(self):

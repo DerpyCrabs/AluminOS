@@ -112,7 +112,8 @@ def backend_fixture(document):
 def media_frame(serial,data,view):
     width,height,pixels=parse(data)
     bodies=[proof for proof in shell.proofs(serial) if proof[0]==view]
-    if not bodies or not bodies[-1][3]:raise ValueError('no latest native media body')
+    if not bodies or not bodies[-1][3] or bodies[-1][2]<64 or not bodies[-1][4]:
+        raise ValueError('no latest sampled native media body')
     _,source,count,_,regions=bodies[-1]
     if shell.fingerprint(pixels,width,height,regions)!=(source,count):
         raise ValueError('latest native media body differs from actual scanout')
