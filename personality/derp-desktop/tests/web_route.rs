@@ -154,3 +154,96 @@ fn creation_capability_and_read_only_policy_fail_honestly_without_mutation(){
     let mut absent=route();absent.activate(Generation(1)).unwrap();let(status,_)=json_request(&mut absent,&request("POST","/api/files/create",br#"{"path":"new.txt","content":"new"}"#));assert_eq!(status,501);
     let mut files=aluminos_filesystem::resource::ResourceVolume::empty(usize::MAX);files.install_file("/notes.txt",b"original").unwrap();let mut read_only=Route::new(Library::new(files,"/",false).unwrap(),ASSETS).unwrap().with_file_creation();read_only.activate(Generation(1)).unwrap();let revision=read_only.library().revision();for(path,body)in[("/api/files/create",br#"{"path":"new.txt","content":"new"}"#.as_slice()),("/api/files/create",br#"{"path":"New","type":"folder"}"#),("/api/files/delete",br#"{"path":"notes.txt"}"#)]{let(status,_)=json_request(&mut read_only,&request("POST",path,body));assert_eq!(status,403);assert_eq!(read_only.library().revision(),revision);}assert_eq!(read_only.library().read_text("notes.txt").unwrap().content,"original");
 }
+
+fn transfer_route()->Route<aluminos_filesystem::resource::ResourceVolume>{
+    let mut fs=aluminos_filesystem::resource::ResourceVolume::empty(1024);
+    fs.create_dir("/folder").unwrap();fs.install_file("/folder/notes.txt",b"original").unwrap();
+    Route::new(Library::new(fs,"/",true).unwrap(),ASSETS).unwrap().with_file_transfer()
+}
+fn drain_transfer(route:&mut Route<aluminos_filesystem::resource::ResourceVolume>, stream:aluminos_derp::local::Key)->(Vec<u16>,String){
+    let mut statuses=Vec::new();let mut events=String::new();
+    while let Some(delivery)=route.take().unwrap(){
+        match delivery.output(){Output::Headers{status,..}=>statuses.push(*status),Output::Body(bytes)if delivery.key()==stream=>events.push_str(std::str::from_utf8(bytes).unwrap()),_=>{}}
+        route.complete(delivery).unwrap();
+    }(statuses,events)
+}
+#[test]
+fn rename_copy_routes_publish_real_path_mutations_and_preserve_reader_versions(){
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+    let stream=route.start(Generation(1),&request("GET","/api/events/stream",b"")).unwrap();finish(&mut route);
+    let old=route.library().reader("folder/notes.txt").unwrap();
+    route.start(Generation(1),&request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#)).unwrap();
+    let(statuses,events)=drain_transfer(&mut route,stream);assert_eq!(statuses,[200]);
+    let mutation:serde_json::Value=serde_json::from_str(events.lines().find_map(|line|line.strip_prefix("data: ").filter(|line|line.contains("path-moved"))).unwrap()).unwrap();
+    assert_eq!(mutation,serde_json::json!({"type":"path-moved","oldPath":"folder","newPath":"renamed"}));
+    assert_eq!(route.library().read_text("renamed/notes.txt").unwrap().content,"original");
+    assert_eq!(route.library().entry("folder"),Err(aluminos_derp::native_backend::BackendError::Missing));
+    route.start(Generation(1),&request("POST","/api/files/copy",br#"{"sourcePath":"renamed/notes.txt","destinationDir":""}"#)).unwrap();
+    let(statuses,events)=drain_transfer(&mut route,stream);assert_eq!(statuses,[200]);assert!(events.contains("files-changed"));assert!(!events.contains("path-moved"));
+    route.library().save_text("notes.txt","copy changed",None).unwrap();
+    assert_eq!(old.bytes(),b"original");assert_eq!(route.library().read_text("renamed/notes.txt").unwrap().content,"original");
+    route.stop(Generation(1));finish(&mut route);route.activate(Generation(2)).unwrap();
+    assert_eq!(route.start(Generation(1),&request("POST","/api/files/rename",br#"{"oldPath":"renamed","newPath":"stale"}"#)),Err(Error::Stale));
+    assert!(route.take().unwrap().is_none());
+}
+#[test]
+fn every_rename_preparation_allocation_rejection_preserves_namespace_revision_and_event_queue(){
+    let rename=request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#);
+    let mut reached=false;let mut rejected=0;
+    for allocation in 1..160{
+        let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+        let stream=route.start(Generation(1),&request("GET","/api/events/stream",b"")).unwrap();finish(&mut route);
+        FAIL_AT.with(|v|v.set(allocation));let result=route.start(Generation(1),&rename);let left=FAIL_AT.with(|v|v.replace(0));
+        if left!=0{result.unwrap();reached=true;break;}
+        rejected+=1;assert_eq!(result,Err(Error::Capacity));assert_eq!(route.active(),1);assert_eq!(route.library().revision(),1);
+        assert_eq!(route.library().read_text("folder/notes.txt").unwrap().content,"original");assert_eq!(route.library().entry("renamed"),Err(aluminos_derp::native_backend::BackendError::Missing));
+        let(_,events)=drain_transfer(&mut route,stream);assert!(!events.contains("path-moved"));
+        route.start(Generation(1),&rename).unwrap();let(statuses,events)=drain_transfer(&mut route,stream);assert_eq!(statuses,[200]);assert_eq!(events.matches("path-moved").count(),1);
+    }assert!(reached&&rejected>=8);
+}
+#[test]
+fn renamed_event_survives_ledger_backpressure_in_order_and_cancel_discards_old_generation(){
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+    let stream=route.start(Generation(1),&request("GET","/api/events/stream",b"")).unwrap();finish(&mut route);
+    for(old,new)in[("folder","second"),("second","third")]{let body=serde_json::to_vec(&serde_json::json!({"oldPath":old,"newPath":new})).unwrap();route.start(Generation(1),&request("POST","/api/files/rename",&body)).unwrap();}
+    FAIL_AT.with(|v|v.set(1));let delivery=route.take().unwrap().unwrap();let left=FAIL_AT.with(|v|v.replace(0));assert_eq!(left,0);assert!(!matches!(delivery.output(),Output::Body(_)));route.complete(delivery).unwrap();
+    let(_,events)=drain_transfer(&mut route,stream);assert_eq!(events.matches("path-moved").count(),2);assert!(events.find("folder").unwrap()<events.find("third").unwrap());
+    route.start(Generation(1),&request("POST","/api/files/rename",br#"{"oldPath":"third","newPath":"fourth"}"#)).unwrap();route.stop(Generation(1));finish(&mut route);route.activate(Generation(2)).unwrap();
+    let stream2=route.start(Generation(2),&request("GET","/api/events/stream",b"")).unwrap();let(_,events)=drain_transfer(&mut route,stream2);assert!(!events.contains("path-moved"));
+}
+
+#[test]
+fn queued_path_event_survives_later_resync_failure_until_exact_body_ack(){
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+    let stream=route.start(Generation(1),&request("GET","/api/events/stream",b"")).unwrap();finish(&mut route);
+    route.start(Generation(1),&request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#)).unwrap();
+    route.library().save_text("renamed/notes.txt","later revision",None).unwrap();
+    // First allocation enqueues the prepared event; the next would be generic
+    // resync construction. It must wait for the retained path event's real ACK.
+    FAIL_AT.with(|v|v.set(2));let event=route.take().unwrap().unwrap();let left=FAIL_AT.with(|v|v.replace(0));
+    assert_eq!(left,1);assert_eq!(event.key(),stream);assert!(matches!(event.output(),Output::Body(body)if std::str::from_utf8(body).unwrap().contains("path-moved")));
+    let token=event.token();route.return_delivery(event).unwrap();
+    let event=loop{let delivery=route.take().unwrap().unwrap();if delivery.key()==stream{break delivery;}route.complete(delivery).unwrap();};
+    assert_ne!(event.token(),token);assert_eq!(route.decision(&event),Decision::Deliver);
+    FAIL_AT.with(|v|v.set(1));let other=route.take().unwrap();let left=FAIL_AT.with(|v|v.replace(0));assert_eq!(left,1);if let Some(other)=other{route.complete(other).unwrap();}
+    route.complete(event).unwrap();
+    // Once the actual path bytes are acknowledged, ordinary resync allocation
+    // failure may close the stream for reconnect without losing that mutation.
+    FAIL_AT.with(|v|v.set(1));let terminal=route.take().unwrap().unwrap();let left=FAIL_AT.with(|v|v.replace(0));assert_eq!(left,0);assert_eq!(terminal.key(),stream);assert!(matches!(terminal.output(),Output::Finish));assert_eq!(route.decision(&terminal),Decision::CancelledFinish);route.complete(terminal).unwrap();finish(&mut route);
+    assert_eq!(route.library().read_text("renamed/notes.txt").unwrap().content,"later revision");
+}
+
+#[test]
+fn transfer_routes_reject_missing_capability_malformed_requests_and_conflicts_honestly(){
+    let mut missing=route();missing.activate(Generation(1)).unwrap();
+    assert_eq!(json_request(&mut missing,&request("POST","/api/files/rename",br#"{"oldPath":"notes.txt","newPath":"new.txt"}"#)).0,501);
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+    for(method,path,body,status)in[
+        ("GET","/api/files/rename",b"".as_slice(),501),
+        ("POST","/api/files/rename",br#"{"oldPath":true,"newPath":"new"}"#.as_slice(),400),
+        ("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"folder"}"#.as_slice(),409),
+        ("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"../escape"}"#.as_slice(),400),
+        ("POST","/api/files/copy",br#"{"sourcePath":"missing","destinationDir":""}"#.as_slice(),404),
+        ("POST","/api/files/rename",br#"{"oldPath":"missing","newPath":"new"}"#.as_slice(),404),
+    ]{assert_eq!(json_request(&mut route,&request(method,path,body)).0,status);assert_eq!(route.library().revision(),1);assert_eq!(route.library().read_text("folder/notes.txt").unwrap().content,"original");}
+}

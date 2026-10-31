@@ -288,3 +288,18 @@ resync flag loses the required invalidation and also fails. The copied frontend
 passes5 frozen-bridge,2 real Effect-finalizer and1 actual-client tests plus a Vite
 build in a separate parent-owned reference copy. Output remains ignored under
 target/parallel-arm-integration/derp-feed-review/.
+
+## Native resource transfer followup (2026-11-01, pending independent review)
+
+Optional typed `AtomicTransfer` and Library transfers publish a fully owned
+namespace draft without adding a protocol or privilege boundary. The app/web
+personality prepares copied rename/copy replies and per-stream path events before
+mutation. Event bytes remain owned through backpressure, returned delivery and
+the actual Body acknowledgment; generation stop/terminal acknowledgment retire
+only matching records. No BrowserOwner, worker, engine or window registry changes.
+
+`apps/derp/tests/native_transfer.rs` adds exactly7 test-only unsafe tokens: the
+same GlobalAlloc implementation and exact System alloc/realloc/dealloc forwarding
+used by existing filesystem and route tests, with one selected allocation returning
+null. All assertions run after disarming. No production unsafe token is added;
+`file_transfer.rs` has budget0. Independent parent source review remains required.

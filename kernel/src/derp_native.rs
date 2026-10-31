@@ -189,7 +189,7 @@ fn install_local_resources(assets:&'static[(&'static str,&'static str,&'static[u
         volume.install_file(path,bytes).map_err(map_error)?;
     }
     let library=aluminos_derp::native_backend::Library::new(volume,"/",true).map_err(|error|match error{aluminos_derp::native_backend::BackendError::Capacity=>Error::Capacity,_=>Error::State})?;
-    let route=aluminos_derp_desktop::web_route::Route::new(library,assets).map_err(|error|match error{aluminos_derp_desktop::web_route::Error::Capacity=>Error::Capacity,_=>Error::State})?.with_file_creation();
+    let route=aluminos_derp_desktop::web_route::Route::new(library,assets).map_err(|error|match error{aluminos_derp_desktop::web_route::Error::Capacity=>Error::Capacity,_=>Error::State})?.with_file_creation().with_file_transfer();
     owner().state(|state|state.install_local(route)).map_err(|_|Error::State)?;
     // This is the sole production publication, after all three are installed.
     state().connection.borrow_mut().native_installed();Ok(true)

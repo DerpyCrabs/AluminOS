@@ -12,16 +12,18 @@ pub const NAMESPACE:&str="in-os:aluminos-library";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{Unavailable,Stale,NotDrained,Capacity,State}
 pub(crate) type Create<F>=fn(&mut Library<F>,&str,&str)->Result<(),aluminos_derp::native_backend::BackendError>;
+pub(crate) type Transfer<F>=fn(&mut Library<F>,&str,&str,aluminos_filesystem::TransferMode,bool)->Result<(),aluminos_derp::native_backend::BackendError>;
+struct Event{key:Key,bytes:Option<Vec<u8>>,queued:usize}
 struct Reader<R>{key:Key,file:R,offset:u64,end:u64,done:bool}
 pub struct Route<F:AtomicReplace+ReadSnapshot>{
     library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])],
     ledger:Ledger,streams:Vec<Key>,generation:Option<ConnectionGeneration>,last:u64,revision:(u64,u64),preferences:aluminos_derp::preferences::Preferences,
-    readers:Vec<Reader<F::Reader>>,create:Option<Create<F>>,
+    readers:Vec<Reader<F::Reader>>,create:Option<Create<F>>,transfer:Option<Transfer<F>>,events:Vec<Event>,
 }
 impl<F:AtomicReplace+ReadSnapshot> Route<F>{
     pub fn new(library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])])->Result<Self,Error>{
         if !assets.iter().any(|(path,_,_)|*path=="/index.html"){return Err(Error::Unavailable);}
-        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences,create:None})
+        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences,create:None,transfer:None,events:Vec::new()})
     }
     pub fn activate(&mut self,generation:ConnectionGeneration)->Result<(),Error>{
         if self.generation.is_some()||self.ledger.active()!=0{return Err(Error::NotDrained);}
@@ -31,6 +33,7 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
     pub fn stop(&mut self,generation:ConnectionGeneration){
         if self.generation==Some(generation){self.generation=None;}
         self.ledger.cancel_generation(generation);
+        self.events.retain(|event|event.key.generation()!=generation);
     }
     pub fn library(&mut self)->&mut Library<F>{&mut self.library}
     pub fn active(&self)->usize{self.ledger.active()}
@@ -59,6 +62,10 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         }
     }
     fn response(&mut self,path:&[u8],request:&Request)->Result<Reply,Error>{
+        if matches!(path,b"/api/files/rename"|b"/api/files/copy"){
+            return self.transfer_response(request,path==b"/api/files/rename");
+        }
+
         if matches!(path,b"/api/files/create"|b"/api/files/delete"){
             let response=match self.create{Some(create)=>crate::file_mutation::dispatch(&mut self.library,create,request),None=>web::failure(501,"Native file creation/removal is not installed")};return response.map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State});
         }
@@ -76,8 +83,47 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         if !path.starts_with(b"/api/"){return Ok(Reply{status:404,headers:Vec::new(),body:Body::Finite(Vec::new())});}
         web::dispatch(&mut self.library,request).map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State})
     }
+    fn transfer_response(&mut self,request:&Request,rename:bool)->Result<Reply,Error>{
+        let failure=|status,message|web::failure(status,message).map_err(|_|Error::Capacity);
+        let Some(transfer)=self.transfer else{return failure(501,"Native file transfer is not installed");};
+        if request.method!=b"POST"{return failure(501,"Native file transfer method is not installed");}
+        if !self.library.editable(){return failure(403,"Path is not editable");}
+        let plan=match crate::file_transfer::prepare(request,rename){Ok(plan)=>plan,Err(web::WebError::Capacity)=>return Err(Error::Capacity),Err(web::WebError::Invalid)=>return failure(400,"Invalid native file transfer")};
+        if plan.source==plan.destination{return match self.library.entry(&plan.source){Ok(_)=>failure(409,"Destination already exists"),Err(error)=>web::backend(error).map_err(|_|Error::Capacity)};}
+        let events=self.prepare_events(&plan.events)?;
+        match transfer(&mut self.library,&plan.source,&plan.destination,plan.mode,false){
+            Ok(())=>{self.events.extend(events);Ok(plan.reply)},
+            Err(aluminos_derp::native_backend::BackendError::Conflict)=>failure(409,"Destination already exists"),
+            Err(error)=>web::backend(error).map_err(|_|Error::Capacity),
+        }
+    }
+    // Pending event slots and every stream's immutable bytes are admitted
+    // before namespace publication, with no callback/yield spanning commit.
+    fn prepare_events(&mut self,bytes:&[u8])->Result<Vec<Event>,Error>{
+        self.events.try_reserve(self.streams.len()).map_err(|_|Error::Capacity)?;
+        let mut events=Vec::new();events.try_reserve_exact(self.streams.len()).map_err(|_|Error::Capacity)?;
+        for key in &self.streams{
+            let mut copy=Vec::new();copy.try_reserve_exact(bytes.len()).map_err(|_|Error::Capacity)?;copy.extend_from_slice(bytes);
+            events.push(Event{key:*key,bytes:Some(copy),queued:0});
+        }Ok(events)
+    }
+    fn flush_events(&mut self){
+        for index in 0..self.events.len(){
+            let key=self.events[index].key;
+            // Never let a later mutation overtake a blocked event on its stream.
+            if self.events[..index].iter().any(|event|event.key==key&&event.bytes.is_some()){continue;}
+            if let Some(bytes)=self.events[index].bytes.take(){
+                // Nonempty Vec identity stays unique while Ledger/Delivery owns
+                // it. Retain bookkeeping until the matching Body's actual ACK,
+                // including return_delivery retries, not merely queue insertion.
+                self.events[index].queued=bytes.as_ptr() as usize;
+                if let Err(bytes)=self.ledger.push(key,bytes){self.events[index].bytes=Some(bytes);self.events[index].queued=0;}
+            }
+        }
+    }
     pub fn cancel(&mut self,key:Key)->bool{self.ledger.cancel(key)}
     fn publish_revision(&mut self){
+        if !self.events.is_empty(){return;}
         let revision=(self.library.revision(),self.preferences.revision());if self.revision==revision{return;}self.revision=revision;
         for key in &self.streams{
             let mut bytes=Vec::new();let message=b"data: {\"type\":\"resync-required\"}\n\n";
@@ -108,11 +154,14 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
             if reader.offset==reader.end{reader.done=true;if self.ledger.finish(reader.key).is_err(){self.ledger.fail(reader.key,TerminalFailure::Storage);}}
         }
     }
-    pub fn take(&mut self)->Result<Option<Delivery>,Error>{self.publish_revision();self.fill_readers();self.ledger.take().map_err(|_|Error::Capacity)}
+    pub fn take(&mut self)->Result<Option<Delivery>,Error>{self.flush_events();self.publish_revision();self.fill_readers();self.ledger.take().map_err(|_|Error::Capacity)}
     pub fn decision(&self,delivery:&Delivery)->Decision{self.ledger.decision(delivery)}
     pub fn complete(&mut self,delivery:Delivery)->Result<(),Delivery>{
-        let key=delivery.key();let terminal=matches!(delivery.output(),Output::Finish);self.ledger.complete(delivery)?;
-        if terminal{self.streams.retain(|stream|*stream!=key);self.readers.retain(|reader|reader.key!=key);}Ok(())
+        let key=delivery.key();let terminal=matches!(delivery.output(),Output::Finish);
+        let body=match delivery.output(){Output::Body(bytes)=>Some(bytes.as_ptr() as usize),_=>None};
+        self.ledger.complete(delivery)?;
+        if let Some(pointer)=body{self.events.retain(|event|!(event.key==key&&event.bytes.is_none()&&event.queued==pointer));}
+        if terminal{self.events.retain(|event|event.key!=key);self.streams.retain(|stream|*stream!=key);self.readers.retain(|reader|reader.key!=key);}Ok(())
     }
     pub fn return_delivery(&mut self,delivery:Delivery)->Result<(),Delivery>{self.ledger.return_delivery(delivery)}
 }
@@ -121,4 +170,10 @@ impl<F:AtomicReplace+ReadSnapshot+aluminos_filesystem::AtomicCreate> Route<F>{
     /// Explicitly install the real atomic creation operation. No substitute
     /// truncate/write path is offered by a backend lacking this capability.
     pub fn with_file_creation(mut self)->Self{self.create=Some(|library,path,content|library.create_text(path,content));self}
+}
+
+impl<F:AtomicReplace+ReadSnapshot+aluminos_filesystem::AtomicTransfer> Route<F>{
+    /// Install only a real atomic tree-transfer capability. No truncate/copy
+    /// fallback exposes partially published destination files.
+    pub fn with_file_transfer(mut self)->Self{self.transfer=Some(|library,source,destination,mode,replace|library.transfer_entry(source,destination,mode,replace));self}
 }

@@ -25,8 +25,17 @@ fn get(library: &mut Library<ResourceVolume>, request: Request, status: u16) -> 
     serde_json::from_slice(&body).unwrap()
 }
 fn route_json(route:&mut aluminos_derp_desktop::web_route::Route<ResourceVolume>,request:Request,status:u16)->Value{
-    route.start(aluminos_derp::connection::ConnectionGeneration(1),&request).unwrap();let mut bytes=Vec::new();while let Some(delivery)=route.take().unwrap(){match delivery.output(){aluminos_derp::local::Output::Headers{status:actual,..}=>assert_eq!(*actual,status),aluminos_derp::local::Output::Body(body)=>bytes.extend_from_slice(body),aluminos_derp::local::Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}serde_json::from_slice(&bytes).unwrap()
+    route_events(route,request,status,None).0
 }
+fn route_events(route:&mut aluminos_derp_desktop::web_route::Route<ResourceVolume>,request:Request,status:u16,stream:Option<aluminos_derp::local::Key>)->(Value,Vec<Value>){
+    route.start(aluminos_derp::connection::ConnectionGeneration(1),&request).unwrap();let mut bytes=Vec::new();let mut events=Vec::new();
+    while let Some(delivery)=route.take().unwrap(){
+        if Some(delivery.key())==stream{if let aluminos_derp::local::Output::Body(body)=delivery.output(){for line in std::str::from_utf8(body).unwrap().lines(){if let Some(json)=line.strip_prefix("data: "){events.push(serde_json::from_str(json).unwrap());}}}}
+        else{match delivery.output(){aluminos_derp::local::Output::Headers{status:actual,..}=>assert_eq!(*actual,status),aluminos_derp::local::Output::Body(body)=>bytes.extend_from_slice(body),aluminos_derp::local::Output::Finish=>assert!(delivery.failure().is_none())};}
+        route.complete(delivery).unwrap();
+    }(serde_json::from_slice(&bytes).unwrap(),events)
+}
+
 fn main() {
     let mut fs = ResourceVolume::empty(16 * 1024 * 1024);
     fs.create_dir("/library").unwrap();
@@ -108,7 +117,7 @@ fn main() {
     }
     // Exercise the real local ownership route, not just its buffered wire helper.
     static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"contract fixture")];
-    let mut route=aluminos_derp_desktop::web_route::Route::new(library,ASSETS).unwrap().with_file_creation();let generation=aluminos_derp::connection::ConnectionGeneration(1);route.activate(generation).unwrap();
+    let mut route=aluminos_derp_desktop::web_route::Route::new(library,ASSETS).unwrap().with_file_creation().with_file_transfer();let generation=aluminos_derp::connection::ConnectionGeneration(1);route.activate(generation).unwrap();
     let mut input=request("GET","/api/media/photo.png",Value::Null);input.headers.push(Header::new(b"Range",b"bytes=1-4"));route.start(generation,&input).unwrap();let mut streamed=Vec::new();
     while let Some(delivery)=route.take().unwrap(){match delivery.output(){aluminos_derp::local::Output::Headers{status,..}=>assert_eq!(*status,206),aluminos_derp::local::Output::Body(bytes)=>streamed.extend_from_slice(bytes),aluminos_derp::local::Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}assert_eq!(streamed,range);assert_eq!(route.active(),0);
     let settings_before=route_json(&mut route,request("GET","/api/settings",Value::Null),200);let mut settings_cases=Vec::new();
@@ -126,8 +135,25 @@ fn main() {
         ("POST","/api/files/create",json!({"type":"file","path":"empty.txt","content":""})),
         ("POST","/api/files/delete",json!({"path":"empty.txt"})),
     ]{let result=route_json(&mut route,request(method,path,body.clone()),200);file_cases.push(json!({"method":method,"path":path,"body":body,"response":result}));}
+    let stream=route.start(generation,&request("GET","/api/events/stream",Value::Null)).unwrap();while let Some(delivery)=route.take().unwrap(){route.complete(delivery).unwrap();}
+    let mut transfer_cases=Vec::new();
+    for(method,path,body)in[
+        ("POST","/api/files/create",json!({"type":"folder","path":"Created"})),
+        ("POST","/api/files/create",json!({"path":"Created/雪.txt","content":"transfer 🌍"})),
+        ("POST","/api/files/rename",json!({"oldPath":"Created/雪.txt","newPath":"Created/renamed.txt"})),
+        ("POST","/api/files/rename",json!({"oldPath":"Created","newPath":"Renamed"})),
+        ("GET","/api/files/text?path=Renamed%2Frenamed.txt",Value::Null),
+        ("POST","/api/files/copy",json!({"sourcePath":"Renamed/renamed.txt","destinationDir":""})),
+        ("POST","/api/files/edit",json!({"path":"renamed.txt","content":"copy changed"})),
+        ("GET","/api/files/text?path=Renamed%2Frenamed.txt",Value::Null),
+        ("GET","/api/files/text?path=renamed.txt",Value::Null),
+        ("POST","/api/files/create",json!({"type":"folder","path":"Copies"})),
+        ("POST","/api/files/copy",json!({"sourcePath":"Renamed","destinationDir":"Copies"})),
+        ("GET","/api/files/text?path=Copies%2FRenamed%2Frenamed.txt",Value::Null),
+    ]{let(result,events)=route_events(&mut route,request(method,path,body.clone()),200,Some(stream));transfer_cases.push(json!({"method":method,"path":path,"body":body,"response":result,"events":events}));}
+    route.stop(generation);while let Some(delivery)=route.take().unwrap(){route.complete(delivery).unwrap();}
     println!(
         "{}",
-        json!({"fileCases":file_cases,"listed":listed,"wireSettingsBefore":settings_before,"wireSettingsAfter":settings_after,"settingsCases":settings_cases,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":streamed,"textCorpus":corpus,"receiptSource":"actual-local-web-route","guestHosting":false})
+        json!({"transferCases":transfer_cases,"fileCases":file_cases,"listed":listed,"wireSettingsBefore":settings_before,"wireSettingsAfter":settings_after,"settingsCases":settings_cases,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":streamed,"textCorpus":corpus,"receiptSource":"actual-local-web-route","guestHosting":false})
     );
 }

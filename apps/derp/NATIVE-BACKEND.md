@@ -191,3 +191,35 @@ new typed tests, including every real allocation failure with unchanged source,
 no destination, stable revision and retained reader, plus four existing core
 tests. Logs: `artifacts/derp/native-transfer-library-{red01,green01}.log`.
 This checkpoint does not yet install rename/copy routes or file-job semantics.
+
+Native rename/copy now opt in through the installed ResourceVolume route. Exact
+copied request/reply contracts support files and complete directory trees; the
+simple endpoints reject existing destinations. Per-stream path-moved/files-changed
+bytes and the full success reply are prepared before mutation. Backpressure keeps
+bytes and FIFO order; generic resync waits until actual mutation-body ACK, including
+returned deliveries. Generation stop and terminal ACK clear only the matching
+stream records. This is not yet the clipboard file-job API or a guest qualification
+of rename/copy.
+
+Spark3 route22 and actual production owner-composition tests pass, with red missing
+capability and red post-enqueue/resync allocation regressions retained. The full
+personality suite passed37 tests before the final narrow same-path missing-source
+mapping correction; affected route22/owner1 then passed again. The actual copied
+server matched48 operations (12 new rename/copy/byte-retention operations), owned
+backend exited0. The unmodified copied frontend path handler accepted two native
+moves and four negatives; handler SHA43ff0b14e8e26e044a45a3ab8ba08ace74d0023f6bd29781ba6bf6e91c7349fc.
+Final native receipt02 is byte-identical to receipt01, SHA
+2f3092faf8249ef3b771c2fc8c18537c0343dc78896278751a39bf139e72c026.
+
+Raw results in owned `artifacts/derp/`: `native-transfer-route-{red01,green01,green02}.log`,
+`native-transfer-event-ack-red01.log`, `native-transfer-install-red01.log`,
+`native-transfer-personality-green{01,02}.log`, `native-transfer-real-server01/`,
+`native-transfer-real-frontend01.log`, `native-transfer-web-receipt0{1,2}.{json,log}`
+and `native-transfer-policy0{1,2}.log`. Policy01 identified missing new-file budgets;
+policy02 passes after exact test-only forwarding/zero-production budgets. No new
+VM or original-server mutation was performed. Reproduce component checks with
+`cargo +nightly-2026-10-26 test --manifest-path personality/derp-desktop/Cargo.toml
+--offline --locked --test web_route --test owner_adapter --target-dir target/derp-tests`
+on the allocated ARM checkout. Real-server comparison uses
+`apps/derp/tests/native_backend_contract.py` with the owned pinned binary/dist and
+native receipt; real-client replay uses `native_transfer_frontend.ts` with Bun1.4.4.

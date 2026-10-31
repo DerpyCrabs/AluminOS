@@ -198,6 +198,21 @@ mod adapter {
     pub(super) fn installed_file_workflow(){
         owner().state(|state|{let library=state.local.as_mut().unwrap().library();assert_eq!(library.list("").unwrap().len(),2);let reader=library.reader("notes.txt").unwrap();assert_eq!(reader.bytes(),b"native note");assert_eq!(reader.bytes().as_ptr(),NATIVE_NOTE.as_ptr());assert_eq!(library.read_text("notes.txt").unwrap().content,"native note");library.save_text("notes.txt","saved native note",None).unwrap();assert_eq!(library.read_text("notes.txt").unwrap().content,"saved native note");assert_eq!(reader.bytes(),b"native note");let image=library.reader("nested/image.PNG").unwrap();assert_eq!(image.bytes(),b"PNG fixture");});
     }
+    pub(super) fn installed_transfer_workflow(){
+        let generation=state().connection.borrow().generation();
+        owner().state(|state|{
+            let local=state.local.as_mut().unwrap();
+            let old=local.library().reader("notes.txt").unwrap();
+            for(path,body)in[("/api/files/rename",br#"{"oldPath":"notes.txt","newPath":"moved.txt"}"#.as_slice()),("/api/files/copy",br#"{"sourcePath":"moved.txt","destinationDir":"nested"}"#.as_slice())]{
+                let key=local.start(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:path.as_bytes().to_vec(),headers:vec![],body:body.to_vec()}).unwrap();
+                let mut status=0;while let Some(delivery)=local.take().unwrap(){assert_eq!(delivery.key(),key);if let aluminos_derp::local::Output::Headers{status:value,..}=delivery.output(){status=*value;}local.complete(delivery).unwrap();}assert_eq!(status,200);
+            }
+            assert_eq!(local.library().read_text("moved.txt").unwrap().content,"saved native note");
+            assert_eq!(local.library().read_text("nested/moved.txt").unwrap().content,"saved native note");
+            assert_eq!(local.library().entry("notes.txt"),Err(aluminos_derp::native_backend::BackendError::Missing));
+            assert_eq!(old.bytes(),b"saved native note");
+        });
+    }
     pub(super) fn local_body()->aluminos_derp::local::Delivery{
         let generation=state().connection.borrow().generation();owner().state(|state|{let local=state.local.as_mut().unwrap();local.start(generation,&aluminos_http::client::Request{method:b"GET".to_vec(),path:b"/desktop".to_vec(),headers:vec![],body:vec![]}).unwrap();let headers=local.take().unwrap().unwrap();local.complete(headers).unwrap();local.take().unwrap().unwrap()})
     }
@@ -625,6 +640,7 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     for _ in 0..30{tick();run_pending();if !adapter::connection().switching{break;}}
     let native=adapter::connection();assert_ne!(native.generation,external);assert_eq!(native.selected,Some(aluminos_derp::connection::ServerChoice::InOs));assert_eq!(native.state,ConnectionState::Connecting);
     adapter::request_root().unwrap();run_pending();assert_eq!(CREATED_URLS.with(|urls|urls.borrow().last().cloned()),Some("https://derp.in-os.aluminos.test/desktop".into()));
+    adapter::installed_transfer_workflow();
     let body=adapter::local_body();adapter::select(Command::External(Origin::parse("https://derp.in-os.aluminos.test").unwrap())).unwrap();
     for _ in 0..30{tick();run_pending();}assert_eq!(adapter::connection().generation,native.generation);assert!(adapter::connection().switching,"old generation owns the in-flight body");
     adapter::local_complete(body);let terminal=adapter::local_take().unwrap();assert!(matches!(terminal.output(),aluminos_derp::local::Output::Finish));for _ in 0..3{tick();run_pending();}assert_eq!(adapter::connection().generation,native.generation);

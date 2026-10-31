@@ -664,3 +664,5 @@ version = 1
 "services/filesystem/tests/resource.rs" = 7 # Exact System allocator forwarding and selected rejection.
 
 "personality/derp-desktop/file_mutation.rs" = 0
+"apps/derp/tests/native_transfer.rs" = 7 # Existing System allocator rejection pattern; test-only layout/pointer forwarding.
+"personality/derp-desktop/file_transfer.rs" = 0

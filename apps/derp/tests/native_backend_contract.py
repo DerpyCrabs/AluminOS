@@ -20,9 +20,9 @@ def main():
     for name,data in files.items():(media/name).write_bytes(data)
     binary=out/'derp-media-server';shutil.copy2(backend,binary);shutil.copytree(frontend,out/'dist/client')
     with socket.socket() as reservation:reservation.bind(('127.0.0.1',0));port=reservation.getsockname()[1]
-    config={'port':port,'mediaDirs':[{'path':str(media),'name':'Native contract','editableFolders':['notes.txt','Created','empty.txt']}],'dataPath':str(out/'state')}
+    config={'port':port,'mediaDirs':[{'path':str(media),'name':'Native contract','editableFolders':['notes.txt','Created','empty.txt','Renamed','renamed.txt','Copies']}],'dataPath':str(out/'state')}
     (out/'config.json').write_text(json.dumps(config,indent=2)+'\n')
-    (out/'manifest.json').write_text(json.dumps({'backend':{'source':str(backend),'sha256':sha(binary)},'frontend':{str(p.relative_to(frontend)):sha(p) for p in sorted(frontend.rglob('*')) if p.is_file()},'native_receipt':{'path':str(native),'sha256':sha(native)},'inputs':{name:hashlib.sha256(data).hexdigest() for name,data in files.items()},'driver_sha256':sha(__file__),'config':config,'backend_source':{str(p.relative_to(backend.parents[2])):sha(p) for p in sorted((backend.parents[2]/'server').rglob('*.rs'))},'backend_lock_sha256':sha(backend.parents[2]/'Cargo.lock'),'native_sources':{name:sha(ROOT/name) for name in ('apps/derp/src/native_backend.rs','apps/derp/examples/native_backend_contract.rs','services/filesystem/src/lib.rs','services/filesystem/src/resource.rs','personality/derp-desktop/file_mutation.rs','personality/derp-desktop/web_route.rs')}},indent=2)+'\n')
+    (out/'manifest.json').write_text(json.dumps({'backend':{'source':str(backend),'sha256':sha(binary)},'frontend':{str(p.relative_to(frontend)):sha(p) for p in sorted(frontend.rglob('*')) if p.is_file()},'native_receipt':{'path':str(native),'sha256':sha(native)},'inputs':{name:hashlib.sha256(data).hexdigest() for name,data in files.items()},'driver_sha256':sha(__file__),'config':config,'backend_source':{str(p.relative_to(backend.parents[2])):sha(p) for p in sorted((backend.parents[2]/'server').rglob('*.rs'))},'backend_lock_sha256':sha(backend.parents[2]/'Cargo.lock'),'native_sources':{name:sha(ROOT/name) for name in ('apps/derp/src/native_backend.rs','apps/derp/examples/native_backend_contract.rs','services/filesystem/src/lib.rs','services/filesystem/src/resource.rs','personality/derp-desktop/file_mutation.rs','personality/derp-desktop/file_transfer.rs','personality/derp-desktop/web_route.rs')}},indent=2)+'\n')
     result={'passed':False,'native_host_contract':True,'guest_hosting':False,'full_backend_parity':False};process=None;responses=[]
     def request(method,path,data=None,headers=None):
         body=None if data is None else json.dumps(data).encode();request=urllib.request.Request(f'http://127.0.0.1:{port}'+path,data=body,method=method,headers={'Content-Type':'application/json',**(headers or {})})
@@ -63,6 +63,13 @@ def main():
             status,raw=request('GET','/api/settings');assert status==200;assert json.loads(raw)==expected['wireSettingsAfter']
         for case in expected.get('fileCases',[]):
             status,raw=request(case['method'],case['path'],case['body']);assert status==200;assert json.loads(raw)==case['response'],(case,json.loads(raw))
+        for case in expected.get('transferCases',[]):
+            status,raw=request(case['method'],case['path'],case['body']);assert status==200;assert json.loads(raw)==case['response'],(case,json.loads(raw))
+        if expected.get('transferCases'):
+            assert not (media/'Created').exists()
+            assert (media/'Renamed/renamed.txt').read_bytes()=='transfer 🌍'.encode()
+            assert (media/'Copies/Renamed/renamed.txt').read_bytes()=='transfer 🌍'.encode()
+            assert (media/'renamed.txt').read_bytes()==b'copy changed'
         result['passed']=True;result['operations']=len(responses)
     except Exception as error:result['error']=repr(error);raise
     finally:
