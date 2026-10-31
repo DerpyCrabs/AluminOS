@@ -40,6 +40,23 @@ fn parse_pinning(spec:&str)->io::Result<(Vec<usize>,usize)>{
     Ok((cpus,io))
 }
 
+fn cpu_observation(selector:Option<&str>,input_latency:bool)->io::Result<bool>{
+    match selector {
+        None|Some("0")=>Ok(false),
+        Some("1") if input_latency=>Ok(true),
+        _=>Err(io::Error::other("CPU observation requires explicit input-latency diagnostic selector1")),
+    }
+}
+fn observed_cpu(value:&Value)->io::Result<u32>{
+    let cpus=value["return"].as_array().ok_or_else(||io::Error::other("missing QMP CPU array"))?;
+    if cpus.len()!=1 || cpus[0]["cpu-index"].as_u64()!=Some(0) {
+        return Err(io::Error::other("CPU observation requires unique actual vCPU0"));
+    }
+    let tid=cpus[0]["thread-id"].as_u64().filter(|&n|n>0 && n<=i32::MAX as u64)
+        .ok_or_else(||io::Error::other("invalid actual vCPU thread identity"))?;
+    Ok(tid as u32)
+}
+
 #[derive(Default)]
 struct Protocol {
     buffer: Vec<u8>,
@@ -52,6 +69,7 @@ struct Protocol {
     input_ack: Option<String>,
     google_capture_failed: bool,
     pin_before_start: bool,
+    observe_before_start: bool,
     cpu_reply: Option<Value>,
 }
 impl Protocol {
@@ -112,16 +130,17 @@ impl Protocol {
                 Ok(Some(json!({"execute":"qmp_capabilities", "id":"caps"})))
             }
             1 if value["id"] == "caps" && value.get("return").is_some() => {
-                if self.pin_before_start {
+                if self.pin_before_start || self.observe_before_start {
                     self.stage=4;
-                    Ok(Some(json!({"execute":"query-cpus-fast","id":"pin-cpus"})))
+                    Ok(Some(json!({"execute":"query-cpus-fast","id":if self.pin_before_start {"pin-cpus"}else{"observe-cpus"}})))
                 } else {
                     self.stage = 2;
                     Ok(Some(json!({"execute":"cont", "id":"start"})))
                 }
             }
-            4 if value["id"] == "pin-cpus" && value["return"].is_array() => {
-                self.cpu_reply=Some(value);self.stage=5;Ok(None)
+            4 if value["id"] == (if self.pin_before_start {"pin-cpus"}else{"observe-cpus"}) && value["return"].is_array() => {
+                if self.observe_before_start {observed_cpu(&value)?;}
+                self.cpu_reply=Some(value);self.stage=if self.pin_before_start {5}else{6};Ok(None)
             }
             2 if value["id"] == "start" && value.get("return").is_some() => {
                 self.stage = 3;
@@ -448,11 +467,12 @@ fn run_inner(
     fs::write(log_path.with_file_name("command.txt"), format!("{cmd:?}\n"))?;
     let mut log = fs::File::create(log_path)?;
     let pinning=std::env::var("ALUMINOS_QEMU_PINNING").ok().map(|spec|parse_pinning(&spec)).transpose()?;
+    let input_latency = std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1");
+    let observe_cpu=cpu_observation(std::env::var("ALUMINOS_QEMU_CPU_OBSERVE").ok().as_deref(),input_latency)?;
     let mut child = cmd.spawn()?;
     let started = Instant::now();
     let control = log_path.with_file_name(if desktop_media_diagnostic {"desktop-media-input.jsonl"}else{"google-input.jsonl"});
     if google_diagnostic {fs::write(&control, "")?;}
-    let input_latency = std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1");
     let mut latency_capture_sent = 0u64;
     let mut latency_capture_begin = None;
     let trace_lines = || -> io::Result<usize> {
@@ -473,6 +493,7 @@ fn run_inner(
     let mut protocol = Protocol {
         display: display_paths.is_some(),
         pin_before_start: pinning.is_some(),
+        observe_before_start: observe_cpu,
         ..Protocol::default()
     };
     let mut input_evidence = InputEvidence::default();
@@ -509,7 +530,17 @@ fn run_inner(
                     // Timestamp receipt before copying pixels or reading serial.
                     page_capture_end = Some(page_elapsed()?);
                 }
-                if protocol.stage==5 {
+                if matches!(protocol.stage,5|6) && observe_cpu {
+                    let reply=protocol.cpu_reply.as_ref().ok_or_else(||io::Error::other("missing owned CPU observation"))?;
+                    fs::write(log_path.with_file_name("cpu-observation.json"),serde_json::to_vec_pretty(&json!({
+                        "qemu_pid":child.id(),"vcpu_tid":observed_cpu(reply)?,"qmp":reply,
+                        "affinity_changed_by_observer":false
+                    }))?)?;
+                }
+                if protocol.stage==6 {
+                    protocol.stage=2;
+                    Protocol::send(connection,&mut log,&json!({"execute":"cont","id":"start"}))?;
+                } else if protocol.stage==5 {
                     let (cpus,io)=pinning.as_ref().expect("requested pinning");
                     let request=log_path.with_file_name("affinity-request.json");
                     fs::write(&request,serde_json::to_vec_pretty(&json!({"cpus":cpus,"io":io,"parent_pid":std::process::id(),"qmp":protocol.cpu_reply.take().expect("QMP CPU reply")}))?)?;
@@ -1373,6 +1404,59 @@ mod tests {
 #[cfg(test)]
 mod pinning_tests {
     use super::*;
+    fn negotiated(p:&mut Protocol)->Value {
+        assert_eq!(p.message(json!({"QMP":{}})).unwrap().unwrap(),json!({"execute":"qmp_capabilities","id":"caps"}));
+        p.message(json!({"id":"caps","return":{}})).unwrap().unwrap()
+    }
+    #[test]
+    fn default_startup_has_no_cpu_observation_command(){
+        let mut p=Protocol::default();
+        assert_eq!(negotiated(&mut p),json!({"execute":"cont","id":"start"}));
+        assert_eq!(p.stage,2);assert!(p.cpu_reply.is_none());
+        assert!(p.message(json!({"id":"start","return":{}})).unwrap().is_none());
+        assert_eq!(p.stage,3);
+    }
+    #[test]
+    fn observer_only_retains_real_identity_before_normal_startup(){
+        let mut p=Protocol{observe_before_start:true,..Protocol::default()};
+        assert_eq!(negotiated(&mut p),json!({"execute":"query-cpus-fast","id":"observe-cpus"}));
+        assert!(p.message(json!({"id":"start","return":{}})).is_err());
+        let reply=json!({"id":"observe-cpus","return":[{"cpu-index":0,"thread-id":123,"qom-path":"/machine/cpu0"}]});
+        assert!(p.message(reply.clone()).unwrap().is_none());
+        assert_eq!(p.cpu_reply,Some(reply.clone()));assert_eq!(observed_cpu(&reply).unwrap(),123);
+        assert_eq!(p.stage,6);assert!(!p.pin_before_start); // no affinity handshake
+        assert!(p.message(reply).is_err()); // duplicate is never a second identity
+        p.stage=2; // owner persists raw observation before sending normal cont
+        assert!(p.message(json!({"id":"start","return":{}})).unwrap().is_none());
+        assert_eq!(p.stage,3);
+    }
+    #[test]
+    fn observer_rejects_missing_duplicate_malformed_or_nonpositive_identity(){
+        for cpus in [json!(null),json!([]),json!([{}]),json!([{"cpu-index":1,"thread-id":123}]),
+            json!([{"cpu-index":0}]),json!([{"cpu-index":0,"thread-id":0}]),
+            json!([{"cpu-index":0,"thread-id":-1}]),json!([{"cpu-index":0,"thread-id":"123"}]),
+            json!([{"cpu-index":0,"thread-id":2147483648u64}]),
+            json!([{"cpu-index":0,"thread-id":123},{"cpu-index":0,"thread-id":124}])]
+        {
+            let mut p=Protocol{observe_before_start:true,..Protocol::default()};negotiated(&mut p);
+            assert!(p.message(json!({"id":"observe-cpus","return":cpus})).is_err());
+            assert_eq!(p.stage,4);assert!(p.cpu_reply.is_none());
+        }
+    }
+    #[test]
+    fn observer_selection_is_explicit_and_needs_input_fixture(){
+        for fixture in [false,true] {for selector in [None,Some("0")] {assert!(!cpu_observation(selector,fixture).unwrap());}}
+        assert!(cpu_observation(Some("1"),true).unwrap());
+        assert!(cpu_observation(Some("1"),false).is_err());
+        for bad in ["", "true", "01", "2"] {assert!(cpu_observation(Some(bad),true).is_err());}
+    }
+    #[test]
+    fn observer_with_existing_affinity_still_waits_for_affinity_owner(){
+        let mut p=Protocol{pin_before_start:true,observe_before_start:true,..Protocol::default()};
+        assert_eq!(negotiated(&mut p),json!({"execute":"query-cpus-fast","id":"pin-cpus"}));
+        assert!(p.message(json!({"id":"pin-cpus","return":[{"cpu-index":0,"thread-id":123}]})).unwrap().is_none());
+        assert_eq!(p.stage,5);assert!(p.message(json!({"id":"start","return":{}})).is_err());
+    }
     #[test]
     fn resume_waits_for_real_cpu_reply_and_affinity_application(){
         let mut p=Protocol{pin_before_start:true,..Protocol::default()};
