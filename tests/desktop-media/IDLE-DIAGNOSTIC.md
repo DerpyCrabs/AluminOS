@@ -5,7 +5,9 @@
 keeps observers disabled. Unknown values, other cases and other targets reject
 before provisioning. The closed1CPU8GiB profile, normalv6 object, original77
 inputs, frontend, private QEMU/slirp and host endpoint remain unchanged.
-Root owns later remote-wrapper forwarding; this change does not edit it.
+The remote wrapper forwards the selector literally; the same closed validator
+owns admission. ARM forwarding controls cover unset,0,1 and malformed literal
+values without inheriting them from the parent environment or executing text.
 
 With the existing explicit combined-profile environment on the allocated ARM
 runner, build/run via:
@@ -155,3 +157,12 @@ before VM creation. An actual02 serial overflow mutation leaves ordinary
 CPU/pixel replay green but is rejected by the counter qualifier; its separate
 copy and rejection remain under `artifacts/platform/idle-diagnostic-controls02/`.
 The raw original02 and uninstrumented03 are unchanged.
+
+Parent review independently passes ARM executor/scheduler, selector, raw/protocol
+and forwarding controls plus the enabled bare-kernel build. A fresh verifier
+copy replays actual02's raw process/QMP identity, nine captures, real retirement
+and scalar intervals on Spark1; all eight frozen native sources match the reviewed
+implementation. Later integrated layout/source differences are explicitly
+reported rather than attributed to that image. Both actual kernel hashes above
+and enabled/disabled protocol membership were independently rechecked. Review
+data: ignored target/parallel-arm-integration/idle-counter-review/.

@@ -150,7 +150,7 @@ else:
             cargo.write_text('''#!/usr/bin/env python3
 import json, os
 from pathlib import Path
-keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD']
+keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD','ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS']
 Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) for key in keys}))
 ''')
             cargo.chmod(0o755)
@@ -169,6 +169,17 @@ Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) f
                          'ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD']:
                 self.assertEqual(actual[name],profile[name])
             self.assertFalse(marker.exists())
+            for value in [None, '0', '1', f'invalid $(touch {marker})']:
+                selected=dict(env)
+                if value is not None:selected['ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS']=value
+                result=subprocess.run(['bash',str(script),'run','--target','aarch64','--case','browser-desktop-media'],env=selected,capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                args=json.loads(log.read_text().splitlines()[-1]);remote_args=args[args.index('--')+1:];remote_args[0]=str(root)
+                clean=dict(remote_env);clean.pop('ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS',None)
+                result=subprocess.run(['bash','-s','--',*remote_args],input=body,text=True,env=clean,capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(json.loads((root/'profile.json').read_text())['ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS'],value)
+                self.assertFalse(marker.exists())
             for case in ['audio','browser-audio','browser-scanout','browser-gpu','browser-gpu-smp','browser-desktop-media',
                          'block','block-ro','block-short-used','block-bad-used-id','block-timeout']:
                 result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case',case],env=env,capture_output=True)

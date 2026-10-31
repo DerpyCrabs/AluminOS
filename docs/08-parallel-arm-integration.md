@@ -437,3 +437,14 @@ discovered layout controls and bare-kernel build pass. Actual640px title/file-ro
 rasters were inspected. Data: ignored target/parallel-arm-integration/shell-layout-review/.
 This qualifies output/title/input/close recovery; media/video and full-case flags
 remain false. App creation must explicitly fit its bounds before its factory.
+
+Default-disabled native idle counters now observe actual executor selection,
+publication, owner waits and the existing nonSMP legacy stall. Parent ARM checks
+and an independent actual02 raw/process/pixel/protocol replay pass; enabled and
+disabled kernels are authenticated separately. The active50µs busy-stall path
+consumes much of each measured native window, with overlapping wall observations
+and saturated host vCPU accounting. This motivates the continuing wait-handoff
+design; it establishes neither exclusive CPU attribution nor a new scheduling
+policy or per-view comparison. Commands, limits and raw anchors are in
+tests/desktop-media/IDLE-DIAGNOSTIC.md; parent data remains ignored under
+target/parallel-arm-integration/idle-counter-review/.
