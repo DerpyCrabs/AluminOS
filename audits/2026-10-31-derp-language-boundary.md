@@ -115,3 +115,14 @@ borrow/mask and retain their owned payload through the static callback. Parent
 source review and integrated ARM bare-kernel/eight-object compile pass. This
 publishes a language-boundary helper, not broker/event delivery acceptance.
 Output: ignored target/parallel-arm-integration/realm-invoke-review/.
+
+Explicit create/reopen focus followup: only a successful Running factory result
+resolves its existing Registry window and requests native seat focus, after the
+composition borrow has ended. NeverStarted and Draining results do not focus.
+The parent runs the actual production-module ARM test against the old source:
+the new live-target assertion fails, then passes with the four-line change.
+The boundary test and integrated bare-kernel check also pass. No unsafe ceiling
+or registry authority changes. Output is ignored
+target/parallel-arm-integration/derp-create-focus-review/. This publishes explicit
+focus intent; preservation of an active shell editor during unrelated metadata
+changes remains a separate input-owner policy and guest gate.
