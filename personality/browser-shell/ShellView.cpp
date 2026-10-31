@@ -2,7 +2,9 @@
 #include "ShellView.h"
 #include "Interaction.h"
 #include "Embedding.h"
+#ifdef ALUMINOS_NATIVE_SURFACES
 #include <aluminos/surface-v1.h>
+#endif
 #include <aluminos/browser-v1.h>
 #include <LibGfx/Bitmap.h>
 #include <LibURL/URL.h>

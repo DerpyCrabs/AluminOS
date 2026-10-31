@@ -1,31 +1,34 @@
 #!/usr/bin/env python3
-"""Compile additive derp bindings against an authenticated read-only ARM cache."""
+"""Compile additive derp bindings against a pinned ARM or x86 frontend cache."""
+import sys
+sys.dont_write_bytecode=True
 import argparse,hashlib,json,os,shlex,shutil,subprocess
 from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('cache',type=Path);p.add_argument('output',type=Path)
 p.add_argument('--shell-header',type=Path,required=True)
 p.add_argument('--embedding-headers',type=Path)
+p.add_argument('--target',choices=('aarch64','x86_64'))
 a=p.parse_args();cache=a.cache.resolve();output=a.output.resolve();source=Path(__file__).resolve().parent
 if not any(part in ('target','artifacts') for part in output.parts):raise SystemExit('output must be ignored target/ or artifacts/')
-def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+def sha(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 commands=cache if cache.is_file() else cache/'compile_commands.json'
-entry=next(e for e in json.loads(commands.read_text()) if e['file'].endswith('/AluminOSBrowser/NativeView.cpp'))
-flags=shlex.split(entry['command'])
+sys.path.insert(0,str(source.parent/'browser-shell'))
+from compile_inputs import load,authenticate,stage_headers
+entry,flags,arch=load(commands,a.target)
 if cache.is_file():
     compiler=Path(flags[0]);working_directory=Path(entry['directory'])
 else:
-    original='/home/crab/Projects/AluminOS-closure15-normal01/work'
+    original=str(Path(flags[0]).parents[5])
     flags=[x.replace(original,str(cache/'work')) for x in flags]
-    compiler=cache/'work/host/usr/lib/llvm-19/bin/clang++'
-    flags[0]=str(compiler);working_directory=cache/'work/build/aarch64-browser'
-if sha(compiler)!='4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1':raise SystemExit('compiler hash differs from pinned ARM closure')
-if '--target=aarch64-unknown-aluminos' not in flags:raise SystemExit('ARM flags required')
+    compiler=Path(flags[0]);working_directory=Path(entry['directory'].replace(original,str(cache/'work')))
+compiler,libraries=authenticate(flags)
 output.mkdir(parents=True,exist_ok=True)
 copy=output/'source/personality/derp-desktop';copy.mkdir(parents=True,exist_ok=True)
 shell=output/'source/personality/browser-shell';shell.mkdir(parents=True,exist_ok=True)
 shutil.copyfile(a.shell_header,shell/'Bindings.h')
-records={'compiler':sha(compiler),'compile_commands':sha(commands),'shell_header':sha(a.shell_header),'sources':{}}
+include,headers=stage_headers(source.parents[1],output,arch)
+records={'headers':headers,'target':arch,'compiler':sha(compiler),'compile_commands':sha(commands),'shell_header':sha(a.shell_header),'sources':{},'helper':sha(__file__),'input_selection':sha(source.parent/'browser-shell/compile_inputs.py')}
 if a.embedding_headers:
     for name in ('Embedding.h','ShellView.h','Profile.h'):
         header=a.embedding_headers/name
@@ -34,6 +37,10 @@ for name in ('Feed.h','Bindings.h','Bindings.cpp','RustHost.cpp','AppProfile.h',
     shutil.copyfile(source/name,copy/name);records['sources'][name]=sha(source/name)
 (output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')
 for name in ('Bindings','RustHost','AppProfile')+ (('GuestEntry',) if a.embedding_headers else ()):
-    command=flags[:];command[command.index('-o')+1]=str(output/(name+'.o'));command[command.index('-c')+1]=str(copy/(name+'.cpp'))
+    command=flags[:]
+    if include:command.insert(1,'-I'+str(include))
+    command[command.index('-o')+1]=str(output/(name+'.o'));command[command.index('-c')+1]=str(copy/(name+'.cpp'))
     (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
-    subprocess.run(command,cwd=working_directory,env=dict(os.environ,LD_LIBRARY_PATH=str(compiler.parents[2]/'aarch64-linux-gnu')),check=True)
+    environment=dict(os.environ,LD_LIBRARY_PATH=str(libraries),PYTHONDONTWRITEBYTECODE='1')
+    for key in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH'):environment.pop(key,None)
+    subprocess.run(command,cwd=working_directory,env=environment,check=True)

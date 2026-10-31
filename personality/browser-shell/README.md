@@ -324,3 +324,39 @@ Their data and82 compiled-only candidate remain retained;83/84 require the actua
 input-value paint marker. Primary close, resize while input is inflight,
 contenteditable/general CJK fallback and normal app lazy-editor readiness remain
 unaccepted. No full shell/media completion follows this milestone.
+
+## Bounded x86 additive build parity (2026-10-31)
+
+Both compile helpers accept `--target aarch64|x86_64` and reject a mismatching or
+ambiguous NativeView command. CPU/ABI flags remain those of the selected database;
+no native-surfaces define is invented. Both accepted SDKs use the same pinned
+ARM-hosted compiler4060e277…, independently of guest architecture. Ambient include
+paths are removed; compiler, database, source/header and command records accompany
+objects under ignored output directories.
+
+The old x86 base SDK has obsolete native frontend declarations. The helpers stage
+the exact public headers used by its pinned system-input-02/quit derivative:
+NativeView.h c6affe95…, interaction-v1.h36e0f8b4… and browser-v1.h77a0b4c2… .
+These are byte-identical repository headers, with checked hashes; no class layout,
+engine object, archive, SDK file or browser algorithm is changed. This follows the
+existing x86 compatibility-entry header overlay. Surface-only includes remain
+conditional on the actual closure's native-surface flag.
+
+Actual Spark2 database:
+`/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser/compile_commands.json`
+(SHA618b8a2fed59a45cb8dea27a8329104615532868b4713c422d7e36c5229c60c1).
+From the dedicated `AluminOS-shell-ec5c1a1b-x86` source directory:
+
+```
+python3 -B personality/browser-shell/compile.py <database> target/x86-shell04 --target x86_64 --input-probe
+python3 -B personality/derp-desktop/compile.py <database> target/x86-app05 --target x86_64 --shell-header personality/browser-shell/Bindings.h --embedding-headers personality/browser-shell
+python3 -B personality/browser-shell/test_compile_inputs.py
+```
+
+All eight objects are real x86-64 ELF; the same eight also compile against the
+original ARM closure (`target/arm-shell04`, `target/arm-app05`). Four controls pass;
+wrong-target, changed-header and changed-compiler mutations each fail. Old ARM-only
+helper, obsolete header and unconditional surface-header compile failures remain
+in `artifacts/shell/x86-parity/`. Final per-object commands/provenance and object
+headers are retained there. This is build acceptance only: actual x86 shell,
+retained snapshot handoff, input, mode, navigation and close gates remain pending.

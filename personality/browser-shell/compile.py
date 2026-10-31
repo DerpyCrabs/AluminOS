@@ -1,29 +1,43 @@
 #!/usr/bin/env python3
-"""Compile additive UI-only sources with a read-only ARM closure's exact flags."""
+"""Compile additive UI-only sources with the pinned ARM or x86 closure flags."""
+import sys
+sys.dont_write_bytecode=True
 import argparse
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
+from compile_inputs import load,authenticate,sha,stage_headers
 
 parser=argparse.ArgumentParser()
 parser.add_argument('compile_commands',type=Path)
 parser.add_argument('output',type=Path)
 parser.add_argument('--input-probe',action='store_true')
+parser.add_argument('--target',choices=('aarch64','x86_64'))
 args=parser.parse_args()
-entry=next(e for e in json.loads(args.compile_commands.read_text()) if e['file'].endswith('/AluminOSBrowser/NativeView.cpp'))
-flags=shlex.split(entry['command'])
-if '--target=aarch64-unknown-aluminos' not in flags:
-    raise SystemExit('ARM closure required')
+entry,flags,arch=load(args.compile_commands,args.target)
+compiler,libraries=authenticate(flags)
 source=Path(__file__).resolve().parent
 output=args.output.resolve()
 if not any(part in ('target','artifacts') for part in output.parts):
     raise SystemExit('generated output requires target/ or artifacts/')
 output.mkdir(parents=True,exist_ok=True)
+environment=dict(os.environ,LD_LIBRARY_PATH=str(libraries),PYTHONDONTWRITEBYTECODE='1')
+for key in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH'):environment.pop(key,None)
+include,headers=stage_headers(source.parents[1],output,arch)
+records={'headers':headers,'target':arch,'compiler':sha(compiler),'compile_commands':sha(args.compile_commands),
+         'native_surfaces':'-DALUMINOS_NATIVE_SURFACES=1' in flags,'sources':{},
+         'helper':sha(__file__),'input_selection':sha(source/'compile_inputs.py')}
+for header in source.glob('*.h'):records['sources'][header.name]=sha(header)
 for name in ('ShellView','Bindings','Embedding','NativeBridge'):
     command=flags[:]
+    if include:command.insert(1,'-I'+str(include))
     if args.input_probe:command.insert(command.index('-c'),'-DALUMINOS_SHELL_INPUT_PROBE')
     command[command.index('-o')+1]=str(output/(name+'.o'))
     command[command.index('-c')+1]=str(source/(name+'.cpp'))
+    records['sources'][name+'.cpp']=sha(source/(name+'.cpp'))
+    (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
     print(shlex.join(command),flush=True)
-    subprocess.run(command,cwd=entry['directory'],check=True)
+    subprocess.run(command,cwd=entry['directory'],env=environment,check=True)
+(output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')
