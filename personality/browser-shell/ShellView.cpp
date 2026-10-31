@@ -63,13 +63,15 @@ void ShellView::resize(Web::DevicePixelSize size)
     auto viewport=page().window_size();
     dbgln("Shell viewport view={} width={} height={}",m_id,viewport.width(),viewport.height());
 }
-void ShellView::page_did_start_network_request(u64 id, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>)
+void ShellView::page_did_start_network_request(u64 id, URL::URL const& url, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>)
 {
     m_network_requests.set(id);
+    if (m_profile && m_profile->request_started) m_profile->request_started(m_id,id,url);
 }
 void ShellView::page_did_finish_network_request(u64 id, u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&)
 {
     m_network_requests.remove(id);
+    if (m_profile && m_profile->request_finished) m_profile->request_finished(m_id,id);
 }
 void ShellView::close()
 {

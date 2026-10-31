@@ -104,3 +104,13 @@ retry test. Raw reds/greens remain `artifacts/shell/mode53-*` and
 media click against the supplied three-file read-only host: it clicked blank
 space and timed out, so subsequent PCM/video/full-case acceptance stays false.
 No source/archive/capacity/unsafe-budget changes were needed outside this scope.
+
+ViewProfile optionally observes request start `(view, request, URL const&)` and
+finish `(view, request)`, after the UI client's owned request-set updates. Both
+function pointers default null; the image-lifetime descriptor owns callbacks.
+The URL is borrowed only during the call. Observers perform native scalar
+bookkeeping, never pump/call JS or retain URL/GC storage. Finish still executes
+after close while ordinary cancellation completes. Applications own endpoint
+classification and transport-drain policy; these hooks alone prove no drain or
+SSE handoff. All8 additive objects compile on ARM with exact authenticated cache
+in `target/profile58`; actual installed observer/drain acceptance remains open.
