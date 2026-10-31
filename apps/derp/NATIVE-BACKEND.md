@@ -1,0 +1,62 @@
+# Native Derp backend port: staged core
+
+`native_backend::Library<F>` ports physical listing, metadata resolution,
+media offset reads and text read/save from the copied server onto the native
+`Filesystem` interface. It exchanges typed Rust values directly in one address
+space. There is no host filesystem call, Linux guest, process server or native
+byte protocol in this core. It is not yet connected to the real frontend's
+resource requests, so `selectInOs()` must continue to report unavailable.
+
+The copied app's existing **16 MiB text document policy** is preserved for text
+read/save. This is not an OS file or media limit: the executable regression
+reads media beyond that offset. Text rejects NUL/binary and invalid UTF-8;
+SHA256 expected-content hashes reject stale saves. Filesystem replacement is
+an optional `AtomicReplace` typed extension: RAM storage stages the owned new
+bytes and swaps only after validation, returning rejected ownership on failure.
+It never implements replacement as destructive truncate/write. Failed writes
+preserve bytes and the app mutation revision. This volatile RAM implementation
+makes no crash-durability promise.
+
+ARM verification on Spark3 in
+`/home/crab/Projects/AluminOS-apps-20261031-c2806582`:
+
+- Four native core tests cover real RAM listing/resolution/media, canonical
+  path rejection, read-only/binary text, saved hashes/conflicts, rejected owned
+  replacement and text-limit/storage failures without false mutation events.
+- The actual copied server matches nine operations on the same fixture:
+  physical listing, resolve, text read/save, expected-hash409, preserved bytes,
+  binary400 and media206. Three mutated native receipts are rejected by fresh
+  actual server instances; all owned processes exit0.
+- Native filesystem package tests and architecture policy pass.
+
+Reproduce remotely:
+
+```sh
+cargo +nightly-2026-10-26 test --manifest-path apps/derp/Cargo.toml \
+  --target-dir target/derp-tests -j8
+cargo +nightly-2026-10-26 run --manifest-path apps/derp/Cargo.toml \
+  --target-dir target/derp-tests -j8 --example native_backend_contract \
+  > artifacts/derp/NEW-native.json
+python3 -B apps/derp/tests/native_backend_contract.py artifacts/derp/NEW-server \
+  --backend artifacts/derp/reference/target/release/derp-media-server \
+  --frontend artifacts/derp/reference/dist/client \
+  --native artifacts/derp/NEW-native.json
+```
+
+Use `native_backend_controls.py` with the same inputs and a fresh output for
+negative controls. The copied backend is the existing ARM binary, authenticated
+by hash alongside its copied server-source, lock, assets and fixture inputs;
+no build of the read-only original project occurs. Raw receipts, HTTP responses,
+source hashes, backend output and cleanup remain in ignored
+`artifacts/derp/native-{core-receipt*,server-contract*,server-controls*}`.
+The first contract01 response-wrapper mismatch and the temporary test-only JSON
+dependency policy rejection remain preserved. Current passing artifacts are
+`native-backend-green02.log`, `native-filesystem-green03.log`,
+`native-backend-architecture04.log`, `native-server-contract03/` and
+`native-server-controls01/`.
+
+Remaining port work: native frontend resource routing with exact cancellation/
+completion ownership; real settings/virtual collections/file jobs and storage
+integration; connection activation; then rendered in-OS workflows including
+close/reopen and external/in-OS choice. The finite core contract is not a waiver
+of those requirements, full application parity or guest acceptance.

@@ -93,3 +93,7 @@ fails against the previous admission path; red01 retains an overly broad test
 allocator failure, not a URL-specific result. Current owner/export suites and
 policy pass in `connection-url-allocation-green{02,03}.log` and
 `connection-url-allocation-policy02.log`.
+
+The genuine native storage/editor/media core is now staged separately; see
+[NATIVE-BACKEND.md](NATIVE-BACKEND.md) for exact native/real-server checks and
+remaining frontend/guest integration. Its finite contract does not activate InOs.

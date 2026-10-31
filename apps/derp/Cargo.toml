@@ -8,3 +8,5 @@ edition = "2024"
 aluminos-desktop = { path = "../../ui/desktop" }
 aluminos-scene = { path = "../../ui/scene" }
 aluminos-http = { path = "../../services/http" }
+aluminos-filesystem = { path = "../../services/filesystem" }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft", "oid"] }

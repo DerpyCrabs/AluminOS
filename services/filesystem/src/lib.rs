@@ -272,3 +272,23 @@ impl Filesystem for RamFilesystem {
         Ok(())
     }
 }
+
+/// Failed atomic replacement returns the exact unconsumed owned payload. The
+/// existing file remains byte-for-byte unchanged. No durability is implied.
+#[derive(Debug)]
+pub struct ReplaceError { pub error:Error, pub bytes:Vec<u8> }
+/// Optional typed storage extension for editors. Backends unable to guarantee
+/// all-or-nothing replacement must not implement it using truncate + write.
+/// Exclusive access covers version checking and replacement in the caller.
+pub trait AtomicReplace:Filesystem {
+    fn replace_file(&mut self,path:&str,bytes:Vec<u8>)->core::result::Result<(),ReplaceError>;
+}
+impl AtomicReplace for RamFilesystem {
+    fn replace_file(&mut self,path:&str,bytes:Vec<u8>)->core::result::Result<(),ReplaceError>{
+        if let Err(error)=self.length(bytes.len() as u64){return Err(ReplaceError{error,bytes});}
+        match self.file_mut(path){
+            Ok(previous)=>{*previous=bytes;Ok(())},
+            Err(error)=>Err(ReplaceError{error,bytes}),
+        }
+    }
+}

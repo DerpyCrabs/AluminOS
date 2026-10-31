@@ -57,8 +57,10 @@ name = "aluminos-derp"
 version = "0.1.0"
 dependencies = [
  "aluminos-desktop",
+ "aluminos-filesystem",
  "aluminos-http",
  "aluminos-scene",
+ "sha2",
 ]
 
 [[package]]
