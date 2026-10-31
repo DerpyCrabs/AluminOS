@@ -51,20 +51,20 @@ pub(crate) fn foreground_state_allowed(poisoned: bool, irq_depth: usize, work_de
     !poisoned && irq_depth == 0 && work_depth == 0
 }
 
-/// Dormant activity-grace design: pure bookkeeping, not wired to input or WFI.
+/// Activity-grace bookkeeping; publication grants no device or sleep authority.
 /// NoHint/Exhausted only remove this additional veto; neither grants sleep.
 /// Existing source, scheduler, timer-lease and architecture checks remain required.
 #[cfg(any(test,feature="native-primary-idle"))]
 #[allow(dead_code)]
 pub(crate) mod primary_idle_activity {
-    use core::sync::atomic::{AtomicUsize,Ordering};
+    use core::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
     pub(crate) const MAX_WINDOW_NS:u64=16_000_000;
     pub(crate) const MAX_CHECKS:u32=4096;
     fn identity()->Option<usize> {
         static NEXT:AtomicUsize=AtomicUsize::new(1);
         NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()
     }
-    #[derive(Clone,Copy,Debug)]
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub(crate) struct InputReceipt {source:usize,generation:u64,received:u64}
     /// Pure producer model only; not an atomic publication implementation.
     pub(crate) struct Source {owner:usize,generation:u64,last_now:Option<u64>,disabled:bool}
@@ -76,6 +76,90 @@ pub(crate) mod primary_idle_activity {
             let Some(generation)=self.generation.checked_add(1) else {self.disabled=true;return None;};
             self.generation=generation;self.last_now=Some(now);
             Some(InputReceipt {source:self.owner,generation,received:now})
+        }
+    }
+    /// One immutable, source-bound publication channel. No allocation, retry,
+    /// scheduler operation or mutable Host/Runtime access occurs on publication.
+    /// All shared fields use SeqCst so the scalar read order is explicit on ARM.
+    pub(crate) struct Publication {
+        owner:usize,sequence:AtomicU64,received:AtomicU64,disabled:AtomicBool,
+    }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    enum Snapshot {Empty(usize),Input(InputReceipt),Unstable,Disabled(usize)}
+    #[derive(Clone,Copy,Debug)]
+    pub(crate) struct Admission {snapshot:Snapshot,decision:Decision}
+    impl Admission {
+        pub(crate) fn withholds_idle(self)->bool {self.decision.withholds_idle()}
+    }
+    pub(crate) fn foreground_admitted(poisoned:bool,irq_depth:usize,work_depth:usize,lease_active:bool)->bool {
+        super::foreground_state_allowed(poisoned,irq_depth,work_depth) && !lease_active
+    }
+    struct Writing<'a> {publication:&'a Publication,odd:u64,received:u64,active:bool}
+    impl Writing<'_> {
+        fn commit(mut self)->bool {
+            let p=self.publication;
+            if p.disabled.load(Ordering::SeqCst) || p.sequence.load(Ordering::SeqCst)!=self.odd {
+                p.disable();self.active=false;return false;
+            }
+            p.received.store(self.received,Ordering::SeqCst);
+            p.sequence.store(self.odd+1,Ordering::SeqCst); // checked before begin
+            self.active=false;!p.disabled.load(Ordering::SeqCst)
+        }
+    }
+    impl Drop for Writing<'_> {
+        fn drop(&mut self) {if self.active {self.publication.disable();}}
+    }
+    impl Publication {
+        pub(crate) fn new()->Option<Self> {
+            Some(Self {owner:identity()?,sequence:AtomicU64::new(0),received:AtomicU64::new(0),disabled:AtomicBool::new(false)})
+        }
+        pub(crate) fn grace(&self,window_ns:u64,checks:u32)->Option<Grace> {Grace::for_source(self.owner,window_ns,checks)}
+        pub(crate) fn disable(&self) {self.disabled.store(true,Ordering::SeqCst);}
+        fn begin(&self,now:u64)->Option<Writing<'_>> {
+            if self.disabled.load(Ordering::SeqCst) {return None;}
+            let previous=self.sequence.load(Ordering::SeqCst);
+            if previous&1!=0 || previous.checked_add(2).is_none() {self.disable();return None;}
+            if self.sequence.compare_exchange(previous,previous+1,Ordering::SeqCst,Ordering::SeqCst).is_err() {
+                self.disable();return None;
+            }
+            let write=Writing {publication:self,odd:previous+1,received:now,active:true};
+            if previous!=0 && now<self.received.load(Ordering::SeqCst) {drop(write);return None;}
+            Some(write)
+        }
+        pub(crate) fn publish(&self,now:u64)->bool {
+            self.begin(now).is_some_and(Writing::commit)
+        }
+        fn finish_snapshot(&self,first:u64,received:u64,last:u64)->Snapshot {
+            if self.disabled.load(Ordering::SeqCst) {return Snapshot::Disabled(self.owner);}
+            if first!=last || last&1!=0 {return Snapshot::Unstable;}
+            if last==0 {Snapshot::Empty(self.owner)} else {
+                Snapshot::Input(InputReceipt {source:self.owner,generation:last/2,received})
+            }
+        }
+        fn snapshot(&self)->Snapshot {
+            let first=self.sequence.load(Ordering::SeqCst);
+            let received=self.received.load(Ordering::SeqCst);
+            let last=self.sequence.load(Ordering::SeqCst);
+            self.finish_snapshot(first,received,last)
+        }
+        /// Only the foreground dispatcher owns the mutable grace. A foreign
+        /// receipt or an in-flight/racing publication can only veto this attempt.
+        pub(crate) fn admit(&self,grace:&mut Grace,now:u64)->Admission {
+            let snapshot=self.snapshot();
+            if grace.source!=self.owner || snapshot==Snapshot::Unstable {
+                return Admission {snapshot,decision:Decision::Changed};
+            }
+            match snapshot {
+                Snapshot::Input(input)=>{grace.observe(input,now);},
+                Snapshot::Disabled(_)=>grace.disabled=true,
+                _=>{},
+            }
+            let decision=grace.decision(grace.receipt(),now);
+            Admission {snapshot,decision}
+        }
+        /// This is an additional freshness predicate, never sleep permission.
+        pub(crate) fn unchanged(&self,admission:Admission)->bool {
+            !admission.withholds_idle() && admission.snapshot!=Snapshot::Unstable && self.snapshot()==admission.snapshot
         }
     }
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -92,8 +176,11 @@ pub(crate) mod primary_idle_activity {
     }
     impl Grace {
         pub(crate) fn new(source:&Source,window_ns:u64,checks:u32)->Option<Self> {
+            Self::for_source(source.owner,window_ns,checks)
+        }
+        fn for_source(source:usize,window_ns:u64,checks:u32)->Option<Self> {
             if window_ns==0 || window_ns>MAX_WINDOW_NS || checks==0 || checks>MAX_CHECKS {return None;}
-            Some(Self {owner:identity()?,source:source.owner,generation:0,disabled:false,last_now:None,last_input:None,
+            Some(Self {owner:identity()?,source,generation:0,disabled:false,last_now:None,last_input:None,
                 window_ns,checks,window:None})
         }
         pub(crate) fn receipt(&self)->Receipt {Receipt {owner:self.owner,generation:self.generation,disabled:self.disabled}}
@@ -224,6 +311,84 @@ pub(crate) mod primary_idle_activity {
             let (mut source,mut state)=setup(16,3);input(&mut source,&mut state,100);
             let mut broken=source.input(101).unwrap();broken.received=99;
             assert!(!state.observe(broken,101));assert_eq!(state.decision(state.receipt(),101),Decision::Exhausted);
+        }
+        #[test]
+        fn primary_idle_activity_atomic_empty_freshness_and_budget() {
+            let p=Publication::new().unwrap();let mut grace=p.grace(16,1).unwrap();
+            let empty=p.admit(&mut grace,100);assert!(!empty.withholds_idle());assert!(p.unchanged(empty));
+            assert!(p.publish(100));assert!(!p.unchanged(empty));
+            assert!(p.admit(&mut grace,100).withholds_idle());
+            let exhausted=p.admit(&mut grace,100);assert!(!exhausted.withholds_idle());assert!(p.unchanged(exhausted));
+            assert!(p.publish(110));assert!(!p.unchanged(exhausted));
+            assert!(!p.admit(&mut grace,110).withholds_idle()); // no refill
+            assert!(!p.admit(&mut grace,116).withholds_idle());
+            assert!(p.publish(116));assert!(p.admit(&mut grace,116).withholds_idle());
+        }
+        #[test]
+        fn primary_idle_activity_atomic_inflight_torn_and_abandoned_reads() {
+            let p=Publication::new().unwrap();let mut grace=p.grace(16,2).unwrap();
+            let write=p.begin(100).unwrap();assert_eq!(p.snapshot(),Snapshot::Unstable);
+            p.received.store(100,Ordering::SeqCst);assert_eq!(p.snapshot(),Snapshot::Unstable);
+            assert!(p.admit(&mut grace,100).withholds_idle());assert!(write.commit());
+            let first=p.sequence.load(Ordering::SeqCst);assert!(p.publish(101));
+            assert_eq!(p.finish_snapshot(first,p.received.load(Ordering::SeqCst),p.sequence.load(Ordering::SeqCst)),Snapshot::Unstable);
+            assert!(p.admit(&mut grace,101).withholds_idle());
+            drop(p.begin(102).unwrap());assert_eq!(p.snapshot(),Snapshot::Disabled(p.owner));
+            assert!(!p.admit(&mut grace,102).withholds_idle());
+            assert!(!p.publish(103));
+        }
+        #[test]
+        fn primary_idle_activity_atomic_wrong_source_overlap_and_stale_admission() {
+            let first=Publication::new().unwrap();let other=Publication::new().unwrap();
+            let mut grace=first.grace(16,1).unwrap();let empty=first.admit(&mut grace,0);
+            assert!(!other.unchanged(empty));assert!(other.admit(&mut grace,0).withholds_idle());
+            let write=first.begin(1).unwrap();assert!(!first.publish(2)); // no spinning/reentrant writer
+            assert!(!write.commit());assert_eq!(first.snapshot(),Snapshot::Disabled(first.owner));
+            assert!(!first.unchanged(empty));
+        }
+        #[test]
+        fn primary_idle_activity_atomic_clock_epoch_and_timestamp_exhaustion() {
+            let p=Publication::new().unwrap();assert!(p.publish(100));assert!(!p.publish(99));
+            assert_eq!(p.snapshot(),Snapshot::Disabled(p.owner));assert!(!p.publish(101));
+            let p=Publication::new().unwrap();p.sequence.store(u64::MAX-3,Ordering::SeqCst);
+            assert!(p.publish(1));assert_eq!(p.sequence.load(Ordering::SeqCst),u64::MAX-1);
+            assert!(!p.publish(2));assert_eq!(p.sequence.load(Ordering::SeqCst),u64::MAX-1);
+            let mut grace=p.grace(16,1).unwrap();assert!(!p.admit(&mut grace,2).withholds_idle());
+            let p=Publication::new().unwrap();let mut grace=p.grace(16,1).unwrap();
+            assert!(p.publish(u64::MAX-15));assert!(!p.admit(&mut grace,u64::MAX-15).withholds_idle());
+            let p=Publication::new().unwrap();let mut grace=p.grace(16,1).unwrap();assert!(p.publish(200));
+            assert!(!p.admit(&mut grace,199).withholds_idle()); // future/clock-invalid receipt disables only hint
+            assert!(!p.admit(&mut grace,201).withholds_idle());
+        }
+        #[test]
+        fn primary_idle_activity_atomic_delayed_receipt_never_refreshes_time() {
+            let p=Publication::new().unwrap();let mut grace=p.grace(16,3).unwrap();assert!(p.publish(100));
+            assert!(p.admit(&mut grace,100).withholds_idle());assert!(p.publish(115));
+            assert!(!p.admit(&mut grace,120).withholds_idle()); // belongs to expired 100..116 window
+            assert!(p.publish(117));assert!(p.admit(&mut grace,120).withholds_idle());
+            assert!(!p.admit(&mut grace,133).withholds_idle()); // 117+16, not 120+16
+            assert!(!p.admit(&mut grace,200).withholds_idle()); // cached publication cannot reopen
+        }
+        #[test]
+        fn primary_idle_activity_atomic_concurrent_pairs_are_coherent() {
+            use std::sync::Arc;
+            let p=Arc::new(Publication::new().unwrap());let producer=Arc::clone(&p);
+            let worker=std::thread::spawn(move || {for n in 1..=10_000 {assert!(producer.publish(n*11));}});
+            let mut previous=0;
+            while !worker.is_finished() {
+                if let Snapshot::Input(input)=p.snapshot() {
+                    assert_eq!(input.received,input.generation*11);assert!(input.generation>=previous);previous=input.generation;
+                }
+            }
+            worker.join().unwrap();let Snapshot::Input(last)=p.snapshot() else {panic!("missing committed input");};
+            assert_eq!(last.generation,10_000);assert_eq!(last.received,110_000);
+        }
+        #[test]
+        fn primary_idle_activity_dispatcher_requires_existing_foreground_admission() {
+            assert!(foreground_admitted(false,0,0,false));
+            for (poisoned,irq,work,lease) in [(true,0,0,false),(false,1,0,false),(false,0,1,false),(false,0,0,true)] {
+                assert!(!foreground_admitted(poisoned,irq,work,lease));
+            }
         }
     }
 }
@@ -690,6 +855,8 @@ mod native {
         poisoned: bool,
         #[cfg(feature="native-primary-idle")]
         idle_timer: IdleTimerState,
+        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+        idle_activity: primary_idle_activity::Grace,
     }
     struct HeapState {
         allocations: AllocationLedger,
@@ -755,11 +922,13 @@ mod native {
         state: UnsafeCell<State>,
         admission: HostAdmission,
         counter: Option<crate::arch::time::CounterReader>,
+        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+        activity: primary_idle_activity::Publication,
         heap: HostHeap,
         thread_anchor: u8,
     }
     // SAFETY: unsafe new restricts every caller to the permanent sole bootstrap
-    // execution thread, except mask/owned-mapping/counter/heap methods which borrow no State and use
+    // execution thread, except mask/owned-mapping/counter/heap/activity-publication methods which borrow no State and use
     // the independently admitted CPU-local adapter. Assembly IRQs touch atomic counters only, never this
     // object/heap. Atomic acquire/release admission grants the sole mutable State
     // borrow and rejects reentrancy rather than spinning with an alias. Foreign
@@ -870,6 +1039,11 @@ mod native {
             )
             .map_err(|_| InitError::Resource)?;
             let next_va = config.aperture.start().get();
+            #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+            let activity=primary_idle_activity::Publication::new().ok_or(InitError::Capacity)?;
+            #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+            let idle_activity=activity.grace(primary_idle_activity::MAX_WINDOW_NS,primary_idle_activity::MAX_CHECKS)
+                .ok_or(InitError::Capacity)?;
             // SAFETY: Host construction permanently consumes the sole Active
             // borrow after all bootstrap users finish; only CPU0 is admitted yet.
             let active = unsafe { crate::arch::memory::host::HostMappings::new(active, runtime) }
@@ -879,6 +1053,8 @@ mod native {
                 heap: HostHeap::new(heap),
                 admission: HostAdmission::new(),
                 counter: runtime.counter_reader(),
+                #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+                activity,
                 thread_anchor: 0,
                 state: UnsafeCell::new(State {
                     runtime,
@@ -907,6 +1083,8 @@ mod native {
                     poisoned: false,
                     #[cfg(feature="native-primary-idle")]
                     idle_timer: IdleTimerState::default(),
+                    #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+                    idle_activity,
                 }),
             })
         }
@@ -1086,6 +1264,35 @@ mod native {
         pub(crate) fn primary_idle_events(&self) -> PrimaryIdleEvents {
             self.with(|s| PrimaryIdleEvents { registration:s.irq_id,
                 sci:s.irq.as_ref().map(|i|s.runtime.count(&i.binding)), timer:s.runtime.timer_count() })
+        }
+        /// Foreign owner path: immutable clock capability and atomic metadata
+        /// only. In particular, never call Host::now_ns's mutable-State fallback.
+        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+        pub(crate) fn note_primary_idle_activity(&self) {
+            let Ok(cpu)=crate::arch::runtime::current_cpu_index() else {self.activity.disable();return;};
+            if cpu!=0 || !self.admission.shared_read_allowed(cpu) {self.activity.disable();return;}
+            let Some(counter)=&self.counter else {self.activity.disable();return;};
+            match counter.now_ns() {
+                Ok(now)=>{self.activity.publish(now);},
+                Err(_)=>self.activity.disable(),
+            }
+        }
+        /// Mutable grace belongs solely to the admitted foreground dispatcher.
+        /// The returned value is scalar freshness/veto metadata, not a lease.
+        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+        pub(crate) fn primary_idle_activity_admission(&self)->Result<primary_idle_activity::Admission> {
+            if !self.foreground_available() {return Err(HostError::Denied);}
+            self.with(|s| {
+                if !primary_idle_activity::foreground_admitted(s.poisoned,s.irq_depth,s.work_depth,s.idle_timer.active()) {
+                    return Err(HostError::Denied);
+                }
+                let now=s.runtime.now_ns().map_err(runtime_error)?;
+                Ok(self.activity.admit(&mut s.idle_activity,now))
+            })
+        }
+        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+        pub(crate) fn primary_idle_activity_unchanged(&self,admission:primary_idle_activity::Admission)->bool {
+            self.foreground_available() && self.activity.unchanged(admission)
         }
         #[cfg(feature="native-primary-idle")]
         pub(crate) fn primary_idle_unchanged(&self, original:PrimaryIdleEvents) -> bool {

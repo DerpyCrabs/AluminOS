@@ -275,6 +275,8 @@ impl BrowserOwner {
                 let mut batches=crate::browser_input::Batches::default();
                 for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
                 if !batches.0.is_empty() {
+                    #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+                    if !suspended && batches.0.iter().any(|events|!events.is_empty()) {self.host.note_primary_idle_activity();}
                     #[cfg(feature="test-browser-google")]
                     if crate::browser_diagnostics::verbose_diagnostics() {
                         for events in &batches.0 {

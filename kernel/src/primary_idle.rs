@@ -26,7 +26,13 @@ pub(crate) fn try_once<H:Host>(host:&BootstrapHost,scheduler:&Scheduler<'_,H>,ev
         IdleReadiness::Quiescent {next_deadline:None}=>return Err(Error::MissingDeadline),
         IdleReadiness::Quiescent {next_deadline:Some(d)}=>d,
     };
+    #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+    let activity=host.primary_idle_activity_admission()?;
+    #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+    if activity.withholds_idle() {return Ok(false);}
     let unchanged=||->Result<bool,Error> {
+        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+        if !host.primary_idle_activity_unchanged(activity) {return Ok(false);}
         Ok(host.primary_idle_unchanged(events)
             && scheduler.idle_readiness()?== (IdleReadiness::Quiescent {next_deadline:Some(deadline)}))
     };
