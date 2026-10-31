@@ -582,7 +582,7 @@ version = 1
 
 "ui/desktop/src/proof.rs" = 0
 "kernel/src/derp_native.rs" = 14 # ADR0130 concrete owner adapter / deterministic retirement harness.
-"personality/derp-desktop/tests/owner_adapter.rs" = 9 # ADR0130 concrete owner adapter / deterministic retirement harness.
+"personality/derp-desktop/tests/owner_adapter.rs" = 13 # ADR0130 concrete owner adapter / deterministic retirement harness.
 
 "xtask/src/desktop_media.rs" = 0 # Explicit host-only combined profile input selection.
 "xtask/tests/desktop_media.rs" = 0 # Closed ARM desktop/media launch regressions.
@@ -600,3 +600,7 @@ version = 1
 "apps/derp/src/feed.rs" = 0
 "apps/derp/tests/feed.rs" = 0
 "apps/derp/src/feed/requests.rs" = 0
+
+"kernel/src/derp_feed.rs" = 5 # ADR0130 typed feed observer exports + foreign delivery/cancel.
+"personality/derp-desktop/feed.rs" = 12 # ADR0130 bounded event conversion and primitive feed exports.
+"personality/derp-desktop/tests/feed_boundary.rs" = 7 # Actual exported owner/range regression.

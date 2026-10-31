@@ -11,6 +11,8 @@ use core::{
     ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
+#[path="derp_feed.rs"]
+mod feed;
 const MAX_PENDING: usize = 32;
 const APP_URL: &[u8] = b"https://aluminos.test/desktop";
 struct Check {
@@ -24,6 +26,7 @@ struct State {
     stopped: RefCell<Vec<ViewId>>,
     checks: RefCell<Vec<Check>>,
     pending: Cell<usize>,
+    feed:feed::State,
 }
 static STATE: AtomicPtr<State> = AtomicPtr::new(ptr::null_mut());
 struct Backend;
@@ -92,6 +95,7 @@ unsafe impl NativeServices for Backend {
     fn request_close(&self, view: ViewId, token: u64) -> Result<(), Error> {
         enqueue(Job::Stop(view, token))
     }
+    fn feed(&self,view:ViewId,command:aluminos_derp_desktop::feed::Command)->Result<aluminos_derp_desktop::feed::Reply,Error>{feed::command(view,command)}
     fn producer_stopped(&self, view: ViewId) -> bool {
         state().stopped.borrow().contains(&view)
     }
@@ -128,6 +132,7 @@ pub(crate) fn initialize() -> Result<(), Error> {
             stopped: RefCell::new(Vec::new()),
             checks: RefCell::new(Vec::new()),
             pending: Cell::new(0),
+            feed:feed::State::new(),
         }));
         STATE.store(state, Ordering::Release);
     }
@@ -156,6 +161,9 @@ pub(crate) fn request_reopen_last() -> Result<(), Error> {
 }
 type Launch = (AppId, ViewId, u32, u32);
 enum Job {
+    FeedPump,
+    FeedDrain(aluminos_derp::feed::StopToken),
+    FeedFence(aluminos_derp::feed::StopToken),
     Open(Target),
     Reopen(AppId),
     Stop(ViewId, u64),
@@ -197,6 +205,9 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
             .unwrap_or_else(|| owner().die())
     };
     match job {
+        Job::FeedPump=>feed::pump(),
+        Job::FeedDrain(token)=>feed::drain(token),
+        Job::FeedFence(token)=>feed::fence(token),
         Job::Open(target) => {
             let admitted = {
                 let _mask = owner().irq_mask();
@@ -238,6 +249,8 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
             launch(admitted, true);
         }
         Job::Stop(view, token) => {
+            {let _mask=owner().irq_mask();feed::begin_view_stop(view);}
+
             // SAFETY: owner-only producer stop outside all native borrows/masks.
             let status = unsafe { aluminos_derp_v1_stop(view.0) };
             if status == 0 {
@@ -336,6 +349,7 @@ fn check_stopped(view: ViewId, token: u64) {
         1 => {
             {
                 let _mask = owner().irq_mask();
+                feed::retire_view(view);
                 state().stopped.borrow_mut().push(view);
             }
             let result = RUNTIME.complete_close_after_stop(view.0, token);
@@ -372,6 +386,7 @@ pub(crate) fn poll() {
     if STATE.load(Ordering::Acquire).is_null() {
         return;
     }
+    feed::poll();
     let check = {
         let _mask = owner().irq_mask();
         let now = <BrowserOwner as aluminos_executor::NativeServices>::now_ms(owner());

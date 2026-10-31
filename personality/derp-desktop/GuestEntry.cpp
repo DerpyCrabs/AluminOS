@@ -1,4 +1,6 @@
 #include "GuestEntry.h"
+#include "Feed.h"
+#include <LibURL/URL.h>
 #include "AppProfile.h"
 #include "Bindings.h"
 #include "../browser-shell/Embedding.h"
@@ -8,9 +10,14 @@ namespace {
 enum class Producer : uint32_t { NeverStarted=0, Running=1, Draining=2 };
 HashMap<uint64_t,Producer> producers;
 uint64_t last_attempt=2;
+void request_started(u64 view,u64 request,URL::URL const& url)
+{
+    if(url.scheme()=="https"sv && url.serialized_host()=="aluminos.test"sv && url.port_or_default()==443 && url.serialize_path()=="/api/events/stream"sv)
+        aluminos_derp_v1_feed_request_started(view,request);
+}
 AluminOSShell::ViewProfile const& profile()
 {
-    static AluminOSShell::ViewProfile descriptor { &AluminOSDerp::app_cookies(), &AluminOSDerp::app_local_storage() };
+    static AluminOSShell::ViewProfile descriptor { &AluminOSDerp::app_cookies(), &AluminOSDerp::app_local_storage(), request_started, aluminos_derp_v1_feed_request_finished };
     return descriptor;
 }
 }
@@ -65,4 +72,13 @@ extern "C" uint32_t aluminos_derp_v1_request_close(uint64_t view)
 {
     aluminos_browser_v1_assert_owner_thread();
     return aluminos_shell_v1_request_close(view,request_close);
+}
+
+extern "C" void aluminos_derp_v1_feed_cancel(uint64_t request)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    // Native adapter revalidates this ID in its view/lease set immediately
+    // before the call. Finish remains necessary after cancellation.
+    aluminos_browser_v1_request_cancel(request);
+    aluminos_browser_v1_response_finish(request,ALUMINOS_BROWSER_NETWORK_CANCELLED);
 }

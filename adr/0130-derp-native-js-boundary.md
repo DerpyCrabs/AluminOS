@@ -226,3 +226,56 @@ forbid-unsafe rule. Output stays in ignored
 target/parallel-arm-integration/derp-feed-review/. This accepts policy only;
 installed C ABI observers, owned realm delivery, cancellation/fence behavior and
 four genuinely usable windows still require independent review and guest gates.
+
+## Bounded app event-sharing consumer (source checkpoint; guest gate open)
+
+The copied app can opt into an additive UI-only native feed capability. Legacy
+Qt and ordinary browser paths remain unchanged. One document-lifetime control
+callback and local data refcount replace per-window fallback EventSources only
+when the complete native capability is present. The original Effect SSE
+acquire/use/release and5–60s retry algorithm has an explicit stopAndWait result:
+its fiber exit, including reconnect interruption and EventSource finalizer, must
+precede a native drain request. Unsubscribe is not completion proof.
+
+Native service calls carry owned typed event fields; C ABI EventInput is72bytes
+(four synchronous UTF-8 borrows plus optional-field flags), ResultValue24bytes.
+Opaque channel/subscription/lease IDs are decimal strings in JS. No JSON/native
+byte protocol, network-native RPC, process or second Registry is introduced.
+All conversion enters the existing actual-owner/reentry/native-allocator gate;
+callbacks on retired or non-app views are rejected. Input ranges remain borrowed
+only until owned bounded Event construction. Absent nonempty fields and unknown
+flags reject before publication. Native methods and global objects stay immutable.
+
+The producer owns one lease and at most16 recipient channels with8-event
+mailboxes. Publication preflights every recipient, rejecting atomically on full.
+Capacity is reported as a native RangeError; recovery requests a bounded resync
+flag, drains the old source and reconnects. The next connected event and the
+existing resync-required full-cache invalidation are admitted atomically. No
+per-window fallback or unbounded rejected-event queue hides the rejected delta.
+
+The profile's optional start/finish callbacks retain only view/request scalars.
+At most64 request records are admitted, and overflow or conflicting ownership
+quarantines the lease. Finish cleanup needs no Registry lookup after close.
+Only full stopped-view proof clears quarantine; an empty partial set cannot
+allow handoff. A native task validates every request against its current
+view/channel/lease before cancellation AND response_finish outside all native
+borrows. Native observed completion plus a later owner FIFO task establishes
+live drain; a JS callback, EventSource.closed, or invoke return alone does not.
+
+A feed pump task is adopted before taking an owned Delivery, so queue rejection
+leaves the exact mailbox/control value untouched. Delivery then revalidates
+recipient and epoch before generic realm invoke, outside every native mask and
+State/Desktop/Windows/feed borrow. C++ holds a call-local typed native payload
+pointer during invoke; it never queues that pointer or retains a GC object.
+A failed realm invocation quarantines the producer instead of granting a new
+one. Actual close-veto retains the source; only an admitted post-flush native
+Stop revokes publication, followed by the existing full factory-stopped proof.
+
+Exact new production unsafe tokens: kernel/derp_feed.rs5 (two primitive observer
+exports, one foreign declaration block, two owner-only calls), personality/
+derp-desktop/feed.rs12 (bounded borrowed conversion and primitive exports).
+Existing runtime53, boundary18 and kernel/derp_native14 stay unchanged. Tests
+add7 in feed_boundary and4 in the production owner harness (9→13). The safe
+app policy remains forbid-unsafe. These sites require independent parent review;
+ARM policy/boundary/owner/C++ checks do not substitute for the four-usable-view,
+primary HTTP/input, leader veto/close and actual transport-drain guest gates.

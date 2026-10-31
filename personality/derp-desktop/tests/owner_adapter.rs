@@ -9,6 +9,10 @@ use aluminos_executor::Task;
 use aluminos_scene::{Color, Rect};
 use std::cell::{Cell, RefCell};
 thread_local! {
+    static FEED_DELIVERIES:RefCell<Vec<(u64,u64,u64,u32)>>=const{RefCell::new(Vec::new())};
+    static FEED_REQUESTS:RefCell<Vec<(u64,u64)>>=const{RefCell::new(Vec::new())};
+    static FEED_NEXT:Cell<u64>=const{Cell::new(100)};
+    static FINISH_CANCEL:Cell<bool>=const{Cell::new(false)};
     static CHANGES:Cell<usize>=const{Cell::new(0)};
     static FOCUSED:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
     static COMPOSITION:RefCell<Option<(Desktop,Registry)>>=const{RefCell::new(None)};
@@ -144,6 +148,11 @@ mod adapter {
     pub(super) fn pending() -> usize {
         state().pending.get()
     }
+    pub(super) fn observed_start(v:u64,id:u64){feed::aluminos_derp_v1_feed_request_started(v,id);}
+    pub(super) fn observed_finish(v:u64,id:u64){feed::aluminos_derp_v1_feed_request_finished(v,id);}
+    pub(super) fn veto(v:u64,t:u64){RUNTIME.finish_close(v,t,false).unwrap();}
+    pub(super) fn producer()->Option<aluminos_derp::feed::Producer>{feed_producer()}
+    fn feed_producer()->Option<aluminos_derp::feed::Producer>{feed::test_producer()}
     pub(super) fn ready(v: u64) {
         RUNTIME.ready(v).unwrap();
     }
@@ -196,6 +205,24 @@ extern "C" fn aluminos_derp_v1_forget(view: u64) {
     foreign();
     assert!(STOPPED.with(Cell::get));
     FORGOTTEN.with(|v| v.borrow_mut().push(view));
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_feed_deliver(view:u64,channel:u64,epoch:u64,kind:u32,_:aluminos_derp_desktop::feed::EventInput)->u32 {
+    foreign();
+    FEED_DELIVERIES.with(|d|d.borrow_mut().push((view,channel,epoch,kind)));
+    if kind==0 {
+        let id=FEED_NEXT.with(|n|{let id=n.get();n.set(id+1);id});
+        FEED_REQUESTS.with(|r|r.borrow_mut().push((view,id)));
+        adapter::observed_start(view,id);
+    }else if kind==1 {
+        assert_eq!(adapter::aluminos_derp_v1_feed_drain(view,channel,epoch).accepted,1);
+    }
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_feed_cancel(id:u64){
+    foreign();let view=FEED_REQUESTS.with(|r|r.borrow().iter().find(|(_,request)|*request==id).unwrap().0);
+    if FINISH_CANCEL.with(Cell::get){adapter::observed_finish(view,id);}
 }
 fn run_one() {
     let task = QUEUE.with(|q| q.borrow_mut().remove(0));
@@ -351,4 +378,41 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     adapter::ready(8);
     assert_eq!(adapter::pending(), 0);
     assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4,7,8]);
+    // Four real policy/Registry instances share one source. Queue rejection must
+    // retain the undispatched control and cannot leak an affine task capture.
+    for _ in 0..2{adapter::request_root().unwrap();run_one();}
+    for view in [9,10]{adapter::ready(view);}
+    let subscriptions:Vec<_>=[7,8,9,10].into_iter().map(|v|(v,adapter::aluminos_derp_v1_feed_subscribe(v,0))).collect();
+    assert!(subscriptions.iter().all(|(_,s)|s.status==0&&s.accepted==1));
+    REJECT.with(|r|r.set(true));tick();assert_eq!(adapter::pending(),0);
+    REJECT.with(|r|r.set(false));tick();run_pending();
+    assert_eq!(FEED_DELIVERIES.with(|d|d.borrow().iter().filter(|d|d.3==0).count()),1);
+    let producer=adapter::producer().unwrap();assert_eq!(producer.view.0,7);
+    // An actual Runtime close veto retains the native producer lease.
+    let token=adapter::begin(7);adapter::veto(7,token);assert_eq!(adapter::producer(),Some(producer));
+    let connected="connected";let empty=aluminos_derp_desktop::Bytes{data:core::ptr::null(),size:0};
+    let input=aluminos_derp_desktop::feed::EventInput{kind:aluminos_derp_desktop::Bytes{data:connected.as_ptr(),size:connected.len()},path:empty,old_path:empty,new_path:empty,present:0};
+    // SAFETY: bounded immutable literal inputs, retained through synchronous call.
+    assert_eq!(unsafe{adapter::aluminos_derp_v1_feed_publish(7,producer.channel.0,producer.lease.0,input)}.accepted,1);
+    for _ in 0..4{tick();run_pending();}
+    assert_eq!(FEED_DELIVERIES.with(|d|d.borrow().iter().filter(|d|d.3==2).count()),4);
+    STOPPED.with(|s|s.set(false));let token=adapter::begin(7);adapter::finish(7,token).unwrap();run_pending();
+    assert_eq!(adapter::producer(),Some(producer));
+    // SAFETY: same valid borrowed input; actual stop already revoked publication.
+    assert_eq!(unsafe{adapter::aluminos_derp_v1_feed_publish(7,producer.channel.0,producer.lease.0,input)}.accepted,0);
+    assert_eq!(FEED_DELIVERIES.with(|d|d.borrow().iter().filter(|d|d.3==0).count()),1);
+    STOPPED.with(|s|s.set(true));tick();run_pending();tick();run_pending();
+    let fresh=adapter::producer().unwrap();assert_eq!(fresh.view.0,8);assert!(fresh.lease.0>producer.lease.0);
+    assert_eq!(adapter::aluminos_derp_v1_feed_drain(7,producer.channel.0,producer.lease.0).status,1);
+    // Last local unsubscribe requests live transport drain, never handoff by
+    // itself. Cancellation without native finish must remain stopped-in-flight.
+    for (view,s) in subscriptions.into_iter().filter(|(v,_)|*v!=7){assert_eq!(adapter::aluminos_derp_v1_feed_unsubscribe(view,s.channel,s.epoch).accepted,1);}
+    tick();run_pending();tick();run_pending();tick();run_pending();
+    assert_eq!(adapter::producer(),Some(fresh));
+    let source=FEED_REQUESTS.with(|r|r.borrow().iter().find(|(v,_)|*v==8).copied().unwrap());
+    adapter::observed_finish(source.0,source.1);
+    // Even an empty tracked set does not hand off synchronously in the callback.
+    assert_eq!(adapter::producer(),Some(fresh));tick();run_pending();assert!(adapter::producer().is_none());
+
 }
+fn run_pending(){while QUEUE.with(|q|!q.borrow().is_empty()){run_one();}}

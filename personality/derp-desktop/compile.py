@@ -30,7 +30,7 @@ if a.embedding_headers:
     for name in ('Embedding.h','ShellView.h','Profile.h'):
         header=a.embedding_headers/name
         shutil.copyfile(header,shell/name);records.setdefault('embedding_headers',{})[name]=sha(header)
-for name in ('Bindings.h','Bindings.cpp','RustHost.cpp','AppProfile.h','AppProfile.cpp')+ (('GuestEntry.cpp','GuestEntry.h') if a.embedding_headers else ()):
+for name in ('Feed.h','Bindings.h','Bindings.cpp','RustHost.cpp','AppProfile.h','AppProfile.cpp')+ (('GuestEntry.cpp','GuestEntry.h') if a.embedding_headers else ()):
     shutil.copyfile(source/name,copy/name);records['sources'][name]=sha(source/name)
 (output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')
 for name in ('Bindings','RustHost','AppProfile')+ (('GuestEntry',) if a.embedding_headers else ()):

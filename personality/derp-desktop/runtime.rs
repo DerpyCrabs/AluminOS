@@ -1,6 +1,7 @@
 #![no_std]
 //! UI-owner-only ABI conversion. Native services exchange typed owned values.
 extern crate alloc;
+pub mod feed;
 use alloc::{string::String,vec::Vec};
 use aluminos_derp::{Windows,WindowClose,ViewId,Target,Kind,Error,Transfer};
 use aluminos_desktop::{Desktop,shell::Registry};
@@ -34,6 +35,7 @@ pub unsafe trait NativeServices:Sync+'static {
     /// Queue stop/drain outside all native borrows. Never invoke completion inline.
     /// An error must admit no stop work, allowing the close handshake to cancel.
     fn request_close(&self,view:ViewId,token:u64)->Result<(),Error>;
+    fn feed(&self,_view:ViewId,_command:feed::Command)->Result<feed::Reply,Error>{Err(Error::State)}
     /// Native retained publication state, set only after producer/callback stop.
     fn producer_stopped(&self,view:ViewId)->bool;
 }
@@ -211,6 +213,7 @@ impl<B:NativeServices> Runtime<B> {
 #[macro_export]
 macro_rules! export_derp {
     ($runtime:ident) => {
+        $crate::export_derp_feed!($runtime);
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_clipboard_info(view:u64,out:*mut $crate::ClipboardInfo)->u32 {u32::from(unsafe{$runtime.clipboard_info_into(view,out)}.is_err())}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_clipboard_item(view:u64,generation:u64,index:u32,out:*mut $crate::TargetOutput)->u32 {u32::from(unsafe{$runtime.clipboard_item_into(view,generation,index,out)}.is_err())}
         #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_complete_transfer(view:u64,generation:u64,success:u32)->u32 {if success>1{return 1;}u32::from($runtime.complete_file_transfer(view,generation,success!=0).is_err())}

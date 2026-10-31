@@ -1,4 +1,6 @@
 #include "Bindings.h"
+#include "Feed.h"
+#include "../browser-shell/Embedding.h"
 #include "../browser-shell/Bindings.h"
 #include <AK/Utf16FlyString.h>
 #include <LibJS/Runtime/AbstractOperations.h>
@@ -196,10 +198,103 @@ JS::ThrowCompletionOr<JS::Value> request_close(u64 view, JS::VM& vm)
     auto bridge=TRY(object(vm));bridge->define_direct_property(key("_closing"sv),completion,JS::default_attributes);
     return completion;
 }
+// Feed calls are synchronous. No Promise continuation can reorder subscription
+// authority relative to a source callback or its refcount transition.
+static JS::ThrowCompletionOr<u64> feed_id(JS::VM& vm,JS::Value value,bool optional=false)
+{
+    if(optional && value.is_undefined())return 0;
+    if(!value.is_string())return vm.throw_completion<JS::TypeError>("Expected opaque feed ID"sv);
+    auto text=TRY(value.to_string(vm));
+    if(text.is_empty()||text.bytes().size()>20)return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
+    for(auto c:text.bytes())if(c<'0'||c>'9')return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
+    auto id=text.to_number<u64>(TrimWhitespace::No);
+    if(!id.has_value()||!id.value())return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
+    return id.value();
+}
+static JS::ThrowCompletionOr<JS::Value> feed_result(JS::VM& vm,FeedResult result,bool subscription=false)
+{
+    if(result.status==2)return vm.throw_completion<JS::RangeError>("Native feed mailbox is full; resync required"sv);
+    if(result.status)return vm.throw_completion<JS::TypeError>("Native feed rejected: capacity or lifecycle"sv);
+    if(!subscription)return JS::Value(result.accepted!=0);
+    auto value=JS::Object::create(*vm.current_realm(),nullptr);
+    value->define_direct_property(key("channel"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,result.channel),JS::default_attributes);
+    value->define_direct_property(key("subscription"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,result.epoch),JS::default_attributes);
+    return value;
+}
+static JS::ThrowCompletionOr<JS::Value> feed_subscribe(u64 view,JS::VM& vm)
+{
+    return feed_result(vm,aluminos_derp_v1_feed_subscribe(view,TRY(feed_id(vm,vm.argument(0),true))),true);
+}
+static JS::ThrowCompletionOr<JS::Value> feed_unsubscribe(u64 view,JS::VM& vm)
+{
+    return feed_result(vm,aluminos_derp_v1_feed_unsubscribe(view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
+}
+static JS::ThrowCompletionOr<JS::Value> feed_online(u64 view,JS::VM& vm)
+{
+    if(!vm.argument(1).is_boolean())return vm.throw_completion<JS::TypeError>("Expected online state"sv);
+    return feed_result(vm,aluminos_derp_v1_feed_online(view,TRY(feed_id(vm,vm.argument(0))),vm.argument(1).as_bool()));
+}
+static JS::ThrowCompletionOr<JS::Value> feed_disconnected(u64 view,JS::VM& vm)
+{
+    return feed_result(vm,aluminos_derp_v1_feed_disconnected(view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
+}
+static JS::ThrowCompletionOr<JS::Value> feed_resync(u64 view,JS::VM& vm)
+{
+    return feed_result(vm,aluminos_derp_v1_feed_resync(view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
+}
+static JS::ThrowCompletionOr<JS::Value> feed_drain(u64 view,JS::VM& vm)
+{
+    return feed_result(vm,aluminos_derp_v1_feed_drain(view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
+}
+static JS::ThrowCompletionOr<JS::Value> feed_publish(u64 view,JS::VM& vm)
+{
+    auto channel=TRY(feed_id(vm,vm.argument(0)));auto lease=TRY(feed_id(vm,vm.argument(1)));
+    if(!vm.argument(2).is_object())return vm.throw_completion<JS::TypeError>("Expected typed feed event"sv);
+    auto& event=vm.argument(2).as_object();String fields[4];uint32_t present=0;
+    StringView names[]={"type"sv,"path"sv,"oldPath"sv,"newPath"sv};
+    for(size_t i=0;i<4;++i){
+        auto value=TRY(event.get(key(names[i])));
+        if(i && value.is_undefined())continue;
+        if(!value.is_string())return vm.throw_completion<JS::TypeError>("Expected event string"sv);
+        fields[i]=TRY(value.to_string(vm));
+        if(fields[i].bytes().size()>(i?8192:128))return vm.throw_completion<JS::TypeError>("Feed field exceeds bound"sv);
+        if(i)present|=1<<(i-1);
+    }
+    auto bytes=[](String const& s){return FeedBytes{s.bytes().data(),s.bytes().size()};};
+    return feed_result(vm,aluminos_derp_v1_feed_publish(view,channel,lease,{bytes(fields[0]),bytes(fields[1]),bytes(fields[2]),bytes(fields[3]),present}));
+}
+static JS::ThrowCompletionOr<JS::Value> on_feed(u64 view,JS::VM& vm){return subscribe(view,vm,"_feed"sv);}
+// Call-local native payload; never a GC pointer or a queued foreign capture.
+struct FeedInvocation {u64 channel,epoch;u32 kind;FeedEvent const& event;};
+static FeedInvocation const* feed_invocation;
+static uint32_t deliver_feed(u64 view,JS::VM& vm)
+{
+    auto const& input=*feed_invocation;
+    if(!live(view))return 2;
+    auto message=JS::Object::create(*vm.current_realm(),nullptr);
+    StringView names[]={"start"sv,"stop"sv,"data"sv};
+    if(input.kind>2)return 1;
+    message->define_direct_property(key("kind"sv),JS::PrimitiveString::create(vm,names[input.kind]),JS::default_attributes);
+    message->define_direct_property(key("channel"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,input.channel),JS::default_attributes);
+    message->define_direct_property(key("epoch"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,input.epoch),JS::default_attributes);
+    if(input.kind==2){
+        auto event=JS::Object::create(*vm.current_realm(),nullptr);
+        FeedBytes fields[]={input.event.type,input.event.path,input.event.old_path,input.event.new_path};
+        StringView keys[]={"type"sv,"path"sv,"oldPath"sv,"newPath"sv};
+        for(size_t i=0;i<4;++i){
+            if(i && !(input.event.present&(1<<(i-1))))continue;
+            auto text=String::from_utf8({fields[i].data,fields[i].size});if(text.is_error())return 1;
+            event->define_direct_property(key(keys[i]),JS::PrimitiveString::create(vm,text.release_value()),JS::default_attributes);
+        }
+        message->define_direct_property(key("data"sv),event,JS::default_attributes);
+    }
+    auto result=emit(vm,"_feed"sv,message);return result.is_error()?6:0;
+}
 void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
 {
     VERIFY(live(view));
     static AluminOSShell::Method const methods[] = {
+        {"onAdminFeed"sv,1,on_feed},{"feedSubscribe"sv,1,feed_subscribe},{"feedUnsubscribe"sv,2,feed_unsubscribe},{"feedOnline"sv,2,feed_online},{"feedDisconnected"sv,2,feed_disconnected},{"feedResync"sv,2,feed_resync},{"feedDrain"sv,2,feed_drain},{"feedPublish"sv,3,feed_publish},
         {"onOpen"sv,1,on_open},{"onBeforeClose"sv,1,on_close},
         {"ready"sv,0,ready},{"open"sv,2,open},{"openResolved"sv,1,open_resolved},{"openRoot"sv,0,root},
         {"reopenClosed"sv,0,reopen_closed},{"copy"sv,1,copy_files},{"cut"sv,1,cut_files},{"hasFileClipboard"sv,0,has_files},{"readFileClipboard"sv,0,file_clipboard},{"completeFileClipboard"sv,2,complete_transfer},
@@ -208,4 +303,15 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     };
     AluminOSShell::install_bindings(realm,global,view,"derpDesktop"sv,methods);
 }
+}
+
+extern "C" uint32_t aluminos_derp_v1_feed_deliver(uint64_t view,uint64_t channel,uint64_t epoch,uint32_t kind,AluminOSDerp::FeedEvent event)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    VERIFY(!AluminOSDerp::feed_invocation);
+    AluminOSDerp::FeedInvocation invocation{channel,epoch,kind,event};
+    AluminOSDerp::feed_invocation=&invocation;
+    auto status=aluminos_shell_v1_invoke(view,AluminOSDerp::deliver_feed);
+    AluminOSDerp::feed_invocation=nullptr;
+    return status;
 }
