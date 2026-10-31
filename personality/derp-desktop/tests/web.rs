@@ -234,6 +234,11 @@ fn event_stream_is_explicit_and_unknown_routes_never_proxy() {
     );
 }
 #[test]
+fn native_configuration_reports_actual_library_write_policy(){
+    let mut lib=library();let response=web::dispatch(&mut lib,&request("GET","/api/config",b"")).unwrap();assert_eq!(response.status,200);let config=json(response);assert_eq!(config["writeAccess"],"editableFolders");assert_eq!(config["editableFolders"],serde_json::json!([""]));assert_eq!(config["mediaRoots"][0]["namespaced"],false);assert_eq!(config["trashAvailable"],false);
+    let mut fs=RamFilesystem::new(32);fs.create_dir("/library").unwrap();let mut read_only=Library::new(fs,"/library",false).unwrap();let config=json(web::dispatch(&mut read_only,&request("GET","/api/config",b"")).unwrap());assert_eq!(config["editableFolders"],serde_json::json!([]));assert_eq!(config["mediaRoots"][0]["editableFolders"],serde_json::json!([]));
+}
+#[test]
 fn every_save_allocation_rejection_preserves_file_and_mutation_revision() {
     let req = request(
         "POST",

@@ -38,6 +38,7 @@ fn main() {
         fs.write(&path, 0, bytes).unwrap();
     }
     let mut library = Library::new(fs, "/library", true).unwrap();
+    let wire_config=get(&mut library,request("GET","/api/config",Value::Null),200);
     let wire_listed = get(
         &mut library,
         request("GET", "/api/files?dir=", Value::Null),
@@ -104,6 +105,6 @@ fn main() {
     }
     println!(
         "{}",
-        json!({"listed":listed,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":range,"textCorpus":corpus,"receiptSource":"actual-local-web-boundary","guestHosting":false})
+        json!({"listed":listed,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":range,"textCorpus":corpus,"receiptSource":"actual-local-web-boundary","guestHosting":false})
     );
 }

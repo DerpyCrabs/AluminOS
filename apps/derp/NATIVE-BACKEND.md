@@ -160,3 +160,13 @@ Reproduce remotely with `--manifest-path tests/browser-services/Cargo.toml
 --features test-browser-shell` for the boundary suite, and personality manifest
 `--test web_route` for the route suite. Native service installation, complete app
 configuration/settings and streamed media remain active work.
+
+Native configuration preparation now derives editable folders from the actual
+Library write policy and identifies one non-namespaced AluminOS Library, without
+host paths or a trash capability. The actual copied `serverConfigSchema` accepts
+it alongside `directoryFilesSchema` (`native-config-frontend01.log`, receipt
+`native-config-receipt01.json`). Eleven ARM web tests pass in
+`native-config-green01.log`; the old route's 501 failure is retained in
+`native-config-red01.log`. Configuration/settings persistence and guest route
+installation are separate; this endpoint alone enables neither native choice
+nor unsupported file operations.

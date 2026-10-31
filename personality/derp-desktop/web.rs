@@ -125,6 +125,13 @@ fn handle<F: AtomicReplace>(library: &mut Library<F>, request: &Request) -> Resu
     let path = parts.next().unwrap();
     let query = parts.next().unwrap_or(b"");
     match (request.method.as_slice(), path) {
+        (b"GET", b"/api/config") => {
+            let mut body=Output::new();
+            body.bytes(b"{\"desktopMode\":false,\"filesystemRoot\":false,\"trashAvailable\":false,\"writeAccess\":\"editableFolders\",\"editableFolders\":")?;
+            body.bytes(if library.editable(){b"[\"\"]"}else{b"[]"})?;
+            body.bytes(b",\"mediaRoots\":[{\"id\":\"native-library\",\"name\":\"AluminOS Library\",\"namespaced\":false,\"editableFolders\":")?;
+            body.bytes(if library.editable(){b"[\"\"]"}else{b"[]"})?;body.bytes(b"}]}")?;json(body)
+        }
         (b"GET", b"/api/events/stream") => {
             let mut body = Output::new();
             body.bytes(b"data: {\"type\":\"connected\"}\n\n")?;
