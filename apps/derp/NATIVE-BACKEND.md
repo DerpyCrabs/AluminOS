@@ -60,3 +60,12 @@ completion ownership; real settings/virtual collections/file jobs and storage
 integration; connection activation; then rendered in-OS workflows including
 close/reopen and external/in-OS choice. The finite core contract is not a waiver
 of those requirements, full application parity or guest acceptance.
+
+`local::Ledger` stages local web-response ownership for that route. Admission
+reserves a request before a native mutation; failed response/task admission
+returns owned bytes. A generation remains live through callback acknowledgement,
+including cancellation during a body callback and a closing event stream.
+Five ARM regressions pass in `artifacts/derp/native-local-green01.log`, with
+architecture checks in `native-local-policy01.log`; the pre-implementation
+failure remains in `native-local-red01.log`. Run the app package command above
+with `--test local`. This component alone installs no route or native server.

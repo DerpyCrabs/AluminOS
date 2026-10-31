@@ -4,6 +4,7 @@ extern crate alloc;
 pub mod feed;
 pub mod connection;
 pub mod native_backend;
+pub mod local;
 use alloc::{string::String,vec::Vec};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error { Path, Capacity, Unknown, State, Empty, Namespace, Exhausted }
