@@ -145,3 +145,31 @@ This is an oracle failure, not reproduction or resolution of the earlier fatal.
 The values band now includes wrapped lines while excluding editor carets and
 bottom viewport markers. Retained exact-frame original/fixed replay gives
 false/true in `wrapped-value-red-green01.json`; ten executable controls pass.
+
+The authorized corrected replay `stability-gdb20-03` reproduced the actual fatal
+during extra cycle2 floating-secondary focus, after successful live debugger
+preflight/input. The raw GDB hardware state reports ELR inside
+`GC::MarkingVisitor::visit_impl` at its `ldrb w8,[x1,#8]`; FAR equals X1+8.
+Visitor and constant vtable memory match the frozen ELF. X8/X9 equal the actual
+stack canary loaded immediately before that instruction, which explains those
+values without a vtable-corruption claim. Full registers/XML, visitor/FP/vtable/
+canary memory, exact ELF/disassembly, CPU/proc, QMP/serial and captures remain in
+that run. The20-cycle stability gate failed. Parent owns the native cause/fix;
+no OS rebuild, candidate promotion or source workaround is part of this helper.
+
+External Connected gate preparation (ARM only):
+
+```sh
+python3 -B scripts/test-shell-workspace.py FROZEN_BOOT artifacts/workspace/server-positive-new \
+  --server-connected --external-backend-origin http://127.0.0.1:OWNED_PORT
+```
+
+The caller owns the copied backend PID/config/state/media and records binary and
+exact asset-set provenance. The default helper still removes any ambient backend
+origin; only this explicit canonical loopback override reaches the TLS fixture.
+The gate physically launches Library and requires its ready/module/real-file-row
+pixels with retained-body proofs, this native subscriber's Start/Data feed
+receipts and exactly one real SSE200, then the shell's green Connected snapshot.
+Receipts alone are insufficient. The three origin/environment/feed controls pass;
+the positive guest remains pending the parent's GC diagnostic candidate. This
+does not prove close veto, in-OS hosting or general server-switch completion.

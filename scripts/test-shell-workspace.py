@@ -30,6 +30,8 @@ geometry=load('browser_modes',root/'tests/shell-replay/mode_oracle.py')
 suspension=load('browser_suspension',root/'tests/shell-layout/suspension_oracle.py')
 nav=load('browser_mode_retirement',root/'tests/shell-navigation/oracle.py')
 workspace=load('workspace_oracle',root/'tests/shell-workspace/oracle.py')
+server=load('workspace_server_oracle',root/'tests/shell-workspace/server_oracle.py')
+native_app=load('workspace_native_app_oracle',root/'apps/derp/native_oracle.py')
 
 
 def initial_mode(args):
@@ -70,10 +72,16 @@ def main():
     parser.add_argument('--fatal-build13-gdb',action='store_true',help='read-only ARM build13 timeout registers and known vtable/canary addresses')
     parser.add_argument('--gdb-preflight',action='store_true',help='with build13 diagnostics, capture live regs after readiness and require resumed physical input')
     parser.add_argument('--server-controls',action='store_true',help='exercise native invalid-origin/disconnect/retry controls')
+    parser.add_argument('--server-connected',action='store_true',help='launch a real Library view and require feed-backed rendered Connected')
+    parser.add_argument('--external-backend-origin',help='explicit owned loopback HTTP fixture behind logical https://aluminos.test')
     parser.add_argument('--server-inspect',action='store_true',help='inspect the actual native server snapshot in the live popup')
     parser.add_argument('--server-unavailable',action='store_true',help='require optional server API error isolation with a live desktop')
     parser.add_argument('--appearance-only',action='store_true',help='exercise theme controls without the window layout sequence')
     options=parser.parse_args()
+    if options.server_connected and not options.external_backend_origin:raise ValueError('real owned backend required for Connected gate')
+    if options.server_connected and options.target!='aarch64':raise ValueError('Connected pixel gate currently qualified for ARM only')
+    if options.external_backend_origin and not options.server_connected:raise ValueError('external backend override requires the explicit Connected gate')
+    if options.external_backend_origin:server.backend_origin(options.external_backend_origin)
     if options.gdb_preflight and not options.fatal_build13_gdb:raise ValueError('live GDB preflight requires explicit build13 diagnostic scope')
     if options.x86_stack_preflight and (options.target!='x86_64' or not options.mind_kvm_bundle):raise ValueError('x86 stack preflight requires explicit mind bundle')
     if options.fatal_build13_gdb and options.target!='aarch64':raise ValueError('build13 diagnostic addresses require ARM')
@@ -92,6 +100,8 @@ def main():
     shutil.copyfile(root/'scripts/shell_stress.py',out/'executed-stress-contract.py')
     shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/oracle.py',out/'executed-workspace-oracle.py')
+    shutil.copyfile(root/'tests/shell-workspace/server_oracle.py',out/'executed-server-oracle.py')
+    shutil.copyfile(root/'apps/derp/native_oracle.py',out/'executed-app-oracle.py')
     kvm_args,kvm_env=prepare_launch(boot,out,options.target,options.mind_kvm_bundle)
     x86_pixels=None
     if kvm_args is not None:
@@ -103,7 +113,9 @@ def main():
     (https/'ready').unlink(missing_ok=True)
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     if kvm_args is not None:environment=kvm_env
-    environment.pop('ALUMINOS_DERP_ORIGIN', None)
+    environment=server.fixture_environment(environment,options.external_backend_origin)
+    if options.external_backend_origin:
+        (out/'backend-fixture.json').write_text(json.dumps({'origin':options.external_backend_origin,'logical_origin':'https://aluminos.test','ownership':'caller-owned backend; code/assets/config/media provenance retained by supervisor'},indent=2)+'\n')
     host_fixture=out/'fixture-host.py'
     shutil.copyfile(root/'xtask/https_fixture.py',host_fixture)
     (out/'fixture-source.json').write_text(json.dumps({'source':str(root/'xtask/https_fixture.py'),'sha256':hashlib.sha256(host_fixture.read_bytes()).hexdigest()},indent=2)+'\n')
@@ -247,6 +259,29 @@ def main():
                         call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
                         wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
+                        if options.server_connected:
+                            requests=lambda:(https/'requests.log').read_text() if (https/'requests.log').exists() else ''
+                            click(70,20)
+                            wait('server-launcher',lambda f,s:match_overlay(*f,s,popup=True))
+                            click(180,310)
+                            def app_ready(frame,serial):
+                                return (re.search(r'derp-native launch view=3 status=0 producer=1 app=\d+ reopen=false(?=\s|$)',serial)
+                                    and native_app.launch_prerequisites(serial,requests(),3)
+                                    and native_app.library_rows_rendered(*frame,requests())
+                                    and match_body(*frame,serial,view=3) and match_overlay(*frame,serial))
+                            wait('server-real-library',app_ready,60)
+                            wait('server-real-feed',lambda f,s:server.connected_feed(s,requests(),3) and match_body(*f,s,view=3) and match_overlay(*f,s),30)
+                            click(685,20)
+                            def connected(frame,serial):
+                                overlays=geometry.shell.proofs(serial,'overlay');width,height,pixels=frame
+                                popup=overlays and any(x==650 and y==53 and w==360 and h>250 for x,y,w,h in overlays[-1][4])
+                                green=sum(tuple(pixels[(y*width+x)*3:(y*width+x)*3+3])==(47,158,68) for y in range(105,160) for x in range(674,700))
+                                return popup and green>=20 and server.connected_feed(serial,requests(),3) and match_overlay(*frame,serial,popup=True) and match_body(*frame,serial,view=3)
+                            wait('server-feed-connected-snapshot',connected)
+                            tap('esc');wait('server-connected-dismissed',lambda f,s:match_body(*f,s,view=3) and match_overlay(*f,s))
+                            call('quit');assert process.wait(timeout=10)==0
+                            (out/'result.json').write_text(json.dumps({'positive_external_connection':True,'actual_native_view':3,'in_os_hosting':False,'close_veto_acceptance':False,'stages':stages,'qemu_exit':0},indent=2)+'\n')
+                            return
                         if options.gdb_preflight:
                             directory=out/'gdb-preflight';directory.mkdir()
                             registers={'0':call('human-monitor-command',{'command-line':'info registers','cpu-index':0})}
