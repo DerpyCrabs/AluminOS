@@ -76,12 +76,20 @@ fresh output. The exact executed orchestration is retained as
 `target/summarize_memory04.py` (`comparison-replay.log`).
 
 Future failed ARM flows now request `info registers` once through the existing
-owned Session QMP peer after sampling and before teardown. The three-second I/O
-timeout is restored after success; errors are retained in
-`vm/failure-registers.json`. A failed buffered reader is retired rather than
-reused, and cleanup still reaps only its owned process. Nine Spark1 controls
-pass (`target/arm-owner-diagnostic02.log`), including an actual partial-reply
-socket pair through the production QMP adapter and poisoned-reader cleanup.
+owned Session QMP peer after sampling and before teardown. A three-second
+elapsed deadline supplements the I/O timeout: continuing QMP events or partial
+bytes cannot renew it. The helper refuses an already-owned host alarm or a
+non-main-thread caller before QMP I/O. Successful calls restore the prior signal
+handler and socket timeout; failures retain errors in `vm/failure-registers.json`.
+A failed buffered reader is shut down and retired rather than reused, and
+cleanup still reaps only its owned process. Thirteen Spark1 controls pass in
+`target/arm-owner-deadline-green02.log`, covering real event streams, drip-fed
+and silent partial replies, alarm ownership/restoration and poisoned-reader
+cleanup. The actual red controls exceeded six seconds for both continuing
+traffic cases; `target/arm-owner-deadline-red01.log` and its source copies are
+retained. Exact red/green source hashes are in
+`target/arm-owner-deadline-receipt01.json`; the earlier nine-test checkpoint
+remains in `target/arm-owner-diagnostic02.log`.
 This is transport/component verification; no new guest or memory04 registers
 were obtained, and no stall cause is established.
 

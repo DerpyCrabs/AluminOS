@@ -5,6 +5,7 @@ Uses the existing ARM DesktopMedia profile unchanged. No local desktop feature,
 input probe, SDK mutation, engine rebuild or cross-ISA timing equivalence claim.
 """
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import importlib.util
@@ -13,6 +14,8 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
+import socket
 import subprocess
 import time
 
@@ -161,6 +164,24 @@ def environment(runtime):
         env.pop(key,None)
     return env
 
+@contextmanager
+def diagnostic_deadline():
+    """Bound one host-only diagnostic, including event streams/partial reads.
+
+    Run only on the main thread with no existing real-time alarm owner. Refuse
+    unsupported contexts before touching QMP; never borrow another timer.
+    """
+    if signal.getitimer(signal.ITIMER_REAL)!=(0,0):raise RuntimeError('diagnostic real-time alarm already owned')
+    def expired(_signal,_frame):raise TimeoutError('owned QMP diagnostic deadline exceeded')
+    previous=signal.signal(signal.SIGALRM,expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL,3)
+        yield
+    finally:
+        try:signal.setitimer(signal.ITIMER_REAL,0)
+        finally:signal.signal(signal.SIGALRM,previous)
+
+
 class Session:
     """ARM lifecycle around the shared Session protocol; owns exactly one VM."""
     def __init__(self,runtime,run,fat,http_log,width=1920,height=1080):
@@ -230,25 +251,31 @@ class Session:
         A timed-out buffered QMP reader cannot safely be reused for cleanup.
         Retire it and let close() reap only this Session's owned process.
         """
-        result={'stages':stages,'command':'info registers','io_timeout_seconds':3,
+        result={'stages':stages,'command':'info registers','io_timeout_seconds':3,'deadline_seconds':3,
                 'started_ns':time.monotonic_ns(),'transport_retired':False}
         adapter=self.adapter
         if adapter is None:
             result['error']='owned QMP peer unavailable'
         else:
             previous=adapter.socket.gettimeout()
+            io_started=False
             try:
-                adapter.socket.settimeout(3)
-                result['registers']=self.call('human-monitor-command',{'command-line':'info registers'})
+                with diagnostic_deadline():
+                    io_started=True
+                    adapter.socket.settimeout(3)
+                    result['registers']=self.call('human-monitor-command',{'command-line':'info registers'})
             except (OSError,RuntimeError,ValueError) as error:
                 result['error']=f'{type(error).__name__}: {error}'
-                result['transport_retired']=True
-                try:adapter.close()
-                except (OSError,RuntimeError,ValueError) as close_error:result['close_error']=str(close_error)
-                finally:
-                    adapter.socket.close();self.adapter=None
+                if io_started:
+                    result['transport_retired']=True
+                    try:adapter.socket.shutdown(socket.SHUT_RDWR)
+                    except OSError:pass
+                    try:adapter.close()
+                    except (OSError,RuntimeError,ValueError) as close_error:result['close_error']=str(close_error)
+                    finally:
+                        adapter.socket.close();self.adapter=None
             finally:
-                if self.adapter is adapter:adapter.socket.settimeout(previous)
+                if io_started and self.adapter is adapter:adapter.socket.settimeout(previous)
         result['finished_ns']=time.monotonic_ns()
         record(self.run/'failure-registers.json',result)
     @staticmethod

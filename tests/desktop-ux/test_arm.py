@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -16,6 +17,72 @@ spec=importlib.util.spec_from_file_location('desktop_ux_arm',Path(__file__).with
 arm=importlib.util.module_from_spec(spec);spec.loader.exec_module(arm)
 
 class ArmProvisioning(unittest.TestCase):
+    def test_alarm_handler_restores_even_if_cancellation_is_interrupted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            session=arm.Session.__new__(arm.Session);session.run=Path(temporary);session.adapter=Mock()
+            session.adapter.call.return_value='PC=ffffffff80001234';handler=signal.getsignal(signal.SIGALRM)
+            with patch.object(arm.signal,'setitimer',side_effect=[None,TimeoutError('cancellation interrupted')]):
+                session.diagnose_failure(['text'])
+            self.assertEqual(signal.getsignal(signal.SIGALRM),handler)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0,0))
+            self.assertIsNone(session.adapter)
+            receipt=json.loads((session.run/'failure-registers.json').read_text())
+            self.assertIn('cancellation interrupted',receipt['error']);self.assertTrue(receipt['transport_retired'])
+    def test_existing_alarm_owner_is_preserved_without_qmp_io(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            session=arm.Session.__new__(arm.Session);session.run=Path(temporary);session.adapter=Mock()
+            handler=signal.getsignal(signal.SIGALRM)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0,0))
+            signal.setitimer(signal.ITIMER_REAL,30)
+            try:
+                session.diagnose_failure(['text'])
+                self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0],20)
+                self.assertEqual(signal.getsignal(signal.SIGALRM),handler)
+            finally:signal.setitimer(signal.ITIMER_REAL,0)
+            session.adapter.call.assert_not_called();session.adapter.close.assert_not_called()
+            session.adapter.socket.settimeout.assert_not_called()
+            receipt=json.loads((session.run/'failure-registers.json').read_text())
+            self.assertIn('alarm already owned',receipt['error']);self.assertFalse(receipt['transport_retired'])
+    def test_nonmain_diagnostic_is_rejected_before_qmp_io(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            session=arm.Session.__new__(arm.Session);session.run=Path(temporary);session.adapter=Mock()
+            worker=threading.Thread(target=lambda:session.diagnose_failure(['text']))
+            worker.start();worker.join(timeout=2);self.assertFalse(worker.is_alive())
+            session.adapter.call.assert_not_called();session.adapter.close.assert_not_called()
+            session.adapter.socket.settimeout.assert_not_called()
+            receipt=json.loads((session.run/'failure-registers.json').read_text())
+            self.assertIn('main thread',receipt['error']);self.assertFalse(receipt['transport_retired'])
+    def test_qmp_traffic_cannot_extend_the_diagnostic_deadline(self):
+        for mode in ('events','partial'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                session=arm.Session.__new__(arm.Session);session.run=Path(temporary)
+                peer,server=socket.socketpair();peer.settimeout(10)
+                flow=arm.load_flow();adapter=flow.Session.__new__(flow.Session)
+                adapter.socket=peer;adapter.stream=peer.makefile('rwb');adapter.sequence=0;session.adapter=adapter
+                stop=threading.Event();observed=[]
+                def unfinished_reply():
+                    with server:
+                        wire=server.makefile('rwb',buffering=0)
+                        try:
+                            observed.append(json.loads(wire.readline()))
+                            if mode=='partial':wire.write(b'{"return":"')
+                            deadline=time.monotonic()+6
+                            while time.monotonic()<deadline and not stop.is_set():
+                                wire.write(b'{"event":"NOTICE"}\n' if mode=='events' else b' ')
+                                stop.wait(.02)
+                        except OSError:pass # Expected when the bounded owner retires its peer.
+                        finally:wire.close()
+                worker=threading.Thread(target=unfinished_reply,daemon=True);worker.start()
+                handler=signal.getsignal(signal.SIGALRM);started=time.monotonic()
+                try:session.diagnose_failure(['text'])
+                finally:stop.set();worker.join(timeout=2)
+                self.assertLess(time.monotonic()-started,5)
+                self.assertFalse(worker.is_alive());self.assertIsNone(session.adapter)
+                self.assertEqual(observed[0]['execute'],'human-monitor-command')
+                self.assertEqual(signal.getsignal(signal.SIGALRM),handler)
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0,0))
+                receipt=json.loads((session.run/'failure-registers.json').read_text())
+                self.assertIn('deadline',receipt['error']);self.assertTrue(receipt['transport_retired'])
     def test_real_partial_qmp_reply_times_out_and_owned_cleanup_still_reaps(self):
         with tempfile.TemporaryDirectory() as temporary:
             session=arm.Session.__new__(arm.Session);session.run=Path(temporary)
@@ -56,6 +123,7 @@ class ArmProvisioning(unittest.TestCase):
                 adapter=Mock();adapter.call.side_effect=TimeoutError('timed out');adapter.close.side_effect=close_error;session.adapter=adapter
                 session.diagnose_failure(['text'])
                 self.assertIsNone(session.adapter);adapter.close.assert_called_once();adapter.socket.close.assert_called_once()
+                adapter.socket.shutdown.assert_called_once_with(socket.SHUT_RDWR)
                 receipt=json.loads((session.run/'failure-registers.json').read_text())
                 self.assertTrue(receipt['transport_retired']);self.assertIn('TimeoutError',receipt['error'])
     def test_explicit_reserve_candidate_preserves_default_and_rejects_wrong_hash(self):
