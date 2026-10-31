@@ -295,11 +295,11 @@ fn media<F: AtomicReplace>(
         }
         offset += count;
     }
-    let mime: &[u8] = if path.ends_with(".png") {
+    let mime: &[u8] = if suffix(path,".png") {
         b"image/png"
-    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+    } else if suffix(path,".jpg") || suffix(path,".jpeg") {
         b"image/jpeg"
-    } else if path.ends_with(".wav") {
+    } else if suffix(path,".wav") {
         b"audio/wav"
     } else {
         b"application/octet-stream"
@@ -381,4 +381,7 @@ fn extension(name: &str) -> Result<String> {
         output.bytes(&[byte.to_ascii_lowercase()])?;
     }
     String::from_utf8(output.0).map_err(|_| Error::Invalid)
+}
+fn suffix(path:&str,ending:&str)->bool{
+    path.get(path.len().saturating_sub(ending.len())..).is_some_and(|value|value.eq_ignore_ascii_case(ending))
 }

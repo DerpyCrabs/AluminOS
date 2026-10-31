@@ -112,3 +112,6 @@ artifacts/bun/bun-linux-aarch64/bun apps/derp/tests/native_web_frontend.ts \
 This boundary still installs no guest route, serves no frontend assets and
 publishes no mutation SSE messages. Native service activation, global request
 mapping/callback integration and rendered in-OS workflows remain required.
+Media currently buffers the selected range into one owned response. Full native
+media qualification requires offset-based bounded chunk delivery with real
+backpressure/cancellation; the finite fixture receipt does not establish that.

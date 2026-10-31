@@ -198,6 +198,16 @@ fn media_ranges_and_unsatisfied_range_are_actual_bytes() {
     }
 }
 #[test]
+fn uppercase_media_suffix_preserves_mime_and_range_bytes(){
+    let mut fs=RamFilesystem::new(1024);fs.create_dir("/library").unwrap();
+    for path in ["/library/Photo.PNG","/library/Photo.JPG","/library/Photo.JPEG","/library/Sound.WAV"]{fs.create_file(path).unwrap();fs.write(path,0,b"range-data").unwrap();}
+    let mut lib=Library::new(fs,"/library",false).unwrap();
+    for (path,mime) in [("Photo.PNG","image/png"),("Photo.JPG","image/jpeg"),("Photo.JPEG","image/jpeg"),("Sound.WAV","audio/wav")]{
+        let mut req=request("GET",&format!("/api/media/{path}"),b"");req.headers.push(Header::new(b"Range",b"bytes=1-4"));
+        let reply=web::dispatch(&mut lib,&req).unwrap();assert_eq!(reply.status,206);assert!(reply.headers.iter().any(|header|header.name==b"content-type"&&header.value==mime.as_bytes()));assert_eq!(bytes(reply),b"ange");
+    }
+}
+#[test]
 fn event_stream_is_explicit_and_unknown_routes_never_proxy() {
     let mut lib = library();
     let reply = web::dispatch(&mut lib, &request("GET", "/api/events/stream", b"")).unwrap();
