@@ -24,3 +24,11 @@ test('incomplete pending-ID sets explicitly poison a bounded snapshot',()=>{
  const result=JSON.parse(message.slice('DERP-SCHED-SNAPSHOT '.length))
  expect(result.timers.length).toBe(32);expect(result.overflow).toBe(true)
 })
+
+test('unobserved timer callbacks are explicit rather than an empty-queue claim',()=>{
+ const context={__derpEffectTrace:{rows:[],overflow:false,timerCallbacksObserved:false}} as any
+ vm.runInNewContext(source,context)
+ let message='';try{context.schedulerSnapshot()}catch(error){message=String(error)}
+ const result=JSON.parse(message.slice('DERP-SCHED-SNAPSHOT '.length))
+ expect(result.timerCallbacksObserved).toBe(false)
+})

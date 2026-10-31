@@ -60,6 +60,20 @@ class NativeText(unittest.TestCase):
         for color in (0, 24, 255):
             self.assertFalse(oracle.text_content_rendered(1024, 768, bytes([color]) * (1024 * 768 * 3)))
 
+class ClipboardRenderedListing(unittest.TestCase):
+    def test_source_row_is_ready_but_modal_blur_is_not(self):
+        left,top,right,bottom=oracle.SOURCE_ICON_REGION
+        for name,expected in [('source-folder-icon',True),('source-folder-modal',False)]:
+            data=zlib.decompress((Path(__file__).parent/'fixtures'/f'{name}.rgb.zlib').read_bytes())
+            stride=(right-left)*3
+            self.assertEqual(len(data),stride*(bottom-top))
+            pixels=bytearray(1024*768*3)
+            for row,y in enumerate(range(top,bottom)):
+                pixels[(y*1024+left)*3:(y*1024+right)*3]=data[row*stride:(row+1)*stride]
+            self.assertEqual(oracle.source_folder_rendered(1024,768,pixels),expected)
+        self.assertFalse(oracle.source_folder_rendered(640,480,bytes(640*480*3)))
+        self.assertFalse(oracle.source_folder_rendered(1024,768,b''))
+
 class NativeStreamAdmission(unittest.TestCase):
     def records(self):
         apps = ''.join(f'derp-native launch view={view} status=0 producer=1 app={view-1} reopen=false\n' for view in (3, 4, 5, 6))

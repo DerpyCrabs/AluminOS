@@ -9,11 +9,14 @@ class SchedulerSnapshot(unittest.TestCase):
  def test_exact_view_and_finite_pending_admissions(self):
   data=self.record();self.assertEqual(oracle.snapshot(self.line(data)),{'view':4,**data});self.assertEqual(oracle.snapshots(self.line(data)+'\nnoise\n'),[{'view':4,**data}])
  def test_overflow_malformed_and_missing_counts_cannot_support_absence_inference(self):
-  variants=[dict(self.record(),overflow=True),dict(self.record(),view=30),dict(self.record(),count=4096,counts={'dispatch-arm':4096}),dict(self.record(),count=4),dict(self.record(),timers=[2,2]),dict(self.record(),timers=[False]),dict(self.record(),tail=[['unknown',1,0]]),dict(self.record(),tail=[[[],1,0]]),dict(self.record(),tail=[['timeout-admit',1,-1]])]
+  variants=[dict(self.record(),overflow=True),dict(self.record(),timerCallbacksObserved='false'),dict(self.record(),view=30),dict(self.record(),count=4096,counts={'dispatch-arm':4096}),dict(self.record(),count=4),dict(self.record(),timers=[2,2]),dict(self.record(),timers=[False]),dict(self.record(),tail=[['unknown',1,0]]),dict(self.record(),tail=[[[],1,0]]),dict(self.record(),tail=[['timeout-admit',1,-1]])]
   for value in variants:self.assertIsNone(oracle.snapshot(self.line(value)),value)
   self.assertIsNone(oracle.snapshot('Derp close callback rejected for view 4'))
   self.assertIsNone(oracle.snapshot(self.line(self.record()).replace('for view 4:','for view 4x:')))
   self.assertIsNone(oracle.snapshot(self.line(self.record()).replace('"overflow": false','"overflow": true, "overflow": false')))
+ def test_unobserved_timer_metadata_is_preserved(self):
+  value=dict(self.record(),timerCallbacksObserved=False)
+  self.assertIs(oracle.snapshot(self.line(value))['timerCallbacksObserved'],False)
  def test_emitted_limit_and_truncated_json_never_prove_complete_snapshot(self):
   oversized=self.line(self.record())[:-1]+' '*9000+'}'
   self.assertIsNone(oracle.snapshot(oversized))

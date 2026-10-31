@@ -33,3 +33,18 @@ defining it installs no callback. The builder replaces the existing close-flush
 callback, so its synchronous throw tests diagnostic veto only. Overflow, a full
 trace or incomplete pending-ID set cannot prove scheduler inactivity. It changes
 neither the production frontend nor the engine's scheduling implementation.
+
+`key-diagnostic.ts` records scalar data inside the existing copied app Window
+listener and snapshots only on explicit diagnostic close. The ARM fixture and
+actual patched-listener tests consume it, including no-event/overflow/disposal
+cases. The diagnostic builder replaces real close flush; this is not real
+failed-save veto. Current app focus repair is separately reviewable.
+
+`source-folder-{icon,modal}.rgb.zlib` are the25×21 RGB region `(64,208)..(89,229)`
+from retained run59 Source row and its operations-modal negative. Full raster
+SHA256s are b2e7e15b07956d8a7f547cda5e7c8be895eacba519b0cc72eb90005ff2c18e81
+and e189612dfbfe0887c3ba4ce7abfa8c40093b69e5ae5486de9687854ecfed4d2b.
+`native_oracle_test.py` consumes both; always-true/false mutations fail. This
+827-byte fixture pair verifies a known blue folder icon in the finite720px list
+case, not general file names, responsive cards or media content. The fresh host
+job/files and full independent guest frame remain separate acceptance evidence.

@@ -206,3 +206,12 @@ def feed_handoff(serial, old_view, old_lease, old_cpp, primary_cpp):
     if re.search(rf'\bbrowser-response id={primary_native} finish=', serial):
         return None
     return {'view':view,'lease':lease,'cpp':cpp,'native':identity,'old_native':old_native}
+
+# Finite720px list-layout fixture: a newly copied Source directory is the first
+# row. The old keep.txt row and dimmed operations dialog must not authorize Cut.
+SOURCE_ICON_REGION=(64,208,89,229)
+def source_folder_rendered(width,height,pixels):
+    if (width,height)!=(1024,768) or len(pixels)!=width*height*3:return False
+    left,top,right,bottom=SOURCE_ICON_REGION
+    return sum(1 for y in range(top,bottom) for x in range(left,right)
+               if (lambda rgb:rgb[0]<110 and rgb[1]>65 and rgb[2]>180 and rgb[2]>rgb[1]+60)(pixels[(y*width+x)*3:(y*width+x)*3+3]))>=12

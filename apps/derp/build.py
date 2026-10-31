@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import os
+import sys
 parser=argparse.ArgumentParser()
 parser.add_argument('reference',type=Path)
 parser.add_argument('--bun',type=Path,required=True)
@@ -64,6 +65,7 @@ for name in ('native-admin-feed','native-admin-stream'):
 if hashlib.sha256(source.read_bytes()).hexdigest()=='48aae46dd22b9ad1f716e0bde2799255d5e54d602f5aff5bc1d9b1de062352c7':
     shutil.copytree(reference/'dist/client',reference.parent/'frontend-before-native-feed')
     subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(here/'overlays/native-admin-feed.patch')],cwd=reference,check=True)
+subprocess.run([sys.executable,str(here/'apply_explorer_focus.py'),str(reference)],check=True)
 env=dict(os.environ,DERP_TEST_REFERENCE=str(reference))
 for case in ['native unsupported worker','unexpected constructor errors']:
     subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),'--test-name-pattern',case,str(here/'tests/shared-worker.test.ts')],cwd=reference,env=env,check=True)
@@ -72,10 +74,10 @@ subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.js
 # Keep native Event/EventTarget paired; the copied app's DOM preload replaces
 # Event alone, which is incompatible with Bun's native EventTarget.
 subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/'tests/native-shortcuts.test.ts')],cwd=here,env=env,check=True)
-for case in ('native-admin-feed','native-admin-stream','native-admin-client','primary-feed-probe'):
+for case in ('native-admin-feed','native-admin-stream','native-admin-client','primary-feed-probe','explorer-focus'):
     subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/f'tests/{case}.test.ts')],cwd=here,env=env,check=True)
 subprocess.run([str(bun),'run','build:client'],cwd=reference,env=dict(os.environ,PATH=str(bun.parent)+':'+os.environ['PATH']),check=True)
 
 import json
-provenance={'worker_source':hashlib.sha256(source.read_bytes()).hexdigest(),'native_open':{name:hashlib.sha256((reference/name).read_bytes()).hexdigest() for name in expected},'helper':hashlib.sha256(helper.read_bytes()).hexdigest(),'shortcuts':hashlib.sha256(shortcuts.read_bytes()).hexdigest(),'paste':hashlib.sha256(paste.read_bytes()).hexdigest(),'native_feed':{name:hashlib.sha256((reference/f'src/lib/api/aluminos-{name.replace("native-admin","native")}.ts').read_bytes()).hexdigest() for name in ('native-admin-feed','native-admin-stream')},'bun':hashlib.sha256(bun.read_bytes()).hexdigest(),'assets':{str(p.relative_to(reference)):hashlib.sha256(p.read_bytes()).hexdigest() for p in (reference/'dist/client').rglob('*') if p.is_file()}}
+provenance={'worker_source':hashlib.sha256(source.read_bytes()).hexdigest(),'explorer_focus':hashlib.sha256((reference/'src/features/explorer/virtual-directory-binding.ts').read_bytes()).hexdigest(),'native_open':{name:hashlib.sha256((reference/name).read_bytes()).hexdigest() for name in expected},'helper':hashlib.sha256(helper.read_bytes()).hexdigest(),'shortcuts':hashlib.sha256(shortcuts.read_bytes()).hexdigest(),'paste':hashlib.sha256(paste.read_bytes()).hexdigest(),'native_feed':{name:hashlib.sha256((reference/f'src/lib/api/aluminos-{name.replace("native-admin","native")}.ts').read_bytes()).hexdigest() for name in ('native-admin-feed','native-admin-stream')},'bun':hashlib.sha256(bun.read_bytes()).hexdigest(),'assets':{str(p.relative_to(reference)):hashlib.sha256(p.read_bytes()).hexdigest() for p in (reference/'dist/client').rglob('*') if p.is_file()}}
 (reference.parent/'frontend-compatibility-provenance.json').write_text(json.dumps(provenance,indent=2)+'\n')

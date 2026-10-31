@@ -11,7 +11,7 @@ function schedulerSnapshot() {
     if (kind === 'dispatch-arm') dispatchers.add(id)
     if (kind === 'dispatch-fire' || kind === 'dispatch-flush') dispatchers.delete(id)
   }
-  const snapshot = { overflow:trace.overflow || timers.size>32 || dispatchers.size>32, count:trace.rows.length, counts,
+  const snapshot = { timerCallbacksObserved:trace.timerCallbacksObserved ?? true, overflow:trace.overflow || timers.size>32 || dispatchers.size>32, count:trace.rows.length, counts,
     timers:[...timers].slice(-32),dispatchers:[...dispatchers].slice(-32),tail:trace.rows.slice(-16) }
   // Existing synchronous-throw veto restores the previous native window phase.
   // This is a diagnostic rejection, not claimed host-save failure parity.

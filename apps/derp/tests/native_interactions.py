@@ -8,6 +8,7 @@ import argparse,hashlib,importlib.util,json,os,re,shlex,shutil,ssl,stat,subproce
 sys.dont_write_bytecode = True
 from pathlib import Path
 root=Path(__file__).resolve().parents[3]
+sys.path.insert(0,str(root/'apps/derp'))
 def load(name,path):
  spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 mode=load('mode',root/'scripts/test-gpu-mode.py');oracle=load('oracle',root/'scripts/shell_oracle.py');native=load('native',root/'apps/derp/native_oracle.py');scheduler=load('scheduler_oracle',root/'apps/derp/scheduler_oracle.py');ppm=load('ppm',root/'scripts/test-display.py')
@@ -21,18 +22,23 @@ def text_row_rendered(frame):
 parser=argparse.ArgumentParser()
 parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
 parser.add_argument('--origin',default='http://127.0.0.1:31983')
-parser.add_argument('--workflow',choices=('text','clipboard','feed','scheduler','scheduler-four'),default='text')
+parser.add_argument('--workflow',choices=('text','clipboard','feed','scheduler','scheduler-four','edit','keys'),default='text')
 parser.add_argument('--library',type=Path)
 parser.add_argument('--primary-content-probe',action='store_true')
 parser.add_argument('--feed-close-mode',choices=('chrome','shortcut'),default='chrome')
 parser.add_argument('--paste-mode',choices=('shortcut','toolbar'),default='shortcut')
 a=parser.parse_args();boot=a.boot.resolve();out=a.output.resolve()
+if a.workflow=='keys':key_trace=load('key_trace',root/'apps/derp/key_oracle.py')
 if a.primary_content_probe:
  import urllib.request
  probe=(root/'apps/derp/tests/fixtures/primary-feed-probe.js').read_bytes()
  with urllib.request.urlopen(a.origin+'/desktop',timeout=3) as response:
   if probe not in response.read():raise ValueError('served primary-content probe differs from exact named fixture')
-if a.workflow=='clipboard':
+if a.workflow=='edit':
+ if not a.library or not a.library.resolve().is_relative_to(root/'artifacts'):raise ValueError('owned ignored editable library required')
+ if (a.library.resolve()/'arm-notes.txt').is_symlink():raise ValueError('editable fixture must be a regular owned file')
+ if (a.library.resolve()/'arm-notes.txt').read_bytes()!=b'Derp ARM acceptance document\n':raise ValueError('fresh exact editable fixture required; preserve prior writes')
+if a.workflow in ('clipboard','keys'):
  if not a.library or not a.library.resolve().is_relative_to(root/'artifacts'):raise ValueError('owned ignored library required')
  library=a.library.resolve()
  if (library/'CopyTarget/Source').exists() or (library/'MoveTarget/Source').exists():raise ValueError('fresh owned clipboard library required; preserve prior run')
@@ -42,7 +48,7 @@ if not any(out.is_relative_to(root/name) for name in ('target','artifacts')):rai
 out.mkdir(parents=True,exist_ok=False)
 shutil.copyfile(Path(__file__),out/'executed-harness.py')
 helpers=out/'executed-helpers';helpers.mkdir()
-for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
+for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','apps/derp/key_oracle.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
  source=root/helper
  if source.is_file():shutil.copyfile(source,helpers/source.name)
 https=out/'https';https.mkdir()
@@ -145,7 +151,7 @@ try:
      wait('initial',lambda frame,serial:'shell-start status=0' in serial and oracle.match_overlay(*frame,serial) and '"readyState":"complete"' in serial,timeout=60)
      primary_region=native.body_region_bounds(next(regions for identity,_,_,_,regions in oracle.proofs(text()) if identity==1))
      click(85,20);wait('launcher',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True))
-     click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and (a.workflow=='scheduler-four' or oracle.match_body(*frame,serial,view=3)) and (a.workflow not in ('text','scheduler') or text_row_rendered(frame)))
+     click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and (a.workflow=='scheduler-four' or oracle.match_body(*frame,serial,view=3)) and (a.workflow not in ('text','scheduler','edit') or text_row_rendered(frame)))
      if a.workflow=='feed':
       result['four_usable_apps']=False;result['primary_request_progress']=False;result['leader_handoff']=False
       def key_window():
@@ -293,6 +299,23 @@ try:
       traces=scheduler.snapshots(text());assert {trace['view'] for trace in traces}=={3,4},'missing/overflowed diagnostic trace'
       (out/'scheduler-traces.json').write_text(json.dumps(traces,indent=2)+'\n')
       (out/'scheduler-snapshots.log').write_text('\n'.join(line for line in text().splitlines() if 'DERP-SCHED-SNAPSHOT' in line)+'\n')
+     elif a.workflow=='edit':
+      result['editable_saved']=False
+      library=a.library.resolve();file=library/'arm-notes.txt'
+      original=file.read_bytes();expected=original+b'arm native save 53\n'
+      def chord(*keys):
+       for down,names in ((True,keys),(False,reversed(keys))):
+        for name in names:call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
+      click(200,292)
+      wait('editable-delivered',lambda frame,serial:native.ready_for_view(serial,4) and 'DERP GET /api/files/text?path=arm-notes.txt status=200' in requests() and oracle.match_body(*frame,serial,view=4) and native.text_content_rendered(*frame),timeout=70)
+      # Finite host settle is diagnostic only; actual acceptance below requires
+      # physical editor input, native owner routing and exact real host bytes.
+      time.sleep(3);capture('editable-before.ppm');click(180,184);chord('ctrl','end')
+      for char in 'arm native save 53':key('spc' if char==' ' else char)
+      key('ret');capture('editable-typed.ppm');chord('ctrl','s')
+      wait('editable-saved',lambda frame,serial:file.read_bytes()==expected and 'DERP POST /api/files/edit status=200' in requests() and oracle.match_body(*frame,serial,view=4) and oracle.match_overlay(*frame,serial))
+      result['editable_saved']=True;result['edited_sha256']=hashlib.sha256(expected).hexdigest()
+      (out/'edited-document.txt').write_bytes(file.read_bytes())
      elif a.workflow=='text':
       # The filename is a single-click open action. Do not also send Enter:
       # that independently opens another app and can exhaust stream admission.
@@ -350,12 +373,12 @@ try:
        after=len(text());press('ctrl',False)
        consumed(after,'key: LeftControl, state: Released, modifiers: 0')
       def focus_window(window):
-       deadline=time.monotonic()+5;attempt=0
-       while True:
-        after=len(text());point(200+(attempt%2),330);time.sleep(.1)
-        if f'ViewPointer {{ window: Some(WindowId(NodeId({window}))), kind: 2,' in text()[after:]:return
-        if time.monotonic()>deadline:raise TimeoutError('native pointer/focus authority')
-        attempt+=1
+       deadline=time.monotonic()+5
+       while scheduler.focused_window(text())!=window:
+        if time.monotonic()>deadline:raise TimeoutError('native focus completion before content pointer')
+        time.sleep(.01)
+       after=len(text());point(200,330)
+       consumed(after,f'ViewPointer {{ window: Some(WindowId(NodeId({window}))), kind: 2,')
       def listed(frame):
        width,height,pixels=frame
        return len({pixels[(y*width+x)*3:(y*width+x)*3+3] for y in range(165,355) for x in range(100,330)})>8
@@ -371,32 +394,62 @@ try:
       wait('library4',lambda frame,serial:native.ready_for_view(serial,4) and listed(frame) and oracle.match_body(*frame,serial,view=4))
       click(200,244)
       wait('copy-target',lambda frame,serial:'dir=CopyTarget&offset=0 status=200' in requests() and listed(frame) and oracle.match_body(*frame,serial,view=4))
+      destination_window=scheduler.focused_window(text()) if a.workflow=='keys' else None
       paste()
-      copied=library/'CopyTarget/Source/payload.txt'
-      wait('copied',lambda frame,serial:copied.exists() and hashlib.sha256(copied.read_bytes()).hexdigest()==expected and 'derp-native clipboard-complete view=4 generation=1 success=true accepted=true' in serial and 'DERP POST /api/file-jobs status=200' in requests() and listed(frame) and oracle.match_body(*frame,serial,view=4))
-      result['clipboard_copy']=True
-      # Cut the copied directory in window4; paste it into window3's MoveTarget.
-      select(200,217);combo('ctrl','x')
-      wait('cut-selection',lambda frame,serial:'derp-native clipboard-set view=4 count=1 cut=true accepted=true' in serial and oracle.match_body(*frame,serial,view=4))
-      click(410,20)
-      focus_window(window3)
-      wait('focus-root3',lambda frame,serial:oracle.match_body(*frame,serial,view=3) and oracle.match_overlay(*frame,serial))
-      after=len(text());key('esc');consumed(after,f'ViewKey {{ window: Some(WindowId(NodeId({window3}))), key: Escape, state: Released, modifiers: 0')
-      click(200,292)
-      wait('move-target',lambda frame,serial:'dir=MoveTarget&offset=0 status=200' in requests() and listed(frame) and oracle.match_body(*frame,serial,view=3))
-      paste();moved=library/'MoveTarget/Source/payload.txt'
-      wait('moved',lambda frame,serial:moved.exists() and hashlib.sha256(moved.read_bytes()).hexdigest()==expected and 'derp-native clipboard-complete view=3 generation=2 success=true accepted=true' in serial and not copied.exists() and requests().count('DERP POST /api/file-jobs status=200')==2 and listed(frame) and oracle.match_body(*frame,serial,view=3))
-      result['clipboard_move']=True;result['payload_sha256']=expected
-      # Await completed job polling/refresh, then another paste must be a no-op.
-      wait('settled',lambda frame,serial:requests().count('DERP GET /api/file-jobs/')>=2 and oracle.match_body(*frame,serial,view=3))
-      time.sleep(.5);before=requests().count('DERP POST /api/file-jobs status=');paste()
-      until=time.monotonic()+2
-      while time.monotonic()<until:
-       assert requests().count('DERP POST /api/file-jobs status=')==before,'cut selection was not cleared'
-       capture(f'empty-paste-{sequence:06}.ppm');time.sleep(.1)
-      assert 'https start error=Capacity' not in text(),'guest transport capacity failure'
-      result['clipboard_cleared']=True
-      assert (library/'Source/payload.txt').read_bytes()==payload,'copy modified original payload'
+      if a.workflow=='keys':
+       result['diagnostic_only']=True
+       time.sleep(3);capture('key-destination-before.ppm')
+       result['actual_copy_completed_before_snapshot']=(library/'CopyTarget/Source/payload.txt').exists()
+       bounds=native.body_region_bounds(next(regions for identity,_,_,_,regions in oracle.proofs(text()) if identity==4))
+       ax,ay,aw,ah=bounds;before=len(text());click(ax+aw-20,ay-18)
+       wait('key-snapshot4',lambda frame,serial:'Derp close callback rejected for view 4: DERP-KEY-SNAPSHOT' in serial[before:],timeout=5)
+       click(410,20);deadline=time.monotonic()+5
+       while scheduler.focused_window(text())!=window3:
+        if time.monotonic()>deadline:raise TimeoutError('source Window focus ACK')
+        time.sleep(.01)
+       point(200,330)
+       bounds=native.body_region_bounds(next(regions for identity,_,_,_,regions in oracle.proofs(text()) if identity==3))
+       ax,ay,aw,ah=bounds;before=len(text());click(ax+aw-20,ay-18)
+       wait('key-snapshot3',lambda frame,serial:'Derp close callback rejected for view 3: DERP-KEY-SNAPSHOT' in serial[before:],timeout=5)
+       traces=key_trace.snapshots(text());assert {record['view'] for record in traces}=={3,4},'missing/truncated key snapshot'
+       (out/'key-traces.json').write_text(json.dumps(traces,indent=2)+'\n')
+       assert 'Shell retirement cancel view=3' not in text() and 'Shell retirement cancel view=4' not in text(),'diagnostic veto did not preserve views'
+       destination=next(record for record in traces if record['view']==4)
+       result['key_snapshots']=True;result['destination_owner_window']=destination_window
+       result['window_ctrl_v_observed']=any(row[0].lower()=='v' and row[1] for row in destination['rows'])
+       result['destination_active_element']=destination['active']
+       adopted=re.search(r'Shell input adopted view=4 token=(\d+) key=86 label=118 down=1',text());assert adopted,'native V notadopted'
+       assert f'Shell input completed view=4 token={adopted[1]} status=0' in text(),'native V notcompleted'
+      else:
+       copied=library/'CopyTarget/Source/payload.txt'
+       wait('copied',lambda frame,serial:copied.exists() and hashlib.sha256(copied.read_bytes()).hexdigest()==expected and 'derp-native clipboard-complete view=4 generation=1 success=true accepted=true' in serial and 'DERP POST /api/file-jobs status=200' in requests() and listed(frame) and oracle.match_body(*frame,serial,view=4))
+       result['clipboard_copy']=True
+       if a.paste_mode=='shortcut':key('esc') # Original file-tools shortcut opens its operations dialog.
+       wait('copied-listing',lambda frame,serial:native.source_folder_rendered(*frame) and oracle.match_body(*frame,serial,view=4) and oracle.match_overlay(*frame,serial))
+       # Cut the copied directory in window4; paste it into window3's MoveTarget.
+       select(200,217);combo('ctrl','x')
+       wait('cut-selection',lambda frame,serial:'derp-native clipboard-set view=4 count=1 cut=true accepted=true' in serial and oracle.match_body(*frame,serial,view=4))
+       click(410,20)
+       focus_window(window3)
+       wait('focus-root3',lambda frame,serial:oracle.match_body(*frame,serial,view=3) and oracle.match_overlay(*frame,serial))
+       after=len(text());key('esc');consumed(after,f'ViewKey {{ window: Some(WindowId(NodeId({window3}))), key: Escape, state: Released, modifiers: 0')
+       click(200,292)
+       wait('move-target',lambda frame,serial:'dir=MoveTarget&offset=0 status=200' in requests() and listed(frame) and oracle.match_body(*frame,serial,view=3))
+       paste();moved=library/'MoveTarget/Source/payload.txt'
+       wait('moved',lambda frame,serial:moved.exists() and hashlib.sha256(moved.read_bytes()).hexdigest()==expected and 'derp-native clipboard-complete view=3 generation=2 success=true accepted=true' in serial and not copied.exists() and requests().count('DERP POST /api/file-jobs status=200')==2 and listed(frame) and oracle.match_body(*frame,serial,view=3))
+       result['clipboard_move']=True;result['payload_sha256']=expected
+       if a.paste_mode=='shortcut':key('esc')
+       wait('moved-listing',lambda frame,serial:native.source_folder_rendered(*frame) and oracle.match_body(*frame,serial,view=3) and oracle.match_overlay(*frame,serial))
+       # Await completed job polling/refresh, then another paste must be a no-op.
+       wait('settled',lambda frame,serial:requests().count('DERP GET /api/file-jobs/')>=2 and oracle.match_body(*frame,serial,view=3))
+       time.sleep(.5);before=requests().count('DERP POST /api/file-jobs status=');paste()
+       until=time.monotonic()+2
+       while time.monotonic()<until:
+        assert requests().count('DERP POST /api/file-jobs status=')==before,'cut selection was not cleared'
+        capture(f'empty-paste-{sequence:06}.ppm');time.sleep(.1)
+       assert 'https start error=Capacity' not in text(),'guest transport capacity failure'
+       result['clipboard_cleared']=True
+       assert (library/'Source/payload.txt').read_bytes()==payload,'copy modified original payload'
      call('quit');assert process.wait(timeout=10)==0
 except Exception as error:result['error']=f'{type(error).__name__}: {error}';raise
 finally:

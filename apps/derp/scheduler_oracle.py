@@ -17,7 +17,8 @@ def snapshot(line):
     if not found or len(('DERP-SCHED-SNAPSHOT '+found[2]).encode())>8192:return None
     try:value=json.loads(found[2],object_pairs_hook=unique_object)
     except (ValueError,TypeError):return None
-    if not isinstance(value,dict) or set(value)!={'overflow','count','counts','tail','timers','dispatchers'} or value.get('overflow') is not False:return None
+    if not isinstance(value,dict) or set(value)-{'timerCallbacksObserved'}!={'overflow','count','counts','tail','timers','dispatchers'} or value.get('overflow') is not False:return None
+    if 'timerCallbacksObserved' in value and type(value['timerCallbacksObserved']) is not bool:return None
     count=value.get('count');counts=value.get('counts');tail=value.get('tail')
     # Conservatively reject a completely full trace even if no later writer
     # had the chance to set overflow. Missing phases then prove nothing.

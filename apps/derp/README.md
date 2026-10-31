@@ -487,3 +487,115 @@ editor glyphs and Library/body/overlay rasters were replayed and inspected.
 Review data: ignored target/parallel-arm-integration/scheduler-diagnostic-review/.
 The pure parser controls are registered in the standard host suite. No normal
 production frontend or browser scheduling policy is changed by this package.
+
+A narrower copied diagnostic supports `--preserve-timer-callbacks`: it marks the
+existing Dispatcher callback body while passing the ORIGINAL function to the
+original timer. The ARM VM regression rejects the wrapped variant, then checks
+exact callback identity and the real Dispatcher drain/resume sequence. Timer
+admit/fire/cancel hooks are deliberately absent, and snapshot metadata says
+`timerCallbacksObserved:false`; empty timer IDs then do not prove timer inactivity.
+`--lazy-only` additionally leaves pinned Scheduler.js byte-identical and marks
+only the actual lazy/import/map/observer path. Both remain copied diagnostics.
+
+Actual49(original identity) and51(lazy-only) are healthy text+diagnostic-veto runs;
+50 captures a healthy fourth-root diagnostic with the explicit unobserved flag.
+51 reaches9 actual lazy/import/map phases with Scheduler.js SHA256 cb25642a…
+unchanged. This rules out treating the wrapper alone as a demonstrated cause,
+not intermittent failure or instrumentation timing. Builders09/10 and6 parser,
+4 scalar snapshot and1 callback-identity ARM tests pass; wrapper identity red02
+is retained. No normal frontend or native scheduler change follows.
+
+Separately, NORMAL52 uses immutable SHORTCUTS02 on31983 and image44: actual glyphs,
+Ctrl+W/renderer join/FIFO/native close4, SAME AppId3 reopened as fresh ViewId5,
+glyphs again/reclose/live shell input all pass18.637s. Both captures were inspected.
+The66 on-disk frontend files match the qualified snapshot; the ordinary server
+replaces INITIAL_DATA with entries[] in served HTML, whose exact bytes/hash are
+retained. This is read-only document rendering through the original CodeMirror component;
+contenteditable input/save, failed-save veto and reliable lazy readiness remain
+unproved. Genuine normal16 Loading and later
+root-loading contradictions remain preserved. The generated16-vs52 comparison
+records changed native sources, identical recorded compiler/feature flags and
+candidate/profile, same named frontend requests, and the missing historical
+all66-file hash manifest. It does not isolate a mechanism or accept a fix.
+Raw data: `artifacts/derp/native-text52-normal/`, including offline-replay.json,
+normal-negative-comparison.json, clock/pristine VARS, sources and image manifest.
+
+The physical `native_interactions.py --workflow edit --library <owned-media>`
+gate admits only a fresh regular arm-notes.txt fixture. It waits actual initial
+glyphs/body before typing, sends native content input/Ctrl+S, then requires exact
+changed host bytes plus the genuine `/api/files/edit`200 and retained/QMP output.
+`editor_inputs.py <new-artifacts-output>` rejects stale or symlink fixtures BEFORE
+VM provisioning; actual ARM missing-guard mutation fails and restoration passes.
+No edit acceptance exists yet. On separate31995, normal SHORTCUTS02 plus an
+allowlist limited to the copied file,53 and55 both remain Loading with all text/
+module responses200;55 retains70s readiness, including real SSE deadline finishes.
+No typing/save was sent and the file stayed unchanged. Matched copied lazy-only54
+loads successfully, so it remains a timing-confounded diagnostic, not a fix.
+Raw `artifacts/derp/native-edit{53,55}/` and `scheduler-edit54-lazy/` preserve both
+sides. Original31983 files/backend and reference sources remain unchanged.
+
+`diagnostic_keys.py` creates a NEW pinned copied frontend and marks the EXISTING
+Window capture listener before its guards. No new listener, timer, focus or
+clipboard call is added. Sixteen bounded scalar rows retain key/modifiers,
+target name/connection and defaultPrevented; the existing close callback snapshots
+those rows and public activeElement, then deliberately vetoes. No Event/DOM node
+or native property is retained or rewritten. This is a diagnostic frontend.
+Three ARM helper contracts include actual patched-listener admission/disposal
+and frozen native methods; removing the mark fails, restoration passes. Two
+strict parser controls reject truncated/oversized/duplicate/overflow evidence;
+the real Vite builder includes them and pins the untouched scheduler/lazy/paste/
+explorer inputs. Run it with a new artifacts output and the accepted pure-paste
+source copy; `native_interactions.py --workflow keys --library <owned-media>`
+exercises the physical boundary with immutable58 inputs.
+
+Normal56 receives Ctrl+V in native Window24 but makes no native clipboard read.
+Actual copied diagnostic58 confirms WHY no Window shortcut can fix that event:
+view4's existing Window listener records ZERO keys, while activeElement is a
+DETACHED TR. The source3 positive control records Ctrl+C from a connected TR;
+both views remain live after native title-X diagnostic veto. Native V adoption
+and actual completion are separately required.57's earlier library4 Loading
+failure is retained and supports no key-boundary conclusion. Raw
+`artifacts/derp/native-key58/` contains key-traces.json, native/HTTP/QMP, pristine
+firmware, clock/image and twelve-source evidence manifest. This identifies the
+app document focus loss; it does not repair ordinary browser/engine focus rules.
+
+The pinned copied explorer focus fix now consumes the existing navigation focus
+request even when public activeElement is a detached old row. It uses the SAME
+requestAnimationFrame callback and public connected-row/container focus. Live
+connected focus and dialogs/menus are preserved; disposed/disconnected bindings
+cannot perform this focus-on-load handoff. No engine focus rule, native session,
+Window listener, bridge method or timer is changed. `apply_explorer_focus.py`
+requires the exact94c299… preimage or6a6137… postimage in an owned artifacts copy;
+`build.py` consumes the reviewable patch and registers the actual-function test.
+ARM old-source tests fail2, then all4 pass(16 assertions), including connected
+editors/rows, dialog, detached binding and late-disposal protections. Existing
+frozen-bridge paste5/28 assertions and shortcuts3 plus the full current native
+feed frontend suite/Vite build pass.
+
+Normal59 first proves Ctrl+V/native generation1/real host copy. The next Cut
+fails because the original shortcut opens File operations: its retained capture
+shows a blurred modal, so the old broad body predicate accepted a blocked list.
+The driver now physically dismisses that dialog, requires the unblurred Source
+folder icon at the finite720px-list fixture position, and waits native focus ACK
+BEFORE sending content pointers after a task click. Both always-false/always-true
+listing-matcher mutations fail; all15 ARM oracle controls pass after restoration.
+
+Normal60(pure-paste05+ONLY focus patch) and61(current native-feed frontend+ONLY
+focus patch) pass21.892/21.896s: physical Ctrl+C/Ctrl+V copies Source to CopyTarget,
+Ctrl+X/Ctrl+V moves that copy to MoveTarget, generation1/2 native completion is
+accepted, two ACTUAL backend jobs are completed without errors, moved payload
+hash is f0aa23e4… and the original29 bytes remain intact. Copied Source is gone,
+cut completion clears the exact native generation, and a subsequent paste adds
+no host job. Actual copied/moved unblurred Source rows and independent retained/
+overlay/QMP matches are preserved. This does not qualify reliable app readiness,
+real in-flight failed-transfer veto, live feed unsubscribe, IME, picker/export
+or media.56 and57 negatives and59 partial/modal failure remain retained.
+
+Assigned Spark3 paths: `artifacts/derp/native-clipboard60-focus/` and
+`native-clipboard61-feed-focus/` include exact executed harness/helpers, raw
+native/QMP/HTTP, pristine firmware/clock-only FAT, twelve frozen native hashes,
+actual-host-jobs.json and final host files.61's manifest SHA256 is
+298886610fbc3e1cfc8a22d8511d3bac7b3b76027804cf9350f9f22f82d41d19.
+New owned backend32001 serves the default native-feed+focus build; original and
+prior services remain intact. Image44 predates later native fit/navigation; no
+new engine/candidate/decoder source was built for these frontend gates.
