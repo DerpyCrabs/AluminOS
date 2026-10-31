@@ -12,6 +12,13 @@ SOURCE = 'd9c5055df97e76b5dad302db4064928f2e14d1248ee8f9652f0f9ce11a001740'
 COMPILER = '4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1'
 RELATIVE = 'Libraries/LibGfx/ImmutableBitmap.cpp'
 
+def validate_target(command, target):
+    assert target in ('aarch64', 'x86_64')
+    assert [flag for flag in command if flag.startswith('--target=')] == [f'--target={target}-unknown-aluminos']
+    required = ('-march=armv8-a',) if target == 'aarch64' else ('-mno-red-zone', '-mcmodel=kernel', '-march=x86-64')
+    assert all(flag in command for flag in required), 'pinned target ABI flags missing'
+    assert '-DSK_GANESH' not in command and '-ffreestanding' in command
+
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -79,18 +86,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('sdk', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--target', choices=('aarch64','x86_64'), default='aarch64')
     args = parser.parse_args()
     sdk = args.sdk.resolve(strict=True)
-    source = sdk / 'work/native-source/ladybird' / RELATIVE
-    database = sdk / 'work/build/aarch64-browser/compile_commands.json'
+    work = sdk / 'work' if args.target == 'aarch64' else sdk
+    source = work / 'native-source/ladybird' / RELATIVE
+    database = work / f'build/{args.target}-browser/compile_commands.json'
     assert sha(source) == SOURCE, 'pinned source mismatch'
     records = [r for r in json.loads(database.read_text()) if Path(r['file']) == source]
     assert len(records) == 1
     record = records[0]
     command = shlex.split(record['command'])
     assert sha(Path(command[0])) == COMPILER
-    assert '--target=aarch64-unknown-aluminos' in command and '-march=armv8-a' in command
-    assert '-DSK_GANESH' not in command and '-ffreestanding' in command
+    validate_target(command, args.target)
     output = args.output.resolve()
     assert not output.exists() and not output.is_relative_to(sdk)
     output.mkdir(parents=True)
@@ -104,7 +112,7 @@ def main():
     command[command.index('-c') + 1] = str(transformed)
     command[command.index('-o') + 1] = str(output / 'ImmutableBitmap.cpp.o')
     command.insert(1, '-I' + str(output / 'include'))
-    provenance = dict(source=str(source), source_sha256=SOURCE, transformed_sha256=sha(transformed),
+    provenance = dict(architecture=args.target, source=str(source), source_sha256=SOURCE, transformed_sha256=sha(transformed),
                       compiler_sha256=COMPILER, database_sha256=sha(database), original_command=record,
                       command=command, header_sha256=sha(overlay / 'CPUPresentation.h'),
                       recipe={p.name: sha(p) for p in recipe.iterdir() if p.is_file()},

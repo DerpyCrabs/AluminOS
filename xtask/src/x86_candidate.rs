@@ -1,0 +1,19 @@
+//! Separate x86 CPU presentation selection; original archive pins stay intact.
+use std::path::PathBuf;
+pub const CANDIDATE: &str = "cpuvideo-x86-02@3af58c3580281c193fd8ec82c014fc0d55ba4da42ea7b8c9b3028588e5f84022";
+pub const ORIGINAL: &str = "system-input-02";
+pub fn select(allowed: bool, has_original_overrides: bool, value: Option<String>, store: Option<PathBuf>) -> Result<Option<(String,PathBuf)>,String> {
+    let Some(value)=value else {
+        if store.is_some(){return Err("x86 trial store requires explicit candidate".into());}
+        return Ok(None);
+    };
+    if !allowed{return Err("x86 candidate requires explicit x86 browser build/run/test".into());}
+    if value==ORIGINAL {
+        if store.is_some(){return Err("original x86 closure does not use a trial store".into());}
+        return Ok(None);
+    }
+    if value!=CANDIDATE || has_original_overrides{return Err("exact x86 CPU candidate required; original input overrides cannot be ignored".into());}
+    let store=store.ok_or("x86 candidate requires ALUMINOS_X86_TRIAL_STORE")?;
+    if !store.is_absolute() || !store.is_dir() || !store.canonicalize().is_ok_and(|path|path==store){return Err("x86 trial store must be a real canonical absolute directory".into());}
+    Ok(Some((value,store)))
+}

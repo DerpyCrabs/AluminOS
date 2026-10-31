@@ -5,6 +5,27 @@ non-Ganesh YUV presentation path, without a symbol wrapper or decoder change.
 The original candidate remains intact. No default or closed desktop-media
 candidate admission has changed.
 
+## Separate x86 candidate
+
+`prepare.py --target x86_64` uses the original x86 SDK/ABI and the same pinned
+ImmutableBitmap source. `x86_candidate.py` authenticates the unchanged x86
+freezer inputs, changes only the single Gfx archive member, and checks every
+other archive/object/resource. It never reuses the ARM candidate descriptor.
+The resulting candidate is still unaccepted pending actual x86 video proof.
+
+```bash
+python3 -B toolchains/cxx/cpu-video/prepare.py X86_SDK NEW_COMPILE --target x86_64
+python3 -B toolchains/cxx/browser-inputs.py NEW_PARENT --entry-root X86_INPUTS --bridge-object BRIDGE
+python3 -B toolchains/cxx/cpu-video/x86_candidate.py package NEW_PARENT NEW_COMPILE NEW_STORE/cpuvideo-x86-02
+```
+
+Root Spark2 archive: `AluminOS-parent-cpu-video/{x86-compile01,x86-parent01,
+x86-candidates/cpuvideo-x86-02,x86-freeze01}`. Object SHA23a30b2985aca5e9673d31eab79579a0825883cb49514fc9b47714ab20dd0d1e;
+descriptor SHA3af58c3580281c193fd8ec82c014fc0d55ba4da42ea7b8c9b3028588e5f84022.
+The initial packaging failure from missing compiler-host libraries remains in
+x86-candidates/cpuvideo-x86-01; the corrected recipe sets the actual ARM-host
+tool library path. No x86 guest result is claimed by compilation/freezing.
+
 On Spark2, with the existing read-only SDK and parent bundle:
 
 ```bash

@@ -1137,6 +1137,8 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").arg(root.join("xtask/test_audio_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_video_fixture.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_package.py")))?;
+    checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_prepare.py")))?;
+    checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_x86_candidate.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_fallback_reference.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
@@ -1238,6 +1240,12 @@ fn run() -> Result<()> {
         env::var_os("ALUMINOS_X86_CXX_ENTRY_ROOT").map(PathBuf::from),
         env::var_os("ALUMINOS_X86_CXX_BRIDGE_OBJECT").map(PathBuf::from),
     )?;
+    let x86_candidate = xtask::x86_candidate::select(
+        target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
+            && matches!(action.as_str(), "build" | "run" | "test"),
+        x86_inputs.is_some(), env::var("ALUMINOS_X86_BROWSER_CANDIDATE").ok(),
+        env::var_os("ALUMINOS_X86_TRIAL_STORE").map(PathBuf::from),
+    )?;
     let idle_selector=env::var("ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS").ok();
     if idle_selector.as_deref().is_some_and(|value|value!="0") {
         if target!="aarch64" {return Err("idle counters require explicit ARM target".into());}
@@ -1330,7 +1338,14 @@ fn run() -> Result<()> {
             .arg(invocation.join("cxx-inputs")))?;
     }
     if selected_case.is_some_and(ImageCase::is_browser) {
-        if let Some(selection) = &browser_candidate {
+        if let Some((selection,store)) = &x86_candidate {
+            let (id,expected)=selection.split_once('@').ok_or("x86 candidate descriptor required")?;
+            checked(Command::new("python3").arg(source.join("toolchains/cxx/cpu-video/x86_candidate.py"))
+                .arg("freeze").arg(store.join(id)).arg(expected).arg(invocation.join("browser-inputs")))?;
+            fs::write(invocation.join("x86-browser-candidate-selection.json"),serde_json::to_vec_pretty(&serde_json::json!({
+                "selection":selection,"store":store,"accepted":false,
+            }))?)?;
+        } else if let Some(selection) = &browser_candidate {
             checked(Command::new("python3")
                 .arg(source.join("toolchains/cxx/arm-browser/derivative15/recipe/trial-inputs.py"))
                 .arg(invocation.join("browser-inputs")).arg(selection))?;
