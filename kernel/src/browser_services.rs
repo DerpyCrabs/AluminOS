@@ -280,22 +280,22 @@ impl State {
             x:r.x as u32,y:r.y as u32,width:r.width,height:r.height}));
         self.output_valid=true;
         #[cfg(feature="test-browser-shell")]
-        for (_,view,window,_,_) in self.window_registry.ordered_live(&self.desktop) {
-            if let Some(proof)=self.desktop.body_proof(window,output) {
-                if self.shell_last_proofs.get(&view.0)!=Some(&(proof.source,proof.output)) {
-                    let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
-                    crate::browser_guest::native_failure(format_args!("shell-body view={} source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",view.0,proof.source,proof.output,proof.samples,proof.nonuniform));
-                    self.shell_last_proofs.insert(view.0,(proof.source,proof.output));
+        if crate::browser_diagnostics::verbose_diagnostics() {
+            for (_,view,window,_,_) in self.window_registry.ordered_live(&self.desktop) {
+                if let Some(proof)=self.desktop.body_proof(window,output) {
+                    if self.shell_last_proofs.get(&view.0)!=Some(&(proof.source,proof.output)) {
+                        let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
+                        crate::browser_guest::native_failure(format_args!("shell-body view={} source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",view.0,proof.source,proof.output,proof.samples,proof.nonuniform));
+                        self.shell_last_proofs.insert(view.0,(proof.source,proof.output));
+                    }
                 }
             }
-        }
-
-        #[cfg(feature="test-browser-shell")]
-        if let Some(proof)=self.desktop.overlay_proof(output) {
-            if self.shell_last_overlay_proof!=Some((proof.source,proof.output)) {
-                let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
-                crate::browser_guest::native_failure(format_args!("shell-overlay view=2 source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",proof.source,proof.output,proof.samples,proof.nonuniform));
-                self.shell_last_overlay_proof=Some((proof.source,proof.output));
+            if let Some(proof)=self.desktop.overlay_proof(output) {
+                if self.shell_last_overlay_proof!=Some((proof.source,proof.output)) {
+                    let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
+                    crate::browser_guest::native_failure(format_args!("shell-overlay view=2 source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",proof.source,proof.output,proof.samples,proof.nonuniform));
+                    self.shell_last_overlay_proof=Some((proof.source,proof.output));
+                }
             }
         }
         let Some(overlay)=&self.preedit else{return;};
@@ -572,13 +572,17 @@ impl State {
         if self.chrome_only {
             let (address,_)=self.scanout_source.ok_or(())?;
             let (_,copied,rectangles)=self.present_surface(self.view_id,address,registry,host,true)?.ok_or(())?;
-            crate::browser_guest::native_failure(format_args!("surface-chrome direct=true browser-compose-bytes=0 copy-counter-delta={copied} damage-rectangles={rectangles}"));
+            if crate::browser_diagnostics::verbose_diagnostics() {
+                crate::browser_guest::native_failure(format_args!("surface-chrome direct=true browser-compose-bytes=0 copy-counter-delta={copied} damage-rectangles={rectangles}"));
+            }
             Ok(())
         } else {
             if self.output_damage.is_empty() {return Ok(());}
             let image=self.output.take().ok_or(())?.freeze().map_err(|_| ())?;
             let result=self.display.present_image(image.clone(),&self.output_damage).map_err(|_| ())?;
-            crate::browser_guest::native_failure(format_args!("surface-composition damage-rectangles={} scanout-copy-bytes={}",self.output_damage.len(),result.copied_bytes));
+            if crate::browser_diagnostics::verbose_diagnostics() {
+                crate::browser_guest::native_failure(format_args!("surface-composition damage-rectangles={} scanout-copy-bytes={}",self.output_damage.len(),result.copied_bytes));
+            }
             self.output=Some(image.try_into_frame().map_err(|_| ())?);
             self.output_damage.clear();
             Ok(())

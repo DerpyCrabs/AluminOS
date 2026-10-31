@@ -61,22 +61,22 @@ public:
         aluminos_browser_v1_assert_owner_thread();
         if (m_busy || !m_view.input_event_queue().is_empty()) return ALUMINOS_INTERACTION_BUSY;
         m_enabled = active;
-        return run(Sync);
+        return run(active ? Activate : Sync);
     }
-    enum Operation { Sync, Key, Command, Commit, Cancel, Undo, Redo, Snapshot, Blur };
+    enum Operation { Sync, Activate, Key, Command, Commit, Cancel, Undo, Redo, Snapshot, Blur };
     uint32_t run(Operation op, AluminosInteractionKeyEvent key = {}, uint32_t command = 0, AluminosInteractionFrontendState* output = nullptr)
     {
         aluminos_browser_v1_assert_owner_thread();
         if (m_busy || !m_view.input_event_queue().is_empty()) return ALUMINOS_INTERACTION_BUSY;
         m_busy = true;
         ScopeGuard done = [&] { m_busy = false; };
-        auto status = synchronize(op == Blur);
+        auto status = synchronize(op == Blur, op == Activate);
         if (status) return status;
         if (op == Blur) {
             m_undo.clear(); m_redo.clear(); m_anchor_value = {}; m_enabled = false;
             return 0;
         }
-        if (op == Sync) return 0;
+        if (op == Sync || op == Activate) return 0;
         if (op == Snapshot) return snapshot(*output);
         if (op == Cancel && !control()) return 0;
         if (!control()) {
@@ -123,9 +123,9 @@ private:
     {
         if (!m_view.is_connection_open()) return nullptr;
         auto document = m_view.page().focused_navigable().active_document();
-        if (!document || !document->is_fully_active()) return nullptr;
+        if (!document || !document->is_fully_active() || &document->page().client() != &m_view) return nullptr;
         auto node = document->focused_area();
-        if (!node || !node->is_connected()) return nullptr;
+        if (!node || !node->is_connected() || &node->document() != document.ptr()) return nullptr;
         if (auto* input = as_if<Web::HTML::HTMLInputElement>(node.ptr()); input && !input->can_have_text_editing_cursor()) return nullptr;
         auto* target = as_if<Web::HTML::FormAssociatedTextControlElement>(node.ptr());
         if (!target || !target->form_associated_element_to_text_node()) return nullptr;
@@ -134,10 +134,12 @@ private:
     static bool same(AluminosInteractionSession a, AluminosInteractionSession b) { return a.client == b.client && a.generation == b.generation; }
     static void release(AluminosInteractionEdits edits) { if (edits.release) edits.release(edits.owner); }
     static bool valid(AluminosInteractionEdits const& edits) { return edits.count <= 8 && (!edits.count || (edits.edits && edits.release)); }
-    uint32_t synchronize(bool blur)
+    uint32_t synchronize(bool blur, bool activate = false)
     {
         auto node = blur || !m_enabled ? GC::Ptr<Web::DOM::Node> {} : focused_control();
-        if (node != m_editor.ptr()) {
+        // Only genuine native activation can reacquire an unchanged editor
+        // after another system client revoked its token. Edits stay strict.
+        if (node != m_editor.ptr() || (activate && node && !aluminos_browser_v1_interaction_is_current(m_session))) {
             // Another system client may already own focus. Never blur it while
             // retiring our stale editor during close/window deactivation.
             if (!node && m_editor && !aluminos_browser_v1_interaction_is_current(m_session)) {
@@ -150,8 +152,10 @@ private:
             if (result.status) return result.status;
             if (!valid(result.cancelled) || result.cancelled.count > 1 || result.has_session != (node ? 1u : 0u)) return ALUMINOS_INTERACTION_INVALID_RESULT;
             for (auto const& edit : ReadonlySpan<AluminosInteractionEdit> { result.cancelled.edits, result.cancelled.count }) {
-                // Focus cancellation deliberately names the now-stale OLD session.
-                if (edit.action != ALUMINOS_INTERACTION_CANCEL || !same(edit.session, old_session)) return ALUMINOS_INTERACTION_INVALID_RESULT;
+                // Authentic activation may cancel another system client's
+                // preedit. Release it without applying it to this editor.
+                // Ordinary synchronization still requires our exact old token.
+                if (edit.action != ALUMINOS_INTERACTION_CANCEL || (!activate && !same(edit.session, old_session))) return ALUMINOS_INTERACTION_INVALID_RESULT;
                 m_preedit = {};
             }
             m_preedit = {};

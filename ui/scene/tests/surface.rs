@@ -3,6 +3,54 @@ use aluminos_scene::{
     SurfacePool,
 };
 const BGRA: PixelFormat = PixelFormat::Bgra8Premultiplied;
+
+#[test]
+fn identical_publication_has_no_damage_and_keeps_the_surface_read_only() {
+    let mut pool = SurfacePool::new(1);
+    let id = pool.create(64, 33, 272, BGRA).unwrap();
+    let frame = pool.begin_write(id).unwrap();
+    for row in frame.bytes_mut().chunks_exact_mut(272) {
+        for p in row[..256].chunks_exact_mut(4) { p.copy_from_slice(&[30, 20, 10, 255]); }
+        row[256..].fill(177);
+    }
+    pool.finish_write(id).unwrap();
+    let first = pool.image(id).unwrap();
+    let second = first.clone();
+    let allocation = first.bytes().as_ptr();
+    let pixels = first.bytes().to_vec();
+    assert!(aluminos_scene::image_damage(Some(&first), &second).is_empty());
+    assert_eq!(second.bytes(), pixels);
+    assert_eq!(second.bytes().as_ptr(), allocation);
+    assert_eq!(pool.begin_write(id).unwrap_err(), SurfaceError::RetainedReaders);
+    drop(first);
+    assert_eq!(pool.begin_write(id).unwrap_err(), SurfaceError::RetainedReaders);
+    drop(second);
+    assert_eq!(pool.begin_write(id).unwrap().bytes().as_ptr(), allocation);
+}
+
+#[test]
+fn shared_storage_damage_distinguishes_different_crops_and_matches_nested_views() {
+    let mut frame = Frame::new(66, 34, 272).unwrap();
+    for row in frame.bytes_mut().chunks_exact_mut(272) {
+        for (x, p) in row[..264].chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[x as u8, 0, 0, 255]);
+        }
+        row[264..].fill(199);
+    }
+    let image = frame.freeze().unwrap();
+    let left = image.region(0, 0, 32, 32).unwrap();
+    let shifted = image.region(1, 0, 32, 32).unwrap();
+    assert_eq!(aluminos_scene::image_damage(Some(&left), &shifted),
+        [aluminos_scene::DamageRect { x: 0, y: 0, width: 32, height: 32 }]);
+    let direct = image.region(1, 1, 32, 32).unwrap();
+    let nested = image.region(0, 0, 34, 34).unwrap().region(1, 1, 32, 32).unwrap();
+    assert_eq!(direct.bytes().as_ptr(), nested.bytes().as_ptr());
+    assert!(aluminos_scene::image_damage(Some(&direct), &nested).is_empty());
+    assert_eq!(direct.bytes(), nested.bytes());
+    assert!(aluminos_scene::image_damage(Some(&direct), &image).iter()
+        .any(|r| r.width == 66 && r.height == 34));
+}
+
 #[test]
 fn retained_reader_retry_reuses_pixels_and_release_preserves_reader() {
     let mut pool = SurfacePool::new(1);

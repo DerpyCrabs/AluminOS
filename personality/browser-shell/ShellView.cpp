@@ -169,7 +169,9 @@ void ShellView::request_file(Web::FileRequest request)
 void ShellView::page_did_allocate_backing_stores(i32 front_id, Gfx::ShareableBitmap front, i32 back_id, Gfx::ShareableBitmap back)
 {
     if (!m_open) return;
+#ifdef ALUMINOS_SHELL_INPUT_PROBE
     if (m_id==2) dbgln("Shell stores view={} front={} back={} size={}x{}",m_id,front_id,back_id,front.bitmap()->width(),front.bitmap()->height());
+#endif
     m_front_id = front_id; m_back_id = back_id;
     m_front = front.bitmap(); m_back = back.bitmap();
     // Store replacement can supersede an already queued paint. A stable page
@@ -184,7 +186,9 @@ void ShellView::page_did_paint(Gfx::IntRect const&, i32 bitmap_id)
     aluminos_browser_v1_assert_owner_thread();
     if (!m_open) return;
     auto bitmap = bitmap_id == m_front_id ? m_front : bitmap_id == m_back_id ? m_back : nullptr;
+#ifdef ALUMINOS_SHELL_INPUT_PROBE
     if (m_id==2) dbgln("Shell paint view={} bitmap={} found={}",m_id,bitmap_id,!!bitmap);
+#endif
     if (m_open && bitmap) {
 #ifdef ALUMINOS_NATIVE_SURFACES
         // Registered native storage is transferred by identity. No foreign pixel

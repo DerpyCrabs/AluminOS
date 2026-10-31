@@ -21,6 +21,9 @@ requested mouse-input repairs; do not launch another visible VM until the
 user explicitly asks. A ready marker, populated frame or isolated pass does not
 qualify the failed delivery. Preserve every failed run and keep the broader goal
 paused outside these repairs.
+The user has stopped further freeze-reproduction and timing experiments. Fix
+the concrete input/lifecycle and rendering hot-path defects already identified;
+use focused regressions and consolidate the build instead of repeating old runs.
 
 The desktop must use the user's existing local app server on port3001, with a
 configurable external HTTP(S) server. The current host gateway is a client path,

@@ -704,6 +704,13 @@ pub fn image_damage(previous: Option<&Image>, next: &Image) -> Vec<DamageRect> {
         && p.height() == next.height() && p.format() == next.format()) else {
         return alloc::vec![full];
     };
+    // Immutable readers of the same allocation and origin cannot differ.
+    // Compare view geometry above and origin here: different crops of one
+    // retained frame may contain different pixels and still need comparison.
+    if Arc::ptr_eq(&previous.frame, &next.frame)
+        && previous.bytes().as_ptr() == next.bytes().as_ptr() {
+        return Vec::new();
+    }
     let mut damage = Vec::new();
     for y in (0..full.height).step_by(32) {
         let height = 32.min(full.height - y);

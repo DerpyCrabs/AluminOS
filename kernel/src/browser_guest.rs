@@ -844,7 +844,7 @@ pub(crate) fn mapping_metric(pages: u64, action: &str) {
         _ => (),
     }
     let count=if action=="map" {MAPS.fetch_add(1,Ordering::Relaxed)+1} else {MAPS.load(Ordering::Relaxed)};
-    if action=="failed" || (!cfg!(feature="test-mapping-benchmark") && action=="map" && count%64==0) {
+    if action=="failed" || (crate::browser_diagnostics::verbose_diagnostics() && !cfg!(feature="test-mapping-benchmark") && action=="map" && count%64==0) {
         native_failure(format_args!("owned-mapping action={action} requested-pages={pages} live={} pages={} maps={count}",
             LIVE.load(Ordering::Relaxed),PAGES.load(Ordering::Relaxed)));
     }
@@ -856,7 +856,7 @@ pub(crate) fn mapping_time(ns:u64) {
     static COUNT:AtomicU64=AtomicU64::new(0);
     let total=TOTAL.fetch_add(ns,Ordering::Relaxed)+ns;
     let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
-    if !cfg!(feature="test-mapping-benchmark") && count%64==0 {native_failure(format_args!("owned-mapping-time count={count} total-ns={total} last-ns={ns}"));}
+    if crate::browser_diagnostics::verbose_diagnostics() && !cfg!(feature="test-mapping-benchmark") && count%64==0 {native_failure(format_args!("owned-mapping-time count={count} total-ns={total} last-ns={ns}"));}
 }
 
 #[cfg(feature="test-browser-google")]
@@ -879,7 +879,7 @@ pub(crate) fn mapping_phase(stage:u8,ticks:u64,hz:u64) {
     let ns=(u128::from(ticks)*1_000_000_000/u128::from(hz)).min(u128::from(u64::MAX)) as u64;
     let total=MAPPING_PHASE_TOTAL[index].fetch_add(ns,Ordering::Relaxed)+ns;
     let count=MAPPING_PHASE_COUNT[index].fetch_add(1,Ordering::Relaxed)+1;
-    if !cfg!(feature="test-mapping-benchmark") && count%64==0 {
+    if crate::browser_diagnostics::verbose_diagnostics() && !cfg!(feature="test-mapping-benchmark") && count%64==0 {
         native_failure(format_args!("mapping-phase stage={stage} count={count} total-ns={total} last-ns={ns}"));
     }
 }

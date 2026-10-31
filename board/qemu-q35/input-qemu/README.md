@@ -80,3 +80,18 @@ edges and already-dequeued events remain intact. ADR0134 records the native copy
 implementation and its guarded tests. Click-to-popup was 416.502ms; this is still
 slow and the original ignored-click failure remains unreproduced. No visible
 VM was launched.
+
+The subsequent correction removes event/measurement console work and pixel-proof
+generation from ordinary local desktop rendering; existing explicit diagnostic
+profiles retain them. Identical immutable image views avoid a redundant damage
+scan without changing publication ownership. Genuine native activation can
+reacquire a stale connected editor through the public interaction service;
+ordinary stale edits still reject. The actual-code regression links the real
+Rust service and fails on the previous activation implementation.
+
+Focused checks: `python3 -B tests/browser-input/test_diagnostics.py`,
+`python3 -B -m unittest discover -s tests/shell-replay`, and the scene/desktop
+Rust suites. The consolidated build and source hashes are retained in
+`target/desktop-startup-fix/image-input-fixes/`. It is prepared as the launcher's
+default image, with the previous image preserved. No new VM run or overall
+responsiveness acceptance is claimed for this correction.

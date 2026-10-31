@@ -276,19 +276,23 @@ impl BrowserOwner {
                 for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
                 if !batches.0.is_empty() {
                     #[cfg(feature="test-browser-google")]
-                    for events in &batches.0 {
-                        let stamp=self.host.now_ns();
-                        #[cfg(feature="test-input-latency")]
-                        crate::browser_guest::latency_record(format_args!("physical-input ns={stamp} events={events:?}"));
-                        #[cfg(not(feature="test-input-latency"))]
-                        crate::browser_guest::native_failure(format_args!("physical-input ns={stamp} events={events:?}"));
+                    if crate::browser_diagnostics::verbose_diagnostics() {
+                        for events in &batches.0 {
+                            let stamp=self.host.now_ns();
+                            #[cfg(feature="test-input-latency")]
+                            crate::browser_guest::latency_record(format_args!("physical-input ns={stamp} events={events:?}"));
+                            #[cfg(not(feature="test-input-latency"))]
+                            crate::browser_guest::native_failure(format_args!("physical-input ns={stamp} events={events:?}"));
+                        }
                     }
                     let NativeSeat {routing,pending,..}=&mut *input;
                     self.state(|s| {
                         let mut redraw = false;
                         if suspended {
-                            let reports:usize=batches.0.iter().map(|events|events.len()).sum();
-                            crate::browser_guest::native_failure(format_args!("output-suspended-drain reports={reports}"));
+                            if crate::browser_diagnostics::verbose_diagnostics() {
+                                let reports:usize=batches.0.iter().map(|events|events.len()).sum();
+                                crate::browser_guest::native_failure(format_args!("output-suspended-drain reports={reports}"));
+                            }
                         } else {
                             for events in &batches.0 {redraw |= s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
                         }
@@ -444,7 +448,7 @@ impl BrowserOwner {
                     if !self.inputs.borrow_mut().delivery.observe(outcome) {self.die();}
                 }
                 #[cfg(feature="test-browser-google")]
-                if !matches!(result,Ok(crate::browser_input::Dispatch::Busy)) {
+                if crate::browser_diagnostics::verbose_diagnostics() && !matches!(result,Ok(crate::browser_input::Dispatch::Busy)) {
                     crate::browser_guest::native_failure(format_args!("input-dispatch command={command:?} result={result:?}"));
                 }
                 result
@@ -604,7 +608,7 @@ unsafe impl NativeServices for BrowserOwner {
             let network=NETWORK.fetch_add(network_done.saturating_sub(started),Ordering::Relaxed)+network_done.saturating_sub(started);
             let input=INPUT.fetch_add(now.saturating_sub(network_done),Ordering::Relaxed)+now.saturating_sub(network_done);
             let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
-            if count%4096==0 { crate::browser_guest::native_failure(format_args!("service-poll count={count} network-total-ns={network} input-total-ns={input}")); }
+            if crate::browser_diagnostics::verbose_diagnostics() && count%4096==0 { crate::browser_guest::native_failure(format_args!("service-poll count={count} network-total-ns={network} input-total-ns={input}")); }
         }
         #[cfg(feature="test-browser-idle-counters")]
         {
@@ -723,7 +727,10 @@ unsafe impl Services for BrowserOwner {
                 })
             })
         };
-        if cfg!(feature="test-browser-google") {
+        if shown.is_err() {
+            crate::browser_guest::native_failure(format_args!("presentation rejected"));
+        }
+        if cfg!(feature="test-browser-google") && crate::browser_diagnostics::verbose_diagnostics() {
             let now = self.host.now_ns();
             crate::browser_guest::native_failure(format_args!("presentation ok={} ns={} elapsed-ns={} compose-ns={composed_ns} scanout-ns={scanout_ns}",
                 shown.is_ok(), now, now.saturating_sub(before)));
@@ -823,7 +830,9 @@ pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
     let composed=owner.state(|s| {
         if let Some((composed, copied, rectangles)) = s.present_surface(view, address, &owner.surfaces, owner.host, false)
             .unwrap_or_else(|_| owner.die()) {
-            crate::browser_guest::native_failure(format_args!("surface-scanout direct=true browser-compose-bytes=0 copy-counter-delta={copied} damage-rectangles={rectangles}"));
+            if crate::browser_diagnostics::verbose_diagnostics() {
+                crate::browser_guest::native_failure(format_args!("surface-scanout direct=true browser-compose-bytes=0 copy-counter-delta={copied} damage-rectangles={rectangles}"));
+            }
             return composed;
         }
         let image = owner.surfaces("image", |s| s.image(view, address));
@@ -843,7 +852,7 @@ pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
         let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
         #[cfg(feature="test-page-load")]
         crate::browser_guest::native_failure(format_args!("page-load-paint ns={finished} count={count}"));
-        if count%64==0 { crate::browser_guest::native_failure(format_args!("native-presentation count={count} compose-total-ns={compose} scanout-total-ns={scanout}")); }
+        if crate::browser_diagnostics::verbose_diagnostics() && count%64==0 { crate::browser_guest::native_failure(format_args!("native-presentation count={count} compose-total-ns={compose} scanout-total-ns={scanout}")); }
     }
 }
 

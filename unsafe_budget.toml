@@ -312,6 +312,7 @@ version = 1
 "kernel/src/browser_services.rs" = 10
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
 "kernel/src/browser_owner.rs" = 24 # Explicit sole-engine local-desktop heap growth under IRQ mask with genuine Frames.
+"kernel/src/browser_diagnostics.rs" = 0
 "tests/browser-services/src/lib.rs" = 22 # Owned large-resize snapshot fixture; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
 "personality/libc/runtime/src/range_index.rs" = 0
@@ -619,3 +620,4 @@ version = 1
 "xtask/tests/x86_inputs.rs" = 0
 "xtask/src/x86_candidate.rs" = 0 # Closed separately authenticated candidate selection.
 "xtask/tests/x86_candidate.rs" = 0
+"tests/shell-replay/fixtures/interaction-service.rs" = 3 # Test-only single-owner NativeServices and authentic C ABI exports.
