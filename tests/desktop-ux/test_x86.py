@@ -20,6 +20,23 @@ class AdapterBoundaryTests(unittest.TestCase):
     def setUpClass(cls):
         x86.require_mind_lane()
 
+    def test_only_assigned_mind_checkouts_are_admitted(self):
+        for checkout in ('AluminOS-mind', 'AluminOS-platform-20261031-d4420fc8'):
+            source = '/home/crab/Projects/' + checkout + '/tests/desktop-ux/x86.py'
+            with patch.object(x86, '__file__', source), patch.object(x86.socket, 'gethostname', return_value='lunarempire'), patch.object(x86.platform, 'machine', return_value='x86_64'):
+                x86.require_mind_lane()
+        for host, machine, checkout in (
+            ('spark-a862', 'x86_64', 'AluminOS-mind'),
+            ('lunarempire', 'aarch64', 'AluminOS-mind'),
+            ('lunarempire', 'x86_64', 'AluminOS-other'),
+            ('lunarempire', 'x86_64', 'AluminOS-platform-20261031-abcdefgh'),
+            ('lunarempire', 'x86_64', 'AluminOS-platform-20261031-d4420fc8-extra'),
+            ('lunarempire', 'x86_64', 'AluminOS-platform-20261101-d4420fc8'),
+        ):
+            with patch.object(x86, '__file__', '/home/crab/Projects/' + checkout + '/tests/desktop-ux/x86.py'), patch.object(x86.socket, 'gethostname', return_value=host), patch.object(x86.platform, 'machine', return_value=machine):
+                with self.assertRaises(RuntimeError):
+                    x86.require_mind_lane()
+
     def peer(self, path, responses, errors):
         try:
             with socket.socket(socket.AF_UNIX) as listener:
