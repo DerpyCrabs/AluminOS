@@ -36,7 +36,7 @@ impl<F:Filesystem> Library<F>{
     pub fn resolve(&mut self,path:&str,reader:bool)->Result<Target>{
         let absolute=self.absolute(path,true)?;let metadata=self.files.metadata(&absolute).map_err(storage)?;
         let kind=if metadata.kind==NodeKind::Directory{Kind::Directory}else{media_kind(path)};
-        Target::new(path,kind,reader).map_err(|_|BackendError::Path)
+        Target::new(path,kind,reader).map_err(|error|match error{crate::Error::Capacity=>BackendError::Capacity,_=>BackendError::Path})
     }
     pub fn list(&mut self,directory:&str)->Result<Vec<Entry>>{
         let absolute=self.absolute(directory,true)?;let entries=self.files.read_dir(&absolute).map_err(storage)?;

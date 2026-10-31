@@ -295,6 +295,30 @@ fn every_listing_allocation_rejection_returns_capacity_without_losing_storage() 
     panic!("listing never exhausted actual allocation sequence");
 }
 #[test]
+fn every_resolve_allocation_rejection_returns_capacity_without_losing_storage() {
+    let req = request("POST", "/api/desktop/resolve", br#"{"path":"notes with space.txt"}"#);
+    let mut rejections = 0;
+    for allocation in 1..256 {
+        let mut lib = library();
+        let revision = lib.revision();
+        FAIL_AT.with(|flag| flag.set(allocation));
+        let result = web::dispatch(&mut lib, &req);
+        let remaining = FAIL_AT.with(|flag| flag.replace(0));
+        if remaining != 0 {
+            assert_eq!(json(result.unwrap())["path"], "notes with space.txt");
+            assert!(rejections > 0);
+            return;
+        }
+        assert!(matches!(result, Err(web::WebError::Capacity)),
+            "resolve allocation {allocation} must reject as capacity");
+        assert_eq!(lib.revision(), revision);
+        assert_eq!(lib.read_text("notes with space.txt").unwrap().content, "original\n");
+        assert_eq!(lib.resolve("notes with space.txt", false).unwrap().path, "notes with space.txt");
+        rejections += 1;
+    }
+    panic!("resolve never exhausted actual allocation sequence");
+}
+#[test]
 fn json_string_corpus_matches_reference_and_rejects_malformed_before_mutation() {
     let mut lib = library();
     for content in [
