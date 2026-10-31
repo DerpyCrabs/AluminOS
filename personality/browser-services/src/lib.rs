@@ -101,60 +101,15 @@ pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error>
         .position(|b| matches!(b, b'/' | b'?' | b'#'))
         .unwrap_or(rest.len());
     let authority = &rest[..end];
-    let mut parts = authority.split(|b| *b == b':');
-    let host = parts.next().ok_or(Error::Unsupported)?;
-    let port_text = parts.next();
-    if parts.next().is_some() || host.is_empty() || host.len() > 253 {
-        return Err(Error::Unsupported);
-    }
-    // Numeric-only names also cover ambiguous legacy IPv4 forms; no IP routing.
-    let numeric_label = |label: &[u8]| {
-        label.iter().all(u8::is_ascii_digit)
-            || label
-                .strip_prefix(b"0x")
-                .or_else(|| label.strip_prefix(b"0X"))
-                .is_some_and(|digits| {
-                    !digits.is_empty() && digits.iter().all(u8::is_ascii_hexdigit)
-                })
-    };
-    if host.split(|b| *b == b'.').all(numeric_label)
-        || host.split(|b| *b == b'.').any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || !label.first().unwrap().is_ascii_alphanumeric()
-                || !label.last().unwrap().is_ascii_alphanumeric()
-                || !label
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-        })
-    {
-        return Err(Error::Unsupported);
-    }
-    let port = match port_text {
-        None => 443,
-        Some(text) => {
-            if text.is_empty() {
-                return Err(Error::Unsupported);
-            }
-            let value = text
-                .iter()
-                .try_fold(0u16, |n, b| {
-                    if !b.is_ascii_digit() {
-                        return None;
-                    }
-                    n.checked_mul(10)?.checked_add((b - b'0') as u16)
-                })
-                .ok_or(Error::Unsupported)?;
-            if value == 0 {
-                return Err(Error::Unsupported);
-            }
-            value
-        }
-    };
-    let server_name =
-        String::from_utf8(host.to_ascii_lowercase()).map_err(|_| Error::Unsupported)?;
+    let authority_text=core::str::from_utf8(authority).map_err(|_|Error::Unsupported)?;
+    let parsed=aluminos_http::origin::HttpsOrigin::parse_authority(authority_text).map_err(|error|match error{
+        aluminos_http::origin::Error::Capacity=>Error::Other,
+        _=>Error::Unsupported,
+    })?;
+    let explicit_port=authority.contains(&b':');
+    let (server_name,port)=parsed.into_parts();
     let mut canonical_authority = server_name.as_bytes().to_vec();
-    if port_text.is_some() {
+    if explicit_port {
         canonical_authority.push(b':');
         canonical_authority.extend_from_slice(port.to_string().as_bytes());
     }

@@ -9,6 +9,8 @@ use aluminos_executor::Task;
 use aluminos_scene::{Color, Rect};
 use std::cell::{Cell, RefCell};
 thread_local! {
+    static VETO_CONNECTION_CLOSE:Cell<bool>=const{Cell::new(false)};
+    static CLOSE_REQUESTS:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
     static FEED_DELIVERIES:RefCell<Vec<(u64,u64,u64,u32)>>=const{RefCell::new(Vec::new())};
     static FEED_REQUESTS:RefCell<Vec<(u64,u64)>>=const{RefCell::new(Vec::new())};
     static FEED_NEXT:Cell<u64>=const{Cell::new(100)};
@@ -22,6 +24,7 @@ thread_local! {
     static BORROW:Cell<bool>=const{Cell::new(false)};
     static NOW:Cell<u64>=const{Cell::new(0)};
     static OUTPUT:Cell<(u32,u32)>=const{Cell::new((1024,768))};
+    static CREATED_URLS:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};
     static CREATED:RefCell<Vec<(u64,u32,u32)>>=const{RefCell::new(Vec::new())};
     static FACTORY:Cell<(u32,u32)>=const{Cell::new((0,1))};
     static REJECT_AFTER_CREATE:Cell<bool>=const{Cell::new(false)};
@@ -141,6 +144,9 @@ mod browser_owner {
 }
 mod adapter {
     include!("../../../kernel/src/derp_native.rs");
+    pub(super) fn has_files(view:u64)->bool{RUNTIME.has_files(view).unwrap()}
+    pub(super) fn connection()->aluminos_derp::connection::Snapshot{RUNTIME.connection_snapshot(2).unwrap()}
+    pub(super) fn select(command:aluminos_derp::connection::Command)->Result<(),aluminos_derp::connection::Failure>{BACKEND.connection_command(ViewId(2),command)}
     pub(super) fn native_borrows_clear() -> bool {
         state().windows.try_borrow_mut().is_ok()
     }
@@ -169,6 +175,13 @@ mod adapter {
 extern "C" fn aluminos_derp_v1_configure() {
     foreign();
 }
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_request_close(view:u64)->u32 {
+    foreign();CLOSE_REQUESTS.with(|c|c.borrow_mut().push(view));
+    let token=adapter::begin(view);
+    if VETO_CONNECTION_CLOSE.with(Cell::get){adapter::veto(view,token);}else{adapter::finish(view,token).unwrap();}
+    0
+}
 #[repr(C)]
 struct CreateResult {
     status: u32,
@@ -184,7 +197,9 @@ extern "C" fn aluminos_derp_v1_create(
 ) -> CreateResult {
     foreign();
     assert!(!url.is_null());
-    assert_eq!(length,b"https://aluminos.test/desktop".len());
+    // SAFETY: production launch lends its immutable owned URL through this call.
+    let url=std::str::from_utf8(unsafe{core::slice::from_raw_parts(url,length)}).unwrap();
+    assert!(url.ends_with("/desktop"));CREATED_URLS.with(|urls|urls.borrow_mut().push(url.into()));
     COMPOSITION.with(|s|{
         let s=s.borrow();let(d,r)=s.as_ref().unwrap();
         let window=r.live().find(|(_,v,_,_,_)|v.0==view).unwrap().2;
@@ -282,6 +297,24 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     }
     COMPOSITION.with(|s| *s.borrow_mut() = Some((desktop, registry)));
     adapter::initialize().unwrap();
+    // The actual exported snapshot is a nonconsuming demand query. Insufficient
+    // output never partially copies bytes, and browser views lack shell control.
+    let mut snapshot=aluminos_derp_desktop::connection::Output::default();
+    // SAFETY: local aligned output and mutable nonoverlapping byte buffers stay
+    // live for each synchronous call; literals are immutable through return.
+    unsafe {
+        assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(1,&mut snapshot),8);
+        assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(2,core::ptr::null_mut()),1);
+        assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(2,&mut snapshot),7);
+        assert_eq!(snapshot.generation,1);assert_eq!(snapshot.size,b"https://aluminos.test".len());
+        let mut bytes=vec![0x55;snapshot.size];snapshot.origin=bytes.as_mut_ptr();snapshot.capacity=1;
+        assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(2,&mut snapshot),7);assert!(bytes.iter().all(|b|*b==0x55));
+        snapshot.capacity=bytes.len();assert_eq!(adapter::aluminos_derp_v1_connection_snapshot(2,&mut snapshot),0);assert_eq!(bytes,b"https://aluminos.test");
+        let bad=[0xff];let input=aluminos_derp_desktop::Bytes{data:bad.as_ptr(),size:1};
+        assert_eq!(adapter::aluminos_derp_v1_connection_command(2,1,input),1);
+        assert_eq!(adapter::aluminos_derp_v1_connection_command(2,99,input),1);
+    }
+
     foreign();
     // Match Qt's empty closed-history shortcut: successful no-op, no capture.
     assert_eq!(adapter::request_reopen_last(), Ok(()));
@@ -471,6 +504,43 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     let target=adapter::ready(view);
     assert_eq!(target,aluminos_derp::Target::resolved(path,false,media,false).unwrap());
     assert_eq!(target.kind,aluminos_derp::Kind::Image);
+
+    use aluminos_derp::connection::{Command,Origin,Failure,ConnectionState};
+    let old=adapter::connection().generation;
+    let clip_path=b"old-server-file";let clip=aluminos_derp_desktop::Bytes{data:clip_path.as_ptr(),size:clip_path.len()};
+    // SAFETY: local array and immutable UTF-8 literal retained during the call.
+    assert_eq!(unsafe{adapter::aluminos_derp_v1_copy(view,&clip,1,1)},0);assert!(adapter::has_files(view));
+
+    // Unsupported native selection does not close or rename the external session.
+    assert_eq!(adapter::select(Command::InOs),Err(Failure::InOsUnavailable));
+    assert!(CLOSE_REQUESTS.with(|c|c.borrow().is_empty()));
+    // Rejection must restore the old generation and permit another attempt.
+    REJECT.with(|r|r.set(true));
+    assert_eq!(adapter::select(Command::External(Origin::parse("https://new.example").unwrap())),Err(Failure::Capacity));
+    REJECT.with(|r|r.set(false));assert_eq!(adapter::connection().generation,old);
+    VETO_CONNECTION_CLOSE.with(|v|v.set(true));
+    adapter::select(Command::External(Origin::parse("https://new.example").unwrap())).unwrap();run_pending();
+    assert_eq!(adapter::connection().generation,old);assert!(!adapter::connection().switching);assert_eq!(adapter::connection().error,Some(Failure::CloseVeto));
+    VETO_CONNECTION_CLOSE.with(|v|v.set(false));STOPPED.with(|v|v.set(false));
+    // An already queued old open must not construct a new producer during switch.
+    adapter::request_root().unwrap();let factories=CREATED.with(|c|c.borrow().len());
+    adapter::select(Command::Disconnect).unwrap();run_pending();
+    assert_eq!(CREATED.with(|c|c.borrow().len()),factories);
+    assert_eq!(adapter::connection().generation,old);assert!(adapter::connection().switching);
+    assert_eq!(adapter::request_root(),Err(aluminos_derp::Error::State));
+    // C++ stop admission is insufficient: every retained producer must join.
+    for _ in 0..3{tick();run_pending();}assert_eq!(adapter::connection().generation,old);
+    STOPPED.with(|v|v.set(true));
+    for _ in 0..30{tick();run_pending();if !adapter::connection().switching{break;}}
+    let snapshot=adapter::connection();assert_ne!(snapshot.generation,old);assert_eq!(snapshot.state,ConnectionState::Disconnected);assert!(!snapshot.switching);
+    assert_eq!(live(),[1,2]);assert_eq!(adapter::last_closed(),None);
+    assert_eq!(adapter::request_root(),Err(aluminos_derp::Error::State));
+    adapter::select(Command::External(Origin::parse("https://new.example:8443").unwrap())).unwrap();run_pending();
+    assert_eq!(adapter::connection().state,ConnectionState::Connecting);
+    adapter::request_root().unwrap();run_pending();
+    assert!(live().iter().any(|v|*v>view));
+    let latest=CREATED.with(|c|c.borrow().last().unwrap().0);assert!(!adapter::has_files(latest));
+    assert_eq!(CREATED_URLS.with(|urls|urls.borrow().last().cloned()),Some("https://new.example:8443/desktop".into()));
 
 }
 fn run_pending(){while QUEUE.with(|q|!q.borrow().is_empty()){run_one();}}

@@ -57,6 +57,7 @@ name = "aluminos-derp"
 version = "0.1.0"
 dependencies = [
  "aluminos-desktop",
+ "aluminos-http",
  "aluminos-scene",
 ]
 

@@ -7,3 +7,4 @@ edition = "2024"
 [dependencies]
 aluminos-desktop = { path = "../../ui/desktop" }
 aluminos-scene = { path = "../../ui/scene" }
+aluminos-http = { path = "../../services/http" }

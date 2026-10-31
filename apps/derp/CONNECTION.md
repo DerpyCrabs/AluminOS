@@ -27,3 +27,48 @@ if rollback also fails, it reports that cleanup failure and retains the exact
 identity for a later update/release retry. No reference handle is silently lost.
 `connection-feed-online-red01.log` reproduces both cases, and
 `connection-feed-online-green01.log` records 10 ARM Bun tests/48 assertions.
+
+## Selection API batch
+
+`AluminOSDerp::install_connection_bindings(realm, global, view)` installs the
+separate immutable `window.derpConnection` object in the shell realm. Only a
+live Shell-role view in the shared Registry may control it. The synchronous
+methods are `getConnection()`, `connectExternal(origin)`, `disconnect()`,
+`retry()` and `selectInOs()`. Successful commands return admission snapshots;
+UI polling uses the existing shell refresh, not a second window registry.
+
+Snapshots contain `generation` (opaque decimal string), `state` (`disconnected`,
+`connecting`, `connected`, `failed`), `selected` and `pending` (null or
+`{kind:'external',origin}` / `{kind:'in-os'}`), `switching` and `error`.
+Errors are TypeError messages `InvalidOrigin`, `UnsupportedTransport`,
+`InOsUnavailable`, `Busy`, `NotDrained`, `CloseVeto`, `Stale`, `Exhausted` or
+`Transport`; allocation/admission `Capacity` is a RangeError. Origins normalize
+DNS case and default ports. Current transport supports HTTPS DNS only, with
+normal certificate validation; HTTP, IP literals and credential/path/query/
+fragment selections reject. Native HTTP and browser requests share authority
+validation while browser path/query/fragment behavior stays unchanged.
+
+Selection retains the old server/generation while closing apps sequentially
+through their ordinary flush/veto callbacks and full producer/renderer/FIFO
+retirement. A veto or queue failure preserves the old generation. Opens queued
+before selection carry that generation and cannot launch during/after its
+replacement. Only after the last app retires are file clipboard/history and
+feed ownership reset. App URLs and feed-origin observation use the selected
+origin. A real accepted feed `connected` event establishes `connected`;
+disconnection shows `connecting` with `Transport` while its existing retry runs.
+Selecting a URL alone is not a successful server handshake. Factory resource
+failure is not labeled a network failure. InOs explicitly rejects as unavailable
+without closing the current external session. Native backend port and live
+selection/rendered guest validation remain active requirements.
+
+Remote checks: 3 connection-policy tests plus the complete app suite,
+3 actual exported-boundary/production-owner suites, 18 browser-service tests
+including the shared-authority corpus, all 4 app C++ objects, the integrated
+bare ARM kernel/eight C++ objects, and architecture policy pass. Current logs:
+`connection-policy-green03.log`, `connection-owner-green05.log`,
+`connection-origin-conformance01.log`, `connection-cxx02.log`,
+`connection-kernel-check04.log`, `connection-architecture02.log` in the same
+ignored remote artifacts directory. Earlier failures remain there: initial
+missing API, lockfile/preparation errors, an overbroad factory-error state,
+and a test fixture that assumed a fixed app URL. These are host/native contract
+and compile results; they do not qualify live server selection or native hosting.

@@ -28,6 +28,8 @@ struct Native {
 };
 void configure(Native const&);
 void install_bindings(JS::Realm&, JS::Object& global, u64 view_id);
+// UI shell calls once in its own realm; kernel admits Shell-role views only.
+void install_connection_bindings(JS::Realm&, JS::Object& global, u64 view_id);
 // Shell close routing must enter the app realm on the engine owner first,
 // outside every native borrow/mask. Result Promise is rooted on derpDesktop.
 JS::ThrowCompletionOr<JS::Value> request_close(u64 view_id, JS::VM&);

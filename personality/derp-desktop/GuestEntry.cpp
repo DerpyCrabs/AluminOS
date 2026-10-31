@@ -1,6 +1,7 @@
 #include "GuestEntry.h"
 #include "Feed.h"
 #include <LibURL/URL.h>
+#include <LibURL/Parser.h>
 #include "AppProfile.h"
 #include "Bindings.h"
 #include "../browser-shell/Embedding.h"
@@ -8,11 +9,16 @@
 #include <aluminos/browser-v1.h>
 namespace {
 enum class Producer : uint32_t { NeverStarted=0, Running=1, Draining=2 };
-HashMap<uint64_t,Producer> producers;
+struct AppProducer { Producer phase; URL::URL origin; };
+HashMap<uint64_t,AppProducer> producers;
 uint64_t last_attempt=2;
 void request_started(u64 view,u64 request,URL::URL const& url)
 {
-    if(url.scheme()=="https"sv && url.serialized_host()=="aluminos.test"sv && url.port_or_default()==443 && url.serialize_path()=="/api/events/stream"sv)
+    auto producer=producers.find(view);
+    if(producer!=producers.end() && url.scheme()==producer->value.origin.scheme()
+        && url.serialized_host()==producer->value.origin.serialized_host()
+        && url.port_or_default()==producer->value.origin.port_or_default()
+        && url.serialize_path()=="/api/events/stream"sv)
         aluminos_derp_v1_feed_request_started(view,request);
 }
 AluminOSShell::ViewProfile const& profile()
@@ -30,11 +36,18 @@ extern "C" DerpCreateResult aluminos_derp_v1_create(uint64_t view,uint32_t width
     last_attempt=view;
     if (!width || !height || !url || !length)
         return {1,static_cast<uint32_t>(Producer::NeverStarted)};
+    auto parsed=URL::Parser::basic_parse(StringView{reinterpret_cast<char const*>(url),length});
+    if(!parsed.has_value() || parsed->scheme()!="https"sv || parsed->serialized_host().is_empty())
+        return {1,static_cast<uint32_t>(Producer::NeverStarted)};
+    // Request observers can run inside factory construction. Retain origin in
+    // the existing producer lifetime record before the first ordinary request.
+    producers.set(view,{Producer::NeverStarted,parsed.release_value()});
     auto result=aluminos_shell_v1_open_url_result(view,width,height,url,length,AluminOSDerp::install_bindings,&profile());
     // Only the factory's construction lifetime can prove NeverStarted.
     auto producer=static_cast<Producer>(result.producer_state);
     VERIFY(result.producer_state<=2);
-    if (producer!=Producer::NeverStarted) producers.set(view,producer);
+    if (producer!=Producer::NeverStarted) producers.find(view)->value.phase=producer;
+    else producers.remove(view);
     return {result.status,result.producer_state};
 }
 extern "C" uint32_t aluminos_derp_v1_stop(uint64_t view)
@@ -43,14 +56,14 @@ extern "C" uint32_t aluminos_derp_v1_stop(uint64_t view)
     auto producer=producers.find(view);if (producer==producers.end()) return 2;
     auto status=aluminos_shell_v1_close(view);
     // An initialization failure is already in the factory's retiring roots.
-    if (status && !(status==2 && producer->value==Producer::Draining)) return status;
-    producer->value=Producer::Draining;
+    if (status && !(status==2 && producer->value.phase==Producer::Draining)) return status;
+    producer->value.phase=Producer::Draining;
     aluminos_shell_v1_collect_retired();return 0;
 }
 extern "C" uint32_t aluminos_derp_v1_quiescent(uint64_t view)
 {
     aluminos_browser_v1_assert_owner_thread();
-    auto producer=producers.find(view);if (producer==producers.end() || producer->value!=Producer::Draining) return 2;
+    auto producer=producers.find(view);if (producer==producers.end() || producer->value.phase!=Producer::Draining) return 2;
     aluminos_shell_v1_collect_retired();
     return aluminos_shell_v1_stopped(view);
 }

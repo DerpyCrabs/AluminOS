@@ -440,3 +440,34 @@ mod fetch_framing {
         assert!(aluminos_http::request(b"POST",b"/",b"aluminos.test",&[aluminos_http::Header::new(b"Content-Length",b"3")],b"abc").is_err());
     }
 }
+
+#[cfg(test)]
+mod origin_conformance {
+    use aluminos_http::origin::HttpsOrigin;
+    use aluminos_browser_services::origin_request_path;
+    #[test]
+    fn native_and_browser_consumers_share_dns_authority_contract() {
+        let mut accepted=vec!["Media.Example".to_string(),"localhost".into(),"media.example:0443".into(),"media.example:8443".into(),"a-b.example:65535".into(),"xn--fiqs8s.example".into()];
+        accepted.push(format!("{}.example","a".repeat(63)));
+        let rejected=["", "127.0.0.1", "2130706433", "0177.1", "0x7f.1", "[::1]", "user@host", "user:pass@host", "host:", "host:0", "host:65536", "host:-1", "host:1:2", "host.", ".host", "a..host", "-host", "host-", "host_name", "host\\evil", "host\n", " host", "host ", "例子.test", "ho\u{7f}st"];
+        for authority in &accepted {
+            let native=HttpsOrigin::parse_authority(authority).unwrap();
+            for suffix in ["", "/", "/file?x=1#fragment", "?x=1", "#fragment"] {
+                let url=format!("https://{authority}{suffix}");
+                let (browser,_)=origin_request_path(url.as_bytes()).unwrap();
+                assert_eq!(browser.server_name,native.host());assert_eq!(browser.port,native.port());
+                let canonical=native.canonical().unwrap();let(normalized,_)=origin_request_path(canonical.as_bytes()).unwrap();
+                assert_eq!(normalized.server_name,browser.server_name);assert_eq!(normalized.port,browser.port);
+            }
+        }
+        for authority in rejected.iter().map(|s|s.to_string()).chain([format!("{}.example","a".repeat(64)),"a".repeat(254)]) {
+            assert!(HttpsOrigin::parse_authority(&authority).is_err(),"{authority:?}");
+            assert!(origin_request_path(format!("https://{authority}").as_bytes()).is_err(),"{authority:?}");
+        }
+        // Native selection accepts an origin, whereas browser requests also
+        // carry path/query/fragment. Selection never silently discards those.
+        for value in ["https://host/path","https://host?x","https://host#x","https://host//","http://host","ftp://host"] {assert!(HttpsOrigin::parse(value).is_err(),"{value:?}");}
+        assert_eq!(HttpsOrigin::parse("HTTPS://Media.Example:0443/").unwrap().canonical().unwrap(),"https://media.example");
+        assert!(origin_request_path(b"HTTPS://Media.Example/").is_err(),"browser input remains an already serialized HTTPS URL");
+    }
+}

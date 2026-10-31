@@ -215,7 +215,7 @@ allow = ["kernel/memory"]
 # Derp app policy uses native typed values; no browser or host transport dependency.
 [[layer]]
 path = "apps/derp"
-allow = ["ui/desktop", "ui/scene"]
+allow = ["ui/desktop", "ui/scene", "services/http"]
 [[layer]]
 path = "drivers/audio"
 allow = []

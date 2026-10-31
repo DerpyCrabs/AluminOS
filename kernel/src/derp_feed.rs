@@ -25,8 +25,17 @@ pub(super) fn command(view:ViewId,command:Command)->Result<Reply,Error>{
         Command::Unsubscribe(subscription)=>f.broker.borrow_mut().unsubscribe(view,subscription)?,
         Command::Online(channel,online)=>f.broker.borrow_mut().set_online(view,channel,online)?,
         Command::Resync(channel,lease)=>f.broker.borrow_mut().request_resync(view,channel,lease),
-        Command::Disconnected(channel,lease)=>f.broker.borrow_mut().disconnected(view,channel,lease),
-        Command::Publish(channel,lease,event)=>f.broker.borrow_mut().publish(view,channel,lease,event)?,
+        Command::Disconnected(channel,lease)=>{
+            let accepted=f.broker.borrow_mut().disconnected(view,channel,lease);
+            if accepted{let generation=state().connection.borrow().generation();state().connection.borrow_mut().disconnected(generation);}
+            accepted
+        },
+        Command::Publish(channel,lease,event)=>{
+            let connected=event.kind()=="connected";
+            let accepted=f.broker.borrow_mut().publish(view,channel,lease,event)?;
+            if accepted&&connected{let generation=state().connection.borrow().generation();state().connection.borrow_mut().connected(generation);}
+            accepted
+        },
         Command::Drain(channel,lease)=>{
             let token=f.broker.borrow().current_stop(view,channel,lease);
             if let Some(token)=token {
@@ -141,3 +150,8 @@ pub(super) fn poll(){
 }
 
 #[cfg(test)] pub(super) fn test_producer()->Option<Producer>{feed().broker.borrow().producer()}
+
+/// Called only after all prior-generation app producers have natively retired.
+pub(super) fn reset_after_retirement(){
+    let f=feed();*f.broker.borrow_mut()=Broker::memory_backed();*f.requests.borrow_mut()=Requests::default();f.drains.borrow_mut().clear();f.pump.set(false);
+}

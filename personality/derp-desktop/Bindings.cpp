@@ -3,6 +3,7 @@
 #include "../browser-shell/Embedding.h"
 #include "../browser-shell/Bindings.h"
 #include <AK/Utf16FlyString.h>
+#include <AK/ByteBuffer.h>
 #include <AK/NumericLimits.h>
 #include <LibGC/Root.h>
 #include <LibJS/Runtime/AbstractOperations.h>
@@ -343,6 +344,75 @@ static uint32_t deliver_feed(u64 view,JS::VM& vm)
         message->define_direct_property(key("data"sv),event,JS::default_attributes);
     }
     auto result=emit(vm,"_feed"sv,message);return result.is_error()?6:0;
+}
+namespace {
+struct ConnectionOutput {
+    u64 generation;u32 state,selected,pending,switching,error;
+    u8* origin;size_t capacity,size;
+    u8* pending_origin;size_t pending_capacity,pending_size;
+};
+static_assert(sizeof(ConnectionOutput)==80);
+struct ConnectionBytes {u8 const* data;size_t size;};
+extern "C" u32 aluminos_derp_v1_connection_snapshot(u64,ConnectionOutput*);
+extern "C" u32 aluminos_derp_v1_connection_command(u64,u32,ConnectionBytes);
+StringView connection_error(u32 status){
+    StringView names[]={""sv,"InvalidOrigin"sv,"UnsupportedTransport"sv,"InOsUnavailable"sv,"Busy"sv,"NotDrained"sv,"CloseVeto"sv,"Capacity"sv,"Stale"sv,"Exhausted"sv,"Transport"sv};
+    return status<sizeof(names)/sizeof(names[0])?names[status]:"NativeConnectionError"sv;
+}
+JS::Value connection_choice(JS::VM& vm,u32 kind,StringView origin){
+    if(!kind)return JS::js_null();
+    auto choice=JS::Object::create(*vm.current_realm(),nullptr);
+    choice->define_direct_property(key("kind"sv),JS::PrimitiveString::create(vm,kind==1?"in-os"sv:"external"sv),JS::default_attributes);
+    if(kind==2)choice->define_direct_property(key("origin"sv),JS::PrimitiveString::create(vm,origin),JS::default_attributes);
+    return choice;
+}
+JS::ThrowCompletionOr<JS::Value> get_connection(u64 view,JS::VM& vm){
+    ConnectionOutput out{};ByteBuffer origin,pending;
+    for(;;){
+        out.origin=origin.data();out.capacity=origin.size();out.pending_origin=pending.data();out.pending_capacity=pending.size();
+        auto status=aluminos_derp_v1_connection_snapshot(view,&out);
+        if(status==7 && (out.size>origin.size()||out.pending_size>pending.size())){
+            auto a=origin.try_resize(out.size);auto b=pending.try_resize(out.pending_size);
+            if(a.is_error()||b.is_error())return vm.throw_completion<JS::RangeError>("Capacity"sv);
+            continue;
+        }
+        if(status)return vm.throw_completion<JS::TypeError>(connection_error(status));
+        if(out.size>origin.size()||out.pending_size>pending.size()||out.state>3||out.selected>2||out.pending>2)
+            return vm.throw_completion<JS::TypeError>("Invalid native connection snapshot"sv);
+        break;
+    }
+    auto result=JS::Object::create(*vm.current_realm(),nullptr);
+    StringView states[]={"disconnected"sv,"connecting"sv,"connected"sv,"failed"sv};
+    result->define_direct_property(key("generation"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,out.generation),JS::default_attributes);
+    result->define_direct_property(key("state"sv),JS::PrimitiveString::create(vm,states[out.state]),JS::default_attributes);
+    result->define_direct_property(key("selected"sv),connection_choice(vm,out.selected,{reinterpret_cast<char const*>(origin.data()),out.size}),JS::default_attributes);
+    result->define_direct_property(key("pending"sv),connection_choice(vm,out.pending,{reinterpret_cast<char const*>(pending.data()),out.pending_size}),JS::default_attributes);
+    result->define_direct_property(key("switching"sv),JS::Value(out.switching!=0),JS::default_attributes);
+    result->define_direct_property(key("error"sv),out.error?JS::Value(JS::PrimitiveString::create(vm,connection_error(out.error))):JS::js_null(),JS::default_attributes);
+    return result;
+}
+JS::ThrowCompletionOr<JS::Value> connection_command(u64 view,JS::VM& vm,u32 action){
+    String text;
+    if(action==1){
+        if(!vm.argument(0).is_string())return vm.throw_completion<JS::TypeError>("InvalidOrigin"sv);
+        text=TRY(vm.argument(0).to_string(vm));
+    }
+    auto bytes=text.bytes();auto status=aluminos_derp_v1_connection_command(view,action,{bytes.data(),bytes.size()});
+    if(status==7)return vm.throw_completion<JS::RangeError>(connection_error(status));
+    if(status)return vm.throw_completion<JS::TypeError>(connection_error(status));
+    return get_connection(view,vm);
+}
+JS::ThrowCompletionOr<JS::Value> connect_external(u64 v,JS::VM& vm){return connection_command(v,vm,1);}
+JS::ThrowCompletionOr<JS::Value> disconnect(u64 v,JS::VM& vm){return connection_command(v,vm,2);}
+JS::ThrowCompletionOr<JS::Value> retry(u64 v,JS::VM& vm){return connection_command(v,vm,3);}
+JS::ThrowCompletionOr<JS::Value> select_in_os(u64 v,JS::VM& vm){return connection_command(v,vm,4);}
+}
+void install_connection_bindings(JS::Realm& realm,JS::Object& global,u64 view){
+    static AluminOSShell::Method const methods[]={
+        {"getConnection"sv,0,get_connection},{"connectExternal"sv,1,connect_external},
+        {"disconnect"sv,0,disconnect},{"retry"sv,0,retry},{"selectInOs"sv,0,select_in_os},
+    };
+    AluminOSShell::install_bindings(realm,global,view,"derpConnection"sv,methods);
 }
 void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
 {
