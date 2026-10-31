@@ -405,15 +405,24 @@ fn preflight<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
 ) -> Result<([Option<PhysAddr>; P], usize), TableError> {
     let mut keys = [None; P];
     let mut count = 0;
-    let mut add = |key| -> Result<(), TableError> {
-        if keys[..count].contains(&Some(key)) {
+    let mut previous = [None; LEVELS];
+    let mut add = |key: (usize, usize, usize)| -> Result<(), TableError> {
+        // Adjacent leaves usually reuse the same ancestor prefixes. This cache
+        // is numeric and local to this exact preflight, never backing authority.
+        if previous[key.1] == Some(key) {
             return Ok(());
         }
-        if count >= P || count >= store.capacity() {
-            return Err(TableError::Capacity);
+        if let Err(index) = keys[..count].binary_search(&Some(key)) {
+            if count >= P || count >= store.capacity() {
+                return Err(TableError::Capacity);
+            }
+            // As with ExtensionOverlay, shift only for a genuinely new key.
+            // Keep the exact set across mapping/root order changes.
+            keys.copy_within(index..count, index + 1);
+            keys[index] = Some(key);
+            count += 1;
         }
-        keys[count] = Some(key);
-        count += 1;
+        previous[key.1] = Some(key);
         Ok(())
     };
     for root in 0..roots {

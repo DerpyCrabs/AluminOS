@@ -532,6 +532,33 @@ fn required_pages_is_exact_and_never_writes() {
     assert_eq!(needed, report.table_pages);
 }
 
+#[test]
+fn eight_gib_four_kib_topology_counts_every_table_without_writes() {
+    let mut m = Manifest::<16>::new();
+    m.insert(Mapping::new(
+        VirtRange::new(VirtAddr::new(0), 8 << 30).unwrap(),
+        PhysRange::new(PhysAddr::new(0x10000000), 8 << 30).unwrap(),
+        Permissions::ReadWrite, MemoryKind::Normal,
+    ).unwrap()).unwrap();
+    let store = Store::new(4106); // root + PDPT + 8 PDs + 4096 PTs
+    assert_eq!(required_pages::<_, _, 4200, 16>(&store, &Synthetic{split:false}, &m), Ok(4106));
+    assert_eq!(store.1.get(), 0);
+    let short = Store::new(4105);
+    assert_eq!(required_pages::<_, _, 4200, 16>(&short, &Synthetic{split:false}, &m), Err(TableError::Capacity));
+    assert_eq!(short.1.get(), 0);
+}
+
+#[test]
+fn prefix_membership_survives_nonmonotonic_roots_and_full_capacity() {
+    let m = manifest(&[0xffff800000200000, 0x200000, 0xffff800000000000, 0], Permissions::ReadOnly);
+    let store=Store::new(10);
+    // Two roots each need one L1, one L2 and two L3 tables.
+    assert_eq!(required_pages::<_, _, 10, 16>(&store,&Synthetic{split:true},&m),Ok(10));
+    assert_eq!(store.1.get(),0);
+    assert_eq!(required_pages::<_, _, 9, 16>(&store,&Synthetic{split:true},&m),Err(TableError::Capacity));
+    assert_eq!(store.1.get(),0);
+}
+
 // Default span validation must retain checks on interior 4 KiB pages. Checking
 // only first/last pages would accept these deliberately inconsistent encoders.
 struct InteriorFault {
