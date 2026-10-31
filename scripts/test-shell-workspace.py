@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import shell_replay
+import shell_timeout
 from shell_oracle import match_body, match_overlay
 
 root = Path(__file__).resolve().parents[1]
@@ -47,13 +48,26 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
     parser.add_argument('--target',choices=('aarch64',),default='aarch64')
+    parser.add_argument('--cycles',type=int,default=0,help='additional bounded tile/input/restore/input cycles')
+    parser.add_argument('--fatal-build13-gdb',action='store_true',help='read-only ARM build13 timeout registers and known vtable/canary addresses')
+    parser.add_argument('--server-controls',action='store_true',help='exercise native invalid-origin/disconnect/retry controls')
+    parser.add_argument('--server-inspect',action='store_true',help='inspect the actual native server snapshot in the live popup')
+    parser.add_argument('--server-unavailable',action='store_true',help='require optional server API error isolation with a live desktop')
     parser.add_argument('--appearance-only',action='store_true',help='exercise theme controls without the window layout sequence')
-    options=parser.parse_args();boot=options.boot.resolve();out=options.output.resolve()
+    options=parser.parse_args()
+    if options.fatal_build13_gdb and options.target!='aarch64':raise ValueError('build13 diagnostic addresses require ARM')
+    if not 0<=options.cycles<=20:raise ValueError('choose zero to20 bounded repeat cycles')
+    boot=options.boot.resolve();out=options.output.resolve()
+    if options.fatal_build13_gdb:
+        expected='f1e7fd94a2f7c09d160bf5dfc03ff6d0c251ae0d911fef5167f527184734ca59'
+        if (boot/'image.sha256').read_text().splitlines()[0]!=expected+'  kernel':
+            raise ValueError('build13 diagnostic addresses require exact frozen kernel manifest')
     if not any(out.is_relative_to(root/p) for p in ('target', 'artifacts')):
         raise ValueError('ignored output required')
     out.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(__file__,out/'executed-helper.py')
     shutil.copyfile(root/'scripts/shell_replay.py',out/'executed-replay-contract.py')
+    shutil.copyfile(root/'scripts/shell_timeout.py',out/'executed-timeout-contract.py')
     shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/oracle.py',out/'executed-workspace-oracle.py')
     clock = (boot/'clock-prelaunch.txt').read_text()
@@ -117,7 +131,8 @@ def main():
                             width,height = map(int,header[1].split()); assert len(header[3]) == width*height*3
                             return width,height,header[3]
                         def diagnose(name):
-                            diagnostics={'stage':name,'serial_end':len(text()),'alive':process.poll() is None,'argv':args}
+                            diagnostics={'stage':name,'serial_end':len(text()),'serial_tail':text()[-8192:],'alive':process.poll() is None,'argv':args,
+                                'captures':[{'path':p.name,'bytes':p.stat().st_size} for p in sorted(out.glob('*.ppm'),key=lambda p:p.stat().st_mtime_ns)[-3:]]}
                             try:
                                 diagnostics['status']=call('query-status')
                                 cpus=call('query-cpus-fast');diagnostics['cpus']=cpus
@@ -132,6 +147,8 @@ def main():
                                 diagnostics['threads']=threads
                                 diagnostics['process_status']=Path(f'/proc/{process.pid}/status').read_text()
                             except Exception as error:diagnostics['diagnostic_error']=repr(error)
+                            if options.fatal_build13_gdb:
+                                diagnostics['gdb']=shell_timeout.capture(call,sockets,out,diagnostics.get('registers',{}))
                             (out/'timeout-diagnostics.json').write_text(json.dumps(diagnostics,indent=2)+'\n')
                         stages={}
                         def wait(name, predicate, seconds=20):
@@ -200,6 +217,49 @@ def main():
                         call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
                         wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
+                        if options.server_inspect or options.server_controls:
+                            click(685,20)
+                            def server_ready(frame,serial):
+                                overlays=geometry.shell.proofs(serial,'overlay')
+                                popup=overlays and any(x==650 and y==53 and w==360 and h>250 for x,y,w,h in overlays[-1][4])
+                                width,height,pixels=frame
+                                amber=sum(tuple(pixels[(y*width+x)*3:(y*width+x)*3+3])==(217,152,32) for y in range(105,160) for x in range(674,700))
+                                return popup and amber>=20 and match_overlay(*frame,serial,popup=True) and match_body(*frame,serial,view=1)
+                            wait('server-native-snapshot',server_ready)
+                            if options.server_controls:
+                                edit(800,225,2);chord('ctrl','a')
+                                for char in 'http://127.0.0.1':
+                                    if char==':':chord('shift','semicolon')
+                                    else:tap({'/':'slash','.':'dot'}.get(char,char))
+                                tap('ret')
+                                def status(frame,serial,color,error=False):
+                                    overlays=geometry.shell.proofs(serial,'overlay');width,height,pixels=frame
+                                    popup=overlays and any(x==650 and y==53 and w==360 and h>250 for x,y,w,h in overlays[-1][4])
+                                    dot=sum(tuple(pixels[(y*width+x)*3:(y*width+x)*3+3])==color for y in range(105,160) for x in range(674,700))
+                                    red=sum(tuple(pixels[(y*width+x)*3:(y*width+x)*3+3])==(255,101,104) for y in range(160,min(650,height)) for x in range(674,678))
+                                    return popup and dot>=20 and (not error or red>=20) and match_overlay(*frame,serial,popup=True) and match_body(*frame,serial,view=1)
+                                wait('server-invalid-origin-rejected',lambda f,s:status(f,s,(217,152,32),True))
+                                click(780,343)
+                                wait('server-disconnected',lambda f,s:status(f,s,(129,147,173)))
+                                click(700,343)
+                                wait('server-retry-connecting',lambda f,s:status(f,s,(217,152,32)))
+                                tap('esc');wait('server-controls-dismissed',lambda f,s:match_body(*f,s,view=1) and match_overlay(*f,s))
+                            call('quit');assert process.wait(timeout=10)==0
+                            (out/'result.json').write_text(json.dumps({'actual_native_snapshot':'connecting','native_controls_exercised':options.server_controls,'positive_external_connection':False,'stages':stages,'qemu_exit':0},indent=2)+'\n')
+                            return
+                        if options.server_unavailable:
+                            click(685,20)
+                            def unavailable(frame,serial):
+                                overlays=geometry.shell.proofs(serial,'overlay')
+                                popup=overlays and any(x==650 and y==53 and w==360 and h>250 for x,y,w,h in overlays[-1][4])
+                                width,height,pixels=frame
+                                ink=sum(tuple(pixels[(y*width+x)*3:(y*width+x)*3+3])==(255,101,104) for y in range(100,min(700,height)) for x in range(674,678))
+                                return popup and ink>=20 and match_overlay(*frame,serial,popup=True) and match_body(*frame,serial,view=1)
+                            wait('server-unavailable-desktop-live',unavailable)
+                            tap('esc');wait('server-dismissed',lambda f,s:match_overlay(*f,s) and match_body(*f,s,view=1))
+                            call('quit');assert process.wait(timeout=10)==0
+                            (out/'result.json').write_text(json.dumps({'optional_server_unavailable':True,'desktop_survives':True,'stages':stages,'qemu_exit':0},indent=2)+'\n')
+                            return
                         def appearance():
                             click(70,20)
                             wait('appearance-open',lambda f,s:match_overlay(*f,s,popup=True))
@@ -275,6 +335,21 @@ def main():
                         click(420,20);edit(160,380,3);tap('b')
                         wait('secondary-floating-input',lambda f,s:placed(f,s,3,resized,(32,160,144))
                             and pixel(f,resized[0]+resized[2]-40,resized[1]+72,(32,160,144)))
+                        for cycle in range(options.cycles):
+                            label=f'cycle-{cycle+1}'
+                            resize_anchors.update({1:len(text()),3:len(text())});click(760,20)
+                            wait(label+'-tiled',lambda f,s:placed(f,s,1,[0,76,512,692],(32,160,144)) and placed(f,s,3,[512,76,512,692],(32,160,144)))
+                            for view,point_x,body in ((1,120,[0,76,512,692]),(3,630,[512,76,512,692])):
+                                edit(point_x,344,view);before=capture(label+f'-tile{view}-before.ppm');tap('c')
+                                wait(label+f'-tile{view}-input',lambda f,s:placed(f,s,view,body,(32,160,144)) and workspace.value_changed(before,f,body))
+                            restore_start=len(text());resize_anchors.update({1:restore_start,3:restore_start});click(875,20)
+                            wait(label+'-restore-admitted',lambda f,s:re.search(r'shell-bounds id=1 x=32 y=72 width=960 height=640',s[restore_start:]) and re.search(r'shell-bounds id=2 x=68 y=92 width=820 height=580',s[restore_start:]))
+                            click(420,20);wait(label+'-restored',lambda f,s:placed(f,s,3,resized,(32,160,144)) and match_body(*f,s,view=1) and pixel(f,950,132,(32,160,144)))
+                            for view,task_x,body in ((1,200,primary),(3,420,resized)):
+                                click(task_x,20);edit(160,380,view);before=capture(label+f'-float{view}-before.ppm');tap('c')
+                                wait(label+f'-float{view}-input',lambda f,s:match_body(*f,s,view=view) and match_overlay(*f,s) and workspace.value_changed(before,f,body))
+                        result['additional_cycles']=options.cycles
+                        result['stability_scope']='bounded nonreproduction only; historical guest07 remains open'
                         appearance()
                         x,y,w,h=resized;click(x+w-20,y-18)
                         wait('secondary-closed',lambda f,s:nav.retired(s,3) and geometry.content(s,f,1)==primary and pixel(f,950,132,(32,160,144)))

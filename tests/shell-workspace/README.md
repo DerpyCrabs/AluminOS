@@ -37,7 +37,7 @@ view identity. Each viewport completion is anchored to the current layout action
 Palette checks require fresh native overlay proofs. Captures are at least1s
 apart during waits; they make no timing or Linux-relative performance claim.
 
-Four executable oracle controls pin the fixed-coordinate fixture to1024x768
+Five executable oracle controls pin the fixed-coordinate fixture to1024x768
 without overwriting a conflicting custom preference, and reject wrong or historical resize completion,
 Busy/wrong-window replies, missing viewport/geometry, missing responsive markers,
 and blank or old light input glyphs on the light palette. The TypeScript suite
@@ -99,3 +99,30 @@ preference, and rejects conflicting explicit modes instead of overwriting them.
 New xtask GPU diagnostics also request the matching1024x768 preference. This does
 not explain the earlier `guest07` serial stall. Both runs and timeout CPU/proc
 observations remain archived.
+
+Additional physical cycles use `--cycles 5` (bounded to20), requiring actual
+changed `#values` content below each editor after input in both tiles and both
+restored windows. Caret changes alone fail the executable control. Native server
+controls have independent `--server-controls`, `--server-inspect` and
+`--server-unavailable` gates; they do not claim feed-backed Connected.
+
+`stability-cycles01` reached an actual fatal-vector PC during the second extra
+cycle. The exact frozen build13 ELF/disassembly and CPU/proc/serial observations
+remain retained; parent owns cause/fix. Visitor `this` in X19 is a stack object,
+not evidence of an invalid Cell root. `--fatal-build13-gdb` is restricted to that
+kernel manifest and adds an18s bounded GDB read-only snapshot on timeout through
+the existing QMP peer: all registers/XML description, hardware exception regs,
+captured X19/FP memory, and exact-ELF vtable/canary addresses. It preserves missing
+register/errors, stdout/stderr/argv/exit status and closes the owned debugger
+server after detach. Three transport controls cover partial timeout, errors,
+cleanup and read-only command construction. No steps/writes/inferior calls.
+
+The single authorized same-image replay `stability-gdb02` passed all five extra
+cycles and the theme/retire/reopen sequence with QEMU exit0. Since it did not
+timeout, no actual GDB snapshot was generated and that transport remains
+guest-unexercised. `build13-clock03/boot` validates all original FAT hashes and
+changes only the copied boot-time scalar after certificate/root checks; its
+executed preparation and before/after provenance remain alongside the run.
+`stability-gdb01` stopped before VM launch because its first copied descriptor
+lacked the source-relative pristine firmware template. Both failures and the
+passing replay are retained; none closes the intermittent stability issue.

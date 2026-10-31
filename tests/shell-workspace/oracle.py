@@ -36,3 +36,17 @@ def launcher_text(frame, foreground):
         return False
     return sum(tuple(pixels[(y*width+x)*3:(y*width+x)*3+3]) == foreground
                for y in range(386, 410) for x in range(50, 275)) >= 24
+
+
+def value_changed(before, after, bounds):
+    """Require painted #values text changes below the editor, excluding its caret."""
+    if before[:2] != after[:2] or len(before[2]) != len(after[2]):
+        return False
+    width, height = after[:2]
+    x, y, w, h = bounds
+    left, right = x+32, min(x+w-24, width)
+    top, bottom = y+452, min(y+482, y+h, height)
+    if left < 0 or top < 0 or left >= right or top >= bottom:
+        return False
+    return sum(before[2][(py*width+px)*3:(py*width+px)*3+3] != after[2][(py*width+px)*3:(py*width+px)*3+3]
+               for py in range(top, bottom) for px in range(left, right)) >= 12

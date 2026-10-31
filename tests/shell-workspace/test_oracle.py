@@ -22,6 +22,15 @@ class Workspace(unittest.TestCase):
         finally:
             sys.path.pop(0)
 
+    def test_repeated_input_requires_content_change_below_editor_not_caret(self):
+        before = (1024, 768, bytes(1024*768*3)); pixels = bytearray(before[2]); bounds = [0, 76, 512, 692]
+        for y in range(310, 338): pixels[(y*1024+100)*3:(y*1024+100)*3+3] = b'abc'
+        self.assertFalse(oracle.value_changed(before, (1024, 768, pixels), bounds))
+        for x in range(64, 88): pixels[((76+462)*1024+x)*3:((76+462)*1024+x)*3+3] = b'abc'
+        self.assertTrue(oracle.value_changed(before, (1024, 768, pixels), bounds))
+        self.assertFalse(oracle.value_changed(before, before, bounds))
+        self.assertFalse(oracle.value_changed(before, (800, 600, pixels), bounds))
+
     def fixture(self, view=1):
         width, height = 240, 200
         pixels = bytearray(b'\xf4\xf4\xfa'*(width*height))
