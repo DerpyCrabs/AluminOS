@@ -1127,6 +1127,8 @@ fn derp_host_checks(root: &Path) -> Result<()> {
     Ok(())
 }
 fn presentation_handoff_checks(root: &Path) -> Result<()> {
+    checked(Command::new("python3").arg("-B")
+        .arg(root.join("tests/shell-theme-load/test_initialize_client.py")))?;
     for script in ["test_handoff.py", "test_package.py"] {
         checked(Command::new("python3").arg("-B")
             .arg(root.join("toolchains/cxx/arm-browser/presentation-handoff").join(script)))?;
