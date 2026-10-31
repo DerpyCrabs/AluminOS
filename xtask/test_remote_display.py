@@ -7,6 +7,47 @@ import tempfile
 import unittest
 
 class RemoteCaseTests(unittest.TestCase):
+    def test_deploy_excludes_runner_caches_but_retains_nested_source_inputs(self):
+        # Exercise the actual wrapper's deployment arguments with real rsync;
+        # SSH and the remote Cargo invocation are fixtures and launch no VM.
+        real_rsync = shutil.which('rsync')
+        self.assertIsNotNone(real_rsync)
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root, binary, deployed = base/'project', base/'bin', base/'deployed'
+            (root/'scripts').mkdir(parents=True)
+            binary.mkdir()
+            shutil.copyfile(Path(__file__).parents[1]/'scripts/remote.sh', root/'scripts/remote.sh')
+            kept = ['Cargo.lock', 'firmware/acpi/artifacts/required.bin',
+                    'tests/fixtures/artifacts/input', 'tests/fixtures/.cache/input']
+            excluded = ['artifacts/reference/cache', '.cache/compiler/cache',
+                        'target/debug/cache', 'apps/derp/target/debug/cache']
+            for name in kept + excluded:
+                path = root/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+            # Source deployment must not carry an ignored reference-tree link.
+            (root/'artifacts/reference/link').symlink_to(base/'outside-reference')
+            ssh = binary/'ssh'
+            ssh.write_text('#!/bin/sh\ncat >/dev/null\nprintf "%s\\n" /home/crab/Projects/AluminOS-runs/run.Fixture123\n')
+            ssh.chmod(0o755)
+            rsync = binary/'rsync'
+            rsync.write_text('''#!/usr/bin/env python3
+import os, subprocess, sys
+if sys.argv[-2] == os.environ['FIXTURE_PROJECT'] + '/':
+    subprocess.run([os.environ['FIXTURE_RSYNC'], *sys.argv[1:-1], os.environ['FIXTURE_DEPLOYED'] + '/'], check=True)
+''')
+            rsync.chmod(0o755)
+            env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'],
+                       FIXTURE_RSYNC=real_rsync, FIXTURE_PROJECT=str(root), FIXTURE_DEPLOYED=str(deployed))
+            result = subprocess.run(['bash', str(root/'scripts/remote.sh'), 'build', '--target', 'aarch64', '--case', 'display'],
+                                    env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in kept:
+                self.assertEqual((deployed/name).read_text(), name)
+            for name in excluded + ['artifacts/reference/link']:
+                self.assertFalse(os.path.lexists(deployed/name), name)
+
     def test_remote_body_without_optional_fifth_argument(self):
         # SSH rebuilds a remote shell command and an empty final argument can
         # disappear. Exercise the actual remote body with four arguments.

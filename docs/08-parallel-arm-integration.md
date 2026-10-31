@@ -193,6 +193,15 @@ adapter dependency, not factory/quiescence or app guest acceptance. Foreign work
 must run after the native borrow ends, and failed view creation must roll back
 the unpublished native window without relying on a nonexistent producer.
 
+The remote wrapper now excludes root artifacts/.cache and every nested Cargo
+target directory, matching the source snapshot's cache policy. A real-rsync ARM
+host regression fails before this fix and passes afterward, retaining nested
+firmware artifacts and deterministic fixture directories. Its SSH/Cargo endpoints
+are test fixtures, so it launches no guest. Raw results stay under ignored
+target/parallel-arm-integration/remote-deployment-review/. Runner selection and
+the historical demo route remain unchanged at this checkpoint; the integrated
+ARM desktop demo will use the separately qualified combined profile.
+
 The genuine browser PCM checkpoint (`3f94b90`) is integrated after parent review
 of the callback worker, twelve unsafe FFI/owner sites, immutable staged PCM,
 device retirement and explicit single-CPU profiles. Parent authenticated the
@@ -231,8 +240,9 @@ Scoped source and language-boundary review is recorded in
 Native audio now additionally qualifies physical pause/drain/replay/resume,
 source replacement/worker handoff, explicit device pending-DMA discard/reopen
 and lossless FLAC decode with complete waveform/Ended checks. The public
-PlaybackStream pending-discard method and combined shell/derp media/video remain
-separate gates. The complete ARM xtask suite replays retained lifecycle, source
+PlaybackStream pending-discard method is now independently reviewed in a
+separate diagnostic interleaving; combined shell/derp media/video remains open.
+The complete ARM xtask suite replays retained lifecycle, source
 replacement and final-raster data; nine sound tests and real TLS/range controls
 pass. Exact run paths and limits are in
 [the consumer record](../personality/browser-audio/README.md) and
