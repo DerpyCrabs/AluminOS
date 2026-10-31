@@ -77,14 +77,15 @@ hardware/rates and generic mixing remain open. The trait has one backend; a
 second audio backend/conformance milestone is not claimed.
 
 The later explicit BrowserAudio contract combines GPU, network, two input
-functions and sound with the firmware boot block/host bridge. The latest real
-ARM guest on parent555492d reports seven PCI functions and exercises actual GPU
-scanout, physical input, authenticated HTTP and decoded FLAC playback. Exact
+functions and sound with the firmware boot block/host bridge. The real
+ARM guest at that parent555492d checkpoint reports seven PCI functions and
+exercises actual GPU scanout, physical input, authenticated HTTP and decoded FLAC playback. Exact
 launch and source evidence: `run-1793403849316626138-4146975`, child
 `aarch64-browser-audio-1793403888916909773-4146975`. It uses KVM, one CPU and the
 explicitly authorized8GiB memory profile; the earlier2GiB failure is retained.
 The shell feature and full derp app/video consumer are not qualified by that
-browser diagnostic. No combined ShellAudio admission was added.
+browser diagnostic. That checkpoint added no combined ShellAudio admission;
+the later explicit desktop/media profile is recorded below.
 
 ## Nonblocking periods
 
@@ -102,7 +103,8 @@ polls completion, and again passes the actual stereo WAV checker and panel/quit
 gate. Frozen run `target/xtask/logs/run-1793398059955089077-3800615`, boot evidence
 `aarch64-audio-1793398080006434491-3800615`; command log is local
 `artifacts/platform/audio-async-guest.log`. No engine-owner spin wait is required
-by the queued API; a genuine browser consumer is still being implemented.
+by the queued API. At that checkpoint the genuine browser consumer was still
+being implemented; later consumer and combined-app evidence is linked below.
 
 Parent review verified the async run's trait/driver hashes against `55a92b9`,
 read its clean panel/QMP result and reran the actual WAV verifier on ARM. A
@@ -146,3 +148,40 @@ missing-completion quarantine. Logs remain in local ignored
 `audio-discard-guest-green1.log` and `audio-discard-tests-green.log`.
 This proves real device discard and native wiring; explicit PlaybackStream
 pending-discard control/destructor coverage is a separate consumer gate.
+
+## Reviewed combined desktop/audio inventory
+
+The later explicit [browser-desktop-media profile](../../board/qemu-virt/browser-desktop-media-profile.md)
+uses one KVM CPU and 8192 MiB on the allocated Spark1 tree. Its actual handoff02
+run `target/xtask/logs/run-1793409800954704877-299686/`, child
+`aarch64-browser-desktop-media-1793409845447678181-299686`, reports one PCI root,
+one bus and seven functions. The frozen argv names modern virtio GPU, keyboard,
+tablet, sound and network functions; firmware boot block and the host bridge
+complete the inventory. The guest confirms both modern input functions. Exact
+argv-derived inventory and serial lines are retained in ignored
+artifacts/platform/combined-audio-handoff02/platform-inventory.json.
+
+The actual combined guest exercises GPU composition, physical pointer/keyboard,
+authenticated host media delivery and genuine decoded native PCM. Physical
+Ctrl+W closes an audio app during playback; its old PCM worker discards, retires
+and closes before the FIFO barrier permits native removal. The restored library
+scanout matches retained browser pixels. Ctrl+Shift+T reopens the same AppWindowId
+with a fresh ViewId and new PCM worker, which plays the full host WAVE. Parent
+review `f819b09` additionally rejects audio retirement after FIFO/native removal;
+the real run satisfies the stricter order. Exact typed identity, device counters,
+waveform, rendered output, controls and limitations are in
+[the combined qualification record](../../tests/desktop-media/README.md).
+This is scoped audio-window handoff evidence, not general app/UI acceptance.
+
+Video remains a real red in the same hardware class: H.264/AAC exists in the
+frozen codec closure, but planar decoded video has no reachable CPU YUV
+presentation path in the accepted LibGfx/Skia call chain. A standalone public
+matrix helper does not repair that call chain. No new GPU/controller, replacement
+decoder, strong-symbol wrapper, modified archive or new active candidate was
+introduced. A source-level CPU-port candidate requires separate approval.
+
+Host-owned Derp file operations still require no native block persistence.
+Native persistent storage, sound input, arbitrary rates/hardware and general
+mixing remain unsupported. No unused controllers were added. The explicit
+combined case still reports unverified while moving video is missing; broader
+normal-text, clipboard and IME acceptance are separate integration gates.
