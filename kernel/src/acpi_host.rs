@@ -1269,7 +1269,7 @@ mod native {
         /// only. In particular, never call Host::now_ns's mutable-State fallback.
         #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
         pub(crate) fn note_primary_idle_activity(&self) {
-            let Ok(cpu)=crate::arch::runtime::current_cpu_index() else {self.activity.disable();return;};
+            let Some(cpu)=crate::arch::runtime::current_cpu_index() else {self.activity.disable();return;};
             if cpu!=0 || !self.admission.shared_read_allowed(cpu) {self.activity.disable();return;}
             let Some(counter)=&self.counter else {self.activity.disable();return;};
             match counter.now_ns() {
