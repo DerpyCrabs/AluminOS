@@ -38,4 +38,37 @@ freezer-script attempt remain in `gc-root-tests01.log` and `gc-root-freeze01.log
 The explicit immutable bundle is
 `target/gc-root-store01/gcrootdiagnostic01`, descriptor
 `c7526e62d5e19de1920c9a044a937ad596624409afa88214089acf5bbfae4674`.
-Guest root-origin classification remains pending.
+The exact-source UI replay first records the invalid root at stage 1 with kind
+`VM`, before conservative gathering. Its raw results are in the UI worktree's
+`artifacts/workspace/gc-root-replay01/analysis01/`; this identifies the source
+category, not the corrupting operation.
+
+## VM context diagnostic
+
+`vm_context.py` prepares a second logging-only derivative. During embedder
+gathering, a scoped live-block query lets the actual VM collector report an
+invalid scalar or value-span root with its execution context, span/index and
+encoded value. A final VM-root scan covers roots outside execution contexts.
+The query is inactive outside the embedder callback. Neither diagnostic drops
+roots or changes decoding, marking or execution-context layout.
+
+```sh
+python3 -B toolchains/cxx/gc-root-diagnostic/test_vm.py
+python3 -B toolchains/cxx/gc-root-diagnostic/vm_context.py SDK PARENT OBJECTS
+python3 -B toolchains/cxx/gc-root-diagnostic/package_vm.py PARENT OBJECTS SDK \
+  NEW-CANDIDATE gcvmcontext01
+```
+
+Both original objects rebuild byte for byte before compilation of the changed
+sources. Exactly `Heap.cpp.o` and `VM.cpp.o` change; archive order and every
+other member/input remain exact. Actual production-function fixtures verify
+retained roots, value-span provenance and scoped membership. Their original
+collector fails the logging assertion.
+
+Spark2 preparation, executable tests and packaging are retained in
+`artifacts/gc-vm01/`, `artifacts/gc-vm-tests03.log`,
+`artifacts/gc-vm-package01.log` and `target/gc-vm-freeze01/` under the parent
+diagnostic tree above. Earlier fixture failures remain alongside them. The
+opt-in store entry is `target/gc-root-store01/gcvmcontext01`, descriptor
+`4cd845e0769d95f3798b209bf68fa7ad4f8f9cd7b2a6b550d766eac185f953d0`.
+Its guest context classification remains pending; defaults stay unchanged.

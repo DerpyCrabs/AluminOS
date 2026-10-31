@@ -22,14 +22,14 @@ capacity = load('gc_root_capacity', ROOT/'toolchains/cxx/native-capacity/package
 sha, record = prepare.sha, prepare.record
 
 
-def delta(before, after, replacement):
+def delta(before, after, replacement, member='Heap.cpp.o'):
     if [r['name'] for r in before] != [r['name'] for r in after]:
         raise ValueError('archive names/order changed')
-    if sum(r['name'] == 'Heap.cpp.o' for r in before) != 1:
+    if sum(r['name'] == member for r in before) != 1:
         raise ValueError('unique Heap member required')
-    if [a['name'] for a, b in zip(before, after) if a != b] != ['Heap.cpp.o']:
+    if [a['name'] for a, b in zip(before, after) if a != b] != [member]:
         raise ValueError('only Heap may change')
-    if next(r['sha256'] for r in after if r['name'] == 'Heap.cpp.o') != replacement:
+    if next(r['sha256'] for r in after if r['name'] == member) != replacement:
         raise ValueError('replacement bytes differ')
 
 

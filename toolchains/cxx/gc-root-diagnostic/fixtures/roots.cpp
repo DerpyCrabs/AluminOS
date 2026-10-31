@@ -22,6 +22,14 @@ struct HeapRoot {
     void const* location = nullptr;
 };
 enum class IterationDecision { Continue };
+#ifdef CONTEXT_BRIDGE
+extern "C" bool aluminos_gc_root_is_outside(uintptr_t);
+template<class T> struct TemporaryChange {
+    T& variable; T old;
+    TemporaryChange(T& variable, T value) : variable(variable), old(variable) { variable = value; }
+    ~TemporaryChange() { variable = old; }
+};
+#endif
 constexpr bool HEAP_DEBUG = false;
 template<class... T> void dbgln(char const*, T const&...) { }
 struct Event { unsigned stage = 0, kind = 0; FlatPtr cell = 0, location = 0; };
@@ -58,6 +66,10 @@ struct Heap {
     std::vector<RootCollection> m_root_hash_maps;
     template<class F> void for_each_block(F f) { f(block); }
     void m_gather_embedder_roots(HashMap<Cell*, HeapRoot>& roots) {
+#ifdef CONTEXT_BRIDGE
+        assert(aluminos_gc_root_is_outside(reinterpret_cast<FlatPtr>(invalid())));
+        assert(!aluminos_gc_root_is_outside(reinterpret_cast<FlatPtr>(valid())));
+#endif
         roots.set(valid(), HeapRoot { HeapRoot::Type::VM });
         roots.set(invalid(), HeapRoot { HeapRoot::Type::VM });
     }
@@ -71,7 +83,13 @@ int main() {
     Heap heap;
     HashMap<Cell*, HeapRoot> roots;
     HashTable<HeapBlock*> blocks;
+#ifdef CONTEXT_BRIDGE
+    assert(!aluminos_gc_root_is_outside(reinterpret_cast<FlatPtr>(Heap::invalid())));
+#endif
     heap.gather_roots(roots, blocks);
+#ifdef CONTEXT_BRIDGE
+    assert(!aluminos_gc_root_is_outside(reinterpret_cast<FlatPtr>(Heap::invalid())));
+#endif
     assert(blocks.contains(&heap.block));
     assert(roots.size() == 4 && roots.contains(heap.valid()) && roots.contains(nullptr));
     assert(roots.contains(Heap::invalid()) && roots.contains(Heap::other_invalid()));

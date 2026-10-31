@@ -58,21 +58,21 @@ def transform(source):
     return source
 
 
-def prepare(sdk, parent, output):
+def compile_component(sdk, parent, output, relative, source_sha, archive_name, archive_sha, member, member_sha, transform_source):
     if output.exists() or output.is_relative_to(sdk) or output.is_relative_to(parent):
         raise ValueError('fresh external output required')
-    source = sdk/'native-source/ladybird/Libraries/LibGC/Heap.cpp'
+    source = sdk/'native-source/ladybird'/relative
     database = sdk/'build/aarch64-browser/compile_commands.json'
     compiler = sdk/'host/usr/lib/llvm-19/bin/clang++'
-    for path, expected in [(source, SOURCE), (database, DATABASE), (compiler, COMPILER),
-                           (parent/'descriptor.json', PARENT), (parent/'liblagom-gc.a', ARCHIVE)]:
+    for path, expected in [(source, source_sha), (database, DATABASE), (compiler, COMPILER),
+                           (parent/'descriptor.json', PARENT), (parent/archive_name, archive_sha)]:
         if sha(path) != expected:
             raise ValueError('pinned diagnostic input differs: ' + str(path))
-    names = subprocess.check_output(['ar', 't', str(parent/'liblagom-gc.a')], text=True).splitlines()
-    if names.count('Heap.cpp.o') != 1:
-        raise ValueError('one predecessor Heap member required')
-    original_member = subprocess.check_output(['ar', 'p', str(parent/'liblagom-gc.a'), 'Heap.cpp.o'])
-    if hashlib.sha256(original_member).hexdigest() != MEMBER:
+    names = subprocess.check_output(['ar', 't', str(parent/archive_name)], text=True).splitlines()
+    if names.count(member) != 1:
+        raise ValueError('one predecessor member required')
+    original_member = subprocess.check_output(['ar', 'p', str(parent/archive_name), member])
+    if hashlib.sha256(original_member).hexdigest() != member_sha:
         raise ValueError('predecessor member differs')
     rows = [r for r in json.loads(database.read_text()) if r['file'] == str(source)]
     if len(rows) != 1:
@@ -85,9 +85,9 @@ def prepare(sdk, parent, output):
         raise ValueError('existing ARM native ABI required')
     output.mkdir(parents=True)
     (output/'original.cpp').write_bytes(source.read_bytes())
-    (output/'parent-Heap.cpp.o').write_bytes(original_member)
-    patched = output/'Heap.cpp'
-    patched.write_text(transform(source.read_text()))
+    (output/('parent-'+member)).write_bytes(original_member)
+    patched = output/Path(relative).name
+    patched.write_text(transform_source(source.read_text()))
     env = dict(os.environ, LD_LIBRARY_PATH=str(sdk/'host/usr/lib/aarch64-linux-gnu'))
     for key in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH'):
         env.pop(key, None)
@@ -97,17 +97,22 @@ def prepare(sdk, parent, output):
     record(output/'base-command.json', base)
     with (output/'base.log').open('wb') as log:
         subprocess.run(base, cwd=row['directory'], env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    if sha(output/'base-rebuilt.o') != MEMBER:
+    if sha(output/'base-rebuilt.o') != member_sha:
         raise ValueError('SDK does not reproduce actual predecessor; do not package')
     args = original.copy()
     args[args.index('-c')+1] = str(patched)
-    args[args.index('-o')+1] = str(output/'Heap.cpp.o')
+    args[args.index('-o')+1] = str(output/member)
     record(output/'command.json', args)
     with (output/'compile.log').open('wb') as log:
         subprocess.run(args, cwd=row['directory'], env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    record(output/'provenance.json', dict(source=sha(source), patched=sha(patched), predecessor=MEMBER,
-        object=sha(output/'Heap.cpp.o'), parent=PARENT, archive=ARCHIVE, compiler=COMPILER,
+    record(output/'provenance.json', dict(source=sha(source), patched=sha(patched), predecessor=member_sha,
+        object=sha(output/member), parent=PARENT, archive=archive_sha, compiler=COMPILER,
         database=DATABASE, recipe=sha(__file__), diagnostic_only=True, gc_algorithm_changed=False))
+
+
+def prepare(sdk, parent, output):
+    compile_component(sdk, parent, output, 'Libraries/LibGC/Heap.cpp', SOURCE,
+                      'liblagom-gc.a', ARCHIVE, 'Heap.cpp.o', MEMBER, transform)
 
 
 if __name__ == '__main__':
