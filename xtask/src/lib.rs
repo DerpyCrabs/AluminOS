@@ -7,6 +7,7 @@ pub mod network;
 pub mod launch;
 pub mod display;
 pub mod block;
+pub mod x86_inputs;
 pub mod memory_probe;
 pub mod mapping_benchmark;
 pub mod memory_compare;

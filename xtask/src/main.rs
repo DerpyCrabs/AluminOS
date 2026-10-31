@@ -1232,6 +1232,12 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
 fn run() -> Result<()> {
     let requested: Vec<String> = env::args().skip(1).collect();
     let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
+    let x86_inputs = xtask::x86_inputs::Selection::select(
+        target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
+            && matches!(action.as_str(), "build" | "run" | "test"),
+        env::var_os("ALUMINOS_X86_CXX_ENTRY_ROOT").map(PathBuf::from),
+        env::var_os("ALUMINOS_X86_CXX_BRIDGE_OBJECT").map(PathBuf::from),
+    )?;
     let idle_selector=env::var("ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS").ok();
     if idle_selector.as_deref().is_some_and(|value|value!="0") {
         if target!="aarch64" {return Err("idle counters require explicit ARM target".into());}
@@ -1331,8 +1337,16 @@ fn run() -> Result<()> {
         } else {
             let freezer = if target == "aarch64" { "toolchains/cxx/arm-activation/browser-inputs.py" }
                 else { "toolchains/cxx/browser-inputs.py" };
-            checked(Command::new("python3").arg(source.join(freezer))
-                .arg(invocation.join("browser-inputs")))?;
+            let mut command = Command::new("python3");
+            command.arg(source.join(freezer)).arg(invocation.join("browser-inputs"));
+            if let Some(selection) = &x86_inputs {
+                selection.append_to(&mut command);
+                fs::write(invocation.join("x86-cxx-selection.json"), serde_json::to_vec_pretty(&serde_json::json!({
+                    "entry_root": selection.entry_root, "bridge_object": selection.bridge_object,
+                    "payload_authentication": "unchanged browser-inputs.py pins",
+                }))?)?;
+            }
+            checked(&mut command)?;
         }
     }
     if let Some(selection)=&desktop_media_selection {
