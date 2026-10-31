@@ -1260,7 +1260,7 @@ fn run() -> Result<()> {
         if target!="aarch64" {return Err("idle counters require explicit ARM target".into());}
         xtask::desktop_media::idle_feature(Arch::Aarch64,selected_case.ok_or("idle counters require explicit combined case")?,idle_selector.as_deref())?;
     }
-    if selected_case==Some(ImageCase::BrowserVideo) {xtask::video::validate_selection(|key|env::var(key).ok())?;}
+    if selected_case==Some(ImageCase::BrowserVideo) {xtask::video::validate_selection_for_arch(if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64},|key|env::var(key).ok())?;}
     let desktop_media_selection=if selected_case==Some(ImageCase::BrowserDesktopMedia) {
         Some(xtask::desktop_media::Selection::from_env_for_arch(if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64})?)
     } else {None};

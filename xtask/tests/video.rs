@@ -26,3 +26,18 @@ fn video_rejects_other_candidates_platforms_memory_and_ambient_diagnostics(){
     }
     assert!(xtask::video::validate_selection(|_|None).is_err());
 }
+
+#[test]
+fn x86_video_uses_only_its_own_candidate_and_normal_object() {
+    let inputs=|key:&str|match key {
+        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(xtask::x86_candidate::CANDIDATE.into()),
+        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/target/x86-normal.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),_=>None,
+    };
+    xtask::video::validate_selection_for_arch(Arch::X86_64,inputs).unwrap();
+    xtask::video::validate_selection_for_arch(Arch::X86_64,|key|if key=="ALUMINOS_X86_BROWSER_CANDIDATE"{Some(xtask::x86_candidate::ORIGINAL.into())}else{inputs(key)}).unwrap();
+    assert!(xtask::video::validate_selection_for_arch(Arch::Aarch64,inputs).is_err());
+    for (key,value) in [("ALUMINOS_X86_BROWSER_CANDIDATE",xtask::video::CANDIDATE),
+        ("ALUMINOS_AUDIO_PLATFORM","/target/arm.o@a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113")] {
+        assert!(xtask::video::validate_selection_for_arch(Arch::X86_64,|name|if name==key{Some(value.into())}else{inputs(name)}).is_err());
+    }
+}
