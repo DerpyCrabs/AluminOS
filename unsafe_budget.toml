@@ -643,3 +643,4 @@ version = 1
 "personality/derp-desktop/tests/support/attachment_fixture.rs" = 0
 "apps/derp/src/local.rs" = 0
 "apps/derp/tests/local.rs" = 0
+"tests/browser-services/tests/id_admission.rs" = 7 # System allocator delegation with one armed rejection.

@@ -34,3 +34,22 @@ fn sse_close_waits_real_finish_and_mailbox_backpressure_returns_bytes(){
     hub.push(key,b"changed".to_vec()).unwrap();let rejected=hub.push(key,b"backpressure".to_vec()).unwrap_err();assert_eq!(rejected,b"backpressure");
     let body=next(&mut hub);hub.cancel_generation(Generation(4));assert_eq!(hub.decision(&body),Decision::Skip);assert!(!hub.retired(Generation(4)));hub.complete(body).unwrap();let finish=next(&mut hub);assert_eq!(hub.decision(&finish),Decision::CancelledFinish);hub.complete(finish).unwrap();assert!(hub.retired(Generation(4)));
 }
+#[test]
+fn cancelled_reservation_rejects_commit_until_explicit_abort(){
+    let mut hub=Ledger::memory_backed();let key=hub.reserve(Generation(9)).unwrap();
+    assert!(hub.cancel(key));let reply=reply(b"unpublished",false);
+    let pointer=match &reply.body{Body::Finite(bytes)=>bytes.as_ptr(),_=>unreachable!()};
+    let returned=hub.commit(key,reply).unwrap_err();
+    assert_eq!(match &returned.body{Body::Finite(bytes)=>bytes.as_ptr(),_=>unreachable!()},pointer);
+    assert!(hub.take().unwrap().is_none());assert!(!hub.retired(Generation(9)));
+    assert!(hub.abort(key));assert!(hub.retired(Generation(9)));assert!(!hub.abort(key));
+}
+#[test]
+fn invalid_status_returns_exact_reply_and_keeps_reservation_abortable(){
+    let mut hub=Ledger::memory_backed();let key=hub.reserve(Generation(3)).unwrap();
+    let mut reply=reply(b"retained",false);reply.status=600;
+    let pointer=match &reply.body{Body::Finite(bytes)=>bytes.as_ptr(),_=>unreachable!()};
+    let returned=hub.commit(key,reply).unwrap_err();assert_eq!(returned.status,600);
+    assert_eq!(match &returned.body{Body::Finite(bytes)=>bytes.as_ptr(),_=>unreachable!()},pointer);
+    assert!(hub.take().unwrap().is_none());assert!(hub.abort(key));assert!(hub.retired(Generation(3)));
+}

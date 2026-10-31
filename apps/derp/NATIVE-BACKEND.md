@@ -69,3 +69,10 @@ Five ARM regressions pass in `artifacts/derp/native-local-green01.log`, with
 architecture checks in `native-local-policy01.log`; the pre-implementation
 failure remains in `native-local-red01.log`. Run the app package command above
 with `--test local`. This component alone installs no route or native server.
+
+Follow-up `native-local-green02.log` covers seven tests, adding cancelled
+uncommitted reservation → rejected commit → explicit abort and invalid-status
+owned-reply return. `id-reservation-red01.log`/`id-reservation-green01.log` show
+actual allocator rejection at global browser request admission: failure leaves
+the identity retryable, and successful admission reserves the subsequent mapping
+insert without allocation. The full browser-service package and policy pass.

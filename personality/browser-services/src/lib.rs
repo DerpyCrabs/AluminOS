@@ -340,10 +340,16 @@ impl<T: Copy + PartialEq> Default for IdMap<T> {
     }
 }
 impl<T: Copy + PartialEq> IdMap<T> {
+    /// Reserve the mapping slot before starting any service operation. No
+    /// foreign callback or other insertion may intervene before insert().
+    pub fn reserve(&mut self) -> Result<(), Error> {
+        self.active.try_reserve(1).map_err(|_| Error::Other)
+    }
     pub fn admit(&mut self, cpp: u64) -> Result<(), Error> {
         if cpp <= self.last {
             return Err(Error::Unsupported);
         }
+        self.reserve()?;
         self.last = cpp;
         Ok(())
     }
