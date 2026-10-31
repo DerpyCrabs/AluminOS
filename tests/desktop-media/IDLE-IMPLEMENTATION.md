@@ -175,18 +175,32 @@ retain all reductions/receipts. Exact orchestration and offline analysis are
 Host State, selector or WFI integration. A fresh input receipt may withhold idle
 for at most 16ms and 4,096 fresh checks. Additional inputs within that window
 invalidate old receipts but cannot extend expiry or refill its budget. Observing
-time without input never creates a window. Receipts bind both instance and
-nonwrapping generation. Expiry equality ends the hint; budget exhaustion,
+time without input never creates a window. Input receipts bind an authenticated
+source instance and nonwrapping epoch; each is consumed at most once. Expiry
+uses owner receipt time, not consumer time or host injection time. Replayed or
+older publications cannot restart a window. The previous expiry remains a
+watermark: a late batch received inside it cannot extend it after expiry.
+Separate eligibility receipts bind the grace instance and accepted generation.
+Expiry equality ends the hint; budget exhaustion,
 clock regression, timestamp overflow and generation exhaustion never wrap or
 manufacture activity. Changed/foreign receipts require a fresh observation.
 NoHint/Exhausted remove only this additional veto: the existing complete
 scheduler/source/lease/architecture handshake still owns every sleep decision.
 
-Five pure cases execute in both existing host-module embeddings (10 ARM tests),
-passing in `target/idle-activity-contract02.log`. Reproduce on Spark1 with pinned
+Eight pure cases execute in both existing host-module embeddings (16 ARM tests),
+passing in `target/idle-activity-contract03.log`. The earlier 10-test checkpoint
+remains in `idle-activity-contract02.log`. Reproduce on Spark1 with pinned
 Cargo and platform-bin tools, two jobs:
 `cargo +nightly-2026-10-26 test --manifest-path tests/architecture/Cargo.toml --lib primary_idle_activity`.
 The initial missing-C-toolchain PATH failure remains in `idle-activity-contract01.log`.
+
+`target/idle-activity-negatives01/` retains an exact extracted production-module
+control (eight tests pass) and three single-guard mutants. Allowing epoch replay,
+using consumer time for expiry, or forgetting the expired window each causes
+the corresponding real regression assertion to fail. Sources, compiler/test
+commands, logs and full production-source hash are retained in `receipt.json`;
+the exact extraction/mutation runner is `target/verify_activity_design.py`.
+This is pure-contract evidence, not an atomic-publication or guest qualification.
 
 The proposed later owner hook is one optional call in `NativeOwner::poll_input`
 before logging/routing, guarded by unsuspended output and an actually nonempty

@@ -60,6 +60,24 @@ pub(crate) mod primary_idle_activity {
     use core::sync::atomic::{AtomicUsize,Ordering};
     pub(crate) const MAX_WINDOW_NS:u64=16_000_000;
     pub(crate) const MAX_CHECKS:u32=4096;
+    fn identity()->Option<usize> {
+        static NEXT:AtomicUsize=AtomicUsize::new(1);
+        NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()
+    }
+    #[derive(Clone,Copy,Debug)]
+    pub(crate) struct InputReceipt {source:usize,generation:u64,received:u64}
+    /// Pure producer model only; not an atomic publication implementation.
+    pub(crate) struct Source {owner:usize,generation:u64,last_now:Option<u64>,disabled:bool}
+    impl Source {
+        pub(crate) fn new()->Option<Self> {Some(Self {owner:identity()?,generation:0,last_now:None,disabled:false})}
+        pub(crate) fn input(&mut self,now:u64)->Option<InputReceipt> {
+            if self.disabled {return None;}
+            if self.last_now.is_some_and(|previous|now<previous) {self.disabled=true;return None;}
+            let Some(generation)=self.generation.checked_add(1) else {self.disabled=true;return None;};
+            self.generation=generation;self.last_now=Some(now);
+            Some(InputReceipt {source:self.owner,generation,received:now})
+        }
+    }
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub(crate) struct Receipt {owner:usize,generation:u64,disabled:bool}
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -69,15 +87,14 @@ pub(crate) mod primary_idle_activity {
     }
     struct Window {expires:u64,remaining:u32}
     pub(crate) struct Grace {
-        owner:usize,generation:u64,disabled:bool,last_now:Option<u64>,
+        owner:usize,source:usize,generation:u64,disabled:bool,last_now:Option<u64>,last_input:Option<u64>,
         window_ns:u64,checks:u32,window:Option<Window>,
     }
     impl Grace {
-        pub(crate) fn new(window_ns:u64,checks:u32)->Option<Self> {
+        pub(crate) fn new(source:&Source,window_ns:u64,checks:u32)->Option<Self> {
             if window_ns==0 || window_ns>MAX_WINDOW_NS || checks==0 || checks>MAX_CHECKS {return None;}
-            static NEXT:AtomicUsize=AtomicUsize::new(1);
-            let owner=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()?;
-            Some(Self {owner,generation:0,disabled:false,last_now:None,window_ns,checks,window:None})
+            Some(Self {owner:identity()?,source:source.owner,generation:0,disabled:false,last_now:None,last_input:None,
+                window_ns,checks,window:None})
         }
         pub(crate) fn receipt(&self)->Receipt {Receipt {owner:self.owner,generation:self.generation,disabled:self.disabled}}
         fn clock(&mut self,now:u64)->bool {
@@ -85,17 +102,20 @@ pub(crate) mod primary_idle_activity {
             if self.last_now.is_some_and(|previous|now<previous) {self.disabled=true;return false;}
             self.last_now=Some(now);true
         }
-        /// One actual input batch may start a window. Further batches within it
-        /// invalidate old receipts but cannot extend expiry or refill the budget.
-        /// False permanently disables this optional hint after clock/epoch overflow.
-        pub(crate) fn input(&mut self,now:u64)->bool {
+        /// Consume a new source-bound input, at most once. Expiry is based on
+        /// physical receipt time, never consumer time. Late batches belonging
+        /// to the previous window cannot extend it, even after it has expired.
+        pub(crate) fn observe(&mut self,input:InputReceipt,now:u64)->bool {
+            if input.source!=self.source || input.generation<=self.generation {return false;}
             if !self.clock(now) {return false;}
-            let Some(generation)=self.generation.checked_add(1) else {self.disabled=true;return false;};
-            if self.window.as_ref().is_none_or(|window|now>=window.expires) {
-                let Some(expires)=now.checked_add(self.window_ns) else {self.disabled=true;return false;};
+            if input.received>now || self.last_input.is_some_and(|previous|input.received<previous) {
+                self.disabled=true;return false;
+            }
+            let Some(expires)=input.received.checked_add(self.window_ns) else {self.disabled=true;return false;};
+            if self.window.as_ref().is_none_or(|window|input.received>=window.expires) {
                 self.window=Some(Window {expires,remaining:self.checks});
             }
-            self.generation=generation;true
+            self.generation=input.generation;self.last_input=Some(input.received);true
         }
         /// A changed/foreign receipt requires a fresh outer-loop observation.
         /// It never consumes budget or refreshes activity. Only a fresh receipt
@@ -104,7 +124,7 @@ pub(crate) mod primary_idle_activity {
             if receipt!=self.receipt() {return Decision::Changed;}
             if !self.clock(now) {return Decision::Exhausted;}
             let Some(window)=self.window.as_mut() else {return Decision::NoHint;};
-            if now>=window.expires {self.window=None;return Decision::NoHint;}
+            if now>=window.expires {return Decision::NoHint;}
             if window.remaining==0 {return Decision::Exhausted;}
             window.remaining-=1;Decision::Veto
         }
@@ -112,59 +132,98 @@ pub(crate) mod primary_idle_activity {
     #[cfg(test)]
     mod tests {
         use super::*;
+        fn setup(window:u64,checks:u32)->(Source,Grace) {
+            let source=Source::new().unwrap();let grace=Grace::new(&source,window,checks).unwrap();(source,grace)
+        }
+        fn input(source:&mut Source,state:&mut Grace,now:u64)->InputReceipt {
+            let receipt=source.input(now).unwrap();assert!(state.observe(receipt,now));receipt
+        }
         #[test]
         fn primary_idle_activity_requires_input_and_expires_at_equality() {
-            let mut state=Grace::new(16,3).unwrap();
+            let (mut source,mut state)=setup(16,3);
             for now in [0,1,100] {assert_eq!(state.decision(state.receipt(),now),Decision::NoHint);}
-            assert!(state.input(100));let receipt=state.receipt();
+            input(&mut source,&mut state,100);let receipt=state.receipt();
             assert_eq!(state.decision(receipt,115),Decision::Veto);
             assert_eq!(state.decision(receipt,116),Decision::NoHint);
             assert_eq!(state.decision(receipt,117),Decision::NoHint);
         }
         #[test]
         fn primary_idle_activity_burst_cannot_extend_or_refill_exhausted_window() {
-            let mut state=Grace::new(16,2).unwrap();assert!(state.input(100));
+            let (mut source,mut state)=setup(16,2);input(&mut source,&mut state,100);
             assert_eq!(state.decision(state.receipt(),100),Decision::Veto);
-            let old=state.receipt();assert!(state.input(110));
+            let old=state.receipt();input(&mut source,&mut state,110);
             assert_eq!(state.decision(old,110),Decision::Changed);
             assert_eq!(state.decision(state.receipt(),110),Decision::Veto);
-            assert!(state.input(115));
+            input(&mut source,&mut state,115);
             assert_eq!(state.decision(state.receipt(),115),Decision::Exhausted);
             assert_eq!(state.decision(state.receipt(),116),Decision::NoHint);
-            assert!(state.input(116));
+            input(&mut source,&mut state,116);
             assert_eq!(state.decision(state.receipt(),116),Decision::Veto);
         }
         #[test]
         fn primary_idle_activity_receipts_bind_instance_and_generation() {
-            let mut first=Grace::new(16,1).unwrap();let mut second=Grace::new(16,1).unwrap();
-            assert!(first.input(0));assert!(second.input(0));
+            let (mut source,mut first)=setup(16,1);let (mut other,mut second)=setup(16,1);
+            input(&mut source,&mut first,0);let foreign=input(&mut other,&mut second,0);
+            assert!(!first.observe(foreign,0));
             assert_eq!(first.decision(second.receipt(),0),Decision::Changed);
-            let old=first.receipt();assert!(first.input(1));
+            let old=first.receipt();input(&mut source,&mut first,1);
             assert_eq!(first.decision(old,1),Decision::Changed);
             assert_eq!(first.decision(first.receipt(),1),Decision::Veto);
             assert_eq!(first.decision(first.receipt(),1),Decision::Exhausted);
         }
         #[test]
         fn primary_idle_activity_clock_and_generation_exhaustion_never_wrap() {
-            let mut state=Grace::new(16,3).unwrap();assert!(state.input(100));let receipt=state.receipt();
+            let (mut source,mut state)=setup(16,3);input(&mut source,&mut state,100);let receipt=state.receipt();
             assert_eq!(state.decision(receipt,99),Decision::Exhausted);
             assert_eq!(state.decision(receipt,100),Decision::Changed);
-            assert!(!state.input(100));assert_eq!(state.decision(state.receipt(),100),Decision::Exhausted);
-            let mut state=Grace::new(16,3).unwrap();assert!(!state.input(u64::MAX-15));
-            assert!(!state.input(u64::MAX));assert!(!state.decision(state.receipt(),u64::MAX).withholds_idle());
-            let mut state=Grace::new(16,3).unwrap();state.generation=u64::MAX;
-            let old=state.receipt();assert!(!state.input(0));assert_eq!(state.generation,u64::MAX);
-            assert_eq!(state.decision(old,0),Decision::Changed);
-            assert_eq!(state.decision(state.receipt(),0),Decision::Exhausted);
+            assert!(!state.observe(source.input(100).unwrap(),100));assert_eq!(state.decision(state.receipt(),100),Decision::Exhausted);
+            let (mut source,mut state)=setup(16,3);assert!(!state.observe(source.input(u64::MAX-15).unwrap(),u64::MAX-15));
+            assert!(!state.observe(source.input(u64::MAX).unwrap(),u64::MAX));assert!(!state.decision(state.receipt(),u64::MAX).withholds_idle());
+            let (mut source,mut state)=setup(16,3);source.generation=u64::MAX-1;
+            let last=input(&mut source,&mut state,0);assert!(source.input(1).is_none());assert_eq!(source.generation,u64::MAX);
+            assert!(!state.observe(last,16));assert_eq!(state.decision(state.receipt(),16),Decision::NoHint);
+            let mut source=Source::new().unwrap();assert!(source.input(100).is_some());
+            assert!(source.input(99).is_none());assert!(source.input(101).is_none());
         }
         #[test]
         fn primary_idle_activity_configuration_and_no_hint_grant_no_sleep_authority() {
+            let source=Source::new().unwrap();
             for (window,checks) in [(0,1),(MAX_WINDOW_NS+1,1),(1,0),(1,MAX_CHECKS+1)] {
-                assert!(Grace::new(window,checks).is_none());
+                assert!(Grace::new(&source,window,checks).is_none());
             }
-            assert!(Grace::new(MAX_WINDOW_NS,MAX_CHECKS).is_some());
+            assert!(Grace::new(&source,MAX_WINDOW_NS,MAX_CHECKS).is_some());
             assert!(!Decision::NoHint.withholds_idle());assert!(!Decision::Exhausted.withholds_idle());
             assert!(Decision::Changed.withholds_idle());assert!(Decision::Veto.withholds_idle());
+        }
+        #[test]
+        fn primary_idle_activity_cached_publication_cannot_restart_grace() {
+            let (mut source,mut state)=setup(16,1);let cached=input(&mut source,&mut state,100);
+            assert_eq!(state.decision(state.receipt(),100),Decision::Veto);
+            assert!(!state.observe(cached,110));assert_eq!(state.decision(state.receipt(),110),Decision::Exhausted);
+            assert_eq!(state.decision(state.receipt(),116),Decision::NoHint);
+            assert!(!state.observe(cached,200));assert_eq!(state.decision(state.receipt(),200),Decision::NoHint);
+            let expired=source.input(117).unwrap();assert!(state.observe(expired,200));
+            assert_eq!(state.decision(state.receipt(),200),Decision::NoHint);
+            input(&mut source,&mut state,201);assert_eq!(state.decision(state.receipt(),201),Decision::Veto);
+        }
+        #[test]
+        fn primary_idle_activity_delayed_burst_uses_original_receipt_time() {
+            let (mut source,mut state)=setup(16,3);input(&mut source,&mut state,100);
+            let pending=source.input(115).unwrap();
+            assert_eq!(state.decision(state.receipt(),116),Decision::NoHint);
+            assert!(state.observe(pending,120));assert_eq!(state.decision(state.receipt(),120),Decision::NoHint);
+            let after_expiry=source.input(117).unwrap();assert!(state.observe(after_expiry,120));
+            assert_eq!(state.decision(state.receipt(),132),Decision::Veto);
+            assert_eq!(state.decision(state.receipt(),133),Decision::NoHint);
+            assert!(!state.observe(pending,133));
+        }
+        #[test]
+        fn primary_idle_activity_invalid_publication_does_not_create_activity() {
+            let (mut source,mut state)=setup(16,3);let stamp=source.input(200).unwrap();
+            assert!(!state.observe(stamp,100));assert_eq!(state.decision(state.receipt(),100),Decision::Exhausted);
+            let (mut source,mut state)=setup(16,3);input(&mut source,&mut state,100);
+            let mut broken=source.input(101).unwrap();broken.received=99;
+            assert!(!state.observe(broken,101));assert_eq!(state.decision(state.receipt(),101),Decision::Exhausted);
         }
     }
 }
