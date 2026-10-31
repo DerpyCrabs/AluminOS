@@ -1208,6 +1208,10 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/native-capacity/test_package.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_fallback_reference.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
+    for script in ["tests/desktop-ux/test_display.py", "tests/desktop-ux/test_arm.py",
+        "tests/input-latency/test_compare_idle.py"] {
+        checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
+    }
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-workspace")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
