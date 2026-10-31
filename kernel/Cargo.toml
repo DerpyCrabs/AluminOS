@@ -52,6 +52,7 @@ test-browser-desktop-media = ["test-browser-audio-large", "test-browser-shell", 
 test-browser-local-desktop = ["test-browser-desktop-media"]
 test-browser-idle-counters = ["test-browser-desktop-media"]
 native-primary-idle = ["dep:aluminos-scheduler"]
+native-primary-idle-activity = ["native-primary-idle"]
 test-browser-primary-idle = ["test-browser-desktop-media", "native-primary-idle"]
 test-primary-idle-probe-legacy = ["test-primary-idle-probe"]
 test-primary-idle-probe = ["test-display", "native-primary-idle", "dep:aluminos-scheduler"]

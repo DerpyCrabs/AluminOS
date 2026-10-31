@@ -44,6 +44,23 @@ fn deadline_policy_is_explicit_and_closed_before_provisioning() {
 }
 
 #[test]
+fn activity_policy_is_opt_in_and_requires_physical_input_profile() {
+    use xtask::desktop_media::idle_policy_feature as select;
+    for (case,latency) in [(ImageCase::BrowserDesktopMedia,false),(ImageCase::BrowserGpu,true)] {
+        assert_eq!(select(Arch::Aarch64,case,Some("deadline-activity"),latency).unwrap(),Some("native-primary-idle-activity"));
+        assert_eq!(select(Arch::Aarch64,case,None,latency).unwrap(),None);
+        assert_eq!(select(Arch::Aarch64,case,Some("deadline"),latency).unwrap(),Some("native-primary-idle"));
+        assert!(select(Arch::X86_64,case,Some("deadline-activity"),latency).is_err());
+    }
+    for case in [ImageCase::PrimaryIdle,ImageCase::Browser,ImageCase::BrowserGpu,ImageCase::BrowserAudio,ImageCase::BrowserSpeedometerSmp] {
+        assert!(select(Arch::Aarch64,case,Some("deadline-activity"),false).is_err());
+    }
+    for value in ["activity","Deadline-activity","deadline-activity\n","deadline-activity; true"] {
+        assert!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some(value),false).is_err());
+    }
+}
+
+#[test]
 fn desktop_media_audio_and_candidate_selection_never_cross_architectures() {
     use xtask::desktop_media::{self,Selection};
     let arm=format!("/target/arm.o@{}",desktop_media::AUDIO_SHA);

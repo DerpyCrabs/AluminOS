@@ -28,7 +28,8 @@ pub fn idle_policy_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&
         Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::PrimaryIdle=>Ok(None),
         Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::BrowserDesktopMedia=>Ok(Some("native-primary-idle")),
         Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::BrowserGpu && latency=>Ok(Some("native-primary-idle")),
-        _=>Err("native idle policy requires explicit ARM combined, latency-fixture or native-probe case and legacy or deadline".into()),
+        Some("deadline-activity") if arch==Arch::Aarch64 && (case==ImageCase::BrowserDesktopMedia || case==ImageCase::BrowserGpu && latency)=>Ok(Some("native-primary-idle-activity")),
+        _=>Err("native idle policy requires an explicit ARM case: legacy/deadline for combined, latency-fixture or native-probe; deadline-activity for combined or latency-fixture".into()),
     }
 }
 pub fn validate_origin(value:&str)->Result<(),String>{

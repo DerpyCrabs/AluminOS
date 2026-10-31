@@ -169,10 +169,11 @@ frozen guest directories. `comparison.json`/`comparison-exit.json` record failur
 retain all reductions/receipts. Exact orchestration and offline analysis are
 `target/{run_latency_comparison02,analyze_input02,authenticate_input02}.py`.
 
-## Dormant activity-grace design
+## Opt-in activity-grace staging
 
-`acpi_host::primary_idle_activity` is pure bookkeeping only, with no input,
-Host State, selector or WFI integration. A fresh input receipt may withhold idle
+`acpi_host::primary_idle_activity` started as a pure bookkeeping contract. Its
+separate `native-primary-idle-activity` feature now adds atomic publication and
+one unsuspended, nonempty physical-input hint. A fresh receipt may withhold idle
 for at most 16ms and 4,096 fresh checks. Additional inputs within that window
 invalidate old receipts but cannot extend expiry or refill its budget. Observing
 time without input never creates a window. Input receipts bind an authenticated
@@ -202,14 +203,23 @@ commands, logs and full production-source hash are retained in `receipt.json`;
 the exact extraction/mutation runner is `target/verify_activity_design.py`.
 This is pure-contract evidence, not an atomic-publication or guest qualification.
 
-The proposed later owner hook is one optional call in `NativeOwner::poll_input`
-before logging/routing, guarded by unsuspended output and an actually nonempty
-event slice. Publication must use immutable atomic bookkeeping, not mutable
-Host State access from the foreign owner context. The dispatcher alone consumes
-the grace. No hook is installed while parent owns GC/root diagnosis. A separate
-opt-in selection, fresh prospective Input03 and interactive CPU-cost measurement
-are required before any performance claim; neither event/callback semantics nor
-CPU placement may change. This design does not establish the Input02 tail cause.
+The owner hook uses an immutable counter capability and a source-bound atomic
+channel, with checked odd/even epochs and coherent scalar snapshots. It neither
+borrows Host State nor retries a racing publication. Only the admitted foreground
+dispatcher mutates grace; freshness is checked before and after timer arm. The
+existing sleep lease, permit and architecture checks remain unchanged. Thirty
+ARM executions and four guard-removal negatives pass in Spark1's
+`target/idle-activity-atomic02.log` and `target/idle-activity-atomic-negatives01/`.
+
+`ALUMINOS_NATIVE_IDLE_POLICY=deadline-activity` explicitly admits this feature
+only for the ARM combined profile or ARM input-latency fixture. Legacy, default
+and existing deadline selections are unchanged; native timer probes and other
+targets reject the new selector. Gated runtime compilation and the prospective
+Input03/CPU plans remain qualification gates, not outcomes. Input03 must pass
+the unchanged per-kind p50/p99 rule; interactive process/vCPU cost must stay
+within 10 percentage points of both deadline controls' worse mean, and idle CPU
+must still fall at least 50% below both legacy controls in each app state.
+This staging does not establish the Input02 tail cause or justify promotion.
 
 ## Reproduction
 
