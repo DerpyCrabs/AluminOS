@@ -230,12 +230,13 @@ discard/destruction and the integrated shell/app guest remain open.
 
 ## Current reviewed integration
 
-Main through `602768b` includes actual EffectWeb/Ladybird panel, retained browser
+Main through `6a208f9` includes the EffectWeb/Ladybird panel, retained browser
 composition, physical popup/title move/corner resize and the one-Registry app
-adapter. The native Derp launcher admits owned root work; physical ready/render
-has now passed, while control/lifecycle gates remain open. The bootstrap native snapshot
-still needs full dynamic window metadata. Rapid keyboard delivery and genuine
-renderer-stop failure/retry gates remain active shell work.
+adapter. The native snapshot reports real z-order, roles, geometry, title and URL.
+Physical app launch/render and two successive native-X retirement cycles pass,
+including renderer join, FIFO completion and continued primary/shell interaction.
+Keyboard close/reopen, browser creation/navigation, per-view Interaction/IME and
+combined media/mode-change workflows remain required gates.
 
 Parent ARM regressions corrected generic Busy input loss and title focus routing,
 and checked the adapter's rejected-capture cleanup, NeverStarted-only rollback,
