@@ -68,8 +68,19 @@ static ErrorOr<void> complete_transfer(u64 view,u64 generation,bool success)
 {
     if(aluminos_derp_v1_complete_transfer(view,generation,success))return failed();return {};
 }
-static ErrorOr<u64> begin_close(u64 view) {u64 token=0;if(aluminos_derp_v1_begin_close(view,&token))return failed();return token;}
-static ErrorOr<void> finish_close(u64 view,u64 token,bool ready) {if(aluminos_derp_v1_finish_close(view,token,ready))return failed();return {};}
+static ErrorOr<u64> begin_close(u64 view)
+{
+    u64 token=0;auto status=aluminos_derp_v1_begin_close(view,&token);
+    dbgln("derp-native close-begin view={} token={} status={}",view,token,status);
+    if(status)return failed();return token;
+}
+static ErrorOr<void> finish_close(u64 view,u64 token,bool ready)
+{
+    auto status=aluminos_derp_v1_finish_close(view,token,ready);
+    // ready=true admits owned stop work; it does not itself prove quiescence.
+    dbgln("derp-native close-finish view={} token={} ready={} status={}",view,token,ready,status);
+    if(status)return failed();return {};
+}
 }
 extern "C" void aluminos_derp_v1_configure()
 {

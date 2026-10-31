@@ -611,3 +611,23 @@ acceptance follows. Data: `artifacts/derp/native-image64-reopen/`, manifest
 86abd1185f6c50db2ba80554321558c2e510c153891d10a263b43776f71837fd.
 The earlier62/63 finite viewing/control/close results and all older failures are
 preserved. No engine/archive/CPU-video candidate changes were consumed.
+
+UNQUALIFIED asynchronous-veto checkpoint at the requested scope freeze: fresh
+source65 compiled all eight C++ objects, linked the ARM kernel and rendered the
+root app (58.997s); its new close-begin/finish scalar logs were not exercised by
+an actual close. `ready=true` records stop-queue admission, never quiescence.
+`native-veto66` failed at CopyTarget navigation (51.144s), before any host job,
+held response or close/veto. The cut selection remained active; the retained
+harness correction now waits native Ctrl-release ACK, clears JS selection with
+Escape and waits its release ACK before navigation. It has NOT been rerun.
+The host-only bounded transfer gate's two transport controls pass, including
+same-job repeated-poll withholding; actual failed-transfer/veto/lease behavior
+remains unqualified. Source66 and all failed data are retained, manifest
+fe3730158ce73ae9c468ca93f0e8aa80b1f1dc41390a7a326fc8b1c8279cf888.
+
+Owned Spark3 cleanup is recorded in
+`artifacts/derp/freeze-2026-10-31/cleanup.json`: twenty owned backends stopped,
+zero remaining; no owned guest/proxy/HTTPS fixture remains. Failed runs, backend
+state and source caches remain on disk. The later explicit x86 parity request
+reopens only native app/binding/window/clipboard/feed work; no further async-veto
+experiments or CPU-video candidate changes are included.

@@ -22,8 +22,9 @@ def text_row_rendered(frame):
 parser=argparse.ArgumentParser()
 parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
 parser.add_argument('--origin',default='http://127.0.0.1:31983')
-parser.add_argument('--workflow',choices=('text','clipboard','feed','scheduler','scheduler-four','edit','keys','image'),default='text')
+parser.add_argument('--workflow',choices=('text','clipboard','feed','scheduler','scheduler-four','edit','keys','image','veto'),default='text')
 parser.add_argument('--library',type=Path)
+parser.add_argument('--proxy-upstream',type=int)
 parser.add_argument('--primary-content-probe',action='store_true')
 parser.add_argument('--feed-close-mode',choices=('chrome','shortcut'),default='chrome')
 parser.add_argument('--paste-mode',choices=('shortcut','toolbar'),default='shortcut')
@@ -39,7 +40,7 @@ if a.workflow=='edit':
  if not a.library or not a.library.resolve().is_relative_to(root/'artifacts'):raise ValueError('owned ignored editable library required')
  if (a.library.resolve()/'arm-notes.txt').is_symlink():raise ValueError('editable fixture must be a regular owned file')
  if (a.library.resolve()/'arm-notes.txt').read_bytes()!=b'Derp ARM acceptance document\n':raise ValueError('fresh exact editable fixture required; preserve prior writes')
-if a.workflow in ('clipboard','keys'):
+if a.workflow in ('clipboard','keys','veto'):
  if not a.library or not a.library.resolve().is_relative_to(root/'artifacts'):raise ValueError('owned ignored library required')
  library=a.library.resolve()
  if (library/'CopyTarget/Source').exists() or (library/'MoveTarget/Source').exists():raise ValueError('fresh owned clipboard library required; preserve prior run')
@@ -90,8 +91,17 @@ args[fat_index]=fat_argument.replace(str(original_fat),str(fat))
 for i,arg in enumerate(args):
  if 'if=pflash' in arg and 'readonly=on' not in arg:
   source=arg.split('file=',1)[1];mode.fresh_arm_vars(boot,out/'VARS.fd');args[i]=arg.replace(source,str(out/'VARS.fd'))
-result={'clipboard_copy':False,'clipboard_move':False,'clipboard_cleared':False,'text_window':False,'native_close':False,'native_veto':False,'native_reopen':False,'media_acceptance':False};process=server=None;started=time.monotonic()
+result={'clipboard_copy':False,'clipboard_move':False,'clipboard_cleared':False,'text_window':False,'native_close':False,'native_veto':False,'native_reopen':False,'media_acceptance':False};process=server=proxy=None;started=time.monotonic()
 try:
+ if a.workflow=='veto':
+  origin=re.fullmatch(r'http://127\.0\.0\.1:(\d+)',a.origin)
+  if not origin or not a.proxy_upstream:raise ValueError('owned loopback proxy/upstream required')
+  with (out/'transfer-proxy.log').open('wb') as log:
+   proxy=subprocess.Popen([sys.executable,str(root/'apps/derp/tests/transfer_gate.py'),str(out/'transfer-gate'),'--port',origin[1],'--upstream',str(a.proxy_upstream)],cwd=root,stdout=log,stderr=subprocess.STDOUT)
+  deadline=time.monotonic()+5
+  while not (out/'transfer-gate/ready').exists():
+   if proxy.poll() is not None or time.monotonic()>deadline:raise RuntimeError('owned transfer gate startup failed')
+   time.sleep(.02)
  with (https/'requests.log').open('wb') as log:
   server=subprocess.Popen([sys.executable,str(root/'xtask/https_fixture.py'),'serve_browser',str(https)],cwd=root,env=dict(os.environ,ALUMINOS_DERP_ORIGIN=a.origin),stdout=log,stderr=subprocess.STDOUT)
   deadline=time.monotonic()+10
@@ -300,6 +310,78 @@ try:
       traces=scheduler.snapshots(text());assert {trace['view'] for trace in traces}=={3,4},'missing/overflowed diagnostic trace'
       (out/'scheduler-traces.json').write_text(json.dumps(traces,indent=2)+'\n')
       (out/'scheduler-snapshots.log').write_text('\n'.join(line for line in text().splitlines() if 'DERP-SCHED-SNAPSHOT' in line)+'\n')
+     elif a.workflow=='veto':
+      result['async_transfer_veto']=False;result['leader_veto_lease']=False
+      library=a.library.resolve();payload=b'Native clipboard ARM payload\n';gate=out/'transfer-gate'
+      def chord(*names):
+       for down,keys in ((True,names),(False,reversed(names))):
+        for name in keys:call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
+      def await_log(after,needle,timeout=5):
+       deadline=time.monotonic()+timeout
+       while needle not in text()[after:]:
+        if time.monotonic()>deadline:raise TimeoutError('native acknowledgement '+needle)
+        time.sleep(.01)
+      after=len(text()) # Select Source with native Ctrl held through mouse release.
+      call('input-send-event',{'events':[{'type':'key','data':{'down':True,'key':{'type':'qcode','data':'ctrl'}}}]})
+      await_log(after,'key: LeftControl, state: Pressed, modifiers: 4')
+      after=len(text());click(200,340);await_log(after,'modifiers: 2, dx: 0, dy: 0 } result=Ok(Completed)')
+      after=len(text());call('input-send-event',{'events':[{'type':'key','data':{'down':False,'key':{'type':'qcode','data':'ctrl'}}}]})
+      await_log(after,'key: LeftControl, state: Released, modifiers: 0')
+      chord('ctrl','x')
+      wait('veto-cut',lambda frame,serial:'derp-native clipboard-set view=3 count=1 cut=true accepted=true' in serial and oracle.match_body(*frame,serial,view=3))
+      source_window=scheduler.focused_window(text());assert source_window is not None
+      starts=re.findall(r'derp-feed delivery view=(\d+) channel=(\d+) epoch=(\d+) kind=0',text());assert len(starts)==1 and starts[0][0]=='3'
+      original_lease=int(starts[0][2])
+      streams=re.findall(r'https-admission cpp=(\d+) path=/api/events/stream accepted-before=\d+',text());assert len(streams)==2
+      primary_cpp,old_cpp=map(int,streams)
+      click(85,20);wait('veto-launcher4',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True));click(180,310)
+      wait('veto-library4',lambda frame,serial:native.ready_for_view(serial,4) and oracle.match_body(*frame,serial,view=4) and oracle.match_overlay(*frame,serial))
+      click(410,20);deadline=time.monotonic()+5
+      while scheduler.focused_window(text())!=source_window:
+       if time.monotonic()>deadline:raise TimeoutError('veto source native focus ACK')
+       time.sleep(.01)
+      after=len(text());key('esc') # Clear JS file selection; preserve the native cut clipboard.
+      await_log(after,'key: Escape, state: Released, modifiers: 0')
+      click(200,244)
+      wait('veto-copytarget',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=CopyTarget&offset=0 status=200' in requests() and oracle.match_body(*frame,serial,view=3))
+      click(646,141) # The unchanged toolbar helper registers the real pending transfer flush.
+      deadline=time.monotonic()+10
+      while not (gate/'held.json').exists():
+       if time.monotonic()>deadline:raise TimeoutError('actual job response held')
+       time.sleep(.01)
+      assert 'derp-native clipboard-read view=3 generation=1 count=1 cut=true' in text()
+      capture('veto-held.ppm');before=len(text())
+      regions=native.body_region_bounds(next(r for v,_,_,_,r in oracle.proofs(text()) if v==3));ax,ay,aw,ah=regions
+      click(ax+aw-20,ay-18)
+      deadline=time.monotonic()+5
+      while not (begin:=re.search(r'derp-native close-begin view=3 token=(\d+) status=0',text()[before:])):
+       if time.monotonic()>deadline:raise TimeoutError('actual native Closing admission')
+       time.sleep(.01)
+      token=int(begin[1]);assert token>0
+      capture('veto-closing-held.ppm')
+      assert 'Shell retirement cancel view=3' not in text(),'producer stopped before flush resolved'
+      assert not (gate/'timed-out').exists() and not (gate/'overflow').exists()
+      (out/'veto-release-observation.json').write_text(json.dumps({'token':token,'serial_bytes':len(text()),'held':json.loads((gate/'held.json').read_text()),'host_ns':time.monotonic_ns()},indent=2)+'\n')
+      (gate/'release').write_text('native Closing admitted, release genuine job body\n')
+      wait('veto-failed-live',lambda frame,serial:f'derp-native close-finish view=3 token={token} ready=false status=0' in serial and 'derp-native clipboard-complete view=3 generation=1 success=false accepted=true' in serial and oracle.match_body(*frame,serial,view=3) and oracle.match_overlay(*frame,serial))
+      assert (library/'Source/payload.txt').read_bytes()==payload and not (library/'CopyTarget/Source').exists()
+      assert 'Shell retirement cancel view=3' not in text() and 'derp-native closed view=3' not in text()
+      assert len(re.findall(r'derp-feed delivery view=\d+ channel=\d+ epoch=\d+ kind=0',text()))==1
+      assert not re.search(r'derp-feed delivery view=3 channel=\d+ epoch=\d+ kind=1',text())
+      result['async_transfer_veto']=True;result['leader_veto_lease']=True;result['veto_token']=token
+      before=len(requests());click(180,141)
+      wait('veto-retry-home',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=&offset=0 status=200' in requests()[before:] and oracle.match_body(*frame,serial,view=3))
+      click(200,292)
+      wait('veto-retry-target',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=MoveTarget&offset=0 status=200' in requests() and oracle.match_body(*frame,serial,view=3))
+      before=len(text());click(646,141)
+      wait('veto-retried',lambda frame,serial:'derp-native clipboard-read view=3 generation=1 count=1 cut=true' in serial[before:] and 'derp-native clipboard-complete view=3 generation=1 success=true accepted=true' in serial and (library/'MoveTarget/Source/payload.txt').exists() and (library/'MoveTarget/Source/payload.txt').read_bytes()==payload and not (library/'Source').exists() and oracle.match_body(*frame,serial,view=3))
+      result['veto_retry_same_generation']=True
+      click(ax+aw-20,ay-18)
+      wait('veto-close-handoff',lambda frame,serial:native.feed_handoff(serial,3,original_lease,old_cpp,primary_cpp) and oracle.match_body(*frame,serial,view=4) and oracle.match_overlay(*frame,serial))
+      result['veto_close_handoff']=native.feed_handoff(text(),3,original_lease,old_cpp,primary_cpp)
+      before=len(requests());click(200,292)
+      wait('veto-survivor-progress',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=MoveTarget&offset=0 status=200' in requests()[before:] and native.source_folder_rendered(*frame) and oracle.match_body(*frame,serial,view=4) and oracle.match_overlay(*frame,serial))
+      result['veto_surviving_app_progress']=True
      elif a.workflow=='image':
       result['image_rendered']=False;result['image_rotated']=False;result['image_original_size']=False
       click(200,244)
@@ -491,5 +573,6 @@ except Exception as error:result['error']=f'{type(error).__name__}: {error}';rai
 finally:
  if process and process.poll() is None:process.terminate();process.wait(timeout=10)
  if server and server.poll() is None:server.terminate();server.wait(timeout=10)
+ if proxy and proxy.poll() is None:proxy.terminate();proxy.wait(timeout=10)
  result['elapsed_seconds']=round(time.monotonic()-started,3);(out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
  print(json.dumps(result,indent=2))
