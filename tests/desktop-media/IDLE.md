@@ -129,3 +129,11 @@ counter proposal must distinguish native service polls, runnable owner jobs,
 due timers, actual wait entry/return and wake reasons. Shared owner/runtime
 instrumentation requires coordination with shell activation/input work first;
 these results authorize no shared refresh-clock change.
+
+Parent verification passes nine ARM controls and independently replays all raw
+phases/captures. It also binds each parsed sample to its raw `/proc` record and
+the vCPU identity returned by QMP. Before that check, changing parsed vCPU ticks
+and recomputing summaries falsely reported roughly50% while preserving raw
+records near100%; the strengthened verifier rejects that counterexample and
+still accepts unchanged03. No guest rerun follows from this verifier-only fix.
+Parent data: ignored target/parallel-arm-integration/idle-review/.

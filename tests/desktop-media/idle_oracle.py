@@ -33,6 +33,22 @@ def cpu_delta(samples,ticks_per_second):
         result[kind+'_cpu_seconds']=seconds;result[kind+'_cpu_percent']=seconds/wall*100
     return result
 
+def bind_samples(samples,host,packets):
+    """Bind parsed counters to raw /proc fields and the actual QMP vCPU thread."""
+    process,thread=host.get('qemu_pid'),host.get('vcpu_tid')
+    if any(type(pid) is not int or pid<=0 for pid in (process,thread)):raise ValueError('invalid owned process/thread identity')
+    queries={p['host-command'].get('id') for p in packets if p.get('host-command',{}).get('execute')=='query-cpus-fast'}
+    replies=[p['return'] for p in packets if p.get('id') in queries and 'return' in p]
+    if len(queries)!=1 or len(replies)!=1 or not isinstance(replies[0],list) or len(replies[0])!=1:raise ValueError('one actual QMP vCPU query required')
+    cpu=replies[0][0]
+    if not isinstance(cpu,dict) or cpu.get('cpu-index')!=0 or cpu.get('thread-id')!=thread:raise ValueError('QMP vCPU identity differs from measurement')
+    for sample in samples:
+        for kind,pid in [('process',process),('vcpu',thread)]:
+            raw=sample.get('raw_'+kind+'_stat')
+            if not isinstance(raw,str):raise ValueError('raw proc stat missing')
+            parsed=parse_stat(raw)
+            if parsed!=sample.get(kind) or parsed['pid']!=pid:raise ValueError('CPU sample differs from raw owned process/thread')
+
 def live_views(serial):
     serial=serial[:serial.rfind('\n')+1]
     live={}
@@ -136,6 +152,7 @@ def replay(directory):
     result=json.loads((path/'result.json').read_text());serial=(path/'serial.log').read_text(errors='replace');requests=(path/'https/requests.log').read_text()
     packets=[json.loads(line) for line in (path/'qmp.jsonl').read_text().splitlines()]
     host=json.loads((path/'host.json').read_text());rows=phases(result,packets,serial,requests,host['clock_ticks'])
+    bind_samples([sample for row in rows for sample in row['samples']],host,packets)
     mode.quit_acknowledged(packets)
     inputs=json.loads((path/'inputs.json').read_text())
     for name,key in [('executed-helper.py','helper_sha256'),('executed-oracle.py','oracle_sha256')]:

@@ -2,14 +2,15 @@
 """Host-measurement accounting/contamination controls; no performance claims."""
 import copy,sys,unittest
 sys.dont_write_bytecode=True
-from idle_oracle import parse_stat,cpu_delta,live_views,quiet_interval,metrics,tcp_owned,network,phases
+from idle_oracle import parse_stat,cpu_delta,bind_samples,live_views,quiet_interval,metrics,tcp_owned,network,phases
 
 def stat(pid=41,user=100,system=20,start=7,guest=80,comm='CPU ) 0/KVM'):
  fields=['0']*44;fields[0]='S';fields[11]=str(user);fields[12]=str(system);fields[17]='3';fields[19]=str(start);fields[21]='123';fields[40]=str(guest)
  return f'{pid} ({comm}) '+' '.join(fields)
 def sample(ns,user,system):
  # Guest time must actually advance to catch double-counting regressions.
- return {'monotonic_ns':ns,'read_span_ns':50,'process':parse_stat(stat(user=user,system=system,guest=user-20)),'vcpu':parse_stat(stat(pid=42,user=user-10,system=system-2,guest=user-30))}
+ process=stat(user=user,system=system,guest=user-20);vcpu=stat(pid=42,user=user-10,system=system-2,guest=user-30)
+ return {'monotonic_ns':ns,'read_span_ns':50,'process':parse_stat(process),'vcpu':parse_stat(vcpu),'raw_process_stat':process,'raw_vcpu_stat':vcpu}
 class Controls(unittest.TestCase):
  def test_stat_spaces_parentheses_and_guest_is_already_in_user(self):
   a=parse_stat(stat());self.assertEqual((a['pid'],a['user_ticks'],a['system_ticks'],a['start_ticks'],a['guest_ticks']),(41,100,20,7,80))
@@ -24,6 +25,14 @@ class Controls(unittest.TestCase):
    wrong=copy.deepcopy(rows);mutation(wrong)
    with self.assertRaises(ValueError):cpu_delta(wrong,100)
   with self.assertRaises(ValueError):cpu_delta(rows,0)
+ def test_raw_stats_and_qmp_bind_samples_to_the_owned_vm_thread(self):
+  rows=[sample(1_000_000_000,100,20),sample(2_000_000_000,130,30)]
+  host={'qemu_pid':41,'vcpu_tid':42}
+  packets=[{'host-command':{'execute':'query-cpus-fast','id':'cpu'}},{'id':'cpu','return':[{'cpu-index':0,'thread-id':42}]}]
+  bind_samples(rows,host,packets)
+  for mutate in [lambda r,h,p:r[0]['vcpu'].update(user_ticks=0),lambda r,h,p:h.update(vcpu_tid=43),lambda r,h,p:h.update(qemu_pid=45),lambda r,h,p:p[-1]['return'].append({'cpu-index':1,'thread-id':43}),lambda r,h,p:p.clear(),lambda r,h,p:r[0].pop('raw_vcpu_stat')]:
+   wrong,h,q=copy.deepcopy(rows),copy.deepcopy(host),copy.deepcopy(packets);mutate(wrong,h,q)
+   with self.assertRaises(ValueError):bind_samples(wrong,h,q)
  def test_only_actual_live_ready_apps_count(self):
   serial='derp-native launch view=3 status=0 producer=1 app=2 reopen=false\nderp-native ready view=3\nderp-native launch view=4 status=0 producer=1 app=3 reopen=false\n'
   self.assertEqual(live_views(serial),{3:True,4:False})
