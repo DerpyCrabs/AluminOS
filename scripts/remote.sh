@@ -32,9 +32,9 @@ case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;;
 if [[ -n "$runner_override" ]]; then
     [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]] || { echo 'Runner selection requires aarch64 and spark-1, spark-2 or spark-3' >&2; exit 2; }
 fi
-case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
-case "$image_case:$target" in audio:aarch64|browser-audio:aarch64|browser-scanout:aarch64|browser-gpu:aarch64|browser-gpu-smp:aarch64) ;;
-    audio:*|browser-audio:*|browser-scanout:*|browser-gpu:*|browser-gpu-smp:*) echo 'GPU/audio profiles require explicit aarch64' >&2; exit 2 ;;
+case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case:$target" in audio:aarch64|browser-audio:aarch64|browser-scanout:aarch64|browser-gpu:aarch64|browser-gpu-smp:aarch64|browser-desktop-media:aarch64) ;;
+    audio:*|browser-audio:*|browser-scanout:*|browser-gpu:*|browser-gpu-smp:*|browser-desktop-media:*) echo 'GPU/audio profiles require explicit aarch64' >&2; exit 2 ;;
 esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
 if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
@@ -81,7 +81,7 @@ run_one() {
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative" "$jobs"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN; do
+    for name in ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument

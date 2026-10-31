@@ -69,3 +69,18 @@ layout verification. Frozen source/build:
 Local red/green/build/probe logs remain under ignored
 `artifacts/platform/desktop-media-*`. This checkpoint is build/transport/profile
 evidence; actual combined guest/media/video/lifecycle acceptance stays open.
+
+Parent review accepts the closed launch/input composition, with no new guest
+unsafe sites or engine archive changes. Independent ARM checks pass three
+selection/contract regressions, eighteen existing launch checks, real accepted
+compiler/assets freezing, the explicit18444 TLS proxy despite a dead ambient
+origin, and standalone Audio isolation. The new case remains explicitly
+unverified in the guest verdict; it cannot pass from startup or image build.
+Parent results stay under ignored
+target/parallel-arm-integration/desktop-media-profile-review/.
+
+The remote wrapper admits this explicit ARM case and forwards the required
+runner-local inputs. With those environment paths already set for the chosen
+runner, use `./scripts/remote.sh run --target aarch64 --runner spark-1
+--case browser-desktop-media --timeout 120`. It does not provision the compiler,
+backend or assets. The default/demo route is unchanged pending full qualification.

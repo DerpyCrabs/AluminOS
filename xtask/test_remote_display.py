@@ -137,7 +137,8 @@ else:
                            ALUMINOS_SHELL_ASSETS=f"/runner/assets with spaces/$(touch {marker})",
                            ALUMINOS_SHELL_COMPILE_COMMANDS="/runner/read-only 'compiler'/commands.json",
                            ALUMINOS_AUDIO_BROWSER_MEMORY='8192', ALUMINOS_AUDIO_PLATFORM='/runner/normal.o@'+'a'*64,
-                           ALUMINOS_ARM_TRIAL_STORE='/runner/trials', ALUMINOS_ARM_BROWSER_CANDIDATE='accepted@'+'b'*64)
+                           ALUMINOS_ARM_TRIAL_STORE='/runner/trials', ALUMINOS_ARM_BROWSER_CANDIDATE='accepted@'+'b'*64,
+                           ALUMINOS_PAGE_LOAD='1')
             result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case','browser-gpu','--runner','spark-1'],env=profile,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
             args = json.loads(log.read_text().splitlines()[-1])
@@ -149,7 +150,7 @@ else:
             cargo.write_text('''#!/usr/bin/env python3
 import json, os
 from pathlib import Path
-keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE']
+keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD']
 Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) for key in keys}))
 ''')
             cargo.chmod(0o755)
@@ -165,10 +166,10 @@ Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) f
             actual = json.loads((root/'profile.json').read_text())
             self.assertEqual(actual['CARGO_BUILD_JOBS'],'2')
             for name in ['ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS',
-                         'ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE']:
+                         'ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD']:
                 self.assertEqual(actual[name],profile[name])
             self.assertFalse(marker.exists())
-            for case in ['audio','browser-audio','browser-scanout','browser-gpu','browser-gpu-smp']:
+            for case in ['audio','browser-audio','browser-scanout','browser-gpu','browser-gpu-smp','browser-desktop-media']:
                 result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case',case],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual(forwarded()[3],case)
