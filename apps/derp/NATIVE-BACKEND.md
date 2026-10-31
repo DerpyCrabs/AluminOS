@@ -22,7 +22,9 @@ and empty-folder removal, media ranges, initial feed and mutation resync,
 configuration derived from
 the Library write policy, and volatile view/sort/column/autosave/transition
 preferences. Other preference operations, virtual collections, file jobs,
-rendered in-OS workflows remain required work.
+further native app workflows remain required work. The bounded native Library/
+text replacement/save/cold-reopen/PNG workflow is now physically qualified;
+see NATIVE-HOST-GATE.md for exact scope, pins and retained failures.
 Unsupported operations fail explicitly; there is no external-server fallback.
 Creation is explicitly enabled only for a backend with `AtomicCreate`; old
 RAM/BTree routes do not advertise it. All success-response allocation precedes
@@ -30,7 +32,7 @@ namespace mutation. Recursive deletion, implicit parent creation, rename/copy,
 base64 creation and upload remain unsupported; nonempty-directory removal
 returns 501 without deleting anything. Missing parents fail instead of creating
 a partial path. The copied server comparison covers the supported subset.
-This is not complete copied-backend parity or live guest qualification.
+This is not complete copied-backend parity, audio or long-run stability acceptance.
 
 ## Storage and completion ownership
 
@@ -131,6 +133,7 @@ to its ignored `artifacts/derp/` directory; failed runs are retained.
 | Native preferences, rollback at every allocation, stale drafts and generation/resync | `native-settings-green02.log`, `native-settings-core01.log` |
 | Production population composition: all allocation failures, invalid paths, static reader and saved versions | `native-population-owner-green04.log` |
 | Twelve frontend/Library bundle and actual build-function controls; populated opt-in ARM link | `native-population-bundle-green02.log`, `native-population-kernel01.log`, `native-population-policy01.log` |
+| Actual ARM native Library/feed/Connected/text replacement/save/full-retire/cold-reopen/PNG | `native-host05/qualification01.json`, `native-host05/parent-replay01.json` |
 | Native create/save/remove ownership, all allocation failures and read-only/uninstalled guards | `native-file-personality01.log` (17 route tests), `native-file-policy01.log` |
 | Actual copied frontend path policy accepts the returned native root/file/nested permissions and rejects a read-only policy | `native-config-client-policy01.log` |
 | Current app suite, copied frontend schemas and populated ARM kernel/C++ link | `native-file-app01.log`, `native-file-frontend01.log`, `native-file-kernel01.log` |

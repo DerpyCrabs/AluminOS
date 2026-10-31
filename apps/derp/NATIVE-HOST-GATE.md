@@ -1,110 +1,74 @@
 # Native Library guest qualification
 
-`native_host.py` prepares and runs one ARM/KVM capsule with explicit kernel and
-prepared-descriptor hashes. Preparation starts no guest. The standard xtask
-freezer authenticates the candidate; the capsule checks the complete FAT set,
-source manifest, kernel, launch contract, QEMU, firmware, ROM, slirp and fresh
-VARS. An exclusive fsynced `run.claim` is created before clock or VM effects.
-A crash consumes that capsule; its unchanged `prepared.json` cannot reopen it.
-All executed repository helper modules/oracles are copied and hashed alongside
-the harness, including the QMP helper's transitive firmware module.
+The bounded Spark3 `native-host05` guest passes physical native selection,
+populated Library, real feed/green Connected, text replacement/save, complete
+retirement, cold reopening of the same app with a fresh view, and native PNG
+rendering. It completes17 stages and38 exact physical key transitions in44.20s;
+QEMU exits0, no owned processes remain and outside app API requests are zero.
+No host app backend serves this workflow. Storage is native and volatile.
 
-The gate uses the normal finite primary input fixture, with no outside app
-backend. It physically inspects/selects In AluminOS, launches a nonempty Library,
-requires actual local HTTP receipts and feed-backed rendered Connected, reads
-the original document, saves through the real editor, fully retires/reopens the
-same app with a fresh view and request, and renders the real four-quadrant PNG.
-Original text readiness uses the existing exact 29-byte glyph oracle. Each text
-keydown/up, including Ctrl+A and Ctrl+S, waits for its exact adopted token's
-successful completion. Saved/reopened pixels and receipts remain separate;
-exact replacement content needs inspection and is never inferred from a draft.
-Audio, full backend parity and GC stability are not qualified by this gate.
+The inspected original reads `Derp ARM acceptance document`; saved and freshly
+reopened views both read exactly `native saved 71`. Actual local callback
+receipts tie the write to cpp68/generation2/key66 and the cold read to
+cpp108/generation2/key106 after view4 retirement. App3 reopens as view5;
+views4,5,6 fully retire. The real PNG has red/green/blue/yellow quadrants.
+Raw automation's exact-content flag remains false by design; separate
+`manual-review.json` and `qualification01.json` record inspected content.
+Append, audio, full backend parity, long-run GC stability and default promotion
+remain unqualified. Earlier failed append evidence is preserved.
 
-Before selection and after selection commits, the harness writes a capture
-checkpoint and waits at most60 seconds for the agent's capture-hash-matched
-inspection record. These host-only records inject no guest script. The first
-confirms the enabled `In AluminOS` button at720,388; the second confirms the
-rendered selection has committed with no switch pending. No user permission is
-needed for these already authorized physical actions.
+All paths below are relative to
+`/home/crab/Projects/AluminOS-apps-20261031-c2806582/artifacts/derp/`:
 
-Spark3 raw preparation and controls stay under allocated `artifacts/derp/`:
-`native-host01/` and `native-host02/` preserve earlier no-guest images/capsules;
-`native-host-auth02.log` has six authentication/exclusive-claim/helper tests and
-`native-host-oracle03.log` has five local receipt/feed/retirement/key controls.
-Wrong-kernel and wrong-prepared-pin controls reject before guest effects.
-Physical qualification is still pending; these component checks are not a pass.
+| Evidence | Retained location |
+| --- | --- |
+| Raw completed guest, every capture/input/source/helper/claim | `native-host05/capsule/` |
+| Executed-helper replay,17 stages,38 keys, native receipts and cleanup | `native-host05/qualification01.json` |
+| Six rejected evidence corruptions; originals remain unchanged | `native-host05/negative-controls01/` |
+| Independent coordinator replay and visual inspection | `native-host05/parent-replay01.json` |
+| Earlier stale Server-popup failure; no app launched | `native-host03/` |
+| Earlier missing embedded completion diagnostic; Library rendered | `native-host04/` |
 
-A fresh `native-library02` fixture is provisioned by `prepare_media.py`, then
-separately frozen in Library mode. Its manifest pin is
-`82bd54d5eb40645ae9235b521afd26cacea21e4ea7c9399bd30c789f82d15008`;
-`arm-notes.txt` is exactly `Derp ARM acceptance document\n` (29 bytes). Older
-edited fixtures and failed append evidence remain untouched.
+The explicit frozen diagnostic candidate is
+`gcrootdiagnostic01@c7526e62d5e19de1920c9a044a937ad596624409afa88214089acf5bbfae4674`.
+Kernel SHA256 is `4d335514d849f68e5e683be97b1bb39792ee126d992189df47cb5822bf7070af`.
+Prepared capsule SHA256 is
+`8e6a6dfec8b2355944ba029bef4f94db5d948971f604d3b035f482e65c3b4694`.
+UI availability manifest is9c5fdb27…, native frontend manifest eac8af5b…,
+and the separate original29-byte Library fixture manifest is82bd54d5…;
+full pins and owned paths are in `native-host05/inputs.json`.
+No newer GC candidate is silently substituted for this passed input.
 
-The first actual native-host03 guest terminated at the Library-launch wait
-(87.46 seconds). Both inspected Server checkpoints passed: native availability
-was enabled and the selected label became In AluminOS. All native data/save/
-reopen/image flags remained false, with zero app launches/local admissions.
-There was no fatal/invalid-root/assertion record; timeout sampled a running guest.
-Owned QEMU and fixture cleanup completed with no processes remaining.
+`native_host.py` checks source/image/candidate/QEMU/firmware/ROM/slirp/fresh VARS,
+then exclusively creates and fsyncs `run.claim` before clock or VM effects.
+A crash consumes its capsule. All executed repository helper modules are copied
+and hashed, including the QMP helper's transitive firmware module. Agent-inspected
+capture checkpoints precede native selection and launching. Readiness requires
+fresh expected native interactive regions plus the latest retained overlay and
+current raster; identical selection geometry retains its Server-open anchor.
+The original document uses the existing exact29-byte glyph oracle. Each text
+keydown/up and Ctrl+A/Ctrl+S waits for that exact adopted token's success.
 
-The accepted `launcher-000.ppm` was actually the unchanged Server frame. A
-historical generic popup match let the queued Escape/Launcher actions be overtaken
-by the tile click. Native Launcher ownership was published after that pointer
-had already been routed to the primary browser. This establishes a harness
-classification failure, not an OS hit-region defect.
+Verbose-only `derp-local dispatch` receipts are emitted after actual synchronous
+Headers/Finish callbacks return, outside native State/masks, with no body logging
+or heap formatting. Finish status is computed once for callback and trace;
+Skip emits nothing. These receipts prove delivery, not frontend decoding alone.
+Start feed events carry a producer lease; Data events carry a consumer
+subscription. These typed identities are deliberately different.
 
-The corrected gate requires the expected latest native interactive-region batch
-and latest retained overlay matching the current raster, with physical-action
-anchors. Launcher is14,53,340,594; Server is650,53,360 with its current height.
-Dismissal must publish a fresh popup-free native panel. A committed selection
-retains the Server-open ownership anchor (identical geometry is deliberately
-deduplicated) and requires fresh selection-overlay pixels plus inspection.
-No fixed delay substitutes for these conditions. `actions.json` retains anchors.
+Reproduce qualification from retained bytes without starting a guest:
 
-Spark3 `native-popup-red01.log` / `native-popup-green02.log` retain the missing
-strict predicate and nine passing receipt/popup controls, including stale Server,
-queued Launcher, wrong region, missing freshness, changed raster and partial
-publication. `native_host_queue_replay.py CAPSULE FRESH_OUTPUT` authenticates the
-executed old helpers and classifies actual capture/serial offsets. The retained
-`native-host03/popup-classification02.json` accepts both original Server stages
-and rejects premature dismissal/Launcher stages under the corrected oracle.
-`native-host03/capsule/` retains every frame, input, source/helper manifest,
-claim, timeout and terminal audit. No failed image or data was replaced.
-A corrected guest needs a fresh reviewed capsule from the same unchanged image;
-no new OS build or native-hosting acceptance follows from this fixture fix.
+```sh
+python3 -B apps/derp/tests/native_host_qualify.py \
+  artifacts/derp/native-host05/capsule artifacts/derp/FRESH-qualification.json \
+  --prepared-sha256 8e6a6dfec8b2355944ba029bef4f94db5d948971f604d3b035f482e65c3b4694
+python3 -B apps/derp/tests/native_host_qualify_controls.py \
+  artifacts/derp/native-host05/capsule artifacts/derp/FRESH-negative-controls \
+  --prepared-sha256 8e6a6dfec8b2355944ba029bef4f94db5d948971f604d3b035f482e65c3b4694
+```
 
-The corrected native-host04 run passed fresh Launcher ownership and instantiated
-one native Library view. Its inspected `native-library-086.ppm` shows the real
-PNG, original29-byte document and WAV; retained native body and overlay source
-fingerprints match. Fifty-four local admissions ran in generation2, while the
-owned outside fixture served only `/shell-input`. No app backend was used.
-The gate stopped after78.58 seconds because its assumed `browser-response`
-diagnostics cover the legacy primary entry, not these embedded callbacks.
-All subsequent completion/Connected/save/reopen/media flags remain false.
-Cleanup found no owned processes and no fatal/assertion/invalid-root record.
-The capture, raw logs and `terminal-audit.json` remain in `native-host04/capsule/`.
-
-Source inspection also corrected a feed-oracle identity error: `derp_feed.rs`
-encodes the producer lease in kind0 and the consumer subscription in kind2.
-Observed Start3/Data2 is valid for subscription2. These typed identities must
-not be equated. `native-feed-identity-green01.log` retains nine passing controls
-with the corrected consumer check. No product feed failure follows from the
-former oracle assumption; actual rendered Connected is still required.
-
-The next diagnostic image adds verbose-only `derp-local dispatch` receipts after
-actual synchronous Headers/Finish callbacks return, outside State/IRQ masks.
-They contain only browser ID, generation, local request serial and sent status;
-there is no body logging. Finish status is computed once for callback and trace.
-Skip emits nothing. The native gate now links admission and these actual local
-receipts, rejecting legacy primary-only logs, wrong keys/generations and terminal
-records preceding headers. Dispatch is not frontend-decode or saved-data proof.
-
-Spark3 `native-dispatch-red01.log` retains the missing-receipt regressions;
-`native-dispatch-green03.log` has seven actual kernel-capture tests covering
-post-callback/no-allocation/no-borrow formatting, quiet/Skip, HTTP404, nested
-cancel6, storage/allocation error8, success0 and terminal ACK retention.
-`native-dispatch-boundaries01.log` includes the four actual common-admission
-controls, `native-dispatch-oracle01.log` has ten gate controls and
-`native-dispatch-policy02.log` passes source policy. `native-dispatch-green02.log`
-retains an aborted test fixture that incorrectly assumed an empty404 carried a
-content-type/body; production response behavior was preserved.
+Component logs remain in `native-dispatch-{red01,green03,boundaries01,oracle01,policy02}.log`.
+The green02 fixture abort assumed a content-type/body on an empty404; it remains
+retained. `native-popup-{red01,green02,replay02}.log` preserves the historical
+popup regression/classification; no OS hit-region defect was inferred. All
+failed images, edited fixtures and raw results remain unchanged.
