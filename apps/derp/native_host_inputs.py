@@ -1,0 +1,107 @@
+"""Authenticate build-only native image and a closed ARM launch template.
+
+No VM/server is started. Only a private FAT clock scalar is refreshed at launch;
+source snapshots, original images and the read-only candidate stay untouched.
+"""
+import hashlib,json,os,re,shlex,shutil,stat
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[2]
+CANDIDATE='c7526e62d5e19de1920c9a044a937ad596624409afa88214089acf5bbfae4674'
+FILES={'kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','boot-time','https-root.der','https-nonce','browser-resources.tar'}
+def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+def regular(path):
+    if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):raise ValueError('regular authenticated input required: '+str(path))
+def verify(path,expected):
+    regular(path)
+    if sha(path)!=expected:raise ValueError('authenticated input changed: '+str(path))
+def inventory(root):
+    if root.is_symlink() or not root.is_dir():raise ValueError('real input directory required')
+    result={}
+    for path in root.rglob('*'):
+        if path.is_symlink():raise ValueError('symlink in native image')
+        if path.is_dir():continue
+        regular(path);result[path.relative_to(root).as_posix()]=sha(path)
+    return result
+
+def prepare(invocation,template,out,kernel_sha):
+    if os.uname().machine!='aarch64':raise ValueError('assigned ARM KVM host required')
+    invocation,template,out=map(lambda path:Path(path).absolute(),(invocation,template,out))
+    if any(path.resolve()!=path for path in (invocation,template,out)):raise ValueError('canonical owned paths required')
+    if not re.fullmatch('[0-9a-f]{64}',kernel_sha or ''):raise ValueError('explicit lowercase kernel SHA256 required')
+    if not invocation.is_relative_to(ROOT/'target/xtask/logs') or not template.is_relative_to(ROOT/'target/xtask/logs'):raise ValueError('owned xtask invocation/template required')
+    if not any(out.is_relative_to(ROOT/name) for name in ('target','artifacts')) or out.exists():raise ValueError('fresh ignored output required')
+    source=invocation/'source';manifest=json.loads((invocation/'source-manifest.json').read_text())['files']
+    for name in ('kernel/src/derp_native.rs','kernel/src/browser_services.rs','xtask/https_fixture.py','board/qemu-virt/browser-gpu-launch-contract.txt'):
+        verify(source/name,manifest[name])
+    verify(invocation/'browser-inputs/candidate-evidence/descriptor.json',CANDIDATE)
+    fat=invocation/'build/aarch64/browser-gpu/fat';hashes=inventory(fat)
+    if set(hashes)!=FILES or hashes['kernel']!=kernel_sha:raise ValueError('closed populated native FAT/kernel required')
+    verify(invocation/'browser-kernel.elf',kernel_sha)
+    contract_path=source/'board/qemu-virt/browser-gpu-launch-contract.txt'
+    if (fat/'launch-contract').read_bytes()!=contract_path.read_bytes():raise ValueError('native image launch contract differs')
+    contract=dict(line.split('=',1) for line in contract_path.read_text().splitlines() if '=' in line)
+    args=shlex.split((template/'command.txt').read_text())
+    if args[:1]==['cd']:
+        if len(args)<4 or args[2]!='&&':raise ValueError('recorded command prefix differs')
+        args=args[3:]
+    env={}
+    if args[0].startswith('LD_LIBRARY_PATH='):env['LD_LIBRARY_PATH']=args.pop(0).split('=',1)[1]
+    for flag in ('-qmp','-vnc'):
+        while flag in args:index=args.index(flag);del args[index:index+2]
+    args=[arg for arg in args if arg!='-S']
+    import importlib.util
+    spec=importlib.util.spec_from_file_location('native_platform',ROOT/'apps/derp/native_platform.py');platform=importlib.util.module_from_spec(spec);spec.loader.exec_module(platform);platform.validate_replay('aarch64',args)
+    verify(Path(args[0]),contract['qemu-sha256'])
+    if not args[args.index('-machine')+1].startswith('virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off'):raise ValueError('ARM machine differs')
+    if any(arg.startswith(('wav,','virtio-sound-pci')) for arg in args):raise ValueError('audio needs separate qualified profile')
+    disks=[(i,arg) for i,arg in enumerate(args) if 'file=fat:ro:' in arg]
+    if len(disks)!=1:raise ValueError('one immutable FAT drive required')
+    code=[(i,arg) for i,arg in enumerate(args) if 'if=pflash' in arg and 'readonly=on' in arg];variables=[(i,arg) for i,arg in enumerate(args) if 'if=pflash' in arg and 'readonly=on' not in arg]
+    if len(code)!=1 or len(variables)!=1:raise ValueError('one CODE and one private VARS required')
+    verify(Path(code[0][1].split('file=',1)[1]),contract['aavmf-code-sha256'])
+    if args.count('-L')!=1:raise ValueError('one frozen ROM path required')
+    rom=Path(args[args.index('-L')+1])/'vgabios-ramfb.bin';verify(rom,contract['ramfb-legacy-rom-sha256'])
+    slirp=Path('/home/crab/qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu/libslirp.so.0.4.0');verify(slirp,contract['libslirp-sha256']);env['LD_LIBRARY_PATH']=str(slirp.parent)
+    vars_source=source/'toolchains/firmware/arm/evidence/artifacts/AAVMF_VARS.no-net.fd';verify(vars_source,contract['aavmf-pristine-vars-sha256'])
+    inventory(fat.parent/'https')
+    out.mkdir(parents=True);shutil.copytree(fat,out/'fat');shutil.copytree(fat.parent/'https',out/'https')
+    shutil.copyfile(vars_source,out/'VARS.fd');(out/'VARS.fd').chmod(0o600)
+    args[disks[0][0]]=disks[0][1].split('file=fat:ro:',1)[0]+'file=fat:ro:'+str(out/'fat')
+    args[variables[0][0]]=variables[0][1].split('file=',1)[0]+'file='+str(out/'VARS.fd')
+    gpu=[i+1 for i,arg in enumerate(args[:-1]) if arg=='-device' and args[i+1].split(',')[0]=='virtio-gpu-pci']
+    if len(gpu)!=1:raise ValueError('one GPU required')
+    parts=args[gpu[0]].split(',')
+    for key,value in [('xres','1024'),('yres','768')]:
+        values=[part for part in parts[1:] if part.startswith(key+'=')]
+        if values and values!=[key+'='+value]:raise ValueError('native fixture requires 1024x768 initial mode')
+        if not values:parts.append(key+'='+value)
+    args[gpu[0]]=','.join(parts)
+    # No historical readiness stamp may qualify a newly owned fixture.
+    (out/'https/ready').unlink(missing_ok=True)
+    shutil.copyfile(source/'xtask/https_fixture.py',out/'fixture.py')
+    receipt={'version':1,'invocation':str(invocation),'template':str(template),'kernel_sha256':kernel_sha,'candidate_sha256':CANDIDATE,'image':hashes,'argv':args,'environment':env,'fixture_sha256':sha(out/'fixture.py'),'qemu_sha256':contract['qemu-sha256'],'source_manifest_sha256':sha(invocation/'source-manifest.json'),'preparer_sha256':sha(Path(__file__)),'guest_started':False}
+    (out/'prepared.json').write_text(json.dumps(receipt,indent=2)+'\n');return receipt
+
+def claim_run(out,prepared_sha):
+    """Crash-persistent exclusive one-run admission, before clock/VM effects.
+
+    A failed write/fsync keeps the claim, never reopening admission implicitly.
+    The prepared descriptor is immutable and is not the crash-recovery lock.
+    """
+    import time
+    path=Path(out)/'run.claim'
+    descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(descriptor,'w')as stream:
+        stream.write(json.dumps({'version':1,'prepared_sha256':prepared_sha,'pid':os.getpid(),'time_ns':time.time_ns()})+'\n');stream.flush();os.fsync(stream.fileno())
+    directory=os.open(out,os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(directory)
+    finally:os.close(directory)
+
+def freeze_helpers(out,paths):
+    """Retain every executed repo-local module under its original relative path."""
+    destination=Path(out)/'executed-helpers';destination.mkdir();records={}
+    for path in paths:
+        path=Path(path).absolute();regular(path)
+        if path.resolve()!=path or not path.is_relative_to(ROOT):raise ValueError('owned executed helper required')
+        relative=path.relative_to(ROOT);expected=sha(path);copy=destination/relative;copy.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(path,copy);verify(copy,expected);records[relative.as_posix()]=expected
+    (destination/'manifest.json').write_text(json.dumps({'algorithm':'sha256','files':records},indent=2)+'\n');return records

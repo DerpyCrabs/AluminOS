@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""One explicitly prepared ARM native Library guest; no outside app backend.
+
+Preparation starts no VM. Run only the reviewed prepared capsule. Physical
+selector, real local HTTP receipts, current source/body/overlay pixels and full
+retirement/reopen are separate required evidence; no draft-only save claim.
+"""
+import argparse,importlib.util,json,os,re,shutil,ssl,subprocess,sys,tempfile,time
+from pathlib import Path
+sys.dont_write_bytecode=True
+ROOT=Path(__file__).resolve().parents[2]
+def load(name,path):
+    spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+inputs=load('native_host_inputs',ROOT/'apps/derp/native_host_inputs.py');receipt=load('native_host_oracle',ROOT/'apps/derp/native_host_oracle.py');platform=load('native_platform',ROOT/'apps/derp/native_platform.py');shell=load('native_shell_oracle',ROOT/'scripts/shell_oracle.py');mode=load('native_qmp',ROOT/'scripts/test-gpu-mode.py');ppm=load('native_ppm',ROOT/'tests/desktop-ux/oracle.py');native=load('native_app_oracle',ROOT/'apps/derp/native_oracle.py');image=load('native_image_oracle',ROOT/'apps/derp/image_oracle.py')
+def main():
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('output',type=Path);parser.add_argument('--invocation',type=Path);parser.add_argument('--template',type=Path);parser.add_argument('--kernel-sha256');parser.add_argument('--prepared-sha256');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--run-prepared',action='store_true');a=parser.parse_args();out=a.output.absolute()
+    if a.prepare_only==a.run_prepared:parser.error('choose preparation only or run the reviewed prepared capsule')
+    if a.prepare_only:
+        if not all((a.invocation,a.template,a.kernel_sha256)):parser.error('preparation requires explicit invocation/template/kernel SHA256')
+        inputs.prepare(a.invocation,a.template,out,a.kernel_sha256);return
+    if any((a.invocation,a.template,a.kernel_sha256)):parser.error('run consumes only the reviewed prepared capsule')
+    if os.uname().machine!='aarch64':raise ValueError('assigned ARM KVM required')
+    if not any(out.is_relative_to(ROOT/name) for name in ('target','artifacts')):raise ValueError('owned ignored capsule required')
+    if not re.fullmatch('[0-9a-f]{64}',a.prepared_sha256 or ''):parser.error('run requires the reviewed prepared.json SHA256')
+    inputs.verify(out/'prepared.json',a.prepared_sha256)
+    document=json.loads((out/'prepared.json').read_text());fat=out/'fat'
+    if document['guest_started'] or (out/'result.json').exists():raise ValueError('one fresh prepared run required')
+    if inputs.inventory(fat)!=document['image']:raise ValueError('prepared image changed')
+    inputs.verify(Path(__file__).with_name('native_host_inputs.py'),document['preparer_sha256']);inputs.verify(out/'fixture.py',document['fixture_sha256'])
+    args=document['argv'];platform.validate_replay('aarch64',args);inputs.verify(Path(args[0]),document['qemu_sha256'])
+    contract=dict(line.split('=',1) for line in (fat/'launch-contract').read_text().splitlines() if '=' in line)
+    for arg in args:
+        if 'if=pflash' in arg and 'readonly=on' in arg:inputs.verify(Path(arg.split('file=',1)[1]),contract['aavmf-code-sha256'])
+    inputs.verify(Path(args[args.index('-L')+1])/'vgabios-ramfb.bin',contract['ramfb-legacy-rom-sha256']);inputs.verify(out/'VARS.fd',contract['aavmf-pristine-vars-sha256'])
+    inputs.verify(Path(document['environment']['LD_LIBRARY_PATH'])/'libslirp.so.0.4.0',contract['libslirp-sha256'])
+    now=int(time.time());old=int.from_bytes((fat/'boot-time').read_bytes(),'little')
+    for name in ('server.pem','ca.pem'):
+        certificate=ssl._ssl._test_decode_cert(str(out/'https'/name))
+        if not ssl.cert_time_to_seconds(certificate['notBefore'])<=now<ssl.cert_time_to_seconds(certificate['notAfter']):raise ValueError('fixture certificate outside actual validity')
+    if ssl.PEM_cert_to_DER_cert((out/'https/ca.pem').read_text())!=(fat/'https-root.der').read_bytes():raise ValueError('native trust root mismatch')
+    inputs.claim_run(out,a.prepared_sha256)
+    inputs.freeze_helpers(out,[Path(__file__),*[Path(module.__file__)for module in (inputs,receipt,platform,shell,mode,mode._firmware,ppm,native,image)]])
+    (fat/'boot-time').chmod(0o600);(fat/'boot-time').write_bytes(now.to_bytes(8,'little'));(out/'clock-provenance.json').write_text(json.dumps({'original':old,'prelaunch':now,'only_scalar_changed':True},indent=2)+'\n')
+    document['guest_started']=True;(out/'run-inputs.json').write_text(json.dumps(document,indent=2)+'\n');shutil.copyfile(__file__,out/'executed-harness.py')
+    env=dict(os.environ,**document['environment'])
+    for key in ('ALUMINOS_DERP_ORIGIN','ALUMINOS_APP_SERVER'):env.pop(key,None)
+    result={'native_library':False,'native_feed_connected':False,'native_save_receipt':False,'exact_replacement_content_verified':False,'native_reopen':False,'native_image':False,'full_backend_parity':False,'gc_stability_acceptance':False};server=process=None;start=time.monotonic();stages={}
+    try:
+        with (out/'fixture.log').open('wb')as log:server=subprocess.Popen([sys.executable,str(out/'fixture.py'),'serve_browser',str(out/'https')],env=env,stdout=log,stderr=subprocess.STDOUT)
+        deadline=time.monotonic()+5
+        while not (out/'https/ready').exists():
+            if server.poll()is not None or time.monotonic()>deadline:raise RuntimeError('private primary fixture readiness failed')
+            time.sleep(.02)
+        if (out/'https/ready').read_text()!=str(server.pid)+'\n':raise ValueError('fixture identity differs')
+        with tempfile.TemporaryDirectory(prefix='derp-native-host-')as sockets:
+            qmp=Path(sockets)/'qmp';args=args+['-S','-qmp',f'unix:{qmp},server=on,wait=off'];(out/'argv.json').write_text(json.dumps(args,indent=2)+'\n')
+            with (out/'serial.log').open('wb')as serial,(out/'stderr.log').open('wb')as error:process=subprocess.Popen(args,cwd=out,env=env,stdout=serial,stderr=error)
+            with mode.connect(qmp,process)as peer,(out/'qmp.jsonl').open('w')as transcript:
+                reader=peer.makefile('rb');sequence=0
+                def receive():
+                    raw=reader.readline()
+                    if not raw:raise RuntimeError('QMP disconnected')
+                    value=json.loads(raw);transcript.write(json.dumps(value)+'\n');transcript.flush();return value
+                if 'QMP'not in receive():raise ValueError('QMP greeting missing')
+                def call(name,arguments=None):
+                    nonlocal sequence
+                    sequence+=1;request={'execute':name,'arguments':arguments or {},'id':sequence};transcript.write(json.dumps({'send':request})+'\n');transcript.flush();peer.sendall(json.dumps(request).encode()+b'\n')
+                    while True:
+                        value=receive()
+                        if value.get('id')==sequence:
+                            if 'error'in value:raise RuntimeError(value)
+                            return value['return']
+                def text():return (out/'serial.log').read_text(errors='replace')
+                def capture(name):
+                    path=out/name;call('screendump',{'filename':str(path)});return ppm.parse_ppm(path.read_bytes())
+                def loaded(frame,s,view):return frame[:2]==(1024,768)and platform.display_ready(*frame[:2],s)and shell.match_body(*frame,s,view=view)and shell.match_overlay(*frame,s)
+                def wait(name,predicate,timeout=25):
+                    deadline=time.monotonic()+timeout;attempt=0
+                    while True:
+                        if process.poll()is not None or 'TEST FAIL'in text()or 'VERIFICATION FAILED'in text():raise RuntimeError(name+': actual guest failed')
+                        frame=capture(f'{name}-{attempt:03}.ppm');attempt+=1;s=text();value=predicate(frame,s)
+                        if value:stages[name]={'capture':f'{name}-{attempt-1:03}.ppm','serial_end':len(s)};(out/'stages.json').write_text(json.dumps(stages,indent=2)+'\n');return frame
+                        if time.monotonic()>deadline:
+                            (out/'timeout.json').write_text(json.dumps({'stage':name,'status':call('query-status'),'registers':call('human-monitor-command',{'command-line':'info registers'}),'serial_tail':s[-8192:]},indent=2)+'\n');raise TimeoutError(name)
+                        time.sleep(.3)
+                def click(x,y):
+                    px,py=platform.pointer(x,y,1024,768);call('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':px}},{'type':'abs','data':{'axis':'y','value':py}}]})
+                    for down in (True,False):call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]})
+                def press(code,down,view=None):
+                    after=len(text());call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]})
+                    if view is None:return
+                    deadline=time.monotonic()+5
+                    while receipt.key_completed(text(),view,code,down,after=after)is None:
+                        if process.poll()is not None or 'TEST FAIL'in text()or time.monotonic()>deadline:raise TimeoutError(f'exact physical transition view={view} code={code} down={down}')
+                        time.sleep(.02)
+                def tap(code,view=None):press(code,True,view);press(code,False,view)
+                def chord(*codes,view=None):
+                    for code in codes:press(code,True,view)
+                    for code in reversed(codes):press(code,False,view)
+                def marker(frame,serial,popup=False):return shell.match_overlay(*frame,serial,popup=popup)
+                def icon_row(frame,kind):
+                    w,h,pixels=frame;ys=[]
+                    for y in range(180,min(500,h)):
+                        count=sum((r<80 and g>120 and b<130)if kind=='image'else(r<80 and g>100 and b>130)for x in range(64,90)for r,g,b in [pixels[(y*w+x)*3:(y*w+x)*3+3]])
+                        if count>=3:ys.append(y)
+                    groups=[]
+                    for y in ys:
+                        if not groups or y>groups[-1][-1]+1:groups.append([y])
+                        else:groups[-1].append(y)
+                    groups=[group for group in groups if len(group)>=5];return (groups[0][0]+groups[0][-1])//2 if groups else None
+                def crop(frame):
+                    w,h,p=frame;return b''.join(p[(y*w+60)*3:(y*w+350)*3]for y in range(176,198))
+                def close(view):
+                    regions=next(regions for identity,_,_,_,regions in reversed(shell.proofs(text()))if identity==view);x,y,w,h=native.body_region_bounds(regions);click(x+w-18,y-18);wait(f'retired-{view}',lambda f,s:receipt.retired(s,view)and loaded(f,s,3))
+                call('qmp_capabilities');kvm=call('query-kvm');assert kvm.get('enabled')and kvm.get('present');(out/'kvm.json').write_text(json.dumps(kvm)+'\n');call('cont')
+                deadline=time.monotonic()+60
+                while 'shell-start status=0'not in text():
+                    if process.poll()is not None or 'TEST FAIL'in text()or time.monotonic()>deadline:raise RuntimeError('actual native shell startup failed')
+                    time.sleep(.1)
+                wait('primary',lambda f,s:loaded(f,s,1)and 'url=https://aluminos.test/shell-input'in s,45)
+                if 'derp-local installed frontend-manifest='not in text()or 'library-files=3'not in text():raise ValueError('actual populated native installation missing')
+                click(685,20);wait('server-before',lambda f,s:marker(f,s,True))
+                # The first real enabled-button capture must be inspected before
+                # selecting. This host-only checkpoint injects no guest script.
+                selection_capture=out/stages['server-before']['capture'];selection_sha=inputs.sha(selection_capture)
+                (out/'selection-checkpoint.json').write_text(json.dumps({'capture':str(selection_capture),'sha256':selection_sha,'point':[720,388]},indent=2)+'\n');deadline=time.monotonic()+60
+                while not (out/'selection-reviewed.json').exists():
+                    if process.poll()is not None or 'TEST FAIL'in text()or time.monotonic()>deadline:raise TimeoutError('actual enabled In AluminOS capture review')
+                    time.sleep(.2)
+                reviewed=json.loads((out/'selection-reviewed.json').read_text())
+                if reviewed!={'sha256':selection_sha,'button_text':'In AluminOS','enabled':True,'point':[720,388]}:raise ValueError('actual enabled native choice capture not reviewed')
+                before_selection=capture('selected-before-click.ppm')
+                def selection_pixels(frame):
+                    width,height,pixels=frame;return b''.join(pixels[(y*width+674)*3:(y*width+982)*3]for y in range(150,184))
+                click(720,388)
+                wait('native-selection',lambda f,s:marker(f,s,True)and selection_pixels(f)!=selection_pixels(before_selection))
+                selected_capture=out/stages['native-selection']['capture'];selected_sha=inputs.sha(selected_capture);(out/'selection-committed-checkpoint.json').write_text(json.dumps({'capture':str(selected_capture),'sha256':selected_sha},indent=2)+'\n');deadline=time.monotonic()+60
+                while not (out/'selection-committed-reviewed.json').exists():
+                    if process.poll()is not None or 'TEST FAIL'in text()or time.monotonic()>deadline:raise TimeoutError('actual committed native selection review')
+                    time.sleep(.2)
+                if json.loads((out/'selection-committed-reviewed.json').read_text())!={'sha256':selected_sha,'selected':'In AluminOS','switching':False}:raise ValueError('native popup selection not committed/rendered')
+                tap('esc');wait('native-selected-dismissed',lambda f,s:loaded(f,s,1))
+                click(85,20);wait('launcher',lambda f,s:marker(f,s,True));click(180,310)
+                frame=wait('native-library',lambda f,s:native.ready_for_view(s,3)and receipt.response(s,'GET','/api/config')and receipt.response(s,'GET','/api/files?virtual_browser=true&dir=&offset=0')and loaded(f,s,3)and icon_row(f,'text')and icon_row(f,'image'),45);result['native_library']=True
+                wait('native-feed',lambda f,s:receipt.feed(s,3)and loaded(f,s,3));click(685,20)
+                def green(frame,s):
+                    w,h,p=frame;count=sum(tuple(p[(y*w+x)*3:(y*w+x)*3+3])==(47,158,68)for y in range(105,160)for x in range(674,700));return count>=20 and marker(frame,s,True)and receipt.feed(s,3)
+                wait('native-connected',green);result['native_feed_connected']=True;tap('esc');frame=wait('library-before-text',lambda f,s:loaded(f,s,3)and icon_row(f,'text'));click(200,icon_row(frame,'text'))
+                original=wait('native-text',lambda f,s:native.ready_for_view(s,4)and receipt.response(s,'GET','/api/files/text?path=arm-notes.txt')and loaded(f,s,4)and native.text_content_rendered(*f),45);original=capture('text-original.ppm');click(180,184);time.sleep(.2);chord('ctrl','a',view=4)
+                for char in 'native saved 71':tap('spc'if char==' 'else char,view=4)
+                after=len(text());chord('ctrl','s',view=4);saved=wait('native-saved',lambda f,s:receipt.response(s,'POST','/api/files/edit',after=after)and loaded(f,s,4)and crop(f)!=crop(original));result['native_save_receipt']=True;result['save_receipt']=receipt.response(text(),'POST','/api/files/edit',after=after)
+                click(400,141);time.sleep(.3);saved=capture('saved-before-close.ppm');close(4);after=len(text());chord('ctrl','shift','t')
+                def reopened(frame,s):
+                    identity=native.reopen_identity(s,4)
+                    return identity and native.ready_for_view(s,identity[1])and receipt.response(s,'GET','/api/files/text?path=arm-notes.txt',after=after)and loaded(frame,s,identity[1])and crop(frame)!=crop(original)and crop(frame)==crop(saved)
+                wait('native-reopened',reopened,35);identity=native.reopen_identity(text(),4);result['native_reopen']=True;result['reopen_identity']=identity;close(identity[1]);frame=wait('library-before-image',lambda f,s:loaded(f,s,3)and icon_row(f,'image'));click(200,icon_row(frame,'image'))
+                image_view=identity[1]+1
+                def image_ready(frame,s):
+                    if not native.ready_for_view(s,image_view)or not loaded(frame,s,image_view):return False
+                    region=native.body_region_bounds(next(r for v,_,_,_,r in reversed(shell.proofs(s))if v==image_view));return receipt.response(s,'GET','/api/media/arm-colors.png')and image.quadrants(*frame,region)
+                wait('native-image',image_ready,35);result['native_image']=True;close(image_view)
+                if not receipt.no_external_api((out/'fixture.log').read_text(errors='replace')):raise ValueError('outside app API/asset request cannot qualify native hosting')
+                result['outside_app_api_requests']=0;call('quit');assert process.wait(timeout=10)==0;result['qemu_exit']=0
+    except Exception as error:result['error']=repr(error);raise
+    finally:
+        if process and process.poll()is None:process.terminate();process.wait(timeout=10)
+        if server and server.poll()is None:server.terminate();server.wait(timeout=10)
+        result.update(elapsed_seconds=time.monotonic()-start,stages=stages);(out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+if __name__=='__main__':main()
