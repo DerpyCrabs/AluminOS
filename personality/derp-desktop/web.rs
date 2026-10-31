@@ -39,7 +39,7 @@ pub(crate) fn failure(status: u16, message: &str) -> Result<Reply> {
     body.bytes(b"}")?;
     reply(status, b"application/json", Body::Finite(body.0))
 }
-fn backend(error: BackendError) -> Result<Reply> {
+pub(crate) fn backend(error: BackendError) -> Result<Reply> {
     match error {
         BackendError::Capacity => Err(Error::Capacity),
         BackendError::Missing => failure(404, "File not found"),

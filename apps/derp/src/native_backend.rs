@@ -9,7 +9,7 @@ pub const MAX_TEXT_BYTES:usize=16*1024*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum BackendError {Path,Capacity,Missing,Directory,NotDirectory,ReadOnly,Conflict,Binary,Encoding,TooLarge,Exhausted,Storage(aluminos_filesystem::Error)}
 type Result<T>=core::result::Result<T,BackendError>;
-fn storage(error:aluminos_filesystem::Error)->BackendError{use aluminos_filesystem::Error as E;match error{E::NotFound=>BackendError::Missing,E::IsDirectory=>BackendError::Directory,E::NotDirectory=>BackendError::NotDirectory,E::InvalidPath=>BackendError::Path,E::NoSpace=>BackendError::Capacity,E::FileTooLarge=>BackendError::TooLarge,E::ReadOnly=>BackendError::ReadOnly,_=>BackendError::Storage(error)}}
+fn storage(error:aluminos_filesystem::Error)->BackendError{use aluminos_filesystem::Error as E;match error{E::AlreadyExists=>BackendError::Conflict,E::NotFound=>BackendError::Missing,E::IsDirectory=>BackendError::Directory,E::NotDirectory=>BackendError::NotDirectory,E::InvalidPath=>BackendError::Path,E::NoSpace=>BackendError::Capacity,E::FileTooLarge=>BackendError::TooLarge,E::ReadOnly=>BackendError::ReadOnly,_=>BackendError::Storage(error)}}
 #[derive(Debug,PartialEq,Eq)]
 pub struct Entry {pub path:String,pub name:String,pub kind:Kind,pub size:u64}
 #[derive(Debug,PartialEq,Eq)]
@@ -94,4 +94,25 @@ fn media_kind(path:&str)->Kind{
     if kind!=Kind::Reader{return kind;}
     if path.get(path.len().saturating_sub(4)..).is_some_and(|suffix|suffix.eq_ignore_ascii_case(".pdf")){Kind::Pdf}
     else if [".docx",".odt"].iter().any(|suffix|path.get(path.len().saturating_sub(suffix.len())..).is_some_and(|actual|actual.eq_ignore_ascii_case(suffix))){Kind::Document}else{Kind::Reader}
+}
+
+impl<F:aluminos_filesystem::AtomicCreate> Library<F>{
+    /// Create a complete text document atomically, without publishing an empty
+    /// file before payload allocation. Parent must already exist.
+    pub fn create_text(&mut self,path:&str,content:&str)->Result<()>{
+        if !self.editable{return Err(BackendError::ReadOnly);}if content.len()>MAX_TEXT_BYTES{return Err(BackendError::TooLarge);}let absolute=self.absolute(path,false)?;let next=self.revision.checked_add(1).ok_or(BackendError::Exhausted)?;let mut bytes=Vec::new();bytes.try_reserve_exact(content.len()).map_err(|_|BackendError::Capacity)?;bytes.extend_from_slice(content.as_bytes());self.files.create_file_with(&absolute,bytes).map_err(|failure|storage(failure.error))?;self.revision=next;Ok(())
+    }
+}
+impl<F:Filesystem> Library<F>{
+    pub fn create_directory(&mut self,path:&str)->Result<()>{
+        if !self.editable{return Err(BackendError::ReadOnly);}let absolute=self.absolute(path,false)?;let next=self.revision.checked_add(1).ok_or(BackendError::Exhausted)?;self.files.create_dir(&absolute).map_err(storage)?;self.revision=next;Ok(())
+    }
+    /// No recursive deletion is provided by the native service. Inspect before
+    /// preparing a reply; the exclusive mutation rechecks before committing.
+    pub fn removal_kind(&mut self,path:&str)->Result<NodeKind>{
+        if !self.editable{return Err(BackendError::ReadOnly);}let absolute=self.absolute(path,false)?;let kind=self.files.metadata(&absolute).map_err(storage)?.kind;if kind==NodeKind::Directory&&!self.files.read_dir(&absolute).map_err(storage)?.is_empty(){return Err(BackendError::Storage(aluminos_filesystem::Error::DirectoryNotEmpty));}Ok(kind)
+    }
+    pub fn remove_entry(&mut self,path:&str)->Result<()>{
+        self.removal_kind(path)?;let absolute=self.absolute(path,false)?;let next=self.revision.checked_add(1).ok_or(BackendError::Exhausted)?;self.files.remove(&absolute).map_err(storage)?;self.revision=next;Ok(())
+    }
 }

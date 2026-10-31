@@ -17,11 +17,19 @@ connection state advances only after the genuine feed/dispatch path completes.
 Native installation and owner-composition tests are described in CONNECTION.md.
 
 Supported native operations are physical listing/metadata, text read/atomic save,
-media ranges, initial feed and mutation resync, configuration derived from
+atomic text creation/save-as, creation of folders with an existing parent, file
+and empty-folder removal, media ranges, initial feed and mutation resync,
+configuration derived from
 the Library write policy, and volatile view/sort/column/autosave/transition
 preferences. Other preference operations, virtual collections, file jobs,
 rendered in-OS workflows remain required work.
 Unsupported operations fail explicitly; there is no external-server fallback.
+Creation is explicitly enabled only for a backend with `AtomicCreate`; old
+RAM/BTree routes do not advertise it. All success-response allocation precedes
+namespace mutation. Recursive deletion, implicit parent creation, rename/copy,
+base64 creation and upload remain unsupported; nonempty-directory removal
+returns 501 without deleting anything. Missing parents fail instead of creating
+a partial path. The copied server comparison covers the supported subset.
 This is not complete copied-backend parity or live guest qualification.
 
 ## Storage and completion ownership
@@ -123,6 +131,9 @@ to its ignored `artifacts/derp/` directory; failed runs are retained.
 | Native preferences, rollback at every allocation, stale drafts and generation/resync | `native-settings-green02.log`, `native-settings-core01.log` |
 | Production population composition: all allocation failures, invalid paths, static reader and saved versions | `native-population-owner-green04.log` |
 | Twelve frontend/Library bundle and actual build-function controls; populated opt-in ARM link | `native-population-bundle-green02.log`, `native-population-kernel01.log`, `native-population-policy01.log` |
+| Native create/save/remove ownership, all allocation failures and read-only/uninstalled guards | `native-file-personality01.log` (17 route tests), `native-file-policy01.log` |
+| Current app suite, copied frontend schemas and populated ARM kernel/C++ link | `native-file-app01.log`, `native-file-frontend01.log`, `native-file-kernel01.log` |
+| Resource-backed receipt compared with 36 real copied-server operations | `native-file-receipt01.json`, `native-file-server02/` (owned server exit0) |
 | Actual copied preference schema and 27 real server operations | `native-settings-frontend02.log`, `native-settings-server02/`, `native-settings-receipt02.json` |
 
 Earlier parser/schema setup errors, fatal directory-allocation negatives,
@@ -134,6 +145,9 @@ the required transition-response field; server02 passes after that correction.
 Population owner green01/02/03 retain test-oracle count, static-lifetime and
 independent string-literal pointer assumptions corrected in green04. These are
 component checks, not physical Library/editor/media acceptance.
+`native-file-server01/` retains an owned fixture configuration failure: an empty
+editable-folder string did not permit writes in the copied server. Server02
+uses explicit `notes.txt`, `Created` and `empty.txt` fixture paths and passes.
 
 ```sh
 cargo +nightly-2026-10-26 test --offline --manifest-path apps/derp/Cargo.toml \

@@ -1,7 +1,7 @@
 //! Host receipt from the actual local web boundary; no host filesystem backend.
 use aluminos_derp::{local::Body, native_backend::Library};
 use aluminos_derp_desktop::web;
-use aluminos_filesystem::{Filesystem, RamFilesystem};
+use aluminos_filesystem::{Filesystem, resource::ResourceVolume};
 use aluminos_http::{Header, client::Request};
 use serde_json::{Value, json};
 fn request(method: &str, path: &str, body: Value) -> Request {
@@ -16,7 +16,7 @@ fn request(method: &str, path: &str, body: Value) -> Request {
         },
     }
 }
-fn get(library: &mut Library<RamFilesystem>, request: Request, status: u16) -> Value {
+fn get(library: &mut Library<ResourceVolume>, request: Request, status: u16) -> Value {
     let reply = web::dispatch(library, &request).unwrap();
     assert_eq!(reply.status, status);
     let Body::Finite(body) = reply.body else {
@@ -24,11 +24,11 @@ fn get(library: &mut Library<RamFilesystem>, request: Request, status: u16) -> V
     };
     serde_json::from_slice(&body).unwrap()
 }
-fn route_json(route:&mut aluminos_derp_desktop::web_route::Route<RamFilesystem>,request:Request,status:u16)->Value{
+fn route_json(route:&mut aluminos_derp_desktop::web_route::Route<ResourceVolume>,request:Request,status:u16)->Value{
     route.start(aluminos_derp::connection::ConnectionGeneration(1),&request).unwrap();let mut bytes=Vec::new();while let Some(delivery)=route.take().unwrap(){match delivery.output(){aluminos_derp::local::Output::Headers{status:actual,..}=>assert_eq!(*actual,status),aluminos_derp::local::Output::Body(body)=>bytes.extend_from_slice(body),aluminos_derp::local::Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}serde_json::from_slice(&bytes).unwrap()
 }
 fn main() {
-    let mut fs = RamFilesystem::new(16 * 1024 * 1024);
+    let mut fs = ResourceVolume::empty(16 * 1024 * 1024);
     fs.create_dir("/library").unwrap();
     fs.create_dir("/library/Source").unwrap();
     for (path, bytes) in [
@@ -108,14 +108,26 @@ fn main() {
     }
     // Exercise the real local ownership route, not just its buffered wire helper.
     static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"contract fixture")];
-    let mut route=aluminos_derp_desktop::web_route::Route::new(library,ASSETS).unwrap();let generation=aluminos_derp::connection::ConnectionGeneration(1);route.activate(generation).unwrap();
+    let mut route=aluminos_derp_desktop::web_route::Route::new(library,ASSETS).unwrap().with_file_creation();let generation=aluminos_derp::connection::ConnectionGeneration(1);route.activate(generation).unwrap();
     let mut input=request("GET","/api/media/photo.png",Value::Null);input.headers.push(Header::new(b"Range",b"bytes=1-4"));route.start(generation,&input).unwrap();let mut streamed=Vec::new();
     while let Some(delivery)=route.take().unwrap(){match delivery.output(){aluminos_derp::local::Output::Headers{status,..}=>assert_eq!(*status,206),aluminos_derp::local::Output::Body(bytes)=>streamed.extend_from_slice(bytes),aluminos_derp::local::Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}assert_eq!(streamed,range);assert_eq!(route.active(),0);
     let settings_before=route_json(&mut route,request("GET","/api/settings",Value::Null),200);let mut settings_cases=Vec::new();
     for(path,body)in[("/api/settings/viewMode",json!({"path":"","viewMode":"list"})),("/api/settings/sortOrder",json!({"path":"","field":"size","direction":"desc"})),("/api/settings/fileColumns",json!({"scope":"media","createdDate":true,"size":false,"favorite":true,"views":false})),("/api/settings/autoSave",json!({"filePath":"notes.txt","enabled":true,"readOnly":false})),("/api/settings/autoSave",json!({"filePath":"notes.txt","enabled":false})),("/api/settings/workspaceTransition",json!({"value":"instant"}))]{let result=route_json(&mut route,request("POST",path,body.clone()),200);settings_cases.push(json!({"path":path,"body":body,"response":result}));}
     let settings_after=route_json(&mut route,request("GET","/api/settings",Value::Null),200);
+    let mut file_cases=Vec::new();
+    for(method,path,body)in[
+        ("POST","/api/files/create",json!({"type":"folder","path":"Created"})),
+        ("POST","/api/files/create",json!({"path":"Created/雪.txt","content":"created 🌍"})),
+        ("GET","/api/files/text?path=Created%2F%E9%9B%AA.txt",Value::Null),
+        ("POST","/api/files/edit",json!({"path":"Created/雪.txt","content":"replacement"})),
+        ("GET","/api/files/text?path=Created%2F%E9%9B%AA.txt",Value::Null),
+        ("POST","/api/files/delete",json!({"path":"Created/雪.txt"})),
+        ("POST","/api/files/delete",json!({"path":"Created"})),
+        ("POST","/api/files/create",json!({"type":"file","path":"empty.txt","content":""})),
+        ("POST","/api/files/delete",json!({"path":"empty.txt"})),
+    ]{let result=route_json(&mut route,request(method,path,body.clone()),200);file_cases.push(json!({"method":method,"path":path,"body":body,"response":result}));}
     println!(
         "{}",
-        json!({"listed":listed,"wireSettingsBefore":settings_before,"wireSettingsAfter":settings_after,"settingsCases":settings_cases,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":streamed,"textCorpus":corpus,"receiptSource":"actual-local-web-route","guestHosting":false})
+        json!({"fileCases":file_cases,"listed":listed,"wireSettingsBefore":settings_before,"wireSettingsAfter":settings_after,"settingsCases":settings_cases,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":streamed,"textCorpus":corpus,"receiptSource":"actual-local-web-route","guestHosting":false})
     );
 }

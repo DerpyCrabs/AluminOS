@@ -11,16 +11,17 @@ pub const APP_URL:&str="https://derp.in-os.aluminos.test/desktop";
 pub const NAMESPACE:&str="in-os:aluminos-library";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{Unavailable,Stale,NotDrained,Capacity,State}
+pub(crate) type Create<F>=fn(&mut Library<F>,&str,&str)->Result<(),aluminos_derp::native_backend::BackendError>;
 struct Reader<R>{key:Key,file:R,offset:u64,end:u64,done:bool}
 pub struct Route<F:AtomicReplace+ReadSnapshot>{
     library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])],
     ledger:Ledger,streams:Vec<Key>,generation:Option<ConnectionGeneration>,last:u64,revision:(u64,u64),preferences:aluminos_derp::preferences::Preferences,
-    readers:Vec<Reader<F::Reader>>,
+    readers:Vec<Reader<F::Reader>>,create:Option<Create<F>>,
 }
 impl<F:AtomicReplace+ReadSnapshot> Route<F>{
     pub fn new(library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])])->Result<Self,Error>{
         if !assets.iter().any(|(path,_,_)|*path=="/index.html"){return Err(Error::Unavailable);}
-        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences})
+        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences,create:None})
     }
     pub fn activate(&mut self,generation:ConnectionGeneration)->Result<(),Error>{
         if self.generation.is_some()||self.ledger.active()!=0{return Err(Error::NotDrained);}
@@ -58,6 +59,9 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         }
     }
     fn response(&mut self,path:&[u8],request:&Request)->Result<Reply,Error>{
+        if matches!(path,b"/api/files/create"|b"/api/files/delete"){
+            let response=match self.create{Some(create)=>crate::file_mutation::dispatch(&mut self.library,create,request),None=>web::failure(501,"Native file creation/removal is not installed")};return response.map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State});
+        }
         if path==b"/api/settings"||path.starts_with(b"/api/settings/"){
             return crate::preferences::dispatch(&mut self.preferences,request).map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State});
         }
@@ -111,4 +115,10 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         if terminal{self.streams.retain(|stream|*stream!=key);self.readers.retain(|reader|reader.key!=key);}Ok(())
     }
     pub fn return_delivery(&mut self,delivery:Delivery)->Result<(),Delivery>{self.ledger.return_delivery(delivery)}
+}
+
+impl<F:AtomicReplace+ReadSnapshot+aluminos_filesystem::AtomicCreate> Route<F>{
+    /// Explicitly install the real atomic creation operation. No substitute
+    /// truncate/write path is offered by a backend lacking this capability.
+    pub fn with_file_creation(mut self)->Self{self.create=Some(|library,path,content|library.create_text(path,content));self}
 }
