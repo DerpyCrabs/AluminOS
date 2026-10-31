@@ -45,3 +45,50 @@ def text_content_rendered(width, height, pixels):
     left, top, right, bottom = TEXT_REGION
     region = b''.join(pixels[(y * width + left) * 3:(y * width + right) * 3] for y in range(top, bottom))
     return hashlib.sha256(region).hexdigest() == TEXT_REGION_SHA256
+
+def saturated_stream_queue(serial, requests):
+    """Identify accepted ordinary work blocked behind four already-open SSEs.
+
+    This qualifies a failure diagnosis, never usable multiview acceptance. Input,
+    elapsed time, host responsiveness and pixels remain independent evidence.
+    """
+    live = {}
+    sse_ids, open_sse = set(), set()
+    candidate = None
+    source = '/api/files?virtual_browser=true&dir=Source&offset=0'
+    for line in serial.splitlines():
+        launched = re.search(r'\bderp-native launch view=(\d+) status=0 producer=1 app=(\d+) reopen=(?:true|false)(?=\s|$)', line)
+        closed = re.search(r'\bderp-native closed view=(\d+) result=Ok\(\(\)\)(?=\s|$)', line)
+        if launched and int(launched[1]) >= 3:
+            live[int(launched[1])] = int(launched[2])
+        if closed:
+            live.pop(int(closed[1]), None)
+        admitted = re.search(r'\bhttps-admission cpp=(\d+) path=(\S+) accepted-before=(\d+)(?=\s|$)', line)
+        if admitted:
+            cpp, path, count = int(admitted[1]), admitted[2], int(admitted[3])
+            if path == '/api/events/stream':
+                sse_ids.add(cpp)
+            if path == source and len(open_sse) == 4 and len(set(live.values())) >= 4 and count >= 4:
+                candidate = {'cpp': cpp, 'before': count, 'open_sse': sorted(open_sse), 'app_views': sorted(live)}
+        accepted = re.search(r'\bhttps-admission cpp=(\d+) native=(\d+) accepted-after=(\d+)(?=\s|$)', line)
+        if accepted and candidate and int(accepted[1]) == candidate['cpp']:
+            if int(accepted[3]) == candidate['before'] + 1:
+                candidate['native'] = int(accepted[2])
+                candidate['after'] = int(accepted[3])
+        header = re.search(r'\bbrowser-response id=(\d+) headers=(\d+)(?=\s|$)', line)
+        finished = re.search(r'\bbrowser-response id=(\d+) finish=(\d+)(?=\s|$)', line)
+        if header:
+            cpp = int(header[1])
+            if cpp in sse_ids and int(header[2]) == 200:
+                open_sse.add(cpp)
+            if candidate and cpp == candidate['cpp']:
+                candidate = None
+        if finished:
+            open_sse.discard(int(finished[1]))
+            if candidate and int(finished[1]) == candidate['cpp']:
+                candidate = None
+    if (not candidate or 'native' not in candidate or len(set(live.values())) < 4
+            or not set(candidate['app_views']).issubset(live) or open_sse != set(candidate['open_sse'])
+            or f'DERP GET {source} status=200' in requests):
+        return None
+    return candidate

@@ -277,11 +277,21 @@ impl State {
             Ok(r) => r,
             Err(e) => return e as u32,
         };
+        #[cfg(all(feature="test-browser-shell",not(feature="test-browser-smp")))]
+        let trace_admission=request.path.starts_with(b"/api/files?") || request.path==b"/api/events/stream";
+        #[cfg(all(feature="test-browser-shell",not(feature="test-browser-smp")))]
+        if trace_admission {
+            crate::browser_guest::native_failure(format_args!("https-admission cpp={} path={} accepted-before={}",r.id,core::str::from_utf8(&request.path).unwrap_or("<non-utf8>"),self.manager.active()));
+        }
         let (destination, fixture) = crate::browser_route::destination(origin, &self.route);
         let roots = if fixture { &self.roots } else { &self.public_roots };
         let result = self.begin(destination, request, roots.clone(), now);
         match result {
             Ok(native) => {
+                #[cfg(all(feature="test-browser-shell",not(feature="test-browser-smp")))]
+                if trace_admission {
+                    crate::browser_guest::native_failure(format_args!("https-admission cpp={} native={} accepted-after={}",r.id,native.get(),self.manager.active()));
+                }
                 self.mapping
                     .insert(r.id, native)
                     .unwrap_or_else(|_| owner.die());

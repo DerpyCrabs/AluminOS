@@ -242,3 +242,23 @@ confusing systemCtrl4 with browserCtrl2, navigation keyboard focus, and an early
 focus assertion based on visually similar bodies. The corrected driver holds Ctrl
 until native pointer admission, and verifies the real native hit-test window
 before sending cross-window keys. Frame colors alone do not prove keyboard focus.
+
+Four-app stream saturation is now reproduced in `native-multiwindow33/` rather
+than inferred. Native views3/4/5/6 are admitted alongside the primary, but only
+3/4/5 become ready. Four open SSE responses17/42/75/108 occupy the unchanged
+four transports. The distinct Source-directory request124 is accepted into the
+finite queue (total19→20), then gets no headers or host request for15.075s while
+all four streams remain open. Primary native input still progresses. The same
+host endpoint answers200/229bytes in24ms, excluding the earlier host-handler HOL
+issue. This is an actual guest admission failure, not usable four-app acceptance.
+
+The test-only/non-SMP HTTP observations log selected file/SSE admission IDs and
+accepted totals without changing routing, bounds or engine code. The pure
+`saturated_stream_queue` qualifier rejects early three-stream observations,
+completed streams/requests, missing acceptance and reused app identities. ARM
+seven controls pass; weakening saturation to three streams fails
+(`sse-oracle-{red01,green02}.log`). `native-multiwindow33/admission-replay.json`
+qualifies the raw trace; `evidence.sha256.json` authenticates its retained driver,
+images, pristine firmware/clock, serial, HTTP and QMP. Earlier30/31 diagnoses are
+retained with explicit nonqualifying sidecars. App-owned typed feed sharing is
+next; no SharedWorker implementation or raised HTTP limit is claimed.

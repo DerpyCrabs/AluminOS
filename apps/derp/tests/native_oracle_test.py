@@ -60,5 +60,35 @@ class NativeText(unittest.TestCase):
         for color in (0, 24, 255):
             self.assertFalse(oracle.text_content_rendered(1024, 768, bytes([color]) * (1024 * 768 * 3)))
 
+class NativeStreamAdmission(unittest.TestCase):
+    def records(self):
+        apps = ''.join(f'derp-native launch view={view} status=0 producer=1 app={view-1} reopen=false\n' for view in (3, 4, 5, 6))
+        streams = ''.join(f'https-admission cpp={cpp} path=/api/events/stream accepted-before=0\nbrowser-response id={cpp} headers=200 fields=7\n' for cpp in (17, 42, 75, 108))
+        source = 'https-admission cpp=124 path=/api/files?virtual_browser=true&dir=Source&offset=0 accepted-before=19\nhttps-admission cpp=124 native=129 accepted-after=20\n'
+        return apps, streams, source
+
+    def test_requires_four_open_streams_before_ordinary_admission(self):
+        apps, streams, source = self.records()
+        evidence = oracle.saturated_stream_queue(apps + streams + source, '')
+        self.assertEqual(evidence, {'cpp': 124, 'native': 129, 'before': 19, 'after': 20, 'open_sse': [17, 42, 75, 108], 'app_views': [3, 4, 5, 6]})
+        # A similarly numbered response belongs to another request.
+        self.assertIsNotNone(oracle.saturated_stream_queue(apps + streams + source + 'browser-response id=1240 headers=200 fields=7\n', ''))
+        fourth = streams[streams.index('https-admission cpp=108'):]
+        for serial in [apps + streams.replace(fourth, '') + source,
+                       apps + streams.replace(fourth, '') + source + fourth,
+                       apps + streams + 'browser-response id=108 finish=0\n' + source,
+                       apps + streams + source + 'browser-response id=108 finish=0\n',
+                       apps.replace('app=5', 'app=4') + streams + source,
+                       apps + streams + source + 'derp-native closed view=6 result=Ok(())\n']:
+            self.assertIsNone(oracle.saturated_stream_queue(serial, ''), serial)
+
+    def test_completed_rejected_or_unaccepted_work_is_not_slot_starvation(self):
+        apps, streams, source = self.records()
+        for changed in [source.replace('accepted-after=20', 'accepted-after=19'), source.splitlines()[0] + '\n',
+                        source + 'browser-response id=124 headers=200 fields=7\n',
+                        source + 'browser-response id=124 finish=1\n']:
+            self.assertIsNone(oracle.saturated_stream_queue(apps + streams + changed, ''), changed)
+        self.assertIsNone(oracle.saturated_stream_queue(apps + streams + source, 'DERP GET /api/files?virtual_browser=true&dir=Source&offset=0 status=200\n'))
+
 if __name__ == '__main__':
     unittest.main()
