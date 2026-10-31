@@ -38,7 +38,7 @@ unsafe extern "C" fn run(pointer:*mut core::ffi::c_void){
     unsafe{match delivery.output(){
         Output::Headers{status,..}=>(callbacks.headers)(capture.cpp,u32::from(*status),capture.headers.as_ptr(),capture.headers.len()),
         Output::Body(bytes)=>(callbacks.chunk)(capture.cpp,Bytes::from_slice(bytes)),
-        Output::Finish=>(callbacks.finish)(capture.cpp,if decision==Decision::CancelledFinish{6}else{0}),
+        Output::Finish=>(callbacks.finish)(capture.cpp,if decision==Decision::CancelledFinish{6}else if delivery.failure().is_some(){8}else{0}),
     }}
 }
 unsafe extern "C" fn destroy(pointer:*mut core::ffi::c_void){

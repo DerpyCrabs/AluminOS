@@ -55,7 +55,7 @@ dependency policy rejection remain preserved. Current passing artifacts are
 `native-backend-architecture04.log`, `native-server-contract03/` and
 `native-server-controls01/`.
 
-Remaining port work: native frontend resource routing with exact cancellation/
+Remaining port work: installing/verifying native frontend routing with cancellation/
 completion ownership; real settings/virtual collections/file jobs and storage
 integration; connection activation; then rendered in-OS workflows including
 close/reopen and external/in-OS choice. The finite core contract is not a waiver
@@ -109,12 +109,12 @@ artifacts/bun/bun-linux-aarch64/bun apps/derp/tests/native_web_frontend.ts \
   artifacts/derp/reference artifacts/derp/NEW-web.json
 ```
 
-This boundary still installs no guest route, serves no frontend assets and
-publishes no mutation SSE messages. Native service activation, global request
-mapping/callback integration and rendered in-OS workflows remain required.
-Media currently buffers the selected range into one owned response. Full native
-media qualification requires offset-based bounded chunk delivery with real
-backpressure/cancellation; the finite fixture receipt does not establish that.
+This wire translator alone installs no guest route, serves no frontend assets
+and publishes no mutation SSE messages. Native service activation and rendered
+in-OS workflows remain required. Its standalone finite-response media helper
+buffers the selected range for the contract receipt; the local route now uses
+the owned reader/chunk path described below. Guest media qualification remains
+separate from these component receipts.
 
 `bundle.py freeze ROOT MANIFEST` records the exact regular frontend file set;
 `bundle.py emit ROOT MANIFEST SHA256 OUT` verifies that explicit pin and copies
@@ -188,7 +188,29 @@ avoid copy-on-write allocation. Fifteen filesystem tests pass in
 root-invariant comparison. Red API, no-op-allocation and missing-empty-root runs
 remain in `native-{snapshot-red01,snapshot-noop-red01,empty-root-red01}.log`.
 Affected app/web tests pass in `native-snapshot-{app01,web01}.log`; policy passes
-in `native-snapshot-policy01.log`. This prepares owned offset streaming; the
-local route still needs to consume these readers instead of buffering a range.
+in `native-snapshot-policy01.log`. This supplies owned readers for offset streaming.
 The current bare ARM kernel/native C++ link passes in
 `native-snapshot-kernel02.log`.
+
+The local route now consumes a typed immutable reader and publishes at most one
+64 KiB owned chunk per request before its real callback/destructor acknowledgement.
+That is an I/O scheduling batch, not a file-size or OS resource cap. Header/task
+rejection blocks further reads; atomic save during a read preserves the opened
+version. Cancel/stop keeps the reader through terminal acknowledgement. Storage
+and chunk allocation failures publish a native failure (callback error8), while
+cancellation remains error6 and success error0. They do not claim a network/TLS
+failure or alter the selected server's connection state.
+
+Raw ARM checks: `native-media-chunk-red01.log` catches the old whole-range copy;
+`native-chunk-ledger-green01.log` passes nine ownership tests. Eleven route tests
+pass in `native-media-chunk-green04.log`, including large ranges, live replacement,
+backpressure/read counts, lease drops, cancel/new generation, read failure and
+empty/416/malformed requests. The green03 test-helper type error is retained.
+Actual kernel capture error8 is exercised in `native-media-delivery01.log` and
+the complete shared boundary suite in `native-media-boundaries01.log`; full
+personality/policy/kernel link pass in `native-media-chunk-green02.log`,
+`native-media-policy01.log`, `native-media-kernel01.log`. The real copied server
+matches 19 operations again (`native-media-server01/`, owned exit0), now with
+range bytes collected from the actual local route/ledger in
+`native-media-receipt01.json`. Native installation and rendered/media decoder
+workflows remain outstanding; these are component and copied-server contracts.

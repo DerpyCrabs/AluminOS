@@ -53,3 +53,14 @@ fn invalid_status_returns_exact_reply_and_keeps_reservation_abortable(){
     assert_eq!(match &returned.body{Body::Finite(bytes)=>bytes.as_ptr(),_=>unreachable!()},pointer);
     assert!(hub.take().unwrap().is_none());assert!(hub.abort(key));assert!(hub.retired(Generation(3)));
 }
+#[test]
+fn streamed_file_chunk_admission_waits_headers_and_body_ack_then_closes_once(){
+    let mut hub=Ledger::memory_backed();let key=hub.reserve(Generation(4)).unwrap();hub.commit(key,reply(b"",true)).unwrap();assert!(!hub.wants_chunk(key));
+    let headers=next(&mut hub);assert!(!hub.wants_chunk(key));hub.complete(headers).unwrap();assert!(hub.wants_chunk(key));hub.push(key,b"only chunk".to_vec()).unwrap();assert!(!hub.wants_chunk(key));
+    let body=next(&mut hub);assert!(!hub.wants_chunk(key));hub.return_delivery(body).unwrap();assert!(!hub.wants_chunk(key));let body=next(&mut hub);hub.complete(body).unwrap();assert!(hub.wants_chunk(key));hub.finish(key).unwrap();assert!(!hub.wants_chunk(key));let terminal=next(&mut hub);assert!(terminal.failure().is_none());hub.complete(terminal).unwrap();assert!(hub.retired(Generation(4)));
+}
+#[test]
+fn reader_failure_keeps_borrowed_chunk_and_finishes_with_accurate_native_error(){
+    let mut hub=Ledger::memory_backed();let key=hub.reserve(Generation(2)).unwrap();hub.commit(key,reply(b"bytes",true)).unwrap();let headers=next(&mut hub);hub.complete(headers).unwrap();let body=next(&mut hub);
+    assert!(hub.fail(key,TerminalFailure::Storage));assert_eq!(hub.decision(&body),Decision::Skip);assert!(!hub.retired(Generation(2)));hub.complete(body).unwrap();let terminal=next(&mut hub);assert!(matches!(terminal.output(),Output::Finish));assert_eq!(terminal.failure(),Some(TerminalFailure::Storage));assert_eq!(hub.decision(&terminal),Decision::Deliver);hub.complete(terminal).unwrap();assert!(hub.retired(Generation(2)));
+}

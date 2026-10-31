@@ -99,3 +99,8 @@ fn actual_capture_allocation_failure_returns_original_delivery_for_retry(){
         OWNER.state(|state|state.route.return_delivery(delivery).unwrap());invoke(take());invoke(take());invoke(take());OWNER.state(|state|assert_eq!(state.route.active(),0));
     }
 }
+#[test]
+fn actual_chunk_allocation_failure_finishes_as_native_error_not_transport_or_success(){
+    initialize();let mut fs=RamFilesystem::new(256*1024);fs.create_dir("/library").unwrap();fs.create_file("/library/media.wav").unwrap();fs.write("/library/media.wav",0,&vec![b'x';140000]).unwrap();static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"native frontend")];let mut route=Route::new(aluminos_derp::native_backend::Library::new(fs,"/library",true).unwrap(),ASSETS).unwrap();route.activate(Generation(1)).unwrap();route.start(Generation(1),&Request{method:b"GET".to_vec(),path:b"/api/media/media.wav".to_vec(),headers:vec![],body:vec![]}).unwrap();STATE.with(|state|*state.borrow_mut()=Some(State{route}));
+    invoke(take());FAIL_AT.with(|flag|flag.set(1));let task=take();let remaining=FAIL_AT.with(|flag|flag.replace(0));assert_eq!(remaining,0);OWNER.state(|state|assert_eq!(state.route.active(),1));invoke(task);OWNER.state(|state|assert_eq!(state.route.active(),0));EVENTS.with(|events|assert_eq!(*events.borrow(),vec![(7,200,vec![]),(7,8,vec![])]));
+}

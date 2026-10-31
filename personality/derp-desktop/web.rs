@@ -9,6 +9,7 @@ use aluminos_derp::{
     native_backend::{BackendError, Library},
 };
 use aluminos_filesystem::AtomicReplace;
+use aluminos_filesystem::{ReadSnapshot,FileReader};
 use aluminos_http::{Header, client::Request};
 type Result<T> = core::result::Result<T, Error>;
 fn reply(status: u16, kind: &[u8], body: Body) -> Result<Reply> {
@@ -269,24 +270,8 @@ fn media<F: AtomicReplace>(
     if entry.kind == Kind::Directory {
         return failure(400, "Expected file");
     }
-    let mut ranges = request
-        .headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case(b"range"));
-    let range = ranges.next();
-    let duplicate = ranges.next().is_some();
-    let selected = if duplicate {
-        None
-    } else if let Some(range) = range {
-        range_bytes(&range.value, entry.size)
-    } else {
-        Some((0, entry.size))
-    };
-    let Some((start, end)) = selected else {
-        let mut response = reply(416, b"application/octet-stream", Body::Finite(Vec::new()))?;
-        content_range(&mut response, None, entry.size)?;
-        return Ok(response);
-    };
+    let (mut response,selected)=range_response(path,entry.size,request)?;
+    let Some((start,end))=selected else{return Ok(response);};
     let size = usize::try_from(end - start).map_err(|_| Error::Capacity)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
@@ -302,6 +287,37 @@ fn media<F: AtomicReplace>(
         }
         offset += count;
     }
+    response.body=Body::Finite(bytes);Ok(response)
+}
+pub(crate) struct MediaPlan<R>{pub reply:Reply,pub reader:Option<(R,u64,u64)>}
+pub(crate) fn media_plan<F:AtomicReplace+ReadSnapshot>(library:&mut Library<F>,request:&Request)->Result<MediaPlan<F::Reader>>{
+    match media_plan_inner(library,request){Err(Error::Invalid)=>Ok(MediaPlan{reply:failure(400,"Invalid request")?,reader:None}),result=>result}
+}
+fn media_plan_inner<F:AtomicReplace+ReadSnapshot>(library:&mut Library<F>,request:&Request)->Result<MediaPlan<F::Reader>>{
+    let path=request.path.split(|byte|*byte==b'?').next().unwrap_or(b"");let path=decode(path.strip_prefix(b"/api/media/").ok_or(Error::Invalid)?,false)?;
+    let reader=match library.reader(&path){Ok(reader)=>reader,Err(error)=>return Ok(MediaPlan{reply:backend(error)?,reader:None})};
+    let (reply,selected)=range_response(&path,reader.len(),request)?;
+    Ok(MediaPlan{reply,reader:selected.map(|(start,end)|(reader,start,end))})
+}
+fn range_response(path:&str,size:u64,request:&Request)->Result<(Reply,Option<(u64,u64)>)>{
+    let mut ranges = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(b"range"));
+    let range = ranges.next();
+    let duplicate = ranges.next().is_some();
+    let selected = if duplicate {
+        None
+    } else if let Some(range) = range {
+        range_bytes(&range.value, size)
+    } else {
+        Some((0, size))
+    };
+    let Some((start, end)) = selected else {
+        let mut response = reply(416, b"application/octet-stream", Body::Finite(Vec::new()))?;
+        content_range(&mut response, None, size)?;
+        return Ok((response,None));
+    };
     let mime: &[u8] = if suffix(path,".png") {
         b"image/png"
     } else if suffix(path,".jpg") || suffix(path,".jpeg") {
@@ -314,12 +330,12 @@ fn media<F: AtomicReplace>(
     let mut response = reply(
         if range.is_some() { 206 } else { 200 },
         mime,
-        Body::Finite(bytes),
+        Body::Stream(Vec::new()),
     )?;
     if range.is_some() {
-        content_range(&mut response, Some((start, end)), entry.size)?;
+        content_range(&mut response, Some((start, end)), size)?;
     }
-    Ok(response)
+    Ok((response,Some((start,end))))
 }
 fn range_bytes(value: &[u8], size: u64) -> Option<(u64, u64)> {
     let value = core::str::from_utf8(value.strip_prefix(b"bytes=")?).ok()?;

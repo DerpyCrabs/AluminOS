@@ -7,6 +7,8 @@ use aluminos_http::Header;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error {Capacity,Exhausted,State}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TerminalFailure{Capacity,Storage}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Key {generation:ConnectionGeneration,id:u64}
 impl Key {pub fn generation(self)->ConnectionGeneration{self.generation}}
 #[derive(Debug)]
@@ -16,11 +18,12 @@ pub struct Reply {pub status:u16,pub headers:Vec<Header>,pub body:Body}
 #[derive(Debug)]
 pub enum Output {Headers{status:u16,fields:Vec<Header>},Body(Vec<u8>),Finish}
 #[derive(Debug)]
-pub struct Delivery {key:Key,token:u64,output:Output}
+pub struct Delivery {key:Key,token:u64,output:Output,failure:Option<TerminalFailure>}
 impl Delivery {
     pub fn key(&self)->Key{self.key}
     pub fn token(&self)->u64{self.token}
     pub fn output(&self)->&Output{&self.output}
+    pub fn failure(&self)->Option<TerminalFailure>{self.failure}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Decision {Deliver,Skip,CancelledFinish}
@@ -28,6 +31,7 @@ struct Request {
     key:Key,reserved:bool,cancelled:bool,stream:bool,finishing:bool,
     headers:Option<(u16,Vec<Header>)>,initial:Option<Vec<u8>>,pending:VecDeque<Vec<u8>>,
     returned:Option<Output>,in_flight:Option<u64>,
+    failure:Option<TerminalFailure>,
 }
 pub struct Ledger {requests:Vec<Request>,limits:Option<(usize,usize)>,next:u64,next_token:u64,cursor:usize}
 impl Ledger {
@@ -44,7 +48,7 @@ impl Ledger {
         let next=self.next.checked_add(1).ok_or(Error::Exhausted)?;
         self.requests.try_reserve(1).map_err(|_|Error::Capacity)?;
         let key=Key{generation,id:self.next};self.next=next;
-        self.requests.push(Request{key,reserved:true,cancelled:false,stream:false,finishing:false,headers:None,initial:None,pending:VecDeque::new(),returned:None,in_flight:None});
+        self.requests.push(Request{key,reserved:true,cancelled:false,stream:false,finishing:false,headers:None,initial:None,pending:VecDeque::new(),returned:None,in_flight:None,failure:None});
         Ok(key)
     }
     pub fn abort(&mut self,key:Key)->bool{
@@ -62,12 +66,23 @@ impl Ledger {
     /// Event stream backpressure returns owned bytes. Native callers may cancel
     /// and reconnect/resync; silently losing an invalidation is not permitted.
     pub fn push(&mut self,key:Key,bytes:Vec<u8>)->Result<(),Vec<u8>>{
-        let Some(request)=self.requests.iter_mut().find(|r|r.key==key&&!r.reserved&&!r.cancelled&&!r.finishing&&r.stream)else{return Err(bytes);};
+        let Some(request)=self.requests.iter_mut().find(|r|r.key==key&&!r.reserved&&!r.cancelled&&!r.finishing&&r.failure.is_none()&&r.stream)else{return Err(bytes);};
         if self.limits.is_some_and(|(_,limit)|request.pending.len()>=limit)||request.pending.try_reserve(1).is_err(){return Err(bytes);}
         request.pending.push_back(bytes);Ok(())
     }
     pub fn cancel(&mut self,key:Key)->bool{
         let Some(request)=self.requests.iter_mut().find(|r|r.key==key)else{return false;};request.cancelled=true;true
+    }
+    pub fn wants_chunk(&self,key:Key)->bool{
+        self.requests.iter().any(|request|request.key==key&&!request.reserved&&!request.cancelled&&!request.finishing&&request.failure.is_none()&&request.stream&&request.headers.is_none()&&request.initial.is_none()&&request.pending.is_empty()&&request.returned.is_none()&&request.in_flight.is_none())
+    }
+    pub fn finish(&mut self,key:Key)->Result<(),Error>{
+        let request=self.requests.iter_mut().find(|request|request.key==key&&!request.reserved&&!request.cancelled&&!request.finishing&&request.stream&&request.failure.is_none()).ok_or(Error::State)?;
+        request.stream=false;Ok(())
+    }
+    pub fn fail(&mut self,key:Key,error:TerminalFailure)->bool{
+        let Some(request)=self.requests.iter_mut().find(|request|request.key==key&&!request.reserved&&!request.cancelled&&!request.finishing)else{return false;};
+        if request.failure.is_none(){request.failure=Some(error);}true
     }
     pub fn cancel_generation(&mut self,generation:ConnectionGeneration){for request in &mut self.requests{if request.key.generation==generation{request.cancelled=true;}}}
     pub fn retired(&self,generation:ConnectionGeneration)->bool{!self.requests.iter().any(|r|r.key.generation==generation)}
@@ -79,15 +94,16 @@ impl Ledger {
         for offset in 0..length{
             let index=(self.cursor+offset)%length;let request=&mut self.requests[index];
             if request.reserved||request.in_flight.is_some(){continue;}
-            if !request.cancelled&&request.returned.is_none()&&request.headers.is_none()&&request.initial.is_none()&&request.pending.is_empty()&&request.stream{continue;}
+            if !request.cancelled&&request.failure.is_none()&&request.returned.is_none()&&request.headers.is_none()&&request.initial.is_none()&&request.pending.is_empty()&&request.stream{continue;}
             let next=self.next_token.checked_add(1).ok_or(Error::Exhausted)?;
-            let output=if let Some(output)=request.returned.take(){output}else if request.cancelled{
+            let output=if let Some(output)=request.returned.take(){output}else if request.cancelled||request.failure.is_some(){
                 request.headers=None;request.initial=None;request.pending.clear();request.finishing=true;Output::Finish
             }else if let Some((status,fields))=request.headers.take(){Output::Headers{status,fields}}
             else if let Some(bytes)=request.initial.take().or_else(||request.pending.pop_front()){Output::Body(bytes)}
             else{request.finishing=true;Output::Finish};
             let token=self.next_token;self.next_token=next;request.in_flight=Some(token);self.cursor=(index+1)%length;
-            return Ok(Some(Delivery{key:request.key,token,output}));
+            let failure=matches!(output,Output::Finish).then_some(request.failure).flatten();
+            return Ok(Some(Delivery{key:request.key,token,output,failure}));
         }Ok(None)
     }
     /// Revalidate immediately before foreign dispatch, outside all native
@@ -95,7 +111,7 @@ impl Ledger {
     /// it suppresses only future callbacks and changes the terminal result.
     pub fn decision(&self,delivery:&Delivery)->Decision{
         let Some(request)=self.requests.iter().find(|r|r.key==delivery.key&&r.in_flight==Some(delivery.token))else{return Decision::Skip;};
-        if request.cancelled{if matches!(delivery.output,Output::Finish){Decision::CancelledFinish}else{Decision::Skip}}else{Decision::Deliver}
+        if request.cancelled{if matches!(delivery.output,Output::Finish){Decision::CancelledFinish}else{Decision::Skip}}else if request.failure.is_some()&&!matches!(delivery.output,Output::Finish){Decision::Skip}else{Decision::Deliver}
     }
     /// Native-only acknowledgement after the callback and all nested pumps have
     /// returned. A JS closed flag, request finish observer or empty queue is not

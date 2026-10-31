@@ -17,7 +17,7 @@ unsafe impl GlobalAlloc for Allocator{
 static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"actual bundled frontend"),("/assets/main.js","text/javascript",b"export const actual=1")];
 fn route()->Route<RamFilesystem>{let mut fs=RamFilesystem::new(1024*1024);fs.create_dir("/library").unwrap();fs.create_file("/library/notes.txt").unwrap();fs.write("/library/notes.txt",0,b"original").unwrap();Route::new(Library::new(fs,"/library",true).unwrap(),ASSETS).unwrap()}
 fn request(method:&str,path:&str,body:&[u8])->Request{Request{method:method.as_bytes().to_vec(),path:path.as_bytes().to_vec(),headers:vec![],body:body.to_vec()}}
-fn finish(route:&mut Route<RamFilesystem>){while let Some(delivery)=route.take().unwrap(){route.complete(delivery).unwrap();}}
+fn finish<F:aluminos_filesystem::AtomicReplace+aluminos_filesystem::ReadSnapshot>(route:&mut Route<F>){while let Some(delivery)=route.take().unwrap(){route.complete(delivery).unwrap();}}
 #[test]
 fn explicit_activation_and_stale_generation_admission_never_mutate(){let mut route=route();let save=request("POST","/api/files/edit",br#"{"path":"notes.txt","content":"changed"}"#);assert_eq!(route.start(Generation(1),&save),Err(Error::Unavailable));route.activate(Generation(1)).unwrap();assert_eq!(route.start(Generation(2),&save),Err(Error::Stale));assert_eq!(route.library().read_text("notes.txt").unwrap().content,"original");assert_eq!(route.active(),0);}
 #[test]
@@ -35,7 +35,7 @@ fn rejected_task_retries_exact_asset_bytes_and_one_terminal(){
 }
 #[test]
 fn start_capacity_rejection_aborts_every_reservation_and_never_mutates(){
-    for req in [request("GET","/desktop",b""),request("POST","/api/files/edit",br#"{"path":"notes.txt","content":"saved"}"#)]{
+    for req in [request("GET","/desktop",b""),request("POST","/api/files/edit",br#"{"path":"notes.txt","content":"saved"}"#),request("GET","/api/media/notes.txt",b"")]{
         let mut ended=false;
         for allocation in 1..256{
             let mut route=route();route.activate(Generation(1)).unwrap();let revision=route.library().revision();FAIL_AT.with(|flag|flag.set(allocation));
@@ -46,4 +46,61 @@ fn start_capacity_rejection_aborts_every_reservation_and_never_mutates(){
             route.start(Generation(1),&req).unwrap();finish(&mut route);
         }assert!(ended,"all start allocations must be covered");
     }
+}
+fn media_route()->Route<RamFilesystem>{
+    let mut fs=RamFilesystem::new(4*1024*1024);fs.create_dir("/library").unwrap();fs.create_file("/library/large.wav").unwrap();fs.write("/library/large.wav",0,&vec![b'a';196731]).unwrap();Route::new(Library::new(fs,"/library",true).unwrap(),ASSETS).unwrap()
+}
+#[test]
+fn media_is_chunked_by_ack_and_retains_the_open_version_after_atomic_replace(){
+    let mut route=media_route();route.activate(Generation(1)).unwrap();let mut req=request("GET","/api/media/large.wav",b"");req.headers.push(aluminos_http::Header::new(b"Range",b"bytes=17-131105"));route.start(Generation(1),&req).unwrap();
+    let headers=route.take().unwrap().unwrap();assert!(matches!(headers.output(),Output::Headers{status:206,..}));assert!(route.take().unwrap().is_none());route.complete(headers).unwrap();let first=route.take().unwrap().unwrap();let Output::Body(bytes)=first.output()else{panic!("body")};assert!(bytes.len()<=65536,"oneboundedchunk, notselectedfilecopy");assert!(bytes.iter().all(|byte|*byte==b'a'));
+    route.library().save_text("large.wav",&"b".repeat(196731),None).unwrap();assert!(route.take().unwrap().is_none());let mut count=bytes.len();route.complete(first).unwrap();let mut bodies=1;
+    while let Some(delivery)=route.take().unwrap(){match delivery.output(){Output::Body(bytes)=>{assert!(bytes.len()<=65536);assert!(bytes.iter().all(|byte|*byte==b'a'));count+=bytes.len();bodies+=1;},Output::Finish=>assert!(delivery.failure().is_none()),_=>panic!("duplicate headers")};route.complete(delivery).unwrap();}
+    assert_eq!(count,131089);assert_eq!(bodies,3);assert_eq!(route.active(),0);assert!(route.library().read_text("large.wav").unwrap().content.bytes().all(|byte|byte==b'b'));
+}
+#[test]
+fn cancelling_chunked_media_drains_one_finish_before_new_generation(){
+    let mut route=media_route();route.activate(Generation(1)).unwrap();let old=route.start(Generation(1),&request("GET","/api/media/large.wav",b"")).unwrap();let headers=route.take().unwrap().unwrap();route.complete(headers).unwrap();let body=route.take().unwrap().unwrap();route.stop(Generation(1));assert!(route.take().unwrap().is_none());assert_eq!(route.activate(Generation(2)),Err(Error::NotDrained));route.complete(body).unwrap();let terminal=route.take().unwrap().unwrap();assert!(matches!(terminal.output(),Output::Finish));assert_eq!(route.decision(&terminal),Decision::CancelledFinish);route.complete(terminal).unwrap();assert!(route.retired(Generation(1)));route.activate(Generation(2)).unwrap();route.start(Generation(2),&request("GET","/desktop",b"")).unwrap();assert!(!route.cancel(old));finish(&mut route);
+}
+struct ObservedFs{fs:RamFilesystem,calls:std::rc::Rc<Cell<usize>>,drops:std::rc::Rc<Cell<usize>>,fail:bool}
+impl Filesystem for ObservedFs{
+    fn create_file(&mut self,path:&str)->aluminos_filesystem::Result<()>{self.fs.create_file(path)}
+    fn create_dir(&mut self,path:&str)->aluminos_filesystem::Result<()>{self.fs.create_dir(path)}
+    fn metadata(&mut self,path:&str)->aluminos_filesystem::Result<aluminos_filesystem::Metadata>{self.fs.metadata(path)}
+    fn read_dir(&mut self,path:&str)->aluminos_filesystem::Result<Vec<aluminos_filesystem::DirectoryEntry>>{self.fs.read_dir(path)}
+    fn read(&mut self,path:&str,offset:u64,out:&mut[u8])->aluminos_filesystem::Result<usize>{self.fs.read(path,offset,out)}
+    fn write(&mut self,path:&str,offset:u64,input:&[u8])->aluminos_filesystem::Result<usize>{self.fs.write(path,offset,input)}
+    fn truncate(&mut self,path:&str,len:u64)->aluminos_filesystem::Result<()>{self.fs.truncate(path,len)}
+    fn remove(&mut self,path:&str)->aluminos_filesystem::Result<()>{self.fs.remove(path)}
+}
+impl aluminos_filesystem::AtomicReplace for ObservedFs{
+    fn replace_file(&mut self,path:&str,bytes:Vec<u8>)->Result<(),aluminos_filesystem::ReplaceError>{self.fs.replace_file(path,bytes)}
+}
+struct ObservedReader{file:aluminos_filesystem::RamFileSnapshot,calls:std::rc::Rc<Cell<usize>>,drops:std::rc::Rc<Cell<usize>>,fail:bool}
+impl Drop for ObservedReader{fn drop(&mut self){self.drops.set(self.drops.get()+1);}}
+impl aluminos_filesystem::FileReader for ObservedReader{
+    fn len(&self)->u64{aluminos_filesystem::FileReader::len(&self.file)}
+    fn read(&self,offset:u64,out:&mut[u8])->aluminos_filesystem::Result<usize>{self.calls.set(self.calls.get()+1);if self.fail{Err(aluminos_filesystem::Error::Io)}else{aluminos_filesystem::FileReader::read(&self.file,offset,out)}}
+}
+impl aluminos_filesystem::ReadSnapshot for ObservedFs{
+    type Reader=ObservedReader;
+    fn read_snapshot(&mut self,path:&str)->aluminos_filesystem::Result<ObservedReader>{Ok(ObservedReader{file:aluminos_filesystem::ReadSnapshot::read_snapshot(&mut self.fs,path)?,calls:self.calls.clone(),drops:self.drops.clone(),fail:self.fail})}
+}
+fn observed_route(fail:bool,length:usize)->(Route<ObservedFs>,std::rc::Rc<Cell<usize>>,std::rc::Rc<Cell<usize>>){
+    let calls=std::rc::Rc::new(Cell::new(0));let drops=std::rc::Rc::new(Cell::new(0));let mut fs=RamFilesystem::new(4*1024*1024);fs.create_dir("/library").unwrap();fs.create_file("/library/large.wav").unwrap();fs.write("/library/large.wav",0,&vec![b'a';length]).unwrap();let fs=ObservedFs{fs,calls:calls.clone(),drops:drops.clone(),fail};(Route::new(Library::new(fs,"/library",true).unwrap(),ASSETS).unwrap(),calls,drops)
+}
+#[test]
+fn media_reader_waits_real_ack_and_terminal_destruction_under_backpressure(){
+    let(mut route,calls,drops)=observed_route(false,196731);route.activate(Generation(1)).unwrap();route.start(Generation(1),&request("GET","/api/media/large.wav",b"")).unwrap();assert_eq!(calls.get(),0);let headers=route.take().unwrap().unwrap();assert!(route.take().unwrap().is_none());assert_eq!(calls.get(),0);route.complete(headers).unwrap();
+    let body=route.take().unwrap().unwrap();assert_eq!(calls.get(),1);assert!(route.take().unwrap().is_none());assert_eq!(calls.get(),1);route.return_delivery(body).unwrap();let body=route.take().unwrap().unwrap();assert_eq!(calls.get(),1);route.complete(body).unwrap();let body=route.take().unwrap().unwrap();assert_eq!(calls.get(),2);route.stop(Generation(1));route.complete(body).unwrap();let terminal=route.take().unwrap().unwrap();assert_eq!(calls.get(),2);assert_eq!(drops.get(),0);route.complete(terminal).unwrap();assert_eq!(drops.get(),1);
+}
+#[test]
+fn native_storage_read_failure_is_terminal_error_and_keeps_lease_until_ack(){
+    let(mut route,calls,drops)=observed_route(true,196731);route.activate(Generation(1)).unwrap();route.start(Generation(1),&request("GET","/api/media/large.wav",b"")).unwrap();let headers=route.take().unwrap().unwrap();route.complete(headers).unwrap();let terminal=route.take().unwrap().unwrap();assert!(matches!(terminal.output(),Output::Finish));assert_eq!(terminal.failure(),Some(aluminos_derp::local::TerminalFailure::Storage));assert_eq!(calls.get(),1);assert_eq!(drops.get(),0);assert!(!route.retired(Generation(1)));route.complete(terminal).unwrap();assert_eq!(drops.get(),1);assert!(route.retired(Generation(1)));
+}
+#[test]
+fn zero_length_unsatisfied_and_malformed_media_requests_finish_without_reading(){
+    let(mut route,calls,drops)=observed_route(false,0);route.activate(Generation(1)).unwrap();route.start(Generation(1),&request("GET","/api/media/large.wav",b"")).unwrap();let headers=route.take().unwrap().unwrap();assert!(matches!(headers.output(),Output::Headers{status:200,..}));route.complete(headers).unwrap();let terminal=route.take().unwrap().unwrap();assert!(matches!(terminal.output(),Output::Finish));assert!(terminal.failure().is_none());assert_eq!(calls.get(),0);assert_eq!(drops.get(),0);route.complete(terminal).unwrap();assert_eq!(drops.get(),1);
+    let mut req=request("GET","/api/media/large.wav",b"");req.headers.push(aluminos_http::Header::new(b"Range",b"bytes=0-"));route.start(Generation(1),&req).unwrap();let headers=route.take().unwrap().unwrap();assert!(matches!(headers.output(),Output::Headers{status:416,..}));route.complete(headers).unwrap();finish(&mut route);assert_eq!(calls.get(),0);assert_eq!(drops.get(),2);
+    route.start(Generation(1),&request("GET","/api/media/%ZZ",b"")).unwrap();let headers=route.take().unwrap().unwrap();assert!(matches!(headers.output(),Output::Headers{status:400,..}));route.complete(headers).unwrap();finish(&mut route);assert_eq!(route.active(),0);assert_eq!(calls.get(),0);
 }

@@ -1,20 +1,22 @@
 //! Explicitly activated native frontend route, owned by the existing UI owner.
 //! Global browser request-ID admission belongs to the caller, before start().
 use alloc::vec::Vec;
-use aluminos_derp::{connection::ConnectionGeneration,local::{Ledger,Key,Reply,Body,Delivery,Decision,Output},native_backend::Library};
-use aluminos_filesystem::AtomicReplace;
+use aluminos_derp::{connection::ConnectionGeneration,local::{Ledger,Key,Reply,Body,Delivery,Decision,Output,TerminalFailure},native_backend::Library};
+use aluminos_filesystem::{AtomicReplace,ReadSnapshot,FileReader};
 use aluminos_http::{Header,client::Request};
 use crate::web;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{Unavailable,Stale,NotDrained,Capacity,State}
-pub struct Route<F:AtomicReplace>{
+struct Reader<R>{key:Key,file:R,offset:u64,end:u64,done:bool}
+pub struct Route<F:AtomicReplace+ReadSnapshot>{
     library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])],
     ledger:Ledger,streams:Vec<Key>,generation:Option<ConnectionGeneration>,last:u64,revision:u64,
+    readers:Vec<Reader<F::Reader>>,
 }
-impl<F:AtomicReplace> Route<F>{
+impl<F:AtomicReplace+ReadSnapshot> Route<F>{
     pub fn new(library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])])->Result<Self,Error>{
         if !assets.iter().any(|(path,_,_)|*path=="/index.html"){return Err(Error::Unavailable);}
-        let revision=library.revision();Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision})
+        let revision=library.revision();Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new()})
     }
     pub fn activate(&mut self,generation:ConnectionGeneration)->Result<(),Error>{
         if self.generation.is_some()||self.ledger.active()!=0{return Err(Error::NotDrained);}
@@ -33,14 +35,20 @@ impl<F:AtomicReplace> Route<F>{
         let active=self.generation.ok_or(Error::Unavailable)?;if active!=generation{return Err(Error::Stale);}
         let path=request.path.split(|byte|*byte==b'?').next().unwrap_or(b"");
         let stream=request.method==b"GET"&&path==b"/api/events/stream";
+        let media=request.method==b"GET"&&path.starts_with(b"/api/media/");
         if stream{self.streams.try_reserve(1).map_err(|_|Error::Capacity)?;}
+        if media{self.readers.try_reserve(1).map_err(|_|Error::Capacity)?;}
         let key=self.ledger.reserve(generation).map_err(|_|Error::Capacity)?;
         // No foreign callback, yield or ownership handoff spans this reservation.
-        let response=self.response(path,request);
+        let mut reader=None;
+        let response=if media{
+            web::media_plan(&mut self.library,request).map(|plan|{reader=plan.reader;plan.reply}).map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State})
+        }else{self.response(path,request)};
         match response{
             Ok(reply)if self.generation==Some(generation)=>{
                 if self.ledger.commit(key,reply).is_err(){self.ledger.abort(key);return Err(Error::State);}
-                if stream{self.streams.push(key);}Ok(key)
+                if stream{self.streams.push(key);}
+                if let Some((file,offset,end))=reader{self.readers.push(Reader{key,file,offset,end,done:false});}Ok(key)
             },
             result=>{self.ledger.abort(key);Err(match result{Err(error)=>error,Ok(_)=>Error::Stale})}
         }
@@ -68,11 +76,32 @@ impl<F:AtomicReplace> Route<F>{
             bytes.extend_from_slice(message);if self.ledger.push(*key,bytes).is_err(){self.ledger.cancel(*key);}
         }
     }
-    pub fn take(&mut self)->Result<Option<Delivery>,Error>{self.publish_revision();self.ledger.take().map_err(|_|Error::Capacity)}
+    fn fill_readers(&mut self){
+        for reader in &mut self.readers{
+            if reader.done||!self.ledger.wants_chunk(reader.key){continue;}
+            if reader.offset==reader.end{reader.done=true;if self.ledger.finish(reader.key).is_err(){self.ledger.fail(reader.key,TerminalFailure::Storage);}continue;}
+            // Scheduling batch size, never a file/resource quota. One chunk is
+            // retained per request until its real callback/destructor ACK.
+            let length=(reader.end-reader.offset).min(65536)as usize;let mut bytes=Vec::new();
+            if bytes.try_reserve_exact(length).is_err(){reader.done=true;self.ledger.fail(reader.key,TerminalFailure::Capacity);continue;}
+            bytes.resize(length,0);let mut copied=0;
+            while copied<length{
+                match reader.file.read(reader.offset+copied as u64,&mut bytes[copied..]){
+                    Ok(count)if count!=0&&count<=length-copied=>copied+=count,
+                    _=>{reader.done=true;self.ledger.fail(reader.key,TerminalFailure::Storage);break;}
+                }
+            }
+            if reader.done{continue;}
+            if self.ledger.push(reader.key,bytes).is_err(){reader.done=true;self.ledger.fail(reader.key,TerminalFailure::Capacity);continue;}
+            reader.offset+=length as u64;
+            if reader.offset==reader.end{reader.done=true;if self.ledger.finish(reader.key).is_err(){self.ledger.fail(reader.key,TerminalFailure::Storage);}}
+        }
+    }
+    pub fn take(&mut self)->Result<Option<Delivery>,Error>{self.publish_revision();self.fill_readers();self.ledger.take().map_err(|_|Error::Capacity)}
     pub fn decision(&self,delivery:&Delivery)->Decision{self.ledger.decision(delivery)}
     pub fn complete(&mut self,delivery:Delivery)->Result<(),Delivery>{
         let key=delivery.key();let terminal=matches!(delivery.output(),Output::Finish);self.ledger.complete(delivery)?;
-        if terminal{self.streams.retain(|stream|*stream!=key);}Ok(())
+        if terminal{self.streams.retain(|stream|*stream!=key);self.readers.retain(|reader|reader.key!=key);}Ok(())
     }
     pub fn return_delivery(&mut self,delivery:Delivery)->Result<(),Delivery>{self.ledger.return_delivery(delivery)}
 }

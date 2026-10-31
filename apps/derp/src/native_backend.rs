@@ -81,6 +81,9 @@ impl<F:AtomicReplace> Library<F>{
         self.revision=next;Ok(hash)
     }
 }
+impl<F:aluminos_filesystem::ReadSnapshot> Library<F>{
+    pub fn reader(&mut self,path:&str)->Result<F::Reader>{let absolute=self.absolute(path,false)?;self.files.read_snapshot(&absolute).map_err(storage)}
+}
 fn valid_relative(path:&str,root:bool)->bool{
     (root&&path.is_empty())||(!path.is_empty()&&!path.starts_with('/')&&!path.chars().any(|c|c.is_control()||c=='\\')&&!path.split('/').any(|part|part.is_empty()||part=="."||part==".."))
 }

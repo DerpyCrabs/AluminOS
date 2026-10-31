@@ -103,8 +103,13 @@ fn main() {
         );
         corpus.push(json!({"input":input,"saved":saved,"read":read}));
     }
+    // Exercise the real local ownership route, not just its buffered wire helper.
+    static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"contract fixture")];
+    let mut route=aluminos_derp_desktop::web_route::Route::new(library,ASSETS).unwrap();let generation=aluminos_derp::connection::ConnectionGeneration(1);route.activate(generation).unwrap();
+    let mut input=request("GET","/api/media/photo.png",Value::Null);input.headers.push(Header::new(b"Range",b"bytes=1-4"));route.start(generation,&input).unwrap();let mut streamed=Vec::new();
+    while let Some(delivery)=route.take().unwrap(){match delivery.output(){aluminos_derp::local::Output::Headers{status,..}=>assert_eq!(*status,206),aluminos_derp::local::Output::Body(bytes)=>streamed.extend_from_slice(bytes),aluminos_derp::local::Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}assert_eq!(streamed,range);assert_eq!(route.active(),0);
     println!(
         "{}",
-        json!({"listed":listed,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":range,"textCorpus":corpus,"receiptSource":"actual-local-web-boundary","guestHosting":false})
+        json!({"listed":listed,"wireConfig":wire_config,"wireListed":wire_listed,"resolved":resolved,"before":before,"savedVersion":saved["version"],"after":after,"conflict":"Conflict","conflictPreservesRevision":conflict_preserves_revision,"binary":"Binary","mediaRange":streamed,"textCorpus":corpus,"receiptSource":"actual-local-web-route","guestHosting":false})
     );
 }
