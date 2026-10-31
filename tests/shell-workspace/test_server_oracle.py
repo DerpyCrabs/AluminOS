@@ -1,12 +1,23 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import tempfile
 
 spec = importlib.util.spec_from_file_location('server_oracle', Path(__file__).with_name('server_oracle.py'))
 oracle = importlib.util.module_from_spec(spec); spec.loader.exec_module(oracle)
 
 
 class NativeServer(unittest.TestCase):
+    def test_request_evidence_uses_live_fixture_stdout_not_copied_https_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory); (out/'https').mkdir()
+            (out/'https/requests.log').write_text('DERP GET /api/events/stream status=200\n')
+            self.assertEqual(oracle.fixture_requests(out), '', 'historical stream is never live completion proof')
+            (out/'fixture.log').write_text('DERP GET /api/config status=200\n')
+            self.assertNotIn('/api/events/stream', oracle.fixture_requests(out))
+            with (out/'fixture.log').open('a') as log: log.write('DERP GET /api/events/stream status=200\n')
+            self.assertIn('/api/events/stream status=200', oracle.fixture_requests(out))
+
     def test_default_fixture_ignores_ambient_backend_and_override_is_explicit(self):
         ambient = {'ALUMINOS_DERP_ORIGIN': 'http://personal-service:3001', 'KEEP': 'yes'}
         self.assertEqual(oracle.fixture_environment(ambient), {'KEEP': 'yes'})

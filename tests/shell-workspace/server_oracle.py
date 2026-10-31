@@ -4,6 +4,7 @@ These receipts alone do not prove Connected. The caller must also qualify the
 live native app body and the shell's rendered Connected snapshot after launch.
 """
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 
 
@@ -31,6 +32,12 @@ def fixture_environment(environment, origin=None):
     if origin is not None:
         result['ALUMINOS_DERP_ORIGIN'] = backend_origin(origin)
     return result
+
+
+def fixture_requests(output):
+    """Workspace replay owns fixture stdout; copied HTTPS logs are historical."""
+    path = Path(output)/'fixture.log'
+    return path.read_text(errors='replace') if path.exists() else ''
 
 
 def connected_feed(serial, requests, view):

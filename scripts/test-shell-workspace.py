@@ -260,7 +260,7 @@ def main():
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
                         wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
                         if options.server_connected:
-                            requests=lambda:(https/'requests.log').read_text() if (https/'requests.log').exists() else ''
+                            requests=lambda:server.fixture_requests(out)
                             click(70,20)
                             wait('server-launcher',lambda f,s:match_overlay(*f,s,popup=True))
                             click(180,310)

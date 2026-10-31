@@ -173,3 +173,38 @@ receipts and exactly one real SSE200, then the shell's green Connected snapshot.
 Receipts alone are insufficient. The three origin/environment/feed controls pass;
 the positive guest remains pending the parent's GC diagnostic candidate. This
 does not prove close veto, in-OS hosting or general server-switch completion.
+
+The parent-published `gcrootdiagnostic01@c7526e62d5e19de1920c9a044a937ad596624409afa88214089acf5bbfae4674`
+probe is retained in `artifacts/workspace/gc-root-replay01/`. Its owned source
+copy contains 8545 files matching build13's exact manifest (`af58910f…`), uses
+the old `selector-assets01` manifest4607 and legacy idle. A build-only invocation
+passed layout/source verification. The replay transplanted only that new kernel
+into an authenticated old13 FAT copy and refreshed only its copied clock;
+resources, limine, TLS nonce/root/fixture and QEMU/firmware/runtime hashes match.
+
+That single 20-cycle diagnostic failed at cycle 14 tiling after 13 completed extra
+cycles. All five invalid-root records show the same cell first at stage 1
+(embedder), kind 8 (`HeapRoot::Type::VM`), location 0; later stages retain it.
+HMP reports the fatal vector, with X1 equal to the logged invalid cell. The new
+ELF (`a1b75968…`) resolves LR to the MarkingVisitor constructor. No old build13
+GDB addresses or hardware exception-register claim are used for this new image.
+`analysis01/` retains all root lines, the exact enum header/hash, symbolizer
+arguments/results and evidence hashes; `boot/transplant-provenance.json` records
+every preserved/changed image hash. This identifies a VM root-gathering origin,
+not a fix or stability pass. Parent owns further native diagnosis; no positive
+backend guest preceded this report.
+
+The first authorized external gate (`external-backend-session01/` and
+`gc-root-replay01/backend-guest01/`) reached a real populated Library view and
+native feed Data delivery, but timed out because its new evidence reader used
+the copied empty `https/requests.log` instead of the owned live `fixture.log`
+stdout. Serial/native work continued; there was no invalid-root record or fatal
+PC in that run. The backend exited 0 and owned guest cleanup completed. It is a
+host-oracle failure, not Connected acceptance: the Server popup was not reached.
+
+The reader now uses only live fixture stdout, with a regression rejecting stale
+copied-log evidence. Fourteen helper controls pass in `server-oracle04.log`.
+Exact retained-frame replay (`server-proof-red-green01.json`) rejects the old
+empty-log path and passes ready/real-file-row/body/overlay/feed prerequisites
+with live stdout. The populated Library capture was inspected; a corrected live
+Connected popup still needs its separate authorized guest.
