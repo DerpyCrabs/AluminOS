@@ -132,6 +132,7 @@ to its ignored `artifacts/derp/` directory; failed runs are retained.
 | Production population composition: all allocation failures, invalid paths, static reader and saved versions | `native-population-owner-green04.log` |
 | Twelve frontend/Library bundle and actual build-function controls; populated opt-in ARM link | `native-population-bundle-green02.log`, `native-population-kernel01.log`, `native-population-policy01.log` |
 | Native create/save/remove ownership, all allocation failures and read-only/uninstalled guards | `native-file-personality01.log` (17 route tests), `native-file-policy01.log` |
+| Actual copied frontend path policy accepts the returned native root/file/nested permissions and rejects a read-only policy | `native-config-client-policy01.log` |
 | Current app suite, copied frontend schemas and populated ARM kernel/C++ link | `native-file-app01.log`, `native-file-frontend01.log`, `native-file-kernel01.log` |
 | Resource-backed receipt compared with 36 real copied-server operations | `native-file-receipt01.json`, `native-file-server02/` (owned server exit0) |
 | Actual copied preference schema and 27 real server operations | `native-settings-frontend02.log`, `native-settings-server02/`, `native-settings-receipt02.json` |
