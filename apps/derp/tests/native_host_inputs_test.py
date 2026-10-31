@@ -1,6 +1,8 @@
 """Pure authentication controls; never starts a VM, server or compiler."""
 import importlib.util,os,tempfile,unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('native_host_inputs',Path(__file__).parents[1]/'native_host_inputs.py');inputs=importlib.util.module_from_spec(spec);spec.loader.exec_module(inputs)
 class Authentication(unittest.TestCase):
     def setUp(self):
@@ -12,9 +14,14 @@ class Authentication(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'regular'):inputs.inventory(tree)
     def test_explicit_hash_and_owned_canonical_paths_precede_any_output(self):
         invocation=inputs.ROOT/'target/xtask/logs/not-a-fixture';out=self.root/'output'
-        with self.assertRaisesRegex(ValueError,'SHA256'):inputs.prepare(invocation,invocation,out,'not-a-pin')
+        with patch.object(inputs.os,'uname',return_value=SimpleNamespace(machine='aarch64')),self.assertRaisesRegex(ValueError,'SHA256'):inputs.prepare(invocation,invocation,out,'not-a-pin')
         self.assertFalse(out.exists())
-        with self.assertRaisesRegex(ValueError,'canonical'):inputs.prepare(invocation,invocation,self.root/'..'/'escape','0'*64)
+        with patch.object(inputs.os,'uname',return_value=SimpleNamespace(machine='aarch64')),self.assertRaisesRegex(ValueError,'canonical'):inputs.prepare(invocation,invocation,self.root/'..'/'escape','0'*64)
+        self.assertFalse(out.exists())
+    def test_wrong_host_rejects_before_input_or_output_effects(self):
+        invocation=inputs.ROOT/'target/xtask/logs/not-a-fixture';out=self.root/'output'
+        with patch.object(inputs.os,'uname',return_value=SimpleNamespace(machine='x86_64')),self.assertRaisesRegex(ValueError,'assigned ARM'):
+            inputs.prepare(invocation,invocation,out,'0'*64)
         self.assertFalse(out.exists())
     def test_changed_regular_file_and_link_are_rejected(self):
         path=self.root/'input';path.write_bytes(b'old');pin=inputs.sha(path);inputs.verify(path,pin);path.write_bytes(b'new')

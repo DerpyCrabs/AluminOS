@@ -1121,6 +1121,9 @@ fn derp_host_checks(root: &Path) -> Result<()> {
         .current_dir(root))?;
     checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_open_binding_test.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_bundle.py")))?;
+    for script in ["native_host_inputs_test.py", "native_host_oracle_test.py"] {
+        checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests").join(script)))?;
+    }
     Ok(())
 }
 fn presentation_handoff_checks(root: &Path) -> Result<()> {

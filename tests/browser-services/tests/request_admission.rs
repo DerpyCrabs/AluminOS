@@ -8,6 +8,8 @@ use aluminos_http::{client::{Error,Route},worker::Destination};
 use std::{alloc::{GlobalAlloc,Layout,System},cell::{Cell,RefCell}};
 thread_local!{static NATIVE:Cell<Option<Generation>>=const{Cell::new(None)};static REJECT:Cell<bool>=const{Cell::new(false)};}
 thread_local!{static TRACES:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};}
+thread_local!{static TRACE_ENABLED:Cell<bool>=const{Cell::new(true)};}
+mod browser_diagnostics{pub fn verbose_diagnostics()->bool{super::TRACE_ENABLED.with(core::cell::Cell::get)}}
 struct Allocator;
 fn reject()->bool{REJECT.try_with(|flag|flag.replace(false)).unwrap_or(false)}
 // SAFETY: exact System layout/pointer forwarding with one selected rejection.
@@ -64,4 +66,10 @@ fn actual_common_admission_allocator_failure_precedes_both_services_and_preserve
 fn actual_local_trace_ties_cpp_identity_generation_method_path_and_owned_key(){
     let mut state=state();NATIVE.with(|value|value.set(Some(Generation(1))));TRACES.with(|value|value.borrow_mut().clear());assert_eq!(start(&mut state,71,b"https://derp.in-os.aluminos.test/api/files?dir="),0);let key=match state.mapping.native(71).unwrap(){ResourceId::Local(key)=>key,_=>panic!("native mapping required")};let expected=format!("derp-local admission cpp=71 generation=1 method=GET path=/api/files?dir= key={key:?}");TRACES.with(|value|assert_eq!(&*value.borrow(),&[expected]));assert_eq!(state.manager.active(),0);
     assert_eq!(start(&mut state,71,b"https://derp.in-os.aluminos.test/other"),7);NATIVE.with(|value|value.set(Some(Generation(2))));assert_eq!(start(&mut state,72,b"https://derp.in-os.aluminos.test/stale"),7);TRACES.with(|value|assert_eq!(value.borrow().len(),1));
+}
+#[test]
+fn ordinary_local_admission_does_not_format_verbose_receipts(){
+    let mut state=state();NATIVE.with(|value|value.set(Some(Generation(1))));TRACES.with(|value|value.borrow_mut().clear());TRACE_ENABLED.with(|value|value.set(false));
+    let status=start(&mut state,81,b"https://derp.in-os.aluminos.test/api/config");TRACE_ENABLED.with(|value|value.set(true));
+    assert_eq!(status,0);assert!(matches!(state.mapping.native(81),Some(ResourceId::Local(_))));TRACES.with(|value|assert!(value.borrow().is_empty()));
 }

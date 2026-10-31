@@ -354,7 +354,9 @@ impl State {
                         Ok(key)=>{
                             self.mapping.insert(r.id,ResourceId::Local(key)).unwrap_or_else(|_|owner.die());
                             #[cfg(not(feature="test-browser-smp"))]
-                            crate::browser_guest::native_failure(format_args!("derp-local admission cpp={} generation={} method={} path={} key={key:?}",r.id,generation.0,core::str::from_utf8(&request.method).unwrap_or("<non-utf8>"),core::str::from_utf8(&request.path).unwrap_or("<non-utf8>")));
+                            if crate::browser_diagnostics::verbose_diagnostics(){
+                                crate::browser_guest::native_failure(format_args!("derp-local admission cpp={} generation={} method={} path={} key={key:?}",r.id,generation.0,core::str::from_utf8(&request.method).unwrap_or("<non-utf8>"),core::str::from_utf8(&request.path).unwrap_or("<non-utf8>")));
+                            }
                             0
                         },
                         Err(_)=>8,
