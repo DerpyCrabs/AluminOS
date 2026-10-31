@@ -1,6 +1,7 @@
 # Proposed one-CPU deadline/event idle handoff
 
-Status: read-only design; no policy implementation or new qualification run.
+Status: design reviewed for an opt-in implementation; no policy implementation
+or new qualification result is established by this document.
 The [counter checkpoint](IDLE-DIAGNOSTIC.md) establishes active nonSMP busy idle,
 not a timer/render cost ranking or successful scheduler/host parking. Existing
 03/02 artifacts remain historical evidence, not controls for an eventual new
@@ -265,3 +266,29 @@ ShellView/CoreLoop, driver DMA/IRQ setup, app/UI code and browser ABI/archives
 are unchanged by this proposal. Parent mode/input/layout hunks stay reserved.
 Selection/demo/wrapper scope must be coordinated separately, with explicit
 one-CPU ARM admission and no default promotion before all gates pass.
+
+## Parent implementation scope review
+
+The parent inspected the active dispatcher, local scheduler, Host timer/SCI
+ownership and Runtime compare/interrupt handling, and independently checked the
+Arm references above. Implementation may now proceed in the proposed native
+boundaries, with the legacy default preserved. Scan all configured Slots (64 in
+this composition), not only the browser owner or a hardcoded prefix. Receipts,
+timer generation and the final masked recheck must remain explicit; an inert
+drop or cancelled compare never proves that pending delivery disappeared.
+
+The race matrix and finite native, matched Legacy1/Deadline/Legacy2 CPU, separate
+input-latency and combined media/input/retirement gates above are the predeclared
+qualification criteria. Preserve the thresholds and failed results. Closed
+selection must reject unsupported cases before provisioning; comparison inputs
+may differ only by the recorded policy selector, not observer settings, engine,
+frontend or services. No fallback, missing finite deadline or watchdog rescue may
+be counted as successful parking. No code/default promotion follows from this
+design review; each source checkpoint and actual qualification needs review.
+
+Platform owns the new bounded scheduler query, short Host event/timer helpers,
+architecture wait receipt, isolated composition and nonSMP dispatcher handoff.
+Coordinate selector/fixture and budget/ADR additions. Shell input, mode recovery,
+VM/pump lifetime, refresh policy, native Task ABI, frozen archives and driver
+DMA/IRQ admission remain outside this implementation. A new assembly/unsafe
+site needs its actual ownership contract and exact budget, not a blanket ceiling.
