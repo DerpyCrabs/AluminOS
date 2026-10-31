@@ -40,14 +40,16 @@ impl Selection {
         let mut required=|key:&str|get(key).filter(|v|!v.is_empty()).ok_or_else(||format!("desktop media requires explicit {key}"));
         let origin=required("ALUMINOS_DERP_ORIGIN")?;validate_origin(&origin)?;
         let audio=required("ALUMINOS_AUDIO_PLATFORM")?;validate_audio_selection_for_arch(&audio,arch)?;
-        // Root owns the separately reviewed x86 candidate/freezer admission.
-        // Until that pin exists, an ARM selection cannot silently authorize x86.
-        if arch==crate::Arch::X86_64 {
-            let _=required("ALUMINOS_X86_BROWSER_CANDIDATE")?;
-            return Err("x86 desktop media candidate has not been reviewed".into());
-        }
-        if required("ALUMINOS_ARM_BROWSER_CANDIDATE")?!=CANDIDATE{return Err("desktop media requires the unchanged accepted ARM closure candidate".into());}
-        let store=PathBuf::from(required("ALUMINOS_ARM_TRIAL_STORE")?);
+        let store=match arch {
+            crate::Arch::Aarch64=>{
+                if required("ALUMINOS_ARM_BROWSER_CANDIDATE")?!=CANDIDATE{return Err("desktop media requires the unchanged accepted ARM closure candidate".into());}
+                PathBuf::from(required("ALUMINOS_ARM_TRIAL_STORE")?)
+            },
+            crate::Arch::X86_64=>{
+                if required("ALUMINOS_X86_BROWSER_CANDIDATE")?!=crate::x86_candidate::CANDIDATE{return Err("desktop media requires the separate exact x86 CPU presentation candidate".into());}
+                PathBuf::from(required("ALUMINOS_X86_TRIAL_STORE")?)
+            },
+        };
         let commands=PathBuf::from(required("ALUMINOS_SHELL_COMPILE_COMMANDS")?);
         let assets=PathBuf::from(required("ALUMINOS_SHELL_ASSETS")?);
         if [&store,&commands,&assets].iter().any(|p|!p.is_absolute()){return Err("desktop media input paths must be absolute".into());}

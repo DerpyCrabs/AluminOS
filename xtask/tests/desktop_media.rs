@@ -16,7 +16,20 @@ fn desktop_media_audio_and_candidate_selection_never_cross_architectures() {
         "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some("unreviewed@not-a-pin".into()),
         _=>None,
     }).unwrap_err();
-    assert_eq!(unavailable,"x86 desktop media candidate has not been reviewed");
+    assert_eq!(unavailable,"desktop media requires the separate exact x86 CPU presentation candidate");
+    let inputs=|key:&str|match key {
+        "ALUMINOS_AUDIO_PLATFORM"=>Some(x86.clone()),
+        "ALUMINOS_DERP_ORIGIN"=>Some(desktop_media::ORIGIN.into()),
+        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(xtask::x86_candidate::CANDIDATE.into()),
+        "ALUMINOS_X86_TRIAL_STORE"=>Some("/target/x86-store".into()),
+        "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/target/x86-db/compile_commands.json".into()),
+        "ALUMINOS_SHELL_ASSETS"=>Some("/target/assets".into()), _=>None,
+    };
+    Selection::from_lookup_for_arch(Arch::X86_64,inputs).unwrap();
+    for key in ["ALUMINOS_X86_BROWSER_CANDIDATE","ALUMINOS_X86_TRIAL_STORE","ALUMINOS_AUDIO_PLATFORM"] {
+        assert!(Selection::from_lookup_for_arch(Arch::X86_64,|name|if name==key{None}else{inputs(name)}).is_err());
+    }
+    assert!(Selection::from_lookup_for_arch(Arch::Aarch64,inputs).is_err());
 }
 
 #[test]

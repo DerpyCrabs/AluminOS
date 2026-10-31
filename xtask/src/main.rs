@@ -1262,7 +1262,7 @@ fn run() -> Result<()> {
     }
     if selected_case==Some(ImageCase::BrowserVideo) {xtask::video::validate_selection(|key|env::var(key).ok())?;}
     let desktop_media_selection=if selected_case==Some(ImageCase::BrowserDesktopMedia) {
-        Some(xtask::desktop_media::Selection::from_env()?)
+        Some(xtask::desktop_media::Selection::from_env_for_arch(if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64})?)
     } else {None};
     let browser_candidate = match env::var("ALUMINOS_ARM_BROWSER_CANDIDATE") {
         Ok(value) => Some(value),
