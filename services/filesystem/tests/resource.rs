@@ -259,3 +259,110 @@ fn empty_volume_and_virtual_root_queries_allocate_nothing() {
     assert!(listing.unwrap().is_empty());
     assert_eq!(removal, Err(Error::RootRemoval));
 }
+
+#[test]
+fn transfer_tree_is_atomic_and_preserves_immutable_payload_leases() {
+    use aluminos_filesystem::{AtomicTransfer, TransferMode};
+    let mut fs = fs();
+    fs.create_dir("/folder/nested").unwrap();
+    fs.create_file_with("/folder/nested/owned", b"owned".to_vec()).unwrap();
+    let original = fs.read_snapshot("/folder/file").unwrap();
+    let owned = fs.read_snapshot("/folder/nested/owned").unwrap();
+    fs.transfer("/folder", "/copy", TransferMode::Copy, false).unwrap();
+    let copied = fs.read_snapshot("/copy/nested/owned").unwrap();
+    assert_eq!(copied.bytes().as_ptr(), owned.bytes().as_ptr());
+    assert_eq!(fs.read_snapshot("/copy/file").unwrap().bytes().as_ptr(), ORIGINAL.as_ptr());
+    fs.write("/copy/nested/owned", 0, b"NEW").unwrap();
+    assert_eq!(owned.bytes(), b"owned");
+    fs.transfer("/folder", "/moved", TransferMode::Move, false).unwrap();
+    assert_eq!(fs.metadata("/folder"), Err(Error::NotFound));
+    assert_eq!(fs.read_dir("/moved").unwrap().len(), 2);
+    fs.transfer("/copy", "/moved", TransferMode::Move, true).unwrap();
+    assert_eq!(fs.metadata("/copy"), Err(Error::NotFound));
+    assert_eq!(fs.read_snapshot("/moved/nested/owned").unwrap().bytes(), b"NEWed");
+    drop(fs);
+    assert_eq!(original.bytes(), ORIGINAL);
+    assert_eq!(owned.bytes(), b"owned");
+    assert_eq!(copied.bytes(), b"owned");
+}
+
+#[test]
+fn transfer_rejects_roots_overlaps_missing_parents_and_conflicts_without_change() {
+    use aluminos_filesystem::{AtomicTransfer, TransferMode};
+    let mut fs = fs();
+    fs.install_file("/other", b"other").unwrap();
+    let before = fs.read_dir("/").unwrap();
+    for (source, destination, expected) in [
+        ("/", "/copy", Error::RootRemoval),
+        ("/folder", "/", Error::RootRemoval),
+        ("/folder", "/folder", Error::InvalidPath),
+        ("/folder", "/folder/child", Error::InvalidPath),
+        ("/folder/file", "/folder", Error::InvalidPath),
+        ("/folder", "/missing/copy", Error::NotFound),
+        ("/folder", "/other/copy", Error::NotDirectory),
+        ("/folder", "/other", Error::AlreadyExists),
+        ("/missing", "/copy", Error::NotFound),
+        ("/folder", "/bad/../copy", Error::InvalidPath),
+    ] {
+        assert_eq!(fs.transfer(source, destination, TransferMode::Move, false), Err(expected));
+        assert_eq!(fs.read_dir("/").unwrap(), before);
+        assert_eq!(fs.read_snapshot("/folder/file").unwrap().bytes(), ORIGINAL);
+    }
+}
+
+#[test]
+fn every_transfer_allocation_failure_preserves_namespace_and_reader_identity_then_retry() {
+    use aluminos_filesystem::{AtomicTransfer, TransferMode};
+    for mode in [TransferMode::Copy, TransferMode::Move] {
+        let mut rejected = 0;
+        let mut reached = false;
+        for allocation in 1..64 {
+            let mut fs = fs();
+            fs.create_file_with("/folder/owned", b"owned".to_vec()).unwrap();
+            fs.create_dir("/target").unwrap();
+            fs.install_file("/target/old", b"old target").unwrap();
+            let before = fs.read_dir("/").unwrap();
+            let source = fs.read_snapshot("/folder/owned").unwrap();
+            let replaced = fs.read_snapshot("/target/old").unwrap();
+            FAIL_AT.with(|v| v.set(allocation));
+            let result = fs.transfer("/folder", "/target", mode, true);
+            let left = FAIL_AT.with(|v| v.replace(0));
+            if left != 0 {
+                result.unwrap();
+                reached = true;
+                break;
+            }
+            rejected += 1;
+            assert_eq!(result, Err(Error::NoSpace));
+            assert_eq!(fs.read_dir("/").unwrap(), before);
+            assert_eq!(fs.read_snapshot("/folder/owned").unwrap().bytes().as_ptr(), source.bytes().as_ptr());
+            assert_eq!(fs.read_snapshot("/target/old").unwrap().bytes().as_ptr(), replaced.bytes().as_ptr());
+            fs.transfer("/folder", "/target", mode, true).unwrap();
+            assert_eq!(fs.read_snapshot("/target/owned").unwrap().bytes().as_ptr(), source.bytes().as_ptr());
+            assert_eq!(fs.metadata("/target/old"), Err(Error::NotFound));
+            assert_eq!(replaced.bytes(), b"old target");
+        }
+        assert!(reached);
+        assert!(rejected >= 4);
+    }
+}
+
+#[test]
+fn transfer_uses_component_boundaries_and_replaces_whole_destination_tree() {
+    use aluminos_filesystem::{AtomicTransfer, TransferMode};
+    let mut fs = fs();
+    fs.create_dir("/folder2").unwrap();
+    fs.install_file("/folder2/untouched", b"sibling").unwrap();
+    fs.create_dir("/target").unwrap();
+    fs.create_dir("/target/nested").unwrap();
+    fs.install_file("/target/nested/old", b"retained").unwrap();
+    let old = fs.read_snapshot("/target/nested/old").unwrap();
+    fs.transfer("/folder/file", "/target", TransferMode::Copy, true).unwrap();
+    assert_eq!(fs.read_snapshot("/target").unwrap().bytes().as_ptr(), ORIGINAL.as_ptr());
+    assert_eq!(fs.metadata("/target/nested/old"), Err(Error::NotDirectory));
+    fs.transfer("/folder", "/名前", TransferMode::Move, false).unwrap();
+    assert_eq!(fs.read_snapshot("/名前/file").unwrap().bytes(), ORIGINAL);
+    assert_eq!(fs.read_snapshot("/folder2/untouched").unwrap().bytes(), b"sibling");
+    drop(fs);
+    assert_eq!(old.bytes(), b"retained");
+}

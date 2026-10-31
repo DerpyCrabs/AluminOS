@@ -2,8 +2,8 @@
 //! new files and private overlays reserve all ownership before namespace commit.
 //! Authentication is the composition caller's responsibility, not path lookup.
 use crate::{
-    AtomicCreate, AtomicReplace, CreateError, DirectoryEntry, Error, FileReader, Filesystem,
-    Metadata, NodeKind, RamFilesystem, ReadSnapshot, ReplaceError, Result,
+    AtomicCreate, AtomicReplace, AtomicTransfer, CreateError, DirectoryEntry, Error, FileReader,
+    Filesystem, Metadata, NodeKind, RamFilesystem, ReadSnapshot, ReplaceError, Result, TransferMode,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 #[derive(Clone)]
@@ -19,6 +19,7 @@ impl Payload {
         }
     }
 }
+#[derive(Clone)]
 enum Node {
     Directory,
     File(Payload),
@@ -42,11 +43,61 @@ struct Entry {
     node: Node,
 }
 /// Sorted namespace with fallible reservation. Root is virtual; every other
-/// directory must exist explicitly. No durability, rename or recursive removal
+/// directory must exist explicitly. No durability or recursive removal
 /// is implied. Existing RAM/BTree allocation semantics are unchanged.
 pub struct ResourceVolume {
     entries: Vec<Entry>,
     max_file_len: usize,
+}
+fn within(path: &str, root: &str) -> bool {
+    path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/'))
+}
+impl AtomicTransfer for ResourceVolume {
+    fn transfer(&mut self, source: &str, destination: &str, mode: TransferMode, replace: bool) -> Result<()> {
+        RamFilesystem::validate(source)?;
+        RamFilesystem::validate(destination)?;
+        if source == "/" || destination == "/" {
+            return Err(Error::RootRemoval);
+        }
+        if within(source, destination) || within(destination, source) {
+            return Err(Error::InvalidPath);
+        }
+        self.lookup(source)?;
+        let split = destination.rfind('/').ok_or(Error::InvalidPath)?;
+        let parent = if split == 0 { "/" } else { &destination[..split] };
+        if !matches!(self.lookup(parent)?, Node::Directory) {
+            return Err(Error::NotDirectory);
+        }
+        if self.index(destination).is_ok() && !replace {
+            return Err(Error::AlreadyExists);
+        }
+        let count = self.entries.iter().filter(|entry| within(&entry.path, source)).count();
+        let capacity = self.entries.len().checked_add(count).ok_or(Error::NoSpace)?;
+        let mut draft = Vec::new();
+        draft.try_reserve_exact(capacity).map_err(|_| Error::NoSpace)?;
+        for entry in &self.entries {
+            if within(&entry.path, destination)
+                || (mode == TransferMode::Move && within(&entry.path, source)) {
+                continue;
+            }
+            draft.push(Entry { path: owned(&entry.path)?, node: entry.node.clone() });
+        }
+        for entry in &self.entries {
+            if !within(&entry.path, source) { continue; }
+            let suffix = &entry.path[source.len()..];
+            let len = destination.len().checked_add(suffix.len()).ok_or(Error::NoSpace)?;
+            let mut path = String::new();
+            path.try_reserve_exact(len).map_err(|_| Error::NoSpace)?;
+            path.push_str(destination);
+            path.push_str(suffix);
+            draft.push(Entry { path, node: entry.node.clone() });
+        }
+        // Sorting is allocation-free. All names, vector slots and immutable
+        // payload leases are owned before this single publication point.
+        draft.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        self.entries = draft;
+        Ok(())
+    }
 }
 pub struct ResourceReader {
     bytes: Payload,

@@ -94,7 +94,7 @@ Writes stage a private Vec and fallible Arc before publishing an overlay.
 before inserting. It and `AtomicReplace` move owned bytes without copying and
 return the exact caller Vec on rejection. Failed operations preserve current
 names and bytes and remain retryable. This backend does not change the existing
-RAM/BTree creation policy or provide rename, recursive deletion or durability.
+RAM/BTree creation policy or provide recursive deletion or durability.
 
 Spark3 verification used `nightly-2026-10-26`, package `aluminos-filesystem`,
 `--offline --locked --target-dir target/derp-tests -j8` in
@@ -103,3 +103,20 @@ seven resource tests (including rejection at each allocation), preceding full
 filesystem run and source policy output are retained in ignored
 `artifacts/derp/native-volume-{red01,green02,filesystem01,policy02}.log`.
 These are component checks, not populated-app or guest-rendering acceptance.
+
+
+`AtomicTransfer::transfer(source, destination, Copy|Move, replace)` is optional.
+ResourceVolume transfers complete trees to an existing parent and replaces the
+whole destination tree only when requested. Root, identical and overlapping
+paths are rejected. It constructs a fully owned sorted namespace draft before
+one allocation-free publication; rejected capacity leaves names and payload
+identities unchanged. Copies share static/Arc payloads, and later writes detach.
+Opened source and replaced destination readers retain their bytes after transfer
+and volume destruction. This does not yet install app rename or clipboard jobs.
+
+The Spark3 package test run `native-transfer-green02.log` covers all filesystem
+integration tests, including four new transfer tests and allocation rejection
+at every draft allocation followed by a successful retry. Retained logs under
+`artifacts/derp/` include `native-transfer-red01.log` (remote PATH setup),
+`red02.log` (missing API), and `green01.log` (overstrict test allocation-count
+lower bound; ownership checks passed). No guest was started for this component.

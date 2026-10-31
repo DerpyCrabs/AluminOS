@@ -72,6 +72,26 @@ pub trait Filesystem {
     fn remove(&mut self, path: &str) -> Result<()>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferMode {
+    Copy,
+    Move,
+}
+
+/// Atomically transfer a file or complete directory tree. Both paths are
+/// canonical, non-root, and neither may contain the other. The destination
+/// parent must already exist. `replace` replaces the entire destination tree,
+/// rather than merging directories. Rejection leaves the namespace and file
+/// versions unchanged. Existing immutable readers retain their original bytes;
+/// copies may share immutable payloads until a subsequent write.
+///
+/// This is an optional direct typed capability, not a requirement on existing
+/// Filesystem implementations. Success makes no durability guarantee.
+pub trait AtomicTransfer: Filesystem {
+    fn transfer(&mut self, source: &str, destination: &str, mode: TransferMode, replace: bool)
+        -> Result<()>;
+}
+
 enum Node {
     File(Arc<Vec<u8>>),
     Directory,
