@@ -338,3 +338,13 @@ ignored target/parallel-arm-integration/shell-retirement-review/.
 This qualifies app-native-X retirement and continued primary/shell interaction;
 close veto, keyboard close/reopen, per-view Interaction/IME/clipboard, browser
 creation/navigation and combined media/mode-change gates remain separate.
+
+The copied file-paste adapter uses ordinary host file jobs while the native
+boundary owns clipboard snapshots/generations. Its corrected implementation is
+a separate helper at all three paste call sites; it never assigns read-only
+native methods. Parent ARM tests pass with frozen bridge objects, pending/conflict
+jobs, failed-transfer close veto and matching-success completion. The actual
+blank-startup failure from the withdrawn method assignment is retained. Original
+Qt behavior remains the fallback. Guest copy/move, close flush and multiwindow
+SSE progress remain open; these five tests establish only the adapter contract.
+Parent data: ignored target/parallel-arm-integration/derp-paste-review/.
