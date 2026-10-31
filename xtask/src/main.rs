@@ -22,8 +22,8 @@ fn image_feature(arch:Arch,case:ImageCase)->Option<&'static str> {
 }
 fn shell_input_feature(arch:Arch,case:ImageCase,selector:Option<&str>,shell:bool,other_url:bool)->Result<Option<&'static str>> {
     let Some(selector)=selector else{return Ok(None);};
-    if selector!="1" || arch!=Arch::Aarch64 || case!=ImageCase::BrowserGpu || !shell || other_url {
-        return Err("shell input requires explicit ARM browser-gpu + ALUMINOS_SHELL=1 and no other URL diagnostic".into());
+    if selector!="1" || !matches!(arch,Arch::Aarch64|Arch::X86_64) || case!=ImageCase::BrowserGpu || !shell || other_url {
+        return Err("shell input requires explicit ARM/x86 browser-gpu + ALUMINOS_SHELL=1 and no other URL diagnostic".into());
     }
     Ok(Some("test-browser-shell-input"))
 }
@@ -180,7 +180,7 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
         }
     }
     if std::env::var("ALUMINOS_SHELL").ok().as_deref()==Some("1") {
-        if arch!=Arch::Aarch64 || !matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserDesktopMedia) {return Err("shell requires explicit ARM browser-gpu or desktop-media profile".into());}
+        if !matches!(arch,Arch::Aarch64|Arch::X86_64) || !matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserDesktopMedia) {return Err("shell requires explicit ARM/x86 browser-gpu or desktop-media profile".into());}
         cmd.args(["--features","test-browser-shell"]);
     }
     let input_selector=env::var("ALUMINOS_SHELL_INPUT").ok();
@@ -1671,6 +1671,7 @@ mod shell_input_regression {
     #[test]
     fn finite_input_is_explicit_and_does_not_change_unselected_profiles() {
         assert_eq!(shell_input_feature(Arch::Aarch64,ImageCase::BrowserGpu,Some("1"),true,false).unwrap(),Some("test-browser-shell-input"));
+        assert_eq!(shell_input_feature(Arch::X86_64,ImageCase::BrowserGpu,Some("1"),true,false).unwrap(),Some("test-browser-shell-input"));
         for arch in [Arch::Aarch64,Arch::X86_64] {for case in [ImageCase::Browser,ImageCase::BrowserGpu,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio] {
             assert_eq!(shell_input_feature(arch,case,None,true,true).unwrap(),None);
         }}
@@ -1679,7 +1680,7 @@ mod shell_input_regression {
     fn input_rejects_wrong_host_profile_and_conflicting_url_modes() {
         for selector in ["","0","yes","1\n"] {assert!(shell_input_feature(Arch::Aarch64,ImageCase::BrowserGpu,Some(selector),true,false).is_err());}
         for case in [ImageCase::Browser,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio] {assert!(shell_input_feature(Arch::Aarch64,case,Some("1"),true,false).is_err());}
-        assert!(shell_input_feature(Arch::X86_64,ImageCase::BrowserGpu,Some("1"),true,false).is_err());
+        assert!(shell_input_feature(Arch::X86_64,ImageCase::BrowserGpu,Some("1"),false,false).is_err());
         assert!(shell_input_feature(Arch::Aarch64,ImageCase::BrowserGpu,Some("1"),false,false).is_err());
         assert!(shell_input_feature(Arch::Aarch64,ImageCase::BrowserGpu,Some("1"),true,true).is_err());
     }

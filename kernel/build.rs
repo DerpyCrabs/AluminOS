@@ -118,13 +118,16 @@ fn main() {
             } else {assert!(env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1"),"missing frozen native audio object");}
         }
         if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some() {
-            assert_eq!(target,"aarch64-unknown-none","shell embedding is ARM only");
+            let shell_arch=match target.as_str() {
+                "aarch64-unknown-none"=>"aarch64", "x86_64-unknown-none"=>"x86_64",
+                _=>panic!("shell requires an admitted ARM or x86 native kernel target"),
+            };
             if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL_INPUT").is_some() {
                 for flag in ["TEST_BROWSER_AUDIO","TEST_BROWSER_DERP","TEST_INPUT_LATENCY","TEST_PAGE_LOAD","TEST_BROWSER_SMP"] {
                     assert!(env::var_os(format!("CARGO_FEATURE_{flag}")).is_none(),"shell input is a separate finite diagnostic");
                 }
             }
-            let commands=env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").expect("explicit read-only ARM closure commands required");
+            let commands=env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").expect("explicit read-only native closure commands required");
             let assets=env::var_os("ALUMINOS_SHELL_ASSETS").expect("explicit built EffectWeb assets required");
             println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_COMPILE_COMMANDS");
             println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_ASSETS");
@@ -133,7 +136,7 @@ fn main() {
             let output=PathBuf::from(env::var_os("OUT_DIR").unwrap());
             let sources=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../personality/browser-shell");
             let mut shell_compiler=std::process::Command::new("python3");
-            shell_compiler.arg(sources.join("compile.py")).arg(commands).arg(&output);
+            shell_compiler.arg(sources.join("compile.py")).arg(commands).arg(&output).arg("--target").arg(shell_arch);
             if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL_INPUT").is_some() {shell_compiler.arg("--input-probe");}
             assert!(shell_compiler.status().expect("shell compile").success());
             let html=output.join("shell.html");
@@ -152,7 +155,7 @@ fn main() {
             assert!(std::process::Command::new("python3").arg(app_sources.join("compile.py"))
                 .arg(env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").unwrap()).arg(&app_output)
                 .arg("--shell-header").arg(sources.join("Bindings.h"))
-                .arg("--embedding-headers").arg(&sources).status().expect("derp compile").success());
+                .arg("--embedding-headers").arg(&sources).arg("--target").arg(shell_arch).status().expect("derp compile").success());
             for name in ["Bindings","RustHost","AppProfile","GuestEntry"] {println!("cargo:rustc-link-arg={}",app_output.join(format!("{name}.o")).display());}
             println!("cargo:rerun-if-changed={}",sources.display());
             println!("cargo:rerun-if-changed={}",app_sources.display());
