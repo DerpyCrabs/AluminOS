@@ -182,16 +182,23 @@ pub(crate) fn request_reopen_last() -> Result<(), Error> {
     let Some(app) = app else {
         return Ok(());
     };
-    enqueue(Job::Reopen(app,generation))
+    let url=selected_app_url()?;
+    enqueue(Job::Reopen(app,generation,url))
 }
 type Launch = (AppId, ViewId, u32, u32);
+// Native allocations may cross the foreign execution context only as owned
+// values. Rejected/stale jobs release them under their native allocator mask.
+struct Owned<T>(Option<T>);
+impl<T> Owned<T>{fn as_ref(&self)->&T{self.0.as_ref().unwrap_or_else(||owner().die())}}
+impl<T> Drop for Owned<T>{fn drop(&mut self){let _mask=owner().irq_mask();drop(self.0.take());}}
+
 enum Job {
     FeedPump,
     FeedDrain(aluminos_derp::feed::StopToken),
     FeedFence(aluminos_derp::feed::StopToken),
     Switch(Switch),
-    Open(Target,ConnectionGeneration),
-    Reopen(AppId,ConnectionGeneration),
+    Open(Owned<Target>,ConnectionGeneration,Owned<alloc::string::String>),
+    Reopen(AppId,ConnectionGeneration,Owned<alloc::string::String>),
     Stop(ViewId, u64),
     Check(ViewId, u64),
     FailedStart(ViewId),
@@ -232,7 +239,7 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
         Job::FeedDrain(token)=>feed::drain(token),
         Job::FeedFence(token)=>feed::fence(token),
         Job::Switch(ticket)=>run_switch(ticket),
-        Job::Open(target,generation) => {
+        Job::Open(mut target,generation,url) => {
             if !current_launch(generation){return;}
             let admitted = {
                 let _mask = owner().irq_mask();
@@ -251,14 +258,14 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                         width: browser.width.saturating_sub(32).min(720),
                         height: browser.height.saturating_sub(32).min(520),
                     }).map_err(|_|Error::State)?;
-                    let app = windows.open(desktop, registry, target, bounds)?;
+                    let app = windows.open(desktop, registry, target.0.take().unwrap_or_else(||owner().die()), bounds)?;
                     let view = windows.view(registry, app).ok_or(Error::State)?;
                     Ok::<_, Error>((app, view, bounds.width, bounds.height.saturating_sub(36)))
                 })
             };
-            launch(admitted, false);
+            launch(admitted, false,url.as_ref());
         }
-        Job::Reopen(app,generation) => {
+        Job::Reopen(app,generation,url) => {
             if !current_launch(generation){return;}
             let admitted = {
                 let _mask = owner().irq_mask();
@@ -272,7 +279,7 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                     Ok((app, view, bounds.width, bounds.height.saturating_sub(36)))
                 })
             };
-            launch(admitted, true);
+            launch(admitted, true,url.as_ref());
         }
         Job::Stop(view, token) => {
             {let _mask=owner().irq_mask();feed::begin_view_stop(view);}
@@ -292,16 +299,10 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
         Job::FailedStart(view) => retire_failed_start(view),
     }
 }
-fn launch(admitted: Result<Launch, Error>, reopen: bool) {
+fn launch(admitted: Result<Launch, Error>, reopen: bool,url:&str) {
     match admitted {
         Ok((app, view, width, height)) => {
             owner().composition_changed();
-            let url={
-                let _mask=owner().irq_mask();
-                let connection=state().connection.borrow();
-                let Some(ServerChoice::External(origin))=connection.selected() else{owner().die()};
-                origin.app_url().unwrap_or_else(|_|owner().die())
-            };
             // SAFETY: real owner, owned URL retained through the synchronous call.
             let result = unsafe {
                 aluminos_derp_v1_create(view.0, width, height, url.as_ptr(), url.len())
@@ -466,9 +467,17 @@ fn control_view(view:ViewId)->Result<(),Failure>{
 fn current_launch(generation:ConnectionGeneration)->bool{
     let connection=state().connection.borrow();connection.generation()==generation&&connection.can_launch()
 }
+fn selected_app_url()->Result<Owned<alloc::string::String>,Error>{
+    let _mask=owner().irq_mask();
+    let connection=state().connection.borrow();
+    let Some(ServerChoice::External(origin))=connection.selected() else{return Err(Error::State);};
+    Ok(Owned(Some(origin.app_url()?)))
+}
 fn enqueue_open(target:Target)->Result<(),Error>{
+    let target=Owned(Some(target));
     let generation={let c=state().connection.borrow();if !c.can_launch(){return Err(Error::State);}c.generation()};
-    enqueue(Job::Open(target,generation))
+    let url=selected_app_url()?;
+    enqueue(Job::Open(target,generation,url))
 }
 fn begin_switch(choice:Option<ServerChoice>)->Result<(),Failure>{
     let ticket=state().connection.borrow_mut().begin(choice)?;
@@ -490,24 +499,26 @@ fn poll_switch(){
     }
 }
 fn run_switch(ticket:Switch){
-    state().switch_queued.set(false);
-    if state().connection.borrow().ticket()!=Some(ticket){return;}
-    if let Some(view)=state().switch_view.get(){if live_app(Some(view)).is_some(){return;}}
-    if let Some(view)=live_app(None){
-        state().switch_view.set(Some(view));
+    let close_view={
+        let _mask=owner().irq_mask();
+        state().switch_queued.set(false);
+        if state().connection.borrow().ticket()!=Some(ticket){return;}
+        if let Some(view)=state().switch_view.get(){if live_app(Some(view)).is_some(){return;}}
+        if let Some(view)=live_app(None){state().switch_view.set(Some(view));Some(view)}else{
+            // Every live old app passed flush and the full native stop/renderer/
+            // FIFO retirement. Only now discard old clipboard/history/feed.
+            let windows={let c=state().connection.borrow();let namespace=match c.pending_choice(){Some(ServerChoice::External(origin))=>origin.as_str(),_=>"disconnected"};Windows::memory_backed(namespace)};
+            let windows=match windows{Ok(windows)=>windows,Err(_)=>{state().connection.borrow_mut().cancel(ticket,Failure::Capacity);return;}};
+            if state().connection.borrow_mut().commit(ticket,true).is_err(){return;}
+            *state().windows.borrow_mut()=windows;
+            feed::reset_after_retirement();state().switch_view.set(None);None
+        }
+    };
+    if let Some(view)=close_view{
         // SAFETY: owned view and static callback, after every native borrow/mask.
         let status=unsafe{aluminos_derp_v1_request_close(view.0)};
-        if status!=0{state().connection.borrow_mut().cancel(ticket,Failure::CloseVeto);state().switch_view.set(None);}
-        return;
-    }
-    // Every live old app passed flush and the full native stop/renderer/FIFO
-    // retirement. Only now discard clipboard/history and old feed generations.
-    let windows={let c=state().connection.borrow();let namespace=match c.pending_choice(){Some(ServerChoice::External(origin))=>origin.as_str(),_=>"disconnected"};Windows::memory_backed(namespace)};
-    let windows=match windows{Ok(windows)=>windows,Err(_)=>{state().connection.borrow_mut().cancel(ticket,Failure::Capacity);return;}};
-    if state().connection.borrow_mut().commit(ticket,true).is_err(){return;}
-    *state().windows.borrow_mut()=windows;
-    feed::reset_after_retirement();state().switch_view.set(None);
-    owner().composition_changed();
+        if status!=0{let _mask=owner().irq_mask();state().connection.borrow_mut().cancel(ticket,Failure::CloseVeto);state().switch_view.set(None);}
+    }else{owner().composition_changed();}
 }
 
 /// Read by the existing shell metadata tick; no redraw, allocation or JS call.

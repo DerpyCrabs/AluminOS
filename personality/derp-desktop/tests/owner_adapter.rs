@@ -8,6 +8,23 @@ use aluminos_desktop::{
 use aluminos_executor::Task;
 use aluminos_scene::{Color, Rect};
 use std::cell::{Cell, RefCell};
+use std::alloc::{GlobalAlloc,Layout,System};
+thread_local! {static FAIL_URL_ALLOCATION:Cell<u8>=const{Cell::new(0)};}
+struct TestAllocator;
+fn reject_url_allocation(size:usize,reallocation:bool)->bool{
+    FAIL_URL_ALLOCATION.try_with(|flag|{
+        let reject=match flag.get(){1=>!reallocation&&size==b"https://aluminos.test".len(),2=>reallocation&&size>=b"https://aluminos.test/desktop".len(),_=>false};
+        if reject{flag.set(0);}reject
+    }).unwrap_or(false)
+}
+// SAFETY: accepted allocations/deallocations preserve the exact System layout;
+// only an explicitly selected allocation on this test thread returns null.
+unsafe impl GlobalAlloc for TestAllocator {
+    unsafe fn alloc(&self,layout:Layout)->*mut u8{if reject_url_allocation(layout.size(),false){return core::ptr::null_mut();}unsafe{System.alloc(layout)}}
+    unsafe fn dealloc(&self,pointer:*mut u8,layout:Layout){unsafe{System.dealloc(pointer,layout)}}
+    unsafe fn realloc(&self,pointer:*mut u8,layout:Layout,size:usize)->*mut u8{if reject_url_allocation(size,true){return core::ptr::null_mut();}unsafe{System.realloc(pointer,layout,size)}}
+}
+#[global_allocator]static TEST_ALLOCATOR:TestAllocator=TestAllocator;
 thread_local! {
     static VETO_CONNECTION_CLOSE:Cell<bool>=const{Cell::new(false)};
     static CLOSE_REQUESTS:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
@@ -316,6 +333,13 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     }
 
     foreign();
+    let before_state=adapter::connection();
+    for allocation in [1,2]{
+        FAIL_URL_ALLOCATION.with(|flag|flag.set(allocation));
+        let rejected=adapter::request_root();let armed=FAIL_URL_ALLOCATION.with(|flag|flag.replace(0));
+        assert_eq!(rejected,Err(aluminos_derp::Error::Capacity));assert_eq!(armed,0,"real URL allocation must be rejected");
+        assert_eq!(live(),[1,2]);assert_eq!(adapter::pending(),0);assert!(CREATED.with(|c|c.borrow().is_empty()));assert_eq!(adapter::connection(),before_state);
+    }
     // Match Qt's empty closed-history shortcut: successful no-op, no capture.
     assert_eq!(adapter::request_reopen_last(), Ok(()));
     assert_eq!(adapter::pending(), 0);
@@ -391,6 +415,14 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert_eq!(FORGOTTEN.with(|v| v.borrow().clone()), [4, 5]);
     assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4]);
     let closed = adapter::last_closed().unwrap();
+    let before=live();let factories=CREATED.with(|c|c.borrow().len());
+    for allocation in [1,2]{
+        FAIL_URL_ALLOCATION.with(|flag|flag.set(allocation));
+        let rejected=adapter::request_reopen_last();let armed=FAIL_URL_ALLOCATION.with(|flag|flag.replace(0));
+        assert_eq!(rejected,Err(aluminos_derp::Error::Capacity));assert_eq!(armed,0);
+        assert_eq!(live(),before);assert_eq!(adapter::last_closed(),Some(closed));assert_eq!(CREATED.with(|c|c.borrow().len()),factories);assert_eq!(adapter::pending(),0);
+    }
+
     REJECT.with(|r| r.set(true));
     assert_eq!(
         adapter::request_reopen_last(),

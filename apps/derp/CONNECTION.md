@@ -81,3 +81,15 @@ do not increment it. No extra event name, timer or status-only full redraw is
 needed. ARM app/owner suites, architecture policy and all four app C++ objects
 pass; logs `connection-revision-{red01,green01,owner01,architecture01}.log`
 and `connection-revision-cxx01.log` retain the check scope.
+
+URL admission review fix: the validated selected URL is now prepared before
+open/reopen admits a window or consumes history, then retained by the typed job.
+Both initial allocation and URL-growth allocation reject as Capacity. A native
+owned-value guard also releases a stale job's URL/target under its allocator
+mask; selection replacement drops old native session data under that mask.
+Actual allocator rejection tests cover open and reopen, unchanged window/factory/
+history/server state and later retry. `connection-url-allocation-red02.log`
+fails against the previous admission path; red01 retains an overly broad test
+allocator failure, not a URL-specific result. Current owner/export suites and
+policy pass in `connection-url-allocation-green{02,03}.log` and
+`connection-url-allocation-policy02.log`.
