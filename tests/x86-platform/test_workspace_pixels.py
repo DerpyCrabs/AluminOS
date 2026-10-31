@@ -40,12 +40,18 @@ class Raster(unittest.TestCase):
         ink=(245,240,235);bg=(28,25,23)
         f=frame(bg)
         self.assertFalse(pixels.launcher_text(f,ink,bg))
-        for x in range(50,74):put(f,x,390,(236,231,226))
+        for y in range(390,393):
+            for x in range(50,58):put(f,x,y,(236,231,226))
         self.assertTrue(pixels.launcher_text(f,ink,bg))
         self.assertFalse(pixels.launcher_text(f,(26,24,22),(250,250,249)))
         self.assertFalse(pixels.launcher_text(f,(232,232,248),(25,25,40)))
-        for x in range(50,74):put(f,x,390,(26,24,22))
+        for y in range(390,393):
+            for x in range(50,58):put(f,x,y,(26,24,22))
         self.assertFalse(pixels.launcher_text(f,ink,bg))
+        for color in ((80,79,77),(236,208,226)):
+            for y in range(390,393):
+                for x in range(50,58):put(f,x,y,color)
+            self.assertFalse(pixels.launcher_text(f,ink,bg))
 
     @unittest.skipUnless(CAPTURE,'pass --glyph-capture retained caffeine-dark PPM')
     def test_actual_capture_and_blank_old_light_mutations(self):

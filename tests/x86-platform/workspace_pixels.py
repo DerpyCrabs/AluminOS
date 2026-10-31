@@ -36,11 +36,13 @@ def launcher_text(frame,foreground,background):
     direction=tuple(ink-bg for ink,bg in zip(foreground,background))
     magnitude=sum(v*v for v in direction)
     if magnitude<3*32*32:return False
-    count=0;backdrop=0
+    points=[];backdrop=0
     for y in range(386,410):
         for x in range(50,275):
             value=tuple(pixels[(y*width+x)*3:(y*width+x)*3+3])
             if value==background:backdrop+=1
-            if (all(abs(a-b)<=20 for a,b in zip(value,foreground))
-                and sum((a-bg)*v for a,bg,v in zip(value,background,direction))>=magnitude*0.9):count+=1
-    return count>=24 and backdrop>=225*24//2
+            alpha=sum((a-bg)*v for a,bg,v in zip(value,background,direction))/magnitude
+            residual=max(abs(a-(bg+alpha*v)) for a,bg,v in zip(value,background,direction))
+            if .75<=alpha<=1.02 and residual<=3:points.append((x,y))
+    return (len(points)>=24 and len({x for x,y in points})>=6
+            and len({y for x,y in points})>=3 and backdrop>=225*24//2)

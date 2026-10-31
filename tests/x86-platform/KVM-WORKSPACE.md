@@ -31,16 +31,22 @@ ambiguous, incomplete or extra borders fail. Original fixed-click mismatch01
 and disabled-border rejection03 are preserved.
 
 `x86-appearance08` passes all six palettes, final caffeine-light and Escape with
-quit0. Thin x86 antialiasing needs a separate glyph check: the same inner-input
-ROI requires >=24 pixels within20 per channel of expected ink, >=90% directional
-background-to-ink contrast and a majority of exact expected background pixels.
-The gate also requires the exact palette panel color and fresh native overlay.
-Ink alone does not distinguish nearby palette colors. Retained caffeine-light
-has11 pixels within12,24 within16; default-light has11 within16,25 within20.
-Original exact-ink failure02 and narrower-threshold failures06/07 remain intact.
-Executable controls cover actual-capture blank/old-light mutations, palette
-background swaps preserving glyph pixels, missing borders and malformed layouts.
-ARM retains its exact original glyph check.
+quit0. The initial x86 predicate required near-foreground pixels; failures02,
+06/07 and later09 show that literal thresholds depend on the URL glyphs.
+They remain preserved. The replacement fixes a coverage model prospectively:
+observed RGB must be an expected-background/expected-ink blend with alpha
+0.75..1.02 and channel residual<=3. It requires >=24 ink pixels across >=6 columns
+and >=3 rows in the same inner-input ROI, with a majority of exact expected
+background pixels. The gate also requires the exact palette panel color and fresh
+native overlay. Ink alone does not distinguish nearby palette colors.
+
+`audit_workspace_pixels.py` replays all retained expected-panel palette captures
+from02/06/07/08/09, covering all six palettes and both short and long URLs. Each
+capture rejects blank/old-ink/low-coverage/wrong-hue mutations and an actual
+background swap preserving glyph pixels. Raw results are
+`artifacts/platform/workspace-alpha-retained01.json`; source and unit controls
+are retained alongside it. This replacement is offline-qualified; a new actual
+guest replay is pending review. ARM retains its exact original glyph check.
 
 `x86-workspace02` passed physical input/move/resize/maximize/tile/restore and two
 extra cycles before the original glyph oracle failed. `x86-workspace05` instead
