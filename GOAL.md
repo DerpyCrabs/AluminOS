@@ -12,6 +12,14 @@ unrelated performance or bootstrap experiments while completing this handoff.
 Preserve the single process, shared address space and privilege
 level; do not add security boundaries, Linux, Wayland or portals to the guest.
 
+Handoff: development is paused at the user's request. The current x86-64 OS is
+retained in a visible native-host QEMU/TCG window with its owned app backend and
+HTTPS fixture. Device, shell/input/navigation/mode and PNG gates have scoped
+x86 results; this is not full feature parity. Genuine audio extent, intermittent
+secondary app readiness/clipboard/feed and full media lifecycle remain open.
+Failed runs and unsupported experiments remain preserved and unpromoted.
+See `tests/x86-platform/README.md` for the running desktop and remaining limits.
+
 The work comprises correctness and missing functionality; a Ladybird-rendered
 desktop shell with panel, decorations and composed browser content; EffectWeb
 and Effect for new web UI; derp-media-server application integration without
