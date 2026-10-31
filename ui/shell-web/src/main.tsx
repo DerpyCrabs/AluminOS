@@ -6,7 +6,7 @@ import './themes.css'
 import { WorkspaceLayout } from './workspace'
 import { DEFAULT_THEME, readTheme, writeTheme, resolveTheme, type Theme } from './theme'
 import { Icon } from './Icon'
-import { canLaunchApplication, connectionError, connectionStatus, serverName, type ConnectionBridge, type ConnectionSnapshot } from './connection'
+import { canLaunchApplication, canSelectInOs, connectionError, connectionStatus, serverName, type ConnectionBridge, type ConnectionSnapshot } from './connection'
 
 declare global { interface Window { aluminosShell?: ShellBridge; derpConnection?: ConnectionBridge } }
 interface Model { readonly state: ShellState | null; readonly tasks: readonly WindowRecord[]; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>>; readonly theme: Theme; readonly canRestore: boolean; readonly connection: ConnectionSnapshot | null; readonly serverOpen: boolean; readonly serverOrigin: string; readonly serverDirty: boolean; readonly serverError: string; readonly connectionReadError: string }
@@ -116,6 +116,12 @@ function serverAction(action: (connection: ConnectionBridge) => ConnectionSnapsh
     owner.patch({ ...readConnection(), serverError: connectionError(error) })
   })
 }
+function selectInOs() {
+  const state = readConnection()
+  owner.patch(state)
+  if (!canSelectInOs(state.connection)) return
+  serverAction(connection => connection.selectInOs())
+}
 function publishRegions() {
   const output = owner.read().state?.output
   if (!output) return
@@ -218,7 +224,7 @@ const App = view<Model>(model => {
       {model.connection ? <div data-connection-generation={model.connection.generation} data-connection-state={model.connection.state} aria-live="polite"><p class="connection-status"><span class="connection-dot" data-state={model.connection.switching ? 'switching' : model.connection.state} aria-hidden="true" />{connectionStatus(model.connection)}</p><p class="server-selection">{serverName(model.connection.selected)}</p></div> : <p role="status">Server controls are not available.</p>}
       <form onSubmit={(event: SubmitEvent) => { event.preventDefault(); serverAction(connection => connection.connectExternal(owner.read().serverOrigin.trim())) }}><label for="server-origin">External server</label><input id="server-origin" type="url" value={model.serverOrigin} onInput={(event: Event) => owner.patch({ serverOrigin: (event.target as HTMLInputElement).value, serverDirty: true })} placeholder="https://media.example.com" required disabled={!model.connection || model.connection.switching} /><p class="server-hint">HTTPS with a DNS name</p><button class="connect-server" type="submit" disabled={!model.connection || model.connection.switching}>Connect</button></form>
       <div class="server-actions"><button type="button" onClick={() => serverAction(connection => connection.retry())} disabled={!model.connection?.selected || model.connection.switching}>Retry</button><button type="button" onClick={() => serverAction(connection => connection.disconnect())} disabled={!model.connection || model.connection.switching || model.connection.state === 'disconnected'}>Disconnect</button></div>
-      <button class="in-os-server" type="button" disabled>In AluminOS (unavailable)</button>
+      <button class="in-os-server" type="button" disabled={!canSelectInOs(model.connection)} onClick={selectInOs}>In AluminOS{model.connection?.inOsAvailable === true ? '' : ' (unavailable)'}</button>
       {model.serverError || model.connectionReadError || model.connection?.error ? <p class="server-error" role="alert">{model.serverError || model.connectionReadError || connectionError(model.connection?.error)}</p> : null}
       {model.connectionReadError ? <button class="refresh-server" type="button" onClick={refreshConnection}>Refresh status</button> : null}
     </section> : null}

@@ -1,7 +1,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { canLaunch, canLaunchApplication, connectionError, connectionStatus, serverName, type ConnectionSnapshot } from '../src/connection.ts'
+import { canLaunch, canLaunchApplication, canSelectInOs, connectionError, connectionStatus, serverName, type ConnectionSnapshot } from '../src/connection.ts'
 const snapshot: ConnectionSnapshot = { generation: '18446744073709551614', state: 'connected', selected: { kind: 'external', origin: 'https://media.example.com' }, pending: null, switching: false, error: null }
+test('in-OS selection requires an explicit idle native capability', () => {
+  assert.equal(canSelectInOs(null), false)
+  assert.equal(canSelectInOs(snapshot), false)
+  assert.equal(canSelectInOs({ ...snapshot, inOsAvailable: false }), false)
+  assert.equal(canSelectInOs({ ...snapshot, inOsAvailable: true }), true)
+  assert.equal(canSelectInOs({ ...snapshot, state: 'disconnected', inOsAvailable: true }), true)
+  assert.equal(canSelectInOs({ ...snapshot, inOsAvailable: true, switching: true }), false)
+})
 test('native connection states and pending choice remain distinct from selected server', () => {
   assert.equal(canLaunchApplication(null, true), false)
   assert.equal(canLaunchApplication(null, false), true, 'bridge-absent images retain their existing native admission path')

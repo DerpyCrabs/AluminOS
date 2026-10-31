@@ -6,6 +6,8 @@ export interface ConnectionSnapshot {
   readonly pending: ServerChoice | null
   readonly switching: boolean
   readonly error: string | null
+  // Older native bridges omit this capability; absence means unavailable.
+  readonly inOsAvailable?: boolean
 }
 export interface ConnectionBridge {
   getConnection(): ConnectionSnapshot
@@ -26,6 +28,9 @@ export function canLaunch(snapshot: ConnectionSnapshot): boolean {
 }
 export function canLaunchApplication(snapshot: ConnectionSnapshot | null, bridgeInstalled: boolean): boolean {
   return !bridgeInstalled || (snapshot !== null && canLaunch(snapshot))
+}
+export function canSelectInOs(snapshot: ConnectionSnapshot | null): boolean {
+  return snapshot?.inOsAvailable === true && !snapshot.switching
 }
 const errors: Readonly<Record<string, string>> = {
   InvalidOrigin: 'Enter a server origin such as https://media.example.com.',

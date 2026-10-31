@@ -260,6 +260,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.equal(document.querySelector('.launcher'), null, 'Escape dismisses the launcher and releases its mask')
     let connection: ConnectionSnapshot = { generation: '9007199254740999', state: 'connected', selected: { kind: 'external', origin: 'https://old.example.com' }, pending: null, switching: false, error: null }
     let rejectConnection = false
+    let rejectInOs = false
     let rejectSnapshot = true
     const connections: unknown[][] = []
     const connectionBridge: ConnectionBridge = {
@@ -267,7 +268,7 @@ test('compiled shell routes controls through native identities and refreshes on 
       connectExternal: origin => { connections.push(['connectExternal', origin]); if (rejectConnection) throw new TypeError('UnsupportedTransport'); return connection = { ...connection, switching: true, pending: { kind: 'external', origin } } },
       disconnect: () => { connections.push(['disconnect']); return connection = { ...connection, switching: true, pending: null } },
       retry: () => { connections.push(['retry']); return connection = { ...connection, state: 'connecting', error: null } },
-      selectInOs: () => { connections.push(['selectInOs']); throw new TypeError('InOsUnavailable') },
+      selectInOs: () => { connections.push(['selectInOs']); if (connection.inOsAvailable !== true) throw new TypeError('InOsUnavailable'); if (rejectInOs) throw new TypeError('CloseVeto'); return connection = { ...connection, switching: true, pending: { kind: 'in-os' } } },
     }
     ;(window as any).derpConnection = connectionBridge
     state = { ...state, revision: 'connection-start' }
@@ -306,6 +307,59 @@ test('compiled shell routes controls through native identities and refreshes on 
     const origin = document.getElementById('server-origin') as any
     assert.equal(origin.value, 'https://old.example.com')
     assert.equal((document.querySelector('.in-os-server') as any).disabled, true, 'no frontend-only in-OS success is offered')
+    const nativeExternal = connection
+    const inOsCalls = () => connections.filter(call => call[0] === 'selectInOs').length
+    const forceInOs = () => document.querySelector('.in-os-server')!.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }))
+    const changedConnection = async (revision: string) => { state = { ...state, revision }; window.dispatchEvent(new window.Event('aluminos-shell-state')); await settle() }
+    forceInOs(); await settle()
+    assert.equal(inOsCalls(), 0, 'missing capability cannot be bypassed by a forced click')
+    connection = { ...connection, inOsAvailable: false }
+    await changedConnection('in-os-unavailable')
+    forceInOs(); await settle()
+    assert.equal(inOsCalls(), 0, 'explicit native false cannot admit a selection')
+    connection = { ...connection, inOsAvailable: true }
+    await changedConnection('in-os-installed')
+    assert.equal((document.querySelector('.in-os-server') as any).disabled, false, 'only actual native true enables in-OS selection')
+    assert.equal(document.querySelector('.in-os-server')?.textContent, 'In AluminOS')
+    connection = { ...connection, inOsAvailable: false }
+    forceInOs(); await settle()
+    assert.equal(inOsCalls(), 0, 'handler rereads capability before admitting a stale enabled button')
+    assert.equal((document.querySelector('.in-os-server') as any).disabled, true)
+    connection = { ...connection, inOsAvailable: true, switching: true, pending: { kind: 'in-os' } }
+    await changedConnection('in-os-switching')
+    assert.equal((document.querySelector('.in-os-server') as any).disabled, true)
+    forceInOs(); await settle()
+    assert.equal(inOsCalls(), 0, 'a native switch blocks in-OS admission')
+    connection = { ...connection, switching: false, pending: null }
+    await changedConnection('in-os-idle')
+    rejectSnapshot = true
+    forceInOs(); await settle()
+    assert.equal(inOsCalls(), 0, 'unknown fresh snapshot rejects the action')
+    assert.equal((document.querySelector('.in-os-server') as any).disabled, true)
+    assert.equal(document.querySelectorAll('.task').length, 2, 'optional capability failure preserves the desktop')
+    rejectSnapshot = false
+    await changedConnection('in-os-recovered')
+    rejectInOs = true
+    ;(document.querySelector('.in-os-server') as any).click()
+    await settle()
+    assert.equal(inOsCalls(), 1)
+    assert.match(document.querySelector('.server-error')?.textContent ?? '', /application prevented/)
+    assert.equal(document.querySelector('.server-selection')?.textContent, 'https://old.example.com', 'close veto preserves the native server selection')
+    assert.equal(document.querySelector('[data-connection-generation]')?.getAttribute('data-connection-generation'), '9007199254740999')
+    rejectInOs = false
+    ;(document.querySelector('.in-os-server') as any).click()
+    await settle()
+    assert.equal(inOsCalls(), 2)
+    assert.equal(document.querySelector('.connection-status')?.textContent, 'Switching to In AluminOS…')
+    assert.equal(document.querySelector('.server-selection')?.textContent, 'https://old.example.com', 'admission preserves the old native selection')
+    assert.equal(document.querySelector('[data-connection-generation]')?.getAttribute('data-connection-generation'), '9007199254740999')
+    connection = { ...connection, generation: '9007199254741000', state: 'connecting', selected: { kind: 'in-os' }, switching: false, pending: null }
+    await changedConnection('in-os-committed')
+    assert.equal(document.querySelector('.server-selection')?.textContent, 'In AluminOS')
+    assert.equal(document.querySelector('.connection-status')?.textContent, 'Connecting…', 'native availability and admission never fabricate Connected')
+    assert.equal(document.querySelector('.connection-dot[data-state="connected"]'), null)
+    connection = nativeExternal
+    await changedConnection('external-fixture-restored')
     const typeOrigin = (value: string) => { origin.value = value; origin.dispatchEvent(new window.Event('input', { bubbles: true })) }
     typeOrigin('http://192.0.2.1')
     rejectConnection = true
@@ -357,7 +411,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
     await settle()
     assert.equal(document.querySelector('.server-panel'), null)
-    assert.equal(connections.some(call => call[0] === 'selectInOs'), false)
+    assert.equal(inOsCalls(), 2, 'only the native-capable idle attempts reached selectInOs')
     state = { ...state, revision: '4', output: { width: 800, height: 600 }, focused: null, windows: [] }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()

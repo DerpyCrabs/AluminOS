@@ -164,7 +164,11 @@ existing shell state event; the native connection revision is part of the shell
 metadata signature. No polling timer or second window/session registry is added.
 The selected server stays visible during a pending switch. Only a real native
 feed event can produce Connected; accepting an origin is not a handshake.
-In AluminOS remains visibly unavailable until the actual local backend port.
+In AluminOS uses the optional native `inOsAvailable` capability. Missing/false or
+unknown snapshots keep it unavailable; native true enables selection while no
+switch is pending. The handler rereads the native snapshot before admission, so
+a stale enabled button cannot use revoked capability. Bundle presence is not a
+capability. The production native route remains unavailable until installation.
 
 External origin validation belongs to the native HTTPS/DNS authority. Admission
 errors retain the entered draft and native selection. Snapshot failure leaves
@@ -189,3 +193,12 @@ remain separate integration gates. The bounded repeated workspace replay found
 a native GC/exception fatal; no selector or stability completion is inferred
 from the component checks above. Raw captures/registers and the parent-owned
 investigation remain under `artifacts/workspace/stability-cycles01/`.
+
+The native-availability followup passes TypeScript,16 model/theme/layout/
+connection tests and the emitted-bundle DOM test on Spark2
+(`artifacts/workspace/in-os-ui-green02.log`). The old hard-disabled control fails
+the native-true DOM regression in `in-os-ui-red01.log`. Coverage includes missing
+capability, native false/true, revocation after rendering, switching, getter
+failure/recovery, close-veto rejection and pending-versus-committed Connecting.
+This is component evidence with a mock bridge. The current native capability is
+false and no live in-OS installation or Connected guest claim follows from it.
