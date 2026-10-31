@@ -95,7 +95,7 @@ def freeze(invocation, destination):
     verify_image(destination)
 
 
-def prepare(image, out, bundle):
+def prepare(image, out, bundle, width=1024, height=768):
     x86.require_mind_lane()
     image, out, bundle = map(lambda p: Path(p).resolve(), (image, out, bundle))
     manifest = verify_image(image)
@@ -122,7 +122,7 @@ def prepare(image, out, bundle):
     (out/'VARS.fd').chmod(0o600)
     helper = ROOT/'board/qemu-q35/spcr.py'
     subprocess.run(['python3', '-B', str(helper), str(out)], check=True, env=x86.environment())
-    args = x86.build_command(bundle, out, out/'fat', 1024, 768)
+    args = x86.build_command(bundle, out, out/'fat', width, height)
     # BrowserGpu has no sound device. Keep the exact remaining admitted topology.
     for key, value in (('-audiodev', f'wav,id=audio0,path={out}/audio.wav'),
                        ('-device', 'virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off')):
@@ -136,6 +136,7 @@ def prepare(image, out, bundle):
     x86.record(out/'kvm-inputs.json', {'image': manifest, 'image_manifest_sha256': sha(image/'image.json'),
         'bundle_manifest_sha256': sha(bundle/'manifest.json'), 'loader_prefix': prefix,
         'cpu': x86.KVM_CPU, 'uart_helper_sha256': sha(helper),
+        'initial_gpu_preference': [width, height],
         'clock': {'original': int.from_bytes(original, 'little'), 'fresh': fresh, 'only_changed_image_file': 'boot-time'},
         'adapter_sha256': sha(__file__), 'qemu_adapter_sha256': sha(ROOT/'tests/desktop-ux/x86.py')})
     executed = out/'executed-kvm'

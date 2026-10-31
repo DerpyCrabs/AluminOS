@@ -157,8 +157,12 @@ Reconnection reports a new output generation even when dimensions match the
 last viewport. It invalidates initialized scanout contents, requiring full
 damage and a fenced SET_SCANOUT; it never discards the resource retirement
 ledger or releases backing based on a display event.
-The fixed-output Display default does no device work. The no-event GPU poll
-performs scalar status/events reads and issues no control command.
+The first poll also queries the initial GPU preference when no event is pending:
+QEMU initializes its requested extent without raising DISPLAY. That discovery
+uses the normal typed consumer/full-repaint path, preserving safe boot geometry
+until the consumer handles it. An initially disabled output keeps that fallback.
+The fixed-output Display default does no device work. Subsequent no-event GPU
+polls perform scalar status/events reads and issue no control command.
 
 ## Exact damage strips
 

@@ -559,6 +559,7 @@ fn display_event_resize_requires_full_repaint_and_acknowledges_only_display() {
     use aluminos_virtio::gpu::RetainedDisplay;
     use aluminos_display::Display;
     let (b,m)=gpu_model();
+    m.borrow_mut().gpu_mode=(2,2);
     let driver=Driver::initialize(b,8).unwrap();
     let device=ScanoutDevice::new(driver,0).unwrap();
     let mut display=RetainedDisplay::new(device,2,2,8).unwrap();
@@ -575,6 +576,40 @@ fn display_event_resize_requires_full_repaint_and_acknowledges_only_display() {
     display.present_image(image,&[Rect{x:0,y:0,width:4,height:3}]).unwrap();
     m.borrow_mut().gpu_events=1;
     assert_eq!(display.poll_mode_change().unwrap(),None);
+}
+
+#[test]
+fn initial_preferred_mode_is_discovered_without_a_display_event() {
+    use aluminos_display::Display;
+    use aluminos_virtio::gpu::RetainedDisplay;
+    let (backend, model) = gpu_model();
+    model.borrow_mut().gpu_mode = (1920,1080);
+    model.borrow_mut().gpu_events = 0x80;
+    let device = ScanoutDevice::new(Driver::initialize(backend,8).unwrap(),0).unwrap();
+    let mut display = RetainedDisplay::new(device,1024,768,8).unwrap();
+    let mode = display.poll_mode_change().unwrap().expect("initial GPU preference");
+    assert_eq!((mode.width(),mode.height()),(1920,1080));
+    assert_eq!(display.info(),mode);
+    assert_eq!(model.borrow().gpu_events,0x80);
+    let commands = model.borrow().gpu_commands.len();
+    assert_eq!(display.poll_mode_change().unwrap(),None);
+    assert_eq!(model.borrow().gpu_commands.len(),commands,"no repeated initial query");
+}
+
+#[test]
+fn initially_disabled_output_keeps_boot_geometry_then_reconnects() {
+    use aluminos_display::Display;
+    use aluminos_virtio::gpu::RetainedDisplay;
+    let (backend, model) = gpu_model();
+    model.borrow_mut().gpu_enabled = false;
+    let device = ScanoutDevice::new(Driver::initialize(backend,8).unwrap(),0).unwrap();
+    let mut display = RetainedDisplay::new(device,1024,768,8).unwrap();
+    let boot = display.info();
+    assert_eq!(display.poll_mode_change().unwrap(),None);
+    assert_eq!(display.info(),boot);
+    model.borrow_mut().gpu_enabled = true;
+    model.borrow_mut().gpu_events = 1;
+    assert_eq!(display.poll_mode_change().unwrap(),Some(boot));
 }
 
 #[test]

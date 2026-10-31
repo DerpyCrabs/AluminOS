@@ -543,19 +543,28 @@ pub struct RetainedDisplay<T: SurfaceTransport> {
     budget: usize,
     repaint: bool,
     connected: bool,
+    initial_mode: bool,
 }
 impl<T: SurfaceTransport> RetainedDisplay<T> {
     pub fn new(device: ScanoutDevice<T>, width: u32, height: u32, budget: usize)
         -> Result<Self, aluminos_display::Error> {
         if budget == 0 { return Err(aluminos_display::Error::InvalidGeometry); }
         Ok(Self { device, info: aluminos_display::DisplayInfo::packed_rgba(width, height)?,
-            resource: None, cursor: None, cursor_position: None, budget, repaint: true, connected: true })
+            resource: None, cursor: None, cursor_position: None, budget, repaint: true, connected: true, initial_mode: true })
     }
 }
 impl<T: SurfaceTransport> aluminos_display::Display for RetainedDisplay<T> {
     fn poll_mode_change(&mut self) -> Result<Option<aluminos_display::DisplayInfo>, aluminos_display::Error> {
         use aluminos_display::Error as E;
-        let Some(modes) = self.device.driver.poll_display_change(self.budget).map_err(|_| E::Device)? else { return Ok(None); };
+        let modes = match self.device.driver.poll_display_change(self.budget).map_err(|_| E::Device)? {
+            Some(modes) => modes,
+            None if self.initial_mode => self.device.driver.display_info(self.budget).map_err(|_| E::Device)?,
+            None => return Ok(None),
+        };
+        // Initial host preferences need not raise a configuration event. Feed
+        // that one discovery through the same typed consumer/repaint path as
+        // later events, rather than changing boot-time allocation geometry.
+        self.initial_mode = false;
         let mode = modes[self.device.scanout as usize];
         // Preserve the last usable viewport while disconnected.
         if !mode.enabled {

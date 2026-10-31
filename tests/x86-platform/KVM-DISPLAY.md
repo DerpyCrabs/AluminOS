@@ -23,8 +23,9 @@ No missing necessary device driver was demonstrated. Firmware framebuffer
 profiles remain fixed-size. GPU output changes use virtio DISPLAY events and
 fenced GET_DISPLAY_INFO; VNC ExtendedDesktopSize supplies the host preference.
 The guest does not implement a window-system protocol or an extra process.
-Only the configured primary scanout is qualified; multihead, hotplug and a true
-disabled/reconnected output are not guest-qualified by this VNC gate.
+Only the configured primary scanout is qualified; multihead and device hotplug
+remain outside this gate. The later initial-preference batch below also
+qualifies actual disabled/same-size reconnected output.
 
 ## Implemented recovery
 
@@ -118,5 +119,34 @@ mind gate includes1025x769. Raw files remain in
 `artifacts/platform/kvm-modes07-unaligned/`, with the independent replay command
 in `artifacts/platform/verify-paired-png.py`.
 
-App views, multimedia across mode changes and true output reconnection remain
-separate follow-up scopes. No performance or Linux comparison is claimed.
+## Initial preference and real reconnection
+
+The old image's `kvm-initial08-red` fails: QEMU starts with preferred1920x1080
+but the shell/scanout stays1024x768 before any VNC request. A new executable
+driver regression reproduces the missing initial query without DISPLAY. The
+driver now discovers that preference once through the typed mode API; later
+no-event polls remain command-free. Initially disabled output preserves boot
+geometry and subsequently reconnects. The full package check passes90 tests;
+the final focused GPU check adds initially-disabled coverage and passes24 tests
+(`initial-preference-{red,green}.log`, `initial-disabled-green.log`).
+
+Build-only invocation `run-1793478123833726835-2124377` retains the changed
+driver and all authenticated inputs in the same isolated Spark2 tree. Image
+`target/platform-image02-initial` manifest SHA256:
+`96beaa1a02e90315c8e9e142fc34fde1b57cd19da046ec1eb76616825a865363`.
+Replay with `--initial-preference 1920 1080` and this image.
+
+Mind `artifacts/platform/kvm-initial09-green` passes initial1920x1080 before
+any VNC connection, the complete five-mode gate, actual zero-extent disable
+then same-size1024x768 reconnect, gestures, unsupported-mode recovery, input,
+secondary retirement and clean QMP quit. QEMU's VNC UI-info hook forwards0x0
+to virtio GPU, which clears the enabled-output bit. A fresh same-size typed
+mode/full retained-pixel proof after reconnect establishes that the driver
+observed disable; an unchanged enabled event would produce no mode. Request
+offsets are in `mode-requests.jsonl` and `result.json`; final result SHA256:
+`0be63149b5f08933e57763bd56ccb4c8b8132947dcf2ccc16669b1db6b8c4134`.
+Initial-size and reconnected rasters were visually inspected. The prior source
+and failed actual run remain intact.
+
+App views and multimedia across mode changes remain separate combined-consumer
+scopes. No performance or Linux comparison is claimed.

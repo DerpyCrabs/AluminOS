@@ -34,7 +34,9 @@ def main():
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
     parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64')
     parser.add_argument('--mind-kvm-bundle',type=Path,help='explicit authenticated mind bundle; boot is a packaged build-only image')
+    parser.add_argument('--initial-preference',type=int,nargs=2,metavar=('WIDTH','HEIGHT'),help='verify GPU preferred size before any VNC request (mind only)')
     options=parser.parse_args();boot=options.boot.resolve();out=options.output.resolve()
+    if options.initial_preference and not options.mind_kvm_bundle:raise ValueError('initial preference requires mind KVM replay')
     if not any(out.is_relative_to(root/p) for p in ('target', 'artifacts')):
         raise ValueError('ignored output required')
     out.mkdir(parents=True, exist_ok=False)
@@ -45,7 +47,7 @@ def main():
     if options.mind_kvm_bundle:
         if options.target!='x86_64':raise ValueError('mind KVM bundle requires explicit x86 target')
         kvm=load('mind_kvm_modes',root/'tests/x86-platform/kvm_modes.py')
-        kvm_args,kvm_env=kvm.prepare(boot,out,options.mind_kvm_bundle)
+        kvm_args,kvm_env=kvm.prepare(boot,out,options.mind_kvm_bundle,*(options.initial_preference or (1024,768)))
     else:
         clock = (boot/'clock-prelaunch.txt').read_text()
         anchors = re.findall(r'^window-start=(\d+)$', clock, re.M)
@@ -142,7 +144,7 @@ def main():
                         def pixel(frame, x, y, rgb):
                             width,height,data = frame
                             return 0 <= x < width and 0 <= y < height and tuple(data[(y*width+x)*3:(y*width+x)*3+3]) == rgb
-                        current=[1024,768]
+                        current=list(options.initial_preference or (1024,768))
                         def point(x,y):
                             call('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':round(x*32767/(current[0]-1))}},{'type':'abs','data':{'axis':'y','value':round(y*32767/(current[1]-1))}}]})
                         def button(down):call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]})
@@ -186,7 +188,9 @@ def main():
                             (out/'qmp-preflight.json').write_text(json.dumps({'kvm':enabled,'pci':call('query-pci'),'cpus':call('query-cpus-fast'),'mice':call('query-mice')},indent=2)+'\n')
                         call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
-                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
+                        if options.initial_preference:
+                            wait('initial-preference',lambda f,s:f[:2]==tuple(current) and f'Shell viewport view=2 width={current[0]} height={current[1]}' in s)
+                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and shell_replay.primary_layout(f,geometry.content(s,f,1)),45)
                         # Copy the real primary address through the sole clipboard.
                         chord('ctrl','l')
                         def selected(frame,serial):
@@ -205,6 +209,8 @@ def main():
                             screen.sendall(b'\x01');assert mode.exact(screen,4)==b'\0'*4;screen.sendall(b'\x01')
                             header=mode.exact(screen,24);mode.exact(screen,struct.unpack('>I',header[20:])[0]);screen.sendall(struct.pack('>BBHi',2,0,1,-308))
                             def request(width,height):
+                                with (out/'mode-requests.jsonl').open('a') as requests:
+                                    requests.write(json.dumps({'width':width,'height':height,'monotonic_ns':time.monotonic_ns(),'serial_offset':len(text())})+'\n')
                                 screen.sendall(struct.pack('>BBHHBBIHHHHI',251,0,width,height,1,0,0,0,0,width,height,0));current[:]=[width,height]
                             def primary(frame,serial):
                                 bounds=geometry.content(serial,frame,1);x,y,w,h=bounds
@@ -228,6 +234,15 @@ def main():
                                 offset=len(text());click(420,20)
                                 wait(f'secondary-{width}x{height}',lambda f,s:re.search(r'ViewFocus .*NodeId\(15\).*active: true.*Completed',s[offset:]) and geometry.content(s,f,3) and pixel(f,checked['content'][0]+checked['content'][2]-40,checked['content'][1]+24,(100,160,60)))
                                 (out/'progress.json').write_text(json.dumps(result,indent=2)+'\n')
+                            if kvm_args is not None:
+                                # QEMU's VNC UI-info hook maps a zero extent to
+                                # disabled scanout. A fresh same-size mode after
+                                # reconnect proves the driver observed disable;
+                                # an unchanged enabled event returns None.
+                                disabled=len(text());request(0,0);time.sleep(.5)
+                                before=text();request(1024,768)
+                                connected=wait('hardware-reconnect',lambda f,s:geometry.frame(before,s[len(before):],f,1024,768))
+                                result['hardware_reconnect']={'disabled_serial_offset':disabled,'reconnect_serial_offset':len(before),**connected}
                             content=result['modes'][-1]['content']
                             def placed(frame,serial,expected):
                                 actual=geometry.content(serial,frame,3)
