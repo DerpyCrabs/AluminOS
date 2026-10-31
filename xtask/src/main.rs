@@ -1112,6 +1112,13 @@ fn derp_host_checks(root: &Path) -> Result<()> {
             .arg(root.join(target))
             .current_dir(root))?;
     }
+    // The shell feature exercises the extracted production common admission
+    // path, including shared remote/local IDs and allocation-before-effects.
+    checked(Command::new("cargo")
+        .args(["test", "--manifest-path", "tests/browser-services/Cargo.toml",
+            "--features", "test-browser-shell", "--target-dir"])
+        .arg(root.join("target/browser-services"))
+        .current_dir(root))?;
     checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_open_binding_test.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_bundle.py")))?;
     Ok(())
