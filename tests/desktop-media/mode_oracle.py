@@ -9,7 +9,7 @@ def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 shell=load('combined_mode_shell',ROOT/'scripts/shell_oracle.py')
-player=load('combined_mode_player',Path(__file__).with_name('handoff_oracle.py'))
+player=load('combined_mode_player',Path(__file__).with_name('ended_player.py'))
 def parse(data):
     # QMP screendump emits exactly this binary P6 header. Preserve whitespace
     # pixel bytes: consume only the three header newlines, never strip raster.
@@ -117,9 +117,21 @@ def media_frame(serial,data,view):
     _,source,count,_,regions=bodies[-1]
     if shell.fingerprint(pixels,width,height,regions)!=(source,count):
         raise ValueError('latest native media body differs from actual scanout')
-    if not shell.match_overlay(width,height,pixels,serial) or not player.ended_player((width,height,pixels)):
-        raise ValueError('fresh rendered completed media player required')
-    return {'view':view,'body_samples':count,'ended':True}
+    overlays=[proof for proof in shell.proofs(serial,'overlay') if proof[0]==2]
+    if not overlays or not overlays[-1][3] or overlays[-1][2]<64 or not overlays[-1][4]:
+        raise ValueError('no latest nonempty native media overlay')
+    _,overlay_source,overlay_count,_,overlay_regions=overlays[-1]
+    if shell.fingerprint(pixels,width,height,overlay_regions)!=(overlay_source,overlay_count):
+        raise ValueError('latest media overlay differs from actual scanout')
+    viewports=re.findall(rf'\bShell viewport view={view} width=(\d+) height=(\d+)(?=\s|$)',serial)
+    if not viewports:raise ValueError('no actual media Page viewport')
+    viewport=tuple(map(int,viewports[-1]))
+    left=min(x for x,y,w,h in regions);top=min(y for x,y,w,h in regions)
+    right=max(x+w for x,y,w,h in regions);bottom=max(y+h for x,y,w,h in regions)
+    if (right-left,bottom-top)!=viewport:raise ValueError('complete measured media content differs from Page viewport')
+    content=[left,top,*viewport]
+    rendered=player.qualify((width,height,pixels),content)
+    return {'view':view,'body_samples':count,'overlay_samples':overlay_count,'content':content,'viewport':list(viewport),'rendered':rendered,'ended':True}
 
 def capture_partition(record,next_start,total):
     start,end=record['serial_offset'],record['serial_checked_end']

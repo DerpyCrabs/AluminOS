@@ -255,3 +255,37 @@ helper's full positive media branch: new audio view, actual post-mode PCM and
 rendered player still require a fresh correctly provisioned guest. Existing
 panel/title overlap is also separate layout work. Video/full acceptance stays
 false; original failure data remains preserved.
+
+## Cascaded player geometry and actual04
+
+Fresh Spark1 run04 uses reviewed cf1bce17, frozen at
+`target/xtask/logs/run-1793415488402221919-628153/`, child
+`aarch64-browser-desktop-media-1793415538079396701-628153`. All four modes pass
+with true Page viewports and exact capture tails. Subsequent physical input
+opens native App3/View4; worker139 retires192000frames/nonzero383360. Independent
+WAV:176400 stereo frames,155680 audible, cancellation error1, half-period50.0.
+Real resolve/metadata/media requests and ordered owned quit pass. The original
+helper result remains false: its imported handoff checker assumed the original
+wide-window control positions. Actual04's valid cascaded content is(16,52,608,412),
+and its Ended controls are visibly reflowed:0:04/0:04, full seek and play triangle.
+Panel/title occlusion is separate shell layout work and is not fixed here.
+
+The bounded `ended_player.py` uses the actual Page viewport and complete native
+content bounds, latest nonempty64+ body AND overlay proofs, then four small
+exact rendered glyph/icon/thumb references. The unmodified frontend's original
+720x484 expanded and actual04's608x412 standard placements are independently
+measured; the four RGB crops are byte-identical, with no guessed scaling.
+The named consumed fixtures contain2892 positive bytes and2100 authentic
+paused/partial/playing-control bytes. Their README/catalog record source CSS,
+frontend and raw capture hashes. Loading, wrong viewport/view, newer empty
+proofs and changed crop pixels also fail even with coherent new body hashes.
+Unsupported player extents fail closed rather than guessing a position.
+
+ARM11 controls fail before the correction and pass after it. The current checker
+accepts actual04's final rendered player on independent offline replay, while
+its historical JSON/failed wait remains unchanged. That replay uses the complete
+retained serial; it invents no missing exact successful final-capture tail.
+One affected live predicate run is needed to record that successful tail through
+the full helper. The helper now freezes/hashes its new checker and positive RGB
+fixture dependencies beside the executed helper/oracle. Video/full-case flags
+remain false throughout.

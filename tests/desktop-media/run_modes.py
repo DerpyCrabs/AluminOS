@@ -74,7 +74,11 @@ def main():
  manifest=json.loads((boot.parent/'source-manifest.json').read_text())['files']
  if sha(fixture)!=manifest['xtask/https_fixture.py']:raise ValueError('frozen fixture changed')
  shutil.copyfile(Path(__file__),out/'executed-helper.py');shutil.copyfile(Path(__file__).with_name('mode_oracle.py'),out/'executed-oracle.py')
- (out/'inputs.json').write_text(json.dumps({'boot':str(boot),'original_image_sha256':hashes,'source_manifest':str(boot.parent/'source-manifest.json'),'fixture_sha256':sha(fixture),'qemu_sha256':expected,'libslirp_path':str(library.resolve()),'libslirp_sha256':sha(library),'helper_sha256':sha(Path(__file__)),'oracle_sha256':sha(Path(__file__).with_name('mode_oracle.py'))},indent=2))
+ verifier_dependencies={}
+ for relative in ['ended_player.py','fixtures/ended-player.json','fixtures/ended-player.rgb8']:
+  source=Path(__file__).parent/relative;destination=out/'executed-verifier'/relative
+  destination.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,destination);verifier_dependencies[relative]=sha(source)
+ (out/'inputs.json').write_text(json.dumps({'boot':str(boot),'original_image_sha256':hashes,'source_manifest':str(boot.parent/'source-manifest.json'),'fixture_sha256':sha(fixture),'qemu_sha256':expected,'libslirp_path':str(library.resolve()),'libslirp_sha256':sha(library),'helper_sha256':sha(Path(__file__)),'oracle_sha256':sha(Path(__file__).with_name('mode_oracle.py')),'verifier_dependencies':verifier_dependencies},indent=2))
  result={'mode_acceptance':False,'post_mode_pcm':False,'video_acceptance':False,'full_case_acceptance':False,'modes':[]};server=process=None
  try:
   with (https/'requests.log').open('wb') as requests:

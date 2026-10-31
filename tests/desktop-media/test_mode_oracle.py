@@ -60,23 +60,56 @@ class Controls(unittest.TestCase):
   for start,end,next_start,total in [(7,7,12,15),(7,13,12,15),(7,10,16,15),(-1,10,12,15),(7,10.5,12,15)]:
    with self.assertRaises(ValueError):capture_partition({'serial_offset':start,'serial_checked_end':end},next_start,total)
  def test_new_media_pixels_must_show_completed_player(self):
+  from pathlib import Path
+  import json,hashlib
+  fixtures=Path(__file__).with_name('fixtures')
+  catalog=json.loads((fixtures/'ended-player.json').read_text());rgb=(fixtures/'ended-player.rgb8').read_bytes()
+  controls=(fixtures/'ended-player-controls.rgb8').read_bytes()
+  self.assertEqual(hashlib.sha256(controls).hexdigest(),catalog['control_rgb8_sha256'])
   width,height=1024,768
-  pixels=bytearray((i*13+i//7)%256 for i in range(width*height*3))
-  def paint(x,y,color):pixels[(y*width+x)*3:(y*width+x)*3+3]=bytes([color])*3
-  paint(209,410,0)
-  for x,y in [(199,410)]+[(x,371) for x in (245,300,350,400,430)]:paint(x,y,220)
-  def record(kind,view,regions,source=pixels):
-   value,count=shell.fingerprint(source,width,height,regions)
-   return f'shell-{kind} view={view} source={value:016x} output={value:016x} samples={count} nonuniform=true regions={regions}\n'
-  body=record('body',5,[(48,124,720,484)]);overlay=record('overlay',2,[(0,0,width,40)])
-  data=f'P6\n{width} {height}\n255\n'.encode()+pixels
-  self.assertTrue(media_frame(body+overlay,data,5)['ended'])
-  paint(209,410,220)
-  paused=f'P6\n{width} {height}\n255\n'.encode()+pixels
-  for serial,raster in [(body+overlay,paused),(body,data),(body.replace('view=5','view=50')+overlay,data),
-                        (record('body',5,[])+overlay,data),
-                        (body+record('body',5,[(48,124,720,484)],bytearray(len(pixels)))+overlay,data)]:
-   with self.assertRaises(ValueError):media_frame(serial,raster,5)
+  def render(layout):
+   content=layout['reference_content'];left,top,w,h=content
+   pixels=bytearray((i*13+i//7)%256 for i in range(width*height*3))
+   for region in layout['regions']:
+    x,y,rw,rh=region['rect'];data=rgb[region['offset']:region['offset']+region['bytes']]
+    for row in range(rh):pixels[((top+y+row)*width+left+x)*3:((top+y+row)*width+left+x+rw)*3]=data[row*rw*3:(row+1)*rw*3]
+   return pixels
+  def evidence(pixels,layout,body_view=5):
+   left,top,w,h=layout['reference_content']
+   def record(kind,view,regions):
+    value,count=shell.fingerprint(pixels,width,height,regions)
+    return f'shell-{kind} view={view} source={value:016x} output={value:016x} samples={count} nonuniform=true regions={regions}\n'
+   serial=f'Shell viewport view={body_view} width={w} height={h}\n'
+   return serial+record('body',body_view,[(left,top,w,h)])+record('overlay',2,[(0,0,width,40)])
+  def raster(pixels):return f'P6\n{width} {height}\n255\n'.encode()+pixels
+  for layout in catalog['layouts']:
+   pixels=render(layout);serial=evidence(pixels,layout)
+   self.assertTrue(media_frame(serial,raster(pixels),5)['ended'])
+   # Each distinct UI-state witness must survive coherent new native proofs;
+   # changing the rendered state cannot pass by updating its body hash alone.
+   for region in layout['regions']:
+    changed=bytearray(pixels);left,top,_,_=layout['reference_content'];x,y,rw,rh=region['rect']
+    changed[((top+y)*width+left+x)*3]^=1
+    with self.subTest(layout=layout['layout'],changed=region['name']),self.assertRaises(ValueError):
+     media_frame(evidence(changed,layout),raster(changed),5)
+   # Actual paused/partial/playing glyph crops, with coherent new native
+   # proofs, must not substitute for the complete source's Ended witnesses.
+   for control in catalog['controls']:
+    changed=bytearray(pixels);region=next(r for r in layout['regions'] if r['name']==control['target_region'])
+    left,top,_,_=layout['reference_content'];x,y,rw,rh=region['rect']
+    data=controls[control['offset']:control['offset']+control['bytes']]
+    self.assertEqual(hashlib.sha256(data).hexdigest(),control['sha256'])
+    self.assertNotEqual(data,rgb[region['offset']:region['offset']+region['bytes']])
+    for row in range(rh):changed[((top+y+row)*width+left+x)*3:((top+y+row)*width+left+x+rw)*3]=data[row*rw*3:(row+1)*rw*3]
+    with self.subTest(layout=layout['layout'],state=control['state']),self.assertRaises(ValueError):media_frame(evidence(changed,layout),raster(changed),5)
+   loading=bytearray([24])*len(pixels)
+   with self.assertRaises(ValueError):media_frame(evidence(loading,layout),raster(loading),5)
+   empty='shell-body view=5 source=cbf29ce484222325 output=cbf29ce484222325 samples=0 nonuniform=true regions=[]\n'
+   empty_overlay=empty.replace('body view=5','overlay view=2')
+   for wrong in [serial+empty,serial.replace('samples=64','samples=0',1),serial+empty_overlay]:
+    with self.assertRaises(ValueError):media_frame(wrong,raster(pixels),5)
+   for wrong in [serial.replace('Shell viewport view=5','Shell viewport view=50'),serial.replace(f'width={layout["viewport"][0]}',f'width={layout["viewport"][0]+1}',1),serial.replace('body view=5','body view=50')]:
+    with self.assertRaises(ValueError):media_frame(wrong,raster(pixels),5)
  def test_quit_requires_acknowledgement_and_no_pause(self):
   rows=[{'event':'RESUME'},{'host-command':{'execute':'quit','id':'7'}},{'event':'SHUTDOWN','data':{'reason':'host-qmp-quit'}},{'return':{},'id':'7'}]
   quit_acknowledged(rows)

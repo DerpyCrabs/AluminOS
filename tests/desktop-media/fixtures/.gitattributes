@@ -1,0 +1,2 @@
+# Preserve exact consumed RGB8 bytes; these are pixel data, not text.
+*.rgb8 binary

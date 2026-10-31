@@ -1,0 +1,192 @@
+{
+  "version": 1,
+  "rgb8_sha256": "c0ca6f929a8c89aefe0aabf44b7ef11d3579a7d30b4ba08e645fa7958379e2e6",
+  "rgb8_bytes": 2892,
+  "frontend_index_sha256": "ac7f4c7c6bd240c827bff25e342d6597fc7d951be4d3c1c018847479a16f3ba2",
+  "source_css": {
+    "path": "src/features/viewer/AudioViewerPane.tsx",
+    "sha256": "dfbaece9c83006cca56239a6f00fba203f5916b522ca72b8c33e94b0de33ecc9",
+    "contract": "expanded >=640x236 includes272px playlist; standard uses112px artwork,16px gap/padding and36px transport; offsets measured independently in both authentic rendered captures"
+  },
+  "layouts": [
+    {
+      "layout": "expanded",
+      "viewport": [
+        720,
+        484
+      ],
+      "reference_content": [
+        48,
+        124,
+        720,
+        484
+      ],
+      "capture_sha256": "81a59931a8bf4ed3a35c10a76ad9f4c75eda0b3c934d6889d9f1bafa326c5866",
+      "regions": [
+        {
+          "name": "elapsed-0:04",
+          "rect": [
+            152,
+            242,
+            24,
+            11
+          ],
+          "offset": 0,
+          "bytes": 792,
+          "sha256": "19e0cf33bc1aa257307aa2ad6287b40335c0dfd83647bb01df27267b26dd787b"
+        },
+        {
+          "name": "duration-0:04",
+          "rect": [
+            400,
+            242,
+            24,
+            11
+          ],
+          "offset": 792,
+          "bytes": 792,
+          "sha256": "7a9ea6c79f5029a073b6323f9c1b0821048b77382b9ed23bfaa754a712c1cce5"
+        },
+        {
+          "name": "play-triangle",
+          "rect": [
+            154,
+            278,
+            16,
+            16
+          ],
+          "offset": 1584,
+          "bytes": 768,
+          "sha256": "96086c5d97d1ed2aede984f47ba21e7843466d711606ab5a31dc7c3a59709fb0"
+        },
+        {
+          "name": "completed-seek-thumb",
+          "rect": [
+            385,
+            242,
+            15,
+            12
+          ],
+          "offset": 2352,
+          "bytes": 540,
+          "sha256": "97f5a564f13b185b67acaa0a2f42fe9a5423c4612beea041a1fcba6ef7ef5a64"
+        }
+      ],
+      "source_capture": "target/xtask/logs/run-1793409800954704877-299686/aarch64-browser-desktop-media-1793409845447678181-299686/display.ppm"
+    },
+    {
+      "layout": "standard",
+      "viewport": [
+        608,
+        412
+      ],
+      "reference_content": [
+        16,
+        52,
+        608,
+        412
+      ],
+      "capture_sha256": "49f76b138e98040af1b3f1a353a9a2311fa8b07b1277dad14090476723e91935",
+      "regions": [
+        {
+          "name": "elapsed-0:04",
+          "rect": [
+            152,
+            206,
+            24,
+            11
+          ],
+          "offset": 0,
+          "bytes": 792,
+          "sha256": "19e0cf33bc1aa257307aa2ad6287b40335c0dfd83647bb01df27267b26dd787b"
+        },
+        {
+          "name": "duration-0:04",
+          "rect": [
+            560,
+            206,
+            24,
+            11
+          ],
+          "offset": 792,
+          "bytes": 792,
+          "sha256": "7a9ea6c79f5029a073b6323f9c1b0821048b77382b9ed23bfaa754a712c1cce5"
+        },
+        {
+          "name": "play-triangle",
+          "rect": [
+            154,
+            242,
+            16,
+            16
+          ],
+          "offset": 1584,
+          "bytes": 768,
+          "sha256": "96086c5d97d1ed2aede984f47ba21e7843466d711606ab5a31dc7c3a59709fb0"
+        },
+        {
+          "name": "completed-seek-thumb",
+          "rect": [
+            545,
+            206,
+            15,
+            12
+          ],
+          "offset": 2352,
+          "bytes": 540,
+          "sha256": "97f5a564f13b185b67acaa0a2f42fe9a5423c4612beea041a1fcba6ef7ef5a64"
+        }
+      ],
+      "source_capture": "artifacts/platform/combined-modes04/ended-player-072.ppm"
+    }
+  ],
+  "control_rgb8_sha256": "30f80df97e1b6852dfd28b4672dff1401969ed4bd663f7c3a7e627be3a7af76a",
+  "controls": [
+    {
+      "state": "paused-midstream",
+      "target_region": "elapsed-0:04",
+      "capture_sha256": "0947c11bfefcbfa07e1393e8a9b0839c38cd93789b4c26bddb8c9f826dfa2d36",
+      "source_rect": [
+        200,
+        366,
+        24,
+        11
+      ],
+      "offset": 0,
+      "bytes": 792,
+      "sha256": "e5ec288613ce87279023ca2b9fe04b25f936093451161247bd547cf95c5d7b76",
+      "source_capture": "artifacts/platform/combined-audio-controls01/paused.ppm"
+    },
+    {
+      "state": "partial-seek",
+      "target_region": "completed-seek-thumb",
+      "capture_sha256": "c4d2e07895ce5267da1a6fbdbd2f2a1dd56bf967423cbbb094f1fbcd4ca43c21",
+      "source_rect": [
+        561,
+        258,
+        15,
+        12
+      ],
+      "offset": 792,
+      "bytes": 540,
+      "sha256": "e8e684ce9161822cc30013b25041719016e9c38d1915a352d8187e68f21adcd6",
+      "source_capture": "artifacts/platform/combined-modes04/audio-020.ppm"
+    },
+    {
+      "state": "playing-pause-icon",
+      "target_region": "play-triangle",
+      "capture_sha256": "c4d2e07895ce5267da1a6fbdbd2f2a1dd56bf967423cbbb094f1fbcd4ca43c21",
+      "source_rect": [
+        170,
+        294,
+        16,
+        16
+      ],
+      "offset": 1332,
+      "bytes": 768,
+      "sha256": "fdea9c748282030bcf73d295560c72e8c0d7dfad793352a2ee23715f3318402d",
+      "source_capture": "artifacts/platform/combined-modes04/audio-020.ppm"
+    }
+  ],
+  "runner": "spark-1:/home/crab/Projects/AluminOS-platform-d72254c1"
+}
