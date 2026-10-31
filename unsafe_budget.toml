@@ -121,7 +121,9 @@ version = 1
 "firmware/acpi/tests/mock_host.rs" = 25
 "firmware/acpi/examples/freestanding_link.rs" = 4
 # Persistent owned vectors and safe deferred-work queue source review.
-"arch/aarch64/runtime.rs" = 21
+"arch/aarch64/runtime.rs" = 25 # Primary idle: read-only EL1/compare admission, owned masked WFI, affine restore.
+"kernel/src/primary_idle.rs" = 0
+"kernel/src/primary_idle_probe.rs" = 1 # Authentic local scheduler construction, finite off-stack join.
 "arch/x86_64/runtime.rs" = 22
 "tests/architecture/src/runtime_tests.rs" = 0
 "kernel/platform/src/work.rs" = 0

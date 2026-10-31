@@ -205,6 +205,9 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     if let Some(feature)=xtask::desktop_media::idle_feature(arch,case,env::var("ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS").ok().as_deref())? {
         cmd.args(["--features",feature]);
     }
+    if let Some(feature)=xtask::desktop_media::idle_policy_feature(arch,case,env::var("ALUMINOS_NATIVE_IDLE_POLICY").ok().as_deref(),env::var("ALUMINOS_INPUT_LATENCY").as_deref()==Ok("1"))? {
+        cmd.args(["--features",feature]);
+    }
     if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
         if !case.is_diagnostic_browser() { return Err("input latency requires diagnostic browser".into()); }
         cmd.args(["--features", "test-input-latency"]);
@@ -681,7 +684,7 @@ fn boot(
         xtask::qmp::run_worker_network_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl"),
             &logs.join("serial.log"), &logs.join("input-baseline.ppm"), &logs.join("display.ppm"))
             .map(|(c,l,d,i)| (c,l,d,i,xtask::text::TextEvidence::default()))
-    } else if case.is_runtime_benchmark() {
+    } else if case==ImageCase::PrimaryIdle || case.is_runtime_benchmark() {
         xtask::qmp::run_qmp(&mut cmd, timeout, &logs.join("qmp.jsonl"))
             .map(|(c,l)| (c,l,xtask::display::DisplayEvidence::default(),xtask::input::InputEvidence::default(),xtask::text::TextEvidence::default()))
     } else if case.is_diagnostic_browser() {
@@ -773,6 +776,8 @@ fn boot(
     } else if case == ImageCase::Input {
         xtask::input::classify_input(arch, completion.status.code(), &serial, completion.timed_out,
             &lifecycle, &display_evidence, &input_evidence)
+    } else if case==ImageCase::PrimaryIdle {
+        classify_image(arch,case,completion.status.code(),&serial,completion.timed_out,&lifecycle)
     } else if case.uses_display() {
         xtask::display::classify_display(
             completion.status.code(),
@@ -1209,7 +1214,7 @@ fn host_checks(root: &Path) -> Result<()> {
         checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests").join(script)))?;
     }
     checked(Command::new("python3").arg("-B").arg(root.join("personality/browser-shell/test_compile_inputs.py")))?;
-    for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py"] {
+    for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py", "test_primary_idle.py"] {
         checked(Command::new("python3").arg(root.join("tests/desktop-media").join(script)))?;
     }
     checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;
@@ -1256,7 +1261,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1273,6 +1278,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
     }
     if selected_case.is_some_and(ImageCase::is_block) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("block requires one explicit target".into());}
     if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio)) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("audio requires one explicit target".into());}
+    if selected_case==Some(ImageCase::PrimaryIdle) && target!="aarch64" {return Err("primary idle probe requires explicit ARM target".into());}
     if matches!(selected_case,Some(ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("video/combined requires one explicit reviewed target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }
@@ -1312,6 +1318,10 @@ fn run() -> Result<()> {
         env::var_os("ALUMINOS_X86_TRIAL_STORE").map(PathBuf::from),
     )?;
     let idle_selector=env::var("ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS").ok();
+    if let Ok(policy)=env::var("ALUMINOS_NATIVE_IDLE_POLICY") {
+        xtask::desktop_media::idle_policy_feature(if target=="aarch64" {Arch::Aarch64}else{Arch::X86_64},
+            selected_case.ok_or("native idle policy requires explicit case")?,Some(&policy),env::var("ALUMINOS_INPUT_LATENCY").as_deref()==Ok("1"))?;
+    }
     if idle_selector.as_deref().is_some_and(|value|value!="0") {
         if target!="aarch64" {return Err("idle counters require explicit ARM target".into());}
         xtask::desktop_media::idle_feature(Arch::Aarch64,selected_case.ok_or("idle counters require explicit combined case")?,idle_selector.as_deref())?;

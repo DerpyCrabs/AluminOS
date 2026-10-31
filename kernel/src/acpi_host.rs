@@ -51,6 +51,46 @@ pub(crate) fn foreground_state_allowed(poisoned: bool, irq_depth: usize, work_de
     !poisoned && irq_depth == 0 && work_depth == 0
 }
 
+/// Original pre-drain observations. Advancing foreground `seen` cannot erase
+/// an IRQ that arrived after this receipt. These scalars grant no route access.
+#[cfg(any(test,feature="native-primary-idle"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrimaryIdleEvents { registration: usize, sci: Option<u64>, timer: u64 }
+#[cfg(any(test,feature="native-primary-idle"))]
+impl PrimaryIdleEvents {
+    fn unchanged(self,current:Self,pending:usize,irq_depth:usize,work_depth:usize,drained:bool)->bool {
+        self==current && pending==0 && irq_depth==0 && work_depth==0 && drained
+    }
+}
+#[cfg(any(test,feature="native-primary-idle"))]
+pub(crate) struct PrimaryIdleLease { owner:usize, generation:u64 }
+#[cfg(any(test,feature="native-primary-idle"))]
+pub(crate) struct IdleTimerState { owner:usize, generation:u64, active:Option<u64> }
+#[cfg(any(test,feature="native-primary-idle"))]
+impl Default for IdleTimerState {
+    fn default()->Self {
+        static NEXT:AtomicUsize=AtomicUsize::new(1);
+        let owner=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))
+            .expect("idle timer owner identities exhausted");
+        Self {owner,generation:0,active:None}
+    }
+}
+#[cfg(any(test,feature="native-primary-idle"))]
+impl IdleTimerState {
+    pub(crate) fn active(&self)->bool {self.active.is_some()}
+    pub(crate) fn begin(&mut self)->Result<PrimaryIdleLease> {
+        if self.active() {return Err(HostError::Denied);}
+        let generation=self.generation.checked_add(1).ok_or(HostError::Denied)?;
+        self.generation=generation;self.active=Some(generation);
+        Ok(PrimaryIdleLease {owner:self.owner,generation})
+    }
+    pub(crate) fn matches(&self,lease:&PrimaryIdleLease)->bool {self.owner==lease.owner && self.active==Some(lease.generation)}
+    pub(crate) fn finish(&mut self,lease:PrimaryIdleLease)->Result<()> {
+        if !self.matches(&lease) {return Err(HostError::Denied);}
+        self.active=None;Ok(())
+    }
+}
+
 /// First failed native allocation; retained even if later calls succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocationFailure {
@@ -471,6 +511,8 @@ mod native {
         work_depth: usize,
         irq_depth: usize,
         poisoned: bool,
+        #[cfg(feature="native-primary-idle")]
+        idle_timer: IdleTimerState,
     }
     struct HeapState {
         allocations: AllocationLedger,
@@ -686,6 +728,8 @@ mod native {
                     work_depth: 0,
                     irq_depth: 0,
                     poisoned: false,
+                    #[cfg(feature="native-primary-idle")]
+                    idle_timer: IdleTimerState::default(),
                 }),
             })
         }
@@ -860,6 +904,54 @@ mod native {
                 self.with(|s| s.work_depth -= 1);
                 self.drain_irq()?;
             }
+        }
+        #[cfg(feature="native-primary-idle")]
+        pub(crate) fn primary_idle_events(&self) -> PrimaryIdleEvents {
+            self.with(|s| PrimaryIdleEvents { registration:s.irq_id,
+                sci:s.irq.as_ref().map(|i|s.runtime.count(&i.binding)), timer:s.runtime.timer_count() })
+        }
+        #[cfg(feature="native-primary-idle")]
+        pub(crate) fn primary_idle_unchanged(&self, original:PrimaryIdleEvents) -> bool {
+            self.with(|s| {
+                let current=PrimaryIdleEvents {registration:s.irq_id,
+                    sci:s.irq.as_ref().map(|i|s.runtime.count(&i.binding)),timer:s.runtime.timer_count()};
+                original.unchanged(current,s.work.pending(),s.irq_depth,s.work_depth,
+                    s.irq.as_ref().is_none_or(|i|!i.running && i.seen==s.runtime.count(&i.binding)))
+            })
+        }
+        #[cfg(feature="native-primary-idle")]
+        pub(crate) fn primary_idle_mask(&self) -> Result<crate::arch::runtime::PrimaryIdleMask> {
+            if !self.foreground_available() { return Err(HostError::Denied); }
+            self.with(|s| {
+                if s.irq_depth!=0 || s.work_depth!=0 || s.idle_timer.active() {return Err(HostError::Denied);}
+                s.runtime.primary_idle_mask().map_err(runtime_error)
+            })
+        }
+        #[cfg(feature="native-primary-idle")]
+        pub(crate) fn arm_primary_idle(&self,deadline:u64) -> Result<(PrimaryIdleLease,crate::arch::runtime::PrimaryIdlePermit)> {
+            self.with(|s| {
+                if crate::arch::runtime::host_mask_depth()!=1 || s.idle_timer.active()
+                    || s.irq_depth!=0 || s.work_depth!=0 {return Err(HostError::Denied);}
+                let lease=s.idle_timer.begin()?;
+                match s.runtime.arm_primary_idle(deadline) {
+                    Ok(permit)=>Ok((lease,permit)),
+                    Err(error)=>{s.poisoned=true;Err(runtime_error(error))},
+                }
+            })
+        }
+        #[cfg(feature="native-primary-idle")]
+        pub(crate) fn finish_primary_idle(&self,lease:PrimaryIdleLease) -> Result<()> {
+            // No mutable Host/Runtime reference spans either mask transition.
+            if crate::arch::runtime::host_mask_depth()!=0 || !self.foreground_available() {return Err(HostError::Denied);}
+            let mask=disable_mask();
+            let result=self.with(|s| {
+                if !s.idle_timer.matches(&lease) || s.irq_depth!=0 || s.work_depth!=0 {return Err(HostError::Denied);}
+                if let Err(error)=s.runtime.cancel_timer() {s.poisoned=true;return Err(runtime_error(error));}
+                s.idle_timer.finish(lease)
+            });
+            if result.is_err() {crate::arch::halt();}
+            restore_mask(mask)?;
+            result
         }
         fn drain_irq(&self) -> Result<()> {
             let pending = self.with(|s| -> Result<_> {
@@ -2164,5 +2256,40 @@ impl aluminos_display::Display for HostDisplay {
     fn present_image(&mut self, image: aluminos_scene::Image, damage: &[aluminos_display::DamageRect])
         -> core::result::Result<aluminos_display::Presentation, aluminos_display::Error> {
         self.host.with_display(|d| d.present_image(image, damage)).map_err(|_| aluminos_display::Error::Device)?
+    }
+}
+
+#[cfg(test)]
+mod primary_idle_contract_tests {
+    use super::*;
+    #[test]
+    fn predrain_receipt_does_not_refresh_away_a_delivered_irq() {
+        let original=PrimaryIdleEvents {registration:3,sci:Some(10),timer:4};
+        assert!(original.unchanged(original,0,0,0,true));
+        for current in [PrimaryIdleEvents {sci:Some(11),..original},
+            PrimaryIdleEvents {timer:5,..original},PrimaryIdleEvents {registration:4,..original},
+            PrimaryIdleEvents {sci:None,..original}] {
+            // `drained=true` includes IRQ entry followed by a later foreground
+            // update of seen; the original pre-drain count still rejects sleep.
+            assert!(!original.unchanged(current,0,0,0,true));
+        }
+        for (pending,irq,work,drained) in [(1,0,0,true),(0,1,0,true),(0,0,1,true),(0,0,0,false)] {
+            assert!(!original.unchanged(original,pending,irq,work,drained));
+        }
+    }
+    #[test]
+    fn stale_and_duplicate_completion_cannot_cancel_a_future_compare() {
+        let mut state=IdleTimerState::default();
+        let lease=state.begin().unwrap();
+        let stale=PrimaryIdleLease {owner:lease.owner,generation:lease.generation};
+        state.finish(lease).unwrap();
+        assert!(!state.matches(&stale));
+        let current=state.begin().unwrap();
+        assert!(state.finish(stale).is_err());
+        assert!(state.matches(&current));
+        state.finish(current).unwrap();
+        state.generation=u64::MAX;
+        assert!(state.begin().is_err());
+        assert!(!state.active());
     }
 }

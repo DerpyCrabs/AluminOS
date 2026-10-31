@@ -26,9 +26,40 @@ pub(crate) fn port_address(base: u16, bytes: usize, offset: usize, width: IoWidt
     }
     u16::try_from((base as usize).checked_add(offset)?).ok()
 }
+/// Bootstrap bindings use priority 0xa0. PMR reads may clear unimplemented low
+/// bits (e.g. 0xff reads back 0xf8); admission depends on the real threshold.
+pub(crate) fn idle_priority_admits(pmr:u64,group:u64,sre:u64)->bool {
+    pmr>0xa0 && pmr<=255 && group&1!=0 && sre&1!=0
+}
+pub(crate) fn idle_compare_matches(control:u64,compare:u64,armed:u64)->bool {
+    control&3==1 && compare==armed
+}
+/// Permanent sole-timer arbitration, independent of mutable Runtime borrows.
+/// Every replacement/cancel invalidates old permits, including skipped waits.
+#[cfg(any(test,feature="native-primary-idle"))]
+pub(crate) struct IdleArmStamp {
+    next:core::sync::atomic::AtomicU64,
+    armed:core::sync::atomic::AtomicU64,
+}
+#[cfg(any(test,feature="native-primary-idle"))]
+impl IdleArmStamp {
+    pub(crate) const fn new()->Self {Self {next:core::sync::atomic::AtomicU64::new(1),armed:core::sync::atomic::AtomicU64::new(0)}}
+    pub(crate) fn prepare(&self)->Option<u64> {
+        use core::sync::atomic::Ordering;
+        self.next.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()
+    }
+    pub(crate) fn publish(&self,generation:u64) {self.armed.store(generation,core::sync::atomic::Ordering::Release);}
+    pub(crate) fn invalidate(&self) {self.armed.store(0,core::sync::atomic::Ordering::Release);}
+    pub(crate) fn consume(&self,generation:u64)->bool {
+        use core::sync::atomic::Ordering;
+        generation!=0 && self.armed.compare_exchange(generation,0,Ordering::AcqRel,Ordering::Acquire).is_ok()
+    }
+}
 
 #[cfg(not(test))]
 pub use hardware::{Binding, Error, InterruptState, PortRange, Runtime};
+#[cfg(all(not(test), feature="native-primary-idle"))]
+pub(crate) use hardware::{PrimaryIdleMask,PrimaryIdlePermit};
 #[cfg(not(test))]
 pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth};
 #[cfg(not(test))]
@@ -41,6 +72,10 @@ mod hardware {
     use aluminos_memory::{Mapping, tables::InspectionReport};
     use aluminos_platform::{InterruptController, Polarity, Timer, Trigger};
     use core::{arch::asm, marker::PhantomData};
+    // The retained bootstrap GIC/timer can initialize only once. No second
+    // Runtime/timer owner exists in this feature's one-CPU, nonSMP composition.
+    #[cfg(feature="native-primary-idle")]
+    static IDLE_ARM:IdleArmStamp=IdleArmStamp::new();
 
     #[derive(Debug)]
     pub enum Error {
@@ -58,6 +93,59 @@ mod hardware {
         inner: aluminos_platform::Binding,
     }
     pub type InterruptState = super::super::irq_local::Token;
+    /// Affine local mask, with copied control identity only. No Runtime/controller
+    /// borrow survives into WFI. The permanent exception stack owns late IRQs.
+    #[cfg(feature="native-primary-idle")]
+    pub(crate) struct PrimaryIdleMask {
+        token: InterruptState,
+        state: State,
+    }
+    /// Issued only after this retained Runtime successfully armed its timer.
+    /// Inert drop leaves cancellation to the separately owned Host lease.
+    #[cfg(feature="native-primary-idle")]
+    pub(crate) struct PrimaryIdlePermit { state:State, generation:u64, compare:u64 }
+    #[cfg(feature="native-primary-idle")]
+    impl PrimaryIdleMask {
+        pub(crate) fn finish(self, permit: Option<PrimaryIdlePermit>) -> Result<(), Error> {
+            if host_mask_depth()!=1 || !capture_runtime(self.state).same(self.state) || !idle_controls(true) {
+                fail_closed();
+            }
+            if let Some(permit)=permit {
+                let (control,compare)=idle_compare();
+                if !permit.state.same(self.state) || !idle_compare_matches(control,compare,permit.compare)
+                    || !IDLE_ARM.consume(permit.generation) {fail_closed();}
+                // SAFETY: sole primary CPU, matching local mask, retained admitted
+                // Group1 timer route and stack. Caller armed the owned compare and
+                // rechecked all sources/deadlines; no mutable service borrow lives.
+                unsafe { asm!("dsb sy", "wfi", options(nostack)); }
+            }
+            // SAFETY: all foreground borrows ended before this consuming call;
+            // restore enables counter-only IRQ entry before timer cleanup.
+            unsafe { super::super::irq_local::current().map_err(|_| Error::ChangedState)?
+                .restore(self.token).map_err(|_| Error::ChangedState) }
+        }
+    }
+    #[cfg(feature="native-primary-idle")]
+    fn idle_controls(masked: bool) -> bool {
+        let (daif, pmr, group, sre, hz): (u64,u64,u64,u64,u64);
+        // SAFETY: initialized nontrapping EL1 CPU; read-only admission, never
+        // modifies priorities or accepts an alternative interrupt owner.
+        unsafe { asm!("mrs {0},daif", "mrs {1},icc_pmr_el1", "mrs {2},icc_igrpen1_el1",
+            "mrs {3},icc_sre_el1", "mrs {4},cntfrq_el0", out(reg) daif,out(reg) pmr,
+            out(reg) group,out(reg) sre,out(reg) hz,options(nostack,preserves_flags)); }
+        interrupt::is_foreground_context() && current_cpu_index()==Some(0)
+            && cpu_count()==1 && (daif & 0x80 != 0)==masked
+            && idle_priority_admits(pmr,group,sre)
+            && super::super::irq_local::current().and_then(|l|l.counter_frequency()).ok()==Some(hz)
+    }
+    #[cfg(feature="native-primary-idle")]
+    fn idle_compare()->(u64,u64) {
+        let (control,compare);
+        // SAFETY: initialized nontrapping EL1 timer; read-only confirmation of
+        // the retained owner's compare. No device/Runtime borrow is retained.
+        unsafe {asm!("mrs {0},cntp_ctl_el0","mrs {1},cntp_cval_el0",out(reg) control,out(reg) compare,options(nostack,preserves_flags));}
+        (control,compare)
+    }
     /// Caller-supplied exclusive resource owner, never a bare numeric port permit.
     pub struct PortRange<O> {
         _owner: O,
@@ -157,6 +245,8 @@ mod hardware {
         /// cancelled and return the original cause.
         /// A previously accepted pending interrupt cannot be retracted.
         pub fn arm_timer(&mut self, absolute_ns: u64) -> Result<(), Error> {
+            #[cfg(feature="native-primary-idle")]
+            IDLE_ARM.invalidate();
             let _mask = LocalMask::new();
             self.check()?;
             self.prepared.clock.cancel();
@@ -174,9 +264,26 @@ mod hardware {
             }
             Ok(())
         }
+        #[cfg(feature="native-primary-idle")]
+        pub(crate) fn primary_idle_mask(&self) -> Result<PrimaryIdleMask, Error> {
+            self.check()?;
+            if host_mask_depth()!=0 || !idle_controls(false) { return Err(Error::ChangedState); }
+            let token=self.disable_interrupts();
+            Ok(PrimaryIdleMask { token, state:self.boundary.irq })
+        }
+        #[cfg(feature="native-primary-idle")]
+        pub(crate) fn arm_primary_idle(&mut self,deadline:u64)->Result<PrimaryIdlePermit,Error> {
+            if host_mask_depth()!=1 {return Err(Error::ChangedState);}
+            let generation=IDLE_ARM.prepare().ok_or(Error::ChangedState)?;
+            self.arm_timer(deadline)?;
+            IDLE_ARM.publish(generation);
+            Ok(PrimaryIdlePermit {state:self.boundary.irq,generation,compare:idle_compare().1})
+        }
         /// Cancel the actual compare and mask its existing controller binding.
         /// Preserves the incoming local mask; already pending delivery may remain.
         pub fn cancel_timer(&mut self) -> Result<(), Error> {
+            #[cfg(feature="native-primary-idle")]
+            IDLE_ARM.invalidate();
             let _mask = LocalMask::new();
             self.check()?;
             self.prepared.clock.cancel();

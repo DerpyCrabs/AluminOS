@@ -47,6 +47,10 @@ fn main() {
         format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
     });
     let target = env::var("TARGET").unwrap();
+    if env::var_os("CARGO_FEATURE_NATIVE_PRIMARY_IDLE").is_some() {
+        assert!(target=="aarch64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_SMP").is_none(),
+            "primary idle requires the sole ARM CPU and retained bootstrap Runtime");
+    }
     if env::var_os("CARGO_FEATURE_TEST_BROWSER_LOCAL_DESKTOP").is_some() {
         assert!(target=="x86_64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_BROWSER_DESKTOP_MEDIA").is_some()
             && env::var_os("CARGO_FEATURE_TEST_SMP").is_none(), "local desktop requires the explicit single-CPU x86 combined profile");

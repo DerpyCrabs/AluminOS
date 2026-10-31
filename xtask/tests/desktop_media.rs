@@ -2,6 +2,28 @@ use std::path::Path;
 use xtask::{Arch,ImageCase};
 
 #[test]
+fn deadline_policy_is_explicit_and_closed_before_provisioning() {
+    use xtask::desktop_media::idle_policy_feature as select;
+    assert_eq!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,None,false).unwrap(),None);
+    assert_eq!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some("legacy"),false).unwrap(),None);
+    assert_eq!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some("deadline"),false).unwrap(),Some("native-primary-idle"));
+    for value in ["", "1", "Deadline", "deadline; true", "deadline\n"] {
+        assert!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some(value),false).is_err());
+    }
+    for case in [ImageCase::Browser,ImageCase::BrowserGpu,ImageCase::BrowserAudio,ImageCase::BrowserSpeedometerSmp] {
+        assert!(select(Arch::Aarch64,case,Some("deadline"),false).is_err());
+    }
+    assert_eq!(select(Arch::Aarch64,ImageCase::BrowserGpu,Some("deadline"),true).unwrap(),Some("native-primary-idle"));
+    assert!(select(Arch::X86_64,ImageCase::BrowserDesktopMedia,Some("deadline"),false).is_err());
+    assert_eq!(select(Arch::Aarch64,ImageCase::PrimaryIdle,Some("legacy"),false).unwrap(),Some("test-primary-idle-probe-legacy"));
+    assert_eq!(select(Arch::Aarch64,ImageCase::PrimaryIdle,Some("deadline"),false).unwrap(),None);
+    assert!(ImageCase::PrimaryIdle.uses_display());
+    assert!(!ImageCase::PrimaryIdle.is_browser());
+    assert!(!ImageCase::PrimaryIdle.uses_network());
+    assert!(!ImageCase::PrimaryIdle.is_smp());
+}
+
+#[test]
 fn desktop_media_audio_and_candidate_selection_never_cross_architectures() {
     use xtask::desktop_media::{self,Selection};
     let arm=format!("/target/arm.o@{}",desktop_media::AUDIO_SHA);

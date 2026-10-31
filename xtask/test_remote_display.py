@@ -101,7 +101,7 @@ else:
             def forwarded():
                 args = json.loads(log.read_text().splitlines()[-1])
                 return args[args.index('--')+2:][:7]
-            for arch, runner in [('aarch64','spark-3'), ('x86_64','spark-2')]:
+            for arch, runner in [('aarch64','spark-3'), ('x86_64','mind')]:
                 result = subprocess.run(['bash',str(script),'test','--target',arch,'--case','display'],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 args = json.loads(log.read_text().splitlines()[-1])
@@ -150,7 +150,7 @@ else:
             cargo.write_text('''#!/usr/bin/env python3
 import json, os
 from pathlib import Path
-keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD','ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS']
+keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD','ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS','ALUMINOS_NATIVE_IDLE_POLICY']
 Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) for key in keys}))
 ''')
             cargo.chmod(0o755)
@@ -179,6 +179,17 @@ Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) f
                 result=subprocess.run(['bash','-s','--',*remote_args],input=body,text=True,env=clean,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual(json.loads((root/'profile.json').read_text())['ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS'],value)
+                self.assertFalse(marker.exists())
+            for value in [None, 'legacy', 'deadline', f'invalid $(touch {marker})']:
+                selected=dict(env)
+                if value is not None:selected['ALUMINOS_NATIVE_IDLE_POLICY']=value
+                result=subprocess.run(['bash',str(script),'run','--target','aarch64','--case','browser-desktop-media'],env=selected,capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                args=json.loads(log.read_text().splitlines()[-1]);remote_args=args[args.index('--')+1:];remote_args[0]=str(root)
+                clean=dict(remote_env);clean.pop('ALUMINOS_NATIVE_IDLE_POLICY',None)
+                result=subprocess.run(['bash','-s','--',*remote_args],input=body,text=True,env=clean,capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(json.loads((root/'profile.json').read_text())['ALUMINOS_NATIVE_IDLE_POLICY'],value)
                 self.assertFalse(marker.exists())
             for case in ['audio','browser-audio','browser-scanout','browser-gpu','browser-gpu-smp','browser-desktop-media',
                          'block','block-ro','block-short-used','block-bad-used-id','block-timeout']:

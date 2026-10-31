@@ -1,7 +1,8 @@
 # Proposed one-CPU deadline/event idle handoff
 
-Status: design reviewed for an opt-in implementation; no policy implementation
-or new qualification result is established by this document.
+Status: the opt-in implementation and its limited verification checkpoint are
+recorded in [IDLE-IMPLEMENTATION.md](IDLE-IMPLEMENTATION.md). The design and full
+acceptance gates below remain authoritative; default policy is still legacy.
 The [counter checkpoint](IDLE-DIAGNOSTIC.md) establishes active nonSMP busy idle,
 not a timer/render cost ranking or successful scheduler/host parking. Existing
 03/02 artifacts remain historical evidence, not controls for an eventual new

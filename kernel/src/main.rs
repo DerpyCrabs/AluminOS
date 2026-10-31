@@ -23,7 +23,7 @@ mod boot_https;
 mod network_guest;
 mod boot_store;
 mod component_runtime;
-#[cfg(any(feature = "test-threads", feature = "test-cxx", feature = "test-smp-scheduler", feature = "test-smp-personality", feature = "test-smp-host"))]
+#[cfg(any(feature = "native-primary-idle", feature = "test-threads", feature = "test-cxx", feature = "test-smp-scheduler", feature = "test-smp-personality", feature = "test-smp-host"))]
 mod thread_runtime;
 #[cfg(any(feature = "test-cxx", feature = "test-smp-memory"))]
 mod personality_backend;
@@ -62,6 +62,10 @@ use cxx_guest as foreign_image;
 use browser_guest as foreign_image;
 #[cfg(feature = "test-threads")]
 mod thread_smoke;
+#[cfg(feature="native-primary-idle")]
+mod primary_idle;
+#[cfg(feature="test-primary-idle-probe")]
+mod primary_idle_probe;
 mod desktop;
 mod heap;
 #[cfg(any(feature = "test-text", feature = "test-network"))]
@@ -716,6 +720,22 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 Ok(())
             })();
             if let Err(error)=result{writeln!(console,"AluminOS: SMP-HOST FAIL {error}").ok();}
+            writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();
+            console.drain().ok();board::exit(result.is_ok(),summary.psci);
+        }
+        #[cfg(feature="test-primary-idle-probe")]
+        {
+            // No Console borrow spans the actual masked timer/WFI trials.
+            let console_cell=core::cell::RefCell::new(console);
+            let result=primary_idle_probe::run(host,frames,&|args| {
+                let mut console=console_cell.borrow_mut();
+                console.write_fmt(args).ok();console.write_str("\n").ok();console.drain().ok();
+            });
+            let mut console=console_cell.into_inner();
+            match &result {
+                Ok(stats)=>for row in stats {writeln!(console,"AluminOS: PRIMARY-IDLE class-ns={} count={} p99-ns={} max-ns={} wfi={}",row.delay,row.count,row.p99,row.max,row.wfi).ok();},
+                Err(error)=>{writeln!(console,"AluminOS: PRIMARY-IDLE FAIL {error}").ok();},
+            }
             writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();
             console.drain().ok();board::exit(result.is_ok(),summary.psci);
         }

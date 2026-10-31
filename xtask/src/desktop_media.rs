@@ -14,6 +14,18 @@ pub fn idle_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>)->
         _=>Err("idle counters require explicit ARM browser-desktop-media and selector 0 or 1".into()),
     }
 }
+/// Policy is opt-in while matched timer/input/media qualification is underway.
+pub fn idle_policy_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>,latency:bool)->Result<Option<&'static str>,String>{
+    use crate::{Arch,ImageCase};
+    match value {
+        Some("legacy") if arch==Arch::Aarch64 && case==ImageCase::PrimaryIdle=>Ok(Some("test-primary-idle-probe-legacy")),
+        None|Some("legacy")=>Ok(None),
+        Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::PrimaryIdle=>Ok(None),
+        Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::BrowserDesktopMedia=>Ok(Some("native-primary-idle")),
+        Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::BrowserGpu && latency=>Ok(Some("native-primary-idle")),
+        _=>Err("native idle policy requires explicit ARM combined, latency-fixture or native-probe case and legacy or deadline".into()),
+    }
+}
 pub fn validate_origin(value:&str)->Result<(),String>{
     if value==ORIGIN || value==format!("{ORIGIN}/") {Ok(())}else{Err("desktop media requires explicit http://127.0.0.1:31983 origin".into())}
 }

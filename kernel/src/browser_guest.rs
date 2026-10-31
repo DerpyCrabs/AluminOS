@@ -806,6 +806,8 @@ pub unsafe fn run(
         }
         #[cfg(feature="test-browser-smp")]
         home_services.after_run();
+        #[cfg(feature="native-primary-idle")]
+        let idle_events=host.primary_idle_events();
         require(host.dispatch());
         #[cfg(feature="test-browser-idle-counters")]
         crate::browser_idle::report(host.now_ns());
@@ -816,6 +818,13 @@ pub unsafe fn run(
             crate::browser_smp::primary_idle(observed,next_deadline,irq_observed);
             #[cfg(not(feature="test-browser-smp"))]
             {
+                #[cfg(feature="native-primary-idle")]
+                {
+                    if services.console_busy.load(Ordering::Acquire) {fatal();}
+                    require(crate::primary_idle::try_once(host,&scheduler,idle_events));
+                }
+                #[cfg(not(feature="native-primary-idle"))]
+                {
                 let now=host.now_ns();
                 if next_deadline.is_none_or(|deadline|deadline>now) {
                     #[cfg(feature="test-browser-idle-counters")]
@@ -827,6 +836,7 @@ pub unsafe fn run(
                         crate::browser_idle::COUNTERS.add(Counter::LegacyStallCalls,1);
                         crate::browser_idle::COUNTERS.add(Counter::LegacyStallNs,host.now_ns().saturating_sub(idle_stall_start));
                     }
+                }
                 }
             }
         }

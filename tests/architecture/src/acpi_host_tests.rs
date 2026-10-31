@@ -4,6 +4,29 @@ mod host;
 use aluminos_acpi::host::HostError;
 use host::*;
 #[test]
+fn idle_timer_generation_never_cancels_a_newer_or_active_lease() {
+    let mut state=IdleTimerState::default();
+    let old=state.begin().unwrap();
+    assert!(state.begin().is_err());
+    assert!(state.matches(&old));
+    state.finish(old).unwrap();
+    let next=state.begin().unwrap();
+    // Independently constructed state has a distinct current sequence. Its
+    // first lease is stale relative to next; no cancellation may follow it.
+    let mut stale_source=IdleTimerState::default();
+    let stale=stale_source.begin().unwrap();
+    assert!(!state.matches(&stale));
+    assert!(state.finish(stale).is_err());
+    assert!(state.active());
+    assert!(state.matches(&next));
+    state.finish(next).unwrap();
+    assert!(!state.active());
+    let foreign=stale_source;
+    let mut other=IdleTimerState::default();
+    let foreign_lease=other.begin().unwrap();
+    assert!(!foreign.matches(&foreign_lease),"equal generations from another owner must reject");
+}
+#[test]
 fn acpi_host_extent_pool() {
     assert!(Span::new(u64::MAX, 2).is_err());
     let a = Span::new(0x1003, 17).unwrap();
