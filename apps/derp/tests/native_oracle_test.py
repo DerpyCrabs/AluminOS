@@ -54,6 +54,14 @@ class NativeText(unittest.TestCase):
         pixels[(top*1024+left)*3] ^= 1
         self.assertFalse(oracle.text_content_rendered(1024,768,pixels))
 
+    def test_original_glyph_fixture_keeps_identical_region_in_full_hd(self):
+        width,height=1920,1080;left,top,right,bottom=oracle.TEXT_REGION
+        data=zlib.decompress((Path(__file__).parent/'fixtures/arm-notes-glyphs.rgb.zlib').read_bytes())
+        stride=(right-left)*3;pixels=bytearray(width*height*3)
+        for row,y in enumerate(range(top,bottom)):pixels[(y*width+left)*3:(y*width+right)*3]=data[row*stride:(row+1)*stride]
+        self.assertTrue(oracle.text_content_rendered(width,height,pixels))
+        pixels[(top*width+left)*3]^=1;self.assertFalse(oracle.text_content_rendered(width,height,pixels))
+
     def test_plain_or_malformed_frames_cannot_prove_document_content(self):
         self.assertFalse(oracle.text_content_rendered(800, 600, bytes(800 * 600 * 3)))
         self.assertFalse(oracle.text_content_rendered(1024, 768, b''))
@@ -193,6 +201,19 @@ class LibraryRows(unittest.TestCase):
             for row in range(314):
                 offset=((236+row)*1024+64)*3;pixels[offset:offset+75]=crop[row*75:(row+1)*75]
             self.assertEqual(oracle.library_rows_rendered(1024,768,pixels,'DERP GET /api/files?virtual_browser=true&dir=&offset=0 status=200\n'),expected)
+
+    def test_same_finite_app_regions_in_full_hd_scanout(self):
+        width,height=1920,1080;pixels=bytearray(width*height*3)
+        for y in range(286,292):
+            for x in range(70,74):
+                at=(y*width+x)*3;pixels[at:at+3]=bytes((22,211,238))
+        requests='DERP GET /api/files?virtual_browser=true&dir=&offset=0 status=200\n'
+        self.assertTrue(oracle.library_rows_rendered(width,height,pixels,requests))
+        self.assertFalse(oracle.library_rows_rendered(width,height,bytes(width*height*3),requests))
+        for x in range(9):
+            at=(140*width+60+x)*3;pixels[at:at+3]=bytes((x*20,120,60))
+        self.assertTrue(oracle.primary_content_rendered(width,height,pixels))
+        self.assertFalse(oracle.primary_content_rendered(width,height,b''))
 
     def test_real_row_marker_and_root_response_are_required(self):
         pixels=bytearray(1024*768*3)

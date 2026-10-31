@@ -12,7 +12,7 @@ sys.path.insert(0,str(root/'apps/derp'))
 def load(name,path):
  spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 platform=load('native_platform',root/'apps/derp/native_platform.py')
-mode=load('mode',root/'scripts/test-gpu-mode.py');oracle=load('oracle',root/'scripts/shell_oracle.py');native=load('native',root/'apps/derp/native_oracle.py');scheduler=load('scheduler_oracle',root/'apps/derp/scheduler_oracle.py');ppm=load('ppm',root/'scripts/test-display.py')
+mode=load('mode',root/'scripts/test-gpu-mode.py');oracle=load('oracle',root/'scripts/shell_oracle.py');native=load('native',root/'apps/derp/native_oracle.py');scheduler=load('scheduler_oracle',root/'apps/derp/scheduler_oracle.py');ppm=load('ppm',root/'tests/desktop-ux/oracle.py')
 def text_row_rendered(frame):
  # The actual copied explorer uses FileText/text-cyan-500 for this fixture.
  # Body8x8 samples can match before asynchronous file rows mount; require the
@@ -56,9 +56,10 @@ if not any(out.is_relative_to(root/name) for name in ('target','artifacts')):rai
 out.mkdir(parents=True,exist_ok=False)
 shutil.copyfile(Path(__file__),out/'executed-harness.py')
 helpers=out/'executed-helpers';helpers.mkdir()
-for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','apps/derp/key_oracle.py','apps/derp/image_oracle.py','apps/derp/native_platform.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
+for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','apps/derp/key_oracle.py','apps/derp/image_oracle.py','apps/derp/native_platform.py','scripts/shell_oracle.py','tests/desktop-ux/oracle.py','scripts/test-gpu-mode.py','scripts/replay_firmware.py'):
  source=root/helper
- if source.is_file():shutil.copyfile(source,helpers/source.name)
+ if not source.is_file():raise ValueError(f'missing executed helper: {helper}')
+ shutil.copyfile(source,helpers/source.name)
 https=out/'https';https.mkdir()
 for name in ('ca.pem','server.pem','server.key','https-root.der','https-nonce'):
  shutil.copyfile(boot/'https'/name,https/name)
@@ -97,6 +98,7 @@ args[fat_index]=fat_argument.replace(str(original_fat),str(fat))
 for i,arg in enumerate(args):
  if 'if=pflash' in arg and 'readonly=on' not in arg:
   source=arg.split('file=',1)[1];platform.fresh_vars(boot,out/'VARS.fd',a.target);args[i]=arg.replace(source,str(out/'VARS.fd'))
+display_extent=None
 result={'target':a.target,'clipboard_copy':False,'clipboard_move':False,'clipboard_cleared':False,'text_window':False,'native_close':False,'native_veto':False,'native_reopen':False,'media_acceptance':False};process=server=proxy=None;started=time.monotonic()
 try:
  if a.workflow=='veto':
@@ -138,20 +140,23 @@ try:
      def text():return (out/'serial.log').read_text(errors='replace')
      def requests():return (https/'requests.log').read_text() if (https/'requests.log').exists() else ''
      def capture(name):
-      path=out/name;call('screendump',{'filename':str(path)});return ppm.parse(path.read_bytes())
+      global display_extent
+      path=out/name;call('screendump',{'filename':str(path)});frame=ppm.parse_ppm(path.read_bytes())
+      if platform.display_ready(frame[0],frame[1],text()):display_extent=frame[:2]
+      return frame
      def wait(name,predicate,timeout=35):
       deadline=time.monotonic()+timeout;attempt=0
       while True:
-       try:frame=capture(f'{name}-{attempt:03}.ppm')
-       except ValueError as error:
-        if name!='initial' or str(error)!='expected 1024x768 RGB8':raise
-        frame=None # Preserve early UEFI mode captures; native mode is1024x768.
+       frame=capture(f'{name}-{attempt:03}.ppm')
        attempt+=1
        if frame is not None and predicate(frame,text()):return frame
        if process.poll() is not None or 'TEST FAIL' in text():raise RuntimeError(f'{name}: guest failed')
        if time.monotonic()>deadline:raise TimeoutError(name)
        time.sleep(.2)
-     def point(x,y):call('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':round(x*32767/1023)}},{'type':'abs','data':{'axis':'y','value':round(y*32767/767)}}]})
+     def point(x,y):
+      if display_extent is None or not platform.display_ready(*display_extent,text()):raise ValueError('physical input requires current native scanout/viewport')
+      px,py=platform.pointer(x,y,*display_extent)
+      call('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':px}},{'type':'abs','data':{'axis':'y','value':py}}]})
      def click(x,y):
       point(x,y)
       for down in (True,False):call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]})
@@ -165,7 +170,7 @@ try:
       if 'TEST FAIL' in text() or process.poll() is not None:raise RuntimeError('native startup failed')
       if time.monotonic()>deadline:raise TimeoutError('native startup before capture')
       time.sleep(.1)
-     wait('initial',lambda frame,serial:'shell-start status=0' in serial and oracle.match_overlay(*frame,serial) and platform.initial_document_ready(a.target,serial,requests()) and (a.target=='aarch64' or native.primary_content_rendered(*frame)),timeout=60)
+     wait('initial',lambda frame,serial:platform.display_ready(frame[0],frame[1],serial) and 'shell-start status=0' in serial and oracle.match_overlay(*frame,serial) and platform.initial_document_ready(a.target,serial,requests()) and (a.target=='aarch64' or native.primary_content_rendered(*frame)),timeout=60)
      primary_region=native.body_region_bounds(next(regions for identity,_,_,_,regions in oracle.proofs(text()) if identity==1))
      click(85,20);wait('launcher',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True))
      click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and native.library_rows_rendered(*frame,requests()) and (a.workflow=='scheduler-four' or oracle.match_body(*frame,serial,view=3)) and (a.workflow not in ('text','scheduler','edit') or text_row_rendered(frame)))

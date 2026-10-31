@@ -125,3 +125,23 @@ architecture policy and the linked bare ARM kernel/eight C++ objects. Raw files:
 ignored remote artifacts. red01 is a test include/import setup failure;
 green01 retains a fixture view-order mistake caught after the authorization fix.
 Live selector acceptance remains the next guest gate.
+
+Physical harness display followup: native app launch/replay now reuse the UX PPM
+parser and scale input only after current public viewport/output-mode matches
+real scanout. The finite fixture supports 1024×768, observed 1280×800 and
+1920×1080; app/glyph regions and content requirements remain unchanged.
+`native-geometry-red01.log` reproduces the old full-HD rejection; 21 oracle and
+7 platform/geometry controls pass (`native-geometry-green03.log`,
+`native-geometry-platform02.log`). Executed helper copies now include the actual
+UX parser and replay firmware helper, failing on a missing helper.
+
+Actual live-launch01 was deliberately stopped after the public viewport/scanout
+proved1280×800 outside its frozen two-mode harness. No app input occurred; raw
+source, image/candidate/asset manifests and stop reason remain. Offline replay
+qualifies only the rendered primary/overlay. Corrected cold live-edit02 uses the
+same authenticated image/candidate and normal copied frontend; original text
+renders and physical input produces a real edit200 and visible saved text.
+The append test fails: only the new line is saved, with the original replaced.
+The exact failed result, host bytes, ordered keys, captures and helper SHA remain
+in `artifacts/derp/live-{backend02,edit02,media02}`. DOM selection was not observed;
+no append/selection or whole-editor acceptance is inferred from native key ACKs.

@@ -102,6 +102,18 @@ class Platforms(unittest.TestCase):
         for response in ('', 'DERP GET /desktop status=500\n', 'DERP GET /desktop-other status=200\n'):
             self.assertFalse(platform.initial_document_ready('x86_64','"readyState":"complete"',response))
 
+    def test_scanout_geometry_requires_current_public_viewport_and_scales_real_input(self):
+        for width,height in ((1024,768),(1280,800),(1920,1080)):
+            serial=f'output-mode width={width} height={height}\nShell viewport view=2 width={width} height={height}\n'
+            self.assertTrue(platform.display_ready(width,height,serial))
+            self.assertEqual(platform.pointer(width-1,height-1,width,height),(32767,32767))
+            self.assertEqual(platform.pointer(0,0,width,height),(0,0))
+            self.assertFalse(platform.display_ready(width,height,serial+'Shell viewport view=2 width=640 height=480\n'))
+            self.assertFalse(platform.display_ready(width,height,''))
+        self.assertLess(platform.pointer(500,300,1920,1080)[0],platform.pointer(500,300,1024,768)[0])
+        with self.assertRaises(ValueError):platform.pointer(1024,50,1024,768)
+        self.assertFalse(platform.display_ready(1280,720,'Shell viewport view=2 width=1280 height=720\n'))
+
     def test_pins_match_both_committed_launch_contracts(self):
         root = Path(__file__).resolve().parents[3]
         for target in ('aarch64', 'x86_64'):

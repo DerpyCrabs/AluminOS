@@ -54,3 +54,19 @@ def initial_document_ready(target, serial, requests):
     if target == 'aarch64':return '"readyState":"complete"' in serial
     import re
     return re.search(r'DERP GET /desktop status=200(?=\s|$)',requests) is not None
+
+# These physical workflows have fixed finite app/title regions at either
+# admitted desktop extent. A requested QEMU mode alone never qualifies them.
+DISPLAY_EXTENTS=((1024,768),(1280,800),(1920,1080))
+def display_ready(width,height,serial):
+    import re
+    if (width,height) not in DISPLAY_EXTENTS:return False
+    viewports=re.findall(r'Shell viewport view=2 width=(\d+) height=(\d+)(?=\s|$)',serial)
+    modes=re.findall(r'output-mode width=(\d+) height=(\d+)(?=\s|$)',serial)
+    if not viewports or tuple(map(int,viewports[-1]))!=(width,height):return False
+    if modes and tuple(map(int,modes[-1]))!=(width,height):return False
+    return (width,height)==(1024,768) or bool(modes)
+
+def pointer(x,y,width,height):
+    if (width,height) not in DISPLAY_EXTENTS or not (0<=x<width and 0<=y<height):raise ValueError('input outside admitted scanout')
+    return round(x*32767/(width-1)),round(y*32767/(height-1))

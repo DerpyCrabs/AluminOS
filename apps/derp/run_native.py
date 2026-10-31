@@ -16,16 +16,21 @@ root=Path(__file__).resolve().parents[2];output=a.output.resolve()
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 oracle=load('shell_oracle',root/'scripts/shell_oracle.py')
-ppm=load('display_parser',root/'scripts/test-display.py')
+ppm=load('display_parser',root/'tests/desktop-ux/oracle.py')
+platform=load('native_platform',root/'apps/derp/native_platform.py')
+display_extent=None
 native=load('native_oracle',root/'apps/derp/native_oracle.py')
 def rendered(captures,serial,popup=False):
+    global display_extent
     if not captures:return False
     try:
-        w,h,pixels=ppm.parse(captures[-1].read_bytes())
+        w,h,pixels=ppm.parse_ppm(captures[-1].read_bytes())
         overlay=oracle.match_overlay(w,h,pixels,serial,popup=popup)
         # Full raster population check for the ordinary client-required primary
         # page, whose sparse text need not hit the native8x8 body sampling grid.
-        return overlay and native.primary_content_rendered(w,h,pixels)
+        qualified=platform.display_ready(w,h,serial) and overlay and native.primary_content_rendered(w,h,pixels)
+        if qualified:display_extent=(w,h)
+        return qualified
     except (ValueError,OSError):return False
 if a.target=='aarch64' and os.uname().machine!='aarch64':raise SystemExit('ARM KVM runner required')
 if not any(output.is_relative_to(root/name) for name in ('target','artifacts')):raise SystemExit('checkout-root ignored output required')
@@ -41,7 +46,9 @@ else:environment.pop('ALUMINOS_ARM_BROWSER_CANDIDATE',None)
 def click(control,x,y):
     axis=lambda name,value:{'type':'abs','data':{'axis':name,'value':value}}
     button=lambda down:{'type':'btn','data':{'down':down,'button':'left'}}
-    events=[[axis('x',round(x*32767/1023)),axis('y',round(y*32767/767)),button(True)],[button(False)]]
+    if display_extent is None:raise ValueError('physical input requires actual native scanout/viewport')
+    px,py=platform.pointer(x,y,*display_extent)
+    events=[[axis('x',px),axis('y',py),button(True)],[button(False)]]
     with control.open('a') as sink:
         for batch in events:sink.write(json.dumps(batch)+'\n')
 process=None;boot=None;start=time.monotonic();phase=0;phase_time=start;result={'launch':False,'native_lifecycle_acceptance':False,'native_media_acceptance':False,'library_content_ready':False}
@@ -59,7 +66,7 @@ try:
                 if phase==0 and 'shell-start status=0' in serial and rendered(captures,serial):
                     click(boot/'google-input.jsonl',85,20);phase=1;phase_time=time.monotonic()
                 elif phase==1 and rendered(captures,serial,popup=True):
-                    # Exact1024x768 committed shell CSS: second launcher tile.
+                    # The committed launcher has the same finite tile position in the admitted modes.
                     click(boot/'google-input.jsonl',180,310);phase=2;phase_time=time.monotonic();result['physical_launcher_sent']=True
                 elif phase==1 and time.monotonic()-phase_time>20:
                     raise AssertionError('physical launcher did not render popup with source/output proof')
@@ -73,10 +80,10 @@ try:
                     view=result['view']
                     requests=(boot/'https/requests.log').read_text() if (boot/'https/requests.log').exists() else ''
                     if native.launch_prerequisites(serial,requests,view) and captures:
-                        try:w,h,pixels=ppm.parse(captures[-1].read_bytes())
+                        try:w,h,pixels=ppm.parse_ppm(captures[-1].read_bytes())
                         except (OSError,ValueError):continue
-                        if native.library_rows_rendered(w,h,pixels,requests) and oracle.match_body(w,h,pixels,serial,view=view) and oracle.match_overlay(w,h,pixels,serial):
-                            result['launch']=True;result['ready']=True;result['library_content_ready']=True
+                        if platform.display_ready(w,h,serial) and native.library_rows_rendered(w,h,pixels,requests) and oracle.match_body(w,h,pixels,serial,view=view) and oracle.match_overlay(w,h,pixels,serial):
+                            result['launch']=True;result['ready']=True;result['library_content_ready']=True;result['display_extent']=[w,h]
                             result['module_assets_200']=len(native.module_assets(requests))
                             result['captures']=[str(path) for path in captures]
                             break

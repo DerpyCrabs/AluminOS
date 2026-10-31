@@ -40,7 +40,7 @@ TEXT_REGION = (60, 176, 296, 192)
 TEXT_REGION_SHA256 = '0e91350f7355ea0890b014fec11c0a982ed40eda5c226bf3d614999718de67c0'
 
 def text_content_rendered(width, height, pixels):
-    if (width, height) != (1024, 768) or len(pixels) != width * height * 3:
+    if (width,height) not in ((1024,768),(1280,800),(1920,1080)) or len(pixels) != width * height * 3:
         return False
     left, top, right, bottom = TEXT_REGION
     region = b''.join(pixels[(y * width + left) * 3:(y * width + right) * 3] for y in range(top, bottom))
@@ -211,7 +211,7 @@ def feed_handoff(serial, old_view, old_lease, old_cpp, primary_cpp):
 # row. The old keep.txt row and dimmed operations dialog must not authorize Cut.
 SOURCE_ICON_REGION=(64,208,89,229)
 def source_folder_rendered(width,height,pixels):
-    if (width,height)!=(1024,768) or len(pixels)!=width*height*3:return False
+    if (width,height) not in ((1024,768),(1280,800),(1920,1080)) or len(pixels)!=width*height*3:return False
     left,top,right,bottom=SOURCE_ICON_REGION
     return sum(1 for y in range(top,bottom) for x in range(left,right)
                if (lambda rgb:rgb[0]<110 and rgb[1]>65 and rgb[2]>180 and rgb[2]>rgb[1]+60)(pixels[(y*width+x)*3:(y*width+x)*3+3]))>=12
@@ -223,14 +223,14 @@ def library_rows_rendered(width,height,pixels,requests):
     pixels elsewhere cannot authorize input or functional app acceptance. This
     is combined with the caller's per-view retained/output and overlay proofs.
     """
-    if (width,height)!=(1024,768) or len(pixels)!=width*height*3:return False
+    if (width,height) not in ((1024,768),(1280,800),(1920,1080)) or len(pixels)!=width*height*3:return False
     if not re.search(r'DERP GET /api/files\?virtual_browser=true&dir=&offset=0 status=200(?=\s|$)',requests):return False
     return sum(1 for y in range(236,550) for x in range(64,89)
                if (lambda rgb:rgb[0]<80 and rgb[1]>80 and rgb[2]>100)(pixels[(y*width+x)*3:(y*width+x)*3+3]))>=12
 
 def primary_content_rendered(width,height,pixels):
     """Same finite primary population ROI as the working physical launch gate."""
-    if (width,height)!=(1024,768) or len(pixels)!=width*height*3:return False
+    if (width,height) not in ((1024,768),(1280,800),(1920,1080)) or len(pixels)!=width*height*3:return False
     return len({bytes(pixels[(y*width+x)*3:(y*width+x)*3+3])
                 for y in range(130,180) for x in range(50,500)})>8
 
