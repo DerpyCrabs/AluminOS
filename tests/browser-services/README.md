@@ -41,3 +41,20 @@ See [ADR0074](../../adr/0074-native-browser-services.md) for the exact construct
 once-only activation, authenticity, dispatcher and shutdown hooks. Native guest
 scheduler wake/NIC reception/rendering and full browser acceptance remain pending;
 these checks do not claim them. No existing parent activation path was edited.
+
+The current ARM Fetch framing regression uses the pinned engine's actual request
+shape: HTTP-network-or-cache fetch appends Content-Length for buffered bodies
+(and0 for emptyPOST/PUT), and RequestClient forwards those fields. The native
+browser adapter now validates exactly one decimal field matching body bytes,
+then removes it before native HTTP owns canonical wire framing. Other framing
+fields, duplicates, malformed/overflowing lengths and mismatches still reject;
+services/http is unchanged. UTF-8 body ownership and a single emitted length are
+covered. Production unsafe budget remains34; the descriptor test helper adds
+one admitted unsafe call, for21 total in this test source.
+
+On dedicated spark-3: `cargo +nightly-2026-10-26 test --manifest-path
+tests/browser-services/Cargo.toml --target-dir target/browser-services-tests -j4`:
+new Fetch case red Unsupported, then all14tests green. Raw results remain in
+`artifacts/derp/fetch-framing-{red,green}.log`. Actual native-interactions08 shows
+physical app3 selection/Enter and visible /api/desktop/resolve error before this
+fix; real view4/text/close verification remains the next gate.

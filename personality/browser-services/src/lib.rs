@@ -229,6 +229,7 @@ unsafe fn copy_request_using(
     };
     let mut headers = Vec::new();
     let mut total = 0usize;
+    let mut has_content_length=false;
     for h in fields {
         let name = unsafe { bytes(h.name, 16384)? };
         let value = unsafe { bytes(h.value, 16384)? };
@@ -238,9 +239,22 @@ unsafe fn copy_request_using(
         if total > 16384 {
             return Err(Error::Unsupported);
         }
+        // Fetch supplies Content-Length for buffered POST/PUT bodies. The
+        // native HTTP serializer owns framing: admit exactly one decimal value
+        // agreeing with the copied bytes, then let it emit its canonical field.
+        if name.eq_ignore_ascii_case(b"content-length") {
+            if has_content_length || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                return Err(Error::Unsupported);
+            }
+            let length=value.iter().try_fold(0usize,|length,digit|length.checked_mul(10)?.checked_add(usize::from(*digit-b'0')));
+            if length!=Some(body.len()) {return Err(Error::Unsupported);}
+            has_content_length=true;
+            continue;
+        }
         headers.push(aluminos_http::Header::new(name, value));
     }
-    // Reuse actual HTTP method/path/header policy, including framing rejection.
+    // Preserve actual HTTP method/path/header policy for every remaining field,
+    // including forbidden/ambiguous framing rejection.
     aluminos_http::request(method, &path, &origin.authority, &headers, body)
         .map_err(|_| Error::Unsupported)?;
     Ok((

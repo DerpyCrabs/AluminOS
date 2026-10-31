@@ -353,3 +353,42 @@ mod routing {
             && route.server_name == fixture.server_name && route.authority == fixture.authority));
     }
 }
+
+#[cfg(test)]
+mod fetch_framing {
+    use aluminos_browser_services::{Bytes,Header,Request,copy_request_with_origin};
+    fn copy(fields:&[(&[u8],&[u8])],body:&[u8])->Result<aluminos_http::client::Request,aluminos_browser_services::Error> {
+        let headers:Vec<_>=fields.iter().map(|(name,value)|Header{name:Bytes::from_slice(name),value:Bytes::from_slice(value)}).collect();
+        let request=Request{id:1,method:Bytes::from_slice(b"POST"),url:Bytes::from_slice(b"https://aluminos.test/api/desktop/resolve"),body:Bytes::from_slice(body),headers:headers.as_ptr(),header_count:headers.len(),cache_mode:0};
+        // SAFETY: immutable descriptors and every borrowed byte outlive this call.
+        unsafe{copy_request_with_origin(&request)}.map(|(_,request)|request)
+    }
+    #[test]
+    fn actual_fetch_length_is_checked_then_native_http_owns_one_wire_length() {
+        let mut body="{\"path\":\"café✓.txt\",\"absolute\":false}".as_bytes().to_vec();
+        let expected=body.clone();let length=body.len().to_string();
+        let request=copy(&[(b"Content-Type",b"application/json"),(b"cOnTeNt-LeNgTh",length.as_bytes())],&body).unwrap();
+        body.fill(0);assert_eq!(request.body,expected);
+        assert_eq!(request.headers.len(),1);assert_eq!(request.headers[0].name,b"Content-Type");
+        let wire=aluminos_http::request(&request.method,&request.path,b"aluminos.test",&request.headers,&request.body).unwrap();
+        let head=String::from_utf8_lossy(&wire[..wire.windows(4).position(|w|w==b"\r\n\r\n").unwrap()]);
+        assert_eq!(head.matches("Content-Length:").count(),1);assert!(head.contains(&format!("Content-Length: {length}")));
+        assert_eq!(copy(&[(b"Content-Length",b"0")],b"").unwrap().body,b"");
+        assert_eq!(copy(&[(b"Content-Length",b"0003")],b"abc").unwrap().body,b"abc");
+        assert_eq!(copy(&[],b"abc").unwrap().body,b"abc");
+    }
+    #[test]
+    fn duplicate_invalid_or_conflicting_browser_framing_never_reaches_transport() {
+        for value in [b"".as_slice(),b"0",b"2",b"4",b"+3",b"-3",b" 3",b"3 ",b"3,3",b"3\r\n",b"184467440737095516160"] {
+            assert!(copy(&[(b"Content-Length",value)],b"abc").is_err(),"{value:?}");
+        }
+        for length in [b"3".as_slice(),b"4"] {
+            assert!(copy(&[(b"Content-Length",b"3"),(b"CONTENT-LENGTH",length)],b"abc").is_err());
+        }
+        for name in [b"Host".as_slice(),b"Connection",b"Transfer-Encoding",b"TE",b"Trailer",b"Upgrade",b"Accept-Encoding"] {
+            assert!(copy(&[(b"Content-Length",b"3"),(name,b"identity")],b"abc").is_err(),"{name:?}");
+        }
+        // Native callers still cannot supply their own framing to the HTTP layer.
+        assert!(aluminos_http::request(b"POST",b"/",b"aluminos.test",&[aluminos_http::Header::new(b"Content-Length",b"3")],b"abc").is_err());
+    }
+}
