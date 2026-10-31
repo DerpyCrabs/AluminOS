@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import sys
+sys.dont_write_bytecode = True
 import unittest
 from shell_oracle import fingerprint,match_body,retired
 class OracleTests(unittest.TestCase):

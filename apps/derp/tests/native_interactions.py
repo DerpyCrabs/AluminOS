@@ -5,6 +5,7 @@ Reuses an authenticated recorded ARM image and its TLS certificate, not a mock
 bridge. All actual frames/input/HTTP/serial data stay in the new ignored output.
 """
 import hashlib,importlib.util,json,os,shlex,shutil,ssl,stat,subprocess,sys,tempfile,time
+sys.dont_write_bytecode = True
 from pathlib import Path
 root=Path(__file__).resolve().parents[3]
 def load(name,path):

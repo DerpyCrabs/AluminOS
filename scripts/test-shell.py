@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+sys.dont_write_bytecode = True
 import tempfile
 import time
 from shell_oracle import match_body,match_overlay,retired

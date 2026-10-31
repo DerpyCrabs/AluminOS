@@ -1,16 +1,35 @@
 """Host-only replay-input regressions; no VM or firmware execution."""
+import sys
+sys.dont_write_bytecode = True
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import tempfile
 import unittest
+import shutil
+import subprocess
 
 spec = importlib.util.spec_from_file_location('replay_firmware', Path(__file__).with_name('replay_firmware.py'))
 firmware = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firmware)
 
 class ReplayFirmware(unittest.TestCase):
+    def test_replay_helper_imports_leave_no_source_bytecode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scripts = Path(__file__).parent
+            for name in ['replay_firmware.py', 'test-gpu-mode.py', 'test-browser-mode.py',
+                         'test-shell.py', 'shell_oracle.py', 'test-shell-oracle.py']:
+                shutil.copyfile(scripts/name, root/name)
+            for name in ['test-gpu-mode.py', 'test-browser-mode.py', 'test-shell.py',
+                         'test-shell-oracle.py']:
+                subprocess.run([sys.executable, '-I', '-c',
+                    'import runpy,sys;sys.path.insert(0,sys.argv[1]);'
+                    'runpy.run_path(sys.argv[2],run_name="import_probe")',
+                    str(root), str(root/name)], check=True)
+            self.assertEqual(list(root.rglob('*.pyc')), [])
+
     def test_uses_frozen_pristine_template_not_previous_guest_variables(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
