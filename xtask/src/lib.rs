@@ -404,7 +404,7 @@ pub fn qemu_args_for_case(
     }
     // Public browsing needs the same 8GiB budget as the ARM diagnostic workloads.
     // Keep small non-browser runtime gates on their original launch contracts.
-    if (arch == Arch::Aarch64 && case.uses_large_browser_profile())
+    if (case.uses_large_browser_profile() && (arch == Arch::Aarch64 || case == ImageCase::BrowserGpu))
         || (arch == Arch::X86_64 && case == ImageCase::BrowserSmp) {
         let memory = args.iter().position(|a| a == "-m").unwrap();
         args[memory + 1] = "8192M".into();

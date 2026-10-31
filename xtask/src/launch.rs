@@ -2,6 +2,8 @@
 //! hardware attestation and not a substitute for guest ACPI/domain validation.
 use crate::{Arch, ImageCase};
 use std::collections::BTreeMap;
+/// ROM artifact identity has a stable schema independent of source snapshots.
+pub const X86_ROM_SNAPSHOT: &str = include_str!("../../toolchains/qemu/slirp/rom-snapshot.py");
 pub const X86_SMP_CPU: &str = "Nehalem-v1,tcg-tsc-deadline=on,tcg-tsc-deadline-smp=on,tsc-deadline=on,tsc-frequency=1000000000,enforce";
 /// Focused cold-boot profile only. Actual count remains recorded in QEMU argv
 /// and must match the independently validated per-CPU guest evidence.
@@ -50,7 +52,6 @@ fn audio_baseline(args:&[String])->Result<Vec<String>, &'static str> {
 }
 pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if case.is_block() {
-        if arch!=Arch::Aarch64{return Err("block diagnostics require explicit ARM");}
         let mut base=Vec::new();let mut disk=0;let mut device=0;let mut i=0;
         while i<args.len(){
             if args[i]=="-no-reboot"{base.push(args[i].clone());i+=1;continue;}
@@ -91,11 +92,26 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
     } else { validate_base(arch, args) }
 }
 pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
-    if case==ImageCase::BlockShortUsed{return include_bytes!("../../board/qemu-virt/block-short-used-launch-contract.txt");}
-    if case==ImageCase::BlockBadId{return include_bytes!("../../board/qemu-virt/block-bad-used-id-launch-contract.txt");}
-    if case==ImageCase::BlockTimeout{return include_bytes!("../../board/qemu-virt/block-timeout-launch-contract.txt");}
-    if case==ImageCase::Block{return include_bytes!("../../board/qemu-virt/block-launch-contract.txt");}
-    if case==ImageCase::BlockReadOnly{return include_bytes!("../../board/qemu-virt/block-ro-launch-contract.txt");}
+    if case==ImageCase::BlockShortUsed{return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/block-short-used-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/block-short-used-launch-contract.txt"),
+    };}
+    if case==ImageCase::BlockBadId{return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/block-bad-used-id-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/block-bad-used-id-launch-contract.txt"),
+    };}
+    if case==ImageCase::BlockTimeout{return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/block-timeout-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/block-timeout-launch-contract.txt"),
+    };}
+    if case==ImageCase::Block{return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/block-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/block-launch-contract.txt"),
+    };}
+    if case==ImageCase::BlockReadOnly{return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/block-ro-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/block-ro-launch-contract.txt"),
+    };}
     if case==ImageCase::Audio {return include_bytes!("../../board/qemu-virt/audio-launch-contract.txt");}
     if case == ImageCase::Gpu { return match arch {
         Arch::Aarch64 => include_bytes!("../../board/qemu-virt/gpu-launch-contract.txt"),
@@ -178,7 +194,7 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
 fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
     let memory = if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
-        if arch != Arch::Aarch64 { return Err("large browser launch requires ARM"); }
+        if arch != Arch::Aarch64 && case != ImageCase::BrowserGpu { return Err("unsupported large browser profile on x86"); }
         "8192M"
     } else { "512M" };
     if arch==Arch::X86_64&&case==ImageCase::BrowserSmp {

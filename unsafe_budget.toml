@@ -596,6 +596,8 @@ version = 1
 "kernel/src/block_guest.rs" = 0
 "xtask/src/block.rs" = 0
 "xtask/tests/block.rs" = 0
+"xtask/tests/block_x86.rs" = 0 # Closed Q35 parity; no new authority.
+"xtask/tests/rom_snapshot.rs" = 0 # Pinned ROM schema and byte identity.
 "kernel/src/block_fault.rs" = 0
 "tests/architecture/src/block_fault_tests.rs" = 0
 

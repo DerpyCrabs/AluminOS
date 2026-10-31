@@ -1,0 +1,58 @@
+# x86 device parity checkpoint
+
+The user's x86 parity continuation supersedes historical ARM-only admission.
+This branch starts at reviewed main `7fd2d73` and excludes experimental native-idle
+and shell-bootstrap work. Legacy idle remains unchanged. No new unsafe code,
+native interface, filesystem, process or address-space boundary is introduced.
+
+The modern 1042 test disk now has distinct Q35 contracts for read/write,
+read-only and three injected-observation negatives. Existing virtio DMA/Busy,
+strict completion and sticky quarantine code is shared unchanged. The native
+claim excludes the transitional 1001 firmware boot disk. x86 authenticates its
+own retained OVMF source excerpt; its ExitBootServices reset source hash equals
+the ARM excerpt, rather than assuming a new disk was never used by firmware.
+
+Five real x86 guests passed on the assigned Spark1 ARM host, using Q35/TCG,
+one CPU and 512MiB: `block`, `block-ro`, `block-short-used`, `block-bad-used-id`
+and `block-timeout`. Every guest observed initial/reset status 0 and exited 33
+without timeout. Read/write verified first and last sector, invalid/overflow
+bounds, Busy ownership, sector 17 write completion and reread. Independent host
+comparison checks all 65536 bytes: exactly sector 17 changes for read/write and
+no bytes change in the other four disks. The injected metadata/timeout cases
+qualify driver rejection after real DMA observation; they do not claim genuine
+QEMU corruption. Retained frames are unchanged on sticky failure. Boot image
+hashes are preserved and checked by the harness.
+
+Remote source/output root:
+`spark-1:/home/crab/Projects/AluminOS-platform-x86-d72254c1/`.
+Raw logs are in `artifacts/x86-platform/`; `block-proofs.json` binds all five
+boots, serial, QMP, image/firmware/emulator/ROM hashes and host-image checks.
+Its SHA256 is
+`45f751170a024f48e9950e532a5c58ebdd77bd3dfd6bb98cdf8c90cea58daa55`.
+The first successful read/write boot is
+`target/xtask/logs/run-1793432742258211295-1559692/x86_64-block-1793432761615031589-1559692/`.
+Reproduction in that dedicated source uses nightly2026-10-26, two build jobs,
+the existing private Cargo cache and explicit
+`QEMU_DEADLINE_ROOT="$PWD/target/emulator"`:
+
+```sh
+cargo +nightly-2026-10-26 xtask run --target x86_64 --case block --timeout 120
+```
+
+The pinned host-AArch64 QEMU hash `f5f28341` and official OVMF `ad23261d`/`5d2ac383`
+are authenticated before launch. This is real x86 guest functional evidence;
+desktop-host KVM and its independently pinned emulator remain parent-owned.
+The earlier attempt failed before VM spawn because general source-snapshot
+metadata no longer matched the historical ROM manifest. ROM freezing now uses
+the existing dedicated ROM helper, restoring the exact ec54e007 pin without
+changing ROM bytes or relaxing the general source snapshot policy. Executable
+metadata, changed-ROM and symlink controls cover this fix; the failure remains.
+
+Host red/green coverage rejects old ARM-only block admission and the old ROM
+schema. Nine block/ROM tests plus explicit-target CLI coverage pass locally;
+the existing ARM block/profile tests remain green. The explicit x86 BrowserGpu
+profile additionally admits one CPU/8GiB with Q35, modern GPU/input/NIC and the
+unchanged `6ad09891` emulator/OVMF handoffs. Its 19 launch controls pass after a
+512MiB-vs8GiB regression red. This profile is admission only at this checkpoint;
+actual shell/mode, PCM/PlaybackStream and CPU-video consumer gates remain open.
+No ARM candidate, archive, firmware pin or launch contract changed.

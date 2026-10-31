@@ -1,4 +1,4 @@
-//! Disposable owned disk for explicit ARM block diagnostics. No existing disk input.
+//! Disposable owned disk for explicit block diagnostics. No existing disk input.
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -86,9 +86,15 @@ pub fn drive(path: &Path, readonly: bool) -> String {
     )
 }
 pub fn authenticate_sources(root: &Path) -> Result<(), String> {
+    authenticate_sources_for_arch(root, crate::Arch::Aarch64)
+}
+pub fn authenticate_sources_for_arch(root: &Path, arch: crate::Arch) -> Result<(), String> {
     for (path, hash) in [
         (
-            "toolchains/firmware/arm/evidence/source-excerpts/OvmfPkg/VirtioBlkDxe/VirtioBlk.c",
+            match arch {
+                crate::Arch::Aarch64=>"toolchains/firmware/arm/evidence/source-excerpts/OvmfPkg/VirtioBlkDxe/VirtioBlk.c",
+                crate::Arch::X86_64=>"toolchains/firmware/evidence/binding-source/OvmfPkg/VirtioBlkDxe/VirtioBlk.c",
+            },
             "08502d1e84b1d786a9e38e231c3dfd1044e48eb6c548a63eff2d7ad4cc904b06",
         ),
         (

@@ -475,7 +475,7 @@ fn boot(
         fs::set_permissions(&vars_copy, fs::Permissions::from_mode(mode | 0o200))?;
     }
     let mut block_disk=if case.is_block(){
-        xtask::block::authenticate_sources(root)?;
+        xtask::block::authenticate_sources_for_arch(root,arch)?;
         Some(xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?)
     }else{None};
     if let Some(disk)=&block_disk {
@@ -529,7 +529,7 @@ fn boot(
         fs::set_permissions(&binary, permissions)?;
         let roms = logs.join("qemu-roms");
         let manifest = logs.join("qemu-roms.json");
-        checked(Command::new("python3").arg("-c").arg(include_str!("../snapshot.py"))
+        checked(Command::new("python3").arg("-c").arg(xtask::launch::X86_ROM_SNAPSHOT)
             .arg(installation.join("src/qemu-8.2.2/pc-bios"))
             .arg(&roms).arg(&manifest))?;
         fs::write(logs.join("qemu-roms.sha256"), verify(&manifest, pin("qemu_deadline_rom_manifest"))?)?;
@@ -1206,7 +1206,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
-    if selected_case.is_some_and(ImageCase::is_block) && target!="aarch64" {return Err("block requires explicit ARM target".into());}
+    if selected_case.is_some_and(ImageCase::is_block) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("block requires one explicit target".into());}
     if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) && target!="aarch64" {return Err("audio requires explicit ARM target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }
@@ -1214,7 +1214,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             return Err("x86 SMP profile has no retained Host adapter".into());
         }
     }
-    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" {
+    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && selected_case==Some(ImageCase::BrowserGpu)) {
         return Err("diagnostic browser requires explicit --target aarch64".into());
     }
     if selected_case==Some(ImageCase::BrowserSmp)&&target!="x86_64"{return Err("preserved SMP browser requires explicit x86_64 profile".into());}
@@ -1382,6 +1382,25 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn block_requires_one_explicit_target_on_both_boards() {
+        for case in ["block","block-ro","block-short-used","block-bad-used-id","block-timeout"] {
+            for target in ["x86_64","aarch64"] {
+                assert!(parse_options(["run","--target",target,"--case",case].map(str::to_owned).into_iter()).is_ok());
+            }
+            assert!(parse_options(["run","--target","all","--case",case].map(str::to_owned).into_iter()).is_err());
+        }
+    }
+    #[test]
+    fn x86_gpu_admission_is_explicit_and_keeps_other_large_profiles_closed() {
+        let parse=|target:&str,case:&str|parse_options(["build","--target",target,"--case",case].map(str::to_owned).into_iter());
+        assert!(parse("x86_64","browser-gpu").is_ok());
+        assert!(parse("aarch64","browser-gpu").is_ok());
+        assert!(parse("all","browser-gpu").is_err());
+        for case in ["browser-google","browser-speedometer","browser-audio","browser-desktop-media"] {
+            assert!(parse("x86_64",case).is_err());
+        }
+    }
     #[test]
     fn audio_negative_discards_inherited_platform_object() {
         let mut cmd=Command::new("cargo");

@@ -1,7 +1,7 @@
 AluminOS trusted launch v3
 board=qemu-q35-8.2
 qemu-sha256=6ad09891e964cef55a10db8b86f238d6f3162bb84010bcf9f752b75d20985147
-memory=512MiB
+memory=8192MiB
 cpus=1
 cpu=Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce
 entropy=host-crypto-rdrand-no-seed-or-replay

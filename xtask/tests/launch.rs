@@ -1,6 +1,23 @@
 use std::path::Path;
 use xtask::{Arch, ImageCase};
 #[test]
+fn x86_browser_gpu_has_explicit_large_q35_profile() {
+    let p=Path::new("/owned");let case=ImageCase::BrowserGpu;
+    let args=xtask::qemu_args_for_case(Arch::X86_64,p,p,p,case);
+    let i=args.iter().position(|v|v=="-m").unwrap();assert_eq!(args[i+1],"8192M");
+    xtask::launch::validate_network_for_case(Arch::X86_64,case,&args).unwrap();
+    let contract=std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::X86_64,case)).unwrap();
+    for field in ["board=qemu-q35-8.2","memory=8192MiB","cpus=1","gpu-handoff=virtio-pci-cfg-ebs-reset-v1"] {
+        assert!(contract.lines().any(|line|line==field));
+    }
+    for (key,value) in [("-m","512M"),("-m","2048M"),("-smp","4"),("-accel","kvm")] {
+        let mut bad=args.clone();let i=bad.iter().position(|v|v==key).unwrap();bad[i+1]=value.into();
+        assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&bad).is_err());
+    }
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::Browser,&args).is_err());
+    assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&args).is_err());
+}
+#[test]
 fn arm_idle_handoff_binds_its_own_firmware_and_closed_boot_chain() {
     let contract = std::str::from_utf8(xtask::launch::contract(Arch::Aarch64)).unwrap();
     assert!(contract.starts_with("AluminOS trusted launch v2\n"));

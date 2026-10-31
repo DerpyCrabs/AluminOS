@@ -73,7 +73,7 @@ fn readonly_and_symlink_inputs_never_authorize_existing_disk() {
     assert!(TestDisk::create(&blocked, false).is_err());
 }
 #[test]
-fn block_launch_is_explicit_closed_and_arm_only() {
+fn arm_block_launch_is_explicit_and_closed() {
     for case in [
         ImageCase::Block,
         ImageCase::BlockReadOnly,
