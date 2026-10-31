@@ -119,9 +119,55 @@ the three `*-guest-phases.json`; source/object proof is
 50ms gate pass; xtask exit1 also retains its separate unexercised Google gate.
 
 A separate prospective collection may use the predeclared per-kind p50 **and**
-p99 limit `max(two legacy controls)*1.10+1ms`, zero rejected400 trials, identical
+p99 limit `max(two legacy controls)*1.10+1ms`, zero rejected 400 trials, identical
 sources/pins/endpoint and no overlapping jobs. This is not applied retroactively
 to input01. Actual first-glyph proof needs a separate future endpoint.
+
+## Input02: prospective rule also fails wheel
+
+The new fixed ordered L/D/L collection used that exact rule declared before
+collection in `target/latency-comparison02/precollection-plan.json`. No limit was
+changed afterward. All three runs accept 200 keys + 200 wheels, zero rejected;
+independent replays pass. Host p50/p99 milliseconds:
+
+| Kind | Legacy1 | Deadline | Legacy2 | Fixed p50 / p99 limits |
+|---|---:|---:|---:|---:|
+| Key | 113.275 / 121.919 | 114.770 / 127.038 | 112.830 / 121.078 | 125.6025 / 135.1109 |
+| Wheel | 12.056 / 20.236 | 14.401 / 27.163 | 11.552 / 21.596 | 14.2616 / 24.7556 |
+
+Key passes this prospective rule; **wheel fails both percentiles**. The original
+50ms DOM-marker cap remains failed/unqualified for both policies. No default
+promotion, first-glyph or media acceptance follows.
+
+Native phase p50/p99 milliseconds retain every complete matched flush suffix:
+
+| Kind / phase | Legacy1 | Deadline | Legacy2 |
+|---|---:|---:|---:|
+| Key receipt→paint | 103.630 / 116.617 | 106.699 / 119.925 | 103.634 / 114.420 |
+| Key paint→flush | 1.035 / 2.222 | 1.585 / 3.666 | 1.019 / 1.910 |
+| Key receipt→flush | 105.090 / 117.897 | 108.494 / 121.992 | 104.823 / 116.176 |
+| Wheel receipt→paint | 8.102 / 18.126 | 8.333 / 19.918 | 8.070 / 12.311 |
+| Wheel paint→flush | 1.452 / 3.047 | 2.368 / 4.616 | 1.461 / 2.704 |
+| Wheel receipt→flush | 9.482 / 19.372 | 10.499 / 21.497 | 9.462 / 14.818 |
+
+These are separate distributions, not additive intervals or cross-clock
+subtractions; no unique cause is established. All 1,200 receipts correlate.
+The complete source manifests match SHA256
+`a4d1bbbaaa8965aef806efd7fe605813ad571816f2054dcc4d277d8b3c2a0c66`,
+and declared critical source hashes remain unchanged through collection.
+All 78 copied native inputs match across runs, including the same d931 LibWeb
+closure/debounce proven above. Normalized QEMU commands and runtime pins match:
+one CPU, 8GiB, KVM, 1024×768, same observers and unchanged marker/collector seed 3.
+No other jobs overlap collection. All three owned QMP quits acknowledge and
+QEMU exits 0 without timeout or recorded fatal; xtask exit 1 is its separate unexercised
+Google gate, retained rather than recast as endpoint failure or success.
+
+Raw source/image identities are in `runs.json` and `phase-summary.json` under
+`target/latency-comparison02/`, with trials/captures/traces in the referenced
+frozen guest directories. `comparison.json`/`comparison-exit.json` record failure;
+`*-guest-phases.json`, `phase-replay.log`, `input-equivalence.json` and its log
+retain all reductions/receipts. Exact orchestration and offline analysis are
+`target/{run_latency_comparison02,analyze_input02,authenticate_input02}.py`.
 
 ## Reproduction
 
