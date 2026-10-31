@@ -1,6 +1,7 @@
 #include "NativeBridge.h"
 #include "Bindings.h"
 #include "../derp-desktop/GuestEntry.h"
+#include "../derp-desktop/Bindings.h"
 #include <LibJS/Runtime/Array.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Runtime/PrimitiveString.h>
@@ -63,6 +64,7 @@ u64 metadata_revision=1;
 String previous_signature;
 void refresh_metadata(ShellSnapshot const& data) {
     StringBuilder signature;signature.appendff("{}:{}:{}:{}:{};",data.revision,data.focused,data.output_width,data.output_height,data.count);
+    signature.appendff("connection:{};",AluminOSDerp::connection_revision());
 #ifdef ALUMINOS_SHELL_INPUT_PROBE
     StringBuilder documents;
 #endif
@@ -234,6 +236,7 @@ void install(JS::Realm& realm,JS::Object& global,u64 view)
         {"openApplication"sv,1,open_application},{"createBrowser"sv,1,create_browser},{"close"sv,1,close_window},{"setBounds"sv,5,bounds},
         {"navigate"sv,2,navigate},{"back"sv,1,back},{"forward"sv,1,forward},{"reload"sv,1,reload} };
     AluminOSShell::install_bindings(realm,global,view,"aluminosShell"sv,methods);
+    AluminOSDerp::install_connection_bindings(realm,global,view);
 }
 }
 extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const* html,size_t length)
