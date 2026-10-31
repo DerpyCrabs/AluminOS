@@ -1,0 +1,25 @@
+{
+  "id": "native-aarch64-fixed-a-v1",
+  "glyph": "a",
+  "format": "RGB8",
+  "surface": [
+    1024,
+    768
+  ],
+  "region": [
+    35,
+    123,
+    14,
+    15
+  ],
+  "field_interior": [33, 116, 798, 177],
+  "optional_carets": {"blank": [34, 117, 1, 28], "glyph": [49, 117, 1, 28]},
+  "raw_bytes": 630,
+  "crop_sha256": "38beba863cda07d12a3c578c289d9e72af1ad276de2600ae8f30ca46a60d366d",
+  "blank_sha256": "0f31e3f12e2bbc8696ca25508e3895649638054e6e1d4714e3c3fd5a7d979310",
+  "fixture_sha256": "e8f7808caa6edeae21a9d3d6d5cfbb002a17a03ca5ce2e4432a4cdd10baf4812",
+  "source_png_sha256": "360d144b4c31807f2ea7ed1ebde5bb90091f113ec4b9d0205dd24555858c5562",
+  "native_resources_sha256": "113fa361647b353fddf55648e16510b2cadc6208c7e02634278efe2299edf7ed",
+  "style": "24px monospace in unchanged input-latency fixture",
+  "review": "lowercase a independently inspected in native pixels including antialiased edge x48; patch excludes caret x49; no timing result"
+}
