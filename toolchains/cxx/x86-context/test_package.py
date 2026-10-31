@@ -1,5 +1,7 @@
 """x86 ABI/manifest controls plus shared duplicate-occurrence regressions."""
 import importlib.util
+import json
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,6 +17,27 @@ ArchiveOccurrences = shared.ArchiveOccurrences
 
 
 class X86Context(unittest.TestCase):
+    def test_freeze_manifest_evidence_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); candidate = root/'candidate'; candidate.mkdir()
+            (candidate/'evidence').mkdir(); (candidate/'evidence/proof.json').write_text('proof')
+            (candidate/'descriptor.json').write_text('descriptor')
+            (candidate/'code.a').write_bytes(b'code'); (candidate/'resources.tar').write_bytes(b'resources')
+            rows = [dict(name=name, kind=kind, sha256=package.sha(candidate/name)) for name,kind in [('code.a','archive'),('resources.tar','resources')]]
+            out = root/'frozen'
+            with patch.object(package, 'verify', return_value=dict(inputs=rows)):
+                package.freeze(candidate, 'pin', out)
+                self.assertEqual(json.loads((out/'inputs-manifest.json').read_text()), rows)
+                self.assertEqual((out/'link-inputs.txt').read_text(), 'code.a\n')
+                self.assertEqual((out/'x86-context-evidence/proof.json').read_text(), 'proof')
+                self.assertFalse(json.loads((out/'provenance.json').read_text())['accepted'])
+                self.assertEqual((out/'code.a').stat().st_mode & 0o222, 0)
+                with self.assertRaises(ValueError): package.freeze(candidate, 'pin', out)
+                with self.assertRaises(ValueError): package.freeze(candidate, 'pin', candidate/'nested')
+            for path in out.rglob('*'):
+                if path.is_dir(): path.chmod(0o755)
+            out.chmod(0o755)
+
     def test_closed_regular_file_set(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

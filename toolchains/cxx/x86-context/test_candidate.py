@@ -59,8 +59,22 @@ def run(candidate, expected, output):
             runtime.unlink()
             runtime.symlink_to(candidate/'allocator-bridge.o')
         reject(name, temporary, digest)
+    frozen = output/'frozen'
+    package.freeze(candidate, expected, frozen)
+    descriptor = json.loads((candidate/'descriptor.json').read_text())
+    assert json.loads((frozen/'inputs-manifest.json').read_text()) == descriptor['inputs']
+    for row in descriptor['inputs']:
+        assert package.sha(frozen/row['name']) == row['sha256']
+    assert package.sha(frozen/'x86-context-descriptor.json') == expected
+    assert (frozen/'link-inputs.txt').read_text().splitlines() == [row['name'] for row in descriptor['inputs'] if row['kind'] != 'resources']
+    for name, digest in descriptor['evidence'].items():
+        assert package.sha(frozen/'x86-context-evidence'/Path(name).relative_to('evidence')) == digest
+    reject_overwrite = False
+    try: package.freeze(candidate, expected, frozen)
+    except ValueError: reject_overwrite = True
+    assert reject_overwrite
     assert package.sha(candidate/'descriptor.json') == original == expected
-    (output/'results.json').write_text(json.dumps(dict(positive=True, negatives=cases, immutable_original_preserved=True), indent=2)+'\n')
+    (output/'results.json').write_text(json.dumps(dict(positive=True, negatives=cases, immutable_original_preserved=True, freeze_all_inputs_and_evidence=True), indent=2)+'\n')
     print(json.dumps(dict(positive=True, negative_controls=len(cases), output=str(output)), indent=2))
 
 

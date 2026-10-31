@@ -197,6 +197,22 @@ def verify(candidate, expected):
     return descriptor
 
 
+def freeze(candidate, expected, output):
+    descriptor = verify(candidate, expected)
+    if output.exists() or output.is_relative_to(candidate):
+        raise ValueError('new separate freeze output required')
+    output.mkdir(parents=True)
+    for row in descriptor['inputs']:
+        shutil.copyfile(candidate/row['name'], output/row['name'])
+    record(output/'inputs-manifest.json', descriptor['inputs'])
+    (output/'link-inputs.txt').write_text(''.join(row['name']+'\n' for row in descriptor['inputs'] if row['kind'] != 'resources'))
+    shutil.copytree(candidate/'evidence', output/'x86-context-evidence')
+    shutil.copyfile(candidate/'descriptor.json', output/'x86-context-descriptor.json')
+    record(output/'provenance.json', dict(schema=1, architecture='x86_64', candidate_sha256=expected,
+        accepted=False, parent_descriptor_sha256=prepare.PARENT, constant_slots_initialized=True))
+    prepare.presentation.readonly(output)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
@@ -204,11 +220,16 @@ if __name__ == '__main__':
     for name in ('sdk', 'parent', 'compiled', 'output'):
         build_parser.add_argument(name, type=Path)
     build_parser.add_argument('identity')
-    check = sub.add_parser('verify')
-    check.add_argument('candidate', type=Path)
-    check.add_argument('sha256')
+    for action in ('verify', 'freeze'):
+        check = sub.add_parser(action)
+        check.add_argument('candidate', type=Path)
+        check.add_argument('sha256')
+        if action == 'freeze':
+            check.add_argument('output', type=Path)
     args = parser.parse_args()
     if args.action == 'build':
         build(args.sdk.resolve(strict=True), args.parent.resolve(strict=True), args.compiled.resolve(strict=True), args.output.resolve(), args.identity)
-    else:
+    elif args.action == 'verify':
         verify(args.candidate.resolve(strict=True), args.sha256)
+    else:
+        freeze(args.candidate.resolve(strict=True), args.sha256, args.output.resolve())

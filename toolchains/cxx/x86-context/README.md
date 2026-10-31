@@ -56,3 +56,14 @@ five mutations, while the unchanged draft still verifies. Seven package/ABI
 tests pass. Logs and copied corruptions remain on mind under the parent04
 tree's `target/x86-context-parent-{red,green}01*` and
 `target/x86-context-parent-controls02.log`.
+
+The exact draft02 bytes may now be selected explicitly through
+`ALUMINOS_X86_BROWSER_CANDIDATE` and `ALUMINOS_X86_TRIAL_STORE`; the default825f
+pin remains unchanged. `package.py freeze CANDIDATE SHA OUTPUT` verifies the
+closed candidate, preserves all evidence/descriptors, emits ordered input/link
+manifests and immutable provenance, and rejects an existing/nested output.
+Mind freezer validation passes8 unit controls and the real draft positive plus7
+negative controls (`freezer-{unit,candidate}01.log`); the real frozen closure's
+78 inputs and every evidence file match. Selector and related video/media tests
+are retained in `selector15.log`. This enables a build; guest acceptance remains
+pending.
