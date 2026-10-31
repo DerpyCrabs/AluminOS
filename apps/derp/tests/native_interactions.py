@@ -22,12 +22,13 @@ def text_row_rendered(frame):
 parser=argparse.ArgumentParser()
 parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
 parser.add_argument('--origin',default='http://127.0.0.1:31983')
-parser.add_argument('--workflow',choices=('text','clipboard','feed','scheduler','scheduler-four','edit','keys'),default='text')
+parser.add_argument('--workflow',choices=('text','clipboard','feed','scheduler','scheduler-four','edit','keys','image'),default='text')
 parser.add_argument('--library',type=Path)
 parser.add_argument('--primary-content-probe',action='store_true')
 parser.add_argument('--feed-close-mode',choices=('chrome','shortcut'),default='chrome')
 parser.add_argument('--paste-mode',choices=('shortcut','toolbar'),default='shortcut')
 a=parser.parse_args();boot=a.boot.resolve();out=a.output.resolve()
+if a.workflow=='image':image_output=load('image_output',root/'apps/derp/image_oracle.py')
 if a.workflow=='keys':key_trace=load('key_trace',root/'apps/derp/key_oracle.py')
 if a.primary_content_probe:
  import urllib.request
@@ -48,7 +49,7 @@ if not any(out.is_relative_to(root/name) for name in ('target','artifacts')):rai
 out.mkdir(parents=True,exist_ok=False)
 shutil.copyfile(Path(__file__),out/'executed-harness.py')
 helpers=out/'executed-helpers';helpers.mkdir()
-for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','apps/derp/key_oracle.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
+for helper in ('apps/derp/native_oracle.py','apps/derp/scheduler_oracle.py','apps/derp/key_oracle.py','apps/derp/image_oracle.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
  source=root/helper
  if source.is_file():shutil.copyfile(source,helpers/source.name)
 https=out/'https';https.mkdir()
@@ -299,6 +300,41 @@ try:
       traces=scheduler.snapshots(text());assert {trace['view'] for trace in traces}=={3,4},'missing/overflowed diagnostic trace'
       (out/'scheduler-traces.json').write_text(json.dumps(traces,indent=2)+'\n')
       (out/'scheduler-snapshots.log').write_text('\n'.join(line for line in text().splitlines() if 'DERP-SCHED-SNAPSHOT' in line)+'\n')
+     elif a.workflow=='image':
+      result['image_rendered']=False;result['image_rotated']=False;result['image_original_size']=False
+      click(200,244)
+      wait('image4',lambda frame,serial:native.ready_for_view(serial,4) and 'DERP POST /api/desktop/resolve status=200' in requests() and image_output.quadrants(*frame,native.body_region_bounds(next(r for v,_,_,_,r in oracle.proofs(serial) if v==4))) and oracle.match_body(*frame,serial,view=4) and oracle.match_overlay(*frame,serial))
+      result['image_rendered']=True
+      region=native.body_region_bounds(next(r for v,_,_,_,r in oracle.proofs(text()) if v==4))
+      key('r')
+      wait('image-rotated',lambda frame,serial:image_output.quadrants(*frame,region,90) and oracle.match_body(*frame,serial,view=4) and oracle.match_overlay(*frame,serial))
+      result['image_rotated']=True
+      key('0');key('1')
+      def original_image(frame,serial):
+       proof=image_output.quadrants(*frame,region)
+       return proof and abs(proof['bounds'][2]-proof['bounds'][0]-320)<=2 and abs(proof['bounds'][3]-proof['bounds'][1]-180)<=2 and 'DERP GET /api/media/arm-colors.png status=200' in requests() and oracle.match_body(*frame,serial,view=4) and oracle.match_overlay(*frame,serial)
+      wait('image-original',original_image);result['image_original_size']=True
+      for down,names in ((True,('ctrl','w')),(False,('w','ctrl'))):
+       for name in names:call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
+      wait('image-close',lambda frame,serial:'derp-native closed view=4 result=Ok(())' in serial and oracle.match_body(*frame,serial,view=3) and oracle.match_overlay(*frame,serial))
+      result['image_close']=True
+      before=len(requests())
+      for down,names in ((True,('ctrl','shift','t')),(False,('t','shift','ctrl'))):
+       for name in names:call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
+      def reopened_image(frame,serial):
+       identity=native.reopen_identity(serial,4)
+       if not identity or not native.ready_for_view(serial,identity[1]):return False
+       regions=next((r for v,_,_,_,r in oracle.proofs(serial) if v==identity[1]),None)
+       return regions and image_output.quadrants(*frame,native.body_region_bounds(regions)) and oracle.match_body(*frame,serial,view=identity[1]) and oracle.match_overlay(*frame,serial)
+      wait('image-reopened',reopened_image)
+      app,view=native.reopen_identity(text(),4);result['image_reopened_app']=app;result['image_reopened_view']=view
+      assert 'arm-colors.png' in requests()[before:],'reopen made no image HTTP progress'
+      for down,names in ((True,('ctrl','w')),(False,('w','ctrl'))):
+       for name in names:call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
+      wait('image-reclosed',lambda frame,serial:f'derp-native closed view={view} result=Ok(())' in serial and oracle.match_body(*frame,serial,view=3) and oracle.match_overlay(*frame,serial))
+      result['image_reopen']=True
+      click(85,20);wait('image-live-popup',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True))
+      result['image_continued_shell_input']=True
      elif a.workflow=='edit':
       result['editable_saved']=False
       library=a.library.resolve();file=library/'arm-notes.txt'

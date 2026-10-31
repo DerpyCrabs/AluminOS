@@ -599,3 +599,15 @@ actual-host-jobs.json and final host files.61's manifest SHA256 is
 New owned backend32001 serves the default native-feed+focus build; original and
 prior services remain intact. Image44 predates later native fit/navigation; no
 new engine/candidate/decoder source was built for these frontend gates.
+
+Freeze checkpoint: PNG associations62/63/64 are terminal. Actual64(current native
+feed+focus frontend, original frozen44/d931 image) passes20.752s: known four PNG
+quadrants, real keyboard rotation, raw `/api/media/arm-colors.png`200 and320×180
+output, close4, SAME AppId3/fresh ViewId5 reopen, reclose5 and continued shell
+popup. Full original-size and rotated rasters were inspected. The two portable
+ARM image-oracle controls reject thumbnail-only, wrong orientation/region,
+uniform and malformed output. No image edit/export, audio/video or full media
+acceptance follows. Data: `artifacts/derp/native-image64-reopen/`, manifest
+86abd1185f6c50db2ba80554321558c2e510c153891d10a263b43776f71837fd.
+The earlier62/63 finite viewing/control/close results and all older failures are
+preserved. No engine/archive/CPU-video candidate changes were consumed.
