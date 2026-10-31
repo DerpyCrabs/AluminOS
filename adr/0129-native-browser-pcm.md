@@ -103,3 +103,14 @@ a genuinely submitted, driver-owned period, not fabricated data or a claim that
 the samples remain physically inaudible. The same public promise/control worker
 and native STOP/RELEASE completion path execute. The normal object compiled from
 the updated source without this flag remains byte-identical to accepted v6.
+
+Parent scoped review accepts these two diagnostic-only scalar sites. It verified
+that the matched red/green frozen sources differ only in browser_audio.rs,
+authenticated the diagnostic source/compiler/flag/object provenance, and checked
+the no-flag object SHA against v6. ARM thirteen-test browser replay passes with
+the actual public-control serial and final Ended raster. Independent WAV checking
+finds23742 audible frames at440Hz; the final rendered state was inspected. Raw
+review data stays under ignored
+target/parallel-arm-integration/audio-discard-control-review/. This accepts the
+explicit public method with its declared test interleaving; ordinary HTML
+destructor behavior and combined Derp/video semantics are not substituted.
