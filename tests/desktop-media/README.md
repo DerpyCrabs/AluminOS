@@ -31,6 +31,13 @@ library path in its environment. No encoder is installed in the guest.
 The video oracle requires three distinct ordered phases in actual QMP scanouts,
 using the measured720x405 video rectangle at48,126. Unit-test synthetic scanouts
 verify the oracle only; they grant no guest video acceptance.
+Both oracle control suites are included in the normal xtask host-test pipeline.
+
+Parent review independently runs all seven controls on ARM, replays the actual
+four-second WAV and checks all36 real MP4 scanouts against the independent
+decoded reference. Audio passes and video correctly rejects no observed phases.
+Raw review data stays under ignored
+target/parallel-arm-integration/desktop-media-oracle-review/.
 
 ## Spark1 checkpoints
 
