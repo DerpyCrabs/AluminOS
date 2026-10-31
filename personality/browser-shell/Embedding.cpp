@@ -1,4 +1,5 @@
 #include "Embedding.h"
+#include "ThemeLoadDiagnostic.h"
 #ifdef ALUMINOS_SHELL_INPUT_PROBE
 #include <AluminOSBrowser/NativeView.h>
 #endif
@@ -104,7 +105,10 @@ u32 initialize_client(u64 id,u32 width,u32 height,AluminOSShell::ShellView::Inst
     output=nullptr;
     if (id<=last_view || !dimensions(width,height)) return 1;
     auto theme=Gfx::load_system_theme("/res/themes/Default.ini");
-    if (theme.is_error()) return 5;
+    if (theme.is_error()) {
+        AluminOSShell::Diagnostics::theme_load_failure(id,width,height,last_view,theme.error());
+        return 5;
+    }
     auto palette=Gfx::Palette(Gfx::PaletteImpl::create_with_anonymous_buffer(theme.release_value()));
     auto& vm=Web::Bindings::main_thread_vm();
     last_view=id;
