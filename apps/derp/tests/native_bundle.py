@@ -67,7 +67,7 @@ class KernelLibraryInputs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         (ROOT/'target').mkdir(exist_ok=True);cls.temp=tempfile.TemporaryDirectory(prefix='derp-library-build-',dir=ROOT/'target');cls.out=Path(cls.temp.name);cls.binary=cls.out/'build-library';source=(ROOT/'kernel/build.rs').read_text();function=source[source.index('fn derp_library(){'):];driver=cls.out/'driver.rs';driver.write_text('use std::{env,fs,path::PathBuf};\nfn main(){derp_library()}\n'+function)
-        result=subprocess.run([str(Path.home()/'.cargo/bin/rustc'),'+nightly-2026-10-26','--edition','2024',str(driver),'-o',str(cls.binary)],capture_output=True,text=True);assert result.returncode==0,result.stderr
+        result=subprocess.run([os.environ.get('RUSTC','rustc'),'--edition','2024',str(driver),'-o',str(cls.binary)],capture_output=True,text=True);assert result.returncode==0,result.stderr
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
     def setUp(self):
