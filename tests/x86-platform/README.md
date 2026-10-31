@@ -155,3 +155,56 @@ source policy pass. Raw red/green/full logs are retained under local
 consumer qualification remain required after this source checkpoint; the shell
 lane owns its next real8GiB gate. This adds numeric placement, not new mapping
 authority or block-page policy.
+
+## Bounded genuine consumer terminal: RED, development paused
+
+The final normal BrowserAudio gate ran once on fixed4eb9d04, original x86
+closure, authenticated normal e2b68f5f backend and659080b6 emulator, one CPU/8GiB.
+It completed the real aligned owned smoke and genuine native audio callback.
+The process terminated in75.616s including build; QEMU quit/exit0 was clean,
+but the launcher returned1: the unchanged strong WAV extent check counted16920
+audible frames, below its required greater-than19000. No repeat, new experiment,
+threshold change or consumer implementation change followed.
+
+Frozen boot:
+`target/xtask/logs/run-1793435809222142713-1730221/x86_64-browser-audio-1793435852723159671-1730221/`.
+Raw invocation/selected environment and terminal diagnosis are under the dedicated
+runner's `artifacts/x86-platform/browser-audio01/`. Normal reproduction is the
+explicit x86 `browser-audio` case with8192 memory, normal object selection,
+paired ALUMINOS_X86_CXX_ENTRY_ROOT/ALUMINOS_X86_CXX_BRIDGE_OBJECT and the reviewed
+audio executable/ROM/slirp inputs. All ambient ALUMINOS selectors were removed
+before setting those inputs; no ARM candidate or idle experiment was consumed.
+
+Worker14 reported begin48000Hz/stereo and end26400 submitted/completed frames,
+41658 nonzero S16 samples. The actual server logged200/96044 bytes for the WAV.
+Its exact frozen generator reconstructs24000 stereo frames at48000Hz,47920
+nonzero samples, SHA256 be25c123f818d7a1c3911cdd6eb2b0b2db9ea387e14c11f894da7cd8f91cfd56.
+That source hash is reconstructed from the frozen served function; a separate
+TLS body hash was not captured. The pre-device nonzero deficit is already6262
+samples; its exact decoder/mixer/callback cause is unresolved.
+
+The host WAV has24255 frames at44100Hz, matching the resampled duration of26400
+submitted frames. It has19170 nonzero frames,16920 above the checker's1500
+amplitude threshold, median half-period50 and maximum channel-sum error1.
+First/last nonzero indices are1/22932. A3762-frame interior zero span lasts85.306ms;
+the final1322 zero frames last29.977ms. Final scanout visibly shows Ended and its
+green event indicator. Rendered Ended does not establish full media playback.
+
+Completion is distinct from playback: the driver parses latency_frames, but the
+native adapter does not report it and this run captured no per-completion latency
+scalar. The pinned QEMU active path publishes used after AUD_write accepts the
+buffer and reports remaining buffer bytes, normally0, rather than host voice
+latency. Default mixing retains inactive nonempty voices until drained; RELEASE
+flushes pending virtio messages and does not close the voice. The pre-device
+signal deficit/interior gap makes a STOP-tail-only explanation insufficient,
+while these aggregate records cannot exclude every additional backend loss.
+The parent owns the bounded consumer-bug follow-up; no partial promotion follows.
+
+Strong proof JSON SHA256:
+afca4bdbf8e1c5b3ba768c28613dcdab19f6d436a8bba9661519ce95349bf3fb.
+It binds source, object/input manifests, WAV, requests, QMP and final rasters.
+The legacy result.txt records the earlier pre-WAV pass; the final command's
+exit1 and failed strong checker are authoritative. terminal-audit.json confirms
+zero owned VM/fixture/backend processes and no listeners on18443/18444. The
+platform lane is paused; the parent retains CPU-video/combined qualification
+and final desktop launch. ARM defaults and legacy idle remain unchanged.
