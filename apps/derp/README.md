@@ -475,3 +475,15 @@ input rejection preserves exact pinned bytes. Corrected four48 passes29.875s aft
 explicitly leaving four-usable acceptance false. Real builder06 and the current
 removed-limit/restored-five-controls mutation pass. Actual
 stalled lazy state, timer causality and a production scheduling fix remain open.
+
+Parent review independently passes the copied-input guard, real ARM Vite build,
+all8 C++/bare-kernel build,3 snapshot fixture contracts and6 parser/lifetime
+controls. Two added negative controls reject duplicate JSON fields hiding
+overflow and payloads whose JSON alone fits8192 bytes but whose emitted snapshot
+prefix exceeds the logger's complete detail bound. Both diagnostic45/47 manifests,
+twelve frozen native sources and the current logger source are authenticated;
+the stricter decoder still qualifies their live producer/transport veto. Actual47
+editor glyphs and Library/body/overlay rasters were replayed and inspected.
+Review data: ignored target/parallel-arm-integration/scheduler-diagnostic-review/.
+The pure parser controls are registered in the standard host suite. No normal
+production frontend or browser scheduling policy is changed by this package.

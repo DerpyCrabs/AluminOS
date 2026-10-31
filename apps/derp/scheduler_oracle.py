@@ -6,10 +6,16 @@ KINDS={'lazy-load','lazy-exit','lazy-render','text-import','text-map','text-modu
        'fiber-resume','fiber-return','timeout-admit','timeout-fire','timeout-cancel',
        'immediate-admit','immediate-fire','immediate-cancel','micro-admit','micro-fire','micro-cancel','timer-fallback'}
 def integer(value):return type(value) is int and 0<=value<2**53
+def unique_object(pairs):
+    value={}
+    for key,item in pairs:
+        if key in value:raise ValueError('duplicate snapshot field')
+        value[key]=item
+    return value
 def snapshot(line):
     found=PREFIX.search(line)
-    if not found or len(found[2].encode())>8192:return None
-    try:value=json.loads(found[2])
+    if not found or len(('DERP-SCHED-SNAPSHOT '+found[2]).encode())>8192:return None
+    try:value=json.loads(found[2],object_pairs_hook=unique_object)
     except (ValueError,TypeError):return None
     if not isinstance(value,dict) or set(value)!={'overflow','count','counts','tail','timers','dispatchers'} or value.get('overflow') is not False:return None
     count=value.get('count');counts=value.get('counts');tail=value.get('tail')

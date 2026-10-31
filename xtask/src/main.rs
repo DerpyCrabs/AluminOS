@@ -1133,6 +1133,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/native_oracle_test.py")))?;
+    checked(Command::new("python3").arg(root.join("apps/derp/tests/scheduler_oracle_test.py")))?;
     for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py"] {
         checked(Command::new("python3").arg(root.join("tests/desktop-media").join(script)))?;
     }

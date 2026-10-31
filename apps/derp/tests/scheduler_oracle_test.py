@@ -13,11 +13,18 @@ class SchedulerSnapshot(unittest.TestCase):
   for value in variants:self.assertIsNone(oracle.snapshot(self.line(value)),value)
   self.assertIsNone(oracle.snapshot('Derp close callback rejected for view 4'))
   self.assertIsNone(oracle.snapshot(self.line(self.record()).replace('for view 4:','for view 4x:')))
+  self.assertIsNone(oracle.snapshot(self.line(self.record()).replace('"overflow": false','"overflow": true, "overflow": false')))
  def test_emitted_limit_and_truncated_json_never_prove_complete_snapshot(self):
   oversized=self.line(self.record())[:-1]+' '*9000+'}'
   self.assertIsNone(oracle.snapshot(oversized))
   self.assertIsNone(oracle.snapshot(oversized[:8192]))
   self.assertIsNone(oracle.snapshot(self.line(self.record())[:-1]))
+ def test_entire_emitted_detail_includes_the_snapshot_prefix(self):
+  line=self.line(self.record())
+  payload=line[line.index('{'):]
+  payload=payload[:-1]+' '*(8192-len(payload.encode()))+'}'
+  self.assertEqual(len(payload.encode()),8192)
+  self.assertIsNone(oracle.snapshot('Derp close callback rejected for view 4: DERP-SCHED-SNAPSHOT '+payload))
 class NativeFocusAcknowledgement(unittest.TestCase):
  def test_only_completed_focus_can_authorize_following_content_input(self):
   focus='ViewFocus { window: Some(WindowId(NodeId(15))), active: true } result=Ok(Completed)\n'
