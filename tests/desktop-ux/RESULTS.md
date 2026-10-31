@@ -25,6 +25,56 @@ their initial/second Library launches and Source browsing; the reserve Library
 capture was inspected. Six ARM admission/build-plan controls also pass in
 `target/reserve-admission-arm02-painted.log`.
 
+## Memory04: eager OOM reproduced; reserve workload unqualified
+
+Spark1 isolated root is
+`/home/crab/Projects/AluminOS-perf-20261031-t3-e47bbcd0/`.
+Matched 8GiB/one-vCPU KVM, legacy idle, normal copied backend/frontend and
+1920×1080 workflows use exact d931 eager and explicit a809 reserve candidates
+documented in `toolchains/cxx/libc-rpmalloc/README.md`. No RAM increase, combined
+presentation candidate, theme/stability acceptance or default promotion applies.
+
+Both images share source-manifest SHA256
+`f5568a3f6ab85345d09100fd9f0b49028e3fa2b3eb5b3a7c21d9ef11e84f4e28`.
+Frozen eager/reserve invocations under `target/xtask/logs/` are respectively
+`run-1793481245476430840-1947512` and `run-1793481286991533882-1950742`;
+kernel SHA256 respectively
+`37a40af6252578f6516834d2dc089b36142d43ba2b90c2776e0f81f9cac4d08f` and
+`bbc004e68f60a16c90e7e00742e47318efa14ddd2552e01d413afa9506999588`.
+Images remain in `target/memory01/build-{eager,reserve}/image.json`.
+
+| Frozen policy | Actual outcome |
+|---|---|
+| Eager04 | First six stages through text edit pass; audio opening reproduces 65,536-page, 256MiB-aligned backing OOM, then ByteStringImpl slot verification abort. Seven live native views plus ordinary browser1 reproduce eight live app views. |
+| Reserve04 | First five stages through PNG pass; text remains visibly “Loading editor…” and later physical launcher actions time out. No recorded OOM/fatal, but no workload closure. |
+
+The eager error is an allocator backing request, not proof of a 256MiB string.
+The pinned allocator maps 256MiB class spans; reserve/commit changes physical
+commitment while retaining virtual span geometry. It does not add partial
+decommit; retained caches and later capacity remain limitations. The reserve
+stall's cause is unresolved. Parent owns GC/root classification diagnosis.
+Whole-run QEMU peak RSS was 8,201,240,576 versus 2,101,047,296 bytes, but different
+completed stages and the reserve stall prevent a workload performance claim.
+
+`target/memory04/comparison.json` authenticates equal source manifests, executed
+helpers, backend and frontend bytes. Raw serial, actions, all captures, process
+samples, fixture/clock provenance, executed helper sources and teardown receipts
+remain alongside it. Both QMP quit acknowledgments/exit0 and owned-service
+termination pass. A bounded three-second second-client greeting timeout is
+retained in `reserve-qmp-diagnostic.jsonl`; it obtained no registers and was not
+retried. No automatic guest rerun follows this failure.
+
+Earlier failures remain: memory01 both display preflights; memory02 eager OOM
+and reserve host TCP TIME_WAIT admission failure; memory03 reserve first-click
+startup confound. Memory03 later PNG/text/audio observations do not repair that
+confound. Memory04 used fresh fixtures/rundirs and the same strict painted-shell
+gate for both images, waiting for owned TCP retirement before each launch.
+Reproduce preparation/build/run with the existing ARM runner commands in
+README, explicit candidate/store from the allocator recipe, two build jobs and
+fresh output. The exact executed orchestration is retained as
+`target/run_memory04.py`; offline receipt reduction is
+`target/summarize_memory04.py` (`comparison-replay.log`).
+
 The baseline establishes real failures and a repeatable remote workflow; it
 does not qualify the OS as complete. ARM execution belongs to the Sparks and
 x86 execution to `mind`. No guest or test executable ran on the personal
