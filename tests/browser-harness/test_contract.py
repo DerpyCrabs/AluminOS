@@ -45,8 +45,9 @@ else:
     def test_build_environment_and_provision_order(self):
         source = (ROOT / 'xtask/src/main.rs').read_text()
         self.assertIn('cmd.env("ALUMINOS_BROWSER_INPUTS", invocation.join("browser-inputs"))', source)
-        self.assertIn('source.join("toolchains/cxx/browser-inputs.py")', source)
-        self.assertLess(source.index('source.join("toolchains/cxx/browser-inputs.py")'), source.index('let fat = build(&source'))
+        for freezer in ('toolchains/cxx/browser-inputs.py', 'toolchains/cxx/arm-activation/browser-inputs.py'):
+            self.assertIn(f'"{freezer}"', source)
+        self.assertLess(source.index('arg(source.join(freezer))'), source.index('let fat = build(&source'))
         self.assertIn('invocation.join("browser-kernel.elf")', source)
         self.assertIn('image_files.push(fat.join("browser-resources.tar"))', source)
 
@@ -77,7 +78,6 @@ else:
 
     def test_remote_forwarding_and_target_rejection(self):
         source = (ROOT / 'scripts/remote.sh').read_text()
-        self.assertIn('|browser)', source)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / 'bin'
@@ -85,15 +85,16 @@ else:
             cargo = binary / 'cargo'
             cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n')
             cargo.chmod(0o755)
-            env = dict(os.environ, HOME=str(root), PATH=str(binary)+':'+os.environ['PATH'], CALLS=str(root/'calls'))
+            env = {key:value for key,value in os.environ.items() if not key.startswith('ALUMINOS_')}
+            env.update(HOME=str(root), PATH=str(binary)+':'+os.environ['PATH'], CALLS=str(root/'calls'))
             body = source.split("<<'REMOTE'", 1)[1].split('\n', 1)[1].split('\nREMOTE', 1)[0]
-            result = subprocess.run(['bash', '-s', '--', str(root), 'build', 'x86_64', '120', 'browser'], input=body, text=True, env=env, capture_output=True)
+            result = subprocess.run(['bash', '-s', '--', str(root), 'build', 'aarch64', '120', 'browser-gpu'], input=body, text=True, env=env, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('xtask build --target x86_64 --timeout 120 --case browser', (root/'calls').read_text())
-            for target in ('all', 'aarch64'):
-                result = subprocess.run(['bash', str(ROOT/'scripts/remote.sh'), 'build', '--target', target, '--case', 'browser'], capture_output=True, text=True)
+            self.assertIn('xtask build --target aarch64 --timeout 120 --case browser-gpu', (root/'calls').read_text())
+            for args, error in ((['build','--target','invalid'], 'Invalid target'), (['run','--target','all','--case','pass'], 'run requires one explicit')):
+                result = subprocess.run(['bash', str(ROOT/'scripts/remote.sh'), *args], env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2)
-                self.assertIn('browser requires explicit --target x86_64', result.stderr)
+                self.assertIn(error, result.stderr)
 
 if __name__ == '__main__':
     unittest.main()
