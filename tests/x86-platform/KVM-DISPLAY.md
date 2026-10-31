@@ -176,3 +176,14 @@ The exact focused replay is retained as
 `test-gpu-mode.py` protocol and `test-display.py` oracle, with authenticated
 mind runtime inputs and the separately pinned original OVMF. No guest/test
 executed on the Spark build host.
+
+The workspace replay also accepts a packaged build-only image through
+`--target x86_64 --mind-kvm-bundle /home/crab/Projects/AluminOS-mind/target/qemu-bundle`.
+It reuses `kvm_modes.prepare` for image/loader/CPU authentication and fresh copied
+boot time; ARM freshness and build13-only diagnostic guards remain unchanged.
+`tests/shell-workspace/test_launch.py` covers closed architecture dispatch and
+ARM clock rejection. Mind `artifacts/platform/workspace-controls03.log` retains
+host controls. Initial current-selector replay `x86-workspace-selector01`
+reaches the physical desktop but times out because ARM's Server button coordinate
+misses the narrower x86 text layout; its scanout and diagnostics are preserved.
+This is launch acceptance, not selector or workspace completion.

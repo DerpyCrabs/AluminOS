@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual ARM shell maximize/restore, simultaneous tiled views and reference themes."""
+"""Actual KVM shell maximize/restore, simultaneous tiled views and reference themes."""
 import sys
 sys.dont_write_bytecode = True
 import argparse
@@ -44,10 +44,26 @@ def initial_mode(args):
     return result,original
 
 
+def prepare_launch(boot,out,target,bundle):
+    if bundle:
+        if target!='x86_64':raise ValueError('mind bundle requires explicit x86 target')
+        kvm_inputs=load('workspace_mind_kvm',root/'tests/x86-platform/kvm_modes.py')
+        return kvm_inputs.prepare(boot,out,bundle)
+    else:
+        if target!='aarch64':raise ValueError('x86 workspace replay requires an authenticated mind bundle')
+        clock = (boot/'clock-prelaunch.txt').read_text()
+        anchors = re.findall(r'^window-start=(\d+)$', clock, re.M)
+        if len(anchors) != 1 or not 0 <= time.time()-int(anchors[0]) <= 285:
+            raise ValueError('fresh authenticated launch clock required')
+        shutil.copytree(boot/'https', out/'https')
+    return None,None
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
-    parser.add_argument('--target',choices=('aarch64',),default='aarch64')
+    parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64')
+    parser.add_argument('--mind-kvm-bundle',type=Path,help='explicit mind runtime; boot is a packaged build-only x86 image')
     parser.add_argument('--cycles',type=int,default=0,help='additional bounded tile/input/restore/input cycles')
     parser.add_argument('--fatal-build13-gdb',action='store_true',help='read-only ARM build13 timeout registers and known vtable/canary addresses')
     parser.add_argument('--gdb-preflight',action='store_true',help='with build13 diagnostics, capture live regs after readiness and require resumed physical input')
@@ -72,13 +88,11 @@ def main():
     shutil.copyfile(root/'scripts/shell_timeout.py',out/'executed-timeout-contract.py')
     shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/oracle.py',out/'executed-workspace-oracle.py')
-    clock = (boot/'clock-prelaunch.txt').read_text()
-    anchors = re.findall(r'^window-start=(\d+)$', clock, re.M)
-    if len(anchors) != 1 or not 0 <= time.time()-int(anchors[0]) <= 285:
-        raise ValueError('fresh authenticated launch clock required')
-    https = out/'https'; shutil.copytree(boot/'https', https)
+    kvm_args,kvm_env=prepare_launch(boot,out,options.target,options.mind_kvm_bundle)
+    https = out/'https'
     (https/'ready').unlink(missing_ok=True)
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    if kvm_args is not None:environment=kvm_env
     environment.pop('ALUMINOS_DERP_ORIGIN', None)
     host_fixture=out/'fixture-host.py'
     shutil.copyfile(root/'xtask/https_fixture.py',host_fixture)
@@ -92,16 +106,16 @@ def main():
                 if fixture.poll() is not None: raise RuntimeError('private fixture exited')
                 if time.monotonic()>deadline: raise TimeoutError('private fixture startup')
                 time.sleep(.02)
-            args = shlex.split((boot/'command.txt').read_text())
+            args = kvm_args or shlex.split((boot/'command.txt').read_text())
             if args[0] == 'cd': args = args[3:]
             while '-qmp' in args:
                 index = args.index('-qmp'); del args[index:index+2]
             args = [a for a in args if a != '-S']
-            shell_replay.validate(args,options.target)
+            if kvm_args is None:shell_replay.validate(args,options.target)
             args,original_gpu=initial_mode(args)
             (out/'initial-mode.json').write_text(json.dumps({'original_gpu':original_gpu,'fixture_initial':[1024,768],'policy':'explicit initial preference; later typed mode changes unchanged'},indent=2)+'\n')
             for i, arg in enumerate(args):
-                if 'if=pflash' in arg and 'readonly=on' not in arg:
+                if kvm_args is None and 'if=pflash' in arg and 'readonly=on' not in arg:
                     old = arg.split('file=', 1)[1]
                     shell_replay.firmware(boot,out/'VARS.fd',options.target)
                     args[i] = arg.replace(old, str(out/'VARS.fd'))
@@ -110,7 +124,7 @@ def main():
                 args += ['-S', '-qmp', f'unix:{qmp},server=on,wait=off','-vnc',f'unix:{vnc}']
                 (out/'argv.json').write_text(json.dumps(args, indent=2)+'\n')
                 with (out/'serial.log').open('wb') as serial, (out/'stderr.log').open('wb') as error:
-                    process = subprocess.Popen(args, stdout=serial, stderr=error, cwd=out)
+                    process = subprocess.Popen(args, stdout=serial, stderr=error, cwd=out,env=kvm_env if kvm_args is not None else None)
                     with mode.connect(qmp, process) as peer, (out/'qmp.jsonl').open('w') as transcript:
                         reader = peer.makefile('rb')
                         def receive():
@@ -214,8 +228,10 @@ def main():
                             return match_body(*frame,serial,view=view) and match_overlay(*frame,serial)
                         call('qmp_capabilities')
                         kvm=call('query-kvm')
-                        if not kvm.get('enabled') or not kvm.get('present'): raise ValueError('actual ARM KVM required')
+                        if not kvm.get('enabled') or not kvm.get('present'): raise ValueError('actual KVM required')
                         (out/'kvm.json').write_text(json.dumps(kvm,indent=2)+'\n')
+                        if kvm_args is not None:
+                            (out/'kvm-preflight.json').write_text(json.dumps({'kvm':kvm,'pci':call('query-pci'),'cpus':call('query-cpus-fast')},indent=2)+'\n')
                         call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
                         wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
