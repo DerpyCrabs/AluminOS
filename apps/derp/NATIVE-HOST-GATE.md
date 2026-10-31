@@ -39,3 +39,36 @@ separately frozen in Library mode. Its manifest pin is
 `82bd54d5eb40645ae9235b521afd26cacea21e4ea7c9399bd30c789f82d15008`;
 `arm-notes.txt` is exactly `Derp ARM acceptance document\n` (29 bytes). Older
 edited fixtures and failed append evidence remain untouched.
+
+The first actual native-host03 guest terminated at the Library-launch wait
+(87.46 seconds). Both inspected Server checkpoints passed: native availability
+was enabled and the selected label became In AluminOS. All native data/save/
+reopen/image flags remained false, with zero app launches/local admissions.
+There was no fatal/invalid-root/assertion record; timeout sampled a running guest.
+Owned QEMU and fixture cleanup completed with no processes remaining.
+
+The accepted `launcher-000.ppm` was actually the unchanged Server frame. A
+historical generic popup match let the queued Escape/Launcher actions be overtaken
+by the tile click. Native Launcher ownership was published after that pointer
+had already been routed to the primary browser. This establishes a harness
+classification failure, not an OS hit-region defect.
+
+The corrected gate requires the expected latest native interactive-region batch
+and latest retained overlay matching the current raster, with physical-action
+anchors. Launcher is14,53,340,594; Server is650,53,360 with its current height.
+Dismissal must publish a fresh popup-free native panel. A committed selection
+retains the Server-open ownership anchor (identical geometry is deliberately
+deduplicated) and requires fresh selection-overlay pixels plus inspection.
+No fixed delay substitutes for these conditions. `actions.json` retains anchors.
+
+Spark3 `native-popup-red01.log` / `native-popup-green02.log` retain the missing
+strict predicate and nine passing receipt/popup controls, including stale Server,
+queued Launcher, wrong region, missing freshness, changed raster and partial
+publication. `native_host_queue_replay.py CAPSULE FRESH_OUTPUT` authenticates the
+executed old helpers and classifies actual capture/serial offsets. The retained
+`native-host03/popup-classification02.json` accepts both original Server stages
+and rejects premature dismissal/Launcher stages under the corrected oracle.
+`native-host03/capsule/` retains every frame, input, source/helper manifest,
+claim, timeout and terminal audit. No failed image or data was replaced.
+A corrected guest needs a fresh reviewed capsule from the same unchanged image;
+no new OS build or native-hosting acceptance follows from this fixture fix.

@@ -73,7 +73,7 @@ def main():
                 def text():return (out/'serial.log').read_text(errors='replace')
                 def capture(name):
                     path=out/name;call('screendump',{'filename':str(path)});return ppm.parse_ppm(path.read_bytes())
-                def loaded(frame,s,view):return frame[:2]==(1024,768)and platform.display_ready(*frame[:2],s)and shell.match_body(*frame,s,view=view)and shell.match_overlay(*frame,s)
+                def loaded(frame,s,view):return frame[:2]==(1024,768)and platform.display_ready(*frame[:2],s)and shell.match_body(*frame,s,view=view)and receipt.popup_ready(frame,s,None,0,shell)
                 def wait(name,predicate,timeout=25):
                     deadline=time.monotonic()+timeout;attempt=0
                     while True:
@@ -97,7 +97,10 @@ def main():
                 def chord(*codes,view=None):
                     for code in codes:press(code,True,view)
                     for code in reversed(codes):press(code,False,view)
-                def marker(frame,serial,popup=False):return shell.match_overlay(*frame,serial,popup=popup)
+                actions={}
+                def anchor(name):
+                    position=len(text());actions[name]=position;(out/'actions.json').write_text(json.dumps(actions,indent=2)+'\n');return position
+                def popup(frame,serial,kind,after,overlay_after=None):return receipt.popup_ready(frame,serial,kind,after,shell,overlay_after=overlay_after)
                 def icon_row(frame,kind):
                     w,h,pixels=frame;ys=[]
                     for y in range(180,min(500,h)):
@@ -119,7 +122,7 @@ def main():
                     time.sleep(.1)
                 wait('primary',lambda f,s:loaded(f,s,1)and 'url=https://aluminos.test/shell-input'in s,45)
                 if 'derp-local installed frontend-manifest='not in text()or 'library-files=3'not in text():raise ValueError('actual populated native installation missing')
-                click(685,20);wait('server-before',lambda f,s:marker(f,s,True))
+                server_open=anchor('server-open');click(685,20);wait('server-before',lambda f,s:popup(f,s,'server',server_open))
                 # The first real enabled-button capture must be inspected before
                 # selecting. This host-only checkpoint injects no guest script.
                 selection_capture=out/stages['server-before']['capture'];selection_sha=inputs.sha(selection_capture)
@@ -132,20 +135,20 @@ def main():
                 before_selection=capture('selected-before-click.ppm')
                 def selection_pixels(frame):
                     width,height,pixels=frame;return b''.join(pixels[(y*width+674)*3:(y*width+982)*3]for y in range(150,184))
-                click(720,388)
-                wait('native-selection',lambda f,s:marker(f,s,True)and selection_pixels(f)!=selection_pixels(before_selection))
+                selected_action=anchor('select-in-os');click(720,388)
+                wait('native-selection',lambda f,s:popup(f,s,'server',server_open,selected_action)and selection_pixels(f)!=selection_pixels(before_selection))
                 selected_capture=out/stages['native-selection']['capture'];selected_sha=inputs.sha(selected_capture);(out/'selection-committed-checkpoint.json').write_text(json.dumps({'capture':str(selected_capture),'sha256':selected_sha},indent=2)+'\n');deadline=time.monotonic()+60
                 while not (out/'selection-committed-reviewed.json').exists():
                     if process.poll()is not None or 'TEST FAIL'in text()or time.monotonic()>deadline:raise TimeoutError('actual committed native selection review')
                     time.sleep(.2)
                 if json.loads((out/'selection-committed-reviewed.json').read_text())!={'sha256':selected_sha,'selected':'In AluminOS','switching':False}:raise ValueError('native popup selection not committed/rendered')
-                tap('esc');wait('native-selected-dismissed',lambda f,s:loaded(f,s,1))
-                click(85,20);wait('launcher',lambda f,s:marker(f,s,True));click(180,310)
+                dismissed_action=anchor('server-dismiss');tap('esc');wait('native-selected-dismissed',lambda f,s:popup(f,s,None,dismissed_action)and loaded(f,s,1))
+                launcher_open=anchor('launcher-open');click(85,20);wait('launcher',lambda f,s:popup(f,s,'launcher',launcher_open));click(180,310)
                 frame=wait('native-library',lambda f,s:native.ready_for_view(s,3)and receipt.response(s,'GET','/api/config')and receipt.response(s,'GET','/api/files?virtual_browser=true&dir=&offset=0')and loaded(f,s,3)and icon_row(f,'text')and icon_row(f,'image'),45);result['native_library']=True
-                wait('native-feed',lambda f,s:receipt.feed(s,3)and loaded(f,s,3));click(685,20)
+                wait('native-feed',lambda f,s:receipt.feed(s,3)and loaded(f,s,3));connected_open=anchor('connected-server-open');click(685,20)
                 def green(frame,s):
-                    w,h,p=frame;count=sum(tuple(p[(y*w+x)*3:(y*w+x)*3+3])==(47,158,68)for y in range(105,160)for x in range(674,700));return count>=20 and marker(frame,s,True)and receipt.feed(s,3)
-                wait('native-connected',green);result['native_feed_connected']=True;tap('esc');frame=wait('library-before-text',lambda f,s:loaded(f,s,3)and icon_row(f,'text'));click(200,icon_row(frame,'text'))
+                    w,h,p=frame;count=sum(tuple(p[(y*w+x)*3:(y*w+x)*3+3])==(47,158,68)for y in range(105,160)for x in range(674,700));return count>=20 and popup(frame,s,'server',connected_open)and receipt.feed(s,3)
+                wait('native-connected',green);result['native_feed_connected']=True;connected_dismiss=anchor('connected-server-dismiss');tap('esc');frame=wait('library-before-text',lambda f,s:popup(f,s,None,connected_dismiss)and loaded(f,s,3)and icon_row(f,'text'));click(200,icon_row(frame,'text'))
                 original=wait('native-text',lambda f,s:native.ready_for_view(s,4)and receipt.response(s,'GET','/api/files/text?path=arm-notes.txt')and loaded(f,s,4)and native.text_content_rendered(*f),45);original=capture('text-original.ppm');click(180,184);time.sleep(.2);chord('ctrl','a',view=4)
                 for char in 'native saved 71':tap('spc'if char==' 'else char,view=4)
                 after=len(text());chord('ctrl','s',view=4);saved=wait('native-saved',lambda f,s:receipt.response(s,'POST','/api/files/edit',after=after)and loaded(f,s,4)and crop(f)!=crop(original));result['native_save_receipt']=True;result['save_receipt']=receipt.response(text(),'POST','/api/files/edit',after=after)

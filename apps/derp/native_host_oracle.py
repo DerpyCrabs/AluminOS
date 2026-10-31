@@ -51,3 +51,43 @@ def key_completed(serial,view,code,down,*,after=0):
     token=int(adopted[0]);completed=re.findall(rf'\bShell input completed view={view} token={token} status=(\d+)(?=\r?\n|$)',tail)
     if len(completed)>1 or (completed and completed!=['0']):raise ValueError('failed or duplicate physical key completion')
     return token if completed else None
+
+def _latest_overlay(frame,serial,shell):
+    matches=[match for match in shell.PATTERN.finditer(serial)if match[1]=='overlay'and match[2]=='2']
+    if not matches:return None
+    match=matches[-1];proof=shell.proofs(match[0],'overlay')[0];identity,source,count,nonuniform,regions=proof
+    if not nonuniform or count<64:return None
+    width,height,pixels=frame
+    if len(pixels)!=width*height*3:return None
+    actual,samples=shell.fingerprint(pixels,width,height,regions)
+    return (match.start(),regions)if actual==source and samples==count else None
+
+def popup_ready(frame,serial,kind,after,shell,*,overlay_after=None):
+    """Current ownership and latest raster, never a historical arbitrary popup.
+
+    A same-geometry selection reuses its fresh Server-open ownership anchor but
+    requires a new overlay after the selection action. UI region deduplication
+    deliberately emits no repeated identical interactive-region batch.
+    """
+    if kind not in (None,'server','launcher'):raise ValueError('unknown native popup')
+    batches=list(re.finditer(r'\bshell-regions count=(\d+)(?=\r?\n|$)',serial))
+    if not batches:return False
+    batch=batches[-1]
+    if batch.start()<after:return False
+    lines=list(re.finditer(r'\bshell-region x=(-?\d+) y=(-?\d+) width=(\d+) height=(\d+)(?=\r?\n|$)',serial[batch.end():]))
+    if len(lines)!=int(batch[1]):return False
+    interactive=[tuple(map(int,line.groups()))for line in lines]
+    region_end=batch.end()+(lines[-1].end()if lines else 0)
+    latest=_latest_overlay(frame,serial,shell)
+    if latest is None:return False
+    position,visible=latest
+    if position<max(region_end,after if overlay_after is None else overlay_after):return False
+    def expected(rect):
+        x,y,width,height=rect
+        return (x,y,width,height)==(14,53,340,594)if kind=='launcher'else(x,y,width)==(650,53,360)and height>250
+    if kind is None:
+        panel=(0,0,frame[0],40)
+        if panel not in interactive or panel not in visible:return False
+        return not any(40<=y<100 and height>80 and width>200 for x,y,width,height in (*interactive,*visible))
+    owned=[rect for rect in interactive if expected(rect)];rendered=[rect for rect in visible if expected(rect)]
+    return len(owned)==len(rendered)==1 and owned[0]==rendered[0]

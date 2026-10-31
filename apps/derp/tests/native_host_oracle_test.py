@@ -1,6 +1,7 @@
 import importlib.util,unittest
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('native_host_oracle',Path(__file__).parents[1]/'native_host_oracle.py');oracle=importlib.util.module_from_spec(spec);spec.loader.exec_module(oracle)
+shell_spec=importlib.util.spec_from_file_location('native_popup_shell',Path(__file__).resolve().parents[3]/'scripts/shell_oracle.py');shell=importlib.util.module_from_spec(shell_spec);shell_spec.loader.exec_module(shell)
 class Receipts(unittest.TestCase):
     def test_exact_owned_request_response_and_generation(self):
         line='derp-local admission cpp=71 generation=2 method=POST path=/api/files/edit key=Key { generation: ConnectionGeneration(2), id: 3 }\n';serial=line+'browser-response id=71 headers=200\nbrowser-response id=71 finish=0\n';self.assertEqual(oracle.response(serial,'POST','/api/files/edit')['key'],3)
@@ -22,4 +23,32 @@ class Receipts(unittest.TestCase):
     def test_outside_app_api_and_asset_shortcuts_cannot_qualify(self):
         self.assertTrue(oracle.no_external_api('GET /shell-input host=aluminos.test\nRESPONSE 200\n'))
         for line in ['DERP GET /api/files status=200','GET /api/events/stream host=x','POST /api/files/edit host=x','GET /assets/app.js host=x','GET /desktop host=x']:self.assertFalse(oracle.no_external_api(line))
+class PopupQueue(unittest.TestCase):
+    def frame(self):
+        pixels=bytearray(1024*768*3)
+        for x,y,color in [(650,53,(10,20,30)),(14,53,(30,40,50)),(0,0,(90,80,70))]:pixels[(y*1024+x)*3:(y*1024+x)*3+3]=bytes(color)
+        return 1024,768,bytes(pixels)
+    def regions(self,regions):return 'shell-regions count='+str(len(regions))+'\n'+''.join(f'shell-region x={x} y={y} width={w} height={h}\n'for x,y,w,h in regions)
+    def proof(self,frame,regions):
+        value,count=shell.fingerprint(frame[2],frame[0],frame[1],regions);return f'shell-overlay view=2 source={value:016x} output={value:016x} samples={count} nonuniform=true regions={regions!r}\n'
+    def test_stale_server_cannot_qualify_queued_launcher_before_region_and_raster(self):
+        frame=self.frame();server=[(650,53,360,376)];launcher=[(14,53,340,594)];serial=self.regions(server)+self.proof(frame,server);anchor=len(serial);queued=serial+'physical launcher click queued\n'
+        self.assertTrue(shell.match_overlay(*frame,queued,popup=True),'original generic predicate accepts the prior Server popup')
+        self.assertFalse(oracle.popup_ready(frame,queued,'launcher',anchor,shell));ready=queued+self.regions(launcher)+self.proof(frame,launcher);self.assertTrue(oracle.popup_ready(frame,ready,'launcher',anchor,shell))
+        self.assertFalse(oracle.popup_ready(frame,ready,'server',anchor,shell))
+    def test_missing_fresh_wrong_native_region_and_changed_raster_reject(self):
+        frame=self.frame();launcher=[(14,53,340,594)];server=[(650,53,360,376)];old=self.regions(launcher);anchor=len(old)
+        self.assertFalse(oracle.popup_ready(frame,old+self.proof(frame,launcher),'launcher',anchor,shell))
+        self.assertFalse(oracle.popup_ready(frame,self.regions(server)+self.proof(frame,launcher),'launcher',0,shell))
+        good=self.regions(launcher)+self.proof(frame,launcher);changed=bytearray(frame[2]);changed[(53*1024+14)*3]^=1;self.assertFalse(oracle.popup_ready((1024,768,bytes(changed)),good,'launcher',0,shell))
+        self.assertFalse(oracle.popup_ready(frame,good+'shell-regions count=4\nshell-region x=14 y=53 width=340 height=594\n','launcher',0,shell),'partial latest region batch cannot reuse earlier ownership')
+    def test_latest_overlay_only_and_fresh_dismissal_not_historical_popup(self):
+        frame=self.frame();server=[(650,53,360,376)];launcher=[(14,53,340,594)];header=[(0,0,1024,40)];serial=self.regions(server)+self.proof(frame,server);anchor=len(serial)
+        changed=bytearray(frame[2]);changed[(53*1024+14)*3]^=1;other=(1024,768,bytes(changed));queued=serial+self.regions(launcher)+self.proof(other,launcher)
+        self.assertTrue(shell.match_overlay(*frame,queued,popup=True));self.assertFalse(oracle.popup_ready(frame,queued,'launcher',anchor,shell))
+        self.assertFalse(oracle.popup_ready(frame,serial+'Escape queued\n',None,anchor,shell));closed=serial+self.regions(header)+self.proof(frame,header);self.assertTrue(oracle.popup_ready(frame,closed,None,anchor,shell));self.assertFalse(oracle.popup_ready(frame,self.regions([])+self.proof(frame,header),None,0,shell),'a missing native panel owner cannot qualify dismissal')
+    def test_same_geometry_selection_retains_open_region_but_needs_fresh_overlay(self):
+        frame=self.frame();server=[(650,53,360,376)];opened=self.regions(server)+self.proof(frame,server);select=len(opened)
+        self.assertFalse(oracle.popup_ready(frame,opened,'server',0,shell,overlay_after=select))
+        self.assertTrue(oracle.popup_ready(frame,opened+self.proof(frame,server),'server',0,shell,overlay_after=select))
 if __name__=='__main__':unittest.main()
