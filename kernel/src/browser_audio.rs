@@ -155,3 +155,16 @@ pub extern "C" fn aluminos_audio_v1_close(token:u64)->u32{
 pub extern "C" fn aluminos_audio_v1_clock(token:u64)->Clock{
     owned(token,|a|Clock{now_ns:a.host.now_ns(),submitted_frames:a.submitted.get(),completed_frames:a.completed.get(),queued_frames:if a.pending.get(){480}else{0},reserved:0}).unwrap_or_default()
 }
+
+/// Diagnostic-only public PlaybackStream control, dispatched by the engine task
+/// after releasing every State/native-service borrow and interrupt mask.
+#[cfg(feature="test-browser-audio-controls")]
+pub(crate) fn diagnostic_control(action:u32)->Result<(),u32> {
+    if !crate::browser_guest::audio_thread_identity().is_some_and(|(_,engine)|engine) {return Err(2);}
+    unsafe extern "C" {fn aluminos_audio_diagnostic_control(action:u32)->u32;}
+    // SAFETY: authenticated engine task; diagnostic object has an owned RefPtr
+    // and accepts only scalar operations. It enqueues the public async control;
+    // no device wait, foreign closure, service borrow or mask spans this call.
+    let status=unsafe {aluminos_audio_diagnostic_control(action)};
+    if status==0 {Ok(())} else {Err(status)}
+}

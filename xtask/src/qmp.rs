@@ -403,7 +403,8 @@ fn run_inner(
     let audio_diagnostic = google_diagnostic == Some(Diagnostic::Audio);
     let audio_lifecycle=audio_diagnostic && std::env::var("ALUMINOS_AUDIO_LIFECYCLE").as_deref()==Ok("1");
     let audio_teardown=audio_diagnostic && std::env::var("ALUMINOS_AUDIO_TEARDOWN").as_deref()==Ok("1");
-    if audio_teardown && audio_lifecycle {return Err(io::Error::other("choose one audio interaction plan"));}
+    let audio_controls=audio_diagnostic && std::env::var("ALUMINOS_AUDIO_CONTROL_TEST").as_deref()==Ok("1");
+    if u8::from(audio_teardown)+u8::from(audio_lifecycle)+u8::from(audio_controls)>1 {return Err(io::Error::other("choose one audio interaction plan"));}
     let mut audio_phase=0u8;
     let mut audio_action_due=None::<Instant>;
     let mut audio_page_ready = false;
@@ -478,7 +479,7 @@ fn run_inner(
         Some(nonce)
     } else { None };
     let mut shots = 0u64;
-    let mut next_shot = Instant::now() + if audio_lifecycle || audio_teardown {Duration::from_secs(5)} else if google_diagnostic {capture_interval} else {Duration::ZERO};
+    let mut next_shot = Instant::now() + if audio_lifecycle || audio_teardown || audio_controls {Duration::from_secs(5)} else if google_diagnostic {capture_interval} else {Duration::ZERO};
     let mut google_stopping = false;
     let mut google_acknowledged = false;
     let result = (|| {
@@ -567,7 +568,7 @@ fn run_inner(
                         }
                         let audio_ends=serial.matches("AUDIO-CONSUMER end frames=").count();
                         let audio_begins=serial.matches("AUDIO-CONSUMER begin worker=").count();
-                        let audio_target_reached=audio_ends>=if audio_lifecycle {3}else if audio_teardown {2}else{1};
+                        let audio_target_reached=audio_ends>=if audio_lifecycle {3}else if audio_teardown || audio_controls {2}else{1};
                         let stop_requested = fatal || speedometer_result_captured || (audio_diagnostic && ((audio_target_reached && audio_final_checked) || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
                             || (input_latency && log_path.with_file_name("input-latency-stop").exists());
                         let capture_requested = if input_latency {
@@ -627,6 +628,17 @@ fn run_inner(
                         if audio_diagnostic && audio_page_ready && google_acknowledged && !stop_requested {
                             let ready=match audio_phase {
                                 0=>true,
+                                1 if audio_controls && audio_begins>=1 => {
+                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(180));Instant::now()>=*due
+                                },
+                                2 if audio_controls && serial.contains("AUDIO-CONTROL discard-resolved") => true,
+                                3 if audio_controls && serial.contains("AUDIO-CONTROL discard-resolved") => {
+                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(100));Instant::now()>=*due
+                                },
+                                4 if audio_controls && serial.contains("AUDIO-CONTROL released") => true,
+                                5 if audio_controls && serial.contains("AUDIO-CONSUMER close worker=") => {
+                                    let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(200));Instant::now()>=*due
+                                },
                                 1 if audio_teardown && audio_begins>=1 => {
                                     let due=audio_action_due.get_or_insert_with(||Instant::now()+Duration::from_millis(250));Instant::now()>=*due
                                 },
@@ -645,17 +657,25 @@ fn run_inner(
                                 _=>false,
                             };
                             if ready {
-                                let x=if audio_teardown && audio_phase==1 {25600}else if audio_lifecycle && audio_phase==2 {16000}else{6400};
-                                let id=format!("browser-google-input-audio-action-{}",audio_phase);
-                                audio_phase+=1;audio_action_due=None;
-                                protocol.evidence.screenshot_checked=true;
-                                protocol.pending=Some(id.clone());
-                                Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","id":id,"arguments":{"events":[
+                                let x=if (audio_teardown && audio_phase==1) || (audio_controls && audio_phase==4) {25600}
+                                    else if (audio_lifecycle && audio_phase==2) || (audio_controls && audio_phase==2) {16000}else{6400};
+                                let events=if audio_controls && matches!(audio_phase,1|3) {
+                                    let key=if audio_phase==1 {"d"}else{"f"};
+                                    json!([
+                                        {"type":"key","data":{"down":true,"key":{"type":"qcode","data":key}}},
+                                        {"type":"key","data":{"down":false,"key":{"type":"qcode","data":key}}}
+                                    ])
+                                } else {json!([
                                     {"type":"abs","data":{"axis":"x","value":x}},
                                     {"type":"abs","data":{"axis":"y","value":8106}},
                                     {"type":"btn","data":{"down":true,"button":"left"}},
                                     {"type":"btn","data":{"down":false,"button":"left"}}
-                                ]}}))?;
+                                ])};
+                                let id=format!("browser-google-input-audio-action-{}",audio_phase);
+                                audio_phase+=1;audio_action_due=None;
+                                protocol.evidence.screenshot_checked=true;
+                                protocol.pending=Some(id.clone());
+                                Protocol::send(connection,&mut log,&json!({"execute":"input-send-event","id":id,"arguments":{"events":events}}))?;
                                 continue;
                             }
                         }

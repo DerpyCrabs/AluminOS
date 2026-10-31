@@ -336,6 +336,11 @@ impl BrowserOwner {
         #[cfg(feature="test-browser-shell")]
         if let Some(result)=crate::shell_native::dispatch(self,command) {return result;}
         if let Some(result)=self.chrome_handoff() {return result;}
+        #[cfg(feature="test-browser-audio-controls")]
+        if let Command::Key{key:aluminos_input::Key::Us(key @ ('d'|'f')),state:aluminos_input::KeyState::Pressed,..}=command {
+            self.assert_owner();
+            return crate::browser_audio::diagnostic_control(if key=='d'{1}else{2}).map(|()|Dispatch::Completed);
+        }
         let active=self.state(|s|s.chrome.focused());
         if command==Command::AddressFocus {
             if !active {

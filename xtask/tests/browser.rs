@@ -314,3 +314,29 @@ fn audio_qmp_waits_for_fresh_ended_raster_and_times_out_other_states() {
         }
     }
 }
+
+#[test]
+fn public_audio_discard_requires_async_promise_retirement_and_real_replay() {
+    let serial=[
+        "AluminOS: browser-native AUDIO-CONSUMER begin worker=20 rate=48000 channels=2",
+        "AUDIO-CONTROL discard-request",
+        "AluminOS: browser-native AUDIO-CONSUMER discard worker=20 pending=1 frames=5760",
+        "AluminOS: browser-native AUDIO-CONSUMER end frames=5760 completed=5760 nonzero=11000",
+        "AUDIO-CONTROL discard-resolved",
+        "AUDIO-CONTROL released",
+        "AluminOS: browser-native AUDIO-CONSUMER close worker=20 frames=5760 completed=5760",
+        "AluminOS: browser-native AUDIO-CONSUMER begin worker=24 rate=48000 channels=2",
+        "AluminOS: browser-native AUDIO-CONSUMER end frames=24480 completed=24480 nonzero=47920",
+    ].join("\n")+"\n";
+    xtask::browser::classify_audio_discard_control(&serial).unwrap();
+    for bad in [
+        serial.replace("discard-resolved","discard-rejected"),
+        serial.replace("pending=1","pending=0"),
+        serial.replace("AUDIO-CONTROL released\n",""),
+        serial.replace("AUDIO-CONTROL discard-resolved\nAUDIO-CONTROL released","AUDIO-CONTROL released\nAUDIO-CONTROL discard-resolved"),
+        serial.replace("AUDIO-CONTROL discard-request","AUDIO-CONTROL discard-request\nAUDIO-CONTROL discard-request"),
+    ] {assert!(xtask::browser::classify_audio_discard_control(&bad).is_err());}
+    if let Ok(path)=std::env::var("BROWSER_AUDIO_CONTROL_SERIAL") {
+        xtask::browser::classify_audio_discard_control(&std::fs::read_to_string(path).unwrap()).unwrap();
+    }
+}

@@ -511,3 +511,19 @@ pub fn audio_ended_raster(bytes:&[u8])->bool {
         bytes[at..at+3]==[32,160,96]
     }))
 }
+
+/// Explicit public PlaybackStream discard must complete pending real PCM, then
+/// release the diagnostic pin before normal source replacement/replay.
+pub fn classify_audio_discard_control(serial:&str)->Result<(),String> {
+    classify_audio_teardown(serial)?;
+    let mut previous=None;
+    for (marker,count) in [("AUDIO-CONTROL discard-request",1),("AUDIO-CONSUMER discard worker=",1),
+        ("AUDIO-CONSUMER end frames=",2),("AUDIO-CONTROL discard-resolved",1),("AUDIO-CONTROL released",1),("AUDIO-CONSUMER close worker=",1)] {
+        if serial.matches(marker).count()!=count {return Err(format!("missing/duplicate public discard control: {marker}"));}
+        let position=serial.find(marker).unwrap();
+        if previous.is_some_and(|p|p>=position) {return Err("public discard control completion order".into());}
+        previous=Some(position);
+    }
+    if serial.contains("AUDIO-CONTROL discard-rejected") {return Err("public discard promise rejected".into());}
+    Ok(())
+}

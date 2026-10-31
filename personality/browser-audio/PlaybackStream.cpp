@@ -2,6 +2,9 @@
 // The engine's mixer, provider/decoder and callback algorithms stay unchanged.
 #include "audio-v1.h"
 #include "period.h"
+#if defined(ALUMINOS_AUDIO_DIAGNOSTIC_CONTROLS)
+#    include "audio-diagnostic.h"
+#endif
 #include <AK/Atomic.h>
 #include <AK/Queue.h>
 #include <LibCore/ThreadedPromise.h>
@@ -13,6 +16,40 @@
 #include <unistd.h>
 
 namespace Audio {
+#if defined(ALUMINOS_AUDIO_DIAGNOSTIC_CONTROLS)
+// Test-only lifetime pin. Its caller uses the real public PlaybackStream API;
+// media data still comes from the original engine's decoder/mixing callback.
+static Threading::Mutex diagnostic_mutex;
+static RefPtr<PlaybackStream> diagnostic_stream;
+// Deterministic test interleaving: the public discard owns acquisition of a
+// genuinely submitted period. Only the diagnostic object defers the routine
+// poll at this boundary; no samples or device completion status are fabricated.
+static Atomic<bool> diagnostic_defer_completion {false};
+static void diagnostic_register(NonnullRefPtr<PlaybackStream> const& stream)
+{
+    Threading::MutexLocker lock(diagnostic_mutex);
+    VERIFY(!diagnostic_stream);
+    diagnostic_stream=stream;
+}
+extern "C" uint32_t aluminos_audio_diagnostic_control(uint32_t action)
+{
+    RefPtr<PlaybackStream> stream;
+    {
+        Threading::MutexLocker lock(diagnostic_mutex);
+        if (!diagnostic_stream) return 2;
+        if (action==2) swap(stream,diagnostic_stream);
+        else stream=diagnostic_stream;
+    }
+    if (action==2) {warnln("AUDIO-CONTROL released");return 0;}
+    if (action!=1) return 3;
+    diagnostic_defer_completion.store(true);
+    warnln("AUDIO-CONTROL discard-request");
+    stream->discard_buffer_and_suspend()
+        ->when_resolved([]{diagnostic_defer_completion.store(false);warnln("AUDIO-CONTROL discard-resolved");})
+        .when_rejected([](auto&&){diagnostic_defer_completion.store(false);warnln("AUDIO-CONTROL discard-rejected");});
+    return 0;
+}
+#endif
 class NativeAudioState final : public AtomicRefCounted<NativeAudioState> {
 public:
     NativeAudioState(uint64_t token,u32 target_latency_ms, PlaybackStream::SampleSpecificationCallback&& selected, PlaybackStream::AudioDataRequestCallback&& data)
@@ -61,7 +98,11 @@ public:
                 if (!task.has_value()) break;
                 task.value()();
             }
-            if (pending || native_blocked) {
+            bool acquire_completion=true;
+#if defined(ALUMINOS_AUDIO_DIAGNOSTIC_CONTROLS)
+            acquire_completion=!diagnostic_defer_completion.load();
+#endif
+            if ((pending || native_blocked) && acquire_completion) {
                 auto status=aluminos_audio_v1_poll(token);
                 if (status==0) {pending=false;native_blocked=false;}
                 else if (status!=1) {failed=true;pending=false;native_blocked=false;}
@@ -184,6 +225,9 @@ ErrorOr<NonnullRefPtr<PlaybackStream>> PlaybackStream::create(OutputState initia
     if (stream_or_error.is_error()){aluminos_audio_v1_close(token);return stream_or_error.release_error();}
     thread.value()->start();thread.value()->detach();
     auto stream=stream_or_error.release_value();
+#if defined(ALUMINOS_AUDIO_DIAGNOSTIC_CONTROLS)
+    diagnostic_register(stream);
+#endif
     if (initial==OutputState::Playing) {
         stream->resume()->when_resolved([](auto){ }).when_rejected([](auto&& error){warnln("Native audio initial resume: {}",error);});
     }

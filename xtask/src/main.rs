@@ -10,7 +10,14 @@ use xtask::{classify, classify_memory_probe, qemu_args_for_case, Arch, ImageCase
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TOOLCHAIN: &str = "nightly-2026-10-26";
 fn image_feature(arch:Arch,case:ImageCase)->Option<&'static str> {
-    if case==ImageCase::BrowserAudio && xtask::launch::audio_browser_memory().expect("audio memory")=="8192M" {return Some("test-browser-audio-large");}
+    if case==ImageCase::BrowserAudio {
+        let large=xtask::launch::audio_browser_memory().expect("audio memory")=="8192M";
+        let controls=env::var("ALUMINOS_AUDIO_CONTROL_TEST").as_deref()==Ok("1");
+        return Some(match (large,controls) {
+            (true,true)=>"test-browser-audio-controls-large",(false,true)=>"test-browser-audio-controls",
+            (true,false)=>"test-browser-audio-large",(false,false)=>"test-browser-audio",
+        });
+    }
     if arch==Arch::X86_64 && case==ImageCase::SmpMemory {Some("test-x86-smp-memory")}else{case.feature()}
 }
 fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
@@ -799,6 +806,7 @@ fn boot(
         let lifecycle=env::var("ALUMINOS_AUDIO_LIFECYCLE").as_deref()==Ok("1");
         if lifecycle {xtask::browser::classify_audio_lifecycle(&serial)?;}
         if env::var("ALUMINOS_AUDIO_TEARDOWN").as_deref()==Ok("1") {xtask::browser::classify_audio_teardown(&serial)?;}
+        if env::var("ALUMINOS_AUDIO_CONTROL_TEST").as_deref()==Ok("1") {xtask::browser::classify_audio_discard_control(&serial)?;}
         let mut capture=Command::new("python3");capture.arg(root.join("scripts/test-browser-audio-capture.py"))
             .arg(fat.parent().unwrap().join("audio.wav"));
         if lifecycle {capture.arg("2");}

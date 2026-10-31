@@ -88,3 +88,18 @@ device. The bridge accounts those retired frames without treating them as audibl
 Normal drain still acquires TX before STOP/RELEASE. Real ARM pending-discard and
 reopen evidence is recorded in `drivers/audio/VERIFICATION.md`; this alone does
 not qualify an explicit pending-discard call through the browser consumer.
+
+The explicit diagnostic-controls object/profile adds two test-only unsafe sites:
+one scalar extern declaration and its call from the authenticated engine task.
+The lexical file budget is therefore14; the normal12-site PCM ABI is unchanged.
+BrowserOwner calls after releasing every State borrow and IRQ mask. The separate
+object pins the real decoded PlaybackStream with an owned RefPtr under a short
+mutex; public async discard and pin release happen outside that mutex. Physical
+diagnostic keys request those controls. The original engine archives are untouched.
+
+At discard request, that object deliberately defers routine TX acquisition until
+the discard control owns it. This is a deterministic scheduling interleaving for
+a genuinely submitted, driver-owned period, not fabricated data or a claim that
+the samples remain physically inaudible. The same public promise/control worker
+and native STOP/RELEASE completion path execute. The normal object compiled from
+the updated source without this flag remains byte-identical to accepted v6.

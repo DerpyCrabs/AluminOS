@@ -234,5 +234,49 @@ FLAC decoder reproduces the original PCM bytes exactly. The source-replacement
 classifier now also rejects zero worker IDs, wrong/missing negotiated formats
 and impossible/silent sample counters, with ARM red then green controls. Parent
 raw review output stays under ignored
-target/parallel-arm-integration/media-review/; native pending-discard method and
-combined shell/derp/video acceptance remain open.
+target/parallel-arm-integration/media-review/. At that review checkpoint the
+pending-discard method and combined shell/derp/video acceptance remained open.
+
+### Explicit public pending-discard method
+
+Compile a separate object with `compile.py --diagnostic-controls`; keep normal
+v6 selected for ordinary profiles. The diagnostic object pins the genuinely
+decoded stream and exposes one scalar control entry. Its first physical `d` key
+calls the public `discard_buffer_and_suspend()` promise. The test deliberately
+defers routine TX acquisition at that request, so discard must handle a real
+unacquired period. This controls ordering; it replaces no callback data/status
+and makes no physical-speaker timing claim. After resolution, physical pause,
+`f` to release the test pin, normal source reload, close and genuine replay follow.
+
+Set `ALUMINOS_AUDIO_CONTROL_TEST=1`, lifecycle/teardown flags0, codec=flac, and
+select the diagnostic object explicitly by path@SHA. It uses separate
+`test-browser-audio-controls[-large]` features on the existing oneCPU contract;
+no ShellAudio or normal profile behavior is enabled. Kernel test-only boundary
+adds exactly2 unsafe sites (extern declaration/call), budget12->14; engine role,
+foreground CPU and no State borrow/mask authenticate the call. See ADR0129.
+
+Object `NativePlaybackStream-controls-v2.o` SHA256:
+`bf3f591474b2718bb3e042c7e043c357069729fadfe9b72b8417635707ea5090`.
+The normal object rebuilt without the diagnostic flag is byte-identical to v6,
+SHAa993ca7b... . Exact compiler/header/source/flag provenance is archived beside
+both objects. No accepted engine/dependency archive was changed.
+
+Actual matched ARM red/green source manifests differ only in
+`kernel/src/browser_audio.rs`. Old stop-before-release bridge RED:
+`run-1793404946959793241-15234`, child
+`aarch64-browser-audio-1793404986799426303-15234`: real decoded stream, public
+request, pending=1/5280frames, no promise resolution; bounded30s host timeout.
+An initial scheduling run `run-1793404608606304138-4189857` resolved with pending=0
+and was correctly rejected as pending-discard evidence; it remains retained.
+
+GREEN: `run-1793405048511096527-21746`, child
+`aarch64-browser-audio-1793405087670842284-21746`. Worker12 enters pending=1 with
+5280frames, native flush retires5280, then the public promise resolves. The test
+pin releases; worker12 closes; new worker226 replays24480frames/47920nonzero
+samples. Host waveform passes23742audible frames/440Hz/50.0half-period, independent
+post-drain capture023 and final Ended were inspected, and QMP quit is acknowledged.
+The control classifier rejects missing/duplicate/rejected/out-of-order controls,
+nonpending discard and incomplete genuine replay. Raw local logs remain under
+`artifacts/platform/audio-public-discard-*` and the dedicated remote frozen runs.
+This qualifies the explicit method in its diagnostic interleaving; normal HTML
+reload still drains before destructor. Combined app/video acceptance is separate.
