@@ -40,6 +40,16 @@ faults are rejected. The production member compiles with its exact ARM flags,
 and the existing candidate freezer accepts the independently packaged bundle.
 These checks do not prove browser rendering.
 
+The first real ARM pair now renders four ordered phases on the CPU candidate,
+with no video on the original. An initial ordinary host-RGB reference failed;
+its colour defaults differ from the pinned unspecified-CICP presentation policy.
+An independently decoded YUV reference applying that original policy matches
+the actual candidate's four sampled RGB positions in every phase with zero
+error, under a stricter3-level limit. Reversed/static real captures and the
+original candidate reject. Both original failures remain archived. This is
+sparse presentation evidence, not whole-frame, frame-rate or AAC waveform
+acceptance; no candidate or decoder change was made to obtain the replay.
+
 Before promotion, require an actual YUVData-to-ImmutableBitmap raster gate,
 real decoded MP4 motion with independently checked colours/frame order, the
 retained black-video negative, unchanged audio decoding/PCM evidence and

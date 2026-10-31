@@ -40,9 +40,9 @@ and only ImmutableBitmap.cpp.o changed inside LibGfx.
 
 The experimental selection is
 `cpuvideo01@926d6972e116df08fcd907349e66d1da536d44a4de2f6bdbf42a46f7e5bb4964`.
-It is **unaccepted**. Browser linking, real MP4 presentation, frame order,
-audio and affected browser regression gates are still pending. Unit controls
-and freezer success are not a rendered-video claim.
+It is **unaccepted**. Browser linking and the sparse motion/colour proof below
+now pass; audio waveform and affected browser regression gates remain pending.
+Unit controls and freezer success alone are not a rendered-video claim.
 
 ## Explicit browser video lane
 
@@ -57,15 +57,14 @@ TLS/range/identity tests; its concise catalog is xtask/fixtures/native-motion.js
 The controller physically starts genuine media and records playback/final Ended
 scanouts. The case deliberately stays unverified pending independent review.
 
-Initial matched guest01 is **not colour-qualified**. Original d931 run
+Initial matched guest01's ordinary-RGB-reference replay **fails**. Original d931 run
 1793429181923349124-526946 shows no video; CPU candidate run
 1793429248646123900-540669 visibly renders changing quadrants/moving square.
 All8356 frozen source files are identical. Both fetch the exact clip and complete
 193440 PCM frames/nonzero384075, then reach rendered Ended/acknowledged QMP quit.
 However the existing independent RGB-reference oracle rejects both: the new
 candidate's rendered colour error exceeds its unchanged24-level tolerance.
-Colour metadata/default interpretation remains under investigation; this result
-must not be promoted as a video pass. Both raw runs and their failed
+This initial reference result must not be promoted as a video pass. Both raw runs and their failed
 cpu-video-replay.json remain in the external review/target/xtask/logs archive.
 Representative actual captures and independent source comparison are also under
 ignored target/parallel-arm-integration/cpu-video-review/ on the coordinator.
@@ -75,3 +74,40 @@ ignored), real MP4 TLS/ranges/changed-input rejection, unchanged WAV/FLAC and
 navigation fixtures. Setup failures (missing remote PATH) remain in host01/02;
 host03 is the successful run. No source/decoder correction or oracle tolerance
 change was made after these guest results.
+
+## Pinned fallback-aware reference
+
+The cause of the reference disagreement is now verified. Host ffprobe reports
+unspecified colour metadata. The pinned original YUVData/ImmutableBitmap source
+defaults to limited BT.709, Rec709 primaries and Skia's display gamma2.4;
+the ordinary host RGB decode uses different defaults. The port retained that
+existing GPU presentation policy. No candidate or guest code was changed.
+
+fallback_reference.py authenticates the exact clip, host decoder tools and five
+original policy sources, independently decodes YUV, then applies luma-weight
+equations and the pinned transfer policy without importing production conversion
+code. Its complete32-frame RGB output is hashed. replay.py reuses the existing
+ordered-phase oracle and adds a stricter3-level per-channel limit. On the actual
+positive01 captures, phases0/1/2/3 each match all four sampled RGB positions with
+**zero** error. The original candidate still rejects with no observed phases.
+Reversed real captures, a repeated static real frame and the original mismatched
+reference reject. Four ARM reference/limit controls pass; removing the tighter
+limit fails its regression. These are sparse colour/motion observations, not a
+whole-frame or frame-rate guarantee.
+
+With the authenticated private ARM host tools and their extracted library paths:
+
+```bash
+python3 -B toolchains/cxx/cpu-video/fallback_reference.py \
+  /home/crab/Projects/AluminOS-closure15-normal01 /YOUR/PRIVATE/host-media-tools \
+  xtask/fixtures/native-motion.mp4 /YOUR/NEW/reference
+python3 -B toolchains/cxx/cpu-video/test_fallback_reference.py
+python3 -B toolchains/cxx/cpu-video/replay.py BOOT /YOUR/NEW/reference/reference.rgb
+```
+
+External archive: parent-cpu-video/fallback-reference03, fallback-replay04.json
+and actual-reference-controls02.json. Original failed ordinary-RGB and
+forced-709-OETF references remain retained. The WAV-only opposite-channel
+criterion also rejects both matched AAC runs; those WAV-specific checks do not
+qualify compressed AAC output. The unchanged native counters are recorded
+separately from the still-pending independent AAC waveform qualification.
