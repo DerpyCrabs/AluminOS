@@ -154,7 +154,7 @@ class Gateway(unittest.TestCase):
             thread.join(5)
 
     @contextlib.contextmanager
-    def gateway(self, origin, trust=None, legacy=False):
+    def gateway(self, origin, trust=None, legacy=False, shell_input=False):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
@@ -169,8 +169,11 @@ class Gateway(unittest.TestCase):
         if trust:
             environment['SSL_CERT_FILE'] = str(trust)
         (self.tls / 'ready').unlink(missing_ok=True)
-        mode = 'serve' if legacy else 'serve_desktop_client'
-        code = f'import sys;sys.path.insert(0,sys.argv[1]);import https_fixture;https_fixture.{mode}(sys.argv[2],port=int(sys.argv[3]))'
+        mode = 'serve' if legacy or shell_input else 'serve_desktop_client'
+        extra = ',shell_input=True' if shell_input else ''
+        if shell_input and not legacy:
+            extra += ',app_server=__import__("os").environ["ALUMINOS_APP_SERVER"]'
+        code = f'import sys;sys.path.insert(0,sys.argv[1]);import https_fixture;https_fixture.{mode}(sys.argv[2],port=int(sys.argv[3]){extra})'
         with (self.directory / 'gateway.log').open('a') as log:
             process = subprocess.Popen([sys.executable, '-c', code, str(SCRIPT.parent),
                                         str(self.tls), str(port)], env=environment,
@@ -219,6 +222,35 @@ class Gateway(unittest.TestCase):
                     'host': f'127.0.0.1:{upstream}', 'cookie': 'auth=existing', 'range': 'bytes=0-7'})
                 self.assertEqual(self.request(gateway, 'POST', '/api/open', b'owned body')[::2],
                                  (201, b'owned body'))
+
+    def test_controlled_shell_routes_coexist_with_app_proxy(self):
+        nonce = (self.tls / 'https-nonce').read_text()
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), self.upstream() as upstream, self.gateway(
+                    f'http://127.0.0.1:{upstream}', legacy=legacy, shell_input=True) as gateway:
+                status, _, body = self.request(gateway, 'GET', '/shell-input')
+                self.assertEqual(status, 200)
+                self.assertEqual(body, fixture.shell_input_page(nonce))
+                for path, visit in (('/shell-navigation/a', 1), ('/shell-navigation/b', 2)):
+                    status, headers, body = self.request(gateway, 'GET', path)
+                    self.assertEqual(status, 200)
+                    self.assertIn(('Cache-Control', 'no-store'), headers)
+                    self.assertEqual(body, fixture.shell_navigation_page(nonce, path[-1], visit)[0])
+                for path in ('/desktop', '/api/files?dir=', '/assets/client.js',
+                             '/shell-input?app=1', '/shell-navigation/c', '/shell-input/extra'):
+                    status, _, body = self.request(gateway, 'GET', path)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.loads(body)['path'], path)
+                # The finite GET fixture does not take over application writes.
+                self.assertEqual(self.request(gateway, 'POST', '/shell-input', b'app body')[::2],
+                                 (201, b'app body'))
+
+    def test_desktop_client_does_not_intercept_controlled_fixture_names(self):
+        with self.upstream() as upstream, self.gateway(f'http://127.0.0.1:{upstream}') as gateway:
+            for path in ('/shell-input', '/shell-navigation/a', '/shell-navigation/b'):
+                status, _, body = self.request(gateway, 'GET', path)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)['path'], path)
 
     def test_https_uses_default_trust_and_checks_hostname(self):
         with self.upstream(tls=True) as upstream:

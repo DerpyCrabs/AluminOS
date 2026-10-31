@@ -403,7 +403,12 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
         do_DELETE = do_POST
         def do_GET(self):
             nonlocal navigation_visit
-            if self.derp_proxy(): return
+            # Explicit browser-test mode may coexist with a real app backend.
+            # Keep only its finite controlled pages here; the desktop-client
+            # gateway and every other app request retain ordinary proxy routing.
+            controlled_shell = shell_input and self.path in (
+                '/shell-input', '/shell-navigation/a', '/shell-navigation/b')
+            if not controlled_shell and self.derp_proxy(): return
             if self.path=='/native-motion.mp4' or (video and self.path=='/native-audio'):
                 if not video:self.send_error(404);return
                 if self.headers.get_all('Host')!=['aluminos.test']:self.send_error(400);return
