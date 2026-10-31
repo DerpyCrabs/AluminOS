@@ -68,6 +68,44 @@ test('compiled shell routes controls through native identities and refreshes on 
       assert.equal(document.querySelector(selector)?.namespaceURI, 'http://www.w3.org/2000/svg', selector)
     }
     assertRegions()
+    const addressKey = (options: Record<string, unknown> = {}) => {
+      const event = new window.KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true, ...options })
+      window.dispatchEvent(event)
+      return event
+    }
+    state = { ...state, revision: 'address-browser', focused: '9007199254740994' }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    const focusedAddress = document.querySelector('[data-window-id="9007199254740994"]') as any
+    const beforeShortcut = calls.length
+    assert.equal(addressKey().defaultPrevented, true)
+    assert.equal(document.activeElement, focusedAddress)
+    assert.equal(focusedAddress.selectionStart, 0)
+    assert.equal(focusedAddress.selectionEnd, focusedAddress.value.length)
+    assert.equal(calls.length, beforeShortcut, 'address focus must not invoke native window focus or navigation')
+    focusedAddress.blur()
+    for (const options of [{ ctrlKey: false }, { altKey: true }, { metaKey: true }]) {
+      assert.equal(addressKey(options).defaultPrevented, false)
+      assert.notEqual(document.activeElement, focusedAddress)
+    }
+    state = { ...state, revision: 'address-app', focused: '9007199254740993' }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.equal(addressKey().defaultPrevented, true)
+    await settle()
+    const launcherAddress = document.getElementById('address') as any
+    assert.ok(launcherAddress, 'an app-focused address shortcut opens the launcher')
+    assert.equal(document.activeElement, launcherAddress)
+    assert.equal(launcherAddress.selectionStart, 0)
+    assert.equal(launcherAddress.selectionEnd, launcherAddress.value.length)
+    launcherAddress.setSelectionRange(3, 3)
+    addressKey()
+    assert.equal(launcherAddress.selectionStart, 0)
+    assert.equal(launcherAddress.selectionEnd, launcherAddress.value.length)
+    assert.equal(calls.length, beforeShortcut, 'launcher address focus must not steal focus through the native bridge')
+    ;(document.querySelector('.launcher-toggle') as any).click()
+    await settle()
+    assertRegions()
     const address = document.querySelector('.browser-address input') as any
     address.value = 'https://example.com/next'
     address.dispatchEvent(new window.Event('input', { bubbles: true }))

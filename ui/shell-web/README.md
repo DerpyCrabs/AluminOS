@@ -67,6 +67,14 @@ It starts from the current focused window's refreshed bounds. ARM bundle tests
 reject the prior behavior that moved after a failed focus and used stale bounds
 when the native owner changed geometry during focus.
 
+Ctrl+L selects the focused browser's address field using its opaque window ID.
+With an application focused, it opens and selects the launcher's address field.
+New launcher fields receive focus through their DOM mount lifetime; no timer or
+native window-focus call is used. Alt/Meta combinations pass through. The ARM
+production-bundle DOM test fails against the previous bundle and passes both
+focus paths, selection and unchanged native dispatch with the new bundle.
+Physical Ladybird keyboard/focus acceptance remains an integration gate.
+
 Build with Node26/npm on an ARM runner:
 
 ```sh

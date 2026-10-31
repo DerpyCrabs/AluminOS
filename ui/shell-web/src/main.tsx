@@ -33,6 +33,29 @@ function refresh() {
 function accepted(ok: boolean, message = 'The window could not complete that action') { if (!ok) throw new Error(message) }
 const promotedElements = new Set<HTMLElement>()
 let regionSignature = ''
+let focusLauncherAddress = false
+const launcherAddressMount = domMount((input: HTMLInputElement) => {
+  if (focusLauncherAddress) {
+    focusLauncherAddress = false
+    perform(() => { input.focus(); input.select() })
+  }
+})
+function addressShortcut(event: KeyboardEvent) {
+  const model = owner.read()
+  if (!model.state || event.defaultPrevented || !event.ctrlKey || event.altKey || event.metaKey || event.key.toLowerCase() !== 'l') return
+  event.preventDefault(); event.stopPropagation()
+  const focused = model.state.windows.find(item => item.id === model.state?.focused && item.role === 'browser' && !item.closing)
+  const input = focused && Array.from(document.querySelectorAll<HTMLInputElement>('.browser-address input'))
+    .find(element => element.getAttribute('data-window-id') === focused.id)
+  if (input) { perform(() => { input.focus(); input.select() }); return }
+  focusLauncherAddress = true
+  const address = model.launcher && document.getElementById('address') as HTMLInputElement | null
+  if (address) {
+    focusLauncherAddress = false
+    perform(() => { address.focus(); address.select() })
+  } else owner.patch({ launcher: true })
+}
+function toggleLauncher() { focusLauncherAddress = false; owner.patch({ launcher: !owner.read().launcher }) }
 function publishRegions() {
   const output = owner.read().state?.output
   if (!output) return
@@ -55,7 +78,7 @@ const promotedSurface = domMount((element: HTMLElement) => {
   return () => { observer?.disconnect(); promotedElements.delete(element); publishRegions() }
 })
 function launch(action: () => boolean, message: string) {
-  perform(() => { accepted(action(), message); owner.patch({ launcher: false, error: '' }); refresh() })
+  perform(() => { accepted(action(), message); focusLauncherAddress = false; owner.patch({ launcher: false, error: '' }); refresh() })
 }
 function openBrowser(url: string) { launch(() => bridge().createBrowser(url), 'The browser could not be opened') }
 function openApplication() { launch(() => bridge().openApplication('derp'), 'The application could not be opened') }
@@ -107,18 +130,18 @@ const App = view<Model>(model => {
             accepted(bridge().navigate(piece.item.id, owner.read().drafts[piece.item.id] ?? piece.item.url))
             const drafts = { ...owner.read().drafts }; delete drafts[piece.item.id]; owner.patch({ drafts }); refresh()
           }) }}>
-            <input type="url" aria-label={`Address for ${piece.item.title || 'browser'}`} value={model.drafts[piece.item.id] ?? piece.item.url} onInput={(e: Event) => owner.patch({ drafts: { ...owner.read().drafts, [piece.item.id]: (e.target as HTMLInputElement).value } })} required />
+            <input type="url" data-window-id={piece.item.id} aria-label={`Address for ${piece.item.title || 'browser'}`} value={model.drafts[piece.item.id] ?? piece.item.url} onInput={(e: Event) => owner.patch({ drafts: { ...owner.read().drafts, [piece.item.id]: (e.target as HTMLInputElement).value } })} required />
             <button type="button" class="reload" aria-label={`Reload ${piece.item.title || 'browser'}`} onClick={() => perform(() => accepted(bridge().reload(piece.item.id)))}><Icon name="reload" /></button>
           </form>
         </div> : <span class="window-title">{piece.item.title || 'Application'}</span>}
         <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '...' : <Icon name="close" />}</button>
       </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} onPointerDown={(e: PointerEvent) => start(e, piece.item, true)} />}
     </div>)}
-    <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={() => owner.patch({ launcher: !model.launcher })}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
+    <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={toggleLauncher}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
       <nav class="tasks" aria-label="Open windows">{list(state.windows, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
       <span class="system-status">{state.output.width} × {state.output.height}</span>
     </header>
-    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" use={launcherAddressMount} value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
     {model.error ? <aside class="error" role="alert" use={promotedSurface}><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
   </main>
 })
@@ -131,6 +154,7 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
     window.addEventListener('pointercancel', end)
     window.addEventListener('blur', cancel)
     window.addEventListener('resize', publishRegions)
+    window.addEventListener('keydown', addressShortcut, true)
   }), () => Effect.sync(() => {
     window.removeEventListener('aluminos-shell-state', refresh)
     window.removeEventListener('pointermove', move)
@@ -138,6 +162,8 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
     window.removeEventListener('pointercancel', end)
     window.removeEventListener('blur', cancel)
     window.removeEventListener('resize', publishRegions)
+    window.removeEventListener('keydown', addressShortcut, true)
+    focusLauncherAddress = false
     gesture = undefined
   }))
   const root = document.getElementById('root')
