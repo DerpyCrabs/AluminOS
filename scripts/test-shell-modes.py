@@ -33,6 +33,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
     parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64')
+    parser.add_argument('--mind-kvm-bundle',type=Path,help='explicit authenticated mind bundle; boot is a packaged build-only image')
     options=parser.parse_args();boot=options.boot.resolve();out=options.output.resolve()
     if not any(out.is_relative_to(root/p) for p in ('target', 'artifacts')):
         raise ValueError('ignored output required')
@@ -40,13 +41,21 @@ def main():
     shutil.copyfile(__file__,out/'executed-helper.py')
     shutil.copyfile(root/'scripts/shell_replay.py',out/'executed-replay-contract.py')
     shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
-    clock = (boot/'clock-prelaunch.txt').read_text()
-    anchors = re.findall(r'^window-start=(\d+)$', clock, re.M)
-    if len(anchors) != 1 or not 0 <= time.time()-int(anchors[0]) <= 285:
-        raise ValueError('fresh authenticated launch clock required')
-    https = out/'https'; shutil.copytree(boot/'https', https)
+    kvm_args=None
+    if options.mind_kvm_bundle:
+        if options.target!='x86_64':raise ValueError('mind KVM bundle requires explicit x86 target')
+        kvm=load('mind_kvm_modes',root/'tests/x86-platform/kvm_modes.py')
+        kvm_args,kvm_env=kvm.prepare(boot,out,options.mind_kvm_bundle)
+    else:
+        clock = (boot/'clock-prelaunch.txt').read_text()
+        anchors = re.findall(r'^window-start=(\d+)$', clock, re.M)
+        if len(anchors) != 1 or not 0 <= time.time()-int(anchors[0]) <= 285:
+            raise ValueError('fresh authenticated launch clock required')
+        shutil.copytree(boot/'https', out/'https')
+    https = out/'https'
     (https/'ready').unlink(missing_ok=True)
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    if kvm_args is not None:environment=kvm_env
     environment.pop('ALUMINOS_DERP_ORIGIN', None)
     host_fixture=out/'fixture-host.py'
     shutil.copyfile(root/'xtask/https_fixture.py',host_fixture)
@@ -60,14 +69,14 @@ def main():
                 if fixture.poll() is not None: raise RuntimeError('private fixture exited')
                 if time.monotonic()>deadline: raise TimeoutError('private fixture startup')
                 time.sleep(.02)
-            args = shlex.split((boot/'command.txt').read_text())
+            args = kvm_args or shlex.split((boot/'command.txt').read_text())
             if args[0] == 'cd': args = args[3:]
             while '-qmp' in args:
                 index = args.index('-qmp'); del args[index:index+2]
             args = [a for a in args if a != '-S']
-            shell_replay.validate(args,options.target)
+            if kvm_args is None:shell_replay.validate(args,options.target)
             for i, arg in enumerate(args):
-                if 'if=pflash' in arg and 'readonly=on' not in arg:
+                if kvm_args is None and 'if=pflash' in arg and 'readonly=on' not in arg:
                     old = arg.split('file=', 1)[1]
                     shell_replay.firmware(boot,out/'VARS.fd',options.target)
                     args[i] = arg.replace(old, str(out/'VARS.fd'))
@@ -155,7 +164,12 @@ def main():
                                 time.sleep(.02)
                         def loaded(frame, serial, view):
                             return match_body(*frame,serial,view=view) and match_overlay(*frame,serial)
-                        call('qmp_capabilities'); call('cont')
+                        call('qmp_capabilities')
+                        if kvm_args is not None:
+                            enabled=call('query-kvm')
+                            if enabled!={'enabled':True,'present':True}:raise ValueError('actual enabled mind KVM required')
+                            (out/'qmp-preflight.json').write_text(json.dumps({'kvm':enabled,'pci':call('query-pci'),'cpus':call('query-cpus-fast'),'mice':call('query-mice')},indent=2)+'\n')
+                        call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
                         wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
                         # Copy the real primary address through the sole clipboard.
@@ -179,13 +193,21 @@ def main():
                                 screen.sendall(struct.pack('>BBHHBBIHHHHI',251,0,width,height,1,0,0,0,0,width,height,0));current[:]=[width,height]
                             def primary(frame,serial):
                                 bounds=geometry.content(serial,frame,1);x,y,w,h=bounds
-                                return pixel(frame,x+w-40,y+24,(180,0,0)) and pixel(frame,x+w-40,y+48,(180,0,0))
+                                # Primary uses the legacy PageClient, which has
+                                # no Shell viewport log. Its fixed-right and
+                                # fixed-bottom CSS markers prove actual layout
+                                # width/height independently of padded backing.
+                                return shell_replay.primary_layout(frame,bounds)
                             for width,height in ((800,600),(1280,720),(640,480),(1024,768)):
                                 before=text();request(width,height)
                                 checked=wait(f'mode-{width}x{height}',lambda f,s:geometry.frame(before,s[len(before):],f,width,height))
                                 result['modes'].append({'output':[width,height],'serial_offset':len(before),**checked})
                                 offset=len(text());click(200,20)
                                 wait(f'primary-{width}x{height}',lambda f,s:re.search(r'ViewFocus .*NodeId\(3\).*active: true.*Completed',s[offset:]) and primary(f,s))
+                                if kvm_args is not None:
+                                    bounds=geometry.content(text(),capture(f'primary-{width}x{height}-geometry.ppm'),1)
+                                    result['modes'][-1]['primary_content']=bounds
+                                    result['modes'][-1]['primary_responsive_width_height']=True
                                 offset=len(text());click(420,20)
                                 wait(f'secondary-{width}x{height}',lambda f,s:re.search(r'ViewFocus .*NodeId\(15\).*active: true.*Completed',s[offset:]) and geometry.content(s,f,3) and pixel(f,checked['content'][0]+checked['content'][2]-40,checked['content'][1]+24,(100,160,60)))
                                 (out/'progress.json').write_text(json.dumps(result,indent=2)+'\n')

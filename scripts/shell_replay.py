@@ -26,6 +26,23 @@ def firmware(boot, destination, target):
     return getattr(replay_firmware,'fresh_arm_vars' if target=='aarch64' else 'fresh_x86_vars')(boot,destination)
 
 
+def primary_layout(frame, bounds):
+    """Primary PageClient has no viewport log: qualify responsive CSS edges."""
+    width, height, pixels = frame
+    x, y, w, h = bounds
+    if len(pixels) != width*height*3 or w < 40 or h < 72:
+        return False
+    for px, py, rgb in ((x+w-40, y+24, (180,0,0)),
+                        (x+w-40, y+48, (180,0,0)),
+                        (x+w-40, y+h-24, (255,0,0))):
+        if not 0 <= px < width or not 0 <= py < height:
+            return False
+        offset = (py*width+px)*3
+        if tuple(pixels[offset:offset+3]) != rgb:
+            return False
+    return True
+
+
 def key_completed(serial, view, code, down):
     """Match this physical key's actual adopted token and successful completion."""
     import re
