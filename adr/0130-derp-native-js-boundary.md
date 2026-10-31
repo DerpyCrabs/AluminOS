@@ -192,3 +192,13 @@ objects compile against the pinned ARM cache in `binder-build15/`.
 This is boundary evidence only. The copied Effect4 paste adapter and actual
 cross-window guest transfers remain pending; paste/import/export still reject
 until that adapter is installed.
+
+Clipboard completion remains callable while its live view is Closing: async
+flush owns the transfer until it resolves, before producer stop. The actual C
+export regression exercises this explicitly. A mutation rejecting any pending
+close fails (`clipboard-closing-red01.log`); restored boundary and production-
+owner tests pass (`clipboard-closing-green04.log`) on the dedicated ARM runner.
+No unsafe ceiling changes. Native binder observations record bounded view,
+generation, count/cut and completion status without file paths; they run after
+native calls return, outside service borrows. These observations distinguish
+physical input admission from actual typed clipboard dispatch during guest gates.

@@ -129,7 +129,9 @@ static JS::ThrowCompletionOr<JS::Value> copy(u64 view, JS::VM& vm, bool cut)
         if (path.bytes().size()>8192) return promise(vm,false);
         paths.append(move(path));
     }
-    return promise(vm,!host->copy(view,paths,cut).is_error());
+    auto result=host->copy(view,paths,cut);
+    dbgln("derp-native clipboard-set view={} count={} cut={} accepted={}",view,paths.size(),cut,!result.is_error());
+    return promise(vm,!result.is_error());
 }
 static JS::ThrowCompletionOr<JS::Value> copy_files(u64 v,JS::VM& vm) { return copy(v,vm,false); }
 static JS::ThrowCompletionOr<JS::Value> cut_files(u64 v,JS::VM& vm) { return copy(v,vm,true); }
@@ -143,6 +145,7 @@ static JS::ThrowCompletionOr<JS::Value> file_clipboard(u64 view,JS::VM& vm)
 {
     if(!live(view))return promise(vm,false);
     auto files=host->file_clipboard(view);if(files.is_error())return promise(vm,false);
+    dbgln("derp-native clipboard-read view={} generation={} count={} cut={}",view,files.value().generation,files.value().paths.size(),files.value().cut);
     auto paths=TRY(JS::Array::create(*vm.current_realm(),0));
     for(size_t i=0;i<files.value().paths.size();++i)
         TRY(paths->create_data_property_or_throw(i,JS::PrimitiveString::create(vm,files.value().paths[i])));
@@ -159,7 +162,10 @@ static JS::ThrowCompletionOr<JS::Value> complete_transfer(u64 view,JS::VM& vm)
     if(text.is_empty() || text.bytes().size()>20)return promise(vm,false);
     for(auto c:text.bytes())if(c<'0' || c>'9')return promise(vm,false);
     auto generation=text.to_number<u64>(TrimWhitespace::No);
-    return promise(vm,generation.has_value() && !host->complete_transfer(view,generation.value(),vm.argument(1).as_bool()).is_error());
+    if(!generation.has_value())return promise(vm,false);
+    auto result=host->complete_transfer(view,generation.value(),vm.argument(1).as_bool());
+    dbgln("derp-native clipboard-complete view={} generation={} success={} accepted={}",view,generation.value(),vm.argument(1).as_bool(),!result.is_error());
+    return promise(vm,!result.is_error());
 }
 static JS::ThrowCompletionOr<JS::Value> unavailable(u64,JS::VM& vm) { return promise(vm,false); }
 JS::ThrowCompletionOr<JS::Value> request_close(u64 view, JS::VM& vm)

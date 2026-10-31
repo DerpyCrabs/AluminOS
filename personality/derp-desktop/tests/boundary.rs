@@ -103,8 +103,11 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
         assert_eq!(aluminos_derp_v1_has_files(other,&mut has),0);assert_eq!(has,0);
         assert_eq!(aluminos_derp_v1_clipboard_info(other,&mut info),1);
         assert_eq!(aluminos_derp_v1_copy(view,files.as_ptr(),files.len(),0),0);
+        assert_eq!(aluminos_derp_v1_clipboard_info(view,&mut info),0);
     }
     let rejected=RUNTIME.begin_close(view).unwrap();
+    // Pending close flush must still complete its live view transfer.
+    assert_eq!(aluminos_derp_v1_complete_transfer(view,info.generation,1),0);
     CLOSE_FAIL.with(|v|v.set(true));
     assert_eq!(RUNTIME.finish_close(view,rejected,true),Err(Error::Capacity));
     assert!(RUNTIME.live(view));
