@@ -11,7 +11,8 @@ candidate admission has changed.
 ImmutableBitmap source. `x86_candidate.py` authenticates the unchanged x86
 freezer inputs, changes only the single Gfx archive member, and checks every
 other archive/object/resource. It never reuses the ARM candidate descriptor.
-The resulting candidate is still unaccepted pending actual x86 video proof.
+The resulting candidate remains explicitly selected and unaccepted; the scoped
+x86 rendering proof below does not qualify the complete media path.
 
 ```bash
 python3 -B toolchains/cxx/cpu-video/prepare.py X86_SDK NEW_COMPILE --target x86_64
@@ -135,3 +136,29 @@ forced-709-OETF references remain retained. The WAV-only opposite-channel
 criterion also rejects both matched AAC runs; those WAV-specific checks do not
 qualify compressed AAC output. The unchanged native counters are recorded
 separately from the still-pending independent AAC waveform qualification.
+
+## Actual x86 presentation pair
+
+The original/candidate runs use identical frozen guest sources and the same
+MP4. Both end with acknowledged QMP quit and exit0. The original rejects the
+ordered-phase replay; the CPU candidate matches phases0/1/2/3 with zero sampled
+RGB error against the authenticated fallback-aware reference. This retains the
+same sparse observation limits as the ARM proof, without changing the decoder,
+frame scheduling or replay tolerance.
+
+Root Spark2 archive: `AluminOS-parent-cpu-video/x86-recipe/target/xtask/logs/`:
+original `run-1793435856242065883-1769871`, candidate
+`run-1793436247659870844-1843260`. `x86-matched-runs.json` authenticates source
+equality; `x86-positive-replay01.json` and `x86-negative-replay01.json` retain
+the independent replay results. Reproduce with `replay.py BOOT
+REFERENCE/reference.rgb` above. Candidate captures199/364/522/691 provide the
+four ordered phases.
+
+Full audio/media acceptance remains false. Actual native PCM retirement
+completes193920 frames with384075 nonzero samples, which is not playback proof.
+Independent AAC reference comparison retains a startup extent discrepancy;
+WAV-only opposite-channel criteria also do not apply to this AAC source. The
+separate ordinary x86 BrowserAudio run fails its unchanged audible extent
+requirement. See `tests/x86-platform/README.md` and the retained
+`artifacts/x86-platform/browser-audio01/` proof rather than promoting an Ended
+indicator or completion counter to a full pass.
