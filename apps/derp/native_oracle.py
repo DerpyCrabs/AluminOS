@@ -233,3 +233,11 @@ def primary_content_rendered(width,height,pixels):
     if (width,height)!=(1024,768) or len(pixels)!=width*height*3:return False
     return len({bytes(pixels[(y*width+x)*3:(y*width+x)*3+3])
                 for y in range(130,180) for x in range(50,500)})>8
+
+def clipboard_fixture_writable(config):
+    """Reject a read-only acceptance fixture before sending paste/cut input."""
+    expected=['Source','CopyTarget','MoveTarget']
+    if config.get('editableFolders')!=expected:return False
+    roots=config.get('mediaRoots')
+    return (isinstance(roots,list) and len(roots)==1 and roots[0].get('namespaced') is False
+            and roots[0].get('editableFolders')==expected)

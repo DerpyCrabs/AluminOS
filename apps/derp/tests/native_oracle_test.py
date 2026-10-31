@@ -162,6 +162,14 @@ class NativeFeedHandoff(unittest.TestCase):
         changed=serial.replace('Shell retirement collected view=3',rogue+'Shell retirement collected view=3')
         self.assertIsNone(oracle.feed_handoff(changed,3,3,49,17))
 
+class ClipboardFixture(unittest.TestCase):
+    def test_fixture_requires_the_same_three_editable_directories_as_arm(self):
+        folders=['Source','CopyTarget','MoveTarget']
+        config={'editableFolders':folders,'mediaRoots':[{'namespaced':False,'editableFolders':folders}]}
+        self.assertTrue(oracle.clipboard_fixture_writable(config))
+        for bad in ({},dict(config,editableFolders=[]),dict(config,editableFolders=['Source','CopyTarget']),dict(config,mediaRoots=[]),dict(config,mediaRoots=[{'namespaced':True,'editableFolders':folders}])):
+            self.assertFalse(oracle.clipboard_fixture_writable(bad))
+
 class PrimaryPopulation(unittest.TestCase):
     def test_primary_pixels_are_independent_of_chrome_or_http(self):
         p=bytearray(1024*768*3)

@@ -42,6 +42,10 @@ if a.workflow=='edit':
  if not a.library or not a.library.resolve().is_relative_to(root/'artifacts'):raise ValueError('owned ignored editable library required')
  if (a.library.resolve()/'arm-notes.txt').is_symlink():raise ValueError('editable fixture must be a regular owned file')
  if (a.library.resolve()/'arm-notes.txt').read_bytes()!=b'Derp ARM acceptance document\n':raise ValueError('fresh exact editable fixture required; preserve prior writes')
+if a.workflow=='clipboard':
+ import urllib.request
+ with urllib.request.urlopen(a.origin+'/api/config',timeout=3) as response:
+  if not native.clipboard_fixture_writable(json.loads(response.read())):raise ValueError('clipboard fixture must explicitly permit Source, CopyTarget and MoveTarget')
 if a.workflow in ('clipboard','keys','veto'):
  if not a.library or not a.library.resolve().is_relative_to(root/'artifacts'):raise ValueError('owned ignored library required')
  library=a.library.resolve()
@@ -184,7 +188,7 @@ try:
       for view in (3,4,5,6):
        if view!=3:
         click(85,20);wait(f'feed-popup{view}',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True));click(180,310)
-       wait(f'feed-root{view}',lambda frame,serial:native.ready_for_view(serial,view) and oracle.match_body(*frame,serial,view=view) and oracle.match_overlay(*frame,serial) and listed(frame))
+       wait(f'feed-root{view}',lambda frame,serial:native.ready_for_view(serial,view) and native.library_rows_rendered(*frame,requests()) and oracle.match_body(*frame,serial,view=view) and oracle.match_overlay(*frame,serial) and listed(frame))
        windows[view]=key_window()
        after_requests=len(requests());click(200,330)
        wait(f'feed-source{view}',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=Source&offset=0 status=200' in requests()[after_requests:] and oracle.match_body(*frame,serial,view=view) and child_file(frame))
@@ -511,7 +515,7 @@ try:
       window3=int(re.search(r'ViewKey \{ window: Some\(WindowId\(NodeId\((\d+)\)\)\), key: LeftControl, state: Pressed, modifiers: 4',text())[1])
       result['input_window3']=window3
       click(85,20);wait('new-window-popup',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True));click(180,310)
-      wait('library4',lambda frame,serial:native.ready_for_view(serial,4) and listed(frame) and oracle.match_body(*frame,serial,view=4))
+      wait('library4',lambda frame,serial:native.ready_for_view(serial,4) and native.library_rows_rendered(*frame,requests()) and listed(frame) and oracle.match_body(*frame,serial,view=4))
       click(200,244)
       wait('copy-target',lambda frame,serial:'dir=CopyTarget&offset=0 status=200' in requests() and listed(frame) and oracle.match_body(*frame,serial,view=4))
       destination_window=scheduler.focused_window(text()) if a.workflow=='keys' else None

@@ -730,3 +730,17 @@ A virtual-row-only frame was a real verifier red; the corrected18 controls and
 actual03 populated/02 Loading fixture crops pass. This is a stricter host oracle,
 not another guest run or app change. Source raw PNG05 and its executed old helper
 remain unchanged; its later actual image/input/stop/reopen proofs are independent.
+
+X86 clipboard06 is a retained read-only fixture negative (154.258s). Native
+copy admission succeeds for view3/generation1, Ctrl+V reaches/adopts/completes in
+view4, but native clipboard-read never runs, no host job exists and no copy is
+created. The before/after captures both show the actual empty CopyTarget with
+focused listing. Closest original `file-tools-controller.ts::paste` returns
+immediately when `isPathEditable` is false; our served config incorrectly had
+`editableFolders: []`. Qualified ARM61 explicitly permits Source, CopyTarget,
+MoveTarget. The old backend/config/data stay intact; a fresh owned backend02
+(port32013) now uses exactly those three permissions. No app, binding, focus or
+engine change is involved. The host clipboard helper now rejects the read-only
+fixture before any guest input;19 oracle controls pass. Every normal new library
+also waits for actual file rows before content pointers. Clipboard parity is
+still open until the affected retry completes.
