@@ -206,5 +206,17 @@ The reader now uses only live fixture stdout, with a regression rejecting stale
 copied-log evidence. Fourteen helper controls pass in `server-oracle04.log`.
 Exact retained-frame replay (`server-proof-red-green01.json`) rejects the old
 empty-log path and passes ready/real-file-row/body/overlay/feed prerequisites
-with live stdout. The populated Library capture was inspected; a corrected live
-Connected popup still needs its separate authorized guest.
+with live stdout. The populated Library capture was inspected; that first gate
+had not captured the Connected popup.
+
+The separately authorized corrected gate (`external-backend-session02/` and
+`gc-root-replay01/backend-guest02/`) passes all seven stages with QEMU exit 0 and
+owned backend exit 0. It uses the same diagnostic ELF and old UI13 assets, with
+fresh owned configuration/state/port and verified copied binary/66-file assets.
+It physically launches Library, qualifies actual file rows plus native body/
+overlay proofs and real feed evidence, then opens the Server popup and qualifies
+the green Connected snapshot. The populated Library and Connected captures were
+inspected. Escape dismisses the popup. Raw receipts and hashes are retained in
+the session's `qualification.json`; the failed first gate remains unchanged.
+This proves the bounded external connection interaction, not a GC stability
+fix, in-OS hosting, close veto or complete server-switch lifecycle.
