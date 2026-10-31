@@ -239,3 +239,36 @@ all report zero composition/copy bytes. Receipt/paint/flush stamp counts are
 613/614/1847 and 613/613/1846 respectively. Every measured response has an
 unambiguous guest phase sequence under the analyzer's stated ordering limits.
 Linux4 remains paused. No source changes followed these collections.
+
+## Retained Input02 glyph evidence audit
+
+This is read-only endpoint design evidence from the separate fixed Spark1
+legacy/deadline/legacy Input02 collection, whose wheel nonregression rule fails
+as recorded in `../desktop-media/IDLE-IMPLEMENTATION.md`. It does not replace the
+DOM-marker endpoint, repair its original 50ms failure, or qualify first-glyph
+latency. No fixture, engine timer, collector or guest was changed or rerun.
+
+All 600 key trials have textarea-overlap flushes before the DOM marker: in each
+run 177 keys have one prior flush and 23 have two. Every flush through the verified
+capture remains in the audit, including the two-flush cases and later updates.
+There are no pre-marker captures. The independently inspected first-key raster
+contains a real lowercase `a`; its glyph patch excludes the caret and changes
+from zero to 63 dark pixels. Blank and first-key full PNG hashes respectively
+`22131344b3b4fbca1c1a46504928dbc157fcbea2452c90d69d237a4810eda232` and
+`360d144b4c31807f2ea7ed1ebde5bb90091f113ec4b9d0205dd24555858c5562`
+match across all three policies. These post-marker pixels do not establish when
+the glyph first became visible.
+
+A future separate endpoint needs authenticated glyph raster content tied to a
+complete publication history, explicit handling of two-flush/ambiguous cases,
+and its own predeclared matched collection. It must retain every attempted trial
+and cannot select the earliest rectangle as a passing glyph timestamp. Physical
+text reset/warm-up inputs must also remain in its trace; the existing fixture's
+100ms DOM-input debounce must remain unchanged.
+
+Spark1 root is `/home/crab/Projects/AluminOS-perf-20261031-t3-e47bbcd0/`.
+Raw audit is `target/glyph-audit01/{summary.json,complete-key-flushes.json,audit.log}`
+with raster receipts and original Input02 capture paths. Exact offline
+reproduction is `python3 -B target/audit_glyph_input02.py`; it reads frozen inputs
+and only rewrites derived ignored audit output. No first-glyph percentile or
+acceptance result was computed.
