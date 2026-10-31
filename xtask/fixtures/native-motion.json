@@ -1,0 +1,16 @@
+{
+  "format": "H.264 baseline yuv420p + AAC stereo",
+  "width": 320,
+  "height": 180,
+  "fps": 8,
+  "seconds": 4,
+  "frames": 32,
+  "bytes": 77601,
+  "sha256": "0e5a356f5733e44c174f48dd2cf3ef0480dd005058cdfae569841e2fdf5518b9",
+  "generator": "tests/desktop-media/prepare_video.py",
+  "generator_sha256": "febc083726e4699948ed6d08ea6892e5a816ba5cce84e2ea26dd2a6cf8fb0818",
+  "host_encoder_sha256": "dbb8cc21c4b4e0e9bbb750cf74f7af6b023199e1b311eb2f6aec31c9722ceb88",
+  "source_rgb_sha256": "5213eecce38ea31aa44fe9dfd1429fb5e57b00d65022cb2989d54f54b6806f0b",
+  "independent_decoded_rgb_sha256": "bc3b9e1433dbce7c44c2f7d06723af6742a63e9779d21205c284b6549f66d813",
+  "independent_decoded_wav_sha256": "b77543ee9c205c1e4b44f5785de126a614f46ff1ca0e9b2e844b1a314d8dff36"
+}

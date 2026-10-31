@@ -43,3 +43,35 @@ The experimental selection is
 It is **unaccepted**. Browser linking, real MP4 presentation, frame order,
 audio and affected browser regression gates are still pending. Unit controls
 and freezer success are not a rendered-video claim.
+
+## Explicit browser video lane
+
+`cargo xtask run --target aarch64 --case browser-video --timeout 120` uses the
+existing BrowserAudio one-CPU8GiB feature/hardware contract, normalv6 PCM object
+and isolated18443 fixture. It is excluded from ALL and rejects shell/derp/idle
+and other audio diagnostic overrides. Select exactly the CPU candidate above
+or the original d931 negative, with their explicit trial stores. Existing
+audio/default/desktop-media selection remains unchanged. The fixture is the
+preserved320x180,32-frame H.264/AAC clip from prepare_video.py, now consumed by
+TLS/range/identity tests; its concise catalog is xtask/fixtures/native-motion.json.
+The controller physically starts genuine media and records playback/final Ended
+scanouts. The case deliberately stays unverified pending independent review.
+
+Initial matched guest01 is **not colour-qualified**. Original d931 run
+1793429181923349124-526946 shows no video; CPU candidate run
+1793429248646123900-540669 visibly renders changing quadrants/moving square.
+All8356 frozen source files are identical. Both fetch the exact clip and complete
+193440 PCM frames/nonzero384075, then reach rendered Ended/acknowledged QMP quit.
+However the existing independent RGB-reference oracle rejects both: the new
+candidate's rendered colour error exceeds its unchanged24-level tolerance.
+Colour metadata/default interpretation remains under investigation; this result
+must not be promoted as a video pass. Both raw runs and their failed
+cpu-video-replay.json remain in the external review/target/xtask/logs archive.
+Representative actual captures and independent source comparison are also under
+ignored target/parallel-arm-integration/cpu-video-review/ on the coordinator.
+
+ARM host checks pass:45 library,19 binary and2 profile tests (three existing
+ignored), real MP4 TLS/ranges/changed-input rejection, unchanged WAV/FLAC and
+navigation fixtures. Setup failures (missing remote PATH) remain in host01/02;
+host03 is the successful run. No source/decoder correction or oracle tolerance
+change was made after these guest results.

@@ -2,6 +2,7 @@ pub mod smp;
 pub mod host_clock;
 pub mod browser;
 pub mod desktop_media;
+pub mod video;
 pub mod network;
 pub mod launch;
 pub mod display;

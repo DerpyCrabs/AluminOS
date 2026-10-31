@@ -586,6 +586,8 @@ version = 1
 
 "xtask/src/desktop_media.rs" = 0 # Explicit host-only combined profile input selection.
 "xtask/tests/desktop_media.rs" = 0 # Closed ARM desktop/media launch regressions.
+"xtask/src/video.rs" = 0 # Explicit host-only CPU presentation candidate qualification.
+"xtask/tests/video.rs" = 0 # Closed candidate, unchanged hardware and normal audio controls.
 
 "drivers/block/src/lib.rs" = 0
 "drivers/virtio/src/block.rs" = 0

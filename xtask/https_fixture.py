@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Per-invocation authenticated TLS fixture; stdout is an exact evidence protocol."""
 import http.server
+import hashlib
 import json
 import os
 import re
@@ -88,6 +89,14 @@ document.getElementById('pause').onclick=()=>{media.pause();render()};
 document.getElementById('replace').onclick=()=>{started=false;media.load();render()};
 media.onplaying=render;media.onpause=render;media.onended=()=>{media.pause();render()};</script>'''
     return page.replace(b'/native-tone.wav',f'/native-tone.{codec}'.encode())
+
+
+def native_video_page():
+    # Same physical media controls and genuine state events as the audio gate.
+    # No synthetic frames, poster, autoplay, timer or scheduling workaround.
+    return native_audio_page().replace(b'Native audio fixture',b'Native video fixture').replace(
+        b'<audio id="media" preload="auto" src="/native-tone.wav"></audio>',
+        b'<video id="media" preload="auto" src="/native-motion.mp4" style="position:absolute;left:80px;top:440px;width:320px;height:180px"></video>')
 
 
 def shell_navigation_page(nonce, page, visit):
@@ -232,12 +241,14 @@ window.inputLatency={sequence:0,keys:0,wheels:0,scrolls:0,scrollTop:0};
 </script><meta name="fixture-nonce" content="''' + nonce + '">').encode()
 
 
-def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443, shell_input=False):
+def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443, shell_input=False, video=False):
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
     audio_codec=(directory/'audio-codec').read_text().strip() if (directory/'audio-codec').exists() else 'wav'
     if audio_codec not in ('wav','flac'):raise ValueError('unsupported audio fixture codec')
+    if video and hashlib.sha256((directory/'native-motion.mp4').read_bytes()).hexdigest()!='0e5a356f5733e44c174f48dd2cf3ef0480dd005058cdfae569841e2fdf5518b9':
+        raise ValueError('video fixture identity mismatch')
     navigation_visit=0
     navigation_lock=threading.Lock()
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -299,6 +310,27 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
         def do_GET(self):
             nonlocal navigation_visit
             if self.derp_proxy(): return
+            if self.path=='/native-motion.mp4' or (video and self.path=='/native-audio'):
+                if not video:self.send_error(404);return
+                if self.headers.get_all('Host')!=['aluminos.test']:self.send_error(400);return
+                media=self.path=='/native-motion.mp4'
+                payload=(directory/'native-motion.mp4').read_bytes() if media else native_video_page()
+                code=200;start=0;end=len(payload)-1
+                requested=self.headers.get('Range') if media else None
+                if requested:
+                    match=re.fullmatch(r'bytes=(\d+)-(\d*)',requested)
+                    if not match or int(match[1])>=len(payload):self.send_error(416);return
+                    start=int(match[1]);end=min(int(match[2]) if match[2] else end,end)
+                    if end<start:self.send_error(416);return
+                    code=206
+                self.send_response(code)
+                self.send_header('Content-Type','video/mp4' if media else 'text/html; charset=utf-8')
+                if code==206:self.send_header('Content-Range',f'bytes {start}-{end}/{len(payload)}')
+                self.send_header('Accept-Ranges','bytes');self.send_header('Content-Length',str(end-start+1))
+                self.send_header('Connection','close');self.end_headers()
+                self.wfile.write(payload[start:end+1]);self.close_connection=True
+                print(f'NATIVE VIDEO {"MEDIA" if media else "PAGE"} path={self.path} response={code} bytes={end-start+1} nonce={nonce}',flush=True)
+                return
             if self.path.startswith('/shell-navigation/'):
                 if not shell_input or self.path not in ('/shell-navigation/a','/shell-navigation/b'):
                     self.send_error(404);return
@@ -444,4 +476,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_desktop_media':serve_desktop_media, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])

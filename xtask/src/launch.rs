@@ -245,6 +245,7 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
     if case==ImageCase::BrowserDesktopMedia {return include_bytes!("../../board/qemu-virt/browser-desktop-media-launch-contract.txt");}
+    if case==ImageCase::BrowserVideo {return include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt");}
     if case==ImageCase::BrowserAudio {return if audio_browser_memory().expect("audio memory")=="8192M" {
         include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt")
     } else {include_bytes!("../../board/qemu-virt/browser-audio-launch-contract.txt")};}
