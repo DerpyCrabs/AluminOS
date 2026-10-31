@@ -98,6 +98,37 @@ fn native_window_snapshot_uses_compositor_order_live_identity_and_close_phase() 
 }
 
 #[test]
+fn transient_output_contraction_restores_window_geometry_on_growth() {
+ let mut d=Desktop::new(2366,1273).unwrap();let mut r=Registry::new(3);
+ let wanted=Rect{x:48,y:88,width:720,height:520};
+ let app=r.create(&mut d,WindowRole::Application,wanted,color()).unwrap();let w=r.window(app).unwrap();
+ r.reflow_output(&mut d,323,258).unwrap();assert_eq!(d.bounds(w),Some(Rect{x:0,y:40,width:323,height:218}));
+ r.reflow_output(&mut d,2366,1273).unwrap();assert_eq!(d.bounds(w),Some(wanted));
+}
+
+#[test]
+fn user_geometry_replaces_pre_contraction_preference_and_close_preserves_it() {
+ let mut d=Desktop::new(1024,768).unwrap();let mut r=Registry::new(3);
+ let original=Rect{x:48,y:88,width:720,height:520};
+ let app=r.create(&mut d,WindowRole::Application,original,color()).unwrap();
+ r.reflow_output(&mut d,323,258).unwrap();
+ // Explicitly accepting the current size is still a user preference.
+ let chosen=d.bounds(r.window(app).unwrap()).unwrap();r.set_bounds(&mut d,app,chosen).unwrap();
+ r.reflow_output(&mut d,1024,768).unwrap();assert_eq!(d.bounds(r.window(app).unwrap()),Some(chosen));
+ r.set_bounds(&mut d,app,original).unwrap();r.reflow_output(&mut d,323,258).unwrap();
+ let token=r.begin_close(app).unwrap();r.finish_close(&mut d,token,true).unwrap();
+ r.reflow_output(&mut d,1024,768).unwrap();r.reopen(&mut d,app).unwrap();
+ assert_eq!(d.bounds(r.window(app).unwrap()),Some(original));
+ let moved=Rect{x:72,y:96,width:600,height:460};
+ d.set_bounds(r.window(app).unwrap(),moved).unwrap(); // system-owned legacy drag
+ r.reflow_output(&mut d,640,480).unwrap();r.reflow_output(&mut d,1024,768).unwrap();
+ assert_eq!(d.bounds(r.window(app).unwrap()),Some(moved));
+ assert!(r.set_bounds(&mut d,app,Rect{x:-1,..original}).is_err());
+ r.reflow_output(&mut d,640,480).unwrap();r.reflow_output(&mut d,1024,768).unwrap();
+ assert_eq!(d.bounds(r.window(app).unwrap()),Some(moved));
+}
+
+#[test]
 fn output_reflow_negotiates_each_live_view_even_after_an_unfinished_previous_mode() {
  let mut d=Desktop::new(1024,768).unwrap();let mut r=Registry::new(3);
  let a=r.create(&mut d,WindowRole::Browser,Rect{x:32,y:72,width:960,height:640},color()).unwrap();
@@ -109,10 +140,10 @@ fn output_reflow_negotiates_each_live_view_even_after_an_unfinished_previous_mod
  let first=r.reflow_output(&mut d,640,480).unwrap();assert_eq!(first,expected);
  assert_eq!(first.iter().map(|(_,b)|(b.width,b.height-36)).collect::<Vec<_>>(),vec![(640,404),(640,404)]);
  assert!(!first.iter().any(|(w,_)|*w==wc));assert!(d.bounds(wc).is_some());
- // Growth leaves window sizes unchanged. Reissue both current sizes because
- // their previous negotiations can still be queued/Busy on the engine owner.
- assert_eq!(r.reflow_output(&mut d,1280,720).unwrap(),expected);
- assert_eq!(r.reflow_output(&mut d,800,600).unwrap(),expected);
+ // Growth restores preferred geometry, and still negotiates every live view
+ // because a previous viewport delivery can remain queued/Busy.
+ assert_eq!(r.reflow_output(&mut d,1280,720).unwrap(),vec![(wa,Rect{x:32,y:72,width:960,height:640}),(wb,Rect{x:100,y:100,width:720,height:520})]);
+ assert_eq!(r.reflow_output(&mut d,800,600).unwrap(),vec![(wa,Rect{x:0,y:40,width:800,height:560}),(wb,Rect{x:80,y:80,width:720,height:520})]);
  r.finish_close(&mut d,stopped_later,false).unwrap();
  assert_eq!(r.reflow_output(&mut d,640,480).unwrap().len(),3);
 }
@@ -160,6 +191,6 @@ fn unsupported_shell_output_rejects_without_partial_desktop_mutation() {
  }
  assert!(!r.finish_close(&mut d,closing,false).unwrap());
  // The contract applies even when no placement would execute validation.
- let empty=Registry::new(3);let mut empty_desktop=Desktop::new(640,480).unwrap();
+ let mut empty=Registry::new(3);let mut empty_desktop=Desktop::new(640,480).unwrap();
  assert!(empty.reflow_output(&mut empty_desktop,640,64).is_err());
 }

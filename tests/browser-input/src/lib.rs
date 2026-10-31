@@ -201,6 +201,35 @@ mod shell_routing_tests {
   Event::Absolute{axis:Axis::X,position:((x*65535+511)/1023)as u16},
   Event::Absolute{axis:Axis::Y,position:((y*65535+383)/767)as u16}]}
  #[test]
+ fn motion_burst_keeps_front_and_latest_without_delaying_button_edges() {
+  let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();let w=d.add_window(Rect{x:32,y:72,width:960,height:640},Color::rgba(255,255,255,255)).unwrap();
+  let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+  seat.batch(&mut d,w,&motion(200,200),&mut q).unwrap();let front=q.front().copied();
+  for i in 0..2000 {seat.batch(&mut d,w,&motion(201+i%100,220),&mut q).unwrap();}
+  assert_eq!(q.front().copied(),front,"the front can be inside a reentrant foreign dispatch");
+  assert_eq!(q.len(),2,"undelivered motion must not accumulate behind the front");
+  assert!(matches!(q.back(),Some(Command::ViewPointer{kind:2,x:268,y:112,..})));
+  seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+  for i in 0..2000 {seat.batch(&mut d,w,&motion(210+i%100,230),&mut q).unwrap();}
+  seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
+  let edges:Vec<_>=q.iter().filter_map(|c|if let Command::ViewPointer{kind,buttons,..}=c {(*kind<2).then_some((*kind,*buttons))}else{None}).collect();
+  assert_eq!(edges,[(0,1),(1,0)]);assert!(q.len()<10);
+ }
+ #[test]
+ fn motion_compaction_preserves_wheels_keys_and_target_transitions() {
+  let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();let w=d.add_window(Rect{x:32,y:72,width:960,height:640},Color::rgba(255,255,255,255)).unwrap();
+  let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+  seat.batch(&mut d,w,&motion(200,200),&mut q).unwrap();
+  seat.batch(&mut d,w,&[Event::Scroll{axis:Axis::Y,steps:1},Event::Scroll{axis:Axis::Y,steps:2},Event::Key{key:Key::LeftControl,state:KeyState::Pressed}],&mut q).unwrap();
+  seat.batch(&mut d,w,&motion(220,220),&mut q).unwrap();
+  seat.batch(&mut d,w,&motion(10,10),&mut q).unwrap();
+  assert_eq!(q.iter().filter(|c|matches!(c,Command::ViewPointer{kind:4,..})).count(),2);
+  assert!(q.iter().any(|c|matches!(c,Command::ViewKey{key:Key::LeftControl,..})));
+  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:2,modifiers:2,..} if *id==w)));
+  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:3,..} if *id==w)));
+  assert!(matches!(q.back(),Some(Command::ViewPointer{window:None,kind:2,..})));
+ }
+ #[test]
  fn promoted_ui_input_and_wheel_are_single_report_native_commands() {
   let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();let w=d.add_window(Rect{x:32,y:72,width:960,height:640},Color::rgba(255,255,255,255)).unwrap();
   d.set_shell_interactive_regions(vec![Rect{x:0,y:0,width:1024,height:40},Rect{x:14,y:53,width:340,height:500}]).unwrap();

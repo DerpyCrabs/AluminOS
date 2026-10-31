@@ -23,6 +23,19 @@ pub enum Command {
     Key { key:Key, state:KeyState, modifiers:u32 },
     Wheel { x:i32, y:i32, dx:i32, dy:i32, buttons:u32, modifiers:u32 },
 }
+fn queue_view_pointer(out:&mut VecDeque<Command>,command:Command) {
+    // The front may be in a foreign call which reenters physical polling.
+    // Only replace a later, unadopted move, never a dispatched head or edge.
+    if out.len()>1 {
+        if let (Some(Command::ViewPointer{window:old,kind:2,buttons:old_buttons,modifiers:old_modifiers,..}),
+            Command::ViewPointer{window,kind:2,buttons,modifiers,..})=(out.back(),command) {
+            if (*old,*old_buttons,*old_modifiers)==(window,buttons,modifiers) {
+                *out.back_mut().unwrap()=command;return;
+            }
+        }
+    }
+    out.push_back(command);
+}
 #[derive(Default)]
 pub struct Seat {
     held:u16, caps:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
@@ -125,7 +138,7 @@ impl Seat {
                 out.push_back(Command::ViewPointer{window:old,kind:3,x,y,button:0,buttons:self.buttons,modifiers,dx:0,dy:0});
             }
             let (dx,dy)=wheel.unwrap_or((0,0));
-            out.push_back(Command::ViewPointer{window:target,kind:if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
+            queue_view_pointer(out,Command::ViewPointer{window:target,kind:if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
         }
         self.view_inside=Some(target);
     }

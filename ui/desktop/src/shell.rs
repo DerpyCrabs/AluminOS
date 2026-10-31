@@ -37,6 +37,7 @@ pub struct CloseToken { app: AppWindowId, generation: u64 }
 struct Entry {
     app: AppWindowId, role: WindowRole, bounds: Rect, color: Color,
     live: Option<(WindowId, ViewId)>, closing: Option<CloseToken>,
+    reflowed: Option<Rect>,
 }
 pub struct Registry { entries: Vec<Entry>, next_app: u64, next_view: u64, next_close: u64, adopting: bool }
 impl Registry {
@@ -59,14 +60,14 @@ impl Registry {
         let next=view.0.checked_add(1).ok_or(Error::InvalidNode)?;
         let app=AppWindowId(Self::allocate(&mut self.next_app)?);
         self.next_view=self.next_view.max(next);
-        self.entries.push(Entry{app,role,bounds,color,live:Some((window,view)),closing:None});Ok(app)
+        self.entries.push(Entry{app,role,bounds,color,live:Some((window,view)),closing:None,reflowed:None});Ok(app)
     }
     pub fn create(&mut self, desktop: &mut Desktop, role: WindowRole, bounds: Rect, color: Color) -> Result<AppWindowId, Error> {
         let app=AppWindowId(Self::allocate(&mut self.next_app)?);
         let view=ViewId(Self::allocate(&mut self.next_view)?);
         let window=desktop.add_window(bounds,color)?;
         desktop.focus_window(window)?;
-        self.entries.push(Entry { app, role, bounds, color, live:Some((window,view)), closing:None });
+        self.entries.push(Entry { app, role, bounds, color, live:Some((window,view)), closing:None,reflowed:None });
         self.adopting=false;
         Ok(app)
     }
@@ -90,19 +91,35 @@ impl Registry {
     /// viewport. Include unchanged extents: a previous negotiation may still be
     /// Busy when a second mode supersedes it. Closing producers keep their
     /// retained image until their separate stop/drain handshake completes.
-    pub fn reflow_output(&self,desktop:&mut Desktop,width:u32,height:u32)->Result<Vec<(WindowId,Rect)>,Error> {
+    pub fn reflow_output(&mut self,desktop:&mut Desktop,width:u32,height:u32)->Result<Vec<(WindowId,Rect)>,Error> {
         validate_output(width,height)?;
         // Validate every placement before changing native output geometry.
-        let placements=self.live().filter(|(_,_,_,role,_)|*role!=WindowRole::Shell)
-            .map(|(_,_,window,_,_)|Ok((window,fit_to_output(desktop.bounds(window).ok_or(Error::InvalidNode)?,width,height)?)))
+        let placements=self.entries.iter().enumerate().filter_map(|(index,entry)|
+            entry.live.filter(|_|entry.role!=WindowRole::Shell).map(|(window,_)|(index,entry,window)))
+            .map(|(index,entry,window)|{
+                let current=desktop.bounds(window).ok_or(Error::InvalidNode)?;
+                // A display contraction is temporary. A subsequent explicit
+                // move/resize replaces the preferred geometry instead.
+                let preferred=if entry.reflowed==Some(current) {entry.bounds} else {current};
+                Ok((index,window,preferred,fit_to_output(preferred,width,height)?))
+            })
             .collect::<Result<Vec<_>,Error>>()?;
         desktop.resize_output(width,height)?;
-        for (window,bounds) in placements {
+        for (index,window,preferred,bounds) in placements {
             if desktop.bounds(window)!=Some(bounds) {desktop.set_bounds(window,bounds)?;}
+            self.entries[index].bounds=preferred;self.entries[index].reflowed=Some(bounds);
         }
         self.ordered_live(desktop).filter_map(|(_,_,window,_,closing)|{
             if closing {None} else {Some(desktop.bounds(window).map(|b|(window,b)).ok_or(Error::InvalidNode))}
         }).collect()
+    }
+    /// An explicit user geometry request supersedes any pre-contraction size,
+    /// even when it happens to equal the current clamped bounds.
+    pub fn set_bounds(&mut self,desktop:&mut Desktop,id:AppWindowId,bounds:Rect)->Result<(),Error> {
+        let entry=self.entries.iter_mut().find(|e|e.app==id && e.closing.is_none()).ok_or(Error::InvalidNode)?;
+        let window=entry.live.ok_or(Error::InvalidNode)?.0;
+        if fit_window(desktop,bounds)?!=bounds {return Err(Error::InvalidNode);}
+        desktop.set_bounds(window,bounds)?;entry.bounds=bounds;entry.reflowed=None;Ok(())
     }
     pub fn role(&self, id: AppWindowId) -> Option<WindowRole> {
         Some(self.entries.iter().find(|e|e.app==id)?.role)
@@ -124,7 +141,8 @@ impl Registry {
             let window=entry.live.ok_or(Error::InvalidNode)?.0;
             let bounds=desktop.bounds(window).ok_or(Error::InvalidNode)?;
             desktop.remove_window(window)?;
-            entry.bounds=bounds;entry.live=None;
+            if entry.reflowed!=Some(bounds) {entry.bounds=bounds;}
+            entry.live=None;entry.reflowed=None;
         }
         entry.closing=None;Ok(ready)
     }
@@ -135,6 +153,6 @@ impl Registry {
         let view=ViewId(Self::allocate(&mut self.next_view)?);
         let window=desktop.add_window(bounds,entry.color)?;
         desktop.focus_window(window)?;
-        entry.bounds=bounds;entry.live=Some((window,view));Ok(view)
+        entry.reflowed=Some(bounds);entry.live=Some((window,view));Ok(view)
     }
 }

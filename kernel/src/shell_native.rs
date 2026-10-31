@@ -60,7 +60,7 @@ pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u
   let (_,_,w,_,_)=s.window_registry.live().find(|(app,_,_,_,closing)|app.0==id && !closing)?;let old=s.desktop.bounds(w)?;
   let requested=aluminos_scene::Rect{x,y,width,height};
   if aluminos_desktop::shell::fit_window(&s.desktop,requested).ok()?!=requested {return None;}
-  s.desktop.set_bounds(w,requested).ok()?;
+  s.window_registry.set_bounds(&mut s.desktop,aluminos_desktop::shell::AppWindowId(id),requested).ok()?;
   s.shell_revision=s.shell_revision.checked_add(1)?;
   Some((old.width!=width||old.height!=height,w,width,body_height))
  });
