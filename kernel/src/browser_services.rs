@@ -596,10 +596,16 @@ impl State {
         Ok(())
     }
     pub unsafe fn present(&mut self, f: &aluminos_browser_services::Frame) -> Result<(), ()> {
-        if self.stopped || f.view_id != self.view_id {
+        // Validate the live producer identity before inspecting foreign pixels.
+        // The x86 closure publishes owned snapshots for shell and browser views;
+        // copy_image validates shape/stride/format while that Frame is still live.
+        if !self.accepts_view(f.view_id) {
             return Err(());
         }
         let image = unsafe { aluminos_browser_services::copy_image(f) }.map_err(|_| ())?;
+        if f.view_id != self.view_id {
+            return self.present_image(f.view_id,image);
+        }
         self.desktop
             .set_content(self.window, image)
             .map_err(|_| ())?;

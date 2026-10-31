@@ -360,3 +360,28 @@ helper, obsolete header and unconditional surface-header compile failures remain
 in `artifacts/shell/x86-parity/`. Final per-object commands/provenance and object
 headers are retained there. This is build acceptance only: actual x86 shell,
 retained snapshot handoff, input, mode, navigation and close gates remain pending.
+
+The original x86 closure uses the existing cloned, owned BGRA `Frame` callback.
+`State::present` now validates the live view identity before reading pixels and
+routes copied shell/secondary images through the same retained Desktop. Shape,
+stride, format and premultiplied bytes are validated by `copy_image`; the immutable
+Image owns its bytes before the exactly-once foreign Frame release, outside the
+State borrow. The primary branch and original archives remain unchanged. This
+fallback performs full snapshot copies; it is not a zero-copy performance claim.
+
+Actual Spark2 Q35/TCG 8GiB/one-CPU regression12 rejects shell frames while its
+primary page renders. Regression13, differing only in `kernel/src/browser_services.rs`,
+shows the real EffectWeb panel and physically opened launcher over a populated
+primary; retained body/overlay equality and white/wrong-view negatives pass:
+
+```
+python3 -B tests/shell-replay/verify_snapshot.py RED_DIR GREEN_DIR BEFORE_MANIFEST AFTER_MANIFEST
+```
+
+Data: `artifacts/shell/x86-parity/snapshot12-red-input` and
+`snapshot13-green-input`; manifests are under frozen runs
+`run-1793435738128195529-1746026` and `run-1793435845947819863-1767741`.
+The latter also passes primary revision-veto/clipboard interactions, but its full
+input run times out with URL keys still processing. It does not qualify secondary
+input, close, navigation or modes. The bounded driver is being corrected to await
+actual x86 UI key completions before starting the document deadline.
