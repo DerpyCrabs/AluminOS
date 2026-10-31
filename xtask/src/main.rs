@@ -10,6 +10,9 @@ use xtask::{classify, classify_memory_probe, qemu_args_for_case, Arch, ImageCase
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TOOLCHAIN: &str = "nightly-2026-10-26";
 fn image_feature(arch:Arch,case:ImageCase)->Option<&'static str> {
+    if arch==Arch::X86_64 && case==ImageCase::BrowserDesktopMedia && env::var("ALUMINOS_LOCAL_DESKTOP").as_deref()==Ok("1") {
+        return Some("test-browser-local-desktop");
+    }
     if case==ImageCase::BrowserAudio {
         let large=xtask::launch::audio_browser_memory().expect("audio memory")=="8192M";
         let controls=env::var("ALUMINOS_AUDIO_CONTROL_TEST").as_deref()==Ok("1");
@@ -19,6 +22,13 @@ fn image_feature(arch:Arch,case:ImageCase)->Option<&'static str> {
         });
     }
     if arch==Arch::X86_64 && case==ImageCase::SmpMemory {Some("test-x86-smp-memory")}else{case.feature()}
+}
+fn local_desktop_build(action:&str,target:&str,case:Option<ImageCase>,selector:Option<&str>)->Result<bool> {
+    match selector {
+        None=>Ok(false),
+        Some("1") if action=="build" && target=="x86_64" && case==Some(ImageCase::BrowserDesktopMedia)=>Ok(true),
+        _=>Err("local desktop is an explicit x86 combined build; launch its separate native-host contract".into()),
+    }
 }
 fn shell_input_feature(arch:Arch,case:ImageCase,selector:Option<&str>,shell:bool,other_url:bool)->Result<Option<&'static str>> {
     let Some(selector)=selector else{return Ok(None);};
@@ -266,7 +276,9 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     fs::copy(&kernel, fat.join("kernel"))?;
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
     fs::write(fat.join("limine.conf"), limine_config(arch, case))?;
-    fs::write(fat.join("launch-contract"), if case.uses_network() { xtask::launch::network_contract_for_case(arch, case) } else { xtask::launch::contract_for_case(arch, case) })?;
+    fs::write(fat.join("launch-contract"), if env::var("ALUMINOS_LOCAL_DESKTOP").as_deref()==Ok("1") {
+        include_bytes!("../../board/qemu-q35/local-desktop-launch-contract.txt").as_slice()
+    } else if case.uses_network() { xtask::launch::network_contract_for_case(arch, case) } else { xtask::launch::contract_for_case(arch, case) })?;
     if case.uses_network() {
         let fixture = output.join("https");
         xtask::network::prepare(&fixture)?;
@@ -1054,6 +1066,7 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("cargo").args(["test","--locked","-p","xtask","--test","browser","--lib","--bin","xtask"]).current_dir(root))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_navigation_fixture.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/board-network-clock/test_clock.py")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     architecture_check(root)
@@ -1256,6 +1269,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
 fn run() -> Result<()> {
     let requested: Vec<String> = env::args().skip(1).collect();
     let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
+    let _local_desktop=local_desktop_build(&action,&target,selected_case,env::var("ALUMINOS_LOCAL_DESKTOP").ok().as_deref())?;
     let x86_inputs = xtask::x86_inputs::Selection::select(
         target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
             && matches!(action.as_str(), "build" | "run" | "test"),
@@ -1735,5 +1749,33 @@ mod derp_origin_regression {
         for case in ImageCase::ALL {
             assert_eq!(derp_origin_allowed(Arch::Aarch64,case),case.is_diagnostic_browser());
         }
+    }
+}
+
+#[cfg(test)]
+mod local_desktop_regression {
+    use super::*;
+    #[test]
+    fn local_profile_is_build_only_and_never_changes_default_test_admission() {
+        assert!(!local_desktop_build("run","aarch64",Some(ImageCase::BrowserGpu),None).unwrap());
+        assert!(local_desktop_build("build","x86_64",Some(ImageCase::BrowserDesktopMedia),Some("1")).unwrap());
+        for action in ["run","test","host-test","demo"] {
+            assert!(local_desktop_build(action,"x86_64",Some(ImageCase::BrowserDesktopMedia),Some("1")).is_err());
+        }
+        for (target,case,value) in [("aarch64",ImageCase::BrowserDesktopMedia,"1"),("x86_64",ImageCase::BrowserGpu,"1"),("x86_64",ImageCase::BrowserDesktopMedia,"0")] {
+            assert!(local_desktop_build("build",target,Some(case),Some(value)).is_err());
+        }
+    }
+    #[test]
+    fn native_host_contract_keeps_the_qualified_guest_hardware() {
+        let fields=|text:&str|text.lines().filter_map(|line|line.split_once('=')).map(|(k,v)|(k.to_owned(),v.to_owned())).collect::<std::collections::BTreeMap<_,_>>();
+        let base=fields(include_str!("../../board/qemu-q35/browser-desktop-media-launch-contract.txt"));
+        let actual=fields(include_str!("../../board/qemu-q35/local-desktop-launch-contract.txt"));
+        for (key,value) in &base {
+            if !["qemu-sha256","libslirp-sha256","audio-backend"].contains(&key.as_str()){assert_eq!(actual.get(key),Some(value),"{key}");}
+        }
+        assert_eq!(actual["qemu-sha256"],pin("qemu_x86_desktop_audio_binary"));
+        assert_eq!(actual["libslirp-sha256"],pin("libslirp_x86_desktop_audio_shared"));
+        assert_eq!(actual["host-architecture"],"x86_64");
     }
 }

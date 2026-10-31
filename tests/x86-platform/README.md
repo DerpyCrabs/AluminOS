@@ -1,5 +1,24 @@
 # x86 device parity checkpoint
 
+## Explicit persistent local desktop
+
+`ALUMINOS_LOCAL_DESKTOP=1 cargo xtask build --target x86_64 --case
+browser-desktop-media` selects only the separate native-host delivery contract
+and `test-browser-local-desktop` feature. Normal run/test/demo profiles remain
+unchanged. The build still requires the separately pinned x86 CPU candidate,
+normal PCM object, authenticated compiler inputs and real backend/assets.
+The native emulator is x86-host binary cea772a1…, distinct from ARM-host6590…;
+the chosen guest CPU/clock remains the qualified one-CPU system-TCG profile.
+KVM availability in the emulator is not a claim of KVM guest qualification.
+
+The desktop retains fresh launch-clock admission and checked timestamp addition,
+but later reads do not expire at the diagnostic browser450s horizon. Legacy
+network300s and browser450s tests retain their exact limits. The same seven
+clock controls pass in legacy, browser and local-desktop configurations, and
+two host controls enforce build-only selection and unchanged guest hardware.
+This is delivery preparation; actual local interaction/media proof is recorded
+separately under ignored `target/local-current-desktop/`.
+
 The user's x86 parity continuation supersedes historical ARM-only admission.
 This branch starts at reviewed main `7fd2d73` and excludes experimental native-idle
 and shell-bootstrap work. Legacy idle remains unchanged. No new unsafe code,

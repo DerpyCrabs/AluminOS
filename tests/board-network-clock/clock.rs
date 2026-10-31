@@ -59,7 +59,7 @@ const SECOND:u64=1_000_000_000;
     let c=x86::Clock::new(1000,SECOND).unwrap();
     let budget=if cfg!(feature="test-browser"){450}else{300};
     for now in [0,1,SECOND,300*SECOND,300*SECOND+1,450*SECOND,450*SECOND+1,u64::MAX] {
-        let expected=if now<=budget*SECOND {Some((1000+now/SECOND,(now%SECOND)as u32))}else{None};
+        let expected=if now<=budget*SECOND || cfg!(feature="test-browser-local-desktop") {Some((1000+now/SECOND,(now%SECOND)as u32))}else{None};
         assert_eq!(c.read(now),expected);
     }
     assert!(x86::Clock::new(1000,budget*SECOND).is_some());

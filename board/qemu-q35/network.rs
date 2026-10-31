@@ -26,7 +26,7 @@ pub fn wall_time(stamp: u64, now_ns: u64) -> Option<(u64, u32)> {
 // admission is a separate finite450s profile, never an unbounded wall clock.
 const OWNER_BUDGET_NS: u64 = if cfg!(feature="test-browser") {450_000_000_000} else {300_000_000_000};
 fn owner_wall_time(stamp:u64,now_ns:u64)->Option<(u64,u32)> {
-    if now_ns>OWNER_BUDGET_NS {return None;}
+    if now_ns>OWNER_BUDGET_NS && !cfg!(feature="test-browser-local-desktop") {return None;}
     Some((stamp.checked_add(now_ns/1_000_000_000)?,(now_ns%1_000_000_000)as u32))
 }
 /// Owned wrapper retaining the qualified reset-relative x86 clock policy.
@@ -35,6 +35,9 @@ fn owner_wall_time(stamp:u64,now_ns:u64)->Option<(u64,u32)> {
 pub struct Clock { stamp: u64 }
 impl Clock {
     pub fn new(stamp: u64, now_ns: u64) -> Option<Self> {
+        // Retain fresh-launch admission even for the persistent local desktop.
+        // Only later reads drop the finite diagnostic workload horizon.
+        if now_ns>OWNER_BUDGET_NS {return None;}
         owner_wall_time(stamp, now_ns)?;
         Some(Self { stamp })
     }

@@ -47,6 +47,10 @@ fn main() {
         format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
     });
     let target = env::var("TARGET").unwrap();
+    if env::var_os("CARGO_FEATURE_TEST_BROWSER_LOCAL_DESKTOP").is_some() {
+        assert!(target=="x86_64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_BROWSER_DESKTOP_MEDIA").is_some()
+            && env::var_os("CARGO_FEATURE_TEST_SMP").is_none(), "local desktop requires the explicit single-CPU x86 combined profile");
+    }
     // The pinned ARM entry exports the legacy diagnostic observer; the
     // original x86 entry does not. Functional shell metadata is independent.
     println!("cargo:rustc-check-cfg=cfg(aluminos_entry_observer)");
