@@ -496,6 +496,7 @@ impl State {
     pub fn window_for_view(&self,view:u64)->Option<WindowId> {
         self.window_registry.window(self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view))?)
     }
+    pub fn is_shell_view(&self,view:u64)->bool{view!=0 && !self.stopped && self.shell_view==Some(view)}
     pub fn accepts_view(&self, view: u64) -> bool { !self.stopped && (self.window_for_view(view).is_some() || self.shell_view==Some(view)) }
     pub fn replace_backing_stores(&mut self, view: u64) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }

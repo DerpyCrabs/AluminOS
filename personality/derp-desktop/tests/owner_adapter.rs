@@ -3,11 +3,12 @@
 extern crate alloc;
 use aluminos_desktop::{
     Desktop,
-    shell::{Registry, WindowRole},
+    shell::{Registry, WindowRole, ViewId},
 };
 use aluminos_executor::Task;
 use aluminos_scene::{Color, Rect};
 use std::cell::{Cell, RefCell};
+include!("support/attachment_fixture.rs");
 use std::alloc::{GlobalAlloc,Layout,System};
 thread_local! {static FAIL_URL_ALLOCATION:Cell<u8>=const{Cell::new(0)};}
 struct TestAllocator;
@@ -26,6 +27,9 @@ unsafe impl GlobalAlloc for TestAllocator {
 }
 #[global_allocator]static TEST_ALLOCATOR:TestAllocator=TestAllocator;
 thread_local! {
+    static SHELL_ATTACHMENT:Cell<Option<u64>>=const{Cell::new(None)};
+    static COMPOSITION_STOPPED:Cell<bool>=const{Cell::new(false)};
+    static ATTACHMENT_REVISION:Cell<u64>=const{Cell::new(1)};
     static VETO_CONNECTION_CLOSE:Cell<bool>=const{Cell::new(false)};
     static CLOSE_REQUESTS:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
     static FEED_DELIVERIES:RefCell<Vec<(u64,u64,u64,u32)>>=const{RefCell::new(Vec::new())};
@@ -71,6 +75,16 @@ mod browser_owner {
     }
     impl BrowserOwner {
         pub fn assert_owner(&self) {}
+        pub fn state<R>(&self,f:impl FnOnce(&mut AttachmentState<'_>)->R)->R{
+            let _mask=self.irq_mask();assert!(!BORROW.with(|b|b.replace(true)));
+            let result=COMPOSITION.with(|composition|{
+                let mut composition=composition.borrow_mut();let(desktop,registry)=composition.as_mut().unwrap();
+                let window=registry.live().find(|(_,_,_,role,_)|*role==WindowRole::Browser).unwrap().2;
+                let mut state=AttachmentState{desktop,window,view_id:1,shell_view:SHELL_ATTACHMENT.with(Cell::get),stopped:COMPOSITION_STOPPED.with(Cell::get),scanout:None,scanout_source:None,shell_revision:ATTACHMENT_REVISION.with(Cell::get)};
+                let result=f(&mut state);SHELL_ATTACHMENT.with(|v|v.set(state.shell_view));COMPOSITION_STOPPED.with(|v|v.set(state.stopped));ATTACHMENT_REVISION.with(|v|v.set(state.shell_revision));result
+            });BORROW.with(|b|assert!(b.replace(false)));result
+        }
+
         pub fn composition_changed(&self) {
             assert!(!BORROW.with(Cell::get));
             assert!(adapter::native_borrows_clear());
@@ -161,6 +175,11 @@ mod browser_owner {
 }
 mod adapter {
     include!("../../../kernel/src/derp_native.rs");
+    pub(super) fn snapshot_status(view:u64)->u32{
+        let mut output=aluminos_derp_desktop::connection::Output::default();
+        // SAFETY: local aligned demand-query output remains valid until return.
+        unsafe{aluminos_derp_v1_connection_snapshot(view,&mut output)}
+    }
     pub(super) fn has_files(view:u64)->bool{RUNTIME.has_files(view).unwrap()}
     pub(super) fn connection()->aluminos_derp::connection::Snapshot{RUNTIME.connection_snapshot(2).unwrap()}
     pub(super) fn select(command:aluminos_derp::connection::Command)->Result<(),aluminos_derp::connection::Failure>{BACKEND.connection_command(ViewId(2),command)}
@@ -278,17 +297,11 @@ fn run_one() {
     };
     foreign();
 }
-fn live() -> Vec<u64> {
-    COMPOSITION.with(|s| {
-        s.borrow()
-            .as_ref()
-            .unwrap()
-            .1
-            .live()
-            .map(|(_, v, _, _, _)| v.0)
-            .collect()
-    })
+fn live()->Vec<u64>{
+    let mut views=COMPOSITION.with(|s|s.borrow().as_ref().unwrap().1.live().map(|(_,view,_,_,_)|view.0).collect::<Vec<_>>());
+    if let Some(view)=SHELL_ATTACHMENT.with(Cell::get){let index=views.iter().position(|id|*id>=view).unwrap_or(views.len());views.insert(index,view);}views
 }
+
 fn tick() {
     NOW.with(|n| n.set(n.get() + 3));
     adapter::poll();
@@ -296,24 +309,25 @@ fn tick() {
 #[test]
 fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     let mut desktop = Desktop::new(1024, 768).unwrap();
-    let mut registry = Registry::new(1);
-    for role in [WindowRole::Browser, WindowRole::Shell] {
-        registry
-            .create(
-                &mut desktop,
-                role,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 900,
-                    height: 650,
-                },
-                Color::rgba(0, 0, 0, 255),
-            )
-            .unwrap();
-    }
-    COMPOSITION.with(|s| *s.borrow_mut() = Some((desktop, registry)));
+    let mut registry=Registry::new(3);
+    let color=Color::rgba(0,0,0,255);
+    let window=desktop.add_window(Rect{x:0,y:0,width:900,height:650},color).unwrap();
+    registry.adopt(&desktop,WindowRole::Browser,window,ViewId(1),color).unwrap();
+    COMPOSITION.with(|s|*s.borrow_mut()=Some((desktop,registry)));
     adapter::initialize().unwrap();
+    assert_eq!(adapter::snapshot_status(2),8,"unattached shell cannot control app service");
+    let command=browser_owner::shell_owner().state(|s|s.attach_shell(2,&native_surfaces::Registry::<u64>::new())).unwrap();
+    assert!(matches!(command,browser_input::Command::Resize{width:960,height:604}));
+    COMPOSITION.with(|s|assert_eq!(s.borrow().as_ref().unwrap().1.live().map(|(_,view,_,role,_)|(view,role)).collect::<Vec<_>>(),[(ViewId(1),WindowRole::Browser)]));
+    assert_eq!(adapter::snapshot_status(2),7,"production shell attachment must admit connection demand query without a Registry Shell window");
+    assert_eq!(adapter::snapshot_status(0),8);assert_eq!(adapter::snapshot_status(1),8);assert_eq!(adapter::snapshot_status(3),8);
+    browser_owner::shell_owner().state(|s|s.shell_view=None);
+    assert_eq!(adapter::snapshot_status(2),8,"detached shell loses identity immediately");
+    assert_eq!(adapter::select(aluminos_derp::connection::Command::Disconnect),Err(aluminos_derp::connection::Failure::Stale));
+    browser_owner::shell_owner().state(|s|{s.shell_view=Some(2);s.stopped=true;});
+    assert_eq!(adapter::snapshot_status(2),8,"stopped composition rejects its former shell");
+    assert_eq!(adapter::select(aluminos_derp::connection::Command::Retry),Err(aluminos_derp::connection::Failure::Stale));
+    browser_owner::shell_owner().state(|s|s.stopped=false);
     // The actual exported snapshot is a nonconsuming demand query. Insufficient
     // output never partially copies bytes, and browser views lack shell control.
     let mut snapshot=aluminos_derp_desktop::connection::Output::default();

@@ -104,3 +104,24 @@ to the existing xtask trial freezer; the default remains d931. Malformed inputs
 and x86 candidate overrides reject before launch. Six ARM wrapper/platform
 controls pass in `native-candidate-green01.log`; the preceding missing-provenance
 field failure remains `native-candidate-red01.log`.
+
+Production shell identity fix: connection control now checks the actual
+attached `State::shell_view` and composition stop state through
+`State::is_shell_view`, rather than expecting a Registry Shell window. The
+production composition intentionally has only the boot Browser window; its
+shell overlay is an attached view. The owner regression now adopts Browser1
+into a Registry starting managed views at3, then executes the actual production
+`attach_shell` and identity accessor extracted by the crate's build helper.
+No fake shell window is inserted. It verifies connection demand/get and command
+admission, wrong/unattached identity, and rejection after detach or composition
+stop. The scanout-image branch is explicitly unsupported in this host fixture;
+no full hardware-composition claim follows.
+
+Actual ARM red02 reproduces Stale after successful production attachment; green02
+passes the corrected owner regression. Existing boundary/feed tests pass, as do
+architecture policy and the linked bare ARM kernel/eight C++ objects. Raw files:
+`shell-attachment-{red01,red02,green01,green02}.log`,
+`shell-attachment-policy02.log`, `shell-attachment-kernel01.log` under the same
+ignored remote artifacts. red01 is a test include/import setup failure;
+green01 retains a fixture view-order mistake caught after the authorization fix.
+Live selector acceptance remains the next guest gate.

@@ -461,7 +461,7 @@ unsafe extern "C" fn destroy(pointer: *mut c_void) {
 }
 
 fn control_view(view:ViewId)->Result<(),Failure>{
-    let valid=owner().with_desktop_registry(|_,registry|registry.live().any(|(_,id,_,role,_)|id==view&&role==aluminos_desktop::shell::WindowRole::Shell));
+    let valid=owner().state(|state|state.is_shell_view(view.0));
     if valid{Ok(())}else{Err(Failure::Stale)}
 }
 fn current_launch(generation:ConnectionGeneration)->bool{

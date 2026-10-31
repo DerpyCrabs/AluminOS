@@ -589,7 +589,7 @@ version = 1
 
 "ui/desktop/src/proof.rs" = 0
 "kernel/src/derp_native.rs" = 16 # ADR0130 concrete owner adapter / deterministic retirement harness.
-"personality/derp-desktop/tests/owner_adapter.rs" = 25 # Test-only actual owner adapter, retirement and typed image-launch regression.
+"personality/derp-desktop/tests/owner_adapter.rs" = 26 # Test-only actual owner adapter, retirement and typed image-launch regression.
 
 "xtask/src/desktop_media.rs" = 0 # Explicit host-only combined profile input selection.
 "xtask/tests/desktop_media.rs" = 0 # Closed ARM desktop/media launch regressions.
@@ -638,3 +638,6 @@ version = 1
 "apps/derp/tests/native_backend.rs" = 0
 
 "apps/derp/examples/native_backend_contract.rs" = 0
+
+"personality/derp-desktop/build.rs" = 0
+"personality/derp-desktop/tests/support/attachment_fixture.rs" = 0
