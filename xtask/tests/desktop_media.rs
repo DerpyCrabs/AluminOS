@@ -71,3 +71,14 @@ with socket.create_connection(('127.0.0.1',18444),timeout=3) as raw:
 "#;
     assert!(Command::new("python3").args(["-c",client]).arg(&directory).status().unwrap().success());
 }
+
+#[test]
+fn idle_counters_are_default_disabled_and_only_explicit_arm_combined() {
+    use xtask::desktop_media::idle_feature;
+    assert_eq!(idle_feature(Arch::Aarch64,ImageCase::BrowserDesktopMedia,None).unwrap(),None);
+    assert_eq!(idle_feature(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some("0")).unwrap(),None);
+    assert_eq!(idle_feature(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some("1")).unwrap(),Some("test-browser-idle-counters"));
+    for selector in ["", "true", "01", "2"] { assert!(idle_feature(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some(selector)).is_err()); }
+    for case in [ImageCase::Browser,ImageCase::BrowserGpu,ImageCase::BrowserAudio] {assert!(idle_feature(Arch::Aarch64,case,Some("1")).is_err());}
+    assert!(idle_feature(Arch::X86_64,ImageCase::BrowserDesktopMedia,Some("1")).is_err());
+}

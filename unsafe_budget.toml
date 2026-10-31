@@ -604,3 +604,8 @@ version = 1
 "kernel/src/derp_feed.rs" = 5 # ADR0130 typed feed observer exports + foreign delivery/cancel.
 "personality/derp-desktop/feed.rs" = 12 # ADR0130 bounded event conversion and primitive feed exports.
 "personality/derp-desktop/tests/feed_boundary.rs" = 7 # Actual exported owner/range regression.
+
+# Default-disabled native idle scalars; no pointer or trusted-boundary additions.
+"kernel/src/browser_idle_counters.rs" = 0
+"kernel/src/browser_idle.rs" = 0
+"tests/desktop-media/idle_counters.rs" = 0

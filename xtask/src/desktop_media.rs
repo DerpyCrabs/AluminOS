@@ -5,6 +5,14 @@ pub const ORIGIN:&str="http://127.0.0.1:31983";
 pub const URL:&str="https://aluminos.test/desktop";
 pub const AUDIO_SHA:&str="a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113";
 pub const CANDIDATE:&str="osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c";
+/// Explicit diagnostic kernel only. Hardware, C++ object and closure stay pinned.
+pub fn idle_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>)->Result<Option<&'static str>,String>{
+    match value {
+        None|Some("0")=>Ok(None),
+        Some("1") if arch==crate::Arch::Aarch64 && case==crate::ImageCase::BrowserDesktopMedia=>Ok(Some("test-browser-idle-counters")),
+        _=>Err("idle counters require explicit ARM browser-desktop-media and selector 0 or 1".into()),
+    }
+}
 pub fn validate_origin(value:&str)->Result<(),String>{
     if value==ORIGIN || value==format!("{ORIGIN}/") {Ok(())}else{Err("desktop media requires explicit http://127.0.0.1:31983 origin".into())}
 }

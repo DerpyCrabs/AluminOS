@@ -12,3 +12,7 @@ spin = { version = "=0.12.3", default-features = false, features = ["mutex", "sp
 [[test]]
 name = "phase_trace"
 path = "../../tests/runtime-performance/deadlines/trace_tests.rs"
+
+[[test]]
+name = "idle_counters"
+path = "../../tests/desktop-media/idle_counters.rs"

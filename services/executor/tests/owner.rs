@@ -1,4 +1,4 @@
-use aluminos_executor::{Activation, Task, NativeServices, Runtime, queue::Queue};
+use aluminos_executor::{Activation, Task, NativeServices, Runtime, Observation, Publication, queue::Queue};
 use std::{
     ffi::c_void,
     sync::{
@@ -15,6 +15,9 @@ struct Backend {
     cv: Condvar,
     start: Instant,
     valid: AtomicBool,
+    observations: [AtomicU64; 8],
+    notify_in_poll: AtomicBool,
+    runtime: std::sync::OnceLock<&'static R>,
 }
 struct Mask<'a> {
     _b: &'a Backend,
@@ -25,6 +28,21 @@ impl Drop for Mask<'_> {
     }
 }
 unsafe impl NativeServices for Backend {
+    const IDLE_TRACE: bool = true;
+    fn observe(&self, event: Observation) {
+        assert!(!MASKED.get(), "observer under IRQ mask/metadata transaction");
+        let index = match event {
+            Observation::Published(Publication::Source) => 0,
+            Observation::Published(_) => 1,
+            Observation::Selected { run: false, .. } => 2,
+            Observation::Selected { native: true, .. } => 3,
+            Observation::Selected { timer: true, .. } => 4,
+            Observation::Selected { .. } => 5,
+            Observation::Retired { .. } => 6,
+            Observation::Empty { .. } => 7,
+        };
+        self.observations[index].fetch_add(1, Ordering::Relaxed);
+    }
     type Mask<'a> = Mask<'a>;
     fn mask(&self) -> Mask<'_> {
         assert!(!MASKED.replace(true));
@@ -41,6 +59,7 @@ unsafe impl NativeServices for Backend {
     }
     fn poll(&self) {
         assert!(!MASKED.get());
+        if self.notify_in_poll.swap(false, Ordering::Relaxed) { self.runtime.get().unwrap().notify_source(); }
     }
     fn wait(&self, epoch: &AtomicU64, observed: u64, deadline: Option<u64>) {
         assert!(!MASKED.get());
@@ -70,15 +89,21 @@ unsafe impl NativeServices for Backend {
     }
 }
 type R = Runtime<Backend, 8>;
-fn runtime() -> (&'static Backend, &'static R) {
+fn runtime() -> (&'static Backend, &'static R) { runtime_reserved(0) }
+fn runtime_reserved(reserve: usize) -> (&'static Backend, &'static R) {
     let b = Box::leak(Box::new(Backend {
         owner: thread::current().id(),
         wake: Mutex::new(()),
         cv: Condvar::new(),
         start: Instant::now(),
         valid: AtomicBool::new(true),
+        observations: core::array::from_fn(|_| AtomicU64::new(0)),
+        notify_in_poll: AtomicBool::new(false),
+        runtime: std::sync::OnceLock::new(),
     }));
-    (b, Box::leak(Box::new(Runtime::new(b))))
+    let r = Box::leak(Box::new(Runtime::with_native_capacity(b, reserve)));
+    b.runtime.set(r).unwrap_or_else(|_| panic!("test activation twice"));
+    (b, r)
 }
 struct Capture {
     b: &'static Backend,
@@ -148,7 +173,7 @@ fn log() -> &'static Mutex<Vec<u32>> {
 }
 #[test]
 fn nested_and_delayed_cancel() {
-    let (b, r) = runtime();
+    let (b, r) = runtime_reserved(1);
     let l = log();
     let t = unsafe { r.enqueue_after(10000, task(b, r, l, 9, false, 0, false)) };
     unsafe {
@@ -160,10 +185,19 @@ fn nested_and_delayed_cancel() {
     r.cancel_task(t);
     r.dispatch_one();
     assert_eq!(*l.lock().unwrap(), vec![1, 109, 101, 2, 102]);
-    let next = unsafe { r.enqueue_after(0, task(b, r, l, 3, false, 0, false)) };
+    let next = unsafe {
+        let next = r.enqueue_after(0, task(b, r, l, 3, false, 0, false));
+        assert!(r.try_enqueue_native(task(b, r, l, 4, false, 0, false)).is_ok());
+        next
+    };
     assert!(next > t);
     r.dispatch_one();
     assert_eq!(&l.lock().unwrap()[5..], &[3, 103]);
+    r.dispatch_one();
+    assert_eq!(&l.lock().unwrap()[7..], &[4, 104]);
+    assert_eq!(b.observations[2].load(Ordering::Relaxed), 1, "cancelled delayed task does not fire");
+    assert_eq!(b.observations[3].load(Ordering::Relaxed), 1, "actual native callback");
+    assert_eq!(b.observations[4].load(Ordering::Relaxed), 1, "only the uncancelled zero-delay timer fired");
 }
 #[test]
 fn callbacks_and_destructors_reenter_without_borrow() {
@@ -192,6 +226,7 @@ unsafe extern "C" fn recursive(p: *mut c_void) {
 #[test]
 fn producer_transfer_and_real_wait() {
     let (b, r) = runtime();
+    b.notify_in_poll.store(true, Ordering::Relaxed);
     let l = log();
     let worker = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
@@ -208,6 +243,8 @@ fn producer_transfer_and_real_wait() {
     }
     r.dispatch_one();
     assert!(start.elapsed() >= Duration::from_millis(24));
+    assert_eq!(b.observations[0].load(Ordering::Relaxed), 1, "source publication races epoch/poll");
+    assert!(b.observations[7].load(Ordering::Relaxed) >= 2, "real empty-queue waits observed");
 }
 #[test]
 fn safe_queue_order_capacity_and_cancel() {
@@ -435,10 +472,12 @@ fn bounded_adoption_returns_same_capture_then_runs_once_after_retirement() {
         assert!(unsafe { r.try_enqueue(task(b, r, l, id, false, 0, false)) }.is_ok());
     }
     let rejected = task(b, r, l, 38, false, 0, false);
+    let publications = b.observations[1].load(Ordering::Relaxed);
     let pointer = rejected.capture;
     // SAFETY: rejection must return this exclusive owned allocation intact.
     let rejected = unsafe { r.try_enqueue(rejected) }.err().expect("full executor");
     assert_eq!(rejected.capture, pointer);
+    assert_eq!(b.observations[1].load(Ordering::Relaxed), publications, "rejected capture publishes no diagnostic acceptance");
     assert!(l.lock().unwrap().is_empty());
     r.notify_source(); // works while every foreign capture slot is occupied
     r.dispatch_one();

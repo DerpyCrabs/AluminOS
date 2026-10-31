@@ -783,6 +783,8 @@ pub unsafe fn run(
             with_console(|c| {writeln!(c,"AluminOS: BROWSER terminal status={} owners=quarantined",STATUS.load(Ordering::Relaxed)).ok();c.drain().ok();});
             arch::halt();
         }
+        #[cfg(feature="test-browser-idle-counters")]
+        crate::browser_idle::scheduler(host.now_ns(),result);
         // Unexpected initial ThreadExit is observable through its genuine join.
         // These wrappers retain immortal stack/TLS mappings and have no unmap
         // destructor; scheduler frees only its metadata under its own mask.
@@ -797,6 +799,8 @@ pub unsafe fn run(
         #[cfg(feature="test-browser-smp")]
         home_services.after_run();
         require(host.dispatch());
+        #[cfg(feature="test-browser-idle-counters")]
+        crate::browser_idle::report(host.now_ns());
         if let RunResult::Idle {next_deadline} = result {
             // Host stall services clock/IRQ; repeat bounded intervals so native
             // event delivery stays live even without a scheduler deadline.
@@ -805,7 +809,17 @@ pub unsafe fn run(
             #[cfg(not(feature="test-browser-smp"))]
             {
                 let now=host.now_ns();
-                if next_deadline.is_none_or(|deadline|deadline>now) {host.stall_us(50);}
+                if next_deadline.is_none_or(|deadline|deadline>now) {
+                    #[cfg(feature="test-browser-idle-counters")]
+                    let idle_stall_start=host.now_ns();
+                    host.stall_us(50);
+                    #[cfg(feature="test-browser-idle-counters")]
+                    {
+                        use crate::browser_idle_counters::Counter;
+                        crate::browser_idle::COUNTERS.add(Counter::LegacyStallCalls,1);
+                        crate::browser_idle::COUNTERS.add(Counter::LegacyStallNs,host.now_ns().saturating_sub(idle_stall_start));
+                    }
+                }
             }
         }
     }

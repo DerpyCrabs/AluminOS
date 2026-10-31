@@ -529,6 +529,13 @@ impl BrowserOwner {
     }
 }
 unsafe impl NativeServices for BrowserOwner {
+    const IDLE_TRACE: bool = cfg!(feature="test-browser-idle-counters");
+    fn observe(&self, event: aluminos_executor::Observation) {
+        #[cfg(feature="test-browser-idle-counters")]
+        crate::browser_idle::COUNTERS.observe(event);
+        #[cfg(not(feature="test-browser-idle-counters"))]
+        let _=event;
+    }
     const TIMER_TRACE: bool = cfg!(feature="test-deadline-trace");
     fn timer_trace_now_ns(&self)->u64 {self.host.now_ns()}
     fn timer_dispatched(&self, due:u64, start:u64) {
@@ -575,6 +582,12 @@ unsafe impl NativeServices for BrowserOwner {
             let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
             if count%4096==0 { crate::browser_guest::native_failure(format_args!("service-poll count={count} network-total-ns={network} input-total-ns={input}")); }
         }
+        #[cfg(feature="test-browser-idle-counters")]
+        {
+            use crate::browser_idle_counters::Counter;
+            crate::browser_idle::COUNTERS.add(Counter::Poll,1);
+            crate::browser_idle::COUNTERS.add(Counter::PollNs,self.host.now_ns().saturating_sub(started));
+        }
     }
     fn wait(&self, epoch: &AtomicU64, observed: u64, deadline_ms: Option<u64>) {
         self.wait_ns(epoch,observed,deadline_ms.map(|ms|ms.checked_mul(1_000_000).unwrap_or_else(||self.die())));
@@ -582,7 +595,7 @@ unsafe impl NativeServices for BrowserOwner {
     fn wait_ns(&self, epoch: &AtomicU64, observed: u64, deadline_ns: Option<u64>) {
         self.assert_owner();
         #[cfg(feature="test-browser-smp")]
-        let interrupt_input={
+        let (interrupt_input,input_ready)={
             let _mask=self.irq_mask();
             let mut input=self.inputs.try_borrow_mut().unwrap_or_else(|_|self.die());
             let arm=input.pending.is_empty();
@@ -592,11 +605,15 @@ unsafe impl NativeServices for BrowserOwner {
             }
             // Arm/recheck closes the queue completion race; the notifier and
             // WaitDomain close the remote observation/owner registration race.
-            if ready {return;}
-            input.devices.iter().all(|device|device.irq().is_some())
+            if ready {(false,true)} else {(input.devices.iter().all(|device|device.irq().is_some()),false)}
         };
         #[cfg(not(feature="test-browser-smp"))]
-        let interrupt_input=false;
+        let (interrupt_input,input_ready)=(false,false);
+        if input_ready {
+            #[cfg(feature="test-browser-idle-counters")]
+            crate::browser_idle::COUNTERS.add(crate::browser_idle_counters::Counter::InputReady,1);
+            return;
+        }
         let deadline=if interrupt_input {deadline_ns} else {
             let poll=self.host.now_ns().checked_add(10_000_000).unwrap_or_else(||self.die());
             Some(deadline_ns.unwrap_or(poll).min(poll))
@@ -605,13 +622,27 @@ unsafe impl NativeServices for BrowserOwner {
         // wake under WaitDomain exclusion; no service borrow spans the switch.
         #[cfg(feature="test-smp-browser-owner")]
         crate::browser_smp_probe::before_wait();
-        self.wake.wait(epoch,observed,deadline).unwrap_or_else(|_|self.die());
+        #[cfg(feature="test-browser-idle-counters")]
+        let idle_wait_start={let now=self.host.now_ns();crate::browser_idle::COUNTERS.wait_enter(now,deadline);now};
+        let _outcome=self.wake.wait(epoch,observed,deadline).unwrap_or_else(|_|self.die());
+        #[cfg(feature="test-browser-idle-counters")]
+        {
+            use crate::browser_idle_counters::Outcome;
+            let outcome=match _outcome {aluminos_scheduler::WaitResult::Changed=>Outcome::Changed,aluminos_scheduler::WaitResult::Woken=>Outcome::Woken,aluminos_scheduler::WaitResult::TimedOut=>Outcome::TimedOut};
+            crate::browser_idle::COUNTERS.wait_return(idle_wait_start,self.host.now_ns(),outcome);
+        }
         #[cfg(feature="test-smp-browser-owner")]
         crate::browser_smp_probe::after_wait();
     }
     fn notify(&self) {
         self.check();
-        self.wake.notify().unwrap_or_else(|_|self.die());
+        let _awoken=self.wake.notify().unwrap_or_else(|_|self.die());
+        #[cfg(feature="test-browser-idle-counters")]
+        {
+            use crate::browser_idle_counters::Counter;
+            crate::browser_idle::COUNTERS.add(Counter::Notify,1);
+            crate::browser_idle::COUNTERS.add(Counter::Awoken,_awoken as u64);
+        }
         #[cfg(feature="test-smp-browser-owner")]
         crate::browser_smp_probe::notified();
     }

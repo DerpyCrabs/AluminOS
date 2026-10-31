@@ -227,3 +227,8 @@ allow = ["services/executor", "personality/browser-interaction", "services/inter
 [[layer]]
 path = "drivers/block"
 allow = []
+
+# Host-side native scalar contract tests only.
+[[layer]]
+path = "tests/desktop-media"
+allow = ["services/executor"]

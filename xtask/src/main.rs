@@ -188,6 +188,9 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     if let Some(feature)=shell_input_feature(arch,case,input_selector.as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),other_url)? {
         cmd.args(["--features",feature]);
     }
+    if let Some(feature)=xtask::desktop_media::idle_feature(arch,case,env::var("ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS").ok().as_deref())? {
+        cmd.args(["--features",feature]);
+    }
     if std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1") {
         if !case.is_diagnostic_browser() { return Err("input latency requires diagnostic browser".into()); }
         cmd.args(["--features", "test-input-latency"]);
@@ -1130,7 +1133,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/native_oracle_test.py")))?;
-    for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py"] {
+    for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py"] {
         checked(Command::new("python3").arg(root.join("tests/desktop-media").join(script)))?;
     }
     checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;
@@ -1218,6 +1221,11 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
 fn run() -> Result<()> {
     let requested: Vec<String> = env::args().skip(1).collect();
     let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
+    let idle_selector=env::var("ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS").ok();
+    if idle_selector.as_deref().is_some_and(|value|value!="0") {
+        if target!="aarch64" {return Err("idle counters require explicit ARM target".into());}
+        xtask::desktop_media::idle_feature(Arch::Aarch64,selected_case.ok_or("idle counters require explicit combined case")?,idle_selector.as_deref())?;
+    }
     let desktop_media_selection=if selected_case==Some(ImageCase::BrowserDesktopMedia) {
         Some(xtask::desktop_media::Selection::from_env()?)
     } else {None};

@@ -31,6 +31,10 @@ mod personality_backend;
 mod cxx_guest;
 #[cfg(feature = "test-browser")]
 mod browser_guest;
+#[cfg(feature="test-browser-idle-counters")]
+mod browser_idle_counters;
+#[cfg(feature="test-browser-idle-counters")]
+mod browser_idle;
 #[cfg(feature="test-browser-audio")]
 mod browser_audio;
 mod copy_profile;

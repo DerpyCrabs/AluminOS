@@ -6,6 +6,17 @@ use core::{
 };
 use queue::Queue;
 
+/// Scalar diagnostics only: never a replacement scheduling decision or task ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication { Immediate, Timer, Native, Cancel, Quit, Source }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observation {
+    Published(Publication),
+    Selected { native: bool, timer: bool, run: bool },
+    Retired { ran: bool, callback_ns: u64, timer_late_ns: u64 },
+    Empty { now_ns: u64, deadline_ns: Option<u64> },
+}
+
 /// Native implementation, not a default/simulated scheduler.
 /// # Safety
 /// Context is true only on admitted CPUs in this runtime's cooperative scheduler,
@@ -23,6 +34,10 @@ use queue::Queue;
 /// fatal terminates the component/image without unwinding on invariant failure.
 /// Ordinary quit never terminates the owner; caller lifecycle remains intact.
 pub unsafe trait NativeServices: Sync {
+    /// Default-disabled bounded observer. Called outside metadata/mask guards;
+    /// must not allocate, schedule, call foreign code, reenter or unwind.
+    const IDLE_TRACE: bool = false;
+    fn observe(&self, _event: Observation) {}
     /// Opt-in diagnostic observer, compiled out for ordinary backends.
     const TIMER_TRACE: bool = false;
     fn timer_trace_now_ns(&self) -> u64 { self.now_ns() }
@@ -109,10 +124,14 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             self.backend.fatal();
         }
     }
-    fn changed(&self) {
+    fn observe(&self, event: Observation) {
+        if B::IDLE_TRACE { self.backend.observe(event); }
+    }
+    fn changed(&self, publication: Publication) {
         if self.epoch.fetch_add(1, Ordering::Release) == u64::MAX {
             self.backend.fatal();
         }
+        self.observe(Observation::Published(publication));
         self.backend.notify();
     }
     /// # Safety
@@ -146,14 +165,14 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     /// capture/queue slot; the sole owner observes that source on its next poll.
     pub fn notify_source(&self) {
         if !self.backend.is_current_context() { self.backend.fatal(); }
-        self.changed();
+        self.changed(Publication::Source);
     }
     fn adopt(&'static self, task: Task, due: u64, native: bool, timer: bool) -> Result<u64, Task> {
         if task.run.is_none() || task.destroy.is_none() { self.backend.fatal(); }
         let token = self.state(|s| {
             let full = if native { s.native_owned == self.native_capacity }
                 else { s.owned - s.native_owned == N - self.native_capacity };
-            let capture = Capture { task, native, timer: B::TIMER_TRACE && timer };
+            let capture = Capture { task, native, timer: (B::TIMER_TRACE || B::IDLE_TRACE) && timer };
             if full { return Err(capture); }
             match s.queue.enqueue(capture, due) {
                 Ok(token) => { s.owned += 1; if native { s.native_owned += 1; } Ok(token) }
@@ -162,7 +181,10 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             }
         });
         match token {
-            Ok(token) => { self.changed(); Ok(token) }
+            Ok(token) => {
+                self.changed(if timer { Publication::Timer } else if native { Publication::Native } else { Publication::Immediate });
+                Ok(token)
+            }
             Err(capture) => Err(capture.task),
         }
     }
@@ -184,12 +206,12 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     pub fn cancel_task(&self, token: u64) {
         self.assert_owner_thread();
         self.state(|s| s.queue.cancel(token));
-        self.changed();
+        self.changed(Publication::Cancel);
     }
     pub fn request_quit(&'static self) {
         self.assert_owner_thread();
         self.state(|s| s.queue.quit());
-        self.changed();
+        self.changed(Publication::Quit);
     }
     /// Owner-only irreversible quit query; does not pump or invoke foreign code.
     pub fn quit_requested(&self) -> bool {
@@ -204,12 +226,20 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     }
     fn retire(&self, capture: Capture, run: bool, due: u64) {
         self.assert_owner_thread();
+        self.observe(Observation::Selected { native: capture.native, timer: capture.timer, run });
+        let mut callback_ns = 0;
+        let mut timer_late_ns = 0;
         if run {
-            let start = if capture.timer { self.backend.timer_trace_now_ns() } else { 0 };
+            let start = if B::TIMER_TRACE && capture.timer { self.backend.timer_trace_now_ns() } else { 0 };
+            let callback_start = if B::IDLE_TRACE { self.backend.now_ns() } else { 0 };
             unsafe {
                 (capture.task.run.unwrap())(capture.task.capture);
             }
-            if capture.timer { self.backend.timer_dispatched(due,start); }
+            if B::IDLE_TRACE {
+                callback_ns = self.backend.now_ns().saturating_sub(callback_start);
+                if capture.timer { timer_late_ns = callback_start.saturating_sub(due); }
+            }
+            if B::TIMER_TRACE && capture.timer { self.backend.timer_dispatched(due,start); }
         }
         unsafe {
             (capture.task.destroy.unwrap())(capture.task.capture);
@@ -218,6 +248,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             s.owned -= 1;
             if capture.native { s.native_owned -= 1; }
         });
+        self.observe(Observation::Retired { ran: run, callback_ns, timer_late_ns });
     }
     fn drain_quit_if_idle(&'static self) {
         let drain = self.state(|s| {
@@ -263,6 +294,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
                 self.retire(entry.task, entry.run, entry.due);
                 break;
             }
+            self.observe(Observation::Empty { now_ns: now, deadline_ns: deadline });
             self.backend.wait_ns(&self.epoch, observed, deadline);
         }
         self.state(|s| s.depth -= 1);
