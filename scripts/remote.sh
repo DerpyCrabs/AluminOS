@@ -8,7 +8,8 @@ target=all
 timeout=120
 image_case=
 qemu_pinning=
-browser_candidate=
+browser_candidate=${ALUMINOS_ARM_BROWSER_CANDIDATE:-}
+runner_override=
 x86_smp_negative=${ALUMINOS_X86_SMP_NEGATIVE:-0}
 if [[ "$action" == demo ]]; then
     target=x86_64
@@ -22,12 +23,19 @@ while (($#)); do
         --timeout) timeout=${2:?missing timeout}; shift 2 ;;
         --pinning) qemu_pinning=${2:?missing cpu[,cpu...]:io}; shift 2 ;;
         --browser-candidate) browser_candidate=${2:?missing id@sha256}; shift 2 ;;
+        --runner) runner_override=${2:?missing runner}; shift 2 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 case "$action" in demo|build|run|test|host-test|arch-check) ;; *) echo 'Use demo, build, run, test, host-test or arch-check' >&2; exit 2 ;; esac
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
-case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+if [[ -n "$runner_override" ]]; then
+    [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]] || { echo 'Runner selection requires aarch64 and spark-1, spark-2 or spark-3' >&2; exit 2; }
+fi
+case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case:$target" in audio:aarch64|browser-audio:aarch64|browser-scanout:aarch64|browser-gpu:aarch64|browser-gpu-smp:aarch64) ;;
+    audio:*|browser-audio:*|browser-scanout:*|browser-gpu:*|browser-gpu-smp:*) echo 'GPU/audio profiles require explicit aarch64' >&2; exit 2 ;;
+esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
 if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
 if [[ -n "$browser_candidate" ]]; then
@@ -54,8 +62,10 @@ if [[ "$x86_smp_negative" != 0 && !( "$x86_smp_negative" == 1 && "$target" == x8
     echo 'Negative shootdown requires explicit x86 smp-memory'; exit 2
 fi
 run_one() {
-    local arch=$1 runner remote status=0 evidence
+    local arch=$1 runner remote status=0 evidence jobs=4
     case "$arch" in aarch64) runner=spark-3 ;; x86_64) runner=spark-2 ;; esac
+    if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
+    if [[ "$runner" == spark-1 ]]; then jobs=2; fi
     remote=$(ssh -o BatchMode=yes "$runner" 'mkdir -p "$HOME/Projects/AluminOS-runs"; mktemp -d "$HOME/Projects/AluminOS-runs/run.XXXXXXXX"') || return $?
     [[ "$remote" =~ ^/home/crab/Projects/AluminOS-runs/run\.[a-zA-Z0-9]+$ ]] || { echo 'Unexpected remote directory' >&2; return 1; }
     echo "Runner: $runner; checkout: $remote"
@@ -67,13 +77,22 @@ run_one() {
     mkdir -p "$evidence" || return $?
     # SSH joins command arguments into a remote shell string. Quote every slot,
     # including empty optional fields, so pinning cannot shift into candidate.
-    local remote_command
-    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative"
+    local remote_command name argument
+    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative" "$jobs"
+    # These are explicit runner-local paths/settings. Forward values literally;
+    # the selected image's existing validators own admission and pin checking.
+    for name in ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN; do
+        if [[ -v "$name" ]]; then
+            printf -v argument ' %q' "$name=${!name}"
+            remote_command+=$argument
+        fi
+    done
     ssh -o BatchMode=yes "$runner" "$remote_command" <<'REMOTE' 2>&1 | tee "$evidence/session.log" || status=$?
 set -euo pipefail
 cd "$1"
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_BUILD_JOBS=4
+export CARGO_BUILD_JOBS=${9:-4}
+for setting in "${@:10}"; do export "$setting"; done
 if [[ "${8:-0}" == 1 ]]; then export ALUMINOS_X86_SMP_NEGATIVE=1; else unset ALUMINOS_X86_SMP_NEGATIVE; fi
 if [[ -n "${7:-}" ]]; then export ALUMINOS_QEMU_PINNING="$7"; else unset ALUMINOS_QEMU_PINNING; fi
 if [[ -n "${6:-}" ]]; then export ALUMINOS_ARM_BROWSER_CANDIDATE="$6"; else unset ALUMINOS_ARM_BROWSER_CANDIDATE; fi

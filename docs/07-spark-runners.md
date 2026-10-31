@@ -34,13 +34,30 @@ TCG is ~12× slower than KVM in guest time on this hardware. An x86 Linux kernel
 
 ## Use
 
-Current x86 browser demo: `./scripts/remote.sh demo` from the desktop, or
+Current development/verification is ARM-only. Explicit ARM runner selection is
+available through `./scripts/remote.sh run --target aarch64 --runner spark-1
+--case display`; spark-2 and spark-3 are also admitted. It preserves the fresh
+per-invocation tree, uses two build jobs on spark-1 and four elsewhere, and does
+not alter services or install dependencies. GPU/scanout/audio cases likewise
+require explicit ARM. Existing image-specific pins and admission checks apply.
+
+The wrapper forwards explicit ALUMINOS_ARM_TRIAL_STORE, shell compile commands/
+assets, derp origin/root, audio QEMU/slirp/platform/codec/memory and diagnostic
+plan settings as literal values across SSH. These paths and loopback origins
+refer to the selected runner; the wrapper does not copy compiler caches or start
+a backend. ALUMINOS_ARM_BROWSER_CANDIDATE or --browser-candidate supplies the
+explicit candidate. ARM tests exercise the actual remote body with fixture Cargo,
+checking space/quote/substitution-containing paths remain unchanged and do not
+execute. No guest result follows from these transport tests.
+
+Historical x86 browser demo: `./scripts/remote.sh demo` from the desktop, or
 `cargo xtask demo` in a provisioned Spark2 checkout. This defaults to x86 Browser
 and 290 seconds, running the same complete verification as the explicit browser
 case. ARM/all and weaker case overrides are rejected. Source snapshots, pinned
 browser inputs and original requested arguments are retained per invocation.
-The historical broader runner examples below do not override the current
-x86-only execution instruction.
+The broader runner examples below are historical and do not override the current
+ARM-only execution instruction. The integrated ARM desktop demo remains under
+qualification; the historical default has not been relabeled as that demo.
 
 - Agents on a Spark build with `cargo` for both targets and run `cargo xtask test` locally: x86 images under TCG, aarch64 images under KVM.
 - From the desktop: `ssh spark-3 'cd ~/Projects/AluminOS && cargo xtask test'`. Record/replay (`-icount ... rr=record`) is TCG and works for both targets.

@@ -98,34 +98,88 @@ else:
             log = root/'calls'
             env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'], FIXTURE_LOG=str(log))
             import json
+            def forwarded():
+                args = json.loads(log.read_text().splitlines()[-1])
+                return args[args.index('--')+2:][:7]
             for arch, runner in [('aarch64','spark-3'), ('x86_64','spark-2')]:
                 result = subprocess.run(['bash',str(script),'test','--target',arch,'--case','display'],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 args = json.loads(log.read_text().splitlines()[-1])
                 self.assertIn(runner,args)
-                self.assertEqual(args[-7:],['test',arch,'120','display','','','0'])
+                self.assertEqual(forwarded(),['test',arch,'120','display','','','0'])
             result = subprocess.run(['bash',str(script),'test','--target','x86_64','--case','cxx'],env=env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(json.loads(log.read_text().splitlines()[-1 ])[-7:], ['test','x86_64','120','cxx','','','0'])
+            self.assertEqual(forwarded(), ['test','x86_64','120','cxx','','','0'])
             result = subprocess.run(['bash',str(script),'demo'],env=env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(json.loads(log.read_text().splitlines()[-1 ])[-7:], ['demo','x86_64','440','browser','','','0'])
+            self.assertEqual(forwarded(), ['demo','x86_64','440','browser','','','0'])
             result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case','browser-speedometer-smp','--pinning','5,6,7,8:9'],env=env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(json.loads(log.read_text().splitlines()[-1 ])[-7:], ['run','aarch64','120','browser-speedometer-smp','','5,6,7,8:9','0'])
+            self.assertEqual(forwarded(), ['run','aarch64','120','browser-speedometer-smp','','5,6,7,8:9','0'])
             for case in ['smp-topology','smp-runtime','smp-browser-shared','browser-speedometer-smp-single']:
                 result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case',case],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
-                self.assertEqual(json.loads(log.read_text().splitlines()[-1 ])[-7:], ['run','aarch64','120',case,'','','0'])
+                self.assertEqual(forwarded(), ['run','aarch64','120',case,'','','0'])
                 result = subprocess.run(['bash',str(script),'run','--target','x86_64','--case',case],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0 if case=='smp-runtime' else 2)
             negative_env = dict(env, ALUMINOS_X86_SMP_NEGATIVE='1')
             result = subprocess.run(['bash',str(script),'run','--target','x86_64','--case','smp-memory'],env=negative_env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(json.loads(log.read_text().splitlines()[-1])[-7:], ['run','x86_64','120','smp-memory','','','1'])
+            self.assertEqual(forwarded(), ['run','x86_64','120','smp-memory','','','1'])
             before = log.read_text()
             for arch,case in [('aarch64','smp-memory'),('x86_64','smp'),('x86_64','pass')]:
                 result = subprocess.run(['bash',str(script),'run','--target',arch,'--case',case],env=negative_env,capture_output=True)
+                self.assertEqual(result.returncode,2)
+                self.assertEqual(log.read_text(),before)
+
+            marker = root/'must-not-execute'
+            profile = dict(env, ALUMINOS_SHELL='1', ALUMINOS_DERP_ORIGIN='http://127.0.0.1:31983',
+                           ALUMINOS_SHELL_ASSETS=f"/runner/assets with spaces/$(touch {marker})",
+                           ALUMINOS_SHELL_COMPILE_COMMANDS="/runner/read-only 'compiler'/commands.json",
+                           ALUMINOS_AUDIO_BROWSER_MEMORY='8192', ALUMINOS_AUDIO_PLATFORM='/runner/normal.o@'+'a'*64,
+                           ALUMINOS_ARM_TRIAL_STORE='/runner/trials', ALUMINOS_ARM_BROWSER_CANDIDATE='accepted@'+'b'*64)
+            result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case','browser-gpu','--runner','spark-1'],env=profile,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            args = json.loads(log.read_text().splitlines()[-1])
+            self.assertIn('spark-1',args)
+            self.assertEqual(forwarded(), ['run','aarch64','120','browser-gpu',profile['ALUMINOS_ARM_BROWSER_CANDIDATE'],'','0'])
+            remote_args = args[args.index('--')+1:]
+            remote_args[0] = str(root)
+            cargo = binary/'cargo'
+            cargo.write_text('''#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE']
+Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) for key in keys}))
+''')
+            cargo.chmod(0o755)
+            body = script.read_text().split("<<'REMOTE'",1)[1].split('\n',1)[1].split('\nREMOTE',1)[0]
+            # Only the wrapper's forwarded values, not parent inheritance, may
+            # supply these fields to the real remote shell body.
+            remote_env = dict(env, HOME=str(root), PROFILE_LOG=str(root/'profile.json'))
+            for name in profile:
+                if name.startswith('ALUMINOS_'):
+                    remote_env.pop(name,None)
+            result = subprocess.run(['bash','-s','--',*remote_args],input=body,text=True,env=remote_env,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            actual = json.loads((root/'profile.json').read_text())
+            self.assertEqual(actual['CARGO_BUILD_JOBS'],'2')
+            for name in ['ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS',
+                         'ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE']:
+                self.assertEqual(actual[name],profile[name])
+            self.assertFalse(marker.exists())
+            for case in ['audio','browser-audio','browser-scanout','browser-gpu','browser-gpu-smp']:
+                result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case',case],env=env,capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(forwarded()[3],case)
+                before = log.read_text()
+                result = subprocess.run(['bash',str(script),'run','--target','x86_64','--case',case],env=env,capture_output=True)
+                self.assertEqual(result.returncode,2)
+                self.assertEqual(log.read_text(),before)
+            before = log.read_text()
+            for flags in [('--target','all','--runner','spark-1'),('--target','x86_64','--runner','spark-3'),
+                          ('--target','aarch64','--runner','other-host')]:
+                result = subprocess.run(['bash',str(script),'build',*flags],env=env,capture_output=True)
                 self.assertEqual(result.returncode,2)
                 self.assertEqual(log.read_text(),before)
             before = log.read_text()

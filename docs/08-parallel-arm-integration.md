@@ -202,6 +202,15 @@ target/parallel-arm-integration/remote-deployment-review/. Runner selection and
 the historical demo route remain unchanged at this checkpoint; the integrated
 ARM desktop demo will use the separately qualified combined profile.
 
+Subsequent wrapper transport work admits explicit ARM runner selection and the
+existing GPU/scanout/audio cases. It forwards required runner-local profile
+settings literally across SSH, preserving candidate validation and limiting
+Spark1 to two build jobs. The ARM regression executes the real remote body with
+fixture Cargo and rejects unsupported runner/architecture pairs; paths with
+spaces, quotes and substitution syntax retain their exact values. This is
+transport evidence, not combined desktop/media acceptance. Parent red/green data
+stays under ignored target/parallel-arm-integration/remote-profile-review/.
+
 The genuine browser PCM checkpoint (`3f94b90`) is integrated after parent review
 of the callback worker, twelve unsafe FFI/owner sites, immutable staged PCM,
 device retirement and explicit single-CPU profiles. Parent authenticated the

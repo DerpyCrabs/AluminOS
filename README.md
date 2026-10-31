@@ -47,7 +47,12 @@ From this checkout, with the documented SSH aliases:
 ```
 
 The scripts use dedicated runner directories, retain evidence and retrieve logs
-under `target/remote-evidence`. The wrapper uses Spark2/3; Spark1 QEMU use is authorized but is not selected by this wrapper. Local runner invocation
+under `target/remote-evidence`. The wrapper defaults to Spark2/3; an explicit
+`--target aarch64 --runner spark-1` (or spark-2/spark-3) selects an authorized ARM
+runner. Spark1 builds use two jobs. Required shell/audio/compiler/backend inputs
+are explicit runner-local environment paths/settings and are forwarded literally;
+the wrapper does not provision them. See [runner usage](docs/07-spark-runners.md).
+Local runner invocation
 is `cargo xtask test --target aarch64` on spark-3, or `--target x86_64` on spark-2.
 The pinned toolchain and runner packages must already be installed. x86 now uses
 the private, hash-pinned [deadline-capable QEMU build](board/qemu-q35/qemu-patches/README.md)
