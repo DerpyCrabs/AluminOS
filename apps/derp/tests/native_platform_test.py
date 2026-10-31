@@ -84,10 +84,14 @@ class Platforms(unittest.TestCase):
             default='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c'
             custom='presentationhandoff01@55c3eb4425b5b7a98f0ef921a54b381af95e6fe924480dbffdd8bab1346ea0e4'
             env=dict(os.environ,PATH=str(binary)+os.pathsep+os.environ['PATH'],NATIVE_CAPTURE=str(capture),ALUMINOS_ARM_BROWSER_CANDIDATE='ambient-unaccepted',ALUMINOS_ARM_TRIAL_STORE=str(directory/'read-only-store'))
+            # This transport control stops at mock Cargo; simulate only the
+            # launcher's ARM host admission so it also runs on the mind runner.
+            program='import os,runpy,sys; host=os.uname(); os.uname=lambda:os.uname_result((*host[:4],"aarch64")); sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name="__main__")'
             for index,candidate in enumerate((None,custom)):
-                output=directory/str(index);command=[sys.executable,str(root/'apps/derp/run_native.py'),str(output),'--timeout','1']
+                output=directory/str(index);command=[sys.executable,'-c',program,str(root/'apps/derp/run_native.py'),str(output),'--timeout','1']
                 if candidate:command+=['--candidate',candidate]
                 result=subprocess.run(command,capture_output=True,text=True,env=env);self.assertNotEqual(result.returncode,0)
+                self.assertTrue(capture.exists(),result.stderr)
                 self.assertEqual(json.loads(capture.read_text()),{'candidate':candidate or default,'store':str(directory/'read-only-store')})
                 self.assertEqual(json.loads((output/'command.json').read_text())['candidate'],candidate or default)
             for target,candidate in [('aarch64','missing-hash'),('aarch64','id@'+'A'*64),('x86_64',custom)]:
