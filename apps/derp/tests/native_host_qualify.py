@@ -57,7 +57,7 @@ def main():
     saved_blur=ppm.parse_ppm((capsule/'saved-before-close.ppm').read_bytes());assert glyph(saved_blur)==glyph(captures['native-reopened'])and glyph(saved_blur)!=glyph(captures['native-text'])
     checked=serial[:stages['native-image']['serial_end']];region=native.body_region_bounds(next(r for v,_,_,_,r in reversed(shell.proofs(checked))if v==6));quadrants=image.quadrants(*captures['native-image'],region);assert quadrants
     assert oracle.no_external_api(http);assert not ppm.CRASH.search(serial)
-    assert not re.search(r'GCROOT[^\n]*invalid|invalid root',serial,re.I)
+    assert not re.search(r'\bAluminOS-(?:gc|vm)-invalid-root\b|GCROOT[^\n]*invalid|invalid root',serial,re.I)
     assert json.loads((capsule/'kvm.json').read_text())=={'enabled':True,'present':True}
     remaining=[]
     for proc in Path('/proc').iterdir():

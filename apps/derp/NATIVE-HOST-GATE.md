@@ -25,6 +25,12 @@ All paths below are relative to
 | Raw completed guest, every capture/input/source/helper/claim | `native-host05/capsule/` |
 | Executed-helper replay,17 stages,38 keys, native receipts and cleanup | `native-host05/qualification01.json` |
 | Six rejected evidence corruptions; originals remain unchanged | `native-host05/negative-controls01/` |
+
+Parent replay also checks the exact `AluminOS-gc-invalid-root` and
+`AluminOS-vm-invalid-root` diagnostic names. Both added corruptions reject;
+the original six controls and passed capsule remain unchanged. Red/green logs
+and all eight controls are retained on Spark3 under
+`AluminOS-native-parent-review-20261101/artifacts/roots-{red,green}01*`.
 | Independent coordinator replay and visual inspection | `native-host05/parent-replay01.json` |
 | Earlier stale Server-popup failure; no app launched | `native-host03/` |
 | Earlier missing embedded completion diagnostic; Library rendered | `native-host04/` |
