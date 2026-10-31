@@ -44,9 +44,33 @@ All output below is on Spark1 in
   callbacks. Raw/protocol replays are in `idle-review01/`; the populated selected
   Library scanout was inspected. This measures that frozen prototype, not the
   final stamped source or a per-view/Linux-relative CPU ranking.
+- Current stamped-source CPU02 now passes the same ordered legacy/deadline/
+  legacy qualification. Independent raw process/QMP, exact-tail body/overlay,
+  physical selection/restore, real app4 retirement and teardown replays pass;
+  the populated current selected Library scanout was inspected. VCPU percentages
+  for one/two/restored-one app states are **8.30/12.50/7.80%**, versus both legacy
+  controls at **99.94–100.04%**. Process percentages are **8.35/12.50/7.85%**.
+  Both process and vCPU meet the predeclared ≥50% reduction in every state.
+  Raw runs: `idle-comparison02/{legacy1,deadline1,legacy2}/`; independent reducers:
+  `idle-review02/`, including `comparison.json`. All six critical runtime,
+  scheduler, timer and IRQ source hashes match across policies and coordinator
+  main `8016e0f1`; the parent independently replayed all three directories.
 
-The final source still needs matched current-source CPU/input-latency/media
-qualification, including actual stale IRQ/rearm coverage. The existing probes
+CPU02 uses the same full source manifest in both policy builds:
+`f95ca811b8c02c0baf915158d1f321d818b13e62dcb6f8b40630a65ed829030c`.
+Its exact frozen image sources are `xtask/logs/run-1793479522141624829-1849966/`
+(legacy) and `xtask/logs/run-1793479571995586431-1853937/` (deadline), each with
+`source/` and `source-manifest.json`. Kernel SHA256 respectively:
+`c7ad6dd75c50535f79fc29b3d8061f3c3e267337bce24258cebeaafe4eb29643` and
+`ab03499c77a8cc3c9aa52fb05950e4d09ce371a96bb051ea73766c78cd5fd813`.
+The copied normal four-file backend/frontend, pins, observer settings and
+one-CPU8GiB1024×768 geometry are identical. No builds, monitor commands, input
+or captures overlap the 20-second host sampling intervals. Timer callbacks keep
+progressing; candidate native counters record zero legacy stalls. GC, TCP/SSE,
+load and callback-count differences remain raw confounds rather than corrections.
+
+The final source still needs matched input-latency/media qualification,
+including actual stale IRQ/rearm coverage. The existing probes
 establish real timer wake and pure stale-permit/lease contracts, not arbitrary
 hardware corruption. Native timing variability, GC/SSE/load differences and
 sampling windows remain visible. No default promotion, full media/video or
