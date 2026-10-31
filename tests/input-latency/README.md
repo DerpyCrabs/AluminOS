@@ -1,5 +1,17 @@
 # Input-to-flush harness
 
+`compare_idle.py LEGACY1 DEADLINE LEGACY2 NEW_OUTPUT` implements the separate
+prospective idle-policy rule: each kind's p50 **and** p99 must be at most
+`max(two legacy controls)*1.10+1ms`, with all 400 trials accepted and zero rejected
+in every run. It validates independent replay summaries and retains all three
+distributions. The original 50ms DOM-marker gate is unchanged; this rule does not
+measure first glyph or qualify that cap. Declare the rule before collection,
+retain identical-source/pin/topology receipts and collect a fixed ordered L/D/L
+without overlapping jobs. The comparator does not infer source equivalence.
+Three Spark1 executable controls pass in
+`AluminOS-perf-20261031-t3-e47bbcd0/target/input-idle-rule01.log`; run
+`python3 -B tests/input-latency/test_compare_idle.py` remotely to reproduce.
+
 Store run directories and analyzer output under ignored `target/` or
 `artifacts/`, or outside the checkout. Do not copy raw trials, replay JSON,
 traces or screenshots into the source tree. Keep reproducible harness code and
