@@ -50,11 +50,11 @@ struct Port {
     view:ViewId,channel:ChannelId,subscription:Option<SubscriptionId>,quiescing:bool,poisoned:bool,
     control:Option<Message>,data:VecDeque<(SubscriptionId,Arc<Event>)>,
 }
-pub struct Broker {ports:Vec<Port>,capacity:usize,next:u64,phase:Phase,online:bool,connected:bool,cursor:usize}
+pub struct Broker {ports:Vec<Port>,capacity:usize,next:u64,phase:Phase,online:bool,connected:bool,resync:bool,cursor:usize}
 impl Broker {
     pub fn new(capacity:usize)->Result<Self,Error> {
         if capacity==0 || capacity>MAX_CHANNELS{return Err(Error::Capacity);}
-        Ok(Self{ports:Vec::new(),capacity,next:1,phase:Phase::Idle,online:true,connected:false,cursor:0})
+        Ok(Self{ports:Vec::new(),capacity,next:1,phase:Phase::Idle,online:true,connected:false,resync:false,cursor:0})
     }
     fn reserve(&mut self,count:u64)->Result<u64,Error>{let next=self.next.checked_add(count).ok_or(Error::Exhausted)?;let first=self.next;self.next=next;Ok(first)}
     fn index(&self,view:ViewId,channel:ChannelId)->Option<usize>{self.ports.iter().position(|p|p.view==view&&p.channel==channel)}
@@ -118,13 +118,24 @@ impl Broker {
         let Phase::Running{producer,dispatched:true}=self.phase else{return Ok(false);};
         if producer!= (Producer{view,channel,lease}) || self.ports[i].quiescing{return Ok(false);}
         if self.ports[i].poisoned{return Err(Error::Capacity);}
-        if self.ports.iter().any(|p|p.subscription.is_some()&&!p.quiescing&&p.data.len()>=MAILBOX_CAPACITY){return Err(Error::Capacity);}
+        let connected=event.kind()=="connected";
+        let recovery=connected&&self.resync;
+        let needed=1+usize::from(recovery);
+        if self.ports.iter().any(|p|p.subscription.is_some()&&!p.quiescing&&p.data.len()+needed>MAILBOX_CAPACITY){return Err(Error::Capacity);}
         // Admission is atomic across every recipient, including connected state.
-        let connected=event.kind()=="connected";let event=Arc::new(event);
+        let event=Arc::new(event);
+        let resync=recovery.then(||Arc::new(Event::new("resync-required",None,None,None).expect("bounded literal")));
         for port in &mut self.ports {
-            if let Some(subscription)=port.subscription.filter(|_|!port.quiescing){port.data.push_back((subscription,event.clone()));}
+            if let Some(subscription)=port.subscription.filter(|_|!port.quiescing){port.data.push_back((subscription,event.clone()));if let Some(resync)=&resync {port.data.push_back((subscription,resync.clone()));}}
         }
-        if connected {self.connected=true;}Ok(true)
+        if connected {self.connected=true;}if recovery{self.resync=false;}Ok(true)
+    }
+    /// A rejected event is recovered through the server's existing full-cache
+    /// invalidation contract. One bounded flag survives drain/reconnect; no
+    /// per-window fallback or unbounded rejected-event queue is introduced.
+    pub fn request_resync(&mut self,view:ViewId,channel:ChannelId,lease:LeaseId)->bool{
+        if !matches!(self.phase,Phase::Running{producer,dispatched:true} if producer==Producer{view,channel,lease}){return false;}
+        self.resync=true;self.begin_stop();true
     }
     pub fn disconnected(&mut self,view:ViewId,channel:ChannelId,lease:LeaseId)->bool{
         if matches!(self.phase,Phase::Running{producer,..} if producer==Producer{view,channel,lease}) {self.connected=false;true}else{false}

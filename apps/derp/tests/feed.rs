@@ -162,3 +162,18 @@ fn duplicate_ids_cannot_replace_another_views_tracked_set(){
     assert!(r.owns(a,20));assert!(!r.owns(b,20));assert!(r.poisoned(a.view)&&r.poisoned(b.view));
     assert!(!r.finished(b.view,20));assert!(r.finished(a.view,20));
 }
+#[test]
+fn capacity_recovery_requires_native_drain_and_atomic_connected_resync_invalidation(){
+    let mut b=Broker::new(16).unwrap();b.subscribe(ViewId(3),None).unwrap();let p=start(&mut b);b.subscribe(ViewId(4),None).unwrap();
+    for _ in 0..MAILBOX_CAPACITY{b.publish(p.view,p.channel,p.lease,event("accepted")).unwrap();}
+    assert_eq!(b.publish(p.view,p.channel,p.lease,event("rejected")),Err(Error::Capacity));
+    assert!(!b.request_resync(ViewId(4),p.channel,p.lease));assert!(b.request_resync(p.view,p.channel,p.lease));
+    let token=stop(&mut b);assert_eq!(b.finish_stop(token,false),Err(Error::State));
+    b.finish_stop(token,true).unwrap();let fresh=start(&mut b);
+    assert_eq!(b.publish(fresh.view,fresh.channel,fresh.lease,Event::new("connected",None,None,None).unwrap()),Err(Error::Capacity));
+    let old=data(&mut b);assert_eq!(old.len(),MAILBOX_CAPACITY*2);assert!(old.iter().all(|(_,_,e)|e.path()==Some("accepted")));
+    b.publish(fresh.view,fresh.channel,fresh.lease,Event::new("connected",None,None,None).unwrap()).unwrap();
+    let recovered=data(&mut b);assert_eq!(recovered.len(),4);
+    for view in [ViewId(3),ViewId(4)]{assert_eq!(recovered.iter().filter(|(v,_,_)|*v==view).map(|(_,_,e)|e.kind()).collect::<Vec<_>>(),["connected","resync-required"]);}
+    assert!(!b.request_resync(p.view,p.channel,p.lease));
+}
