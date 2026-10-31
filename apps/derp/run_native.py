@@ -13,6 +13,7 @@ def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 oracle=load('shell_oracle',root/'scripts/shell_oracle.py')
 ppm=load('display_parser',root/'scripts/test-display.py')
+native=load('native_oracle',root/'apps/derp/native_oracle.py')
 def rendered(captures,serial,popup=False):
     if not captures:return False
     try:
@@ -63,14 +64,12 @@ try:
                 elif phase==3:
                     view=result['view']
                     requests=(boot/'https/requests.log').read_text() if (boot/'https/requests.log').exists() else ''
-                    if f'derp-native ready view={view}' in serial and captures:
+                    if native.launch_prerequisites(serial,requests,view) and captures:
                         try:w,h,pixels=ppm.parse(captures[-1].read_bytes())
                         except (OSError,ValueError):continue
                         if oracle.match_body(w,h,pixels,serial,view=view) and oracle.match_overlay(w,h,pixels,serial):
                             result['launch']=True;result['ready']=True
-                            result['module_assets_200']=len(re.findall(r'DERP GET /assets/.+ status=200',requests))
-                            assert result['module_assets_200']>=10,'actual app module graph missing'
-                            assert 'https start error=Capacity' not in serial,'native HTTP fan-out regression'
+                            result['module_assets_200']=len(native.module_assets(requests))
                             result['captures']=[str(path) for path in captures]
                             break
                     if time.monotonic()-phase_time>35:raise AssertionError('independent app view did not complete native ready and render source/output body proof')

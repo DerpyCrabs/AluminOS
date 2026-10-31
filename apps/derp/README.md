@@ -111,6 +111,16 @@ of an unpublished native window only with explicit NeverStarted producer proof.
 `no-producer-green02.log` records 13 ARM tests, including full desktop raster
 restoration after no-producer rollback. Draining and Running cannot use rollback.
 
+The native launcher verifier requires ready delivery for the exact new ViewId,
+at least ten distinct successfully fetched module assets, retained app-body and
+shell source/scanout matches, and no transport Capacity failure. It does not mark
+launch successful on factory admission alone. ARM predicate regressions reject
+view30 as proof for view3 and repeated downloads as a module graph; both fail
+before the correction and pass afterward. Run
+`python3 apps/derp/tests/native_oracle_test.py` (also in the host gate). Parent
+results stay under ignored target/parallel-arm-integration/derp-native-launch-review/.
+Actual app controls, close/reopen and media remain separate guest requirements.
+
 `python3 apps/derp/prepare_media.py artifacts/derp/media` provisions deterministic
 host-served text,320x180 quadrant PNG and4-second stereoS16@48kHz440Hz WAVE
 inputs. It rejects differing existing data and symlinks before writing any file;
