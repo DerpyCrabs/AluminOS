@@ -1070,6 +1070,7 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
+    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
     architecture_check(root)
 }
 // Explicit x86 input work verifies the affected scene/guest state and QMP pump.
@@ -1175,6 +1176,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
+    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/native_oracle_test.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/scheduler_oracle_test.py")))?;

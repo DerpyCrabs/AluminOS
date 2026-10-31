@@ -16,8 +16,33 @@ but later reads do not expire at the diagnostic browser450s horizon. Legacy
 network300s and browser450s tests retain their exact limits. The same seven
 clock controls pass in legacy, browser and local-desktop configurations, and
 two host controls enforce build-only selection and unchanged guest hardware.
-This is delivery preparation; actual local interaction/media proof is recorded
-separately under ignored `target/local-current-desktop/`.
+Actual local delivery records are under ignored `target/local-current-desktop/`.
+The native-host GUI is running from `target/lq-1793441490250896549/`, with the
+current shell, normal app assets and explicitly selected CPU-video candidate.
+It uses PipeWire and the dedicated owned backend/HTTPS fixture, not the old
+four-CPU compatibility VM. That old VM was retired with acknowledged QMP quit.
+The current QEMU PID is recorded in `processes.json`; generated launch commands,
+fresh-clock/pristine-VARS provenance and PNG captures remain with the run.
+
+The first GUI attempt exposed a real large-output bug at2366x1273: GPU attach
+rejected the raw page-entry count before its existing adjacent-range merging.
+The command limit now applies to the encoded ranges; all original mapping
+validation, command capacity, fences and immutable backing ownership remain.
+The regression first fails for4097 adjacent ranges, then passes alongside the
+exact2046-range boundary and2047 nonadjacent rejection. All21 GPU controls pass.
+The affected rebuilt GUI now presents that actual2366x1273 output and a
+populated library. Native QMP PNG captures are used: this QEMU's PPM exporter
+writes row padding at that width, so its malformed/skewed PPM captures are
+retained as an export failure rather than guest-rendering evidence.
+
+The prior local headless smoke rendered the real library/media rows and CPU
+video, including new HTTP after the ordinary diagnostic clock horizon. Its
+media-close request did not produce the retirement marker; this remains a
+failure in `target/lq-1793440388539429866/local-smoke-result.json`, not a full
+combined pass. The strong BrowserAudio extent failure below and the second
+x86 directory readiness failure also remain open. User-requested goal pause
+does not imply full x86 feature acceptance. The running GUI and its required
+owned backend/fixture are deliberately retained for use on this desktop.
 
 The user's x86 parity continuation supersedes historical ARM-only admission.
 This branch starts at reviewed main `7fd2d73` and excludes experimental native-idle
