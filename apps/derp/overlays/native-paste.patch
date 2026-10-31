@@ -1,0 +1,37 @@
+--- a/src/desktop/bridge.ts
++++ b/src/desktop/bridge.ts
+@@ -6,6 +6,8 @@
+ }
+ 
+ export interface DesktopBridge {
++  readFileClipboard?(): Promise<{ paths: string[]; generation: string; cut: boolean }>
++  completeFileClipboard?(generation: string, success: boolean): Promise<void>
+   reopenClosed?(): Promise<void>
+   openResolved?(target: DesktopTarget): Promise<void>
+   onPicker?(callback: (request: PickerRequest) => void): () => void
+--- a/src/desktop/DesktopPage.tsx
++++ b/src/desktop/DesktopPage.tsx
+@@ -1,3 +1,4 @@
++import { installNativePaste } from './aluminos-native-paste'
+ import { registerDesktopShortcuts } from './aluminos-native-shortcuts'
+ import { openDesktopTarget } from './aluminos-native-open'
+ import { Button } from '@/lib/ui/button'
+@@ -109,6 +110,7 @@
+     setStatus: (status: { pending?: boolean; error?: string }) => owner.patch({ status }),
+   }
+   const stops = [
++    installNativePaste(bridge, fileJobs.refresh),
+     registerDesktopShortcuts(bridge),
+     owner.source.subscribe((state) => presentation.patch(state)),
+     picker.source.subscribe((pickerState) => presentation.patch({ pickerState })),
+--- a/src/features/explorer/file-tools-controller.ts
++++ b/src/features/explorer/file-tools-controller.ts
+@@ -489,7 +489,7 @@
+       } else if (control && ['c', 'x'].includes(key) && selected().length) {
+         event.preventDefault()
+         copy(key === 'x')
+-      } else if (control && key === 'v' && fileJobs.read().clipboard) {
++      } else if (control && key === 'v' && (fileJobs.read().clipboard || window.derpDesktop?.readFileClipboard)) {
+         event.preventDefault()
+         paste()
+       }

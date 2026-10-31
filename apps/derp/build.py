@@ -24,12 +24,13 @@ if digest=='a0d8c8baaccf518f098774c0626956b7b4a63d51721a312f25c7e4f5a6f3fd60':
 # Additive bridge adaptation: resolve host metadata in the app, then cross the
 # native boundary as a typed Target. Legacy Qt open remains untouched.
 expected={
-    'src/desktop/bridge.ts':('1366b7948163e00f95f422b4837578a5df0a4e01c77a37d6026a134562604122','dca44e903985242594f3fd59c0419e8b315661760dce28e0b8d74374dc6fea61','0f2f953c157c23d1c299830b21a8a83cdd34e936e15cd0035281f80f5c6f210f'),
-    'src/desktop/DesktopPage.tsx':('84abee5507051709e227cec8d70fe9733f4246d0b67a669a6f565d2f2d2e3809','b3a57f9f53e92a15b4c6374980e49757d1228f8623944d4de448758df0894f32','51664353f73dad36c926e7360b7c13f01ca24bb39e3fe8f2f50e3e79f1bb0d92'),
+    'src/desktop/bridge.ts':('1366b7948163e00f95f422b4837578a5df0a4e01c77a37d6026a134562604122','dca44e903985242594f3fd59c0419e8b315661760dce28e0b8d74374dc6fea61','0f2f953c157c23d1c299830b21a8a83cdd34e936e15cd0035281f80f5c6f210f','5f463a1ac750f0df6816f4981652065a4024ca281e997e457df7661bddef12b0'),
+    'src/desktop/DesktopPage.tsx':('84abee5507051709e227cec8d70fe9733f4246d0b67a669a6f565d2f2d2e3809','b3a57f9f53e92a15b4c6374980e49757d1228f8623944d4de448758df0894f32','51664353f73dad36c926e7360b7c13f01ca24bb39e3fe8f2f50e3e79f1bb0d92','451ff553fa5f2850dab9c3e74e2b1b576d810a2dc6f90b9a06888b79b6125470'),
+    'src/features/explorer/file-tools-controller.ts':('b3a71e157445c3c88ee0550213ed6dc7956125063d7a3e3005c25396b0839836',)*3+('884479c9b06d4b6e45e9e52809f06970e6d3222d0c09b847ea2933f02d7e75ec',),
 }
 actual={name:hashlib.sha256((reference/name).read_bytes()).hexdigest() for name in expected}
-stage=next((i for i in range(3) if all(actual[name]==pins[i] for name,pins in expected.items())),None)
-if stage is None:raise SystemExit('native-open/shortcuts source differs from exact stage images')
+stage=next((i for i in range(4) if all(actual[name]==pins[i] for name,pins in expected.items())),None)
+if stage is None:raise SystemExit('native-open/shortcuts/paste source differs from exact stage images')
 pristine=stage==0
 helper=reference/'src/desktop/aluminos-native-open.ts'
 if helper.exists() and helper.read_bytes()!=(here/'frontend/native-open.ts').read_bytes():raise SystemExit('unexpected existing native-open helper')
@@ -43,15 +44,22 @@ shutil.copyfile(here/'frontend/native-shortcuts.ts',shortcuts)
 if stage in (0,1):
     shutil.copytree(reference/'dist/client',reference.parent/'frontend-before-native-shortcuts')
     subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(here/'overlays/native-shortcuts.patch')],cwd=reference,check=True)
+paste=reference/'src/desktop/aluminos-native-paste.ts'
+if paste.exists() and paste.read_bytes()!=(here/'frontend/native-paste.ts').read_bytes():raise SystemExit('unexpected existing native-paste helper')
+shutil.copyfile(here/'frontend/native-paste.ts',paste)
+if stage != 3:
+    shutil.copytree(reference/'dist/client',reference.parent/'frontend-before-native-paste')
+    subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(here/'overlays/native-paste.patch')],cwd=reference,check=True)
 env=dict(os.environ,DERP_TEST_REFERENCE=str(reference))
 for case in ['native unsupported worker','unexpected constructor errors']:
     subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),'--test-name-pattern',case,str(here/'tests/shared-worker.test.ts')],cwd=reference,env=env,check=True)
 subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/'tests/native-open.test.ts')],cwd=reference,env=env,check=True)
+subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/'tests/native-paste.test.ts')],cwd=here,env=env,check=True)
 # Keep native Event/EventTarget paired; the copied app's DOM preload replaces
 # Event alone, which is incompatible with Bun's native EventTarget.
 subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/'tests/native-shortcuts.test.ts')],cwd=here,env=env,check=True)
 subprocess.run([str(bun),'run','build:client'],cwd=reference,env=dict(os.environ,PATH=str(bun.parent)+':'+os.environ['PATH']),check=True)
 
 import json
-provenance={'worker_source':hashlib.sha256(source.read_bytes()).hexdigest(),'native_open':{name:hashlib.sha256((reference/name).read_bytes()).hexdigest() for name in expected},'helper':hashlib.sha256(helper.read_bytes()).hexdigest(),'shortcuts':hashlib.sha256(shortcuts.read_bytes()).hexdigest(),'bun':hashlib.sha256(bun.read_bytes()).hexdigest(),'assets':{str(p.relative_to(reference)):hashlib.sha256(p.read_bytes()).hexdigest() for p in (reference/'dist/client').rglob('*') if p.is_file()}}
+provenance={'worker_source':hashlib.sha256(source.read_bytes()).hexdigest(),'native_open':{name:hashlib.sha256((reference/name).read_bytes()).hexdigest() for name in expected},'helper':hashlib.sha256(helper.read_bytes()).hexdigest(),'shortcuts':hashlib.sha256(shortcuts.read_bytes()).hexdigest(),'paste':hashlib.sha256(paste.read_bytes()).hexdigest(),'bun':hashlib.sha256(bun.read_bytes()).hexdigest(),'assets':{str(p.relative_to(reference)):hashlib.sha256(p.read_bytes()).hexdigest() for p in (reference/'dist/client').rglob('*') if p.is_file()}}
 (reference.parent/'frontend-compatibility-provenance.json').write_text(json.dumps(provenance,indent=2)+'\n')

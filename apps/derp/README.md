@@ -157,3 +157,29 @@ previous boot's writable VARS.fd. It records VARS.input.json beside the new
 copy and rejects missing/changed/linked templates. The same correction applies
 to the shared GPU/browser/shell replay helpers. Earlier cold captures remain
 scoped observations; the full interaction gate must repeat with this input fix.
+
+The copied native paste adapter now composes the typed clipboard snapshot with
+ordinary host `/api/file-jobs` copy/move requests. This follows Qt's internal
+host-library path in `desktop/qt/client.cpp`; external Linux clipboard imports
+remain unsupported. It polls actual job status, keeps queued/conflict transfers
+pending, surfaces failures/skips/cancellation, and clears cut only after a
+matching successful completion. An in-flight transfer joins the existing Effect
+close-flush handlers; failure vetoes that pending close. Legacy Qt paste remains
+unchanged, and Ctrl+V can read another native window's clipboard selection.
+
+`build.py` pins all four overlay stages, including the file-tools keyboard guard,
+archives the preceding assets and builds the real EffectWeb/effect4 frontend.
+ARM5 transfer/flush tests and the Vite build pass in
+`artifacts/derp/frontend-paste-build04.log`. Mutations ignoring job failure and
+omitting close flush fail in `frontend-paste-{result,flush}-red01.log`; restored
+results are retained in `frontend-paste-green03.log`. These are frontend contract
+tests, not actual guest clipboard acceptance. Native cross-window transfer,
+host Save/Edit, picker/export and drag/drop remain required guest gates.
+
+Multiwindow completeness additionally requires at least four simultaneous copied
+app views plus continued primary input and ordinary HTTP progress. The original
+SharedWorker shares one feed across subscribed ports and closes it when idle;
+its page-local fallback owns an EventSource per visible document. Four app feeds
+can consume every native active HTTP slot. The host fixture's32-thread HOL fix
+does not solve this guest admission risk; bounds stay unchanged pending actual
+reproduction and a reviewed sharing/admission solution.
