@@ -126,12 +126,30 @@ def validate_inputs(before, after):
         raise ValueError('only JS archive may change')
 
 
+def closed_files(candidate, descriptor):
+    # Match the presentation parent's closed, regular-file bundle contract.
+    expected = dict(descriptor['evidence'])
+    for row in descriptor['inputs']:
+        if Path(row['name']).name != row['name']:
+            raise ValueError('unsafe input name')
+        expected[row['name']] = row['sha256']
+    actual = {}
+    for path in candidate.rglob('*'):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError('self-contained regular candidate required')
+        if path.is_file() and path != candidate/'descriptor.json':
+            actual[path.relative_to(candidate).as_posix()] = sha(path)
+    if actual != expected:
+        raise ValueError('candidate bytes/file set changed')
+
+
 def verify(candidate, expected):
     if sha(candidate/'descriptor.json') != expected:
         raise ValueError('descriptor hash changed')
     descriptor = json.loads((candidate/'descriptor.json').read_text())
     if descriptor.get('architecture') != 'x86_64' or descriptor.get('kind') != 'context-initialization-derivative' or descriptor.get('accepted') is not False or descriptor.get('guest_acceptance') is not False or descriptor.get('parent_descriptor_sha256') != prepare.PARENT:
         raise ValueError('explicit unaccepted x86 derivative required')
+    closed_files(candidate, descriptor)
     for row in descriptor['inputs']:
         if Path(row['name']).name != row['name'] or sha(candidate/row['name']) != row['sha256']:
             raise ValueError('candidate input changed')

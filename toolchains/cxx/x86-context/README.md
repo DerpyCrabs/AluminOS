@@ -48,3 +48,11 @@ predecessor hidden by removing its evidence entry all reject. The original
 immutable descriptor remains unchanged. The complete before/after ordered
 member inventory, four object proofs and dependency closures are retained inside
 `evidence/`; no default or explicit runtime-store registration is included.
+
+Parent review adds the presentation bundle's closed regular-file check. An
+undeclared file was admitted by the old verifier; the retained red replay exposes
+it. Seven controls now reject it and runtime symlinks as well as the original
+five mutations, while the unchanged draft still verifies. Seven package/ABI
+tests pass. Logs and copied corruptions remain on mind under the parent04
+tree's `target/x86-context-parent-{red,green}01*` and
+`target/x86-context-parent-controls02.log`.

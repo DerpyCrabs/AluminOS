@@ -1,6 +1,7 @@
 """x86 ABI/manifest controls plus shared duplicate-occurrence regressions."""
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -14,6 +15,20 @@ ArchiveOccurrences = shared.ArchiveOccurrences
 
 
 class X86Context(unittest.TestCase):
+    def test_closed_regular_file_set(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'descriptor.json').write_text('metadata')
+            (root/'payload.a').write_bytes(b'payload')
+            descriptor = dict(evidence={}, inputs=[dict(name='payload.a', sha256=package.sha(root/'payload.a'))])
+            package.closed_files(root, descriptor)
+            (root/'extra').write_bytes(b'extra')
+            with self.assertRaises(ValueError): package.closed_files(root, descriptor)
+            (root/'extra').unlink()
+            (root/'payload.a').rename(root/'actual.a')
+            (root/'payload.a').symlink_to(root/'actual.a')
+            with self.assertRaises(ValueError): package.closed_files(root, descriptor)
+
     def test_actual_x86_command_admission(self):
         source = Path('/source/Libraries/LibJS/Runtime/ExecutionContext.cpp')
         compiler = Path('/sdk/clang++')

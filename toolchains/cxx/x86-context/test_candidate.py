@@ -32,6 +32,8 @@ def run(candidate, expected, output):
         ('wrong parent', lambda d: d.update(parent_descriptor_sha256='0'*64)),
         ('wrong architecture', lambda d: d.update(architecture='aarch64')),
         ('missing caller', lambda d: d['evidence'].pop('evidence/compiled/Interpreter/base.o')),
+        ('extra file', lambda d: None),
+        ('symlink runtime', lambda d: None),
     ):
         temporary = output/name.replace(' ', '-')
         shutil.copytree(candidate, temporary, copy_function=os.link)
@@ -50,6 +52,12 @@ def run(candidate, expected, output):
             evidence.parent.chmod(0o755)
             evidence.unlink()
             evidence.write_bytes(b'wrong predecessor')
+        elif name == 'extra file':
+            (temporary/'unexpected-input').write_bytes(b'undeclared')
+        elif name == 'symlink runtime':
+            runtime = temporary/'allocator-bridge.o'
+            runtime.unlink()
+            runtime.symlink_to(candidate/'allocator-bridge.o')
         reject(name, temporary, digest)
     assert package.sha(candidate/'descriptor.json') == original == expected
     (output/'results.json').write_text(json.dumps(dict(positive=True, negatives=cases, immutable_original_preserved=True), indent=2)+'\n')
