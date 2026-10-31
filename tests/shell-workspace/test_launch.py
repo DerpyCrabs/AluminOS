@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import tempfile
+import subprocess
 import time
 import types
 import unittest
@@ -36,5 +37,12 @@ class Launch(unittest.TestCase):
             clock.write_text(f'window-start={now}\n')
             self.assertEqual(helper.prepare_launch(boot,out,'aarch64',None),(None,None))
             self.assertEqual((out/'https/proof').read_text(),'arm')
+
+    def test_diagnostic_architecture_and_cycle_guards_precede_launch(self):
+        for flags,expected in ((['--x86-stack-preflight'],'x86 stack preflight requires explicit mind bundle'),
+            (['--target','x86_64','--mind-kvm-bundle','unused','--fatal-build13-gdb'],'build13 diagnostic addresses require ARM'),
+            (['--cycles','21'],'choose zero to20')):
+            result=subprocess.run([sys.executable,'-B',str(ROOT/'scripts/test-shell-workspace.py'),'unused','unused-output',*flags],capture_output=True,text=True)
+            self.assertNotEqual(result.returncode,0);self.assertIn(expected,result.stderr)
 
 if __name__=='__main__':unittest.main()

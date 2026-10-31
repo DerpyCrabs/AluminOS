@@ -64,6 +64,7 @@ def main():
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
     parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64')
     parser.add_argument('--mind-kvm-bundle',type=Path,help='explicit mind runtime; boot is a packaged build-only x86 image')
+    parser.add_argument('--x86-stack-preflight',action='store_true',help='explicit bounded HMP stack read and physical input resume check on mind')
     parser.add_argument('--cycles',type=int,default=0,help='additional bounded tile/input/restore/input cycles')
     parser.add_argument('--fatal-build13-gdb',action='store_true',help='read-only ARM build13 timeout registers and known vtable/canary addresses')
     parser.add_argument('--gdb-preflight',action='store_true',help='with build13 diagnostics, capture live regs after readiness and require resumed physical input')
@@ -73,6 +74,7 @@ def main():
     parser.add_argument('--appearance-only',action='store_true',help='exercise theme controls without the window layout sequence')
     options=parser.parse_args()
     if options.gdb_preflight and not options.fatal_build13_gdb:raise ValueError('live GDB preflight requires explicit build13 diagnostic scope')
+    if options.x86_stack_preflight and (options.target!='x86_64' or not options.mind_kvm_bundle):raise ValueError('x86 stack preflight requires explicit mind bundle')
     if options.fatal_build13_gdb and options.target!='aarch64':raise ValueError('build13 diagnostic addresses require ARM')
     if not 0<=options.cycles<=20:raise ValueError('choose zero to20 bounded repeat cycles')
     boot=options.boot.resolve();out=options.output.resolve()
@@ -93,6 +95,8 @@ def main():
     if kvm_args is not None:
         x86_pixels=load('workspace_x86_pixels',root/'tests/x86-platform/workspace_pixels.py')
         shutil.copyfile(root/'tests/x86-platform/workspace_pixels.py',out/'executed-x86-pixels.py')
+        x86_fault=load('workspace_x86_fault',root/'tests/x86-platform/workspace_fault.py')
+        shutil.copyfile(root/'tests/x86-platform/workspace_fault.py',out/'executed-x86-fault.py')
     https = out/'https'
     (https/'ready').unlink(missing_ok=True)
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
@@ -169,6 +173,8 @@ def main():
                             except Exception as error:diagnostics['diagnostic_error']=repr(error)
                             if options.fatal_build13_gdb:
                                 diagnostics['gdb']=shell_timeout.capture(call,sockets,out,diagnostics.get('registers',{}))
+                            if kvm_args is not None:
+                                diagnostics['x86_saved_stacks']=x86_fault.capture(call,diagnostics.get('registers',{}))
                             (out/'timeout-diagnostics.json').write_text(json.dumps(diagnostics,indent=2)+'\n')
                         stages={}
                         def wait(name, predicate, seconds=20):
@@ -254,6 +260,13 @@ def main():
                             edited=capture('gdb-resume-edited.ppm')
                             chord('ctrl','a');tap('backspace')
                             wait('gdb-preflight-input-cleared',lambda f,s:loaded(f,s,1) and workspace.value_changed(edited,f,[32,108,960,604]))
+                        if options.x86_stack_preflight:
+                            proof=x86_fault.preflight(call)
+                            (out/'x86-stack-preflight.json').write_text(json.dumps(proof,indent=2)+'\n')
+                            edit(160,344,1);before=capture('x86-resume-before.ppm');tap('c')
+                            wait('x86-stack-resume-input',lambda f,s:loaded(f,s,1) and workspace.value_changed(before,f,[0,76,1024,692]))
+                            before=capture('x86-resume-before-clear.ppm');chord('ctrl','a');tap('backspace')
+                            wait('x86-stack-resume-clear',lambda f,s:loaded(f,s,1) and workspace.value_changed(before,f,[0,76,1024,692]))
                         if options.server_inspect or options.server_controls:
                             if x86_pixels is not None:
                                 initial=capture('server-action-controls.ppm')

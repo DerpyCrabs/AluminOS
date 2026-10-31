@@ -50,3 +50,14 @@ inside `InitializeLexicalBinding::execute_impl`, but CR2 may be stale and the sa
 exception frame is still needed. Raw timeout diagnostics, symbolization,
 disassembly, serial, QMP and captures are retained. No stability acceptance or
 root-cause equivalence with ARM is claimed; this candidate stays opt-in.
+
+`x86-workspace-fault09` passes five repeat cycles without reproducing05, then
+fails the old glyph predicate for its longer copied URL. Its timeout records a
+running vCPU and successful bounded virtual reads of32 words each at actual RSP
+and RBP, in `timeout-diagnostics.json`; those are not a saved fatal frame.
+The read-only module rejects malformed/unaligned/noncanonical register values
+and retains partial/unreadable memory as diagnostics. Three host controls in
+`workspace-fault-controls03.log` cover dispatch, unavailable memory and explicit
+stop/read/resume cleanup. `--x86-stack-preflight` adds an opt-in paused snapshot
+and physical input/clear checks after resume; its actual guest execution remains
+pending review. The ARM build13-only debugger path is unchanged.
