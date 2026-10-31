@@ -58,3 +58,11 @@ new Fetch case red Unsupported, then all14tests green. Raw results remain in
 `artifacts/derp/fetch-framing-{red,green}.log`. Actual native-interactions08 shows
 physical app3 selection/Enter and visible /api/desktop/resolve error before this
 fix; real view4/text/close verification remains the next gate.
+
+Parent independently checked the pinned Fetch length construction and
+RequestClient descriptor forwarding, reproduced the ARM Unsupported failure,
+then passed all fourteen tests after the adapter change. It reviewed decimal
+overflow, mixed-case duplicates, byte ownership and the single canonical wire
+length without changing services/http or production unsafe sites. Parent raw
+results stay under ignored target/parallel-arm-integration/fetch-framing-review/.
+The actual app POST/new-view result is a separate guest gate.
