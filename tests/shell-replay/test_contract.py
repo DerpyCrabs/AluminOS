@@ -31,4 +31,17 @@ class Contract(unittest.TestCase):
         with self.assertRaises(ValueError):helper.validate(args,'x86_64')
 
 
+    def test_physical_completion_matches_key_view_and_token(self):
+        adopted='Shell input adopted view=2 token=9 key=72 label=104 down=1\n'
+        completed='Shell input completed view=2 token=9 status=0\n'
+        self.assertIsNone(helper.key_completed(adopted,2,'h',True))
+        self.assertEqual(helper.key_completed(adopted+completed,2,'h',True),9)
+        for wrong in (3,1):self.assertIsNone(helper.key_completed(adopted+completed,wrong,'h',True))
+        self.assertIsNone(helper.key_completed(adopted+completed.replace('token=9','token=8'),2,'h',True))
+        self.assertIsNone(helper.key_completed(adopted+completed,2,'h',False))
+        self.assertIsNone(helper.key_completed(adopted+completed,2,'s',True))
+        for bad in (adopted+completed.replace('status=0','status=6'),adopted+completed+completed,adopted+adopted+completed):
+            with self.assertRaises(ValueError):helper.key_completed(bad,2,'h',True)
+
+
 if __name__=='__main__':unittest.main()

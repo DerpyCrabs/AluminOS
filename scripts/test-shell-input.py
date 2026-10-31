@@ -105,7 +105,15 @@ def main():
                         def click(x,y):
                             call('input-send-event', {'events':[{'type':'abs','data':{'axis':'x','value':round(x*32767/1023)}},{'type':'abs','data':{'axis':'y','value':round(y*32767/767)}}]})
                             for down in (True,False): call('input-send-event', {'events':[{'type':'btn','data':{'button':'left','down':down}}]})
-                        def key(code,down): call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]})
+                        pace_ui=False
+                        def key(code,down):
+                            offset=len(text())
+                            call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]})
+                            if pace_ui and options.target=='x86_64':
+                                deadline=time.monotonic()+20
+                                while shell_replay.key_completed(text()[offset:],2,code,down) is None:
+                                    if time.monotonic()>deadline:raise TimeoutError(f'physical UI key completion {code} {down}')
+                                    time.sleep(.01)
                         def tap(code): key(code,True); key(code,False)
                         def chord(modifier,code): key(modifier,True); tap(code); key(modifier,False)
                         editors={}
@@ -136,10 +144,15 @@ def main():
                                 if time.monotonic()>deadline:raise TimeoutError(f'actual editor focus {key}')
                                 time.sleep(.02)
                         def type_url():
-                            chord('ctrl','a')
-                            for char in 'https://aluminos.test/shell-input':
-                                if char == ':': chord('shift','semicolon')
-                                else: tap({'/':'slash','.':'dot','-':'minus'}.get(char,char))
+                            nonlocal pace_ui
+                            pace_ui=True
+                            try:
+                                chord('ctrl','a')
+                                for char in 'https://aluminos.test/shell-input':
+                                    if char == ':': chord('shift','semicolon')
+                                    else: tap({'/':'slash','.':'dot','-':'minus'}.get(char,char))
+                            finally:pace_ui=False
+                            # Enter may activate another view; its release follows native focus.
                             tap('ret')
                         def loaded(frame, serial, view):
                             return match_body(*frame,serial,view=view) and match_overlay(*frame,serial)
@@ -185,7 +198,7 @@ def main():
                         wait('closed-extra',lambda f,s:'shell-closed view=3 proof=1' in s and loaded(f,s,1) and pixel(f,950,132,(32,160,144)))
                         edit(600,380,1); chord('ctrl','a'); chord('ctrl','v')
                         wait('primary-resumed',lambda f,s:loaded(f,s,1) and pixel(f,950,156,(157,49,221)))
-                        (out/'normal-result.txt').write_text('PASS actual normal ARM editing, revision vetoes, shared clipboard, semantic IME commit, real close/join/FIFO and resumed primary; CJK glyph fallback unverified\n')
+                        (out/'normal-result.txt').write_text(f'PASS actual {options.target} editing, revision vetoes, shared clipboard, semantic IME commit, real close/join/FIFO and resumed primary; CJK glyph fallback unverified\n')
                         if options.ctrl_l:
                             chord('ctrl','spc') # Restore Latin after real IME commit.
                             chord('ctrl','l')
@@ -200,7 +213,7 @@ def main():
                         counts=re.findall(r'Shell interaction-notifications primary-focus=(\d+) primary-control=(\d+) ui-focus=(\d+) ui-control=(\d+) retired-focus=(\d+) retired-control=(\d+)',text())
                         assert counts and all(int(n)>0 for n in counts[-1][:5]), 'real primary forward, UI routes and retired ignore must all execute'
                         call('quit'); assert process.wait(timeout=10)==0
-                        (out/'result.txt').write_text('PASS actual ARM/KVM normal input'+ (' plus post-close CtrlL and connected focus controls' if options.ctrl_l else '')+'; CJK glyph fallback unverified\n')
+                        (out/'result.txt').write_text(f'PASS actual {options.target}/'+('TCG' if options.target=='x86_64' else 'KVM')+' normal input'+ (' plus post-close CtrlL and connected focus controls' if options.ctrl_l else '')+'; CJK glyph fallback unverified\n')
     finally:
         if process is not None and process.poll() is None: process.kill(); process.wait()
         if fixture is not None and fixture.poll() is None: fixture.terminate(); fixture.wait(timeout=5)

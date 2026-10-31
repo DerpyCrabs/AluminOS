@@ -113,7 +113,15 @@ def main():
                         def click(x,y):
                             call('input-send-event', {'events':[{'type':'abs','data':{'axis':'x','value':round(x*32767/1023)}},{'type':'abs','data':{'axis':'y','value':round(y*32767/767)}}]})
                             for down in (True,False): call('input-send-event', {'events':[{'type':'btn','data':{'button':'left','down':down}}]})
-                        def key(code,down): call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]})
+                        pace_ui=False
+                        def key(code,down):
+                            offset=len(text())
+                            call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]})
+                            if pace_ui and options.target=='x86_64':
+                                deadline=time.monotonic()+20
+                                while shell_replay.key_completed(text()[offset:],2,code,down) is None:
+                                    if time.monotonic()>deadline:raise TimeoutError(f'physical UI key completion {code} {down}')
+                                    time.sleep(.01)
                         def tap(code): key(code,True); key(code,False)
                         def chord(modifier,code): key(modifier,True); tap(code); key(modifier,False)
                         checked={}
@@ -145,10 +153,15 @@ def main():
                                 if time.monotonic()>deadline:raise TimeoutError(f'actual editor focus {key}')
                                 time.sleep(.02)
                         def type_url():
-                            chord('ctrl','a')
-                            for char in 'https://aluminos.test/shell-input':
-                                if char == ':': chord('shift','semicolon')
-                                else: tap({'/':'slash','.':'dot','-':'minus'}.get(char,char))
+                            nonlocal pace_ui
+                            pace_ui=True
+                            try:
+                                chord('ctrl','a')
+                                for char in 'https://aluminos.test/shell-input':
+                                    if char == ':': chord('shift','semicolon')
+                                    else: tap({'/':'slash','.':'dot','-':'minus'}.get(char,char))
+                            finally:pace_ui=False
+                            # Enter may activate another view; its release follows native focus.
                             tap('ret')
                         def loaded(frame, serial, view):
                             return match_body(*frame,serial,view=view) and match_overlay(*frame,serial)
@@ -161,6 +174,7 @@ def main():
                             if record is None:raise ValueError(f'no public current document for{view}')
                             return record
                         def url_entry(url,view):
+                            nonlocal pace_ui
                             previous=current(view)[2]
                             chord('ctrl','l')
                             def selected(frame,serial):
@@ -168,9 +182,13 @@ def main():
                                 return (values and values[-1][0]=='2' and values[-1][3]=='1'
                                     and tuple(map(int,values[-1][4:]))==(0,len(previous)) and match_overlay(*frame,serial))
                             wait(f'address-{view}-{len(checked)}',selected)
-                            for char in url:
-                                if char==':':chord('shift','semicolon')
-                                else:tap({'/':'slash','.':'dot','-':'minus'}.get(char,char))
+                            pace_ui=True
+                            try:
+                                for char in url:
+                                    if char==':':chord('shift','semicolon')
+                                    else:tap({'/':'slash','.':'dot','-':'minus'}.get(char,char))
+                            finally:pace_ui=False
+                            # Enter may activate another view; its release follows native focus.
                             tap('ret')
                         def document_ready(frame,serial,view,url,old_id=None):
                             identity=nav.ready(serial,view,url,departed=old_id)

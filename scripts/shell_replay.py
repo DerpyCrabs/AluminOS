@@ -24,3 +24,25 @@ def validate(args, target):
 def firmware(boot, destination, target):
     import replay_firmware
     return getattr(replay_firmware,'fresh_arm_vars' if target=='aarch64' else 'fresh_x86_vars')(boot,destination)
+
+
+def key_completed(serial, view, code, down):
+    """Match this physical key's actual adopted token and successful completion."""
+    import re
+    punctuation = {'semicolon':59, 'slash':47, 'dot':46, 'minus':45}
+    special = {'ctrl':17, 'shift':16, 'ret':13}
+    if len(code)==1 and code.isascii() and code.isalnum():
+        key,label=ord(code.upper()),ord(code)
+    elif code in punctuation:
+        key,label=0,punctuation[code]
+    elif code in special:
+        key,label=special[code],0
+    else:
+        raise ValueError('unsupported paced physical key')
+    adopted=re.findall(rf'Shell input adopted view={view} token=(\d+) key={key} label={label} down={int(down)}(?=\r?\n|$)',serial)
+    if len(adopted)>1:raise ValueError('duplicate physical key adoption')
+    if not adopted:return None
+    token=int(adopted[0])
+    completed=re.findall(rf'Shell input completed view={view} token={token} status=(\d+)(?=\r?\n|$)',serial)
+    if len(completed)>1 or (completed and completed!=['0']):raise ValueError('rejected or duplicate key completion')
+    return token if completed else None
