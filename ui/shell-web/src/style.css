@@ -361,3 +361,35 @@ input:focus-visible {
 .icon { display: block; width: 18px; height: 18px; flex: none; pointer-events: none; }
 .window-mark, .close, .address-row button { display: flex; align-items: center; justify-content: center; }
 .app-icon .icon { width: 28px; height: 28px; }
+
+/* Shared Derp palette tokens apply to every opaque shell surface. The desktop
+   root stays transparent so native retained bodies remain visible. */
+:root { color: var(--foreground); }
+:root[data-theme$='light'] { color-scheme: light; }
+:root[data-theme$='dark'] { color-scheme: dark; }
+.wallpaper, .connection { background: var(--background); }
+.titlebar { background: var(--card); color: var(--muted-foreground); border-color: var(--border); }
+.titlebar.focused { background: var(--primary); color: var(--primary-foreground); border-color: var(--ring); }
+.panel, .launcher { background: var(--popover); color: var(--foreground); border-color: var(--border); }
+.window-mark, .chevron, .system-status, .section-label, .launcher p, .app-tile small, .app-icon, .launcher label, .launcher-footer, .connection p { color: var(--muted-foreground); }
+.focused .window-mark { color: inherit; }
+.brand-mark, .task.selected { background: var(--primary); color: var(--primary-foreground); border-color: var(--ring); }
+.task { color: var(--muted-foreground); }
+.task:hover, .app-tile:hover { background: var(--accent); color: var(--foreground); }
+.app-tile, .resize-handle { background-color: var(--secondary); border-color: var(--border); }
+.address-row input, .browser-address { background: var(--background); color: var(--foreground); border-color: var(--border); }
+.browser-address input { color: var(--foreground); }
+.address-row button { background: var(--primary); color: var(--primary-foreground); border-color: var(--ring); }
+.launcher-footer { border-color: var(--border); }
+button:focus-visible, input:focus-visible { outline-color: var(--ring); }
+.maximize { display: flex; align-items: center; justify-content: center; align-self: stretch; border: 0; width: 30px; flex: none; background: transparent; color: inherit; }
+.maximize:hover { background: var(--accent); color: var(--foreground); }
+.workspace-actions { display: flex; gap: 6px; }
+.workspace-actions button { border: 1px solid var(--border); background: var(--secondary); color: var(--foreground); padding: 5px 8px; font: inherit; }
+.theme-settings { margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--border); }
+
+.theme-settings fieldset { border: 0; padding: 0; margin: 10px 0; min-width: 0; }
+.theme-settings legend { margin-bottom: 8px; font-size: 11px; color: var(--muted-foreground); }
+.theme-options { display: flex; gap: 4px; }
+.theme-options button { flex: 1; padding: 7px 3px; border: 1px solid var(--border); background: var(--secondary); color: var(--foreground); font-size: 11px; }
+.theme-options button[aria-pressed='true'] { background: var(--primary); color: var(--primary-foreground); border-color: var(--ring); }

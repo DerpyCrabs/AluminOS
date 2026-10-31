@@ -2,11 +2,15 @@ import { Effect } from 'effect'
 import { domMount, list, makeMount, modelOwner, view } from 'effectweb'
 import { desktopRegions, gestureBounds, taskWindows, visibleChrome, TITLE_HEIGHT, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
 import './style.css'
+import './themes.css'
+import { WorkspaceLayout } from './workspace'
+import { DEFAULT_THEME, readTheme, writeTheme, resolveTheme, type Theme } from './theme'
 import { Icon } from './Icon'
 
 declare global { interface Window { aluminosShell?: ShellBridge } }
-interface Model { readonly state: ShellState | null; readonly tasks: readonly WindowRecord[]; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>> }
-const owner = modelOwner<Model>({ state: null, tasks: [], error: '', launcher: false, address: 'https://ladybird.org', drafts: {} })
+interface Model { readonly state: ShellState | null; readonly tasks: readonly WindowRecord[]; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>>; readonly theme: Theme; readonly canRestore: boolean }
+const owner = modelOwner<Model>({ state: null, tasks: [], error: '', launcher: false, address: 'https://ladybird.org', drafts: {}, theme: DEFAULT_THEME, canRestore: false })
+const layout = new WorkspaceLayout()
 const bridge = () => {
   if (!window.aluminosShell) throw new Error('Waiting for the desktop connection')
   return window.aluminosShell
@@ -24,16 +28,18 @@ function refresh() {
     if (current.state?.revision === state.revision) return
     if (gesture && (current.state?.output.width !== state.output.width || current.state?.output.height !== state.output.height
       || state.focused !== gesture.id || !state.windows.some(w => w.id === gesture?.id && !w.closing))) gesture = undefined
+    layout.reconcile(state)
     const live = new Set(state.windows.map(w => w.id))
     const entries = Object.entries(current.drafts).filter(([id]) => live.has(id))
     const drafts = entries.length === Object.keys(current.drafts).length ? current.drafts : Object.fromEntries(entries)
-    owner.patch({ state, tasks: taskWindows(current.tasks, state.windows), error: '', drafts })
+    owner.patch({ state, tasks: taskWindows(current.tasks, state.windows), error: '', drafts, canRestore: layout.hasFloating() })
   })
 }
 function accepted(ok: boolean, message = 'The window could not complete that action') { if (!ok) throw new Error(message) }
 const promotedElements = new Set<HTMLElement>()
 let regionSignature = ''
 let focusLauncherAddress = false
+let systemPreference: MediaQueryList | undefined
 const launcherAddressMount = domMount((input: HTMLInputElement) => {
   if (focusLauncherAddress) {
     focusLauncherAddress = false
@@ -54,6 +60,36 @@ function addressShortcut(event: KeyboardEvent) {
     focusLauncherAddress = false
     perform(() => { address.focus(); address.select() })
   } else owner.patch({ launcher: true })
+}
+function applyTheme(theme: Theme) {
+  document.documentElement.setAttribute('data-theme', resolveTheme(theme, (systemPreference?.matches ?? false)))
+}
+function selectTheme(theme: Theme) {
+  applyTheme(theme); owner.patch({ theme })
+  try { writeTheme(window.localStorage, theme) } catch { /* Session selection still applies. */ }
+}
+function bounds(id: string, r: Rect) { accepted(bridge().setBounds(id, r.x, r.y, r.width, r.height)) }
+function maximize(id: string) {
+  gesture = undefined
+  if (!focus(id)) return
+  perform(() => {
+    const state = bridge().snapshot(), item = state.windows.find(w => w.id === id)
+    if (!item || item.closing) return
+    layout.maximize(item, state.output, r => bounds(id, r)); refresh()
+  })
+}
+function workspace(restore: boolean) {
+  gesture = undefined
+  const ok = perform(() => {
+    const state = bridge().snapshot()
+    if (restore) layout.restore(state, bounds); else layout.tile(state, bounds)
+  })
+  // Partial admission is visible in the native snapshot and remains restorable.
+  const error = owner.read().error
+  refresh(); owner.patch({ canRestore: layout.hasFloating(), ...(!ok ? { error } : {}) })
+}
+function dismissLauncher(event: KeyboardEvent) {
+  if (event.key === 'Escape' && owner.read().launcher) { event.preventDefault(); focusLauncherAddress = false; owner.patch({ launcher: false }) }
 }
 function toggleLauncher() { focusLauncherAddress = false; owner.patch({ launcher: !owner.read().launcher }) }
 function publishRegions() {
@@ -121,7 +157,7 @@ const App = view<Model>(model => {
   return <main class="desktop" aria-label="AluminOS desktop">
     {list(desktopRegions(state), key, region => <div class="wallpaper" style={position(region)} />)}
     {list(chrome(state), piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)} use={promotedSurface}>
-      {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onPointerDown={(e: PointerEvent) => start(e, piece.item, false)} onDblClick={() => focus(piece.item.id)}>
+      {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onPointerDown={(e: PointerEvent) => start(e, piece.item, false)} onDblClick={(e: MouseEvent) => { if (!(e.target as Element).closest('button, input, form')) maximize(piece.item.id) }}>
         <span class="window-mark" title={piece.item.title}><Icon name={piece.item.role === 'browser' ? 'browser' : 'app'} /></span>
         {piece.item.role === 'browser' ? <div class="browser-controls" onPointerDown={(e: PointerEvent) => e.stopPropagation()}>
           <button class="history" aria-label={`Back in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoBack === false} onClick={() => perform(() => accepted(bridge().back(piece.item.id)))}><Icon name="back" /></button>
@@ -134,14 +170,16 @@ const App = view<Model>(model => {
             <button type="button" class="reload" aria-label={`Reload ${piece.item.title || 'browser'}`} onClick={() => perform(() => accepted(bridge().reload(piece.item.id)))}><Icon name="reload" /></button>
           </form>
         </div> : <span class="window-title">{piece.item.title || 'Application'}</span>}
+        <button class="maximize" aria-label={`${layout.isMaximized(piece.item, state.output) ? 'Restore' : 'Maximize'} ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => maximize(piece.item.id)}><Icon name={layout.isMaximized(piece.item, state.output) ? 'restore' : 'maximize'} /></button>
         <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '...' : <Icon name="close" />}</button>
       </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} onPointerDown={(e: PointerEvent) => start(e, piece.item, true)} />}
     </div>)}
     <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={toggleLauncher}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
       <nav class="tasks" aria-label="Open windows">{list(model.tasks, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} data-window-id={item.id} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
+      <div class="workspace-actions" aria-label="Workspace layout"><button onClick={() => workspace(false)} disabled={!state.windows.some(w => !w.closing)}>Tile windows</button><button onClick={() => workspace(true)} disabled={!model.canRestore}>Restore layout</button></div>
       <span class="system-status">{state.output.width} × {state.output.height}</span>
     </header>
-    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" use={launcherAddressMount} value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" use={launcherAddressMount} value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><section class="theme-settings" aria-label="Appearance"><fieldset><legend>Palette</legend><div class="theme-options">{(['default', 'caffeine', 'cosmic-night'] as const).map(palette => <button type="button" data-palette={palette} aria-pressed={model.theme.palette === palette} onClick={() => selectTheme({ ...owner.read().theme, palette })}>{palette === 'cosmic-night' ? 'Cosmic Night' : palette === 'caffeine' ? 'Caffeine' : 'Default'}</button>)}</div></fieldset><fieldset><legend>Appearance</legend><div class="theme-options">{(['dark', 'light', 'system'] as const).map(mode => <button type="button" data-mode={mode} aria-pressed={model.theme.mode === mode} onClick={() => selectTheme({ ...owner.read().theme, mode })}>{mode === 'dark' ? 'Dark' : mode === 'light' ? 'Light' : 'System'}</button>)}</div></fieldset></section><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
     {model.error ? <aside class="error" role="alert" use={promotedSurface}><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
   </main>
 })
@@ -155,6 +193,9 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
     window.addEventListener('blur', cancel)
     window.addEventListener('resize', publishRegions)
     window.addEventListener('keydown', addressShortcut, true)
+    window.addEventListener('keydown', dismissLauncher)
+    systemPreference = window.matchMedia('(prefers-color-scheme: dark)')
+    systemPreference.addEventListener('change', systemThemeChanged)
   }), () => Effect.sync(() => {
     window.removeEventListener('aluminos-shell-state', refresh)
     window.removeEventListener('pointermove', move)
@@ -163,13 +204,21 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
     window.removeEventListener('blur', cancel)
     window.removeEventListener('resize', publishRegions)
     window.removeEventListener('keydown', addressShortcut, true)
+    window.removeEventListener('keydown', dismissLauncher)
+    systemPreference?.removeEventListener('change', systemThemeChanged)
+    systemPreference = undefined
     focusLauncherAddress = false
     gesture = undefined
   }))
   const root = document.getElementById('root')
   if (!root) throw new Error('Missing shell root')
+  let theme = DEFAULT_THEME
+  try { theme = readTheme(window.localStorage) } catch { /* Opaque document storage. */ }
+  applyTheme(theme); owner.patch({ theme })
   refresh()
   yield* makeMount(root, App, owner.source)
   return yield* Effect.never
 })))
 function cancel() { gesture = undefined }
+
+function systemThemeChanged() { applyTheme(owner.read().theme) }

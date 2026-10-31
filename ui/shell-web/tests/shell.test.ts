@@ -8,10 +8,13 @@ import type { Rect, ShellBridge, ShellState } from '../src/model.ts'
 test('compiled shell routes controls through native identities and refreshes on owner events', async () => {
   const window = new Window({ url: 'https://aluminos.test/shell' })
   const document = window.document
+  window.localStorage.setItem('app-theme', JSON.stringify({ state: { palette: 'caffeine', mode: 'dark' }, version: 0 }))
   document.body.innerHTML = '<div id="root"></div>'
   for (const name of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Text', 'Comment', 'Event', 'CustomEvent', 'MutationObserver', 'DocumentFragment']) {
     Object.defineProperty(globalThis, name, { value: name === 'window' ? window : name === 'document' ? document : (window as any)[name], configurable: true })
   }
+  const systemPreference = window.matchMedia('(prefers-color-scheme: dark)')
+  window.matchMedia = () => systemPreference
   const calls: unknown[][] = []
   const regions: unknown[] = []
   let appLaunchAccepted = false
@@ -63,7 +66,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     await import(pathToFileURL(new URL(bundle, assets).pathname).href)
     await settle()
     assert.equal(document.querySelector('.window-title')?.textContent, 'Notes')
-    assert.match(window.getComputedStyle(document.querySelector('.resize-handle')!).backgroundColor, /^(?:#253b56|rgb\(37, 59, 86\))$/, 'promoted resize bounds paint an opaque surface above browser content')
+    assert.match(window.getComputedStyle(document.querySelector('.resize-handle')!).backgroundColor, /^(?:#44403c|rgb\(68, 64, 60\))$/, 'promoted resize bounds paint an opaque surface above browser content')
     for (const selector of ['.window-mark svg', '.chevron svg', '.reload svg', '.close svg']) {
       assert.equal(document.querySelector(selector)?.namespaceURI, 'http://www.w3.org/2000/svg', selector)
     }
@@ -183,7 +186,77 @@ test('compiled shell routes controls through native identities and refreshes on 
     calls.length = 0
     window.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 7, clientX: 200, clientY: 180 }))
     assert.equal(calls.some(call => call[0] === 'setBounds'), false, 'output reflow cancels the old gesture')
-    state = { ...state, revision: '4', focused: null, windows: [] }
+    state = { ...state, revision: 'layout-start', output: { width: 1024, height: 768 }, windows: initialWindows }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    calls.length = 0
+    ;(document.querySelector('.maximize') as any).click()
+    assert.deepEqual(calls.pop(), ['setBounds', initialWindows[0].id, 0, 40, 1024, 728], 'maximize changes the real native viewport')
+    state = { ...state, revision: 'maximized', windows: [{ ...initialWindows[0], bounds: { x: 0, y: 40, width: 1024, height: 728 } }, initialWindows[1]] }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    ;(document.querySelector('.maximize') as any).click()
+    assert.deepEqual(calls.pop(), ['setBounds', initialWindows[0].id, 80, 80, 400, 300])
+    state = { ...state, revision: 'restored', windows: initialWindows }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    calls.length = 0
+    ;(document.querySelector('.titlebar') as any).dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }))
+    assert.deepEqual(calls.pop(), ['setBounds', initialWindows[0].id, 0, 40, 1024, 728], 'a title double-click uses native maximize admission')
+    calls.length = 0
+    ;(document.querySelector('.browser-address input') as any).dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }))
+    assert.equal(calls.length, 0, 'word selection in browser controls must not maximize a window')
+    focusAccepted = false
+    ;(document.querySelector('.maximize') as any).click()
+    assert.deepEqual(calls, [['focus', initialWindows[0].id]], 'maximize cannot move a window after native focus rejection')
+    focusAccepted = true
+    calls.length = 0
+    ;(document.querySelector('.workspace-actions button') as any).click()
+    assert.deepEqual(calls.filter(call => call[0] === 'setBounds'), [
+      ['setBounds', initialWindows[0].id, 0, 40, 512, 728], ['setBounds', initialWindows[1].id, 512, 40, 512, 728],
+    ])
+    await settle()
+    calls.length = 0
+    ;(document.querySelectorAll('.workspace-actions button')[1] as any).click()
+    assert.deepEqual(calls.filter(call => call[0] === 'setBounds'), [
+      ['setBounds', initialWindows[0].id, 80, 80, 400, 300], ['setBounds', initialWindows[1].id, 600, 80, 400, 300],
+    ])
+    ;(document.querySelector('.launcher-toggle') as any).click()
+    await settle()
+    const themeAddress = document.getElementById('address')
+    const palette = document.querySelector('[data-palette="caffeine"]') as any
+    assert.ok(palette, 'appearance controls are available in the live launcher')
+    palette.click()
+    await settle()
+    assert.equal(document.documentElement.getAttribute('data-theme'), 'caffeine-dark')
+    const mode = document.querySelector('[data-mode="light"]') as any
+    mode.click()
+    await settle()
+    assert.equal(document.documentElement.getAttribute('data-theme'), 'caffeine-light')
+    assert.equal(document.getElementById('address'), themeAddress, 'theme changes preserve the native editor DOM identity')
+    assert.deepEqual(JSON.parse(window.localStorage.getItem('app-theme')!), { state: { palette: 'caffeine', mode: 'light' }, version: 0 })
+    assert.match(window.getComputedStyle(document.querySelector('.panel')!).backgroundColor, /^(?:#fafaf9|rgb\(250, 250, 249\))$/)
+    assert.match(window.getComputedStyle(document.querySelector('.address-row input')!).color, /^(?:#1a1816|rgb\(26, 24, 22\))$/)
+    assert.match(window.getComputedStyle(document.querySelector('.wallpaper')!).backgroundColor, /^(?:#f5f4f2|rgb\(245, 244, 242\))$/)
+    assert.match(window.getComputedStyle(document.querySelector('.desktop')!).backgroundColor, /^(?:initial|transparent|rgba\(0, 0, 0, 0\))$/, 'theme cannot occlude retained native bodies')
+    ;(document.querySelector('[data-mode="system"]') as any).click()
+    await settle()
+    Object.defineProperty(systemPreference, 'matches', { value: true, configurable: true })
+    systemPreference.dispatchEvent(new window.Event('change'))
+    assert.equal(document.documentElement.getAttribute('data-theme'), 'caffeine-dark', 'system mode follows the live media preference')
+    Object.defineProperty(systemPreference, 'matches', { value: false, configurable: true })
+    systemPreference.dispatchEvent(new window.Event('change'))
+    assert.equal(document.documentElement.getAttribute('data-theme'), 'caffeine-light')
+    ;(document.querySelector('[data-mode="dark"]') as any).click()
+    await settle()
+    systemPreference.dispatchEvent(new window.Event('change'))
+    assert.equal(document.documentElement.getAttribute('data-theme'), 'caffeine-dark', 'an explicit mode ignores system changes')
+    const escape = new window.KeyboardEvent('keydown', { key: 'Escape', cancelable: true })
+    window.dispatchEvent(escape)
+    await settle()
+    assert.equal(escape.defaultPrevented, true)
+    assert.equal(document.querySelector('.launcher'), null, 'Escape dismisses the launcher and releases its mask')
+    state = { ...state, revision: '4', output: { width: 800, height: 600 }, focused: null, windows: [] }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
     assert.equal(document.querySelector('.window-title'), null)

@@ -1,0 +1,57 @@
+import importlib.util
+from pathlib import Path
+import unittest
+spec = importlib.util.spec_from_file_location('workspace_oracle', Path(__file__).with_name('oracle.py'))
+oracle = importlib.util.module_from_spec(spec); spec.loader.exec_module(oracle)
+
+
+class Workspace(unittest.TestCase):
+    def fixture(self, view=1):
+        width, height = 240, 200
+        pixels = bytearray(b'\xf4\xf4\xfa'*(width*height))
+        expected = [0, 76, 120, 124]
+        for x, y, rgb in [(80, 100, (100, 160, 60)), (80, 176, (255, 0, 0))]:
+            offset = (y*width+x)*3; pixels[offset:offset+3] = bytes(rgb)
+        frame = (width, height, pixels)
+        def proof(kind, identity, regions):
+            value, count = oracle.geometry.shell.fingerprint(pixels, width, height, regions)
+            return f'shell-{kind} view={identity} source={value:016x} output={value:016x} samples={count} nonuniform=true regions={regions}\n'
+        serial = proof('body', view, [(0, 76, 120, 124)]) + proof('overlay', 2, [(0, 0, 240, 40), (0, 40, 120, 36)])
+        complete = ('input-dispatch command=ViewResize { window: WindowId(NodeId(3)), width: 120, height: 124 } result=Ok(Completed)\n'
+                    if view == 1 else f'Shell viewport view={view} width=120 height=124\n')
+        return frame, expected, serial, complete
+
+    def test_primary_requires_current_resize_completion_and_both_responsive_edges(self):
+        frame, expected, serial, completion = self.fixture()
+        self.assertFalse(oracle.placed(serial, frame, 1, expected, (100, 160, 60)))
+        self.assertTrue(oracle.placed(serial+completion, frame, 1, expected, (100, 160, 60), len(serial)))
+        self.assertFalse(oracle.placed(completion+serial, frame, 1, expected, (100, 160, 60), len(completion)))
+        self.assertFalse(oracle.placed(serial+completion, frame, 1, expected, (180, 0, 0)))
+        self.assertFalse(oracle.placed(serial+completion.replace('Completed', 'Busy'), frame, 1, expected, (100, 160, 60)))
+        self.assertFalse(oracle.placed(serial+completion.replace('NodeId(3)', 'NodeId(15)'), frame, 1, expected, (100, 160, 60)))
+        frame[2][(176*frame[0]+80)*3] = 0
+        self.assertFalse(oracle.placed(serial+completion, frame, 1, expected, (100, 160, 60)))
+
+    def test_light_theme_requires_readable_url_glyphs_inside_the_input(self):
+        width, height = 1024, 768
+        pixels = bytearray(b'\xf5\xf4\xf2'*(width*height))
+        frame = (width, height, pixels)
+        self.assertFalse(oracle.launcher_text(frame, (26, 24, 22)))
+        for x in range(60, 100):
+            offset = (398*width+x)*3; pixels[offset:offset+3] = bytes((248, 248, 248))
+        self.assertFalse(oracle.launcher_text(frame, (26, 24, 22)), 'stale dark-mode ink is unreadable on the light surface')
+        for x in range(60, 100):
+            offset = (398*width+x)*3; pixels[offset:offset+3] = bytes((26, 24, 22))
+        self.assertTrue(oracle.launcher_text(frame, (26, 24, 22)))
+        self.assertFalse(oracle.launcher_text((800, height, pixels), (26, 24, 22)))
+
+    def test_secondary_requires_its_current_page_viewport_and_exact_geometry(self):
+        frame, expected, serial, completion = self.fixture(3)
+        self.assertTrue(oracle.placed(serial+completion, frame, 3, expected, (100, 160, 60), len(serial)))
+        self.assertFalse(oracle.placed(completion+serial, frame, 3, expected, (100, 160, 60), len(completion)))
+        self.assertFalse(oracle.placed(serial+completion.replace('view=3', 'view=4'), frame, 3, expected, (100, 160, 60)))
+        self.assertFalse(oracle.placed(serial+completion, frame, 3, [1, 76, 120, 124], (100, 160, 60)))
+        self.assertFalse(oracle.placed(serial+completion.replace('width=120', 'width=121'), frame, 3, expected, (100, 160, 60)))
+
+
+if __name__ == '__main__': unittest.main()

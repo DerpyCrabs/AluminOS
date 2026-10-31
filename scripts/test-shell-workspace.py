@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Actual ARM shell maximize/restore, simultaneous tiled views and reference themes."""
+import sys
+sys.dont_write_bytecode = True
+import argparse
+import struct
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+import shell_replay
+from shell_oracle import match_body, match_overlay
+
+root = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('mode', root/'scripts/test-gpu-mode.py')
+mode = importlib.util.module_from_spec(spec); spec.loader.exec_module(mode)
+
+def load(name,path):
+    spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+geometry=load('browser_modes',root/'tests/shell-replay/mode_oracle.py')
+suspension=load('browser_suspension',root/'tests/shell-layout/suspension_oracle.py')
+nav=load('browser_mode_retirement',root/'tests/shell-navigation/oracle.py')
+workspace=load('workspace_oracle',root/'tests/shell-workspace/oracle.py')
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
+    parser.add_argument('--target',choices=('aarch64',),default='aarch64')
+    parser.add_argument('--appearance-only',action='store_true',help='exercise theme controls without the window layout sequence')
+    options=parser.parse_args();boot=options.boot.resolve();out=options.output.resolve()
+    if not any(out.is_relative_to(root/p) for p in ('target', 'artifacts')):
+        raise ValueError('ignored output required')
+    out.mkdir(parents=True, exist_ok=False)
+    shutil.copyfile(__file__,out/'executed-helper.py')
+    shutil.copyfile(root/'scripts/shell_replay.py',out/'executed-replay-contract.py')
+    shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
+    shutil.copyfile(root/'tests/shell-workspace/oracle.py',out/'executed-workspace-oracle.py')
+    clock = (boot/'clock-prelaunch.txt').read_text()
+    anchors = re.findall(r'^window-start=(\d+)$', clock, re.M)
+    if len(anchors) != 1 or not 0 <= time.time()-int(anchors[0]) <= 285:
+        raise ValueError('fresh authenticated launch clock required')
+    https = out/'https'; shutil.copytree(boot/'https', https)
+    (https/'ready').unlink(missing_ok=True)
+    environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    environment.pop('ALUMINOS_DERP_ORIGIN', None)
+    host_fixture=out/'fixture-host.py'
+    shutil.copyfile(root/'xtask/https_fixture.py',host_fixture)
+    (out/'fixture-source.json').write_text(json.dumps({'source':str(root/'xtask/https_fixture.py'),'sha256':hashlib.sha256(host_fixture.read_bytes()).hexdigest()},indent=2)+'\n')
+    fixture = process = None
+    try:
+        with (out/'fixture.log').open('wb') as log:
+            fixture = subprocess.Popen([sys.executable, str(host_fixture), 'serve_browser', str(https)], env=environment, stdout=log, stderr=subprocess.STDOUT)
+            deadline = time.monotonic()+5
+            while not (https/'ready').exists():
+                if fixture.poll() is not None: raise RuntimeError('private fixture exited')
+                if time.monotonic()>deadline: raise TimeoutError('private fixture startup')
+                time.sleep(.02)
+            args = shlex.split((boot/'command.txt').read_text())
+            if args[0] == 'cd': args = args[3:]
+            while '-qmp' in args:
+                index = args.index('-qmp'); del args[index:index+2]
+            args = [a for a in args if a != '-S']
+            shell_replay.validate(args,options.target)
+            for i, arg in enumerate(args):
+                if 'if=pflash' in arg and 'readonly=on' not in arg:
+                    old = arg.split('file=', 1)[1]
+                    shell_replay.firmware(boot,out/'VARS.fd',options.target)
+                    args[i] = arg.replace(old, str(out/'VARS.fd'))
+            with tempfile.TemporaryDirectory(prefix='aluminos-shell-input-') as sockets:
+                qmp = Path(sockets)/'qmp';vnc=Path(sockets)/'vnc'
+                args += ['-S', '-qmp', f'unix:{qmp},server=on,wait=off','-vnc',f'unix:{vnc}']
+                (out/'argv.json').write_text(json.dumps(args, indent=2)+'\n')
+                with (out/'serial.log').open('wb') as serial, (out/'stderr.log').open('wb') as error:
+                    process = subprocess.Popen(args, stdout=serial, stderr=error, cwd=out)
+                    with mode.connect(qmp, process) as peer, (out/'qmp.jsonl').open('w') as transcript:
+                        reader = peer.makefile('rb')
+                        def receive():
+                            value = json.loads(reader.readline()); transcript.write(json.dumps(value)+'\n'); transcript.flush(); return value
+                        assert 'QMP' in receive()
+                        def call(name, arguments=None):
+                            request = {'execute':name,'arguments':arguments or {},'id':name}
+                            transcript.write(json.dumps({'send':request})+'\n'); transcript.flush()
+                            peer.sendall(json.dumps(request).encode()+b'\n')
+                            while True:
+                                reply = receive()
+                                if reply.get('id') == name:
+                                    if 'error' in reply: raise RuntimeError(reply)
+                                    return reply['return']
+                        def text(): return (out/'serial.log').read_text(errors='replace')
+                        def capture(name):
+                            path = out/name; call('screendump', {'filename':str(path)})
+                            header = path.read_bytes().split(b'\n',3)
+                            assert header[0] == b'P6' and header[2] == b'255'
+                            width,height = map(int,header[1].split()); assert len(header[3]) == width*height*3
+                            return width,height,header[3]
+                        def diagnose(name):
+                            diagnostics={'stage':name,'serial_end':len(text()),'alive':process.poll() is None,'argv':args}
+                            try:
+                                diagnostics['status']=call('query-status')
+                                cpus=call('query-cpus-fast');diagnostics['cpus']=cpus
+                                diagnostics['registers']={str(cpu['cpu-index']):call('human-monitor-command',{'command-line':'info registers','cpu-index':cpu['cpu-index']}) for cpu in cpus}
+                                threads={}
+                                for cpu in cpus:
+                                    tid=cpu['thread-id'];data={}
+                                    for field in ('stat','status','wchan','schedstat','stack','cmdline'):
+                                        try:data[field]=Path(f'/proc/{tid}/{field}').read_text().replace('\0',' ')
+                                        except OSError as error:data[field]=repr(error)
+                                    threads[str(tid)]=data
+                                diagnostics['threads']=threads
+                                diagnostics['process_status']=Path(f'/proc/{process.pid}/status').read_text()
+                            except Exception as error:diagnostics['diagnostic_error']=repr(error)
+                            (out/'timeout-diagnostics.json').write_text(json.dumps(diagnostics,indent=2)+'\n')
+                        stages={}
+                        def wait(name, predicate, seconds=20):
+                            deadline = time.monotonic()+seconds; attempt = 0
+                            while True:
+                                if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text(): raise RuntimeError(text()[-3000:])
+                                frame = capture(f'{name}-{attempt}.ppm'); attempt += 1
+                                if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text(): raise RuntimeError(text()[-3000:])
+                                checked_serial=text()
+                                try:value=predicate(frame,checked_serial)
+                                except ValueError as error:
+                                    with (out/'qualifier-rejections.jsonl').open('a') as rejected:rejected.write(json.dumps({'stage':name,'capture':attempt-1,'error':str(error)})+'\n')
+                                    value=False
+                                if value:
+                                    stages[name]={'capture':f'{name}-{attempt-1}.ppm','serial_end':len(checked_serial)}
+                                    (out/'stages.json').write_text(json.dumps(stages,indent=2)+'\n')
+                                    return {**value,**stages[name]} if isinstance(value,dict) else frame
+                                if time.monotonic()>deadline:
+                                    diagnose(name)
+                                    raise TimeoutError(name)
+                                time.sleep(1)
+                        def pixel(frame, x, y, rgb):
+                            width,height,data = frame
+                            return 0 <= x < width and 0 <= y < height and tuple(data[(y*width+x)*3:(y*width+x)*3+3]) == rgb
+                        current=[1024,768]
+                        def point(x,y):
+                            call('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':round(x*32767/(current[0]-1))}},{'type':'abs','data':{'axis':'y','value':round(y*32767/(current[1]-1))}}]})
+                        def button(down):call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]})
+                        def click(x,y):point(x,y);button(True);button(False)
+                        def key(code,down):call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]})
+                        def tap(code): key(code,True); key(code,False)
+                        def chord(modifier,code): key(modifier,True); tap(code); key(modifier,False)
+                        editors={}
+                        def edit(x,y,view):
+                            key=(x,y,view)
+                            previous=re.findall(r'editor-snapshot view=(\d+) editor=(\d+) generation=(\d+) focused=(\d+)',text())
+                            old=previous[-1] if previous else None
+                            start=len(text())
+                            click(x,y)
+                            deadline=time.monotonic()+10
+                            # QMP acceptance is not guest pointer completion. In
+                            # particular a cached editor can already match while
+                            # the queued click would later collapse Ctrl+A.
+                            while not re.search(r'input-dispatch command=ViewPointer .*kind: 1,.*result=Ok\(Completed\)',text()[start:]):
+                                if time.monotonic()>deadline:diagnose('guest pointer release admission');raise TimeoutError('guest pointer release admission')
+                                time.sleep(.02)
+                            # Physical pacing only; no guest heartbeat/checkpoint.
+                            # Covers legacy primary pointer dispatch, which has
+                            # no completion token in the unchanged entry ABI.
+                            time.sleep(.15)
+                            while True:
+                                values=re.findall(r'editor-snapshot view=(\d+) editor=(\d+) generation=(\d+) focused=(\d+)',text())
+                                last=values[-1] if values else None
+                                if last and int(last[0])==view and last[3]=='1' and int(last[1]):
+                                    if key in editors and int(last[1])==editors[key]:return
+                                    if old is None or old[0]!=last[0] or old[1]!=last[1] or old[3]=='0':
+                                        editors[key]=int(last[1]);return
+                                if time.monotonic()>deadline:diagnose(f'actual editor focus {key}');raise TimeoutError(f'actual editor focus {key}')
+                                time.sleep(.02)
+                        def loaded(frame, serial, view):
+                            return match_body(*frame,serial,view=view) and match_overlay(*frame,serial)
+                        call('qmp_capabilities')
+                        kvm=call('query-kvm')
+                        if not kvm.get('enabled') or not kvm.get('present'): raise ValueError('actual ARM KVM required')
+                        (out/'kvm.json').write_text(json.dumps(kvm,indent=2)+'\n')
+                        call('cont')
+                        wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
+                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
+                        def appearance():
+                            click(70,20)
+                            wait('appearance-open',lambda f,s:match_overlay(*f,s,popup=True))
+                            capture('appearance-controls.ppm')
+                            def choose(name,x,y,panel,ink):
+                                offset=len(text());click(x,y)
+                                wait(name,lambda f,s:match_overlay(*f,s[offset:],popup=True)
+                                    and pixel(f,1000,10,panel) and workspace.launcher_text(f,ink))
+                            choose('caffeine-dark',180,493,(41,37,36),(245,240,235))
+                            choose('caffeine-light',180,558,(250,250,249),(26,24,22))
+                            choose('cosmic-light',280,493,(250,250,255),(37,37,72))
+                            choose('cosmic-dark',80,558,(37,37,64),(232,232,248))
+                            choose('default-dark',80,493,(40,40,40),(248,248,248))
+                            choose('default-light',180,558,(255,255,255),(18,18,18))
+                            choose('caffeine-light-final',180,493,(250,250,249),(26,24,22))
+                            tap('esc')
+                            wait('escape-dismiss',lambda f,s:match_overlay(*f,s) and pixel(f,10,740,(245,244,242))
+                                and not any(40<=r[1]<100 and r[3]>80 for r in geometry.shell.proofs(s,'overlay')[-1][4]))
+                        if options.appearance_only:
+                            appearance()
+                            call('quit');assert process.wait(timeout=10)==0
+                            (out/'result.json').write_text(json.dumps({'theme':'caffeine-light','stages':stages,'qemu_exit':0},indent=2)+'\n')
+                            return
+                        primary = geometry.content(text(), capture('primary-reference.ppm'), 1)
+                        # Copy the actual URL through the single native clipboard.
+                        chord('ctrl','l')
+                        def selected(frame,serial):
+                            states=re.findall(r'editor-snapshot view=(\d+) editor=(\d+) generation=(\d+) focused=(\d+) selection=(\d+)\.\.(\d+)',serial)
+                            return states and states[-1][0]=='2' and states[-1][3]=='1' and states[-1][4:]==('0','33') and match_overlay(*frame,serial)
+                        wait('copy-address',selected);chord('ctrl','c')
+                        click(70,20);wait('launcher',lambda f,s:match_overlay(*f,s,popup=True))
+                        edit(160,398,2);chord('ctrl','a');chord('ctrl','v');tap('ret')
+                        wait('browser3',lambda f,s:'Shell browser startup id=2 view=3 status=0' in s and loaded(f,s,3) and pixel(f,806,132,(180,0,0)),40)
+                        edit(160,380,3);tap('r')
+                        wait('secondary-edited',lambda f,s:loaded(f,s,3) and pixel(f,806,132,(100,160,60)))
+                        secondary = geometry.content(text(), capture('secondary-reference.ppm'), 3)
+                        resize_anchors={}
+                        def placed(frame,serial,view,expected,color):
+                            return workspace.placed(serial,frame,view,expected,color,resize_anchors.get(view,0))
+                        result={'primary_content':primary,'secondary_content':secondary,'stages':stages}
+                        # Real title movement and corner resize precede layout changes.
+                        x,y,w,h=secondary
+                        point(x+16,y-18);button(True);point(x+36,y+2);button(False)
+                        moved=[x+20,y+20,w,h]
+                        wait('moved',lambda f,s:placed(f,s,3,moved,(100,160,60)))
+                        x,y,w,h=moved
+                        point(x+w-6,y+h-6);button(True);point(x+w+14,y+h+14);button(False)
+                        resized=[x,y,w+20,h+20]
+                        wait('resized',lambda f,s:placed(f,s,3,resized,(100,160,60)))
+                        x,y,w,h=resized
+                        click(x+w-53,y-18)
+                        wait('maximized',lambda f,s:placed(f,s,3,[0,76,1024,692],(100,160,60)))
+                        click(971,58)
+                        wait('restored',lambda f,s:placed(f,s,3,resized,(100,160,60)))
+                        resize_anchors.update({1:len(text()),3:len(text())})
+                        click(760,20)
+                        def tiled(frame,serial):
+                            return (placed(frame,serial,1,[0,76,512,692],(180,0,0))
+                                and placed(frame,serial,3,[512,76,512,692],(100,160,60)))
+                        wait('tiled-simultaneous',tiled)
+                        # Independent content remains interactive in both tiles.
+                        edit(120,344,1);tap('r')
+                        wait('primary-tile-input',lambda f,s:placed(f,s,1,[0,76,512,692],(100,160,60)) and placed(f,s,3,[512,76,512,692],(100,160,60)))
+                        edit(630,344,3);tap('s')
+                        wait('secondary-tile-input',lambda f,s:placed(f,s,1,[0,76,512,692],(100,160,60)) and placed(f,s,3,[512,76,512,692],(32,160,144)))
+                        restore_start=len(text());resize_anchors.update({1:restore_start,3:restore_start})
+                        click(875,20)
+                        wait('floating-geometry',lambda f,s:re.search(r'shell-bounds id=1 x=32 y=72 width=960 height=640',s[restore_start:]) and re.search(r'shell-bounds id=2 x=68 y=92 width=820 height=580',s[restore_start:]))
+                        click(420,20)
+                        wait('floating-restored',lambda f,s:match_body(*f,s,view=1) and pixel(f,950,132,(100,160,60)) and placed(f,s,3,resized,(32,160,144)))
+                        click(200,20);edit(160,380,1);tap('s')
+                        wait('primary-floating-input',lambda f,s:match_body(*f,s,view=1) and pixel(f,950,132,(32,160,144)) and match_overlay(*f,s))
+                        click(420,20);edit(160,380,3);tap('b')
+                        wait('secondary-floating-input',lambda f,s:placed(f,s,3,resized,(32,160,144))
+                            and pixel(f,resized[0]+resized[2]-40,resized[1]+72,(32,160,144)))
+                        appearance()
+                        x,y,w,h=resized;click(x+w-20,y-18)
+                        wait('secondary-closed',lambda f,s:nav.retired(s,3) and geometry.content(s,f,1)==primary and pixel(f,950,132,(32,160,144)))
+                        # Reopen uses ordinary launcher admission and a fresh native view.
+                        chord('ctrl','l');wait('copy-reopen-address',selected);chord('ctrl','c')
+                        click(70,20);wait('reopen-launcher',lambda f,s:match_overlay(*f,s,popup=True))
+                        edit(160,398,2);chord('ctrl','a');chord('ctrl','v');tap('ret')
+                        wait('reopened-new-view',lambda f,s:'view=4 status=0' in s and loaded(f,s,4) and pixel(f,806,132,(180,0,0)),40)
+                        call('quit');assert process.wait(timeout=10)==0
+                        result.update(qemu_exit=0,live_simultaneous_views=True,theme='caffeine-light',secondary_retired=True,reopened_view=4)
+                        (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+    finally:
+        if process is not None and process.poll() is None: process.kill(); process.wait()
+        if fixture is not None and fixture.poll() is None: fixture.terminate(); fixture.wait(timeout=5)
+
+
+if __name__ == '__main__': main()

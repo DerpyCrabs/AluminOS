@@ -1,0 +1,90 @@
+# Native workspace UI gate
+
+The shell maximizes/restores and tiles/restores actual native windows through
+its existing geometry bridge. Theme controls apply the six reference palettes
+to live shell surfaces while retaining browser content. This is a layout mode,
+not virtual-desktop hiding, and does not introduce a second window registry.
+
+Remote source/output tree:
+`spark-2:/home/crab/Projects/AluminOS-workspace-20261031-688be682`.
+All builds, executable controls and guests run there; no local tests or VM.
+Raw output stays under ignored `artifacts/workspace/` and `target/`.
+
+Reproduction uses pinned nightly2026-10-26, explicit8GiB one-CPU ARM/KVM
+BrowserGpu with shell and finite shell-input fixture, authenticated compile
+commands, original SDK and explicitly selected candidate. Built assets are from
+`python3 ui/shell-web/build.py`. The retained `artifacts/workspace/build-arm.sh`
+contains exact paths; the kernel source manifest, frozen inputs/FAT, QEMU,
+firmware, physical QMP transcript, serial and captures remain with each invocation.
+The generic Google classifier stays unverified for this finite fixture and is
+not the workspace verdict.
+
+```sh
+python3 -B -m unittest discover -s tests/shell-workspace -v
+python3 -B scripts/test-shell-workspace.py FROZEN_BOOT artifacts/workspace/guest-new
+# Independent appearance gate:
+python3 -B scripts/test-shell-workspace.py FROZEN_BOOT \
+  artifacts/workspace/appearance-new --appearance-only
+```
+
+The guest gate copies the actual primary URL through the native clipboard,
+launches a second view, edits it, moves/resizes/maximizes/restores it, tiles both
+views and verifies independently responsive right/bottom markers and both
+retained-body hashes against scanout. It physically edits both tiles, restores
+floating bounds, edits both views, applies all six palettes with readable input
+ink, dismisses the launcher with Escape, retires the secondary and reopens a new
+view identity. Each viewport completion is anchored to the current layout action.
+Palette checks require fresh native overlay proofs. Captures are at least1s
+apart during waits; they make no timing or Linux-relative performance claim.
+
+Three executable oracle controls reject wrong or historical resize completion,
+Busy/wrong-window replies, missing viewport/geometry, missing responsive markers,
+and blank or old light input glyphs on the light palette. The TypeScript suite
+also tests rejected/partial native admission and restore-history ownership.
+
+Retained findings before the combined native candidate:
+
+- `guest01` visibly tiles two real populated views but the old oracle incorrectly
+  requires a nonexistent primary `Shell viewport` marker. Its replacement uses
+  the current native `ViewResize` completion and responsive rendered edges.
+- `guest02` passes tiling/input but its restore oracle assumes an occluded window
+  is on top. The corrected sequence explicitly focuses the window before its
+  content proof.
+- `guest03` passes independent physical input in both tiles, then reveals an
+  actual retained-reader fatal during restore. The parent traced a renderer
+  command enqueued during ACK wait being skipped before the next raster.
+- `appearance01/02` pass palette background changes and Escape, but visual review
+  finds unreadable URL ink. The strengthened `appearance03` gate fails it.
+  CSS text-fill and inline-color attempts were ineffective and removed. The
+  production Document traversal misses inherited shadow updates; its separate
+  original/guard-only/fixed executable controls and authenticated ARM object are
+  in [the source recipe](../../toolchains/cxx/shadow-invalidation/README.md).
+- `build-arm01` rejects missing pinned firmware before guest launch. The corrected
+  explicit copy and later builds preserve the original failure. Initial helper
+  and fixture compile failures remain in their numbered logs.
+
+`guest08` passes all30 feature stages with explicit `query-kvm` enabled/present
+and QEMU exit0. The image is frozen in
+`target/xtask/logs/run-1793478824192937477-2266087/`, built from main22b1c1ed
+plus the UI changes, using the explicit
+`presentationhandoff01@55c3eb4425b5b7a98f0ef921a54b381af95e6fe924480dbffdd8bab1346ea0e4`
+candidate. Both rendered views, the restored `b`/`Source: b` content and default
+light input were visually inspected. The default neutral tokens use the exact
+standard sRGB fallbacks emitted by pinned Lightning CSS; the source regression
+converts original reference OKLCH fixtures and checks every neutral token.
+`guest06` preserves the earlier Lab low-lightness mismatch.
+
+`guest07` is an unresolved intermittent runtime stall after both native restore
+bounds were accepted: serial stops before viewport dispatch while QMP captures
+continue. It has no fatal marker. A later passing feature run does not erase
+that stability failure. The replay now captures current QMP status/CPU registers
+and host vCPU process status/wchan/stack on timeout before teardown. No WFI or
+new idle policy is selected. Parent owns renderer diagnosis; stability acceptance
+remains open until that stall is understood. `guest04/05` also retain earlier
+sticky-fixture/marker-edge oracle failures, rather than rewritten passes.
+
+Local-source TypeScript check,13 model/theme/layout tests, production DOM routing
+and3 Python oracle controls pass remotely. Original production bundle fails the
+new theme assertion. Source policy passes. No x86, media, virtual desktop,
+minimize, sticky-maximize after display expansion, or Linux-relative performance
+acceptance follows from this bounded feature gate.

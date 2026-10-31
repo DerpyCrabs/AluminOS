@@ -54,8 +54,10 @@ The read-only derp-workspace reference at
 `e6a69a15ae785526dd2603503f6e5ccb5658308d` informs native-owned window state,
 clipped title/control geometry, taskbar interactions and focused/unfocused chrome
 colors. Solid, CEF, its wire protocol and Linux services are not dependencies.
-Further native minimize/maximize, edge resize and workspace interactions need
-matching native policy and guest gates; no frontend-only state simulates them.
+Maximize/restore and tile/restore now use the same admitted native `setBounds`
+path as ordinary movement/resizing. Minimize, virtual desktops and general edge
+resize remain separate work; no hidden frontend window registry substitutes for
+native composition.
 
 An initial Ladybird shell capture exposed missing decorative Unicode glyphs.
 Chrome icons now use inline SVG paths and retain explicit button labels. The ARM
@@ -118,3 +120,38 @@ mock native bridge in happy-dom, so it does not prove guest integration, browser
 composition or Ladybird interaction. Those gates remain open until the embedding
 track boots the actual shell profile. Coordinator logs are retained under
 `target/shell-web/arm/`, including the pre-implementation geometry import failure.
+
+## Workspace layout and appearance
+
+The maximize button and title double-click request the whole usable output below
+its40px panel. Restore requests the saved floating geometry, clamped to a changed
+output. Admission failure keeps restore history. Tile windows lays out all live,
+nonclosing native windows with integer edges and positive bodies; Restore layout
+returns their saved floating bounds. Retiling preserves the prior preference
+unless the user explicitly moved/resized that window. Removed identities drop
+restore history. Only native snapshots determine actual geometry and lifecycle.
+Title double-click has a production-bundle DOM regression; physical qualification
+uses the maximize button.
+
+The launcher provides Default, Caffeine and Cosmic Night palettes in dark, light
+and system modes, using the reference `app-theme` envelope
+`{state:{palette,mode},version:0}`, legacy preference keys and `data-theme` names.
+Unavailable storage still permits session changes. System mode subscribes to one
+media-query lifetime; explicit modes ignore that preference. Palette changes keep
+input DOM identities and address drafts. Neutral OKLCH tokens use the exact
+pinned CSS converter's sRGB fallback values, avoiding the current renderer's
+low-lightness Lab difference; the fixture regression derives every neutral token
+from the original reference declarations. Escape dismisses the launcher and
+releases its promoted mask. Native retained bodies remain visible through the
+transparent root; palette tokens apply to opaque shell surfaces.
+
+Reference inputs were read without editing the original project:
+`derp-media-server` revision68ce81bb, `src/globals.css` SHA256b046fa6f… and
+`src/lib/state/theme-store.ts` SHA2564e715aee…. No server, Linux workspace protocol,
+process or compositor was imported.
+
+The focused executable regressions cover native admission/restore preferences,
+integer tile coverage, opaque IDs, partial rejection, reflow clamping, theme
+format/legacy fallback, system preference and actual production DOM controls.
+Actual ARM guest results and retained failures are in
+[the workspace gate record](../../tests/shell-workspace/README.md).
