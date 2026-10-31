@@ -204,3 +204,41 @@ cold10 and rejects the retained actual Loading-editor15 scanout:
 `artifacts/derp/text-content-replay-green01.json`. A ready callback, text HTTP200
 or nonuniform toolbar cannot satisfy this content proof. Loading15/shortcuts-only16
 and extra-Tab17 remain failed text-readiness diagnoses, with no close/reopen claim.
+
+Normal-frontend native clipboard milestone: cold29-toolbar passed in17.672s on
+Spark3 with the reviewed pure paste frontend,1CPU/8GiB and pristine firmware.
+Physical Ctrl-selection/Ctrl+C in view3 copied Source into view4's CopyTarget;
+Ctrl-selection/Ctrl+X there and the visible Paste button in view3 moved it to
+MoveTarget. Typed observations show generations1(copy) and2(cut), matching native
+completion after the two real host jobs. Payload SHA256 is
+`f0aa23e427a211f0120ee384e4cdce9216ad209b6a3de5125e4725489135f133`;
+original Source remains, copied source disappears after move, and a further Paste
+button click creates no request. The final independently inspected scanout shows
+MoveTarget/Source and keep.txt, with pending/error cleared. This does not qualify
+Ctrl+V after directory navigation, failed-save close veto, four-app stream sharing,
+text editor readiness without a diagnostic timer, picker/export, drag or media.
+
+Replay the executable physical gate with a **fresh owned** library containing
+Source/payload.txt (`Native clipboard ARM payload\n`), CopyTarget/keep.txt and
+MoveTarget/keep.txt; configure those three editable folders in the copied host
+backend. The fixture/data/frontend provenance used by the passing run stays in
+`artifacts/derp/clipboard-backend03/` (port31986). Existing fixture runs are
+preserved; the gate rejects reuse after copy/move. Example on the dedicated ARM
+runner (the recorded browser-gpu image was built from mainf819 plus the bounded
+clipboard observations):
+
+```sh
+python3 apps/derp/tests/native_interactions.py \
+  target/xtask/logs/run-1793411078412693125-2411004/aarch64-browser-gpu-1793411108235559636-2411004 \
+  artifacts/derp/native-clipboard-new --workflow clipboard --paste-mode toolbar \
+  --origin http://127.0.0.1:31986 --library artifacts/derp/clipboard-backend-new/media
+```
+
+Raw passing data: `artifacts/derp/native-clipboard29-toolbar/`, including executed
+harness, source/image/clock/pristine-VARS manifests, QMP/serial/HTTP, actual host
+job states and final rasters. `transfer-evidence.json` authenticates those inputs
+and payloads. Failures23-28 remain: cross-device modifier ordering, an oracle
+confusing systemCtrl4 with browserCtrl2, navigation keyboard focus, and an early
+focus assertion based on visually similar bodies. The corrected driver holds Ctrl
+until native pointer admission, and verifies the real native hit-test window
+before sending cross-window keys. Frame colors alone do not prove keyboard focus.
