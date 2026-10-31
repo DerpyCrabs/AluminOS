@@ -11,7 +11,11 @@ Window/view IDs and revisions are strings to preserve all 64 bits. After native
 changes, the owner dispatches `aluminos-shell-state` outside its Desktop borrow;
 the frontend rereads the immutable snapshot. Calls return whether an action was
 accepted. Close/flush completion remains native; no state is removed optimistically.
-Window order is bottom to top. Body input belongs to the browser; the shell view
+Native window order is bottom to top. Task buttons keep their first-observed
+order through raises, using opaque IDs and current snapshot records. Closing
+removes a task only after the native snapshot removes its window; a later reopen
+appends it if its absence was observed. Chrome and masking still use native
+z order. Body input belongs to the browser; the shell view
 receives panel/decorations input. Native and DOM gestures must share one owner.
 
 Panel, launcher, error and visible chrome slices register their measured rectangles
@@ -31,7 +35,8 @@ the emitted stylesheet and checks that opacity contract as well as DOM routing.
 
 Browser frames expose `navigate(id,url)`, `back(id)`, `forward(id)` and
 `reload(id)` through that same bridge; the native engine owns URL/history state.
-Only address-entry drafts are frontend state. Optional `canGoBack` and
+Address-entry drafts and task-button ordering are frontend presentation state;
+native ownership of geometry, URL/history and lifecycle is unchanged. Optional `canGoBack` and
 `canGoForward` flags disable unavailable history controls. The production-bundle
 DOM regression verifies exact 64-bit identities and navigation dispatch, and
 fails against the prior bundle without browser controls.
@@ -74,6 +79,23 @@ native window-focus call is used. Alt/Meta combinations pass through. The ARM
 production-bundle DOM test fails against the previous bundle and passes both
 focus paths, selection and unchanged native dispatch with the new bundle.
 Physical Ladybird keyboard/focus acceptance remains an integration gate.
+
+Stable-task verification reproduces the old production bundle moving its buttons
+when the native stack reverses. Five ARM model tests and the production DOM test
+pass with exact64-bit IDs, current title/closing metadata and unchanged native
+chrome order. An actual ARM/KVM finite shell-input replay additionally raises the
+primary browser through exposed content, verifies its first selected task stays
+put, activates the secondary from the second task, then observes real
+collection/FIFO/removal and the remaining first task. All three retained-body/
+overlay/QMP captures were inspected. Its helper waits the native activation ACK
+before a new content click; the earlier raced-click failure remains preserved.
+Frozen invocation: `run-1793421768223277689-171755`, on Spark3's parent review tree.
+Replay: `artifacts/parent-task-order/native02/`; parent review output stays under
+ignored `target/parallel-arm-integration/task-order-review/`. The authenticated
+FAT copy changes only boot-time and uses pristine firmware. The bootstrap's
+ordinary Google classifier is intentionally unverified for this finite input
+profile; it is not the physical task-order result. No engine/input/archive
+change is part of this frontend correction.
 
 Build with Node26/npm on an ARM runner:
 

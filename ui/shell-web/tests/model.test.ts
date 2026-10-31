@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { desktopRegions, gestureBounds, subtract, visibleChrome, type Rect, type ShellState } from '../src/model.ts'
+import { desktopRegions, gestureBounds, subtract, taskWindows, visibleChrome, type Rect, type ShellState } from '../src/model.ts'
 const rect = (x: number, y: number, width: number, height: number): Rect => ({ x, y, width, height })
 const contains = (r: Rect, x: number, y: number) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 function state(): ShellState {
@@ -35,4 +35,20 @@ test('move and resize retain reachable chrome at display edges and tiny outputs'
   assert.deepEqual(gestureBounds(rect(20, 60, 300, 220), 1000, 1000, false, { width: 800, height: 600 }), rect(500, 380, 300, 220))
   assert.deepEqual(gestureBounds(rect(20, 60, 300, 220), -1000, -1000, true, { width: 800, height: 600 }), rect(20, 60, 240, 120))
   assert.deepEqual(gestureBounds(rect(0, 0, 80, 60), -1000, -1000, true, { width: 80, height: 60 }), rect(0, 0, 80, 60))
+})
+test('task order survives native raises while updating records and removing closed identities', () => {
+  const initial = state().windows
+  let tasks = taskWindows([], initial)
+  const raised = [{ ...initial[1], title: 'Renamed', closing: true }, initial[0]]
+  tasks = taskWindows(tasks, raised)
+  assert.deepEqual(tasks.map(item => item.id), initial.map(item => item.id))
+  assert.equal(tasks[1], raised[0], 'title, closing and current view data come from the latest native snapshot')
+  assert.deepEqual(raised.map(item => item.id), [initial[1].id, initial[0].id], 'presentation does not mutate native stack order')
+  tasks = taskWindows(tasks, [raised[0]])
+  assert.deepEqual(tasks.map(item => item.id), [initial[1].id])
+  const reopened = { ...initial[0], viewId: '18446744073709551614' }
+  tasks = taskWindows(tasks, [reopened, raised[0]])
+  assert.deepEqual(tasks.map(item => item.id), [initial[1].id, initial[0].id])
+  assert.equal(tasks[1].viewId, reopened.viewId)
+  assert.deepEqual(taskWindows(tasks, []), [])
 })

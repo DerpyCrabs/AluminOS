@@ -26,6 +26,18 @@ export const PANEL_HEIGHT = 40
 export const MIN_WIDTH = 240
 export const MIN_HEIGHT = 120
 
+// Task buttons keep first-observed order; chrome keeps the native stack order.
+export function taskWindows(previous: readonly WindowRecord[], current: readonly WindowRecord[]): readonly WindowRecord[] {
+  const live = new Map(current.map(item => [item.id, item]))
+  const ordered: WindowRecord[] = []
+  for (const item of previous) {
+    const next = live.get(item.id)
+    if (next) { ordered.push(next); live.delete(item.id) }
+  }
+  ordered.push(...live.values())
+  return ordered
+}
+
 // Native browser textures are below the transparent shell overlay. Cover only
 // desktop pixels: an opaque full-output CSS background would hide every view.
 export function subtract(rect: Rect, holes: readonly Rect[]): Rect[] {

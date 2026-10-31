@@ -1,12 +1,12 @@
 import { Effect } from 'effect'
 import { domMount, list, makeMount, modelOwner, view } from 'effectweb'
-import { desktopRegions, gestureBounds, visibleChrome, TITLE_HEIGHT, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
+import { desktopRegions, gestureBounds, taskWindows, visibleChrome, TITLE_HEIGHT, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
 import './style.css'
 import { Icon } from './Icon'
 
 declare global { interface Window { aluminosShell?: ShellBridge } }
-interface Model { readonly state: ShellState | null; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>> }
-const owner = modelOwner<Model>({ state: null, error: '', launcher: false, address: 'https://ladybird.org', drafts: {} })
+interface Model { readonly state: ShellState | null; readonly tasks: readonly WindowRecord[]; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>> }
+const owner = modelOwner<Model>({ state: null, tasks: [], error: '', launcher: false, address: 'https://ladybird.org', drafts: {} })
 const bridge = () => {
   if (!window.aluminosShell) throw new Error('Waiting for the desktop connection')
   return window.aluminosShell
@@ -27,7 +27,7 @@ function refresh() {
     const live = new Set(state.windows.map(w => w.id))
     const entries = Object.entries(current.drafts).filter(([id]) => live.has(id))
     const drafts = entries.length === Object.keys(current.drafts).length ? current.drafts : Object.fromEntries(entries)
-    owner.patch({ state, error: '', drafts })
+    owner.patch({ state, tasks: taskWindows(current.tasks, state.windows), error: '', drafts })
   })
 }
 function accepted(ok: boolean, message = 'The window could not complete that action') { if (!ok) throw new Error(message) }
@@ -138,7 +138,7 @@ const App = view<Model>(model => {
       </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} onPointerDown={(e: PointerEvent) => start(e, piece.item, true)} />}
     </div>)}
     <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={toggleLauncher}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
-      <nav class="tasks" aria-label="Open windows">{list(state.windows, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
+      <nav class="tasks" aria-label="Open windows">{list(model.tasks, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} data-window-id={item.id} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
       <span class="system-status">{state.output.width} × {state.output.height}</span>
     </header>
     {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" use={launcherAddressMount} value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}

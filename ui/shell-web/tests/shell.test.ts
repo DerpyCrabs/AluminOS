@@ -68,6 +68,23 @@ test('compiled shell routes controls through native identities and refreshes on 
       assert.equal(document.querySelector(selector)?.namespaceURI, 'http://www.w3.org/2000/svg', selector)
     }
     assertRegions()
+    const initialWindows = state.windows
+    state = { ...state, revision: 'raised-window', windows: [initialWindows[1], initialWindows[0]] }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.deepEqual(Array.from(document.querySelectorAll('.task'), item => item.textContent), ['Notes', 'Web'], 'raising a window must not move its task button')
+    assert.deepEqual(Array.from(document.querySelectorAll('.task'), item => item.getAttribute('data-window-id')), initialWindows.map(item => item.id), 'task IDs remain opaque and exact')
+    assert.ok(document.querySelector('.titlebar .browser-address'), 'chrome keeps native bottom-to-top stacking order')
+    state = { ...state, revision: 'task-metadata', windows: [{ ...initialWindows[1], title: 'Renamed web', closing: true }, initialWindows[0]] }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.deepEqual(Array.from(document.querySelectorAll('.task'), item => item.textContent), ['Notes', 'Renamed web'])
+    assert.equal((document.querySelectorAll('.task')[1] as any).disabled, true, 'stable positions still consume current native closing state')
+    ;(document.querySelectorAll('.task')[0] as any).click()
+    assert.deepEqual(calls.pop(), ['focus', initialWindows[0].id], 'the stable task retains its exact native identity')
+    state = { ...state, revision: 'restore-window-order', windows: initialWindows }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
     const addressKey = (options: Record<string, unknown> = {}) => {
       const event = new window.KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true, ...options })
       window.dispatchEvent(event)
