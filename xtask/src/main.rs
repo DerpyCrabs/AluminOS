@@ -1069,6 +1069,7 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("python3").arg(root.join("xtask/test_navigation_fixture.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/board-network-clock/test_clock.py")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
+    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-workspace")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
@@ -1191,6 +1192,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_fallback_reference.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
+    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-workspace")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
