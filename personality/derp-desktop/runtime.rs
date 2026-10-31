@@ -27,6 +27,7 @@ pub unsafe trait NativeServices:Sync+'static {
     fn with_windows<R>(&self,f:impl FnOnce(&mut Windows,&mut Desktop,&mut Registry)->R)->R;
     fn request_open(&self,source:ViewId,path:String,reader:bool)->Result<(),Error>;
     fn request_open_resolved(&self,source:ViewId,target:Target)->Result<(),Error>;
+    fn request_reopen(&self,_source:ViewId)->Result<(),Error>{Err(Error::State)}
     /// Queue stop/drain outside all native borrows. Never invoke completion inline.
     /// An error must admit no stop work, allowing the close handshake to cancel.
     fn request_close(&self,view:ViewId,token:u64)->Result<(),Error>;
@@ -59,6 +60,11 @@ impl<B:NativeServices> Runtime<B> {
         self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
         Target::new(&path,if path.is_empty(){Kind::Directory}else{Kind::Text},reader)?;
         self.backend.request_open(ViewId(view),path,reader)
+    }
+    pub fn reopen_closed(&self,view:u64)->Result<(),Error> {
+        let _enter=self.enter()?;
+        self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
+        self.backend.request_reopen(ViewId(view))
     }
     pub fn copy(&self,view:u64,paths:Vec<String>,cut:bool)->Result<(),Error> {
         let _enter=self.enter()?;
@@ -172,6 +178,7 @@ impl<B:NativeServices> Runtime<B> {
 #[macro_export]
 macro_rules! export_derp {
     ($runtime:ident) => {
+        #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_reopen_closed(view:u64)->u32 {u32::from($runtime.reopen_closed(view).is_err())}
         #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_live(view:u64)->u32 {u32::from($runtime.live(view))}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_ready(view:u64,out:*mut $crate::TargetOutput)->u32 {u32::from(unsafe{$runtime.ready_into(view,out)}.is_err())}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_open(view:u64,path:$crate::Bytes,reader:u32)->u32 {if reader>1{return 1;}u32::from(unsafe{$runtime.open_bytes(view,path,reader!=0)}.is_err())}

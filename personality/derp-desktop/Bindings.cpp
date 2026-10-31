@@ -18,7 +18,7 @@ void configure(Native const& native)
 {
     aluminos_browser_v1_assert_owner_thread();
     VERIFY(!host);
-    VERIFY(native.live && native.ready && native.open && native.open_resolved && native.copy && native.has_files && native.begin_close && native.finish_close);
+    VERIFY(native.live && native.ready && native.open && native.open_resolved && native.reopen_closed && native.copy && native.has_files && native.begin_close && native.finish_close);
     host = &native;
 }
 static JS::Value promise(JS::VM& vm, bool success, JS::Value value = JS::js_undefined())
@@ -113,6 +113,10 @@ static JS::ThrowCompletionOr<JS::Value> root(u64 view, JS::VM& vm)
 {
     return promise(vm,live(view) && !host->open(view,""sv,false).is_error());
 }
+static JS::ThrowCompletionOr<JS::Value> reopen_closed(u64 view, JS::VM& vm)
+{
+    return promise(vm,live(view) && !host->reopen_closed(view).is_error());
+}
 static JS::ThrowCompletionOr<JS::Value> copy(u64 view, JS::VM& vm, bool cut)
 {
     if (!live(view) || !vm.argument(0).is_object()) return promise(vm,false);
@@ -170,7 +174,7 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     static AluminOSShell::Method const methods[] = {
         {"onOpen"sv,1,on_open},{"onBeforeClose"sv,1,on_close},
         {"ready"sv,0,ready},{"open"sv,2,open},{"openResolved"sv,1,open_resolved},{"openRoot"sv,0,root},
-        {"copy"sv,1,copy_files},{"cut"sv,1,cut_files},{"hasFileClipboard"sv,0,has_files},
+        {"reopenClosed"sv,0,reopen_closed},{"copy"sv,1,copy_files},{"cut"sv,1,cut_files},{"hasFileClipboard"sv,0,has_files},
         {"close"sv,0,request_close},{"drag"sv,1,unavailable},{"paste"sv,1,unavailable},
         {"importDrop"sv,2,unavailable},{"openDrop"sv,1,unavailable},
     };

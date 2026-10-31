@@ -5,6 +5,7 @@ struct ResolvedInput {Bytes path;Bytes media_type;uint32_t directory;uint32_t re
 struct TargetOutput { uint8_t* path; size_t capacity; size_t size; uint32_t kind; uint32_t reader; };
 extern "C" {
 uint32_t aluminos_derp_v1_live(uint64_t);
+uint32_t aluminos_derp_v1_reopen_closed(uint64_t);
 uint32_t aluminos_derp_v1_ready(uint64_t, TargetOutput*);
 uint32_t aluminos_derp_v1_open(uint64_t,Bytes,uint32_t);
 uint32_t aluminos_derp_v1_open_resolved(uint64_t,ResolvedInput);
@@ -37,6 +38,7 @@ static ErrorOr<void> open_resolved(u64 view,AluminOSDerp::Target const& target)
     if (aluminos_derp_v1_open_resolved(view,input)) return failed();
     return {};
 }
+static ErrorOr<void> reopen_closed(u64 view) {if(aluminos_derp_v1_reopen_closed(view))return failed();return {};}
 static ErrorOr<void> copy(u64 view,ReadonlySpan<String> paths,bool cut)
 {
     Vector<Bytes> input;
@@ -51,7 +53,7 @@ static ErrorOr<void> finish_close(u64 view,u64 token,bool ready) {if(aluminos_de
 extern "C" void aluminos_derp_v1_configure()
 {
     static AluminOSDerp::Native const host{
-        [](u64 view){return aluminos_derp_v1_live(view)!=0;},ready,open,open_resolved,copy,has_files,begin_close,finish_close
+        [](u64 view){return aluminos_derp_v1_live(view)!=0;},ready,open,open_resolved,reopen_closed,copy,has_files,begin_close,finish_close
     };
     AluminOSDerp::configure(host);
 }

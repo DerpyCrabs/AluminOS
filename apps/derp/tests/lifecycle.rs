@@ -205,3 +205,24 @@ fn rejected_factory_without_a_producer_leaves_no_ghost_and_preserves_browser() {
     apps.ready(&registry,apps.view(&registry,retry).unwrap()).unwrap();
     assert_eq!(apps.abort_unpublished(&mut desktop,&mut registry,retry,ProducerState::NeverStarted),Err(Error::State));
 }
+
+#[test]
+fn failed_reopen_retains_closed_target_and_never_reuses_attempted_view() {
+    use aluminos_desktop::{Desktop,shell::{Registry,WindowRole}};
+    use aluminos_scene::{Rect,Color};
+    let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(1);
+    let bounds=Rect{x:30,y:40,width:500,height:400};
+    let browser=registry.create(&mut desktop,WindowRole::Browser,bounds,Color::rgba(0,0,0,255)).unwrap();
+    let mut windows=Windows::new(2,"host-library").unwrap();
+    assert_eq!(windows.last_closed(),None);
+    let app=windows.open(&mut desktop,&mut registry,directory("Media"),bounds).unwrap();let first=windows.view(&registry,app).unwrap();
+    windows.ready(&registry,first).unwrap();let close=windows.begin_close(&mut registry,first).unwrap();windows.finish_close(&mut desktop,&mut registry,close,true).unwrap();
+    assert_eq!(windows.last_closed(),Some(app));
+    let failed=windows.reopen(&mut desktop,&mut registry,app).unwrap();assert_ne!(first,failed);assert_eq!(windows.last_closed(),None);
+    assert_eq!(windows.abort_unpublished_reopen(&mut desktop,&mut registry,app,ProducerState::Draining),Err(Error::State));
+    windows.abort_unpublished_reopen(&mut desktop,&mut registry,app,ProducerState::NeverStarted).unwrap();
+    assert_eq!(windows.last_closed(),Some(app));assert_eq!(registry.view(app),None);assert!(registry.view(browser).is_some());
+    let retry=windows.reopen(&mut desktop,&mut registry,app).unwrap();assert_ne!(retry,failed);assert_ne!(retry,first);
+    assert_eq!(windows.ready(&registry,retry).unwrap(),directory("Media"));
+    assert_eq!(windows.abort_unpublished_reopen(&mut desktop,&mut registry,app,ProducerState::NeverStarted),Err(Error::State));
+}

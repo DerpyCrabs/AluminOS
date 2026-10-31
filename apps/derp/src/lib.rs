@@ -219,3 +219,17 @@ impl Windows {
         Ok(())
     }
 }
+
+impl Windows {
+    pub fn last_closed(&self)->Option<AppId> {
+        self.service.apps.entries.iter().rev().find(|e|e.phase==Phase::Closed).map(|e|e.id)
+    }
+    /// Failed reopen retains its target/history and consumes the attempted view.
+    /// Only an explicit no-producer factory result authorizes immediate rollback.
+    pub fn abort_unpublished_reopen(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,id:AppId,producer:ProducerState)->Result<(),Error> {
+        if producer!=ProducerState::NeverStarted || self.service.apps.entry(id)?.phase!=Phase::Loading {return Err(Error::State);}
+        let view=self.view(registry,id).ok_or(Error::State)?;
+        let close=self.begin_close(registry,view)?;
+        self.finish_close(desktop,registry,close,true)?;Ok(())
+    }
+}

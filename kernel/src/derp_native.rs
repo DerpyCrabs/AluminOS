@@ -2,7 +2,7 @@
 // callbacks after all Windows/Desktop/Registry borrows and allocator masks end.
 use crate::browser_owner::{self, BrowserOwner, IrqMask};
 use alloc::{boxed::Box, vec::Vec};
-use aluminos_derp::{Error, Kind, ProducerState, Target, ViewId, Windows};
+use aluminos_derp::{AppId, Error, Kind, ProducerState, Target, ViewId, Windows};
 use aluminos_derp_desktop::{NativeServices, Runtime};
 use aluminos_executor::Task;
 use core::{
@@ -86,6 +86,9 @@ unsafe impl NativeServices for Backend {
     fn request_open_resolved(&self, _source: ViewId, target: Target) -> Result<(), Error> {
         enqueue(Job::Open(target))
     }
+    fn request_reopen(&self, _source: ViewId) -> Result<(), Error> {
+        request_reopen_last()
+    }
     fn request_close(&self, view: ViewId, token: u64) -> Result<(), Error> {
         enqueue(Job::Stop(view, token))
     }
@@ -138,8 +141,23 @@ pub(crate) fn request_root() -> Result<(), Error> {
     }
     enqueue(Job::Open(Target::new("", Kind::Directory, false)?))
 }
+pub(crate) fn request_reopen_last() -> Result<(), Error> {
+    if STATE.load(Ordering::Acquire).is_null() {
+        return Err(Error::State);
+    }
+    let app = {
+        let _mask = owner().irq_mask();
+        state().windows.borrow().last_closed()
+    };
+    let Some(app) = app else {
+        return Ok(());
+    };
+    enqueue(Job::Reopen(app))
+}
+type Launch = (AppId, ViewId, u32, u32);
 enum Job {
     Open(Target),
+    Reopen(AppId),
     Stop(ViewId, u64),
     Check(ViewId, u64),
     FailedStart(ViewId),
@@ -202,51 +220,22 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                     Ok::<_, Error>((app, view, bounds.width, bounds.height.saturating_sub(36)))
                 })
             };
-            match admitted {
-                Ok((app, view, width, height)) => {
-                    owner().composition_changed();
-                    // SAFETY: real engine owner, no native borrows/masks; static URL.
-                    let result = unsafe {
-                        aluminos_derp_v1_create(
-                            view.0,
-                            width,
-                            height,
-                            APP_URL.as_ptr(),
-                            APP_URL.len(),
-                        )
-                    };
-                    crate::browser_guest::native_failure(format_args!(
-                        "derp-native launch view={} status={} producer={}",
-                        view.0, result.status, result.producer
-                    ));
-                    if result.status != 0 && result.producer == 0 {
-                        let rollback = {
-                            let _mask = owner().irq_mask();
-                            let mut windows = state().windows.borrow_mut();
-                            owner().with_desktop_registry(|desktop, registry| {
-                                windows.abort_unpublished(
-                                    desktop,
-                                    registry,
-                                    app,
-                                    ProducerState::NeverStarted,
-                                )
-                            })
-                        };
-                        if rollback.is_ok() {
-                            owner().composition_changed();
-                        }
-                        crate::browser_guest::native_failure(format_args!(
-                            "derp-native rollback view={} result={rollback:?}",
-                            view.0
-                        ));
-                    } else if result.status != 0 {
-                        retire_failed_start(view);
-                    }
-                }
-                Err(error) => crate::browser_guest::native_failure(format_args!(
-                    "derp-native launch rejected={error:?}"
-                )),
-            }
+            launch(admitted, false);
+        }
+        Job::Reopen(app) => {
+            let admitted = {
+                let _mask = owner().irq_mask();
+                let mut windows = state().windows.borrow_mut();
+                owner().with_desktop_registry(|desktop, registry| {
+                    let view = windows.reopen(desktop, registry, app)?;
+                    let bounds = registry
+                        .window(app)
+                        .and_then(|window| desktop.bounds(window))
+                        .ok_or(Error::State)?;
+                    Ok((app, view, bounds.width, bounds.height.saturating_sub(36)))
+                })
+            };
+            launch(admitted, true);
         }
         Job::Stop(view, token) => {
             // SAFETY: owner-only producer stop outside all native borrows/masks.
@@ -262,6 +251,56 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
         }
         Job::Check(view, token) => check_stopped(view, token),
         Job::FailedStart(view) => retire_failed_start(view),
+    }
+}
+fn launch(admitted: Result<Launch, Error>, reopen: bool) {
+    match admitted {
+        Ok((app, view, width, height)) => {
+            owner().composition_changed();
+            // SAFETY: real engine owner, no native borrows/masks; static URL.
+            let result = unsafe {
+                aluminos_derp_v1_create(view.0, width, height, APP_URL.as_ptr(), APP_URL.len())
+            };
+            crate::browser_guest::native_failure(format_args!(
+                "derp-native launch view={} status={} producer={} app={} reopen={reopen}",
+                view.0, result.status, result.producer, app.0
+            ));
+            if result.status != 0 && result.producer == 0 {
+                let rollback = {
+                    let _mask = owner().irq_mask();
+                    let mut windows = state().windows.borrow_mut();
+                    owner().with_desktop_registry(|desktop, registry| {
+                        if reopen {
+                            windows.abort_unpublished_reopen(
+                                desktop,
+                                registry,
+                                app,
+                                ProducerState::NeverStarted,
+                            )
+                        } else {
+                            windows.abort_unpublished(
+                                desktop,
+                                registry,
+                                app,
+                                ProducerState::NeverStarted,
+                            )
+                        }
+                    })
+                };
+                if rollback.is_ok() {
+                    owner().composition_changed();
+                }
+                crate::browser_guest::native_failure(format_args!(
+                    "derp-native rollback view={} result={rollback:?}",
+                    view.0
+                ));
+            } else if result.status != 0 {
+                retire_failed_start(view);
+            }
+        }
+        Err(error) => crate::browser_guest::native_failure(format_args!(
+            "derp-native launch rejected={error:?}"
+        )),
     }
 }
 fn retire_failed_start(view: ViewId) {

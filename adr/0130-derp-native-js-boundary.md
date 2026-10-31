@@ -145,3 +145,27 @@ call. ARM production-module regression verifies12 notifications across these
 transitions, none on reads, and borrow release before notification; disabling
 its change notification fails (`owner-notification-red.log`), restored behavior
 passes (`owner-notification-green03.log`). No unsafe budget increase.
+
+## Typed closed-window reopen (review requested)
+
+The native app's optional reopenClosed callable validates its live source view
+and admits an owned Reopen(AppWindowId) task. The shared Registry reuses that app
+identity and saved geometry while allocating a fresh, never-reused ViewId.
+Factory failure explicitly reporting NeverStarted closes the attempted window
+but retains its target/history for another retry; partial producers still require
+normal stop/drain. Queue rejection does not consume the closed entry. Empty
+history is a successful no-op, matching Qt. The copied Ctrl+Shift+T shortcut
+only handles the key when this method is actually bound.
+
+This adds one unsafe token for a primitive no_mangle export, taking the runtime
+ceiling40→41. No pointer conversion or native capture safety contract changes.
+The production owner adapter remains14 and its test9. ARM policy/actual-owner
+regressions cover failed reopen retry, fresh IDs, shared app identity, queue
+rejection, older-history reopen and rejected browser/retired sources. A mutation
+using fresh-open rollback incorrectly loses history and fails; restored behavior
+passes. Empty-history Err(Empty) also fails against Qt behavior, then passes.
+Results: `reopen-history-red.log`, `reopen-empty-red.log`,
+`reopen-owner-green03.log`,
+`reopen-policy-green02.log`, `binder-compile14.log` in the dedicated Spark3
+artifacts/derp. Actual guest Ctrl+Shift+T waits on the generic retirement fix;
+contract tests do not establish guest reopen acceptance.

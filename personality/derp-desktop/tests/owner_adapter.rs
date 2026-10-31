@@ -128,6 +128,9 @@ mod adapter {
     pub(super) fn native_borrows_clear() -> bool {
         state().windows.try_borrow_mut().is_ok()
     }
+    pub(super) fn last_closed() -> Option<AppId> {
+        state().windows.borrow().last_closed()
+    }
     pub(super) fn pending() -> usize {
         state().pending.get()
     }
@@ -230,6 +233,9 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     COMPOSITION.with(|s| *s.borrow_mut() = Some((desktop, registry)));
     adapter::initialize().unwrap();
     foreign();
+    // Match Qt's empty closed-history shortcut: successful no-op, no capture.
+    assert_eq!(adapter::request_reopen_last(), Ok(()));
+    assert_eq!(adapter::pending(), 0);
     REJECT.with(|r| r.set(true));
     assert_eq!(adapter::request_root(), Err(aluminos_derp::Error::Capacity));
     assert_eq!(adapter::pending(), 0);
@@ -292,4 +298,42 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert_eq!(adapter::pending(), 0);
     assert_eq!(CHANGES.with(Cell::get), 12);
     assert_eq!(FORGOTTEN.with(|v| v.borrow().clone()), [4, 5]);
+    let closed = adapter::last_closed().unwrap();
+    REJECT.with(|r| r.set(true));
+    assert_eq!(
+        adapter::request_reopen_last(),
+        Err(aluminos_derp::Error::Capacity)
+    );
+    assert_eq!(adapter::last_closed(), Some(closed));
+    assert_eq!(adapter::pending(), 0);
+    REJECT.with(|r| r.set(false));
+    FACTORY.with(|f| f.set((5, 0)));
+    adapter::request_reopen_last().unwrap();
+    run_one();
+    assert_eq!(adapter::last_closed(), Some(closed));
+    assert_eq!(live(), [1, 2]);
+    FACTORY.with(|f| f.set((0, 1)));
+    adapter::request_reopen_last().unwrap();
+    run_one();
+    assert_eq!(live(), [1, 2, 7]);
+    adapter::ready(7);
+    COMPOSITION.with(|s| {
+        assert_eq!(
+            s.borrow()
+                .as_ref()
+                .unwrap()
+                .1
+                .app_for_view(aluminos_desktop::shell::ViewId(7)),
+            Some(closed)
+        )
+    });
+    assert_eq!(adapter::aluminos_derp_v1_live(5), 0);
+    assert_eq!(adapter::aluminos_derp_v1_live(6), 0);
+    assert_eq!(adapter::aluminos_derp_v1_reopen_closed(1), 1); // Browser is not an app source.
+    assert_eq!(adapter::aluminos_derp_v1_reopen_closed(5), 1); // Retired app view.
+    assert_eq!(adapter::aluminos_derp_v1_reopen_closed(7), 0); // Reopens older closed target.
+    run_one();
+    assert_eq!(live(), [1, 2, 8, 7]);
+    adapter::ready(8);
+    assert_eq!(adapter::pending(), 0);
 }
