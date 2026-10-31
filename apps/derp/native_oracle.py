@@ -92,3 +92,109 @@ def saturated_stream_queue(serial, requests):
             or re.search(rf'\bDERP GET {re.escape(source)}(?=\s|$)', requests)):
         return None
     return candidate
+
+def shared_feed_sources(serial, requests):
+    """Finite four-app sharing proof; physical per-view progress stays separate.
+
+    This profile's unchanged primary browser owns one preexisting page-local
+    stream. The four app subscribers must add exactly one native producer.
+    """
+    starts = list(re.finditer(r'\bderp-feed delivery view=(\d+) channel=(\d+) epoch=(\d+) kind=0(?=\s|$)', serial))
+    if len(starts) != 1 or 'https start error=Capacity' in serial:
+        return None
+    leader = tuple(map(int, starts[0].groups()))
+    subscriptions = re.findall(r'\bderp-feed subscribe view=(\d+) channel=(\d+) subscription=(\d+)(?=\s|$)', serial)
+    subscriptions = [tuple(map(int, row)) for row in subscriptions]
+    if len(subscriptions) != 4 or {s[0] for s in subscriptions} != {3, 4, 5, 6}:
+        return None
+    if len({s[1] for s in subscriptions}) != 4 or len({s[2] for s in subscriptions}) != 4:
+        return None
+    if not all(ready_for_view(serial, view) for view in (3, 4, 5, 6)) or leader[:2] not in [(v, c) for v, c, _ in subscriptions]:
+        return None
+    apps = re.findall(r'\bderp-native launch view=(\d+) status=0 producer=1 app=(\d+) reopen=false(?=\s|$)', serial)
+    if len(apps) != 4 or {int(v) for v, _ in apps} != {3, 4, 5, 6} or len({a for _, a in apps}) != 4:
+        return None
+    streams = list(re.finditer(r'\bhttps-admission cpp=(\d+) path=/api/events/stream accepted-before=\d+(?=\s|$)', serial))
+    before = [int(m[1]) for m in streams if m.start() < starts[0].start()]
+    after = [int(m[1]) for m in streams if m.start() > starts[0].start()]
+    if len(before) != 1 or len(after) != 1 or before[0] == after[0]:
+        return None
+    for cpp in before + after:
+        accepted = re.search(rf'\bhttps-admission cpp={cpp} native=(\d+) accepted-after=\d+(?=\s|$)', serial)
+        if not accepted:
+            return None
+        identity = int(accepted[1])
+        if not re.search(rf'\bbrowser-response id={identity} headers=200(?=\s|$)', serial) or re.search(rf'\bbrowser-response id={identity} finish=', serial):
+            return None
+    if requests.count('DERP GET /api/events/stream status=200') != 2:
+        return None
+    if re.search(r'\bderp-native closed view=(3|4|5|6)(?=\s|$)', serial):
+        return None
+    return {'primary_cpp': before[0], 'app_cpp': after[0], 'producer_view': leader[0], 'producer_lease': leader[2], 'views': [3, 4, 5, 6]}
+
+def body_region_bounds(regions):
+    """Bounding rectangle of a proof's visible regions, not hidden geometry.
+
+    Replay callers use the first unoccluded body proof for that new view. A
+    retained resize corner can split even that proof into two rectangles.
+    """
+    if not regions or len(regions) > 256 or any(len(r) != 4 or min(r[:2]) < 0 or min(r[2:]) <= 0 for r in regions):
+        raise ValueError('invalid body proof regions')
+    left = min(r[0] for r in regions)
+    top = min(r[1] for r in regions)
+    return left, top, max(r[0]+r[2] for r in regions)-left, max(r[1]+r[3] for r in regions)-top
+
+def feed_handoff(serial, old_view, old_lease, old_cpp, primary_cpp):
+    """Require actual old transport finish, renderer retirement/FIFO, then start.
+
+    Data readiness and post-handoff ordinary requests need independent pixels
+    and physical input. These markers alone never grant full app acceptance.
+    """
+    def accepted(cpp):
+        found = re.search(rf'\bhttps-admission cpp={cpp} native=(\d+) accepted-after=\d+(?=\s|$)', serial)
+        return int(found[1]) if found else None
+    old_native, primary_native = accepted(old_cpp), accepted(primary_cpp)
+    if old_native is None or primary_native is None:
+        return None
+    close = re.search(rf'\bShell application close view={old_view} request-status=0(?=\s|$)', serial)
+    if not close:
+        return None
+    cancel = re.search(rf'\bShell retirement cancel view={old_view}(?=\s|$)', serial[close.end():])
+    if not cancel:
+        return None
+    cancel_at = close.end() + cancel.end()
+    # Renderer destruction/GC and the owned network completion can finish in
+    # either order. BOTH must follow cancel and precede the final FIFO barrier.
+    collected = re.search(rf'\bShell retirement collected view={old_view}(?=\s|$)', serial[cancel_at:])
+    finished = re.search(rf'\bbrowser-response id={old_native} finish=\d+(?=\s|$)', serial[cancel_at:])
+    if not collected or not finished:
+        return None
+    cursor = cancel_at + max(collected.end(), finished.end())
+    barrier = re.search(rf'\bShell retirement barrier view={old_view}(?=\s|$)', serial[cursor:])
+    if not barrier:
+        return None
+    cursor += barrier.end()
+    closed = re.search(rf'\bderp-native closed view={old_view} result=Ok\(\(\)\)(?=\s|$)', serial[cursor:])
+    if not closed:
+        return None
+    cursor += closed.end()
+    if re.search(rf'\bderp-feed delivery view={old_view}(?=\s|$)', serial[cancel_at:]):
+        return None
+    starts = list(re.finditer(r'\bderp-feed delivery view=(\d+) channel=(\d+) epoch=(\d+) kind=0(?=\s|$)', serial))
+    later = [m for m in starts if int(m[1]) != old_view]
+    if len(later) != 1 or later[0].start() < cursor:
+        return None
+    start = later[0];view, channel, lease = map(int, start.groups())
+    if view not in (3,4,5,6) or lease <= old_lease or not ready_for_view(serial, view):
+        return None
+    if not re.search(rf'\bderp-feed subscribe view={view} channel={channel} subscription=\d+(?=\s|$)', serial):
+        return None
+    streams = list(re.finditer(r'\bhttps-admission cpp=(\d+) path=/api/events/stream accepted-before=\d+(?=\s|$)', serial[start.end():]))
+    if len(streams) != 1:
+        return None
+    cpp = int(streams[0][1]);identity = accepted(cpp)
+    if identity is None or cpp in (old_cpp, primary_cpp) or not re.search(rf'\bbrowser-response id={identity} headers=200(?=\s|$)', serial[start.end():]):
+        return None
+    if re.search(rf'\bbrowser-response id={primary_native} finish=', serial):
+        return None
+    return {'view':view,'lease':lease,'cpp':cpp,'native':identity,'old_native':old_native}

@@ -16,3 +16,12 @@ actual Loading-editor15 negative. The positive fixture also fails an always-fals
 matcher mutation; all five native-oracle controls pass after restoration. Raw
 replay and mutation logs stay under ignored
 target/parallel-arm-integration/derp-native-text-review/.
+
+`primary-feed-probe.js` is finite test content for the unchanged primary browser
+while four native app windows stay live. The replay harness authenticates its
+exact bytes in served HTML; the Bun regression executes both capability branches
+and rejects bad status/wrong file metadata. It has no timer and adds no element
+to native app documents. Provisioned HTML still differs byte-for-byte for every
+view; production JS/CSS remain unchanged. The primary control turns green only
+after an actual ordinary HTTP response identifies CopyTarget/keep.txt as a
+12-byte text file. It is not shell navigation or normal editor acceptance.

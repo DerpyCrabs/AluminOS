@@ -95,5 +95,48 @@ class NativeStreamAdmission(unittest.TestCase):
         self.assertIsNotNone(oracle.saturated_stream_queue(apps + streams + source,
             'DERP GET /api/files?virtual_browser=true&dir=Source&offset=00 status=500\n'))
 
+class NativeSharedSources(unittest.TestCase):
+    def records(self):
+        primary='https-admission cpp=17 path=/api/events/stream accepted-before=0\nhttps-admission cpp=17 native=17 accepted-after=1\nbrowser-response id=17 headers=200 fields=7\n'
+        starts='derp-feed delivery view=3 channel=1 epoch=3 kind=0\n'
+        app='https-admission cpp=42 path=/api/events/stream accepted-before=1\nhttps-admission cpp=42 native=44 accepted-after=2\nbrowser-response id=44 headers=200 fields=7\n'
+        windows=''.join(f'derp-native launch view={v} status=0 producer=1 app={v-1} reopen=false\nderp-native ready view={v}\nderp-feed subscribe view={v} channel={v*2-5} subscription={v*2-4}\n' for v in (3,4,5,6))
+        return primary,starts,app,windows,'DERP GET /api/events/stream status=200\n'*2
+    def test_primary_stream_is_separate_from_single_app_producer(self):
+        primary,start,app,windows,http=self.records()
+        self.assertEqual(oracle.shared_feed_sources(primary+start+app+windows,http),{'primary_cpp':17,'app_cpp':42,'producer_view':3,'producer_lease':3,'views':[3,4,5,6]})
+    def test_duplicate_fallback_missing_ready_retirement_or_extra_start_reject(self):
+        primary,start,app,windows,http=self.records()
+        serial=primary+start+app+windows
+        for changed,requests in [(start+app+windows,http),(serial+app,http),(serial+start,http),(serial.replace('ready view=6','ready view=60'),http),(serial.replace('app=5','app=4'),http),(serial+'browser-response id=44 finish=0\n',http),(serial+'derp-native closed view=3 result=Ok(())\n',http),(serial+'https start error=Capacity\n',http),(serial,http+'DERP GET /api/events/stream status=200\n')]:
+            self.assertIsNone(oracle.shared_feed_sources(changed,requests),changed)
+
+class BodyRegionBounds(unittest.TestCase):
+    def test_resize_corner_split_retains_correct_unoccluded_extent(self):
+        self.assertEqual(oracle.body_region_bounds([(48,124,720,472),(48,596,708,12)]),(48,124,720,484))
+        self.assertEqual(oracle.body_region_bounds([(32,108,960,604)]),(32,108,960,604))
+        for regions in ([],[(0,0,0,3)],[(-1,0,5,5)]):
+            with self.assertRaises(ValueError):oracle.body_region_bounds(regions)
+
+class NativeFeedHandoff(unittest.TestCase):
+    def records(self):
+        return ('https-admission cpp=17 native=18 accepted-after=1\nhttps-admission cpp=49 native=51 accepted-after=2\n'
+                'derp-native ready view=4\nderp-feed subscribe view=4 channel=4 subscription=5\n'
+                'derp-feed delivery view=3 channel=1 epoch=3 kind=0\n'
+                'Shell application close view=3 request-status=0\nShell retirement cancel view=3 requests=1 controllers=0\n'
+                'browser-response id=51 finish=4\nShell retirement collected view=3\nShell retirement barrier view=3\n'
+                'derp-native closed view=3 result=Ok(())\n'
+                'derp-feed delivery view=4 channel=4 epoch=10 kind=0\n'
+                'https-admission cpp=211 path=/api/events/stream accepted-before=1\nhttps-admission cpp=211 native=223 accepted-after=2\nbrowser-response id=223 headers=200 fields=7\n')
+    def test_old_transport_retirement_and_fifo_precede_new_producer(self):
+        expected={'view':4,'lease':10,'cpp':211,'native':223,'old_native':51}
+        self.assertEqual(oracle.feed_handoff(self.records(),3,3,49,17),expected)
+        reversed_completion=self.records().replace('browser-response id=51 finish=4\nShell retirement collected view=3\n','Shell retirement collected view=3\nbrowser-response id=51 finish=4\n')
+        self.assertEqual(oracle.feed_handoff(reversed_completion,3,3,49,17),expected)
+    def test_missing_or_reordered_proof_cannot_grant_handoff(self):
+        serial=self.records();start='derp-feed delivery view=4 channel=4 epoch=10 kind=0\n'
+        for changed in [serial.replace('browser-response id=51 finish=4\n',''),serial.replace('id=51 finish=4','id=49 finish=4'),serial.replace(start,'').replace('Shell retirement barrier',start+'Shell retirement barrier'),serial.replace('epoch=10','epoch=3'),serial.replace('browser-response id=51 finish=4\n','').replace('Shell retirement barrier view=3\n','Shell retirement barrier view=3\nbrowser-response id=51 finish=4\n'),serial+'browser-response id=18 finish=4\n',serial.replace('id=223 headers=200','id=223 headers=404'),serial.replace('collected view=3','collected view=30'),serial+'derp-feed delivery view=3 channel=1 epoch=2 kind=2\n']:
+            self.assertIsNone(oracle.feed_handoff(changed,3,3,49,17),changed)
+
 if __name__ == '__main__':
     unittest.main()

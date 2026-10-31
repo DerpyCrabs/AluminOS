@@ -72,7 +72,7 @@ subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.js
 # Keep native Event/EventTarget paired; the copied app's DOM preload replaces
 # Event alone, which is incompatible with Bun's native EventTarget.
 subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/'tests/native-shortcuts.test.ts')],cwd=here,env=env,check=True)
-for case in ('native-admin-feed','native-admin-stream','native-admin-client'):
+for case in ('native-admin-feed','native-admin-stream','native-admin-client','primary-feed-probe'):
     subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/f'tests/{case}.test.ts')],cwd=here,env=env,check=True)
 subprocess.run([str(bun),'run','build:client'],cwd=reference,env=dict(os.environ,PATH=str(bun.parent)+':'+os.environ['PATH']),check=True)
 

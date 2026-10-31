@@ -21,10 +21,17 @@ def text_row_rendered(frame):
 parser=argparse.ArgumentParser()
 parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
 parser.add_argument('--origin',default='http://127.0.0.1:31983')
-parser.add_argument('--workflow',choices=('text','clipboard'),default='text')
+parser.add_argument('--workflow',choices=('text','clipboard','feed'),default='text')
 parser.add_argument('--library',type=Path)
+parser.add_argument('--primary-content-probe',action='store_true')
+parser.add_argument('--feed-close-mode',choices=('chrome','shortcut'),default='chrome')
 parser.add_argument('--paste-mode',choices=('shortcut','toolbar'),default='shortcut')
 a=parser.parse_args();boot=a.boot.resolve();out=a.output.resolve()
+if a.primary_content_probe:
+ import urllib.request
+ probe=(root/'apps/derp/tests/fixtures/primary-feed-probe.js').read_bytes()
+ with urllib.request.urlopen(a.origin+'/desktop',timeout=3) as response:
+  if probe not in response.read():raise ValueError('served primary-content probe differs from exact named fixture')
 if a.workflow=='clipboard':
  if not a.library or not a.library.resolve().is_relative_to(root/'artifacts'):raise ValueError('owned ignored library required')
  library=a.library.resolve()
@@ -33,6 +40,11 @@ if a.workflow=='clipboard':
 if os.uname().machine!='aarch64':raise ValueError('ARM runner required')
 if not any(out.is_relative_to(root/name) for name in ('target','artifacts')):raise ValueError('ignored output required')
 out.mkdir(parents=True,exist_ok=False)
+shutil.copyfile(Path(__file__),out/'executed-harness.py')
+helpers=out/'executed-helpers';helpers.mkdir()
+for helper in ('apps/derp/native_oracle.py','scripts/shell_oracle.py','scripts/test-display.py','scripts/test-gpu-mode.py','scripts/arm_firmware.py'):
+ source=root/helper
+ if source.is_file():shutil.copyfile(source,helpers/source.name)
 https=out/'https';https.mkdir()
 for name in ('ca.pem','server.pem','server.key','https-root.der','https-nonce'):
  shutil.copyfile(boot/'https'/name,https/name)
@@ -131,9 +143,92 @@ try:
       if time.monotonic()>deadline:raise TimeoutError('native startup before capture')
       time.sleep(.1)
      wait('initial',lambda frame,serial:'shell-start status=0' in serial and oracle.match_overlay(*frame,serial) and '"readyState":"complete"' in serial,timeout=60)
+     primary_region=native.body_region_bounds(next(regions for identity,_,_,_,regions in oracle.proofs(text()) if identity==1))
      click(85,20);wait('launcher',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True))
      click(180,310);wait('root3',lambda frame,serial:native.launch_prerequisites(serial,requests(),3) and oracle.match_body(*frame,serial,view=3) and (a.workflow!='text' or text_row_rendered(frame)))
-     if a.workflow=='text':
+     if a.workflow=='feed':
+      result['four_usable_apps']=False;result['primary_request_progress']=False;result['leader_handoff']=False
+      def key_window():
+       after=len(text());key('shift');deadline=time.monotonic()+5
+       while True:
+        found=re.search(r'ViewKey \{ window: Some\(WindowId\(NodeId\((\d+)\)\)\), key: LeftShift, state: Released, modifiers: 0',text()[after:])
+        if found:return int(found[1])
+        if time.monotonic()>deadline:raise TimeoutError('native key focus observation')
+        time.sleep(.01)
+      def child_file(frame):
+       w,h,pixels=frame
+       return sum(1 for y in range(206,232) for x in range(64,89) if (lambda rgb:rgb[0]<80 and rgb[1]>80 and rgb[2]>100)(pixels[(y*w+x)*3:(y*w+x)*3+3]))>=12
+      def listed(frame):
+       w,h,pixels=frame
+       return len({pixels[(y*w+x)*3:(y*w+x)*3+3] for y in range(165,355) for x in range(100,330)})>8
+      windows={};observations=[]
+      for view in (3,4,5,6):
+       if view!=3:
+        click(85,20);wait(f'feed-popup{view}',lambda frame,serial:oracle.match_overlay(*frame,serial,popup=True));click(180,310)
+       wait(f'feed-root{view}',lambda frame,serial:native.ready_for_view(serial,view) and oracle.match_body(*frame,serial,view=view) and oracle.match_overlay(*frame,serial) and listed(frame))
+       windows[view]=key_window()
+       after_requests=len(requests());click(200,330)
+       wait(f'feed-source{view}',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=Source&offset=0 status=200' in requests()[after_requests:] and oracle.match_body(*frame,serial,view=view) and child_file(frame))
+       observations.append({'view':view,'input_window':windows[view],'ordinary_request':True,'rendered_file_icon':True})
+      assert len(set(windows.values()))==4,'native window identities collided'
+      result['app_progress']=observations
+      sources=native.shared_feed_sources(text(),requests())
+      assert sources is not None,'app source sharing not qualified independently of primary SSE'
+      result['shared_sources']=sources
+      assert 'https start error=Capacity' not in text()
+      assert len(re.findall(r'derp-feed delivery view=\d+ channel=\d+ epoch=\d+ kind=0',text()))==1
+      result['four_usable_apps']=True;result['app_progress']=observations
+      def focus_panel(window):
+       # Exercise real task buttons and native pointer/key routing. Frame colors
+       # shared by identical apps cannot establish focus or view identity.
+       for x in [250,410,570,730,880]+list(range(210,950,30)):
+        click(x,20);point(201,330);time.sleep(.08)
+        if key_window()==window:return
+       raise TimeoutError('native task focus target')
+      # Browser's primary task is the leftmost preexisting item before changes.
+      click(250,20);point(200,400);time.sleep(.1);primary_window=key_window()
+      assert primary_window not in windows.values(),'primary task did not focus browser'
+      before=len(requests());px,py,pw,ph=primary_region
+      if a.primary_content_probe:
+       probe_x,probe_y=px+pw-130,py+ph-64
+       after=len(text());point(probe_x,probe_y);deadline=time.monotonic()+5
+       while f'ViewPointer {{ window: Some(WindowId(NodeId({primary_window}))), kind: 2,' not in text()[after:]:
+        if time.monotonic()>deadline:raise TimeoutError('primary probe native hit-test authority')
+        time.sleep(.01)
+       click(probe_x,probe_y)
+       def primary_done(frame,serial):
+        w,h,pixels=frame;left=px+pw-236;top=py+ph-84
+        green=sum(pixels[(y*w+x)*3:(y*w+x)*3+3]==b'\x00\x99\x66' for y in range(top,top+12) for x in range(left,left+12))
+        return (green==144 and 'DERP GET /api/files?virtual_browser=true&dir=CopyTarget&offset=0&broker_primary_probe=1 status=200' in requests()[before:]
+                and oracle.match_body(*frame,serial,view=1) and oracle.match_overlay(*frame,serial))
+       wait('feed-primary-content',primary_done)
+      else:
+       click(px+pw-66,py-18)
+       wait('feed-primary-reload',lambda frame,serial:re.search(r'GET /desktop status=200',requests()[before:]) is not None and oracle.match_overlay(*frame,serial))
+      result['primary_request_progress']=True;result['primary_input_window']=primary_window
+      focus_panel(windows[3]);before=len(text());before_streams=requests().count('DERP GET /api/events/stream status=200')
+      result['leader_close_input']=a.feed_close_mode
+      if a.feed_close_mode=='chrome':
+       ax,ay,aw,ah=native.body_region_bounds(next(regions for identity,_,_,_,regions in oracle.proofs(text()) if identity==3))
+       click(ax+aw-20,ay-18)
+      else:
+       for name,down in [('ctrl',True),('w',True),('w',False),('ctrl',False)]:
+        call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
+      wait('feed-leader-closed',lambda frame,serial:'derp-native closed view=3 result=Ok(())' in serial[before:])
+      wait('feed-new-leader',lambda frame,serial:re.search(r'derp-feed delivery view=(4|5|6) channel=\d+ epoch=\d+ kind=0',serial) is not None and requests().count('DERP GET /api/events/stream status=200')==before_streams+1)
+      handoff=native.feed_handoff(text(),3,sources['producer_lease'],sources['app_cpp'],sources['primary_cpp'])
+      assert handoff is not None,'source handoff preceded real finish/retirement/FIFO or primary stream was lost'
+      result['leader_handoff']=True;result['leader_retired']=True;result['handoff']=handoff
+      # The survivor must still issue and render an ordinary directory operation
+      # after the new source starts; old Source pixels alone cannot establish it.
+      new_leader=handoff['view'];focus_panel(windows[new_leader])
+      wait('feed-survivor',lambda frame,serial:oracle.match_body(*frame,serial,view=new_leader) and child_file(frame))
+      before=len(requests());click(200,177)
+      wait('feed-survivor-root',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=&offset=0 status=200' in requests()[before:] and listed(frame) and oracle.match_body(*frame,serial,view=new_leader))
+      before=len(requests());click(200,244)
+      wait('feed-survivor-copytarget',lambda frame,serial:'DERP GET /api/files?virtual_browser=true&dir=CopyTarget&offset=0 status=200' in requests()[before:] and child_file(frame) and oracle.match_body(*frame,serial,view=new_leader))
+      result['surviving_leader']=new_leader;result['post_handoff_progress']=True
+     elif a.workflow=='text':
       # The filename is a single-click open action. Do not also send Enter:
       # that independently opens another app and can exhaust stream admission.
       click(200,292)
@@ -238,7 +333,7 @@ try:
       result['clipboard_cleared']=True
       assert (library/'Source/payload.txt').read_bytes()==payload,'copy modified original payload'
      call('quit');assert process.wait(timeout=10)==0
-except Exception as error:result['error']=str(error);raise
+except Exception as error:result['error']=f'{type(error).__name__}: {error}';raise
 finally:
  if process and process.poll() is None:process.terminate();process.wait(timeout=10)
  if server and server.poll() is None:server.terminate();server.wait(timeout=10)

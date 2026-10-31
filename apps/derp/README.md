@@ -346,3 +346,46 @@ scoped four-view result: unsupported primary Reload still fails, and later
 four38 retains a Loading readiness failure despite complete HTTP. Primary ordinary
 progress and leader veto/close/live-drain gates remain open; no full multiwindow
 or normal text-editor acceptance follows.
+
+Subsequent worker evidence below awaits independent parent review.
+
+`native_interactions.py --workflow feed --primary-content-probe` now exercises
+four native apps plus ordinary primary-browser input/HTTP, and title-X source
+handoff. This finite fixture is1024×768 with720px list-layout app content; it is
+not a responsive-card or mode-change oracle. It authenticates the exact named
+primary-content fixture in served HTML before boot, then requires native focus/
+hit-test, a real response describing CopyTarget/keep.txt(size12, text, non-dir),
+green scanout pixels and independent retained body/overlay matches. The primary
+keeps its original page-local SSE; the four apps share one additional source.
+
+Run40 passes22.043s: views3/4/5/6 each physically navigate to Source and render
+payload.txt; primary Window3 fetches and visibly completes; title-X closes
+leader3, then view4 starts lease10/transport156 and renders the survivor. Raw
+`artifacts/derp/native-feed-four40/` includes QMP/HTTP/serial, image/clock/pristine
+firmware, executed driver, ordered-handoff replay and evidence.sha256.json.
+Independent inspection of `feed-primary-content-001.ppm` and
+`feed-survivor-000.ppm` confirms the actual success button and29-byte file list.
+The strict oracle requires both old transport finish and renderer collection
+AFTER cancel and BEFORE FIFO/native removal/new producer; those two completions
+may arrive in either order. Twelve ARM oracle controls pass; duplicate-source
+mutation fails. The old primary fixture's mere text-hint check fails the new
+metadata controls, and the corrected two fixture tests pass23 assertions.
+
+Backend03 on31989 has the same production JS/CSS as backend01/31987 and an
+explicit test-only index HTML delta(SHA256
+5764adfa8a1f0d3f74b82c65ca992fd521acf54b5765e573350a5157cb9ac3f9).
+It serves66 files:65 are identical; the index differs for ALL views even though
+its capability guard takes no branch in native app documents. Provenance retains
+both HTML hashes, fixture, config, binary and every asset hash. No timer, engine
+change, native RPC or shell-navigation implementation is part of this probe.
+
+Failures remain:35 wrongly counted the unchanged primary stream;36 hit the
+explicitly unsupported shell Reload;37 Ctrl+W produced completed native keys
+but no stop;39 never sent X because a driver assumed one proof rectangle rather
+than a resize-corner split.38 and41 are genuine app6 Loading timeouts despite
+ready and successful API/module responses; their frames are retained. The newer
+driver also requires a NEW ordinary directory request/render after handoff;
+41 timed out before that stage. Run40 does not establish that stronger step,
+reliable readiness, live unsubscribe drain, real failed-save veto, normal editor,
+Ctrl+W, picker/export or media completeness. The frozen image predates e69's
+reviewed input correction. These limitations remain work, not passing claims.
