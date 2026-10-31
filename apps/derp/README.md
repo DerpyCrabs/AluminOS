@@ -167,7 +167,7 @@ matching successful completion. An in-flight transfer joins the existing Effect
 close-flush handlers; failure vetoes that pending close. Legacy Qt paste remains
 unchanged, and Ctrl+V can read another native window's clipboard selection.
 
-`build.py` pins all four overlay stages, including the file-tools keyboard guard,
+`build.py` pins all overlay stages, including the file-tools keyboard guard,
 archives the preceding assets and builds the real EffectWeb/effect4 frontend.
 ARM5 transfer/flush tests and the Vite build pass in
 `artifacts/derp/frontend-paste-build04.log`. Mutations ignoring job failure and
@@ -183,3 +183,15 @@ its page-local fallback owns an EventSource per visible document. Four app feeds
 can consume every native active HTTP slot. The host fixture's32-thread HOL fix
 does not solve this guest admission risk; bounds stay unchanged pending actual
 reproduction and a reviewed sharing/admission solution.
+
+Fresh native launch-close13 exposed a missing integration constraint: generic
+native methods have read-only descriptors. The first paste overlay assigned
+bridge.paste, stopping the app fiber and leaving a blank native body despite
+ready delivery. The failed guest/capture remains retained. The correction uses
+a pure pasteDesktopFiles helper at all three existing paste call sites, with no
+writes to the native object or global. Frozen-bridge ARM regressions reject the
+old write; restored5tests and the real Vite build pass in
+`frontend-paste-readonly-{red01,green06}.log` and `frontend-paste-build05.log`.
+The helper returns the selected input count like Qt, including empty directories;
+it still waits for the actual host job before completing. No generic binding
+property was weakened. Actual clipboard transfer remains a separate guest gate.

@@ -16,39 +16,34 @@ const native = <A>(call: () => Promise<A>) => Effect.tryPromise({
 
 /** Clipboard ownership stays native; host library jobs use ordinary app HTTP.
  * Keep the transfer in the existing close-flush set until actual completion. */
-export function installNativePaste(bridge: DesktopBridge | undefined, refresh: () => void) {
-  if (!bridge?.readFileClipboard || !bridge.completeFileClipboard) return () => undefined
-  const previous = bridge.paste
-  const paste = (directory: string): Promise<number> => {
-    const transfer = native(() => bridge.hasFileClipboard()).pipe(
-      Effect.flatMap((hasFiles) => !hasFiles ? Effect.succeed(0) : native(() => bridge.readFileClipboard!()).pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(snapshotSchema)),
-        Effect.flatMap((snapshot) => {
-          if (!snapshot.paths.length || snapshot.paths.length > 1024 || !/^[1-9][0-9]{0,19}$/.test(snapshot.generation))
-            return Effect.fail(new Error('Invalid native file clipboard'))
-          const wait = (id: string): Effect.Effect<number, unknown> => apiSchemaEffect(jobSchema, `/api/file-jobs/${encodeURIComponent(id)}`).pipe(
-            Effect.flatMap((job) => {
-              if (['queued', 'running', 'conflict'].includes(job.status))
-                return Effect.sleep(250).pipe(Effect.andThen(Effect.suspend(() => wait(id))))
-              if (job.status !== 'completed' || job.skipped !== 0 || job.errors.length)
-                return Effect.fail(new Error(job.errors[0]?.message || `File transfer ${job.status}${job.skipped ? ' with skipped items' : ''}`))
-              return native(() => bridge.completeFileClipboard!(snapshot.generation, true)).pipe(Effect.as(job.completed))
-            }),
-          )
-          return postSchemaEffect(Schema.Struct({ id: Schema.String }), '/api/file-jobs', {
-            operation: snapshot.cut ? 'move' : 'copy', paths: snapshot.paths, destination: directory,
-          }).pipe(
-            Effect.tap(() => Effect.sync(refresh)),
-            Effect.flatMap(({ id }) => wait(id)),
-            Effect.tapError(() => native(() => bridge.completeFileClipboard!(snapshot.generation, false))),
-          )
-        }),
-      )),
-    )
-    const pending = Effect.runPromise(transfer)
-    const stop = registerDesktopCloseHandler(() => native(() => pending).pipe(Effect.asVoid))
-    return pending.finally(() => { stop?.(); refresh() })
-  }
-  bridge.paste = paste
-  return () => { if (bridge.paste === paste) bridge.paste = previous }
+export function pasteDesktopFiles(bridge: DesktopBridge, directory: string, refresh: () => void): Promise<number> {
+  if (!bridge.readFileClipboard || !bridge.completeFileClipboard) return bridge.paste(directory)
+  const transfer = native(() => bridge.hasFileClipboard()).pipe(
+    Effect.flatMap((hasFiles) => !hasFiles ? Effect.succeed(0) : native(() => bridge.readFileClipboard!()).pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(snapshotSchema)),
+      Effect.flatMap((snapshot) => {
+        if (!snapshot.paths.length || snapshot.paths.length > 1024 || !/^[1-9][0-9]{0,19}$/.test(snapshot.generation))
+          return Effect.fail(new Error('Invalid native file clipboard'))
+        const wait = (id: string): Effect.Effect<number, unknown> => apiSchemaEffect(jobSchema, `/api/file-jobs/${encodeURIComponent(id)}`).pipe(
+          Effect.flatMap((job) => {
+            if (['queued', 'running', 'conflict'].includes(job.status))
+              return Effect.sleep(250).pipe(Effect.andThen(Effect.suspend(() => wait(id))))
+            if (job.status !== 'completed' || job.skipped !== 0 || job.errors.length)
+              return Effect.fail(new Error(job.errors[0]?.message || `File transfer ${job.status}${job.skipped ? ' with skipped items' : ''}`))
+            return native(() => bridge.completeFileClipboard!(snapshot.generation, true)).pipe(Effect.as(snapshot.paths.length))
+          }),
+        )
+        return postSchemaEffect(Schema.Struct({ id: Schema.String }), '/api/file-jobs', {
+          operation: snapshot.cut ? 'move' : 'copy', paths: snapshot.paths, destination: directory,
+        }).pipe(
+          Effect.tap(() => Effect.sync(refresh)),
+          Effect.flatMap(({ id }) => wait(id)),
+          Effect.tapError(() => native(() => bridge.completeFileClipboard!(snapshot.generation, false))),
+        )
+      }),
+    )),
+  )
+  const pending = Effect.runPromise(transfer)
+  const stop = registerDesktopCloseHandler(() => native(() => pending).pipe(Effect.asVoid))
+  return pending.finally(() => { stop?.(); refresh() })
 }
