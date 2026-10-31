@@ -87,6 +87,15 @@ pub enum RunResult {
     Idle { next_deadline: Option<u64> },
 }
 
+/// A fresh, non-consuming local dispatcher observation. No task or wait outcome
+/// is changed. Only a caller holding its local IRQ mask may use this to decide
+/// to sleep; it must recheck after servicing external sources and arming a timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleReadiness {
+    Runnable,
+    Quiescent { next_deadline: Option<u64> },
+}
+
 /// # Safety
 /// Calls on one scheduler operate on its fixed home CPU; restore consumes the matching
 /// LIFO token, and now_ns is a monotonic nanosecond clock. IRQ handlers must not
@@ -425,6 +434,28 @@ impl<'a, H: Host> Scheduler<'a, H> {
     /// Idle queries and task construction do not consume this startup state.
     pub fn is_initial_dispatcher(&self) -> bool {
         self.locked(|c| c.current.is_none() && !self.dispatched.get())
+    }
+    /// Single-home idle arbitration. Shared-domain schedulers require their own
+    /// epoch/IPI protocol and are deliberately rejected. Includes every native
+    /// waiter, rather than only the browser owner's next timer.
+    pub fn idle_readiness(&self) -> Result<IdleReadiness, Error> {
+        if self.shared.is_some() || self.running.get() { return Err(Error::Busy); }
+        self.locked(|c| {
+            if c.current.is_some() { return Err(Error::Busy); }
+            let now = self.host.now_ns();
+            let mut earliest = None;
+            for slot in c.slots.iter().flatten() {
+                match slot.state {
+                    State::Ready | State::Running => return Ok(IdleReadiness::Runnable),
+                    State::Waiting(_, Some(deadline)) => {
+                        if deadline <= now { return Ok(IdleReadiness::Runnable); }
+                        earliest = Some(earliest.map_or(deadline, |d: u64| d.min(deadline)));
+                    }
+                    _ => (),
+                }
+            }
+            Ok(IdleReadiness::Quiescent { next_deadline: earliest })
+        })
     }
     /// Snapshot of the currently executing task's retained, validated stack.
     /// Dispatcher contexts have no task stack. This grants no memory access or

@@ -8,6 +8,16 @@ not a timer/render cost ranking or successful scheduler/host parking. Existing
 source/frontend build. No VM is started or fixture reserved for this design;
 the parent review runner/fixture ownership is respected.
 
+Implementation checkpoint: the local scheduler now exposes `idle_readiness()`.
+It rescans every configured Slot without consuming wake outcomes or expiring
+waiters, rejects task/reentrant/shared-domain callers, and returns Runnable for
+ready or already-due work. The final sleep decision still requires the external
+source and timer protocol below; the query alone is not a WFI permit. Spark1's
+17 scheduler regressions pass, including a last-slot earlier deadline and a
+foreground wake after cached Idle. Reproduce with `cargo +nightly-2026-10-26 test
+--manifest-path kernel/scheduler/Cargo.toml`. Raw checkpoint output is retained
+in `/home/crab/Projects/AluminOS-perf-20261031-t3-e47bbcd0/target/scheduler01.log`.
+
 ## Actual path and resources
 
 The closed1CPU8GiB BrowserDesktopMedia case uses `Scheduler::new`, local Slots

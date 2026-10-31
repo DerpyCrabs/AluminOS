@@ -328,8 +328,44 @@ fn dropping_unstarted_shared_scheduler_releases_domain_capacity() {
         // Host-model only; no architecture switch is attempted. Each scheduler
         // and its unstarted owners are destroyed on the creating host thread.
         let scheduler = unsafe { Scheduler::new_on_cpu(TestHost { depth: Rc::new(Cell::new(0)) }, 1, domain.clone(), cpu) }.unwrap();
+        assert_eq!(scheduler.idle_readiness(), Err(Error::Busy));
         let _handle = scheduler.spawn(Box::new(Memory { bytes: std::vec![0;512].into_boxed_slice(), drops: drops.clone() }), Box::new(Local), Task::new(|_| Exit(0))).unwrap();
         drop(scheduler);
     }
     assert_eq!(drops.get(), 2);
+}
+
+#[test]
+fn idle_rescan_observes_all_waiters_and_foreground_wakes_without_consuming() {
+    let depth=Rc::new(Cell::new(0));
+    let drops=Rc::new(Cell::new(0));
+    // SAFETY: model-only scheduler; no privileged switch or real task execution.
+    let scheduler=unsafe {Scheduler::new(TestHost {depth:depth.clone()},64)}.unwrap();
+    let token=WaitToken::new().unwrap();
+    scheduler.locked(|c| {
+        c.slots[0]=slot(State::Waiting(token.0,Some(10_000_000)),&drops);
+        c.slots[63]=slot(State::Waiting(token.0,Some(1_000_000)),&drops);
+    });
+    assert_eq!(scheduler.idle_readiness(),Ok(IdleReadiness::Quiescent {next_deadline:Some(1_000_000)}));
+    // Host foreground work may wake a nonowner after run returned Idle.
+    assert_eq!(scheduler.wake(&token,false),1);
+    assert_eq!(scheduler.idle_readiness(),Ok(IdleReadiness::Runnable));
+    scheduler.locked(|c|c.slots[0].as_mut().unwrap().state=State::Exited(Exit(0)));
+    assert_eq!(scheduler.idle_readiness(),Ok(IdleReadiness::Quiescent {next_deadline:Some(1_000_000)}));
+    scheduler.locked(|c|c.slots[63].as_mut().unwrap().state=State::Waiting(token.0,Some(0)));
+    assert_eq!(scheduler.idle_readiness(),Ok(IdleReadiness::Runnable));
+    scheduler.locked(|c| {
+        // Equality is due, but a query must not fabricate timeout/completion.
+        assert_eq!(c.slots[63].as_ref().unwrap().state,State::Waiting(token.0,Some(0)));
+        c.slots[63].as_mut().unwrap().state=State::Waiting(token.0,None);
+    });
+    assert_eq!(scheduler.idle_readiness(),Ok(IdleReadiness::Quiescent {next_deadline:None}));
+    scheduler.running.set(true);
+    assert_eq!(scheduler.idle_readiness(),Err(Error::Busy));
+    scheduler.running.set(false);
+    scheduler.locked(|c|c.current=Some(63));
+    assert_eq!(scheduler.idle_readiness(),Err(Error::Busy));
+    scheduler.locked(|c|c.current=None);
+    assert_eq!(depth.get(),0);
+    assert_eq!(drops.get(),0);
 }

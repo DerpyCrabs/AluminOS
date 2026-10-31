@@ -210,7 +210,7 @@ version = 1
 # ADR0115: fixed-CPU constructor and typed Send foreign-task constructor.
 "kernel/scheduler/src/lib.rs" = 25
 "kernel/scheduler/src/model_context.rs" = 2
-"kernel/scheduler/src/tests.rs" = 17
+"kernel/scheduler/src/tests.rs" = 18
 "arch/x86_64/context.rs" = 15
 "arch/aarch64/context.rs" = 11
 "kernel/src/thread_runtime.rs" = 3
