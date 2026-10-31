@@ -150,3 +150,28 @@ and failed actual run remain intact.
 
 App views and multimedia across mode changes remain separate combined-consumer
 scopes. No performance or Linux comparison is claimed.
+
+## Stable diagnostic starting geometry
+
+Initial preference discovery exposes QEMU's default1280x800, while xtask's
+existing static panel/input/browser fixtures assume1024x768. The diagnostic
+GPU device arguments now pin `xres=1024,yres=768`; closed validation rejects
+missing or changed preferences. Custom KVM/frontend preferences remain
+configurable, as the1920x1080 gate above demonstrates. No kernel or product
+default policy was changed.
+
+The new argument regression first fails, then82 xtask library/display/launch/
+network checks pass (four pre-existing ignores). Separate related-profile
+checks are in `artifacts/platform/gpu-fixture-related-profiles.log`.
+Build-only invocation `run-1793478862712025193-2274140` binds the native GPU
+kernel and exact GPU argument extracted from its frozen xtask source.
+Mind `artifacts/platform/kvm-gpu-fixture01` verifies every initial1024x768
+panel pixel, then every pixel after four real VNC mode switches, followed by
+acknowledged quit/exit0 and owned process removal. The initial raster was
+visually inspected. Result SHA256:
+`7bdb6ecb6b62c61fe4f3210bce667dd97099632f20a2c225ffbf179e0325fe1b`.
+The exact focused replay is retained as
+`artifacts/platform/kvm-gpu-fixture01/executed-runner.py`; it uses the existing
+`test-gpu-mode.py` protocol and `test-display.py` oracle, with authenticated
+mind runtime inputs and the separately pinned original OVMF. No guest/test
+executed on the Spark build host.

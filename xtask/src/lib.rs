@@ -416,7 +416,7 @@ pub fn qemu_args_for_case(
     }
     if case.uses_display() {
         if case.uses_gpu() {
-            args.extend(["-device", "virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off"].map(str::to_owned));
+            args.extend(["-device", launch::GPU_DEVICE].map(str::to_owned));
             if arch == Arch::X86_64 { args.extend(["-vga", "none"].map(str::to_owned)); }
         } else {
         let graphics = match arch {

@@ -25,9 +25,12 @@ pub fn validate_base(arch:Arch,args:&[String])->Result<(), &'static str> {
 fn validate_base_memory(arch:Arch,args:&[String],memory:&str)->Result<(), &'static str> {
     validate_base_configuration(arch, args, memory, "1")
 }
+// Diagnostic pixel/input oracles are calibrated to this initial viewport.
+// QEMU otherwise prefers1280x800, which the native driver now discovers.
+pub const GPU_DEVICE: &str = "virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres=1024,yres=768";
 fn gpu_framebuffer_baseline(arch: Arch, args: &[String]) -> Result<Vec<String>, &'static str> {
         let mut baseline = args.to_vec();
-        let gpu = baseline.iter().position(|arg| arg == "virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off")
+        let gpu = baseline.iter().position(|arg| arg == GPU_DEVICE)
             .ok_or("missing GPU")?;
         if gpu == 0 || baseline[gpu - 1] != "-device" { return Err("invalid GPU option"); }
         if arch == Arch::Aarch64 { baseline[gpu] = "ramfb".into(); }

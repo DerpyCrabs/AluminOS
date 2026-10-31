@@ -138,12 +138,29 @@ fn gpu_launch_is_explicit_and_rejected_by_ramfb_contract() {
     assert_eq!(ImageCase::Gpu.feature(), Some("test-gpu"));
     for arch in [Arch::Aarch64, Arch::X86_64] {
         let args = xtask::qemu_args_for_case(arch, Path::new("/fat"), Path::new("/code"), Path::new("/vars"), ImageCase::Gpu);
-        assert!(args.iter().any(|a| a == "virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off"));
+        assert!(args.iter().any(|a| a == "virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres=1024,yres=768"));
         assert!(!args.iter().any(|a| a == "ramfb"));
         assert!(xtask::launch::validate_base_for_case(arch, ImageCase::Gpu, &args).is_ok());
         assert!(xtask::launch::validate_base_for_case(arch, ImageCase::Display, &args).is_err());
         assert!(std::str::from_utf8(xtask::launch::contract_for_case(arch, ImageCase::Gpu)).unwrap()
             .contains("gpu-handoff=virtio-pci-cfg-ebs-reset-v1"));
+    }
+}
+
+#[test]
+fn gpu_diagnostics_pin_initial_geometry_instead_of_qemu_defaults() {
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for case in [ImageCase::Gpu, ImageCase::BrowserGpu] {
+            let args=xtask::qemu_args_for_case(arch,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),case);
+            let expected="virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres=1024,yres=768";
+            assert!(args.iter().any(|arg|arg==expected),"explicit stable diagnostic geometry");
+            for bad in [expected.replace(",xres=1024,yres=768",""),expected.replace("xres=1024","xres=1280"),expected.replace("yres=768","yres=800")] {
+                let mut changed=args.clone();
+                *changed.iter_mut().find(|arg|arg.starts_with("virtio-gpu-pci,")).unwrap()=bad;
+                let checked=if case==ImageCase::Gpu {xtask::launch::validate_base_for_case(arch,case,&changed)} else {xtask::launch::validate_network_for_case(arch,case,&changed)};
+                assert!(checked.is_err());
+            }
+        }
     }
 }
 
