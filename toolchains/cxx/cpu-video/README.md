@@ -40,6 +40,9 @@ and only ImmutableBitmap.cpp.o changed inside LibGfx.
 
 The experimental selection is
 `cpuvideo01@926d6972e116df08fcd907349e66d1da536d44a4de2f6bdbf42a46f7e5bb4964`.
+Rebuilding in a different output tree produces new provenance and a new
+descriptor hash; that requires a reviewed explicit profile-pin update. It does
+not silently become an admitted replacement for this immutable selection.
 It is **unaccepted**. Browser linking and the sparse motion/colour proof below
 now pass; audio waveform and affected browser regression gates remain pending.
 Unit controls and freezer success alone are not a rendered-video claim.
