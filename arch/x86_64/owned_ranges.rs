@@ -15,19 +15,48 @@ impl<const N:usize> Arena<N> {
         Self{start,end,next:start,free:[None;N],count:0}
     }
     pub(super) fn reserve(&mut self,bytes:u64)->Result<Span,&'static str> {
-        if bytes==0 || bytes&4095!=0 || self.start&4095!=0 || self.end&4095!=0 || self.start>=self.end {
+        self.reserve_aligned(bytes,4096)
+    }
+    /// Exact numeric reservation; alignment padding remains reusable free VA.
+    /// Capacity/geometry failures never consume a hole or advance the tail.
+    pub(super) fn reserve_aligned(&mut self,bytes:u64,alignment:u64)->Result<Span,&'static str> {
+        if bytes==0 || bytes&4095!=0 || self.start&4095!=0 || self.end&4095!=0 || self.start>=self.end
+            || alignment<4096 || !alignment.is_power_of_two() {
             return Err("owned reservation geometry");
         }
+        let aligned = |start:u64| {
+            let remainder=start&(alignment-1);
+            start.checked_add(if remainder==0 {0} else {alignment-remainder})
+        };
         for i in 0..self.count {
             let hole=self.free[i].ok_or("owned free metadata")?;
-            if hole.end-hole.start>=bytes {
-                let result=Span{start:hole.start,end:hole.start+bytes};
-                if result.end==hole.end {self.remove(i);} else {self.free[i]=Some(Span{start:result.end,end:hole.end});}
-                return Ok(result);
+            let Some(start)=aligned(hole.start) else {continue;};
+            let Some(end)=start.checked_add(bytes).filter(|end|*end<=hole.end) else {continue;};
+            let prefix=start!=hole.start;
+            let suffix=end!=hole.end;
+            if prefix && suffix && self.count==N {continue;}
+            match (prefix,suffix) {
+                (false,false)=>self.remove(i),
+                (true,false)=>self.free[i]=Some(Span{start:hole.start,end:start}),
+                (false,true)=>self.free[i]=Some(Span{start:end,end:hole.end}),
+                (true,true)=>{
+                    for at in (i+1..self.count).rev(){self.free[at+1]=self.free[at];}
+                    self.free[i]=Some(Span{start:hole.start,end:start});
+                    self.free[i+1]=Some(Span{start:end,end:hole.end});
+                    self.count+=1;
+                }
             }
+            return Ok(Span{start,end});
         }
-        let end=self.next.checked_add(bytes).filter(|end|*end<=self.end).ok_or("owned window exhausted")?;
-        let result=Span{start:self.next,end};self.next=end;Ok(result)
+        let start=aligned(self.next).ok_or("owned window exhausted")?;
+        let end=start.checked_add(bytes).filter(|end|*end<=self.end).ok_or("owned window exhausted")?;
+        if start!=self.next {
+            if self.count==N {return Err("owned alignment metadata full");}
+            self.free[self.count]=Some(Span{start:self.next,end:start});
+            self.count+=1;
+        }
+        self.next=end;
+        Ok(Span{start,end})
     }
     /// Caller proves the entire span is vacant, all prior users quiescent, and
     /// this is its sole retirement. False means bounded metadata was full: the

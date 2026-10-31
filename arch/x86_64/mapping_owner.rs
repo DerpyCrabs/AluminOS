@@ -50,11 +50,14 @@ impl Access {
 pub enum Layout {
     Plain,
     Guarded,
+    /// Exact backing with an aligned virtual base; no physical alignment claim.
+    Aligned(u64),
 }
 impl Layout {
     /// Request numeric virtual alignment without granting backing authority.
     pub fn aligned(alignment:u64)->Result<Self,&'static str> {
-        if alignment==PAGE_SIZE {Ok(Self::Plain)} else {Err("owned aligned placement unsupported")}
+        if alignment<PAGE_SIZE || !alignment.is_power_of_two(){return Err("owned alignment geometry");}
+        Ok(Self::Aligned(alignment))
     }
 }
 /// Non-cloneable capability. Dropping leaks the lease deliberately: only verified
@@ -118,7 +121,8 @@ impl Active {
             0
         };
         let bytes = length.checked_add(guard * 2).ok_or("owned window overflow")?;
-        let span = self.owned_ranges.reserve(bytes)?;
+        let alignment=match layout {Layout::Aligned(value)=>value,_=>PAGE_SIZE};
+        let span = self.owned_ranges.reserve_aligned(bytes,alignment)?;
         let reservation = VirtRange::new(VirtAddr::new(span.start()), span.end() - span.start())
             .map_err(|_| "owned reservation")?;
         let tables = self._tables.as_ref().ok_or("x86 mapping owner poisoned")?;

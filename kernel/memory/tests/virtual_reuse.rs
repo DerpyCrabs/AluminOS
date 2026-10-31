@@ -109,3 +109,55 @@ fn every_four_owner_retirement_order_restores_full_extent() {
         assert_eq!(arena.reserve(65536).unwrap().start(),0x1000);
     }}}}
 }
+
+#[test]
+fn aligned_x86_virtual_extents_keep_exact_size_and_reuse_tail_padding() {
+    let mut arena=ranges::Arena::<8>::new(0x1000,0x21000);
+    let aligned=arena.reserve_aligned(0x2000,0x4000).unwrap();
+    assert_eq!((aligned.start(),aligned.end()),(0x4000,0x6000));
+    let prefix=arena.reserve(0x3000).unwrap();
+    assert_eq!((prefix.start(),prefix.end()),(0x1000,0x4000));
+    let next=arena.reserve_aligned(0x1000,0x10000).unwrap();
+    assert_eq!((next.start(),next.end()),(0x10000,0x11000));
+    let middle=arena.reserve(0xa000).unwrap();
+    assert_eq!((middle.start(),middle.end()),(0x6000,0x10000));
+    let tail=arena.reserve(0x1000).unwrap();
+    for span in [next,aligned,middle,prefix,tail] {assert!(arena.release(span).unwrap());}
+    let all=arena.reserve(0x20000).unwrap();
+    assert_eq!((all.start(),all.end()),(0x1000,0x21000));
+}
+
+#[test]
+fn aligned_x86_reuse_splits_holes_without_issuing_live_ranges() {
+    let mut arena=ranges::Arena::<4>::new(0x1000,0x21000);
+    let hole=arena.reserve(0x10000).unwrap();let live=arena.reserve(0x1000).unwrap();
+    assert!(arena.release(hole).unwrap());
+    let aligned=arena.reserve_aligned(0x1000,0x4000).unwrap();
+    assert_eq!((aligned.start(),aligned.end()),(0x4000,0x5000));
+    let prefix=arena.reserve(0x3000).unwrap();let suffix=arena.reserve(0xc000).unwrap();
+    assert_eq!((prefix.start(),prefix.end()),(0x1000,0x4000));
+    assert_eq!((suffix.start(),suffix.end()),(0x5000,0x11000));
+    assert_eq!((live.start(),live.end()),(0x11000,0x12000));
+    for span in [aligned,prefix,live,suffix] {assert!(arena.release(span).unwrap());}
+    assert_eq!(arena.reserve(0x20000).unwrap().start(),0x1000);
+}
+
+#[test]
+fn aligned_x86_metadata_geometry_and_overflow_reject_without_consumption() {
+    let mut empty=ranges::Arena::<0>::new(0x1000,0x11000);
+    assert!(empty.reserve_aligned(0x1000,0x4000).is_err());
+    assert_eq!(empty.reserve(0x1000).unwrap().start(),0x1000);
+    let mut full=ranges::Arena::<1>::new(0x1000,0x8000);
+    let hole=full.reserve(0x6000).unwrap();let _live=full.reserve(0x1000).unwrap();
+    assert!(full.release(hole).unwrap());
+    assert!(full.reserve_aligned(0x1000,0x4000).is_err());
+    assert_eq!(full.reserve(0x6000).unwrap(),hole);
+    for alignment in [0,1,4095,3*4096] {
+        let mut arena=ranges::Arena::<4>::new(0x1000,0x11000);
+        assert!(arena.reserve_aligned(0x1000,alignment).is_err());
+        assert_eq!(arena.reserve(0x10000).unwrap().start(),0x1000);
+    }
+    let mut overflow=ranges::Arena::<4>::new(u64::MAX-0x3fff,u64::MAX-0xfff);
+    assert!(overflow.reserve_aligned(0x1000,0x10000).is_err());
+    assert_eq!(overflow.reserve(0x1000).unwrap().start(),u64::MAX-0x3fff);
+}

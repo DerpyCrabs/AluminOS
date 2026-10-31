@@ -114,3 +114,25 @@ Twenty-one closed launch tests pass after the x86 ARM-only admission red.
 Source policy also registers the parent's new x86 input path helper/tests at
 their actual zero unsafe count; its initial missing-registration failure is
 retained. No production unsafe allowance is increased.
+
+## Aligned owned virtual placement
+
+The real8GiB shell gate reached the unchanged owned-view smoke and rejected
+its262144-byte alignment request. x86 Layout previously admitted only4096.
+The numeric arena now uses the closest ARM reserve_aligned implementation,
+including exact extents, bounded prefix/suffix splitting, reusable tail padding
+and failure without consumption. Its existing release/coalescing is unchanged.
+The x86 owner accepts validated power-of-two virtual alignment and forwards it
+to that arena. Physical backing is not rounded or claimed aligned by this API.
+MAX_PAGES, journal bounds,4KiB mapping policy, runtime publication/retirement and
+unsafe counts are unchanged; no probe is skipped or weakened.
+
+Three new virtual_reuse regressions first fail because reserve_aligned is
+absent, then pass with the existing four tests. They cover exact extent/reuse,
+live-range exclusion, metadata exhaustion, invalid geometry and checked-add
+overflow without losing the original reservation. The full memory suite and
+source policy pass. Raw red/green/full logs are retained under local
+`artifacts/x86-platform/aligned-*.log`. Actual hardware-owned smoke and browser
+consumer qualification remain required after this source checkpoint; the shell
+lane owns its next real8GiB gate. This adds numeric placement, not new mapping
+authority or block-page policy.
