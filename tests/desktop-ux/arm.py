@@ -19,6 +19,7 @@ import time
 ROOT=Path(__file__).resolve().parents[2]
 PLATFORM=Path('/home/crab/Projects/AluminOS-platform-d72254c1')
 CANDIDATE='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c'
+RESERVE_COMMIT_CANDIDATE='osreservecommit-perf01@a809f323dfa9ec3a79dd6a3ef5804e287674cc5a90fc76a118e6bb4762addc42'
 COMPILER='4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1'
 COMMANDS='8c379556e3fe4ddc9bb50d994d832a377e8eeaec0a9bad6320f4b85a62c038a9'
 AUDIO='a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113'
@@ -37,9 +38,18 @@ def ignored(path):
     if not any(path.is_relative_to(ROOT/name) for name in ('target','artifacts')):raise ValueError('owned ignored output required')
     return path
 
-def inputs(platform_root=PLATFORM):
+def selection(candidate=None,trial_store=None,platform_root=PLATFORM):
+    candidate=CANDIDATE if candidate is None else candidate
+    if candidate not in (CANDIDATE,RESERVE_COMMIT_CANDIDATE):raise ValueError('exact explicitly admitted ARM candidate required')
+    if candidate==RESERVE_COMMIT_CANDIDATE and trial_store is None:raise ValueError('reserve/commit requires an explicit immutable trial store')
+    store=Path(trial_store) if trial_store is not None else Path(platform_root)/'target/cxx-trials'
+    if not store.is_absolute():raise ValueError('absolute trial store required')
+    return candidate,store
+
+def inputs(platform_root=PLATFORM,candidate=None,trial_store=None):
     base=Path(platform_root).resolve()
-    return {'candidate':base/'target/cxx-trials/osrasterinterface01/descriptor.json',
+    candidate,store=selection(candidate,trial_store,base)
+    return {'candidate':store/candidate.split('@',1)[0]/'descriptor.json',
         'compiler':base/'target/audio-cxx/work/host/usr/lib/llvm-19/bin/clang++',
         'commands':base/'target/audio-cxx/compile_commands.json',
         'audio':base/'target/audio-cxx/NativePlaybackStream-v6.o',
@@ -49,10 +59,11 @@ def inputs(platform_root=PLATFORM):
         'vars':ROOT/'toolchains/firmware/arm/evidence/artifacts/AAVMF_VARS.no-net.fd',
         'rom':ROOT/'toolchains/firmware/arm/qemu-evidence/vgabios-ramfb.bin'}
 
-def inspect(assets,platform_root=PLATFORM):
+def inspect(assets,platform_root=PLATFORM,candidate=None,trial_store=None):
     if platform.machine()!='aarch64':raise RuntimeError('ARM lane requires an actual aarch64 host')
-    paths=inputs(platform_root)
-    expected={'candidate':CANDIDATE.split('@')[1],'compiler':COMPILER,'commands':COMMANDS,'audio':AUDIO,
+    candidate,store=selection(candidate,trial_store,platform_root)
+    paths=inputs(platform_root,candidate,store)
+    expected={'candidate':candidate.split('@')[1],'compiler':COMPILER,'commands':COMMANDS,'audio':AUDIO,
         'qemu':QEMU,'slirp':SLIRP,'code':CODE,'vars':VARS,'rom':ROM}
     rows={}
     for name,path in paths.items():
@@ -74,21 +85,24 @@ def inspect(assets,platform_root=PLATFORM):
             'accelerator':'kvm','cpu':'host','display':'none','local_desktop_feature':False,'verbose_diagnostics':True,
             'automatic_library_launch':False,'local_desktop_raster_demand_growth':False,
             'comparison':'per-platform current behavior; diagnostic/auto-launch/heap policy differs from x86 local desktop',
-            'native_closure':CANDIDATE,'native_adapter_capacity_delta':'ARM retains original archive adapters; x86 native-capacity derivative is not substituted'}}
+            'native_closure':candidate,'allocator_policy':'reserve/commit' if candidate==RESERVE_COMMIT_CANDIDATE else 'eager',
+            'native_adapter_capacity_delta':'ARM native adapter capacities unchanged; explicit allocator-port policy only; x86 native-capacity derivative is not substituted'}}
 
-def build(assets,output,platform_root=PLATFORM):
+def build(assets,output,platform_root=PLATFORM,candidate=None,trial_store=None):
+    candidate,store=selection(candidate,trial_store,platform_root)
+    preflight=inspect(assets,platform_root,candidate,store)
     output=ignored(output);output.mkdir(parents=True,exist_ok=False)
-    record(output/'preflight.json',inspect(assets,platform_root))
-    base=Path(platform_root).resolve();paths=inputs(base)
+    record(output/'preflight.json',preflight)
+    base=Path(platform_root).resolve();paths=inputs(base,candidate,store)
     env=dict(os.environ,CARGO_BUILD_JOBS='2',CARGO_NET_OFFLINE='true',
-        CARGO_HOME='/home/crab/Projects/AluminOS-parent-idle-review/target/cargo-home',
+        CARGO_HOME=os.environ.get('CARGO_HOME','/home/crab/Projects/AluminOS-parent-idle-review/target/cargo-home'),
         PATH='/home/crab/.cargo/bin:'+str(base/'target/platform-bin')+':'+os.environ.get('PATH',''),
-        ALUMINOS_ARM_TRIAL_STORE=str(base/'target/cxx-trials'),ALUMINOS_ARM_BROWSER_CANDIDATE=CANDIDATE,
+        ALUMINOS_ARM_TRIAL_STORE=str(store),ALUMINOS_ARM_BROWSER_CANDIDATE=candidate,
         ALUMINOS_SHELL='1',ALUMINOS_AUDIO_BROWSER_MEMORY='8192',ALUMINOS_DERP_ORIGIN='http://127.0.0.1:31983',
         ALUMINOS_AUDIO_QEMU=str(paths['qemu']),ALUMINOS_AUDIO_SLIRP=str(paths['slirp']),
         ALUMINOS_AUDIO_PLATFORM=str(paths['audio'])+'@'+AUDIO,
         ALUMINOS_SHELL_COMPILE_COMMANDS=str(paths['commands']),ALUMINOS_SHELL_ASSETS=str(Path(assets).resolve()),
-        ALUMINOS_LIMINE_ARCHIVE=str(LIMINE),ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS='0')
+        ALUMINOS_LIMINE_ARCHIVE=str(LIMINE),ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS='0',ALUMINOS_NATIVE_IDLE_POLICY='legacy')
     for name in ('ALUMINOS_LOCAL_DESKTOP','ALUMINOS_SHELL_INPUT','ALUMINOS_PAGE_LOAD','ALUMINOS_INPUT_LATENCY',
         'ALUMINOS_DERP_ROOT','ALUMINOS_DEADLINE_TRACE','ALUMINOS_AUDIO_CONTROL_TEST','ALUMINOS_AUDIO_NEGATIVE',
         'ALUMINOS_AUDIO_LIFECYCLE','ALUMINOS_AUDIO_TEARDOWN','ALUMINOS_X86_BROWSER_CANDIDATE','ALUMINOS_X86_TRIAL_STORE'):
@@ -318,12 +332,15 @@ def run_flow(image_json,backend,runtime,output,width=1920,height=1080):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);sub=parser.add_subparsers(dest='mode',required=True)
     p=sub.add_parser('inspect');p.add_argument('--assets',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--candidate');p.add_argument('--trial-store',type=Path)
     p=sub.add_parser('build');p.add_argument('--assets',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--candidate');p.add_argument('--trial-store',type=Path)
     p=sub.add_parser('runtime');p.add_argument('--output',type=Path,required=True)
     p=sub.add_parser('run');p.add_argument('--image',type=Path,required=True);p.add_argument('--backend',type=Path,required=True);p.add_argument('--runtime',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
     args=parser.parse_args()
     if args.mode=='inspect':
-        out=ignored(args.output);out.parent.mkdir(parents=True,exist_ok=True);record(out,inspect(args.assets))
-    elif args.mode=='build':build(args.assets,args.output)
+        result=inspect(args.assets,candidate=args.candidate,trial_store=args.trial_store)
+        out=ignored(args.output);out.parent.mkdir(parents=True,exist_ok=True);record(out,result)
+    elif args.mode=='build':build(args.assets,args.output,candidate=args.candidate,trial_store=args.trial_store)
     elif args.mode=='runtime':freeze_runtime(args.output)
     else:print(json.dumps(run_flow(args.image,args.backend,args.runtime,args.output),indent=2))

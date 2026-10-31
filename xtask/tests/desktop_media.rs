@@ -2,6 +2,26 @@ use std::path::Path;
 use xtask::{Arch,ImageCase};
 
 #[test]
+fn reserve_commit_selection_is_exact_and_preserves_original_default() {
+    use xtask::desktop_media::{CANDIDATE,RESERVE_COMMIT_CANDIDATE,validate_arm_candidate};
+    assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
+    validate_arm_candidate(CANDIDATE).unwrap();
+    validate_arm_candidate(RESERVE_COMMIT_CANDIDATE).unwrap();
+    for value in ["", "osreservecommit-perf01", "osreservecommit-perf01@a809", "presentationhandoff01@55c3eb4425b5b7a98f0ef921a54b381af95e6fe924480dbffdd8bab1346ea0e4", xtask::x86_candidate::CANDIDATE] {
+        assert!(validate_arm_candidate(value).is_err());
+    }
+    assert!(validate_arm_candidate(&RESERVE_COMMIT_CANDIDATE.replace("a809","a808")).is_err());
+    assert!(validate_arm_candidate(&RESERVE_COMMIT_CANDIDATE.to_uppercase()).is_err());
+    let wrong_isa=xtask::desktop_media::Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
+        "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
+        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
+        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(RESERVE_COMMIT_CANDIDATE.into()),
+        _=>None,
+    }).unwrap_err();
+    assert_eq!(wrong_isa,"desktop media requires the separate exact x86 CPU presentation candidate");
+}
+
+#[test]
 fn deadline_policy_is_explicit_and_closed_before_provisioning() {
     use xtask::desktop_media::idle_policy_feature as select;
     assert_eq!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,None,false).unwrap(),None);

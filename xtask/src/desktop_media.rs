@@ -6,6 +6,11 @@ pub const URL:&str="https://aluminos.test/desktop";
 pub const AUDIO_SHA:&str="a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113";
 pub const X86_AUDIO_SHA:&str="e2b68f5f4966a37abdf1f6c199f89dda03168123cc6cfd09ca645f0c4de3ff33";
 pub const CANDIDATE:&str="osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c";
+pub const RESERVE_COMMIT_CANDIDATE:&str="osreservecommit-perf01@a809f323dfa9ec3a79dd6a3ef5804e287674cc5a90fc76a118e6bb4762addc42";
+pub fn validate_arm_candidate(value:&str)->Result<(),String> {
+    if [CANDIDATE,RESERVE_COMMIT_CANDIDATE].contains(&value) {Ok(())}
+    else {Err("desktop media requires an exact explicitly admitted ARM closure candidate".into())}
+}
 /// Explicit diagnostic kernel only. Hardware, C++ object and closure stay pinned.
 pub fn idle_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>)->Result<Option<&'static str>,String>{
     match value {
@@ -54,7 +59,7 @@ impl Selection {
         let audio=required("ALUMINOS_AUDIO_PLATFORM")?;validate_audio_selection_for_arch(&audio,arch)?;
         let store=match arch {
             crate::Arch::Aarch64=>{
-                if required("ALUMINOS_ARM_BROWSER_CANDIDATE")?!=CANDIDATE{return Err("desktop media requires the unchanged accepted ARM closure candidate".into());}
+                validate_arm_candidate(&required("ALUMINOS_ARM_BROWSER_CANDIDATE")?)?;
                 PathBuf::from(required("ALUMINOS_ARM_TRIAL_STORE")?)
             },
             crate::Arch::X86_64=>{
