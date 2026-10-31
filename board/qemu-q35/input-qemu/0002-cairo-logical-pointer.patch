@@ -1,0 +1,12 @@
+--- a/ui/gtk.c
++++ b/ui/gtk.c
+@@ -898,7 +898,8 @@
+ 
+     ww = gtk_widget_get_allocated_width(widget);
+     wh = gtk_widget_get_allocated_height(widget);
+-    ws = gtk_widget_get_scale_factor(widget);
++    /* Cairo and GdkEvent coordinates already share logical pixels. */
++    ws = display_opengl ? gtk_widget_get_scale_factor(widget) : 1;
+ 
+     mx = my = 0;
+     if (ww > fbw) {

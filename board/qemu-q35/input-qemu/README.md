@@ -1,0 +1,65 @@
+# Native desktop input correction
+
+The original native emulator is retained at its cea772a1… pin. The separate
+75421bfe… artifact fixes two failures reproduced through GTK/XTest in a private
+X server and network namespace, without attaching to the visible VM or display.
+Only the local desktop contract selects it; ARM and ordinary x86 test emulator
+identities remain unchanged.
+
+GTK's CPU Cairo display and Gdk events use logical coordinates. Multiplying
+those coordinates by the widget's device scale doubled a scale2 click. The
+correction keeps Cairo input in logical units; the existing GL path is unchanged.
+
+The original virtio-input device silently discarded complete reports when the
+guest's64-entry ring filled. The correction retains unpublished reports and
+retries on the guest's existing queue kick. Adjacent complete X/Y motion reports
+can replace each other, without crossing button, keyboard, wheel or report
+boundaries. The host backlog is bounded at4096 events; exhaustion/oversized
+reports mark the device broken/NEEDS_RESET rather than fabricate completion.
+Guest queue size, ABI, driver bounds and device handoff are unchanged. Reset
+clears the old pending epoch. Migration of pending reports is not qualified.
+
+Apply the two patches to a **copy** of the authenticated native audio source,
+and copy `input-reports.h` into `hw/input/`. Authenticate before and after:
+
+```sh
+python3 -B board/qemu-q35/input-qemu/verify-source.py ORIGINAL --base --binary ORIGINAL_BUILD/qemu-system-x86_64
+python3 -B board/qemu-q35/input-qemu/verify-source.py COPIED_SOURCE --binary INPUT_BUILD/qemu-system-x86_64
+python3 -B tests/x86-platform/test_input_reports.py
+```
+
+Use the existing native audio build's compiler/link flags. The actual isolated
+build is `target/x86-desktop-input-build/`; compile/link commands and proof of
+the two changed objects are retained there. `source-lock.json` authenticates
+both changed sources and the new header. All other source/object inputs match
+the native audio build; no installed QEMU or original binary was overwritten.
+A rebuild with different paths/dependencies needs a separately reviewed binary
+identity, rather than bypassing the launch pin.
+
+The guest also coalesces adjacent unadopted pointer moves, protecting the queue
+front and all edges. Its shell retains preferred bounds across temporary mode
+contractions, while explicit user geometry replaces that preference.
+
+Reproduce with `scripts/test-desktop-input-isolated.py IMAGE NEW_OUTPUT` and
+explicit `--qemu`, `--backend`, `--frontend`, `--media`, `--tools`, `--roms`
+paths. IMAGE contains the frozen FAT, matching HTTPS fixture and original file
+manifest. Tools are private Xvfb/xdotool; the helper creates its own display and
+network namespace and never attaches to an existing display, service or VM.
+Use `--gtk-scale 2` for HiDPI. The original negative additionally selects
+`--qemu-kind audio --expect-backlog` with the matching original image.
+
+Raw failures and final results are under ignored `target/desktop-click-fix/`.
+The old HiDPI run misses the title; the original pointer burst delays the
+launcher. Final verification requires actual popup pixels, complete restored
+body pixels and current overlay geometry, then acknowledged QMP quit and owned
+process cleanup. Logical bounds alone are insufficient. No change is applied
+to a user's running desktop by this build or test.
+
+Final `final-hidpi04` passes at GTK scale2: the intended title point is exact,
+the post-burst launcher renders, and2366x1273 ->640x480 ->323x258 ->2366x1273
+restores both the preferred window bounds and byte-identical document pixels.
+QMP quit/exit0 and owned-child cleanup pass. Earlier logical-only/stale-scanout
+qualifier failures remain retained rather than being promoted. Spark2's separate
+headless mode/gesture regression also passes, including responsive Page
+viewports, restoration, dragging/resizing, suspension and secondary retirement.
+Spark1/Spark3 ARM-native geometry, input and production owner/feed contracts pass.

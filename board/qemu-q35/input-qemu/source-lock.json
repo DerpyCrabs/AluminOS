@@ -1,0 +1,12 @@
+{
+  "base_binary": "cea772a13ccca64a942a8556a9a409a25e0912e83cd7143507a1e6fab39ffd2c",
+  "base_source_sha256": {
+    "hw/input/virtio-input.c": "ccb9cb16a9e180a9edede42b534dca80131dcdea317cb04d9db6e555ee4355d4",
+    "ui/gtk.c": "ce91db886e2d389436b7df90757de11e53ea0071107ec52fee433c1d06bfde3f"
+  },
+  "candidate_source_sha256": {
+    "hw/input/virtio-input.c": "f7f68980d069c9e618e82f699cd9faf5845d27e03618a98c391aef0b026b4fa6",
+    "ui/gtk.c": "d803aa7170be10b91f2501dd659d701c9236b64b6eed7c19cb77158425135e81",
+    "hw/input/input-reports.h": "40bd99aa9789df52019434556773f0bf6a2a12a42882f20d3a33f28d5dbd3992"
+  }
+}

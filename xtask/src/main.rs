@@ -1071,6 +1071,7 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_input_reports.py")))?;
     architecture_check(root)
 }
 // Explicit x86 input work verifies the affected scene/guest state and QMP pump.
@@ -1177,6 +1178,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_input_reports.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/native_oracle_test.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/scheduler_oracle_test.py")))?;
@@ -1778,7 +1780,7 @@ mod local_desktop_regression {
         for (key,value) in &base {
             if !["qemu-sha256","libslirp-sha256","audio-backend"].contains(&key.as_str()){assert_eq!(actual.get(key),Some(value),"{key}");}
         }
-        assert_eq!(actual["qemu-sha256"],pin("qemu_x86_desktop_audio_binary"));
+        assert_eq!(actual["qemu-sha256"],pin("qemu_x86_desktop_input_binary"));
         assert_eq!(actual["libslirp-sha256"],pin("libslirp_x86_desktop_audio_shared"));
         assert_eq!(actual["host-architecture"],"x86_64");
     }

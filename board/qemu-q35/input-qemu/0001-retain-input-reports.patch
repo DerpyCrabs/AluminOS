@@ -1,0 +1,131 @@
+--- a/hw/input/virtio-input.c
++++ b/hw/input/virtio-input.c
+@@ -16,62 +16,76 @@
+ 
+ #include "standard-headers/linux/input.h"
+ 
++#include "input-reports.h"
++
+ #define VIRTIO_INPUT_VM_VERSION 1
+ 
+ /* ----------------------------------------------------------------- */
+ 
++static void virtio_input_flush(VirtIOInput *vinput)
++{
++    VirtQueueElement *elem;
++    size_t count;
++    int i, len;
++
++    if (!vinput->active || VIRTIO_DEVICE(vinput)->broken) { return; }
++    while ((count = input_report_front(vinput->queue, sizeof(vinput->queue[0]),
++                                       vinput->qindex)) != 0) {
++        if (count > 64) {
++            virtio_error(VIRTIO_DEVICE(vinput), "oversized input report");
++            return;
++        }
++        for (i = 0; i < count; i++) {
++            elem = virtqueue_pop(vinput->evt, sizeof(VirtQueueElement));
++            if (!elem) {
++                while (--i >= 0) {
++                    virtqueue_unpop(vinput->evt, vinput->queue[i].elem, 0);
++                    g_free(vinput->queue[i].elem);
++                    vinput->queue[i].elem = NULL;
++                }
++                trace_virtio_input_queue_full();
++                return; /* Retain the complete report until a guest kick. */
++            }
++            vinput->queue[i].elem = elem;
++        }
++        for (i = 0; i < count; i++) {
++            elem = vinput->queue[i].elem;
++            len = iov_from_buf(elem->in_sg, elem->in_num, 0,
++                              &vinput->queue[i].event, sizeof(virtio_input_event));
++            virtqueue_push(vinput->evt, elem, len);
++            g_free(elem);
++        }
++        vinput->qindex -= count;
++        memmove(vinput->queue, vinput->queue + count,
++                vinput->qindex * sizeof(vinput->queue[0]));
++        virtio_notify(VIRTIO_DEVICE(vinput), vinput->evt);
++    }
++}
++
+ void virtio_input_send(VirtIOInput *vinput, virtio_input_event *event)
+ {
+-    VirtQueueElement *elem;
+-    int i, len;
+-
+-    if (!vinput->active) {
+-        return;
+-    }
+-
+-    /* queue up events ... */
++    if (!vinput->active || VIRTIO_DEVICE(vinput)->broken) { return; }
++    if (!input_report_room(vinput->qindex)) {
++        virtio_error(VIRTIO_DEVICE(vinput), "input backlog exhausted");
++        return; /* No false success, overwrite or unbounded allocation. */
++    }
+     if (vinput->qindex == vinput->qsize) {
+-        vinput->qsize++;
+-        vinput->queue = g_realloc(vinput->queue, vinput->qsize *
+-                                  sizeof(vinput->queue[0]));
++        vinput->qsize = MIN(MAX(64, vinput->qsize * 2), INPUT_PENDING_LIMIT);
++        vinput->queue = g_realloc(vinput->queue,
++                                 vinput->qsize * sizeof(vinput->queue[0]));
+     }
+     vinput->queue[vinput->qindex++].event = *event;
+-
+-    /* ... until we see a report sync ... */
+-    if (event->type != cpu_to_le16(EV_SYN) ||
+-        event->code != cpu_to_le16(SYN_REPORT)) {
+-        return;
+-    }
+-
+-    /* ... then check available space ... */
+-    for (i = 0; i < vinput->qindex; i++) {
+-        elem = virtqueue_pop(vinput->evt, sizeof(VirtQueueElement));
+-        if (!elem) {
+-            while (--i >= 0) {
+-                virtqueue_unpop(vinput->evt, vinput->queue[i].elem, 0);
+-            }
+-            vinput->qindex = 0;
+-            trace_virtio_input_queue_full();
+-            return;
+-        }
+-        vinput->queue[i].elem = elem;
+-    }
+-
+-    /* ... and finally pass them to the guest */
+-    for (i = 0; i < vinput->qindex; i++) {
+-        elem = vinput->queue[i].elem;
+-        len = iov_from_buf(elem->in_sg, elem->in_num,
+-                           0, &vinput->queue[i].event, sizeof(virtio_input_event));
+-        virtqueue_push(vinput->evt, elem, len);
+-        g_free(elem);
+-    }
+-    virtio_notify(VIRTIO_DEVICE(vinput), vinput->evt);
+-    vinput->qindex = 0;
++    if (event->type == cpu_to_le16(EV_SYN) &&
++        event->code == cpu_to_le16(SYN_REPORT)) {
++        vinput->qindex = input_report_compact(vinput->queue,
++            sizeof(vinput->queue[0]), vinput->qindex);
++        virtio_input_flush(vinput);
++    }
+ }
+ 
+ static void virtio_input_handle_evt(VirtIODevice *vdev, VirtQueue *vq)
+ {
+-    /* nothing */
++    virtio_input_flush(VIRTIO_INPUT(vdev));
+ }
+ 
+ static void virtio_input_handle_sts(VirtIODevice *vdev, VirtQueue *vq)
+@@ -208,6 +222,8 @@
+ {
+     VirtIOInputClass *vic = VIRTIO_INPUT_GET_CLASS(vdev);
+     VirtIOInput *vinput = VIRTIO_INPUT(vdev);
++
++    vinput->qindex = 0; /* Reset starts a new input epoch. */
+ 
+     if (vinput->active) {
+         vinput->active = false;
