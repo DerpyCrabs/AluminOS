@@ -296,3 +296,14 @@ verify its hash and record new writable-copy provenance, with no fallback to
 post-run variables. ARM regressions reproduce the old copy and reject missing,
 changed or linked templates; the real frozen template also passes. Parent raw
 data stays under ignored target/parallel-arm-integration/replay-firmware-review/.
+
+The copied native shortcut adapter now handles Ctrl+W/Ctrl+N and optional
+Ctrl+Shift+T. Reopen admission uses the shared app identity and saved geometry
+with a fresh ViewId. Rejected enqueue leaves history intact; a factory result
+of NeverStarted rolls an attempted reopen back into history. Partial producers
+still require the existing stop barrier. Empty history is a successful no-op,
+matching the Qt client. Parent ARM verification passes fourteen policy tests,
+the exported-boundary test and the production-owner adapter test; retained
+history-loss and empty-history mutations fail. This establishes native admission
+and rollback, not physical close/reopen acceptance. Review artifacts are under
+ignored target/parallel-arm-integration/derp-reopen-review/.
