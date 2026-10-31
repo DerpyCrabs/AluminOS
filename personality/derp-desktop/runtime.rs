@@ -3,6 +3,8 @@
 extern crate alloc;
 pub mod feed;
 pub mod connection;
+pub mod web;
+mod web_json;
 use alloc::{string::String,vec::Vec};
 use aluminos_derp::{Windows,WindowClose,ViewId,Target,Kind,Error,Transfer};
 use aluminos_desktop::{Desktop,shell::Registry};

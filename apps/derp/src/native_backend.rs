@@ -23,6 +23,10 @@ impl<F:Filesystem> Library<F>{
     }
     pub fn revision(&self)->u64{self.revision}
     pub fn editable(&self)->bool{self.editable}
+    pub fn entry(&mut self,path:&str)->Result<Entry>{
+        let absolute=self.absolute(path,false)?;let metadata=self.files.metadata(&absolute).map_err(storage)?;
+        Ok(Entry{path:owned_string(path).map_err(|_|BackendError::Capacity)?,name:owned_string(path.rsplit('/').next().ok_or(BackendError::Path)?).map_err(|_|BackendError::Capacity)?,kind:if metadata.kind==NodeKind::Directory{Kind::Directory}else{media_kind(path)},size:metadata.len})
+    }
     fn absolute(&self,path:&str,root:bool)->Result<String>{
         if !valid_relative(path,root){return Err(BackendError::Path);}
         let mut result=owned_string(&self.root).map_err(|_|BackendError::Capacity)?;

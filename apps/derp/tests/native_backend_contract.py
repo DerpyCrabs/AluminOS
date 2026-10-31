@@ -53,6 +53,9 @@ def main():
         status,raw=request('GET','/api/files/text?path=notes.txt');assert status==200;assert json.loads(raw)==expected['after'];assert (media/'notes.txt').read_bytes()==b'changed\n'
         status,_=request('GET','/api/files/text?path=Source/file.bin');assert status==400 and expected['binary']=='Binary'
         status,raw=request('GET','/api/media/photo.png',headers={'Range':'bytes=1-4'});assert status==206 and list(raw)==expected['mediaRange'],(status,raw)
+        for case in expected.get('textCorpus',[]):
+            status,raw=request('POST','/api/files/edit',case['input']);assert status==200;assert json.loads(raw)==case['saved']
+            status,raw=request('GET','/api/files/text?path=notes.txt');assert status==200;assert json.loads(raw)==case['read']
         result['passed']=True;result['operations']=len(responses)
     except Exception as error:result['error']=repr(error);raise
     finally:

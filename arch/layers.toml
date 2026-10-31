@@ -222,7 +222,7 @@ allow = []
 
 [[layer]]
 path = "personality/derp-desktop"
-allow = ["services/executor", "personality/browser-interaction", "services/interaction", "apps/derp", "ui/desktop", "ui/scene"]
+allow = ["services/executor", "personality/browser-interaction", "services/interaction", "apps/derp", "ui/desktop", "ui/scene", "services/filesystem", "services/http", "serde_json"]
 
 [[layer]]
 path = "drivers/block"

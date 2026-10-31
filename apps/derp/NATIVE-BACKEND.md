@@ -76,3 +76,39 @@ owned-reply return. `id-reservation-red01.log`/`id-reservation-green01.log` show
 actual allocator rejection at global browser request admission: failure leaves
 the identity retryable, and successful admission reserves the subsequent mapping
 insert without allocation. The full browser-service package and policy pass.
+
+The staged `personality/derp-desktop/web.rs` now translates the copied app's
+physical listing/resolve, text read/edit, media byte ranges and initial event
+stream into those typed operations. Its finite JSON string/scalar-object parser
+and response writer allocate fallibly; it is not a general JSON implementation.
+Unsupported routes return 501, and unsupported edit variants return 400 without
+mutation. A successful save reserves its full response before replacing bytes.
+Listing also exposed two fatal allocation paths: RAM directory snapshot names/
+entries now reserve fallibly, and suffix classification no longer allocates a
+lowercase path. Creation/map allocation policy remains unchanged.
+
+Eight ARM web tests pass (`native-web-green06.log`), including rejection at
+every allocation in listing and save, preserved files/revisions and successful
+retry, Unicode/paired-surrogate/control escapes, malformed input and media
+206/416 bytes. The actual normal copied frontend's `directoryFilesSchema`
+rejects the original missing-extension response (`native-web-frontend-red03.log`)
+and accepts the corrected response plus six missing-field negative controls
+(`native-web-frontend-green02.log`). The real copied server matches 19 operations
+including five Unicode save/read/hash pairs (`native-web-server03/`, owned exit0).
+The receipt is `native-web-receipt05.json`. Earlier syntax/import failures and
+both fatal listing allocation runs remain retained. App, filesystem, complete
+personality tests, source policy and bare ARM kernel link pass in corresponding
+`native-web-{app01,filesystem02,personality01,policy03,kernel01}.log`.
+
+Reproduce the web tests using the personality manifest with `--test web`.
+Run its `--example web_contract` into a new receipt and use the server comparison
+command above with that receipt. Validate actual frontend decoding with:
+
+```sh
+artifacts/bun/bun-linux-aarch64/bun apps/derp/tests/native_web_frontend.ts \
+  artifacts/derp/reference artifacts/derp/NEW-web.json
+```
+
+This boundary still installs no guest route, serves no frontend assets and
+publishes no mutation SSE messages. Native service activation, global request
+mapping/callback integration and rendered in-OS workflows remain required.

@@ -10,9 +10,8 @@ const ASSOCIATIONS:&[(Kind,&[&str])]=&[
 ];
 pub fn classify(path:&str,reader:bool)->Result<Kind,Error> {
     if path.is_empty() {return Ok(Kind::Directory);}
-    let lower=path.to_ascii_lowercase();
     for (kind,suffixes) in ASSOCIATIONS {
-        if suffixes.iter().any(|suffix|lower.ends_with(suffix)) {return Ok(*kind);}
+        if suffixes.iter().any(|suffix|path.get(path.len().saturating_sub(suffix.len())..).is_some_and(|ending|ending.eq_ignore_ascii_case(suffix))) {return Ok(*kind);}
     }
     if reader {Ok(Kind::Directory)}else{Err(Error::Path)}
 }

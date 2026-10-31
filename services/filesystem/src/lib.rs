@@ -92,7 +92,8 @@ impl Node {
 
 /// Volatile owned tree. Dropping it loses all data. `max_file_len` bounds each
 /// file, not total heap use; sparse gaps consume real RAM. Map, string and
-/// listing allocations use the allocator's normal allocation-failure policy.
+/// creation allocations use the allocator's normal allocation-failure policy.
+/// Directory snapshots reserve owned names/entries fallibly without mutation.
 pub struct RamFilesystem {
     nodes: BTreeMap<String, Node>,
     max_file_len: usize,
@@ -206,16 +207,16 @@ impl Filesystem for RamFilesystem {
         if !matches!(self.lookup(path)?, Node::Directory) {
             return Err(Error::NotDirectory);
         }
-        Ok(self
-            .nodes
-            .iter()
-            .filter_map(|(key, node)| {
-                Self::child(path, key).map(|name| DirectoryEntry {
-                    name: String::from(name),
-                    metadata: node.metadata(),
-                })
-            })
-            .collect())
+        let mut entries=Vec::new();
+        for (key,node) in &self.nodes {
+            let Some(name)=Self::child(path,key) else{continue;};
+            entries.try_reserve(1).map_err(|_|Error::NoSpace)?;
+            let mut owned=String::new();
+            owned.try_reserve_exact(name.len()).map_err(|_|Error::NoSpace)?;
+            owned.push_str(name);
+            entries.push(DirectoryEntry{name:owned,metadata:node.metadata()});
+        }
+        Ok(entries)
     }
 
     fn read(&mut self, path: &str, offset: u64, output: &mut [u8]) -> Result<usize> {
