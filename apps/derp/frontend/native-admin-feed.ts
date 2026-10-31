@@ -24,11 +24,11 @@ export function feedCapability(candidate:unknown):FeedBridge|undefined {
   return candidate as FeedBridge
 }
 export function createNativeAdminFeed(bridge:FeedBridge,createStream:StreamFactory,dispatch:(data:SseEventPayload)=>void,report:(error:unknown)=>void=error=>console.error('Native admin feed recovery required',error)) {
-  let refs=0,channel:string|undefined,subscription:string|undefined,suspended=false
+  let refs=0,channel:string|undefined,subscription:string|undefined,suspended=false,online:boolean|undefined,onlinePending=false
   let producer:{lease:string;stream:Stream}|undefined
   let stopping:{lease:string;done:Promise<void>}|undefined
-  const release=()=>{if(channel&&subscription){const id=subscription;subscription=undefined;bridge.feedUnsubscribe(channel,id)}}
-  const acquire=()=>{if(!suspended&&refs>0&&!subscription){const result=bridge.feedSubscribe(channel);channel=result.channel;subscription=result.subscription}}
+  const release=()=>{if(channel&&subscription){const id=subscription;bridge.feedUnsubscribe(channel,id);subscription=undefined}}
+  const acquire=()=>{if(!suspended&&refs>0&&!subscription){const result=bridge.feedSubscribe(channel);channel=result.channel;subscription=result.subscription;if(onlinePending&&online!==undefined){bridge.feedOnline(channel,online);onlinePending=false}}}
   const stop=(lease:string)=>{
     if(stopping?.lease===lease)return
     // A queued Start can be superseded before it invokes JS. Native stop token
@@ -71,9 +71,9 @@ export function createNativeAdminFeed(bridge:FeedBridge,createStream:StreamFacto
       refs++
       try{acquire()}catch(error){refs--;throw error}
       let active=true
-      return ()=>{if(!active)return;active=false;if(--refs===0)release()}
+      return ()=>{if(!active)return;if(refs===1)release();refs--;active=false}
     },
-    online(value:boolean){if(channel)bridge.feedOnline(channel,value)},
+    online(value:boolean){online=value;onlinePending=true;if(channel){bridge.feedOnline(channel,value);onlinePending=false}},
     suspend(){suspended=true;release()},
     resume(){suspended=false;acquire()},
   }

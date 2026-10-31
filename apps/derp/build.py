@@ -60,7 +60,11 @@ if stage < 4:
 for name in ('native-admin-feed','native-admin-stream'):
     destination=reference/f'src/lib/api/aluminos-{name.replace("native-admin","native")}.ts'
     content=(here/f'frontend/{name}.ts').read_bytes()
-    if destination.exists() and destination.read_bytes()!=content:raise SystemExit(f'unexpected existing {name} helper')
+    if destination.exists() and destination.read_bytes()!=content:
+        # Accept only the previous reviewed helper when upgrading the copy.
+        previous={'native-admin-feed':'66001d1fb22f43b19a8af9e3c7ac713bd9511b97a3474ae44dcdbbd13ba414d6'}
+        if hashlib.sha256(destination.read_bytes()).hexdigest()!=previous.get(name):
+            raise SystemExit(f'unexpected existing {name} helper')
     destination.write_bytes(content)
 if hashlib.sha256(source.read_bytes()).hexdigest()=='48aae46dd22b9ad1f716e0bde2799255d5e54d602f5aff5bc1d9b1de062352c7':
     shutil.copytree(reference/'dist/client',reference.parent/'frontend-before-native-feed')

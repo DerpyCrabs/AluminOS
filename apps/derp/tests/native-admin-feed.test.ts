@@ -69,3 +69,22 @@ test('visibility refs and online transitions preserve subscription identity and 
   h.send({kind:'data',channel,epoch:'1',data:{type:'old'}});expect(h.messages).toEqual([])
   h.send({kind:'data',channel,epoch:'2',data:{type:'connected'}});expect(h.messages.length).toBe(1);h.unchanged()
 })
+test('failed unsubscribe preserves identity so suspension can retry before resuming',()=>{
+  let fail=true,unsub=0,subscribe=0
+  const bridge={onAdminFeed(){},feedSubscribe(channel?:string){subscribe++;return {channel:channel??'1',subscription:String(subscribe)}},feedUnsubscribe(){unsub++;if(fail)throw new RangeError('queue full');return true}}
+  const feed=createNativeAdminFeed(bridge as any,()=>{throw new Error('no start expected')},()=>{})
+  feed.subscribe();expect(()=>feed.suspend()).toThrow('queue full')
+  fail=false;feed.suspend();expect(unsub).toBe(2);feed.resume();expect(subscribe).toBe(2)
+})
+test('offline intent before first subscription is applied before queued start dispatch',()=>{
+  const h=harness();h.feed.online(false);h.feed.subscribe()
+  expect(h.calls.slice(0,2)).toEqual([['subscribe',undefined],['online',channel,false]])
+  h.feed.suspend();h.feed.online(true);h.feed.resume()
+  expect(h.calls.filter(c=>c[0]==='online')).toEqual([['online',channel,false],['online',channel,true]])
+})
+test('last subscriber can retry rejected release without leaking its native subscription',()=>{
+  let attempts=0
+  const bridge={onAdminFeed(){},feedSubscribe(){return {channel:'1',subscription:'2'}},feedUnsubscribe(){if(++attempts===1)throw new RangeError('queue full');return true}}
+  const feed=createNativeAdminFeed(bridge as any,()=>{throw new Error('no start expected')},()=>{})
+  const release=feed.subscribe();expect(()=>release()).toThrow('queue full');release();release();expect(attempts).toBe(2)
+})
