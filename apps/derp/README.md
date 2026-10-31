@@ -295,3 +295,37 @@ This checkpoint is policy only: profile observer installation, cancellation and
 response completion, owned JS delivery and the four-usable-window guest gate
 remain required. The fixed4-transport starvation in `native-multiwindow33` is
 still the actual guest red baseline; no HTTP bound was increased.
+
+
+The optional native feed consumer now installs the approved per-profile scalar
+request observers and typed direct methods. A copied Effect frontend aggregates
+subscriptions without changing native object properties. A real owner task is
+admitted before it takes any Delivery; rejected queue admission leaves that
+exact control/event in the mailbox. Full native stop revokes publication after
+flush, retains the lease on veto, and hands off only after existing factory
+stopped proof. Live unsubscribe waits Effect interruption/finalizers, then
+native cancellation+response_finish, observed request completion and a FIFO task.
+
+Mailbox Capacity remains explicit: rejected publication has no partial recipients,
+then requests bounded native drain/reconnect and the original resync-required
+invalidation alongside the next connected event. Native API failures never
+select a per-window EventSource fallback. Request overflow stays quarantined
+until full view retirement. The HTTP4-active/32-queued limits are unchanged.
+
+ARM evidence on the assigned spark-3 tree: `feed-consumer-*-red01.log` records
+actual production stop-revocation, premature native finish, bad event flags and
+missing resync negative controls; restored owner/boundary/policy suites pass.
+The pure frozen-bridge suite passes5 cases, actual copied-client native-first
+selection1, real Effect stop/reconnect interruption2; omitting stopAndWait fails.
+`feed-frontend-build02.log` records the real Vite build; `feed-kernel-check01.log`
+records the integrated bare ARM check/all8 C++ objects. These are source/model
+checks, not native transport-drain acceptance.
+
+A new immutable66-file frontend is served by the separate owned backend31987,
+`artifacts/derp/feed-backend01/`, with binary/assets/config/fixture provenance.
+`native-feed-launch34/` passes the physical launcher with actual native view3,
+15 distinct module assets, ready and retained/QMP body proof. Native subscribe,
+one source start and connected delivery are observed. This one-view gate does
+not qualify four usable views, leader handoff/veto or actual live source drain;
+those guest gates remain in progress. Original31983/31986 servers and qualified
+frontend snapshots are unchanged.

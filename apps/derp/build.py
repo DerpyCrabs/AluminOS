@@ -15,7 +15,7 @@ if 'artifacts' not in reference.parts or reference==Path('/home/crab/Projects/de
     raise SystemExit('use an ignored dedicated copy, never the original reference')
 source=reference/'src/lib/api/sse-shared-worker-client.ts'
 digest=hashlib.sha256(source.read_bytes()).hexdigest()
-if digest not in ('a0d8c8baaccf518f098774c0626956b7b4a63d51721a312f25c7e4f5a6f3fd60','48aae46dd22b9ad1f716e0bde2799255d5e54d602f5aff5bc1d9b1de062352c7'):
+if digest not in ('a0d8c8baaccf518f098774c0626956b7b4a63d51721a312f25c7e4f5a6f3fd60','48aae46dd22b9ad1f716e0bde2799255d5e54d602f5aff5bc1d9b1de062352c7','7206481973f738fb5011c10ae5e93a6b5042685f7ba450d774b12854cbab8f54'):
     raise SystemExit('reference differs from pinned preimage/postimage; no fuzzy patch')
 if digest=='a0d8c8baaccf518f098774c0626956b7b4a63d51721a312f25c7e4f5a6f3fd60':
     archive=reference.parent/'frontend-before-compatibility'
@@ -56,6 +56,14 @@ if stage < 3:
 if stage < 4:
     shutil.copytree(reference/'dist/client',reference.parent/'frontend-before-readonly-paste')
     subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(here/'overlays/native-paste-readonly.patch')],cwd=reference,check=True)
+for name in ('native-admin-feed','native-admin-stream'):
+    destination=reference/f'src/lib/api/aluminos-{name.replace("native-admin","native")}.ts'
+    content=(here/f'frontend/{name}.ts').read_bytes()
+    if destination.exists() and destination.read_bytes()!=content:raise SystemExit(f'unexpected existing {name} helper')
+    destination.write_bytes(content)
+if hashlib.sha256(source.read_bytes()).hexdigest()=='48aae46dd22b9ad1f716e0bde2799255d5e54d602f5aff5bc1d9b1de062352c7':
+    shutil.copytree(reference/'dist/client',reference.parent/'frontend-before-native-feed')
+    subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(here/'overlays/native-admin-feed.patch')],cwd=reference,check=True)
 env=dict(os.environ,DERP_TEST_REFERENCE=str(reference))
 for case in ['native unsupported worker','unexpected constructor errors']:
     subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),'--test-name-pattern',case,str(here/'tests/shared-worker.test.ts')],cwd=reference,env=env,check=True)
@@ -64,8 +72,10 @@ subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.js
 # Keep native Event/EventTarget paired; the copied app's DOM preload replaces
 # Event alone, which is incompatible with Bun's native EventTarget.
 subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/'tests/native-shortcuts.test.ts')],cwd=here,env=env,check=True)
+for case in ('native-admin-feed','native-admin-stream','native-admin-client'):
+    subprocess.run([str(bun),'test','--tsconfig-override',str(reference/'tsconfig.json'),str(here/f'tests/{case}.test.ts')],cwd=here,env=env,check=True)
 subprocess.run([str(bun),'run','build:client'],cwd=reference,env=dict(os.environ,PATH=str(bun.parent)+':'+os.environ['PATH']),check=True)
 
 import json
-provenance={'worker_source':hashlib.sha256(source.read_bytes()).hexdigest(),'native_open':{name:hashlib.sha256((reference/name).read_bytes()).hexdigest() for name in expected},'helper':hashlib.sha256(helper.read_bytes()).hexdigest(),'shortcuts':hashlib.sha256(shortcuts.read_bytes()).hexdigest(),'paste':hashlib.sha256(paste.read_bytes()).hexdigest(),'bun':hashlib.sha256(bun.read_bytes()).hexdigest(),'assets':{str(p.relative_to(reference)):hashlib.sha256(p.read_bytes()).hexdigest() for p in (reference/'dist/client').rglob('*') if p.is_file()}}
+provenance={'worker_source':hashlib.sha256(source.read_bytes()).hexdigest(),'native_open':{name:hashlib.sha256((reference/name).read_bytes()).hexdigest() for name in expected},'helper':hashlib.sha256(helper.read_bytes()).hexdigest(),'shortcuts':hashlib.sha256(shortcuts.read_bytes()).hexdigest(),'paste':hashlib.sha256(paste.read_bytes()).hexdigest(),'native_feed':{name:hashlib.sha256((reference/f'src/lib/api/aluminos-{name.replace("native-admin","native")}.ts').read_bytes()).hexdigest() for name in ('native-admin-feed','native-admin-stream')},'bun':hashlib.sha256(bun.read_bytes()).hexdigest(),'assets':{str(p.relative_to(reference)):hashlib.sha256(p.read_bytes()).hexdigest() for p in (reference/'dist/client').rglob('*') if p.is_file()}}
 (reference.parent/'frontend-compatibility-provenance.json').write_text(json.dumps(provenance,indent=2)+'\n')
