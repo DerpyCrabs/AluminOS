@@ -1,0 +1,159 @@
+//! Disposable owned disk for explicit ARM block diagnostics. No existing disk input.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+pub const DEVICE: &str = "virtio-blk-pci,drive=native_block,disable-legacy=on,disable-modern=off,serial=aluminos-block-test,romfile=";
+pub const BYTES: usize = 128 * 512;
+pub struct TestDisk {
+    path: PathBuf,
+    file: File,
+    initial: Vec<u8>,
+    readonly: bool,
+    device: u64,
+    inode: u64,
+}
+pub fn initial_bytes() -> Vec<u8> {
+    (0..BYTES)
+        .map(|i| (((i / 512) * 29 + (i % 512) * 7 + 13) % 251) as u8)
+        .collect()
+}
+impl TestDisk {
+    pub fn create(directory: &Path, readonly: bool) -> std::io::Result<Self> {
+        let directory = fs::canonicalize(directory)?;
+        let path = directory.join("block-test.raw");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let initial = initial_bytes();
+        file.write_all(&initial)?;
+        file.sync_all()?;
+        let m = file.metadata()?;
+        Ok(Self {
+            path,
+            file,
+            initial,
+            readonly,
+            device: m.dev(),
+            inode: m.ino(),
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn verify(&mut self) -> Result<String, String> {
+        let m = fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
+        if !m.is_file()
+            || m.dev() != self.device
+            || m.ino() != self.inode
+            || m.len() != BYTES as u64
+        {
+            return Err("test disk identity/size changed".into());
+        }
+        let mut actual = Vec::new();
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+        self.file
+            .read_to_end(&mut actual)
+            .map_err(|e| e.to_string())?;
+        let mut expected = self.initial.clone();
+        if !self.readonly {
+            for (i, b) in expected[17 * 512..18 * 512].iter_mut().enumerate() {
+                *b = ((i * 13 + 109) % 256) as u8;
+            }
+        }
+        if actual != expected {
+            return Err("whole test image differs; only the intended sector may change".into());
+        }
+        Ok(format!(
+            "whole-image=verified bytes={BYTES} changed-sectors={}\n",
+            if self.readonly { 0 } else { 1 }
+        ))
+    }
+}
+pub fn drive(path: &Path, readonly: bool) -> String {
+    format!(
+        "if=none,id=native_block,format=raw,cache=directsync,aio=threads,readonly={},file={}",
+        if readonly { "on" } else { "off" },
+        path.display()
+    )
+}
+pub fn authenticate_sources(root: &Path) -> Result<(), String> {
+    for (path, hash) in [
+        (
+            "toolchains/firmware/arm/evidence/source-excerpts/OvmfPkg/VirtioBlkDxe/VirtioBlk.c",
+            "08502d1e84b1d786a9e38e231c3dfd1044e48eb6c548a63eff2d7ad4cc904b06",
+        ),
+        (
+            "toolchains/firmware/arm/qemu-evidence/source/hw/block/virtio-blk.c",
+            "9a772b903cca961b780ca1da49a990dc6b55651900606b5a7abf7fb6ba1ecc9a",
+        ),
+    ] {
+        let path = root.join(path);
+        if !fs::symlink_metadata(&path)
+            .map_err(|e| e.to_string())?
+            .is_file()
+        {
+            return Err("nonregular block handoff source".into());
+        }
+        let out = Command::new("sha256sum")
+            .arg(path)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success()
+            || String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                != Some(hash)
+        {
+            return Err("block firmware/QEMU source hash mismatch".into());
+        }
+    }
+    Ok(())
+}
+pub fn classify(serial: &str, readonly: bool) -> Result<(), String> {
+    let wanted = if readonly {
+        "AluminOS: BLOCK readonly write=rejected before-submit"
+    } else {
+        "AluminOS: BLOCK write lba=17 submitted=512 busy=preserved completed=512"
+    };
+    let markers = vec![
+        "AluminOS: BLOCK handoff initial-status=0 reset-readback=0 boot1001=unclaimed".to_owned(),
+        format!("AluminOS: BLOCK geometry sectors=128 bytes=512 readonly={readonly}"),
+        "AluminOS: BLOCK read lba=0 bytes=512 pattern=verified".into(),
+        "AluminOS: BLOCK read lba=127 bytes=512 pattern=verified".into(),
+        "AluminOS: BLOCK bounds end=rejected overflow=rejected".into(),
+        wanted.into(),
+    ];
+    let mut next = 0;
+    for marker in markers
+        .iter()
+        .map(String::as_str)
+        .chain((!readonly).then_some("AluminOS: BLOCK reread lba=17 bytes=512 pattern=verified"))
+        .chain(["AluminOS: BLOCK PASS", "AluminOS: TEST PASS"])
+    {
+        let matches: Vec<_> = serial
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| *line == marker)
+            .collect();
+        if matches.len() != 1 || matches[0].0 < next {
+            return Err("missing/duplicate/out-of-order block evidence".into());
+        }
+        next = matches[0].0 + 1;
+    }
+    if serial.contains("BLOCK FAIL")
+        || (!readonly && serial.contains("BLOCK readonly"))
+        || (readonly && serial.contains("BLOCK write lba="))
+    {
+        return Err("conflicting block evidence".into());
+    }
+    Ok(())
+}

@@ -35,6 +35,7 @@ pub fn exit(_passed: bool, psci: Psci) -> ! {
 #[cfg(all(not(feature="test-network"), not(feature="test-smp")))]
 #[cfg(not(feature="test-gpu"))]
 #[cfg(not(feature="test-audio"))]
+#[cfg(not(feature="test-block"))]
 #[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
 #[cfg(all(feature="test-network", not(feature="test-browser-google"), not(feature="test-smp")))]
@@ -85,3 +86,8 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-large-launch-contr
 
 #[cfg(feature="test-browser-desktop-media")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-desktop-media-launch-contract.txt");
+
+#[cfg(all(feature="test-block",not(feature="test-block-ro")))]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-launch-contract.txt");
+#[cfg(feature="test-block-ro")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-ro-launch-contract.txt");

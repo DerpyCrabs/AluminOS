@@ -47,6 +47,14 @@ pub fn capture() -> Option<Verified> {
     })
 }
 impl Verified {
+    #[cfg(feature="test-block")]
+    pub fn block_handoff(&self)->Option<VerifiedBlockHandoff> {
+        let lines=crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n').collect::<alloc::vec::Vec<_>>();
+        [b"block-handoff=virtio-pci-cfg-ebs-reset-v1".as_slice(),
+         b"block-firmware-source-sha256=08502d1e84b1d786a9e38e231c3dfd1044e48eb6c548a63eff2d7ad4cc904b06",
+         b"block-qemu-reset-source-sha256=9a772b903cca961b780ca1da49a990dc6b55651900606b5a7abf7fb6ba1ecc9a"]
+         .iter().all(|required|lines.contains(required)).then_some(VerifiedBlockHandoff(()))
+    }
     #[cfg(feature="test-audio")]
     pub fn sound_handoff(&self)->Option<VerifiedSoundHandoff> {
         crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n').any(|line|line==b"sound-queues=never-initialized-before-kernel").then_some(VerifiedSoundHandoff(()))
@@ -91,3 +99,6 @@ pub struct VerifiedGpuHandoff(());
 
 #[cfg(feature="test-audio")]
 pub struct VerifiedSoundHandoff(());
+
+#[cfg(feature="test-block")]
+pub struct VerifiedBlockHandoff(());

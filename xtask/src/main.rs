@@ -459,6 +459,15 @@ fn boot(
         let mode = fs::metadata(&vars_copy)?.permissions().mode();
         fs::set_permissions(&vars_copy, fs::Permissions::from_mode(mode | 0o200))?;
     }
+    let mut block_disk=if case.is_block(){
+        xtask::block::authenticate_sources(root)?;
+        Some(xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case==ImageCase::BlockReadOnly)?)
+    }else{None};
+    if let Some(disk)=&block_disk {
+        let hash=Command::new("sha256sum").arg(disk.path()).output()?;
+        if !hash.status.success(){return Err("initial test disk hash failed".into());}
+        fs::write(logs.join("block-before.sha256"),hash.stdout)?;
+    }
     let mut args = qemu_args_for_case(arch, fat, code, &vars_copy, case);
     let contract = if case.uses_network() {
         xtask::launch::validate_network_for_case(arch, case, &args)?;
@@ -826,6 +835,17 @@ fn boot(
         checked(Command::new("python3").arg(root.join("scripts/test-audio-capture.py"))
             .arg(fat.parent().unwrap().join("audio.wav")))?;
     }
+    if case.is_block() && verdict.is_ok(){
+        xtask::block::classify(&serial,case==ImageCase::BlockReadOnly)?;
+        let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
+        fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
+        if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}
+        let checked=block_disk.as_mut().ok_or("missing owned test disk")?.verify()?;
+        fs::write(logs.join("block-host-image.txt"),checked)?;
+        let hash=Command::new("sha256sum").arg(block_disk.as_ref().unwrap().path()).output()?;
+        if !hash.status.success(){return Err("final test disk hash failed".into());}
+        fs::write(logs.join("block-after.sha256"),hash.stdout)?;
+    }
     let actual = verdict.map_err(|e| format!("{e}; logs: {}", logs.display()))?;
     if actual != expected {
         return Err(format!(
@@ -1060,7 +1080,7 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-desktop",
                 "-p",
                 "aluminos-display",
-                "-p", "aluminos-audio",
+                "-p", "aluminos-audio", "-p", "aluminos-block",
                 "-p",
                 "aluminos-pci",
                 "-p",
@@ -1143,7 +1163,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1158,6 +1178,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
+    if selected_case.is_some_and(ImageCase::is_block) && target!="aarch64" {return Err("block requires explicit ARM target".into());}
     if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio|ImageCase::BrowserDesktopMedia)) && target!="aarch64" {return Err("audio requires explicit ARM target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }

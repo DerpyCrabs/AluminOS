@@ -590,3 +590,7 @@ version = 1
 "drivers/block/src/lib.rs" = 0
 "drivers/virtio/src/block.rs" = 0
 "drivers/virtio/tests/block.rs" = 1 # Native model Transport delegates retained in-memory owners.
+
+"kernel/src/block_guest.rs" = 0
+"xtask/src/block.rs" = 0
+"xtask/tests/block.rs" = 0

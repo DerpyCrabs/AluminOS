@@ -47,6 +47,8 @@ pub enum ImageCase {
     Display,
     Gpu,
     Audio,
+    Block,
+    BlockReadOnly,
     BrowserAudio,
     BrowserDesktopMedia,
     Input,
@@ -109,6 +111,8 @@ impl ImageCase {
             Self::Display => "display",
             Self::Gpu => "gpu",
             Self::Audio => "audio",
+            Self::Block => "block",
+            Self::BlockReadOnly => "block-ro",
             Self::BrowserAudio => "browser-audio",
             Self::BrowserDesktopMedia => "browser-desktop-media",
             Self::Input => "input",
@@ -153,6 +157,8 @@ impl ImageCase {
             Self::Display => Some("test-display"),
             Self::Gpu => Some("test-gpu"),
             Self::Audio => Some("test-audio"),
+            Self::Block => Some("test-block"),
+            Self::BlockReadOnly => Some("test-block-ro"),
             Self::BrowserAudio => Some("test-browser-audio"),
             Self::BrowserDesktopMedia => Some("test-browser-desktop-media"),
             Self::Input => Some("test-input"),
@@ -185,6 +191,7 @@ impl ImageCase {
         }
     }
     pub const fn is_preserved_browser(self)->bool {matches!(self,Self::Browser|Self::BrowserSmp)}
+    pub const fn is_block(self)->bool {matches!(self,Self::Block|Self::BlockReadOnly)}
     pub const fn uses_browser_audio(self)->bool {matches!(self,Self::BrowserAudio|Self::BrowserDesktopMedia)}
     pub const fn uses_gpu(self) -> bool { matches!(self, Self::Gpu | Self::BrowserAudio | Self::BrowserDesktopMedia | Self::BrowserGpu | Self::BrowserGpuSmp) }
     pub const fn is_shared_smp(self)->bool{matches!(self,Self::BrowserGoogleSmpSingle|Self::SmpBrowserShared|Self::BrowserSpeedometerSmpSingle)}

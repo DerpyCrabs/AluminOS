@@ -1,0 +1,167 @@
+use std::{
+    fs,
+    io::{Seek, SeekFrom, Write},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use xtask::{
+    Arch, ImageCase,
+    block::{self, TestDisk},
+    launch, qemu_args_for_case,
+};
+static NEXT: AtomicU64 = AtomicU64::new(0);
+fn directory() -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("target/block-host-tests");
+    let path = root.join(format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+#[test]
+fn new_owned_disk_and_whole_image_comparison_exclude_neighbor_corruption() {
+    let directory = directory();
+    let mut disk = TestDisk::create(&directory, false).unwrap();
+    assert!(TestDisk::create(&directory, false).is_err());
+    let initial = fs::read(disk.path()).unwrap();
+    assert_eq!(initial.len(), 65536);
+    assert!(disk.verify().is_err());
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(disk.path())
+        .unwrap();
+    file.seek(SeekFrom::Start(17 * 512)).unwrap();
+    file.write_all(
+        &(0..512)
+            .map(|i| ((i * 13 + 109) % 256) as u8)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    file.sync_all().unwrap();
+    assert!(disk.verify().is_ok());
+    file.seek(SeekFrom::Start(18 * 512)).unwrap();
+    file.write_all(&[255]).unwrap();
+    assert!(disk.verify().is_err());
+    assert_eq!(
+        &fs::read(disk.path()).unwrap()[..17 * 512],
+        &initial[..17 * 512]
+    );
+}
+#[test]
+fn readonly_and_symlink_inputs_never_authorize_existing_disk() {
+    let directory = directory();
+    let mut disk = TestDisk::create(&directory, true).unwrap();
+    assert!(disk.verify().is_ok());
+    fs::write(disk.path(), vec![0; 65536]).unwrap();
+    assert!(disk.verify().is_err());
+    let other = directory.join("other");
+    fs::write(&other, b"preserve").unwrap();
+    let replacement = directory.join("link");
+    std::os::unix::fs::symlink(&other, &replacement).unwrap();
+    fs::rename(disk.path(), directory.join("preserved-before-link.raw")).unwrap();
+    fs::rename(&replacement, disk.path()).unwrap();
+    assert!(disk.verify().is_err());
+    assert_eq!(fs::read(other).unwrap(), b"preserve");
+    let blocked = directory.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    std::os::unix::fs::symlink(disk.path(), blocked.join("block-test.raw")).unwrap();
+    assert!(TestDisk::create(&blocked, false).is_err());
+}
+#[test]
+fn block_launch_is_explicit_closed_and_arm_only() {
+    for case in [ImageCase::Block, ImageCase::BlockReadOnly] {
+        let args = qemu_args_for_case(
+            Arch::Aarch64,
+            std::path::Path::new("/own/fat"),
+            std::path::Path::new("/own/code"),
+            std::path::Path::new("/own/vars"),
+            case,
+        );
+        launch::validate_base_for_case(Arch::Aarch64, case, &args).unwrap();
+        assert!(launch::validate_base_for_case(Arch::X86_64, case, &args).is_err());
+        assert!(!ImageCase::ALL.contains(&case));
+        for (before, after) in [
+            ("512M", "8192M"),
+            ("1", "2"),
+            (block::DEVICE, "virtio-blk-pci,drive=native_block"),
+        ] {
+            let mut wrong = args.clone();
+            let i = wrong.iter().position(|a| a == before).unwrap();
+            wrong[i] = after.into();
+            assert!(launch::validate_base_for_case(Arch::Aarch64, case, &wrong).is_err());
+        }
+        let mut missing = args.clone();
+        let i = missing.iter().position(|a| a == block::DEVICE).unwrap();
+        missing.drain(i - 1..=i);
+        assert!(launch::validate_base_for_case(Arch::Aarch64, case, &missing).is_err());
+        let mut writable_boot = args.clone();
+        let boot = writable_boot
+            .iter()
+            .position(|a| a.contains("file=fat:ro:"))
+            .unwrap();
+        writable_boot[boot] = writable_boot[boot].replace("readonly=on", "readonly=off");
+        assert!(launch::validate_base_for_case(Arch::Aarch64, case, &writable_boot).is_err());
+        let mut wrong_mode = args.clone();
+        let disk = wrong_mode
+            .iter()
+            .position(|a| a.starts_with("if=none,id=native_block,"))
+            .unwrap();
+        wrong_mode[disk] = if case == ImageCase::BlockReadOnly {
+            wrong_mode[disk].replace("readonly=on", "readonly=off")
+        } else {
+            wrong_mode[disk].replace("readonly=off", "readonly=on")
+        };
+        assert!(launch::validate_base_for_case(Arch::Aarch64, case, &wrong_mode).is_err());
+        let mut unsafe_drive = args.clone();
+        let i = unsafe_drive
+            .iter()
+            .position(|a| a.starts_with("if=none,id=native_block,"))
+            .unwrap();
+        unsafe_drive[i] = unsafe_drive[i].replace("block-test.raw", "user-disk.raw");
+        assert!(launch::validate_base_for_case(Arch::Aarch64, case, &unsafe_drive).is_err());
+    }
+}
+#[test]
+fn firmware_handoff_source_hashes_are_mandatory() {
+    let real = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    block::authenticate_sources(&real).unwrap();
+    let shadow = directory();
+    for name in [
+        "toolchains/firmware/arm/evidence/source-excerpts/OvmfPkg/VirtioBlkDxe/VirtioBlk.c",
+        "toolchains/firmware/arm/qemu-evidence/source/hw/block/virtio-blk.c",
+    ] {
+        let path = shadow.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, fs::read(real.join(name)).unwrap()).unwrap();
+    }
+    block::authenticate_sources(&shadow).unwrap();
+    let path = shadow.join("toolchains/firmware/arm/qemu-evidence/source/hw/block/virtio-blk.c");
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(b"changed").unwrap();
+    assert!(block::authenticate_sources(&shadow).is_err());
+}
+#[test]
+fn serial_requires_real_handoff_bounds_and_completion_order() {
+    let serial = "AluminOS: BLOCK handoff initial-status=0 reset-readback=0 boot1001=unclaimed\nAluminOS: BLOCK geometry sectors=128 bytes=512 readonly=false\nAluminOS: BLOCK read lba=0 bytes=512 pattern=verified\nAluminOS: BLOCK read lba=127 bytes=512 pattern=verified\nAluminOS: BLOCK bounds end=rejected overflow=rejected\nAluminOS: BLOCK write lba=17 submitted=512 busy=preserved completed=512\nAluminOS: BLOCK reread lba=17 bytes=512 pattern=verified\nAluminOS: BLOCK PASS\nAluminOS: TEST PASS\n";
+    block::classify(serial, false).unwrap();
+    for wrong in [
+        serial.replace("initial-status=0", "initial-status=1"),
+        serial.replace("completed=512", "completed=0"),
+        serial.replace("lba=127", "lba=128"),
+        serial.replace("BLOCK PASS", "BLOCK FAIL"),
+        format!("{serial}AluminOS: BLOCK PASS\n"),
+    ] {
+        assert!(block::classify(&wrong, false).is_err());
+    }
+    let mut lines: Vec<_> = serial.lines().collect();
+    lines.swap(5, 6);
+    assert!(block::classify(&lines.join("\n"), false).is_err());
+}

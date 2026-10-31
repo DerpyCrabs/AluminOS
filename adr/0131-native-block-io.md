@@ -1,6 +1,7 @@
 # ADR0131 · Bounded native block I/O
 
-Status: bounded design authorized; native guest qualification pending.
+Status: bounded design authorized; core independently reviewed. Actual read/write
+and read-only diagnostics pass; injected guest-fault qualification is pending.
 
 Use a direct Rust `aluminos-block` trait for one512-byte sector at a time. The
 caller gets geometry, submits a read or a copied write, then polls for an owned

@@ -8,6 +8,8 @@ compile_error!("component recovery requires -Cpanic=unwind and rebuilt core/allo
 extern crate alloc;
 use core::fmt::Write;
 mod boot_memory;
+#[cfg(feature="test-block")]
+mod block_guest;
 mod boot_display;
 #[cfg(feature = "test-network")]
 mod boot_https;
@@ -716,6 +718,13 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     board::exit(false, summary.psci);
                 }
             }
+        }
+        #[cfg(feature="test-block")]
+        {
+            let result=block_guest::run(namespace.block.as_mut().expect("modern test block"),&mut console);
+            if let Err(error)=result {writeln!(console,"AluminOS: BLOCK FAIL {error}").ok();}
+            writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();
+            console.drain().ok();board::exit(result.is_ok(),summary.psci);
         }
         if DISPLAY_CASE {
             assert_eq!(namespace.input_functions, 2, "desktop input PCI capabilities");

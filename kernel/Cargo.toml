@@ -40,6 +40,8 @@ test-fail = []
 test-component-fatal = []
 test-display = []
 test-audio = ["test-display"]
+test-block = []
+test-block-ro = ["test-block"]
 test-browser-audio = ["test-browser-gpu", "test-audio"]
 test-browser-audio-large = ["test-browser-audio"]
 test-browser-desktop-media = ["test-browser-audio-large", "test-browser-shell", "test-browser-derp"]
@@ -73,6 +75,7 @@ test-memory-retired-alias = ["test-memory"]
 
 [dependencies]
 aluminos-audio = { path = "../drivers/audio" }
+aluminos-block = { path = "../drivers/block" }
 # ADR0116: shared native ownership registries.
 spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
 aluminos-native-services = { path = "../services/native", optional = true }

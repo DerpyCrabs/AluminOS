@@ -5,6 +5,7 @@ pub mod desktop_media;
 pub mod network;
 pub mod launch;
 pub mod display;
+pub mod block;
 pub mod memory_probe;
 pub mod mapping_benchmark;
 pub mod memory_compare;
@@ -427,6 +428,9 @@ pub fn qemu_args_for_case(
     if case==ImageCase::Audio || case.uses_browser_audio() {
         args.extend(["-audiodev".into(),format!("wav,id=audio0,path={}",fat.parent().unwrap().join("audio.wav").display()),
             "-device".into(),"virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off".into()]);
+    }
+    if case.is_block() {
+        args.extend(["-drive".into(),block::drive(&fat.parent().unwrap().join("block-test.raw"),case==ImageCase::BlockReadOnly),"-device".into(),block::DEVICE.into()]);
     }
     if case.uses_network() {
         if arch == Arch::X86_64 {

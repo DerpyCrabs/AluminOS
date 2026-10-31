@@ -99,3 +99,11 @@ fn input_handoff_actual_sizing_must_contain_common_configuration() {
     bars[4].as_mut().unwrap().bytes=4096;
     handoff::validate_sized(&f,&bars).unwrap();
 }
+#[test]
+fn modern_block_handoff_requires_initial_reset_and_excludes_legacy_boot(){
+    use aluminos_virtio::pci::DeviceKind;
+    let mut c=Config::new();c.put(0,4,0x1042_1af4);let f=c.inventory();
+    handoff::reset_for(&mut c,&f,DeviceKind::Block).unwrap();assert_eq!(c.status,0);
+    let mut active=Config::new();active.put(0,4,0x1042_1af4);active.status=4;let f=active.inventory();assert!(handoff::reset_for(&mut active,&f,DeviceKind::Block).is_err());
+    let mut boot=Config::new();boot.put(0,4,0x1001_1af4);let f=boot.inventory();assert!(handoff::reset_for(&mut boot,&f,DeviceKind::Block).is_err());assert!(boot.writes.is_empty());
+}
