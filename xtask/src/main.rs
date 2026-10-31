@@ -27,6 +27,10 @@ fn shell_input_feature(arch:Arch,case:ImageCase,selector:Option<&str>,shell:bool
     }
     Ok(Some("test-browser-shell-input"))
 }
+fn derp_origin_allowed(arch:Arch,case:ImageCase)->bool {
+    (arch==Arch::Aarch64 && case.is_diagnostic_browser())
+        || (arch==Arch::X86_64 && case==ImageCase::BrowserGpu)
+}
 fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
     if negative && (arch != Arch::X86_64 || case != ImageCase::Cxx) {
         return Err("softfloat negative control requires the explicit x86 Cxx smoke".into());
@@ -171,8 +175,8 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     // Separate build trees prevent feature-unification or stale artifact confusion.
     cmd.arg("--target-dir").arg(output.join("cargo"));
     if std::env::var("ALUMINOS_DERP_ORIGIN").is_ok() {
-        if arch != Arch::Aarch64 || !case.is_diagnostic_browser() {
-            return Err("derp compatibility run requires ARM diagnostic browser".into());
+        if !derp_origin_allowed(arch,case) {
+            return Err("derp compatibility requires ARM diagnostic browser or explicit x86 browser-gpu".into());
         }
         cmd.args(["--features", "test-browser-derp"]);
         if std::env::var("ALUMINOS_DERP_ROOT").ok().as_deref()==Some("1") {
@@ -1694,5 +1698,20 @@ mod video_case_admission {
         assert_eq!(parse("aarch64").unwrap().3,Some(xtask::ImageCase::BrowserVideo));
         assert!(parse("x86_64").is_err());
         assert!(parse("all").is_err());
+    }
+}
+
+#[cfg(test)]
+mod derp_origin_regression {
+    use super::*;
+    #[test]
+    fn native_app_origin_is_narrow_and_preserves_arm_profiles() {
+        assert!(derp_origin_allowed(Arch::X86_64,ImageCase::BrowserGpu));
+        for case in [ImageCase::Browser,ImageCase::BrowserAudio,ImageCase::BrowserDesktopMedia,ImageCase::Gpu] {
+            assert!(!derp_origin_allowed(Arch::X86_64,case));
+        }
+        for case in ImageCase::ALL {
+            assert_eq!(derp_origin_allowed(Arch::Aarch64,case),case.is_diagnostic_browser());
+        }
     }
 }
