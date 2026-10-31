@@ -17,7 +17,7 @@ exact argv and the guest's native PCI/device admission records in serial.
 | Modern virtio network (1af4:1041) | Existing typed network service; actual authenticated HTTPS fixture loaded in both browser views |
 | Transitional virtio boot disk (1af4:1001) | Firmware/loader use only; not claimed as runtime storage |
 | Q35 bridges, ICH9 and COM1 | Existing ACPI/PCI discovery and board-owned SPCR/16550 console; no blanket driver claim |
-| Virtio sound / modern block test disk | Separate audio/combined and disposable-block profiles, absent from this GPU gate; existing sound/block driver controls pass, consumer coverage remains separate |
+| Virtio sound / modern block test disk | Separate profiles, absent from this GPU gate; existing sound controls pass, and [the disposable block KVM gate](KVM-BLOCK.md) qualifies RW/RO/negative completions |
 
 No missing necessary device driver was demonstrated. Firmware framebuffer
 profiles remain fixed-size. GPU output changes use virtio DISPLAY events and
