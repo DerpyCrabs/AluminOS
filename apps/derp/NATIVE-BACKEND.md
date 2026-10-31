@@ -183,3 +183,11 @@ production `State::start` extraction passes three controls in
 rejection untouched. `native-local-trace-red01.log` preserves standalone lock
 refresh rejection; red02 shows the missing trace. Policy01 also passes. These
 receipts supplement physical data/retirement/reopen gates and do not replace them.
+
+The additive `Library::transfer_entry` capability wraps `AtomicTransfer` with
+Library-relative path/root admission, editable policy and checked revision.
+Only successful namespace publication advances the revision. Spark3 passed two
+new typed tests, including every real allocation failure with unchanged source,
+no destination, stable revision and retained reader, plus four existing core
+tests. Logs: `artifacts/derp/native-transfer-library-{red01,green01}.log`.
+This checkpoint does not yet install rename/copy routes or file-job semantics.

@@ -84,6 +84,20 @@ impl<F:AtomicReplace> Library<F>{
 impl<F:aluminos_filesystem::ReadSnapshot> Library<F>{
     pub fn reader(&mut self,path:&str)->Result<F::Reader>{let absolute=self.absolute(path,false)?;self.files.read_snapshot(&absolute).map_err(storage)}
 }
+impl<F:aluminos_filesystem::AtomicTransfer> Library<F>{
+    /// Transfer one complete entry tree inside this Library. Caller-owned
+    /// replies/events must be prepared before invoking this exclusive mutation.
+    /// Immutable readers retain the versions opened before a move/replacement.
+    pub fn transfer_entry(&mut self,source:&str,destination:&str,mode:aluminos_filesystem::TransferMode,replace:bool)->Result<()>{
+        if !self.editable{return Err(BackendError::ReadOnly);}
+        let source=self.absolute(source,false)?;
+        let destination=self.absolute(destination,false)?;
+        let next=self.revision.checked_add(1).ok_or(BackendError::Exhausted)?;
+        self.files.transfer(&source,&destination,mode,replace).map_err(storage)?;
+        self.revision=next;
+        Ok(())
+    }
+}
 fn valid_relative(path:&str,root:bool)->bool{
     (root&&path.is_empty())||(!path.is_empty()&&!path.starts_with('/')&&!path.chars().any(|c|c.is_control()||c=='\\')&&!path.split('/').any(|part|part.is_empty()||part=="."||part==".."))
 }
