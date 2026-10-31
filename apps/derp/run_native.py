@@ -30,6 +30,8 @@ if not any(output.is_relative_to(root/name) for name in ('target','artifacts')):
 output.mkdir(parents=True,exist_ok=False)
 command=['cargo','+nightly-2026-10-26','xtask','run','--target',a.target,'--case','browser-gpu','--timeout',str(a.timeout)]
 environment=dict(os.environ,CARGO_BUILD_JOBS='4',ALUMINOS_SHELL='1',ALUMINOS_DERP_ORIGIN=a.origin)
+# This gate qualifies ordinary frozen inputs, never an ambient trial candidate.
+environment.pop('ALUMINOS_X86_BROWSER_CANDIDATE',None)
 if a.target=='aarch64':environment['ALUMINOS_ARM_BROWSER_CANDIDATE']='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c'
 else:environment.pop('ALUMINOS_ARM_BROWSER_CANDIDATE',None)
 (output/'command.json').write_text(json.dumps({'command':command,'origin':a.origin,'target':a.target},indent=2))

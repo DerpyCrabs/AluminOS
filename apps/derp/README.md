@@ -645,3 +645,31 @@ owner suites pass; these host checks do not establish x86 guest app parity.
 Logs remain under `target/derp-x86-parity/`; actual x86 guest launch, window,
 clipboard and shared-feed acceptance are still pending the generic embedding
 and authenticated closure build.
+
+X86 compile checkpoint (not guest acceptance): own Spark3 source/cache lane is
+`/home/crab/Projects/AluminOS-derp-7715dbfc-x86`. `artifacts/x86-app-compile01/`
+and `02/` retain the actual obsolete-base-SDK-header failures; RustHost and
+AppProfile already compiled there. Explicit published helper overlay6fb9673
+selects the existing derivative's exact c6aff/36e0/77a0 public headers rather than
+changing ABI or SDK files. With DB618b8a2f… and compiler4060e277…, all four app
+objects now compile as x86-64 ELF in `artifacts/x86-app-compile03/`; full commands,
+source/header/helper hashes and output objects are retained. No app C++/Rust
+implementation change was needed for that compile result.
+
+The original x86 closure was copied read-only into `artifacts/x86-closure/`:
+all76 archives, allocator bridge and resources match the existing freezer's78
+hashes. Explicit `browser-inputs.py --entry-root ... --bridge-object ...` passes
+in `artifacts/x86-frozen-original01/`, manifest656d7c42… with77 link entries.
+For the actual root-reviewed launch selection use the paired absolute settings
+`ALUMINOS_X86_CXX_ENTRY_ROOT` and `ALUMINOS_X86_CXX_BRIDGE_OBJECT`; no ARM candidate
+key or unaccepted CPU-video candidate belongs in this lane. Fresh host backends
+32010(media),32011(clipboard),32012(feed) are staged with authenticated normal
+native-feed+connected-focus assets and separate writable state. Media/clipboard
+match all66 frontend files; only feed's HTML appends the named finite primary
+HTTP probe. No guest or host fixture has been started from these staged inputs.
+
+The ordinary launch gate also clears inherited x86 trial-candidate selection.
+Its actual-process regression fails against the preceding helper when an ambient
+unaccepted x86 candidate reaches fixture Cargo, then passes after correction.
+ARM still selects its existing d931 input; x86 uses the original frozen closure.
+No CPU-video candidate is implicitly admitted by the new target option.
