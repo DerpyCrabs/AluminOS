@@ -1,3 +1,6 @@
+extern crate alloc;
+use alloc::vec::Vec;
+use core::ops::{Deref,DerefMut};
 use crate::{PhysRange, VirtRange};
 
 /// Intended use, resolved against validated MAIR/PAT state by the backend.
@@ -73,13 +76,23 @@ impl Mapping {
     }
 }
 
-/// Bounded mapping intentions. Insertion validates physical aliases as well as VA.
+/// Mapping intentions with explicit bootstrap or post-heap metadata storage.
+/// Insertion validates physical aliases as well as VA.
 /// It does not reserve frames or lend references to their contents.
 // Cloning preserves the exact validated intentions; it confers no frame or
 // mutation authority and exposes no way to edit entries without validation.
 #[derive(Clone)]
+enum Entries<const N:usize> { Fixed([Option<Mapping>;N]), Memory(Vec<Option<Mapping>>) }
+impl<const N:usize> Deref for Entries<N> {
+    type Target=[Option<Mapping>];
+    fn deref(&self)->&Self::Target {match self {Self::Fixed(entries)=>entries,Self::Memory(entries)=>entries}}
+}
+impl<const N:usize> DerefMut for Entries<N> {
+    fn deref_mut(&mut self)->&mut Self::Target {match self {Self::Fixed(entries)=>entries,Self::Memory(entries)=>entries}}
+}
+#[derive(Clone)]
 pub struct Manifest<const N: usize> {
-    entries: [Option<Mapping>; N],
+    entries: Entries<N>,
     len: usize,
 }
 impl<const N: usize> Default for Manifest<N> {
@@ -90,9 +103,27 @@ impl<const N: usize> Default for Manifest<N> {
 impl<const N: usize> Manifest<N> {
     pub const fn new() -> Self {
         Self {
-            entries: [None; N],
+            entries: Entries::Fixed([None; N]),
             len: 0,
         }
+    }
+    /// Explicit post-bootstrap promotion. Existing validated intentions and
+    /// order are copied exactly; failure leaves the fixed manifest untouched.
+    pub fn enable_memory_backed(&mut self)->Result<(),ManifestError> {
+        if self.is_memory_backed() {return Ok(());}
+        let mut entries=Vec::new();
+        entries.try_reserve_exact(self.len).map_err(|_|ManifestError::Capacity)?;
+        entries.extend_from_slice(&self.entries[..self.len]);
+        self.entries=Entries::Memory(entries);Ok(())
+    }
+    pub(crate) fn is_memory_backed(&self)->bool {matches!(self.entries,Entries::Memory(_))}
+    // Reserve metadata before any physical descriptor publication. The slot
+    // remains initialized so committing the validated update cannot allocate.
+    pub(crate) fn reserve_update(&mut self,remove:Option<Mapping>,add:Option<Mapping>)->Result<(),ManifestError> {
+        if add.is_none() || remove.is_some() || self.len<self.entries.len() {return Ok(());}
+        let Entries::Memory(entries)=&mut self.entries else{return Ok(());};
+        entries.try_reserve(1).map_err(|_|ManifestError::Capacity)?;
+        entries.push(None);Ok(())
     }
     pub const fn len(&self) -> usize {
         self.len
@@ -162,6 +193,7 @@ impl<const N: usize> Manifest<N> {
         mapping: Mapping,
         owned: bool,
     ) -> Result<(), ManifestError> {
+        self.reserve_update(None,Some(mapping))?;
         self.validate_update(None, Some(mapping), owned)?;
         self.entries[self.len] = Some(mapping);
         self.len += 1;
@@ -191,7 +223,7 @@ impl<const N: usize> Manifest<N> {
                 }
             }
         }
-        if self.len == N && remove.is_none() {
+        if self.len == self.entries.len() && remove.is_none() {
             return Err(ManifestError::Capacity);
         }
         Ok(())

@@ -17,7 +17,6 @@ use rustls::{
 };
 
 pub const MAX_INPUT: usize = 65536;
-pub const MAX_ROOTS: usize = 256;
 pub const MAX_PLAINTEXT: usize = 16384;
 const MAX_OUTPUT: usize = 131072;
 const MAX_STEPS: usize = 512;
@@ -30,7 +29,7 @@ pub struct Config {
     pub time: &'static dyn TimeSource,
 }
 fn validate_roots(roots: &[Vec<u8>]) -> Result<(), Error> {
-    if roots.is_empty() || roots.len() > MAX_ROOTS || roots.iter().any(|r|r.is_empty() || r.len() > MAX_INPUT) {
+    if roots.is_empty() || roots.iter().any(|r|r.is_empty()) {
         Err(Error::InvalidConfig)
     } else { Ok(()) }
 }

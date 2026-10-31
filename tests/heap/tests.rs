@@ -248,13 +248,12 @@ fn growth_rejects_invalid_bounds_overlap_and_capacity() {
             HEAP.publish(heap::Region::prepare(base, 4096).unwrap()),
             Err(GrowError::Overlap)
         );
-        for _ in 1..heap::MAX_REGIONS {
+        for _ in 1..257 {
             HEAP.publish(region(4096)).unwrap();
         }
-        assert_eq!(HEAP.publish(region(4096)), Err(GrowError::Capacity));
         assert_eq!(
             HEAP.capacity_bytes(),
-            ARENA_BYTES + heap::MAX_REGIONS * 4096
+            ARENA_BYTES + 257 * 4096
         );
     }
 }

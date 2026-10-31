@@ -3,8 +3,11 @@
 #include "../browser-shell/Embedding.h"
 #include "../browser-shell/Bindings.h"
 #include <AK/Utf16FlyString.h>
+#include <AK/NumericLimits.h>
+#include <LibGC/Root.h>
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/Array.h>
+#include <LibJS/Runtime/JSONObject.h>
 #include <LibJS/Runtime/Error.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/Object.h>
@@ -12,6 +15,8 @@
 #include <LibJS/Runtime/Promise.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibJS/Runtime/VM.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/Window.h>
 #include <aluminos/browser-v1.h>
 namespace AluminOSDerp {
 static Native const* host;
@@ -46,7 +51,7 @@ static JS::ThrowCompletionOr<JS::Value> subscribe(u64 view, JS::VM& vm, StringVi
     GC::Ref<JS::Object> callbacks = value.is_object() ? GC::Ref(value.as_object()) : GC::Ref<JS::Object>(TRY(JS::Array::create(*vm.current_realm(), 0)));
     auto length = TRY(callbacks->get(vm.names.length)).to_length(vm);
     auto index = TRY(length);
-    if (index >= 1024) return vm.throw_completion<JS::TypeError>("Too many desktop event subscriptions"sv);
+    if (index >= NumericLimits<u32>::max()) return vm.throw_completion<JS::RangeError>("Desktop callback array index exhausted"sv);
     TRY(callbacks->create_data_property_or_throw(index, vm.argument(0)));
     bridge->define_direct_property(key(name), callbacks, JS::default_attributes);
     // The callbacks live in traced JS properties, never C++ GC captures.
@@ -68,7 +73,7 @@ static JS::ThrowCompletionOr<GC::Ref<JS::Array>> emit(JS::VM& vm, StringView nam
     if (!callbacks.is_object()) return results;
     auto& array = callbacks.as_object();
     auto length = TRY(TRY(array.get(vm.names.length)).to_length(vm));
-    if (length > 1024) return vm.throw_completion<JS::TypeError>("Invalid desktop subscriptions"sv);
+    if (length > NumericLimits<u32>::max()) return vm.throw_completion<JS::RangeError>("Invalid desktop callback array length"sv);
     for (u64 i=0; i<length; ++i) {
         auto callback = TRY(array.get(i));
         if (!callback.is_function()) continue;
@@ -90,26 +95,77 @@ static JS::ThrowCompletionOr<JS::Value> ready(u64 view, JS::VM& vm)
     dbgln("derp-native ready view={}",view);
     return promise(vm,true);
 }
-static JS::ThrowCompletionOr<JS::Value> open(u64 view, JS::VM& vm)
+static Optional<u64> source_document(u64 view, JS::VM& vm)
 {
-    if (!live(view)) return promise(vm,false);
-    auto path = TRY(vm.argument(0).to_string(vm));
-    if (path.bytes().size()>8192) return promise(vm,false);
-    return promise(vm,!host->open(view,path,vm.argument(1).to_boolean()).is_error());
+    if (!live(view) || !is<Web::HTML::Window>(vm.get_global_object())) return {};
+    auto& document=as<Web::HTML::Window>(vm.get_global_object()).associated_document();
+    if (!document.is_fully_active() || document.page().client().id()!=view) return {};
+    return static_cast<u64>(static_cast<i64>(document.unique_id()));
 }
-static JS::ThrowCompletionOr<JS::Value> open_resolved(u64 view, JS::VM& vm)
+static JS::ThrowCompletionOr<JS::Value> launch_target(u64 view, JS::VM& vm, JS::Value input, Optional<bool> reader_override={}, Optional<u64> expected_document={})
 {
-    if (!live(view) || !vm.argument(0).is_object()) return promise(vm,false);
-    auto& value=vm.argument(0).as_object();
+    if (!live(view) || !input.is_object()) return promise(vm,false);
+    auto& value=input.as_object();
     auto path=TRY(value.get(key("path"sv)));
     auto directory=TRY(value.get(key("isDirectory"sv)));
     auto media=TRY(value.get(key("mediaType"sv)));
     auto reader=TRY(value.get(key("reader"sv)));
     if (!path.is_string() || !media.is_string() || !directory.is_boolean() || (!reader.is_undefined() && !reader.is_boolean())) return promise(vm,false);
     auto text=TRY(path.to_string(vm));auto media_type=TRY(media.to_string(vm));
-    if (text.bytes().size()>8192 || media_type.bytes().size()>32) return promise(vm,false);
-    Target target{move(text),directory.as_bool(),move(media_type),reader.to_boolean()};
+    if (expected_document.has_value() && source_document(view,vm)!=expected_document.value()) return promise(vm,false);
+    Target target{move(text),directory.as_bool(),move(media_type),reader_override.value_or(reader.to_boolean())};
     return promise(vm,!host->open_resolved(view,target).is_error());
+}
+static JS::ThrowCompletionOr<JS::Value> continue_open(JS::VM& vm, JS::Value pending, GC::Ref<JS::NativeFunction> callback)
+{
+    if (!pending.is_object()) return vm.throw_completion<JS::TypeError>("Invalid metadata response promise"sv);
+    auto then=TRY(pending.as_object().get(vm.names.then));
+    return JS::call(vm,then,pending,callback);
+}
+static JS::ThrowCompletionOr<JS::Value> open(u64 view, JS::VM& vm)
+{
+    if (!live(view)) return promise(vm,false);
+    auto path=TRY(vm.argument(0).to_string(vm));
+    auto reader=vm.argument(1).to_boolean();
+    if (path.is_empty()) return promise(vm,!host->open(view,path,reader).is_error());
+    auto document=source_document(view,vm);
+    if (!document.has_value()) return promise(vm,false);
+    // The ordinary client API supplies a path, just like Qt. Resolve it through
+    // authenticated app HTTP before using the existing typed native launcher.
+    auto payload=GC::make_root(JS::Object::create(*vm.current_realm(),nullptr));
+    payload->define_direct_property(key("path"sv),JS::PrimitiveString::create(vm,path),JS::default_attributes);
+    payload->define_direct_property(key("absolute"sv),JS::Value(false),JS::default_attributes);
+    auto body=TRY(JS::JSONObject::stringify_impl(vm,payload,JS::js_undefined(),JS::js_undefined()));
+    if (!body.has_value()) return promise(vm,false);
+    auto headers=GC::make_root(JS::Object::create(*vm.current_realm(),nullptr));
+    headers->define_direct_property(key("Content-Type"sv),JS::PrimitiveString::create(vm,"application/json"sv),JS::default_attributes);
+    auto options=GC::make_root(JS::Object::create(*vm.current_realm(),nullptr));
+    options->define_direct_property(key("method"sv),JS::PrimitiveString::create(vm,"POST"sv),JS::default_attributes);
+    options->define_direct_property(key("credentials"sv),JS::PrimitiveString::create(vm,"same-origin"sv),JS::default_attributes);
+    options->define_direct_property(key("headers"sv),headers,JS::default_attributes);
+    options->define_direct_property(key("body"sv),JS::PrimitiveString::create(vm,body.release_value()),JS::default_attributes);
+    auto fetch=TRY(vm.get_global_object().get(key("fetch"sv)));
+    auto pending=TRY(JS::call(vm,fetch,&vm.get_global_object(),JS::PrimitiveString::create(vm,"https://aluminos.test/api/desktop/resolve"sv),options));
+    // Promise reactions trace the callbacks. C++ captures retain only scalars,
+    // never an untraced Document, Realm, response or JS value across the fetch.
+    auto resolved=JS::NativeFunction::create(*vm.current_realm(),[view,id=document.value(),reader](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value> {
+        if (source_document(view,vm)!=id || !vm.argument(0).is_object()) return promise(vm,false);
+        auto response=vm.argument(0);
+        auto ok=TRY(response.as_object().get(key("ok"sv)));
+        if (!ok.is_boolean() || !ok.as_bool()) return promise(vm,false);
+        auto json=TRY(response.as_object().get(key("json"sv)));
+        auto pending=TRY(JS::call(vm,json,response));
+        auto launch=JS::NativeFunction::create(*vm.current_realm(),[view,id,reader](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value> {
+            if (source_document(view,vm)!=id) return promise(vm,false);
+            return launch_target(view,vm,vm.argument(0),reader,id);
+        },1);
+        return continue_open(vm,pending,launch);
+    },1);
+    return continue_open(vm,pending,resolved);
+}
+static JS::ThrowCompletionOr<JS::Value> open_resolved(u64 view, JS::VM& vm)
+{
+    return launch_target(view,vm,vm.argument(0));
 }
 static JS::ThrowCompletionOr<JS::Value> root(u64 view, JS::VM& vm)
 {
@@ -124,12 +180,11 @@ static JS::ThrowCompletionOr<JS::Value> copy(u64 view, JS::VM& vm, bool cut)
     if (!live(view) || !vm.argument(0).is_object()) return promise(vm,false);
     auto& array = vm.argument(0).as_object();
     auto length = TRY(TRY(array.get(vm.names.length)).to_length(vm));
-    if (!length || length>1024) return promise(vm,false);
+    if (!length) return promise(vm,false);
     Vector<String> paths;
     for (size_t i=0; i<length; ++i) {
         auto path = TRY(TRY(array.get(i)).to_string(vm));
-        if (path.bytes().size()>8192) return promise(vm,false);
-        paths.append(move(path));
+            paths.append(move(path));
     }
     auto result=host->copy(view,paths,cut);
     dbgln("derp-native clipboard-set view={} count={} cut={} accepted={}",view,paths.size(),cut,!result.is_error());
@@ -161,7 +216,7 @@ static JS::ThrowCompletionOr<JS::Value> complete_transfer(u64 view,JS::VM& vm)
 {
     if(!live(view) || !vm.argument(0).is_string() || !vm.argument(1).is_boolean())return promise(vm,false);
     auto text=TRY(vm.argument(0).to_string(vm));
-    if(text.is_empty() || text.bytes().size()>20)return promise(vm,false);
+    if(text.is_empty())return promise(vm,false);
     for(auto c:text.bytes())if(c<'0' || c>'9')return promise(vm,false);
     auto generation=text.to_number<u64>(TrimWhitespace::No);
     if(!generation.has_value())return promise(vm,false);
@@ -205,7 +260,7 @@ static JS::ThrowCompletionOr<u64> feed_id(JS::VM& vm,JS::Value value,bool option
     if(optional && value.is_undefined())return 0;
     if(!value.is_string())return vm.throw_completion<JS::TypeError>("Expected opaque feed ID"sv);
     auto text=TRY(value.to_string(vm));
-    if(text.is_empty()||text.bytes().size()>20)return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
+    if(text.is_empty())return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
     for(auto c:text.bytes())if(c<'0'||c>'9')return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
     auto id=text.to_number<u64>(TrimWhitespace::No);
     if(!id.has_value()||!id.value())return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
@@ -257,7 +312,6 @@ static JS::ThrowCompletionOr<JS::Value> feed_publish(u64 view,JS::VM& vm)
         if(i && value.is_undefined())continue;
         if(!value.is_string())return vm.throw_completion<JS::TypeError>("Expected event string"sv);
         fields[i]=TRY(value.to_string(vm));
-        if(fields[i].bytes().size()>(i?8192:128))return vm.throw_completion<JS::TypeError>("Feed field exceeds bound"sv);
         if(i)present|=1<<(i-1);
     }
     auto bytes=[](String const& s){return FeedBytes{s.bytes().data(),s.bytes().size()};};

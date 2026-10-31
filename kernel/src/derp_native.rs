@@ -13,7 +13,6 @@ use core::{
 };
 #[path="derp_feed.rs"]
 mod feed;
-const MAX_PENDING: usize = 32;
 const APP_URL: &[u8] = b"https://aluminos.test/desktop";
 struct Check {
     view: ViewId,
@@ -128,7 +127,7 @@ pub(crate) fn initialize() -> Result<(), Error> {
             return Err(Error::State);
         }
         let state = Box::leak(Box::new(State {
-            windows: RefCell::new(Windows::new(16, "https://aluminos.test/")?),
+            windows: RefCell::new(Windows::memory_backed("https://aluminos.test/")?),
             stopped: RefCell::new(Vec::new()),
             checks: RefCell::new(Vec::new()),
             pending: Cell::new(0),
@@ -177,11 +176,8 @@ fn enqueue(job: Job) -> Result<(), Error> {
     let task = {
         let _mask = owner().irq_mask();
         let state = state();
-        if state.pending.get() >= MAX_PENDING {
-            drop(job);
-            return Err(Error::Capacity);
-        }
-        state.pending.set(state.pending.get() + 1);
+        let pending=state.pending.get().checked_add(1).ok_or(Error::Exhausted)?;
+        state.pending.set(pending);
         Task {
             capture: Box::into_raw(Box::new(Capture { job: Some(job) })).cast(),
             run: Some(run),

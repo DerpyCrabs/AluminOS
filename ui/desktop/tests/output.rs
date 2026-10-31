@@ -77,6 +77,16 @@ fn native_bgra_shell_regions_preserve_channel_order_and_promoted_popup() {
  assert_eq!(p(110,60),[10,200,30,255]);
 }
 #[test]
+fn shell_input_regions_are_memory_backed_and_keep_coordinate_validation() {
+ let mut d=Desktop::new(320,240).unwrap();
+ let regions=(0..130).map(|i|Rect{x:(i%65)*4,y:40+(i/65)*4,width:3,height:3}).collect::<Vec<_>>();
+ d.set_shell_interactive_regions(regions.clone()).unwrap();
+ for r in &regions {assert!(d.shell_interactive_hit(aluminos_scene::Point{x:r.x,y:r.y}));}
+ assert!(!d.shell_interactive_hit(aluminos_scene::Point{x:319,y:239}));
+ assert!(d.set_shell_interactive_regions(vec![Rect{x:319,y:239,width:2,height:1}]).is_err());
+ for r in &regions {assert!(d.shell_interactive_hit(aluminos_scene::Point{x:r.x,y:r.y}));}
+}
+#[test]
 fn body_attestation_rejects_white_and_unregistered_occlusion_without_palette_assumptions() {
  let mut d=Desktop::new(160,140).unwrap();
  let w=d.add_window(Rect{x:10,y:10,width:140,height:120},Color::rgba(255,255,255,255)).unwrap();

@@ -1,5 +1,6 @@
 """Real HTTP/TLS tests for the host gateway; no guest or application server starts."""
 import contextlib
+import hashlib
 import http.client
 import http.server
 import importlib.util
@@ -54,7 +55,7 @@ class Origin(unittest.TestCase):
     def test_client_mode_defaults_without_changing_fixture_modes(self):
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(fixture, 'serve') as serve:
             fixture.serve_desktop_client('/prepared/tls')
-            serve.assert_called_once_with('/prepared/tls', handshake_timeout=30, port=18444,
+            serve.assert_called_once_with('/prepared/tls', handshake_timeout=None, port=18444,
                                           app_server='http://127.0.0.1:3001')
         with mock.patch.dict(os.environ, {'ALUMINOS_APP_SERVER': 'https://media.example:8443'}, clear=True), mock.patch.object(fixture, 'serve') as serve:
             fixture.serve_desktop_client('/prepared/tls')
@@ -73,10 +74,18 @@ class Backend(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Transfer-Encoding', 'chunked')
             self.end_headers()
-            self.wfile.write(b'8\r\ndata: x\n\r\n')
-            self.wfile.flush()
-            self.server.stream_release.wait(5)
-            self.wfile.write(b'0\r\n\r\n')
+            with self.server.stream_lock:
+                self.server.stream_count += 1
+            try:
+                self.wfile.write(b'8\r\ndata: x\n\r\n')
+                self.wfile.flush()
+                self.server.stream_release.wait()
+                self.wfile.write(b'0\r\n\r\n')
+            except OSError:
+                pass
+            finally:
+                with self.server.stream_lock:
+                    self.server.stream_count -= 1
             return
         payload = json.dumps({'path': self.path, 'host': self.headers['Host'],
                               'cookie': self.headers.get('Cookie'),
@@ -89,7 +98,19 @@ class Backend(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_POST(self):
-        payload = self.rfile.read(int(self.headers['Content-Length']))
+        if self.path == '/large':
+            remaining = size = int(self.headers['Content-Length'])
+            digest = hashlib.sha256()
+            while remaining:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    return
+                digest.update(chunk)
+                remaining -= len(chunk)
+                self.server.body_progress.set()
+            payload = json.dumps({'size': size, 'sha256': digest.hexdigest()}).encode()
+        else:
+            payload = self.rfile.read(int(self.headers['Content-Length']))
         self.send_response(201)
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
@@ -108,6 +129,10 @@ class Gateway(unittest.TestCase):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Backend)
         server.daemon_threads = True
         server.stream_release = threading.Event()
+        server.stream_lock = threading.Lock()
+        server.stream_count = 0
+        server.body_progress = threading.Event()
+        self.backend = server
         if tls:
             key, certificate = self.directory / 'origin.key', self.directory / 'origin.pem'
             subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt',
@@ -203,6 +228,107 @@ class Gateway(unittest.TestCase):
                 self.assertEqual(self.request(gateway, 'GET', '/api/config')[0], 200)
             with self.gateway(f'https://127.0.0.1:{upstream}', self.directory / 'origin.pem') as gateway:
                 self.assertEqual(self.request(gateway, 'GET', '/api/config')[0], 502)
+
+    def test_large_body_is_streamed_exactly_over_tls_to_tls_origin(self):
+        with self.upstream(tls=True) as upstream, self.gateway(
+                f'https://localhost:{upstream}', self.directory / 'origin.pem') as gateway:
+            size = 20 * 1024 * 1024 + 17
+            digest = hashlib.sha256()
+            with self.client(gateway) as client:
+                client.sendall(f'POST /large HTTP/1.1\r\nHost: aluminos.test\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n'.encode())
+                first = b'x' * 65536
+                client.sendall(first)
+                digest.update(first)
+                # The origin must receive bytes before the rest of the upload
+                # exists; merely removing a cap while buffering would fail.
+                self.assertTrue(self.backend.body_progress.wait(3))
+                remaining = size - len(first)
+                while remaining:
+                    chunk = b'actual upload\x00\xff' * min(4096, (remaining + 14) // 15)
+                    chunk = chunk[:remaining]
+                    digest.update(chunk)
+                    client.sendall(chunk)
+                    remaining -= len(chunk)
+                response = http.client.HTTPResponse(client)
+                response.begin()
+                self.assertEqual(response.status, 201)
+                self.assertEqual(json.loads(response.read()),
+                                 {'size': size, 'sha256': digest.hexdigest()})
+
+    def test_more_than_32_open_streams_allow_another_request(self):
+        with self.upstream() as upstream, self.gateway(f'http://127.0.0.1:{upstream}') as gateway:
+            with contextlib.ExitStack() as streams:
+                for _ in range(35):
+                    stream = streams.enter_context(self.client(gateway))
+                    stream.sendall(b'GET /stream HTTP/1.1\r\nHost: aluminos.test\r\nConnection: close\r\n\r\n')
+                    response = http.client.HTTPResponse(stream)
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(8), b'data: x\n')
+                    streams.callback(response.close)
+                self.assertEqual(self.backend.stream_count, 35)
+                self.assertEqual(self.request(gateway, 'GET', '/api/config')[0], 200)
+                self.assertEqual(self.backend.stream_count, 35)
+
+    def test_short_body_and_invalid_framing_are_rejected(self):
+        with self.upstream() as upstream, self.gateway(f'http://127.0.0.1:{upstream}') as gateway:
+            context = ssl.create_default_context(cafile=str(self.tls / 'ca.pem'))
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            client = context.wrap_bio(incoming, outgoing, server_hostname='aluminos.test')
+            with socket.create_connection(('127.0.0.1', gateway), timeout=3) as transport:
+                def flush():
+                    while outgoing.pending:
+                        transport.sendall(outgoing.read())
+                while True:
+                    try:
+                        client.do_handshake()
+                        flush()
+                        break
+                    except ssl.SSLWantReadError:
+                        flush()
+                        incoming.write(transport.recv(65536))
+                client.write(b'POST /large HTTP/1.1\r\nHost: aluminos.test\r\nContent-Length: 100\r\n\r\nabc')
+                flush()
+                # Send a valid TLS close_notify while retaining the read side.
+                # A TCP half-close alone instead creates a TLS truncation error.
+                try:
+                    client.unwrap()
+                except ssl.SSLWantReadError:
+                    pass
+                flush()
+                response = bytearray()
+                while True:
+                    try:
+                        chunk = client.read(65536)
+                        if not chunk:
+                            break
+                        response.extend(chunk)
+                    except ssl.SSLWantReadError:
+                        chunk = transport.recv(65536)
+                        if not chunk:
+                            incoming.write_eof()
+                        else:
+                            incoming.write(chunk)
+                    except ssl.SSLZeroReturnError:
+                        break
+                    except ssl.SSLEOFError:
+                        break
+                self.assertTrue(response.startswith(b'HTTP/1.1 400 '), response)
+                self.assertIn(b'Incomplete request body', response)
+            for framing in [b'Content-Length: -1', b'Content-Length: nope',
+                            b'Content-Length: 0\r\nContent-Length: 0',
+                            b'Transfer-Encoding: chunked\r\nContent-Length: 0']:
+                with self.subTest(framing=framing), self.client(gateway) as client:
+                    client.sendall(b'POST /large HTTP/1.1\r\nHost: aluminos.test\r\n' + framing + b'\r\n\r\n')
+                    response = http.client.HTTPResponse(client)
+                    response.begin()
+                    self.assertEqual(response.status, 400)
+                    response.read()
+
+    def test_stalled_tls_handshake_does_not_block_accepting_clients(self):
+        with self.upstream() as upstream, self.gateway(f'http://127.0.0.1:{upstream}') as gateway:
+            with socket.create_connection(('127.0.0.1', gateway), timeout=3):
+                self.assertEqual(self.request(gateway, 'GET', '/api/config')[0], 200)
 
     def test_ordinary_fixture_keeps_explicit_legacy_backend(self):
         with self.upstream() as upstream, self.gateway(f'http://127.0.0.1:{upstream}', legacy=True) as gateway:

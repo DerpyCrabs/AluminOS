@@ -68,7 +68,7 @@ AluminOSShell::ShellView* owned_client(Web::DOM::Document& document)
     for (auto const& view:retired_views) if (view.ptr()==client) return view.ptr();
     return nullptr;
 }
-bool dimensions(u32 w, u32 h) { return w && h && w <= 8192 && h <= 8192; }
+bool dimensions(u32 w, u32 h) { return w && h && w <= NumericLimits<int>::max() && h <= NumericLimits<int>::max(); }
 u32 enqueue(u64 id, Web::InputEvent event)
 {
     auto* view=find(id);
@@ -88,7 +88,7 @@ u32 enqueue(u64 id, Web::InputEvent event)
             return 0;
         }
     }
-    if (queue.size() >= 256) return ALUMINOS_INTERACTION_BUSY;
+    if (queue.size() == NumericLimits<size_t>::max()) return ALUMINOS_INTERACTION_BUSY;
 
     queue.enqueue(Web::QueuedInputEvent { id, move(event), 0 });
     Web::HTML::main_thread_event_loop().schedule();
@@ -121,7 +121,7 @@ extern "C" uint32_t aluminos_shell_v1_create_profile(uint64_t id, uint32_t width
     uint8_t const* html, size_t length, AluminOSShell::ShellView::InstallBindings install,AluminOSShell::ViewProfile const* profile)
 {
     aluminos_browser_v1_assert_owner_thread();
-    if (id<=last_view || !dimensions(width,height) || !html || !length || length>8*1024*1024) return 1;
+    if (id<=last_view || !dimensions(width,height) || !html || !length || length>NumericLimits<ptrdiff_t>::max()) return 1;
     auto text=String::from_utf8({reinterpret_cast<char const*>(html),length});
     if (text.is_error()) return 1;
     AluminOSShell::ShellView* view=nullptr;
@@ -311,7 +311,7 @@ extern "C" uint32_t aluminos_shell_v1_load_url(uint64_t id,uint8_t const* bytes,
 {
     aluminos_browser_v1_assert_owner_thread();
     auto* view=find(id);if (!view) return 2;
-    if (!bytes || !length || length>8192) return 1;
+    if (!bytes || !length || length>NumericLimits<ptrdiff_t>::max()) return 1;
     auto text=String::from_utf8({reinterpret_cast<char const*>(bytes),length});if (text.is_error()) return 1;
     auto url=URL::Parser::basic_parse(text.value().bytes_as_string_view());
     if (!url.has_value() || url->scheme()!="https"sv || url->serialized_host().is_empty()) return 1;
@@ -385,7 +385,7 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t id
     aluminos_browser_v1_assert_owner_thread();
     // Validate before creating a producer. A malformed request creates no
     // partial document and cannot trigger installer side effects.
-    if (!url || !length || length>8192) return {1,0};
+    if (!url || !length || length>NumericLimits<ptrdiff_t>::max()) return {1,0};
     auto text=String::from_utf8({reinterpret_cast<char const*>(url),length});if (text.is_error()) return {1,0};
     auto parsed=URL::Parser::basic_parse(text.value().bytes_as_string_view());
     if (!parsed.has_value() || parsed->scheme()!="https"sv || parsed->serialized_host().is_empty()) return {1,0};

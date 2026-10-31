@@ -43,6 +43,12 @@ mod tests {
   key(&mut c,&mut i,Key::Us('n'));assert_eq!(c.display().text,"n");
   assert_eq!(key(&mut c,&mut i,Key::Escape),Some(Action::Close));
  }
+ #[test] fn long_owned_address_is_navigable_without_an_8192_byte_policy_cap() {
+  let url=String::from("https://example.org/")+&"a".repeat(9000);
+  let mut c=Chrome::new(&url);let mut interaction=Interaction::new();c.focus(&mut interaction).unwrap();
+  assert_eq!(key(&mut c,&mut interaction,Key::Enter),Some(Action::Navigate(url)));
+  assert!(!c.invalid());
+ }
  #[test] fn real_title_surface_is_bounded_and_below_pointer() {
   use aluminos_scene::{Frame,Rect,Color};use aluminos_input::{InputSink,Event,Axis};
   let font=aluminos_font::Font::embedded().unwrap();let c=Chrome::new("https://aluminos.test/browser");

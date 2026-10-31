@@ -16,6 +16,14 @@ use aluminos_scene::Frame;
 use aluminos_acpi::host::Host;
 use aluminos_tls::{Runtime as EntropyRuntime, TimeSource};
 
+/// The app ABI has cancellation but requests no OS application deadline.
+/// Explicit service/probe callers can construct their own finite Limits.
+pub(crate) const fn limits() -> Limits { Limits::unbounded() }
+pub(crate) fn network_config(mut config: aluminos_network::Config) -> aluminos_network::Config {
+    config.connect_timeout_ms = 0;
+    config
+}
+
 /// Authenticated inputs, consumed once; this type itself does not authenticate.
 pub struct Inputs {
     #[cfg(not(feature="test-browser-smp"))] pub network: Network,
@@ -235,10 +243,10 @@ impl State {
     }
     pub fn update_preedit(&mut self,s:&crate::browser_input::Snapshot,bytes:&[u8])->Result<bool,()> {
         if s.focused==0 || s.composing==0 || s.caret_valid==0 || bytes.is_empty() {return Ok(self.clear_preedit());}
-        if s.height<=0 || s.width<0 {return Err(());}
+        if s.width<0 {return Err(());}
         let (bounds,_)=self.preedit_viewport(s.view_id).ok_or(())?;
         let text=core::str::from_utf8(bytes).map_err(|_|())?;
-        let size=s.height.clamp(8,48) as u16;
+        let size=crate::browser_input::preedit_font_size(s.height).ok_or(())?;
         if self.preedit.as_ref().is_some_and(|o|o.view==s.view_id&&o.viewport==bounds&&o.x==s.x&&o.y==s.y&&o.size==size&&o.text==text&&o.session==s.session) {return Ok(false);}
         if self.font.is_none(){self.font=Some(aluminos_font::Font::embedded().map_err(|_|())?);}
         let mut line=self.font.as_ref().ok_or(())?.draw_line(text,size,aluminos_scene::Color::rgba(20,24,32,255),bounds.width).map_err(|_|())?;

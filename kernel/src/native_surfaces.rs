@@ -38,7 +38,7 @@ struct State<W> {
 }
 impl<W: Copy + Eq> State<W> {
     pub fn new() -> Self {
-        Self { pool: SurfacePool::new(32), entries: BTreeMap::new(), next: 1 }
+        Self { pool: SurfacePool::memory_backed(), entries: BTreeMap::new(), next: 1 }
     }
     pub fn create(&mut self, view: u64, width: u32, height: u32, writer: W) -> Result<WriteView, Error> {
         self.create_in(view, width, height, Layout { width, height, x: 0, y: 0 }, writer)

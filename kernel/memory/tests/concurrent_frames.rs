@@ -43,3 +43,24 @@ fn four_producers_keep_disjoint_leases_and_reclaim_on_another_thread() {
     });
     assert_eq!(pool.availability(),initial);
 }
+
+#[test]
+fn memory_backed_growth_keeps_concurrent_owners_disjoint() {
+    let pool=NumericFramePool::<0>::memory_backed(&[PhysRange::new(PhysAddr::new(PAGE_SIZE),4096*PAGE_SIZE).unwrap()],&[]).unwrap();
+    let barrier=Barrier::new(5);let (tx,rx)=sync_channel(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let pool=&pool;let barrier=&barrier;let tx=tx.clone();
+            scope.spawn(move || {
+                let leases=(0..300).map(|_|pool.allocate(1,1).unwrap()).collect::<Vec<_>>();
+                tx.send(leases).unwrap();barrier.wait();barrier.wait();
+            });
+        }
+        let owners=(0..4).map(|_|rx.recv().unwrap()).collect::<Vec<_>>();
+        let mut ranges=owners.iter().flatten().map(|lease|lease.range()).collect::<Vec<_>>();ranges.sort_by_key(|range|range.start());
+        assert_eq!(ranges.len(),1200);
+        for pair in ranges.windows(2) {assert!(!pair[0].overlaps(pair[1]));}
+        assert_eq!(pool.availability().1,4096-1200);barrier.wait();
+        drop(owners);assert_eq!(pool.availability(),(1,4096,4096));barrier.wait();
+    });
+}

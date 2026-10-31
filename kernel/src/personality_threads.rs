@@ -12,9 +12,8 @@ use crate::{acpi_host::BootstrapHost, arch, frame_owner::Frames, personality_bac
 use aluminos_acpi::host::{Host, InterruptState};
 use arch::{memory::owned::{OwnedMapping, Layout}, personality_tls::{Owner, InitialThread, TcbLayoutV1, TlsMetadata}};
 
-// Child TLS/TCBs remain quarantined after off-stack reap. The ARM-only Google
-// profile allows160 suite loads plus finite headroom, not general reclamation.
-const LIMIT:usize=if cfg!(feature="test-browser-google") {256} else {64};
+// Child TLS/TCBs remain quarantined after off-stack reap. Metadata grows with
+// actual allocations; only component-wide quiescence permits TLS reclamation.
 pub struct Hooks {
     pub is_current_context:fn()->bool,
     pub entropy:fn(&mut [u8])->RuntimeResult<()>,
@@ -89,7 +88,7 @@ struct Initial { id:ThreadId, stack:&'static OwnedMapping, tls:&'static Owner<'s
 pub struct Backend {
     host:&'static BootstrapHost, frames:&'static Frames, scheduler:NativeSchedulerAccess,
     services:&'static Services, image:TlsMetadata, initialized:&'static [u8], descriptor:&'static TcbLayoutV1,
-    next_worker:AtomicUsize, placement:crate::thread_affinity::Placement, hooks:Hooks, records:Records<Record,View,LIMIT>, initial:spin::Mutex<Option<Initial>>,
+    next_worker:AtomicUsize, placement:crate::thread_affinity::Placement, hooks:Hooks, records:Records<Record,View,0>, initial:spin::Mutex<Option<Initial>>,
 }
 impl Backend {
     /// # Safety
@@ -116,7 +115,7 @@ impl Backend {
         let placement=crate::thread_affinity::Placement::excluding(cpus,reserved_workers,owner).ok_or(Error::Unsupported)?;
         arch::personality_tls::Layout::calculate(image,descriptor).map_err(|_|Error::Invalid)?;
         if image.file_size as usize != initialized.len(){return Err(Error::Invalid);}
-        Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,next_worker:AtomicUsize::new(0),records:Records::new(),initial:spin::Mutex::new(None)})
+        Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None)})
     }
     fn scheduler(&self)->&'static NativeScheduler {
         self.scheduler.current().unwrap_or_else(|_|(self.hooks.fatal)())
@@ -183,7 +182,7 @@ impl Backend {
             let prepared=views.iter().flatten().filter(|r|r.prepared).count();
             let quarantined=views.iter().flatten().filter(|r|!r.live && !r.prepared).count();
             if !success || used.is_power_of_two() || used==65 {
-                crate::browser_guest::native_failure(format_args!("thread-tcb stage={stage} success={success} records-used={used} quarantined={quarantined} live-handles={handles} prepared={prepared} limit={LIMIT} {detail}"));
+                crate::browser_guest::native_failure(format_args!("thread-tcb stage={stage} success={success} records-used={used} quarantined={quarantined} live-handles={handles} prepared={prepared} slots={} {detail}",views.len()));
             }
         }
         #[cfg(not(feature="test-browser-google"))]
@@ -228,12 +227,12 @@ impl Backend {
     }
     /// Nonblocking supervisor reap; never runs destructors itself. try_join only
     /// drops the departed scheduler stack after upstream ThreadExit switched out.
-    /// TLS remains in the finite quarantine even after registry removal.
+    /// TLS remains quarantined even after scheduler handle retirement.
     pub fn reap(&self)->Result<usize> {
         self.check();admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         let mut count=0;
-        for index in 0..LIMIT {
+        for index in 0..self.records.len() {
             let home=self.scheduler().target().cpu().unwrap_or(0);
             // Before home-side spawn installs a handle, the parent may hold
             // this record's construction/publication lease on another CPU.
@@ -264,7 +263,7 @@ impl Backend {
         self.check();admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         if self.records.views().iter().flatten().any(|r|r.live){return Err(Error::Busy);}
-        for index in 0..LIMIT {
+        for index in 0..self.records.len() {
             let record=self.records.remove(index);
             if let Some(r)=record {unsafe{r.tls.reclaim();} drop(r.stack);}
         }

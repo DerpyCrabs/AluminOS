@@ -86,7 +86,8 @@ impl Device for Peer {
         c
     }
 }
-fn setup() -> (
+fn setup() -> (Network, Wire, Peer, Interface, SocketSet<'static>, smoltcp::iface::SocketHandle) { setup_timeout(1000) }
+fn setup_timeout(timeout_ms: u32) -> (
     Network,
     Wire,
     Peer,
@@ -127,7 +128,7 @@ fn setup() -> (
             prefix_len: 24,
             gateway: Some([10, 0, 2, 2]),
             random_seed: 123,
-            connect_timeout_ms: 1000,
+            connect_timeout_ms: timeout_ms,
         },
         &wire,
         0,
@@ -144,7 +145,7 @@ fn endpoint() -> Endpoint {
 #[test]
 fn manager_starts_empty() {
     let (network, ..) = setup();
-    assert_eq!(Manager::new(network).active(), 0);
+    assert_eq!(Manager::new_bounded(network).active(), 0);
 }
 
 use aluminos_tls::{Entropy, EntropyError, Runtime, TimeSource};
@@ -189,7 +190,7 @@ fn start(m: &mut Manager, root: &[u8], now: u64) -> aluminos_http::client::Reque
 fn cancellation_capacity_nonreuse_and_shutdown() {
     let (network, mut wire, ..) = setup();
     let (root, _) = fixture();
-    let mut m = Manager::new(network);
+    let mut m = Manager::new_bounded(network);
     let ids: Vec<_> = (0..4).map(|_| start(&mut m, &root, 0)).collect();
     assert_eq!(m.start(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0), Err(aluminos_http::client::Error::Capacity));
     for id in ids {
@@ -204,7 +205,7 @@ fn cancellation_capacity_nonreuse_and_shutdown() {
 }
 #[test]
 fn timeout_stalled_clock_backward_clock_and_device_failure_finish_once() {
-    let (network, mut wire, ..) = setup(); let (root, _) = fixture(); let mut m = Manager::new(network);
+    let (network, mut wire, ..) = setup(); let (root, _) = fixture(); let mut m = Manager::new_bounded(network);
     let mut cap = limits(); cap.max_polls = 2;
     let id = m.start(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, cap, 0).unwrap();
     for _ in 0..100 { assert!(m.poll_at(0).unwrap().is_some()); }
@@ -222,7 +223,7 @@ fn timeout_stalled_clock_backward_clock_and_device_failure_finish_once() {
 }
 #[test]
 fn rejects_unbound_authority_and_accepts_attested_port_translation() {
-    let (network, ..) = setup(); let (root, _) = fixture(); let mut m = Manager::new(network);
+    let (network, ..) = setup(); let (root, _) = fixture(); let mut m = Manager::new_bounded(network);
     for authority in [b"other.test".as_slice(), b"localhost:0", b"localhost:65536", b"localhost:abc", b"localhost:443:443"] {
         let mut r = route(); r.authority = authority.to_vec();
         assert_eq!(m.start(r, request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0), Err(aluminos_http::client::Error::InvalidRoute));
@@ -243,7 +244,7 @@ fn exchange_with_cancel(response: &[u8], request_body: Vec<u8>, wrong_name: bool
 fn exchange_with_tls_corruption(response: &[u8], request_body: Vec<u8>, wrong_name: bool,
     cancel_mid_request: bool, corrupt_close: bool, corrupt_body: bool) -> (Vec<Event>, Vec<u8>, Manager) {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
-    let (root, mut tls) = fixture(); let mut m = Manager::new(network);
+    let (root, mut tls) = fixture(); let mut m = Manager::new_bounded(network);
     let mut req = request(); req.method = b"POST".to_vec(); req.body = request_body.clone();
     req.headers.push(aluminos_http::Header::new(b"X-Owned", b"yes"));
     let mut r = route(); if wrong_name { r.server_name = "wrong.test".into(); r.authority = b"wrong.test".to_vec(); }
@@ -322,7 +323,7 @@ fn real_tls_rejects_wrong_identity_and_codec_unsupported_or_truncated_response()
 #[test]
 fn six_real_exchanges_reuse_one_owner_after_completion_and_cancel() {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
-    let mut m = Manager::new(network); let mut now = 0; let mut last_id = 0;
+    let mut m = Manager::new_bounded(network); let mut now = 0; let mut last_id = 0;
     for _ in 0..6 {
         let (root, mut tls) = fixture();
         let cancelled = start(&mut m, &root, now); assert!(m.cancel(cancelled).is_some());
@@ -438,3 +439,51 @@ mod retry;
 
 #[path = "support/engine.rs"]
 mod engine;
+
+#[test]
+fn ordinary_manager_accepts_many_live_tcp_and_dns_requests_and_retires_once() {
+    let (network, ..) = setup(); let (root, _) = fixture();
+    let mut manager = Manager::new(network);
+    let mut ids: Vec<_> = (0..65).map(|_| start(&mut manager,&root,0)).collect();
+    for _ in 0..65 {
+        ids.push(manager.start_queued_resolving("localhost".into(),b"localhost".to_vec(),443,[10,0,2,2],
+            request(),vec![root.clone()],&CLOCK,&RUNTIME,limits(),0).unwrap());
+    }
+    assert_eq!(manager.active(),130);
+    let cancelled = ids.remove(0); assert!(manager.cancel(cancelled).is_some()); assert!(manager.cancel(cancelled).is_none());
+    let events = manager.shutdown();
+    assert_eq!(events.len(),ids.len());
+    for (event,id) in events.into_iter().zip(ids) { assert_eq!(event,Event::Finish {id,result:Err(aluminos_http::client::Error::Cancelled)}); }
+    assert_eq!(manager.active(),0); assert!(manager.shutdown().is_empty());
+}
+
+#[test]
+fn unbounded_request_keeps_actual_chunked_tls_stream_across_long_idle_and_cancels_exactly_once() {
+    let (network,mut wire,mut peer,mut iface,mut sockets,handle)=setup_timeout(0);
+    let(root,mut tls)=fixture(); let mut manager=Manager::new(network);
+    let id=manager.start(route(),request(),vec![root],&CLOCK,&RUNTIME,Limits::unbounded(),0).unwrap();
+    let mut received=Vec::new(); let mut pending=VecDeque::new();
+    let mut sent=false; let mut body=Vec::new(); let mut idle=0;
+    for tick in 0..1000u64 {
+        let now=if body.is_empty(){tick}else{u64::from(u32::MAX)+tick};
+        let batch=manager.poll(&mut wire,now);
+        assert!(!batch.iter().any(|event|matches!(event,Event::Finish{..})),"no OS application deadline: {batch:?}");
+        for event in batch {if let Event::Body{bytes,..}=event{body.extend(bytes);}}
+        iface.poll(Instant::from_millis(now as i64),&mut peer,&mut sockets);
+        let socket=sockets.get_mut::<tcp::Socket>(handle);
+        if socket.can_recv() {
+            let bytes=socket.recv(|bytes|(bytes.len(),bytes.to_vec())).unwrap(); let mut cursor=Cursor::new(bytes);
+            while cursor.position()<cursor.get_ref().len()as u64 {assert!(tls.read_tls(&mut cursor).unwrap()>0);tls.process_new_packets().unwrap();}
+            let mut plain=[0;4096]; loop {match tls.reader().read(&mut plain){Ok(0)|Err(_)=>break,Ok(n)=>received.extend_from_slice(&plain[..n])}}
+        }
+        if !sent && received.windows(4).any(|bytes|bytes==b"\r\n\r\n") {
+            tls.writer().write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n3\r\nabc\r\n").unwrap();sent=true;
+        }
+        if tls.wants_write(){let mut bytes=Vec::new();tls.write_tls(&mut bytes).unwrap();pending.extend(bytes);}
+        if socket.can_send()&&!pending.is_empty(){let bytes:Vec<_>=pending.iter().copied().take(1500).collect();let n=socket.send_slice(&bytes).unwrap();pending.drain(..n);}
+        if !body.is_empty(){idle+=1;if idle==32 {assert_eq!(body,b"abc");assert_eq!(manager.active(),1);assert!(now>u64::from(u32::MAX));break;}}
+    }
+    assert_eq!(idle,32,"actual authenticated streaming response stayed open across a long idle");
+    assert_eq!(manager.cancel(id),Some(Event::Finish{id,result:Err(aluminos_http::client::Error::Cancelled)}));
+    assert!(manager.cancel(id).is_none());assert_eq!(manager.active(),0);
+}

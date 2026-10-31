@@ -128,11 +128,46 @@ fn registry_is_window_authority_and_retired_views_are_rejected() {
     assert_eq!(registry.view(browser),Some(browser_view));
 }
 #[test]
-fn direct_target_and_namespace_admission_are_bounded() {
+fn direct_target_and_namespace_admission_preserve_syntax_without_byte_caps() {
     let mut apps=Applications::new(1);
     let forged=Target{path:String::from("../escape"),kind:Kind::Text,reader:false};
     assert_eq!(apps.open(forged),Err(Error::Path));
-    assert!(matches!(Service::new(1,&"x".repeat(8193)),Err(Error::Namespace)));
+    assert!(Service::new(1,&"x".repeat(8193)).is_ok());
+    assert!(Target::new(&"x".repeat(8193),Kind::Text,false).is_ok());
+}
+
+#[test]
+fn memory_backed_applications_and_history_exceed_fixture_limits() {
+    let mut apps=Applications::memory_backed();
+    let first=apps.open(directory("First")).unwrap();
+    for _ in 0..128 {apps.open(directory("More")).unwrap();}
+    let close=apps.begin_close(first).unwrap();apps.finish_close(close,true).unwrap();
+    for _ in 0..50 {
+        let id=apps.open(directory("History")).unwrap();
+        let close=apps.begin_close(id).unwrap();apps.finish_close(close,true).unwrap();
+    }
+    apps.reopen(first).unwrap();
+    assert_eq!(apps.ready(first).unwrap().path,"First");
+}
+
+#[test]
+fn memory_backed_windows_and_large_clipboard_keep_owned_targets() {
+    use aluminos_desktop::{Desktop,shell::Registry};
+    let namespace="library".repeat(1300);
+    let mut windows=Windows::memory_backed(&namespace).unwrap();
+    let mut desktop=Desktop::new(640,480).unwrap();let mut registry=Registry::new(1);
+    let bounds=aluminos_scene::Rect{x:0,y:40,width:320,height:300};
+    for _ in 0..40 {
+        let id=windows.open(&mut desktop,&mut registry,directory("Media"),bounds).unwrap();
+        let view=windows.view(&registry,id).unwrap();
+        assert_eq!(windows.target(&registry,view).unwrap().path,"Media");
+        assert_eq!(windows.ready(&registry,view).unwrap().path,"Media");
+    }
+    let long="folder/".repeat(1300)+"file.txt";
+    let mut paths=(0..1500).map(|i|format!("Media/file-{i}")).collect::<Vec<_>>();
+    paths[0]=long.clone();let mut clipboard=FileClipboard::default();
+    clipboard.set(&namespace,&paths,Transfer::Copy).unwrap();paths.clear();
+    let files=clipboard.read(&namespace).unwrap();assert_eq!(files.paths.len(),1500);assert_eq!(files.paths[0],long);
 }
 #[test]
 fn native_launch_associations_match_the_actual_derp_manifest() {

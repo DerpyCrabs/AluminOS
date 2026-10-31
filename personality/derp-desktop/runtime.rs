@@ -10,6 +10,8 @@ use core::{cell::UnsafeCell,sync::atomic::{AtomicBool,Ordering}};
 #[derive(Clone,Copy)]
 pub struct Bytes {pub data:*const u8,pub size:usize}
 #[repr(C)]
+/// On insufficient capacity, `size` reports the required UTF-8 byte count.
+/// A ready demand query does not consume the pending open target.
 pub struct TargetOutput {pub path:*mut u8,pub capacity:usize,pub size:usize,pub kind:u32,pub reader:u32}
 #[repr(C)]
 #[derive(Clone,Copy)]
@@ -87,7 +89,7 @@ impl<B:NativeServices> Runtime<B> {
         let _enter=self.enter()?;
         // SAFETY: actual owner + exclusive gate, never borrowed across JS.
         let state=unsafe{&mut *self.state.get()};
-        if state.pending.len()>=1024 {return Err(Error::Capacity);}
+        state.pending.try_reserve(1).map_err(|_|Error::Capacity)?;
         let next=state.next.checked_add(1).ok_or(Error::Exhausted)?;
         let token=self.backend.with_windows(|apps,_,registry|apps.begin_close(registry,ViewId(view)))?;
         let id=state.next;state.next=next;state.pending.push((id,ViewId(view),token,false));Ok(id)
@@ -129,14 +131,17 @@ impl<B:NativeServices> Runtime<B> {
 /// Foreign caller lends a readable immutable range for this synchronous call.
 /// Null is allowed only for zero length. No borrowed bytes escape this function.
 pub unsafe fn text(bytes:Bytes)->Result<String,Error> {
-    if bytes.size>8192 || (bytes.size>0&&bytes.data.is_null()) {return Err(Error::Path);}
+    if bytes.size>isize::MAX as usize || (bytes.size>0&&bytes.data.is_null()) {return Err(Error::Path);}
     let data=if bytes.size==0 {&[]}else{unsafe{core::slice::from_raw_parts(bytes.data,bytes.size)}};
-    core::str::from_utf8(data).map(String::from).map_err(|_|Error::Path)
+    let text=core::str::from_utf8(data).map_err(|_|Error::Path)?;
+    let mut owned=String::new();owned.try_reserve(text.len()).map_err(|_|Error::Capacity)?;
+    owned.push_str(text);Ok(owned)
 }
 /// # Safety
 /// Caller lends a writable nonaliasing buffer of capacity bytes for this call.
 pub unsafe fn target(target:Target,out:&mut TargetOutput)->Result<(),Error> {
-    if out.capacity<target.path.len() || (!target.path.is_empty()&&out.path.is_null()) {return Err(Error::Capacity);}
+    out.size=target.path.len();
+    if out.capacity<out.size || (out.size!=0&&out.path.is_null()) {return Err(Error::Capacity);}
     if !target.path.is_empty() {unsafe{core::ptr::copy_nonoverlapping(target.path.as_ptr(),out.path,target.path.len())};}
     out.size=target.path.len();out.kind=match target.kind {Kind::Directory=>0,Kind::Image=>1,Kind::Video=>2,Kind::Audio=>3,Kind::Text=>4,Kind::Reader=>5,Kind::Pdf=>6,Kind::Document=>7,Kind::Other=>8};out.reader=u32::from(target.reader);Ok(())
 }
@@ -147,9 +152,12 @@ impl<B:NativeServices> Runtime<B> {
         let _enter=self.enter()?;
         if out.is_null() {return Err(Error::Path);}
         let out=unsafe{&mut *out};
-        // Validate the maximum before consuming the ready handshake.
-        if out.capacity<8192 || out.path.is_null() {return Err(Error::Capacity);}
-        let value=self.backend.with_windows(|apps,_,registry|apps.ready(registry,ViewId(view)))?;
+        // Report the actual required allocation before consuming readiness.
+        let value=self.backend.with_windows(|apps,_,registry|{
+            out.size=apps.target(registry,ViewId(view))?.path.len();
+            if out.capacity<out.size || (out.size!=0&&out.path.is_null()) {return Err(Error::Capacity);}
+            apps.ready(registry,ViewId(view))
+        })?;
         unsafe{target(value,out)}
     }
     /// # Safety
@@ -170,7 +178,6 @@ impl<B:NativeServices> Runtime<B> {
         let _enter=self.enter()?;
         if out.is_null(){return Err(Error::Path);}
         let out=unsafe{&mut *out};
-        if out.capacity<8192 || out.path.is_null(){return Err(Error::Capacity);}
         let path=self.backend.with_windows(|apps,_,registry|{
             let files=apps.file_clipboard(registry,ViewId(view))?;
             if files.generation!=generation{return Err(Error::State);}
@@ -192,7 +199,7 @@ impl<B:NativeServices> Runtime<B> {
     pub unsafe fn open_resolved_bytes(&self,view:u64,input:ResolvedInput)->Result<(),Error> {
         let _enter=self.enter()?;
         self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
-        if input.directory>1 || input.reader>1 || input.media_type.size>32 {return Err(Error::Path);}
+        if input.directory>1 || input.reader>1 {return Err(Error::Path);}
         let path=unsafe{text(input.path)}?;
         let media_type=unsafe{text(input.media_type)}?;
         let target=Target::resolved(&path,input.directory!=0,&media_type,input.reader!=0)?;
@@ -202,9 +209,9 @@ impl<B:NativeServices> Runtime<B> {
     /// Array and each string range are readable and immutable until return.
     pub unsafe fn copy_bytes(&self,view:u64,paths:*const Bytes,count:usize,cut:bool)->Result<(),Error> {
         let _enter=self.enter()?;
-        if count==0 || count>1024 || paths.is_null() {return Err(Error::Capacity);}
+        if count==0 || count>isize::MAX as usize/core::mem::size_of::<Bytes>() || paths.is_null() {return Err(Error::Capacity);}
         let paths=unsafe{core::slice::from_raw_parts(paths,count)};
-        let mut owned=Vec::with_capacity(count);
+        let mut owned=Vec::new();owned.try_reserve(count).map_err(|_|Error::Capacity)?;
         for path in paths {owned.push(unsafe{text(*path)}?);}
         self.backend.with_windows(|apps,_,registry|apps.copy(registry,ViewId(view),owned,cut))
     }

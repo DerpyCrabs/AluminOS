@@ -83,13 +83,20 @@ pub struct Region {pub x:i32,pub y:i32,pub width:u32,pub height:u32}
 /// Owner-only C++ binder passes count initialized Region values borrowed for call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_shell_regions_v1(regions:*const Region,count:usize)->u32 {
- let owner=shell_owner();owner.assert_owner();if count>64 || (count!=0 && regions.is_null()){return 0;}
- // SAFETY: bounded live descriptor array supplied by the same native binder.
+ let owner=shell_owner();owner.assert_owner();
+ let Some(bytes)=count.checked_mul(core::mem::size_of::<Region>()).filter(|n|*n<=isize::MAX as usize) else{return 0;};
+ if count!=0 && (regions.is_null() || (regions as usize)%core::mem::align_of::<Region>()!=0
+  || (regions as usize).checked_add(bytes).is_none()) {return 0;}
+ // SAFETY: live aligned descriptor array supplied by the same native binder;
+ // checked span arithmetic prevents invalid slice sizes or wrapping addresses.
  let input=if count==0 {&[]}else{unsafe {core::slice::from_raw_parts(regions,count)}};
- crate::browser_guest::native_failure(format_args!("shell-regions count={count}"));
- for r in input {crate::browser_guest::native_failure(format_args!("shell-region x={} y={} width={} height={}",r.x,r.y,r.width,r.height));}
- owner.state(|s|{let regions=input.iter().map(|r|aluminos_scene::Rect{x:r.x,y:r.y,width:r.width,height:r.height}).collect();
-  u32::from(s.desktop.set_shell_interactive_regions(regions).is_ok())})
+ if crate::browser_diagnostics::verbose_diagnostics() {
+  crate::browser_guest::native_failure(format_args!("shell-regions count={count}"));
+  for r in input {crate::browser_guest::native_failure(format_args!("shell-region x={} y={} width={} height={}",r.x,r.y,r.width,r.height));}
+ }
+ owner.state(|s|{let mut owned=alloc::vec::Vec::new();if owned.try_reserve_exact(count).is_err(){return 0;}
+  owned.extend(input.iter().map(|r|aluminos_scene::Rect{x:r.x,y:r.y,width:r.width,height:r.height}));
+  u32::from(s.desktop.set_shell_interactive_regions(owned).is_ok())})
 }
 
 #[repr(C)]
@@ -154,7 +161,6 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
 pub extern "C" fn aluminos_shell_new_browser_v1()->Window {
  let owner=shell_owner();owner.assert_owner();
  owner.state(|s|{
-  if s.window_registry.live().count()>=6 {return Window::default();}
   let o=s.output_info();let width=o.width().saturating_sub(96).min(800);let height=o.height().saturating_sub(120).min(560);
   let Ok(bounds)=aluminos_desktop::shell::fit_window(&s.desktop,aluminos_scene::Rect{x:48,y:72,width,height}) else{return Window::default();};
   let Ok(id)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Browser,bounds,aluminos_scene::Color::rgba(255,255,255,255)) else{return Window::default();};

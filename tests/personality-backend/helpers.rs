@@ -57,13 +57,32 @@ fn wait_tokens_remain_pinned_until_last_waiter_returns() {
     r.release(0x1000); drop(replacement); assert!(r.entries.iter().all(Option::is_none));
 }
 #[test]
-fn wait_capacity_is_bounded_and_recovered_without_aliasing_live_tokens() {
+fn wait_registry_grows_and_reuses_storage_without_aliasing_live_tokens() {
     let mut r = WaitRegistry::new(); let mut held = Vec::new();
-    for i in 0..WAIT_LIMIT { held.push(r.acquire(i).unwrap()); }
-    assert!(matches!(r.acquire(WAIT_LIMIT), Err(Error::Exhausted)));
+    for i in 0..1025 { held.push(r.acquire(i).unwrap()); }
     assert!(Arc::ptr_eq(&held[1], &r.acquire(1).unwrap())); r.release(1);
-    r.release(0); let next = r.acquire(WAIT_LIMIT).unwrap(); assert!(!Arc::ptr_eq(&held[0], &next));
+    r.release(0); let next = r.acquire(1025).unwrap(); assert!(!Arc::ptr_eq(&held[0], &next));
     assert!(Arc::ptr_eq(&held[1], &r.find(1).unwrap()));
+}
+
+#[test]
+fn files_and_paths_grow_past_fixture_limits() {
+    let mut s=FileStore::new(isize::MAX as usize,PermissionPolicy {
+        root:permissions(),maximum_created:permissions(),allow_create:true,
+    },now(1)).unwrap();
+    for n in 0..257 {s.open(&format!("/file-{n}"),options(),now(1)).unwrap();}
+    let long=format!("/{}","p".repeat(8193));
+    let index=s.open(&long,options(),now(1)).unwrap();
+    assert_eq!(s.index(path(long.as_bytes()).unwrap()).unwrap(),index);
+    let root=s.snapshot(0).unwrap();
+    assert!(root.entries.iter().any(|e|e.name.len()==8193));
+    let paths:Vec<_>=(0..257).map(|n|format!("/resource-{n}")).collect();
+    let input:Vec<_>=paths.iter().map(|name|ResourceFile{path:name.as_bytes(),data:b"resource"}).collect();
+    let mut resources=FileStore::new(isize::MAX as usize,PermissionPolicy {
+        root:permissions(),maximum_created:permissions(),allow_create:true,
+    },now(1)).unwrap();
+    resources.install_resources(&input,now(1)).unwrap();
+    assert_eq!(resources.objects.len(),258);
 }
 
 #[test]
@@ -123,7 +142,7 @@ fn resource_import_limits_pristine_state_and_ancestor_permissions() {
     assert_eq!(s.objects.len(),1);
     let names: Vec<String> = (0..64).map(|n| alloc::format!("/d{n}/file")).collect();
     let files: Vec<ResourceFile<'_>> = names.iter().map(|p| ResourceFile {path:p.as_bytes(),data:b""}).collect();
-    assert_eq!(s.install_resources(&files,now(2)),Err(Error::Exhausted)); assert_eq!(s.objects.len(),1);
+    s.install_resources(&files,now(2)).unwrap();assert_eq!(s.objects.len(),129);
     s.open("/ordinary",options(),now(2)).unwrap();
     assert_eq!(s.install_resources(&[],now(3)),Err(Error::Busy));
     let mut s = store(); s.install_resources(&[ResourceFile {path:b"/res/fonts/a",data:b"a"}],now(2)).unwrap();

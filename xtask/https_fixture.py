@@ -49,7 +49,7 @@ def app_server_origin(value):
 def serve_desktop_client(directory, port=18444):
     """Host gateway to an existing server; this does not run a guest-owned server."""
     origin = app_server_origin(os.environ.get('ALUMINOS_APP_SERVER', DEFAULT_APP_SERVER))
-    serve(directory, handshake_timeout=30, port=port, app_server=origin)
+    serve(directory, handshake_timeout=None, port=port, app_server=origin)
 
 
 def derp_origin(value):
@@ -302,6 +302,9 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
         raise ValueError('video fixture identity mismatch')
     navigation_visit=0
     navigation_lock=threading.Lock()
+    proxy_enabled = app_server is not None or os.environ.get('ALUMINOS_DERP_ORIGIN') is not None
+    class ShortRequestBody(Exception):
+        pass
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def log_message(self, *args):
@@ -316,23 +319,43 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             import http.client
             if app_server is None:
                 port = derp_origin(origin)
-            length = int(self.headers.get('Content-Length', '0'))
-            if length < 0 or length > 16 * 1024 * 1024:
-                self.send_error(413)
+            lengths = self.headers.get_all('Content-Length', [])
+            if self.headers.get('Transfer-Encoding') is not None or len(lengths)>1:
+                self.send_error(400, 'Ambiguous request framing')
                 return True
-            body = self.rfile.read(length) if length else None
+            try:
+                length_text=lengths[0].strip() if lengths else '0'
+                if not re.fullmatch(r'[0-9]+',length_text):
+                    raise ValueError('invalid Content-Length')
+                length=int(length_text)
+            except ValueError:
+                self.send_error(400, 'Invalid Content-Length')
+                return True
+            def body_chunks():
+                remaining=length
+                while remaining:
+                    # Processing granularity only; total size comes from the
+                    # request's exact framing, never an application-size cap.
+                    chunk=self.rfile.read(min(65536,remaining))
+                    if not chunk:
+                        raise ShortRequestBody()
+                    remaining-=len(chunk)
+                    yield chunk
+            body = body_chunks() if length else None
             headers = {k:v for k,v in self.headers.items()
-                       if k.lower() not in ('host','connection','accept-encoding','content-length')}
+                       if k.lower() not in ('host','connection','accept-encoding','content-length','transfer-encoding')}
+            if lengths:
+                headers['Content-Length']=length_text
             if app_server is None:
                 connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
             else:
                 from urllib.parse import urlsplit
                 upstream = urlsplit(app_server)
                 if upstream.scheme == 'https':
-                    connection = http.client.HTTPSConnection(upstream.hostname, upstream.port, timeout=30,
+                    connection = http.client.HTTPSConnection(upstream.hostname, upstream.port, timeout=None,
                         context=ssl.create_default_context())
                 else:
-                    connection = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=30)
+                    connection = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=None)
             started = False
             try:
                 connection.request(self.command, self.path, body=body, headers=headers)
@@ -359,6 +382,9 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                         self.wfile.write(chunk)
                     self.wfile.flush()
                 if chunked: self.wfile.write(b'0\r\n\r\n')
+            except ShortRequestBody:
+                if not started:
+                    self.send_error(400, 'Incomplete request body')
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 pass
             except (OSError, http.client.HTTPException):
@@ -498,32 +524,32 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             print(f'{"BROWSER RESPONSE" if is_browser else "STRESS RESPONSE" if self.path == "/stress" else "RESPONSE"} 200 nonce={nonce}', flush=True)
     # Reuse closed connections in TIME_WAIT, never a live listener. No
     # SO_REUSEPORT: an active competing fixture must still fail to bind.
-    class BoundedThreads(http.server.ThreadingHTTPServer):
-        slots = threading.BoundedSemaphore(32)
+    class Threads(http.server.ThreadingHTTPServer):
         daemon_threads = True
-        def process_request(self, request, address):
-            self.slots.acquire()
-            try:
-                super().process_request(request, address)
-            except BaseException:
-                self.slots.release()
-                raise
-        def process_request_thread(self, request, address):
-            try:
-                super().process_request_thread(request, address)
-            finally:
-                self.slots.release()
-    class Server(BoundedThreads if stress_gate or app_server is not None or os.environ.get('ALUMINOS_DERP_ORIGIN') else http.server.HTTPServer):
+    class Server(Threads if stress_gate or proxy_enabled else http.server.HTTPServer):
         allow_reuse_address = True
         def get_request(self):
             sock, address = super().get_request()
             sock.settimeout(handshake_timeout)
+            if proxy_enabled:
+                return sock,address
+            return self.handshake(sock),address
+        def handshake(self,sock):
             try:
-                return context.wrap_socket(sock, server_side=True), address
+                return context.wrap_socket(sock, server_side=True)
             except Exception as error:
                 print(f'TLS handshake failed: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
                 sock.close()
                 raise
+        def process_request_thread(self,request,address):
+            # Proxy connections may be long-lived SSE or slow handshakes. Both
+            # belong to their own thread so accept remains available to peers.
+            if proxy_enabled:
+                try:
+                    request=self.handshake(request)
+                except Exception:
+                    return
+            super().process_request_thread(request,address)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(directory / 'server.pem', directory / 'server.key')

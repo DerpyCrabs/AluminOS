@@ -2,6 +2,20 @@
 
 Status: implemented; focused model, numerical and ARM guest verification complete.
 
+The 2026-10-31 production update replaces the profile extent quotas with
+`NumericFramePool::memory_backed`. Stable numeric indices, the free-extent AVL
+index, alignment, reservation exclusion and allocation-free lease release are
+unchanged. Metadata grows fallibly from the initialized heap; that heap must not
+reenter the frame pool. `new` retains its allocation-free fixed capacity for
+bootstrap or explicit bounded controls. Boot-input classification also admits
+the actual number of entries rather than rejecting entry 257. The profile sizes
+and measurements below describe the earlier fixed-storage implementation.
+
+Run `cargo test -p aluminos-memory -p aluminos-platform-tests` for the numerical
+and ownership controls, including 1,500 live leases, fragmented reuse, 700 boot
+islands and concurrent metadata growth. These host controls do not establish
+guest execution of the production update.
+
 A general host measurement of the existing safe NumericFramePool shows cost
 scaling nearly linearly with live extent count: allocate/drop at4096live leases
 costs about11.5µs with one free tail and27.9µs with fragmented holes for larger

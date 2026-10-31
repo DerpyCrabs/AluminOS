@@ -7,7 +7,7 @@ fn work() -> Work {
 fn submit(s: &mut Supervisor) -> Key { s.submit(work()).unwrap_or_else(|_| panic!("admission")) }
 #[test]
 fn full_data_queue_cannot_consume_terminal_reservations() {
-    let mut s = Supervisor::new(32, 128, 128).unwrap();
+    let mut s = Supervisor::new_bounded(32, 128, 128).unwrap();
     let keys: Vec<_> = (0..32).map(|_| submit(&mut s)).collect();
     assert!(matches!(s.submit(work()), Err(Rejected { reason: Rejection::Capacity, .. })));
     for _ in 0..32 { assert!(s.take_work().is_some()); }
@@ -32,7 +32,7 @@ fn full_data_queue_cannot_consume_terminal_reservations() {
 }
 #[test]
 fn retained_capacity_is_bounded_and_header_buffers_move_without_descriptors() {
-    let mut s = Supervisor::new(1, 2, 100).unwrap(); let key = submit(&mut s);
+    let mut s = Supervisor::new_bounded(1, 2, 100).unwrap(); let key = submit(&mut s);
     assert!(matches!(s.publish(key, Data::Body(vec![])), Err(Rejected { reason: Rejection::NotRunning, .. })));
     s.take_work().unwrap();
     let fields = vec![Header::new(b"a", b"b")]; let name = fields[0].name.as_ptr();
@@ -51,7 +51,7 @@ fn retained_capacity_is_bounded_and_header_buffers_move_without_descriptors() {
 }
 #[test]
 fn queued_shutdown_cancel_and_reused_slots_preserve_exact_terminal_identity() {
-    let mut s = Supervisor::new(2, 1, 16).unwrap();
+    let mut s = Supervisor::new_bounded(2, 1, 16).unwrap();
     let old = submit(&mut s); let other = submit(&mut s);
     assert!(s.cancel(old)); assert!(!s.cancel(old));
     assert_eq!(s.pending(), 1); assert_eq!(s.active(), 2);
@@ -71,7 +71,7 @@ fn queued_shutdown_cancel_and_reused_slots_preserve_exact_terminal_identity() {
 }
 #[test]
 fn delivery_leases_bound_nested_backlogs_and_reject_foreign_owners() {
-    let mut s = Supervisor::new(1, 1, 16).unwrap(); let key = submit(&mut s); drop(s.take_work());
+    let mut s = Supervisor::new_bounded(1, 1, 16).unwrap(); let key = submit(&mut s); drop(s.take_work());
     assert!(s.publish(key, Data::Body(vec![9; 16])).is_ok());
     let data = s.take_completion().unwrap();
     assert!(s.worker_finished(key, Terminal::Complete));
@@ -79,7 +79,7 @@ fn delivery_leases_bound_nested_backlogs_and_reject_foreign_owners() {
     assert!(s.complete_delivery(terminal).is_ok());
     let new = submit(&mut s); drop(s.take_work());
     assert!(matches!(s.publish(new, Data::Body(vec![0])), Err(Rejected { reason: Rejection::OutputFull, .. })));
-    let mut other = Supervisor::new(1, 1, 16).unwrap(); let foreign = submit(&mut other);
+    let mut other = Supervisor::new_bounded(1, 1, 16).unwrap(); let foreign = submit(&mut other);
     assert_ne!(key, foreign); assert!(!other.worker_finished(key, Terminal::Complete));
     let data = other.complete_delivery(data).err().expect("foreign lease rejected");
     assert!(s.complete_delivery(data).is_ok());
@@ -87,7 +87,7 @@ fn delivery_leases_bound_nested_backlogs_and_reject_foreign_owners() {
 }
 #[test]
 fn cancellation_retains_worker_capacity_until_explicit_acknowledgment() {
-    let mut s = Supervisor::new(1, 1, 16).unwrap(); let key = submit(&mut s);
+    let mut s = Supervisor::new_bounded(1, 1, 16).unwrap(); let key = submit(&mut s);
     let worker = s.take_work().unwrap();
     assert!(s.cancel(key)); let terminal = s.take_completion().unwrap();
     assert!(s.complete_delivery(terminal).is_ok());
@@ -103,7 +103,7 @@ fn cancellation_retains_worker_capacity_until_explicit_acknowledgment() {
 
 #[test]
 fn input_budget_counts_spare_capacity_without_copying_or_accepting_it() {
-    let mut supervisor = Supervisor::new(1, 1, 64).unwrap();
+    let mut supervisor = Supervisor::new_bounded(1, 1, 64).unwrap();
     let mut input = work();
     input.request.body = Vec::with_capacity(MAX_WORK_BYTES + 1);
     let pointer = input.request.body.as_ptr();
@@ -116,7 +116,7 @@ fn input_budget_counts_spare_capacity_without_copying_or_accepting_it() {
 
 #[test]
 fn retirement_includes_data_lease_after_terminal_and_request_retire() {
-    let mut s = Supervisor::new(1, 1, 16).unwrap();
+    let mut s = Supervisor::new_bounded(1, 1, 16).unwrap();
     assert!(s.retired());
     let key = submit(&mut s); drop(s.take_work());
     assert!(s.publish(key, Data::Body(vec![1])).is_ok());
@@ -129,4 +129,46 @@ fn retirement_includes_data_lease_after_terminal_and_request_retire() {
     assert!(!s.retired());
     assert!(s.complete_delivery(data).is_ok());
     assert!(s.retired());
+}
+
+#[test]
+fn ordinary_supervisor_grows_live_and_cancelled_ownership_without_copying_large_work() {
+    let mut s = Supervisor::new(1, 1, 16).unwrap();
+    let mut large = work(); large.request.body = Vec::with_capacity(MAX_WORK_BYTES + 1);
+    let pointer = large.request.body.as_ptr();
+    let first = s.submit(large).unwrap_or_else(|_| panic!("memory-backed input"));
+    let owned = s.take_work().unwrap(); assert_eq!(owned.work.request.body.as_ptr(), pointer);
+    let keys: Vec<_> = (0..129).map(|_| submit(&mut s)).collect();
+    for key in &keys { assert!(s.cancel(*key)); }
+    // Queued cancellation retains one terminal per key, but is not an admission ceiling.
+    let more: Vec<_> = (0..129).map(|_| submit(&mut s)).collect();
+    assert_eq!(s.active(),259);
+    let body = vec![9; 17]; let pointer = body.as_ptr();
+    assert!(s.publish(first, Data::Body(body)).is_ok()); // sole oversized owned record
+    let rejected = s.publish(first, Data::Body(vec![1])).err().unwrap();
+    assert_eq!(rejected.reason, Rejection::OutputFull);
+    let mut terminals = Vec::new();
+    while let Some(delivery) = s.take_completion() {
+        match &delivery.completion().output {
+            Output::Terminal(Terminal::Cancelled) => terminals.push(delivery.completion().key),
+            Output::Data(Data::Body(bytes)) => assert_eq!(bytes.as_ptr(),pointer),
+            _ => panic!("unexpected delivery"),
+        }
+        assert!(s.complete_delivery(delivery).is_ok());
+    }
+    assert_eq!(terminals,keys);
+    assert!(s.publish(first,rejected.value).is_ok());
+    let delivery = s.take_completion().unwrap(); assert!(s.complete_delivery(delivery).is_ok());
+    drop(owned); assert!(s.worker_finished(first,Terminal::Complete));
+    s.shutdown();
+    let mut finished = Vec::new();
+    while let Some(delivery) = s.take_completion() { finished.push(delivery.completion().key); assert!(s.complete_delivery(delivery).is_ok()); }
+    assert_eq!(finished.len(),more.len()+1); assert!(s.retired());
+}
+
+#[test]
+fn impossible_constructor_geometry_returns_resource_error() {
+    assert!(matches!(Supervisor::new(usize::MAX,1,1),Err(Rejection::Capacity)));
+    assert!(matches!(Supervisor::new(1,usize::MAX,1),Err(Rejection::Capacity)));
+    assert!(Supervisor::new(33,129,1).is_ok());
 }

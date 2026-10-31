@@ -33,7 +33,7 @@ impl<B:NativeServices> Runtime<B> {
     pub unsafe fn feed_publish(&self,view:u64,channel:u64,lease:u64,input:EventInput)->Result<Reply,Error>{
         let _enter=self.enter()?;
         self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
-        if input.present&!7!=0||input.kind.size>128{return Err(Error::Path);}
+        if input.present&!7!=0{return Err(Error::Path);}
         let kind=unsafe{crate::text(input.kind)}?;
         let mut paths=[None,None,None];
         for (i,bytes) in [input.path,input.old_path,input.new_path].into_iter().enumerate(){

@@ -4,6 +4,18 @@ Status: implemented; Spark host/ABI/x86 object evidence, **not browser activatio
 execution, or hardware fault evidence**. Native owner remains ADR0067. The parent
 owns final link, authentic stack admission and guest integration.
 
+The 2026-10-31 metadata update preserves the pre-heap boot manifest and table
+storage, then explicitly promotes live mapping intentions and vacant-VA metadata
+after the authentic heap is initialized. Runtime metadata grows with available
+memory; the old manifest/profile and 128-hole quotas no longer apply. Intention
+slots are admitted before descriptor publication, so committing a prepared
+mapping cannot allocate. Alias checks, exact mapping identities, hardware table
+capacity, bounded publication journals, existing large-allocation chunking and
+failed-owner quarantine remain unchanged. `cargo test -p aluminos-memory` checks
+8,194 simultaneous intentions with both encoders, dynamic lookup, rejected
+transactions without descriptor mutation, and fragmented VA reuse. Earlier
+finite limits and guest evidence below describe the original implementation.
+
 ## Preserved boundary and authority
 
 The pre-VM capabilities archive remains immutable at

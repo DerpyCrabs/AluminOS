@@ -33,6 +33,12 @@ pub enum Observation {
 /// poll may synchronously dispatch this runtime. No hook panics/unwinds.
 /// fatal terminates the component/image without unwinding on invariant failure.
 /// Ordinary quit never terminates the owner; caller lifecycle remains intact.
+/// The memory-backed constructor additionally requires a fallible global
+/// allocator usable on admitted producer contexts under the local Mask and
+/// runtime metadata mutex. Its heap lock is innermost: allocation must not enter
+/// Runtime/Host, schedule, invoke foreign code or unwind, and callers must not
+/// enter Runtime while holding that allocator's lock. Fixed constructors never
+/// allocate queue metadata.
 pub unsafe trait NativeServices: Sync {
     /// Default-disabled bounded observer. Called outside metadata/mask guards;
     /// must not allocate, schedule, call foreign code, reenter or unwind.
@@ -84,6 +90,7 @@ pub struct Runtime<B: NativeServices + 'static, const N: usize> {
     state: spin::Mutex<State<N>>,
     epoch: AtomicU64,
     native_capacity: usize,
+    memory_backed_foreign: bool,
 }
 // The mutex protects opaque queue metadata, not foreign payload access. Only
 // the fixed owner takes/executes/destroys captures; unsafe enqueue authenticates
@@ -96,6 +103,18 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     /// Reserve capture capacity for owner-delivered native completions. Both
     /// quotas include active callbacks/destructors; ordering remains one FIFO.
     pub fn with_native_capacity(backend: &'static B, native_capacity: usize) -> Self {
+        Self::construct(backend,native_capacity,false)
+    }
+    /// Keep the inline/native reservation, admitting additional foreign captures
+    /// through fallible allocator-backed metadata. All captures, including
+    /// cancelled and active callbacks/destructors, remain owned until retirement.
+    /// No callback/destructor executes during admission or cancellation. Actual
+    /// metadata allocation failure returns the capture from try_enqueue and is
+    /// terminal through the non-fallible ownership-transfer ABI.
+    pub fn with_memory_backed_foreign_capacity(backend:&'static B,native_capacity:usize)->Self {
+        Self::construct(backend,native_capacity,true)
+    }
+    fn construct(backend:&'static B,native_capacity:usize,memory_backed_foreign:bool)->Self {
         if !backend.is_current_context() || !backend.is_owner_thread() || N == 0 || native_capacity > N {
             backend.fatal();
         }
@@ -109,6 +128,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             }),
             epoch: AtomicU64::new(0),
             native_capacity,
+            memory_backed_foreign,
         }
     }
     fn state<R>(&self, f: impl FnOnce(&mut State<N>) -> R) -> R {
@@ -171,12 +191,15 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
         if task.run.is_none() || task.destroy.is_none() { self.backend.fatal(); }
         let token = self.state(|s| {
             let full = if native { s.native_owned == self.native_capacity }
-                else { s.owned - s.native_owned == N - self.native_capacity };
+                else { !self.memory_backed_foreign && s.owned - s.native_owned == N - self.native_capacity };
             let capture = Capture { task, native, timer: (B::TIMER_TRACE || B::IDLE_TRACE) && timer };
             if full { return Err(capture); }
-            match s.queue.enqueue(capture, due) {
-                Ok(token) => { s.owned += 1; if native { s.native_owned += 1; } Ok(token) }
-                Err((queue::Failure::Full, capture)) => Err(capture),
+            let admitted=if !self.memory_backed_foreign {s.queue.enqueue(capture,due)}
+                else if native {s.queue.enqueue_reserved(capture,due,self.native_capacity)}
+                else {s.queue.enqueue_foreign(capture,due,self.native_capacity)};
+            match admitted {
+                Ok(token) => { s.owned=s.owned.checked_add(1).unwrap_or_else(||self.backend.fatal()); if native { s.native_owned += 1; } Ok(token) }
+                Err((queue::Failure::Full | queue::Failure::Allocation, capture)) => Err(capture),
                 Err(_) => self.backend.fatal(),
             }
         });

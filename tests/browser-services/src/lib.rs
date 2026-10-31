@@ -101,6 +101,28 @@ mod tests {
         };
         assert!(unsafe { copy_request(&r) }.is_err());
     }
+    #[test]
+    fn request_storage_admits_real_paths_headers_and_body_above_old_policy_caps() {
+        let method=vec![b'X';40];let mut url=b"https://example.org/".to_vec();url.extend(vec![b'a';9000]);
+        let mut body=vec![0xaa;8*1024*1024+1];
+        let fields=(0..140).map(|i|(format!("X-Field-{i}").into_bytes(),vec![b'v';200])).collect::<Vec<_>>();
+        let mut headers=fields.iter().map(|(name,value)|Header{name:Bytes::from_slice(name),value:Bytes::from_slice(value)}).collect::<Vec<_>>();
+        let large=vec![b'z';17000];headers.push(Header{name:Bytes::from_slice(b"X-Large"),value:Bytes::from_slice(&large)});
+        let input=Request{id:1,method:Bytes::from_slice(&method),url:Bytes::from_slice(&url),body:Bytes::from_slice(&body),headers:headers.as_ptr(),header_count:headers.len(),cache_mode:0};
+        // SAFETY: every descriptor borrows the live allocations above. The
+        // adapter must return owned storage before those allocations mutate.
+        let (_,copied)=unsafe{copy_request_with_origin(&input)}.unwrap();
+        url.fill(b'x');body[0]=0;
+        assert_eq!(copied.method,method);assert_eq!(copied.path.len(),9001);
+        assert_eq!(copied.body.len(),8*1024*1024+1);assert_eq!(copied.body[0],0xaa);
+        assert_eq!(copied.headers.len(),141);assert_eq!(copied.headers.last().unwrap().value,large);
+    }
+    #[test]
+    fn legal_dns_authority_with_port_is_not_capped_at_255_bytes() {
+        let host=format!("{}.{}.{}.{}","a".repeat(63),"b".repeat(63),"c".repeat(63),"d".repeat(61));
+        let (origin,path)=origin_request_path(format!("https://{host}:65535/ok").as_bytes()).unwrap();
+        assert_eq!(origin.server_name.len(),253);assert_eq!(origin.authority.len(),259);assert_eq!(path,b"/ok");
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,21 @@ use aluminos_scene::{
 const BGRA: PixelFormat = PixelFormat::Bgra8Premultiplied;
 
 #[test]
+fn memory_backed_pool_exceeds_native_32_surface_quota_without_losing_readers() {
+    let mut pool=SurfacePool::memory_backed();let mut ids=Vec::new();let mut readers=Vec::new();
+    for value in 0..130u8 {
+        let id=pool.create(1,1,4,BGRA).unwrap();let frame=pool.begin_write(id).unwrap();
+        frame.bytes_mut().copy_from_slice(&[value,0,0,255]);pool.finish_write(id).unwrap();
+        ids.push(id);readers.push(pool.image(id).unwrap());
+    }
+    assert_eq!(pool.create(u32::MAX,1,0,BGRA),Err(SurfaceError::Frame(Error::InvalidFrame)));
+    for (index,id) in ids.into_iter().enumerate() {
+        assert_eq!(pool.begin_write(id).unwrap_err(),SurfaceError::RetainedReaders);
+        pool.release(id).unwrap();assert_eq!(readers[index].bytes(),&[index as u8,0,0,255]);
+    }
+}
+
+#[test]
 fn identical_publication_has_no_damage_and_keeps_the_surface_read_only() {
     let mut pool = SurfacePool::new(1);
     let id = pool.create(64, 33, 272, BGRA).unwrap();

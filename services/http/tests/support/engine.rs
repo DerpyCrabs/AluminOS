@@ -146,3 +146,24 @@ fn readiness_clock_failure_invalidates_engine_until_drop() {
     assert!(!engine.ready());
     assert_eq!(engine.poll_at(11), Err(aluminos_http::engine::Error::Failed));
 }
+
+#[test]
+fn memory_backed_engine_accepts_more_than_old_request_and_transport_ceilings() {
+    let (network, mut wire, ..) = setup(); let (root, _) = fixture();
+    let mut engine = Engine::new(network);
+    let mut supervisor = Supervisor::new(1,1,64).unwrap();
+    let keys: Vec<_> = (0..129).map(|_| admit(&mut supervisor,&mut engine,root.clone())).collect();
+    assert_eq!(engine.active(),129); assert_eq!(engine.live(),129);
+    wire.fault = true; engine.poll(&mut wire,1).unwrap();
+    assert_eq!(engine.pending(),129);
+    let mut delivered = Vec::new();
+    while engine.pending()!=0 {
+        engine.flush(&mut supervisor,64).unwrap();
+        while let Some(delivery) = supervisor.take_completion() {
+            assert!(matches!(delivery.completion().output,Output::Terminal(Terminal::Http(_))));
+            delivered.push(delivery.completion().key);
+            complete(&mut supervisor,delivery);
+        }
+    }
+    assert_eq!(delivered,keys); assert_eq!(engine.active(),0); assert!(supervisor.retired());
+}

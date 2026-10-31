@@ -7,16 +7,6 @@ use self::alloc::vec::Vec;
 use crate::boot_memory::Image;
 use aluminos_memory::{PAGE_SIZE, PhysAddr, PhysRange, frames::FrameError};
 
-const MAP_LIMIT: usize = 256;
-// The ARM-only Google profile needs occupied leases plus separating free
-// fragments, not just MAP_CAPACITY entries. Reserve twice that bound plus512
-// entries for permanent/unpublished leases and initial usable islands. This is
-// a finite diagnostic allowance, not a guarantee for arbitrary fragmentation.
-// Other images retain512; ownership/coalescing/failure semantics are unchanged.
-const EXTENT_LIMIT: usize = if cfg!(feature = "test-browser-google") {
-    2 * crate::boot_memory::MAP_CAPACITY + 2 * MAP_LIMIT
-} else { 512 };
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     AlreadyAcquired,
@@ -75,14 +65,9 @@ pub(crate) fn usable_ranges(
         .ok_or(Error::InvalidRange)?;
     let mut all = Vec::<PhysRange>::new();
     let mut usable = Vec::new();
-    all.try_reserve(MAP_LIMIT).map_err(|_| Error::Capacity)?;
-    usable
-        .try_reserve(MAP_LIMIT + 1)
-        .map_err(|_| Error::Capacity)?;
     for (start, length, is_usable) in entries {
-        if all.len() == MAP_LIMIT {
-            return Err(Error::Capacity);
-        }
+        all.try_reserve(1).map_err(|_|Error::Capacity)?;
+        usable.try_reserve(2).map_err(|_|Error::Capacity)?;
         let range =
             PhysRange::new(PhysAddr::new(start), length).map_err(|_| Error::InvalidRange)?;
         if all.iter().any(|prior| prior.overlaps(range)) {
@@ -157,9 +142,6 @@ mod owned {
             ACQUIRED
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| Error::AlreadyAcquired)?;
-            if entries.len() > MAP_LIMIT {
-                return Err(Error::Capacity);
-            }
             let usable = usable_ranges(
                 image,
                 entries.iter().map(|entry| {
@@ -176,7 +158,7 @@ mod owned {
                     return Err(Error::Unmapped);
                 }
             }
-            let pool = NumericFramePool::new(&usable, &[])?;
+            let pool = NumericFramePool::memory_backed(&usable, &[])?;
             Ok(Self {
                 frames: Frames { pool, hhdm },
                 active,
@@ -194,7 +176,7 @@ mod owned {
     /// acquire/release mutex; zeroing uses the exclusive lease after unlocking.
     /// No internal metadata or mutable mapping owner escapes to callers.
     pub struct Frames {
-        pool: NumericFramePool<EXTENT_LIMIT>,
+        pool: NumericFramePool<0>,
         hhdm: u64,
     }
     impl Frames {
@@ -234,7 +216,7 @@ mod owned {
     /// Exclusive initialized bytes. Slice borrows keep this non-cloneable lease
     /// alive; dropping it returns the allocation only after all borrows end.
     pub struct Pages<'a> {
-        lease: FrameLease<'a, EXTENT_LIMIT>,
+        lease: FrameLease<'a, 0>,
         backing: Backing,
     }
     impl Pages<'_> {

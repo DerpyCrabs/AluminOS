@@ -53,7 +53,8 @@ fn framing_and_resource_failures_are_terminal() {
         .unwrap();
     assert!(p.eof().is_err());
     let mut p = Response::new(10, false);
-    assert!(p.feed(&vec![b'x'; 16385]).is_err());
+    assert!(p.feed(&vec![b'x'; 16385]).is_ok());
+    assert!(p.eof().is_err());
 }
 
 #[test]
@@ -181,14 +182,16 @@ fn chunked_rejects_ambiguity_invalid_data_and_limits() {
     let mut p = Response::new(10, false);
     p.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
         .unwrap();
-    assert!(p.feed(&vec![b'1'; 4097]).is_err());
+    let mut overflowing = vec![b'1'; 4097]; overflowing.extend_from_slice(b"\r\n");
+    assert!(p.feed(&overflowing).is_err());
     let mut p = Response::new(10, false);
     p.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
         .unwrap();
     for _ in 0..128 {
         p.feed(b"X-Trace: b\r\n").unwrap();
     }
-    assert!(p.feed(b"X-Trace: b\r\n").is_err());
+    p.feed(b"X-Trace: b\r\n\r\n").unwrap();
+    assert!(p.complete());
     let mut p = Response::new(10, false);
     p.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
         .unwrap();
@@ -196,7 +199,9 @@ fn chunked_rejects_ambiguity_invalid_data_and_limits() {
     for _ in 0..4 {
         p.feed(line.as_bytes()).unwrap();
     }
-    assert!(p.feed(line.as_bytes()).is_err());
+    p.feed(line.as_bytes()).unwrap();
+    p.feed(b"\r\n").unwrap();
+    assert!(p.complete());
 }
 #[test]
 fn chunked_metadata_does_not_create_head_or_bodyless_bodies() {
@@ -214,4 +219,29 @@ fn chunked_metadata_does_not_create_head_or_bodyless_bodies() {
         p.feed(b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n")
             .is_err()
     );
+}
+
+#[test]
+fn request_and_response_metadata_and_streamed_bodies_exceed_old_policy_ceilings() {
+    let mut path = vec![b'/']; path.extend(vec![b'a'; 9000]);
+    let method = vec![b'M'; 40];
+    let headers: Vec<_> = (0..141).map(|_| Header::new(b"X-Large", &vec![b'b'; 17000])).collect();
+    let body = vec![7; 8*1024*1024+1];
+    let request = request(&method, &path, b"example.test", &headers, &body).unwrap();
+    assert!(request.ends_with(&body));
+    let mut parser = Response::new(usize::MAX, false);
+    let mut head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len()).into_bytes();
+    for _ in 0..141 { head.extend_from_slice(b"X-Metadata: "); head.extend(vec![b'b'; 17000]); head.extend_from_slice(b"\r\n"); }
+    head.extend_from_slice(b"\r\n");
+    let events = parser.feed(&head).unwrap();
+    assert!(matches!(&events[0], Event::Headers {headers,..} if headers.len()==142));
+    let mut received = 0;
+    for chunk in body.chunks(65536) {
+        for event in parser.feed(chunk).unwrap() { if let Event::Body(bytes) = event { received += bytes.len(); assert!(bytes.iter().all(|b| *b==7)); } }
+    }
+    assert_eq!(received, body.len()); assert!(parser.complete());
+    let mut parser = Response::new(1,false);
+    parser.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+    let mut extension = b"1;x=".to_vec(); extension.extend(vec![b'a'; 9000]); extension.extend_from_slice(b"\r\nz\r\n0\r\n\r\n");
+    parser.feed(&extension).unwrap(); assert!(parser.complete());
 }

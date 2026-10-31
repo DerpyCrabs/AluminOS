@@ -17,7 +17,7 @@ pub enum Error {
 
 /// Add page-rounded storage for a nonzero byte request to the existing allocator.
 /// Each call needs one contiguous physical lease; separate calls may be disjoint.
-/// No allocations can span regions. At most MAX_REGIONS additions are supported.
+/// No allocations can span regions. Descriptor storage grows fallibly from RAM.
 /// Metadata OOM and lease failures are recoverable, without publishing a region.
 ///
 /// # Safety

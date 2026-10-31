@@ -1,17 +1,20 @@
-//! Bounded numeric frame accounting, not physical memory access authority.
+//! Numeric frame accounting, not physical memory access authority.
 //!
 //! No constructor here establishes that RAM exists or is exclusively owned.
 //! A future trusted boot adapter must acquire authentic usable RAM once before
 //! using these decisions for mappings or writes. No DMA address is produced.
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+use alloc::vec::Vec;
+use core::ops::{Deref,DerefMut};
 use crate::{PAGE_SIZE, PhysAddr, PhysRange};
 use spin::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
     Overlap,
-    /// The final extent partition would exceed the fixed metadata bound.
+    /// Metadata storage could not admit the final extent partition.
     Capacity,
     InvalidRequest,
     Overflow,
@@ -48,8 +51,16 @@ impl Extent {
     };
 }
 
+enum Entries<const N:usize> { Fixed([Extent;N]), Memory(Vec<Extent>) }
+impl<const N:usize> Deref for Entries<N> {
+    type Target=[Extent];
+    fn deref(&self)->&[Extent] {match self {Self::Fixed(entries)=>entries,Self::Memory(entries)=>entries}}
+}
+impl<const N:usize> DerefMut for Entries<N> {
+    fn deref_mut(&mut self)->&mut [Extent] {match self {Self::Fixed(entries)=>entries,Self::Memory(entries)=>entries}}
+}
 struct State<const N: usize> {
-    entries: [Extent; N],
+    entries: Entries<N>,
     len: usize,
     head: Index,
     tail: Index,
@@ -57,6 +68,22 @@ struct State<const N: usize> {
     unused: Index,
 }
 impl<const N: usize> State<N> {
+    // Numeric indices never move when the vector grows. No physical owner or
+    // borrowed node escapes this lock; released leases need no new metadata.
+    fn prepare_slots(&mut self, needed:usize)->Result<(),FrameError> {
+        let available=self.entries.len()-self.len;
+        if available>=needed {return Ok(());}
+        let Entries::Memory(entries)=&mut self.entries else{return Err(FrameError::Capacity);};
+        let additional=needed-available;
+        let end=entries.len().checked_add(additional).filter(|end|*end<=NONE as usize).ok_or(FrameError::Capacity)?;
+        entries.try_reserve(additional).map_err(|_|FrameError::Capacity)?;
+        while entries.len()<end {
+            let index=entries.len() as Index;
+            entries.push(Extent{left:self.unused,..Extent::EMPTY});
+            self.unused=index;
+        }
+        Ok(())
+    }
     fn node(&self, i: Index) -> Extent {
         self.entries[i as usize]
     }
@@ -185,9 +212,7 @@ impl<const N: usize> State<N> {
             self.index_free(i);
             return Ok(());
         }
-        if self.len == N {
-            return Err(FrameError::Capacity);
-        }
+        self.prepare_slots(1)?;
         let i = self.take_slot();
         self.entries[i as usize] = Extent {
             start,
@@ -230,7 +255,7 @@ impl<const N: usize> State<N> {
             if let Some(end) = start.checked_add(bytes) {
                 if end <= n.end {
                     let extra = usize::from(start > n.start) + usize::from(end < n.end);
-                    if extra <= N - self.len {
+                    if extra <= self.entries.len() - self.len {
                         return Some((i, start, end));
                     }
                     *failure = FrameError::Capacity;
@@ -283,9 +308,10 @@ impl<const N: usize> State<N> {
     }
 }
 
-/// Concurrent numeric allocator with at most N partition extents.
-/// Both free and leased extents consume metadata; N is not a frame count.
-/// Acquire/Release guards never escape; no method calls external code while locked.
+/// Concurrent numeric allocator with explicit fixed or memory-backed metadata.
+/// Both free and leased extents consume metadata; N bounds only fixed pools.
+/// Acquire/Release guards never escape. Memory-backed pools may ask the heap
+/// for numeric metadata while locked; the heap must never reenter this pool.
 /// IRQ handlers must not call the pool: this lock does not mask local interrupts.
 /// Forgotten or permanently retained leases remain unavailable.
 pub struct NumericFramePool<const N: usize> {
@@ -299,6 +325,14 @@ impl<const N: usize> NumericFramePool<N> {
     /// The typed ranges enforce alignment/nonempty/checked endpoints. An error
     /// discards the entire construction; no range is silently truncated or lost.
     pub fn new(usable: &[PhysRange], reserved: &[PhysRange]) -> Result<Self, FrameError> {
+        Self::construct(usable,reserved,Entries::Fixed([Extent::EMPTY;N]))
+    }
+    /// Ordinary owners grow numeric metadata fallibly with actual fragmentation.
+    /// This grants no physical-access authority and retains the same lease rules.
+    pub fn memory_backed(usable:&[PhysRange],reserved:&[PhysRange])->Result<Self,FrameError> {
+        Self::construct(usable,reserved,Entries::Memory(Vec::new()))
+    }
+    fn construct(usable:&[PhysRange],reserved:&[PhysRange],entries:Entries<N>)->Result<Self,FrameError> {
         for (i, range) in usable.iter().enumerate() {
             if usable[..i].iter().any(|prior| prior.overlaps(*range)) {
                 return Err(FrameError::Overlap);
@@ -308,16 +342,17 @@ impl<const N: usize> NumericFramePool<N> {
         if N > NONE as usize {
             return Err(FrameError::Capacity);
         }
+        let count=entries.len();
         let mut state = State {
-            entries: [Extent::EMPTY; N],
+            entries,
             len: 0,
             head: NONE,
             tail: NONE,
             root: NONE,
-            unused: if N == 0 { NONE } else { 0 },
+            unused: if count == 0 { NONE } else { 0 },
         };
-        for i in 0..N {
-            state.entries[i].left = if i + 1 < N { (i + 1) as Index } else { NONE };
+        for i in 0..count {
+            state.entries[i].left = if i + 1 < count { (i + 1) as Index } else { NONE };
         }
         // Select ranges in address order without a heap or an input-size bound.
         let mut previous_end = 0;
@@ -388,6 +423,9 @@ impl<const N: usize> NumericFramePool<N> {
             .checked_mul(PAGE_SIZE)
             .ok_or(FrameError::Overflow)?;
         let mut state = self.state.lock();
+        // At most two splits are needed. Failed metadata growth still permits
+        // exact fits or fits using existing slots; no physical state is changed.
+        let _=state.prepare_slots(2);
         let mut failure = FrameError::OutOfMemory;
         let Some((index, start, end)) = state.find_fit(state.root, bytes, alignment, &mut failure)
         else {

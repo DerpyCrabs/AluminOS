@@ -161,3 +161,26 @@ fn aligned_x86_metadata_geometry_and_overflow_reject_without_consumption() {
     assert!(overflow.reserve_aligned(0x1000,0x10000).is_err());
     assert_eq!(overflow.reserve(0x1000).unwrap().start(),u64::MAX-0x3fff);
 }
+
+#[path = "../../../arch/aarch64/owned_ranges.rs"] mod arm_ranges;
+macro_rules! promoted_holes {
+    ($module:ident)=>{{
+        let mut arena=$module::Arena::<128>::new(0x1000,0x1000000);
+        let first=arena.reserve(4096).unwrap(); // A live reservation survives promotion.
+        arena.enable_memory_backed().unwrap();
+        let mut owners=(0..1200).map(|_|Some(arena.reserve(4096).unwrap())).collect::<Vec<_>>();
+        for index in (0..1200).step_by(2) {assert!(arena.release(owners[index].take().unwrap()).unwrap());}
+        let replacements=(0..600).map(|_|arena.reserve(4096).unwrap()).collect::<Vec<_>>();
+        for (index,span) in replacements.iter().enumerate() {assert_eq!(span.start(),0x2000+index as u64*8192);}
+        for index in (1..1200).step_by(2) {assert_eq!(owners[index].unwrap().start(),0x2000+index as u64*4096);}
+        assert_eq!(first.start(),0x1000);
+        assert!(arena.reserve_aligned(4096,3*4096).is_err());
+        for span in owners.into_iter().flatten().chain(replacements) {assert!(arena.release(span).unwrap());}
+        assert!(arena.release(first).unwrap());
+        assert_eq!(arena.reserve(0xfff000).unwrap().start(),0x1000);
+    }}
+}
+#[test]
+fn promoted_free_va_metadata_retains_every_hole_and_live_span_on_both_architectures() {
+    promoted_holes!(ranges);promoted_holes!(arm_ranges);
+}

@@ -1,41 +1,58 @@
 //! Reserved ownership slots. Metadata remains readable while an owner is edited.
 #![forbid(unsafe_code)]
+extern crate alloc;
+use alloc::vec::Vec;
 use spin::Mutex;
 struct Slot<T, V> { reserved: bool, value: Option<T>, view: Option<V> }
-pub struct Records<T, V, const N: usize> { slots: Mutex<[Slot<T, V>; N]> }
+enum Storage<T,V,const N:usize> { Fixed([Slot<T,V>;N]), Memory(Vec<Slot<T,V>>) }
+impl<T,V,const N:usize> Storage<T,V,N> {
+    fn slice(&self)->&[Slot<T,V>] {match self {Self::Fixed(s)=>s,Self::Memory(s)=>s}}
+    fn slice_mut(&mut self)->&mut [Slot<T,V>] {match self {Self::Fixed(s)=>s,Self::Memory(s)=>s}}
+    fn available(&mut self)->Option<usize> {
+        if let Some(index)=self.slice().iter().position(|s|!s.reserved&&s.value.is_none()) {return Some(index);}
+        let Self::Memory(slots)=self else{return None;};
+        slots.try_reserve(1).ok()?;
+        let index=slots.len();slots.push(Slot{reserved:false,value:None,view:None});Some(index)
+    }
+}
+pub struct Records<T, V, const N: usize> { slots: Mutex<Storage<T,V,N>> }
 pub struct Lease<'a, T, V: Copy, const N: usize> {
     records: &'a Records<T, V, N>, index: usize, value: Option<T>, view: Option<V>,
 }
 impl<T, V: Copy, const N: usize> Records<T, V, N> {
-    pub const fn new() -> Self { Self { slots: Mutex::new([const { Slot { reserved: false, value: None, view: None } }; N]) } }
+    pub const fn new() -> Self { Self { slots: Mutex::new(Storage::Fixed([const { Slot { reserved: false, value: None, view: None } }; N])) } }
+    /// Stable indices, fallible metadata growth, and no owner movement across a
+    /// live lease: leased values are retained by the Lease, never a slot borrow.
+    pub const fn memory_backed()->Self {Self {slots:Mutex::new(Storage::Memory(Vec::new()))}}
+    pub fn len(&self)->usize {self.slots.lock().slice().len()}
     pub fn reserve(&self) -> Option<Lease<'_, T, V, N>> {
         let mut slots = self.slots.lock();
-        let index = slots.iter().position(|s| !s.reserved && s.value.is_none())?;
-        slots[index].reserved = true;
+        let index = slots.available()?;
+        slots.slice_mut()[index].reserved = true;
         Some(Lease { records: self, index, value: None, view: None })
     }
     pub fn edit(&self, matches: impl Fn(V) -> bool) -> Option<Lease<'_, T, V, N>> {
         let mut slots = self.slots.lock();
-        let index = slots.iter().position(|s| s.view.is_some_and(&matches))?;
-        let slot = &mut slots[index];
+        let index = slots.slice().iter().position(|s| s.view.is_some_and(&matches))?;
+        let slot = &mut slots.slice_mut()[index];
         if slot.reserved { return None; }
         slot.reserved = true;
         Some(Lease { records: self, index, value: slot.value.take(), view: slot.view })
     }
-    pub fn view(&self, index: usize) -> Option<V> { self.slots.lock().get(index)?.view }
+    pub fn view(&self, index: usize) -> Option<V> { self.slots.lock().slice().get(index)?.view }
     /// Only copy metadata under the lock; no callbacks or owner access.
-    pub fn views(&self) -> [Option<V>; N] {
+    pub fn views(&self) -> Vec<Option<V>> {
         let slots = self.slots.lock();
-        core::array::from_fn(|i| slots[i].view)
+        slots.slice().iter().map(|s|s.view).collect()
     }
     /// Predicate only compares copy metadata; never reenter, block or dispatch.
     pub fn find(&self, matches: impl Fn(V) -> bool) -> Option<V> {
-        self.slots.lock().iter().filter_map(|s| s.view).find(|v| matches(*v))
+        self.slots.lock().slice().iter().filter_map(|s| s.view).find(|v| matches(*v))
     }
     /// Quiescent owner removal: a concurrently leased record cannot be removed.
     pub fn remove(&self, index: usize) -> Option<T> {
         let mut slots = self.slots.lock();
-        let slot = slots.get_mut(index)?;
+        let slot = slots.slice_mut().get_mut(index)?;
         if slot.reserved { return None; }
         slot.view = None;
         slot.value.take()
@@ -50,13 +67,13 @@ impl<T, V: Copy, const N: usize> Lease<'_, T, V, N> {
     }
     pub fn update(&mut self, view: V) {
         self.view = Some(view);
-        self.records.slots.lock()[self.index].view = Some(view);
+        self.records.slots.lock().slice_mut()[self.index].view = Some(view);
     }
 }
 impl<T, V: Copy, const N: usize> Drop for Lease<'_, T, V, N> {
     fn drop(&mut self) {
         let mut slots = self.records.slots.lock();
-        let slot = &mut slots[self.index];
+        let slot = &mut slots.slice_mut()[self.index];
         assert!(slot.reserved && slot.value.is_none(), "exclusive slot lease");
         slot.value = self.value.take();
         slot.view = self.view;
@@ -109,5 +126,45 @@ mod tests {
             }
         });
         assert!(records.views().iter().all(Option::is_none));
+    }
+    #[test]
+    fn memory_backed_growth_keeps_active_leases_and_quarantined_owners() {
+        use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+        struct Owner { id:usize, drops:Arc<AtomicUsize> }
+        impl Drop for Owner {fn drop(&mut self){self.drops.fetch_add(1,Ordering::SeqCst);}}
+        let drops=Arc::new(AtomicUsize::new(0));
+        let records=Records::<Owner,(usize,bool),1>::memory_backed();
+        let mut first=records.reserve().unwrap();first.set(Owner{id:0,drops:drops.clone()},(0,true));
+        for id in 1..600 {
+            let mut lease=records.reserve().unwrap();lease.set(Owner{id,drops:drops.clone()},(id,false));
+        }
+        assert_eq!(records.len(),600);assert_eq!(records.views().iter().flatten().count(),600);
+        assert_eq!(drops.load(Ordering::SeqCst),0);
+        assert_eq!(first.value().id,0);assert_eq!(records.view(0),Some((0,true)));
+        assert!(records.edit(|v|v.0==0).is_none());assert!(records.remove(0).is_none());
+        first.update((0,false));drop(first);
+        assert_eq!(drops.load(Ordering::SeqCst),0,"departed/quarantined owners remain retained");
+        for index in 0..records.len() {assert_eq!(records.remove(index).unwrap().id,index);}
+        assert_eq!(drops.load(Ordering::SeqCst),600);
+        assert!(records.views().iter().all(Option::is_none));
+        assert!(records.reserve().is_some());assert_eq!(records.len(),600,"vacant indices are reused without shifting live leases");
+    }
+    #[test]
+    fn concurrent_memory_growth_preserves_every_record_identity() {
+        let records=Records::<usize,usize,1>::memory_backed();
+        std::thread::scope(|scope| {
+            for producer in 0..4 {
+                let records=&records;
+                scope.spawn(move || {
+                    for index in 0..100 {
+                        let id=producer*100+index;
+                        let mut lease=records.reserve().unwrap();lease.set(id,id);
+                    }
+                });
+            }
+        });
+        assert_eq!(records.len(),400);
+        let mut views=records.views().into_iter().flatten().collect::<Vec<_>>();views.sort_unstable();
+        assert_eq!(views,(0..400).collect::<Vec<_>>());
     }
 }

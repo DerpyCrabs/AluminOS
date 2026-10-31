@@ -50,6 +50,15 @@ paused outside these repairs.
 The user has stopped further freeze-reproduction and timing experiments. Fix
 the concrete input/lifecycle and rendering hot-path defects already identified;
 use focused regressions and consolidate the build instead of repeating old runs.
+All test execution, including unit tests and expected-failure binaries, belongs
+on the remote architecture's runner: ARM on Sparks, x86 on `mind`.
+Local negative tests produced desktop crash notifications;
+do not run more tests locally or alter desktop/core-dump/notification settings.
+Remove OS-introduced application/count/byte/time ceilings, using fallible owned
+storage and backpressure rather than larger constants. Retain real protocol,
+representation, hardware and ownership checks. Primary OS frontend port policy
+changes use a separate authenticated native-capacity candidate; original inputs
+remain preserved and LibWeb/LibJS/Skia algorithms stay unchanged.
 
 The desktop must use the user's existing local app server on port3001, with a
 configurable external HTTP(S) server. The current host gateway is a client path,

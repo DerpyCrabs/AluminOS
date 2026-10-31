@@ -34,7 +34,7 @@ impl Chrome {
   if key==Key::Escape && !had_preedit {return Ok(Some(Action::Close));}
   if key==Key::Enter {
    let text=self.editor.display().text;
-   if text.len()>8192 || !text.starts_with("https://") || text.len()<=8 || text.chars().any(|c|c.is_control()||c.is_whitespace()) {
+   if !text.starts_with("https://") || text.len()<=8 || text.chars().any(|c|c.is_control()||c.is_whitespace()) {
     self.invalid=true;return Ok(None);
    }
    return Ok(Some(Action::Navigate(String::from(text))));

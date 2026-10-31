@@ -54,7 +54,8 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     assert_eq!(aluminos_derp_v1_live(view),1);assert_eq!(aluminos_derp_v1_live(999),0);
     let mut storage=[0;8192];let mut output=TargetOutput{path:storage.as_mut_ptr(),capacity:1,size:0,kind:0,reader:0};
     assert_eq!(unsafe{aluminos_derp_v1_ready(view,&mut output)},1);
-    output.capacity=storage.len();
+    assert_eq!(output.size,5);
+    output.capacity=5; // Exact demand, rather than a fixed bridge minimum.
     assert_eq!(unsafe{aluminos_derp_v1_ready(view,&mut output)},0);
     assert_eq!(&storage[..output.size],b"Media");assert_eq!(output.kind,0);
     assert_eq!(unsafe{aluminos_derp_v1_ready(view,&mut output)},1);
@@ -63,6 +64,29 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     unsafe {
         assert_eq!(aluminos_derp_v1_open(view,bytes("arm-notes.txt"),0),0);
         assert_eq!(aluminos_derp_v1_open(view,bytes(""),0),0);
+        let path="long/".to_string()+&"x".repeat(65536);
+        let long_view=STATE.with(|state|{
+            let mut state=state.borrow_mut();let(w,d,r)=state.as_mut().unwrap();
+            let app=w.open(d,r,Target::new(&path,Kind::Image,false).unwrap(),bounds).unwrap();r.view(app).unwrap().0
+        });
+        let mut out=TargetOutput{path:core::ptr::null_mut(),capacity:0,size:0,kind:0,reader:0};
+        // A demand query does not consume the native ready handshake.
+        assert_eq!(aluminos_derp_v1_ready(long_view,&mut out),1);assert_eq!(out.size,path.len());
+        let mut buffer=vec![0;out.size];out.path=buffer.as_mut_ptr();out.capacity=buffer.len();
+        assert_eq!(aluminos_derp_v1_ready(long_view,&mut out),0);
+        assert_eq!(&buffer[..out.size],path.as_bytes());assert_eq!(out.kind,1);
+        assert_eq!(aluminos_derp_v1_ready(long_view,&mut out),1);
+        let mut many:Vec<String>=(0..2048).map(|i|format!("entry-{i}")).collect();
+        *many.last_mut().unwrap()=path.clone();
+        let inputs:Vec<_>=many.iter().map(|path|bytes(path)).collect();
+        assert_eq!(aluminos_derp_v1_copy(view,inputs.as_ptr(),inputs.len(),0),0);
+        let mut info=ClipboardInfo::default();assert_eq!(aluminos_derp_v1_clipboard_info(view,&mut info),0);
+        assert_eq!(info.count,2048);
+        out.path=core::ptr::null_mut();out.capacity=0;out.size=0;
+        assert_eq!(aluminos_derp_v1_clipboard_item(view,info.generation,2047,&mut out),1);
+        assert_eq!(out.size,path.len());out.path=buffer.as_mut_ptr();out.capacity=buffer.len();
+        assert_eq!(aluminos_derp_v1_clipboard_item(view,info.generation,2047,&mut out),0);
+        assert_eq!(&buffer[..out.size],path.as_bytes());
     }
     RUNTIME.open(view,String::new(),false).expect("legacy root opening remains supported");
     OPENS.with(|p|assert_eq!(&*p.borrow(),&["arm-notes.txt","",""]));
@@ -83,6 +107,7 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     // SAFETY: every descriptor/buffer is our initialized stack storage; null
     // cases deliberately exercise rejection before access, never invalid ranges.
     unsafe {
+        output.capacity=storage.len();
         assert_eq!(aluminos_derp_v1_clipboard_info(other,&mut info),0);assert_eq!(info.count,1);assert_eq!(info.cut,0);
         let initial=info.generation;assert!(initial>0);
         assert_eq!(aluminos_derp_v1_clipboard_info(other,core::ptr::null_mut()),1);

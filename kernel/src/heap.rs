@@ -13,8 +13,6 @@ use core::{
 };
 
 pub const ARENA_BYTES: usize = 8 * 1024 * 1024;
-/// Explicit descriptor capacity, excluding the bootstrap arena.
-pub const MAX_REGIONS: usize = 64;
 const PAGE: usize = 4096;
 const UNIT: usize = 16;
 const UNITS: usize = ARENA_BYTES / UNIT;
@@ -29,8 +27,13 @@ struct State {
     ready: bool,
     used: [usize; WORDS],
     index: [Node; WORDS - 1],
-    regions: [Option<Region>; MAX_REGIONS],
+    regions: Option<Vec<Region>>,
     capacity: usize,
+}
+impl State {
+    fn regions(&self)->impl Iterator<Item=&Region> {
+        core::iter::successors(self.regions.as_ref().map(|r|&r[0]),|region|region.next.as_ref().map(|r|&r[0]))
+    }
 }
 
 /// Declare as a static with `#[global_allocator]`; initialize after takeover.
@@ -60,7 +63,7 @@ impl BootstrapHeap {
                 ready: false,
                 used: [0; WORDS],
                 index: BOOT_SHAPE.all_free(),
-                regions: [const { None }; MAX_REGIONS],
+                regions: None,
                 capacity: ARENA_BYTES,
             }),
         }
@@ -112,9 +115,7 @@ impl BootstrapHeap {
         self.with_state(|state| {
             occupied_bytes(&state.used)
                 + state
-                    .regions
-                    .iter()
-                    .flatten()
+                    .regions()
                     .map(|r| occupied_bytes(&r.used))
                     .sum::<usize>()
         })
@@ -131,7 +132,7 @@ impl BootstrapHeap {
         let base=self.arena.0.get() as usize;
         self.with_state(|state| state.ready && (
             BOOT_SHAPE.find(&state.index,&state.used,base,layout).is_some()
-            || state.regions.iter().flatten().any(|region| match region.shape {
+            || state.regions().any(|region| match region.shape {
                 Some(shape)=>shape.find(&region.index,&region.used,region.base as usize,layout).is_some(),
                 None=>find(&region.used,region.bytes/UNIT,region.base as usize,layout).is_some(),
             })
@@ -139,7 +140,7 @@ impl BootstrapHeap {
     }
 
     pub(crate) fn has_growth_slot(&self) -> bool {
-        self.with_state(|state| state.ready && state.regions.iter().any(Option::is_none))
+        self.with_state(|state| state.ready)
     }
 
     /// Publish prepared metadata atomically without allocating under the lock.
@@ -156,12 +157,18 @@ impl BootstrapHeap {
     /// is permitted with no Host/allocator lock held; growth invokes no foreign
     /// code and must not reenter the service or relinquish producer ownership.
     pub(crate) unsafe fn publish(&'static self, region: Region) -> Result<(), GrowError> {
-        let mut pending = Some(region);
+        if !self.has_growth_slot() {return Err(GrowError::NotReady);}
+        // Allocate descriptor ownership before taking the allocator lock. Its
+        // publication below neither allocates nor moves any existing region.
+        let mut descriptor=Vec::new();
+        descriptor.try_reserve_exact(1).map_err(|_|GrowError::Metadata)?;
+        descriptor.push(region);
+        let mut pending = Some(descriptor);
         self.with_state(|state| {
             if !state.ready {
                 return Err(GrowError::NotReady);
             }
-            let region = pending.as_ref().ok_or(GrowError::InvalidRange)?;
+            let region = &pending.as_ref().ok_or(GrowError::InvalidRange)?[0];
             let start = region.base as usize;
             let end = start + region.bytes; // checked by prepare
             // Reject the entire static, including metadata, not only its arena.
@@ -171,9 +178,7 @@ impl BootstrapHeap {
                 .ok_or(GrowError::InvalidRange)?;
             if overlaps(start, end, image_start, image_end)
                 || state
-                    .regions
-                    .iter()
-                    .flatten()
+                    .regions()
                     .any(|r| overlaps(start, end, r.base as usize, r.base as usize + r.bytes))
             {
                 return Err(GrowError::Overlap);
@@ -182,12 +187,9 @@ impl BootstrapHeap {
                 .capacity
                 .checked_add(region.bytes)
                 .ok_or(GrowError::Capacity)?;
-            let slot = state
-                .regions
-                .iter_mut()
-                .find(|slot| slot.is_none())
-                .ok_or(GrowError::Capacity)?;
-            *slot = pending.take();
+            let mut region=pending.take().ok_or(GrowError::InvalidRange)?;
+            region[0].next=state.regions.take();
+            state.regions=Some(region);
             state.capacity = capacity;
             Ok(())
         })
@@ -237,6 +239,7 @@ pub(crate) struct Region {
     used: Vec<usize>,
     shape: Option<Shape>,
     index: Vec<Node>,
+    next: Option<Vec<Region>>,
 }
 impl Region {
     pub(crate) fn prepare(base: *mut u8, bytes: usize) -> Result<Self, GrowError> {
@@ -264,7 +267,7 @@ impl Region {
             index.resize(shape.node_count(), Node::EMPTY);
             shape.rebuild(&mut index, &used);
         }
-        Ok(Self { base, bytes, used, shape, index })
+        Ok(Self { base, bytes, used, shape, index, next:None })
     }
 
     #[cfg(test)]
@@ -373,7 +376,8 @@ unsafe impl GlobalAlloc for BootstrapHeap {
             if let Some(offset) = reserve_indexed(&mut state.used, &mut state.index, BOOT_SHAPE, base as usize, layout) {
                 return base.wrapping_add(offset);
             }
-            for region in state.regions.iter_mut().flatten() {
+            let mut current=state.regions.as_mut().map(|r|&mut r[0]);
+            while let Some(region)=current {
                 let offset = match region.shape {
                     Some(shape) => reserve_indexed(&mut region.used, &mut region.index, shape, region.base as usize, layout),
                     None => reserve(&mut region.used, region.bytes / UNIT, region.base as usize, layout),
@@ -381,6 +385,7 @@ unsafe impl GlobalAlloc for BootstrapHeap {
                 if let Some(offset) = offset {
                     return region.base.wrapping_add(offset);
                 }
+                current=region.next.as_mut().map(|r|&mut r[0]);
             }
             core::ptr::null_mut()
         })
@@ -399,7 +404,8 @@ unsafe impl GlobalAlloc for BootstrapHeap {
                     BOOT_SHAPE.refresh(&mut state.index, &state.used, first / WORD_BITS, (first + count).div_ceil(WORD_BITS));
                     return;
                 }
-                for region in state.regions.iter_mut().flatten() {
+                let mut current=state.regions.as_mut().map(|r|&mut r[0]);
+                while let Some(region)=current {
                     let base = region.base as usize;
                     if address >= base && address - base < region.bytes {
                         let first = (address - base) / UNIT;
@@ -409,6 +415,7 @@ unsafe impl GlobalAlloc for BootstrapHeap {
                         }
                         return;
                     }
+                    current=region.next.as_mut().map(|r|&mut r[0]);
                 }
             });
         }

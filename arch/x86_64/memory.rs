@@ -52,6 +52,14 @@ pub struct Active {
     root: u64,
 }
 impl Active {
+    /// Numeric metadata promotion only; call after the authentic heap is ready.
+    /// Retained boot intentions, hardware tables and journals stay unchanged.
+    pub(crate) fn enable_memory_backed_metadata(&mut self)->Result<(),&'static str> {
+        self._tables.as_mut().ok_or("mapping owner poisoned")?
+            .enable_memory_backed_metadata().map_err(|_|"mapping metadata allocation")?;
+        self.owned_ranges.enable_memory_backed()
+    }
+
     #[cfg(feature="test-smp")]
     pub(crate) fn secondary_boot(&self) -> Result<transition::SecondaryBoot, &'static str> {
         let now=mapping_capture(self.mapping_snapshot).map_err(|_|"secondary controls")?;

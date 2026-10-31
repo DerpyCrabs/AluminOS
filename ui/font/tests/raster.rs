@@ -1,4 +1,4 @@
-use aluminos_font::{Error, Font, MAX_TEXT_BYTES};
+use aluminos_font::{Error, Font};
 use aluminos_scene::Color;
 
 #[test]
@@ -87,26 +87,28 @@ fn bounds_controls_and_invalid_fonts_are_rejected() {
     let color = Color::rgba(255, 255, 255, 255);
     for (text, size, width) in [
         ("x", 0, 20),
-        ("x", 49, 20),
         ("x", 20, 0),
-        ("x", 20, 4097),
         ("a\nb", 20, 20),
         ("\t", 20, 20),
     ] {
         assert!(font.draw_line(text, size, color, width).is_err());
     }
     assert!(matches!(
-        font.draw_line(&"x".repeat(MAX_TEXT_BYTES + 1), 20, color, 80),
-        Err(Error::LimitExceeded)
-    ));
-    assert!(matches!(
-        font.draw_line(&"x".repeat(1025), 20, color, 80),
-        Err(Error::LimitExceeded)
-    ));
-    assert!(matches!(
         font.draw_line("\u{10ffff}", 20, color, 80),
         Err(Error::MissingGlyph)
     ));
+}
+
+#[test]
+fn text_fonts_and_rasters_are_limited_by_storage_and_coordinates() {
+    let font=Font::embedded().unwrap();let color=Color::rgba(255,255,255,255);
+    let text="x".repeat(8193);
+    let line=font.draw_line(&text,20,color,8193).unwrap();
+    assert_eq!(line.frame.width(),8193);
+    assert_eq!(line.metrics.caret_x(text.len()),Some(line.metrics.boundaries().last().unwrap().x));
+    for size in [1,49,256] {assert!(font.draw_line("x",size,color,300).is_ok());}
+    let mut bytes=aluminos_font::EMBEDDED_FONT.to_vec();bytes.resize(2*1024*1024,0);
+    assert!(Font::parse(&bytes).is_ok());
 }
 
 #[test]

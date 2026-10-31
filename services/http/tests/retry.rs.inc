@@ -8,7 +8,7 @@ fn run(case: Case) -> Vec<Event> {
     let (root, config) = fixture_config();
     let (_, wrong_config) = fixture_config();
     let mut tls = rustls::ServerConnection::new(config.clone()).unwrap();
-    let mut manager = Manager::new(network);
+    let mut manager = Manager::new_bounded(network);
     let mut req = request();
     if matches!(case,Case::Head){req.method=b"HEAD".to_vec();}
     if matches!(case, Case::PostUnsent | Case::PostSent) { req.method=b"POST".to_vec(); }

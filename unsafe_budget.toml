@@ -307,13 +307,14 @@ version = 1
 "services/executor/src/queue.rs" = 0
 "services/executor/src/lib.rs" = 12
 "services/executor/tests/owner.rs" = 33
+"services/executor/tests/memory_backed.rs" = 18 # Real allocator failure, exclusive Send captures and owner-only lifecycle callbacks.
 "personality/browser-runtime/tests/owner.rs" = 29
 "personality/browser-services/src/lib.rs" = 34
 "kernel/src/browser_services.rs" = 10
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
 "kernel/src/browser_owner.rs" = 24 # Explicit sole-engine local-desktop heap growth under IRQ mask with genuine Frames.
 "kernel/src/browser_diagnostics.rs" = 0
-"tests/browser-services/src/lib.rs" = 22 # Owned large-resize snapshot fixture; no production unsafe increase.
+"tests/browser-services/src/lib.rs" = 23 # Owned large-resize snapshot and live owned-ABI request buffer fixtures; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
 "personality/libc/runtime/src/range_index.rs" = 0
 
@@ -337,6 +338,7 @@ version = 1
 "services/http/src/worker.rs" = 0
 "services/http/tests/client.rs" = 0
 "services/http/tests/worker.rs" = 0
+"services/http/tests/allocation.rs" = 7 # Test-only System allocator delegation for actual fallible admission/ownership regressions.
 "services/http/tests/http.rs" = 0
 "tests/browser-activation/parser-tests.rs" = 0
 "tests/personality-backend/browser_calls.rs" = 10
@@ -585,7 +587,7 @@ version = 1
 
 "ui/desktop/src/proof.rs" = 0
 "kernel/src/derp_native.rs" = 14 # ADR0130 concrete owner adapter / deterministic retirement harness.
-"personality/derp-desktop/tests/owner_adapter.rs" = 13 # ADR0130 concrete owner adapter / deterministic retirement harness.
+"personality/derp-desktop/tests/owner_adapter.rs" = 14 # Test-only actual owner adapter, retirement and typed image-launch regression.
 
 "xtask/src/desktop_media.rs" = 0 # Explicit host-only combined profile input selection.
 "xtask/tests/desktop_media.rs" = 0 # Closed ARM desktop/media launch regressions.
@@ -621,3 +623,5 @@ version = 1
 "xtask/src/x86_candidate.rs" = 0 # Closed separately authenticated candidate selection.
 "xtask/tests/x86_candidate.rs" = 0
 "tests/shell-replay/fixtures/interaction-service.rs" = 3 # Test-only single-owner NativeServices and authentic C ABI exports.
+
+# Native-capacity actual-body host fixtures; no native/production unsafe.

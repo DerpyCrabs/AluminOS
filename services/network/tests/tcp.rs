@@ -82,7 +82,9 @@ impl Device for Peer {
         c
     }
 }
-fn setup() -> (
+fn setup() -> (Network, Wire, Peer, Interface, SocketSet<'static>, smoltcp::iface::SocketHandle) { setup_policy(true) }
+fn setup_policy(bounded: bool) -> (Network, Wire, Peer, Interface, SocketSet<'static>, smoltcp::iface::SocketHandle) { setup_config(bounded,1000) }
+fn setup_config(bounded: bool, timeout_ms: u32) -> (
     Network,
     Wire,
     Peer,
@@ -117,13 +119,14 @@ fn setup() -> (
     );
     socket.listen(443).unwrap();
     let handle = sockets.add(socket);
-    let net = Network::new(
+    let constructor = if bounded { Network::new_bounded } else { Network::new };
+    let net = constructor(
         Config {
             address: [10, 0, 2, 15],
             prefix_len: 24,
             gateway: Some([10, 0, 2, 2]),
             random_seed: 123,
-            connect_timeout_ms: 1000,
+            connect_timeout_ms: timeout_ms,
         },
         &wire,
         0,
@@ -448,4 +451,69 @@ fn cancelling_or_expiring_one_dns_query_preserves_its_siblings() {
         let next = network.start_resolve_ipv4([10,0,2,2], "next.example", base+100).unwrap();
         network.cancel_resolve(next).unwrap();
     }
+}
+
+#[test]
+fn memory_backed_network_grows_connections_and_shared_dns_queries() {
+    let (mut network, ..) = setup_policy(false);
+    let ids: Vec<_> = (0..129).map(|_| network.connect(endpoint(), 0).unwrap()).collect();
+    let queries: Vec<_> = (0..129).map(|_| network.start_resolve_ipv4([10,0,2,2], "example.test", 0).unwrap()).collect();
+    for id in &ids { assert_eq!(network.state(*id), Ok(State::Connecting)); }
+    for query in queries { network.cancel_resolve(query).unwrap(); assert_eq!(network.resolve_result(query,0), Err(Error::InvalidQuery)); }
+    for id in ids { network.release(id).unwrap(); assert_eq!(network.state(id), Err(Error::InvalidConnection)); }
+}
+
+#[test]
+fn full_port_namespace_reuses_distinct_remote_tuples_and_keeps_exact_live_tuples() {
+    let (mut network,mut wire,mut peer,mut iface,mut sockets,server_a)=setup_policy(false);
+    let mut server=tcp::Socket::new(tcp::SocketBuffer::new(vec![0;8192]),tcp::SocketBuffer::new(vec![0;8192]));
+    server.listen(444).unwrap();let server_b=sockets.add(server);
+    let other=Endpoint {address:[10,0,2,2],port:444};
+    let closed=network.connect(endpoint(),0).unwrap();
+    wire.busy=true;network.poll(&mut wire,1001).unwrap();assert_eq!(network.state(closed),Ok(State::Failed));
+    let held=network.connect(endpoint(),1001).unwrap(); // local port2, remote443
+    let mut reused=None;let mut crossing=None;let mut previous=held;
+    // Two deterministic complete namespace crossings, without retaining a large
+    // socket set. The first wrap admits port2 for remote444; the second skips
+    // port2 for remote443 because that exact live tuple is still owned.
+    for cycle in 0..131071 {
+        let destination=if cycle==65534 {other}else{endpoint()};
+        let id=network.connect(destination,1001).unwrap();assert_ne!(id,previous);assert_ne!(id,held);
+        match cycle {65534=>reused=Some(id),131069=>crossing=Some(id),_=>{network.release(id).unwrap();assert_eq!(network.state(id),Err(Error::InvalidConnection));}}
+        previous=id;
+    }
+    let reused=reused.unwrap();let crossing=crossing.unwrap();
+    assert_eq!(network.state(held),Ok(State::Connecting));assert_eq!(network.state(reused),Ok(State::Connecting));
+    wire.busy=false;let mut tuples=std::collections::BTreeSet::new();
+    for now in 1001..1020 {
+        network.poll(&mut wire,now).unwrap();
+        for packet in wire.output.borrow().iter() {
+            if packet.len()>=54&&packet[12..14]==[8,0]&&packet[23]==6 {
+                let tcp=14+usize::from(packet[14]&15)*4;
+                if packet.len()>tcp+13&&packet[tcp+13]&0x12==2 {
+                    tuples.insert((u16::from_be_bytes([packet[tcp],packet[tcp+1]]),u16::from_be_bytes([packet[tcp+2],packet[tcp+3]])));
+                }
+            }
+        }
+        iface.poll(Instant::from_millis(now as i64),&mut peer,&mut sockets);
+    }
+    assert_eq!(tuples,[(2,443),(2,444),(3,443)].into_iter().collect(),"actual SYN tuples across two full namespace crossings");
+    assert_eq!(network.state(held),Ok(State::Connected));assert_eq!(network.state(reused),Ok(State::Connected));
+    sockets.get_mut::<tcp::Socket>(server_a).send_slice(b"first remote").unwrap();
+    sockets.get_mut::<tcp::Socket>(server_b).send_slice(b"second remote").unwrap();
+    for now in 1020..1040 {network.poll(&mut wire,now).unwrap();iface.poll(Instant::from_millis(now as i64),&mut peer,&mut sockets);}
+    assert_eq!(network.receive(held),Ok(Received::Bytes(b"first remote".to_vec())));
+    assert_eq!(network.receive(reused),Ok(Received::Bytes(b"second remote".to_vec())));
+    for id in [held,reused,crossing]{network.release(id).unwrap();}
+    assert_eq!(network.state(closed),Ok(State::Failed),"allocation retains another caller's terminal identity");network.release(closed).unwrap();
+}
+
+#[test]
+fn absent_timeout_does_not_expire_a_connecting_socket_after_a_large_clock_advance() {
+    let (mut network,mut wire,..)=setup_config(false,0);wire.busy=true;
+    let id=network.connect(endpoint(),0).unwrap();
+    for now in [60_001,u64::from(u32::MAX)+1] {
+        network.poll(&mut wire,now).unwrap();assert_eq!(network.state(id),Ok(State::Connecting));
+    }
+    network.release(id).unwrap();assert_eq!(network.state(id),Err(Error::InvalidConnection));
 }

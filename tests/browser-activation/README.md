@@ -1,5 +1,11 @@
 # Browser activation checks
 
+`python3 -B tests/browser-activation/test_runtime_capacity.py` executes the actual
+BrowserGuest executor constructor with a host contract backend: 1,281 queued
+timers must retire in order without inline callbacks/destructors. It also checks
+the actual SMP HTTP reservation. Browser foreign work can spill into available
+memory; explicit fixed-capacity executor tests retain their bounded constructors.
+
 Only Spark2/3; maximum eight jobs. No VM or guest acceptance.
 `verify-spark.py` builds focused Rust tests for the actual shared filesystem tar
 parser and validates the frozen resource tar when ALUMINOS_RESOURCE_TAR is set.

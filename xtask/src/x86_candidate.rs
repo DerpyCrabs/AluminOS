@@ -1,6 +1,14 @@
 //! Separate x86 CPU presentation selection; original archive pins stay intact.
 use std::path::PathBuf;
-pub const CANDIDATE: &str = "cpuvideo-x86-02@3af58c3580281c193fd8ec82c014fc0d55ba4da42ea7b8c9b3028588e5f84022";
+pub const CPU_PRESENTATION_CANDIDATE: &str = "cpuvideo-x86-02@3af58c3580281c193fd8ec82c014fc0d55ba4da42ea7b8c9b3028588e5f84022";
+pub const CANDIDATE: &str = "native-capacity-x86-02@825f8ca0b46eabaf84f088564397a98c2cf04f16c7c7c403b532594672c9dabe";
+pub fn freezer(selection:&str)->Result<&'static str,String> {
+    match selection {
+        CANDIDATE=>Ok("toolchains/cxx/native-capacity/package.py"),
+        CPU_PRESENTATION_CANDIDATE=>Ok("toolchains/cxx/cpu-video/x86_candidate.py"),
+        _=>Err("unrecognized x86 candidate".into()),
+    }
+}
 pub const ORIGINAL: &str = "system-input-02";
 pub fn select(allowed: bool, has_original_overrides: bool, value: Option<String>, store: Option<PathBuf>) -> Result<Option<(String,PathBuf)>,String> {
     let Some(value)=value else {
@@ -12,7 +20,7 @@ pub fn select(allowed: bool, has_original_overrides: bool, value: Option<String>
         if store.is_some(){return Err("original x86 closure does not use a trial store".into());}
         return Ok(None);
     }
-    if value!=CANDIDATE || has_original_overrides{return Err("exact x86 CPU candidate required; original input overrides cannot be ignored".into());}
+    if freezer(&value).is_err() || has_original_overrides{return Err("exact x86 candidate required; original input overrides cannot be ignored".into());}
     let store=store.ok_or("x86 candidate requires ALUMINOS_X86_TRIAL_STORE")?;
     if !store.is_absolute() || !store.is_dir() || !store.canonicalize().is_ok_and(|path|path==store){return Err("x86 trial store must be a real canonical absolute directory".into());}
     Ok(Some((value,store)))

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -46,7 +47,7 @@ struct Interaction {
     Web::HTML::FormAssociatedTextControlElement* control(){return as_if<Web::HTML::FormAssociatedTextControlElement>(m_editor.ptr());}
     static bool same(AluminosInteractionSession a,AluminosInteractionSession b){return a.client==b.client&&a.generation==b.generation;}
     static void release(AluminosInteractionEdits e){if(e.release)e.release(e.owner);}
-    static bool valid(AluminosInteractionEdits const& e){return e.count<=8&&(!e.count||(e.edits&&e.release));}
+    static bool valid(AluminosInteractionEdits const& e){return e.count<=std::numeric_limits<ptrdiff_t>::max()/sizeof(AluminosInteractionEdit)&&(!e.count||(e.edits&&e.release));}
     u32 apply(AluminosInteractionResult result){auto status=result.status;release(result.edits);return status;}
     u32 snapshot(AluminosInteractionFrontendState&){std::abort();}
     u32 clipboard(u32){std::abort();}u32 history(bool){std::abort();}

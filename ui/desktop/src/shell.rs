@@ -58,11 +58,13 @@ impl Registry {
         if !self.adopting || view.0==0 || self.entries.iter().any(|e|e.live.is_some_and(|(w,v)|w==window || v==view)) {return Err(Error::InvalidNode);}
         let bounds=desktop.bounds(window).ok_or(Error::InvalidNode)?;
         let next=view.0.checked_add(1).ok_or(Error::InvalidNode)?;
+        self.entries.try_reserve(1).map_err(|_|Error::NoSpace)?;
         let app=AppWindowId(Self::allocate(&mut self.next_app)?);
         self.next_view=self.next_view.max(next);
         self.entries.push(Entry{app,role,bounds,color,live:Some((window,view)),closing:None,reflowed:None});Ok(app)
     }
     pub fn create(&mut self, desktop: &mut Desktop, role: WindowRole, bounds: Rect, color: Color) -> Result<AppWindowId, Error> {
+        self.entries.try_reserve(1).map_err(|_|Error::NoSpace)?;
         let app=AppWindowId(Self::allocate(&mut self.next_app)?);
         let view=ViewId(Self::allocate(&mut self.next_view)?);
         let window=desktop.add_window(bounds,color)?;

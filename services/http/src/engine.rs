@@ -4,18 +4,10 @@ use alloc::{collections::VecDeque, vec::Vec};
 use aluminos_net::NetworkDevice;
 use aluminos_network::Network;
 use aluminos_tls::{Runtime, TimeSource};
-use crate::{client::{self, Event, Manager, RequestId}, worker::{
+use crate::{client::{Event, Manager, RequestId}, worker::{
     Completion, Data, Destination, Key, Output, Rejection, Submission, Supervisor, Terminal,
 }};
 
-/// A Body event consumes at least one byte from at most MAX_INPUT plaintext per
-/// active session. Allow headers, diagnostics and Finish plus queued failures.
-/// This is deliberately independent of the smaller consumer output queue.
-pub const MAX_PENDING_RECORDS: usize = client::MAX_SESSIONS * (aluminos_tls::MAX_INPUT + 4)
-    + client::MAX_QUEUED_REQUESTS;
-/// Retained payload/header capacities, excluding record metadata. Record count
-/// bounds metadata separately. No second poll batch is retained concurrently.
-pub const MAX_PENDING_DATA_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Pending, Capacity, Duplicate, Missing, Event, OutputBudget, Failed }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -34,7 +26,7 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new(network: Network) -> Self {
-        Self { manager: Manager::new(network), entries: Vec::with_capacity(client::MAX_QUEUED_REQUESTS),
+        Self { manager: Manager::new(network), entries: Vec::new(),
             pending: VecDeque::new(), diagnostics: Diagnostics::default(), failed: false }
     }
     pub fn active(&self) -> usize { self.entries.len() }
@@ -62,7 +54,9 @@ impl Engine {
         runtime: &'static Runtime, now_ms: u64) -> Result<(), Error> {
         self.checked()?;
         if !self.pending.is_empty() { return self.fail(Error::Pending); }
-        if self.entries.len() == client::MAX_QUEUED_REQUESTS { return self.fail(Error::Capacity); }
+        if self.entries.try_reserve(1).is_err() || self.pending.try_reserve(1).is_err() {
+            return self.fail(Error::Capacity);
+        }
         if self.entries.iter().any(|e| e.key == submission.key) { return self.fail(Error::Duplicate); }
         let Submission { key, work } = submission;
         let result = match work.destination {
@@ -84,8 +78,7 @@ impl Engine {
         self.checked()?;
         if !self.pending.is_empty() { return self.fail(Error::Pending); }
         let events = self.manager.poll(device, now_ms);
-        if events.len() > MAX_PENDING_RECORDS { return self.fail(Error::OutputBudget); }
-        let mut bytes = 0usize;
+        if self.pending.try_reserve(events.len()).is_err() { return self.fail(Error::OutputBudget); }
         for event in events {
             let id = match &event {
                 Event::Retrying { id, .. } | Event::TlsFailure { id, .. } | Event::Headers { id, .. }
@@ -107,10 +100,6 @@ impl Engine {
                     Output::Terminal(match result { Ok(()) => Terminal::Complete, Err(e) => Terminal::Http(e) })
                 }
             };
-            if let Output::Data(data) = &output {
-                bytes = bytes.saturating_add(data.retained_bytes());
-                if bytes > MAX_PENDING_DATA_BYTES { return self.fail(Error::OutputBudget); }
-            }
             self.pending.push_back(Completion { key, output });
         }
         Ok(())

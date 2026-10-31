@@ -4,11 +4,11 @@ extern crate alloc;
 pub mod client;
 pub mod worker;
 pub mod engine;
-use alloc::{string::ToString, vec::Vec};
+use alloc::vec::Vec;
 
-const HEADER_LIMIT: usize = 16_384;
-const HEADER_COUNT: usize = 128;
-pub const BODY_LIMIT: usize = 8 * 1024 * 1024;
+/// Default streamed-body policy: checked usize accounting, not a byte quota.
+/// Individual owned buffers are admitted by fallible Vec allocation.
+pub const BODY_LIMIT: usize = usize::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
@@ -65,6 +65,22 @@ fn decimal(bytes: &[u8]) -> Result<usize, Error> {
     })
 }
 
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    out.try_reserve(bytes.len()).map_err(|_| Error::Limit)?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+fn copy(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    append(&mut out, bytes)?;
+    Ok(out)
+}
+fn push<T>(out: &mut Vec<T>, item: T) -> Result<(), Error> {
+    out.try_reserve(1).map_err(|_| Error::Limit)?;
+    out.push(item);
+    Ok(())
+}
+
 /// Build an origin-form HTTP/1.1 request. Caller binds authority to the actual
 /// TLS name and route, and strips URL fragments. No socket/fd enters this API.
 /// Hop-by-hop/framing headers are generated here, never accepted from callers.
@@ -76,21 +92,24 @@ pub fn request(
     body: &[u8],
 ) -> Result<Vec<u8>, Error> {
     if method.is_empty()
-        || method.len() > 32
         || !method.iter().copied().all(token)
         || path.first() != Some(&b'/')
-        || path.len() > 8192
         || !path.iter().all(|b| (33..=126).contains(b) && *b != b'#')
         || authority.is_empty()
-        || authority.len() > 255
         || !authority
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(b))
     {
         return Err(Error::Invalid);
     }
-    if headers.len() > HEADER_COUNT || body.len() > BODY_LIMIT {
-        return Err(Error::Limit);
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    let mut length = body.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (length % 10) as u8;
+        length /= 10;
+        if length == 0 { break; }
     }
     let mut out = Vec::new();
     for part in [
@@ -100,10 +119,10 @@ pub fn request(
         b" HTTP/1.1\r\nHost: ",
         authority,
         b"\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: ",
-        body.len().to_string().as_bytes(),
+        &digits[start..],
         b"\r\n",
     ] {
-        out.extend_from_slice(part);
+        append(&mut out, part)?;
     }
     for h in headers {
         if h.name.is_empty() || !h.name.iter().copied().all(token) || !value(&h.value) {
@@ -124,22 +143,13 @@ pub fn request(
         {
             return Err(Error::Unsupported);
         }
-        if out
-            .len()
-            .checked_add(h.name.len())
-            .and_then(|n| n.checked_add(h.value.len()))
-            .and_then(|n| n.checked_add(4))
-            .is_none_or(|n| n > HEADER_LIMIT - 2)
-        {
-            return Err(Error::Limit);
-        }
-        out.extend_from_slice(&h.name);
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(&h.value);
-        out.extend_from_slice(b"\r\n");
+        append(&mut out, &h.name)?;
+        append(&mut out, b": ")?;
+        append(&mut out, &h.value)?;
+        append(&mut out, b"\r\n")?;
     }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
+    append(&mut out, b"\r\n")?;
+    append(&mut out, body)?;
     Ok(out)
 }
 
@@ -159,9 +169,6 @@ pub struct Response {
     chunk: Option<Chunk>,
     line: Vec<u8>,
     decoded: usize,
-    trailer_bytes: usize,
-    trailer_count: usize,
-    header_line_len: usize,
     header: Vec<u8>,
     remaining: Option<usize>,
     limit: usize,
@@ -175,12 +182,9 @@ impl Response {
             chunk: None,
             line: Vec::new(),
             decoded: 0,
-            trailer_bytes: 0,
-            trailer_count: 0,
-            header_line_len: 0,
             header: Vec::new(),
             remaining: None,
-            limit: max_body.min(BODY_LIMIT),
+            limit: max_body,
             head: head_request,
             done: false,
             failed: false,
@@ -217,7 +221,7 @@ impl Response {
                 match chunk {
                     Chunk::Data(remaining) => {
                         let n = remaining.min(input.len());
-                        events.push(Event::Body(input[..n].to_vec()));
+                        push(&mut events, Event::Body(copy(&input[..n])?))?;
                         input = &input[n..];
                         self.chunk = Some(if remaining == n {
                             Chunk::Cr
@@ -242,9 +246,6 @@ impl Response {
                         });
                     }
                     Chunk::Size | Chunk::Trailers => {
-                        if self.line.len() == 4096 {
-                            return Err(Error::Limit);
-                        }
                         let b = input[0];
                         input = &input[1..];
                         if b == b'\n' && self.line.last() != Some(&b'\r')
@@ -252,13 +253,7 @@ impl Response {
                         {
                             return Err(Error::Invalid);
                         }
-                        self.line.push(b);
-                        if matches!(chunk, Chunk::Trailers) {
-                            self.trailer_bytes += 1;
-                            if self.trailer_bytes > HEADER_LIMIT {
-                                return Err(Error::Limit);
-                            }
-                        }
+                        push(&mut self.line, b)?;
                         if self.line.ends_with(b"\r\n") {
                             let line = &self.line[..self.line.len() - 2];
                             if matches!(chunk, Chunk::Size) {
@@ -275,12 +270,8 @@ impl Response {
                                 });
                             } else if line.is_empty() {
                                 self.done = true;
-                                events.push(Event::Complete);
+                                push(&mut events, Event::Complete)?;
                             } else {
-                                self.trailer_count += 1;
-                                if self.trailer_count > HEADER_COUNT {
-                                    return Err(Error::Limit);
-                                }
                                 validate_trailer(line)?;
                             }
                             self.line.clear();
@@ -289,36 +280,26 @@ impl Response {
                 }
             } else if let Some(remaining) = self.remaining {
                 let n = remaining.min(input.len());
-                events.push(Event::Body(input[..n].to_vec()));
+                push(&mut events, Event::Body(copy(&input[..n])?))?;
                 input = &input[n..];
                 self.remaining = Some(remaining - n);
                 if remaining == n {
                     self.done = true;
-                    events.push(Event::Complete);
+                    push(&mut events, Event::Complete)?;
                 }
             } else {
-                if self.header.len() == HEADER_LIMIT {
-                    return Err(Error::Limit);
-                }
-                self.header.push(input[0]);
+                push(&mut self.header, input[0])?;
                 input = &input[1..];
-                self.header_line_len += 1;
-                if self.header_line_len > 4096 {
-                    return Err(Error::Limit);
-                }
-                if self.header.ends_with(b"\r\n") {
-                    self.header_line_len = 0;
-                }
                 if self.header.ends_with(b"\r\n\r\n") {
                     let (status, headers, length) = self.headers()?;
-                    events.push(Event::Headers { status, headers });
+                    push(&mut events, Event::Headers { status, headers })?;
                     self.remaining = length;
                     if length.is_none() {
                         self.chunk = Some(Chunk::Size);
                     }
                     if length == Some(0) {
                         self.done = true;
-                        events.push(Event::Complete);
+                        push(&mut events, Event::Complete)?;
                     }
                 }
             }
@@ -349,9 +330,6 @@ impl Response {
             if name.is_empty() || !name.bytes().all(token) || !value(v.as_bytes()) {
                 return Err(Error::Invalid);
             }
-            if headers.len() == HEADER_COUNT {
-                return Err(Error::Limit);
-            }
             let v = trim(v.as_bytes());
             if name.eq_ignore_ascii_case("transfer-encoding") {
                 if chunked {
@@ -372,7 +350,7 @@ impl Response {
                 }
                 length = Some(decimal(v)?);
             }
-            headers.push(Header::new(name.as_bytes(), v));
+            push(&mut headers, Header { name: copy(name.as_bytes())?, value: copy(v)? })?;
         }
         if chunked && length.is_some() {
             return Err(Error::Invalid);
@@ -396,7 +374,7 @@ impl Response {
     }
 }
 
-// RFC 9112 section 7.1: extensions are bounded, syntax checked, and ignored.
+// RFC 9112 section 7.1: extensions are syntax checked and ignored.
 fn chunk_size(line: &[u8]) -> Result<usize, Error> {
     let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
     if digits == 0 {

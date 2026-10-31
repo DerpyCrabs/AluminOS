@@ -14,10 +14,6 @@ macro_rules! backend_failure {
     }};
 }
 
-const FILE_LIMIT: usize = 128;
-const WAIT_LIMIT: usize = 64;
-const TASK_LIMIT: usize = 64;
-const PATH_LIMIT: usize = 4096;
 
 // Pure admission/population helpers shared by real backend and focused host tests.
 fn file_view_plan(m:Metadata,offset:u64,length:usize,access:MappingAccess,view:FileView,max_pages:u64)->Result<(usize,usize)>{
@@ -57,7 +53,6 @@ fn valid_time(t: Timestamp) -> Result<Timestamp> {
     if t.nanos >= 1_000_000_000 { Err(Error::Invalid) } else { Ok(t) }
 }
 fn path(bytes: &[u8]) -> Result<&str> {
-    if bytes.len() > PATH_LIMIT { return Err(Error::NameTooLong); }
     let s = core::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
     if s != "/" && (!s.starts_with('/') || s[1..].split('/').any(|c| c.is_empty() || c == "." || c == "..")) {
         return Err(Error::Invalid);
@@ -113,7 +108,7 @@ impl FileStore {
     fn new(max_file_len: usize, policy: PermissionPolicy, now: Timestamp) -> Result<Self> {
         valid_time(now)?;
         let mut objects = Vec::new();
-        objects.try_reserve_exact(FILE_LIMIT).map_err(|_| Error::Exhausted)?;
+        objects.try_reserve_exact(1).map_err(|_| Error::Exhausted)?;
         objects.push(Object { path: String::from("/"), metadata: metadata(1, FileKind::Directory, policy.root, now) });
         Ok(Self { fs: RamFilesystem::new(max_file_len), objects, policy, max_file_len, imported: false })
     }
@@ -122,10 +117,9 @@ impl FileStore {
     fn install_resources(&mut self, files: &[ResourceFile<'_>], now: Timestamp) -> Result<()> {
         if self.imported || self.objects.len() != 1 { return Err(Error::Busy); }
         valid_time(now)?;
-        if files.len() >= FILE_LIMIT { return Err(Error::Exhausted); }
         // Plan files first, so ancestor conflicts are independent of input order.
         let mut plan: Vec<(&str, Option<&[u8]>)> = Vec::new();
-        plan.try_reserve_exact(FILE_LIMIT - 1).map_err(|_| Error::Exhausted)?;
+        plan.try_reserve_exact(files.len()).map_err(|_| Error::Exhausted)?;
         let mut total = 0usize;
         for file in files {
             let p = path(file.path)?;
@@ -143,7 +137,7 @@ impl FileStore {
                     Some((_, Some(_))) => return Err(Error::NotDirectory),
                     Some((_, None)) => {},
                     None => {
-                        if plan.len() + 1 >= FILE_LIMIT { return Err(Error::Exhausted); }
+                        plan.try_reserve(1).map_err(|_|Error::Exhausted)?;
                         plan.push((ancestor, None));
                     }
                 }
@@ -202,7 +196,7 @@ impl FileStore {
                 if o.directory { return Err(Error::NotDirectory); }
                 if !self.policy.allow_create || !permits(self.policy.maximum_created, o.permissions) { return Err(Error::Denied); }
                 if (o.access.readable() && !o.permissions.read) || (o.access.writable() && !o.permissions.write) { return Err(Error::Denied); }
-                if self.objects.len() == FILE_LIMIT { return Err(Error::Exhausted); }
+                self.objects.try_reserve(1).map_err(|_|Error::Exhausted)?;
                 let parent = p.rsplit_once('/').ok_or(Error::Invalid)?.0;
                 let parent = if parent.is_empty() { "/" } else { parent };
                 let parent_index = self.index(parent)?;
@@ -251,7 +245,7 @@ impl FileStore {
     fn resolve(&self,base:&str,bytes:&[u8])->Result<String>{
         if bytes.is_empty(){return Err(Error::Missing);}
         let raw=core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?;
-        if raw.contains('\0') || raw.len()>PATH_LIMIT{return Err(Error::Invalid);}
+        if raw.contains('\0'){return Err(Error::Invalid);}
         let mut current=String::from(if raw.starts_with('/') {"/"}else{base});
         for segment in raw.split('/') {
             let index=self.index(&current)?;let m=self.objects[index].metadata;
@@ -262,7 +256,6 @@ impl FileStore {
                 ".."=>{if current!="/"{let end=current.rfind('/').ok_or(Error::Invalid)?;current.truncate(if end==0{1}else{end});}},
                 name=>{if current!="/"{current.push('/');}current.push_str(name);},
             }
-            if current.len()>PATH_LIMIT{return Err(Error::NameTooLong);}
         }
         Ok(current)
     }
@@ -288,7 +281,6 @@ impl FileStore {
             entries.push(SnapshotEntry{object:self.objects[index].metadata.object,kind:FileKind::Directory,name:String::from(name)});
         }
         for child in listing{
-            if child.name.len()>255{return Err(Error::NameTooLong);}
             let mut full=directory.clone();if full!="/"{full.push('/');}full.push_str(&child.name);
             let index=self.index(&full)?;let m=self.objects[index].metadata;
             entries.push(SnapshotEntry{object:m.object,kind:m.kind,name:child.name});
@@ -307,17 +299,20 @@ fn metadata(object: u64, kind: FileKind, permissions: Permissions, now: Timestam
 }
 
 struct WaitEntry { address: usize, token: Arc<WaitToken>, users: usize }
-struct WaitRegistry { entries: [Option<WaitEntry>; WAIT_LIMIT] }
+struct WaitRegistry { entries: Vec<Option<WaitEntry>> }
 impl WaitRegistry {
-    fn new() -> Self { Self { entries: core::array::from_fn(|_| None) } }
+    fn new() -> Self { Self { entries: Vec::new() } }
     fn acquire(&mut self, address: usize) -> Result<Arc<WaitToken>> {
         if let Some(e) = self.entries.iter_mut().flatten().find(|e| e.address == address) {
             e.users = e.users.checked_add(1).ok_or(Error::Exhausted)?;
             return Ok(Arc::clone(&e.token));
         }
-        let slot = self.entries.iter_mut().find(|e| e.is_none()).ok_or(Error::Exhausted)?;
+        let index=match self.entries.iter().position(Option::is_none) {
+            Some(index)=>index,
+            None=>{self.entries.try_reserve(1).map_err(|_|Error::Exhausted)?;self.entries.push(None);self.entries.len()-1},
+        };
         let token = Arc::new(WaitToken::new().map_err(|_| Error::Exhausted)?);
-        *slot = Some(WaitEntry { address, token: Arc::clone(&token), users: 1 });
+        self.entries[index] = Some(WaitEntry { address, token: Arc::clone(&token), users: 1 });
         Ok(token)
     }
     fn find(&self, address: usize) -> Option<Arc<WaitToken>> {
@@ -460,7 +455,7 @@ mod production {
         fn entry(&self,index:usize)->Option<DirectoryEntry<'_>>{self.data.entry(index)}
     }
     impl Drop for OwnedDirectory {fn drop(&mut self){let _mask=IrqMask::new(self.host);unsafe{ManuallyDrop::drop(&mut self.data);}}}
-    struct TaskName { id: TaskId, native: ThreadId, name: [u8; 64], length: usize, foreign: bool }
+    struct TaskName { id: TaskId, native: ThreadId, name: Vec<u8>, length: usize, foreign: bool }
     pub struct Backend {
         host: &'static BootstrapHost,
         frames: &'static Frames,
@@ -470,7 +465,7 @@ mod production {
         vm: Option<VmAdmission>,
         files: ManuallyDrop<Arc<SharedFiles>>,
         waits: spin::Mutex<WaitRegistry>,
-        tasks: spin::Mutex<[Option<TaskName>; TASK_LIMIT]>,
+        tasks: spin::Mutex<Vec<Option<TaskName>>>,
     }
     impl Backend {
         #[cfg(feature="test-mapping-benchmark")]
@@ -506,7 +501,7 @@ mod production {
             let now = valid_time((hooks.wall)()?)?;
             Ok(Self { host, frames, scheduler, component, hooks, vm: None,
                 files: ManuallyDrop::new(Arc::new(SharedFiles { store: spin::Mutex::new(FileStore::new(max_file_len, policy, now)?) })),
-                waits: spin::Mutex::new(WaitRegistry::new()), tasks: spin::Mutex::new(core::array::from_fn(|_| None)) })
+                waits: spin::Mutex::new(WaitRegistry::new()), tasks: spin::Mutex::new(Vec::new()) })
         }
         fn scheduler(&self)->&'static NativeScheduler {
             self.scheduler.current().unwrap_or_else(|_|backend_failure!(self.hooks.fatal))
@@ -588,13 +583,14 @@ mod production {
         /// task is runnable; foreign accurately describes the qualified entry.
         pub unsafe fn register_task(&self, native: ThreadId, name: &[u8], foreign: bool) -> Result<TaskId> {
             self.check(); let _mask = IrqMask::new(self.host);
-            if name.len() > 64 || name.contains(&0) { return Err(Error::NameTooLong); }
+            if name.contains(&0) { return Err(Error::NameTooLong); }
             let id = TaskId::assigned(u32::try_from(native.get()).map_err(|_| Error::Overflow)?)?;
             let mut tasks = self.tasks.lock();
             if tasks.iter().flatten().any(|t| t.id == id) { return Err(Error::AlreadyExists); }
-            let slot = tasks.iter_mut().find(|t| t.is_none()).ok_or(Error::Exhausted)?;
-            let mut bytes = [0; 64]; bytes[..name.len()].copy_from_slice(name);
-            *slot = Some(TaskName { id, native, name: bytes, length: name.len(), foreign });
+            let mut bytes=Vec::new();bytes.try_reserve_exact(name.len()).map_err(|_|Error::Exhausted)?;bytes.extend_from_slice(name);
+            let entry=TaskName { id, native, name: bytes, length: name.len(), foreign };
+            if let Some(slot)=tasks.iter_mut().find(|t|t.is_none()) {*slot=Some(entry);}
+            else {tasks.try_reserve(1).map_err(|_|Error::Exhausted)?;tasks.push(Some(entry));}
             Ok(id)
         }
         /// # Safety

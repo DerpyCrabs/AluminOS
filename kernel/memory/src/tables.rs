@@ -6,6 +6,7 @@
 //! hardware activation. Architecture code must separately enforce trusted stable
 //! physical identity, exclusive permanent ownership, control state and safe access
 //! to hardware-updated entries. Neither wrapper lends its store or encoder out.
+extern crate alloc;
 use crate::{
     Manifest, MemoryKind, PAGE_SIZE, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,
 };
@@ -657,7 +658,7 @@ fn inspect_tree<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
     let mut walker = Walker {
         store,
         encoder,
-        lookup: ManifestLookup::new(manifest),
+        lookup: ManifestLookup::new(manifest)?,
         addresses,
         identities,
         allocated,
@@ -689,30 +690,42 @@ fn inspect_tree<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
 // overlap, so a containing cached entry is exactly the unique lookup result.
 // Numeric intention lookup only. Rebuilt for each inspection from the borrowed,
 // validated immutable manifest; it says nothing about current hardware entries.
+enum LookupEntries<'a,const N:usize> { Fixed([Option<&'a crate::Mapping>;N]), Memory(alloc::vec::Vec<Option<&'a crate::Mapping>>) }
+impl<'a,const N:usize> core::ops::Deref for LookupEntries<'a,N> {
+    type Target=[Option<&'a crate::Mapping>];
+    fn deref(&self)->&Self::Target {match self {Self::Fixed(entries)=>entries,Self::Memory(entries)=>entries}}
+}
+impl<'a,const N:usize> core::ops::DerefMut for LookupEntries<'a,N> {
+    fn deref_mut(&mut self)->&mut Self::Target {match self {Self::Fixed(entries)=>entries,Self::Memory(entries)=>entries}}
+}
 struct ManifestLookup<'a, const N: usize> {
-    sorted: [Option<&'a crate::Mapping>; N],
+    sorted: LookupEntries<'a,N>,
     count: usize,
     previous: Option<&'a crate::Mapping>,
     #[cfg(test)]
     scans: usize,
 }
 impl<'a, const N: usize> ManifestLookup<'a, N> {
-    fn new(manifest: &'a Manifest<N>) -> Self {
-        let mut sorted = [None; N];
+    fn new(manifest: &'a Manifest<N>) -> Result<Self,TableError> {
         let count = manifest.len();
+        let mut sorted = if manifest.is_memory_backed() {
+            let mut entries=alloc::vec::Vec::new();
+            entries.try_reserve_exact(count).map_err(|_|TableError::Capacity)?;
+            entries.resize(count,None);LookupEntries::Memory(entries)
+        } else {LookupEntries::Fixed([None;N])};
         for (entry, mapping) in sorted.iter_mut().zip(manifest.iter()) {
             *entry = Some(mapping);
         }
         sorted[..count].sort_unstable_by_key(|mapping| {
             mapping.expect("validated intention").virtual_range().start().get()
         });
-        Self {
+        Ok(Self {
             sorted,
             count,
             previous: None,
             #[cfg(test)]
             scans: 0,
-        }
+        })
     }
     fn get(&mut self, address: VirtAddr) -> Option<&'a crate::Mapping> {
         if let Some(mapping) = self.previous {
@@ -1480,7 +1493,7 @@ mod lookup_tests {
             let start = 0xffff_8000_0000_0000u64 + index * 0x3000;
             manifest.insert(mapping(start, 0x100000 + index * 0x3000, 0x2000)).unwrap();
         }
-        let mut lookup = ManifestLookup::new(&manifest);
+        let mut lookup = ManifestLookup::new(&manifest).unwrap();
         for n in (0..64).rev() {
             let start = 0xffff_8000_0000_0000u64 + n * 0x3000;
             for va in [start - 1, start, start + 1, start + 0x1fff, start + 0x2000, start + 0x2fff] {
@@ -1511,7 +1524,7 @@ mod lookup_tests {
         manifest
             .insert(mapping(0x104000, 0x300000, 0x1000))
             .unwrap();
-        let mut lookup = ManifestLookup::new(&manifest);
+        let mut lookup = ManifestLookup::new(&manifest).unwrap();
         for va in (0x1000..0x81000).step_by(4096) {
             assert_eq!(
                 lookup.get(VirtAddr::new(va)),
@@ -1536,7 +1549,7 @@ mod lookup_tests {
         }
         // A new inspection owns a new cache; no mapping survives mutation/commit.
         let empty = Manifest::<0>::new();
-        assert_eq!(ManifestLookup::new(&empty).get(VirtAddr::new(0x1000)), None);
+        assert_eq!(ManifestLookup::new(&empty).unwrap().get(VirtAddr::new(0x1000)), None);
     }
 }
 

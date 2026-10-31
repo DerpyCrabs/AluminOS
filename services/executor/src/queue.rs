@@ -1,9 +1,13 @@
-//! Safe, allocation-free ownership store. Removed values belong to the caller.
+//! Safe ownership store. Fixed admission is allocation-free; explicitly selected
+//! foreign spillover is fallible. Removed values belong to the caller.
+extern crate alloc;
+use alloc::vec::Vec;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     Full,
     TokensExhausted,
     ClockOverflow,
+    Allocation,
 }
 pub struct Entry<T> {
     pub task: T,
@@ -18,6 +22,7 @@ struct Slot<T> {
 }
 pub struct Queue<T, const N: usize> {
     slots: [Option<Slot<T>>; N],
+    foreign: Vec<Option<Slot<T>>>,
     next: u64,
     quitting: bool,
 }
@@ -25,6 +30,7 @@ impl<T, const N: usize> Default for Queue<T, N> {
     fn default() -> Self {
         Self {
             slots: core::array::from_fn(|_| None),
+            foreign: Vec::new(),
             next: 1,
             quitting: false,
         }
@@ -33,11 +39,34 @@ impl<T, const N: usize> Default for Queue<T, N> {
 impl<T, const N: usize> Queue<T, N> {
     /// Failure returns ownership intact. No user destructor runs here.
     pub fn enqueue(&mut self, task: T, due: u64) -> Result<u64, (Failure, T)> {
+        self.insert(task, due, 0, N, false)
+    }
+    /// Foreign captures cannot occupy the native reservation. Spill storage is
+    /// actual allocator-backed metadata, without a second numeric task ceiling.
+    pub fn enqueue_foreign(&mut self, task:T, due:u64, native_reserve:usize)->Result<u64,(Failure,T)> {
+        let Some(end)=N.checked_sub(native_reserve) else {return Err((Failure::Full,task));};
+        self.insert(task,due,0,end,true)
+    }
+    /// Native captures use only their preallocated slots and never allocate.
+    pub fn enqueue_reserved(&mut self, task:T, due:u64, native_reserve:usize)->Result<u64,(Failure,T)> {
+        let Some(start)=N.checked_sub(native_reserve) else {return Err((Failure::Full,task));};
+        self.insert(task,due,start,N,false)
+    }
+    fn insert(&mut self, task:T, due:u64, start:usize, end:usize, grow:bool)->Result<u64,(Failure,T)> {
         if self.next == 0 {
             return Err((Failure::TokensExhausted, task));
         }
-        let Some(slot) = self.slots.iter_mut().find(|s| s.is_none()) else {
-            return Err((Failure::Full, task));
+        let slot = if let Some(slot)=self.slots[start..end].iter_mut().find(|s|s.is_none()) {
+            slot
+        } else if grow {
+            let index=if let Some(index)=self.foreign.iter().position(Option::is_none) {index} else {
+                if self.foreign.try_reserve(1).is_err() {return Err((Failure::Allocation,task));}
+                self.foreign.push(None);
+                self.foreign.len()-1
+            };
+            &mut self.foreign[index]
+        } else {
+            return Err((Failure::Full,task));
         };
         let token = self.next;
         self.next = self.next.checked_add(1).unwrap_or(0);
@@ -51,7 +80,7 @@ impl<T, const N: usize> Queue<T, N> {
     }
     /// Cancel consumes a live token once; retirement remains queued for owner dispatch.
     pub fn cancel(&mut self, token: u64) {
-        if let Some(s) = self.slots.iter_mut().flatten().find(|s| s.token == token) {
+        if let Some(s) = self.slots.iter_mut().chain(self.foreign.iter_mut()).flatten().find(|s| s.token == token) {
             s.cancelled = true;
         }
     }
@@ -65,6 +94,7 @@ impl<T, const N: usize> Queue<T, N> {
         let index = self
             .slots
             .iter()
+            .chain(self.foreign.iter())
             .enumerate()
             .filter_map(|(i, s)| {
                 s.as_ref()
@@ -73,7 +103,7 @@ impl<T, const N: usize> Queue<T, N> {
             })
             .min_by_key(|(_, t)| *t)?
             .0;
-        let s = self.slots[index].take()?;
+        let s = if index<N {self.slots[index].take()?} else {self.foreign[index-N].take()?};
         Some(Entry {
             task: s.task,
             due: s.due,
@@ -83,6 +113,7 @@ impl<T, const N: usize> Queue<T, N> {
     pub fn deadline(&self) -> Option<u64> {
         self.slots
             .iter()
+            .chain(self.foreign.iter())
             .flatten()
             .map(|s| {
                 if self.quitting || s.cancelled {

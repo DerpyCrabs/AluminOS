@@ -28,7 +28,7 @@ extern "C" DerpCreateResult aluminos_derp_v1_create(uint64_t view,uint32_t width
     // invokes this function without yielding. A retry never reuses an identity.
     if (view<=last_attempt || producers.contains(view)) return {1,static_cast<uint32_t>(Producer::Draining)};
     last_attempt=view;
-    if (!width || !height || width>8192 || height>8192 || !url || !length || length>8192)
+    if (!width || !height || !url || !length)
         return {1,static_cast<uint32_t>(Producer::NeverStarted)};
     auto result=aluminos_shell_v1_open_url_result(view,width,height,url,length,AluminOSDerp::install_bindings,&profile());
     // Only the factory's construction lifetime can prove NeverStarted.
@@ -70,7 +70,7 @@ uint32_t request_close(uint64_t view,JS::VM& vm)
         // scalar snapshots; close-veto behavior remains in request_close.
         auto detail=result.error().value().to_string_without_side_effects();
         auto text=detail.bytes_as_string_view();
-        dbgln("Derp close callback rejected for view {}: {}",view,text.substring_view(0,text.length()>8192?8192:text.length()));
+        dbgln("Derp close callback rejected for view {}: {}",view,text);
         return 6;
     }
     return 0;

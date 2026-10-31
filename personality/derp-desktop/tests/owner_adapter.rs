@@ -448,5 +448,29 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     OUTPUT.with(|o|o.set((640,480)));adapter::request_root().unwrap();run_one();
     assert_eq!(CREATED.with(|c|c.borrow().last().copied()),Some((12,608,372)),"failed fit consumed a view identity");
 
+    // Ordinary native open now resolves app HTTP metadata first. Its typed
+    // result must reach the actual owner factory without suffix inference.
+    adapter::ready(12);
+    let path="metadata-identifies-image";let media="image";
+    let input=aluminos_derp_desktop::ResolvedInput{
+        path:aluminos_derp_desktop::Bytes{data:path.as_ptr(),size:path.len()},
+        media_type:aluminos_derp_desktop::Bytes{data:media.as_ptr(),size:media.len()},
+        directory:0,reader:0,
+    };
+    let before=live();
+    // SAFETY: immutable literal ranges remain valid throughout this owner call.
+    assert_eq!(unsafe{
+        // The legacy root-only native route cannot resolve a file. Bindings
+        // must supply metadata through this typed route instead.
+        assert_eq!(adapter::aluminos_derp_v1_open(12,input.path,0),1);
+        adapter::aluminos_derp_v1_open_resolved(12,input)
+    },0);
+    assert_eq!(adapter::pending(),1);assert_eq!(live(),before);
+    run_one();
+    let view=CREATED.with(|c|c.borrow().last().unwrap().0);
+    let target=adapter::ready(view);
+    assert_eq!(target,aluminos_derp::Target::resolved(path,false,media,false).unwrap());
+    assert_eq!(target.kind,aluminos_derp::Kind::Image);
+
 }
 fn run_pending(){while QUEUE.with(|q|!q.borrow().is_empty()){run_one();}}

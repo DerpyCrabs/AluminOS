@@ -296,11 +296,30 @@ fn ui_view_key_modifiers_are_engine_encoded_and_text_preserves_shift_caps() {
 #[test]
 fn shell_bounds_admit_only_supported_nonempty_browser_viewports() {
  use routing::view_content_size;
- for (width,height) in [(0,100),(100,0),(100,35),(100,36),(8193,100),(100,8229)] {
+ for (width,height) in [(0,100),(100,0),(100,35),(100,36),(u32::MAX,100),(100,u32::MAX)] {
   assert_eq!(view_content_size(width,height),None,"unsupported bounds {width}x{height}");
  }
  assert_eq!(view_content_size(1,37),Some((1,1)));
  assert_eq!(view_content_size(8192,8228),Some((8192,8192)));
+ assert_eq!(view_content_size(16384,16420),Some((16384,16384)));
+}
+#[test]
+fn preedit_size_preserves_positive_font_api_sizes_without_clamping() {
+ for size in [1,7,8,48,49,256,u16::MAX as i32] {assert_eq!(routing::preedit_font_size(size),Some(size as u16));}
+ for size in [i32::MIN,-1,0,u16::MAX as i32+1,i32::MAX] {assert_eq!(routing::preedit_font_size(size),None);}
+}
+
+#[test]
+fn pending_user_keys_grow_past_1024_without_losing_edges() {
+ use routing::*;use aluminos_input::{Event,Key,KeyState};use alloc::collections::VecDeque;
+ let mut d=aluminos_desktop::Desktop::new(640,480).unwrap();
+ let w=d.add_window(aluminos_scene::Rect{x:0,y:40,width:640,height:440},aluminos_scene::Color::rgba(1,2,3,255)).unwrap();
+ let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();seat.focus_view(Some(w),w,&mut q);q.clear();
+ let events=(0..700).flat_map(|_|[Event::Key{key:Key::Us('a'),state:KeyState::Pressed},Event::Key{key:Key::Us('a'),state:KeyState::Released}]).collect::<alloc::vec::Vec<_>>();
+ seat.batch(&mut d,w,&events,&mut q).unwrap();assert_eq!(q.len(),1400);
+ for (index,command) in q.iter().enumerate() {
+  assert_eq!(*command,Command::ViewKey{window:Some(w),key:Key::Us('a'),state:if index%2==0 {KeyState::Pressed}else{KeyState::Released},modifiers:0});
+ }
 }
 
 #[test]

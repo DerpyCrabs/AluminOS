@@ -2,20 +2,32 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 pub mod feed;
-use alloc::{string::{String,ToString},vec::Vec};
+use alloc::{string::String,vec::Vec};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error { Path, Capacity, Unknown, State, Empty, Namespace, Exhausted }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Kind { Directory, Image, Video, Audio, Text, Reader, Pdf, Document, Other }
+fn owned_string(value:&str)->Result<String,Error> {
+    let mut result=String::new();result.try_reserve(value.len()).map_err(|_|Error::Capacity)?;
+    result.push_str(value);Ok(result)
+}
+fn owned_paths(paths:&[String])->Result<Vec<String>,Error> {
+    let mut result=Vec::new();result.try_reserve(paths.len()).map_err(|_|Error::Capacity)?;
+    for path in paths {result.push(owned_string(path)?);}Ok(result)
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Target { pub path:String, pub kind:Kind, pub reader:bool }
 impl Target {
     pub fn new(path:&str,kind:Kind,reader:bool)->Result<Self,Error> {
-        if (path.is_empty() && kind!=Kind::Directory) || path.len()>8192 || path.starts_with('/') || path.chars().any(char::is_control)
+        Self::validate(path,kind)?;
+        Ok(Self {path:owned_string(path)?,kind,reader})
+    }
+    fn validate(path:&str,kind:Kind)->Result<(),Error> {
+        if (path.is_empty() && kind!=Kind::Directory) || path.starts_with('/') || path.chars().any(char::is_control)
             || (!path.is_empty() && path.split('/').any(|p|p.is_empty()||p=="."||p=="..")) {
             return Err(Error::Path);
         }
-        Ok(Self {path:path.to_string(),kind,reader})
+        Ok(())
     }
 }
 impl Target {
@@ -37,19 +49,25 @@ pub struct CloseToken { app:AppId, sequence:u64 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Phase { Loading, Ready, Closing(CloseToken,bool), Closed }
 struct Entry { id:AppId, target:Target, phase:Phase }
-pub struct Applications { entries:Vec<Entry>, capacity:usize, next:u64, sequence:u64 }
+pub struct Applications { entries:Vec<Entry>, capacity:Option<usize>, next:u64, sequence:u64 }
 impl Applications {
-    pub fn new(capacity:usize)->Self {Self {entries:Vec::new(),capacity,next:1,sequence:1}}
+    pub fn new(capacity:usize)->Self {Self {entries:Vec::new(),capacity:Some(capacity),next:1,sequence:1}}
+    pub fn memory_backed()->Self {Self {entries:Vec::new(),capacity:None,next:1,sequence:1}}
+    fn admit(&self)->Result<(),Error> {
+        if self.capacity.is_some_and(|capacity|self.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=capacity) {return Err(Error::Capacity);}Ok(())
+    }
+    fn reserve_open(&mut self)->Result<(),Error> {self.admit()?;self.entries.try_reserve(1).map_err(|_|Error::Capacity)}
     fn entry(&mut self,id:AppId)->Result<&mut Entry,Error> {self.entries.iter_mut().find(|e|e.id==id).ok_or(Error::Unknown)}
     pub fn open(&mut self,target:Target)->Result<AppId,Error> {
-        Target::new(&target.path,target.kind,target.reader)?;
-        if self.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=self.capacity {return Err(Error::Capacity);}
+        Target::validate(&target.path,target.kind)?;
+        self.reserve_open()?;
         let id=AppId(self.next); self.next=self.next.checked_add(1).ok_or(Error::Exhausted)?;
         self.entries.push(Entry{id,target,phase:Phase::Loading}); Ok(id)
     }
     pub fn ready(&mut self,id:AppId)->Result<Target,Error> {
         let e=self.entry(id)?; if e.phase!=Phase::Loading {return Err(Error::State);}
-        e.phase=Phase::Ready; Ok(e.target.clone())
+        let target=Target::new(&e.target.path,e.target.kind,e.target.reader)?;
+        e.phase=Phase::Ready; Ok(target)
     }
     pub fn target(&self,id:AppId)->Result<&Target,Error> {self.entries.iter().find(|e|e.id==id).map(|e|&e.target).ok_or(Error::Unknown)}
     pub fn begin_close(&mut self,id:AppId)->Result<CloseToken,Error> {
@@ -61,12 +79,13 @@ impl Applications {
         let e=self.entry(token.app)?; let Phase::Closing(expected,was_ready)=e.phase else {return Err(Error::State);};
         if expected!=token {return Err(Error::State);}
         e.phase=if ready {Phase::Closed}else if was_ready {Phase::Ready}else{Phase::Loading};
-        // Match the desktop client: retain the last twenty closed targets.
+        // Explicit bounded-policy fixtures retain the client's twenty-item
+        // history; the memory-backed desktop keeps history while memory permits.
         if ready {
             // Order history by the actual close, including reclosed old apps.
             let index=self.entries.iter().position(|e|e.id==token.app).unwrap();
             let closed=self.entries.remove(index);self.entries.push(closed);
-            while self.entries.iter().filter(|e|e.phase==Phase::Closed).count()>20 {
+            while self.capacity.is_some() && self.entries.iter().filter(|e|e.phase==Phase::Closed).count()>20 {
                 let oldest=self.entries.iter().position(|e|e.phase==Phase::Closed).unwrap();
                 self.entries.remove(oldest);
             }
@@ -75,7 +94,7 @@ impl Applications {
     }
     pub fn reopen(&mut self,id:AppId)->Result<(),Error> {
         if !self.entries.iter().any(|e|e.id==id) {return Err(Error::Unknown);}
-        if self.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=self.capacity {return Err(Error::Capacity);}
+        self.admit()?;
         let e=self.entry(id)?; if e.phase!=Phase::Closed {return Err(Error::State);}
         e.phase=Phase::Loading; Ok(())
     }
@@ -88,13 +107,13 @@ pub struct Files { pub namespace:String, pub paths:Vec<String>, pub transfer:Tra
 pub struct FileClipboard { files:Option<Files>, sequence:u64 }
 impl FileClipboard {
     pub fn set(&mut self,namespace:&str,paths:&[String],transfer:Transfer)->Result<u64,Error> {
-        if namespace.is_empty()||namespace.len()>8192 {return Err(Error::Namespace);}
+        if namespace.is_empty() {return Err(Error::Namespace);}
         if paths.is_empty() {return Err(Error::Empty);}
-        if paths.len()>1024 {return Err(Error::Capacity);}
-        for path in paths {Target::new(path,Kind::Text,false)?;}
+        for path in paths {Target::validate(path,Kind::Text)?;}
+        let namespace=owned_string(namespace)?;let paths=owned_paths(paths)?;
         let generation=self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
         self.sequence=generation;
-        self.files=Some(Files {namespace:namespace.to_string(),paths:paths.to_vec(),transfer,generation}); Ok(generation)
+        self.files=Some(Files {namespace,paths,transfer,generation}); Ok(generation)
     }
     pub fn read(&self,namespace:&str)->Result<&Files,Error> {
         let files=self.files.as_ref().ok_or(Error::Empty)?;
@@ -119,8 +138,12 @@ pub enum Reply { Opened(AppId), Target(Target), Closing(CloseToken), Closed(bool
 pub struct Service { pub apps:Applications, clipboard:FileClipboard, namespace:String }
 impl Service {
     pub fn new(capacity:usize,namespace:&str)->Result<Self,Error> {
-        if namespace.is_empty() || namespace.len()>8192 || namespace.chars().any(char::is_control) {return Err(Error::Namespace);}
-        Ok(Self {apps:Applications::new(capacity),clipboard:FileClipboard::default(),namespace:namespace.to_string()})
+        Self::with_apps(Applications::new(capacity),namespace)
+    }
+    pub fn memory_backed(namespace:&str)->Result<Self,Error> {Self::with_apps(Applications::memory_backed(),namespace)}
+    fn with_apps(apps:Applications,namespace:&str)->Result<Self,Error> {
+        if namespace.is_empty() || namespace.chars().any(char::is_control) {return Err(Error::Namespace);}
+        Ok(Self {apps,clipboard:FileClipboard::default(),namespace:owned_string(namespace)?})
     }
     pub fn dispatch(&mut self,request:Request)->Result<Reply,Error> {
         Ok(match request {
@@ -131,7 +154,8 @@ impl Service {
             Request::Reopen(id)=>{self.apps.reopen(id)?;Reply::Done},
             Request::Copy{paths,transfer}=>Reply::Generation(self.clipboard.set(&self.namespace,&paths,transfer)?),
             Request::HasFiles=>Reply::Boolean(self.clipboard.read(&self.namespace).is_ok()),
-            Request::Clipboard=>Reply::Files(self.clipboard.read(&self.namespace)?.clone()),
+            Request::Clipboard=>{let files=self.clipboard.read(&self.namespace)?;Reply::Files(Files {
+                namespace:owned_string(&files.namespace)?,paths:owned_paths(&files.paths)?,transfer:files.transfer,generation:files.generation})},
             Request::CompleteTransfer{generation,success}=>{self.clipboard.complete(generation,success);Reply::Done},
         })
     }
@@ -146,9 +170,10 @@ impl Windows {
     pub fn new(capacity:usize,namespace:&str)->Result<Self,Error> {
         Ok(Self {service:Service::new(capacity,namespace)?})
     }
+    pub fn memory_backed(namespace:&str)->Result<Self,Error> {Ok(Self {service:Service::memory_backed(namespace)?})}
     pub fn open(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,target:Target,bounds:aluminos_scene::Rect)->Result<AppId,Error> {
-        Target::new(&target.path,target.kind,target.reader)?;
-        if self.service.apps.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=self.service.apps.capacity {return Err(Error::Capacity);}
+        Target::validate(&target.path,target.kind)?;
+        self.service.apps.reserve_open()?;
         let id=registry.create(desktop,aluminos_desktop::shell::WindowRole::Application,bounds,aluminos_scene::Color::rgba(255,255,255,255)).map_err(|_|Error::State)?;
         self.service.apps.entries.push(Entry{id,target,phase:Phase::Loading});
         Ok(id)
@@ -160,6 +185,9 @@ impl Windows {
     }
     pub fn ready(&mut self,registry:&aluminos_desktop::shell::Registry,view:ViewId)->Result<Target,Error> {
         let id=self.app_for_view(registry,view)?;self.service.apps.ready(id)
+    }
+    pub fn target(&self,registry:&aluminos_desktop::shell::Registry,view:ViewId)->Result<&Target,Error> {
+        let id=self.app_for_view(registry,view)?;self.service.apps.target(id)
     }
     pub fn focus(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,id:AppId)->Result<(),Error> {
         registry.focus(desktop,id).map_err(|_|Error::State)
@@ -182,7 +210,7 @@ impl Windows {
     }
     pub fn reopen(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,id:AppId)->Result<ViewId,Error> {
         if self.service.apps.entry(id)?.phase!=Phase::Closed {return Err(Error::State);}
-        if self.service.apps.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=self.service.apps.capacity {return Err(Error::Capacity);}
+        self.service.apps.admit()?;
         let view=registry.reopen(desktop,id).map_err(|_|Error::State)?;
         self.service.apps.entry(id)?.phase=Phase::Loading;
         Ok(view)

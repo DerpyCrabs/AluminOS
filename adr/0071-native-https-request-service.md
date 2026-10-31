@@ -1,5 +1,18 @@
 # ADR0071: Persistent bounded native HTTPS requests
 
+Current admission correction (2026-10-31): ordinary constructors now use actual
+memory-backed ownership rather than the historical fixed TCP/DNS/session/request
+quotas below. Explicit `new_bounded` constructors preserve fixed-resource policy
+and regression controls. TCP local ports are reused only after Closed/explicit
+abort, with monotonic connection identities. All nonzero 16-bit source ports are
+available; distinct remotes may share a port, while live/TIME_WAIT exact tuples
+and listener endpoints stay occupied.
+HTTP metadata/body defaults have no fixed byte ceiling, and output backpressure
+preserves owned buffers and terminal reservations. See the service READMEs and
+executable growth/allocation/lifecycle regressions for the current contract.
+All normal browser applications select absent HTTP deadline/poll policies and
+absent TCP connect/inactivity timeouts; service/probe finite policies remain explicit.
+
 Status: accepted implementation boundary, 2026-10-27.
 
 ## Context

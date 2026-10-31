@@ -65,9 +65,6 @@ pub const PIXEL_ADDRESS_LIMIT: usize = isize::MAX as usize;
 /// Finite authorized logical identity. No authority suffix, credentials, explicit
 /// port or alternate hostname can select the fixture endpoint.
 pub fn origin_path(url: &[u8]) -> Result<Vec<u8>, Error> {
-    if url.len() > 8192 {
-        return Err(Error::Unsupported);
-    }
     let suffix = url
         .strip_prefix(b"https://aluminos.test")
         .ok_or(Error::Unsupported)?;
@@ -79,6 +76,7 @@ pub fn origin_path(url: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::Unsupported);
     }
     let mut path = Vec::new();
+    path.try_reserve(suffix.len().checked_add(1).ok_or(Error::Other)?).map_err(|_|Error::Other)?;
     if suffix.first() != Some(&b'/') {
         path.push(b'/');
     }
@@ -94,7 +92,7 @@ pub struct ParsedOrigin {
 }
 /// Parse HTTPS DNS origins without selecting a transport endpoint.
 pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error> {
-    if url.len() > 8192 || !url.iter().all(|b| (33..=126).contains(b) && *b != b'\\') {
+    if !url.iter().all(|b| (33..=126).contains(b) && *b != b'\\') {
         return Err(Error::Unsupported);
     }
     let rest = url.strip_prefix(b"https://").ok_or(Error::Unsupported)?;
@@ -160,11 +158,9 @@ pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error>
         canonical_authority.push(b':');
         canonical_authority.extend_from_slice(port.to_string().as_bytes());
     }
-    if canonical_authority.len() > 255 {
-        return Err(Error::Unsupported);
-    }
     let suffix = rest[end..].split(|b| *b == b'#').next().unwrap();
     let mut path = Vec::new();
+    path.try_reserve(suffix.len().checked_add(1).ok_or(Error::Other)?).map_err(|_|Error::Other)?;
     if suffix.first() != Some(&b'/') {
         path.push(b'/');
     }
@@ -178,14 +174,19 @@ pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error>
         path,
     ))
 }
-unsafe fn bytes<'a>(b: Bytes, max: usize) -> Result<&'a [u8], Error> {
-    if b.size > max || (b.size != 0 && b.data.is_null()) {
+unsafe fn bytes<'a>(b: Bytes) -> Result<&'a [u8], Error> {
+    if b.size > isize::MAX as usize || (b.size != 0 && (b.data.is_null()
+        || (b.data as usize).checked_add(b.size).is_none())) {
         return Err(Error::Other);
     }
     if b.size == 0 {
         return Ok(&[]);
     }
     Ok(unsafe { core::slice::from_raw_parts(b.data, b.size) })
+}
+fn owned_bytes(value:&[u8])->Result<Vec<u8>,Error> {
+    let mut result=Vec::new();result.try_reserve_exact(value.len()).map_err(|_|Error::Other)?;
+    result.extend_from_slice(value);Ok(result)
 }
 /// # Safety
 /// Descriptor and all nonempty ranges are authentic readable immutable C++
@@ -219,31 +220,27 @@ unsafe fn copy_request_using(
 ) -> Result<(ParsedOrigin, aluminos_http::client::Request), Error> {
     if r.id == 0
         || r.cache_mode > 4
-        || r.header_count > 128
         || (r.header_count != 0 && r.headers.is_null())
     {
         return Err(Error::Unsupported);
     }
-    let method = unsafe { bytes(r.method, 32)? };
-    let (origin, path) = parse(unsafe { bytes(r.url, 8192)? })?;
-    let body = unsafe { bytes(r.body, aluminos_http::BODY_LIMIT)? };
+    let method = unsafe { bytes(r.method)? };
+    let (origin, path) = parse(unsafe { bytes(r.url)? })?;
+    let body = unsafe { bytes(r.body)? };
+    let header_bytes=r.header_count.checked_mul(core::mem::size_of::<Header>()).filter(|size|*size<=isize::MAX as usize).ok_or(Error::Other)?;
+    if r.header_count!=0 && ((r.headers as usize)%core::mem::align_of::<Header>()!=0
+        || (r.headers as usize).checked_add(header_bytes).is_none()) {return Err(Error::Other);}
     let fields = if r.header_count == 0 {
         &[][..]
     } else {
         unsafe { core::slice::from_raw_parts(r.headers, r.header_count) }
     };
     let mut headers = Vec::new();
-    let mut total = 0usize;
+    headers.try_reserve(r.header_count).map_err(|_|Error::Other)?;
     let mut has_content_length=false;
     for h in fields {
-        let name = unsafe { bytes(h.name, 16384)? };
-        let value = unsafe { bytes(h.value, 16384)? };
-        total = total
-            .checked_add(name.len() + value.len() + 4)
-            .ok_or(Error::Other)?;
-        if total > 16384 {
-            return Err(Error::Unsupported);
-        }
+        let name = unsafe { bytes(h.name)? };
+        let value = unsafe { bytes(h.value)? };
         // Fetch supplies Content-Length for buffered POST/PUT bodies. The
         // native HTTP serializer owns framing: admit exactly one decimal value
         // agreeing with the copied bytes, then let it emit its canonical field.
@@ -256,7 +253,7 @@ unsafe fn copy_request_using(
             has_content_length=true;
             continue;
         }
-        headers.push(aluminos_http::Header::new(name, value));
+        headers.push(aluminos_http::Header {name:owned_bytes(name)?,value:owned_bytes(value)?});
     }
     // Preserve actual HTTP method/path/header policy for every remaining field,
     // including forbidden/ambiguous framing rejection.
@@ -265,10 +262,10 @@ unsafe fn copy_request_using(
     Ok((
         origin,
         aluminos_http::client::Request {
-            method: method.to_vec(),
+            method: owned_bytes(method)?,
             path,
             headers,
-            body: body.to_vec(),
+            body: owned_bytes(body)?,
         },
     ))
 }
@@ -297,7 +294,6 @@ pub unsafe fn copy_image(f: &Frame) -> Result<aluminos_scene::Image, Error> {
                 data: f.pixels,
                 size: length,
             },
-            PIXEL_ADDRESS_LIMIT,
         )?
     };
     let mut out = aluminos_scene::Frame::new(f.width, f.height, row).map_err(|_| Error::FrameAllocation)?;

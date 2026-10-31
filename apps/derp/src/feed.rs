@@ -5,17 +5,14 @@ use alloc::{collections::VecDeque, string::{String,ToString}, sync::Arc, vec::Ve
 use crate::{Error,ViewId};
 pub mod requests;
 
-pub const MAX_CHANNELS:usize=16;
+/// Budget for explicitly bounded policy controls, not the production broker.
 pub const MAILBOX_CAPACITY:usize=8;
-pub const MAX_EVENT_TYPE:usize=128;
-pub const MAX_EVENT_PATH:usize=8192;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Event {kind:String,path:Option<String>,old_path:Option<String>,new_path:Option<String>}
 impl Event {
     pub fn new(kind:&str,path:Option<&str>,old_path:Option<&str>,new_path:Option<&str>)->Result<Self,Error> {
         if kind.is_empty(){return Err(Error::Empty);}
-        if kind.len()>MAX_EVENT_TYPE || [path,old_path,new_path].into_iter().flatten().any(|s|s.len()>MAX_EVENT_PATH){return Err(Error::Capacity);}
         if kind.contains('\0') || [path,old_path,new_path].into_iter().flatten().any(|s|s.contains('\0')){return Err(Error::Path);}
         Ok(Self{kind:kind.to_string(),path:path.map(ToString::to_string),old_path:old_path.map(ToString::to_string),new_path:new_path.map(ToString::to_string)})
     }
@@ -50,12 +47,15 @@ struct Port {
     view:ViewId,channel:ChannelId,subscription:Option<SubscriptionId>,quiescing:bool,poisoned:bool,
     control:Option<Message>,data:VecDeque<(SubscriptionId,Arc<Event>)>,
 }
-pub struct Broker {ports:Vec<Port>,capacity:usize,next:u64,phase:Phase,online:bool,connected:bool,resync:bool,cursor:usize}
+pub struct Broker {ports:Vec<Port>,capacity:Option<usize>,next:u64,phase:Phase,online:bool,connected:bool,resync:bool,cursor:usize}
 impl Broker {
     pub fn new(capacity:usize)->Result<Self,Error> {
-        if capacity==0 || capacity>MAX_CHANNELS{return Err(Error::Capacity);}
-        Ok(Self{ports:Vec::new(),capacity,next:1,phase:Phase::Idle,online:true,connected:false,resync:false,cursor:0})
+        if capacity==0{return Err(Error::Capacity);}
+        Ok(Self{ports:Vec::new(),capacity:Some(capacity),next:1,phase:Phase::Idle,online:true,connected:false,resync:false,cursor:0})
     }
+    /// Production channels/mailboxes grow with actual memory. `new` remains
+    /// available for explicitly bounded policies and deterministic controls.
+    pub fn memory_backed()->Self {Self{ports:Vec::new(),capacity:None,next:1,phase:Phase::Idle,online:true,connected:false,resync:false,cursor:0}}
     fn reserve(&mut self,count:u64)->Result<u64,Error>{let next=self.next.checked_add(count).ok_or(Error::Exhausted)?;let first=self.next;self.next=next;Ok(first)}
     fn index(&self,view:ViewId,channel:ChannelId)->Option<usize>{self.ports.iter().position(|p|p.view==view&&p.channel==channel)}
     fn poisoned(&self)->bool {self.ports.iter().any(|p|p.poisoned)}
@@ -69,15 +69,19 @@ impl Broker {
         let old=self.ports.iter().position(|p|p.view==view);
         match (old,existing) {
             (Some(i),Some(channel)) if self.ports[i].channel==channel && self.ports[i].subscription.is_none() && !self.ports[i].quiescing=>{},
-            (None,None) if self.ports.len()<self.capacity=>{},
+            (None,None) if self.capacity.is_none_or(|capacity|self.ports.len()<capacity)=>{},
             (None,None)=>return Err(Error::Capacity),
             _=>return Err(Error::State),
         }
         let start=self.phase==Phase::Idle&&self.online;
         if start&&self.poisoned(){return Err(Error::State);}
+        let mut initial_data=VecDeque::new();
+        if old.is_none(){self.ports.try_reserve(1).map_err(|_|Error::Capacity)?;}
+        if old.is_none()&&self.connected{initial_data.try_reserve(1).map_err(|_|Error::Capacity)?;}
+        if let Some(i)=old {if self.connected {self.ports[i].data.try_reserve(1).map_err(|_|Error::Capacity)?;}}
         let first=self.reserve(u64::from(old.is_none())+1+u64::from(start))?;
         let (index,subscription)=if let Some(i)=old {(i,Subscription{channel:self.ports[i].channel,id:SubscriptionId(first)})}else{
-            self.ports.push(Port{view,channel:ChannelId(first),subscription:None,quiescing:false,poisoned:false,control:None,data:VecDeque::new()});
+            self.ports.push(Port{view,channel:ChannelId(first),subscription:None,quiescing:false,poisoned:false,control:None,data:initial_data});
             (self.ports.len()-1,Subscription{channel:ChannelId(first),id:SubscriptionId(first+1)})
         };
         self.ports[index].subscription=Some(subscription.id);
@@ -121,7 +125,10 @@ impl Broker {
         let connected=event.kind()=="connected";
         let recovery=connected&&self.resync;
         let needed=1+usize::from(recovery);
-        if self.ports.iter().any(|p|p.subscription.is_some()&&!p.quiescing&&p.data.len()+needed>MAILBOX_CAPACITY){return Err(Error::Capacity);}
+        if self.capacity.is_some() && self.ports.iter().any(|p|p.subscription.is_some()&&!p.quiescing&&p.data.len().checked_add(needed).is_none_or(|n|n>MAILBOX_CAPACITY)){return Err(Error::Capacity);}
+        // Reserve for every recipient before publishing to any recipient.
+        // Failure changes no events, leases or connected/resync state.
+        for port in &mut self.ports {if port.subscription.is_some()&&!port.quiescing {port.data.try_reserve(needed).map_err(|_|Error::Capacity)?;}}
         // Admission is atomic across every recipient, including connected state.
         let event=Arc::new(event);
         let resync=recovery.then(||Arc::new(Event::new("resync-required",None,None,None).expect("bounded literal")));

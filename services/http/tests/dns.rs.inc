@@ -67,7 +67,7 @@ fn answer_dns(peer: &mut Peer, failed: bool) -> bool {
 fn synthetic_dns_to_real_tls_keeps_id_authority_and_name() {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
     let (root, mut tls) = fixture();
-    let mut manager = Manager::new(network);
+    let mut manager = Manager::new_bounded(network);
     let id = resolving(&mut manager, &root, 0, limits());
     let mut events = Vec::new();
     let mut received = Vec::new();
@@ -138,7 +138,7 @@ fn synthetic_dns_to_real_tls_keeps_id_authority_and_name() {
 fn dns_capacity_cancel_shutdown_and_preacceptance_rejection() {
     let (network, mut wire, ..) = setup();
     let (root, _) = fixture();
-    let mut m = Manager::new(network);
+    let mut m = Manager::new_bounded(network);
     let invalid = m.start_resolving(
         "localhost".into(),
         b"wrong.test".to_vec(),
@@ -254,7 +254,7 @@ fn dns_capacity_cancel_shutdown_and_preacceptance_rejection() {
 fn dns_failure_timeout_and_stalled_clock_finish_once() {
     let (network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
     let (root, _) = fixture();
-    let mut m = Manager::new(network);
+    let mut m = Manager::new_bounded(network);
     let id = resolving(&mut m, &root, 0, limits());
     let mut events = Vec::new();
     for now in 0..100 {
@@ -349,7 +349,7 @@ fn queued_capacity_cancellation_deadlines_and_rejections() {
     use aluminos_http::client::MAX_QUEUED_REQUESTS;
     let (network, mut wire, ..) = setup();
     let (root, _) = fixture();
-    let mut m = Manager::new(network);
+    let mut m = Manager::new_bounded(network);
     for _ in 0..MAX_SESSIONS {
         resolving(&mut m, &root, 0, limits());
     }
@@ -456,7 +456,7 @@ fn queued_capacity_cancellation_deadlines_and_rejections() {
 fn eight_queued_requests_promote_fifo_and_complete_over_real_tls() {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
     let (root, config) = fixture_config();
-    let mut m = Manager::new(network);
+    let mut m = Manager::new_bounded(network);
     let mut handles = vec![handle];
     for _ in 1..4 {
         let mut socket = tcp::Socket::new(
@@ -583,7 +583,7 @@ fn eight_queued_requests_promote_fifo_and_complete_over_real_tls() {
 fn queued_dns_promotion_is_fifo_and_shutdown_is_exactly_once() {
     let (network, mut wire, mut peer, mut iface, mut sockets, ..) = setup();
     let (root, _) = fixture();
-    let mut m = Manager::new(network);
+    let mut m = Manager::new_bounded(network);
     let live: Vec<_> = (0..4)
         .map(|_| resolving(&mut m, &root, 0, limits()))
         .collect();

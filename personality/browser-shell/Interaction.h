@@ -6,6 +6,7 @@
 #include <aluminos/browser-v1.h>
 #include <aluminos/interaction-v1.h>
 #include <AK/ScopeGuard.h>
+#include <AK/NumericLimits.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -133,7 +134,7 @@ private:
     }
     static bool same(AluminosInteractionSession a, AluminosInteractionSession b) { return a.client == b.client && a.generation == b.generation; }
     static void release(AluminosInteractionEdits edits) { if (edits.release) edits.release(edits.owner); }
-    static bool valid(AluminosInteractionEdits const& edits) { return edits.count <= 8 && (!edits.count || (edits.edits && edits.release)); }
+    static bool valid(AluminosInteractionEdits const& edits) { return edits.count <= NumericLimits<ptrdiff_t>::max() / sizeof(AluminosInteractionEdit) && (!edits.count || (edits.edits && edits.release)); }
     uint32_t synchronize(bool blur, bool activate = false)
     {
         auto node = blur || !m_enabled ? GC::Ptr<Web::DOM::Node> {} : focused_control();
@@ -262,7 +263,6 @@ private:
         else target->handle_insert(type, text);
         auto after = target->relevant_value();
         if (before != after) {
-            if (m_undo.size() == 64) m_undo.remove(0);
             m_undo.append(Transaction { m_editor, move(before), move(after), start, end, target->selection_start(), target->selection_end() });
             m_redo.clear();
         }
@@ -289,7 +289,6 @@ private:
             text_node->invalidate_style(Web::DOM::StyleInvalidationReason::EditingInsertion);
         target->did_edit_text_node(type, {});
         source.remove(index - 1);
-        if (destination.size() == 64) destination.remove(0);
         destination.append(move(transaction));
         return 0;
     }

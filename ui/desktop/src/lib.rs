@@ -188,6 +188,7 @@ impl Desktop {
         {
             return Err(Error::InvalidNode);
         }
+        self.windows.try_reserve(1).map_err(|_|Error::NoSpace)?;
         let mut node = solid(bounds, color);
         node.clip = Some(Rect {
             x: 0,
@@ -265,7 +266,7 @@ impl Desktop {
         Ok(())
     }
     pub fn set_shell_interactive_regions(&mut self,regions:Vec<Rect>)->Result<(),Error> {
-        if regions.len()>64 || regions.iter().any(|r|r.x<0 || r.y<0 || r.width==0 || r.height==0
+        if regions.iter().any(|r|r.x<0 || r.y<0 || r.width==0 || r.height==0
             || u64::from(r.x as u32)+u64::from(r.width)>u64::from(self.width)
             || u64::from(r.y as u32)+u64::from(r.height)>u64::from(self.height)) {return Err(Error::InvalidNode);}
         if regions==self.shell_interactive {return Ok(());}

@@ -3,9 +3,8 @@
 //! partial set cannot then authorize handoff.
 use alloc::vec::Vec;
 use crate::{Error,ViewId};
-use super::{ChannelId,LeaseId,Producer,MAX_CHANNELS};
+use super::{ChannelId,LeaseId,Producer};
 
-pub const MAX_REQUESTS:usize=64;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Observation {Ignored,Tracked,Stale,Quarantined}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -13,13 +12,16 @@ struct Owner {view:ViewId,channel:ChannelId,expected:Option<LeaseId>,last_lease:
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Request {view:ViewId,channel:ChannelId,lease:Option<LeaseId>,id:u64}
 #[derive(Default)]
-pub struct Requests {owners:Vec<Owner>,requests:Vec<Request>}
+pub struct Requests {owners:Vec<Owner>,requests:Vec<Request>,limits:Option<(usize,usize)>}
 impl Requests {
+    /// Explicit bounded policy for controls; default production storage grows.
+    pub fn with_limits(owners:usize,requests:usize)->Self {Self{owners:Vec::new(),requests:Vec::new(),limits:Some((owners,requests))}}
     /// Registered by the native service, never an engine observer callback.
     pub fn register(&mut self,view:ViewId,channel:ChannelId)->Result<(),Error>{
         if view.0==0||channel.0==0{return Err(Error::State);}
         if let Some(owner)=self.owners.iter().find(|o|o.view==view){return if owner.channel==channel {Ok(())}else{Err(Error::State)};}
-        if self.owners.len()>=MAX_CHANNELS{return Err(Error::Capacity);}
+        if self.limits.is_some_and(|(owners,_)|self.owners.len()>=owners){return Err(Error::Capacity);}
+        self.owners.try_reserve(1).map_err(|_|Error::Capacity)?;
         self.owners.push(Owner{view,channel,expected:None,last_lease:0,highwater:0,poisoned:false});Ok(())
     }
     /// Called before invoking a queued start, outside the observer. Fresh leases
@@ -42,7 +44,7 @@ impl Requests {
         }
         if id!=0&&id<=self.owners[index].highwater{return Observation::Stale;}
         self.owners[index].highwater=self.owners[index].highwater.max(id);
-        if id==0||self.requests.len()>=MAX_REQUESTS {
+        if id==0||self.limits.is_some_and(|(_,requests)|self.requests.len()>=requests)||self.requests.try_reserve(1).is_err() {
             self.owners[index].poisoned=true;return Observation::Quarantined;
         }
         let owner=&mut self.owners[index];

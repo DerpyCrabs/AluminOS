@@ -310,3 +310,32 @@ fn bounded<F: TableEncoder + Copy>(f: F) {
         "untouched leaves/arena cannot add descriptor reads"
     );
 }
+
+#[test]
+fn promoted_intentions_exceed_all_former_profile_caps_without_weakening_transactions() {
+    promoted(arm());promoted(x86());
+}
+fn promoted<F:TableEncoder+Copy>(f:F) {
+    let initial=mapping(0x1000,0x100000,1,Permissions::ReadWrite);
+    let (mut owner,mut store)=fixture(f,64,initial);
+    owner.enable_memory_backed_metadata().unwrap();
+    let request=|index:u64|mapping(0x10000000+index*8192,0x20000000+index*4096,1,Permissions::ReadWrite);
+    for index in 0..8193 {
+        let plan=owner.prepare_extension::<8>(request(index)).unwrap();
+        publish(plan,|writes|apply(&mut store,writes)).unwrap();
+    }
+    let roots=(0..owner.roots().len()).map(|root|owner.root_physical_address(root).unwrap()).collect::<Vec<_>>();
+    assert_eq!(owner.audit().unwrap().leaf_pages,8194); // Dynamic immutable lookup also sees every intention.
+    assert!(owner.covers(initial)&&owner.covers(request(0))&&owner.covers(request(8192)));
+    let before=store.pages.borrow().clone();
+    assert!(matches!(owner.prepare_extension::<0>(request(8193)),Err(TableError::Capacity)));
+    assert!(owner.prepare_extension::<8>(initial).is_err());
+    let bad_alias=mapping(0x70000000,0x100000,1,Permissions::ReadOnly);
+    assert!(matches!(owner.prepare_extension::<8>(bad_alias),Err(TableError::Manifest(aluminos_memory::ManifestError::WritableReadOnlyAlias))));
+    assert_eq!(*store.pages.borrow(),before);assert!(owner.is_healthy());
+    assert_eq!(owner.inspect_roots(&roots).unwrap().leaf_pages,8194);
+    let plan=owner.prepare_change::<8>(request(4096),None).unwrap();publish(plan,|writes|apply(&mut store,writes)).unwrap();
+    assert!(!owner.covers(request(4096))&&owner.covers(request(4095))&&owner.covers(request(4097)));
+    let plan=owner.prepare_extension::<8>(request(4096)).unwrap();publish(plan,|writes|apply(&mut store,writes)).unwrap();
+    assert_eq!(owner.audit().unwrap().leaf_pages,8194);
+}

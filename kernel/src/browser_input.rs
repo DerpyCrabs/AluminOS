@@ -197,6 +197,10 @@ impl Seat {
     pub fn batch(&mut self,desktop:&mut Desktop,window:WindowId,events:&[Event],out:&mut VecDeque<Command>)->Result<(),()> {
         if self.output_suspended {return Ok(());}
         if events.iter().any(|e|matches!(e,Event::Resynchronize)){return Err(());}
+        // Each input event can add a resize, a focus pair, a leave and a
+        // pointer/key command. Reserve metadata before changing held state;
+        // exhaustion is an allocation failure, not a fixed pending-input quota.
+        out.try_reserve(events.len().checked_mul(6).ok_or(())?).map_err(|_|())?;
         let mut start=0;
         for (i,event) in events.iter().enumerate() {
             if matches!(event,Event::Absolute{..}) {continue;}
@@ -245,7 +249,7 @@ impl Seat {
             start=i+1;
         }
         if start<events.len(){self.apply(desktop,window,&events[start..],out);self.pointer(desktop,window,None,out);}
-        if out.len()>1024 {return Err(());} Ok(())
+        Ok(())
     }
 }
 pub fn browser_modifiers(system:u32)->u32 {
@@ -270,9 +274,11 @@ pub fn view_key_event(key:Key,state:KeyState,system:u32)->(u32,u32,u32,u32,u32) 
 /// Native browser views require a nonempty viewport below the shell title.
 pub fn view_content_size(width:u32,outer_height:u32)->Option<(u32,u32)> {
  let height=outer_height.checked_sub(36)?;
- if width==0 || height==0 || width>8192 || height>8192 {return None;}
+ if width==0 || height==0 || width>i32::MAX as u32 || outer_height>i32::MAX as u32 {return None;}
  Some((width,height))
 }
+/// The system font API takes a positive u16 size; no desktop policy clamp.
+pub fn preedit_font_size(height:i32)->Option<u16> {u16::try_from(height).ok().filter(|size|*size!=0)}
 /// Pinned LibWeb/UIEvents/KeyCode.h values. Text insertion always uses Interaction.
 pub fn browser_key(key:Key)->u32 {
     match key {

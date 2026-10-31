@@ -123,3 +123,32 @@ fn every_drop_order_at_full_metadata_capacity_recovers_the_whole_run() {
         }
     }
 }
+
+#[test]
+fn memory_backed_metadata_preserves_live_indices_beyond_former_extent_limit() {
+    let pool=NumericFramePool::<0>::memory_backed(&[range(1,4096)],&[range(3000,2)]).unwrap();
+    let mut leases=(0..1500).map(|_|Some(pool.allocate(1,1).unwrap())).collect::<Vec<_>>();
+    for (index,lease) in leases.iter().enumerate() {assert_eq!(lease.as_ref().unwrap().range(),range(index as u64+1,1));}
+    // Punch separated holes; old leases remain authentic across repeated growth.
+    for index in (0..1500).step_by(2) {drop(leases[index].take());}
+    let replacements=(0..750).map(|_|pool.allocate(1,1).unwrap()).collect::<Vec<_>>();
+    for (index,lease) in replacements.iter().enumerate() {assert_eq!(lease.range(),range(index as u64*2+1,1));}
+    assert_eq!(pool.allocate(u64::MAX,1).err(),Some(FrameError::Overflow));
+    for index in (1..1500).step_by(2) {assert_eq!(leases[index].as_ref().unwrap().range(),range(index as u64+1,1));}
+    drop(leases);drop(replacements);
+    assert_eq!(pool.availability(),(2,4094,2999));
+    assert_eq!(pool.allocate(2999,1).unwrap().range(),range(1,2999));
+    assert_eq!(pool.allocate(4095,1).err(),Some(FrameError::OutOfMemory));
+}
+
+#[test]
+fn memory_backed_boot_islands_and_retained_leases_stay_excluded() {
+    let islands=(0..700).map(|i|range(2*i+1,1)).collect::<Vec<_>>();
+    let pool=NumericFramePool::<0>::memory_backed(&islands,&[range(5,1)]).unwrap();
+    let retained=pool.allocate(1,1).unwrap().retain();assert_eq!(retained,range(1,1));
+    let leases=(0..698).map(|_|pool.allocate(1,1).unwrap()).collect::<Vec<_>>();
+    assert!(leases.iter().all(|lease|!lease.range().overlaps(retained)&&!lease.range().overlaps(range(5,1))));
+    assert_eq!(pool.allocate(1,1).err(),Some(FrameError::OutOfMemory));
+    drop(leases);
+    assert_eq!(pool.availability(),(699,698,1));
+}

@@ -87,6 +87,14 @@ pub struct Active {
     probe_used: bool,
 }
 impl Active {
+    /// Numeric metadata promotion only; call after the authentic heap is ready.
+    /// Retained boot intentions, hardware tables and journals stay unchanged.
+    pub(crate) fn enable_memory_backed_metadata(&mut self)->Result<(),&'static str> {
+        self._final_tables.as_mut().ok_or("mapping owner poisoned")?
+            .enable_memory_backed_metadata().map_err(|_|"mapping metadata allocation")?;
+        self.owned_ranges.enable_memory_backed()
+    }
+
     pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)->Option<aluminos_memory::PhysAddr> {
         self._final_tables.as_ref()?.normal_physical_extent(address,bytes)
     }

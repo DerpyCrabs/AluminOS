@@ -19,6 +19,43 @@ fn data(b:&mut Broker)->Vec<(ViewId,SubscriptionId,Event)> {
     }result
 }
 #[test]
+fn production_feed_grows_channels_and_mailboxes_without_losing_events() {
+    let mut broker=Broker::memory_backed();
+    broker.subscribe(ViewId(3),None).unwrap();let producer=start(&mut broker);
+    for n in 1..128 {broker.subscribe(ViewId(n+3),None).unwrap();}
+    let path="p".repeat(8193);let kind="k".repeat(129);
+    for _ in 0..64 {
+        assert!(broker.publish(producer.view,producer.channel,producer.lease,
+            Event::new(&kind,Some(&path),None,None).unwrap()).unwrap());
+    }
+    let mut counts=vec![0;128];
+    while let Some(delivery)=broker.take_delivery() {
+        assert!(broker.is_current(&delivery));
+        let Message::Data{event,..}=delivery.message() else{panic!("unexpected control")};
+        assert_eq!(event.kind(),kind);assert_eq!(event.path(),Some(path.as_str()));
+        counts[(delivery.view().0-3) as usize]+=1;
+    }
+    assert_eq!(counts,vec![64;128]);assert_eq!(broker.producer(),Some(producer));
+}
+
+#[test]
+fn production_request_tracking_grows_without_quarantining_valid_owners() {
+    use aluminos_derp::feed::requests::{Requests,Observation};
+    let mut requests=Requests::default();let mut producers=Vec::new();let mut next=1;
+    for n in 0..64 {
+        let p=Producer{view:ViewId(n+3),channel:ChannelId(n+1),lease:LeaseId(n+100)};
+        requests.register(p.view,p.channel).unwrap();requests.expect(p).unwrap();
+        for _ in 0..4 {assert_eq!(requests.started(p.view,next),Observation::Tracked);next+=1;}
+        producers.push(p);
+    }
+    assert!(!requests.any_poisoned());
+    for p in producers {
+        let ids=requests.snapshot(p).unwrap();assert_eq!(ids.len(),4);
+        for id in ids {assert!(requests.owns(p,id));assert!(requests.finished(p.view,id));}
+        assert!(requests.finish_drain(p,true,true));
+    }
+}
+#[test]
 fn one_producer_owned_fields_and_connected_delivery_to_new_subscriber(){
     let mut b=Broker::new(16).unwrap();let a=b.subscribe(ViewId(3),None).unwrap();let p=start(&mut b);
     assert!(b.publish(p.view,p.channel,p.lease,Event::new("connected",None,None,None).unwrap()).unwrap());
@@ -102,9 +139,9 @@ fn observer_quarantine_cannot_be_cleared_by_empty_set_or_js_stop_ack(){
 }
 #[test]
 fn event_and_channel_bounds_and_wrong_view_callbacks_are_checked(){
-    assert_eq!(Broker::new(0).err(),Some(Error::Capacity));assert_eq!(Broker::new(17).err(),Some(Error::Capacity));
-    assert_eq!(Event::new("",None,None,None),Err(Error::Empty));assert_eq!(Event::new(&"x".repeat(129),None,None,None),Err(Error::Capacity));
-    assert_eq!(Event::new("files-changed",Some(&"x".repeat(8193)),None,None),Err(Error::Capacity));assert_eq!(Event::new("files-changed",Some("A\0B"),None,None),Err(Error::Path));
+    assert_eq!(Broker::new(0).err(),Some(Error::Capacity));assert!(Broker::new(17).is_ok());
+    assert_eq!(Event::new("",None,None,None),Err(Error::Empty));assert!(Event::new(&"x".repeat(129),None,None,None).is_ok());
+    assert!(Event::new("files-changed",Some(&"x".repeat(8193)),None,None).is_ok());assert_eq!(Event::new("files-changed",Some("A\0B"),None,None),Err(Error::Path));
     let mut b=Broker::new(2).unwrap();let a=b.subscribe(ViewId(3),None).unwrap();let p=start(&mut b);b.subscribe(ViewId(4),None).unwrap();
     assert_eq!(b.subscribe(ViewId(5),None),Err(Error::Capacity));assert!(!b.publish(ViewId(4),a.channel,p.lease,event("wrong view")).unwrap());
     assert!(!b.unsubscribe(ViewId(4),a).unwrap());assert_eq!(b.active_subscribers(),2);
@@ -142,8 +179,9 @@ fn reconnect_and_stale_epoch_callbacks_never_gain_new_request_ownership(){
 }
 #[test]
 fn observer_overflow_and_unowned_reconnect_poison_even_after_all_known_finishes(){
-    use aluminos_derp::feed::requests::{Requests,Observation,MAX_REQUESTS};
-    let mut r=Requests::default();let p=Producer{view:ViewId(3),channel:ChannelId(1),lease:LeaseId(10)};
+    use aluminos_derp::feed::requests::{Requests,Observation};
+    const MAX_REQUESTS:usize=64;
+    let mut r=Requests::with_limits(16,MAX_REQUESTS);let p=Producer{view:ViewId(3),channel:ChannelId(1),lease:LeaseId(10)};
     r.register(p.view,p.channel).unwrap();r.expect(p).unwrap();
     for id in 1..=MAX_REQUESTS as u64{assert_eq!(r.started(p.view,id),Observation::Tracked);}
     assert_eq!(r.started(p.view,MAX_REQUESTS as u64+1),Observation::Quarantined);

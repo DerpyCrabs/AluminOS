@@ -1,6 +1,17 @@
 //! Private numeric bookkeeping, not ownership authority. Only an affine mapping
 //! owner may retire its exact reservation after verified unmap and invalidation.
 #![forbid(unsafe_code)]
+extern crate alloc;
+use alloc::vec::Vec;
+use core::ops::{Deref,DerefMut};
+enum Holes<const N:usize> { Fixed([Option<Span>;N]), Memory(Vec<Option<Span>>) }
+impl<const N:usize> Deref for Holes<N> {
+    type Target=[Option<Span>];
+    fn deref(&self)->&Self::Target {match self {Self::Fixed(entries)=>entries,Self::Memory(entries)=>entries}}
+}
+impl<const N:usize> DerefMut for Holes<N> {
+    fn deref_mut(&mut self)->&mut Self::Target {match self {Self::Fixed(entries)=>entries,Self::Memory(entries)=>entries}}
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Span { start:u64, end:u64 }
 impl Span {
@@ -8,11 +19,24 @@ impl Span {
     pub(super) fn end(self)->u64 {self.end}
 }
 pub(super) struct Arena<const N:usize> {
-    start:u64, end:u64, next:u64, free:[Option<Span>;N], count:usize,
+    start:u64, end:u64, next:u64, free:Holes<N>, count:usize,
 }
 impl<const N:usize> Arena<N> {
     pub(super) const fn new(start:u64,end:u64)->Self {
-        Self{start,end,next:start,free:[None;N],count:0}
+        Self{start,end,next:start,free:Holes::Fixed([None;N]),count:0}
+    }
+    /// Called after heap initialization; copy only vacant numeric intervals.
+    /// Allocation failure preserves the fixed arena and every live reservation.
+    pub(super) fn enable_memory_backed(&mut self)->Result<(),&'static str> {
+        if matches!(self.free,Holes::Memory(_)) {return Ok(());}
+        let mut free=Vec::new();free.try_reserve_exact(self.count).map_err(|_|"owned free metadata allocation")?;
+        free.extend_from_slice(&self.free[..self.count]);self.free=Holes::Memory(free);Ok(())
+    }
+    fn prepare_slot(&mut self)->bool {
+        if self.count<self.free.len() {return true;}
+        let Holes::Memory(free)=&mut self.free else{return false;};
+        if free.try_reserve(1).is_err() {return false;}
+        free.push(None);true
     }
     pub(super) fn reserve(&mut self,bytes:u64)->Result<Span,&'static str> {
         self.reserve_aligned(bytes,4096)
@@ -34,7 +58,7 @@ impl<const N:usize> Arena<N> {
             let Some(end)=start.checked_add(bytes).filter(|end|*end<=hole.end) else {continue;};
             let prefix=start!=hole.start;
             let suffix=end!=hole.end;
-            if prefix && suffix && self.count==N {continue;}
+            if prefix && suffix && !self.prepare_slot() {continue;}
             match (prefix,suffix) {
                 (false,false)=>self.remove(i),
                 (true,false)=>self.free[i]=Some(Span{start:hole.start,end:start}),
@@ -51,7 +75,7 @@ impl<const N:usize> Arena<N> {
         let start=aligned(self.next).ok_or("owned window exhausted")?;
         let end=start.checked_add(bytes).filter(|end|*end<=self.end).ok_or("owned window exhausted")?;
         if start!=self.next {
-            if self.count==N {return Err("owned alignment metadata full");}
+            if !self.prepare_slot() {return Err("owned alignment metadata allocation");}
             self.free[self.count]=Some(Span{start:self.next,end:start});
             self.count+=1;
         }
@@ -89,7 +113,7 @@ impl<const N:usize> Arena<N> {
             (Some(l),None)=>self.free[at-1]=Some(Span{start:l.start,end:span.end}),
             (None,Some(r))=>self.free[at]=Some(Span{start:span.start,end:r.end}),
             (None,None)=>{
-                if self.count==N {return Ok(false);}
+                if !self.prepare_slot() {return Ok(false);}
                 for i in (at..self.count).rev(){self.free[i+1]=self.free[i];}
                 self.free[at]=Some(span);self.count+=1;
             }

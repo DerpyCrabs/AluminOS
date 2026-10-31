@@ -531,6 +531,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             frame_owner::FrameOwner::acquire(active, hhdm, owned_image, memory.entries())
         }.expect("physical frame ownership")));
         let (frames, active) = resources.split();
+        // HEAP.init above authenticated and initialized the retained image arena.
+        // Runtime intentions/free-VA metadata can now grow with actual memory;
+        // bootstrap arrays and descriptor publication journals remain intact.
+        active.enable_memory_backed_metadata().expect("runtime mapping metadata");
         #[cfg(any(feature = "test-text", feature = "test-network"))]
         {
             // SAFETY: authentic permanently retained Frames, initialized global

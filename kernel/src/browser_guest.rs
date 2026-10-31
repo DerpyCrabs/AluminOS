@@ -173,6 +173,9 @@ pub(crate) fn smp_hold_console(f:impl FnOnce()) {
 }
 pub(crate) fn response_diagnostic(completion: &aluminos_browser_services::Completion) {
     use aluminos_browser_services::Completion;
+    if matches!(completion, Completion::Body { .. }) && !crate::browser_diagnostics::verbose_diagnostics() {
+        return;
+    }
     foreground_console(|c| {
         match completion {
             Completion::Headers { cpp, status, fields, .. } => {
@@ -190,6 +193,9 @@ pub(crate) fn response_diagnostic(completion: &aluminos_browser_services::Comple
 #[cfg(feature="test-browser-smp")]
 pub(crate) fn native_response_diagnostic(cpp: u64, output: &aluminos_http::worker::Output) {
     use aluminos_http::worker::{Output, Data};
+    if matches!(output, Output::Data(Data::Body(_))) && !crate::browser_diagnostics::verbose_diagnostics() {
+        return;
+    }
     #[cfg(feature="test-worker-panic")]
     let probe=cpp==1 && matches!(output,Output::Data(Data::Headers{..}));
     #[cfg(feature="test-worker-panic")]
@@ -300,7 +306,6 @@ fn require<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
 }
 
 
-const MAX_RESOURCE_FILE:usize = 2*1024*1024;
 // Declared personality sysconf(_SC_CLK_TCK) units, not hardware IRQ frequency.
 const CLOCK_TICKS_PER_SECOND:u64 = 100;
 
@@ -463,11 +468,11 @@ fn setup(boot: Boot) -> Started {
     let permissions = Permissions {read:true,write:true,execute:true};
     let mut backend = require(unsafe {Backend::new(host,frames,scheduler_access(),
         require(AssignedComponentId::new(1)), PermissionPolicy {root:permissions,
-            maximum_created:permissions,allow_create:true},MAX_RESOURCE_FILE,
+            maximum_created:permissions,allow_create:true},isize::MAX as usize,
         Hooks {is_current_context:context_ok,entropy,wall,output,diagnostic:output,fatal:backend_fatal})});
     require(unsafe {backend.configure_vm(crate::personality_backend::VmAdmission {
         current_stack:current_stack_admitted, anonymous:true})});
-    let entries = require(aluminos_filesystem::archive::parse(resources,96,MAX_RESOURCE_FILE));
+    let entries = require(aluminos_filesystem::archive::parse(resources,resources.len()/512,isize::MAX as usize));
     let files:Vec<_> = entries.iter().map(|file| crate::personality_backend::ResourceFile {path:file.path().as_bytes(),data:file.bytes()}).collect();
     require(backend.install_resources(&files));
     drop(files); drop(entries);
@@ -504,6 +509,7 @@ fn setup(boot: Boot) -> Started {
     require(THREADS.install(children));
     #[cfg(feature="test-browser-audio")] crate::browser_audio::probe_engine_guard();
     stage("browser-owner");
+    let route = crate::browser_services::network_config(route);
     #[cfg(not(feature="test-browser-smp"))]
     let network = require(aluminos_network::Network::new(route,&mut device,host.now_ns()/1_000_000));
     #[cfg(feature="test-browser-smp")]
@@ -525,13 +531,15 @@ fn setup(boot: Boot) -> Started {
             #[cfg(feature="test-browser-smp")] http: http.clone(),
             route:aluminos_http::client::Route {server_name:"aluminos.test".into(),authority:b"aluminos.test".to_vec(),endpoint},
             roots,time:&TLS_CLOCK,entropy:&TLS_RUNTIME,
-            limits:aluminos_http::client::Limits {timeout_ms:60_000,max_polls:1_200_000,max_body:aluminos_http::BODY_LIMIT},
+            limits:crate::browser_services::limits(),
             desktop,window,view_id:1,output,display,
             #[cfg(feature="test-smp-browser-owner")] callbacks:crate::browser_http_probe::callbacks(),
             #[cfg(not(feature="test-smp-browser-owner"))] callbacks:crate::browser_services::Callbacks {
                 headers:aluminos_browser_v1_response_headers,chunk:aluminos_browser_v1_response_chunk,
                 finish:aluminos_browser_v1_response_finish}})}));
-    let queue = Box::leak(Box::new(OwnerRuntime::with_native_capacity(owner,
+    // Foreign application tasks use available memory beyond the inline slots;
+    // native HTTP completion reservations remain separate and bounded.
+    let queue = Box::leak(Box::new(OwnerRuntime::with_memory_backed_foreign_capacity(owner,
         { #[cfg(feature="test-browser-smp")] { crate::browser_http::RESERVATION }
           #[cfg(not(feature="test-browser-smp"))] { 0 } })));
 

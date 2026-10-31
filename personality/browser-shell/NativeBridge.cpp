@@ -123,8 +123,8 @@ JS::ThrowCompletionOr<Value> bounds(u64,JS::VM& vm) {
 JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
     auto array=TRY(vm.argument(0).to_object(vm));
     auto count=TRY(TRY(array->get("length"_utf16_fly_string)).to_length(vm));
-    if (count>64) return Value(false);
     Vector<ShellRegion> data;
+    if (data.try_ensure_capacity(count).is_error()) return Value(false);
     for (u64 i=0;i<count;++i) {
         auto object=TRY(TRY(array->get(i)).to_object(vm));
         auto x=TRY(TRY(object->get("x"_utf16_fly_string)).to_i32(vm));
@@ -142,13 +142,13 @@ ShellWindow window_by_id(u64 id) {
     return {};
 }
 bool browser_url(String const& url) {
-    if (!url.byte_count() || url.byte_count()>8192) return false;
+    if (!url.byte_count()) return false;
     auto parsed=URL::Parser::basic_parse(url);
     return parsed.has_value() && parsed->scheme()=="https"sv && !parsed->serialized_host().is_empty();
 }
 JS::ThrowCompletionOr<Value> create_browser(u64,JS::VM& vm) {
     auto url=TRY(vm.argument(0).to_string(vm));
-    if (!browser_url(url) || aluminos_shell_snapshot_v1().count>=6) return Value(false);
+    if (!browser_url(url)) return Value(false);
     // The complete UTF-8 launch is owned by a native task; neither VM nor native
     // State/Desktop borrows survive into document construction or callbacks.
     auto task=AluminOSBrowser::owned_task([url=move(url)] {

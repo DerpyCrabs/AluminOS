@@ -7,7 +7,7 @@ pub(super) struct State {
     broker:RefCell<Broker>,requests:RefCell<Requests>,drains:RefCell<Vec<Drain>>,pump:Cell<bool>,
 }
 struct Drain {token:StopToken,queued:bool,cancelled:bool}
-impl State {pub(super) fn new()->Self {Self{broker:RefCell::new(Broker::new(16).expect("bounded feed")),requests:RefCell::new(Requests::default()),drains:RefCell::new(Vec::new()),pump:Cell::new(false)}}}
+impl State {pub(super) fn new()->Self {Self{broker:RefCell::new(Broker::memory_backed()),requests:RefCell::new(Requests::default()),drains:RefCell::new(Vec::new()),pump:Cell::new(false)}}}
 fn feed()-> &'static State {&state().feed}
 pub(super) fn command(view:ViewId,command:Command)->Result<Reply,Error>{
     let f=feed();
@@ -15,9 +15,10 @@ pub(super) fn command(view:ViewId,command:Command)->Result<Reply,Error>{
     let accepted=match command {
         Command::Subscribe(existing)=>{
             let subscription=f.broker.borrow_mut().subscribe(view,existing)?;
-            // Both policies have the same maximum16 unique live views. Channel
-            // registration cannot fail after successful bounded subscription.
-            f.requests.borrow_mut().register(view,subscription.channel).unwrap_or_else(|_|owner().die());
+            if let Err(error)=f.requests.borrow_mut().register(view,subscription.channel) {
+                f.broker.borrow_mut().quarantine(view);
+                return Err(error);
+            }
             crate::browser_guest::native_failure(format_args!("derp-feed subscribe view={} channel={} subscription={}",view.0,subscription.channel.0,subscription.id.0));
             return Ok(Reply::Subscription(subscription));
         }
@@ -31,7 +32,7 @@ pub(super) fn command(view:ViewId,command:Command)->Result<Reply,Error>{
             if let Some(token)=token {
                 let mut drains=f.drains.borrow_mut();
                 if !drains.iter().any(|d|d.token==token){
-                    if drains.len()>=16{return Err(Error::Capacity);}
+                    drains.try_reserve(1).map_err(|_|Error::Capacity)?;
                     drains.push(Drain{token,queued:false,cancelled:false});
                 }
                 true

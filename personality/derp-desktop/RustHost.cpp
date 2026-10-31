@@ -1,4 +1,5 @@
 #include "Bindings.h"
+#include <AK/ByteBuffer.h>
 namespace {
 struct Bytes { uint8_t const* data; size_t size; };
 struct ResolvedInput {Bytes path;Bytes media_type;uint32_t directory;uint32_t reader;};
@@ -21,12 +22,26 @@ uint32_t aluminos_derp_v1_finish_close(uint64_t,uint64_t,uint32_t);
 }
 static_assert(sizeof(Bytes)==16 && sizeof(TargetOutput)==32 && sizeof(ResolvedInput)==40);
 static Error failed() { return Error::from_string_literal("Native derp operation rejected"); }
+static ErrorOr<ByteBuffer> output_bytes(auto&& read, TargetOutput& output)
+{
+    ByteBuffer bytes;
+    for (;;) {
+        output={bytes.data(),bytes.size(),0,0,0};
+        auto status=read(output);
+        if (status && output.size>bytes.size()) {
+            TRY(bytes.try_resize(output.size));
+            continue;
+        }
+        if (status || output.size>bytes.size()) return failed();
+        return bytes;
+    }
+}
 static ErrorOr<AluminOSDerp::Target> ready(u64 view)
 {
-    uint8_t path[8192];
-    TargetOutput output{path,sizeof(path),0,0,0};
-    if (aluminos_derp_v1_ready(view,&output) || output.size>sizeof(path) || output.kind>8 || output.reader>1) return failed();
-    auto text=TRY(String::from_utf8({path,output.size}));
+    TargetOutput output{};
+    auto path=TRY(output_bytes([view](auto& out){return aluminos_derp_v1_ready(view,&out);},output));
+    if (output.kind>8 || output.reader>1) return failed();
+    auto text=TRY(String::from_utf8({path.data(),output.size}));
     StringView media[]={"folder"sv,"image"sv,"video"sv,"audio"sv,"text"sv,"book"sv,"pdf"sv,"document"sv,"other"sv};
     auto media_type=media[output.kind];
     return AluminOSDerp::Target{move(text),output.kind==0,TRY(String::from_utf8(media_type)),output.reader!=0};
@@ -47,6 +62,7 @@ static ErrorOr<void> reopen_closed(u64 view) {if(aluminos_derp_v1_reopen_closed(
 static ErrorOr<void> copy(u64 view,ReadonlySpan<String> paths,bool cut)
 {
     Vector<Bytes> input;
+    TRY(input.try_ensure_capacity(paths.size()));
     for(auto const& path:paths) input.append({reinterpret_cast<uint8_t const*>(path.bytes_as_string_view().characters_without_null_termination()),path.bytes().size()});
     if (aluminos_derp_v1_copy(view,input.data(),input.size(),cut)) return failed();
     return {};
@@ -55,12 +71,13 @@ static ErrorOr<bool> has_files(u64 view) {uint32_t result=0;if(aluminos_derp_v1_
 static ErrorOr<AluminOSDerp::FileClipboard> file_clipboard(u64 view)
 {
     ClipboardInfo info{};
-    if(aluminos_derp_v1_clipboard_info(view,&info) || !info.generation || !info.count || info.count>1024 || info.cut>1)return failed();
+    if(aluminos_derp_v1_clipboard_info(view,&info) || !info.generation || !info.count || info.cut>1)return failed();
     Vector<String> paths;
+    TRY(paths.try_ensure_capacity(info.count));
     for(u32 i=0;i<info.count;++i){
-        uint8_t path[8192];TargetOutput output{path,sizeof(path),0,0,0};
-        if(aluminos_derp_v1_clipboard_item(view,info.generation,i,&output) || output.size>sizeof(path))return failed();
-        paths.append(TRY(String::from_utf8({path,output.size})));
+        TargetOutput output{};
+        auto path=TRY(output_bytes([&](auto& out){return aluminos_derp_v1_clipboard_item(view,info.generation,i,&out);},output));
+        paths.append(TRY(String::from_utf8({path.data(),output.size})));
     }
     return AluminOSDerp::FileClipboard{move(paths),info.generation,info.cut!=0};
 }

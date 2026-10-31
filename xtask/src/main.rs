@@ -1074,6 +1074,8 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_input_reports.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_memcpy.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-input/test_diagnostics.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-activation/test_runtime_capacity.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-activation/test_http_policy.py")))?;
     architecture_check(root)
 }
 // Explicit x86 input work verifies the affected scene/guest state and QMP pump.
@@ -1103,6 +1105,7 @@ fn derp_host_checks(root: &Path) -> Result<()> {
             .arg(root.join(target))
             .current_dir(root))?;
     }
+    checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_open_binding_test.py")))?;
     Ok(())
 }
 fn host_checks(root: &Path) -> Result<()> {
@@ -1175,6 +1178,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_package.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_prepare.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_x86_candidate.py")))?;
+    checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/native-capacity/test_package.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_fallback_reference.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
@@ -1184,6 +1188,8 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_input_reports.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_memcpy.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-input/test_diagnostics.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-activation/test_runtime_capacity.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-activation/test_http_policy.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").arg(root.join("apps/derp/tests/native_oracle_test.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("xtask/test_native_worker_capability.py")))?;
@@ -1388,7 +1394,7 @@ fn run() -> Result<()> {
     if selected_case.is_some_and(ImageCase::is_browser) {
         if let Some((selection,store)) = &x86_candidate {
             let (id,expected)=selection.split_once('@').ok_or("x86 candidate descriptor required")?;
-            checked(Command::new("python3").arg(source.join("toolchains/cxx/cpu-video/x86_candidate.py"))
+            checked(Command::new("python3").arg(source.join(xtask::x86_candidate::freezer(selection)?))
                 .arg("freeze").arg(store.join(id)).arg(expected).arg(invocation.join("browser-inputs")))?;
             fs::write(invocation.join("x86-browser-candidate-selection.json"),serde_json::to_vec_pretty(&serde_json::json!({
                 "selection":selection,"store":store,"accepted":false,

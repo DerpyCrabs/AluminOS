@@ -1,4 +1,4 @@
-//! Bounded native surface ownership; no foreign pointers or presentation policy.
+//! Native surface ownership; no foreign pointers or presentation policy.
 use crate::{Error, Frame, Image, PixelFormat};
 use alloc::collections::BTreeMap;
 
@@ -26,17 +26,20 @@ enum Phase {
 /// Releasing a slot never invalidates independently retained Images.
 pub struct SurfacePool {
     entries: BTreeMap<SurfaceId, Phase>,
-    capacity: usize,
+    capacity: Option<usize>,
     next: u64,
 }
 impl SurfacePool {
     pub fn new(capacity: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
-            capacity,
+            capacity: Some(capacity),
             next: 0,
         }
     }
+    /// Normal native surfaces are limited by real frame/metadata allocation.
+    /// Explicit bounded pools remain available for deterministic policy probes.
+    pub fn memory_backed()->Self {Self {entries:BTreeMap::new(),capacity:None,next:0}}
     pub fn create(
         &mut self,
         width: u32,
@@ -44,7 +47,7 @@ impl SurfacePool {
         stride: usize,
         format: PixelFormat,
     ) -> Result<SurfaceId> {
-        if self.entries.len() == self.capacity {
+        if self.capacity.is_some_and(|capacity|self.entries.len()>=capacity) {
             return Err(SurfaceError::Capacity);
         }
         let next = self.next.checked_add(1).ok_or(SurfaceError::IdExhausted)?;

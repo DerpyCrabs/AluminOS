@@ -1,6 +1,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! Bounded direct-call IPv4/TCP service. Requires an allocator and periodic polling.
+//! Memory-backed direct-call IPv4/TCP service. Requires an allocator and periodic polling.
 extern crate alloc;
 mod adapter;
 use adapter::{Adapter, WORK};
@@ -13,6 +13,7 @@ use smoltcp::{
     wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address},
 };
 
+/// Explicit bounded-policy defaults; Network::new has no such admission quota.
 pub const MAX_CONNECTIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
 pub const MAX_DNS_QUERIES: usize = 4;
@@ -24,6 +25,9 @@ pub struct Config {
     pub gateway: Option<[u8; 4]>,
     /// Must come from the platform's actual entropy source. Not a TLS RNG.
     pub random_seed: u64,
+    /// Zero selects no service connect/inactivity timeout; genuine TCP errors
+    /// and explicit close/release still terminate the socket. Nonzero policies
+    /// also configure smoltcp's established inactivity timeout.
     pub connect_timeout_ms: u32,
 }
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +81,7 @@ pub enum Received {
 struct Entry {
     id: Connection,
     socket: SocketHandle,
-    deadline: u64,
+    deadline: Option<u64>,
     established: bool,
     closing: bool,
     failed: bool,
@@ -100,6 +104,8 @@ pub struct Network {
     mac: MacAddress,
     now: u64,
     next: u64,
+    next_port: u16,
+    bounded: bool,
 }
 fn unicast(a: [u8; 4]) -> bool {
     a[0] != 0 && a[0] < 224 && a[0] != 127 && a != [255; 4]
@@ -111,13 +117,40 @@ fn instant(ms: u64) -> Result<Instant, Error> {
     }
     Ok(Instant::from_millis(ms as i64))
 }
+/// Walk the complete representable nonzero TCP source-port namespace once.
+/// Occupancy is per actual tuple, rather than a global connection-count quota.
+fn available_port(cursor:&mut u16,mut occupied:impl FnMut(u16)->bool)->Option<u16> {
+    if *cursor==0 {return None;}
+    let first=*cursor;
+    loop {
+        let port=*cursor;
+        *cursor=port.checked_add(1).unwrap_or(1);
+        if !occupied(port) {return Some(port);}
+        if *cursor==first {return None;}
+    }
+}
+fn tcp_port_occupied(sockets:&SocketSet<'_>,local:IpAddress,remote:Endpoint,port:u16)->bool {
+    sockets.iter().any(|(_,socket)| {
+        let smoltcp::socket::Socket::Tcp(socket)=socket else {return false;};
+        if socket.state()==tcp::State::Closed {return false;}
+        if socket.state()==tcp::State::Listen {
+            let listen=socket.listen_endpoint();
+            return listen.port==port && listen.addr.is_none_or(|address|address==local);
+        }
+        // smoltcp accepts every non-listening live/TIME_WAIT socket by this
+        // exact four-tuple. A different remote may safely reuse the local port.
+        socket.local_endpoint().is_some_and(|endpoint|endpoint.addr==local&&endpoint.port==port)
+            && socket.remote_endpoint().is_some_and(|endpoint|
+                endpoint.addr==IpAddress::Ipv4(Ipv4Address::from(remote.address))&&endpoint.port==remote.port)
+    })
+}
+
 impl Network {
     pub fn new(config: Config, device: &impl NetworkDevice, now_ms: u64) -> Result<Self, Error> {
         let now = instant(now_ms)?;
         let mac = device.mac_address();
         if !unicast(config.address)
             || config.prefix_len > 32
-            || config.connect_timeout_ms == 0
             || mac.0 == [0; 6]
             || mac.0[0] & 1 != 0
         {
@@ -147,14 +180,23 @@ impl Network {
             interface,
             sockets: SocketSet::new(vec![]),
             adapter,
-            entries: Vec::with_capacity(MAX_CONNECTIONS),
-            dns_entries: Vec::with_capacity(MAX_DNS_QUERIES),
+            entries: Vec::new(),
+            dns_entries: Vec::new(),
             next_dns: 1,
             config,
             mac,
             now: now_ms,
             next: 1,
+            next_port: 1,
+            bounded: false,
         })
+    }
+    /// Explicit fixed-resource policy for callers that require admission quotas.
+    /// The browser's ordinary network uses new(), backed by actual memory.
+    pub fn new_bounded(config: Config, device: &impl NetworkDevice, now_ms: u64) -> Result<Self, Error> {
+        let mut network = Self::new(config, device, now_ms)?;
+        network.bounded = true;
+        Ok(network)
     }
     fn time(&mut self, now: u64) -> Result<Instant, Error> {
         let value = instant(now)?;
@@ -199,17 +241,18 @@ impl Network {
         {
             return Err(Error::InvalidName);
         }
-        if self.dns_entries.len() == MAX_DNS_QUERIES {
+        if self.bounded && self.dns_entries.len() == MAX_DNS_QUERIES {
             return Err(Error::Capacity);
         }
         let next = self.next_dns.checked_add(1).ok_or(Error::Exhausted)?;
+        self.dns_entries.try_reserve(1).map_err(|_| Error::Capacity)?;
         // smoltcp dispatches DNS replies to the first socket accepting the
         // resolver's source address, before matching the query port/ID. Queries
-        // to one resolver must therefore share its bounded query-slot array.
+        // to one resolver must therefore share its growable query storage.
         // Distinct resolvers keep distinct sockets and explicit routing policy.
         let existing = self.dns_entries.iter().find(|e| e.server == server).map(|e| e.socket);
         let socket = existing.unwrap_or_else(|| self.sockets.add(dns::Socket::new(
-            &[IpAddress::Ipv4(Ipv4Address::from(server))], (0..MAX_DNS_QUERIES).map(|_|None).collect::<Vec<_>>())));
+            &[IpAddress::Ipv4(Ipv4Address::from(server))], Vec::new())));
         let query = match self.sockets.get_mut::<dns::Socket>(socket)
             .start_query(self.interface.context(), host, DnsQueryType::A) {
             Ok(query) => query,
@@ -287,42 +330,51 @@ impl Network {
         if !unicast(endpoint.address) || endpoint.port == 0 {
             return Err(Error::InvalidEndpoint);
         }
-        // Never reuse a local port within this instance (including after TIME_WAIT).
-        if self.next > 16384 {
-            return Err(Error::Exhausted);
+        let next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
+        // The explicit bounded policy reclaims closed handle slots as before.
+        // Ordinary owners retain each identity/socket until release, including
+        // unread receive storage and observable terminal state.
+        if self.bounded {
+            let mut index = 0;
+            while index < self.entries.len() {
+                if self.sockets.get::<tcp::Socket>(self.entries[index].socket).state() == tcp::State::Closed {
+                    let old = self.entries.remove(index);
+                    self.sockets.remove(old.socket);
+                } else { index += 1; }
+            }
         }
-        if self.entries.len() == MAX_CONNECTIONS {
-            let slot = self
-                .entries
-                .iter()
-                .position(|e| {
-                    self.sockets.get::<tcp::Socket>(e.socket).state() == tcp::State::Closed
-                })
-                .ok_or(Error::Capacity)?;
-            let old = self.entries.remove(slot);
-            self.sockets.remove(old.socket);
-        }
+        if self.bounded && self.entries.len() >= MAX_CONNECTIONS { return Err(Error::Capacity); }
+        let local=IpAddress::Ipv4(Ipv4Address::from(self.config.address));
+        let port = available_port(&mut self.next_port, |port|
+            tcp_port_occupied(&self.sockets,local,endpoint,port)).ok_or(Error::WouldBlock)?;
+        self.entries.try_reserve(1).map_err(|_| Error::Capacity)?;
+        let buffer = || {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(BUFFER_BYTES).map_err(|_| Error::Capacity)?;
+            bytes.resize(BUFFER_BYTES, 0);
+            Ok(bytes)
+        };
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; BUFFER_BYTES]),
-            tcp::SocketBuffer::new(vec![0; BUFFER_BYTES]),
+            tcp::SocketBuffer::new(buffer()?),
+            tcp::SocketBuffer::new(buffer()?),
         );
-        socket.set_timeout(Some(Duration::from_millis(
-            self.config.connect_timeout_ms as u64,
-        )));
+        socket.set_timeout((self.config.connect_timeout_ms != 0).then(||
+            Duration::from_millis(self.config.connect_timeout_ms as u64)));
         socket
             .connect(
                 self.interface.context(),
                 (Ipv4Address::from(endpoint.address), endpoint.port),
-                49151 + self.next as u16,
+                port,
             )
             .map_err(|_| Error::InvalidEndpoint)?;
         let id = Connection(self.next);
-        self.next += 1;
+        self.next = next;
         let handle = self.sockets.add(socket);
         self.entries.push(Entry {
             id,
             socket: handle,
-            deadline: now_ms + self.config.connect_timeout_ms as u64,
+            deadline: (self.config.connect_timeout_ms != 0).then(||
+                now_ms + self.config.connect_timeout_ms as u64),
             established: false,
             closing: false,
             failed: false,
@@ -403,7 +455,8 @@ impl Network {
     }
     /// Immediately abandon and remove a connection and its TCP buffers. No FIN
     /// or RST delivery guarantee; frames already queued in the adapter/device
-    /// cannot be recalled. The ID/local port remains spent. Caller serializes
+    /// cannot be recalled. The ID remains spent; the Closed port can be reused.
+    /// Caller serializes
     /// access and holds its allocator/IRQ mask across this call and its drops.
     pub fn release(&mut self, id: Connection) -> Result<(), Error> {
         let index = self.index(id)?;
@@ -451,7 +504,7 @@ impl Network {
             if s.state() == tcp::State::Established {
                 e.established = true;
             }
-            if !e.established && !e.closing && now_ms >= e.deadline {
+            if !e.established && !e.closing && e.deadline.is_some_and(|deadline| now_ms >= deadline) {
                 s.abort();
                 e.failed = true;
             }
@@ -460,5 +513,43 @@ impl Network {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+    #[test]
+    fn complete_nonzero_namespace_wraps_and_only_real_exhaustion_blocks() {
+        let mut cursor=1;
+        for expected in 1..=u16::MAX {assert_eq!(available_port(&mut cursor,|_|false),Some(expected));}
+        assert_eq!(cursor,1);
+        let mut count=0;
+        assert_eq!(available_port(&mut cursor,|port|{assert_ne!(port,0);count+=1;true}),None);
+        assert_eq!(count,u32::from(u16::MAX));assert_eq!(cursor,1);
+        assert_eq!(available_port(&mut cursor,|port|port!=u16::MAX),Some(u16::MAX));
+        assert_eq!(cursor,1);
+    }
+    #[test]
+    fn actual_tcp_tuples_share_ports_and_listeners_reserve_their_local_endpoint() {
+        let address=Ipv4Address::new(10,0,2,15);let local=IpAddress::Ipv4(address);
+        let a=Endpoint{address:[10,0,2,2],port:443};let b=Endpoint{address:[10,0,2,2],port:444};
+        let c=Endpoint{address:[10,0,2,3],port:443};
+        let mut adapter=Adapter::new();
+        let mut interface=Interface::new(InterfaceConfig::new(EthernetAddress([2,0,0,0,0,1]).into()),&mut adapter,Instant::from_millis(0));
+        interface.update_ip_addrs(|addresses|addresses.push(IpCidr::new(local,24)).unwrap());
+        let socket=||tcp::Socket::new(tcp::SocketBuffer::new(vec![0;16]),tcp::SocketBuffer::new(vec![0;16]));
+        let mut sockets=SocketSet::new(vec![]);
+        let mut first=socket();first.connect(interface.context(),(Ipv4Address::from(a.address),a.port),(address,1)).unwrap();
+        let first=sockets.add(first);
+        assert!(tcp_port_occupied(&sockets,local,a,1));
+        assert!(!tcp_port_occupied(&sockets,local,b,1));assert!(!tcp_port_occupied(&sockets,local,c,1));
+        let mut second=socket();second.connect(interface.context(),(Ipv4Address::from(b.address),b.port),(address,1)).unwrap();sockets.add(second);
+        assert!(tcp_port_occupied(&sockets,local,b,1));
+        sockets.get_mut::<tcp::Socket>(first).abort();
+        assert!(!tcp_port_occupied(&sockets,local,a,1));assert!(tcp_port_occupied(&sockets,local,b,1));
+        let mut listener=socket();listener.listen((address,2)).unwrap();sockets.add(listener);
+        assert!(tcp_port_occupied(&sockets,local,a,2));assert!(tcp_port_occupied(&sockets,local,c,2));
+        assert!(!tcp_port_occupied(&sockets,IpAddress::Ipv4(Ipv4Address::new(10,0,2,16)),a,2));
     }
 }

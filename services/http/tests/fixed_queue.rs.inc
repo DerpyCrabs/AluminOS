@@ -12,7 +12,7 @@ fn deferred_tls_activation_failure_finishes_accepted_request_once() {
     static FAILED: aluminos_tls::Runtime = aluminos_tls::Runtime::new(&ENTROPY);
     let (network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
     let (root, _) = fixture_config();
-    let mut manager = Manager::new(network);
+    let mut manager = Manager::new_bounded(network);
     let id = manager.start_queued(route(),request(),vec![root],&CLOCK,&FAILED,limits(),0).unwrap();
     let mut finishes = 0;
     for now in 0..100 {
@@ -38,7 +38,7 @@ fn deferred_tls_activation_failure_finishes_accepted_request_once() {
 fn eight_queued_fixed_routes_promote_fifo_and_complete_over_real_tls() {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
     let (root, config) = fixture_config();
-    let mut m = Manager::new(network);
+    let mut m = Manager::new_bounded(network);
     let mut handles = vec![handle];
     for _ in 1..4 {
         let mut socket = tcp::Socket::new(
@@ -162,7 +162,7 @@ fn eight_queued_fixed_routes_promote_fifo_and_complete_over_real_tls() {
 
 #[test]
 fn queued_fixed_capacity_validation_cancel_deadline_and_shared_dns_fifo() {
-    let (network,mut wire,..)=setup();let(root,_)=fixture();let mut m=Manager::new(network);
+    let (network,mut wire,..)=setup();let(root,_)=fixture();let mut m=Manager::new_bounded(network);
     let live:Vec<_>=(0..MAX_SESSIONS).map(|_|start(&mut m,&root,0)).collect();
     for case in 0..5 {
         let mut route=route();let mut request=request();let mut roots=vec![root.clone()];let mut now=0;

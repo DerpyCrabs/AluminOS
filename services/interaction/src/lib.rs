@@ -42,7 +42,6 @@ pub enum InputMethod {
     Latin,
     PinyinTest,
 }
-const MAX_PINYIN_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modifiers {
@@ -359,11 +358,7 @@ impl Interaction {
             Key::Us(_) => {
                 let character = printable.ok_or(Error::InvalidUsKey)?;
                 if character.is_ascii_lowercase() {
-                    let mut edits = if self.pinyin.len() == MAX_PINYIN_BYTES {
-                        self.commit(session)?
-                    } else {
-                        Vec::new()
-                    };
+                    let mut edits = Vec::new();
                     self.pinyin.push(character);
                     edits.push(Edit {
                         session,

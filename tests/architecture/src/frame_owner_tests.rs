@@ -61,7 +61,7 @@ fn frame_owner_rejects_overlap_even_with_excluded_entries() {
     }
 }
 #[test]
-fn frame_owner_rejects_malformed_inputs_and_entry_capacity() {
+fn frame_owner_rejects_malformed_inputs_without_an_entry_policy_cap() {
     for (start, length) in [
         (0, 0),
         (1, PAGE_SIZE),
@@ -97,7 +97,7 @@ fn frame_owner_rejects_malformed_inputs_and_entry_capacity() {
     );
     let entries = |count| (0..count).map(|i| ((i + 16) * PAGE_SIZE, PAGE_SIZE, true));
     assert_eq!(usable_ranges(image(), entries(256)).unwrap().len(), 256);
-    assert_eq!(usable_ranges(image(), entries(257)), Err(Error::Capacity));
+    assert_eq!(usable_ranges(image(), entries(1025)).unwrap().len(), 1025);
 }
 #[test]
 fn frame_owner_checked_backing_has_exact_address_and_byte_length() {

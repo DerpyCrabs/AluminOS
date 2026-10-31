@@ -63,7 +63,7 @@ fn actual_feed_exports_copy_bounded_typed_fields_and_reject_stale_or_nonowner_ad
  // SAFETY: immutable literal ranges; absent nonempty fields must be rejected.
  assert_ne!(unsafe{aluminos_derp_v1_feed_publish(view,producer.channel.0,producer.lease.0,input)}.status,0);
  input.path=empty;input.kind=Bytes{data:core::ptr::null(),size:129};
- // SAFETY: over-bound type size is rejected before reading its invalid pointer.
+ // SAFETY: a nonempty NULL range is rejected before any byte access.
  assert_ne!(unsafe{aluminos_derp_v1_feed_publish(view,producer.channel.0,producer.lease.0,input)}.status,0);
  input.kind=bytes("files-changed");input.path=bytes("A\0B");input.present=1;
  // SAFETY: valid literal, semantic embedded-NUL rejection is the test.

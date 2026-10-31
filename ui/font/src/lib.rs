@@ -1,18 +1,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! Bounded system text rasterization; no editor, IME, clipboard or window policy.
+//! Owned system text rasterization; no editor, IME, clipboard or window policy.
 extern crate alloc;
 use alloc::vec::Vec;
 use aluminos_scene::{Color, Frame, Rect};
 use core::ops::Range;
 
 pub const EMBEDDED_FONT: &[u8] = include_bytes!("../../../resources/fonts/DejaVuSans.ttf");
-pub const MAX_FONT_BYTES: usize = 1024 * 1024;
-pub const MAX_TEXT_BYTES: usize = 4096;
-pub const MAX_SCALARS: usize = 1024;
-pub const MAX_WIDTH: u32 = 4096;
-pub const MAX_HEIGHT: u32 = 128;
-const MAX_GLYPH_SIDE: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -28,7 +22,7 @@ pub enum Error {
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// Parsed trusted font. Construct once and reuse; parsing eagerly allocates.
-/// The byte limit is NOT a sandbox or a bound on third-party parser allocations.
+/// Parsing is not a sandbox or a bound on third-party parser allocations.
 /// Do not pass untrusted downloadable/application fonts to this system route.
 pub struct Font(fontdue::Font, bool);
 
@@ -109,33 +103,27 @@ impl Font {
     /// Parse a trusted TTF/OTF. Allocation failure inside fontdue follows the
     /// global allocator policy; the parser is not fallibly allocating throughout.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_FONT_BYTES {
-            return Err(Error::LimitExceeded);
-        }
         fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
             .map(|font| Self(font, false))
             .map_err(|_| Error::InvalidFont)
     }
 
-    /// Rasterize one scalar-LTR line at 8..=48 pixels/em, onto transparent RGBA.
-    /// Width is 1..=4096 pixels; vertical size derives from font line metrics and
-    /// is at most 128. One-pixel left/top inset. Overhanging ink is viewport-clipped.
+    /// Rasterize one scalar-LTR line at a positive pixels/em size onto RGBA.
+    /// Storage follows real allocation/coordinate admission. One-pixel left/top
+    /// inset. Overhanging ink is viewport-clipped.
     /// Color is straight RGBA; returned pixels are premultiplied and may be frozen.
     /// Embedded CJK bitmap fallback is used only when the primary glyph is absent.
     /// It scales nearest-neighbor from real 8/16×16 pixels; no shaping is implied.
     /// Missing glyphs and control characters are rejected, never fabricated.
     /// Spaces advance normally. No caching, shaping, kerning, wrapping or ellipsis.
     pub fn draw_line(&self, text: &str, size: u16, color: Color, width: u32) -> Result<Line> {
-        if !(8..=48).contains(&size) {
+        if size==0 {
             return Err(Error::InvalidSize);
         }
-        if width == 0 || width > MAX_WIDTH || text.len() > MAX_TEXT_BYTES {
+        if width == 0 || width>i32::MAX as u32 {
             return Err(Error::LimitExceeded);
         }
         let count = text.chars().count();
-        if count > MAX_SCALARS {
-            return Err(Error::LimitExceeded);
-        }
         let px = f32::from(size);
         let line = self
             .0
@@ -143,8 +131,8 @@ impl Font {
             .ok_or(Error::InvalidMetrics)?;
         if !line.ascent.is_finite()
             || !line.descent.is_finite()
-            || !(0.0..=126.0).contains(&line.ascent)
-            || !(-126.0..=0.0).contains(&line.descent)
+            || !(0.0..=i32::MAX as f32).contains(&line.ascent)
+            || !(-(i32::MAX as f32)..=0.0).contains(&line.descent)
         {
             return Err(Error::InvalidMetrics);
         }
@@ -157,11 +145,8 @@ impl Font {
         } else {
             ceil_positive(line.ascent)
         };
-        let baseline = 1 + ascent;
-        let height = (baseline + ceil_positive(-line.descent) + 1) as u32;
-        if height > MAX_HEIGHT {
-            return Err(Error::InvalidMetrics);
-        }
+        let baseline = ascent.checked_add(1).ok_or(Error::InvalidMetrics)?;
+        let height = baseline.checked_add(ceil_positive(-line.descent)).and_then(|n|n.checked_add(1)).ok_or(Error::InvalidMetrics)? as u32;
         // Validate before creating output or invoking a glyph raster allocation.
         for ch in text.chars() {
             if ch.is_control() {
@@ -175,7 +160,7 @@ impl Font {
         }
         let mut boundaries = Vec::new();
         boundaries
-            .try_reserve_exact(count + 1)
+            .try_reserve_exact(count.checked_add(1).ok_or(Error::NoSpace)?)
             .map_err(|_| Error::NoSpace)?;
         let mut frame = Frame::new(width, height, width as usize * 4).map_err(Error::Frame)?;
         let mut pen = 1.0f32;
@@ -195,8 +180,8 @@ impl Font {
                     for gx in 0..advance {
                         let sx = gx * u32::from(record[0]) / advance;
                         if row & (0x8000 >> sx) != 0 {
-                            let dx = x + gx as i32;
-                            let dy = top + gy as i32;
+                            let dx = x.saturating_add(gx as i32);
+                            let dy = top.saturating_add(gy as i32);
                             if (0..width as i32).contains(&dx) && (0..height as i32).contains(&dy) {
                                 blend_pixel(&mut frame, dx as usize, dy as usize, color, 255);
                             }
@@ -207,22 +192,22 @@ impl Font {
                 continue;
             }
             let m = self.0.metrics(ch, px);
-            let left = x + m.xmin;
-            let top = baseline - m.ymin - m.height as i32;
+            let left = x.saturating_add(m.xmin);
+            let top = baseline.saturating_sub(m.ymin).saturating_sub(m.height as i32);
             // Keep positions for clipped text, but avoid needless raster allocations.
             if left < width as i32
-                && left + m.width as i32 > 0
+                && left.saturating_add(m.width as i32) > 0
                 && top < height as i32
-                && top + m.height as i32 > 0
+                && top.saturating_add(m.height as i32) > 0
             {
                 let (_, coverage) = self.0.rasterize(ch, px);
                 for gy in 0..m.height {
-                    let y = top + gy as i32;
+                    let y = top.saturating_add(gy as i32);
                     if !(0..height as i32).contains(&y) {
                         continue;
                     }
                     for gx in 0..m.width {
-                        let x = left + gx as i32;
+                        let x = left.saturating_add(gx as i32);
                         if !(0..width as i32).contains(&x) {
                             continue;
                         }
@@ -272,12 +257,11 @@ fn ceil_positive(value: f32) -> i32 {
     integer + i32::from(value > integer as f32)
 }
 fn validate_glyph(m: &fontdue::Metrics) -> Result<()> {
-    if m.width > MAX_GLYPH_SIDE
-        || m.height > MAX_GLYPH_SIDE
+    if m.width > i32::MAX as usize
+        || m.height > i32::MAX as usize
+        || m.width.checked_mul(m.height).is_none_or(|n|n>isize::MAX as usize)
         || !m.advance_width.is_finite()
-        || !(0.0..=128.0).contains(&m.advance_width)
-        || !(-128..=128).contains(&m.xmin)
-        || !(-128..=128).contains(&m.ymin)
+        || !(0.0..=i32::MAX as f32).contains(&m.advance_width)
     {
         return Err(Error::InvalidMetrics);
     }

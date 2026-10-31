@@ -307,7 +307,7 @@ fn pinyin_preedit_is_owned_and_commit_uses_system_dictionary() {
 }
 
 #[test]
-fn pinyin_editing_fallback_and_bounded_spelling() {
+fn pinyin_editing_fallback_keeps_preedit_until_explicit_commit() {
     let (mut service, session) = focused();
     service
         .set_input_method(session, InputMethod::PinyinTest)
@@ -330,7 +330,7 @@ fn pinyin_editing_fallback_and_bounded_spelling() {
         actions(service.commit(session)),
         [Action::Commit("unknown".into())]
     );
-    for n in 1..=32 {
+    for n in 1..=257 {
         assert_eq!(
             actions(service.key(session, press(Key::Us('x')))),
             [Action::Preedit("x".repeat(n))]
@@ -338,12 +338,13 @@ fn pinyin_editing_fallback_and_bounded_spelling() {
     }
     assert_eq!(
         actions(service.key(session, press(Key::Us('y')))),
-        [Action::Commit("x".repeat(32)), Action::Preedit("y".into())]
+        [Action::Preedit(format!("{}y","x".repeat(257)))]
     );
     assert_eq!(
         actions(service.key(session, press(Key::Backspace))),
-        [Action::Cancel]
+        [Action::Preedit("x".repeat(257))]
     );
+    assert_eq!(actions(service.key(session,press(Key::Escape))),[Action::Cancel]);
     assert_eq!(
         actions(service.key(session, press(Key::Backspace))),
         [Action::Backspace]

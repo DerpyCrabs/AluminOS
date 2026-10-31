@@ -60,6 +60,33 @@ unload; the foreign code, backend, and runtime remain mapped for image lifetime.
 
 ## Quit and nested loops (B1 correction)
 
+### Browser foreign-task admission correction (2026-10-31)
+
+The original fixed policy remains available for allocation-free low-level
+consumers and its negative contract tests. Actual BrowserOwner construction now
+selects `with_memory_backed_foreign_capacity`: `N` is inline metadata capacity,
+not a browser timer/task ceiling. Additional foreign slots use fallible Vec
+storage with the same monotonic token namespace and oldest-eligible ordering.
+Cancelled, active and destructing captures remain owned until destroy returns;
+enqueue/cancel still never invoke foreign code inline. Exhausted token/clock
+arithmetic and actual metadata allocation failure remain terminal for the void
+transfer ABI. The try API returns its exact capture without callbacks/publication.
+
+Native completions retain their existing separately authorized capacity: their
+inline partition is unavailable to foreign tasks, and their quota includes
+active/destructing captures. Native admission never allocates. Runtime metadata
+allocation occurs under its mutex and the producer's local IRQ mask, taking only
+the innermost allocator lock. The allocator cannot enter Runtime/Host, schedule,
+invoke foreign callbacks or unwind; no caller enters while holding that heap
+lock. The retained BrowserOwner heap satisfies this order. Run/destroy, poll,
+wait and all observations remain outside runtime metadata guards.
+
+The actual executor tests reproduce the former capacity termination using the
+unchanged fixed constructor, then exercise 1,025 live and 1,025 cancelled timers
+through the browser policy. They also cover cross-thread Send transfers,
+run/destructor reentry, native reservation retention and injected failure of the
+real metadata allocator with exact ownership return/retry.
+
 Ordinary quit returns to the existing C++ lifecycle. request_quit sets an
 irreversible component quit flag, wakes the owner, and returns without running or
 destroying any callback. dispatch_one returns on quit. At the outermost safe

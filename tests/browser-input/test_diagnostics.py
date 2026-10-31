@@ -27,6 +27,60 @@ def guarded_block(source, masked, marker, guard):
 
 
 class Diagnostics(unittest.TestCase):
+    def test_response_chunks_do_not_acquire_console_in_ordinary_local_profile(self):
+        spec = importlib.util.spec_from_file_location("response_policy", ROOT / "scripts/arch-check.py")
+        policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy)
+        source = (ROOT / "kernel/src/browser_guest.rs").read_text()
+        masked = policy.code_only(source)
+        start = source.index("pub(crate) fn response_diagnostic(")
+        brace = masked.index("{", start)
+        depth, end = 1, brace + 1
+        while depth:
+            depth += (masked[end] == "{") - (masked[end] == "}")
+            end += 1
+        output = ROOT / "target" / "desktop-click-fix" / "response-diagnostics"
+        output.mkdir(parents=True, exist_ok=True)
+        archive = Path(tempfile.mkdtemp(prefix="run-", dir=output))
+        harness = archive / "response.rs"
+        harness.write_text('''
+use std::fmt::Write;
+use std::sync::atomic::{AtomicUsize,Ordering};
+static CONSOLE:AtomicUsize=AtomicUsize::new(0);
+#[path="''' + str(ROOT / "kernel/src/browser_diagnostics.rs") + '''"]
+mod browser_diagnostics;
+mod aluminos_browser_services {
+    pub enum Completion {
+        Headers {cpp:u64,status:u16,fields:Vec<()>},
+        Body {cpp:u64,bytes:Vec<u8>}, Finish {cpp:u64,error:u32}
+    }
+}
+fn foreground_console(f:impl FnOnce(&mut String)) {
+    CONSOLE.fetch_add(1,Ordering::Relaxed); f(&mut String::new());
+}
+''' + source[start:end] + '''
+fn main() {
+    use aluminos_browser_services::Completion;
+    let body=Completion::Body{cpp:7,bytes:vec![0;1378]};
+    for _ in 0..588 {response_diagnostic(&body);}
+    assert_eq!(CONSOLE.load(Ordering::Relaxed),
+        if browser_diagnostics::verbose_diagnostics() {588} else {0});
+    response_diagnostic(&Completion::Headers{cpp:7,status:200,fields:vec![()]});
+    response_diagnostic(&Completion::Finish{cpp:7,error:9});
+    assert_eq!(CONSOLE.load(Ordering::Relaxed),
+        if browser_diagnostics::verbose_diagnostics() {590} else {2});
+}
+''')
+        for name, features in [("local", ["test-browser-local-desktop"]),
+                               ("explicit", ["test-browser-local-desktop", "test-page-load"]),
+                               ("nonlocal", [])]:
+            command = ["rustup", "run", "nightly-2026-10-26", "rustc", "--edition=2024",
+                       str(harness), "-o", str(archive / name)]
+            for feature in features:
+                command += ["--cfg", f'feature="{feature}"']
+            subprocess.run(command, check=True, capture_output=True, text=True)
+            subprocess.run([str(archive / name)], check=True, timeout=10)
+
     def test_actual_logs_skip_formatting_and_uart_in_ordinary_local_profile(self):
         spec = importlib.util.spec_from_file_location("arch_policy", ROOT / "scripts/arch-check.py")
         policy = importlib.util.module_from_spec(spec)

@@ -1,4 +1,4 @@
-//! Persistent, bounded native HTTPS ownership. No foreign callbacks run here.
+//! Persistent, memory-backed native HTTPS ownership. No foreign callbacks run here.
 //!
 //! Caller exclusively owns this state and supplies an allocator valid during
 //! construction, every call and every drop, including returned/rejected values.
@@ -14,10 +14,10 @@ use aluminos_net::NetworkDevice;
 use aluminos_network::{Connection, DnsQuery, Endpoint, Network, Received, State as TcpState};
 use aluminos_tls::{Client, EncryptedInput, Plaintext, Runtime, State as TlsState, TimeSource};
 
+/// Defaults for explicitly selected bounded-policy owners.
 pub const MAX_SESSIONS: usize = 4;
-/// Total accepted live and queued requests; transport slots remain MAX_SESSIONS.
+/// Total accepted live and queued requests for Manager::new_bounded.
 pub const MAX_QUEUED_REQUESTS: usize = 32;
-const CIPHERTEXT_LIMIT: usize = 262_144;
 
 /// Caller-authenticated mapping, never DNS guessed from an untrusted URL.
 /// Authority's DNS host must match server_name. Its optional logical port need
@@ -36,9 +36,17 @@ pub struct Request {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    /// Zero disables the acceptance-relative deadline (with max_polls=0).
     pub timeout_ms: u32,
+    /// Zero disables the stalled-clock poll quota (with timeout_ms=0).
     pub max_polls: u32,
     pub max_body: usize,
+}
+impl Limits {
+    /// Browser operations have no OS-imposed application deadline or body quota.
+    /// Explicit cancellation and genuine transport/protocol failure still retire
+    /// ownership normally. Finite callers retain the existing field policy.
+    pub const fn unbounded() -> Self { Self { timeout_ms: 0, max_polls: 0, max_body: usize::MAX } }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(u64);
@@ -95,12 +103,14 @@ impl Ciphertext {
         }
     }
     fn append(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
-        if bytes.len() > CIPHERTEXT_LIMIT - self.bytes {
-            return Err(Error::Capacity);
-        }
-        self.bytes += bytes.len();
+        self.bytes = self.bytes.checked_add(bytes.len()).ok_or(Error::Capacity)?;
+        let count = bytes.len() / aluminos_network::BUFFER_BYTES + usize::from(bytes.len() % aluminos_network::BUFFER_BYTES != 0);
+        self.chunks.try_reserve(count).map_err(|_| Error::Capacity)?;
         for chunk in bytes.chunks(aluminos_network::BUFFER_BYTES) {
-            self.chunks.push_back(chunk.to_vec());
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(chunk.len()).map_err(|_| Error::Capacity)?;
+            owned.extend_from_slice(chunk);
+            self.chunks.push_back(owned);
         }
         Ok(())
     }
@@ -134,8 +144,8 @@ struct Session {
     sent: usize,
     response: Response,
     response_limits: (usize, bool),
-    deadline: u64,
-    polls: u32,
+    deadline: Option<u64>,
+    polls: Option<u32>,
     endpoint: Option<Endpoint>,
     replayable: bool,
     response_started: bool,
@@ -159,18 +169,27 @@ pub struct Manager {
     queued: VecDeque<Queued>,
     next: u64,
     now: u64,
+    bounded: bool,
 }
 impl Manager {
     pub fn new(network: Network) -> Self {
         Self {
             network,
             tls_cache: aluminos_tls::ClientCache::default(),
-            sessions: Vec::with_capacity(MAX_SESSIONS),
+            sessions: Vec::new(),
             queued: VecDeque::new(),
             next: 1,
             now: 0,
+            bounded: false,
         }
     }
+    /// Explicit fixed admission policy for resource-constrained callers/tests.
+    pub fn new_bounded(network: Network) -> Self {
+        let mut manager = Self::new(network);
+        manager.bounded = true;
+        manager
+    }
+    fn transport_capacity(&self) -> usize { if self.bounded { MAX_SESSIONS } else { usize::MAX } }
     pub fn active(&self) -> usize {
         self.sessions.len() + self.queued.len()
     }
@@ -189,10 +208,10 @@ impl Manager {
     ) -> Result<RequestId, Error> {
         self.fixed_inner(route, request, trusted_roots, time, runtime, limits, now_ms, false)
     }
-    /// Accept a caller-authenticated fixed Route into the same bounded FIFO as
+    /// Accept a caller-authenticated fixed Route into the same FIFO as
     /// queued DNS requests. No DNS query is made. TLS configuration/request validation happens
     /// before acceptance, and original deadlines/poll budgets include queue time.
-    /// At most four live transports and MAX_QUEUED_REQUESTS total owned requests.
+    /// Ordinary owners grow from actual memory; bounded owners retain their explicit policy.
     /// Handshake entropy and ticket selection occur only after TCP connects;
     /// activation failures retire the accepted request with one Finish event.
     #[allow(clippy::too_many_arguments)]
@@ -236,9 +255,13 @@ impl Manager {
         if queue && now_ms > i64::MAX as u64 / 2000 {
             return Err(Error::Network(aluminos_network::Error::InvalidTime));
         }
-        let wait = queue && (self.sessions.len() == MAX_SESSIONS || !self.queued.is_empty());
+        let mut wait = queue && (self.sessions.len() == self.transport_capacity() || !self.queued.is_empty());
         let transport = if wait { Transport::Unbound } else {
-            Transport::Connected(self.network.connect(route.endpoint, now_ms).map_err(Error::Network)?)
+            match self.network.connect(route.endpoint, now_ms) {
+                Ok(connection) => Transport::Connected(connection),
+                Err(aluminos_network::Error::WouldBlock) if queue => { wait = true; Transport::Unbound }
+                Err(error) => return Err(Error::Network(error)),
+            }
         };
         self.now = now_ms;
         let id = RequestId(self.next);
@@ -253,7 +276,7 @@ impl Manager {
             response: Response::new(limits.max_body, head),
             response_limits: (limits.max_body, head),
             deadline,
-            polls: limits.max_polls,
+            polls: (limits.max_polls != 0).then_some(limits.max_polls),
             endpoint: Some(route.endpoint),
             replayable,
             response_started: false,
@@ -265,8 +288,8 @@ impl Manager {
     }
     /// Resolve an authorized DNS hostname asynchronously through the same Network
     /// owner, then connect using that address. DNS never changes the TLS identity
-    /// or HTTP authority. Pending DNS counts toward MAX_SESSIONS and the same
-    /// start-relative deadline/poll budget; request and TLS setup reject before ID
+    /// or HTTP authority. Pending DNS shares the selected admission policy and
+    /// any explicit start-relative deadline/poll budget; request and TLS setup reject before ID
     /// acceptance. Caller authorizes the hostname, authority, port and DNS server.
     #[allow(clippy::too_many_arguments)]
     pub fn start_resolving(
@@ -414,7 +437,7 @@ impl Manager {
         {
             return Err(Error::Network(aluminos_network::Error::InvalidName));
         }
-        let wait = queue && (self.sessions.len() == MAX_SESSIONS || !self.queued.is_empty());
+        let wait = queue && (self.sessions.len() == self.transport_capacity() || !self.queued.is_empty());
         let transport = if wait {
             Transport::Unbound
         } else {
@@ -437,7 +460,7 @@ impl Manager {
             response: Response::new(limits.max_body, head),
             response_limits: (limits.max_body, head),
             deadline,
-            polls: limits.max_polls,
+            polls: (limits.max_polls != 0).then_some(limits.max_polls),
             endpoint: None,
             replayable,
             response_started: false,
@@ -454,12 +477,12 @@ impl Manager {
         Ok(id)
     }
     fn acceptance_with_capacity(
-        &self,
+        &mut self,
         limits: Limits,
         now_ms: u64,
         capacity: usize,
-    ) -> Result<u64, Error> {
-        if self.active() >= capacity {
+    ) -> Result<Option<u64>, Error> {
+        if self.bounded && self.active() >= capacity {
             return Err(Error::Capacity);
         }
         if self.next == u64::MAX {
@@ -468,12 +491,17 @@ impl Manager {
         if now_ms < self.now {
             return Err(Error::InvalidTime);
         }
-        if limits.timeout_ms == 0 || limits.max_polls == 0 || limits.max_body > crate::BODY_LIMIT {
+        if (limits.timeout_ms == 0) != (limits.max_polls == 0) {
             return Err(Error::InvalidLimits);
         }
-        let deadline = now_ms
-            .checked_add(u64::from(limits.timeout_ms))
-            .ok_or(Error::InvalidTime)?;
+        let deadline = if limits.timeout_ms == 0 { None } else {
+            Some(now_ms.checked_add(u64::from(limits.timeout_ms)).ok_or(Error::InvalidTime)?)
+        };
+        // Reserve before accepting an ID or acquiring transport ownership. Also
+        // reserve space for every queued session's eventual promotion.
+        self.sessions.try_reserve(self.queued.len().checked_add(1).ok_or(Error::Capacity)?)
+            .map_err(|_| Error::Capacity)?;
+        self.queued.try_reserve(1).map_err(|_| Error::Capacity)?;
         Ok(deadline)
     }
     pub fn cancel(&mut self, id: RequestId) -> Option<Event> {
@@ -522,7 +550,7 @@ impl Manager {
     /// ciphertext must be writable, not merely retained behind TCP backpressure.
     pub fn poll_at(&mut self, now_ms: u64) -> Result<Option<u64>, Error> {
         if now_ms < self.now { return Err(Error::InvalidTime); }
-        if !self.queued.is_empty() && self.sessions.len() < MAX_SESSIONS {
+        if !self.queued.is_empty() && self.sessions.len() < self.transport_capacity() {
             return Ok(Some(now_ms));
         }
         for session in &self.sessions {
@@ -539,7 +567,8 @@ impl Manager {
     }
     /// One bounded NetworkDevice pass, then at most one send/receive/TLS advance
     /// and one application record per session. Returned events retain no borrows.
-    /// Time is real caller monotonic milliseconds; max_polls bounds a stalled clock.
+    /// Time is real caller monotonic milliseconds. Explicit finite policies may
+    /// bound a stalled clock; unbounded browser requests never expire by poll count.
     pub fn poll(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Vec<Event> {
         if now_ms < self.now {
             return self.fail_all(Error::InvalidTime);
@@ -553,24 +582,24 @@ impl Manager {
         let mut i = 0;
         while i < self.queued.len() {
             let s = &mut self.queued[i].session;
-            if now_ms >= s.deadline || s.polls == 0 {
+            if s.deadline.is_some_and(|deadline| now_ms >= deadline) || s.polls == Some(0) {
                 let q = self.queued.remove(i).unwrap();
                 events.push(Event::Finish {
                     id: q.session.id,
                     result: Err(Error::Timeout),
                 });
             } else {
-                s.polls -= 1;
+                if let Some(polls) = &mut s.polls { *polls -= 1; }
                 i += 1;
             }
         }
         let mut i = 0;
         while i < self.sessions.len() {
             let s = &mut self.sessions[i];
-            let result = if now_ms >= s.deadline || s.polls == 0 {
+            let result = if s.deadline.is_some_and(|deadline| now_ms >= deadline) || s.polls == Some(0) {
                 Err(Error::Timeout)
             } else {
-                s.polls -= 1;
+                if let Some(polls) = &mut s.polls { *polls -= 1; }
                 s.step(&mut self.network, now_ms)
             };
             match result {
@@ -594,21 +623,22 @@ impl Manager {
                 }
             }
         }
-        while self.sessions.len() < MAX_SESSIONS {
+        while self.sessions.len() < self.transport_capacity() {
             let Some(mut q) = self.queued.pop_front() else {
                 break;
             };
-            let promoted = match q.target {
-                QueuedTarget::Fixed(endpoint) => self.network.connect(endpoint, now_ms).map(Transport::Connected),
+            let promoted = match &q.target {
+                QueuedTarget::Fixed(endpoint) => self.network.connect(*endpoint, now_ms).map(Transport::Connected),
                 QueuedTarget::Dns { server_name, dns_server, port } => self.network
-                    .start_resolve_ipv4(dns_server, &server_name, now_ms)
-                    .map(|query| Transport::Resolving { query, port }),
+                    .start_resolve_ipv4(*dns_server, server_name, now_ms)
+                    .map(|query| Transport::Resolving { query, port: *port }),
             };
             match promoted {
                 Ok(transport) => {
                     q.session.transport = transport;
                     self.sessions.push(q.session);
                 }
+                Err(aluminos_network::Error::WouldBlock) => { self.queued.push_front(q); break; }
                 Err(e) => events.push(Event::Finish {
                     id: q.session.id,
                     result: Err(Error::Network(e)),

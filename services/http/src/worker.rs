@@ -4,7 +4,7 @@
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
-use crate::{Header, client::{Error, Limits, Request, Route, MAX_QUEUED_REQUESTS}};
+use crate::{Header, client::{Error, Limits, Request, Route}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key(u64);
@@ -20,8 +20,7 @@ pub struct Work {
     pub roots: Vec<Vec<u8>>,
     pub limits: Limits,
 }
-/// Finite retained input budget, including spare capacities and trusted roots.
-/// Existing maximum8MiB request bodies fit with normal exact-sized buffers.
+/// Retained-input policy for Supervisor::new_bounded only.
 pub const MAX_WORK_BYTES: usize = 16 * 1024 * 1024;
 impl Work {
     fn retained_bytes(&self) -> usize {
@@ -72,7 +71,13 @@ struct InFlight { key: Key }
 pub struct Delivery { completion: Completion, slot: usize }
 impl Delivery { pub fn completion(&self) -> &Completion { &self.completion } }
 
-/// N accepted operations reserve N terminals independently of M data records.
+/// Accepted operations grow from actual memory, reserving one terminal each.
+/// Construction's request count is an initial reserve, not an admission quota.
+/// Data targets and fixed delivery leases apply backpressure until acknowledged;
+/// a single already-owned record larger than the byte target is delivered alone.
+/// Callers must provide a nonreentrant allocator during submit; its lock is
+/// innermost under caller exclusion. No callbacks or transport work run here.
+/// Explicit new_bounded retains the caller-selected fixed resource policy.
 /// Both queued and owner-held deliveries count toward the limits. Cancellation
 /// retires an operation only after worker acknowledgment AND terminal delivery.
 pub struct Supervisor {
@@ -85,24 +90,32 @@ pub struct Supervisor {
     data_count: usize,
     byte_limit: usize,
     data_bytes: usize,
+    bounded: bool,
 }
 impl Supervisor {
     pub fn new(requests: usize, data_records: usize, data_bytes: usize) -> Result<Self, Rejection> {
-        if requests == 0 || requests > MAX_QUEUED_REQUESTS || data_records == 0 || data_records > 128 || data_bytes == 0 {
+        if requests == 0 || data_records == 0 || data_bytes == 0 {
             return Err(Rejection::Capacity);
         }
+        let output_slots = requests.checked_add(data_records).ok_or(Rejection::Capacity)?;
         let mut entries = Vec::new();
         entries.try_reserve_exact(requests).map_err(|_| Rejection::Capacity)?;
         entries.resize_with(requests, || None);
         let mut input = VecDeque::new();
         input.try_reserve_exact(requests).map_err(|_| Rejection::Capacity)?;
         let mut output = VecDeque::new();
-        output.try_reserve_exact(requests + data_records).map_err(|_| Rejection::Capacity)?;
+        output.try_reserve_exact(output_slots).map_err(|_| Rejection::Capacity)?;
         let mut inflight = Vec::new();
-        inflight.try_reserve_exact(requests + data_records).map_err(|_| Rejection::Capacity)?;
-        inflight.resize_with(requests + data_records, || None);
+        inflight.try_reserve_exact(output_slots).map_err(|_| Rejection::Capacity)?;
+        inflight.resize_with(output_slots, || None);
         Ok(Self { entries, input, output, inflight, closed: false,
-            data_limit: data_records, data_count: 0, byte_limit: data_bytes, data_bytes: 0 })
+            data_limit: data_records, data_count: 0, byte_limit: data_bytes, data_bytes: 0, bounded: false })
+    }
+    /// Explicit fixed admission/input policy for callers that require it.
+    pub fn new_bounded(requests: usize, data_records: usize, data_bytes: usize) -> Result<Self, Rejection> {
+        let mut supervisor = Self::new(requests, data_records, data_bytes)?;
+        supervisor.bounded = true;
+        Ok(supervisor)
     }
     pub(crate) fn worker_live(&self, key: Key) -> bool {
         self.index(key).is_some_and(|i| self.entries[i].as_ref().unwrap().worker_live)
@@ -118,10 +131,22 @@ impl Supervisor {
     pub fn has_output(&self) -> bool { !self.output.is_empty() }
     pub fn submit(&mut self, work: Work) -> Result<Key, Rejected<Work>> {
         if self.closed { return Err(Rejected { reason: Rejection::Closed, value: work }); }
-        if work.retained_bytes() > MAX_WORK_BYTES { return Err(Rejected { reason: Rejection::Oversized, value: work }); }
-        let Some(index) = self.entries.iter().position(Option::is_none) else {
-            return Err(Rejected { reason: Rejection::Capacity, value: work });
-        };
+        if self.bounded && work.retained_bytes() > MAX_WORK_BYTES { return Err(Rejected { reason: Rejection::Oversized, value: work }); }
+        // Grow metadata before accepting ownership/key. Each admitted operation
+        // reserves its terminal independently of data backpressure. Delivery
+        // leases remain preallocated to match the native executor reservation.
+        let preparation = (|| {
+            let available = self.entries.iter().position(Option::is_none);
+            if self.bounded && available.is_none() { return Err(Rejection::Capacity); }
+            self.input.try_reserve(1).map_err(|_| Rejection::Capacity)?;
+            if let Some(index) = available { return Ok(index); }
+            let slots = self.entries.len().checked_add(1).and_then(|n| n.checked_add(self.data_limit)).ok_or(Rejection::Capacity)?;
+            self.output.try_reserve(slots.saturating_sub(self.output.len())).map_err(|_| Rejection::Capacity)?;
+            self.entries.try_reserve(1).map_err(|_| Rejection::Capacity)?;
+            self.entries.push(None);
+            Ok(self.entries.len() - 1)
+        })();
+        let index = match preparation { Ok(index) => index, Err(reason) => return Err(Rejected { reason, value: work }) };
         let Ok(serial) = NEXT_KEY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else {
             return Err(Rejected { reason: Rejection::Exhausted, value: work });
         };
@@ -146,8 +171,10 @@ impl Supervisor {
             None => Some(Rejection::Unknown),
             Some(Phase::Terminal) => Some(Rejection::Finished),
             Some(Phase::Waiting) => Some(Rejection::NotRunning),
-            Some(Phase::Running) if bytes > self.byte_limit => Some(Rejection::Oversized),
-            Some(Phase::Running) if self.data_count == self.data_limit || bytes > self.byte_limit - self.data_bytes => Some(Rejection::OutputFull),
+            Some(Phase::Running) if self.bounded && bytes > self.byte_limit => Some(Rejection::Oversized),
+            Some(Phase::Running) if self.data_count == self.data_limit
+                || self.data_bytes.checked_add(bytes).is_none()
+                || self.data_count != 0 && bytes > self.byte_limit.saturating_sub(self.data_bytes) => Some(Rejection::OutputFull),
             Some(Phase::Running) => None,
         };
         if let Some(reason) = reason { return Err(Rejected { reason, value: data }); }

@@ -48,6 +48,12 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         verified.report = report;
         Ok(Self { verified, base, capacity, healthy:true })
     }
+    /// Promote only numeric intentions after the caller initializes its heap.
+    /// Store, roots, descriptor identities and journals are unchanged.
+    pub fn enable_memory_backed_metadata(&mut self)->Result<(),TableError> {
+        self.ready()?;
+        self.verified.tables.manifest.enable_memory_backed().map_err(TableError::Manifest)
+    }
     fn address(&self,id:TableId) -> Result<PhysAddr,TableError> {
         if id.0>=self.capacity { return Err(TableError::Allocation); }
         self.base.get().checked_add((id.0 as u64).checked_mul(PAGE_SIZE).ok_or(TableError::Allocation)?).map(PhysAddr::new).ok_or(TableError::Allocation)
@@ -110,6 +116,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
     }
     fn prepare<const W:usize>(&mut self, original:Option<Mapping>, replacement:Option<Mapping>, request:Mapping) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
         self.ready()?;
+        self.verified.tables.manifest.reserve_update(original,replacement).map_err(TableError::Manifest)?;
         let t=&self.verified.tables;
         t.manifest.validate_update(original,replacement,original.is_some()).map_err(TableError::Manifest)?;
         let pages=request.virtual_range().page_count();
