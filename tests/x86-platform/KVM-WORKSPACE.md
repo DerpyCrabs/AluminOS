@@ -65,5 +65,36 @@ The read-only module rejects malformed/unaligned/noncanonical register values
 and retains partial/unreadable memory as diagnostics. Three host controls in
 `workspace-fault-controls03.log` cover dispatch, unavailable memory and explicit
 stop/read/resume cleanup. `--x86-stack-preflight` adds an opt-in paused snapshot
-and physical input/clear checks after resume; its actual guest execution remains
-pending review. The ARM build13-only debugger path is unchanged.
+and physical input/clear checks after resume; actual execution is recorded below.
+The ARM build13-only debugger path is unchanged.
+
+
+The single authorized `x86-workspace-preflight20-10` uses reviewed main37b9beb5
+and the same image03. QMP pause/read/resume succeeds with complete32-word actual
+RSP evidence; both optional RBP data and physical `c`/clear rendered proofs are
+retained. Resumed input and cycle10 floating captures were visually inspected.
+Seventeen complete cycles pass. Cycle18 secondary tiled input then times out:
+its native key completes and selection advances4→5, but the visible values ROI
+changes zero pixels because insertion of another `c` leaves the clipped prefix
+of a long unbroken `c` string identical. Actual geometry/body proof still passes.
+The CPU remains running at `browser_guest::run` (IF1, HLT0), with complete bounded
+reads and continued presentations. This is an input-oracle failure, not a fatal
+frame or20-cycle acceptance. Raw `input-classification.json`, symbols, stack
+reads, serial, QMP, screenshots and the failed run remain preserved.
+
+The prospective `shell_stress.py` correction keeps the physical stimulus finite.
+After existing pointer/focus admission it requires that native window's completed
+Ctrl+A and the current editor's full selection. Only an observed empty selection
+is physically seeded with `c`. It then proves physical clear with fresh zero
+selection and rendered values change, captures empty state, types `c`, and requires
+fresh native completion/selection plus rendered values change. Select-all alone
+may retain the post-focus editor snapshot when `observe_editor` deduplicates an
+unchanged empty selection; its target-window key completion must still be fresh.
+Clear and typed proofs never reuse earlier snapshots. Existing geometry,
+body/overlay and fixture markers remain mandatory; no product, font or ROI changes.
+Seven executable controls pass on mind (`workspace-stress-controls04.log`), including
+clipped identical prefixes, empty/nonempty cases, missing paint/body, wrong or
+historical native ACK and wrong selection. The actual run10 preflight serial also
+passes the new parser (`stress-native-parser-audit.json`). Full workspace controls
+pass20 tests (`workspace-stress-all05.log`). A corrected
+guest replay requires separate review/authorization; none has been launched.

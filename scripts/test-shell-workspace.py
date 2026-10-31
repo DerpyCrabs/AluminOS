@@ -17,6 +17,7 @@ import tempfile
 import time
 import shell_replay
 import shell_timeout
+import shell_stress
 from shell_oracle import match_body, match_overlay
 
 root = Path(__file__).resolve().parents[1]
@@ -88,6 +89,7 @@ def main():
     shutil.copyfile(__file__,out/'executed-helper.py')
     shutil.copyfile(root/'scripts/shell_replay.py',out/'executed-replay-contract.py')
     shutil.copyfile(root/'scripts/shell_timeout.py',out/'executed-timeout-contract.py')
+    shutil.copyfile(root/'scripts/shell_stress.py',out/'executed-stress-contract.py')
     shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/oracle.py',out/'executed-workspace-oracle.py')
     kvm_args,kvm_env=prepare_launch(boot,out,options.target,options.mind_kvm_bundle)
@@ -392,19 +394,27 @@ def main():
                         click(420,20);edit(160,380,3);tap('b')
                         wait('secondary-floating-input',lambda f,s:placed(f,s,3,resized,(32,160,144))
                             and pixel(f,resized[0]+resized[2]-40,resized[1]+72,(32,160,144)))
+                        def repeat_input(label,x,y,view,body,admitted):
+                            anchor=len(text());edit(x,y,view)
+                            windows=re.findall(r'input-dispatch command=ViewPointer \{ window: Some\(WindowId\(NodeId\((\d+)\)\)\), kind: 1,.*result=Ok\(Completed\)',text()[anchor:])
+                            if not windows:raise ValueError('actual focused native pointer window required')
+                            shell_stress.bounded_input(label,view,editors[(x,y,view)],int(windows[-1]),body,
+                                text=text,capture=capture,chord=chord,tap=tap,wait=wait,
+                                admitted=admitted,changed=workspace.value_changed)
                         for cycle in range(options.cycles):
                             label=f'cycle-{cycle+1}'
                             resize_anchors.update({1:len(text()),3:len(text())});click(760,20)
                             wait(label+'-tiled',lambda f,s:placed(f,s,1,[0,76,512,692],(32,160,144)) and placed(f,s,3,[512,76,512,692],(32,160,144)))
                             for view,point_x,body in ((1,120,[0,76,512,692]),(3,630,[512,76,512,692])):
-                                edit(point_x,344,view);before=capture(label+f'-tile{view}-before.ppm');tap('c')
-                                wait(label+f'-tile{view}-input',lambda f,s:placed(f,s,view,body,(32,160,144)) and workspace.value_changed(before,f,body))
+                                repeat_input(label+f'-tile{view}',point_x,344,view,body,
+                                    lambda f,s:placed(f,s,view,body,(32,160,144)))
                             restore_start=len(text());resize_anchors.update({1:restore_start,3:restore_start});click(875,20)
                             wait(label+'-restore-admitted',lambda f,s:re.search(r'shell-bounds id=1 x=32 y=72 width=960 height=640',s[restore_start:]) and re.search(r'shell-bounds id=2 x=68 y=92 width=820 height=580',s[restore_start:]))
                             click(420,20);wait(label+'-restored',lambda f,s:placed(f,s,3,resized,(32,160,144)) and match_body(*f,s,view=1) and pixel(f,950,132,(32,160,144)))
                             for view,task_x,body in ((1,200,primary),(3,420,resized)):
-                                click(task_x,20);edit(160,380,view);before=capture(label+f'-float{view}-before.ppm');tap('c')
-                                wait(label+f'-float{view}-input',lambda f,s:match_body(*f,s,view=view) and match_overlay(*f,s) and workspace.value_changed(before,f,body))
+                                click(task_x,20)
+                                repeat_input(label+f'-float{view}',160,380,view,body,
+                                    lambda f,s:match_body(*f,s,view=view) and match_overlay(*f,s))
                         result['additional_cycles']=options.cycles
                         result['stability_scope']='bounded nonreproduction only; historical guest07 remains open'
                         appearance()
