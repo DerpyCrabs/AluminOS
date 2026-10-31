@@ -65,4 +65,10 @@ then passed all fourteen tests after the adapter change. It reviewed decimal
 overflow, mixed-case duplicates, byte ownership and the single canonical wire
 length without changing services/http or production unsafe sites. Parent raw
 results stay under ignored target/parallel-arm-integration/fetch-framing-review/.
-The actual app POST/new-view result is a separate guest gate.
+The actual app POST/new-view result was separately checked in cold10: parent
+authenticates its frozen sources and copied-image manifest (only the generated
+clock scalar changed), physical selection/Enter, resolve POST200, text GET200 and
+view4 ready. The independent QMP025 raster matches retained body/overlay proof
+and visibly renders arm-notes.txt. Raw review is under ignored
+target/parallel-arm-integration/derp-native-text-review/; close and broader app
+workflows remain separate gates.

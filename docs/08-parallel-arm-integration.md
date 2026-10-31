@@ -59,7 +59,7 @@ page alone do not prove guest acceptance.
 | Bugs and glaring omissions | Concrete defects, failing regressions before fixes, passing regressions and relevant ARM guest checks after fixes | Multiple reviewed fixes; current input/lifecycle defects remain open |
 | Ladybird desktop UI | EffectWeb/Effect source and built assets; live Ladybird-rendered panel/decorations; launcher, move, resize, focus and browser chrome exercised in ARM guest | Panel, popup, move/resize verified; browser chrome/lifecycle incomplete |
 | Browser composition | Shell and browser views render together with distinct identities, correct input routing, retained content and explicit completion/reuse tests | Retained shell/browser composition verified; further-view lifecycle open |
-| derp applications | Original reference project untouched; actual copied/integrated apps launch in Ladybird windows; meaningful Linux-client integration operations verified in ARM guest | Native launcher/root delivery/render verified; further app usage/lifecycle open |
+| derp applications | Original reference project untouched; actual copied/integrated apps launch in Ladybird windows; meaningful Linux-client integration operations verified in ARM guest | Native launch and text opening verified; lifecycle/other app workflows open |
 | QEMU devices and resolution | Inventory-based gap assessment; needed drivers with specification coverage; mode changes exercised with rendering and input updates; executable regressions | GPU modes/input and native sound verified; combined adaptation open |
 | Performance | Reproducible matched before/after measurements of changed paths, retained raw data and failures; matched Linux guest comparison for any Linux-relative claim | Exact-damage improvement measured; no Linux-relative claim |
 | Architecture | Diff review and executable policy checks showing one process/address space/privilege level, direct typed native services, no guest Linux/Wayland/portals/security boundary | Scoped source/ownership checks pass; combined audit open |
@@ -271,3 +271,17 @@ ignored target/parallel-arm-integration/derp-native-launch-review/guest03/.
 This finite launch diagnostic intentionally stops before teardown. Native app
 input, further-view chrome, close veto/drain/reopen, image/media and combined
 mode-change acceptance remain open.
+
+Cold native-interactions10 separately verifies actual text opening after the
+Fetch framing fix: physical file selection/Enter in app3 performs the real
+resolve POST and text GET, then native view4 receives ready and renders
+arm-notes.txt with its expected document text. Parent checks the exact frozen
+native sources, image manifest and retained-body/overlay against QMP025, and
+inspects that render. The replay preserves the original image and authenticates
+each copied FAT entry; only a fresh generated boot-time scalar changes. Original
+source run: `run-1793406011268644912-1468587/` on Spark3; replay data:
+`artifacts/derp/native-interactions10/`. Parent data stays under ignored
+target/parallel-arm-integration/derp-native-text-review/.
+The result deliberately keeps close/veto/reopen/media false: the attempted
+coordinate opened text settings because embedded presentation has no close
+control. Actual native close and the copied shortcut adapter remain separate.

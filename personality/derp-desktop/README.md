@@ -38,7 +38,12 @@ launch/root delivery/render, while dynamic window chrome and further usage remai
 open. openResolved obtains typed metadata through ordinary app HTTP, with the
 buffered Fetch framing adapter now covered by ARM red/green tests.
 
-Still required: actual metadata POST/new-view input, close veto/renderer drain/
-reopen, cross-window clipboard operations, paste/import/export/picker services,
+Physical selection/Enter now also resolves the text target through a real POST,
+creates independent view4 and renders arm-notes.txt. Parent frozen-source,
+image/clock and retained/QMP pixel checks are recorded in the integration plan.
+This is text opening, not close or edit/save acceptance.
+
+Still required: other associations, close veto/renderer drain/reopen,
+cross-window clipboard operations, paste/import/export/picker services,
 and combined app media/video/focus qualification. Unsupported methods reject
 explicitly rather than reporting success.
