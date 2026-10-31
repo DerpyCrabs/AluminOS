@@ -347,7 +347,7 @@ impl State {
             Err(e) => return e as u32,
         };
         #[cfg(feature="test-browser-shell")]
-        if origin.server_name=="derp.in-os.aluminos.test"&&origin.port==443 {
+        if origin.server_name==aluminos_derp_desktop::web_route::HOST&&origin.port==443 {
             if let Some(generation)=crate::derp_native::local_generation(){
                 if let Some(local)=self.local.as_mut().filter(|local|local.generation()==Some(generation)){
                     return match local.start(generation,&request){

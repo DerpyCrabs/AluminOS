@@ -1,6 +1,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 //! Direct-call filesystem API and volatile RAM implementation. Requires an allocator.
 extern crate alloc;
 pub mod archive;

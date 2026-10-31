@@ -43,7 +43,7 @@ impl Connection {
     pub fn external(origin:Origin)->Self{Self{in_os_available:false,revision:1,generation:ConnectionGeneration(1),sequence:0,selected:Some(ServerChoice::External(origin)),state:ConnectionState::Connecting,error:None,pending:None}}
     pub fn revision(&self)->u64{self.revision}
     /// Composition calls only after actual frontend + Library route installation.
-    pub fn native_installed(&mut self){if !self.in_os_available{self.in_os_available=true;self.changed();}}
+    pub fn native_installed(&mut self){if !self.in_os_available{self.in_os_available=true;if self.error==Some(Failure::InOsUnavailable){self.error=None;}self.changed();}}
     fn changed(&mut self){self.revision=self.revision.checked_add(1).expect("connection revision exhausted");}
     pub fn snapshot(&self)->Result<Snapshot,Failure>{Ok(Snapshot{in_os_available:self.in_os_available,generation:self.generation,selected:self.selected.as_ref().map(ServerChoice::try_owned).transpose()?,pending:self.pending_choice().map(ServerChoice::try_owned).transpose()?,state:self.state,switching:self.switching(),error:self.error})}
     pub fn generation(&self)->ConnectionGeneration{self.generation}

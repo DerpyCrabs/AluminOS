@@ -5,6 +5,10 @@ use aluminos_derp::{connection::ConnectionGeneration,local::{Ledger,Key,Reply,Bo
 use aluminos_filesystem::{AtomicReplace,ReadSnapshot,FileReader};
 use aluminos_http::{Header,client::Request};
 use crate::web;
+pub const ORIGIN:&str="https://derp.in-os.aluminos.test";
+pub const HOST:&str="derp.in-os.aluminos.test";
+pub const APP_URL:&str="https://derp.in-os.aluminos.test/desktop";
+pub const NAMESPACE:&str="in-os:aluminos-library";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{Unavailable,Stale,NotDrained,Capacity,State}
 struct Reader<R>{key:Key,file:R,offset:u64,end:u64,done:bool}

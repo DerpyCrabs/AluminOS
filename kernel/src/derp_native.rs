@@ -14,6 +14,7 @@ use core::{
 #[path="derp_feed.rs"]
 mod feed;
 use aluminos_derp::connection::{Connection,ConnectionGeneration,ServerChoice,Origin,Failure,Command,Snapshot,Switch};
+mod native_assets{include!(env!("ALUMINOS_DERP_ASSETS_TABLE"));}
 struct Check {
     view: ViewId,
     token: u64,
@@ -29,6 +30,7 @@ struct State {
     connection:RefCell<Connection>,
     switch_view:Cell<Option<ViewId>>,
     switch_queued:Cell<bool>,
+    switch_windows:RefCell<Option<Windows>>,
 }
 static STATE: AtomicPtr<State> = AtomicPtr::new(ptr::null_mut());
 struct Backend;
@@ -112,7 +114,7 @@ unsafe impl NativeServices for Backend {
     }
     fn close_veto(&self,_view:ViewId){
         let ticket=state().connection.borrow().ticket();
-        if let Some(ticket)=ticket{state().connection.borrow_mut().cancel(ticket,Failure::CloseVeto);state().switch_view.set(None);}
+        if let Some(ticket)=ticket{cancel_switch(ticket,Failure::CloseVeto);}
     }
     fn producer_stopped(&self, view: ViewId) -> bool {
         state().stopped.borrow().contains(&view)
@@ -155,13 +157,28 @@ pub(crate) fn initialize() -> Result<(), Error> {
             // The default is the explicitly external authenticated fixture;
             // selecting InOs never aliases this host endpoint.
             connection:RefCell::new(Connection::external(Origin::parse("https://aluminos.test").map_err(|_|Error::State)?)),
-            switch_view:Cell::new(None),switch_queued:Cell::new(false),
+            switch_view:Cell::new(None),switch_queued:Cell::new(false),switch_windows:RefCell::new(None),
         }));
         STATE.store(state, Ordering::Release);
+        match install_local_frontend(native_assets::ASSETS){
+            Ok(true)=>crate::browser_guest::native_failure(format_args!("derp-local installed frontend-manifest={} files={} storage=volatile-native",native_assets::MANIFEST_SHA256,native_assets::ASSETS.len())),
+            Ok(false)=>{},
+            Err(error)=>crate::browser_guest::native_failure(format_args!("derp-local installation rejected={error:?}; native choice unavailable")),
+        }
     }
     // SAFETY: one-time C++ function-table binding; no native borrow/mask lives.
     unsafe { aluminos_derp_v1_configure() };
     Ok(())
+}
+fn install_local_frontend(assets:&'static[(&'static str,&'static str,&'static[u8])])->Result<bool,Error>{
+    if assets.is_empty(){return Ok(false);}
+    let _mask=owner().irq_mask();
+    if owner().state(|state|state.local_available()){return Err(Error::State);}
+    let library=aluminos_derp::native_backend::Library::new(aluminos_filesystem::RamFilesystem::empty(usize::MAX),"/",true).map_err(|error|match error{aluminos_derp::native_backend::BackendError::Capacity=>Error::Capacity,_=>Error::State})?;
+    let route=aluminos_derp_desktop::web_route::Route::new(library,assets).map_err(|error|match error{aluminos_derp_desktop::web_route::Error::Capacity=>Error::Capacity,_=>Error::State})?;
+    owner().state(|state|state.install_local(route)).map_err(|_|Error::State)?;
+    // This is the sole production publication, after all three are installed.
+    state().connection.borrow_mut().native_installed();Ok(true)
 }
 pub(crate) fn request_root() -> Result<(), Error> {
     if STATE.load(Ordering::Acquire).is_null() {
@@ -475,8 +492,8 @@ pub(crate) fn local_generation()->Option<ConnectionGeneration>{
 fn selected_app_url()->Result<Owned<alloc::string::String>,Error>{
     let _mask=owner().irq_mask();
     let connection=state().connection.borrow();
-    let Some(ServerChoice::External(origin))=connection.selected() else{return Err(Error::State);};
-    Ok(Owned(Some(origin.app_url()?)))
+    let url=match connection.selected(){Some(ServerChoice::External(origin))=>origin.app_url()?,Some(ServerChoice::InOs)=>{let source=aluminos_derp_desktop::web_route::APP_URL;let mut url=alloc::string::String::new();url.try_reserve_exact(source.len()).map_err(|_|Error::Capacity)?;url.push_str(source);url},None=>return Err(Error::State)};
+    Ok(Owned(Some(url)))
 }
 fn enqueue_open(target:Target)->Result<(),Error>{
     let target=Owned(Some(target));
@@ -486,8 +503,16 @@ fn enqueue_open(target:Target)->Result<(),Error>{
 }
 fn begin_switch(choice:Option<ServerChoice>)->Result<(),Failure>{
     let ticket=state().connection.borrow_mut().begin(choice)?;
-    if enqueue(Job::Switch(ticket)).is_err(){state().connection.borrow_mut().cancel(ticket,Failure::Capacity);return Err(Failure::Capacity);}
+    // Reserve the replacement namespace before closing any old producer. No
+    // allocation may fail after the old native route has begun draining.
+    let windows={let connection=state().connection.borrow();let namespace=match connection.pending_choice(){Some(ServerChoice::External(origin))=>origin.as_str(),Some(ServerChoice::InOs)=>aluminos_derp_desktop::web_route::NAMESPACE,None=>"disconnected"};Windows::memory_backed(namespace)};
+    let windows=match windows{Ok(windows)=>windows,Err(_)=>{cancel_switch(ticket,Failure::Capacity);return Err(Failure::Capacity);}};
+    *state().switch_windows.borrow_mut()=Some(windows);
+    if enqueue(Job::Switch(ticket)).is_err(){cancel_switch(ticket,Failure::Capacity);return Err(Failure::Capacity);}
     state().switch_queued.set(true);Ok(())
+}
+fn cancel_switch(ticket:Switch,error:Failure){
+    let _mask=owner().irq_mask();if state().connection.borrow_mut().cancel(ticket,error){state().switch_windows.borrow_mut().take();state().switch_view.set(None);state().switch_queued.set(false);}
 }
 fn live_app(view:Option<ViewId>)->Option<ViewId>{
     let windows=state().windows.borrow();
@@ -506,15 +531,19 @@ fn poll_switch(){
 fn run_switch(ticket:Switch){
     let close_view={
         let _mask=owner().irq_mask();
-        state().switch_queued.set(false);
         if state().connection.borrow().ticket()!=Some(ticket){return;}
+        state().switch_queued.set(false);
         if let Some(view)=state().switch_view.get(){if live_app(Some(view)).is_some(){return;}}
         if let Some(view)=live_app(None){state().switch_view.set(Some(view));Some(view)}else{
             // Every live old app passed flush and the full native stop/renderer/
             // FIFO retirement. Only now discard old clipboard/history/feed.
-            let windows={let c=state().connection.borrow();let namespace=match c.pending_choice(){Some(ServerChoice::External(origin))=>origin.as_str(),_=>"disconnected"};Windows::memory_backed(namespace)};
-            let windows=match windows{Ok(windows)=>windows,Err(_)=>{state().connection.borrow_mut().cancel(ticket,Failure::Capacity);return;}};
-            if state().connection.borrow_mut().commit(ticket,true).is_err(){return;}
+            if state().switch_windows.borrow().is_none(){cancel_switch(ticket,Failure::Stale);return;}
+            let previous=state().connection.borrow().generation();
+            let retired=owner().state(|state|{state.local_stop(previous);state.local_retired(previous)});
+            if !retired{return;}
+            let windows=state().switch_windows.borrow_mut().take().unwrap();
+            let committed=state().connection.borrow_mut().commit(ticket,true);
+            if let Err(error)=committed{state().connection.borrow_mut().failed(previous,error);return;}
             *state().windows.borrow_mut()=windows;
             feed::reset_after_retirement();state().switch_view.set(None);None
         }
@@ -522,8 +551,14 @@ fn run_switch(ticket:Switch){
     if let Some(view)=close_view{
         // SAFETY: owned view and static callback, after every native borrow/mask.
         let status=unsafe{aluminos_derp_v1_request_close(view.0)};
-        if status!=0{let _mask=owner().irq_mask();state().connection.borrow_mut().cancel(ticket,Failure::CloseVeto);state().switch_view.set(None);}
-    }else{owner().composition_changed();}
+        if status!=0{cancel_switch(ticket,Failure::CloseVeto);}
+    }else{
+        let _mask=owner().irq_mask();let generation=local_generation();
+        if let Some(generation)=generation{if let Err(error)=owner().state(|state|state.local_activate(generation)){
+            let error=match error{aluminos_derp_desktop::web_route::Error::Capacity=>Failure::Capacity,aluminos_derp_desktop::web_route::Error::Unavailable=>Failure::InOsUnavailable,aluminos_derp_desktop::web_route::Error::NotDrained=>Failure::NotDrained,_=>Failure::Stale};state().connection.borrow_mut().failed(generation,error);
+        }}
+        drop(_mask);owner().composition_changed();
+    }
 }
 
 /// Read by the existing shell metadata tick; no redraw, allocation or JS call.

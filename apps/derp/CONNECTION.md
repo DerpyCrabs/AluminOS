@@ -153,11 +153,32 @@ installation. Preparation of a bundle alone does not set it. The transition
 increments the existing connection revision once; no timer or new event exists.
 Selection rejects `InOsUnavailable` while false. An admitted native switch uses
 the same close-veto/drain protocol and remains Connecting until a real native
-feed/dispatch completion establishes Connected. Current production still leaves
-the capability false; the installation/guest gate remains outstanding.
+feed/dispatch completion establishes Connected. Default builds leave the
+capability false. An explicitly authenticated copied frontend now installs an
+actual native Library over an initially empty volatile RAM root and the local
+request route before publishing true. This is real in-image dispatch, with no
+outside backend or TLS/network claim for the reserved logical origin.
 
 ARM policy tests: `native-capability-{red01,green01}.log` (five connection tests),
 `native-capability-boundaries01.log` (actual default-false owner composition,
 false/true scalar conversion model and unchanged 80-byte ABI/origin offset32),
 `native-capability-policy01.log` and `native-capability-kernel01.log` (bare ARM
 kernel/native C++ link). All remain under ignored `artifacts/derp/`.
+
+Native installation/selection composition tests pass in
+`native-install-green02.log`: actual production State installation, rejected
+Library allocation leaving availability false, retry, namespace allocation
+rejection before any close, close veto, native app URL, and old-generation drain
+through both body and terminal acknowledgement. The same shared Registry owns
+the windows. Namespace allocation now precedes close/drain; stale switch jobs
+cannot clear a newer ticket's queued state. Native installation clears a now
+obsolete InOsUnavailable error, with a retained red/green regression in
+`native-capability-stale-error-{red01,green01}.log`.
+
+The actual 66-file copied frontend builds into the ARM kernel with its explicit
+manifest pin (`native-install-kernel01.log`). The native root starts empty;
+settings, initial file population, meaningful editor/media workflows and live
+rendered selection remain required gates. This component is not a complete
+copied backend or guest-hosting qualification. The initial online test attempt's
+crates.io DNS failure remains in `native-install-red01.log`; cached offline tests
+use the retained `native-install-green02-Cargo.lock` and existing pinned toolchain.

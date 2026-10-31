@@ -14,7 +14,7 @@ thread_local! {static FAIL_URL_ALLOCATION:Cell<u8>=const{Cell::new(0)};}
 struct TestAllocator;
 fn reject_url_allocation(size:usize,reallocation:bool)->bool{
     FAIL_URL_ALLOCATION.try_with(|flag|{
-        let reject=match flag.get(){1=>!reallocation&&size==b"https://aluminos.test".len(),2=>reallocation&&size>=b"https://aluminos.test/desktop".len(),_=>false};
+        let reject=match flag.get(){1=>!reallocation&&size==b"https://aluminos.test".len(),2=>reallocation&&size>=b"https://aluminos.test/desktop".len(),3=>true,_=>false};
         if reject{flag.set(0);}reject
     }).unwrap_or(false)
 }
@@ -52,6 +52,7 @@ thread_local! {
     static STOPPED:Cell<bool>=const{Cell::new(false)};
     static STOPS:Cell<usize>=const{Cell::new(0)};
     static FORGOTTEN:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
+    static LOCAL:RefCell<Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::RamFilesystem>>>=const{RefCell::new(None)};
 }
 fn foreign() {
     assert_eq!(MASK.with(Cell::get), 0);
@@ -80,8 +81,8 @@ mod browser_owner {
             let result=COMPOSITION.with(|composition|{
                 let mut composition=composition.borrow_mut();let(desktop,registry)=composition.as_mut().unwrap();
                 let window=registry.live().find(|(_,_,_,role,_)|*role==WindowRole::Browser).unwrap().2;
-                let mut state=AttachmentState{desktop,window,view_id:1,shell_view:SHELL_ATTACHMENT.with(Cell::get),stopped:COMPOSITION_STOPPED.with(Cell::get),scanout:None,scanout_source:None,shell_revision:ATTACHMENT_REVISION.with(Cell::get)};
-                let result=f(&mut state);SHELL_ATTACHMENT.with(|v|v.set(state.shell_view));COMPOSITION_STOPPED.with(|v|v.set(state.stopped));ATTACHMENT_REVISION.with(|v|v.set(state.shell_revision));result
+                let mut state=AttachmentState{desktop,window,view_id:1,shell_view:SHELL_ATTACHMENT.with(Cell::get),stopped:COMPOSITION_STOPPED.with(Cell::get),scanout:None,scanout_source:None,shell_revision:ATTACHMENT_REVISION.with(Cell::get),local:LOCAL.with(|local|local.borrow_mut().take())};
+                let result=f(&mut state);SHELL_ATTACHMENT.with(|v|v.set(state.shell_view));COMPOSITION_STOPPED.with(|v|v.set(state.stopped));ATTACHMENT_REVISION.with(|v|v.set(state.shell_revision));LOCAL.with(|local|*local.borrow_mut()=state.local);result
             });BORROW.with(|b|assert!(b.replace(false)));result
         }
 
@@ -183,6 +184,15 @@ mod adapter {
     pub(super) fn has_files(view:u64)->bool{RUNTIME.has_files(view).unwrap()}
     pub(super) fn connection()->aluminos_derp::connection::Snapshot{RUNTIME.connection_snapshot(2).unwrap()}
     pub(super) fn select(command:aluminos_derp::connection::Command)->Result<(),aluminos_derp::connection::Failure>{BACKEND.connection_command(ViewId(2),command)}
+    pub(super) fn install_native_fixture()->Result<bool,Error>{
+        static ASSETS:&[(&str,&str,&[u8])]=&[("/index.html","text/html",b"<html>native fixture</html>")];
+        install_local_frontend(ASSETS)
+    }
+    pub(super) fn local_body()->aluminos_derp::local::Delivery{
+        let generation=state().connection.borrow().generation();owner().state(|state|{let local=state.local.as_mut().unwrap();local.start(generation,&aluminos_http::client::Request{method:b"GET".to_vec(),path:b"/desktop".to_vec(),headers:vec![],body:vec![]}).unwrap();let headers=local.take().unwrap().unwrap();local.complete(headers).unwrap();local.take().unwrap().unwrap()})
+    }
+    pub(super) fn local_complete(delivery:aluminos_derp::local::Delivery){owner().state(|state|state.local.as_mut().unwrap().complete(delivery).unwrap());}
+    pub(super) fn local_take()->Option<aluminos_derp::local::Delivery>{owner().state(|state|state.local.as_mut().unwrap().take().unwrap())}
     pub(super) fn native_borrows_clear() -> bool {
         state().windows.try_borrow_mut().is_ok()
     }
@@ -588,6 +598,22 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert!(live().iter().any(|v|*v>view));
     let latest=CREATED.with(|c|c.borrow().last().unwrap().0);assert!(!adapter::has_files(latest));
     assert_eq!(CREATED_URLS.with(|urls|urls.borrow().last().cloned()),Some("https://new.example:8443/desktop".into()));
+
+    // Actual native Library + frontend + route installation, not a capability
+    // boolean alone. The fixture uses the production typed owner composition.
+    assert!(!adapter::connection().in_os_available);
+    FAIL_URL_ALLOCATION.with(|flag|flag.set(3));let rejected=adapter::install_native_fixture();let armed=FAIL_URL_ALLOCATION.with(|flag|flag.replace(0));assert_eq!(rejected,Err(aluminos_derp::Error::Capacity));assert_eq!(armed,0);assert!(!adapter::connection().in_os_available);
+    assert!(adapter::install_native_fixture().unwrap());assert!(adapter::connection().in_os_available);
+    let before=adapter::connection().generation;let closes=CLOSE_REQUESTS.with(|requests|requests.borrow().len());FAIL_URL_ALLOCATION.with(|flag|flag.set(3));let rejected=adapter::select(Command::InOs);let armed=FAIL_URL_ALLOCATION.with(|flag|flag.replace(0));assert_eq!(rejected,Err(Failure::Capacity));assert_eq!(armed,0);assert_eq!(adapter::connection().generation,before);assert!(!adapter::connection().switching);assert_eq!(CLOSE_REQUESTS.with(|requests|requests.borrow().len()),closes);
+    let external=adapter::connection().generation;VETO_CONNECTION_CLOSE.with(|veto|veto.set(true));adapter::select(Command::InOs).unwrap();run_pending();assert_eq!(adapter::connection().generation,external);assert_eq!(adapter::connection().error,Some(Failure::CloseVeto));
+    VETO_CONNECTION_CLOSE.with(|veto|veto.set(false));adapter::select(Command::InOs).unwrap();
+    for _ in 0..30{tick();run_pending();if !adapter::connection().switching{break;}}
+    let native=adapter::connection();assert_ne!(native.generation,external);assert_eq!(native.selected,Some(aluminos_derp::connection::ServerChoice::InOs));assert_eq!(native.state,ConnectionState::Connecting);
+    adapter::request_root().unwrap();run_pending();assert_eq!(CREATED_URLS.with(|urls|urls.borrow().last().cloned()),Some("https://derp.in-os.aluminos.test/desktop".into()));
+    let body=adapter::local_body();adapter::select(Command::External(Origin::parse("https://derp.in-os.aluminos.test").unwrap())).unwrap();
+    for _ in 0..30{tick();run_pending();}assert_eq!(adapter::connection().generation,native.generation);assert!(adapter::connection().switching,"old generation owns the in-flight body");
+    adapter::local_complete(body);let terminal=adapter::local_take().unwrap();assert!(matches!(terminal.output(),aluminos_derp::local::Output::Finish));for _ in 0..3{tick();run_pending();}assert_eq!(adapter::connection().generation,native.generation);
+    adapter::local_complete(terminal);for _ in 0..30{tick();run_pending();if !adapter::connection().switching{break;}}assert_ne!(adapter::connection().generation,native.generation);assert!(!adapter::connection().switching);
 
 }
 fn run_pending(){while QUEUE.with(|q|!q.borrow().is_empty()){run_one();}}

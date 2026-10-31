@@ -45,6 +45,6 @@ fn status_revision_notifies_real_changes_without_repeated_connected_redraws() {
 fn installed_native_capability_admits_selection_but_does_not_claim_connected(){
     let mut c=Connection::external(Origin::parse("https://media.example").unwrap());
     assert!(!c.snapshot().unwrap().in_os_available);assert_eq!(c.begin(Some(ServerChoice::InOs)),Err(Failure::InOsUnavailable));
-    let before=c.revision();c.native_installed();assert!(c.snapshot().unwrap().in_os_available);assert!(c.revision()>before);let installed=c.revision();c.native_installed();assert_eq!(c.revision(),installed);
+    let before=c.revision();c.native_installed();assert!(c.snapshot().unwrap().in_os_available);assert_eq!(c.error(),None);assert!(c.revision()>before);let installed=c.revision();c.native_installed();assert_eq!(c.revision(),installed);
     let old=c.generation();let ticket=c.begin(Some(ServerChoice::InOs)).unwrap();assert_eq!(c.commit(ticket,false),Err(Failure::NotDrained));assert_eq!(c.generation(),old);c.commit(ticket,true).unwrap();assert_eq!(c.state(),ConnectionState::Connecting);assert_eq!(c.selected(),Some(&ServerChoice::InOs));assert!(!c.connected(old));
 }

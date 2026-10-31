@@ -10,6 +10,10 @@ fn method<'a>(source:&'a str,name:&str)->&'a str{
 fn main(){
     let root=std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());let path=root.join("../../kernel/src/browser_services.rs");
     println!("cargo:rerun-if-changed={}",path.display());let source=std::fs::read_to_string(path).unwrap();
-    let output=format!("impl AttachmentState<'_> {{\n{}\n{}\n}}\n",method(&source,"pub fn attach_shell<"),method(&source,"pub fn is_shell_view("));
-    std::fs::write(std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("production_shell_attachment.rs"),output).unwrap();
+    let names=["pub fn attach_shell<","pub fn is_shell_view(","pub(crate) fn install_local(","pub(crate) fn local_available(","pub(crate) fn local_activate(","pub(crate) fn local_stop(","pub(crate) fn local_retired("];
+    let methods=names.iter().map(|name|method(&source,name)).collect::<Vec<_>>().join("\n");let output=format!("impl AttachmentState<'_> {{\n{methods}\n}}\n");
+    let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());std::fs::write(out.join("production_shell_attachment.rs"),output).unwrap();
+    // Host composition tests include the actual kernel adapter. Production
+    // kernel builds get their own authenticated table from kernel/build.rs.
+    let assets=out.join("test-empty-assets.rs");std::fs::write(&assets,"pub const MANIFEST_SHA256:&str=\"\";pub const ASSETS:&[(&str,&str,&[u8])]=&[];\n").unwrap();println!("cargo:rustc-env=ALUMINOS_DERP_ASSETS_TABLE={}",assets.display());
 }
