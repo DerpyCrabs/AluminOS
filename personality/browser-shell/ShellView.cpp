@@ -52,11 +52,16 @@ void ShellView::visit_edges(JS::Cell::Visitor& visitor)
 void ShellView::resize(Web::DevicePixelSize size)
 {
     aluminos_browser_v1_assert_owner_thread();
-    if (m_screen.size()==size && page().window_size()==size) return;
-    m_screen.set_size(size);
-    page().set_window_size(size);
-    page().top_level_traversable()->set_viewport_size(page().device_to_css_size(size));
-    Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
+    if (m_screen.size()!=size || page().window_size()!=size) {
+        m_screen.set_size(size);
+        page().set_window_size(size);
+        page().top_level_traversable()->set_viewport_size(page().device_to_css_size(size));
+        Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
+    }
+    // Attest the actual public Page viewport, independently of padded retained
+    // backing allocation. Unchanged accepted negotiations need this proof too.
+    auto viewport=page().window_size();
+    dbgln("Shell viewport view={} width={} height={}",m_id,viewport.width(),viewport.height());
 }
 void ShellView::page_did_start_network_request(u64 id, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>)
 {

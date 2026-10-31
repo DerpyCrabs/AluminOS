@@ -248,7 +248,7 @@ mod shell_routing_tests {
   drain_commands(||q.borrow().front().copied(),|c|view_disposition(c,0),|_|{q.borrow_mut().pop_front();}).unwrap();
   assert!(q.borrow().is_empty());
   let resize=Command::ViewResize{window:w,width:640,height:444};
-  assert_eq!(view_disposition(resize,12),Err(12));
+  assert_eq!(view_disposition(resize,12),Ok(Dispatch::Busy));
   assert_eq!(view_disposition(resize,1),Err(1));
  }
 }
@@ -272,4 +272,41 @@ fn shell_bounds_admit_only_supported_nonempty_browser_viewports() {
  }
  assert_eq!(view_content_size(1,37),Some((1,1)));
  assert_eq!(view_content_size(8192,8228),Some((8192,8192)));
+}
+
+#[test]
+fn superseding_output_keeps_pending_keys_and_retries_every_current_viewport() {
+ use routing::*;
+ use aluminos_scene::{Color,Rect};
+ use aluminos_input::{Key,KeyState};
+ use alloc::collections::VecDeque;
+ let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();
+ let a=d.add_window(Rect{x:0,y:0,width:900,height:700},Color::rgba(1,2,3,255)).unwrap();
+ let b=d.add_window(Rect{x:10,y:10,width:720,height:520},Color::rgba(1,2,3,255)).unwrap();
+ let key=Command::ViewKey{window:Some(b),key:Key::Us('x'),state:KeyState::Pressed,modifiers:0};
+ let focus=Command::Focus(true);
+ let old=Command::ViewResize{window:b,width:720,height:484};
+ let new=[Command::ViewResize{window:a,width:640,height:444},Command::ViewResize{window:b,width:640,height:444}];
+ let mut q=VecDeque::from([focus,key,old]);let mut seat=Seat::new();seat.enable_shell();
+ seat.replace_output_commands(&mut q,new);
+ assert_eq!(q,VecDeque::from([focus,key,new[0],new[1]]));
+ q.pop_front();q.pop_front();
+ drain_commands(||q.front().copied(),|c|view_disposition(c,12),|_|panic!("Busy resized producer retired")).unwrap();
+ seat.replace_output_commands(&mut q,new);
+ assert_eq!(q,VecDeque::from(new));
+}
+
+#[test]
+fn mode_view_resize_busy_is_retryable_but_malformed_and_primary_resize_stay_strict() {
+ use routing::*;use core::cell::RefCell;
+ let mut d=aluminos_desktop::Desktop::new(640,480).unwrap();
+ let w=d.add_window(aluminos_scene::Rect{x:0,y:0,width:640,height:480},aluminos_scene::Color::rgba(0,0,0,255)).unwrap();
+ let resize=Command::ViewResize{window:w,width:640,height:444};
+ let q=RefCell::new(alloc::collections::VecDeque::from([resize]));
+ drain_commands(||q.borrow().front().copied(),|c|view_disposition(c,12),|_|panic!("Busy resized producer retired")).unwrap();
+ assert_eq!(q.borrow().front(),Some(&resize));
+ drain_commands(||q.borrow().front().copied(),|c|view_disposition(c,0),|_|{q.borrow_mut().pop_front();}).unwrap();
+ assert!(q.borrow().is_empty());
+ for status in [1,2,7,13] {assert_eq!(view_disposition(resize,status),Err(status));}
+ assert_eq!(view_disposition(Command::Resize{width:640,height:444},12),Err(12));
 }

@@ -68,3 +68,39 @@ python3 personality/browser-shell/compile.py \
  /home/crab/Projects/AluminOS-closure15-normal01/work/build/aarch64-browser/compile_commands.json \
  target/shell-embedding
 ```
+
+Output-mode negotiation now queues every live, non-closing Registry producer
+outside the native State borrow. Unchanged extents are reissued when a later mode
+supersedes a pending negotiation; pending keys/focus survive. UI ViewResize Busy12
+retains the exact command; other resize errors and legacy primary resize remain
+strict. `Shell viewport view=N width=W height=H` reads public Page::window_size()
+after acceptance, including initialization/unchanged sizes. Backing allocation
+is independent and may remain padded.
+
+Mode-only ARM checkpoint: dedicated Spark2 `artifacts/shell/mode-only57`, frozen
+image under `target/mode53/index-source/target/xtask/logs/` invocation
+`run-1793414862614584635-2018128`, boot
+`aarch64-browser-desktop-media-1793414892400083872-2018128`. All8 additive C++
+objects and Rust kernel compiled from the staged mode-only source. The actual
+native Library view3 remained live through800x600,1280x720,640x480,1024x768;
+public Page viewport640x444 at640x480 matched native content geometry, latest
+retained-body proof and fresh shell/QMP pixels. Fresh pinned firmware and copied
+clock-only FAT were authenticated. QMP quit acknowledged, exit0. Existing panel
+occlusion/bounds policy is preserved. This is display-mode acceptance only.
+
+Reproduce on the dedicated ARM runner with the recorded image and ignored
+executed helper/oracle in `target/mode56/`:
+
+```
+python3 target/mode56/run_modes_only.py <mode-only57-boot> artifacts/shell/<new-run>
+cargo +nightly-2026-10-26 test -p aluminos-desktop --test lifecycle
+cargo +nightly-2026-10-26 test --manifest-path tests/browser-input/Cargo.toml
+```
+
+Nine lifecycle and22 mode-only input tests pass. Missing-second-producer and
+queue-truncation mutations fail; old strict Busy handling also fails its new
+retry test. Raw reds/greens remain `artifacts/shell/mode53-*` and
+`mode-only57-*`. Preliminary combined56 additionally attempted a four-file
+media click against the supplied three-file read-only host: it clicked blank
+space and timed out, so subsequent PCM/video/full-case acceptance stays false.
+No source/archive/capacity/unsafe-budget changes were needed outside this scope.

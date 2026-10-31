@@ -96,3 +96,23 @@ fn native_window_snapshot_uses_compositor_order_live_identity_and_close_phase() 
  r.finish_close(&mut d,token,true).unwrap();let fresh=r.reopen(&mut d,a).unwrap();
  assert_ne!(fresh,va);assert_eq!(r.ordered_live(&d).map(|(id,v,..)|(id,v)).collect::<Vec<_>>(),vec![(b,vb),(a,fresh)]);
 }
+
+#[test]
+fn output_reflow_negotiates_each_live_view_even_after_an_unfinished_previous_mode() {
+ let mut d=Desktop::new(1024,768).unwrap();let mut r=Registry::new(3);
+ let a=r.create(&mut d,WindowRole::Browser,Rect{x:32,y:72,width:960,height:640},color()).unwrap();
+ let b=r.create(&mut d,WindowRole::Application,Rect{x:100,y:100,width:720,height:520},color()).unwrap();
+ let c=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
+ let stopped_later=r.begin_close(c).unwrap();
+ let wa=r.window(a).unwrap();let wb=r.window(b).unwrap();let wc=r.window(c).unwrap();
+ let expected=vec![(wa,Rect{x:0,y:0,width:640,height:480}),(wb,Rect{x:0,y:0,width:640,height:480})];
+ let first=r.reflow_output(&mut d,640,480).unwrap();assert_eq!(first,expected);
+ assert_eq!(first.iter().map(|(_,b)|(b.width,b.height-36)).collect::<Vec<_>>(),vec![(640,444),(640,444)]);
+ assert!(!first.iter().any(|(w,_)|*w==wc));assert!(d.bounds(wc).is_some());
+ // Growth leaves window sizes unchanged. Reissue both current sizes because
+ // their previous negotiations can still be queued/Busy on the engine owner.
+ assert_eq!(r.reflow_output(&mut d,1280,720).unwrap(),expected);
+ assert_eq!(r.reflow_output(&mut d,800,600).unwrap(),expected);
+ r.finish_close(&mut d,stopped_later,false).unwrap();
+ assert_eq!(r.reflow_output(&mut d,640,480).unwrap().len(),3);
+}

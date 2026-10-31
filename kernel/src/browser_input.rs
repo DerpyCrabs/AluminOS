@@ -29,6 +29,15 @@ pub struct Seat {
 }
 impl Seat {
     pub fn new()->Self {Self {focused:true,..Self::default()}}
+    /// Supersede stale geometry and pointer coordinates, preserving adopted
+    /// key/focus commands. Resizes are the complete current producer set, not
+    /// merely windows changed by the most recent output event.
+    pub fn replace_output_commands(&mut self,out:&mut VecDeque<Command>,resizes:impl IntoIterator<Item=Command>) {
+        out.retain(|command|!matches!(command,Command::Resize{..}|Command::ViewResize{..}
+            |Command::ViewPointer{..}|Command::Pointer{..}|Command::Wheel{..}));
+        self.output_changed(out);
+        out.extend(resizes);
+    }
     /// End delivered DOM button state before a mode change invalidates absolute
     /// coordinates. Keys/modifiers survive; pointer reports must become known anew.
     pub fn output_changed(&mut self,out:&mut VecDeque<Command>) {
@@ -252,7 +261,8 @@ pub fn disposition(status:u32)->Result<Dispatch,u32> {
     }
 }
 pub fn view_disposition(command:Command,status:u32)->Result<Dispatch,u32> {
-    if matches!(command,Command::ViewResize{..}) && status!=0 {return Err(status);}
+    if matches!(command,Command::ViewResize{..}) && status==12 {return Ok(Dispatch::Busy);}
+    if matches!(command,Command::ViewResize{..}|Command::Resize{..}) && status!=0 {return Err(status);}
     disposition(status)
 }
 /// Drain at most eight synchronous frontend calls. Each closure must end its

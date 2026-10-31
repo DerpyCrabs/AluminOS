@@ -64,6 +64,16 @@ impl Registry {
     pub fn ordered_live<'a>(&'a self,desktop:&'a Desktop)->impl DoubleEndedIterator<Item=(AppWindowId,ViewId,WindowId,WindowRole,bool)> + 'a {
         desktop.ordered_window_ids().filter_map(|window|self.live().find(|(_,_,w,_,_)|*w==window))
     }
+    /// Reflow native geometry, then negotiate every live producer's current
+    /// viewport. Include unchanged extents: a previous negotiation may still be
+    /// Busy when a second mode supersedes it. Closing producers keep their
+    /// retained image until their separate stop/drain handshake completes.
+    pub fn reflow_output(&self,desktop:&mut Desktop,width:u32,height:u32)->Result<Vec<(WindowId,Rect)>,Error> {
+        desktop.resize_output(width,height)?;
+        self.ordered_live(desktop).filter_map(|(_,_,window,_,closing)|{
+            if closing {None} else {Some(desktop.bounds(window).map(|b|(window,b)).ok_or(Error::InvalidNode))}
+        }).collect()
+    }
     pub fn role(&self, id: AppWindowId) -> Option<WindowRole> {
         Some(self.entries.iter().find(|e|e.app==id)?.role)
     }

@@ -237,12 +237,9 @@ impl BrowserOwner {
                 if mode.is_some() {s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}
                 mode
             });
-            if let Some(resize)=mode {
-                input.pending.retain(|command|!matches!(command,
-                    crate::browser_input::Command::Resize{..} | crate::browser_input::Command::ViewResize{..} | crate::browser_input::Command::ViewPointer{..} | crate::browser_input::Command::Pointer{..} | crate::browser_input::Command::Wheel{..}));
+            if let Some(resizes)=mode {
                 let NativeSeat{routing,pending,..}=&mut *input;
-                routing.output_changed(pending);
-                pending.push_back(resize);
+                routing.replace_output_commands(pending,resizes);
             }
             // Keep draining physical reports while DOM delivery is BUSY. The
             // device ring is smaller than the owner queue; pausing device polls
