@@ -6,6 +6,22 @@ oracle = importlib.util.module_from_spec(spec); spec.loader.exec_module(oracle)
 
 
 class Workspace(unittest.TestCase):
+    def test_fixed_coordinate_fixture_pins_mode_without_overwriting_custom_preference(self):
+        spec = importlib.util.spec_from_file_location('workspace_replay', Path(__file__).resolve().parents[2]/'scripts/test-shell-workspace.py')
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'scripts'))
+        try:
+            replay = importlib.util.module_from_spec(spec); spec.loader.exec_module(replay)
+            original = ['qemu-system-aarch64', '-device', 'virtio-gpu-pci,disable-legacy=on', '-device', 'virtio-tablet-pci']
+            selected, device = replay.initial_mode(original)
+            self.assertEqual(selected[2], 'virtio-gpu-pci,disable-legacy=on,xres=1024,yres=768')
+            self.assertEqual(device, original[2]); self.assertNotIn('xres=', original[2])
+            self.assertEqual(replay.initial_mode(selected)[0], selected)
+            for invalid in [original+['-device','virtio-gpu-pci'], ['qemu'], ['qemu','-device','virtio-gpu-pci,xres=1920,yres=1080'], ['qemu','-device','virtio-gpu-pci,xres=1024,xres=1024']]:
+                with self.assertRaises(ValueError): replay.initial_mode(invalid)
+        finally:
+            sys.path.pop(0)
+
     def fixture(self, view=1):
         width, height = 240, 200
         pixels = bytearray(b'\xf4\xf4\xfa'*(width*height))

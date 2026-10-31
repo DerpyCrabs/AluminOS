@@ -30,6 +30,19 @@ nav=load('browser_mode_retirement',root/'tests/shell-navigation/oracle.py')
 workspace=load('workspace_oracle',root/'tests/shell-workspace/oracle.py')
 
 
+def initial_mode(args):
+    """Pin this fixed-coordinate fixture, preserving every other GPU argument."""
+    devices=[i+1 for i,arg in enumerate(args[:-1]) if arg=='-device' and args[i+1].split(',')[0]=='virtio-gpu-pci']
+    if len(devices)!=1:raise ValueError('one native GPU required')
+    index=devices[0];original=args[index];parts=original.split(',')
+    for key,value in (('xres','1024'),('yres','768')):
+        present=[part for part in parts[1:] if part.startswith(key+'=')]
+        if present and present!=[key+'='+value]:raise ValueError('workspace fixture requires explicit 1024x768 initial mode')
+        if not present:parts.append(key+'='+value)
+    result=args.copy();result[index]=','.join(parts)
+    return result,original
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('boot',type=Path);parser.add_argument('output',type=Path)
@@ -69,6 +82,8 @@ def main():
                 index = args.index('-qmp'); del args[index:index+2]
             args = [a for a in args if a != '-S']
             shell_replay.validate(args,options.target)
+            args,original_gpu=initial_mode(args)
+            (out/'initial-mode.json').write_text(json.dumps({'original_gpu':original_gpu,'fixture_initial':[1024,768],'policy':'explicit initial preference; later typed mode changes unchanged'},indent=2)+'\n')
             for i, arg in enumerate(args):
                 if 'if=pflash' in arg and 'readonly=on' not in arg:
                     old = arg.split('file=', 1)[1]

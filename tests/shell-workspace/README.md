@@ -37,7 +37,8 @@ view identity. Each viewport completion is anchored to the current layout action
 Palette checks require fresh native overlay proofs. Captures are at least1s
 apart during waits; they make no timing or Linux-relative performance claim.
 
-Three executable oracle controls reject wrong or historical resize completion,
+Four executable oracle controls pin the fixed-coordinate fixture to1024x768
+without overwriting a conflicting custom preference, and reject wrong or historical resize completion,
 Busy/wrong-window replies, missing viewport/geometry, missing responsive markers,
 and blank or old light input glyphs on the light palette. The TypeScript suite
 also tests rejected/partial native admission and restore-history ownership.
@@ -84,7 +85,17 @@ remains open until that stall is understood. `guest04/05` also retain earlier
 sticky-fixture/marker-edge oracle failures, rather than rewritten passes.
 
 Local-source TypeScript check,13 model/theme/layout tests, production DOM routing
-and3 Python oracle controls pass remotely. Original production bundle fails the
+and4 Python oracle controls pass remotely. Original production bundle fails the
 new theme assertion. Source policy passes. No x86, media, virtual desktop,
 minimize, sticky-maximize after display expansion, or Linux-relative performance
 acceptance follows from this bounded feature gate.
+
+Current-source `guest09` diagnoses a separate fixture mismatch after the platform
+began honoring the initial GPU preference: QEMU advertised1280x800 while the old
+workspace tablet math assumed1024x768. Serial/device observations kept progressing;
+QMP reports running and the captured PC resolves to native `Host::now_ns`, not a
+stalled restore. The fixed-coordinate helper now pins and records its initial
+preference, and rejects conflicting explicit modes instead of overwriting them.
+New xtask GPU diagnostics also request the matching1024x768 preference. This does
+not explain the earlier `guest07` serial stall. Both runs and timeout CPU/proc
+observations remain archived.
