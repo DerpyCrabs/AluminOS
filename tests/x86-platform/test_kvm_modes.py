@@ -93,6 +93,16 @@ class ImageBoundary(unittest.TestCase):
         self.assertFalse(shell.primary_layout((100,100,pixels), [0,0,100,100]))
         self.assertFalse(shell.primary_layout((100,100,pixels[:-1]), [0,0,100,100]))
 
+    def test_only_exact_zero_padded_scanout_rows_are_normalized(self):
+        header = b'P6\n3 2\n255\n'
+        rows = (bytes(range(9)), bytes(range(9,18)))
+        packed = b''.join(rows)
+        padded = rows[0]+bytes(3)+rows[1]+bytes(3)
+        self.assertEqual(mode.scanout(header+packed), (3,2,packed))
+        self.assertEqual(mode.scanout(header+padded), (3,2,packed))
+        for bad in (header+padded[:-1], header+padded+b'\0', header+rows[0]+b'\1\0\0'+rows[1]+bytes(3), b'P6\n0 2\n255\n', b'P6\n3 2\n254\n'+padded, header+rows[0]+bytes(7)+rows[1]+bytes(7)):
+            with self.assertRaises(ValueError):mode.scanout(bad)
+
 
 if __name__ == '__main__':
     mode.x86.require_mind_lane()

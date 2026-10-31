@@ -91,6 +91,32 @@ emits a UI-only viewport log; 04 passed corrected primary geometry; 05 retains
 the final executable helpers. Driver red/green and runner/control logs remain
 under `artifacts/platform/`. No failed run or generated dump is committed.
 
-Arbitrary-width QMP capture/export behavior, app views, multimedia across mode
-changes and true output reconnection remain separate follow-up scopes. No
-performance or Linux comparison is claimed.
+## Arbitrary-width follow-up
+
+`kvm-modes06-unaligned` reproduces the pinned QEMU PPM exporter defect at
+1025x769: declared packed RGB length2364675, actual2365444, exactly one zero
+byte after every row. The failure is retained. The mind-only capture adapter
+now accepts this exact four-byte row envelope with zero padding; malformed
+lengths and nonzero padding still fail. Ordinary PPM parsing outside the
+authenticated mind replay is unchanged.
+
+`kvm-modes07-unaligned` passes the complete gate with the additional1025x769
+mode. Six executable controls pass (`kvm-image-controls04.log`). Seven paired
+PPM/PNG captures were taken while QMP paused the same guest. Independent
+ImageMagick decoding proves every normalized RGB byte equals its PNG peer;
+`independent-png-proof.json` retains the tool hash/closure and all pair hashes.
+The odd-width PNG was visually inspected. Guest input/focus and responsive
+Page/body geometry pass at that width; later suspension/recovery/close still
+pass. Paused diagnostic captures are not performance measurements.
+
+Result SHA256:
+`980b44a72de8687449b8b5c87cca1d89f209b8f375f53822f2f68d81db285884`;
+independent PNG proof SHA256:
+`ca800dec4104bbbb3acb30d803a12050456b31686a03af33c83b8be2e2b00741`.
+Reproduction uses the same command above with a fresh output name; the current
+mind gate includes1025x769. Raw files remain in
+`artifacts/platform/kvm-modes07-unaligned/`, with the independent replay command
+in `artifacts/platform/verify-paired-png.py`.
+
+App views, multimedia across mode changes and true output reconnection remain
+separate follow-up scopes. No performance or Linux comparison is claimed.

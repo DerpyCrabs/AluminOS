@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import re
 from pathlib import Path
 import shutil
 import ssl
@@ -18,6 +19,30 @@ spec.loader.exec_module(x86)
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def scanout(data):
+    """Pinned QEMU's P6 exporter writes zero-padded RGB24 rows at odd widths.
+
+    Preserve the original file; normalize only the demonstrated exact 4-byte
+    row envelope. Callers must authenticate the input-fixed emulator first.
+    """
+    parts = data.split(b'\n', 3)
+    if len(parts) != 4 or parts[0] != b'P6' or parts[2] != b'255':
+        raise ValueError('complete P6 RGB24 scanout required')
+    if not re.fullmatch(rb'[1-9][0-9]* [1-9][0-9]*', parts[1]):
+        raise ValueError('invalid scanout extent')
+    width, height = map(int, parts[1].split())
+    row = width*3
+    payload = parts[3]
+    if len(payload) == row*height:
+        return width, height, payload
+    stride = (row+3)//4*4
+    if stride == row or len(payload) != stride*height:
+        raise ValueError('incomplete or unexpected scanout row envelope')
+    if any(payload[y*stride+row:(y+1)*stride] != bytes(stride-row) for y in range(height)):
+        raise ValueError('nonzero scanout padding')
+    return width, height, b''.join(payload[y*stride:y*stride+row] for y in range(height))
 
 
 def verify_image(image):

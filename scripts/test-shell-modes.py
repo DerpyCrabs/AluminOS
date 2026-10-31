@@ -102,7 +102,22 @@ def main():
                                     return reply['return']
                         def text(): return (out/'serial.log').read_text(errors='replace')
                         def capture(name):
-                            path = out/name; call('screendump', {'filename':str(path)})
+                            path = out/name
+                            # Freeze only odd-width diagnostic captures so PNG
+                            # provides an independent same-frame exporter proof.
+                            paired=kvm_args is not None and current[0]*3%4!=0
+                            if paired:call('stop')
+                            try:
+                                call('screendump', {'filename':str(path)})
+                                if paired:call('screendump',{'filename':str(path.with_suffix('.png')),'format':'png'})
+                            finally:
+                                if paired:call('cont')
+                            if kvm_args is not None:
+                                raw=path.read_bytes();frame=kvm.scanout(raw)
+                                if paired:
+                                    with (out/'paired-scanouts.jsonl').open('a') as log:
+                                        log.write(json.dumps({'ppm':path.name,'png':path.with_suffix('.png').name,'width':frame[0],'height':frame[1],'raw_sha256':hashlib.sha256(raw).hexdigest(),'rgb_sha256':hashlib.sha256(frame[2]).hexdigest(),'paused':True})+'\n')
+                                return frame
                             header = path.read_bytes().split(b'\n',3)
                             assert header[0] == b'P6' and header[2] == b'255'
                             width,height = map(int,header[1].split()); assert len(header[3]) == width*height*3
@@ -198,7 +213,9 @@ def main():
                                 # fixed-bottom CSS markers prove actual layout
                                 # width/height independently of padded backing.
                                 return shell_replay.primary_layout(frame,bounds)
-                            for width,height in ((800,600),(1280,720),(640,480),(1024,768)):
+                            modes=[(800,600),(1280,720),(640,480),(1024,768)]
+                            if kvm_args is not None:modes.insert(1,(1025,769))
+                            for width,height in modes:
                                 before=text();request(width,height)
                                 checked=wait(f'mode-{width}x{height}',lambda f,s:geometry.frame(before,s[len(before):],f,width,height))
                                 result['modes'].append({'output':[width,height],'serial_offset':len(before),**checked})
