@@ -265,6 +265,10 @@ fn launch(admitted: Result<Launch, Error>, reopen: bool) {
                 "derp-native launch view={} status={} producer={} app={} reopen={reopen}",
                 view.0, result.status, result.producer, app.0
             ));
+            if result.status == 0 && result.producer == 1 {
+                let window=owner().with_desktop_registry(|_,registry|registry.window(app)).unwrap_or_else(||owner().die());
+                owner().shell_focus_view(window);
+            }
             if result.status != 0 && result.producer == 0 {
                 let rollback = {
                     let _mask = owner().irq_mask();

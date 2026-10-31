@@ -10,6 +10,7 @@ use aluminos_scene::{Color, Rect};
 use std::cell::{Cell, RefCell};
 thread_local! {
     static CHANGES:Cell<usize>=const{Cell::new(0)};
+    static FOCUSED:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
     static COMPOSITION:RefCell<Option<(Desktop,Registry)>>=const{RefCell::new(None)};
     static QUEUE:RefCell<Vec<Task>>=const{RefCell::new(Vec::new())};
     static REJECT:Cell<bool>=const{Cell::new(false)};
@@ -49,6 +50,15 @@ mod browser_owner {
             assert!(adapter::native_borrows_clear());
             COMPOSITION.with(|s| assert!(s.try_borrow_mut().is_ok()));
             CHANGES.with(|n| n.set(n.get() + 1));
+        }
+        pub fn shell_focus_view(&self,window:aluminos_desktop::WindowId) {
+            foreign();assert!(adapter::native_borrows_clear());
+            let view=COMPOSITION.with(|s|{
+                let s=s.borrow();let (desktop,registry)=s.as_ref().unwrap();
+                assert_eq!(desktop.focused(),Some(window));
+                registry.live().find(|(_,_,w,_,_)|*w==window).unwrap().1.0
+            });
+            FOCUSED.with(|f|f.borrow_mut().push(view));
         }
         pub fn die(&self) -> ! {
             panic!("adapter invariant")
@@ -247,10 +257,12 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert_eq!(adapter::pending(), 0);
     assert_eq!(live(), [1, 2]);
     assert_eq!(STOPS.with(Cell::get), 0);
+    assert!(FOCUSED.with(|f|f.borrow().is_empty()));
     FACTORY.with(|f| f.set((0, 1)));
     adapter::request_root().unwrap();
     run_one();
     assert_eq!(live(), [1, 2, 4]);
+    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4]);
     assert_eq!(CHANGES.with(Cell::get), 3);
     adapter::ready(4);
     assert_eq!(CHANGES.with(Cell::get), 3); // Read/ready performs no redundant redraw.
@@ -298,6 +310,7 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert_eq!(adapter::pending(), 0);
     assert_eq!(CHANGES.with(Cell::get), 12);
     assert_eq!(FORGOTTEN.with(|v| v.borrow().clone()), [4, 5]);
+    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4]);
     let closed = adapter::last_closed().unwrap();
     REJECT.with(|r| r.set(true));
     assert_eq!(
@@ -316,6 +329,7 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     adapter::request_reopen_last().unwrap();
     run_one();
     assert_eq!(live(), [1, 2, 7]);
+    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4,7]);
     adapter::ready(7);
     COMPOSITION.with(|s| {
         assert_eq!(
@@ -336,4 +350,5 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert_eq!(live(), [1, 2, 8, 7]);
     adapter::ready(8);
     assert_eq!(adapter::pending(), 0);
+    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4,7,8]);
 }
