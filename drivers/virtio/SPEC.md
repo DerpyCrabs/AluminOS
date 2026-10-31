@@ -153,6 +153,10 @@ during that query survive. Unknown event bits are preserved. Failure is sticky
 and retains queue/backing ownership. Enabled selected-scanout geometry changes
 require full repaint before incremental presentation; unchanged events do not
 reallocate. Disabled output preserves the last valid viewport (ADR0123).
+Reconnection reports a new output generation even when dimensions match the
+last viewport. It invalidates initialized scanout contents, requiring full
+damage and a fenced SET_SCANOUT; it never discards the resource retirement
+ledger or releases backing based on a display event.
 The fixed-output Display default does no device work. The no-event GPU poll
 performs scalar status/events reads and issues no control command.
 

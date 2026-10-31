@@ -74,6 +74,7 @@ pub struct Model {
     pub gpu_scanouts: u32,
     pub gpu_events: u32,
     pub gpu_mode: (u32, u32),
+    pub gpu_enabled: bool,
     pub gpu_fault: u8,
     pub gpu_commands: Vec<u32>,
     pub gpu_cursor_response_bytes: u32,
@@ -138,6 +139,7 @@ pub fn model() -> (Backend, Rc<RefCell<Model>>) {
         gpu_scanouts: 1,
         gpu_events: 0,
         gpu_mode: (1024, 768),
+        gpu_enabled: true,
         gpu_fault: 0,
         gpu_commands: vec![],
         gpu_cursor_response_bytes: 24,
@@ -451,7 +453,7 @@ impl Model {
         if kind == 0x100 {
         write(b, response + 32, Width::U32, self.gpu_mode.0 as u64);
         write(b, response + 36, Width::U32, self.gpu_mode.1 as u64);
-        write(b, response + 40, Width::U32, 1);
+        write(b, response + 40, Width::U32, u64::from(self.gpu_enabled));
         }
         let len = if qi == 1 { self.gpu_cursor_response_bytes } else if self.gpu_fault == 3 || kind != 0x100 { 24 } else { 408 };
         let head = head as u32;

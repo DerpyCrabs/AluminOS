@@ -201,7 +201,9 @@ pub enum CachePolicy {
 /// Geometry and reported policy alone never authorize a hardware access.
 pub trait Display {
     /// Poll host output changes. On Some, rebuild the viewport and present full
-    /// damage before incremental updates. Fixed outputs return None.
+    /// damage before incremental updates. Some may repeat the last dimensions
+    /// after reconnection; it denotes a new output generation. Fixed outputs
+    /// return None.
     fn poll_mode_change(&mut self) -> Result<Option<DisplayInfo>, Error> { Ok(None) }
     /// Optional independent cursor plane; absence uses the scene cursor.
     fn cursor_plane(&self) -> bool { false }

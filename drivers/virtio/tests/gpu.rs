@@ -578,6 +578,41 @@ fn display_event_resize_requires_full_repaint_and_acknowledges_only_display() {
 }
 
 #[test]
+fn reconnect_same_mode_reports_generation_and_requires_full_repaint() {
+    use aluminos_display::Display;
+    use aluminos_virtio::gpu::RetainedDisplay;
+    let (backend, model) = gpu_model();
+    let device = ScanoutDevice::new(Driver::initialize(backend, 8).unwrap(), 0).unwrap();
+    let mut display = RetainedDisplay::new(device, 4, 3, 8).unwrap();
+    let image = aluminos_scene::Frame::new(4, 3, 16).unwrap().freeze().unwrap();
+    let full = Rect { x: 0, y: 0, width: 4, height: 3 };
+    display.present_image(image.clone(), &[full]).unwrap();
+    let old_info = display.info();
+    {
+        let mut state = model.borrow_mut();
+        state.gpu_mode = (4, 3);
+        state.gpu_enabled = false;
+        state.gpu_events = 0x81;
+    }
+    assert_eq!(display.poll_mode_change().unwrap(), None);
+    assert_eq!(display.info(), old_info);
+    assert_eq!(model.borrow().gpu_events, 0x80);
+    {
+        let mut state = model.borrow_mut();
+        state.gpu_enabled = true;
+        state.gpu_events |= 1;
+    }
+    assert_eq!(display.poll_mode_change().unwrap(), Some(old_info));
+    assert_eq!(display.poll_mode_change().unwrap(), None);
+    let commands = model.borrow().gpu_commands.len();
+    assert!(display.present_image(image.clone(), &[Rect { x: 0, y: 0, width: 1, height: 1 }]).is_err());
+    assert_eq!(model.borrow().gpu_commands.len(), commands);
+    display.present_image(image, &[full]).unwrap();
+    let state = model.borrow();
+    assert!(state.gpu_commands[commands..].contains(&0x103), "rebind scanout after reconnect");
+}
+
+#[test]
 fn display_event_failure_is_sticky_and_keeps_backing() {
     let (b,m)=gpu_model();
     let mut driver=Driver::initialize(b,8).unwrap();

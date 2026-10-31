@@ -542,13 +542,14 @@ pub struct RetainedDisplay<T: SurfaceTransport> {
     cursor_position: Option<(u32, u32)>,
     budget: usize,
     repaint: bool,
+    connected: bool,
 }
 impl<T: SurfaceTransport> RetainedDisplay<T> {
     pub fn new(device: ScanoutDevice<T>, width: u32, height: u32, budget: usize)
         -> Result<Self, aluminos_display::Error> {
         if budget == 0 { return Err(aluminos_display::Error::InvalidGeometry); }
         Ok(Self { device, info: aluminos_display::DisplayInfo::packed_rgba(width, height)?,
-            resource: None, cursor: None, cursor_position: None, budget, repaint: true })
+            resource: None, cursor: None, cursor_position: None, budget, repaint: true, connected: true })
     }
 }
 impl<T: SurfaceTransport> aluminos_display::Display for RetainedDisplay<T> {
@@ -557,10 +558,22 @@ impl<T: SurfaceTransport> aluminos_display::Display for RetainedDisplay<T> {
         let Some(modes) = self.device.driver.poll_display_change(self.budget).map_err(|_| E::Device)? else { return Ok(None); };
         let mode = modes[self.device.scanout as usize];
         // Preserve the last usable viewport while disconnected.
-        if !mode.enabled { return Ok(None); }
+        if !mode.enabled {
+            self.connected = false;
+            return Ok(None);
+        }
         let info = aluminos_display::DisplayInfo::packed_rgba(mode.width, mode.height)?;
-        if info == self.info { return Ok(None); }
+        if info == self.info && self.connected { return Ok(None); }
         if self.cursor_position.is_some() { self.move_cursor(None)?; }
+        // A reconnected output may have lost its scanout even at the same
+        // dimensions. Keep the resource/retirement ledger, but require a full
+        // transfer and SET_SCANOUT before accepting damage-only publication.
+        if !self.connected {
+            if let Some((id, _, _, _)) = self.resource {
+                self.device.resources.get_mut(&id.0).ok_or(E::Device)?.initialized = None;
+            }
+        }
+        self.connected = true;
         self.info = info;
         self.repaint = true;
         Ok(Some(info))
