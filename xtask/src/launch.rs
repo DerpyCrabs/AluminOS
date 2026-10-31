@@ -67,7 +67,6 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
         return validate_base(arch,&base);
     }
     if case==ImageCase::Audio {
-        if arch!=Arch::Aarch64 {return Err("audio ARM only");}
         let baseline=audio_baseline(args)?;
         return validate_base(arch,&baseline);
     }
@@ -112,7 +111,10 @@ pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
         Arch::Aarch64=>include_bytes!("../../board/qemu-virt/block-ro-launch-contract.txt"),
         Arch::X86_64=>include_bytes!("../../board/qemu-q35/block-ro-launch-contract.txt"),
     };}
-    if case==ImageCase::Audio {return include_bytes!("../../board/qemu-virt/audio-launch-contract.txt");}
+    if case==ImageCase::Audio {return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/audio-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/audio-launch-contract.txt"),
+    };}
     if case == ImageCase::Gpu { return match arch {
         Arch::Aarch64 => include_bytes!("../../board/qemu-virt/gpu-launch-contract.txt"),
         Arch::X86_64 => include_bytes!("../../board/qemu-q35/gpu-launch-contract.txt"),
@@ -181,7 +183,6 @@ pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str>
 /// Public SMP desktop and large ARM browser profiles use separate 8GiB contracts.
 pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if case.uses_browser_audio() {
-        if arch!=Arch::Aarch64 {return Err("audio browser ARM only");}
         let base=audio_baseline(args)?;let base=gpu_framebuffer_baseline(arch,&base)?;
         return validate_network_framebuffer(arch,case,&base);
     }
@@ -194,7 +195,7 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
 fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
     let memory = if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
-        if arch != Arch::Aarch64 && case != ImageCase::BrowserGpu { return Err("unsupported large browser profile on x86"); }
+        if arch != Arch::Aarch64 && !matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia) { return Err("unsupported large browser profile on x86"); }
         "8192M"
     } else { "512M" };
     if arch==Arch::X86_64&&case==ImageCase::BrowserSmp {
@@ -260,8 +261,17 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
-    if case==ImageCase::BrowserDesktopMedia {return include_bytes!("../../board/qemu-virt/browser-desktop-media-launch-contract.txt");}
-    if case==ImageCase::BrowserVideo {return include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt");}
+    if case==ImageCase::BrowserDesktopMedia {return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/browser-desktop-media-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/browser-desktop-media-launch-contract.txt"),
+    };}
+    if case==ImageCase::BrowserVideo {return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/browser-audio-large-launch-contract.txt"),
+    };}
+    if case==ImageCase::BrowserAudio && arch==Arch::X86_64 {return if audio_browser_memory().expect("audio memory")=="8192M" {
+        include_bytes!("../../board/qemu-q35/browser-audio-large-launch-contract.txt")
+    } else {include_bytes!("../../board/qemu-q35/browser-audio-launch-contract.txt")};}
     if case==ImageCase::BrowserAudio {return if audio_browser_memory().expect("audio memory")=="8192M" {
         include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt")
     } else {include_bytes!("../../board/qemu-virt/browser-audio-launch-contract.txt")};}

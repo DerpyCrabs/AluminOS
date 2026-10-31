@@ -515,18 +515,30 @@ fn boot(
     let binary = if arch == Arch::X86_64 {
         // Freeze and verify the executable and every ROM input before launch.
         // No PATH fallback can silently select TCG without deadline support.
-        let (root_variable, default_root, binary_pin) = if case.is_smp() {
-            ("QEMU_SMP_ROOT", "qemu-tsc-deadline-smp", "qemu_smp_binary")
-        } else if case.uses_network() {
-            ("QEMU_NETWORK_ROOT", "qemu-tsc-deadline-net-header", "qemu_network_binary")
+        let (input, rom_input, binary_pin) = if case==ImageCase::Audio || case.uses_browser_audio() {
+            let input=env::var_os("ALUMINOS_AUDIO_QEMU").map(PathBuf::from).ok_or("x86 audio requires explicit pinned ALUMINOS_AUDIO_QEMU")?;
+            let roms=env::var_os("ALUMINOS_AUDIO_QEMU_ROMS").map(PathBuf::from).ok_or("x86 audio requires explicit ALUMINOS_AUDIO_QEMU_ROMS")?;
+            if !input.is_absolute() || !roms.is_absolute() || roms.is_symlink() || !roms.is_dir() || fs::canonicalize(&roms)?!=roms {
+                return Err("x86 audio executable/ROM inputs must be absolute canonical paths".into());
+            }
+            let slirp=env::var_os("ALUMINOS_AUDIO_SLIRP").map(PathBuf::from).ok_or("x86 audio requires explicit copied ALUMINOS_AUDIO_SLIRP")?;
+            fs::write(logs.join("libslirp.sha256"),verify(&slirp,pin("qemu_arm_network_slirp"))?)?;
+            (input,roms,"qemu_x86_audio_binary")
         } else {
-            ("QEMU_DEADLINE_ROOT", "qemu-tsc-deadline-invtsc", "qemu_deadline_binary")
+            let (root_variable, default_root, binary_pin) = if case.is_smp() {
+                ("QEMU_SMP_ROOT", "qemu-tsc-deadline-smp", "qemu_smp_binary")
+            } else if case.uses_network() {
+                ("QEMU_NETWORK_ROOT", "qemu-tsc-deadline-net-header", "qemu_network_binary")
+            } else {
+                ("QEMU_DEADLINE_ROOT", "qemu-tsc-deadline-invtsc", "qemu_deadline_binary")
+            };
+            let installation = env::var_os(root_variable).map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME required"))
+                    .join(default_root));
+            (installation.join("build/qemu-system-x86_64"),installation.join("src/qemu-8.2.2/pc-bios"),binary_pin)
         };
-        let installation = env::var_os(root_variable).map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME required"))
-                .join(default_root));
         let binary = logs.join("qemu-system-x86_64");
-        fs::copy(installation.join("build/qemu-system-x86_64"), &binary)?;
+        fs::copy(input, &binary)?;
         fs::write(logs.join("qemu-binary.sha256"), verify(&binary, pin(binary_pin))?)?;
         let mut permissions = fs::metadata(&binary)?.permissions();
         permissions.set_readonly(true);
@@ -534,7 +546,7 @@ fn boot(
         let roms = logs.join("qemu-roms");
         let manifest = logs.join("qemu-roms.json");
         checked(Command::new("python3").arg("-c").arg(xtask::launch::X86_ROM_SNAPSHOT)
-            .arg(installation.join("src/qemu-8.2.2/pc-bios"))
+            .arg(rom_input)
             .arg(&roms).arg(&manifest))?;
         fs::write(logs.join("qemu-roms.sha256"), verify(&manifest, pin("qemu_deadline_rom_manifest"))?)?;
         args.extend(["-L".into(), roms.to_string_lossy().into_owned()]);
@@ -573,7 +585,7 @@ fn boot(
         binary
     };
     let mut cmd = Command::new(&binary);
-    if case.uses_browser_audio() {
+    if case.uses_browser_audio() || (arch==Arch::X86_64 && case==ImageCase::Audio) {
         let slirp=PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?);
         cmd.env("LD_LIBRARY_PATH",slirp.parent().ok_or("audio slirp parent")?);
     }
@@ -1218,14 +1230,15 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
         }
     }
     if selected_case.is_some_and(ImageCase::is_block) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("block requires one explicit target".into());}
-    if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) && target!="aarch64" {return Err("audio requires explicit ARM target".into());}
+    if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio)) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("audio requires one explicit target".into());}
+    if matches!(selected_case,Some(ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) && target!="aarch64" {return Err("video/combined candidate requires explicit reviewed target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }
         if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp)) {
             return Err("x86 SMP profile has no retained Host adapter".into());
         }
     }
-    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && selected_case==Some(ImageCase::BrowserGpu)) {
+    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && matches!(selected_case,Some(ImageCase::BrowserGpu|ImageCase::BrowserAudio))) {
         return Err("diagnostic browser requires explicit --target aarch64".into());
     }
     if selected_case==Some(ImageCase::BrowserSmp)&&target!="x86_64"{return Err("preserved SMP browser requires explicit x86_64 profile".into());}
@@ -1387,7 +1400,7 @@ fn run() -> Result<()> {
         } else {
             let selection=env::var("ALUMINOS_AUDIO_PLATFORM").map_err(|_|"audio requires explicit ALUMINOS_AUDIO_PLATFORM path@sha256")?;
             checked(Command::new("python3").arg(source.join("personality/browser-audio/freeze.py"))
-                .arg(&selection).arg(invocation.join("audio-platform.o")))?;
+                .arg(&selection).arg(invocation.join("audio-platform.o")).args(["--target",&target]))?;
             fs::write(invocation.join("audio-platform-selection.txt"),selection)?;
         }
     }
@@ -1435,7 +1448,8 @@ mod evidence_tests {
         assert!(parse("x86_64","browser-gpu").is_ok());
         assert!(parse("aarch64","browser-gpu").is_ok());
         assert!(parse("all","browser-gpu").is_err());
-        for case in ["browser-google","browser-speedometer","browser-audio","browser-desktop-media"] {
+        assert!(parse("x86_64","browser-audio").is_ok());
+        for case in ["browser-google","browser-speedometer","browser-video","browser-desktop-media"] {
             assert!(parse("x86_64",case).is_err());
         }
     }

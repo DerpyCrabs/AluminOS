@@ -7,7 +7,7 @@ pub fn route(random_seed:u64)->aluminos_network::Config {
         gateway:Some([10,0,2,2]),random_seed,connect_timeout_ms:30_000}
 }
 pub fn endpoint()->aluminos_network::Endpoint {
-    aluminos_network::Endpoint {address:[10,0,2,2],port:8443}
+    aluminos_network::Endpoint {address:[10,0,2,2],port:if cfg!(feature="test-browser-desktop-media"){18444}else if cfg!(feature="test-browser-audio"){18443}else{8443}}
 }
 /// The closed v3 runner permits no reset, pause, migration, deterministic seed,
 /// replay or external TSC changes. Keep the finite fixture inside five minutes;

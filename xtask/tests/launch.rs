@@ -18,6 +18,42 @@ fn x86_browser_gpu_has_explicit_large_q35_profile() {
     assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&args).is_err());
 }
 #[test]
+fn x86_audio_profiles_keep_sound_memory_and_architecture_closed() {
+    let p=Path::new("/own/fat");
+    for case in [ImageCase::Audio,ImageCase::BrowserAudio] {
+        let args=xtask::qemu_args_for_case(Arch::X86_64,p,p,p,case);
+        if case==ImageCase::Audio {xtask::launch::validate_base_for_case(Arch::X86_64,case,&args).unwrap();}
+        else {xtask::launch::validate_network_for_case(Arch::X86_64,case,&args).unwrap();}
+        let contract=if case==ImageCase::Audio {xtask::launch::contract_for_case(Arch::X86_64,case)}
+            else {xtask::launch::network_contract_for_case(Arch::X86_64,case)};
+        let contract=std::str::from_utf8(contract).unwrap();
+        assert!(contract.contains("board=qemu-q35-8.2\n"));
+        assert!(contract.contains("sound-queues=never-initialized-before-kernel\n"));
+        assert!(!contract.contains("aavmf"));
+        let mut bad=args.clone();bad.extend(["-device".into(),"intel-hda".into()]);
+        assert!(xtask::launch::validate_base_for_case(Arch::X86_64,case,&bad).is_err());
+        assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&bad).is_err());
+    }
+}
+#[test]
+fn x86_video_and_combined_hardware_do_not_borrow_arm_contracts() {
+    let p=Path::new("/own/fat");
+    for (case,endpoint) in [(ImageCase::BrowserVideo,"18443"),(ImageCase::BrowserDesktopMedia,"18444")] {
+        let args=xtask::qemu_args_for_case(Arch::X86_64,p,p,p,case);
+        xtask::launch::validate_network_for_case(Arch::X86_64,case,&args).unwrap();
+        let contract=std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::X86_64,case)).unwrap();
+        for field in ["board=qemu-q35-8.2","memory=8192MiB","cpus=1","sound-queues=never-initialized-before-kernel"] {
+            assert!(contract.lines().any(|line|line==field));
+        }
+        assert!(contract.lines().any(|line|line==format!("fixture-endpoint=10.0.2.2:{endpoint}")));
+        assert_ne!(contract.as_bytes(),xtask::launch::network_contract_for_case(Arch::Aarch64,case));
+        for (key,value) in [("-m","2048M"),("-smp","4")] {
+            let mut bad=args.clone();let i=bad.iter().position(|v|v==key).unwrap();bad[i+1]=value.into();
+            assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&bad).is_err());
+        }
+    }
+}
+#[test]
 fn arm_idle_handoff_binds_its_own_firmware_and_closed_boot_chain() {
     let contract = std::str::from_utf8(xtask::launch::contract(Arch::Aarch64)).unwrap();
     assert!(contract.starts_with("AluminOS trusted launch v2\n"));

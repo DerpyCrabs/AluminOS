@@ -87,3 +87,30 @@ than changing an existing frozen source or adding a fallback.
 ca11caa53cf00a52deeadcb7a7dff1fca0b9e36f76cddac4888814a299c60731
 binds raw captures, serial/QMP and executed helper/main hashes, authenticated
 against the frozen source manifest. Original failures remain retained.
+
+## Native sound-device gate
+
+The explicit x86 Audio case uses the separately reviewed659080b6 emulator,
+canonical ALUMINOS_AUDIO_QEMU_ROMS and unchanged ec54e007 ROM manifest. The
+existing ARM launch inputs/defaults stay unchanged. BrowserAudio has distinct
+Q35 contracts for2GiB/8GiB, with the native endpoint at18443. The hardware-only
+Video mapping uses the x86 AudioLarge contract; the separate8GiB combined
+contract uses18444 and the exact normal x86 PCM object. Video/combined candidate
+selection parsers remain parent-owned and closed at this checkpoint.
+
+Actual one-CPU512MiB x86 Audio boot:
+`target/xtask/logs/run-1793434822529056603-1680670/x86_64-audio-1793434842110260835-1680670/`.
+The real virtio-snd owner completed24 tone periods and six STOP/pending-release
+Busy/discard/reopen cycles. The rendered panel check and QMP quit passed.
+The independent host WAV check passes:11025 stereo44100Hz frames,10440 audible
+frames, maximum absolute channel sum1 and480 crossings. This is a native device
+test using a generated diagnostic tone; genuine PlaybackStream decoder callback
+and CPU-video consumer qualification remain separate unfinished gates.
+
+Raw data and source/image/firmware/QEMU/ROM identity remain in the dedicated
+runner. `artifacts/x86-platform/audio-device01-proof.json` SHA256 is
+26a0edae5153254934bba9200d7b3ca2b23977e0f6bafccf64774623a32f6cbb.
+Twenty-one closed launch tests pass after the x86 ARM-only admission red.
+Source policy also registers the parent's new x86 input path helper/tests at
+their actual zero unsafe count; its initial missing-registration failure is
+retained. No production unsafe allowance is increased.
