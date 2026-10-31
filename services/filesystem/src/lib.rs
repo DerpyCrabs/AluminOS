@@ -1,10 +1,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
+#![feature(allocator_api)]
 //! Direct-call filesystem API and volatile RAM implementation. Requires an allocator.
 extern crate alloc;
 pub mod archive;
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -71,7 +72,7 @@ pub trait Filesystem {
 }
 
 enum Node {
-    File(Vec<u8>),
+    File(Arc<Vec<u8>>),
     Directory,
 }
 
@@ -100,6 +101,9 @@ pub struct RamFilesystem {
 }
 
 impl RamFilesystem {
+    /// Allocation-free empty store with the same virtual root directory.
+    /// Subsequent creation retains the existing map allocation policy.
+    pub const fn empty(max_file_len:usize)->Self{Self{nodes:BTreeMap::new(),max_file_len}}
     pub fn new(max_file_len: usize) -> Self {
         let mut nodes = BTreeMap::new();
         nodes.insert(String::from("/"), Node::Directory);
@@ -126,6 +130,7 @@ impl RamFilesystem {
 
     fn lookup(&self, path: &str) -> Result<&Node> {
         Self::validate(path)?;
+        if path=="/"{return Ok(&Node::Directory);}
         for (index, _) in path.match_indices('/').skip(1) {
             match self.nodes.get(&path[..index]) {
                 Some(Node::Directory) => {}
@@ -136,9 +141,9 @@ impl RamFilesystem {
         self.nodes.get(path).ok_or(Error::NotFound)
     }
 
-    fn create(&mut self, path: &str, node: Node) -> Result<()> {
+    fn admit_create(&self,path:&str)->Result<()>{
         Self::validate(path)?;
-        if self.nodes.contains_key(path) {
+        if path=="/"||self.nodes.contains_key(path) {
             return Err(Error::AlreadyExists);
         }
         let split = path.rfind('/').ok_or(Error::InvalidPath)?;
@@ -146,14 +151,27 @@ impl RamFilesystem {
         if !matches!(self.lookup(parent)?, Node::Directory) {
             return Err(Error::NotDirectory);
         }
+        Ok(())
+    }
+    fn create(&mut self, path: &str, node: Node) -> Result<()> {
+        self.admit_create(path)?;
         self.nodes.insert(String::from(path), node);
         Ok(())
     }
 
-    fn file_mut(&mut self, path: &str) -> Result<&mut Vec<u8>> {
-        self.lookup(path)?;
+    fn file_mut(&mut self, path: &str,capacity:usize) -> Result<&mut Vec<u8>> {
+        if matches!(self.lookup(path)?,Node::Directory){return Err(Error::IsDirectory);}
         match self.nodes.get_mut(path) {
-            Some(Node::File(bytes)) => Ok(bytes),
+            Some(Node::File(bytes)) => {
+                if Arc::get_mut(bytes).is_none(){
+                    // Readers retain the old immutable version. Construct the
+                    // complete private copy before replacing the writer's Arc.
+                    let mut copy=Vec::new();copy.try_reserve_exact(bytes.len().max(capacity)).map_err(|_|Error::NoSpace)?;copy.extend_from_slice(bytes);
+                    let mut owner=Arc::try_new(Vec::new()).map_err(|_|Error::NoSpace)?;
+                    *Arc::get_mut(&mut owner).expect("exclusive new file")=copy;*bytes=owner;
+                }
+                Ok(Arc::get_mut(bytes).expect("exclusive file writer"))
+            },
             Some(Node::Directory) => Err(Error::IsDirectory),
             None => Err(Error::NotFound),
         }
@@ -194,7 +212,9 @@ impl RamFilesystem {
 
 impl Filesystem for RamFilesystem {
     fn create_file(&mut self, path: &str) -> Result<()> {
-        self.create(path, Node::File(Vec::new()))
+        self.admit_create(path)?;
+        let bytes=Arc::try_new(Vec::new()).map_err(|_|Error::NoSpace)?;
+        self.create(path, Node::File(bytes))
     }
     fn create_dir(&mut self, path: &str) -> Result<()> {
         self.create(path, Node::Directory)
@@ -234,7 +254,7 @@ impl Filesystem for RamFilesystem {
     }
 
     fn write(&mut self, path: &str, offset: u64, input: &[u8]) -> Result<usize> {
-        self.file_mut(path)?;
+        if matches!(self.lookup(path)?,Node::Directory){return Err(Error::IsDirectory);}
         if input.is_empty() {
             return Ok(0);
         }
@@ -242,7 +262,7 @@ impl Filesystem for RamFilesystem {
             .checked_add(input.len() as u64)
             .ok_or(Error::FileTooLarge)?;
         let end = self.length(end)?;
-        let bytes = self.file_mut(path)?;
+        let bytes = self.file_mut(path,end)?;
         if end > bytes.len() {
             Self::resize(bytes, end)?;
         }
@@ -251,9 +271,10 @@ impl Filesystem for RamFilesystem {
     }
 
     fn truncate(&mut self, path: &str, len: u64) -> Result<()> {
-        self.file_mut(path)?;
+        let current=match self.lookup(path)?{Node::File(bytes)=>bytes.len(),Node::Directory=>return Err(Error::IsDirectory)};
         let len = self.length(len)?;
-        Self::resize(self.file_mut(path)?, len)
+        if len==current{return Ok(());}
+        Self::resize(self.file_mut(path,len)?, len)
     }
 
     fn remove(&mut self, path: &str) -> Result<()> {
@@ -287,9 +308,36 @@ pub trait AtomicReplace:Filesystem {
 impl AtomicReplace for RamFilesystem {
     fn replace_file(&mut self,path:&str,bytes:Vec<u8>)->core::result::Result<(),ReplaceError>{
         if let Err(error)=self.length(bytes.len() as u64){return Err(ReplaceError{error,bytes});}
-        match self.file_mut(path){
-            Ok(previous)=>{*previous=bytes;Ok(())},
-            Err(error)=>Err(ReplaceError{error,bytes}),
-        }
+        match self.lookup(path){Err(error)=>return Err(ReplaceError{error,bytes}),Ok(Node::Directory)=>return Err(ReplaceError{error:Error::IsDirectory,bytes}),Ok(Node::File(_))=>{}}
+        let previous=match self.nodes.get_mut(path){Some(Node::File(previous))=>previous,Some(Node::Directory)=>return Err(ReplaceError{error:Error::IsDirectory,bytes}),None=>return Err(ReplaceError{error:Error::NotFound,bytes})};
+        // Reserve only the small ownership record first. Moving the caller's
+        // bytes afterward cannot fail; failure returns the exact original Vec.
+        let mut replacement=match Arc::try_new(Vec::new()){Ok(owner)=>owner,Err(_)=>return Err(ReplaceError{error:Error::NoSpace,bytes})};
+        *Arc::get_mut(&mut replacement).expect("exclusive replacement")=bytes;
+        *previous=replacement;Ok(())
     }
+}
+
+/// An immutable file version retained independently of paths or later writes.
+/// The reader owns its storage through the last read/callback, without keeping
+/// a filesystem borrow or copying the whole file at acquisition.
+pub trait FileReader{
+    fn len(&self)->u64;
+    fn read(&self,offset:u64,output:&mut[u8])->Result<usize>;
+}
+pub trait ReadSnapshot:Filesystem{
+    type Reader:FileReader;
+    fn read_snapshot(&mut self,path:&str)->Result<Self::Reader>;
+}
+pub struct RamFileSnapshot{bytes:Arc<Vec<u8>>}
+impl RamFileSnapshot{pub fn bytes(&self)->&[u8]{&self.bytes}}
+impl FileReader for RamFileSnapshot{
+    fn len(&self)->u64{self.bytes.len()as u64}
+    fn read(&self,offset:u64,output:&mut[u8])->Result<usize>{
+        if offset>=self.len(){return Ok(0);}let start=offset as usize;let count=output.len().min(self.bytes.len()-start);output[..count].copy_from_slice(&self.bytes[start..start+count]);Ok(count)
+    }
+}
+impl ReadSnapshot for RamFilesystem{
+    type Reader=RamFileSnapshot;
+    fn read_snapshot(&mut self,path:&str)->Result<RamFileSnapshot>{match self.lookup(path)?{Node::File(bytes)=>Ok(RamFileSnapshot{bytes:bytes.clone()}),Node::Directory=>Err(Error::IsDirectory)}}
 }

@@ -170,3 +170,25 @@ it alongside `directoryFilesSchema` (`native-config-frontend01.log`, receipt
 `native-config-red01.log`. Configuration/settings persistence and guest route
 installation are separate; this endpoint alone enables neither native choice
 nor unsupported file operations.
+
+Native media preparation adds typed `ReadSnapshot`/`FileReader` to the filesystem
+service. RAM readers retain the same immutable file allocation across atomic
+replacement, write, truncate, removal and filesystem destruction. Opening a
+reader neither allocates nor copies file bytes. Shared writers copy privately
+using fallible allocation; atomic replacement reserves its small Arc record
+before consuming caller bytes, returning the exact Vec on rejection. The pinned
+nightly's `allocator_api` supplies `Arc::try_new`; the service still forbids
+unsafe code. Map/file creation retains its existing allocation policy.
+
+`RamFilesystem::empty` adds an allocation-free virtual root for service startup;
+the existing constructor remains available. Root directory/path errors and
+subsequent create/list/remove behavior match the original. No-op/invalid writes
+avoid copy-on-write allocation. Fifteen filesystem tests pass in
+`native-snapshot-green04.log`, including six snapshot/allocator tests and a
+root-invariant comparison. Red API, no-op-allocation and missing-empty-root runs
+remain in `native-{snapshot-red01,snapshot-noop-red01,empty-root-red01}.log`.
+Affected app/web tests pass in `native-snapshot-{app01,web01}.log`; policy passes
+in `native-snapshot-policy01.log`. This prepares owned offset streaming; the
+local route still needs to consume these readers instead of buffering a range.
+The current bare ARM kernel/native C++ link passes in
+`native-snapshot-kernel02.log`.

@@ -654,3 +654,5 @@ version = 1
 "tests/browser-services/tests/local_delivery.rs" = 16 # Callback slices, task invocation/reclaim and System allocator rejection.
 "tests/browser-services/build.rs" = 0
 "tests/browser-services/tests/request_admission.rs" = 8 # System rejection plus synchronous authentic request descriptor call.
+"services/filesystem/tests/read_snapshot.rs" = 7 # Exact System allocator forwarding and selected rejection.
+"services/filesystem/tests/empty_root.rs" = 0
