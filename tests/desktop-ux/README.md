@@ -135,6 +135,14 @@ actual capture/serial/QMP hashes and earlier/later Escape boundaries; it does
 not rerun a guest. Raw Spark1 logs/source and read-only Google-close retirement
 classification live in `target/clipboard-readiness01/`. Current rendered
 functional acceptance remains open; see [Memory06](MEMORY06.md).
+
+`python3 -B tests/desktop-ux/test_listing_navigation.py` runs five focused
+response-observation controls. The navigation and root-reopen gates reject the
+capture during which a response first becomes visible, then require a later
+capture start after the latched HOST observation time. Exact response identity
+and observation time are retained even on timeout. Source-only followup logs
+are in Spark1's `target/clipboard-navigation02/`; this does not qualify a guest.
+
 On mind set `ALUMINOS_UX_X86_FIXTURE_TESTS=1` to include the x86 raster fixture.
 Run `test_x86.py` and `test_remote_dispatch.py` only on mind; `test_arm.py` only
 on a Spark. `test_metrics.py`, `test_display.py` and `test_report.py` are shared

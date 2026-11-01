@@ -3,6 +3,26 @@ import oracle
 import re
 
 
+class ResponseSeen:
+    """First HOST observation of one exact guest response in an append-only log."""
+    def __init__(self,path,request_after):
+        if type(request_after) is not int or request_after<0:raise ValueError('invalid response log boundary')
+        self.path=path;self.request_after=request_after;self.seen_ns=None;self.offset=None;self.line=None
+    def observe(self,requests,now):
+        if self.seen_ns is not None:
+            if requests[self.offset:self.offset+len(self.line)]!=self.line:raise ValueError('observed navigation response identity changed')
+            return True
+        match=re.search(rf'(?m)^DERP GET {re.escape(self.path)} status=200(?=\r?\n|$)',requests[self.request_after:])
+        if match is None:return False
+        self.seen_ns=now();self.offset=self.request_after+match.start();self.line=match[0]
+        # requests was read AFTER the current capture. Even a valid old table
+        # with the same row count cannot qualify on this observation's frame.
+        return False
+    def receipt(self):
+        return {'path':self.path,'request_after':self.request_after,'response_offset':self.offset,
+                'response_line':self.line,'response_seen_ns':self.seen_ns}
+
+
 def escape_completed(serial,view,after):
     tail=serial[after:];adopted=list(re.finditer(rf'Shell input adopted view={view} token=([1-9]\d*) key=27 label=0 down=([01])(?=\r?\n|$)',tail))
     if len(adopted)!=2 or [m[2] for m in adopted]!=['1','0'] or adopted[0][1]==adopted[1][1]:

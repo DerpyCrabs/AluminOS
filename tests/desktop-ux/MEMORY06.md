@@ -209,6 +209,27 @@ The initial synthetic proof-mismatch control failure is retained: its first
 test background shared the same sampled pixels, and the negative fixture was
 corrected to exercise an actual sampled mismatch. No workload was rerun.
 
+Parent source review then reproduced a navigation race: HTTP log text is read
+after capture, so GET200 first observed at13 could admit a same-count old table
+captured at11–12. The followup latches HOST time only on the first exact guest
+GET path/status after the saved request offset, rejects that observation's
+capture, and requires the next capture to start strictly after the maximum of
+the action boundary and response observation. Initial and reopened Library
+readiness use the same gate, saving the request offset before launch. The
+response line/path/absolute offset and `response_seen_ns` are retained immediately
+in a separate response receipt, even if normal-listing readiness later times out.
+Escape's existing pre-capture serial/ACK parser is unchanged.
+
+Five focused `test_listing_navigation.py` controls pass, including the actual
+Flow predicate's same-count race, fresh-next-frame positive, exact path/offset
+negatives, first-observation stability, timeout receipt and root/reopen boundary.
+The affected8 readiness/10 completion/1 selection checks pass again, with the
+retained-frame conditional replay enabled. New source/logs are isolated under
+`target/clipboard-navigation02/`; earlier ef61/d2 and guest678/116 snapshots and
+corrected03 evidence remain unchanged. This is source-only qualification, with
+no Rust/image build, service, guest or fixture repair. Host-check registration
+of the two listing test files remains coordinator-owned.
+
 Separately, read-only classification of the Google close confirms bounds
 48,72,800,560 and accepted QMP click828,90. Native retirement cancels view15's
 four requests/ten controllers, with HTTPS437/442/443/445 cancelled, but no

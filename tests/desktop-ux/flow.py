@@ -421,9 +421,8 @@ class Flow:
     def clipboard(self):
         # Operate in an independently opened fresh root explorer; failed text or
         # image stages cannot turn a random foreground control into file input.
-        view=self.fresh_explorer()
+        view,listing=self.clipboard_explorer('clipboard-source-ready')
         payload=(self.library/'Source/payload.txt').read_bytes()
-        listing=self.clipboard_listing(view,'clipboard-source-ready',self.now())
         self.clipboard_row(view,'Source',listing,select=True);self.chord('ctrl','c')
         listing=self.clipboard_escape(view,'clipboard-copy-dismissed')
         offset=len(self.s.requests());self.clipboard_row(view,'CopyTarget',listing);after=self.now()
@@ -435,12 +434,15 @@ class Flow:
         self.press('ctrl',True);time.sleep(.12);self.click(*point);time.sleep(.12);self.press('ctrl',False)
         self.clipboard_listing(view,'clipboard-cut-ready',self.now())
         self.chord('ctrl','x');self.clipboard_escape(view,'clipboard-cut-dismissed',require_all_rows=False)
-        view=self.fresh_explorer();listing=self.clipboard_listing(view,'clipboard-move-root-ready',self.now())
+        view,listing=self.clipboard_explorer('clipboard-move-root-ready')
         offset=len(self.s.requests());self.clipboard_row(view,'MoveTarget',listing);after=self.now()
         self.clipboard_listing(view,'move-directory',after,directory='MoveTarget',request_after=offset)
         moved=self.library/'MoveTarget/Source/payload.txt'
         moved_record=self.clipboard_transfer('clipboard-move',view,moved,payload,True,removed=copied)
         return {'copy':copied_record,'move':moved_record,'source_preserved':(self.library/'Source/payload.txt').read_bytes()==payload,'moved_sha256':oracle.file_digest(moved)}
+    def clipboard_explorer(self,label):
+        request_after=len(self.s.requests());view=self.fresh_explorer()
+        return view,self.clipboard_listing(view,label,self.now(),directory='',request_after=request_after)
     def clipboard_point(self,view,path,listing,inset=160):
         # This finite fixture has visible rows. Reject unsupported/offscreen
         # geometry; drive the explicit fresh receipt, never cached self.frame.
@@ -459,13 +461,22 @@ class Flow:
         return self.clipboard_listing(view,label,self.now(),escape_after=after,require_all_rows=require_all_rows)
     def clipboard_listing(self,view,label,after_ns,directory=None,request_after=None,escape_after=None,require_all_rows=True):
         directory=self.windows[view].get('directory','') if directory is None else directory
-        self.listing=self.get('/api/files?virtual_browser=true&dir='+quote(directory,safe='')+'&offset=0')['files']
+        path='/api/files?virtual_browser=true&dir='+quote(directory,safe='')+'&offset=0'
+        self.listing=self.get(path)['files']
+        response=listing_ready.ResponseSeen(path,request_after) if request_after is not None else None
         def ready(frame,serial,requests):
-            if request_after is not None and f'dir={quote(directory,safe="")}&offset=0 status=200' not in requests[request_after:]:return False
             capture=self.capture_cost[-1]
-            return listing_ready.ready(frame,serial,view,self.bounds(view),after_ns=after_ns,
+            if response is not None:
+                first=response.seen_ns is None;observed=response.observe(requests,self.now)
+                if first and response.seen_ns is not None:
+                    (self.out/f'{label}-response.json').write_text(json.dumps(response.receipt()|{'rejected_capture':capture},indent=2)+'\n')
+                if not observed:return False
+            boundary=max(after_ns,response.seen_ns) if response is not None else after_ns
+            evidence=listing_ready.ready(frame,serial,view,self.bounds(view),after_ns=boundary,
                 capture_start_ns=capture['start_ns'],capture_end_ns=capture['end_ns'],
                 expected_count=len(self.listing) if require_all_rows else None,escape_after=escape_after)
+            if response is not None:evidence.update(response=response.receipt(),response_seen_ns=response.seen_ns,action_after_ns=after_ns)
+            return evidence
         frame,_,evidence=self.wait(label,ready)
         self.windows[view]['directory']=directory
         evidence['row_paths']=[row['path'] for row in self.listing]
