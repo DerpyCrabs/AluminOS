@@ -708,3 +708,7 @@ version = 1
 "ui/desktop/tests/output_transaction.rs" = 7 # Test-only allocation ordinals for atomic output resize.
 
 "ui/desktop/tests/pointer_transaction.rs" = 7 # Test-only allocation ordinals for balanced native pointer transactions.
+
+"tests/desktop-media/fixtures/legacy-idle-poll.rs" = 1 # Real scheduler construction with the test Host's bounded mask model.
+"tests/desktop-media/fixtures/primary-idle-scheduler.rs" = 2 # Test Host implementation and real scheduler construction.
+"tests/desktop-media/fixtures/primary-idle-host.rs" = 3 # Test-only hardware/callback seams matching the extracted Host methods.
