@@ -339,3 +339,14 @@ was rejected by dependency policy and is preserved in `policy-corrected01.log`;
 the registered fixture now uses the existing architecture integration crate
 without broadening layer permissions. This is a source/host correction only:
 no guest rerun, native change, image rebuild or equivalence claim follows.
+
+The corrected proposal is an independent `artifacts/alt-tab/corrected02/`
+capsule: new `hostrunner02`, `contract02.json` and proposed guest02/once02 paths.
+It copies the same verified ELF/source52/cb26/assets4607/fixture80a80 bytes;
+no image rebuild or old-capsule mutation occurred. Full contract preflight passes
+without QEMU. Contract SHA256 is
+`388d619e3d9459ab8864f0180a2dba254e5603065ebb40deb9014d2805c40723`,
+host-runner manifest `8804d83d…`, switching module `c08705d1…`;
+the shared helper remains `8a462650…`. Final policy passes in
+`policy-corrected02.log`. Parent review/release is required before any corrected
+guest; only its new owned clock/manifest may then be refreshed.
