@@ -39,6 +39,11 @@ pub unsafe trait NativeServices:Sync+'static {
     fn is_owner(&self)->bool;
     fn enter_native(&self)->Self::Mask;
     fn with_windows<R>(&self,f:impl FnOnce(&mut Windows,&mut Desktop,&mut Registry)->R)->R;
+    /// Read-only policy access needs no composition-change snapshot. Providers
+    /// may override this adapter without granting mutable window authority.
+    fn with_windows_read<R>(&self,f:impl FnOnce(&Windows,&Registry)->R)->R {
+        self.with_windows(|apps,_,registry|f(apps,registry))
+    }
     fn request_open(&self,source:ViewId,path:String,reader:bool)->Result<(),Error>;
     fn request_open_resolved(&self,source:ViewId,target:Target)->Result<(),Error>;
     fn request_reopen(&self,_source:ViewId)->Result<(),Error>{Err(Error::State)}
@@ -67,7 +72,7 @@ impl<B:NativeServices> Runtime<B> {
     }
     pub fn live(&self,view:u64)->bool {
         let Ok(_enter)=self.enter() else{return false;};
-        self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)).is_ok())
+        self.backend.with_windows_read(|apps,registry|apps.app_for_view(registry,ViewId(view)).is_ok())
     }
     pub fn ready(&self,view:u64)->Result<Target,Error> {
         let _enter=self.enter()?;
@@ -75,13 +80,13 @@ impl<B:NativeServices> Runtime<B> {
     }
     pub fn open(&self,view:u64,path:String,reader:bool)->Result<(),Error> {
         let _enter=self.enter()?;
-        self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
+        self.backend.with_windows_read(|apps,registry|apps.app_for_view(registry,ViewId(view)))?;
         Target::new(&path,if path.is_empty(){Kind::Directory}else{Kind::Text},reader)?;
         self.backend.request_open(ViewId(view),path,reader)
     }
     pub fn reopen_closed(&self,view:u64)->Result<(),Error> {
         let _enter=self.enter()?;
-        self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
+        self.backend.with_windows_read(|apps,registry|apps.app_for_view(registry,ViewId(view)))?;
         self.backend.request_reopen(ViewId(view))
     }
     pub fn copy(&self,view:u64,paths:Vec<String>,cut:bool)->Result<(),Error> {
@@ -90,7 +95,7 @@ impl<B:NativeServices> Runtime<B> {
     }
     pub fn has_files(&self,view:u64)->Result<bool,Error> {
         let _enter=self.enter()?;
-        self.backend.with_windows(|apps,_,registry|apps.has_files(registry,ViewId(view)))
+        self.backend.with_windows_read(|apps,registry|apps.has_files(registry,ViewId(view)))
     }
     pub fn complete_file_transfer(&self,view:u64,generation:u64,success:bool)->Result<(),Error> {
         let _enter=self.enter()?;
@@ -185,7 +190,7 @@ impl<B:NativeServices> Runtime<B> {
     pub unsafe fn clipboard_info_into(&self,view:u64,out:*mut ClipboardInfo)->Result<(),Error> {
         let _enter=self.enter()?;
         if out.is_null(){return Err(Error::Path);}
-        let info=self.backend.with_windows(|apps,_,registry|{
+        let info=self.backend.with_windows_read(|apps,registry|{
             let files=apps.file_clipboard(registry,ViewId(view))?;
             Ok(ClipboardInfo{generation:files.generation,count:u32::try_from(files.paths.len()).map_err(|_|Error::Capacity)?,cut:u32::from(files.transfer==Transfer::Cut)})
         })?;
@@ -198,7 +203,7 @@ impl<B:NativeServices> Runtime<B> {
         let _enter=self.enter()?;
         if out.is_null(){return Err(Error::Path);}
         let out=unsafe{&mut *out};
-        self.backend.with_windows(|apps,_,registry|{
+        self.backend.with_windows_read(|apps,registry|{
             let files=apps.file_clipboard(registry,ViewId(view))?;
             if files.generation!=generation{return Err(Error::State);}
             let path=files.paths.get(index as usize).ok_or(Error::Path)?;
@@ -212,7 +217,7 @@ impl<B:NativeServices> Runtime<B> {
     /// Input range is readable, immutable and valid until return.
     pub unsafe fn open_bytes(&self,view:u64,path:Bytes,reader:bool)->Result<(),Error> {
         let _enter=self.enter()?;
-        self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
+        self.backend.with_windows_read(|apps,registry|apps.app_for_view(registry,ViewId(view)))?;
         let path=unsafe{text(path)}?;
         Target::new(&path,if path.is_empty(){Kind::Directory}else{Kind::Text},reader)?;
         self.backend.request_open(ViewId(view),path,reader)
@@ -221,7 +226,7 @@ impl<B:NativeServices> Runtime<B> {
     /// Each borrowed string range remains readable/immutable until return.
     pub unsafe fn open_resolved_bytes(&self,view:u64,input:ResolvedInput)->Result<(),Error> {
         let _enter=self.enter()?;
-        self.backend.with_windows(|apps,_,registry|apps.app_for_view(registry,ViewId(view)))?;
+        self.backend.with_windows_read(|apps,registry|apps.app_for_view(registry,ViewId(view)))?;
         if input.directory>1 || input.reader>1 {return Err(Error::Path);}
         let path=unsafe{text(input.path)}?;
         let media_type=unsafe{text(input.media_type)}?;

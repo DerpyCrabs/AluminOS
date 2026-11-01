@@ -303,3 +303,13 @@ same GlobalAlloc implementation and exact System alloc/realloc/dealloc forwardin
 used by existing filesystem and route tests, with one selected allocation returning
 null. All assertions run after disarming. No production unsafe token is added;
 `file_transfer.rs` has budget0. Independent parent source review remains required.
+
+## Read-only clipboard query review (2026-11-01)
+
+The production read-only Rust port borrows the existing Windows and Registry;
+it introduces no unsafe operation or registry. The included owner fixture adds
+one unsafe block calling the existing metadata/item output API with synchronous
+stack descriptors and a disjoint caller-owned byte array. Demand and exact
+queries retain their existing pointer/lifetime contract. Allocation counting
+and rejection surround the actual production Backend, and are disarmed before
+assertions. Mutable composition detection remains unchanged.

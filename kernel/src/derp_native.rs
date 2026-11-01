@@ -55,6 +55,10 @@ unsafe impl NativeServices for Backend {
     fn enter_native(&self) -> Self::Mask {
         owner().irq_mask()
     }
+    fn with_windows_read<R>(&self,f:impl FnOnce(&Windows,&aluminos_desktop::shell::Registry)->R)->R {
+        let windows=state().windows.borrow();
+        owner().with_desktop_registry(|_,registry|f(&windows,registry))
+    }
     fn with_windows<R>(
         &self,
         f: impl FnOnce(

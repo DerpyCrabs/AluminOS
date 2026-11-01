@@ -399,3 +399,16 @@ buffers and stale snapshot/index rejection. Raw
 `artifacts/derp/native-clipboard-output-{red01,green01,green02,kernel-check01,policy01}.log`.
 This is a caller-buffer capacity fix, without changes to the compiled frontend
 contract, legacy paste, frozen Memory05 or guest qualification.
+
+Coordinator review found that the production Backend still collected a live
+registry snapshot for those read-only Runtime calls. The included production
+adapter regression counted five allocations across live/has-files/metadata/
+demand/exact queries. A typed `with_windows_read` port now borrows immutable
+policy/registry data directly; mutation detection remains on the existing
+mutable port. The same production queries allocate nothing with an armed
+rejecting allocator, preserve composition notifications and restore all borrows.
+Spark3's `AluminOS-apps-preferences-parent-20261101/target/preferences-parent01/`
+retains `clipboard-root-red02.log` and `clipboard-root-green01.log` (51 tests);
+`clipboard-root-red01.log` retains the initial test compilation mistake.
+This qualifies native query conversion and its real Backend path, not C++/JS
+allocation or a rendered clipboard workflow.

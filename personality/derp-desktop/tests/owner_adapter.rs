@@ -12,8 +12,10 @@ include!("support/attachment_fixture.rs");
 use std::alloc::{GlobalAlloc,Layout,System};
 thread_local! {static FAIL_INSTALL_AT:Cell<usize>=const{Cell::new(0)};}
 thread_local! {static FAIL_URL_ALLOCATION:Cell<u8>=const{Cell::new(0)};}
+thread_local! {static QUERY_ALLOCS:Cell<Option<usize>>=const{Cell::new(None)};}
 struct TestAllocator;
 fn reject_url_allocation(size:usize,reallocation:bool)->bool{
+    QUERY_ALLOCS.try_with(|count|{if let Some(value)=count.get(){count.set(Some(value+1));}}).ok();
     if FAIL_INSTALL_AT.try_with(|value|{let n=value.get();if n==0{return false;}value.set(n-1);n==1}).unwrap_or(false){return true;}
     FAIL_URL_ALLOCATION.try_with(|flag|{
         let reject=match flag.get(){1=>!reallocation&&size==b"https://aluminos.test".len(),2=>reallocation&&size>=b"https://aluminos.test/desktop".len(),3=>true,_=>false};
@@ -187,6 +189,37 @@ mod adapter {
         unsafe{aluminos_derp_v1_connection_snapshot(view,&mut output)}
     }
     pub(super) fn has_files(view:u64)->bool{RUNTIME.has_files(view).unwrap()}
+    pub(super) fn clipboard_queries_without_composition_snapshot(view:u64){
+        use super::{CHANGES,QUERY_ALLOCS,FAIL_URL_ALLOCATION,MASK};
+        let path=b"Source/payload.txt";
+        RUNTIME.copy(view,vec!["Source/payload.txt".into()],true).unwrap();
+        let changes=CHANGES.with(Cell::get);
+        for reject in [false,true]{
+            let mut info=aluminos_derp_desktop::ClipboardInfo::default();
+            let mut bytes=[0u8;18];
+            let mut out=aluminos_derp_desktop::TargetOutput{path:core::ptr::null_mut(),capacity:0,size:0,kind:99,reader:99};
+            QUERY_ALLOCS.with(|count|count.set(Some(0)));
+            if reject{FAIL_URL_ALLOCATION.with(|flag|flag.set(3));}
+            let live=RUNTIME.live(view);let has=RUNTIME.has_files(view);
+            // SAFETY: synchronous stack descriptors/output never alias the
+            // actual native clipboard; null/zero capacity is a demand query.
+            let results=unsafe{
+                let metadata=RUNTIME.clipboard_info_into(view,&mut info);
+                let demand=RUNTIME.clipboard_item_into(view,info.generation,0,&mut out);
+                out.path=bytes.as_mut_ptr();out.capacity=bytes.len();
+                let exact=RUNTIME.clipboard_item_into(view,info.generation,0,&mut out);
+                (metadata,demand,exact)
+            };
+            let count=QUERY_ALLOCS.with(|count|count.replace(None).unwrap());
+            let armed=FAIL_URL_ALLOCATION.with(|flag|flag.replace(0));
+            assert_eq!(count,0,"actual Backend query must not allocate a composition snapshot");
+            assert_eq!(armed,if reject{3}else{0});assert!(live);assert_eq!(has,Ok(true));
+            assert_eq!(results,(Ok(()),Err(Error::Capacity),Ok(())));
+            assert_eq!(&bytes,path);assert_eq!(info.count,1);assert_eq!(out.size,path.len());
+            assert_eq!(CHANGES.with(Cell::get),changes);assert!(native_borrows_clear());
+            assert_eq!(MASK.with(Cell::get),0);
+        }
+    }
     pub(super) fn connection()->aluminos_derp::connection::Snapshot{RUNTIME.connection_snapshot(2).unwrap()}
     pub(super) fn select(command:aluminos_derp::connection::Command)->Result<(),aluminos_derp::connection::Failure>{BACKEND.connection_command(ViewId(2),command)}
     pub(super) fn install_resources(files:&'static[(&'static str,&'static[u8])])->Result<bool,Error>{
@@ -672,6 +705,7 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     adapter::request_root().unwrap();run_pending();
     assert!(live().iter().any(|v|*v>view));
     let latest=CREATED.with(|c|c.borrow().last().unwrap().0);assert!(!adapter::has_files(latest));
+    adapter::clipboard_queries_without_composition_snapshot(latest);
     assert_eq!(CREATED_URLS.with(|urls|urls.borrow().last().cloned()),Some("https://new.example:8443/desktop".into()));
 
     // Actual native Library + frontend + route installation, not a capability
