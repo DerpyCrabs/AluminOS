@@ -6,6 +6,7 @@ Existing verbose native proofs/ACKs are optional extra evidence. A normal run
 qualifies real pixels, completed HTTP operations and owned host file bytes.
 """
 import argparse
+import ast
 import contextlib
 import hashlib
 import http.client
@@ -305,6 +306,58 @@ class Flow:
         self.root=self.foreground;self.explorer_view=self.root;self.windows[self.root]['directory']='';self.windows[self.root]['role']='explorer'
         self.listing=self.get('/api/files?virtual_browser=true&dir=&offset=0')['files']
         return {'view':self.root,'automatic':automatic,'bounds':self.bounds(self.root),'row_paths':[r['path'] for r in self.listing],'body_sha256':hashlib.sha256(oracle.region_bytes(frame,self.body(self.root))).hexdigest()}
+    def admit_primary(self):
+        # The admitted guest source adopts its initial Browser/ViewId(1) before
+        # managed creation. Bind that identity to the actual boot focus/resize,
+        # current measured chrome and owned body, never a taskbar position.
+        def ready(frame,serial,requests):
+            if 'shell-start status=0' not in serial:return False
+            if oracle.launches(serial) or re.search(r'shell-created id=\d+ view=\d+',serial):
+                raise RuntimeError('primary admission must precede managed launch')
+            resize=re.search(r'input-dispatch command=ViewResize \{ window: WindowId\(NodeId\((\d+)\)\), width: (\d+), height: (\d+) \} result=Ok\(Completed\)',serial)
+            if not resize:return False
+            node,width,height=map(int,resize.groups());bounds=oracle.focused_bounds(frame)
+            if oracle.body_bounds(bounds)[2:]!=(width,height):return False
+            if not self._primary_owned(frame,serial,node,bounds):return False
+            return {'app':1,'view':1,'native_window':node,'bounds':bounds,'role':'browser','geometry':'measured'}
+        _,_,identity=self.wait('initial-primary-browser',ready,90)
+        self.windows[1]=identity;self.order.insert(0,1);self.foreground=1
+        return identity
+    @staticmethod
+    def _primary_owned(frame,serial,node,bounds,require_focus=True):
+        if oracle.focused_bounds(frame)!=bounds:return False
+        focus=re.findall(r'input-dispatch command=ViewFocus \{ window: (None|Some\(WindowId\(NodeId\(\d+\)\)\)), active: (true|false) \} result=Ok\(Completed\)',serial)
+        allowed={(f'Some(WindowId(NodeId({node})))','true')}
+        if not require_focus:allowed.add(('None','true'))  # Address entry stays in UI2.
+        if not focus or focus[-1] not in allowed:return False
+        # Ownership remains valid for a uniformly blank initial document.
+        # Navigation/button completion separately require normal paint proofs
+        # and the fixture's semantic pixels, not this identity check alone.
+        matches=[m for m in oracle.PROOF.finditer(serial) if m[1]=='body' and m[2]=='1']
+        if not matches:return False
+        m=matches[-1];source,output,count=int(m[3],16),int(m[4],16),int(m[5])
+        proof={'regions':ast.literal_eval(m[7])}
+        if source!=output or count<64 or oracle.fingerprint(frame,proof['regions'])!=(source,count):return False
+        x,y,w,h=oracle.body_bounds(bounds)
+        if not proof['regions'] or any(rx<x or ry<y or rw<=0 or rh<=0 or rx+rw>x+w or ry+rh>y+h for rx,ry,rw,rh in proof['regions']):return False
+        regions=proof['regions']
+        if sum(rw*rh for _,_,rw,rh in regions)<w*h-12*12:return False
+        if any(max(a[0],b[0])<min(a[0]+a[2],b[0]+b[2]) and max(a[1],b[1])<min(a[1]+a[3],b[1]+b[3]) for i,a in enumerate(regions) for b in regions[i+1:]):return False
+        overlay=oracle.latest_proof(serial,2,'overlay')
+        return bool(overlay and oracle.fingerprint(frame,overlay['regions'])==(overlay['source'],overlay['count']))
+    @staticmethod
+    def _browser_retired(serial,view,after):
+        fresh=serial[after:];positions=[]
+        for pattern in (rf'^Shell retirement cancel view={view} requests=(\d+) controllers=(\d+)\r?$',
+                        rf'^Shell retirement collected view={view}\r?$',
+                        rf'^Shell retirement barrier view={view}\r?$',
+                        rf'^AluminOS: browser-native shell-closed view={view} proof=1\r?$'):
+            matches=list(re.finditer(pattern,fresh,re.M))
+            if not matches:return False
+            positions.append(matches[-1].start())
+        # A rejected barrier may legitimately produce another collected probe.
+        if positions!=sorted(set(positions)):return False
+        return {'view':view,'serial_offsets':[after+p for p in positions]}
     def launcher(self):
         self.open_launcher()
         record=self.action('second-library',None,lambda:self.click(180,310),
@@ -396,13 +449,49 @@ class Flow:
     def close(self,view):
         self.focus(view)
         browser=self.windows[view].get('role')=='browser'
+        offset=len(self.s.serial())
         x,y,w,h=self.bounds(view);self.click(x+w-20,y+18)
-        self.wait('close',lambda f,s,r:(f'shell-closed view={view} proof=1' if browser else f'derp-native closed view={view} result=Ok(())') in s)
+        _,_,proof=self.wait('close',lambda f,s,r:self._browser_retired(s,view,offset) if browser else f'derp-native closed view={view} result=Ok(())' in s[offset:])
         self.windows.pop(view,None)
         self.retired.add(view)
         self.uncertain.discard(view)
         if view in self.order:self.order.remove(view)
         self.foreground=self.order[-1] if self.order and self.order[-1] not in self.uncertain else None
+        return proof
+    @staticmethod
+    def _browser_panel(frame,body,color):
+        x,y,w,h=body;width=frame[0];pixels=frame[2]
+        points=[(px,py) for py in range(y,y+h) for px in range(x,x+w) if pixels[(py*width+px)*3:(py*width+px)*3+3]==color]
+        if len(points)!=300*90:raise ValueError('ordinary browser result panel missing or occluded')
+        left=min(p[0] for p in points);top=min(p[1] for p in points)
+        if max(p[0] for p in points)!=left+299 or max(p[1] for p in points)!=top+89:raise ValueError('ambiguous ordinary browser result panel')
+        return left,top,300,90
+    def primary_input(self):
+        primary=self.windows.get(1)
+        if not primary or primary.get('role')!='browser' or 'native_window' not in primary:raise ValueError('ordinary primary was not admitted at startup')
+        node=primary['native_window'];bounds=self.bounds(1);self.focus(1)
+        self.wait('primary-focus',lambda f,s,r:self._primary_owned(f,s,node,bounds))
+        offset=len(self.s.serial());self.chord('ctrl','l')
+        def address_ready(frame,serial,requests):
+            fresh=serial[offset:]
+            editors=re.findall(r'editor-snapshot view=2 editor=(\d+) generation=(\d+) focused=(\d+) selection=(\d+)\.\.(\d+) composing=(\d+)',fresh)
+            if not editors:return False
+            editor,generation,focused,start,end,composing=map(int,editors[-1])
+            return editor>0 and generation>0 and focused==1 and start==0 and end>0 and composing==0 and bool(re.search(r'input-dispatch command=ViewKey \{ window: None, key: Us\(\x27l\x27\), state: Released, modifiers: \d+ \} result=Ok\(Completed\)',fresh))
+        self.wait('primary-address-focus',address_ready)
+        def loaded(frame,serial,requests):
+            return 'Shell browser navigate view=1 status=0' in serial[self.action_serial_offset:] and 'GET /assets/desktop-ux.html status=200' in requests and self._primary_owned(frame,serial,node,bounds,False) and oracle.attest(frame,serial,1)['available'] and oracle.browser_content(frame,self.body(1))
+        navigation=self.action('primary-https-navigation',1,lambda:(self.chord('ctrl','a'),self.type('https://aluminos.test/assets/desktop-ux.html'),self.key('ret')),loaded)
+        panel=self._browser_panel(self.frame,self.body(1),b'\xb4\x32\x46');left,top,_,_=panel
+        # The unchanged fixture places its button immediately before this
+        # rendered panel, separated by20px; this point is20px above its bottom.
+        if left+60>=bounds[0]+bounds[2] or top-40<bounds[1]+36:raise ValueError('ordinary browser button outside primary body')
+        def changed(frame,serial,requests):
+            fresh=serial[self.action_serial_offset:]
+            released=rf'input-dispatch command=ViewPointer \{{ window: Some\(WindowId\(NodeId\({node}\)\)\), kind: 1,.*? \}} result=Ok\(Completed\)'
+            return bool(re.search(released,fresh)) and self._primary_owned(frame,serial,node,bounds) and oracle.attest(frame,serial,1)['available'] and self._browser_panel(frame,self.body(1),b'\x1e\xa0\x50')==panel
+        clicked=self.action('primary-button-input',1,lambda:self.click(left+60,top-40),changed)
+        return {'view':1,'native_window':node,'navigation':navigation,'button':clicked}
     def text(self):
         opened=self.open_file('arm-notes.txt','text-open',lambda f,s,v:oracle.text_content(f,self.body(v),self.target) and oracle.attest(f,s,v),timeout=60,affected='text',required_request='DERP GET /api/files/text?path=arm-notes.txt status=200')
         view=opened['view'];x,y,w,h=self.body(view);file=self.library/'arm-notes.txt';before=file.read_bytes()
@@ -577,7 +666,7 @@ class Flow:
     def cleanup(self):
         outcomes=[]
         for view in sorted(self.windows,reverse=True):
-            if view==getattr(self,'root',None):continue
+            if view==getattr(self,'root',None) or view==1:continue
             if strict_stop.stopped(self):
                 outcomes.append({'view':view,'closed':False,'blocked':True});continue
             try:self.close(view);outcomes.append({'view':view,'closed':True})

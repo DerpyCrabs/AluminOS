@@ -1240,7 +1240,8 @@ fn host_checks(root: &Path) -> Result<()> {
         "tests/desktop-ux/test_closed_frontend.py", "tests/desktop-ux/test_backend_schema.py",
         "tests/desktop-ux/test_clipboard_completion.py", "tests/desktop-ux/test_fixture_admission.py",
         "tests/desktop-ux/test_listing_ready.py", "tests/desktop-ux/test_listing_navigation.py",
-        "tests/desktop-ux/test_strict_stop.py", "tests/desktop-ux/test_audio_prefix.py", "tests/desktop-ux/test_audio_baseline.py"] {
+        "tests/desktop-ux/test_strict_stop.py", "tests/desktop-ux/test_audio_prefix.py", "tests/desktop-ux/test_audio_baseline.py",
+        "tests/desktop-ux/test_retirement.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
     }
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
