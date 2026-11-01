@@ -100,3 +100,42 @@ combined recipe now rebuilds entry too; `evidence/layout-01/` retains commands,
 source/provisioned archive hashes and actual x86 link/layout evidence. Source
 review: `audits/2026-10-27-browser-input-layout-source.md`.
 Corrected ELF: `23a1cf08bb44d3296ecb00ca2a5bc1da3eb34585aee584cf7a9d798674ca6eb8`.
+
+## Native shell window switching (source checkpoint)
+
+`Seat::batch_registered` routes native Alt+Tab/Alt+Shift+Tab through the existing
+Registry. A held gesture captures one fallible snapshot of native window IDs;
+closing/retired IDs are skipped and reopened IDs require a new gesture. Preview
+raises are removed from committed MRU before the selected window is raised, so
+A → preview B → preview C → commit C returns to A on the next gesture.
+Escape restores the original live selection; pointer input commits the preview
+and ends cycling until Alt release. Asynchronous composition focus remains
+authoritative. Output/report loss cancels the gesture and balances owned edges.
+Both Alt keys and still-physical Shift are tracked independently. Snapshot
+allocation refusal consumes only its Tab pair, preserving normal Alt release
+and existing pointer capture. The ordinary non-shell batch remains unchanged.
+
+The ARM source checkpoint has executable Registry, production Seat queue and
+extracted production `State::route_input` tests. The last fixture uses real
+Desktop/Seat with display/chrome ports, including the single-body independent
+cursor fastpath, round-trip focus damage, revision/preedit updates and unchanged
+ordinary-key behavior. It does not substitute for a rendered guest gate.
+
+Run on the assigned remote ARM checkout, with two compiler jobs:
+
+```sh
+PATH=/home/crab/.cargo/bin:$PATH CARGO_BUILD_JOBS=2 cargo test -p aluminos-desktop
+PATH=/home/crab/.cargo/bin:$PATH CARGO_BUILD_JOBS=2 cargo test --manifest-path tests/browser-input/Cargo.toml --target-dir target/browser-input
+python3 -B scripts/arch-check.py --root .
+```
+
+Spark2 raw results are retained under
+`/home/crab/Projects/AluminOS-workspace-20261031-688be682/artifacts/alt-tab/`.
+`seat-red01.log` records the old production path forwarding Tab without native
+focus change. `seat-state05.log` retains the combined asynchronous-focus/output
+reset failure; `seat-state06.log` passes all 45 input/route tests after correcting
+late muted-Alt cancellation reset. The complete Desktop suite passes in
+`model04.log` (56 tests); the ARM kernel typecheck passes in
+`kernel-check01.log` using already frozen read-only browser inputs. `policy01.log`
+retains two baseline fixture-budget omissions corrected on newer main. No new
+Alt+Tab guest/runtime acceptance or candidate promotion is claimed here.

@@ -679,3 +679,9 @@ version = 1
 "xtask/src/x86_wall_clock.rs" = 0
 "tests/x86-platform/fixtures/clock-evidence.rs" = 5 # ADR0135 inert allocator/console hook fixture.
 "apps/derp/src/path_targets.rs" = 0
+
+"ui/desktop/src/switching.rs" = 0
+"ui/desktop/tests/switching.rs" = 0
+"tests/browser-input/src/switching.rs" = 0
+"tests/browser-input/src/state_switching.rs" = 0
+"tests/browser-input/build.rs" = 0

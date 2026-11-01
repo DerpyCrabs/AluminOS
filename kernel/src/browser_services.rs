@@ -223,17 +223,20 @@ impl State {
     pub fn route_input(&mut self,seat:&mut crate::browser_input::Seat,events:&[aluminos_input::Event],pending:&mut VecDeque<crate::browser_input::Command>)->Result<bool,()> {
         let before=self.desktop.bounds(self.window);
         let focus_before=self.desktop.focused();
-        seat.batch(&mut self.desktop,self.window,events,pending)?;
+        let switched=if self.shell_view.is_some() {
+            seat.batch_registered(&mut self.desktop,&mut self.window_registry,self.window,events,pending)?
+        } else {seat.batch(&mut self.desktop,self.window,events,pending)?;false};
         let moved = before!=self.desktop.bounds(self.window);
-        if moved || focus_before!=self.desktop.focused() {self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;}
-        if moved {self.preedit=None;self.refresh_chrome()?;}
+        let focus_changed=focus_before!=self.desktop.focused();
+        if moved || focus_changed || switched {self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;}
+        if moved || focus_changed || switched {self.invalidate_preedit();self.preedit=None;self.refresh_chrome()?;}
         if self.display.cursor_plane() {
             self.display.move_cursor(self.desktop.pointer().map(|p| (p.x as u32,p.y as u32))).map_err(|_| ())?;
-            if !moved && self.desktop.direct_body(self.window).is_some() {
+            if !moved && !focus_changed && !switched && self.desktop.direct_body(self.window).is_some() {
                 return Ok(false); // independent pointer plane; no changed shell pixels
             }
         }
-        Ok(crate::browser_input::shell_redraw(events))
+        Ok(switched || focus_changed || crate::browser_input::shell_redraw(events))
     }
     pub fn clear_preedit(&mut self)->bool {
         self.invalidate_preedit();

@@ -431,3 +431,11 @@ fn suspension_preserves_queued_releases_and_focus_already_reflected_in_seat_stat
  seat.suspend_output(&mut q);
  for command in required {assert!(q.contains(&command),"lost not-yet-delivered release/focus: {command:?}");}
 }
+
+#[cfg(test)]
+mod switching;
+
+#[cfg(test)]
+use routing as browser_input;
+#[cfg(test)]
+mod state_switching;

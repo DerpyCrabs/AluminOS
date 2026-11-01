@@ -3,6 +3,7 @@
 //! System-owned window order, pointer capture and retained scene updates.
 extern crate alloc;
 pub mod shell;
+pub mod switching;
 pub mod proof;
 use alloc::vec::Vec;
 use aluminos_input::{Axis, Button, Event, InputSink};
@@ -424,6 +425,25 @@ impl Desktop {
     }
     pub fn focused(&self) -> Option<WindowId> {
         self.focused
+    }
+    /// Restore a transient switcher's original relative stack without storing
+    /// another window list. New/unregistered windows keep their current slots;
+    /// retired IDs are ignored. The caller then raises only committed focus.
+    pub(crate) fn restore_switch_order(&mut self, order: impl DoubleEndedIterator<Item=WindowId> + Clone) -> Result<bool,Error> {
+        let mut slot=0;let mut changed=false;
+        for id in order.clone().rev() {
+            let Some(index)=self.windows.iter().position(|w|w.id==id) else {continue;};
+            while slot<self.windows.len() && !order.clone().any(|id|id==self.windows[slot].id) {slot+=1;}
+            if slot==self.windows.len() {break;}
+            if slot!=index {self.windows.swap(slot,index);changed=true;}
+            slot+=1;
+        }
+        if changed {
+            for window in &self.windows {self.scene.raise(window.id.0)?;}
+            self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
+            self.refresh_shell_regions(false)?;self.invalidate_all();
+        }
+        Ok(changed)
     }
     /// System capture owner; consumers must not forward this gesture as app input.
     pub fn pointer_capture(&self) -> Option<WindowId> { self.capture.map(Capture::id) }

@@ -1,7 +1,7 @@
 //! Native seat routing. Commands are owned scalars; callers dispatch them only
 //! after releasing the desktop/service borrow and the allocator mask.
 use alloc::{collections::VecDeque, vec::Vec};
-use aluminos_desktop::{Desktop, WindowId};
+use aluminos_desktop::{Desktop, WindowId, shell::Registry, switching::{WindowSwitch, Outcome, PARTICIPANTS}};
 use aluminos_input::{Button, Event, InputSink, Key, KeyState};
 
 /// Desktop ignores key events; browser paints and preedit updates publish their
@@ -40,6 +40,7 @@ fn queue_view_pointer(out:&mut VecDeque<Command>,command:Command) {
 pub struct Seat {
     held:u16, caps:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
     modifier_views:[Option<Option<WindowId>>;8],
+    switching:WindowSwitch,
     output_suspended:bool, shell_mode:bool, view_focus_known:bool, view_focus:Option<WindowId>, view_capture:Option<Option<WindowId>>, view_inside:Option<Option<WindowId>>,
 }
 impl Seat {
@@ -68,6 +69,7 @@ impl Seat {
             |Command::ViewKey{state:KeyState::Released,..}|Command::Key{state:KeyState::Released,..}
             |Command::ViewPointer{kind:1,..}|Command::Pointer{kind:1,..}));
         self.output_changed(out);
+        self.switching.reset();
         for (index,(bit,key)) in [(1,Key::LeftShift),(2,Key::RightShift),(4,Key::LeftControl),(8,Key::RightControl),
             (16,Key::LeftAlt),(32,Key::RightAlt),(64,Key::LeftMeta),(128,Key::RightMeta)].into_iter().enumerate() {
             if self.held&bit==0 {continue;}
@@ -81,6 +83,10 @@ impl Seat {
     /// End delivered DOM button state before a mode change invalidates absolute
     /// coordinates. Keys/modifiers survive; pointer reports must become known anew.
     pub fn output_changed(&mut self,out:&mut VecDeque<Command>) {
+        if self.switching.capturing() || self.switching.active() {self.switching.reset();}
+        self.release_pointer(out);
+    }
+    fn release_pointer(&mut self,out:&mut VecDeque<Command>) {
         if self.shell_mode {
             let target=self.view_capture.or(self.view_inside).unwrap_or(None);
             for button in [1,2,4,8,16] {if self.buttons&button!=0 {self.buttons&=!button;out.push_back(Command::ViewPointer{window:target,kind:1,x:0,y:0,button,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}}
@@ -99,6 +105,11 @@ impl Seat {
     }
     pub fn enable_shell(&mut self) {self.shell_mode=true;}
     pub fn focus_view(&mut self,window:Option<WindowId>,primary:WindowId,out:&mut VecDeque<Command>) {
+        if self.view_focus_known && self.view_focus==window {return;}
+        self.switching.external_focus();
+        self.switch_focus(window,primary,out);
+    }
+    fn switch_focus(&mut self,window:Option<WindowId>,primary:WindowId,out:&mut VecDeque<Command>) {
         if self.view_focus_known && self.view_focus==window {return;}
         if self.view_focus_known {out.push_back(Command::ViewFocus{window:self.view_focus,active:false});}
         out.push_back(Command::ViewFocus{window,active:true});
@@ -193,6 +204,59 @@ impl Seat {
                 out.push_back(Command::Resize{width:after.width,height:after.height.saturating_sub(36)});
             }
         }
+    }
+    fn switch_modifiers(&mut self,mask:u16,state:KeyState,out:&mut VecDeque<Command>) {
+        for (index,key) in [Key::LeftShift,Key::RightShift,Key::LeftControl,Key::RightControl,
+            Key::LeftAlt,Key::RightAlt,Key::LeftMeta,Key::RightMeta].into_iter().enumerate() {
+            let bit=1<<index;
+            if mask&bit==0 {continue;}
+            if (state==KeyState::Released) != (self.held&bit!=0) {continue;}
+            let window=if state==KeyState::Released {self.modifier_views[index].unwrap_or(self.view_focus)} else {self.view_focus};
+            self.key(key,state);
+            out.push_back(Command::ViewKey{window,key,state,modifiers:self.modifiers()});
+        }
+    }
+    fn switch_outcome(&mut self,desktop:&mut Desktop,primary:WindowId,result:Outcome,out:&mut VecDeque<Command>)->Result<bool,()> {
+        // Snapshot admission has already succeeded. Balance the old target's
+        // actual delivered modifiers BEFORE the focus pair reaches a frontend.
+        if result.capture_started {self.switch_modifiers(PARTICIPANTS,KeyState::Released,out);}
+        if result.capture_started || result.focus.is_some_and(|window|self.view_focus!=Some(window)) {
+            self.release_pointer(out);desktop.reset_pointer().map_err(|_|())?;
+        }
+        if let Some(window)=result.focus {self.switch_focus(Some(window),primary,out);}
+        self.switch_modifiers(result.restore_modifiers,KeyState::Pressed,out);
+        // A refused snapshot leaves focus/capture untouched and consumes only
+        // its Tab pair. No input-service failure is manufactured for NoSpace.
+        Ok(result.changed)
+    }
+    /// Shell-only native switch policy. Ordinary ranges retain the existing
+    /// batch route (including absolute-axis grouping); no JS or extra registry.
+    /// Returns composition damage even when final focus equals initial focus.
+    pub fn batch_registered(&mut self,desktop:&mut Desktop,registry:&mut Registry,primary:WindowId,
+        events:&[Event],out:&mut VecDeque<Command>)->Result<bool,()> {
+        if !self.shell_mode {self.batch(desktop,primary,events,out)?;return Ok(false);}
+        if self.output_suspended {return Ok(false);}
+        // Covers all ordinary commands plus eight modifier balances, pointer
+        // releases, focus pairs and re-presses per event, before any mutation.
+        out.try_reserve(events.len().checked_mul(40).and_then(|n|n.checked_add(24)).ok_or(())?).map_err(|_|())?;
+        let result=self.switching.reconcile(registry,desktop);
+        let mut changed=self.switch_outcome(desktop,primary,result,out)?;
+        let mut start=0;
+        for (index,event) in events.iter().copied().enumerate() {
+            if !matches!(event,Event::Key{..}|Event::Resynchronize) && !self.switching.capturing() && !self.switching.active() {continue;}
+            if start<index {self.batch(desktop,primary,&events[start..index],out)?;}
+            let result=self.switching.event(registry,desktop,event);
+            changed|=self.switch_outcome(desktop,primary,result,out)?;
+            if matches!(event,Event::Resynchronize) {
+                self.switch_modifiers(u16::MAX,KeyState::Released,out);
+                self.release_pointer(out);desktop.batch(core::slice::from_ref(&event));
+                let result=self.switching.reconcile(registry,desktop);
+                self.switch_outcome(desktop,primary,result,out)?;
+                changed=true;start=index+1;
+            } else {start=if result.consumed {index+1} else {index};}
+        }
+        if start<events.len() {self.batch(desktop,primary,&events[start..],out)?;}
+        Ok(changed)
     }
     pub fn batch(&mut self,desktop:&mut Desktop,window:WindowId,events:&[Event],out:&mut VecDeque<Command>)->Result<(),()> {
         if self.output_suspended {return Ok(());}
@@ -441,3 +505,21 @@ mod native {
 }
 #[cfg(not(test))]
 pub use native::{dispatch,navigate,overlay,Snapshot};
+
+#[cfg(test)]
+mod switch_admission_tests {
+    use super::*;
+    #[test]
+    fn refused_snapshot_outcome_preserves_delivered_alt_and_pending_commands() {
+        let mut desktop=Desktop::new(640,480).unwrap();let mut registry=Registry::new(1);
+        let app=registry.create(&mut desktop,aluminos_desktop::shell::WindowRole::Browser,
+            aluminos_scene::Rect{x:0,y:40,width:320,height:200},aluminos_scene::Color::rgba(1,2,3,255)).unwrap();
+        let w=registry.window(app).unwrap();let mut seat=Seat::new();seat.enable_shell();let mut out=VecDeque::new();seat.focus_view(Some(w),w,&mut out);
+        seat.batch_registered(&mut desktop,&mut registry,w,&[Event::Key{key:Key::LeftAlt,state:KeyState::Pressed}],&mut out).unwrap();
+        let before=out.clone();
+        assert!(!seat.switch_outcome(&mut desktop,w,Outcome{consumed:true,failure:Some(aluminos_desktop::Error::NoSpace),..Outcome::default()},&mut out).unwrap());
+        assert_eq!(out,before);assert_eq!(seat.held,16);assert_eq!(seat.view_focus,Some(w));
+        seat.batch_registered(&mut desktop,&mut registry,w,&[Event::Key{key:Key::LeftAlt,state:KeyState::Released}],&mut out).unwrap();
+        assert_eq!(out.pop_back(),Some(Command::ViewKey{window:Some(w),key:Key::LeftAlt,state:KeyState::Released,modifiers:0}));
+    }
+}
