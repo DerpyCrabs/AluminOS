@@ -67,3 +67,24 @@ negative controls (`freezer-{unit,candidate}01.log`); the real frozen closure's
 78 inputs and every evidence file match. Selector and related video/media tests
 are retained in `selector15.log`. This enables a build; guest acceptance remains
 pending.
+
+Image15 build-only checkpoint retains every image14 guest source and assets4607.
+Only six host files differ: x86 selector, context prepare/package, and the three
+shared Python import dependencies (prepare/context_initialization/package_context).
+The closed frozen-source manifest is09d34f52; C++ provenance93def4af and all four
+normalized C++ commands match14. Only the four JS member occurrences differ;
+the other77 of78 native inputs, resources and topology match. ThemeLoadDiagnostic
+is still linked. No latest guest Rust/C++/UI source was adopted.
+
+Owned Spark2 invocation:
+`target/context-image15-source/target/xtask/logs/run-1793491219886743874-367841`.
+Its full build/input/native/source audit is in `artifacts/x86-context/image15/`;
+the source-assembly failure before compilation remains in `image15-setup01/`.
+Mind image `target/image15-context` has manifest
+`a8409fae9274d66384978d31d5e1bbd6f2ccb63abe52f295b58ab10ac75427fb`;
+ELF `target/context-image15-elf/aluminos-kernel` is
+`431e9868aa833a59bb73e41a075a8b58ddd8255d0c74baf77c9692599f790386`.
+`artifacts/platform/context-image15-review/qualification.json` enumerates every
+host/native delta. `context-image15-admission01/review.json` and kvm-inputs.json
+retain exact authenticated argv/loader/firmware/CPU pins matching run14. This
+admission starts neither QEMU nor TLS; guest qualification is still pending.
