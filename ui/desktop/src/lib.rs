@@ -570,15 +570,16 @@ impl Desktop {
     /// remain fixed-size. This may allocate scene storage; the caller owns the
     /// same allocator mask used for add_window/set_content.
     pub fn set_resizable(&mut self, id: WindowId, enabled: bool) -> Result<(), Error> {
-        let bounds=self.bounds(id).ok_or(Error::InvalidNode)?;
-        self.invalidate(bounds);
-        let w = self.windows.iter_mut().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
+        let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let w=&self.windows[i];let bounds=w.bounds;
+        if enabled && w.resize_handle.is_none() && (bounds.width<12 || bounds.height<48
+            || u64::from(bounds.x as u32)+u64::from(bounds.width)>u64::from(self.width)
+            || u64::from(bounds.y as u32)+u64::from(bounds.height)>u64::from(self.height)) {
+            return Err(Error::InvalidNode);
+        }
+        self.reserve_damage(bounds)?;
+        let w=&mut self.windows[i];
         if enabled && w.resize_handle.is_none() {
-            if w.bounds.width < 12 || w.bounds.height < 48
-                || u64::from(w.bounds.x as u32) + u64::from(w.bounds.width) > u64::from(self.width)
-                || u64::from(w.bounds.y as u32) + u64::from(w.bounds.height) > u64::from(self.height) {
-                return Err(Error::InvalidNode);
-            }
             let handle = self.scene.insert(Some(id.0), solid(
                 Rect { x: w.bounds.width as i32 - 10, y: w.bounds.height as i32 - 10, width: 8, height: 8 },
                 Color::rgba(60, 86, 140, 255),
@@ -590,6 +591,7 @@ impl Desktop {
                 self.capture = None;
             }
         }
+        self.invalidate(bounds);
         Ok(())
     }
     /// Invalidate clipped output coordinates without retaining application readers.

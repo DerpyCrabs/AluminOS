@@ -721,3 +721,5 @@ version = 1
 "ui/desktop/tests/title_transaction.rs" = 0
 
 "ui/desktop/tests/clear_content_transaction.rs" = 0
+
+"ui/desktop/tests/resizable_transaction.rs" = 0
