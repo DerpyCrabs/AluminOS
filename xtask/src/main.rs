@@ -1263,7 +1263,7 @@ fn host_checks(root: &Path) -> Result<()> {
         checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests").join(script)))?;
     }
     checked(Command::new("python3").arg("-B").arg(root.join("personality/browser-shell/test_compile_inputs.py")))?;
-    for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py", "test_primary_idle.py"] {
+    for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py", "test_primary_idle.py", "test_legacy_idle.py"] {
         checked(Command::new("python3").arg(root.join("tests/desktop-media").join(script)))?;
     }
     checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;

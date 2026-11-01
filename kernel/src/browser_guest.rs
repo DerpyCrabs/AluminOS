@@ -857,8 +857,15 @@ pub unsafe fn run(
                 }
                 #[cfg(not(feature="native-primary-idle"))]
                 {
-                let now=host.now_ns();
-                if next_deadline.is_none_or(|deadline|deadline>now) {
+                // Foreground dispatch may have woken a native waiter or changed
+                // its deadline since run() returned Idle. Never delay that work
+                // using the cached run result.
+                let poll=match require(scheduler.idle_readiness()) {
+                    aluminos_scheduler::IdleReadiness::Runnable=>false,
+                    aluminos_scheduler::IdleReadiness::Quiescent {next_deadline}=>
+                        next_deadline.is_none_or(|deadline|deadline>host.now_ns()),
+                };
+                if poll {
                     #[cfg(feature="test-browser-idle-counters")]
                     let idle_stall_start=host.now_ns();
                     host.stall_us(50);
