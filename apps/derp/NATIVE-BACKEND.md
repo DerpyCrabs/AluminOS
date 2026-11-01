@@ -286,3 +286,16 @@ Reproduce via the `file_jobs_contract` Rust example, `native_jobs_frontend.ts` a
 `native_jobs_contract.py` on the allocated owned ARM tree. No new guest ran.
 Native retained open/closed targets and path-keyed preferences after rename remain
 an explicit lifecycle followup; rendered new file-operation acceptance is open.
+
+Prepared preference path transactions are staged as a separate typed component.
+They map supported view/sort/autosave keys using copied normalized component
+boundaries, preserve readOnly, handle destination collisions/replacement and
+remove subtree keys. `commit_with` rejects a stale draft before invoking native
+storage, returns the complete draft on storage failure, and publishes it without
+allocation only after storage succeeds. No post-storage rejection is possible.
+This is not wired to route mutations yet. Spark3 passes preference3/transfer11,
+including every metadata allocation and real FS allocation failure followed by
+retry using the exact returned draft, plus source policy. Raw
+`artifacts/derp/native-path-preferences-{red01,green01,green02,green03,green04,policy01}.log`
+retains the initial missing-API red and two map-order test failures; final output
+matches copied map key ordering and assertions address policies by path.

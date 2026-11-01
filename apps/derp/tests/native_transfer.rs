@@ -204,3 +204,28 @@ mod jobs {
     }
 
 }
+
+mod path_preferences{
+    use super::*;
+    use aluminos_derp::preferences::{Preferences,Operation,PathChange,ViewMode,AutoSave,CommitError};
+    fn preferences()->Preferences{let mut value=Preferences::new();for op in [Operation::ViewMode("",ViewMode::Grid),Operation::ViewMode("folder",ViewMode::List),Operation::AutoSave("folder/notes.txt",AutoSave{enabled:false,read_only:Some(true)}),Operation::AutoSave("folder2/note",AutoSave{enabled:true,read_only:None})]{let update=value.prepare(op).unwrap();value.commit(update).unwrap();}value}
+    #[test]
+    fn each_metadata_preparation_allocation_rejection_preserves_policy_revision_and_retry(){
+        let mut reached=false;let mut rejected=0;
+        for allocation in 1..160{
+            let value=preferences();let revision=value.revision();FAIL_AT.with(|v|v.set(allocation));let result=value.prepare(Operation::Paths(PathChange::Move{source:"folder",destination:"renamed",replace:false}));let left=FAIL_AT.with(|v|v.replace(0));
+            if left!=0{result.unwrap();reached=true;break;}rejected+=1;assert!(matches!(result,Err(aluminos_derp::Error::Capacity)));assert_eq!(value.revision(),revision);assert_eq!(value.modes()[1].0,"folder");assert_eq!(value.auto_save()[0].0,"folder/notes.txt");assert_eq!(value.auto_save()[0].1.read_only,Some(true));assert!(value.prepare(Operation::Paths(PathChange::Remove("folder"))).is_ok());
+        }assert!(reached&&rejected>=10);
+    }
+    #[test]
+    fn storage_capacity_rollback_returns_metadata_draft_and_retries_same_owned_transaction(){
+        let mut reached=false;let mut rejected=0;
+        for allocation in 1..80{
+            let mut lib=library(true);let reader=lib.reader("folder/notes.txt").unwrap();let mut value=preferences();let revision=value.revision();let update=value.prepare(Operation::Paths(PathChange::Move{source:"folder",destination:"renamed",replace:false})).unwrap();
+            FAIL_AT.with(|v|v.set(allocation));let result=value.commit_with(update,||lib.transfer_entry("folder","renamed",TransferMode::Move,false));let left=FAIL_AT.with(|v|v.replace(0));
+            if left!=0{result.unwrap();assert!(value.auto_save().iter().any(|(path,_)|path=="renamed/notes.txt"));reached=true;break;}
+            rejected+=1;let update=match result{Err(CommitError::Operation{error:BackendError::Capacity,update})=>update,other=>panic!("unexpected result: {other:?}")};assert_eq!(value.revision(),revision);assert_eq!(lib.revision(),1);assert_eq!(value.auto_save()[0].0,"folder/notes.txt");assert_eq!(lib.reader("folder/notes.txt").unwrap().bytes().as_ptr(),reader.bytes().as_ptr());
+            value.commit_with(update,||lib.transfer_entry("folder","renamed",TransferMode::Move,false)).unwrap();assert!(value.auto_save().iter().any(|(path,_)|path=="renamed/notes.txt"));assert_eq!(value.auto_save().iter().find(|(path,_)|path=="renamed/notes.txt").unwrap().1.read_only,Some(true));assert_eq!(reader.bytes(),b"original");
+        }assert!(reached&&rejected>=6);
+    }
+}
