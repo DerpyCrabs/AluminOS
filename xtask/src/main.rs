@@ -1232,7 +1232,8 @@ fn host_checks(root: &Path) -> Result<()> {
     for script in ["tests/desktop-ux/test_display.py", "tests/desktop-ux/test_arm.py",
         "tests/input-latency/test_compare_idle.py", "tests/input-latency/test_cpu_cost.py",
         "tests/desktop-media/test_primary_idle_handoff.py", "tests/desktop-ux/test_launcher_locator.py",
-        "tests/desktop-ux/test_closed_frontend.py", "tests/desktop-ux/test_backend_schema.py"] {
+        "tests/desktop-ux/test_closed_frontend.py", "tests/desktop-ux/test_backend_schema.py",
+        "tests/desktop-ux/test_clipboard_completion.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
     }
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
