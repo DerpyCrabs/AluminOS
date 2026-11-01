@@ -310,3 +310,32 @@ fix or rerun. Full serial/QMP/captures and `timeout-diagnostics.json` remain in 
 failed guest directory; `build01/analysis01/qualification.json` records the
 partial evidence and lossless PNG-format capture provenance. The immutable
 contract/image/host runner remain preserved; no broader stability claim follows.
+
+The separately staged source correction releases an already-held Tab before
+its next physical down while keeping Alt/Shift held. `alt-held-next-tab` replaces
+the misleading Repeat stage name. The same correction covers Shift cycling and
+post-Escape/pointer presses; the right-Alt case already released Tab between
+presses. A physical edge guard rejects duplicate downs/unmatched releases, and
+editing requires all shortcut keys released. Native focus/editor/current-pixel
+predicates and expected adopted Alt/Shift counts are unchanged. Genuine evdev
+Repeat remains unqualified by the physical guest.
+
+The host regression executes the actual Python plan through the production
+virtio ring/decoder and registered Seat/Registry, using the existing test
+transport. It covers all twelve target expectations, modifier balance before
+blur, no frontend Tab/Escape, and a fresh reopened ID. A separate real-decoder
+case proves duplicate value1 produces no event, up/down advances held-Alt
+cycling, and value2 reaches `KeyState::Repeat`. The recorder replaces UI barriers
+only for this component fixture; it is never used by a guest. Run on Spark2:
+
+```sh
+CARGO_BUILD_JOBS=2 cargo test -p aluminos-platform-tests --test shell_switching_driver driver_
+python3 -B -m unittest discover -s tests/shell-workspace
+```
+
+`artifacts/alt-tab/driver-plan03.log` passes the two new Rust fixtures;
+`harness-corrected01.log` passes 44 workspace controls. The first test placement
+was rejected by dependency policy and is preserved in `policy-corrected01.log`;
+the registered fixture now uses the existing architecture integration crate
+without broadening layer permissions. This is a source/host correction only:
+no guest rerun, native change, image rebuild or equivalence claim follows.

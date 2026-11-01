@@ -74,8 +74,20 @@ def native_failure(serial,stage,diagnose):
 class Replay:
     def __init__(self,views,*,text,key,tap,chord,point,wait,capture,admitted,changed):
         # view -> (observed WindowId, observed editor id, actual body bounds)
-        self.views=views;self.text=text;self.key=key;self.tap=tap;self.chord=chord;self.point=point
+        self.views=views;self.text=text;self.send_key=key;self.held=set();self.tap=tap;self.chord=chord;self.point=point
         self.wait=wait;self.capture=capture;self.admitted=admitted;self.changed=changed;self.receipts=[]
+
+    def key(self,code,down):
+        if down==(code in self.held):raise ValueError('duplicate down or unmatched physical release: '+code)
+        self.send_key(code,down)
+        if down:self.held.add(code)
+        else:self.held.remove(code)
+
+    def press_tab(self):
+        # QMP down is evdev value1, not value2 Repeat. Release an existing
+        # Tab before the next physical press while preserving held modifiers.
+        if 'tab' in self.held:self.key('tab',False)
+        self.key('tab',True)
 
     def focus(self,label,view,anchor):
         window,editor,_=self.views[view]
@@ -83,9 +95,13 @@ class Replay:
         self.receipts.append({'stage':label,'view':view,'window':window,'editor':editor,'serial_anchor':anchor})
 
     def down_to(self,label,view,key):
-        anchor=len(self.text());self.key(key,True);self.focus(label,view,anchor)
+        anchor=len(self.text())
+        if key=='tab':self.press_tab()
+        else:self.key(key,True)
+        self.focus(label,view,anchor)
 
     def edit(self,label,view):
+        if self.held:raise ValueError('physical edit requires released shortcut keys')
         window,editor,body=self.views[view]
         # Deliberately no pointer click: the native shortcut must restore the
         # correct focused editor before any physical key is admitted.
@@ -101,9 +117,9 @@ class Replay:
         anchor=len(self.text());initial=self.views[secondary][0]
         self.gesture('alt-forward',primary)
         self.gesture('alt-successive-return',secondary)
-        # A held duplicate down exercises cycling without releasing Tab.
+        # Fresh Tab presses cycle while Alt remains physically held.
         self.key('alt',True);self.down_to('alt-held-first',primary,'tab')
-        self.down_to('alt-held-repeat',secondary,'tab')
+        self.down_to('alt-held-next-tab',secondary,'tab')
         self.key('shift',True);self.down_to('alt-held-reverse',primary,'tab')
         self.key('tab',False);self.key('alt',False)
         # Shift is still physically held. Require its restored target key flags
@@ -120,17 +136,17 @@ class Replay:
         self.edit('alt-both-released-physical',primary)
         self.key('alt',True);self.down_to('alt-escape-preview',secondary,'tab')
         self.down_to('alt-escape-origin',primary,'esc');self.key('esc',False)
-        self.key('tab',True);self.key('tab',False);self.key('alt',False)
+        self.press_tab();self.key('tab',False);self.key('alt',False)
         self.edit('alt-escape-physical',primary)
         self.key('alt',True);self.down_to('alt-pointer-preview',secondary,'tab')
         start=len(self.text());self.point(160,380)
         self.wait('alt-pointer-cancel',lambda frame,serial:pointer_completed(serial[start:],self.views[secondary][0]) and self.admitted(frame,serial,secondary))
-        self.key('tab',True);self.key('tab',False);self.key('alt',False)
+        self.press_tab();self.key('tab',False);self.key('alt',False)
         self.edit('alt-pointer-physical',secondary)
         proof=balanced(self.text()[anchor:],initial,{('LeftAlt',state):6 for state in ('Pressed','Released')}
             | {('RightAlt',state):1 for state in ('Pressed','Released')}
             | {('LeftShift',state):1 for state in ('Pressed','Released')})
-        return {'focus_stages':self.receipts,'native_edges':proof,'both_targets_physically_edited':True,'scope':'two-browser physical switching; three-window MRU/reverse ordering additionally covered by native Rust fixtures'}
+        return {'focus_stages':self.receipts,'native_edges':proof,'both_targets_physically_edited':True,'scope':'two-browser physical switching with fresh Tab presses while Alt held; genuine evdev Repeat unqualified; three-window MRU/reverse ordering covered by native Rust fixtures'}
 
     def reopened(self,primary,retired,new_view,new_binding):
         if new_binding[0]==retired[0] or new_view in self.views:raise ValueError('reopen reused retired native identity')

@@ -70,6 +70,22 @@ class Switching(unittest.TestCase):
             with self.assertRaises(TimeoutError):replay.gesture('new-focus',1)
             self.assertEqual(keys,[('alt',True),('tab',True)])
 
+    def test_driver_decode_matches_the_pinned_guest_source(self):
+        import hashlib
+        source=Path(__file__).resolve().parents[2]/'drivers/virtio/src/input.rs'
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),'b0487086c8b2429106eea3cced873cce92aff0a923b59ba695c5540df0d6add9')
+
+    def test_next_tab_releases_only_tab_and_preserves_held_alt_and_shift(self):
+        keys=[]
+        replay=switch.Replay({},text=lambda:'',key=lambda *event:keys.append(event),tap=None,chord=None,
+            point=None,wait=None,capture=None,admitted=None,changed=None)
+        replay.key('alt',True);replay.press_tab();replay.key('shift',True);replay.press_tab()
+        self.assertEqual(keys,[('alt',True),('tab',True),('shift',True),('tab',False),('tab',True)])
+        self.assertEqual(replay.held,{'alt','tab','shift'})
+        with self.assertRaisesRegex(ValueError,'duplicate down'):replay.key('tab',True)
+        self.assertEqual(len(keys),5)
+        with self.assertRaisesRegex(ValueError,'released shortcut'):replay.edit('blocked',1)
+
     def test_native_fatal_captures_live_diagnostics_before_teardown(self):
         calls=[]
         switch.native_failure('healthy','stage',calls.append);self.assertEqual(calls,[])
