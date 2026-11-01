@@ -786,3 +786,7 @@ fixtures; only exact owned processes were stopped. Local inspected PNGs and
 portable test/mutation logs remain ignored under `target/derp-x86-parity/`.
 Latest host checks:5 target/fixture-forwarding controls,19 native oracle controls,
 virtual-row/readonly/ARM-status mutation reds and bootstrap source policy green.
+
+Current compiled clipboard compatibility is tracked in [CLIPBOARD-ABI.md](CLIPBOARD-ABI.md).
+The frozen Memory05 bundle lacks the snapshot adapter; source-only tests do not
+qualify it. A fresh owned build passes static ABI controls, with no new guest claim.
