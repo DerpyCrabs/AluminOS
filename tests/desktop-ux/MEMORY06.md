@@ -48,6 +48,35 @@ The staged pair fixtures,557/678 snapshots,976/84 plans and all Memory05 data
 remain unchanged. Future fixture changes and image reuse require a new reviewed
 checkpoint; the original no-repair/no-retry release was stopped as declared.
 
+## Host-only fixture correction staging
+
+The separately authorized correction creates new fixtures in
+`target/memory06-fixtures03/{eager,reserve}`; it never chmods or repairs the
+original pair. `fixture_admission.py` is a standalone host runner, deployed only
+under `target/memory06-host-admission01/source/`. The remote checkout and guest
+source stay exactly116, so the existing eager00425988 image is retained and a
+future reserve build must still use678/116. New host source hashes and mode
+receipts are separate from that guest-source identity in
+`target/memory06-stage03/plan.json`. No reserve build or guest is released here.
+
+Each closed fixture receipt binds every regular file/directory path, UID/GID,
+mode, link count and inode/device; files additionally bind exact bytes. Immutable
+backend/assets/config are owner-readable, nonwritable, with execute only where
+needed. Fresh library files are0600 and library/state directories0700; state is
+initially empty. Admission requires actual effective read/write/traverse access,
+rejects symlinks/special paths and foreign ownership, and rejects hardlinked
+mutable payloads. New payload inodes are independent of both donors and the
+other arm. Recheck the pinned receipt immediately before any future launch;
+it is an initial-state admission, not a post-workload equality assertion.
+
+Focused controls are retained in `target/memory06-stage03/fixture-controls02.log`:
+seven pass, with one actual foreign-UID creation test skipped because the runner
+is unprivileged; UID and GID mismatch rejection both execute. The first control
+run's inode-reuse test failure is retained in01; the test now keeps the original
+inode alive before replacement. No backend/schema service, old passing suite,
+image build or guest is repeated. All earlier failed setup/workflow results and
+frozen snapshots/plans/modes remain unchanged.
+
 Both arms retain the explicit cb26 eager and099c reserve descriptors in
 `target/memory05-inputs01`, authenticated read-only. No runtime composition or
 default changes. Their only runtime delta remains libc occurrences421/422;
