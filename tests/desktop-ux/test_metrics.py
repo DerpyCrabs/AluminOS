@@ -9,7 +9,7 @@ class Accounting(unittest.TestCase):
         for index, value in ((11, 120), (12, 30), (17, 7), (19, 999), (20, 8192), (21, 4)):
             fields[index] = str(value)
         row = process_stat('123 (qemu (owned) process) ' + ' '.join(fields))
-        self.assertEqual(row, dict(user_ticks=120, system_ticks=30, threads=7,
+        self.assertEqual(row, dict(pid=123,state='S',user_ticks=120, system_ticks=30, threads=7,
                                   start_ticks=999, virtual_bytes=8192, rss_bytes=16384))
 
     def test_host_guest_ticks_are_not_double_counted(self):

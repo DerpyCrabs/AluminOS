@@ -5,7 +5,7 @@ Uses the existing ARM DesktopMedia profile unchanged. No local desktop feature,
 input probe, SDK mutation, engine rebuild or cross-ISA timing equivalence claim.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager,nullcontext
 import fcntl
 import hashlib
 import importlib.util
@@ -21,6 +21,8 @@ import time
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import strict_stop
+metrics_spec=importlib.util.spec_from_file_location('desktop_ux_arm_metrics',Path(__file__).with_name('metrics.py'))
+metrics=importlib.util.module_from_spec(metrics_spec);metrics_spec.loader.exec_module(metrics)
 
 ROOT=Path(__file__).resolve().parents[2]
 PLATFORM=Path('/home/crab/Projects/AluminOS-platform-d72254c1')
@@ -251,8 +253,18 @@ class Session:
             else:self.adapter=adapter_class(self.configuration)
             kvm=self.call('query-kvm')
             if kvm!={'enabled':True,'present':True}:raise RuntimeError('ARM baseline requires actual enabled KVM')
-            record(self.run/'qmp-preflight.json',{'kvm':kvm,'status':self.call('query-status'),'cpus':self.call('query-cpus-fast'),
-                'mice':self.call('query-mice'),'pci':self.call('query-pci')})
+            preflight={'kvm':kvm,'status':self.call('query-status'),'cpus':self.call('query-cpus-fast'),
+                'mice':self.call('query-mice'),'pci':self.call('query-pci')}
+            record(self.run/'qmp-preflight.json',preflight) # Raw evidence before validation.
+            cpus=preflight['cpus']
+            if not isinstance(cpus,list) or len(cpus)!=1 or not isinstance(cpus[0],dict):
+                raise ValueError('unique actual vCPU0 required')
+            cpu=cpus[0];tid=cpu.get('thread-id')
+            if type(cpu.get('cpu-index')) is not int or cpu['cpu-index']!=0 or type(tid) is not int or not 0<tid<=0x7fffffff:
+                raise ValueError('invalid actual vCPU0 thread identity')
+            self.vcpu_threads=(tid,)
+            # Bind PID/TID/start identities before cont; no sampler thread yet.
+            self.cpu_sampler=metrics.Sampler(self.process.pid,self.run/'metrics.jsonl',self.vcpu_threads)
             record(self.run/'session.json',self.configuration)
             self.call('cont')
         except BaseException:
@@ -261,11 +273,14 @@ class Session:
     @strict_stop.terminal
     def call(self,name,args=None):
         if name=='input-send-event':self.stop.input_allowed()
-        start=time.monotonic_ns()
-        with (self.run/'qmp.jsonl').open('a') as log:log.write(json.dumps({'execute':name,'arguments':args or {},'sent_ns':start})+'\n')
-        result=self.adapter.call(name,args)
-        with (self.run/'qmp.jsonl').open('a') as log:log.write(json.dumps({'return':result,'execute':name,'received_ns':time.monotonic_ns()})+'\n')
-        return result
+        sampler=getattr(self,'cpu_sampler',None)
+        guard=sampler.input_guard() if name=='input-send-event' and sampler is not None else nullcontext()
+        with guard:
+            start=time.monotonic_ns()
+            with (self.run/'qmp.jsonl').open('a') as log:log.write(json.dumps({'execute':name,'arguments':args or {},'sent_ns':start})+'\n')
+            result=self.adapter.call(name,args)
+            with (self.run/'qmp.jsonl').open('a') as log:log.write(json.dumps({'return':result,'execute':name,'received_ns':time.monotonic_ns()})+'\n')
+            return result
     def serial(self):return (self.run/'serial.log').read_text(errors='replace')
     def requests(self):return self.adapter.requests()
     def capture(self,name):
@@ -478,10 +493,7 @@ def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None
             spec=importlib.util.spec_from_file_location('desktop_ux_display',Path(__file__).with_name('display.py'))
             display=importlib.util.module_from_spec(spec);spec.loader.exec_module(display)
             session.mode_peer=display.negotiate(session,width,height,require_shell_paint=True)
-            spec=importlib.util.spec_from_file_location('desktop_ux_arm_metrics',Path(__file__).with_name('metrics.py'))
-            metrics=importlib.util.module_from_spec(spec);spec.loader.exec_module(metrics)
-            vcpus=[cpu['thread-id'] for cpu in session.call('query-cpus-fast')]
-            with metrics.Sampler(session.process.pid,output/'vm/metrics.jsonl',vcpus):
+            with session.cpu_sampler:
                 result=flow.run(session,backend/'library',config['origin'],output/'vm/flow')
             failed=[row['stage'] for row in result['stages'] if row['status']!='passed']
             if failed:

@@ -1235,7 +1235,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/libc-rpmalloc/test_public_runtime.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_fallback_reference.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
-    for script in ["tests/desktop-ux/test_display.py", "tests/desktop-ux/test_arm.py",
+    for script in ["tests/desktop-ux/test_display.py", "tests/desktop-ux/test_arm.py", "tests/desktop-ux/test_sampling.py",
         "tests/input-latency/test_compare_idle.py", "tests/input-latency/test_cpu_cost.py",
         "tests/desktop-media/test_primary_idle_handoff.py", "tests/desktop-ux/test_launcher_locator.py",
         "tests/desktop-ux/test_closed_frontend.py", "tests/desktop-ux/test_backend_schema.py",
