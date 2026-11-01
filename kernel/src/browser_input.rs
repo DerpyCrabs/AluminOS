@@ -135,6 +135,9 @@ impl Seat {
         let (x,y)=coordinate(target);
         let modifiers=browser_modifiers(self.modifiers());
         if let Some((button,down))=button {
+            // Desktop may decline a raise under metadata exhaustion. A hit is
+            // not focus admission; do not deliver a down (or capture) for it.
+            if down && button==Button::Primary && target.is_some() && desktop.focused()!=target {return;}
             let bit=match button {Button::Primary=>1,Button::Secondary=>2,Button::Middle=>4,Button::Back=>8,Button::Forward=>16,_=>return};
             if down {
                 if self.buttons==0 {self.view_capture=Some(target);}
@@ -184,6 +187,7 @@ impl Seat {
         }
         let inside=!self.system_primary && !desktop.shell_interactive_hit(p) && x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height.saturating_sub(36);
         if let Some((button,down))=button {
+            if down && button==Button::Primary && desktop.focused()!=Some(window) {return;}
             let bit=match button {Button::Primary=>1,Button::Secondary=>2,Button::Middle=>4,Button::Back=>8,Button::Forward=>16,Button::Contact=>return};
             if down && inside {self.buttons|=bit;}
             else if down || self.buttons&bit==0 {return;}
@@ -521,5 +525,54 @@ mod switch_admission_tests {
         assert_eq!(out,before);assert_eq!(seat.held,16);assert_eq!(seat.view_focus,Some(w));
         seat.batch_registered(&mut desktop,&mut registry,w,&[Event::Key{key:Key::LeftAlt,state:KeyState::Released}],&mut out).unwrap();
         assert_eq!(out.pop_back(),Some(Command::ViewKey{window:Some(w),key:Key::LeftAlt,state:KeyState::Released,modifiers:0}));
+    }
+}
+
+#[cfg(test)]
+mod pointer_admission_tests {
+    use super::*;
+    use aluminos_input::Axis;
+    use aluminos_scene::{Color,Rect};
+    fn setup()->(Desktop,WindowId,WindowId) {
+        let mut desktop=Desktop::new(640,480).unwrap();
+        let lower=desktop.add_window(Rect{x:0,y:40,width:300,height:200},Color::rgba(1,2,3,255)).unwrap();
+        let upper=desktop.add_window(Rect{x:400,y:40,width:200,height:200},Color::rgba(4,5,6,255)).unwrap();
+        desktop.batch(&[Event::Absolute{axis:Axis::X,position:10256},Event::Absolute{axis:Axis::Y,position:20523}]);
+        desktop.focus_window(upper).unwrap();
+        (desktop,lower,upper)
+    }
+    #[test]
+    fn declined_raise_cannot_publish_app_focus_or_unpaired_pointer_edges() {
+        let (mut desktop,lower,upper)=setup();let mut seat=Seat::new();seat.enable_shell();let mut out=VecDeque::new();
+        seat.focus_view(Some(upper),lower,&mut out);out.clear();
+        // The real Desktop still owns upper focus after a refused raise. Call
+        // the post-Desktop routing boundary with that unchanged admission.
+        seat.view_pointer(&desktop,lower,Some((Button::Primary,true)),None,&mut out);
+        seat.view_pointer(&desktop,lower,Some((Button::Primary,false)),None,&mut out);
+        assert!(out.is_empty());assert_eq!(seat.active_view(),Some(Some(upper)));
+        assert_eq!(seat.buttons,0);assert_eq!(seat.view_capture,None);
+        desktop.focus_window(lower).unwrap();
+        seat.view_pointer(&desktop,lower,Some((Button::Primary,true)),None,&mut out);
+        seat.view_pointer(&desktop,lower,Some((Button::Primary,false)),None,&mut out);
+        let edges:Vec<_>=out.iter().filter_map(|c|match c {Command::ViewPointer{window,kind,buttons,..}if *kind<2=>Some((*window,*kind,*buttons)),_=>None}).collect();
+        assert_eq!(edges,[(Some(lower),0,1),(Some(lower),1,0)]);
+        assert_eq!(seat.active_view(),Some(Some(lower)));
+    }
+    #[test]
+    fn declined_primary_raise_does_not_deliver_legacy_button_pair() {
+        let (desktop,lower,_)=setup();let mut seat=Seat::new();let mut out=VecDeque::new();
+        seat.pointer(&desktop,lower,Some((Button::Primary,true)),&mut out);
+        seat.pointer(&desktop,lower,Some((Button::Primary,false)),&mut out);
+        assert!(out.is_empty());assert_eq!(seat.buttons,0);
+    }
+    #[test]
+    fn already_delivered_capture_keeps_release_when_focus_changes() {
+        let (mut desktop,lower,upper)=setup();let mut seat=Seat::new();seat.enable_shell();let mut out=VecDeque::new();
+        desktop.focus_window(lower).unwrap();seat.focus_view(Some(lower),lower,&mut out);out.clear();
+        seat.view_pointer(&desktop,lower,Some((Button::Primary,true)),None,&mut out);
+        desktop.focus_window(upper).unwrap();seat.focus_view(Some(upper),lower,&mut out);
+        seat.view_pointer(&desktop,lower,Some((Button::Primary,false)),None,&mut out);
+        let edges:Vec<_>=out.iter().filter_map(|c|match c {Command::ViewPointer{window,kind,buttons,..}if *kind<2=>Some((*window,*kind,*buttons)),_=>None}).collect();
+        assert_eq!(edges,[(Some(lower),0,1),(Some(lower),1,0)]);assert_eq!(seat.buttons,0);
     }
 }
