@@ -4,7 +4,7 @@ import { desktopRegions, gestureBounds, subtract, taskWindows, visibleChrome, ty
 const rect = (x: number, y: number, width: number, height: number): Rect => ({ x, y, width, height })
 const contains = (r: Rect, x: number, y: number) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 function state(): ShellState {
-  return { revision: '18446744073709551615', output: { width: 40, height: 70 }, focused: '9007199254740993', windows: [
+  return { revision: '18446744073709551615', layoutRevision: '18446744073709551615', output: { width: 40, height: 70 }, focused: '9007199254740993', windows: [
     { id: '9007199254740993', viewId: '9007199254740995', title: 'One', url: '', bounds: rect(1, 2, 25, 55), role: 'browser', closing: false },
     { id: '9007199254740994', viewId: '9007199254740996', title: 'Two', url: '', bounds: rect(12, 18, 25, 50), role: 'application', closing: false },
   ] }

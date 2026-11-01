@@ -278,3 +278,60 @@ checkpoints, logs and screenshots. `image-trace03` retains the image manifest.
 hooks; `frontend-working` validates the edited frontend tree. Earlier
 baseline01, userflow01/02 and trace01/02/03 are retained. The SIGTERM-ended perf
 capture in trace02 is partial exploratory evidence only.
+
+### Coherent frame publication and heap ownership
+
+Frame transactions and per-heap allocator ownership are implemented. Independent
+compositor execution and native management of retained decorations remain unfinished.
+The ordinary-browser `window-progress` case remains failing: 600 ms JS/layout
+work prevents peer callbacks and frames (mind `browser-progress-red01`).
+
+The desktop now publishes shell raster, window geometry, input regions and
+semantic controls as one retained frame transaction. The actual display-list
+queue owns its layout/configure capture through recording, cached replay and
+callback cancellation. Capture metadata never pins producer pixel buffers.
+A newer body can advance at the published position without waiting for shell
+raster; incompatible resize generations are rejected. Output reflow retains
+old complete windows until each producer supplies its negotiated extent.
+Input is stamped with the displayed configure generation and stale positional
+commands cannot target a newly configured document.
+
+The guest emits complete layout transactions only after scanout (events 18–21).
+The harness uses these for control targeting and geometry/focus measurements;
+screenshots verify rendered content, not timing. `shell_frame.rs` covers delayed
+raster, buffer release, cancellation, unchanged-layout damage, configure input
+and superseded output reflow. `test_frame_layout.py` rejects partial transactions.
+
+Full x86 sequence `launcher,geometry,output,browser,userflow` passes on mind
+with all seven stages and correlated measurements in
+`target/desktop-flow/frame-reflow17`. The output stage checks 800×600, 1280×720
+and restoration to 1920×1080. Its prior failure is preserved in `frame-reflow13`;
+accepted unchanged viewport negotiations now explicitly re-record a capture
+after the new configure generation is installed, including the primary view.
+`test_configure.py` exercises this production callback and a missing-recording
+negative control. The harness exits unsuccessfully if any selected stage fails.
+The Python suite ran 229 tests (224 passed, five environment skips); desktop
+Rust tests and the x86 architecture source-policy check passed. Native C++
+compilation also passed for ARM; this is not an ARM VM qualification.
+Earlier close failures remain archived under `frame-final05`, `frame-gc08` and
+`frame-stack09`. They exposed conservative stack retention at the outer event
+loop boundary. Boundary collection now declares the absence of native stack
+roots, asserts an empty JS execution stack, and preserves registered roots and
+conservative heap vectors. This declaration is consumed during root gathering;
+in-engine and post-GC collections retain ordinary stack scanning. The register
+snapshot is value-initialized because libc does not fill every `jmp_buf` byte.
+`test_gc_roots.py` exercises partial libc writes, deferred collections, distinct
+heaps and restoration of scanning before post-GC work. This is not evidence of
+independent heaps running concurrently.
+
+The additional real LibGC test on Spark executes eight concurrent collectors,
+20 heap lifetimes per thread and 1,024,000 transient cells. Explicit roots survive
+collections; unrooted cells are reclaimed on their owning thread. Reverting
+either the current-heap ownership or allocator ownership fails its respective
+assertion. Reproduce with `python3 tests/engine-contexts/run_collector.py SDK`;
+retained run: Spark `target/engine-context-tests/collector-s97bqyr1/`. The smaller
+`test_heap_allocators.py` also covers allocator retirement and negative controls.
+These tests qualify GC ownership only, not concurrent LibWeb engines.
+The existing complete x86 userflow passes with this allocator change in mind
+`target/desktop-flow/engine-heap03/`. Current-phase command transcripts, including
+failed test builds/runs, are retained locally in `artifacts/engine-contexts/`.

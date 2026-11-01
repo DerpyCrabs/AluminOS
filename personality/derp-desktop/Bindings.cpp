@@ -92,7 +92,10 @@ static JS::ThrowCompletionOr<JS::Value> trace(u64 view, JS::VM& vm)
     auto operation=TRY(vm.argument(1).to_u32(vm));
     auto kind=TRY(vm.argument(2).to_u32(vm));
     auto path=TRY(vm.argument(3).to_u32(vm));
-    if (phase<10 || phase>13 || !operation || (kind!=1 && kind!=2)) return JS::js_undefined();
+    // 15..17 are execution observations, deliberately separate from model
+    // readiness (10): an animation heartbeat must not acknowledge file data.
+    if (!((phase>=10 && phase<=13) || (phase>=15 && phase<=17))
+        || !operation || (kind!=1 && kind!=2)) return JS::js_undefined();
     aluminos_ux_trace_v1_record(phase,view,operation,(static_cast<u64>(kind)<<32)|path);
     return JS::js_undefined();
 }

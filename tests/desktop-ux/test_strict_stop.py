@@ -153,7 +153,7 @@ class FlowStop(unittest.TestCase):
             instance.initial.side_effect=ValueError('first stage')
             with patch.object(flow,'Flow',return_value=instance):result=flow.run(None,None,None,None)
             for name in methods[1:]:getattr(instance,name).assert_not_called()
-            self.assertEqual(len(result['stages']),11)
+            self.assertEqual(len(result['stages']),12)
             receipt=instance.stop.receipt();self.assertFalse(receipt['all_required_passed'])
             self.assertTrue(all(not r['invoked'] for r in receipt['required_stages'][1:]))
 

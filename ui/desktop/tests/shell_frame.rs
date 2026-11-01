@@ -1,0 +1,177 @@
+use aluminos_desktop::Desktop;
+use aluminos_scene::{Color,Frame,Image,Point,Rect};
+fn image(w:u32,h:u32,c:[u8;4])->Image {
+    let mut f=Frame::new(w,h,w as usize*4).unwrap();
+    for p in f.bytes_mut().chunks_exact_mut(4) {p.copy_from_slice(&c);}
+    f.freeze().unwrap()
+}
+fn pixel(f:&Frame,x:usize,y:usize)->[u8;4] {
+    f.bytes()[y*f.stride()+x*4..y*f.stride()+x*4+4].try_into().unwrap()
+}
+#[test]
+fn delayed_shell_raster_keeps_geometry_and_hit_regions_together() {
+    let mut desktop=Desktop::new(400,240).unwrap();
+    let old=Rect{x:10,y:10,width:100,height:100};
+    let new=Rect{x:200,..old};
+    let w=desktop.add_window(old,Color::rgba(0,0,0,255)).unwrap();
+    desktop.set_content(w,image(100,64,[10,20,30,255])).unwrap();
+    desktop.set_shell_interactive_regions(vec![Rect{height:36,..old}]).unwrap();
+    let initial=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(initial,image(400,240,[40,50,60,255])).unwrap();
+    let mut output=Frame::new(400,240,1600).unwrap();
+    desktop.render_pending(&mut output).unwrap();
+    desktop.set_bounds(w,new).unwrap();
+    desktop.set_shell_interactive_regions(vec![Rect{height:36,..new}]).unwrap();
+    let delayed=desktop.capture_shell_frame().unwrap();
+    desktop.render_pending(&mut output).unwrap();
+    assert_eq!(desktop.input_bounds(w),Some(old));
+    assert!(desktop.shell_interactive_hit(Point{x:20,y:20}));
+    assert!(!desktop.shell_interactive_hit(Point{x:210,y:20}));
+    assert_eq!(pixel(&output,20,60),[10,20,30,255]);
+    assert_eq!(pixel(&output,210,60),[40,50,60,255]);
+    // Body progress does not wait for UI raster; it stays at displayed geometry.
+    desktop.set_content(w,image(100,64,[70,80,90,255])).unwrap();
+    desktop.render_pending(&mut output).unwrap();
+    assert_eq!(pixel(&output,20,60),[70,80,90,255]);
+    desktop.publish_shell_frame(delayed,image(400,240,[100,110,120,255])).unwrap();
+    desktop.render_pending(&mut output).unwrap();
+    assert_eq!(desktop.input_bounds(w),Some(new));
+    assert!(!desktop.shell_interactive_hit(Point{x:20,y:20}));
+    assert!(desktop.shell_interactive_hit(Point{x:210,y:20}));
+    assert_eq!(pixel(&output,20,60),[100,110,120,255]);
+    assert_eq!(pixel(&output,210,60),[70,80,90,255]);
+}
+#[test]
+fn capture_does_not_pin_producer_buffers() {
+    use aluminos_scene::surface::SurfacePool;
+    let mut desktop=Desktop::new(200,140).unwrap();
+    let w=desktop.add_window(Rect{x:10,y:10,width:100,height:100},Color::rgba(0,0,0,255)).unwrap();
+    let mut pool=SurfacePool::new(1);
+    let surface=pool.create(100,64,400,aluminos_scene::PixelFormat::Rgba8Premultiplied).unwrap();
+    desktop.set_content(w,pool.image(surface).unwrap()).unwrap();
+    let _cached_display_list=desktop.capture_shell_frame().unwrap();
+    desktop.set_content(w,image(100,64,[1,2,3,255])).unwrap();
+    assert!(pool.begin_write(surface).is_ok(),"layout captures must not retain an old front buffer");
+}
+
+extern crate alloc;
+#[path="../../../kernel/src/shell_frames.rs"]
+mod submissions;
+#[test]
+fn raster_capture_retains_exact_layout_and_configure_until_last_reader() {
+    let desktop=Desktop::new(200,140).unwrap();
+    let mut frames=submissions::Frames::new();
+    let old_layout=frames.submit(desktop.capture_shell_frame().unwrap());
+    let old=frames.capture(2,0,(200,140));
+    frames.retain(old);
+    let new_layout=frames.submit(desktop.capture_shell_frame().unwrap());
+    assert_ne!(old_layout,new_layout);
+    let new=frames.capture(2,0,(200,140));
+    assert_eq!(frames.get(old).unwrap().layout.as_ref().unwrap().0,old_layout);
+    assert_eq!(frames.get(new).unwrap().layout.as_ref().unwrap().0,new_layout);
+    frames.release(old);assert!(frames.get(old).is_some());
+    frames.release(old);assert!(frames.get(old).is_none());
+    let body=frames.capture(19,123,(80,64));
+    let capture=frames.get(body).unwrap();
+    assert_eq!((capture.view,capture.configure,capture.viewport),(19,123,(80,64)));
+    assert!(capture.layout.is_none(),"body work must not retain unrelated shell metadata");
+    frames.release(body);frames.release(new);
+    assert!(frames.get(body).is_none() && frames.get(new).is_none());
+}
+
+#[test]
+fn rejected_dom_commit_invalidates_only_future_recordings() {
+    let desktop=Desktop::new(200,140).unwrap();
+    let mut frames=submissions::Frames::new();
+    let layout=frames.submit(desktop.capture_shell_frame().unwrap());
+    let queued=frames.capture(2,0,(200,140));
+    frames.invalidate_layout();
+    let uncommitted=frames.capture(2,0,(200,140));
+    assert_eq!(frames.get(queued).unwrap().layout.as_ref().unwrap().0,layout);
+    assert!(frames.get(uncommitted).unwrap().layout.is_none());
+    frames.release(queued);frames.release(uncommitted);
+}
+
+#[test]
+fn closed_window_retains_owned_pixels_until_atomic_removal() {
+    use aluminos_scene::surface::SurfacePool;
+    let mut desktop=Desktop::new(200,140).unwrap();
+    let bounds=Rect{x:10,y:10,width:100,height:100};
+    let w=desktop.add_window(bounds,Color::rgba(0,0,0,255)).unwrap();
+    let mut pool=SurfacePool::new(1);
+    let surface=pool.create(100,64,400,aluminos_scene::PixelFormat::Rgba8Premultiplied).unwrap();
+    desktop.set_content(w,pool.image(surface).unwrap()).unwrap();
+    let frame=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(frame,image(200,140,[1,2,3,255])).unwrap();
+    desktop.remove_window(w).unwrap();
+    assert!(pool.begin_write(surface).is_ok(),"retirement releases producer storage even while old UI is visible");
+    assert_eq!(desktop.input_bounds(w),Some(bounds));
+    let frame=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(frame,image(200,140,[4,5,6,255])).unwrap();
+    assert_eq!(desktop.input_bounds(w),None);
+}
+
+#[test]
+fn unchanged_transaction_does_not_repaint_output() {
+    let mut desktop=Desktop::new(400,240).unwrap();
+    let w=desktop.add_window(Rect{x:10,y:10,width:100,height:100},Color::rgba(0,0,0,255)).unwrap();
+    desktop.set_content(w,image(100,64,[10,20,30,255])).unwrap();
+    let pixels=image(400,240,[40,50,60,255]);
+    let first=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(first,pixels.clone()).unwrap();
+    let mut output=Frame::new(400,240,1600).unwrap();
+    desktop.render_pending(&mut output).unwrap();
+    let second=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(second,pixels).unwrap();
+    assert!(desktop.render_pending(&mut output).unwrap().is_empty());
+}
+
+#[test]
+fn resize_input_uses_the_configuration_of_visible_content() {
+    let mut desktop=Desktop::new(400,240).unwrap();
+    let old=Rect{x:10,y:10,width:100,height:100};
+    let w=desktop.add_window(old,Color::rgba(0,0,0,255)).unwrap();
+    desktop.set_configured_content(w,image(100,64,[1,2,3,255]),11).unwrap();
+    let frame=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(frame,image(400,240,[40,50,60,255])).unwrap();
+    desktop.set_bounds(w,Rect{width:120,..old}).unwrap();
+    desktop.set_configured_content(w,image(120,64,[4,5,6,255]),12).unwrap();
+    assert_eq!(desktop.input_configure(w),Some(11));
+    assert_eq!(desktop.input_bounds(w),Some(old));
+    let frame=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(frame,image(400,240,[70,80,90,255])).unwrap();
+    assert_eq!(desktop.input_configure(w),Some(12));
+    assert_eq!(desktop.input_bounds(w).unwrap().width,120);
+}
+
+#[test]
+fn output_reflow_waits_for_each_body_and_preserves_preferred_geometry() {
+    use aluminos_desktop::shell::{Registry,WindowRole};
+    let mut desktop=Desktop::new(800,600).unwrap();
+    let mut registry=Registry::new(3);
+    let original=Rect{x:100,y:100,width:600,height:450};
+    let app=registry.create(&mut desktop,WindowRole::Browser,original,Color::rgba(0,0,0,255)).unwrap();
+    let window=registry.window(app).unwrap();
+    desktop.set_configured_content(window,image(600,414,[1,2,3,255]),1).unwrap();
+    let frame=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(frame,image(800,600,[40,50,60,255])).unwrap();
+    let requested=registry.reflow_output(&mut desktop,500,400).unwrap()[0].1;
+    assert_eq!(requested,Rect{x:0,y:40,width:500,height:360});
+    assert_eq!(desktop.bounds(window),Some(original));
+    // A fresh shell frame at the smaller output still carries the old complete
+    // window. It cannot join new decorations to the old unresized body.
+    let frame=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(frame,image(500,400,[50,60,70,255])).unwrap();
+    assert_eq!(desktop.input_bounds(window),Some(original));
+    assert_eq!(desktop.input_configure(window),Some(1));
+    let second=registry.reflow_output(&mut desktop,400,300).unwrap()[0].1;
+    assert!(registry.complete_reflow(&mut desktop,app,requested).is_err());
+    registry.complete_reflow(&mut desktop,app,second).unwrap();
+    desktop.set_configured_content(window,image(second.width,second.height-36,[4,5,6,255]),3).unwrap();
+    assert_eq!(desktop.input_bounds(window),Some(original));
+    let frame=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(frame,image(400,300,[70,80,90,255])).unwrap();
+    assert_eq!(desktop.input_bounds(window),Some(second));
+    assert_eq!(desktop.input_configure(window),Some(3));
+    assert_eq!(registry.reflow_output(&mut desktop,800,600).unwrap()[0].1,original);
+}

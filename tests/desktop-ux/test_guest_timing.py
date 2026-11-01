@@ -41,4 +41,44 @@ class Timing(unittest.TestCase):
             result=guest_timing.summarize(self.action,self.events,self.reads)
             self.assertEqual(result['operations'][0]['outcome'],kind)
 
+    def test_previous_frame_between_checkpoint_and_input_does_not_invalidate_action(self):
+        self.action['trace_sequence_before']=0
+        self.reads[0]['sequence']=0
+        self.events.insert(0,dict(sequence=1,guest_ns=1000000,kind='content-presented',view=4,operation=0,detail=0))
+        self.action['semantic_kind']=1
+        self.events[-1].update(kind='content-presented',operation=5)
+        result=guest_timing.summarize(self.action,self.events,self.reads)
+        self.assertTrue(result['valid'])
+        self.assertEqual(result['input_to_scanout_ms'],4)
+        self.assertEqual(result['presented_ms'],[4])
+
+    def test_operation_started_before_input_cannot_complete_this_action(self):
+        self.action['trace_sequence_before']=0
+        self.reads[0]['sequence']=0
+        self.events.insert(0,dict(sequence=1,guest_ns=1000000,kind='operation-start',view=4,operation=1,detail=1<<32))
+        self.events[2]['kind']='paint-ready'
+        self.action['semantic_kind']=1
+        self.events[-1].update(kind='content-presented',operation=5)
+        self.assertIsNone(guest_timing.presented_after(self.events,0,4,1))
+        result=guest_timing.summarize(self.action,self.events,self.reads)
+        self.assertIsNone(result['input_to_scanout_ms'])
+
+class LayoutTiming(unittest.TestCase):
+    def test_only_complete_matching_published_transaction_finishes_geometry(self):
+        def event(n,kind,view=2,operation=17,detail=0):
+            return dict(sequence=n,guest_ns=n*1000000,kind=kind,view=view,operation=operation,detail=detail)
+        events=[event(1,'input'),event(2,'layout-begin',detail=1),
+            event(3,'layout-window',view=4,operation=(10<<32)|20,detail=(100<<32)|80),
+            event(4,'layout-end',detail=4)]
+        target={'view':4,'bounds':[10,20,100,80],'focused':4}
+        self.assertIsNone(guest_timing.layout_presented_after(events[:-1],0,target))
+        self.assertIsNone(guest_timing.layout_presented_after(events[::2],0,target))
+        self.assertEqual(guest_timing.layout_presented_after(events,0,target),events[-1])
+        self.assertIsNone(guest_timing.layout_presented_after(events,1,target))
+        for changed in ({'focused':9},{'view':9},{'bounds':[50,20,100,80]}):
+            self.assertIsNone(guest_timing.layout_presented_after(events,0,dict(target,**changed)))
+        action=dict(trace_sequence_before=0,trace_sequence_after=4,view=4,status='passed',semantic_layout=target)
+        reads=[dict(sequence=n,dropped=0) for n in (0,4)]
+        self.assertEqual(guest_timing.summarize(action,events,reads)['input_to_scanout_ms'],3)
+
 if __name__=='__main__':unittest.main()

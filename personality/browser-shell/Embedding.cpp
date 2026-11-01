@@ -1,4 +1,5 @@
 #include "Trace.h"
+#include "GCSafepoint.h"
 #include "Embedding.h"
 #include "ThemeLoadDiagnostic.h"
 #ifdef ALUMINOS_SHELL_INPUT_PROBE
@@ -178,6 +179,18 @@ extern "C" uint32_t aluminos_shell_v1_resize(uint64_t id,uint32_t width,uint32_t
         return ALUMINOS_INTERACTION_BUSY;
     }
     view->resize({static_cast<int>(width),static_cast<int>(height)});return 0;
+}
+// Called only after the owner has installed the accepted configure generation.
+// Re-record even unchanged extents, so cached raster work cannot retain an old
+// configure token indefinitely. Covers the primary NativeView as well as apps.
+extern "C" void aluminos_shell_v1_configure_ready(uint64_t id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    for (auto const& navigable : Web::HTML::all_navigables()) {
+        if (navigable->page().client().id() == id)
+            navigable->set_needs_repaint();
+    }
+    Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
 }
 extern "C" uint32_t aluminos_shell_v1_interaction_focus(uint64_t id,uint32_t active)
 {
@@ -382,7 +395,9 @@ extern "C" [[clang::disable_tail_calls]] void aluminos_shell_v1_collect_retired_
     if (retired_views.is_empty()) {collection_requested=false;return;}
     auto now=AK::MonotonicTime::now().milliseconds();
     if (now<next_collection_ms) return;next_collection_ms=now+250;
-    Web::Bindings::main_thread_vm().heap().collect_garbage();
+    auto& vm = Web::Bindings::main_thread_vm();
+    VERIFY(vm.execution_context_stack().is_empty());
+    AluminOSShell::collect_at_safepoint(vm.heap());
     schedule_retirement_barriers();
     // Return to this outer boundary even when the engine has no other work.
     // The callback carries no view/GC root and never collects on its stack.

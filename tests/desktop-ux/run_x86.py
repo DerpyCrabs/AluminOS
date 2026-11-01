@@ -21,8 +21,8 @@ from metrics import Sampler
 
 ROOT=HERE.parents[1]
 # Helper pins are independent of the authenticated guest image.
-FLOW_SHA='4ee00d1cafd80b03f6ddc83799fe6970063c52a1dd6ca376f8e935afa5a9c18d'
-ORACLE_SHA='a43f83794a4d23c42ebf76b09ede28ac4d0b26b37b4636439738d042b25a3c6e'
+FLOW_SHA='8e09a054bd7c86b86b1cbcb0316671ccc8a233ea4a129d882adbd853df394640'
+ORACLE_SHA='13ee951e2532a8e6db62936179d22abfbace5f4753f9bd9c0dbf1bc8f747b052'
 DISPLAY_SHA='e43e0675ab523ed9db5b9254be29d9b08675f6b87188a2f8de32b6a78879a4e8'
 
 
@@ -82,7 +82,7 @@ def run(args):
     require_port(18444,reuse_address=True)
     output.mkdir(parents=True,exist_ok=False)
     executed=output/'executed';executed.mkdir()
-    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','guest_timing.py','userflow.py')]
+    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','frame_layout.py','guest_timing.py','userflow.py','window_progress.py')]
     helpers += [ROOT/'xtask/https_fixture.py',ROOT/'tests/desktop-media/audio_oracle.py',ROOT/'apps/derp/image_oracle.py',ROOT/'apps/derp/prepare_media.py']
     for helper in helpers:shutil.copyfile(helper,executed/helper.name)
     x86.record(executed/'manifest.json',{helper.name:x86._provision.sha(helper) for helper in helpers})
@@ -142,6 +142,8 @@ def run(args):
         x86.record(output/'userflow-summary.json',summary)
         if args.stages and 'userflow' in args.stages.split(',') and not summary['measurement_passed']:
             raise RuntimeError('userflow measurement incomplete; see userflow-summary.json')
+        if any(row['status']!='passed' for row in result['stages']):
+            raise RuntimeError('selected desktop stage failed; see result.json')
         print(json.dumps({'stages':[(row['stage'],row['status']) for row in result['stages']]}),flush=True)
         return result
     finally:

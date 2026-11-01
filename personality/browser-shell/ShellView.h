@@ -90,7 +90,6 @@ private:
     Gfx::Palette m_palette;
     Web::DevicePixelRect m_screen;
     GC::Ptr<Web::Page> m_page;
-    RefPtr<Core::Timer> m_paint_refresh_timer;
     Queue<Web::QueuedInputEvent> m_inputs;
     HashTable<u64> m_network_requests;
     NonnullOwnPtr<WebView::CookieJar> m_cookies;

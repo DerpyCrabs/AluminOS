@@ -297,7 +297,7 @@ mod shell_routing_tests {
   assert_eq!(q.borrow().front(),Some(&key),"Busy cannot consume a physical key");
   drain_commands(||q.borrow().front().copied(),|c|view_disposition(c,0),|_|{q.borrow_mut().pop_front();}).unwrap();
   assert!(q.borrow().is_empty());
-  let resize=Command::ViewResize{window:w,width:640,height:444};
+  let resize=Command::ViewResize{window:w,generation:0,width:640,height:444};
   assert_eq!(view_disposition(resize,12),Ok(Dispatch::Busy));
   assert_eq!(view_disposition(resize,1),Err(1));
  }
@@ -376,8 +376,8 @@ fn superseding_output_keeps_pending_keys_and_retries_every_current_viewport() {
  let b=d.add_window(Rect{x:10,y:10,width:720,height:520},Color::rgba(1,2,3,255)).unwrap();
  let key=Command::ViewKey{window:Some(b),key:Key::Us('x'),state:KeyState::Pressed,modifiers:0};
  let focus=Command::Focus(true);
- let old=Command::ViewResize{window:b,width:720,height:484};
- let new=[Command::ViewResize{window:a,width:640,height:444},Command::ViewResize{window:b,width:640,height:444}];
+ let old=Command::ViewResize{window:b,generation:0,width:720,height:484};
+ let new=[Command::ViewResize{window:a,generation:0,width:640,height:444},Command::ViewResize{window:b,generation:0,width:640,height:444}];
  let mut q=VecDeque::from([focus,key,old]);let mut seat=Seat::new();seat.enable_shell();
  seat.replace_output_commands(&mut q,new);
  assert_eq!(q,VecDeque::from([focus,key,new[0],new[1]]));
@@ -392,7 +392,7 @@ fn mode_view_resize_busy_is_retryable_but_malformed_and_primary_resize_stay_stri
  use routing::*;use core::cell::RefCell;
  let mut d=aluminos_desktop::Desktop::new(640,480).unwrap();
  let w=d.add_window(aluminos_scene::Rect{x:0,y:0,width:640,height:480},aluminos_scene::Color::rgba(0,0,0,255)).unwrap();
- let resize=Command::ViewResize{window:w,width:640,height:444};
+ let resize=Command::ViewResize{window:w,generation:0,width:640,height:444};
  let q=RefCell::new(alloc::collections::VecDeque::from([resize]));
  drain_commands(||q.borrow().front().copied(),|c|view_disposition(c,12),|_|panic!("Busy resized producer retired")).unwrap();
  assert_eq!(q.borrow().front(),Some(&resize));
@@ -426,7 +426,7 @@ fn unsupported_output_drains_reports_releases_state_and_resumes_without_stale_in
   Event::Button{button:Button::Primary,pressed:false},Event::Key{key:Key::LeftShift,state:KeyState::Pressed},
   Event::Key{key:Key::Us('x'),state:KeyState::Pressed},Event::Resynchronize],&mut q).unwrap();
  assert_eq!(q,releases);assert_eq!(d.pointer(),None);assert_eq!(d.bounds(w),bounds);
- let resize=Command::ViewResize{window:w,width:640,height:404};seat.replace_output_commands(&mut q,[resize]);
+ let resize=Command::ViewResize{window:w,generation:0,width:640,height:404};seat.replace_output_commands(&mut q,[resize]);
  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{kind:1,..})),"Busy release survives same-size resume");
  assert_eq!(q.back(),Some(&resize));q.clear();
  seat.batch(&mut d,w,&[Event::Key{key:Key::Us('a'),state:KeyState::Pressed}],&mut q).unwrap();
@@ -451,6 +451,8 @@ fn suspension_preserves_queued_releases_and_focus_already_reflected_in_seat_stat
  assert_eq!(required.len(),4);
  seat.suspend_output(&mut q);
  for command in required {assert!(q.contains(&command),"lost not-yet-delivered release/focus: {command:?}");}
+
+
 }
 
 #[cfg(test)]
@@ -460,3 +462,21 @@ mod switching;
 use routing as browser_input;
 #[cfg(test)]
 mod state_switching;
+
+#[test]
+fn stale_resize_pointer_is_rejected_but_held_input_can_drain() {
+    use routing::{Command,pointer_matches_configure};
+    let command=Command::ViewPointer{window:None,configure:7,kind:0,x:1,y:2,button:1,buttons:1,modifiers:0,dx:0,dy:0};
+    assert!(pointer_matches_configure(command,7));
+    assert!(!pointer_matches_configure(command,8));
+    for kind in [0,2,4,5] {
+        let mut stale=command;
+        if let Command::ViewPointer{kind:field,..}=&mut stale {*field=kind;}
+        assert!(!pointer_matches_configure(stale,8));
+    }
+    for kind in [1,3] {
+        let mut release=command;
+        if let Command::ViewPointer{kind:field,..}=&mut release {*field=kind;}
+        assert!(pointer_matches_configure(release,8));
+    }
+}

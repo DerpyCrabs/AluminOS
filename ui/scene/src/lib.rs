@@ -90,6 +90,7 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     node: Node,
     parent: Option<NodeId>,
@@ -100,7 +101,7 @@ struct Entry {
 /// Update preserves identity, parent and order; removal deletes the full subtree.
 /// No reparenting means cycles cannot be constructed. Allocations other than
 /// Frame storage follow the allocator's normal allocation-failure policy.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Scene {
     nodes: BTreeMap<NodeId, Entry>,
     roots: Vec<NodeId>,

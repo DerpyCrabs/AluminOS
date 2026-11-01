@@ -19,13 +19,20 @@ z order. Body input belongs to the browser; the shell view
 receives panel/decorations input. Native and DOM gestures must share one owner.
 
 Panel, launcher, error and visible chrome slices register their measured rectangles
-through `setInteractiveRegions(rects)`. The native compositor must preserve these
+through `commitFrame(layoutRevision, regions)`, after that revision has been
+applied to the DOM. The native compositor preserves these
 regions above browser textures and route their input to the shell, even where
 they overlap a browser body. This includes the resize handle inside each body:
 the same clipped title/resize geometry owns both drawing and DOM input, without
 a second native drag. EffectWeb DOM lifetimes unregister removed surfaces;
 measurements are rounded outward, clipped to the output and refreshed on resize.
-Identical registrations are coalesced. Opaque rectangular bounds have no external
+Identical registrations within the same layout revision are coalesced. A new
+layout revision commits even when its rectangles are unchanged. The actual
+display-list submission retains this layout, and raster completion publishes
+its geometry and input regions together. Rejected stale commits invalidate
+future recordings until the frontend commits a current snapshot. Semantic
+control targets (launcher address, application launch, launcher toggle) travel
+with the same frame and are observable through the guest trace. Opaque rectangular bounds have no external
 shadow. The ARM DOM regression checks visible title/resize registration, launcher
 promotion over browser content, popup removal after launch and chrome removal
 after the native window snapshot changes. Prior bundles fail those gates.

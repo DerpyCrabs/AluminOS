@@ -26,22 +26,25 @@ def patch(text):
         nonlocal text
         if text.count(old) != 1: raise ValueError('unique renderer trace anchor required: ' + old)
         text = text.replace(old, new)
-    replace('namespace Web::HTML {', '''extern "C" u64 aluminos_ux_trace_v1_revision();
+    replace('namespace Web::HTML {', '''#include "FrameCapture.h"
+extern "C" u64 aluminos_ux_trace_v1_revision();
 extern "C" u64 aluminos_ux_trace_v1_enter_frame(u64);
 
 namespace Web::HTML {''')
     replace('    NonnullRefPtr<Painting::DisplayList> display_list;',
-            '    NonnullRefPtr<Painting::DisplayList> display_list;\n    u64 model_revision;')
+            '    NonnullRefPtr<Painting::DisplayList> display_list;\n    u64 model_revision;\n    NativeFrameCapture native_frame;')
     replace('                        m_cached_display_list = move(cmd.display_list);',
-            '                        m_cached_display_list = move(cmd.display_list);\n                        m_model_revision = cmd.model_revision;')
+            '                        m_cached_display_list = move(cmd.display_list);\n                        m_model_revision = cmd.model_revision;\n                        m_native_frame = move(cmd.native_frame);')
     replace('    RefPtr<Painting::DisplayList> m_cached_display_list;',
-            '    RefPtr<Painting::DisplayList> m_cached_display_list;\n    u64 m_model_revision { 0 };')
+            '    RefPtr<Painting::DisplayList> m_cached_display_list;\n    u64 m_model_revision { 0 };\n    NativeFrameCapture m_native_frame;')
     replace('UpdateDisplayListCommand { move(display_list), move(scroll_state_snapshot) }',
-            'UpdateDisplayListCommand { move(display_list), aluminos_ux_trace_v1_revision(), move(scroll_state_snapshot) }')
+            'UpdateDisplayListCommand { move(display_list), aluminos_ux_trace_v1_revision(), NativeFrameCapture::capture(), move(scroll_state_snapshot) }')
     replace('''                    invoke_on_main_thread([this, viewport_rect, rendered_bitmap_id]() {
                         m_presentation_callback(viewport_rect, rendered_bitmap_id);
                     });''', '''                    auto model_revision = m_model_revision;
-                    invoke_on_main_thread([this, viewport_rect, rendered_bitmap_id, model_revision]() {
+                    auto native_frame = m_native_frame;
+                    invoke_on_main_thread([this, viewport_rect, rendered_bitmap_id, model_revision, native_frame = move(native_frame)]() {
+                        NativeFrameScope frame_scope(native_frame);
                         auto previous = aluminos_ux_trace_v1_enter_frame(model_revision);
                         m_presentation_callback(viewport_rect, rendered_bitmap_id);
                         (void)aluminos_ux_trace_v1_enter_frame(previous);
@@ -54,6 +57,7 @@ def compile_renderer(database, output, arch, environment):
             if r['file'].endswith('/LibWeb/HTML/RenderingThread.cpp')]
     if len(rows) != 1: raise ValueError('one renderer compile command required')
     row = rows[0]; flags = shlex.split(row['command'])
+    flags.insert(1,'-I'+str(Path(__file__).resolve().parent))
     target(flags, arch); authenticate(flags)
     source = Path(row['file'])
     if sha(source) != SOURCE[arch]: raise ValueError('renderer SDK source changed')

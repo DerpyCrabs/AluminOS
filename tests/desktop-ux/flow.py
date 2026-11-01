@@ -33,6 +33,7 @@ import strict_stop
 import audio_prefix
 import trace_reader
 import guest_timing
+import window_progress
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -58,8 +59,9 @@ def prepare_backend(backend,frontend,output,port):
     shutil.copyfile(backend,output/'backend');(output/'backend').chmod(0o500)
     shutil.copytree(frontend,output/'dist/client')
     browser=output/'dist/client/assets/desktop-ux.html';browser.parent.mkdir(exist_ok=True)
-    if browser.exists():raise ValueError('standalone document collision')
-    shutil.copyfile(HERE/'fixtures/browser.html',browser)
+    if browser.exists() and browser.read_bytes() != (HERE/'fixtures/browser.html').read_bytes():
+        raise ValueError('standalone document collision')
+    if not browser.exists():shutil.copyfile(HERE/'fixtures/browser.html',browser)
     library=output/'library';library.mkdir()
     inputs=media.inputs()
     inputs.update({'Source/payload.txt':b'Native clipboard ARM payload\n',
@@ -131,12 +133,15 @@ class Flow:
         # guest presentation authorizes one immediate correctness capture.
         delay=1-(time.monotonic()-self.last_capture)
         if delay>0 and not immediate:time.sleep(delay)
+        self.trace.collect(force=True);layout_before=self.trace.layouts.current
         started=self.now();path=Path(self.s.capture(str(self.out/f'{label}-{len(self.capture_cost):03}.ppm')))
         frame=oracle.parse_ppm(path.read_bytes());ended=self.now();self.last_capture=time.monotonic()
         self.last_capture_ns=ended;self.last_capture_path=str(path)
         self.capture_cost.append({'path':str(path),'start_ns':started,'end_ns':ended,'duration_ms':(ended-started)/1e6})
+        self.trace.collect(force=True);layout_after=self.trace.layouts.current
+        stable=layout_before is not None and layout_after is not None and layout_before['id']==layout_after['id']
+        frame=oracle.ObservedFrame(frame,layout_after if stable else None)
         self.frame=frame
-        if hasattr(self,'trace'):self.trace.collect()
         return frame,ended
     @strict_stop.terminal
     def event(self,events):
@@ -236,13 +241,13 @@ class Flow:
                 count+=r<100 and g>65 and b>100 and b>r+30
         return count>=16
     @strict_stop.terminal
-    def action(self,name,view,send,complete,*,timeout=35,new_window=False,affected='content',semantic_kind=None):
+    def action(self,name,view,send,complete,*,timeout=35,new_window=False,affected='content',semantic_kind=None,semantic_layout=None):
         trace_before=self.trace.collect(force=True) if hasattr(self,'trace') else None
         before=self.frame;serial_offset=len(self.s.serial());request_offset=len(self.s.requests());sent=self.now();ack=None
         identity=f'{name}-{sent}'
         record={'action_id':identity,'name':name,'view':view,'expected_view':view,'sent_ns':sent,
                 'qmp_accepted':False,'qmp_accepted_ns':None,'ack_ns':None,'capture_ns':None,
-                'serial_offset':serial_offset,'request_offset':request_offset,'phase':'sent','trace_sequence_before':trace_before,'semantic_kind':semantic_kind}
+                'serial_offset':serial_offset,'request_offset':request_offset,'phase':'sent','trace_sequence_before':trace_before,'semantic_kind':semantic_kind,'semantic_layout':semantic_layout}
         self.write_action(record)
         def done(frame,serial,requests):
             nonlocal ack
@@ -388,12 +393,15 @@ class Flow:
         return {'view':view,'serial_offsets':[after+p for p in positions]}
     def launcher(self):
         self.open_launcher()
-        record=self.action('second-library',None,lambda:self.click(180,310),
+        record=self.action('second-library',None,lambda:self.click_control(2),
             lambda f,s,r:bool(oracle.launches(s[self.action_serial_offset:])) and '/api/files?' in r and self.rows_rendered(f,oracle.body_bounds(oracle.focused_bounds(f))),new_window=True,semantic_kind=1)
         self.explorer_view=record['view'];self.windows[self.explorer_view].update(role='explorer',directory='')
         return record
+    def click_control(self,target):
+        x,y,w,h=oracle.control_bounds(self.frame,target)
+        self.click(x+w//2,y+h//2)
     def open_launcher(self):
-        if not oracle.launcher_open(self.frame):self.click(85,20)
+        if not oracle.launcher_open(self.frame):self.click_control(3)
         self.wait('launcher',lambda f,s,r:oracle.launcher_open(f) and oracle.launcher_address(f))
     def fresh_explorer(self):
         self.launcher()
@@ -464,6 +472,28 @@ class Flow:
             self.close(record['view']);self.close(view)
         return records
 
+    def output_modes(self):
+        import struct
+        peer=getattr(self.s,'display_peer',None)
+        if peer is None:raise ValueError('owned display peer required')
+        results=[]
+        for width,height in ((800,600),(1280,720),(1920,1080)):
+            peer.sendall(struct.pack('>BBHHBBIHHHHI',251,0,width,height,1,0,0,0,0,width,height,0))
+            def ready(frame,serial,requests):
+                if frame[:2]!=(width,height):return False
+                layout=getattr(frame,'presented_layout',None)
+                if layout is None:return False
+                for view,window in self.windows.items():
+                    bounds=layout['windows'].get(view)
+                    if bounds is None:return False
+                    x,y,w,h=bounds
+                    if x<0 or y<40 or x+w>width or y+h>height:return False
+                    window['bounds']=bounds
+                return all(self.painted(frame,serial,view) for view in self.windows)
+            self.wait('output-'+str(width)+'x'+str(height),ready)
+            results.append({'width':width,'height':height,'windows':len(self.windows)})
+        return results
+
     def geometry(self):
         view=self.explorer_view;self.focus(view);x,y,w,h=self.bounds(view)
         dx=80 if x+w+80<self.frame[0] else -20;dy=55 if y+h+55<self.frame[1] else -10
@@ -473,18 +503,18 @@ class Flow:
             if not oracle.geometry_matches(actual,expected):return False
             self.windows[view]['bounds']=actual
             return self.painted(frame,serial,view)
-        record=self.action('title-drag',view,lambda:self.drag((x+20,y+18),(x+20+dx,y+18+dy)),geometry_done)
+        record=self.action('title-drag',view,lambda:self.drag((x+20,y+18),(x+20+dx,y+18+dy)),geometry_done,semantic_layout={'view':view,'bounds':expected,'focused':view})
         x,y,w,h=self.bounds(view)
         target=(min(self.frame[0]-2,x+w+50),min(self.frame[1]-2,y+h+35))
         expected=(x,y,w+target[0]-(x+w-6),h+target[1]-(y+h-6))
         record2=self.action('corner-resize',view,lambda:self.drag((x+w-6,y+h-6),target),
-            geometry_done)
+            geometry_done,semantic_layout={'view':view,'bounds':expected,'focused':view})
         root=self.root;rx,ry,rw,rh=self.bounds(root)
         focus=self.action('focus-original-library',root,lambda:self.focus(root),
-            lambda f,s,r:all(abs(a-b)<=2 for a,b in zip(oracle.focused_bounds(f),self.bounds(root))) and self.painted(f,s,root),affected='title')
+            lambda f,s,r:all(abs(a-b)<=2 for a,b in zip(oracle.focused_bounds(f),self.bounds(root))) and self.painted(f,s,root),affected='title',semantic_layout={'view':root,'bounds':self.bounds(root),'focused':root})
         x,y,w,h=self.bounds(view)
         refocus=self.action('focus-moved-library',view,lambda:self.focus(view),
-            lambda f,s,r:all(abs(a-b)<=2 for a,b in zip(oracle.focused_bounds(f),self.bounds(view))) and self.painted(f,s,view),affected='title')
+            lambda f,s,r:all(abs(a-b)<=2 for a,b in zip(oracle.focused_bounds(f),self.bounds(view))) and self.painted(f,s,view),affected='title',semantic_layout={'view':view,'bounds':self.bounds(view),'focused':view})
         return [record,record2,focus,refocus]
     def open_file(self,path,name,predicate,timeout=45,affected='content',required_request=None):
         view=self.fresh_explorer();before=len(self.s.serial())
@@ -689,14 +719,16 @@ class Flow:
                     host_error=f'{type(error).__name__}: {error}';raise RuntimeError(host_error) from error
             return host
         return self.action(name,view,lambda:self.chord('ctrl','v'),complete,timeout=45)
-    def browser(self):
+    def browser(self,url="https://aluminos.test/assets/desktop-ux.html"):
+        if not url.startswith("https://aluminos.test/assets/"):raise ValueError("owned browser fixture required")
+        path=url.removeprefix("https://aluminos.test")
         self.open_launcher()
         frame,_,field=self.wait('browser-launcher-url-field',lambda f,s,r:oracle.launcher_address(f))
         before=frame;offset=len(self.s.serial());request_offset=len(self.s.requests());sent=self.now()
         x,y,w,h=field;self.click(x+w//2,y+h//2);self.chord('ctrl','a')
-        self.type('https://aluminos.test/assets/desktop-ux.html');self.key('ret')
+        self.type(url);self.key('ret')
         qmp=self.now()
-        frame,ns,_=self.wait('ordinary-https',lambda f,s,r:'GET /assets/desktop-ux.html status=200' in r[request_offset:] and oracle.browser_content(f,oracle.body_bounds(oracle.focused_bounds(f))),45)
+        frame,ns,_=self.wait('ordinary-https',lambda f,s,r:f'GET {path} status=200' in r[request_offset:] and oracle.browser_content(f,oracle.body_bounds(oracle.focused_bounds(f))),45)
         created=re.findall(r'shell-created id=(\d+) view=(\d+)',self.s.serial()[offset:])
         if not created:raise ValueError('no independent native browser identity')
         app,view=map(int,created[-1]);bounds=oracle.focused_bounds(frame);self.windows[view]={'app':app,'view':view,'bounds':bounds,'role':'browser'}
@@ -737,8 +769,8 @@ class Flow:
 
 
 def stage_subset(stages):
-    known=('initial','launcher','browse','geometry','png','text','audio','clipboard','browser','google','userflow','cleanup')
-    if stages is None:return tuple(name for name in known if name!='userflow')
+    known=('initial','launcher','browse','geometry','output','png','text','audio','clipboard','browser','google','userflow','window-progress','cleanup')
+    if stages is None:return tuple(name for name in known if name not in ('userflow','window-progress'))
     requested=stages.split(',') if isinstance(stages,str) else list(stages)
     if any(name not in known for name in requested):raise ValueError('unknown workload stage')
     selected=set(requested)|{'initial','cleanup'}
@@ -748,10 +780,11 @@ def stage_subset(stages):
 def run(session,library,origin,output,stages=None):
     flow=Flow(session,library,origin,output)
     plan=[('initial','initial-library',flow.initial),('launcher','launcher-second-library',flow.launcher),
-          ('browse','populated-browse',flow.browse),('geometry','title-drag-corner-resize',flow.geometry),
+          ('browse','populated-browse',flow.browse),('geometry','title-drag-corner-resize',flow.geometry),('output','output-reflow-transactions',flow.output_modes),
           ('png','png-open-rotate-original-reopen',flow.png),('text','text-display-edit-attempt',flow.text),
           ('audio','audio-open-output-attempt',flow.audio),('clipboard','clipboard-copy-move',flow.clipboard),
-          ('browser','ordinary-https-browser',flow.browser),('google','external-google-independent',flow.google),('userflow','application-directory-image',flow.userflow),('cleanup','cleanup',flow.cleanup)]
+          ('browser','ordinary-https-browser',flow.browser),('google','external-google-independent',flow.google),('userflow','application-directory-image',flow.userflow),
+          ('window-progress','independent-window-progress',lambda:window_progress.run(flow)),('cleanup','cleanup',flow.cleanup)]
     selected=stage_subset(stages)
     (flow.out/'workload-plan.json').write_text(json.dumps({'selected':selected,'skipped':[alias for alias,_,_ in plan if alias not in selected]},indent=2)+'\n')
     for alias,name,method in plan:

@@ -36,8 +36,8 @@ ShellBytes aluminos_shell_initial_url_v1();
 u32 aluminos_shell_focus_v1(u64);
 u32 aluminos_shell_open_application_v1(u32);
 u32 aluminos_shell_bounds_v1(u64,i32,i32,u32,u32);
-struct ShellRegion {i32 x,y;u32 width,height;};
-u32 aluminos_shell_regions_v1(ShellRegion const*,size_t);
+struct ShellRegion {i32 x,y;u32 width,height;u64 target;};
+u32 aluminos_shell_regions_v1(u64,ShellRegion const*,size_t);
 }
 namespace {
 u64 last_revision=0;
@@ -98,6 +98,7 @@ JS::ThrowCompletionOr<Value> snapshot(u64,JS::VM& vm)
     for (u32 i=0;i<data.count;++i) {auto window=aluminos_shell_window_v1(i);if (window.id) records.append({window,metadata(window.view)});}
     auto& realm=*vm.current_realm();auto result=JS::Object::create(realm,nullptr);
     put(*result,"revision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,metadata_revision));
+    put(*result,"layoutRevision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,data.revision));
     auto output=JS::Object::create(realm,nullptr);
     put(*output,"width"sv,Value(data.output_width));put(*output,"height"sv,Value(data.output_height));put(*result,"output"sv,output);
     put(*result,"focused"sv,data.focused?Value(JS::PrimitiveString::create_from_unsigned_integer(vm,data.focused)):JS::js_null());
@@ -123,7 +124,9 @@ JS::ThrowCompletionOr<Value> bounds(u64,JS::VM& vm) {
     return Value(id.has_value() && aluminos_shell_bounds_v1(id.value(),x,y,width,height));
 }
 JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
-    auto array=TRY(vm.argument(0).to_object(vm));
+    auto revision=TRY(vm.argument(0).to_string(vm)).to_number<u64>();
+    if (!revision.has_value()) return Value(false);
+    auto array=TRY(vm.argument(1).to_object(vm));
     auto count=TRY(TRY(array->get("length"_utf16_fly_string)).to_length(vm));
     Vector<ShellRegion> data;
     if (data.try_ensure_capacity(count).is_error()) return Value(false);
@@ -133,9 +136,10 @@ JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
         auto y=TRY(TRY(object->get("y"_utf16_fly_string)).to_i32(vm));
         auto width=TRY(TRY(object->get("width"_utf16_fly_string)).to_u32(vm));
         auto height=TRY(TRY(object->get("height"_utf16_fly_string)).to_u32(vm));
-        data.append({x,y,width,height});
+        auto target=TRY(TRY(object->get("target"_utf16_fly_string)).to_u32(vm));
+        data.append({x,y,width,height,target});
     }
-    return Value(aluminos_shell_regions_v1(data.data(),data.size())!=0);
+    return Value(aluminos_shell_regions_v1(revision.value(),data.data(),data.size())!=0);
 }
 HashTable<u64> browser_stops;
 ShellWindow window_by_id(u64 id) {
@@ -232,7 +236,7 @@ JS::ThrowCompletionOr<Value> open_application(u64,JS::VM& vm) {
 }
 void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
-    AluminOSShell::Method const methods[]={ {"setInteractiveRegions"sv,1,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
+    AluminOSShell::Method const methods[]={ {"commitFrame"sv,2,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
         {"openApplication"sv,1,open_application},{"createBrowser"sv,1,create_browser},{"close"sv,1,close_window},{"setBounds"sv,5,bounds},
         {"navigate"sv,2,navigate},{"back"sv,1,back},{"forward"sv,1,forward},{"reload"sv,1,reload} };
     AluminOSShell::install_bindings(realm,global,view,"aluminosShell"sv,methods);

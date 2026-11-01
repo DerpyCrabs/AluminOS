@@ -1,6 +1,26 @@
 """Correlate guest model revisions with the actual compositor publication."""
+def layout_presented_after(events, checkpoint, target):
+    from frame_layout import Layouts
+    layouts=Layouts()
+    inputs=[e for e in events if e['sequence']>checkpoint and e['kind']=='input']
+    if not inputs:return None
+    for event in events:
+        if event['sequence']<=inputs[0]['sequence']:continue
+        layouts.observe(event)
+        current=layouts.current
+        if current is None or current['sequence']!=event['sequence']:continue
+        bounds=current['windows'].get(target['view'])
+        if bounds is None or any(abs(a-b)>2 for a,b in zip(bounds,target['bounds'])):continue
+        if current['focused']!=target['focused']:continue
+        return event
+    return None
+
+
 def presented_after(events, checkpoint, view, kind):
     fresh=[e for e in events if e['sequence']>checkpoint]
+    inputs=[e for e in fresh if e['kind']=='input']
+    if not inputs:return None
+    fresh=[e for e in fresh if e['sequence']>=inputs[0]['sequence']]
     admitted={e['view'] for e in fresh if e['kind']=='view-create'}
     starts={(e['view'],e['operation'],e['detail']) for e in fresh if e['kind']=='operation-start'}
     for ready in fresh:
@@ -31,7 +51,7 @@ def summarize(action, events, reads):
     inputs=[e for e in selected if e['kind']=='input']
     if not inputs:return {'valid':False,'reason':'no guest input'}
     origin=inputs[0]['guest_ns'];view=action.get('view')
-    own=[e for e in selected if e['view']==view]
+    own=[e for e in selected if e['view']==view and e['sequence']>=inputs[0]['sequence']]
     if any(e['guest_ns']<origin for e in own):return {'valid':False,'reason':'event precedes input'}
     relative=lambda e:(e['guest_ns']-origin)/1e6
     operations={};finished=[]
@@ -47,12 +67,13 @@ def summarize(action, events, reads):
         frames=[e for e in own if e['kind']=='content-presented' and operation['ready_sequence']<=e['operation']<e['sequence']] if operation['outcome']=='content-ready' else []
         operation['input_to_scanout_ms']=relative(frames[0]) if frames else None
     expected=action.get('semantic_kind')
-    matching=[o for o in finished if o['kind']==expected and o['input_to_scanout_ms'] is not None]
+    matching=[o for o in finished if o['kind']==expected and o['duration_ms'] is not None and o['input_to_scanout_ms'] is not None]
+    layout=layout_presented_after(selected,lo,action['semantic_layout']) if action.get('semantic_layout') else None
     return {'valid':True,'view':view,'input_guest_ns':origin,'operations':finished,
         'pending_operations':len(operations),
         'view_create_ms':[relative(e) for e in own if e['kind']=='view-create'],
         'bridge_ready_ms':[relative(e) for e in own if e['kind']=='bridge-ready'],
         'paint_ready_ms':[relative(e) for e in own if e['kind']=='paint-ready'],
         'presented_ms':[relative(e) for e in own if e['kind'] in ('presented','content-presented')],
-        'input_to_scanout_ms':matching[0]['input_to_scanout_ms'] if len(matching)==1 else None,
+        'input_to_scanout_ms':relative(layout) if layout else matching[0]['input_to_scanout_ms'] if len(matching)==1 else None,
         'input_to_visible_ms':None}

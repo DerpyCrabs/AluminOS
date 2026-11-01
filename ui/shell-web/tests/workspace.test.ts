@@ -5,7 +5,7 @@ import type { Rect, ShellState, WindowRecord } from '../src/model.ts'
 const output = { width: 1024, height: 768 }
 const one: WindowRecord = { id: '9007199254740993', viewId: '5', title: 'One', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false }
 const two: WindowRecord = { ...one, id: '9007199254740994', viewId: '6', bounds: { x: 500, y: 200, width: 400, height: 300 } }
-const state = (windows = [one, two]): ShellState => ({ revision: '1', output, focused: one.id, windows })
+const state = (windows = [one, two]): ShellState => ({ revision: '1', layoutRevision: '1', output, focused: one.id, windows })
 test('maximize and restore use actual native geometry, preserving 64-bit identities and failed history', () => {
   const layout = new WorkspaceLayout(), calls: Rect[] = []
   const apply = (r: Rect) => { calls.push(r) }

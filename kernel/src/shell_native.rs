@@ -32,6 +32,7 @@ pub extern "C" fn aluminos_shell_focus_v1(id:u64)->u32 {
 unsafe extern "C" {
  fn aluminos_shell_v1_start_desktop(view:u64,html:*const u8,length:usize)->u32;
  fn aluminos_shell_v1_tick(view:u64);
+ fn aluminos_shell_v1_configure_ready(view:u64);
  fn aluminos_shell_v1_collect_retired_at_boundary();
  fn aluminos_shell_v1_retirement_due()->u32;
 }
@@ -54,6 +55,12 @@ pub fn start() {
   result.expect("local desktop native library startup");
  }
 }
+fn configure_applied(view:u64,generation:u64) {
+ shell_owner().state(|s|s.configure_applied(view,generation));
+ // SAFETY: completed resize on the fixed owner, live scalar identity, and the
+ // state borrow has ended before requesting native display-list recording.
+ unsafe {aluminos_shell_v1_configure_ready(view);}
+}
 pub fn tick() {
  crate::derp_native::poll();
  // SAFETY: outer owner pump returned; no callback, mask or native borrow spans it.
@@ -65,24 +72,20 @@ pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u
  let owner=shell_owner();owner.assert_owner();
  let Some((_,body_height))=crate::browser_input::view_content_size(width,height) else{return 0;};
  let resize=owner.state(|s|{
-  let (_,_,w,_,_)=s.window_registry.live().find(|(app,_,_,_,closing)|app.0==id && !closing)?;let old=s.desktop.bounds(w)?;
   let requested=aluminos_scene::Rect{x,y,width,height};
-  if aluminos_desktop::shell::fit_window(&s.desktop,requested).ok()?!=requested {return None;}
-  s.window_registry.set_bounds(&mut s.desktop,aluminos_desktop::shell::AppWindowId(id),requested).ok()?;
-  s.shell_revision=s.shell_revision.checked_add(1)?;
-  Some((old.width!=width||old.height!=height,w,width,body_height))
+  s.request_shell_bounds(id,requested)
  });
- let Some((changed,window,width,height))=resize else{return 0;};
- crate::browser_guest::native_failure(format_args!("shell-bounds id={id} x={x} y={y} width={width} height={}",height+36));
- if changed {owner.shell_resize_view(window,width,height);}1
+ let Some((window,generation))=resize else{return 0;};
+ crate::browser_guest::native_failure(format_args!("shell-bounds id={id} x={x} y={y} width={width} height={height}"));
+ if generation!=0 {owner.shell_resize_view(window,generation,width,body_height);}1
 }
 #[derive(Clone,Copy)]
 #[repr(C)]
-pub struct Region {pub x:i32,pub y:i32,pub width:u32,pub height:u32}
+pub struct Region {pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub target:u64}
 /// # Safety
 /// Owner-only C++ binder passes count initialized Region values borrowed for call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aluminos_shell_regions_v1(regions:*const Region,count:usize)->u32 {
+pub unsafe extern "C" fn aluminos_shell_regions_v1(revision:u64,regions:*const Region,count:usize)->u32 {
  let owner=shell_owner();owner.assert_owner();
  let Some(bytes)=count.checked_mul(core::mem::size_of::<Region>()).filter(|n|*n<=isize::MAX as usize) else{return 0;};
  if count!=0 && (regions.is_null() || (regions as usize)%core::mem::align_of::<Region>()!=0
@@ -94,9 +97,13 @@ pub unsafe extern "C" fn aluminos_shell_regions_v1(regions:*const Region,count:u
   crate::browser_guest::native_failure(format_args!("shell-regions count={count}"));
   for r in input {crate::browser_guest::native_failure(format_args!("shell-region x={} y={} width={} height={}",r.x,r.y,r.width,r.height));}
  }
- owner.state(|s|{let mut owned=alloc::vec::Vec::new();if owned.try_reserve_exact(count).is_err(){return 0;}
-  owned.extend(input.iter().map(|r|aluminos_scene::Rect{x:r.x,y:r.y,width:r.width,height:r.height}));
-  u32::from(s.desktop.set_shell_interactive_regions(owned).is_ok())})
+ let mut owned=alloc::vec::Vec::new();if owned.try_reserve_exact(count).is_err(){return 0;}
+  let mut controls=alloc::vec::Vec::new();if controls.try_reserve_exact(count).is_err(){return 0;}
+  for r in input {
+   let rect=aluminos_scene::Rect{x:r.x,y:r.y,width:r.width,height:r.height};
+   if r.target==0 {owned.push(rect);}else{controls.push((r.target,rect));}
+  }
+  u32::from(owner.submit_shell_frame(revision,owned,controls))
 }
 
 #[repr(C)]
@@ -134,6 +141,11 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
  let window=match command {Command::ViewPointer{window,..}|Command::ViewKey{window,..}|Command::ViewFocus{window,..}=>window,Command::ViewResize{window,..}=>Some(window),_=>return None};
  let view=owner.state(|s| match window {Some(window)=>s.window_registry.live().find(|(_,_,w,_,closing)|*w==window && !closing).map(|(_,v,_,_,_)|v.0),None=>s.shell_view});
  let Some(view)=view else{return Some(Ok(Dispatch::Rejected(2)));};
+ // A down/move/wheel measured against a retained pre-resize frame cannot
+ // target the newly configured document. Releases/leave still drain held input.
+ if !crate::browser_input::pointer_matches_configure(command,owner.state(|s|s.applied_configure(view))) {
+  return Some(Ok(Dispatch::Rejected(2)));
+ }
  if view==1 {
   let legacy=match command {
    Command::ViewPointer{kind:4,x,y,buttons,modifiers,dx,dy,..}=>Command::Wheel{x,y,buttons,modifiers,dx,dy},
@@ -141,7 +153,11 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
    Command::ViewKey{key,state,modifiers,..}=>Command::Key{key,state,modifiers},
    Command::ViewFocus{active,..}=>Command::Focus(active),
    Command::ViewResize{width,height,..}=>Command::Resize{width,height},_=>unreachable!()};
-  return Some(crate::browser_input::dispatch(legacy));
+  let result=crate::browser_input::dispatch(legacy);
+  if matches!(result,Ok(Dispatch::Completed)) {
+   if let Command::ViewResize{generation,..}=command {configure_applied(view,generation);}
+  }
+  return Some(result);
  }
  // SAFETY: fixed engine owner, no state/desktop/input borrow or outer mask;
  // numeric native identities are live and all event values are bounded by seat.
@@ -154,6 +170,9 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
    aluminos_shell_v1_dispatch_key(view,key,encoded,scalar,repeat,aluminos_browser_interaction::KeyEvent{key:kind,us_label:label,pressed:u32::from(state!=aluminos_input::KeyState::Released),modifiers})
   },
   Command::ViewResize{width,height,..}=>aluminos_shell_v1_resize(view,width,height),_=>unreachable!()}};
+ if status==0 {
+  if let Command::ViewResize{generation,..}=command {configure_applied(view,generation);}
+ }
  Some(crate::browser_input::view_disposition(command,status))
 }
 
@@ -189,6 +208,7 @@ pub extern "C" fn aluminos_shell_finish_browser_close_v1(view:u64,proof:u32)->u3
   let Some(index)=s.shell_browser_closes.iter().position(|(v,_)|*v==view) else{return false;};
   let (_,token)=s.shell_browser_closes[index];
   if s.window_registry.finish_close(&mut s.desktop,token,true)!=Ok(true) {return false;}
+  s.retire_configures();
   s.shell_browser_closes.remove(index);s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
   true
  });

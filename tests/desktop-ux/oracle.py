@@ -57,8 +57,31 @@ def content(frame, body):
     return (x + 8, y + min(76, h // 3), max(1, w - 32), max(1, h - min(76, h // 3) - 24))
 
 
+class ObservedFrame(tuple):
+    def __new__(cls, frame, layout):
+        result=super().__new__(cls,frame)
+        result.presented_layout=layout
+        return result
+
+
+def control_bounds(frame,target):
+    layout=getattr(frame,'presented_layout',None)
+    if layout is None:raise ValueError('no stable scanout layout for this capture')
+    bounds=layout['controls'].get(target)
+    if bounds is None:raise ValueError('control is not in the presented frame')
+    region_bytes(frame,bounds)
+    return bounds
+
+
 def focused_bounds(frame):
-    """Measure ordinary shell CSS title + resize handle; no taskbar slot guess."""
+    """Use the scanout transaction; legacy pixel fixtures remain independently testable."""
+    if hasattr(frame,'presented_layout'):
+        layout=frame.presented_layout
+        if layout is None:raise ValueError('no stable scanout layout for this capture')
+        bounds=layout['windows'].get(layout['focused'])
+        if bounds is None:raise ValueError('no presented focused window')
+        region_bytes(frame,bounds)
+        return bounds
     width, height, pixels = frame
     def rgb(x, y): return pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
     def focused(value): return abs(value[0]-55)<=2 and abs(value[1]-122)<=2 and abs(value[2]-190)<=2
@@ -204,6 +227,7 @@ def text_content(frame, body, target='aarch64'):
 
 
 def launcher_address(frame):
+    if hasattr(frame,"presented_layout"):return control_bounds(frame,1)
     width,height,pixels=frame
     if len(pixels)!=width*height*3 or not launcher_open(frame):
         raise ValueError('no current normal launcher')
@@ -244,6 +268,8 @@ def launcher_address(frame):
 
 
 def launcher_open(frame):
+    if hasattr(frame,"presented_layout"):
+        return frame.presented_layout is not None and 1 in frame.presented_layout["controls"]
     width,height,pixels=frame
     return width>354 and height>400 and all(pixels[(y*width+20)*3:(y*width+20)*3+3]==b'\x1b\x29\x3c' for y in (80,120,180,250))
 

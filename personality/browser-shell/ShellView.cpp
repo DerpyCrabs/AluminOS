@@ -19,6 +19,40 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 namespace AluminOSShell {
+// LibWeb's rendering opportunity is global to the owner event loop.
+// Keep one clock, including when multiple native windows are open.
+class RenderPulse {
+public:
+    void add(u64 id)
+    {
+        VERIFY(!m_views.contains_slow(id));
+        m_views.append(id);
+        if (m_timer) return;
+        m_timer = Core::Timer::create_repeating(16, [this] {
+            // Input callbacks may close windows or create a new one.
+            auto views = m_views;
+            for (auto id : views) {
+                if (m_views.contains_slow(id)) poll_input_key(id);
+            }
+            if (!m_views.is_empty())
+                Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
+        });
+        m_timer->start();
+    }
+    void remove(u64 id)
+    {
+        m_views.remove_first_matching([id](auto view) { return view == id; });
+        if (m_views.is_empty() && m_timer) {
+            m_timer->stop();
+            m_timer = nullptr;
+        }
+    }
+private:
+    Vector<u64> m_views;
+    RefPtr<Core::Timer> m_timer;
+};
+static RenderPulse s_render_pulse;
+
 GC_DEFINE_ALLOCATOR(ShellView);
 ShellView::ShellView(u64 id, Gfx::Palette palette, Web::DevicePixelRect screen, InstallBindings install, ViewProfile const* profile)
     : m_profile(profile), m_id(id), m_palette(move(palette)), m_screen(screen)
@@ -29,7 +63,7 @@ ShellView::ShellView(u64 id, Gfx::Palette palette, Web::DevicePixelRect screen, 
     m_install = install;
     m_interaction=make<InteractionState>(*this);
 }
-ShellView::~ShellView() = default;
+ShellView::~ShellView() { s_render_pulse.remove(m_id); }
 void ShellView::page_did_create_new_document(Web::DOM::Document& document)
 {
     // Document construction precedes parsing scripts, so native methods exist
@@ -45,13 +79,7 @@ Web::WebIDL::ExceptionOr<void> ShellView::initialize_page(JS::VM& vm)
     // LibWeb excludes hidden documents from its rendering update.
     m_page->top_level_traversable()->set_system_visibility_state(Web::HTML::VisibilityState::Visible);
     resize(m_screen.size());
-    // Match WebContent::PageClient's rendering opportunities. Navigation and
-    // DOM edits do not themselves drive this host refresh cadence.
-    m_paint_refresh_timer = Core::Timer::create_repeating(16, [id=m_id] {
-        poll_input_key(id);
-        Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
-    });
-    m_paint_refresh_timer->start();
+    s_render_pulse.add(m_id);
     return {};
 }
 void ShellView::visit_edges(JS::Cell::Visitor& visitor)
@@ -121,8 +149,7 @@ void ShellView::close()
     m_inputs.clear();
     VERIFY(m_interaction->run(InteractionState::Blur)==0);
     m_open = false;
-    if (m_paint_refresh_timer) m_paint_refresh_timer->stop();
-    m_paint_refresh_timer = nullptr;
+    s_render_pulse.remove(m_id);
     if (m_page && m_page->top_level_traversable_is_initialized()) {
         // This pinned Document::abort leaves cancellation of document Fetches
         // unimplemented. A UI-only view owns these producers: stop their public

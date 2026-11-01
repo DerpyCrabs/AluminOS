@@ -18,6 +18,7 @@ test('compiled shell routes controls through native identities and refreshes on 
   window.matchMedia = () => systemPreference
   const calls: unknown[][] = []
   const regions: unknown[] = []
+  const commits: string[] = []
   let appLaunchAccepted = false
   let focusAccepted = true
   let nextFocusState: ShellState | undefined
@@ -36,13 +37,13 @@ test('compiled shell routes controls through native identities and refreshes on 
   const assertRegions = (extra: readonly Rect[] = []) => assert.deepEqual(ordered(regions.at(-1) as Rect[]), ordered([
     ...chromeRegions, { x: 0, y: 0, width: 1024, height: 40 }, ...extra,
   ]))
-  let state: ShellState = { revision: '1', output: { width: 1024, height: 768 }, focused: '9007199254740993', windows: [
+  let state: ShellState = { revision: '1', layoutRevision: '1', output: { width: 1024, height: 768 }, focused: '9007199254740993', windows: [
     { id: '9007199254740993', viewId: '9007199254740995', title: 'Notes', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false },
     { id: '9007199254740994', viewId: '9007199254740996', title: 'Web', url: 'https://ladybird.org', bounds: { x: 600, y: 80, width: 400, height: 300 }, role: 'browser', closing: false, canGoBack: true, canGoForward: false },
   ] }
   const bridge: ShellBridge = {
     snapshot: () => state,
-    setInteractiveRegions: value => { regions.push(value); return true },
+    commitFrame: (revision, value) => { commits.push(revision); regions.push(value); return true },
     createBrowser: url => { calls.push(['createBrowser', url]); return true },
     openApplication: id => { calls.push(['openApplication', id]); return appLaunchAccepted },
     navigate: (id, url) => { calls.push(['navigate', id, url]); return true },
@@ -73,6 +74,12 @@ test('compiled shell routes controls through native identities and refreshes on 
       assert.equal(document.querySelector(selector)?.namespaceURI, 'http://www.w3.org/2000/svg', selector)
     }
     assertRegions()
+    const commitCount = commits.length
+    state = { ...state, revision: 'new-layout-same-regions', layoutRevision: '2' }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.ok(commits.length > commitCount, 'unchanged rectangles still commit a new native layout identity')
+    assert.equal(commits.at(-1), '2')
     const initialWindows = state.windows
     state = { ...state, revision: 'raised-window', windows: [initialWindows[1], initialWindows[0]] }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
@@ -417,7 +424,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     await settle()
     assert.equal(document.querySelector('.window-title'), null)
     assert.equal(document.querySelectorAll('.task').length, 0)
-    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 800, height: 40 }], 'removed chrome releases its native input and mask regions')
+    assert.deepEqual(regions.at(-1), [{ x: 0, y: 0, width: 800, height: 40, target: 0 }], 'removed chrome releases its native input and mask regions')
   } finally {
     window.dispatchEvent(new window.Event('blur'))
     await window.happyDOM.close()

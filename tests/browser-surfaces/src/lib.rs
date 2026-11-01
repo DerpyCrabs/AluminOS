@@ -6,6 +6,39 @@ mod surfaces;
 mod tests {
     use super::surfaces::{Registry,Layout};
     #[test]
+    fn stalled_writer_and_retained_front_do_not_block_another_window() {
+        let pool=Registry::new();
+        let front=pool.create(1,8,8,11).unwrap();
+        pool.bind(front.handle,101,11).unwrap();
+        pool.finish(front.handle,11).unwrap();
+        let previous=pool.image(1,front.pixels as usize).unwrap();
+        let front_address=previous.bytes().as_ptr();
+        // Window 1 keeps showing its old frame while its other buffer remains
+        // in Writing. No wait or global "all windows ready" barrier is needed.
+        let unfinished=pool.create(1,8,8,11).unwrap();
+        pool.bind(unfinished.handle,102,11).unwrap();
+        assert!(pool.image(1,unfinished.pixels as usize).is_err());
+        assert!(pool.begin(101,11).is_err());
+        let peer=pool.create(2,8,8,22).unwrap();
+        pool.bind(peer.handle,201,22).unwrap();
+        pool.finish(peer.handle,22).unwrap();
+        for _ in 0..32 {
+            let reader=pool.image(2,peer.pixels as usize).unwrap();
+            assert!(pool.begin(201,22).is_err());
+            drop(reader);
+            pool.begin(201,22).unwrap();
+            pool.finish(peer.handle,22).unwrap();
+            assert_eq!(previous.bytes().as_ptr(),front_address);
+        }
+        // Returning from raster/paint is not a buffer-release fence. The last
+        // reader, including a cropped view, must actually retire before reuse.
+        let cropped=previous.region(1,1,4,4).unwrap();
+        drop(previous);
+        assert!(pool.begin(101,11).is_err());
+        drop(cropped);
+        pool.begin(101,11).unwrap();
+    }
+    #[test]
     fn chrome_cache_obeys_reader_exclusion_and_foreign_stride() {
         for (x,width,expected) in [(0,64,true),(0,60,false),(4,60,false)] {
             let pool=Registry::new();

@@ -12,9 +12,9 @@ pub fn shell_redraw(events: &[Event]) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
-    ViewResize {window:WindowId,width:u32,height:u32},
+    ViewResize {window:WindowId,generation:u64,width:u32,height:u32},
     ViewFocus {window:Option<WindowId>,active:bool},
-    ViewPointer { window:Option<WindowId>,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32 },
+    ViewPointer { window:Option<WindowId>,configure:u64,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32 },
     ViewKey { window:Option<WindowId>,key:Key,state:KeyState,modifiers:u32 },
     AddressFocus,
     Focus(bool),
@@ -22,6 +22,12 @@ pub enum Command {
     Pointer { kind:u32, x:i32, y:i32, button:u32, buttons:u32, modifiers:u32 },
     Key { key:Key, state:KeyState, modifiers:u32 },
     Wheel { x:i32, y:i32, dx:i32, dy:i32, buttons:u32, modifiers:u32 },
+}
+pub fn pointer_matches_configure(command:Command,applied:u64)->bool {
+    match command {
+        Command::ViewPointer{configure,kind:0|2|4|5,..}=>configure==applied,
+        _=>true,
+    }
 }
 fn queue_view_pointer(out:&mut VecDeque<Command>,command:Command) {
     // The front may be in a foreign call which reenters physical polling.
@@ -89,8 +95,8 @@ impl Seat {
     fn release_pointer(&mut self,out:&mut VecDeque<Command>) {
         if self.shell_mode {
             let target=self.view_capture.or(self.view_inside).unwrap_or(None);
-            for button in [1,2,4,8,16] {if self.buttons&button!=0 {self.buttons&=!button;out.push_back(Command::ViewPointer{window:target,kind:1,x:0,y:0,button,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}}
-            if let Some(window)=self.view_inside {out.push_back(Command::ViewPointer{window,kind:3,x:0,y:0,button:0,buttons:0,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
+            for button in [1,2,4,8,16] {if self.buttons&button!=0 {self.buttons&=!button;out.push_back(Command::ViewPointer{window:target,configure:0,kind:1,x:0,y:0,button,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}}
+            if let Some(window)=self.view_inside {out.push_back(Command::ViewPointer{window,configure:0,kind:3,x:0,y:0,button:0,buttons:0,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
             self.view_inside=None;self.view_capture=None;self.system_primary=false;return;
         }
 
@@ -125,14 +131,15 @@ impl Seat {
     fn view_pointer(&mut self,desktop:&Desktop,primary:WindowId,button:Option<(Button,bool)>,wheel:Option<(i32,i32)>,out:&mut VecDeque<Command>) {
         let Some(p)=desktop.pointer() else{return;};
         let hit=if desktop.shell_interactive_hit(p) || desktop.pointer_capture().is_some() {None} else {
-            desktop.ordered_window_ids().rev().find(|&id|desktop.bounds(id).is_some_and(|b|
+            desktop.input_window_ids().rev().find(|&id|desktop.input_bounds(id).is_some_and(|b|
                 p.x>=b.x && p.y>=b.y && i64::from(p.x)<i64::from(b.x)+i64::from(b.width)
                 && i64::from(p.y)<i64::from(b.y)+i64::from(b.height)))
-                .filter(|&id|desktop.bounds(id).is_some_and(|b|p.y>=b.y+36))
+                .filter(|&id|desktop.input_bounds(id).is_some_and(|b|p.y>=b.y+36))
         };
         let target=self.view_capture.unwrap_or(hit);
-        let coordinate=|target:Option<WindowId>|target.and_then(|id|desktop.bounds(id)).map_or((p.x,p.y),|b|(p.x-b.x,p.y-b.y-36));
+        let coordinate=|target:Option<WindowId>|target.and_then(|id|desktop.input_bounds(id)).map_or((p.x,p.y),|b|(p.x-b.x,p.y-b.y-36));
         let (x,y)=coordinate(target);
+        let configure=target.and_then(|id|desktop.input_configure(id)).unwrap_or(0);
         let modifiers=browser_modifiers(self.modifiers());
         if let Some((button,down))=button {
             // Desktop may decline a raise under metadata exhaustion. A hit is
@@ -144,15 +151,15 @@ impl Seat {
                 self.buttons|=bit;
                 if button==Button::Primary {self.focus_view(target,primary,out);}
             }else{if self.buttons&bit==0{return;}self.buttons&=!bit;}
-            out.push_back(Command::ViewPointer{window:target,kind:if down{0}else{1},x,y,button:bit,buttons:self.buttons,modifiers,dx:0,dy:0});
+            out.push_back(Command::ViewPointer{window:target,configure,kind:if down{0}else{1},x,y,button:bit,buttons:self.buttons,modifiers,dx:0,dy:0});
             if self.buttons==0 {self.view_capture=None;}
         }else{
             if self.view_inside.is_some_and(|old|old!=target) {
                 let old=self.view_inside.unwrap();let (x,y)=coordinate(old);
-                out.push_back(Command::ViewPointer{window:old,kind:3,x,y,button:0,buttons:self.buttons,modifiers,dx:0,dy:0});
+                out.push_back(Command::ViewPointer{window:old,configure:old.and_then(|id|desktop.input_configure(id)).unwrap_or(0),kind:3,x,y,button:0,buttons:self.buttons,modifiers,dx:0,dy:0});
             }
             let (dx,dy)=wheel.unwrap_or((0,0));
-            queue_view_pointer(out,Command::ViewPointer{window:target,kind:if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
+            queue_view_pointer(out,Command::ViewPointer{window:target,configure,kind:if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
         }
         self.view_inside=Some(target);
     }

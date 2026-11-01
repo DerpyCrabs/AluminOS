@@ -16,8 +16,8 @@ run('valid',commands,assets,True)
 metadata=json.loads((out/'valid/inputs.json').read_text());assert metadata['upstream_compile_commands_sha256']==expected and metadata['architecture']==target
 manifest=json.loads((out/'valid/assets-manifest.json').read_text())['files'];assert 'index.html' in manifest
 rows=json.loads((out/'valid/compile_commands.json').read_text())
-assert len(rows)==2
-assert {Path(row['file']).name for row in rows}=={'NativeView.cpp','RenderingThread.cpp'}
+assert len(rows)==7
+assert {Path(row['file']).name for row in rows}=={'NativeView.cpp','RenderingThread.cpp','Navigable.cpp','Parser.cpp','Heap.cpp','CellAllocator.cpp','Performance.cpp'}
 assert all(f'--target={target}-unknown-aluminos' in row['command'] for row in rows)
 bad=out/'bad.json';bad.write_text('[]');run('wrong-db',bad,assets,False)
 link=out/'linked-assets';link.symlink_to(assets,target_is_directory=True);run('symlink',commands,link,False)

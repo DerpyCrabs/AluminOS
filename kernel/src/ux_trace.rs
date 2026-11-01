@@ -54,7 +54,7 @@ pub fn record(ns:u64,kind:u64,view:u64,operation:u64,detail:u64) {
         BUFFER.dropped.fetch_add(1,Ordering::Relaxed);return;
     }
     BUFFER.append(ns,kind,view,operation,detail);
-    if kind==10 {MODEL_REVISION.store(BUFFER.sequence.load(Ordering::Relaxed),Ordering::Release); }
+    if kind==10 || kind==22 {MODEL_REVISION.store(BUFFER.sequence.load(Ordering::Relaxed),Ordering::Release); }
     WRITER.store(false,Ordering::Release);
 }
 pub fn location(image_physical:u64,image_virtual:u64)->(u64,usize) {

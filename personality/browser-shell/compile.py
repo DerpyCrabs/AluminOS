@@ -23,7 +23,7 @@ output=args.output.resolve()
 if not any(part in ('target','artifacts') for part in output.parts):
     raise SystemExit('generated output requires target/ or artifacts/')
 output.mkdir(parents=True,exist_ok=True)
-environment=dict(os.environ,LD_LIBRARY_PATH=str(libraries),PYTHONDONTWRITEBYTECODE='1')
+environment=dict(os.environ,LD_LIBRARY_PATH=str(libraries),PYTHONDONTWRITEBYTECODE='1',CCACHE_COMPILERCHECK='content')
 for key in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH'):environment.pop(key,None)
 include,headers=stage_headers(source.parents[1],output,arch)
 records={'headers':headers,'target':arch,'compiler':sha(compiler),'compile_commands':sha(args.compile_commands),
@@ -37,9 +37,20 @@ for name in ('ShellView','Bindings','Embedding','NativeBridge'):
     command[command.index('-o')+1]=str(output/(name+'.o'))
     command[command.index('-c')+1]=str(source/(name+'.cpp'))
     records['sources'][name+'.cpp']=sha(source/(name+'.cpp'))
+    command=['ccache', *command]
     (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
     print(shlex.join(command),flush=True)
     subprocess.run(command,cwd=entry['directory'],env=environment,check=True)
 from render_trace import compile_renderer
 records['renderer']=compile_renderer(args.compile_commands,output,arch,environment)
+from frame_recording import compile_recording
+records['frame_recording']=compile_recording(args.compile_commands,output,arch,environment)
+from heap_context import compile_allocators
+records["heap_allocators"]=compile_allocators(args.compile_commands,output,arch,environment)
+from gc_roots import compile_collector
+records['collector']=compile_collector(args.compile_commands,output,arch,environment)
+from user_timing import compile_observer
+records["user_timing"]=compile_observer(args.compile_commands,output,arch,environment)
+from module_validation import compile_module
+records['module_validation']=compile_module(args.compile_commands,output,arch,environment)
 (output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')

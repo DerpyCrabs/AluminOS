@@ -9,6 +9,11 @@
 #include "source/personality/browser-shell/ThemeLoadDiagnostic.h"
 using u64=uint64_t;using u32=uint32_t;using std::move;
 static bool forbid_allocation;static unsigned allocation_attempts,logs,theme_calls,palette_calls,vm_calls,heap_calls,page_calls,closes;
+static unsigned trace_calls;
+namespace AluminOSShell::Trace {
+enum Kind { ViewCreate=4 };
+void record(Kind kind,u64 view) { assert(kind==ViewCreate && (view==7 || view==8));++trace_calls; }
+}
 static char message[1024];
 static void forbidden(){++allocation_attempts;static constexpr char text[]="diagnostic allocated\n";write(2,text,sizeof(text)-1);_exit(88);}
 extern "C" void* __real_malloc(size_t);extern "C" void* __real_calloc(size_t,size_t);extern "C" void* __real_realloc(void*,size_t);extern "C" void __real_free(void*);
@@ -78,6 +83,7 @@ int main(int argc,char**argv){
     bool invalid_id=!strcmp(scenario,"invalid"),invalid_size=!strcmp(scenario,"dimensions");
     bool invalid=invalid_id||invalid_size;
     forbid_allocation=true;auto status=initialize_client(invalid_id?7:8,invalid_size?0:800,600,nullptr,nullptr,output);forbid_allocation=false;
+    assert(trace_calls==EXPECT_TRACE);
     assert(!allocation_attempts);
     if(invalid){assert(status==1&&!output&&last_view==7&&theme_calls==0&&logs==0&&vm_calls==0);return 0;}
     if(!theme_error){

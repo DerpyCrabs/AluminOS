@@ -8,6 +8,7 @@ extern "C" {
 uint32_t aluminos_shell_v1_create(uint64_t view, uint32_t width, uint32_t height,
     const uint8_t* html, size_t length, AluminOSShell::ShellView::InstallBindings);
 uint32_t aluminos_shell_v1_close(uint64_t view);
+void aluminos_shell_v1_configure_ready(uint64_t id);
 uint32_t aluminos_shell_v1_resize(uint64_t view, uint32_t width, uint32_t height);
 uint32_t aluminos_shell_v1_key(uint64_t view, uint32_t down, uint32_t key, uint32_t modifiers, uint32_t scalar, uint32_t repeat);
 uint32_t aluminos_shell_v1_pointer(uint64_t view, uint32_t kind, int32_t x, int32_t y, uint32_t button, uint32_t buttons, uint32_t modifiers, int32_t wheel_x, int32_t wheel_y);

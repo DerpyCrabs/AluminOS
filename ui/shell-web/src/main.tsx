@@ -123,18 +123,26 @@ function selectInOs() {
   serverAction(connection => connection.selectInOs())
 }
 function publishRegions() {
-  const output = owner.read().state?.output
-  if (!output) return
-  const regions: Rect[] = []
+  const state = owner.read().state
+  if (!state || document.querySelector('.desktop')?.getAttribute('data-layout-revision') !== state.layoutRevision) return
+  const output = state.output
+  const regions: (Rect & { target: number })[] = []
   for (const element of promotedElements) {
     const b = element.getBoundingClientRect()
     const x = Math.max(0, Math.floor(b.left)), y = Math.max(0, Math.floor(b.top))
     const right = Math.min(output.width, Math.ceil(b.right)), bottom = Math.min(output.height, Math.ceil(b.bottom))
-    if (right > x && bottom > y) regions.push({ x, y, width: right - x, height: bottom - y })
+    if (right > x && bottom > y) regions.push({ x, y, width: right - x, height: bottom - y, target: 0 })
   }
-  const signature = regions.map(r => `${r.x},${r.y},${r.width},${r.height}`).join(';')
+  // These stable semantic targets travel with the raster, not the current DOM.
+  for (const [target, selector] of [[1, '#address'], [2, '[data-application="derp"]'], [3, '.launcher-toggle']] as const) {
+    const element = document.querySelector<HTMLElement>(selector)
+    if (!element || element.hasAttribute('disabled')) continue
+    const b = element.getBoundingClientRect()
+    if (b.width > 0 && b.height > 0) regions.push({ x: Math.floor(b.left), y: Math.floor(b.top), width: Math.ceil(b.width), height: Math.ceil(b.height), target })
+  }
+  const signature = state.layoutRevision + ':' + regions.map(r => `${r.target},${r.x},${r.y},${r.width},${r.height}`).join(';')
   if (signature === regionSignature) return
-  perform(() => { accepted(bridge().setInteractiveRegions(regions)); regionSignature = signature })
+  perform(() => { if (bridge().commitFrame(state.layoutRevision, regions)) regionSignature = signature })
 }
 const promotedSurface = domMount((element: HTMLElement) => {
   promotedElements.add(element)
@@ -192,7 +200,7 @@ function chrome(state: ShellState) {
 const App = view<Model>(model => {
   const state = model.state
   if (!state) return <main class="connection"><span class="brand">AluminOS</span><p role="status">{model.error || 'Connecting to your desktop…'}</p></main>
-  return <main class="desktop" aria-label="AluminOS desktop">
+  return <main class="desktop" aria-label="AluminOS desktop" data-layout-revision={state.layoutRevision}>
     {list(desktopRegions(state), key, region => <div class="wallpaper" style={position(region)} />)}
     {list(chrome(state), piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)} use={promotedSurface}>
       {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onPointerDown={(e: PointerEvent) => start(e, piece.item, false)} onDblClick={(e: MouseEvent) => { if (!(e.target as Element).closest('button, input, form')) maximize(piece.item.id) }}>
@@ -232,8 +240,14 @@ const App = view<Model>(model => {
   </main>
 })
 Effect.runFork(Effect.scoped(Effect.gen(function* () {
+  const root = document.getElementById('root')
+  if (!root) throw new Error('Missing shell root')
   yield* Effect.addFinalizer(() => owner.close())
   yield* Effect.acquireRelease(Effect.sync(() => {
+    // Mutation observers run at the microtask checkpoint before rendering.
+    // Measure the applied DOM, including moves that do not trigger ResizeObserver.
+    const observer = new MutationObserver(publishRegions)
+    observer.observe(root, { subtree: true, childList: true, attributes: true })
     window.addEventListener('aluminos-shell-state', refresh)
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', end)
@@ -244,7 +258,9 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
     window.addEventListener('keydown', dismissLauncher)
     systemPreference = window.matchMedia('(prefers-color-scheme: dark)')
     systemPreference.addEventListener('change', systemThemeChanged)
-  }), () => Effect.sync(() => {
+    return observer
+  }), observer => Effect.sync(() => {
+    observer.disconnect()
     window.removeEventListener('aluminos-shell-state', refresh)
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', end)
@@ -258,8 +274,6 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
     focusLauncherAddress = false
     gesture = undefined
   }))
-  const root = document.getElementById('root')
-  if (!root) throw new Error('Missing shell root')
   let theme = DEFAULT_THEME
   try { theme = readTheme(window.localStorage) } catch { /* Opaque document storage. */ }
   applyTheme(theme); owner.patch({ theme })

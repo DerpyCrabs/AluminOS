@@ -5,12 +5,12 @@ export interface WindowRecord {
   readonly canGoBack?: boolean; readonly canGoForward?: boolean
 }
 export interface ShellState {
-  readonly revision: string; readonly output: { readonly width: number; readonly height: number }
+  readonly revision: string; readonly layoutRevision: string; readonly output: { readonly width: number; readonly height: number }
   readonly focused: string | null; readonly windows: readonly WindowRecord[]
 }
 export interface ShellBridge {
   snapshot(): ShellState
-  setInteractiveRegions(regions: readonly Rect[]): boolean
+  commitFrame(layoutRevision: string, regions: readonly (Rect & { readonly target?: number })[]): boolean
   createBrowser(url: string): boolean
   openApplication(application: 'derp'): boolean
   navigate(id: string, url: string): boolean
