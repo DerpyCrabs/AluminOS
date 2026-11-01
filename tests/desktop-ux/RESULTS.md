@@ -1,5 +1,15 @@
 # Desktop UX baseline: findings and next fixes
 
+The separate reviewed [Memory05 pair](MEMORY05.md#observed-pair) completed once
+on frozen9ed source: eager passes6/11 stages then fails native aligned backing
+allocation during audio; reserve passes8/11 including exact text save, the
+existing waveform gate and ordinary HTTPS. Reserve clipboard copy is incomplete,
+Google blocks on the visible filled-launcher-field oracle, and workflow cleanup
+is partial. Both remain **unqualified**, despite wrapper/QEMU exit0 and successful
+owned process cleanup. All raw failures remain in Spark1's `target/memory05/`;
+no repair or retry followed. The older Memory04 failures below are unchanged
+and no cause is assigned to its reserve stall.
+
 The owned display preflight now distinguishes an already-active initial extent
 from a requested change. Only an exact VNC initial/requested match permits latest
 full-serial native and Page extents plus a newly captured complete PPM; a changed

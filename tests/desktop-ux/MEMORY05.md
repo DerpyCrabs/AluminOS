@@ -1,10 +1,10 @@
-# Memory05: staged matched runtime/allocator experiment
+# Memory05: matched runtime/allocator experiment
 
-Status: composition/admission only. No Memory05 image or guest has been built
-or launched. The parent's separate uninstrumented runtime20 gate is released;
-parent source/candidate/plan review is still required before guest execution. Memory04's
-eager OOM and reserve Loading-editor stall remain failed/unqualified; this new
-experiment neither reruns nor relabels them.
+Status: one reviewed eager/reserve pair completed; **both remain unqualified**.
+The parent released the exact source/candidate/plan after its runtime20 gate.
+No repair, retry, source switch or extra matrix occurred. Memory04's eager OOM
+and reserve Loading-editor stall remain failed/unqualified; this new experiment
+neither reruns nor relabels them or establishes the old stall's cause.
 
 Both explicit candidates are in Spark1's owned store
 `/home/crab/Projects/AluminOS-perf-20261031-t3-e47bbcd0/target/memory05-inputs01`:
@@ -33,7 +33,68 @@ contract also passes in `target/memory05-xtask-default02.log`; the earlier
 zero-test filter receipt is retained as `default01`. No shared `main.rs` edit
 is needed.
 
-## Prospective workflow
+## Observed pair
+
+Both builds use source `9ed43bee9a84d493dff1b9b505690f1987ba0bb5`, full source
+manifest `9bab15c3e974d60ba027d0f6e18ed5be9407608c830a2c377603feb3f6455877`,
+and reviewed immutable plan
+`ce37d13007d69a14f212207f15df60de3a9121e19f6c169754d3ddf67d3b4850`.
+Source was verified before each two-job build. Actual build inputs differ only
+in libc occurrences 421/422; all other 77 leaves match. Both use legacy idle,
+one KVM CPU, 8GiB, actual 1920×1080 extent/paint gates and byte-matched fixtures.
+
+| Arm | Passed / required stages | Outcome |
+|---|---:|---|
+| Eager cb26 | 6 / 11 | OOM during audio loading; later guest stages fail and workflow cleanup is partial. |
+| Reserve 099c | 8 / 11 | Clipboard copy, Google launcher qualification and workflow cleanup block. No observed native OOM/fatal. |
+
+Both pass initial/second Library, Source browsing, geometry/focus, PNG
+open/rotate/original/reopen, and text display/exact save. Both saved the exact
+38-byte original-plus-`ux saved\n` document; its rendered text was inspected.
+Eager then records three failed 65,536-page/256MiB aligned backing allocations,
+followed by `ByteStringImpl.cpp:52` slot verification failure. This is a native
+OOM control, not a 256MiB string claim or a host/helper admission failure.
+
+Reserve additionally passes the existing waveform gate and ordinary HTTPS
+browser. The audio capture shows 4/4 seconds and the end-position thumb; the
+existing live-prefix qualifier records 176,117 frames and stereo error1. No
+additional waveform collection was run. Clipboard copy does not complete:
+native `clipboard-set view=13 count=1 cut=false accepted=true` is recorded, but
+there is no clipboard-read receipt, file-job POST or copied/moved host payload.
+The matched old frontend contains `hasFileClipboard` but no `readFileClipboard`
+or `completeFileClipboard`; its paste contract needs separate Apps review.
+
+Google never reaches URL injection: the inspected capture visibly contains the
+launcher and populated previous URL, but the frozen colour-row oracle splits
+the field into 17/1/1/13-row groups and requires one group of at least20 rows.
+This is a helper false negative, not an observed Google/network failure. The
+prior blocked stage conservatively marks window order uncertain, so seven
+workflow closes are blocked. These failures are retained; nothing is relabelled
+passed and no further guest follows this pair.
+
+Both wrappers exit0, which is not workflow acceptance. Separately, both bounded
+diagnostics succeed through the existing owned peer, QMP quit is acknowledged,
+QEMU exits0 without forced termination and both owned host services are reaped.
+The first between-arm bindability check passes. No QEMU remains running.
+Peak host QEMU RSS is 8.204GB eager / 2.577GB reserve over different 55.54s /
+156.63s observation windows and completed workloads. These are descriptive
+resource observations, not a matched-stage speed, guest-heap or leak claim.
+Sampler maximum proc-read wall times, including scheduling delay, are 138.35ms /
+92.36ms; capture and qualification costs remain separately recorded.
+
+Raw builds, actual source snapshots, prelaunch delta receipts, all eleven stage
+outcomes, actions, serial/QMP/HTTP, captures/WAV, accounting and cleanup are in
+`target/memory05/`. `comparison.json` rejects both arms. Independent reduction
+is `report01/`; lossless capture conversions and clipboard/launcher diagnostic
+receipts are `review01/`. Build/run argv and authorization remain separate from
+the unchanged precollection `plan.json` (whose staged status is historical).
+Eager kernel SHA256 is
+`890a70af509c4ba4e1b3bc950a8db4192e1060f470bb81721d18d37b6ad36f49`;
+reserve is `0affdd6ac55db5b2cc37a5f2ce4acf287a0eebd73d71d9b34ec21ba2d9661a6d`.
+Replay without a guest using the frozen source:
+`python3 -B target/memory05-source01/source/tests/desktop-ux/report.py target/memory05/eager target/memory05/reserve --output target/NEW-MEMORY05-REPORT`.
+
+## Predeclared workflow (executed once)
 
 The review source snapshot and complete argv/pin/fixture plan are retained in
 `target/memory05-source01/` and `target/memory05-stage01/plan.json` on Spark1.
