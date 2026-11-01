@@ -31,6 +31,36 @@ fn memory05_pair_is_exact_explicit_and_arm_only() {
 }
 
 #[test]
+fn idle_retirement_is_exact_explicit_and_preserves_defaults() {
+    use xtask::desktop_media::{CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,Selection,validate_arm_candidate};
+    assert_eq!(IDLE_RETIREMENT_CANDIDATE,"idle-retirement099-draft01@9671dfa1e2ff070f66ec3b0950ad9e519bdcc206639c6a277117bdc256302384");
+    assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
+    validate_arm_candidate(MEMORY_RESERVE_CANDIDATE).unwrap();
+    validate_arm_candidate(IDLE_RETIREMENT_CANDIDATE).unwrap();
+    for bad in [IDLE_RETIREMENT_CANDIDATE.to_uppercase(),IDLE_RETIREMENT_CANDIDATE.replace("draft01","draft02"),
+                format!("{}0",&IDLE_RETIREMENT_CANDIDATE[..IDLE_RETIREMENT_CANDIDATE.len()-1]),
+                IDLE_RETIREMENT_CANDIDATE.split('@').next().unwrap().into(),format!("{IDLE_RETIREMENT_CANDIDATE}@extra")] {
+        assert!(validate_arm_candidate(&bad).is_err());
+    }
+    let inputs=|key:&str|match key {
+        "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
+        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/normal.o@{}",xtask::desktop_media::AUDIO_SHA)),
+        "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(IDLE_RETIREMENT_CANDIDATE.into()),
+        "ALUMINOS_ARM_TRIAL_STORE"=>Some("/owned/store".into()),
+        "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
+        "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),_=>None,
+    };
+    Selection::from_lookup(inputs).unwrap();
+    for store in [None,Some("relative".into())] {
+        assert!(Selection::from_lookup(|key|if key=="ALUMINOS_ARM_TRIAL_STORE"{store.clone()}else{inputs(key)}).is_err());
+    }
+    assert!(Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
+        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
+        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(IDLE_RETIREMENT_CANDIDATE.into()),_=>inputs(key),
+    }).is_err());
+}
+
+#[test]
 fn reserve_commit_selection_is_exact_and_preserves_original_default() {
     use xtask::desktop_media::{CANDIDATE,RESERVE_COMMIT_CANDIDATE,validate_arm_candidate};
     assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
