@@ -26,6 +26,7 @@ HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
 sys.path.insert(0,str(HERE))
 import oracle
+import clipboard_completion
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -424,14 +425,26 @@ class Flow:
         payload=(self.library/'Source/payload.txt').read_bytes();select_root('Source');self.chord('ctrl','c');self.key('esc')
         offset=len(self.s.requests());self.activate_row(view,'CopyTarget');self.wait('copy-directory',lambda f,s,r:'dir=CopyTarget&offset=0 status=200' in r[offset:] and self.painted(f,s,view))
         copied=self.library/'CopyTarget/Source/payload.txt'
-        copied_record=self.action('clipboard-copy',view,lambda:self.chord('ctrl','v'),
-            lambda f,s,r:copied.exists() and copied.read_bytes()==payload and 'POST /api/file-jobs status=200' in r and self.painted(f,s,view),timeout=45)
+        copied_record=self.clipboard_transfer('clipboard-copy',view,copied,payload,False)
         self.key('esc');centers=oracle.row_centers(self.frame,self.body(view));self.press('ctrl',True);time.sleep(.12);self.click(x+150,centers[0]);time.sleep(.12);self.press('ctrl',False);self.chord('ctrl','x');self.key('esc')
         view=self.fresh_explorer();offset=len(self.s.requests());self.activate_row(view,'MoveTarget');self.wait('move-directory',lambda f,s,r:'dir=MoveTarget&offset=0 status=200' in r[offset:])
         moved=self.library/'MoveTarget/Source/payload.txt'
-        moved_record=self.action('clipboard-move',view,lambda:self.chord('ctrl','v'),
-            lambda f,s,r:moved.exists() and moved.read_bytes()==payload and not copied.exists() and 'POST /api/file-jobs status=200' in r and self.painted(f,s,view),timeout=45)
+        moved_record=self.clipboard_transfer('clipboard-move',view,moved,payload,True,removed=copied)
         return {'copy':copied_record,'move':moved_record,'source_preserved':(self.library/'Source/payload.txt').read_bytes()==payload,'moved_sha256':oracle.file_digest(moved)}
+    def clipboard_transfer(self,name,view,path,payload,cut,removed=None):
+        host=None;host_error=None
+        def complete(frame,serial,requests):
+            nonlocal host,host_error
+            transfer=clipboard_completion.observe(serial[self.action_serial_offset:],requests,view,cut)
+            if transfer is None:return False
+            if not path.exists() or path.read_bytes()!=payload or (removed is not None and removed.exists()) or not self.painted(frame,serial,view):return False
+            if host_error:raise RuntimeError(host_error)
+            if host is None:
+                try:host=clipboard_completion.verify_host(self.origin,transfer,self.out/f'{name}-HOST-job.json',len(payload))
+                except Exception as error:
+                    host_error=f'{type(error).__name__}: {error}';raise RuntimeError(host_error) from error
+            return host
+        return self.action(name,view,lambda:self.chord('ctrl','v'),complete,timeout=45)
     def browser(self):
         self.open_launcher()
         frame,_,field=self.wait('browser-launcher-url-field',lambda f,s,r:oracle.launcher_address(f))

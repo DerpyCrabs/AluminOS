@@ -6,10 +6,11 @@ unchanged. This is a new full-workflow experiment, not a retry or relabelling.
 
 Spark1's owned root is
 `/home/crab/Projects/AluminOS-perf-20261031-t3-e47bbcd0`.
-The new source snapshot/manifest are `target/memory06-source01/`; exact source,
+The new source snapshot/manifest are `target/memory06-source02/`; exact source,
 helper, fixture, candidate and future command pins are in
-`target/memory06-stage01/plan.json`. Parent review/release is required before
+`target/memory06-stage02/plan.json`. Parent review/release is required before
 either image build or guest. A changed input requires a new plan.
+The earlier557 source and976 plan remain intact and unreleased in the01 paths.
 
 Both arms retain the explicit cb26 eager and099c reserve descriptors in
 `target/memory05-inputs01`, authenticated read-only. No runtime composition or
@@ -79,6 +80,26 @@ actual native read and accepted successful complete receipts for the same view/
 generation, real POST and successful completed-job poll for each transfer, exact
 copy/move payloads and preserved original source. Production adapter and native
 bridge stay unchanged; static strings or host-only requests cannot satisfy this.
+
+The observation followup is executable in `clipboard_completion.py`, called by
+minimal `Flow.clipboard` hunks. Fresh action serial/request offsets exclude old
+evidence. One typed read and one later accepted successful completion must have
+the same view and clipboard u64 epoch, expected copy/cut flag and count1. This
+epoch is independent of connection revisions. One successful guest POST and one
+unique guest poll job identity are required; order is checked within each log,
+without invented cross-stream timestamps. A direct read-only HOST final-job GET
+follows native completion. Its raw status/body/digests are persisted before
+asserting matching id/operation, completed1/total1, skipped0/errors empty and
+payload byte counters (copy equals payload length; fast move may report0).
+HOST evidence has a separate namespace and cannot substitute for guest IO.
+No subsequent cut/open input occurs before this gate and the existing byte,
+paint, geometry/current-overlay, pixel and action/ACK qualifiers succeed.
+HOST verification failure stops the action without a request retry.
+
+Followup regression/affected-flow logs are in `target/memory06-stage02/`.
+Reproduce remotely with `python3 -B -m unittest discover -s tests/desktop-ux
+-p test_clipboard_completion.py`. Old01 schema/setup evidence remains untouched;
+no backend probe or unchanged twelve admission controls are repeated here.
 
 Require every stage and both workflow/owned-process cleanup independently.
 Retain all failures. Stop the pair on helper/admission/host failure. An eager
