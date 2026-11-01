@@ -3,6 +3,15 @@ from pathlib import Path
 spec=importlib.util.spec_from_file_location('native_host_oracle',Path(__file__).parents[1]/'native_host_oracle.py');oracle=importlib.util.module_from_spec(spec);spec.loader.exec_module(oracle)
 shell_spec=importlib.util.spec_from_file_location('native_popup_shell',Path(__file__).resolve().parents[3]/'scripts/shell_oracle.py');shell=importlib.util.module_from_spec(shell_spec);shell_spec.loader.exec_module(shell)
 class Receipts(unittest.TestCase):
+    def test_file_workflow_keys_match_actual_native_source_values(self):
+        for code,key,label in [('f2',113,0),('ret',13,0),('alt',18,0),('up',38,0),('dot',0,46),('minus',0,45)]:
+            for down in (False,True):
+                serial=f'Shell input adopted view=13 token=78 key={key} label={label} down={int(down)}\nShell input completed view=13 token=78 status=0\n'
+                self.assertEqual(oracle.key_completed(serial,13,code,down),78)
+                for changed in [serial.replace('view=13','view=14'),serial.replace('label='+str(label),'label=999'),serial.replace('token=78 status','token=79 status')]:self.assertIsNone(oracle.key_completed(changed,13,code,down))
+                self.assertIsNone(oracle.key_completed(serial,13,code,down,after=len(serial)))
+        # Punctuation is scalar text in current browser_key, not VK_PERIOD/ASCII.
+        self.assertIsNone(oracle.key_completed('Shell input adopted view=13 token=78 key=110 label=46 down=1\nShell input completed view=13 token=78 status=0\n',13,'dot',True))
     def test_exact_owned_request_response_and_generation(self):
         line='derp-local admission cpp=71 generation=2 method=POST path=/api/files/edit key=Key { generation: ConnectionGeneration(2), id: 3 }\n';serial=line+'derp-local dispatch cpp=71 generation=2 key=3 headers=200\nderp-local dispatch cpp=71 generation=2 key=3 finish=0\n';self.assertEqual(oracle.response(serial,'POST','/api/files/edit')['key'],3)
         for corrupted in [serial.replace('cpp=71 generation=2 key=3 headers','cpp=72 generation=2 key=3 headers'),serial.replace('finish=0','finish=6'),serial.replace('headers=200','headers=400')]:self.assertIsNone(oracle.response(corrupted,'POST','/api/files/edit'))

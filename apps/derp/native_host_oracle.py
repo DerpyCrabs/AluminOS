@@ -45,7 +45,8 @@ def key_completed(serial,view,code,down,*,after=0):
     """Only this exact adopted transition's token can satisfy physical pacing."""
     if len(code)==1 and code.isascii()and code.isalnum():key,label=ord(code.upper()),ord(code)
     elif code=='spc':key,label=32,32
-    elif code in ('ctrl','shift','esc'):key,label={'ctrl':17,'shift':16,'esc':27}[code],0
+    elif code in ('dot','minus'):key,label=0,{'dot':46,'minus':45}[code]
+    elif code in ('ctrl','shift','esc','f2','ret','alt','up'):key,label={'ctrl':17,'shift':16,'esc':27,'f2':113,'ret':13,'alt':18,'up':38}[code],0
     else:raise ValueError('unsupported native text pacing key')
     tail=serial[after:];adopted=re.findall(rf'\bShell input adopted view={view} token=([1-9]\d*) key={key} label={label} down={int(down)}(?=\r?\n|$)',tail)
     if len(adopted)>1:raise ValueError('duplicate physical key adoption')

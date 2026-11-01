@@ -89,3 +89,16 @@ sealed candidate. No new image, run or initialized-candidate native-hosting clai
 follows from this preparation-only support. Spark3 authentication11 passes,
 including wrong descriptor/unknown pin, unchanged default and replay override
 rejection; raw `artifacts/derp/native-host-candidate-{red01,green01,green02}.log`.
+
+Native file-workflow receipt helpers are staged separately from the driver.
+`native_file_gate.py` binds actual native read/complete epochs and local
+POST/poll admission+dispatch identities within one action's serial slice. It
+requires canonical u64 values, distinct global CPP/key IDs, one job identity,
+header200/finish0 before successful completion, and no intervening clipboard
+replacement. Its reopen helper accepts an already-reopened closed view only
+after full retirement, with the same app identity and a fresh monotonic view.
+Source-derived F2/Enter/Alt-Up and scalar punctuation pacing keeps exact adopted
+key/label/down/token completion checks. Spark3 five receipt controls and two key
+controls pass; initial missing module/key support and a Match indexing test
+failure remain in `artifacts/derp/native-file-{gate,keys}-{red*,green*}.log`.
+These are helper/component results, with no new image or native transfer guest.
