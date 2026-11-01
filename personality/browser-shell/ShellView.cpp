@@ -126,9 +126,17 @@ void ShellView::close()
         // controllers before destroying the document and dropping the Page.
         // Copy controllers first; stop_fetch may remove queued document tasks.
         Vector<GC::Root<Web::Fetch::Infrastructure::FetchController>> controllers;
+        Vector<GC::Root<Web::HTML::BrowsingContext>> browsing_contexts;
         for (auto const& navigable:Web::HTML::all_navigables()) {
             auto document=navigable->active_document();
             if (!document || &document->page()!=m_page.ptr()) continue;
+            if (auto context=navigable->active_browsing_context()) {
+                bool seen=false;
+                for (auto const& existing:browsing_contexts) {
+                    if (existing.ptr()==context.ptr()) {seen=true;break;}
+                }
+                if (!seen) browsing_contexts.append(GC::make_root(context));
+            }
             for (auto& record:Web::HTML::relevant_settings_object(*document).fetch_group()) {
                 if (auto controller=record.fetch_controller()) controllers.append(GC::make_root(controller));
             }
@@ -148,14 +156,16 @@ void ShellView::close()
         // Keep descendant documents active until their queued cleanup finishes.
         // Destroying the top-level first strands their tasks and timer roots.
         auto traversable=m_page->top_level_traversable();
-        auto browsing_context=traversable->active_browsing_context();
         if (auto document=traversable->active_document(); document && document->is_fully_active()) {
-            document->destroy_a_document_and_its_descendants(GC::create_function(heap(),[traversable,browsing_context] {
+            document->destroy_a_document_and_its_descendants(GC::create_function(heap(),[traversable,browsing_contexts=move(browsing_contexts)]() mutable {
                 traversable->destroy_top_level_traversable();
-                // Document destruction clears the active context before the
-                // traversable can snapshot it. Retain and retire that context,
-                // unless another completion already removed it.
-                if (browsing_context && browsing_context->group()) browsing_context->remove();
+                // Each destroyed document clears its context. Retire all of
+                // this Page's captured contexts after descendant cleanup;
+                // top-level destruction and reentrant removal may retire some.
+                for (auto const& context:browsing_contexts) {
+                    if (context->group()) context->remove();
+                }
+                browsing_contexts.clear();
             }));
         } else {
             traversable->destroy_top_level_traversable();

@@ -58,6 +58,7 @@ class Lifecycle(unittest.TestCase):
         (cls.out/'compiler.txt').write_text(subprocess.check_output([cls.compiler,'--version'],text=True))
         cls.original_binary=cls.compile('original',cls.original)
         cls.uncaptured_binary=cls.compile('uncaptured',cls.async_close)
+        cls.top_only_binary=cls.compile('top-only',cls.captured_close)
         cls.counterfactual_binary=cls.compile('production',cls.close)
 
     @classmethod
@@ -75,7 +76,9 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(result.returncode,expected,(binary,case))
 
     def test_production_change_preserves_context_until_descendants_finish(self):
-        self.assertEqual(self.close,self.captured_close)
+        self.assertIn('browsing_contexts=move(browsing_contexts)',self.close)
+        self.assertIn('browsing_contexts.clear();',self.close)
+        self.assertNotIn('auto browsing_context=traversable',self.close)
 
     def test_no_child_retirement_and_distinct_fault_stages(self):
         for binary in (self.original_binary,self.counterfactual_binary):
@@ -98,10 +101,11 @@ class Lifecycle(unittest.TestCase):
         self.case(self.uncaptured_binary,'context',43)
         self.case(self.uncaptured_binary,'context-nested',43)
         self.case(self.counterfactual_binary,'context')
+        self.case(self.top_only_binary,'context-nested',44)
         self.case(self.counterfactual_binary,'context-nested')
 
     def test_repeated_close_or_reentrant_context_removal_is_exactly_once(self):
-        for case in ('context-double','context-external-remove','context-reentry'):
+        for case in ('context-double','context-external-remove','context-reentry','context-nested-double','context-nested-external-remove','context-nested-reentry'):
             self.case(self.counterfactual_binary,case)
 
 if __name__=='__main__':unittest.main()

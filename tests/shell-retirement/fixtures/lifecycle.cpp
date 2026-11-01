@@ -193,29 +193,30 @@ struct Scenario {
   top.owner=&page;top.top=&top;top.m_active_session_history_entry=&topentry;topentry.state.doc=&parent;top.m_session_history_entries.append(&topentry);
   parent.m_page=&page;parent.m_browsing_context=&topctx;parent.nav=&top;documents.push_back(&parent);Web::HTML::navigables.append(&top);
   Web::HTML::settings[&parent].records.append({&controller});
-  if(nested){child.top=&top;child.container=&parent;child.m_active_session_history_entry=&childentry;childentry.state.doc=&descendant;descendant.m_page=&page;descendant.m_browsing_context=&childctx;descendant.nav=&child;parent.children.append(&child);documents.push_back(&descendant);Web::HTML::navigables.append(&child);container.owner=&parent;container.content=&child;Web::HTML::NavigableContainer::all_instances().append(&container);
+  if(nested){(shared?shared:&group)->append(childctx);child.top=&top;child.container=&parent;child.m_active_session_history_entry=&childentry;childentry.state.doc=&descendant;descendant.m_page=&page;descendant.m_browsing_context=&childctx;descendant.nav=&child;parent.children.append(&child);documents.push_back(&descendant);Web::HTML::navigables.append(&child);container.owner=&parent;container.content=&child;Web::HTML::NavigableContainer::all_instances().append(&container);
    descendant.window.m_timers.append({new Timer});Web::HTML::queue_global_task(Web::HTML::Task::Source::TimerTask,descendant.window,GC::create_function(heap_instance,[]{events.push_back("child-task-ran");}));}
  }
 };
-int main(int argc,char**argv){assert(argc==2);std::string mode=argv[1];bool context=mode.starts_with("context");bool nested=mode=="descendant"||mode=="descendant-order"||mode=="context-nested";std::optional<Scenario>keeper;if(context){keeper.emplace(false,2);controlled_group_roots.append(&keeper->group);}Scenario s(nested,1,keeper?&keeper->group:nullptr);std::optional<Scenario>foreign;if(mode=="foreign")foreign.emplace(true,2);
+int main(int argc,char**argv){assert(argc==2);std::string mode=argv[1];bool context=mode.starts_with("context");bool nested=mode=="descendant"||mode=="descendant-order"||mode.starts_with("context-nested");std::optional<Scenario>keeper;if(context){keeper.emplace(true,2);controlled_group_roots.append(&keeper->group);}Scenario s(nested,1,keeper?&keeper->group:nullptr);std::optional<Scenario>foreign;if(mode=="foreign")foreign.emplace(true,2);
  if(mode=="no-document"){s.topctx.remove();s.topentry.state.doc=nullptr;s.parent.m_browsing_context=nullptr;}
  if(mode=="inactive"){Web::HTML::all_navigables().remove(s.top);s.parent.nav=nullptr;}
- if(mode=="context-reentry")on_traversable_closed=[&]{assert(s.parent.has_been_destroyed());s.view.close();if(s.topctx.group())s.topctx.remove();};
+ if((mode=="context-reentry"||mode=="context-nested-reentry"))on_traversable_closed=[&]{assert(s.parent.has_been_destroyed());s.view.close();if(s.topctx.group())s.topctx.remove();if(nested&&s.childctx.group())s.childctx.remove();};
  assert(aluminos_shell_v1_close(1)==0);assert(!s.view.m_open&&!s.view.m_page);assert(native_cancels==1&&native_finishes==1);assert(s.controller.m_state==((mode=="no-document"||mode=="inactive")?Web::Fetch::Infrastructure::FetchController::State::Running:Web::Fetch::Infrastructure::FetchController::State::Stopped));
  if(mode=="descendant-order"){
   // Destroying the top-level first makes the async child destruction task unrunnable.
   s.top.destroy_top_level_traversable();drain_html();collect();assert(!stopped_views.contains(1));return !s.descendant.has_been_destroyed()?0:2;
  }
  if(mode=="async-boundary"){collect();assert(!s.top.destroyed&&!s.view.rendering_retired()&&owner_queue.empty());}
- if(mode=="context-double")s.view.close();
- if(mode=="context-external-remove"&&s.topctx.group())s.topctx.remove();
+ if((mode=="context-double"||mode=="context-nested-double"))s.view.close();
+ if((mode=="context-external-remove"||mode=="context-nested-external-remove")&&s.topctx.group()){s.topctx.remove();if(nested)s.childctx.remove();}
  drain_html();
  if(context){
   if(s.topctx.group()||!s.topctx.removals){collect();assert(s.top.destroyed&&!s.view.rendering_retired()&&owner_queue.empty());std::cerr<<"BROWSING CONTEXT RETAINED: group-member="<<keeper->group.browsing_context_set().contains(s.topctx)<<" removals="<<s.topctx.removals<<" native-finish="<<native_finishes<<" callbacks="<<active_callback_holds<<" tasks="<<tasks_for(&s.page)<<" collections="<<heap_instance.collections<<" barrier="<<retirement_barriers.contains(1)<<"\n";return 43;}
-  assert(s.topctx.removals==1&&!keeper->group.browsing_context_set().contains(s.topctx));assert(keeper->group.browsing_context_set().contains(keeper->topctx)&&keeper->topctx.removals==0&&keeper->view.m_open);
+  if(nested&&s.childctx.group()){collect();assert(s.top.destroyed&&s.parent.has_been_destroyed()&&s.descendant.has_been_destroyed()&&!s.parent.browsing_context()&&!s.descendant.browsing_context()&&!s.top.active_document()&&!s.child.active_document()&&s.descendant.window.m_timers.empty()&&!tasks_for(&s.page)&&!s.view.rendering_retired()&&owner_queue.empty());std::cerr<<"CHILD CONTEXT RETAINED: top-removals="<<s.topctx.removals<<" child-member="<<keeper->group.browsing_context_set().contains(s.childctx)<<" child-removals="<<s.childctx.removals<<" native-finish="<<native_finishes<<" callbacks="<<active_callback_holds<<" tasks="<<tasks_for(&s.page)<<" collections="<<heap_instance.collections<<" barrier="<<retirement_barriers.contains(1)<<"\n";return 44;}
+  assert(s.topctx.removals==1&&!keeper->group.browsing_context_set().contains(s.topctx));assert(keeper->group.browsing_context_set().contains(keeper->topctx)&&keeper->topctx.removals==0&&keeper->view.m_open);assert(keeper->group.browsing_context_set().contains(keeper->childctx)&&keeper->childctx.removals==0&&!keeper->descendant.has_been_destroyed()&&keeper->descendant.window.m_timers.size()==1);
   assert(!keeper->parent.has_been_destroyed()&&keeper->controller.m_state==Web::Fetch::Infrastructure::FetchController::State::Running&&keeper->view.m_network_requests.size()==1);
-  if(mode!="context-external-remove"){auto last_document=std::find(events.rbegin(),events.rend(),"document-cleared");assert(last_document!=events.rend()&&last_document.base()<=std::find(events.begin(),events.end(),"context-removed"));}
-  if(nested)assert(s.descendant.has_been_destroyed()&&s.descendant.window.m_timers.empty());
+  if(mode!="context-external-remove"&&mode!="context-nested-external-remove"){auto last_document=std::find(events.rbegin(),events.rend(),"document-cleared");assert(last_document!=events.rend()&&last_document.base()<=std::find(events.begin(),events.end(),"context-removed"));}
+  if(nested)assert(s.descendant.has_been_destroyed()&&s.descendant.window.m_timers.empty()&&s.childctx.removals==1&&!s.childctx.group()&&!keeper->group.browsing_context_set().contains(s.childctx));
   s.view.close();assert(s.topctx.removals==1&&native_cancels==1&&native_finishes==1);
  }
  if(mode=="fifo")owner_queue.push_back([]{assert(!stopped_views.contains(1));events.push_back("presentation-before-barrier");});
