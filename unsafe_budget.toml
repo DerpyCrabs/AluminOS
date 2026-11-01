@@ -704,3 +704,5 @@ version = 1
 "ui/desktop/tests/bounds_transaction.rs" = 7 # Test-only exact System allocator forwarding and bounds publication ordinal rejection.
 
 "ui/desktop/tests/focus_transaction.rs" = 7 # Test-only allocator ordinal rejection for atomic focus publication.
+
+"ui/desktop/tests/output_transaction.rs" = 7 # Test-only allocation ordinals for atomic output resize.
