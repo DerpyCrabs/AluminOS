@@ -350,3 +350,37 @@ host-runner manifest `8804d83d…`, switching module `c08705d1…`;
 the shared helper remains `8a462650…`. Final policy passes in
 `policy-corrected02.log`. Parent review/release is required before any corrected
 guest; only its new owned clock/manifest may then be refreshed.
+
+## Corrected02 bounded ARM Alt+Tab result
+
+The separately released corrected02 guest completed once with QEMU and wrapper
+exit 0. It used the unchanged ELF143/source52/cb26/assets4607/fixture80a80/legacy
+pins above; only its owned paired clock/checksum was refreshed after certificate,
+root/nonce and full-contract revalidation. Executed helper/module/oracle hashes
+match the reviewed contract. No rebuild, native change or retry occurred.
+
+All twelve fresh native-focus/current-editor/current-body-overlay gates passed.
+Eight finite clear/type episodes proved new keyboard ACKs, selections 0..0 then
+1..1 and changed rendered values without post-switch editor clicks. Held Shift
+additionally painted `cX` with native modifier1. The trace has exactly sixteen
+main-phase plus four reopen-phase Alt/Shift edges, balanced before blur, and
+zero frontend Tab/Escape dispatches. Secondary view3/window15 retired; ordinary
+browser launch created fresh view4/window111, followed by physical edits after
+shortcuts to both primary and fresh secondary. QMP quit produced host-qmp-quit
+SHUTDOWN and return acknowledgment; no owned QEMU/fixture process remained.
+
+Ten inspected captures show readable focused `c`/`Source: c` in both views,
+shifted `cX`, disappearance of the retired browser, and the fresh empty browser
+followed by focused typed content. Original PPMs remain untouched; lossless PNG
+format-conversion hashes are in `corrected02/analysis02/capture-provenance.json`.
+Raw serial/QMP/stages and result remain at
+`corrected02/hostrunner02/artifacts/alt-tab-guest02/`; result SHA256 is
+`b0405d34ac38de1978e1332f095e3f94a4b974b2d97dff567bcd34ed8ffd0030`.
+`corrected02/analysis02/qualification.json` records executed pins, all focus,
+finite-edit and modifier receipts, quit tail, cleanup and evidence hashes.
+Initial claim/certificates and wrapper result remain in
+`corrected02/authorized-once02{,-result}.json`. The first failed run is preserved.
+
+This qualifies the bounded two-browser fresh-Tab gesture sequence only. Genuine
+evdev Repeat, three-window physical MRU and general stability remain unqualified;
+it does not close the separate earlier stability failure or the full OS goal.
