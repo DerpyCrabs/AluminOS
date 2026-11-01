@@ -210,3 +210,32 @@ executed helpers rehash unchanged. Only the approved boot-time scalar changed.
 The pre-build archive-count setup failure remains in `native-files-image01/`.
 No stability, capacity, audio, default-promotion or complete file-workflow claim
 follows from this partial run.
+
+The replacement files-only geometry helper is staged as a separate component.
+It authenticates availability9c5's three assets and five geometry/theme source
+files, the1024 profile's native app rectangle, latest complete target body and
+shell overlay/interactive ownership, one visible focused title with the pinned
+default-dark primary/ring/foreground, and its complete striped resize handle.
+A newer same-rectangle live owner blocks an older target; only unique admission
+plus ordered cancel/collected/barrier/closed permits ignoring a retired owner.
+A closing target cannot accept new row actions. Intentional Rename inspection
+can check owned chrome while normal-row admission still rejects its backdrop.
+The shared blue desktop-UX oracle is unchanged.
+
+Spark3 eight geometry controls pass (`native-files-geometry-green03.log`).
+Actual immutable root280ddb62… replay is old-blue false/new-geometry true with
+six measured rows. Fifteen controlled negatives also reject, including current
+modal, wrong/unfocused/ambiguous chrome, clipped/occluded geometry, stale body/
+overlay, wrong ownership/profile/assets. Reproduce without a guest:
+
+```sh
+python3 -B apps/derp/tests/native_file_geometry_replay.py \\
+  artifacts/derp/native-files-image02/capsule \\
+  artifacts/derp/FRESH-geometry-replay
+```
+
+Raw controlled frames/proofs are retained separately under
+`artifacts/derp/native-files-geometry01/replay02/`. This component is not yet wired
+into the Driver/capsule admission/offline qualifier; that source-only followup
+must bind the new HOST helper revision separately from compiled GUEST b620/d56
+and kernel6e. No new capsule, build or guest follows from these component checks.

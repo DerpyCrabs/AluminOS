@@ -1,0 +1,85 @@
+"""Closed availability9c5 native-files chrome geometry, not a generic palette scan.
+
+Extends the working shell-replay content oracle's latest body/overlay ownership
+checks with authenticated default-dark focused chrome and complete visible title
+and resize geometry. The historical blue desktop-UX oracle remains unchanged.
+"""
+import hashlib,json,re
+from pathlib import Path
+UI_MANIFEST='9c5fdb27510dd2d162d7cbe40389a7012147d1f8270a4362012706d3ab9745c4'
+SOURCES={
+ 'ui/shell-web/src/main.tsx':'5d717f88c2ff9795b7e451dcc502eea4d900b51612bf84f7c47c72608f906674',
+ 'ui/shell-web/src/model.ts':'cdaacd0a2ea21124c8d6ea06f6849f0c2a6ce454459152e57b04fca690c74fc7',
+ 'ui/shell-web/src/style.css':'a3707e15a88c5a00b6af93f21d97b048a9215fa2651fb92aa5c553ac7f45d1dc',
+ 'ui/shell-web/src/theme.ts':'b14b16b065cc4a6e958448791cc8a897b18893b015b88aeed963a5fce0a14b82',
+ 'ui/shell-web/src/themes.css':'24f0a9bd110787d78b8a97058d49e0c3e81d82916cf04513524899c2711c2eae',
+}
+ASSETS={
+ 'assets/index-CJj6dyFW.js':'432a5a2b43910022346f1d6c12f3ae8f18cc38f758330d40ea02f998e0fa5f33',
+ 'assets/index-DPUOOXQ4.css':'08bc0007d5e03a2020f11f0be966f70557016b12a0db67f75676621000b3ccb6',
+ 'index.html':'2ec422aec8773468aef90a2963b33f70bd9228b040c7acac7404301b42807dc7',
+}
+BODY=(48,124,720,484) # Frozen1024 profile: primary32,72,960,640; app +16,16,min720/520; title36.
+TITLE=(48,88,720,36);HANDLE=(756,596,12,12)
+BODY_REGIONS=[(48,124,720,472),(48,596,708,12)]
+_LAUNCH=re.compile(r'\bderp-native launch view=([1-9]\d*) status=0 producer=1 app=([1-9]\d*) reopen=(?:true|false)(?=\s|$)')
+def require(value,message):
+ if not value:raise ValueError(message)
+def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+def regular(path):
+ path=Path(path).absolute();require(path.resolve()==path and path.is_file()and not path.is_symlink(),'regular canonical profile input required');return path
+
+def authenticate(assets,manifest,source):
+ """Bind the selected UI bytes and geometry's actual source declarations."""
+ manifest=regular(manifest);require(digest(manifest)==UI_MANIFEST,'closed availability UI manifest required');record=json.loads(manifest.read_text());assets=Path(assets).absolute();source=Path(source).absolute()
+ require(assets.resolve()==assets and source.resolve()==source,'canonical profile roots required');require(record['assets']==ASSETS,'closed UI asset set differs')
+ paths=list(assets.rglob('*'));require(not any(path.is_symlink()for path in paths),'profile asset symlink');require({p.relative_to(assets).as_posix()for p in paths if p.is_file()}==set(ASSETS),'profile asset exact set differs')
+ for name,pin in ASSETS.items():require(digest(regular(assets/name))==pin,'profile asset hash differs')
+ for name,pin in SOURCES.items():require(record['source']['files'].get(name)==pin and digest(regular(source/name))==pin,'profile geometry source differs')
+ return Geometry(UI_MANIFEST)
+
+def background(frame,body):
+ x,y,w,h=body;pixels=frame[2];width=frame[0]
+ return bytes(value for px,py in [(x+4,y+4),(x+w-5,y+4),(x+4,y+h-5),(x+w-5,y+h-5)]for value in pixels[(int(py)*width+int(px))*3:(int(py)*width+int(px))*3+3])
+
+def _focused(frame,rect):
+ x,y,w,h=rect
+ if min(x,y)<0 or w<240 or h!=36 or x+w>frame[0]or y+h>frame[1]:return False
+ width,_,pixels=frame
+ def rgb(px,py):return tuple(pixels[(py*width+px)*3:(py*width+px)*3+3])
+ # style.css focused border var(--ring); themes.css default-dark ring#868686.
+ if any(rgb(px,py)!=(134,134,134)for px,py in [*((px,y)for px in range(x,x+w)),*((px,y+h-1)for px in range(x,x+w)),*((x,py)for py in range(y+1,y+h-1)),*((x+w-1,py)for py in range(y+1,y+h-1))]):return False
+ colors=[rgb(px,py)for py in range(y+1,y+h-1)for px in range(x+1,x+w-1)]
+ # Focused primary#e9e9e9 and real text/icons#181818, not an arbitrary gray box.
+ return colors.count((233,233,233))*4>=len(colors)*3 and colors.count((24,24,24))>=32
+
+class Geometry:
+ def __init__(self,profile):require(profile==UI_MANIFEST,'closed availability geometry profile required');self.profile=profile
+ def body(self,frame,serial,view,shell,receipt):
+  require(self.profile==UI_MANIFEST and frame[:2]==(1024,768)and len(frame[2])==1024*768*3,'closed availability profile/scanout differs')
+  require(type(view)is int and view>=3,'native app identity required');launches=[m for m in _LAUNCH.finditer(serial)if int(m[1])==view]
+  require(len(launches)==1 and not re.search(rf'\b(?:derp-native closed|Shell retirement cancel) view={view}(?=\s|$)',serial),'native app missing/ambiguous/closing/closed')
+  bodies=[m for m in shell.PATTERN.finditer(serial)if m[1]=='body'and int(m[2])==view];require(bodies,'native target body missing');target=bodies[-1];proof=shell.proofs(target[0])[0];_,source,count,nonuniform,regions=proof
+  require(regions==BODY_REGIONS and nonuniform and count>=64 and shell.fingerprint(frame[2],1024,768,regions)==(source,count),'current complete target body differs')
+  # Proofs are retained per view. Reject a newer live owner at this same body,
+  # rather than lending an older identical Library raster to the wrong view.
+  admitted=[int(m[1])for m in _LAUNCH.finditer(serial)]
+  for match in shell.PATTERN.finditer(serial):
+   other=int(match[2])
+   if match[1]!='body'or other<3 or other==view or match.start()<=target.start():continue
+   if admitted.count(other)==1 and receipt.retired(serial,other):continue
+   other_regions=shell.proofs(match[0])[0][4]
+   require(other_regions!=BODY_REGIONS,'another live native view owns this retained body')
+  require(receipt.popup_ready(frame,serial,None,0,shell),'latest shell ownership/overlay differs or popup occludes native chrome');overlay=receipt._latest_overlay(frame,serial,shell);require(overlay is not None,'latest overlay missing');visible=overlay[1]
+  batches=list(re.finditer(r'\bshell-regions count=(\d+)(?=\r?\n|$)',serial));require(batches,'native chrome interactive ownership missing');batch=batches[-1];interactive=[tuple(map(int,m.groups()))for m in re.finditer(r'\bshell-region x=(-?\d+) y=(-?\d+) width=(\d+) height=(\d+)(?=\r?\n|$)',serial[batch.end():])]
+  require(len(interactive)==int(batch[1])and len(interactive)==len(set(interactive))and sorted(interactive)==sorted(visible),'interactive/visible chrome ownership differs')
+  require(visible.count(TITLE)==visible.count(HANDLE)==1,'complete visible native title/resize required')
+  focused=[tuple(r)for r in visible if r[3]==36 and _focused(frame,r)];require(focused==[TITLE],'focused native chrome missing/ambiguous/wrong theme')
+  x,y,w,h=HANDLE;pixels=frame[2];colors=[tuple(pixels[(py*1024+px)*3:(py*1024+px)*3+3])for py in range(y,y+h)for px in range(x,x+w)]
+  require(colors.count((56,56,56))>=50 and colors.count((137,164,197))>=8,'current native resize chrome differs')
+  return BODY
+ def normal(self,frame,serial,view,shell,receipt,baseline,count,rows):
+  try:
+   body=self.body(frame,serial,view,shell,receipt)
+   return type(count)is int and count>0 and background(frame,body)==baseline and len(rows(frame,body))==count
+  except ValueError:return False
