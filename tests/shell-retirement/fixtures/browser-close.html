@@ -38,5 +38,18 @@ if(depth<2){
   state.child=true;ready();
  });
  child.src='/assets/shell-retirement.html?depth='+(depth+1);document.body.appendChild(child);
+ if(depth===0&&new URL(location.href).searchParams.get('detach')==='1'){
+  let detached=false;
+  addEventListener('keydown',event=>{
+   if(!announced||detached||event.repeat||event.key!=='d')return;
+   event.preventDefault();detached=true;child.remove();
+   document.title='Retirement detached depth=0';
+   marker.textContent='Detached loaded child / native close next';
+   marker.style.background='rgb(220,120,30)';
+   // Ordinary asset GET is a post-removal DOM-handler receipt. The host only
+   // reads it after native close; close may cancel it before the server sees it.
+   fetch('/assets/shell-retirement.html?detached=1',{cache:'no-store'}).then(response=>response.text()).catch(()=>{});
+  });
+ }
 }
 </script>
