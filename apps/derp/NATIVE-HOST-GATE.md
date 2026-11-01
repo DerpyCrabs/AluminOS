@@ -239,3 +239,34 @@ Raw controlled frames/proofs are retained separately under
 into the Driver/capsule admission/offline qualifier; that source-only followup
 must bind the new HOST helper revision separately from compiled GUEST b620/d56
 and kernel6e. No new capsule, build or guest follows from these component checks.
+
+The source-only wiring uses the same closed geometry module in files loaded,
+Driver rows/image/review/modal/reopen and offline qualification. Basic retains
+its original geometry, row pointer and deadlines. The actual failed-row capture
+also passes extracted current `native_host.loaded` plus Driver with its retained
+capture metadata and native proofs; pure595 replay and later wired replay keep
+separate helper hashes/raw outputs. No capsule or guest has been prepared.
+
+HOST reuse is explicit via preparation-only `--host-manifest PATH
+--host-sha256 SHA`. Its closed schema is:
+
+```text
+version: 1; profile: native-files-availability9c5-geometry01
+guest: {kernel_sha256: 6e513b40…, source_manifest_sha256: d56bd871…,
+        candidate_selector: contextinitialized-reserve01@099cbabb…,
+        frontend_manifest_sha256: 608fe752…, library_manifest_sha256: 76013bdb…}
+ui: {assets, manifest, manifest_sha256: 9c5fdb27…}
+host: {revision: FULL_COMMIT, source_root, source_manifest, source_manifest_sha256}
+```
+
+The HOST source manifest has exactly `{version:1, revision, files}` and14 pinned
+files:13 loaded modules plus the offline qualifier. The only five changed/new
+paths allowed are native_host.py, native_host_inputs.py, native_file_gate.py,
+native_file_geometry.py and tests/native_files_qualify.py under apps/derp.
+The other nine helpers must match the original compiled GUEST manifest. Exact
+regular source trees reject extra files, links and special files. Admission
+checks both frozen trees and current helper bytes before effects; preparation
+copies/seals the HOST tree/manifests. Run-prepared permits no HOST overrides.
+Offline replay authenticates compiled GUEST and revised HOST separately and
+uses the exact executed geometry bytes. This does not rebuild or modify GUEST
+b620/kernel6e, failed capsulee6, candidate099, UI9c5 or native data608/760.

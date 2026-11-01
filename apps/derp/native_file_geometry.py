@@ -59,7 +59,7 @@ class Geometry:
   require(self.profile==UI_MANIFEST and frame[:2]==(1024,768)and len(frame[2])==1024*768*3,'closed availability profile/scanout differs')
   require(type(view)is int and view>=3,'native app identity required');launches=[m for m in _LAUNCH.finditer(serial)if int(m[1])==view]
   require(len(launches)==1 and not re.search(rf'\b(?:derp-native closed|Shell retirement cancel) view={view}(?=\s|$)',serial),'native app missing/ambiguous/closing/closed')
-  bodies=[m for m in shell.PATTERN.finditer(serial)if m[1]=='body'and int(m[2])==view];require(bodies,'native target body missing');target=bodies[-1];proof=shell.proofs(target[0])[0];_,source,count,nonuniform,regions=proof
+  bodies=[m for m in shell.PATTERN.finditer(serial)if m[1]=='body'and int(m[2])==view];require(bodies,'native target body missing');target=bodies[-1];require(target.start()>launches[0].end(),'target body predates native admission');proof=shell.proofs(target[0])[0];_,source,count,nonuniform,regions=proof
   require(regions==BODY_REGIONS and nonuniform and count>=64 and shell.fingerprint(frame[2],1024,768,regions)==(source,count),'current complete target body differs')
   # Proofs are retained per view. Reject a newer live owner at this same body,
   # rather than lending an older identical Library raster to the wrong view.

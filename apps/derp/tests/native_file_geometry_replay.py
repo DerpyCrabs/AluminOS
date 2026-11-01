@@ -19,7 +19,15 @@ def main():
  try:ppm.focused_bounds(frame)
  except ValueError as error:old_error=str(error)
  else:raise AssertionError('historical blue oracle unexpectedly accepts gray root')
- assert g.normal(frame,serial,3,shell,receipt,baseline,6,ppm.row_centers);out.mkdir(parents=True);rows=[{'case':'actual-gray-root','accepted':True,'body':list(body),'rows':ppm.row_centers(frame,body),'old_error':old_error}]
+ assert g.normal(frame,serial,3,shell,receipt,baseline,6,ppm.row_centers)
+ # Execute the current native_host loaded function and real Driver against the
+ # exact failed row capture/metadata, not a substitute geometry-only lambda.
+ import ast
+ gate=load('readonly_current_gate',ROOT/'apps/derp/native_file_gate.py');native=load('readonly_current_native',ROOT/'apps/derp/native_oracle.py');platform=load('readonly_current_platform',ROOT/'apps/derp/native_platform.py');tree=ast.parse((ROOT/'apps/derp/native_host.py').read_text());loaded=[node for node in ast.walk(tree)if isinstance(node,ast.FunctionDef)and node.name=='loaded'];assert len(loaded)==1
+ env={'platform':platform,'shell':shell,'receipt':receipt,'files':gate,'file_geometry':g};exec(compile(ast.Module(body=loaded,type_ignores=[]),'native_host.py','exec'),env)
+ metadata=json.loads((cap/'capture-metadata.json').read_text());stages=json.loads((cap/'stages.json').read_text());failed='native-files-03-rows-060.ppm';current=ppm.parse_ppm((cap/failed).read_bytes());current_serial=(cap/'serial.log').read_text(errors='replace');driver=gate.Driver({'loaded':env['loaded'],'geometry':g,'shell':shell,'receipt':receipt,'native':native,'rows':ppm.row_centers,'observation':metadata[failed],'last_completed':{}});driver.observed_after[3]=metadata[stages['native-files-01-root-listing-ready']['capture']]['finished_ns'];driver.backgrounds[3]=baseline
+ assert driver.observed_rows(current,current_serial,3,6)
+ out.mkdir(parents=True);rows=[{'case':'actual-gray-root','accepted':True,'body':list(body),'rows':ppm.row_centers(frame,body),'old_error':old_error,'actual_native_host_loaded_and_driver_observed_rows':True,'failed_capture':failed,'failed_capture_metadata':metadata[failed]}]
  visible=receipt._latest_overlay(frame,serial,shell)[1]
  def proof(kind,view,regions,pixels):
   value,count=shell.fingerprint(pixels,1024,768,regions);return f'shell-{kind} view={view} source={value:016x} output={value:016x} samples={count} nonuniform=true regions={regions!r}\n'
@@ -60,5 +68,9 @@ def main():
  try:geometry.authenticate(bad,ROOT/'artifacts/availability-assets01-manifest.json',Path(prepared['invocation'])/'source')
  except ValueError as error:rows.append({'case':'wrong-asset-hash','accepted':False,'error':str(error)})
  else:raise AssertionError('changed profile assets accepted')
- record={'scope':'actual immutable root replay + controlled capture/proof mutants; no guest or runtime file-operation acceptance','prepared_sha256':sha(cap/'prepared.json'),'actual_capture_sha256':sha(capture),'geometry_helper_sha256':sha(Path(geometry.__file__)),'replay_sha256':sha(Path(__file__)),'profile_manifest_sha256':geometry.UI_MANIFEST,'cases':rows,'original_capture_unchanged':sha(capture)==checkpoint['sha256']};(out/'result.json').write_text(json.dumps(record,indent=2)+'\n');print(json.dumps(record,indent=2))
+ admission=load('readonly_host_source_pins',ROOT/'apps/derp/native_host_inputs.py');host_sources={name:sha(ROOT/name)for name in admission.HOST_FILES}
+ (out/'executed-host-source').mkdir()
+ for name,pin in host_sources.items():
+  copied=out/'executed-host-source'/name;copied.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/name,copied);assert sha(copied)==pin
+ record={'host_source_sha256':host_sources,'scope':'actual immutable root replay + controlled capture/proof mutants; no guest or runtime file-operation acceptance','prepared_sha256':sha(cap/'prepared.json'),'actual_capture_sha256':sha(capture),'geometry_helper_sha256':sha(Path(geometry.__file__)),'current_driver_sha256':sha(ROOT/'apps/derp/native_file_gate.py'),'current_harness_sha256':sha(ROOT/'apps/derp/native_host.py'),'replay_sha256':sha(Path(__file__)),'profile_manifest_sha256':geometry.UI_MANIFEST,'cases':rows,'original_capture_unchanged':sha(capture)==checkpoint['sha256']};(out/'result.json').write_text(json.dumps(record,indent=2)+'\n');print(json.dumps(record,indent=2))
 if __name__=='__main__':main()

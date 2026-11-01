@@ -3,7 +3,9 @@
 Clipboard epochs, connection generations and request/response keys are distinct.
 Cold guest reads/rendered inspection remain required in addition to these receipts.
 """
-import re
+import re,importlib.util
+from pathlib import Path
+_spec=importlib.util.spec_from_file_location("native_files_geometry",Path(__file__).with_name("native_file_geometry.py"));geometry=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(geometry)
 
 _READ=re.compile(r'\bderp-native clipboard-read view=(\d+) generation=(\d+) count=(\d+) cut=(true|false)(?=\r?\n|$)')
 _COMPLETE=re.compile(r'\bderp-native clipboard-complete view=(\d+) generation=(\d+) success=(true|false) accepted=(true|false)(?=\r?\n|$)')
@@ -112,7 +114,10 @@ class Driver:
     def body(self,serial,view):
         return self.c['native'].body_region_bounds(next(p[4]for p in reversed(self.c['shell'].proofs(serial))if p[0]==view))
     def loaded(self,frame,serial,view):
-        return self.c['loaded'](frame,serial,view)and current_body(frame,serial,view,self.c['shell'])
+        if not self.c['loaded'](frame,serial,view)or not current_body(frame,serial,view,self.c['shell']):return False
+        if view<3:return True # Primary browser survival has no native app chrome.
+        try:return self.c['geometry'].body(frame,serial,view,self.c['shell'],self.c['receipt'])is not None
+        except ValueError:return False
     def review(self,name,expected,*,point=False):
         import json,time
         c=self.c;out=c['out'];deadline=bounded_deadline(time.monotonic(),60,c['deadline']);sequence=0;checkpoint=out/(name+'-checkpoint.json');reviewed=out/(name+'-reviewed.json');refresh=out/(name+'-refresh.json')
@@ -132,23 +137,13 @@ class Driver:
             request=json.loads(refresh.read_text())
             if request!={'sha256':digest,'capture':capture,'inspection_sequence':sequence}:raise ValueError('stale inspection refresh')
             refresh.rename(out/f'{name}-refresh-{sequence:02}.json');sequence+=1
-    def background(self,frame,body):
-        x,y,w,h=body;rgb=frame[2];width=frame[0]
-        # Shadcn Dialog's fixed inset-0 bg-black/10 + backdrop blur changes
-        # these stable viewport corners. Normal row selection does not.
-        return bytes(value for px,py in [(x+4,y+4),(x+w-5,y+4),(x+4,y+h-5),(x+w-5,y+h-5)]for value in rgb[(int(py)*width+int(px))*3:(int(py)*width+int(px))*3+3])
+    def background(self,frame,body):return geometry.background(frame,body)
     def normal_rows(self,frame,serial,view,count):
         if not self.loaded(frame,serial,view):return False
-        body=self.body(serial,view)
-        if self.background(frame,body)!=self.backgrounds.get(view):return False
-        try:return len(self.c['rows'](frame,body))==count
-        except ValueError:return False
+        return self.c['geometry'].normal(frame,serial,view,self.c['shell'],self.c['receipt'],self.backgrounds.get(view),count,self.c['rows'])
     def observed_rows(self,frame,serial,view,count):
         c=self.c;completed=max(c['last_completed'].get(view,0),self.observed_after.get(view,0))
         if not fresh_observation(c['observation'],frame,completed):return False
-        try:
-            if tuple(c['body_bounds'](c['focused_bounds'](frame)))!=tuple(self.body(serial,view)):return False
-        except ValueError:return False
         return self.normal_rows(frame,serial,view,count)
     def rows_wait(self,name,view,count,extra=None):
         import json

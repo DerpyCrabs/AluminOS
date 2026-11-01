@@ -17,17 +17,18 @@ def image_point(frame,driver,view,icon_row):
     return driver.row(view,driver.names(''),'arm-colors.png')if driver is not None else(200,icon_row(frame,'image'))
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('output',type=Path);parser.add_argument('--invocation',type=Path);parser.add_argument('--template',type=Path);parser.add_argument('--kernel-sha256');parser.add_argument('--candidate',help='explicit closed ARM candidate id@sha256 for preparation only');parser.add_argument('--workflow',choices=('basic','files'));parser.add_argument('--data-receipt',type=Path);parser.add_argument('--data-sha256');parser.add_argument('--prepared-sha256');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--run-prepared',action='store_true');a=parser.parse_args();out=a.output.absolute()
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('output',type=Path);parser.add_argument('--invocation',type=Path);parser.add_argument('--template',type=Path);parser.add_argument('--kernel-sha256');parser.add_argument('--candidate',help='explicit closed ARM candidate id@sha256 for preparation only');parser.add_argument('--workflow',choices=('basic','files'));parser.add_argument('--data-receipt',type=Path);parser.add_argument('--data-sha256');parser.add_argument('--host-manifest',type=Path);parser.add_argument('--host-sha256');parser.add_argument('--prepared-sha256');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--run-prepared',action='store_true');a=parser.parse_args();out=a.output.absolute()
     if a.prepare_only==a.run_prepared:parser.error('choose preparation only or run the reviewed prepared capsule')
     if a.prepare_only:
         if not all((a.invocation,a.template,a.kernel_sha256)):parser.error('preparation requires explicit invocation/template/kernel SHA256')
-        inputs.prepare(a.invocation,a.template,out,a.kernel_sha256,candidate_selector=a.candidate,workflow=a.workflow or "basic",data_receipt=a.data_receipt,data_sha=a.data_sha256);return
-    if any((a.invocation,a.template,a.kernel_sha256,a.candidate,a.workflow,a.data_receipt,a.data_sha256)):parser.error('run consumes only the reviewed prepared capsule')
+        inputs.prepare(a.invocation,a.template,out,a.kernel_sha256,candidate_selector=a.candidate,workflow=a.workflow or "basic",data_receipt=a.data_receipt,data_sha=a.data_sha256,host_manifest=a.host_manifest,host_sha=a.host_sha256);return
+    if any((a.invocation,a.template,a.kernel_sha256,a.candidate,a.workflow,a.data_receipt,a.data_sha256,a.host_manifest,a.host_sha256)):parser.error('run consumes only the reviewed prepared capsule')
     if os.uname().machine!='aarch64':raise ValueError('assigned ARM KVM required')
     if not any(out.is_relative_to(ROOT/name) for name in ('target','artifacts')):raise ValueError('owned ignored capsule required')
     if not re.fullmatch('[0-9a-f]{64}',a.prepared_sha256 or ''):parser.error('run requires the reviewed prepared.json SHA256')
     inputs.verify(out/'prepared.json',a.prepared_sha256)
-    document=json.loads((out/'prepared.json').read_text());workflow=inputs.prepared_workflow(out,document);fat=out/'fat'
+    document=json.loads((out/'prepared.json').read_text());workflow=inputs.prepared_workflow(out,document);fat=out/'fat';file_geometry=None
+    if workflow['workflow']=='files':file_geometry=files.geometry.authenticate(Path(workflow['host']['ui']['assets']),Path(workflow['host']['ui']['manifest']),Path(document['invocation'])/'source')
     if document['guest_started'] or (out/'result.json').exists():raise ValueError('one fresh prepared run required')
     if inputs.inventory(fat)!=document['image']:raise ValueError('prepared image changed')
     inputs.verify(Path(__file__).with_name('native_host_inputs.py'),document['preparer_sha256']);inputs.verify(out/'fixture.py',document['fixture_sha256'])
@@ -43,7 +44,7 @@ def main():
         if not ssl.cert_time_to_seconds(certificate['notBefore'])<=now<ssl.cert_time_to_seconds(certificate['notAfter']):raise ValueError('fixture certificate outside actual validity')
     if ssl.PEM_cert_to_DER_cert((out/'https/ca.pem').read_text())!=(fat/'https-root.der').read_bytes():raise ValueError('native trust root mismatch')
     inputs.claim_run(out,a.prepared_sha256)
-    inputs.freeze_helpers(out,[Path(__file__),*[Path(module.__file__)for module in (inputs,inputs.bundle,receipt,platform,shell,mode,mode._firmware,ppm,native,image,files)]])
+    inputs.freeze_helpers(out,[Path(__file__),*[Path(module.__file__)for module in (inputs,inputs.bundle,receipt,platform,shell,mode,mode._firmware,ppm,native,image,files,files.geometry)]])
     (fat/'boot-time').chmod(0o600);(fat/'boot-time').write_bytes(now.to_bytes(8,'little'));(out/'clock-provenance.json').write_text(json.dumps({'original':old,'prelaunch':now,'only_scalar_changed':True},indent=2)+'\n')
     document['guest_started']=True;(out/'run-inputs.json').write_text(json.dumps(document,indent=2)+'\n');shutil.copyfile(__file__,out/'executed-harness.py')
     env=dict(os.environ,**document['environment'])
@@ -79,7 +80,13 @@ def main():
                 def capture(name):
                     started=time.monotonic_ns();path=out/name;call('screendump',{'filename':str(path)});frame=ppm.parse_ppm(path.read_bytes())
                     record={'capture':name,'started_ns':started,'finished_ns':time.monotonic_ns(),'width':frame[0],'height':frame[1],'rgb_sha256':hashlib.sha256(frame[2]).hexdigest()};observations[name]=record;observation.clear();observation.update(record);(out/'capture-metadata.json').write_text(json.dumps(observations,indent=2)+'\n');return frame
-                def loaded(frame,s,view):return frame[:2]==(1024,768)and platform.display_ready(*frame[:2],s)and shell.match_body(*frame,s,view=view)and receipt.popup_ready(frame,s,None,0,shell)and(workflow['workflow']!='files'or files.current_body(frame,s,view,shell))
+                def loaded(frame,s,view):
+                    if not(frame[:2]==(1024,768)and platform.display_ready(*frame[:2],s)and shell.match_body(*frame,s,view=view)and receipt.popup_ready(frame,s,None,0,shell)):return False
+                    if file_geometry is None:return True
+                    if not files.current_body(frame,s,view,shell):return False
+                    if view<3:return True
+                    try:return file_geometry.body(frame,s,view,shell,receipt)is not None
+                    except ValueError:return False
                 def wait(name,predicate,timeout=25):
                     deadline=files.bounded_deadline(time.monotonic(),timeout,run_deadline);attempt=0
                     while True:
@@ -171,7 +178,7 @@ def main():
                 wait('native-reopened',reopened,35);identity=native.reopen_identity(text(),4);result['native_reopen']=True;result['reopen_identity']=identity;close(identity[1])
                 file_driver=None;library_view=3
                 if workflow['workflow']=='files':
-                    context={'out':out,'inputs':inputs,'result':result,'stages':stages,'text':text,'capture':capture,'parse':ppm.parse_ppm,'loaded':loaded,'wait':wait,'anchor':anchor,'click':click,'press':press,'tap':tap,'chord':chord,'crop':crop,'rows':ppm.row_centers,'focused_bounds':ppm.focused_bounds,'body_bounds':ppm.body_bounds,'observation':observation,'last_completed':last_completed,'deadline':run_deadline,'native':native,'receipt':receipt,'shell':shell,'alive':lambda:process.poll()is None and(run_deadline is None or time.monotonic()<run_deadline)and 'TEST FAIL'not in text()and 'VERIFICATION FAILED'not in text()}
+                    context={'out':out,'inputs':inputs,'result':result,'stages':stages,'geometry':file_geometry,'text':text,'capture':capture,'parse':ppm.parse_ppm,'loaded':loaded,'wait':wait,'anchor':anchor,'click':click,'press':press,'tap':tap,'chord':chord,'crop':crop,'rows':ppm.row_centers,'focused_bounds':ppm.focused_bounds,'body_bounds':ppm.body_bounds,'observation':observation,'last_completed':last_completed,'deadline':run_deadline,'native':native,'receipt':receipt,'shell':shell,'alive':lambda:process.poll()is None and(run_deadline is None or time.monotonic()<run_deadline)and 'TEST FAIL'not in text()and 'VERIFICATION FAILED'not in text()}
                     file_driver=files.Driver(context);library_view=file_driver.run(identity[1],crop(saved))
                 frame=wait('library-before-image',lambda f,s:loaded(f,s,library_view)and icon_row(f,'image'));point=image_point(frame,file_driver,library_view,icon_row);image_after=anchor('image-open');click(*point)
                 image_view=identity[1]+1 if file_driver is None else None

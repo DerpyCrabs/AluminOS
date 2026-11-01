@@ -25,7 +25,7 @@ class PhysicalSequencing(unittest.TestCase):
         events=[];normal=(64,64,bytes([100,110,120])*64*64);modal=(64,64,bytes([80,90,100])*64*64);body=(0,0,64,64)
         def wait(name,predicate):
             events.append('wait');self.assertFalse(predicate(modal,'old body'));raise TimeoutError('actual normal listing not yet rendered')
-        context={'capture':lambda name:(events.append('fresh-capture')or modal),'anchor':lambda name:(events.append('anchor')or 10),'tap':lambda code,**kwargs:events.append((code,kwargs['view'])),'wait':wait,'text':lambda:'','rows':lambda *args:(_ for _ in ()).throw(AssertionError('blurred modal reached row measurement')),'shell':shell,'observation':{'started_ns':12,'finished_ns':13,'width':64,'height':64,'rgb_sha256':__import__('hashlib').sha256(modal[2]).hexdigest()},'last_completed':{13:11},'focused_bounds':lambda f:body,'body_bounds':lambda b:b}
+        context={'capture':lambda name:(events.append('fresh-capture')or modal),'anchor':lambda name:(events.append('anchor')or 10),'tap':lambda code,**kwargs:events.append((code,kwargs['view'])),'wait':wait,'text':lambda:'','rows':lambda *args:(_ for _ in ()).throw(AssertionError('blurred modal reached row measurement')),'shell':shell,'geometry':gate.geometry.Geometry(gate.geometry.UI_MANIFEST),'receipt':None,'observation':{'started_ns':12,'finished_ns':13,'width':64,'height':64,'rgb_sha256':__import__('hashlib').sha256(modal[2]).hexdigest()},'last_completed':{13:11},'focused_bounds':lambda f:body,'body_bounds':lambda b:b}
         driver=gate.Driver(context);driver.body=lambda *args:body;driver.loaded=lambda *args:True;driver.backgrounds[13]=driver.background(normal,body)
         with self.assertRaises(TimeoutError):driver.dismiss(13,['Source','keep.txt'])
         self.assertEqual(events,['fresh-capture','anchor',('esc',13),'wait'])
@@ -33,7 +33,7 @@ class PhysicalSequencing(unittest.TestCase):
         modal=(64,64,bytes([80,90,100])*64*64);normal=(64,64,bytes([100,110,120])*64*64);body=(0,0,64,64);events=[]
         def wait(name,predicate):
             events.append('fresh-observation');self.assertFalse(predicate(modal,''));raise TimeoutError('listing backdrop still visible')
-        driver=gate.Driver({'wait':wait,'observation':{},'last_completed':{},'rows':lambda *args:(_ for _ in ()).throw(AssertionError('measured blurred rows'))});driver.body=lambda *args:body;driver.loaded=lambda *args:True;driver.backgrounds[13]=driver.background(normal,body)
+        driver=gate.Driver({'wait':wait,'shell':shell,'receipt':None,'geometry':gate.geometry.Geometry(gate.geometry.UI_MANIFEST),'observation':{},'last_completed':{},'rows':lambda *args:(_ for _ in ()).throw(AssertionError('measured blurred rows'))});driver.body=lambda *args:body;driver.loaded=lambda *args:True;driver.backgrounds[13]=driver.background(normal,body)
         with self.assertRaises(TimeoutError):driver.row(13,['Source','keep.txt'],'Source')
         self.assertEqual(events,['fresh-observation'])
 class ResponseObservation(unittest.TestCase):

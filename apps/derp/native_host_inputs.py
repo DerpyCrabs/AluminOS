@@ -7,6 +7,7 @@ import hashlib,json,os,re,shlex,shutil,stat,importlib.util
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 _spec=importlib.util.spec_from_file_location('native_file_bundle',ROOT/'apps/derp/bundle.py');bundle=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(bundle)
+_geometry_spec=importlib.util.spec_from_file_location('native_host_geometry',ROOT/'apps/derp/native_file_geometry.py');geometry=importlib.util.module_from_spec(_geometry_spec);_geometry_spec.loader.exec_module(geometry)
 FILES_FRONTEND='608fe7525890b86d6d0ccc419c680555a1751bfdb016c5c283f70833c5037214'
 FILES_LIBRARY='76013bdbca68650bf92ad4e4faf511779f21c29feaa6c1a6b77173453d44ef63'
 CANDIDATE='c7526e62d5e19de1920c9a044a937ad596624409afa88214089acf5bbfae4674'
@@ -36,6 +37,44 @@ def inventory(root):
         regular(path);result[path.relative_to(root).as_posix()]=sha(path)
     return result
 
+HOST_PROFILE='native-files-availability9c5-geometry01'
+GUEST_KERNEL='6e513b40b368f1ceb1ab7b9d579296b979d62d4f0a01f5a4e45940b072345c2b'
+GUEST_SOURCE='d56bd87136d00d56657c5ea45306a9f92b20d72fedabc492ba5a514deb5531f7'
+HOST_LOADED=('apps/derp/native_host.py','apps/derp/native_host_inputs.py','apps/derp/bundle.py','apps/derp/native_host_oracle.py','apps/derp/native_platform.py','scripts/shell_oracle.py','scripts/test-gpu-mode.py','scripts/replay_firmware.py','tests/desktop-ux/oracle.py','apps/derp/native_oracle.py','apps/derp/image_oracle.py','apps/derp/native_file_gate.py','apps/derp/native_file_geometry.py')
+HOST_QUALIFIER='apps/derp/tests/native_files_qualify.py'
+HOST_FILES=frozenset((*HOST_LOADED,HOST_QUALIFIER))
+HOST_CHANGED=frozenset(('apps/derp/native_host.py','apps/derp/native_host_inputs.py','apps/derp/native_file_gate.py','apps/derp/native_file_geometry.py',HOST_QUALIFIER))
+def host_contract(record,source,guest_files):
+    if set(record)!={'version','profile','guest','ui','host'}or type(record['version'])is not int or record['version']!=1 or record['profile']!=HOST_PROFILE:raise ValueError('closed HOST profile/schema required')
+    guest={'kernel_sha256':GUEST_KERNEL,'source_manifest_sha256':GUEST_SOURCE,'candidate_selector':'contextinitialized-reserve01@'+CANDIDATES['contextinitialized-reserve01'],'frontend_manifest_sha256':FILES_FRONTEND,'library_manifest_sha256':FILES_LIBRARY}
+    if record['guest']!=guest or set(record['ui'])!={'assets','manifest','manifest_sha256'}or record['ui']['manifest_sha256']!=geometry.UI_MANIFEST:raise ValueError('compiled GUEST/UI identity differs')
+    host=record['host']
+    if set(host)!={'revision','source_root','source_manifest','source_manifest_sha256'}or not isinstance(host['revision'],str)or not re.fullmatch('[0-9a-f]{40}',host['revision'])or not isinstance(host['source_manifest_sha256'],str)or not re.fullmatch('[0-9a-f]{64}',host['source_manifest_sha256']):raise ValueError('explicit HOST source revision/pin required')
+    if set(source)!={'version','revision','files'}or type(source['version'])is not int or source['version']!=1 or source['revision']!=host['revision']or set(source['files'])!=HOST_FILES:raise ValueError('closed HOST helper source set required')
+    for name,pin in source['files'].items():
+        if not isinstance(pin,str)or not re.fullmatch('[0-9a-f]{64}',pin):raise ValueError('explicit HOST helper hash required')
+        if name not in HOST_CHANGED and guest_files.get(name)!=pin:raise ValueError('unchanged helper must equal approved GUEST source: '+name)
+    return source['files']
+def owned_host_path(path):
+    path=Path(path).absolute()
+    if path.resolve()!=path or not any(path.is_relative_to(ROOT/name)for name in ('target','artifacts')):raise ValueError('owned canonical HOST source/input required')
+    return path
+
+def verify_host_tree(root,files):
+    root=owned_host_path(root)
+    if root.is_symlink()or not root.is_dir():raise ValueError('real HOST source directory required')
+    if inventory(root)!=files:raise ValueError('exact regular HOST source set/hashes required')
+
+def admit_host(manifest,pin,invocation,kernel_sha):
+    if kernel_sha!=GUEST_KERNEL or not re.fullmatch('[0-9a-f]{64}',pin or '')or manifest is None:raise ValueError('explicit reviewed HOST manifest and original compiled kernel required')
+    manifest=owned_host_path(manifest);verify(manifest,pin);record=json.loads(manifest.read_text(),object_pairs_hook=bundle.closed_object);invocation=owned_host_path(invocation)
+    verify(invocation/'source-manifest.json',GUEST_SOURCE);verify(invocation/'browser-kernel.elf',GUEST_KERNEL);guest=json.loads((invocation/'source-manifest.json').read_text(),object_pairs_hook=bundle.closed_object)['files']
+    for name,digest in guest.items():verify(invocation/'source'/name,digest)
+    host=record['host'];host_manifest=owned_host_path(host['source_manifest']);verify(host_manifest,host['source_manifest_sha256']);source=json.loads(host_manifest.read_text(),object_pairs_hook=bundle.closed_object);files=host_contract(record,source,guest);verify_host_tree(host['source_root'],files)
+    for name,digest in files.items():verify(ROOT/name,digest)
+    geometry.authenticate(owned_host_path(record['ui']['assets']),owned_host_path(record['ui']['manifest']),invocation/'source')
+    return {**record,'files':files}
+
 def workflow_inputs(workflow,selected,data_receipt,data_sha):
     if workflow=='basic' and data_receipt is None and data_sha is None:return {'workflow':'basic'}
     if workflow!='files' or selected[0]not in ('contextinitialized-runtime01','contextinitialized-reserve01') or data_receipt is None or not re.fullmatch('[0-9a-f]{64}',data_sha or ''):raise ValueError('file workflow requires explicit initialized candidate and pinned data')
@@ -62,9 +101,13 @@ def prepared_workflow(out,document):
     if 'bundle_sha256'not in document:raise ValueError('file capsule bundle helper pin required')
     selected=candidate(document.get('candidate_selector'))
     if document.get('candidate_sha256')!=selected[1]:raise ValueError('sealed native candidate differs')
-    return workflow_inputs(mode,selected,Path(out)/'data-receipt.json',document.get('data_receipt_sha256'))
+    workflow=workflow_inputs(mode,selected,Path(out)/'data-receipt.json',document.get('data_receipt_sha256'))
+    host=admit_host(Path(out)/'host-manifest.json',document.get('host_manifest_sha256'),Path(document['invocation']),document['kernel_sha256'])
+    if document.get('geometry_profile')!=HOST_PROFILE or document.get('host_revision')!=host['host']['revision']or document.get('host_source_manifest_sha256')!=host['host']['source_manifest_sha256']:raise ValueError('sealed HOST source identity differs')
+    verify(Path(out)/'host-source-manifest.json',document['host_source_manifest_sha256']);verify_host_tree(Path(out)/'reviewed-host-source',host['files'])
+    return {**workflow,'host':host}
 
-def prepare(invocation,template,out,kernel_sha,*,candidate_selector=None,workflow="basic",data_receipt=None,data_sha=None):
+def prepare(invocation,template,out,kernel_sha,*,candidate_selector=None,workflow="basic",data_receipt=None,data_sha=None,host_manifest=None,host_sha=None):
     if os.uname().machine!='aarch64':raise ValueError('assigned ARM KVM host required')
     invocation,template,out=map(lambda path:Path(path).absolute(),(invocation,template,out))
     if any(path.resolve()!=path for path in (invocation,template,out)):raise ValueError('canonical owned paths required')
@@ -73,6 +116,8 @@ def prepare(invocation,template,out,kernel_sha,*,candidate_selector=None,workflo
     if not any(out.is_relative_to(ROOT/name) for name in ('target','artifacts')) or out.exists():raise ValueError('fresh ignored output required')
     candidate_id,candidate_sha=candidate(candidate_selector)
     workflow_record=workflow_inputs(workflow,[candidate_id,candidate_sha],data_receipt,data_sha)
+    if workflow=='basic'and(host_manifest is not None or host_sha is not None):raise ValueError('HOST overlay is files-only')
+    host_record=admit_host(host_manifest,host_sha,invocation,kernel_sha)if workflow=='files'else None
     source=invocation/'source';manifest=json.loads((invocation/'source-manifest.json').read_text())['files']
     for name in ('kernel/src/derp_native.rs','kernel/src/browser_services.rs','xtask/https_fixture.py','board/qemu-virt/browser-gpu-launch-contract.txt'):
         verify(source/name,manifest[name])
@@ -127,7 +172,9 @@ def prepare(invocation,template,out,kernel_sha,*,candidate_selector=None,workflo
     shutil.copyfile(source/'xtask/https_fixture.py',out/'fixture.py')
     receipt={'version':1,'invocation':str(invocation),'template':str(template),'kernel_sha256':kernel_sha,'candidate_sha256':candidate_sha,'candidate_selector':candidate_id+'@'+candidate_sha,'image':hashes,'argv':args,'environment':env,'fixture_sha256':sha(out/'fixture.py'),'qemu_sha256':contract['qemu-sha256'],'source_manifest_sha256':sha(invocation/'source-manifest.json'),'preparer_sha256':sha(Path(__file__)),'guest_started':False}
     receipt.update(workflow_record,bundle_sha256=sha(Path(bundle.__file__)))
-    if workflow=='files':shutil.copyfile(data_receipt,out/'data-receipt.json')
+    if workflow=='files':
+        shutil.copyfile(data_receipt,out/'data-receipt.json');shutil.copyfile(host_manifest,out/'host-manifest.json');shutil.copyfile(host_record['host']['source_manifest'],out/'host-source-manifest.json');shutil.copytree(host_record['host']['source_root'],out/'reviewed-host-source');verify_host_tree(out/'reviewed-host-source',host_record['files'])
+        receipt.update(host_manifest_sha256=host_sha,host_source_manifest_sha256=host_record['host']['source_manifest_sha256'],host_revision=host_record['host']['revision'],geometry_profile=HOST_PROFILE)
     (out/'prepared.json').write_text(json.dumps(receipt,indent=2)+'\n');return receipt
 
 def claim_run(out,prepared_sha):

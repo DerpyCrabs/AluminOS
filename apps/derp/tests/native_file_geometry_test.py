@@ -35,6 +35,8 @@ class ClosedGeometry(unittest.TestCase):
   with self.assertRaises(ValueError):self.bounds(s=owned+parts[0]+parts[2]+parts[1]+parts[3])
   with self.assertRaises(ValueError):self.bounds(s=self.s+proof('body',4,REGIONS,self.f[2]))
   with self.assertRaises(ValueError):self.bounds(s=self.s+'Shell retirement cancel view=3\n')
+  first,rest=self.s.split('\n',1)
+  with self.assertRaises(ValueError):self.bounds(s=rest+first+'\n')
  def test_unfocused_wrong_theme_blank_and_ambiguous_keep_current_proofs_but_fail_chrome(self):
   for color in [(40,40,40),(55,122,190)]:
    pixels=bytearray(self.f[2]);paint(pixels,(49,89,718,34),color);f=(1024,768,bytes(pixels))
