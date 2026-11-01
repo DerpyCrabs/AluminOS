@@ -177,7 +177,7 @@ impl Desktop {
             let mut node=self.scene.get(id)?.clone();node.position=Point{x:bounds.width.saturating_sub(10) as i32,y:bounds.height.saturating_sub(10) as i32};Some((id,node))
         }else{None};
         let prepared=match self.shell_image.as_ref() {
-            Some(image)=>self.prepare_shell_regions(image,&self.shell_interactive,false,Some((id,bounds)))?,None=>None,
+            Some(image)=>self.prepare_shell_regions(image,&self.shell_interactive,false,Some((id,bounds)),None)?,None=>None,
         };
         let damage=self.prepare_damage([old,bounds].into_iter())?;
         self.scene.get(self.shell_overlay)?;
@@ -233,14 +233,14 @@ impl Desktop {
         Ok(id)
     }
     pub fn visible_body_regions(&self,id:WindowId)->Result<Vec<Rect>,Error> {
-        self.visible_body_regions_for(id,&self.shell_interactive,None)
+        self.visible_body_regions_for(id,&self.shell_interactive,None,None)
     }
-    fn visible_body_regions_for(&self,id:WindowId,interactive:&[Rect],prospective:Option<(WindowId,Rect)>)->Result<Vec<Rect>,Error> {
+    fn visible_body_regions_for(&self,id:WindowId,interactive:&[Rect],prospective:Option<(WindowId,Rect)>,raised:Option<WindowId>)->Result<Vec<Rect>,Error> {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let b=projected_bounds(&self.windows[i],prospective);
         let mut body=Vec::new();body.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         body.push(Rect{y:b.y+36,height:b.height-36,..b});
-        for upper in &self.windows[i+1..] {body=subtract_regions(body,projected_bounds(upper,prospective))?;}
+        for upper in self.ordered_windows(raised).skip_while(|w|w.id!=id).skip(1) {body=subtract_regions(body,projected_bounds(upper,prospective))?;}
         for overlay in interactive {body=subtract_regions(body,*overlay)?;}
         Ok(body)
     }
@@ -259,18 +259,18 @@ impl Desktop {
         if image.width()<self.width || image.height()<self.height {return Err(Error::InvalidFrame);}
         let image=image.region(0,0,self.width,self.height)?;
         let damage=aluminos_scene::try_image_damage(self.shell_image.as_ref(),&image)?;
-        let prepared=self.prepare_shell_regions(&image,&self.shell_interactive,true,None)?;
+        let prepared=self.prepare_shell_regions(&image,&self.shell_interactive,true,None,None)?;
         let damage=self.prepare_damage(damage.iter().map(|r|Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height}))?;
         self.commit_shell_regions(prepared)?;
         self.shell_image=Some(image);
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
     }
-    fn prepare_shell_regions(&self,image:&Image,interactive:&[Rect],force:bool,prospective:Option<(WindowId,Rect)>)->Result<Option<PreparedShellRegions>,Error> {
+    fn prepare_shell_regions(&self,image:&Image,interactive:&[Rect],force:bool,prospective:Option<(WindowId,Rect)>,raised:Option<WindowId>)->Result<Option<PreparedShellRegions>,Error> {
         let mut regions=Vec::new();regions.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         regions.push(Rect{x:0,y:0,width:self.width.min(image.width()),height:self.height.min(image.height())});
-        for w in &self.windows {
-            for visible in self.visible_body_regions_for(w.id,interactive,prospective)? {regions=subtract_regions(regions,visible)?;}
+        for w in self.ordered_windows(raised) {
+            for visible in self.visible_body_regions_for(w.id,interactive,prospective,raised)? {regions=subtract_regions(regions,visible)?;}
         }
         if !force && regions==self.shell_regions {return Ok(None);}
         let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
@@ -293,7 +293,7 @@ impl Desktop {
         // Geometry callers may already have changed their retained nodes. A
         // failed preparation must remain retryable on the next composition.
         self.shell_regions_dirty=true;
-        let prepared=self.prepare_shell_regions(image,&self.shell_interactive,force,None)?;
+        let prepared=self.prepare_shell_regions(image,&self.shell_interactive,force,None,None)?;
         self.commit_shell_regions(prepared)
     }
     pub fn set_shell_interactive_regions(&mut self,regions:Vec<Rect>)->Result<(),Error> {
@@ -302,7 +302,7 @@ impl Desktop {
             || u64::from(r.y as u32)+u64::from(r.height)>u64::from(self.height)) {return Err(Error::InvalidNode);}
         if regions==self.shell_interactive {return Ok(());}
         let prepared=match self.shell_image.as_ref() {
-            Some(image)=>self.prepare_shell_regions(image,&regions,false,None)?,None=>None,
+            Some(image)=>self.prepare_shell_regions(image,&regions,false,None,None)?,None=>None,
         };
         let damage=self.prepare_damage(self.shell_interactive.iter().chain(&regions).copied())?;
         self.commit_shell_regions(prepared)?;
@@ -450,15 +450,20 @@ impl Desktop {
     pub fn focus_window(&mut self, id: WindowId) -> Result<(), Error> {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let bounds=self.windows[i].bounds;
-        self.scene.raise(id.0)?;
-        self.scene.raise(self.shell_overlay)?;
-        self.scene.raise(self.cursor)?;
-        self.windows[i..].rotate_left(1);
-        self.focused=Some(id);
-        self.capture=None;
-        self.refresh_shell_regions(false)?;
-        self.invalidate(bounds);
+        for node in [id.0,self.shell_overlay,self.cursor] {self.scene.get(node)?;}
+        let prepared=match self.shell_image.as_ref() {
+            Some(image)=>self.prepare_shell_regions(image,&self.shell_interactive,false,None,Some(id))?,None=>None,
+        };
+        let damage=self.prepare_damage(core::iter::once(bounds))?;
+        self.scene.raise(id.0)?;self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
+        self.windows[i..].rotate_left(1);self.focused=Some(id);self.capture=None;
+        self.commit_shell_regions(prepared)?;
+        if let Some(damage)=damage {self.damage=damage;}
         Ok(())
+    }
+    fn ordered_windows(&self,raised:Option<WindowId>)->impl Iterator<Item=&Window> + Clone {
+        self.windows.iter().filter(move |w|Some(w.id)!=raised)
+            .chain(self.windows.iter().filter(move |w|Some(w.id)==raised))
     }
     /// Actual bottom-to-top composition order, including focus raises/reopens.
     pub fn ordered_window_ids(&self)->impl DoubleEndedIterator<Item=WindowId> + '_ {

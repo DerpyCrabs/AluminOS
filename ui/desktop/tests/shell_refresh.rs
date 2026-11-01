@@ -90,17 +90,14 @@ fn geometry_popup_content_and_pointer_changes_match_fresh_masks() {
     d.set_shell_content(shell.clone()).unwrap();check_fresh_mask(&mut d,&mut frame);
 }
 #[test]
-fn failed_focus_refresh_remains_dirty_until_successful_retry() {
+fn failed_focus_preparation_preserves_clean_mask() {
     use aluminos_desktop::Error;
     let (mut d,mut frame)=populated();let id=d.ordered_window_ids().next().unwrap();
-    // Focus raising still has a non-transactional error boundary.
-    // Keep full damage pending to isolate cache retry, not change that policy.
-    d.invalidate_all();
     arm(true);let changed=d.focus_window(id);disarm();assert_eq!(changed,Err(Error::NoSpace));
-    arm(true);let retry=d.render_pending(&mut frame);let counts=disarm();assert_eq!(retry,Err(Error::NoSpace));assert_eq!(counts,(1,16),"dirty preparation was silently skipped");
+    arm(true);let retry=d.render_pending(&mut frame);let counts=disarm();assert!(retry.unwrap().is_empty());assert_eq!(counts,(0,0));
     check_fresh_mask(&mut d,&mut frame);
-    arm(true);let clean=d.render_pending(&mut frame);let counts=disarm();assert!(clean.unwrap().is_empty());assert_eq!(counts,(0,0));
 }
+
 #[test]
 fn clean_and_pixel_only_flushes_preserve_surface_storage_and_reader_ownership() {
     use aluminos_scene::{PixelFormat,SurfaceError,SurfacePool};
