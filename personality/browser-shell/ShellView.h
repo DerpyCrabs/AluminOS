@@ -39,6 +39,8 @@ public:
 
     virtual ~ShellView() override;
     bool rendering_retired() const {return !m_open && !m_retiring_navigable;}
+    // Read only after the diagnostic heap snapshot has completed.
+    FlatPtr diagnostic_retiring_navigable_address() const {return reinterpret_cast<FlatPtr>(m_retiring_navigable.ptr().ptr());}
     virtual u64 id() const override { return m_id; }
     virtual Web::Page& page() override { return *m_page; }
     virtual Web::Page const& page() const override { return *m_page; }

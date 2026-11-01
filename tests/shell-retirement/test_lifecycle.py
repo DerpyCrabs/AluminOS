@@ -41,6 +41,7 @@ class Lifecycle(unittest.TestCase):
         cls.compiler=shutil.which('c++')
         cls.close=function((ROOT/'personality/browser-shell/ShellView.cpp').read_text(),'void ShellView::close()')
         text=(ROOT/'personality/browser-shell/Embedding.cpp').read_text()
+        cls.diagnostic='#include \"'+str(ROOT/'toolchains/cxx/libc-memory-latency/retention-log.h')+'\"\nunsigned retirement_diagnostic_records=0,retirement_diagnostic_due_state=~0u,retirement_diagnostic_collections=0;\n'+function(text,'void retirement_phase(')
         cls.embedding=''.join(function(text,a)for a in ('uint32_t aluminos_shell_v1_close(','void schedule_retirement_barriers()','void aluminos_shell_v1_collect_retired_at_boundary()'))
         pins=json.loads((HERE/'fixtures/source-pins.json').read_text())
         assert hashlib.sha256((HERE/'fixtures/upstream.inc').read_bytes()).hexdigest()==pins['fixture_sha256']
@@ -53,7 +54,7 @@ class Lifecycle(unittest.TestCase):
                 // traversable can snapshot it. Retain and retire that context,
                 // unless another completion already removed it.
                 if (browsing_context && browsing_context->group()) browsing_context->remove();''')
-        paths=[ROOT/'personality/browser-shell/ShellView.cpp',ROOT/'personality/browser-shell/Embedding.cpp',*sorted((HERE/'fixtures').iterdir()),Path(cls.compiler).resolve()]
+        paths=[ROOT/'toolchains/cxx/libc-memory-latency/retention-log.h',ROOT/'personality/libc/include/aluminos/runtime-v1.h',Path(__file__),ROOT/'personality/browser-shell/ShellView.cpp',ROOT/'personality/browser-shell/Embedding.cpp',*sorted((HERE/'fixtures').iterdir()),Path(cls.compiler).resolve()]
         (cls.out/'inputs.json').write_text(json.dumps({str(p):hashlib.sha256(p.read_bytes()).hexdigest()for p in paths},indent=2)+'\n')
         (cls.out/'compiler.txt').write_text(subprocess.check_output([cls.compiler,'--version'],text=True))
         cls.original_binary=cls.compile('original',cls.original)
@@ -65,8 +66,8 @@ class Lifecycle(unittest.TestCase):
     def compile(cls,name,close):
         out=cls.out/name;out.mkdir()
         for file in ('lifecycle.cpp','upstream.inc','browsing-context.inc'):shutil.copyfile(HERE/'fixtures'/file,out/file)
-        (out/'close.inc').write_text(close);(out/'embedding.inc').write_text(cls.embedding)
-        argv=[cls.compiler,'-std=c++23','-O0','-g0','-Wall','-Wextra',str(out/'lifecycle.cpp'),'-o',str(out/'test')]
+        (out/'retirement-diagnostic.inc').write_text(cls.diagnostic);(out/'close.inc').write_text(close);(out/'embedding.inc').write_text(cls.embedding)
+        argv=[cls.compiler,'-std=c++23','-O0','-g0','-Wall','-Wextra','-I'+str(ROOT/'personality/libc/include'),str(out/'lifecycle.cpp'),'-o',str(out/'test')]
         (out/'command.json').write_text(json.dumps(argv,indent=2)+'\n')
         with(out/'build.log').open('wb')as log:subprocess.run(argv,stdout=log,stderr=subprocess.STDOUT,check=True)
         return out/'test'
