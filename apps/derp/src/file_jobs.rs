@@ -75,6 +75,9 @@ impl Jobs{
         self.next=self.next.checked_add(1).ok_or(Error::Exhausted)?;self.records.push(admission.job);Ok(id)
     }
     pub fn cancel(&mut self,id:Id)->Result<(),Error>{let job=self.job_mut(id)?;if matches!(job.status,Status::Queued|Status::Running|Status::Conflict){job.status=Status::Cancelled;job.answer=None;}Ok(())}
+    /// Report a pre-commit preparation failure using storage reserved with the
+    /// job. The owner calls this without yielding after observing this item.
+    pub fn fail_current(&mut self,id:Id,error:BackendError)->Result<(),Error>{let job=self.job_mut(id)?;if !matches!(job.status,Status::Queued|Status::Running){return Err(Error::Stale);}job.fail(error);Ok(())}
     pub fn decide(&mut self,id:Id,choice:Conflict,all:bool)->Result<(),Error>{
         let job=self.job_mut(id)?;if job.status!=Status::Conflict||choice==Conflict::Ask{return Err(Error::Invalid);}
         job.answer=Some(choice);if all{job.policy=choice;}job.status=Status::Running;Ok(())

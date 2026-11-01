@@ -211,6 +211,14 @@ mod adapter {
             assert_eq!(local.library().read_text("nested/moved.txt").unwrap().content,"saved native note");
             assert_eq!(local.library().entry("notes.txt"),Err(aluminos_derp::native_backend::BackendError::Missing));
             assert_eq!(old.bytes(),b"saved native note");
+            let post=local.start(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:b"/api/file-jobs".to_vec(),headers:vec![],body:br#"{"operation":"move","paths":["moved.txt"],"destination":"nested","conflict":"keepBoth"}"#.to_vec()}).unwrap();
+            let mut body=Vec::new();while let Some(delivery)=local.take().unwrap(){assert_eq!(delivery.key(),post);match delivery.output(){aluminos_derp::local::Output::Headers{status,..}=>assert_eq!(*status,200),aluminos_derp::local::Output::Body(bytes)=>body.extend_from_slice(bytes),_=>{}}local.complete(delivery).unwrap();}
+            let started:serde_json::Value=serde_json::from_slice(&body).unwrap();let id=started["id"].as_str().unwrap();assert!(id.starts_with(&format!("local-{}-",generation.0)));
+            let get=local.start(generation,&aluminos_http::client::Request{method:b"GET".to_vec(),path:format!("/api/file-jobs/{id}").into_bytes(),headers:vec![],body:vec![]}).unwrap();body.clear();
+            while let Some(delivery)=local.take().unwrap(){assert_eq!(delivery.key(),get);if let aluminos_derp::local::Output::Body(bytes)=delivery.output(){body.extend_from_slice(bytes);}local.complete(delivery).unwrap();}
+            let progress:serde_json::Value=serde_json::from_slice(&body).unwrap();assert_eq!(progress["status"],"completed");assert_eq!(progress["bytes"],17);
+            assert_eq!(local.library().reader("nested/moved (2).txt").unwrap().bytes().as_ptr(),old.bytes().as_ptr());
+
         });
     }
     pub(super) fn local_body()->aluminos_derp::local::Delivery{

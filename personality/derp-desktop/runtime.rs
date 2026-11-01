@@ -9,6 +9,7 @@ mod web_json;
 mod preferences;
 mod file_mutation;
 mod file_transfer;
+mod file_jobs;
 use alloc::{string::String,vec::Vec};
 use aluminos_derp::{Windows,WindowClose,ViewId,Target,Kind,Error,Transfer};
 use aluminos_desktop::{Desktop,shell::Registry};

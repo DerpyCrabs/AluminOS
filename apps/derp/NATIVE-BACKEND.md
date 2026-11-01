@@ -21,14 +21,15 @@ atomic text creation/save-as, creation of folders with an existing parent, file
 and empty-folder removal, media ranges, initial feed and mutation resync,
 configuration derived from
 the Library write policy, and volatile view/sort/column/autosave/transition
-preferences. Other preference operations, virtual collections, file jobs,
-further native app workflows remain required work. The bounded native Library/
+preferences, atomic tree rename/copy and copy/move file jobs with conflict choices.
+Other preference operations, virtual collections and further native app workflows
+remain required work. The bounded native Library/
 text replacement/save/cold-reopen/PNG workflow is now physically qualified;
 see NATIVE-HOST-GATE.md for exact scope, pins and retained failures.
 Unsupported operations fail explicitly; there is no external-server fallback.
 Creation is explicitly enabled only for a backend with `AtomicCreate`; old
 RAM/BTree routes do not advertise it. All success-response allocation precedes
-namespace mutation. Recursive deletion, implicit parent creation, rename/copy,
+namespace mutation. Recursive deletion, implicit parent creation,
 base64 creation and upload remain unsupported; nonempty-directory removal
 returns 501 without deleting anything. Missing parents fail instead of creating
 a partial path. The copied server comparison covers the supported subset.
@@ -190,7 +191,8 @@ Only successful namespace publication advances the revision. Spark3 passed two
 new typed tests, including every real allocation failure with unchanged source,
 no destination, stable revision and retained reader, plus four existing core
 tests. Logs: `artifacts/derp/native-transfer-library-{red01,green01}.log`.
-This checkpoint does not yet install rename/copy routes or file-job semantics.
+At that checkpoint rename/copy routes and file-job semantics were not installed;
+the later checkpoints below now supply those components.
 
 Native rename/copy now opt in through the installed ResourceVolume route. Exact
 copied request/reply contracts support files and complete directory trees; the
@@ -198,8 +200,7 @@ simple endpoints reject existing destinations. Per-stream path-moved/files-chang
 bytes and the full success reply are prepared before mutation. Backpressure keeps
 bytes and FIFO order; generic resync waits until actual mutation-body ACK, including
 returned deliveries. Generation stop and terminal ACK clear only the matching
-stream records. This is not yet the clipboard file-job API or a guest qualification
-of rename/copy.
+stream records. This does not qualify rename/copy in a rendered guest.
 
 Spark3 route22 and actual production owner-composition tests pass, with red missing
 capability and red post-enqueue/resync allocation regressions retained. The full
@@ -224,7 +225,7 @@ on the allocated ARM checkout. Real-server comparison uses
 `apps/derp/tests/native_backend_contract.py` with the owned pinned binary/dist and
 native receipt; real-client replay uses `native_transfer_frontend.ts` with Bun1.4.4.
 
-The staged safe `file_jobs` service is not yet connected to HTTP/clipboard routes.
+The safe `file_jobs` service underlies the installed copy/move wire routes below.
 It owns generation/scalar IDs, queued/conflict/terminal progress, copy/move choices,
 pre-reserved errors and a prepared admission that consumes no ID until commit.
 Prepared per-item steps own source/destination names and pin the Library revision;
@@ -243,5 +244,45 @@ and `native-file-jobs-source-missing-red01.{rs,log}`. Green03 reused Cargo's sta
 negative artifact after rsync restored an older source mtime; explicit source
 timestamp refresh rebuilt the authenticated current content for green04. Its
 source pins are `native-file-jobs-green04-sources.sha256`. Future destructive
-negative variants use separate build caches. Wire schema/handler/counter replay,
-actual clipboard routing and a reviewed later guest remain active acceptance work.
+negative variants use separate build caches. Wire schema/handler/counter replay is recorded below. A reviewed later guest
+remains required for physical clipboard/rename/move/copy acceptance.
+
+
+## Copy/move job wire and copied client contract
+
+The installed native transfer capability now serves POST/GET `/api/file-jobs`,
+GET status, POST cancel/conflict. IDs are opaque `local-{generation}-{serial}`;
+old IDs cannot address new generations. Fallible JSON string arrays preserve
+Unicode/escapes and reject other shapes. Replies, error storage and per-stream
+mutation event bytes precede namespace mutation. Poll advances one prepared
+revision-pinned item; capacity failure records an accurate failed item with no
+false byte commit. Stop cancels uncommitted old-generation work. Trash, delete
+jobs and archives still return501. Existing simple empty-folder deletion remains.
+
+Spark3 passes44 personality tests (route28, real included production owner1,
+JSON1 and existing boundaries/wire checks). The owner fixture exercises actual
+installed move jobs, logical17-byte completion and the retained payload pointer.
+New controls include admission/poll allocation sweeps, cancelled/stopped queued
+jobs, two-stream path mutation ownership, unknown/stale IDs and unsupported input.
+A shared-Runtime boundary-fixture race was exposed and fixed separately with a
+fixture mutex; no runtime/ABI change. All failures remain in ignored artifacts.
+
+Actual Route receipt SHA418b69b7cb572597978f02f70bbce5b5395b4da1d62a2890d146e0e13df3674d
+passes the pinned copied schema, clipboard and close handlers with Bun1.4.4:
+copy16, move8 logical bytes, failed-source0; exact max-u64 clipboard generation,
+held completion/close flush, failure preserving cut and five corruption negatives.
+A fresh owned copied server passes8 operations and verifies actual bytes. Copy
+counter16 matches; its fast move reports0 payload bytes while the approved native
+counter reports8 committed logical bytes. This distinction is explicit, not an
+exact move-counter parity claim. Old rename/copy receipt remains byte-identical.
+
+Raw: `artifacts/derp/native-job-{wire-*,json-*,personality-*,policy01.log}`,
+`native-job-real-{frontend01.log,frontend02.log,frontend03.log,server01/}`, and
+`native-job-wire-receipt01.{json,log}`. Frontend01's helper compared JSON property
+order and then awaited a GET after its own rejection; it was diagnosed/terminated.
+Frontend02 fixes comparison/waits; frontend03 also pins all three copied contract
+source hashes, with a20-second outer bound.
+Reproduce via the `file_jobs_contract` Rust example, `native_jobs_frontend.ts` and
+`native_jobs_contract.py` on the allocated owned ARM tree. No new guest ran.
+Native retained open/closed targets and path-keyed preferences after rename remain
+an explicit lifecycle followup; rendered new file-operation acceptance is open.

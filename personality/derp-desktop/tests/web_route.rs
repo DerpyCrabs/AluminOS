@@ -105,7 +105,7 @@ fn zero_length_unsatisfied_and_malformed_media_requests_finish_without_reading()
     route.start(Generation(1),&request("GET","/api/media/%ZZ",b"")).unwrap();let headers=route.take().unwrap().unwrap();assert!(matches!(headers.output(),Output::Headers{status:400,..}));route.complete(headers).unwrap();finish(&mut route);assert_eq!(route.active(),0);assert_eq!(calls.get(),0);
 }
 fn json_request<F:aluminos_filesystem::AtomicReplace+aluminos_filesystem::ReadSnapshot>(route:&mut Route<F>,req:&Request)->(u16,serde_json::Value){
-    let key=route.start(Generation(1),req).unwrap();let mut status=0;let mut bytes=Vec::new();while let Some(delivery)=route.take().unwrap(){assert_eq!(delivery.key(),key);match delivery.output(){Output::Headers{status:value,..}=>status=*value,Output::Body(body)=>bytes.extend_from_slice(body),Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}(status,serde_json::from_slice(&bytes).unwrap())
+    let key=route.start(route.generation().unwrap(),req).unwrap();let mut status=0;let mut bytes=Vec::new();while let Some(delivery)=route.take().unwrap(){assert_eq!(delivery.key(),key);match delivery.output(){Output::Headers{status:value,..}=>status=*value,Output::Body(body)=>bytes.extend_from_slice(body),Output::Finish=>assert!(delivery.failure().is_none())};route.complete(delivery).unwrap();}(status,serde_json::from_slice(&bytes).unwrap())
 }
 #[test]
 fn native_settings_match_initial_defaults_and_persist_supported_editor_preferences(){
@@ -246,4 +246,81 @@ fn transfer_routes_reject_missing_capability_malformed_requests_and_conflicts_ho
         ("POST","/api/files/copy",br#"{"sourcePath":"missing","destinationDir":""}"#.as_slice(),404),
         ("POST","/api/files/rename",br#"{"oldPath":"missing","newPath":"new"}"#.as_slice(),404),
     ]{assert_eq!(json_request(&mut route,&request(method,path,body)).0,status);assert_eq!(route.library().revision(),1);assert_eq!(route.library().read_text("folder/notes.txt").unwrap().content,"original");}
+}
+
+#[test]
+fn real_file_jobs_copy_move_conflict_cancel_and_logical_counter_contract(){
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+    let(status,started)=json_request(&mut route,&request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["folder","folder/notes.txt","folder"],"destination":"","conflict":"keepBoth"}"#));assert_eq!(status,200);let id=started["id"].as_str().unwrap();assert!(id.starts_with("local-1-"));
+    let(status,progress)=json_request(&mut route,&request("GET",&format!("/api/file-jobs/{id}"),b""));assert_eq!(status,200);assert_eq!(progress["status"],"completed");assert_eq!(progress["bytes"],8);assert_eq!(progress["total"],1);assert_eq!(progress["completed"],1);assert_eq!(progress["skipped"],0);assert_eq!(progress["errors"],serde_json::json!([]));assert_eq!(route.library().read_text("folder (2)/notes.txt").unwrap().content,"original");
+    route.library().create_directory("destination").unwrap();
+    let(_,started)=json_request(&mut route,&request("POST","/api/file-jobs",br#"{"operation":"move","paths":["folder/notes.txt"],"destination":"destination"}"#));let id=started["id"].as_str().unwrap();
+    let(_,progress)=json_request(&mut route,&request("GET",&format!("/api/file-jobs/{id}"),b""));assert_eq!(progress["bytes"],8);assert_eq!(progress["status"],"completed");assert_eq!(route.library().entry("folder/notes.txt"),Err(aluminos_derp::native_backend::BackendError::Missing));
+    let(_,started)=json_request(&mut route,&request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["destination/notes.txt"],"destination":"destination"}"#));let id=started["id"].as_str().unwrap();let path=format!("/api/file-jobs/{id}");
+    let(_,progress)=json_request(&mut route,&request("GET",&path,b""));assert_eq!(progress["status"],"conflict");assert_eq!(progress["conflict"],"destination/notes.txt");
+    assert_eq!(json_request(&mut route,&request("POST",&format!("{path}/conflict"),br#"{"choice":"keepBoth","all":false}"#)).0,200);
+    let(_,progress)=json_request(&mut route,&request("GET",&path,b""));assert_eq!(progress["status"],"completed");assert_eq!(progress["bytes"],8);
+    let(_,started)=json_request(&mut route,&request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["destination/notes.txt"],"destination":"destination"}"#));let path=format!("/api/file-jobs/{}",started["id"].as_str().unwrap());
+    assert_eq!(json_request(&mut route,&request("POST",&format!("{path}/cancel"),b"{}")).0,200);let(_,progress)=json_request(&mut route,&request("GET",&path,b""));assert_eq!(progress["status"],"cancelled");assert_eq!(progress["bytes"],0);
+    let(_,list)=json_request(&mut route,&request("GET","/api/file-jobs",b""));assert_eq!(list.as_array().unwrap().len(),4);
+    route.stop(Generation(1));finish(&mut route);route.activate(Generation(2)).unwrap();assert_eq!(json_request(&mut route,&request("GET",&path,b"{}")).0,404);
+}
+#[test]
+fn every_job_wire_admission_allocation_failure_rejects_without_publishing_id_or_namespace(){
+    let submit=request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["folder"],"destination":"","conflict":"keepBoth"}"#);let mut reached=false;let mut rejected=0;
+    for allocation in 1..160{
+        let mut route=transfer_route();route.activate(Generation(1)).unwrap();FAIL_AT.with(|v|v.set(allocation));let result=route.start(Generation(1),&submit);let left=FAIL_AT.with(|v|v.replace(0));
+        if left!=0{result.unwrap();reached=true;break;}
+        rejected+=1;assert_eq!(result,Err(Error::Capacity));assert_eq!(route.active(),0);assert_eq!(route.library().revision(),1);assert_eq!(route.library().entry("folder (2)"),Err(aluminos_derp::native_backend::BackendError::Missing));
+        let(_,records)=json_request(&mut route,&request("GET","/api/file-jobs",b""));assert_eq!(records,serde_json::json!([]));let(status,started)=json_request(&mut route,&submit);assert_eq!(status,200);assert_eq!(started["id"],"local-1-1");
+    }assert!(reached&&rejected>=10);
+}
+
+#[test]
+fn file_job_cancel_before_poll_and_stop_before_poll_never_transfer(){
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+    let submit=request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["folder"],"destination":"","conflict":"keepBoth"}"#);
+    route.start(Generation(1),&submit).unwrap();route.start(Generation(1),&request("POST","/api/file-jobs/local-1-1/cancel",b"{}")).unwrap();finish(&mut route);
+    let(_,progress)=json_request(&mut route,&request("GET","/api/file-jobs/local-1-1",b""));assert_eq!(progress["status"],"cancelled");assert_eq!(progress["bytes"],0);assert_eq!(route.library().revision(),1);
+    route.start(Generation(1),&submit).unwrap();route.stop(Generation(1));finish(&mut route);route.activate(Generation(2)).unwrap();
+    assert_eq!(route.library().entry("folder (2)"),Err(aluminos_derp::native_backend::BackendError::Missing));let(_,list)=json_request(&mut route,&request("GET","/api/file-jobs",b""));assert_eq!(list,serde_json::json!([]));
+}
+#[test]
+fn each_job_poll_allocation_failure_reports_capacity_without_namespace_or_false_bytes(){
+    let submit=request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["folder"],"destination":"","conflict":"keepBoth"}"#);let mut reached=false;let mut rejected=0;
+    for allocation in 1..160{
+        let mut route=transfer_route();route.activate(Generation(1)).unwrap();route.start(Generation(1),&submit).unwrap();
+        FAIL_AT.with(|v|v.set(allocation));let delivery=route.take().unwrap().unwrap();let left=FAIL_AT.with(|v|v.replace(0));route.complete(delivery).unwrap();finish(&mut route);
+        let(_,progress)=json_request(&mut route,&request("GET","/api/file-jobs/local-1-1",b""));
+        if left!=0{assert_eq!(progress["status"],"completed");assert_eq!(progress["bytes"],8);reached=true;break;}
+        rejected+=1;assert_eq!(progress["status"],"failed");assert_eq!(progress["bytes"],0);assert_eq!(progress["errors"][0]["message"],"Native capacity unavailable");assert_eq!(route.library().revision(),1);assert_eq!(route.library().entry("folder (2)"),Err(aluminos_derp::native_backend::BackendError::Missing));
+    }assert!(reached&&rejected>=10);
+}
+
+#[test]
+fn native_move_job_broadcasts_retained_path_events_to_each_live_stream(){
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();route.library().create_directory("Moved").unwrap();
+    let a=route.start(Generation(1),&request("GET","/api/events/stream",b"")).unwrap();finish(&mut route);let b=route.start(Generation(1),&request("GET","/api/events/stream",b"")).unwrap();finish(&mut route);
+    route.start(Generation(1),&request("POST","/api/file-jobs",br#"{"operation":"move","paths":["folder"],"destination":"Moved"}"#)).unwrap();
+    let event=loop{let delivery=route.take().unwrap().unwrap();if delivery.key()==a&&matches!(delivery.output(),Output::Body(_)){break delivery;}route.complete(delivery).unwrap();};
+    assert!(matches!(event.output(),Output::Body(bytes)if std::str::from_utf8(bytes).unwrap().contains("path-moved")));
+    route.cancel(a);assert_eq!(route.decision(&event),Decision::Skip);route.complete(event).unwrap();let(_,events)=drain_transfer(&mut route,b);
+    assert_eq!(events.matches("path-moved").count(),1);assert!(events.contains("Moved/folder"));assert_eq!(route.library().read_text("Moved/folder/notes.txt").unwrap().content,"original");
+    route.cancel(b);finish(&mut route);assert_eq!(route.active(),0);
+}
+#[test]
+fn job_wire_rejects_unsupported_and_malformed_operations_without_source_mutation(){
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+    for(body,status)in[
+        (br#"{"operation":"copy","paths":[],"destination":""}"#.as_slice(),400),
+        (br#"{"operation":"copy","paths":[true],"destination":""}"#.as_slice(),400),
+        (br#"{"operation":"copy","paths":["../escape"],"destination":""}"#.as_slice(),400),
+        (br#"{"operation":"trash","paths":["folder"],"destination":""}"#.as_slice(),501),
+        (br#"{"operation":"delete","paths":["folder"],"destination":""}"#.as_slice(),501),
+        (br#"{"operation":"createArchive","paths":["folder"],"destination":""}"#.as_slice(),501),
+        (br#"{"operation":"copy","paths":["folder"],"destination":"","conflict":"unknown"}"#.as_slice(),400),
+    ]{assert_eq!(json_request(&mut route,&request("POST","/api/file-jobs",body)).0,status);assert_eq!(route.library().revision(),1);}
+    let(status,started)=json_request(&mut route,&request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["\\folder\\"],"destination":"","conflict":"skip"}"#));assert_eq!(status,200);assert_eq!(started["id"],"local-1-1");
+    for path in ["/api/file-jobs/local-2-1","/api/file-jobs/local-01-1","/api/file-jobs/local-1-01"]{assert_eq!(json_request(&mut route,&request("GET",path,b"")).0,404);}
+    let(_,progress)=json_request(&mut route,&request("GET","/api/file-jobs/local-1-1",b""));assert_eq!(progress["status"],"completed");assert_eq!(progress["skipped"],1);assert_eq!(progress["bytes"],0);
 }

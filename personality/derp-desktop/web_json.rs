@@ -1,4 +1,4 @@
-//! Fallible JSON strings/scalar objects for the copied app's request boundary.
+//! Fallible JSON strings, scalar objects and string arrays for the copied app's request boundary.
 //! Native services never exchange JSON. No parser allocation is infallible.
 use alloc::{string::String, vec::Vec};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +63,7 @@ impl Output {
 }
 pub enum Scalar {
     String(String),
+    Strings(Vec<String>),
     Bool(bool),
     Null,
 }
@@ -85,6 +86,7 @@ impl Object {
                 parser.space();
                 let value = match parser.bytes.get(parser.at) {
                     Some(b'"') => Scalar::String(parser.string()?),
+                    Some(b'[') => Scalar::Strings(parser.string_array()?),
                     Some(b't') => {
                         parser.literal(b"true")?;
                         Scalar::Bool(true)
@@ -121,6 +123,7 @@ impl Object {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value)
     }
+    pub fn strings(&self,name:&str)->Result<&[String],Error>{match self.get(name){Some(Scalar::Strings(values))=>Ok(values),_=>Err(Error::Invalid)}}
     pub fn string(&self, name: &str) -> Result<&str, Error> {
         match self.get(name) {
             Some(Scalar::String(value)) => Ok(value),
@@ -180,6 +183,11 @@ impl Parser<'_> {
         }
         Ok(value)
     }
+    fn string_array(&mut self)->Result<Vec<String>,Error>{
+        self.expect(b'[')?;self.space();let mut values=Vec::new();
+        if self.eat(b']'){return Ok(values);}
+        loop{let value=self.string()?;values.try_reserve(1).map_err(|_|Error::Capacity)?;values.push(value);self.space();if self.eat(b']'){return Ok(values);}self.expect(b',')?;self.space();}
+    }
     fn string(&mut self) -> Result<String, Error> {
         self.expect(b'"')?;
         let mut output = Output::new();
@@ -220,5 +228,16 @@ impl Parser<'_> {
                 _ => output.bytes(&[byte])?,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn copied_job_string_arrays_preserve_unicode_escapes_and_reject_other_shapes(){
+        let object=Object::parse(br#"{"paths":["a\\b","\u96ea/\ud83c\udf0d","quote\""],"entries":[],"conflict":"keepBoth"}"#).unwrap();
+        let paths=object.strings("paths").unwrap();assert_eq!(paths.iter().map(String::as_str).collect::<Vec<_>>(),["a\\b","雪/🌍","quote\""]);assert!(object.strings("entries").unwrap().is_empty());
+        for input in [br#"{"paths":[null]}"#.as_slice(),br#"{"paths":[true]}"#,br#"{"paths":[1]}"#,br#"{"paths":[[]]}"#,br#"{"paths":["x",]}"#,br#"{"paths":["\ud800"]}"#,br#"{"paths":["\udc00"]}"#,br#"{"paths":["x"]}extra"#]{assert!(Object::parse(input).is_err());}
     }
 }

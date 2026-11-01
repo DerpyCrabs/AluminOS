@@ -23,8 +23,13 @@ pub(crate) fn prepare(request:&Request,rename:bool)->Result<Plan,Error>{
     if source.is_empty()||destination.is_empty(){return Err(Error::Invalid);}
     let mut body=Output::new();body.bytes(b"{\"success\":true,\"message\":")?;body.quote(if rename{"Renamed successfully"}else{"Copied successfully"})?;body.bytes(b"}")?;
     let reply=web::json(body)?;
+    let events=events(&source,&destination,if rename{TransferMode::Move}else{TransferMode::Copy})?;
+    Ok(Plan{source,destination,mode:if rename{TransferMode::Move}else{TransferMode::Copy},reply,events})
+
+}
+
+pub(crate) fn events(source:&str,destination:&str,mode:TransferMode)->Result<Vec<u8>,Error>{
     let mut events=Output::new();
-    if rename{events.bytes(b"data: {\"type\":\"path-moved\",\"oldPath\":")?;events.quote(&source)?;events.bytes(b",\"newPath\":")?;events.quote(&destination)?;events.bytes(b"}\n\n")?;changed(&mut events,&source)?;}
-    changed(&mut events,&destination)?;
-    Ok(Plan{source,destination,mode:if rename{TransferMode::Move}else{TransferMode::Copy},reply,events:events.0})
+    if mode==TransferMode::Move{events.bytes(b"data: {\"type\":\"path-moved\",\"oldPath\":")?;events.quote(source)?;events.bytes(b",\"newPath\":")?;events.quote(destination)?;events.bytes(b"}\n\n")?;changed(&mut events,source)?;}
+    changed(&mut events,destination)?;Ok(events.0)
 }

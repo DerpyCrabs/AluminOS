@@ -13,25 +13,28 @@ pub const NAMESPACE:&str="in-os:aluminos-library";
 pub enum Error{Unavailable,Stale,NotDrained,Capacity,State}
 pub(crate) type Create<F>=fn(&mut Library<F>,&str,&str)->Result<(),aluminos_derp::native_backend::BackendError>;
 pub(crate) type Transfer<F>=fn(&mut Library<F>,&str,&str,aluminos_filesystem::TransferMode,bool)->Result<(),aluminos_derp::native_backend::BackendError>;
+type JobExecute<F>=fn(&mut aluminos_derp::file_jobs::Jobs,&mut Library<F>,aluminos_derp::file_jobs::Step)->Result<aluminos_derp::file_jobs::Outcome,aluminos_derp::file_jobs::Error>;
 struct Event{key:Key,bytes:Option<Vec<u8>>,queued:usize}
 struct Reader<R>{key:Key,file:R,offset:u64,end:u64,done:bool}
 pub struct Route<F:AtomicReplace+ReadSnapshot>{
     library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])],
     ledger:Ledger,streams:Vec<Key>,generation:Option<ConnectionGeneration>,last:u64,revision:(u64,u64),preferences:aluminos_derp::preferences::Preferences,
-    readers:Vec<Reader<F::Reader>>,create:Option<Create<F>>,transfer:Option<Transfer<F>>,events:Vec<Event>,
+    readers:Vec<Reader<F::Reader>>,create:Option<Create<F>>,transfer:Option<Transfer<F>>,events:Vec<Event>,jobs:aluminos_derp::file_jobs::Jobs,execute:Option<JobExecute<F>>,
 }
 impl<F:AtomicReplace+ReadSnapshot> Route<F>{
     pub fn new(library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])])->Result<Self,Error>{
         if !assets.iter().any(|(path,_,_)|*path=="/index.html"){return Err(Error::Unavailable);}
-        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences,create:None,transfer:None,events:Vec::new()})
+        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences,create:None,transfer:None,events:Vec::new(),jobs:aluminos_derp::file_jobs::Jobs::new(),execute:None})
     }
     pub fn activate(&mut self,generation:ConnectionGeneration)->Result<(),Error>{
         if self.generation.is_some()||self.ledger.active()!=0{return Err(Error::NotDrained);}
         if generation.0==0||generation.0<=self.last{return Err(Error::Stale);}
+        self.jobs.activate(generation).map_err(|_|Error::State)?;
         self.generation=Some(generation);self.last=generation.0;Ok(())
     }
     pub fn stop(&mut self,generation:ConnectionGeneration){
         if self.generation==Some(generation){self.generation=None;}
+        self.jobs.stop(generation);
         self.ledger.cancel_generation(generation);
         self.events.retain(|event|event.key.generation()!=generation);
     }
@@ -62,6 +65,11 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         }
     }
     fn response(&mut self,path:&[u8],request:&Request)->Result<Reply,Error>{
+        if path==b"/api/file-jobs"||path.starts_with(b"/api/file-jobs/"){
+            let response=if self.execute.is_some(){crate::file_jobs::dispatch(&mut self.jobs,&mut self.library,request)}else{web::failure(501,"Native file operations are not installed")};
+            return response.map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State});
+        }
+
         if matches!(path,b"/api/files/rename"|b"/api/files/copy"){
             return self.transfer_response(request,path==b"/api/files/rename");
         }
@@ -121,6 +129,20 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
             }
         }
     }
+    fn advance_job(&mut self){
+        if self.generation.is_none(){return;}
+        let Some(execute)=self.execute else{return;};
+        use aluminos_derp::{file_jobs::{Status,Error as JobError,Outcome},native_backend::BackendError};
+        let Some(id)=self.jobs.records().iter().find(|job|matches!(job.status(),Status::Queued|Status::Running)).map(|job|job.id())else{return;};
+        let step=match self.jobs.prepare_step(&mut self.library){
+            Ok(Some(step))=>step,Ok(None)=>return,
+            Err(error)=>{let error=match error{JobError::Backend(error)=>error,JobError::Capacity=>BackendError::Capacity,JobError::Exhausted=>BackendError::Exhausted,_=>BackendError::Path};let _=self.jobs.fail_current(id,error);return;},
+        };
+        let events=match crate::file_transfer::events(step.source(),step.destination(),step.mode()).map_err(|_|Error::Capacity).and_then(|bytes|self.prepare_events(&bytes)){
+            Ok(events)=>events,Err(_)=>{let _=self.jobs.fail_current(id,BackendError::Capacity);return;},
+        };
+        if matches!(execute(&mut self.jobs,&mut self.library,step),Ok(Outcome::Committed)){self.events.extend(events);}
+    }
     pub fn cancel(&mut self,key:Key)->bool{self.ledger.cancel(key)}
     fn publish_revision(&mut self){
         if !self.events.is_empty(){return;}
@@ -154,7 +176,7 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
             if reader.offset==reader.end{reader.done=true;if self.ledger.finish(reader.key).is_err(){self.ledger.fail(reader.key,TerminalFailure::Storage);}}
         }
     }
-    pub fn take(&mut self)->Result<Option<Delivery>,Error>{self.flush_events();self.publish_revision();self.fill_readers();self.ledger.take().map_err(|_|Error::Capacity)}
+    pub fn take(&mut self)->Result<Option<Delivery>,Error>{self.advance_job();self.flush_events();self.publish_revision();self.fill_readers();self.ledger.take().map_err(|_|Error::Capacity)}
     pub fn decision(&self,delivery:&Delivery)->Decision{self.ledger.decision(delivery)}
     pub fn complete(&mut self,delivery:Delivery)->Result<(),Delivery>{
         let key=delivery.key();let terminal=matches!(delivery.output(),Output::Finish);
@@ -175,5 +197,5 @@ impl<F:AtomicReplace+ReadSnapshot+aluminos_filesystem::AtomicCreate> Route<F>{
 impl<F:AtomicReplace+ReadSnapshot+aluminos_filesystem::AtomicTransfer> Route<F>{
     /// Install only a real atomic tree-transfer capability. No truncate/copy
     /// fallback exposes partially published destination files.
-    pub fn with_file_transfer(mut self)->Self{self.transfer=Some(|library,source,destination,mode,replace|library.transfer_entry(source,destination,mode,replace));self}
+    pub fn with_file_transfer(mut self)->Self{self.transfer=Some(|library,source,destination,mode,replace|library.transfer_entry(source,destination,mode,replace));self.execute=Some(|jobs,library,step|jobs.execute(library,step));self}
 }
