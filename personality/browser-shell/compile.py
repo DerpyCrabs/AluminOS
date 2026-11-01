@@ -40,4 +40,6 @@ for name in ('ShellView','Bindings','Embedding','NativeBridge'):
     (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
     print(shlex.join(command),flush=True)
     subprocess.run(command,cwd=entry['directory'],env=environment,check=True)
+from render_trace import compile_renderer
+records['renderer']=compile_renderer(args.compile_commands,output,arch,environment)
 (output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')

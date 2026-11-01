@@ -1,0 +1,69 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import flow
+import userflow
+import run_x86
+import socket
+from unittest.mock import Mock
+import oracle
+from test_listing_ready import scene, BOUNDS
+
+class Userflow(unittest.TestCase):
+    def test_subset_uses_existing_runner_and_does_not_expand_default(self):
+        self.assertEqual(flow.stage_subset('userflow'),('initial','userflow','cleanup'))
+        self.assertNotIn('userflow',flow.stage_subset(None))
+
+    def test_measured_flow_rejects_guest_without_observation_support(self):
+        instance=flow.Flow.__new__(flow.Flow);instance.trace=Mock()
+        instance.trace.collect.return_value=None
+        with self.assertRaisesRegex(ValueError,'observation support'):instance.userflow()
+
+    def test_correlated_frame_failure_cannot_be_hidden_by_a_later_screenshot(self):
+        instance=flow.Flow.__new__(flow.Flow);instance.s=Mock()
+        instance.s.serial.return_value='';instance.s.alive.return_value=True
+        instance.observe_admitted=Mock();instance.snapshot=Mock(return_value=('frame',1))
+        instance.now=lambda:1;instance.oracle_cost=[]
+        with self.assertRaisesRegex(RuntimeError,'correlated frame failed'):
+            instance.wait('image-open',lambda *args:False,frame_ready=True)
+        instance.snapshot.assert_called_once_with('image-open',immediate=True)
+
+    def test_parent_navigation_arrow_does_not_count_as_a_file(self):
+        width,height,data=scene();pixels=bytearray(data)
+        for y in range(140,158):
+            for x in range(36,48):pixels[(y*width+x)*3:(y*width+x)*3+3]=bytes((160,160,160))
+        self.assertEqual(len(oracle.row_centers((width,height,bytes(pixels)),oracle.body_bounds(BOUNDS))),2)
+
+    def test_gateway_admission_reuses_retired_connection_not_live_listener(self):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            listener.bind(('127.0.0.1',0));port=listener.getsockname()[1];listener.listen()
+            with self.assertRaises(OSError):run_x86.require_port(port,True)
+            with socket.create_connection(('127.0.0.1',port)) as client:
+                connection,_=listener.accept()
+                connection.shutdown(socket.SHUT_WR)
+                self.assertEqual(client.recv(1),b'')
+                connection.close()
+        run_x86.require_port(port,True)
+
+    def test_failed_actions_never_enter_latency_statistics(self):
+        with tempfile.TemporaryDirectory(dir=flow.ROOT/'target') as directory:
+            root=Path(directory);(root/'vm/flow').mkdir(parents=True)
+            (root/'vm/flow/result.json').write_text(json.dumps({'target':'x86_64','stages':[{'stage':'flow','status':'failed'}]}))
+            rows=[{'action_id':'a','name':'image-open','sent_ns':1000000,'phase':'finished','status':'passed','capture_ns':9000000,'qmp_accepted_ns':2000000,'action_to_content_upper_ms':8},
+                  {'action_id':'b','name':'image-open','sent_ns':10000000,'phase':'finished','status':'blocked','capture_ns':20000000,'action_to_content_upper_ms':10}]
+            (root/'vm/flow/actions.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            request={'start_ns':3000000,'headers_ns':4000000,'end_ns':5000000,'complete':True}
+            (root/'gateway.log').write_text('DERP GET /old status=200\nDERP-TIMING '+json.dumps(request)+'\n')
+            value=userflow.summarize(root)
+            self.assertEqual(value['groups']['image-open']['n'],1)
+            self.assertEqual(value['groups']['image-open']['failed'],1)
+            self.assertEqual(value['actions'][0]['max_backend_headers_ms'],1)
+            self.assertEqual(value['actions'][0]['last_response_to_capture_ms'],4)
+            self.assertIsNone(value['actions'][1]['content_upper_ms'])
+            request['headers_ns']=6000000
+            (root/'gateway.log').write_text('DERP-TIMING '+json.dumps(request)+'\n')
+            with self.assertRaises(ValueError):userflow.summarize(root)
+
+if __name__=='__main__':unittest.main()

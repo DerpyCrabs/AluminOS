@@ -1,3 +1,4 @@
+#include "Trace.h"
 #include "Embedding.h"
 #include "ThemeLoadDiagnostic.h"
 #ifdef ALUMINOS_SHELL_INPUT_PROBE
@@ -104,6 +105,7 @@ u32 initialize_client(u64 id,u32 width,u32 height,AluminOSShell::ShellView::Inst
     AluminOSShell::ViewProfile const* profile,AluminOSShell::ShellView*& output)
 {
     output=nullptr;
+    AluminOSShell::Trace::record(AluminOSShell::Trace::ViewCreate,id);
     if (id<=last_view || !dimensions(width,height)) return 1;
     auto theme=Gfx::load_system_theme("/res/themes/Default.ini");
     if (theme.is_error()) {
@@ -198,6 +200,7 @@ extern "C" uint32_t aluminos_shell_v1_dispatch_key(uint64_t id,u32 key,u32 modif
     VERIFY(++next_key_token);
     pending_keys.set(id,PendingKey{next_key_token,static_cast<u64>(static_cast<i64>(document->unique_id())),key,modifiers,scalar,repeat,event});
     queue_input_key(id,next_key_token);
+    AluminOSShell::Trace::record(AluminOSShell::Trace::KeyAdopted,id,next_key_token,key);
     dbgln("Shell input adopted view={} token={} key={} label={} down={}",id,next_key_token,key,event.us_label,event.pressed);
     return 0; // One owned scalar key adopted; completion is asynchronous.
 }
@@ -292,6 +295,7 @@ void queue_input_key(u64 id,u64 token)
         Web::HTML::queue_a_task(Web::HTML::Task::Source::UserInteraction,&loop,nullptr,GC::create_function(loop.vm().heap(),[id,token,status] {
             auto entry=pending_keys.get(id);if (!entry.has_value() || entry->token!=token) return;
             pending_keys.remove(id);
+            AluminOSShell::Trace::record(AluminOSShell::Trace::KeyCompleted,id,token,status);
             dbgln("Shell input completed view={} token={} status={}",id,token,status);
         }));
     }));

@@ -1,3 +1,4 @@
+#include "Trace.h"
 // UI-only embedding, forked from derivative14 NativeView. Browser sources stay unchanged.
 #include "ShellView.h"
 #include "Interaction.h"
@@ -75,11 +76,13 @@ void ShellView::resize(Web::DevicePixelSize size)
 }
 void ShellView::page_did_start_network_request(u64 id, URL::URL const& url, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>)
 {
+    Trace::record(Trace::RequestStart,m_id,id);
     m_network_requests.set(id);
     if (m_profile && m_profile->request_started) m_profile->request_started(m_id,id,url);
 }
 void ShellView::page_did_finish_network_request(u64 id, u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&)
 {
+    Trace::record(Trace::RequestFinish,m_id,id);
     m_network_requests.remove(id);
     if (m_profile && m_profile->request_finished) m_profile->request_finished(m_id,id);
 }
@@ -216,6 +219,7 @@ void ShellView::page_did_paint(Gfx::IntRect const&, i32 bitmap_id)
     if (m_id==2) dbgln("Shell paint view={} bitmap={} found={}",m_id,bitmap_id,!!bitmap);
 #endif
     if (m_open && bitmap) {
+        Trace::record(Trace::PaintReady,m_id,bitmap_id);
 #ifdef ALUMINOS_NATIVE_SURFACES
         // Registered native storage is transferred by identity. No foreign pixel
         // snapshot, wire representation or format-conversion allocation.

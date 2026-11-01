@@ -31,6 +31,8 @@ import clipboard_completion
 import listing_ready
 import strict_stop
 import audio_prefix
+import trace_reader
+import guest_timing
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -122,16 +124,20 @@ class Flow:
         if not any(self.out.is_relative_to(ROOT/d) for d in ('target','artifacts')):raise ValueError('ignored output required')
         self.out.mkdir(parents=True,exist_ok=False);self.windows={};self.order=[];self.retired=set();self.uncertain=set();self.foreground=None;self.explorer_view=None;self.results=[];self.capture_cost=[];self.oracle_cost=[];self.last_capture=0;self.frame=None
         self.target=getattr(session,'configuration',{}).get('target','unspecified')
+        self.trace=trace_reader.Collector(session,self.out/'trace')
     def now(self):return self.s.monotonic_ns()
-    def snapshot(self,label):
-        # At most one scanout sample per second, irrespective of response polling.
+    def snapshot(self,label,immediate=False):
+        # Generic visual waits sample at most once per second. A correlated
+        # guest presentation authorizes one immediate correctness capture.
         delay=1-(time.monotonic()-self.last_capture)
-        if delay>0:time.sleep(delay)
+        if delay>0 and not immediate:time.sleep(delay)
         started=self.now();path=Path(self.s.capture(str(self.out/f'{label}-{len(self.capture_cost):03}.ppm')))
         frame=oracle.parse_ppm(path.read_bytes());ended=self.now();self.last_capture=time.monotonic()
         self.last_capture_ns=ended;self.last_capture_path=str(path)
         self.capture_cost.append({'path':str(path),'start_ns':started,'end_ns':ended,'duration_ms':(ended-started)/1e6})
-        self.frame=frame;return frame,ended
+        self.frame=frame
+        if hasattr(self,'trace'):self.trace.collect()
+        return frame,ended
     @strict_stop.terminal
     def event(self,events):
         if getattr(self,'stop',None) is not None:self.stop.input_allowed()
@@ -169,13 +175,14 @@ class Flow:
             return json.loads(payload)
         finally:connection.close()
     @strict_stop.terminal
-    def wait(self,label,predicate,timeout=35):
-        deadline=time.monotonic()+timeout;last=None;self.last_wait_reason=None
+    def wait(self,label,predicate,timeout=35,frame_ready=False):
+        deadline=time.monotonic()+timeout;last=None;self.last_wait_reason=None;first=True
         while True:
             serial=self.s.serial()
             self.observe_admitted(serial)
             if oracle.CRASH.search(serial) or not self.s.alive():raise RuntimeError('guest crash/stopped')
-            frame,ns=self.snapshot(label)
+            frame,ns=self.snapshot(label,immediate=True) if frame_ready and first else self.snapshot(label)
+            first=False
             check_started=self.now()
             try:
                 result=predicate(frame,serial,self.s.requests())
@@ -183,6 +190,7 @@ class Flow:
                 self.last_wait_reason='completion predicate remained false'
             except ValueError as error:last=str(error);self.last_wait_reason=last
             finally:self.oracle_cost.append({'stage':label,'duration_ms':(self.now()-check_started)/1e6})
+            if frame_ready:raise RuntimeError(label+': correlated frame failed content oracle'+(f': {last}' if last else ''))
             if time.monotonic()>=deadline:raise TimeoutError(label+(f': {last}' if last else ''))
     def bounds(self,view):
         if view not in self.windows:raise ValueError('unknown stable view')
@@ -228,12 +236,13 @@ class Flow:
                 count+=r<100 and g>65 and b>100 and b>r+30
         return count>=16
     @strict_stop.terminal
-    def action(self,name,view,send,complete,*,timeout=35,new_window=False,affected='content'):
+    def action(self,name,view,send,complete,*,timeout=35,new_window=False,affected='content',semantic_kind=None):
+        trace_before=self.trace.collect(force=True) if hasattr(self,'trace') else None
         before=self.frame;serial_offset=len(self.s.serial());request_offset=len(self.s.requests());sent=self.now();ack=None
         identity=f'{name}-{sent}'
         record={'action_id':identity,'name':name,'view':view,'expected_view':view,'sent_ns':sent,
                 'qmp_accepted':False,'qmp_accepted_ns':None,'ack_ns':None,'capture_ns':None,
-                'serial_offset':serial_offset,'request_offset':request_offset,'phase':'sent'}
+                'serial_offset':serial_offset,'request_offset':request_offset,'phase':'sent','trace_sequence_before':trace_before,'semantic_kind':semantic_kind}
         self.write_action(record)
         def done(frame,serial,requests):
             nonlocal ack
@@ -243,8 +252,21 @@ class Flow:
         self.action_serial_offset=serial_offset
         try:
             send();record.update(qmp_accepted=True,qmp_accepted_ns=self.now())
-            frame,captured,evidence=self.wait(name,done,timeout)
+            completion=None;visual_timeout=timeout
+            if semantic_kind is not None and trace_before is not None:
+                deadline=time.monotonic()+timeout
+                while completion is None:
+                    serial=self.s.serial()
+                    if oracle.CRASH.search(serial) or not self.s.alive():raise RuntimeError('guest crash/stopped')
+                    self.trace.collect(force=True)
+                    completion=guest_timing.presented_after(self.trace.events,trace_before,view,semantic_kind)
+                    if completion is not None:break
+                    if time.monotonic()>=deadline:raise TimeoutError(name+': no correlated content presentation')
+                    time.sleep(.1)
+                visual_timeout=max(.01,deadline-time.monotonic())
+            frame,captured,evidence=self.wait(name,done,visual_timeout,frame_ready=True) if completion else self.wait(name,done,timeout)
             if view is None:view=self.identify(self.s.serial(),frame,serial_offset)
+            if completion and completion[1]['view']!=view:raise ValueError('presented view differs from visual oracle')
             region=oracle.content(frame,self.body(view)) if affected=='content' else oracle.text_region(self.body(view)) if affected=='text' else (*self.bounds(view)[:2],self.bounds(view)[2],36)
             change=oracle.changed_pixels(before,frame,region) if before and before[:2]==frame[:2] else 0
             attestation=oracle.attest(frame,self.s.serial(),view)
@@ -252,8 +274,14 @@ class Flow:
                           semantic_pixels=True,operation_evidence=bool(evidence),new_window=new_window,affected=affected,
                           latest_proof_valid=True if attestation['available'] else None,evidence=evidence,
                           capture_path=getattr(self,'last_capture_path',None))
-            record.update(oracle.qualify(record));record.update(phase='finished',status='passed');self.write_action(record);return record
+            record.update(oracle.qualify(record));record.update(phase='finished',status='passed')
+            record['trace_sequence_after']=self.trace.collect(force=True) if hasattr(self,'trace') else None
+            self.write_action(record);return record
         except Exception as error:
+            try:
+                record['trace_sequence_after']=self.trace.collect(force=True) if hasattr(self,'trace') else None
+            except Exception as trace_error:
+                record['trace_error']=str(trace_error)
             strict_stop.fail(self,error,'action:'+name)
             captured=getattr(self,'last_capture_ns',None)
             record.update(phase='finished',status='blocked',ack_ns=ack,capture_ns=captured if captured and captured>=sent else None,
@@ -288,7 +316,7 @@ class Flow:
         serial=self.s.serial();result={'target':self.target,'stages':self.results,'windows':self.windows,'window_order':self.order,'sampling':self.capture_cost,'oracle_checks':self.oracle_cost,
             'sampling_totals_ms':{'capture_and_parse':sum(row['duration_ms'] for row in self.capture_cost),'qualification':sum(row['duration_ms'] for row in self.oracle_cost)},
             'instrumentation':'existing-verbose' if 'shell-body view=' in serial else 'normal',
-            'timing_policy':'host monotonic action-to-first-qualified sample upper bound; >=1s sample spacing; guest ACK unavailable unless observed; capture time reported separately'}
+            'timing_policy':'guest revision-to-scanout timings in userflow-summary.json; screenshots are correctness checks and host upper bounds; generic visual waits use >=1s spacing'}
         if getattr(self,'stop',None) is not None and self.stop.enabled:result['strict_stop']=self.stop.receipt()
         (self.out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     def initial(self):
@@ -361,7 +389,7 @@ class Flow:
     def launcher(self):
         self.open_launcher()
         record=self.action('second-library',None,lambda:self.click(180,310),
-            lambda f,s,r:bool(oracle.launches(s[self.action_serial_offset:])) and '/api/files?' in r and self.rows_rendered(f,oracle.body_bounds(oracle.focused_bounds(f))),new_window=True)
+            lambda f,s,r:bool(oracle.launches(s[self.action_serial_offset:])) and '/api/files?' in r and self.rows_rendered(f,oracle.body_bounds(oracle.focused_bounds(f))),new_window=True,semantic_kind=1)
         self.explorer_view=record['view'];self.windows[self.explorer_view].update(role='explorer',directory='')
         return record
     def open_launcher(self):
@@ -404,6 +432,38 @@ class Flow:
             lambda f,s,r:'/api/files?virtual_browser=true&dir=Source&offset=0 status=200' in r and self.painted(f,s,view))
         self.windows[view]['directory']='Source'
         return record
+    def userflow(self):
+        """Repeated ordinary launch -> directory round trips -> PNG open/close."""
+        if self.trace.collect(force=True) is None:raise ValueError('userflow requires guest observation support')
+        records=[]
+        for iteration in range(3):
+            launched=self.launcher();launched['iteration']=iteration;records.append(launched)
+            view=self.explorer_view
+            for directory in ('Source','CopyTarget'):
+                for target,send in ((directory,lambda d=directory:self.activate_row(view,d)),
+                                    ('',lambda:self.click(self.body(view)[0]+40,self.body(view)[1]+18))):
+                    path='/api/files?virtual_browser=true&dir='+quote(target,safe='')+'&offset=0'
+                    expected=self.get(path)['files']
+                    response=listing_ready.ResponseSeen(path,0)
+                    def ready(frame,serial,requests):
+                        response.observe(requests,self.now)
+                        centers=oracle.row_centers(frame,self.body(view))
+                        # row_centers measures colored file icons, excluding the gray parent arrow.
+                        if len(centers)!=len(expected):return False
+                        return self.painted(frame,serial,view) and {'directory':target,'rows':len(centers),'response':response.receipt()}
+                    record=self.action('directory-'+(target or 'root'),view,send,ready,semantic_kind=1)
+                    self.windows[view]['directory']=target;self.listing=expected
+                    record['iteration']=iteration;records.append(record)
+            before=len(self.s.serial())
+            def opened(frame,serial,requests):
+                if not oracle.launches(serial[before:]):return False
+                new=self.identify(serial,frame,before)
+                return 'arm-colors.png' in requests and image.quadrants(*frame,self.body(new)) and self.painted(frame,serial,new)
+            record=self.action('image-open',None,lambda:self.activate_row(view,'arm-colors.png'),opened,new_window=True,timeout=45,semantic_kind=2)
+            record['iteration']=iteration;records.append(record)
+            self.close(record['view']);self.close(view)
+        return records
+
     def geometry(self):
         view=self.explorer_view;self.focus(view);x,y,w,h=self.bounds(view)
         dx=80 if x+w+80<self.frame[0] else -20;dy=55 if y+h+55<self.frame[1] else -10
@@ -677,8 +737,8 @@ class Flow:
 
 
 def stage_subset(stages):
-    known=('initial','launcher','browse','geometry','png','text','audio','clipboard','browser','google','cleanup')
-    if stages is None:return known
+    known=('initial','launcher','browse','geometry','png','text','audio','clipboard','browser','google','userflow','cleanup')
+    if stages is None:return tuple(name for name in known if name!='userflow')
     requested=stages.split(',') if isinstance(stages,str) else list(stages)
     if any(name not in known for name in requested):raise ValueError('unknown workload stage')
     selected=set(requested)|{'initial','cleanup'}
@@ -691,7 +751,7 @@ def run(session,library,origin,output,stages=None):
           ('browse','populated-browse',flow.browse),('geometry','title-drag-corner-resize',flow.geometry),
           ('png','png-open-rotate-original-reopen',flow.png),('text','text-display-edit-attempt',flow.text),
           ('audio','audio-open-output-attempt',flow.audio),('clipboard','clipboard-copy-move',flow.clipboard),
-          ('browser','ordinary-https-browser',flow.browser),('google','external-google-independent',flow.google),('cleanup','cleanup',flow.cleanup)]
+          ('browser','ordinary-https-browser',flow.browser),('google','external-google-independent',flow.google),('userflow','application-directory-image',flow.userflow),('cleanup','cleanup',flow.cleanup)]
     selected=stage_subset(stages)
     (flow.out/'workload-plan.json').write_text(json.dumps({'selected':selected,'skipped':[alias for alias,_,_ in plan if alias not in selected]},indent=2)+'\n')
     for alias,name,method in plan:

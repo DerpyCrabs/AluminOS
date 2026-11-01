@@ -206,6 +206,25 @@ class Gateway(unittest.TestCase):
             response.begin()
             return response.status, response.getheaders(), response.read()
 
+    def test_response_timing_retains_exact_legacy_line_and_body_completion(self):
+        with self.upstream() as upstream, self.gateway(f'http://127.0.0.1:{upstream}') as gateway:
+            status, _, body = self.request(gateway, 'GET', '/timing')
+            self.assertEqual(status, 200)
+            deadline=time.monotonic()+3
+            while True:
+                log=(self.directory/'gateway.log').read_text()
+                rows=[json.loads(line.removeprefix('DERP-TIMING ')) for line in log.splitlines() if line.startswith('DERP-TIMING ')]
+                matching=[row for row in rows if row['path']=='/timing']
+                if matching:break
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.01)
+            self.assertIn('DERP GET /timing status=200\n',log)
+            row=matching[0]
+            self.assertTrue(row['complete'])
+            self.assertEqual(row['bytes'],len(body))
+            self.assertLessEqual(row['start_ns'],row['headers_ns'])
+            self.assertLessEqual(row['headers_ns'],row['end_ns'])
+
     def test_http_selected_server_preserves_requests_and_concurrent_stream(self):
         with self.upstream() as upstream, self.gateway(f'http://127.0.0.1:{upstream}') as gateway:
             with self.client(gateway) as stream:

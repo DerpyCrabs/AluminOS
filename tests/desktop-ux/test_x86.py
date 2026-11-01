@@ -21,7 +21,7 @@ class AdapterBoundaryTests(unittest.TestCase):
         x86.require_mind_lane()
 
     def test_only_assigned_mind_checkouts_are_admitted(self):
-        for checkout in ('AluminOS-mind', 'AluminOS-platform-20261031-d4420fc8'):
+        for checkout in ('AluminOS-mind', 'AluminOS-build', 'AluminOS-platform-20261031-d4420fc8'):
             source = '/home/crab/Projects/' + checkout + '/tests/desktop-ux/x86.py'
             with patch.object(x86, '__file__', source), patch.object(x86.socket, 'gethostname', return_value='lunarempire'), patch.object(x86.platform, 'machine', return_value='x86_64'):
                 x86.require_mind_lane()
@@ -89,6 +89,12 @@ class AdapterBoundaryTests(unittest.TestCase):
         keys = ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT')
         with patch.dict(os.environ, {key: 'do-not-use' for key in keys}):
             self.assertTrue(all(key not in x86.environment() for key in keys))
+
+    def test_all_native_launches_request_zero_firmware_wait(self):
+        with patch.object(x86._provision, 'verify', return_value={'interpreter': 'lib/loader'}):
+            args = x86.command_prefix('/owned/bundle')
+        self.assertEqual(args[-2:], ['-boot', 'menu=on,splash-time=0'])
+        self.assertEqual(args.count('-boot'), 1)
 
 
 if __name__ == '__main__':

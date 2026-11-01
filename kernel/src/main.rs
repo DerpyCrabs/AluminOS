@@ -31,6 +31,8 @@ mod personality_backend;
 mod cxx_guest;
 #[cfg(feature = "test-browser")]
 mod browser_guest;
+#[cfg(feature="test-browser")]
+mod ux_trace;
 #[cfg(feature="test-browser-idle-counters")]
 mod browser_idle_counters;
 #[cfg(feature="test-browser-idle-counters")]
@@ -299,6 +301,11 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         image.physical_base, image.virtual_base, hhdm
     )
     .expect("serial failed");
+    #[cfg(feature="test-browser")]
+    {
+        let (physical,bytes)=ux_trace::location(image.physical_base,image.virtual_base);
+        writeln!(console,"AluminOS: UX-TRACE v=1 physical={physical:#x} bytes={bytes}").expect("trace descriptor");
+    }
     // These are only the bounded, overflow-checked firmware intervals above,
     // not a complete mapping manifest or proof of full live-stack coverage.
     for region in regions {

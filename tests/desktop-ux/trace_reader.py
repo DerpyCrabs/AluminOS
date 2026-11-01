@@ -1,0 +1,61 @@
+"""Read the guest's fixed observation ring without pausing or polling the guest."""
+import json
+from pathlib import Path
+import re
+import struct
+import time
+
+MAGIC=0x3152435458554c41
+KINDS={1:'input',2:'key-adopted',3:'key-completed',4:'view-create',5:'bridge-ready',
+       6:'request-start',7:'request-finish',8:'paint-ready',9:'presented',10:'content-ready',11:'operation-start',12:'operation-error',13:'operation-cancel',14:'content-presented'}
+
+
+def decode(data):
+    if len(data)<48:raise ValueError('short trace header')
+    magic,version,capacity,size,sequence,dropped=struct.unpack_from('<6Q',data)
+    if magic!=MAGIC or version!=1 or capacity!=4096 or size!=56 or len(data)!=48+capacity*size:
+        raise ValueError('unsupported trace layout')
+    rows=[];torn=[]
+    for offset in range(48,len(data),size):
+        begin,ns,kind,view,operation,detail,end=struct.unpack_from('<7Q',data,offset)
+        if begin==end==0:continue
+        if begin!=end or begin==0:
+            torn.append(offset);continue
+        # Header can precede a concurrent append; collect it next time instead.
+        if begin>sequence or begin<=max(0,sequence-capacity):continue
+        if kind not in KINDS:raise ValueError('unknown trace kind')
+        rows.append({'sequence':begin,'guest_ns':ns,'kind':KINDS[kind],'view':view,'operation':operation,'detail':detail})
+    rows.sort(key=lambda r:r['sequence'])
+    if len({r['sequence'] for r in rows})!=len(rows):raise ValueError('duplicate trace sequence')
+    return {'sequence':sequence,'dropped':dropped,'torn_offsets':torn,'events':rows}
+
+
+class Collector:
+    def __init__(self,session,output):
+        self.session=session;self.output=Path(output);self.output.mkdir(parents=True,exist_ok=True)
+        self.events=[];self.seen=set();self.last_ns=0;self.index=0;self.descriptor=None;self.sequence=None
+    def collect(self,force=False):
+        now=time.monotonic_ns()
+        if not force and now-self.last_ns<1_000_000_000:return
+        serial=self.session.serial()
+        matches=re.findall(r'^AluminOS: UX-TRACE v=1 physical=(0x[0-9a-f]+) bytes=(\d+)\r?$',serial,re.M)
+        if not matches:return
+        if len(matches)!=1:raise ValueError('ambiguous guest trace descriptor')
+        physical,size=map(lambda x:int(x,0),matches[0]);descriptor=(physical,size)
+        if size!=48+4096*56 or physical<=0:raise ValueError('invalid guest trace extent')
+        if self.descriptor is not None and self.descriptor!=descriptor:raise ValueError('guest trace identity changed')
+        self.descriptor=descriptor
+        path=self.output/f'ring-{self.index:04}.bin';self.index+=1
+        start=time.monotonic_ns()
+        self.session.call('pmemsave',{'val':physical,'size':size,'filename':str(path.resolve())})
+        end=time.monotonic_ns();snapshot=decode(path.read_bytes())
+        receipt={k:v for k,v in snapshot.items() if k!='events'}
+        receipt.update(host_start_ns=start,host_end_ns=end,physical=physical,path=str(path),read_ms=(end-start)/1e6)
+        with (self.output/'reads.jsonl').open('a') as stream:stream.write(json.dumps(receipt)+'\n')
+        with (self.output/'events.jsonl').open('a') as stream:
+            for row in snapshot['events']:
+                if row['sequence'] not in self.seen:
+                    stream.write(json.dumps(row)+'\n');self.seen.add(row['sequence'])
+        self.events=snapshot['events']
+        self.last_ns=end;self.sequence=snapshot['sequence']
+        return self.sequence

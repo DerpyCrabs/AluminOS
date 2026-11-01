@@ -158,7 +158,7 @@ fn main() {
             let html=output.join("shell.html");
             assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
             println!("cargo:rustc-env=ALUMINOS_SHELL_HTML={}",html.display());
-            for name in ["ShellView","Bindings","Embedding","NativeBridge"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
+            for name in ["ShellView","Bindings","Embedding","NativeBridge","RenderingThread"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
             // Route only the existing AluminOS host notifications for UI-owned
             // clients. Ordinary NativeView dispatch forwards to each real symbol.
             for symbol in ["_ZN15AluminOSBrowser26notify_native_focus_changeERN3Web3DOM8DocumentE","_ZN15AluminOSBrowser28notify_native_control_changeERN3Web4HTML32FormAssociatedTextControlElementE"] {
@@ -174,6 +174,8 @@ fn main() {
                 .arg("--embedding-headers").arg(&sources).arg("--target").arg(shell_arch).status().expect("derp compile").success());
             for name in ["Bindings","RustHost","AppProfile","GuestEntry"] {println!("cargo:rustc-link-arg={}",app_output.join(format!("{name}.o")).display());}
             println!("cargo:rerun-if-changed={}",sources.display());
+            println!("cargo:rerun-if-changed={}",sources.join("../../toolchains/cxx/x86-presentation/prepare.py").display());
+            println!("cargo:rerun-if-changed={}",sources.join("../../toolchains/cxx/arm-browser/presentation-handoff/RenderingThread.cpp").display());
             println!("cargo:rerun-if-changed={}",app_sources.display());
         }
         println!("cargo:rustc-link-arg=--start-group");

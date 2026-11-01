@@ -1,3 +1,4 @@
+#include "../browser-shell/Trace.h"
 #include "Bindings.h"
 #include "Feed.h"
 #include "../browser-shell/Embedding.h"
@@ -83,6 +84,18 @@ static JS::ThrowCompletionOr<GC::Ref<JS::Array>> emit(JS::VM& vm, StringView nam
     }
     return results;
 }
+static JS::ThrowCompletionOr<JS::Value> trace(u64 view, JS::VM& vm)
+{
+    if (!live(view)) return JS::js_undefined();
+    for (size_t i=0;i<4;++i) if (!vm.argument(i).is_number()) return JS::js_undefined();
+    auto phase=TRY(vm.argument(0).to_u32(vm));
+    auto operation=TRY(vm.argument(1).to_u32(vm));
+    auto kind=TRY(vm.argument(2).to_u32(vm));
+    auto path=TRY(vm.argument(3).to_u32(vm));
+    if (phase<10 || phase>13 || !operation || (kind!=1 && kind!=2)) return JS::js_undefined();
+    aluminos_ux_trace_v1_record(phase,view,operation,(static_cast<u64>(kind)<<32)|path);
+    return JS::js_undefined();
+}
 static JS::ThrowCompletionOr<JS::Value> ready(u64 view, JS::VM& vm)
 {
     if (!live(view)) return promise(vm,false);
@@ -94,6 +107,7 @@ static JS::ThrowCompletionOr<JS::Value> ready(u64 view, JS::VM& vm)
     value->define_direct_property(key("mediaType"sv), JS::PrimitiveString::create(vm, target.value().media_type), JS::default_attributes);
     value->define_direct_property(key("reader"sv), JS::Value(target.value().reader), JS::default_attributes);
     TRY(emit(vm,"_open"sv,value));
+    AluminOSShell::Trace::record(AluminOSShell::Trace::BridgeReady,view);
     dbgln("derp-native ready view={}",view);
     return promise(vm,true);
 }
@@ -434,7 +448,7 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     static AluminOSShell::Method const methods[] = {
         {"onAdminFeed"sv,1,on_feed},{"feedSubscribe"sv,1,feed_subscribe},{"feedUnsubscribe"sv,2,feed_unsubscribe},{"feedOnline"sv,2,feed_online},{"feedDisconnected"sv,2,feed_disconnected},{"feedResync"sv,2,feed_resync},{"feedDrain"sv,2,feed_drain},{"feedPublish"sv,3,feed_publish},
         {"onOpen"sv,1,on_open},{"onBeforeClose"sv,1,on_close},
-        {"ready"sv,0,ready},{"open"sv,2,open},{"openResolved"sv,1,open_resolved},{"openRoot"sv,0,root},
+        {"trace"sv,4,trace},{"ready"sv,0,ready},{"open"sv,2,open},{"openResolved"sv,1,open_resolved},{"openRoot"sv,0,root},
         {"reopenClosed"sv,0,reopen_closed},{"copy"sv,1,copy_files},{"cut"sv,1,cut_files},{"hasFileClipboard"sv,0,has_files},{"readFileClipboard"sv,0,file_clipboard},{"completeFileClipboard"sv,2,complete_transfer},
         {"close"sv,0,request_close},{"drag"sv,1,unavailable},{"paste"sv,1,unavailable},
         {"importDrop"sv,2,unavailable},{"openDrop"sv,1,unavailable},

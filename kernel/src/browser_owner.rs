@@ -275,6 +275,7 @@ impl BrowserOwner {
                 let mut batches=crate::browser_input::Batches::default();
                 for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
                 if !batches.0.is_empty() {
+                    crate::ux_trace::record(self.host.now_ns(),1,0,0,batches.0.iter().map(|b|b.len() as u64).sum());
                     #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
                     if !suspended && batches.0.iter().any(|events|!events.is_empty()) {self.host.note_primary_idle_activity();}
                     #[cfg(feature="test-browser-google")]
@@ -704,6 +705,7 @@ unsafe impl Services for BrowserOwner {
         // consume_frame releases after processor returns, including every normal
         // rejection. No state/Host/IRQ borrow spans the foreign release callback.
         let before = self.host.now_ns();
+        let trace_view=f.view_id;
         let mut composed_ns=0;
         let mut scanout_ns=0;
         let shown = unsafe {
@@ -729,6 +731,7 @@ unsafe impl Services for BrowserOwner {
                 })
             })
         };
+        if shown.is_ok() {trace_presented(self.host.now_ns(),trace_view);}
         if shown.is_err() {
             crate::browser_guest::native_failure(format_args!("presentation rejected"));
         }
@@ -813,6 +816,7 @@ pub extern "C" fn aluminos_surface_v1_begin(producer: usize) -> crate::native_su
 pub extern "C" fn aluminos_surface_v1_finish(handle: u64) {
     let owner = SERVICES.get();
     owner.surfaces("finish", |s| s.finish(handle, owner.wake.current_id().unwrap_or_else(|_|owner.die())));
+    crate::ux_trace::record(owner.host.now_ns(),8,0,handle,0);
     #[cfg(feature="test-input-latency")]
     crate::browser_guest::latency_record(format_args!("input-latency stage=paint-complete ns={} handle={handle}",owner.host.now_ns()));
 }
@@ -845,6 +849,7 @@ pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
     });
     let finished=if cfg!(feature="test-browser-google") {owner.host.now_ns()} else {0};
     drop(mask);
+    trace_presented(owner.host.now_ns(),view);
     if cfg!(feature="test-browser-google") {
         static COUNT: AtomicU64=AtomicU64::new(0);
         static COMPOSE: AtomicU64=AtomicU64::new(0);
@@ -859,3 +864,25 @@ pub extern "C" fn aluminos_surface_v1_present(view: u64, address: usize) {
 }
 
 pub(crate) fn shell_owner()-> &'static BrowserOwner {SERVICES.get()}
+
+/// Observation-only scalar boundary used by the native shell, on its owner.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_ux_trace_v1_record(kind:u64,view:u64,operation:u64,detail:u64) {
+    let owner=SERVICES.get();owner.assert_owner();
+    if (1..=13).contains(&kind) {crate::ux_trace::record(owner.host.now_ns(),kind,view,operation,detail);}
+}
+
+// Frame watermarks are carried by the compositor callback, never sampled from
+// the current model at presentation time (which could already be newer).
+fn trace_presented(ns:u64,view:u64) {
+    let revision=crate::ux_trace::frame_revision();
+    crate::ux_trace::record(ns,if revision==0 {9} else {14},view,revision,0);
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_ux_trace_v1_revision()->u64 {
+    SERVICES.get().assert_owner();crate::ux_trace::revision()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_ux_trace_v1_enter_frame(revision:u64)->u64 {
+    SERVICES.get().assert_owner();crate::ux_trace::enter_frame(revision)
+}

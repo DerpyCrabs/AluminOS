@@ -357,9 +357,12 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 else:
                     connection = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=None)
             started = False
+            timing = {'method': self.command, 'path': self.path, 'start_ns': time.monotonic_ns(),
+                      'headers_ns': None, 'status': None, 'bytes': 0, 'complete': False}
             try:
                 connection.request(self.command, self.path, body=body, headers=headers)
                 response = connection.getresponse()
+                timing.update(headers_ns=time.monotonic_ns(), status=response.status)
                 self.send_response(response.status)
                 started = True
                 for key,value in response.getheaders():
@@ -376,12 +379,14 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 self.end_headers()
                 print(f'DERP {self.command} {self.path} status={response.status}', flush=True)
                 while chunk := response.read1(65536):
+                    timing['bytes'] += len(chunk)
                     if chunked:
                         self.wfile.write(f'{len(chunk):x}\r\n'.encode() + chunk + b'\r\n')
                     else:
                         self.wfile.write(chunk)
                     self.wfile.flush()
                 if chunked: self.wfile.write(b'0\r\n\r\n')
+                timing['complete'] = True
             except ShortRequestBody:
                 if not started:
                     self.send_error(400, 'Incomplete request body')
@@ -393,6 +398,8 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 if not started:
                     self.send_error(502, 'Application server unavailable')
             finally:
+                timing['end_ns'] = time.monotonic_ns()
+                print('DERP-TIMING ' + json.dumps(timing, separators=(',', ':')), flush=True)
                 connection.close()
                 self.close_connection=True
             return True

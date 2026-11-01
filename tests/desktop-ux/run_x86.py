@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce one authenticated headless x86 UX baseline on mind."""
+"""Run an authenticated headless x86 UX flow on mind."""
 import argparse
 import hashlib
 import http.client
@@ -20,11 +20,10 @@ import x86
 from metrics import Sampler
 
 ROOT=HERE.parents[1]
-# Final source-only checker fixes have host control coverage. Guest evidence
-# remains the separately archived freeze04 helpers; these pins have not run a guest.
-FLOW_SHA='baa6fdce4876f515e3ea97c5eec9627b554084ac6bb558bff99e98a698ade991'
-ORACLE_SHA='34c4e95041916795bd9b0353ffef2ce40323aae297aa54e6710741990778410e'
-DISPLAY_SHA='3c51cb5e7d6d64cd00f6a3c13a926400fa9402dc5a79b01e0ec8e682374b709e'
+# Helper pins are independent of the authenticated guest image.
+FLOW_SHA='4ee00d1cafd80b03f6ddc83799fe6970063c52a1dd6ca376f8e935afa5a9c18d'
+ORACLE_SHA='a43f83794a4d23c42ebf76b09ede28ac4d0b26b37b4636439738d042b25a3c6e'
+DISPLAY_SHA='e43e0675ab523ed9db5b9254be29d9b08675f6b87188a2f8de32b6a78879a4e8'
 
 
 def authenticate(image):
@@ -42,6 +41,27 @@ def authenticate(image):
     return manifest
 
 
+def freeze_image(invocation,destination):
+    invocation,destination=Path(invocation).resolve(),Path(destination).resolve()
+    if not destination.is_relative_to(ROOT/'target'):raise ValueError('ignored image output required')
+    fat=invocation/'build/x86_64/browser-desktop-media/fat'
+    destination.mkdir(parents=True,exist_ok=False)
+    shutil.copytree(fat,destination/'fat');shutil.copytree(fat.parent/'https',destination/'https')
+    shutil.copyfile(invocation/'source-manifest.json',destination/'source-manifest.json')
+    files={str(p.relative_to(destination/'fat')):{'sha256':x86._provision.sha(p),'bytes':p.stat().st_size}
+        for p in (destination/'fat').rglob('*') if p.is_file()}
+    x86.record(destination/'local-desktop-original-manifest.json',{'source_invocation':str(invocation),
+        'source_manifest_sha256':x86._provision.sha(destination/'source-manifest.json'),
+        'files':files,'clock_mutation_allowed_only_in_owned_copy':True})
+    authenticate(destination)
+
+
+def require_port(port, reuse_address=False):
+    with socket.socket() as check:
+        if reuse_address:check.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        check.bind(('127.0.0.1',port))
+
+
 def run(args):
     x86.require_mind_lane()
     image,fixture,output,bundle=(Path(p).resolve() for p in (args.image,args.fixture,args.output,args.bundle))
@@ -56,11 +76,13 @@ def run(args):
     if x86._provision.sha(fixture/'backend')!=prepared['backend']['sha256']:raise ValueError('backend changed')
     for name,digest in prepared['frontend'].items():
         if x86._provision.sha(fixture/'dist/client'/name)!=digest:raise ValueError('frontend changed: '+name)
-    for port in (32500,18444):
-        with socket.socket() as check:check.bind(('127.0.0.1',port))
+    require_port(32500)
+    # Match the gateway's ThreadingHTTPServer socket policy. TIME_WAIT from a
+    # completed owned run is reusable; a live listener still rejects the bind.
+    require_port(18444,reuse_address=True)
     output.mkdir(parents=True,exist_ok=False)
     executed=output/'executed';executed.mkdir()
-    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py')]
+    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','guest_timing.py','userflow.py')]
     helpers += [ROOT/'xtask/https_fixture.py',ROOT/'tests/desktop-media/audio_oracle.py',ROOT/'apps/derp/image_oracle.py',ROOT/'apps/derp/prepare_media.py']
     for helper in helpers:shutil.copyfile(helper,executed/helper.name)
     x86.record(executed/'manifest.json',{helper.name:x86._provision.sha(helper) for helper in helpers})
@@ -71,7 +93,7 @@ def run(args):
         if name!='boot-time' and x86._provision.sha(output/'fat'/name)!=row['sha256']:raise ValueError('owned FAT copy changed')
     x86.record(output/'inputs.json',{'image':str(image),'manifest':manifest,'fixture':str(fixture),
         'fixture_inputs_sha256':x86._provision.sha(fixture/'inputs.json'),'source_difference':
-        'One ARM-only Active accessor correction after x86 build; inactive for x86; no x86 rebuild',
+        'Guest bytes are authenticated against the supplied image manifest; helper hashes are recorded separately',
         'clock':{'original':old,'fresh':fresh,'only_changed_fat_file':'boot-time'},
         'ports':{'backend':'127.0.0.1:32500','TLS':'127.0.0.1:18444','display':'owned Unix sockets only'},
         'helpers':{name:x86._provision.sha(HERE/name) for name in ('run_x86.py','x86.py','flow.py','oracle.py','metrics.py','display.py')},
@@ -115,6 +137,11 @@ def run(args):
         with Sampler(session.process.pid,output/'host-metrics.jsonl',tids,interval=1.0):
             result=flow.run(session,fixture/'library',prepared['origin'],session.run/'flow',args.stages)
         x86.record(output/'result.json',result)
+        import userflow
+        summary=userflow.summarize(output)
+        x86.record(output/'userflow-summary.json',summary)
+        if args.stages and 'userflow' in args.stages.split(',') and not summary['measurement_passed']:
+            raise RuntimeError('userflow measurement incomplete; see userflow-summary.json')
         print(json.dumps({'stages':[(row['stage'],row['status']) for row in result['stages']]}),flush=True)
         return result
     finally:
@@ -134,4 +161,5 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('image','fixture','output','bundle'):parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--stages',help='affected subset; initial and cleanup always run')
-    args=parser.parse_args();run(args)
+    args=parser.parse_args();result=run(args)
+    sys.exit(0 if all(s['status']=='passed' for s in result['stages']) else 1)

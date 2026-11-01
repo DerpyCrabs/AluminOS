@@ -25,7 +25,7 @@ def require_mind_lane():
     # This baseline's x86 execution belongs only to the explicitly assigned host.
     # Keeping this guard at the process boundary prevents a local/Spark fallback.
     checkout = Path(__file__).resolve().parents[2].name
-    owned = checkout == 'AluminOS-mind' or re.fullmatch(r'AluminOS-platform-20261031-[0-9a-f]{8}', checkout)
+    owned = checkout in ('AluminOS-mind', 'AluminOS-build') or re.fullmatch(r'AluminOS-platform-20261031-[0-9a-f]{8}', checkout)
     if socket.gethostname() != 'lunarempire' or platform.machine() != 'x86_64' or not owned:
         raise RuntimeError('x86 UX execution requires mind and an assigned isolated checkout')
 
@@ -49,7 +49,7 @@ def command_prefix(bundle):
     bundle = Path(bundle).resolve()
     manifest = _provision.verify(bundle)
     return [str(bundle / manifest['interpreter']), '--inhibit-cache', '--library-path', str(bundle / 'lib'),
-            str(bundle / 'bin/qemu-system-x86_64')]
+            str(bundle / 'bin/qemu-system-x86_64'), '-boot', 'menu=on,splash-time=0']
 
 
 class Qmp:

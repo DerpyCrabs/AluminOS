@@ -200,3 +200,81 @@ and on mind at
 unchanged. Backend source/fixture manifests and smoke/cleanup evidence are under
 `target/desktop-ux-common/`. Final measured results and priorities are in
 [RESULTS.md](RESULTS.md), separate from these tooling corrections.
+
+## Guest events and the repeated application/directory/image flow
+
+`run_x86.py --stages userflow` uses the same runner and ordinary QMP input:
+three rounds of a new Library, Source, Home, CopyTarget, Home, and PNG open.
+It reuses the prepared backend/library and closes each round's windows.
+Run x86 guests only on mind, ARM guests on Sparks; the personal desktop is not
+part of this test.
+
+The browser kernel exports a fixed 4096-entry (229424-byte) observation ring.
+Events contain guest monotonic timestamps, sequence, kind, view, operation and
+numeric detail. Writers allocate nothing, do no I/O, and drop on contention
+instead of waiting. `trace_reader.py` reads it through QMP `pmemsave`, without
+stop/cont. During a measured action the host polls every 100 ms; source
+timestamps are independent of that interval. Raw snapshots, decoded events and
+read checkpoints are retained under the run's `vm/flow/trace/`.
+
+The optional `derpDesktop.trace` bridge connects the normal frontend's directory
+and image controllers to the ring (`derp-media-server/src/desktop/native-trace.ts`).
+It records start, model-ready, error and cancellation; ordinary clients without
+that bridge have no observer timer or event allocation. Path hashes are numeric
+correlation keys, not private or collision-free path identities.
+
+The model-ready sequence is captured at display-list submission and carried
+through the real renderer queue to that frame's synchronous framebuffer
+publication. `input_to_scanout_ms` matches operation, view and watermark; an
+older queued frame cannot complete it. One immediate screenshot checks the
+content after publication. If that first check fails, the measurement fails
+rather than accepting a later screenshot. Missing/overwritten records, dropped
+events and missing correlation also invalidate the measurement. No guest/host
+clock subtraction is used. `input_to_visible_ms` remains null: framebuffer
+publication does not measure a physical monitor's refresh.
+
+The normal shell build compiles the instrumented RenderingThread object before
+the immutable engine archives, preserving the existing handoff repair and
+public engine ABI. There is no additional build or runtime mode.
+
+On mind, reusing the retained authenticated image and prepared fixture:
+
+```sh
+python3 -B tests/desktop-ux/run_x86.py \
+  --image target/desktop-flow/image-trace03 \
+  --fixture target/desktop-flow/fixture02 \
+  --bundle /home/crab/Projects/AluminOS-mind/target/qemu-bundle \
+  --output target/desktop-flow/<new-run> --stages userflow
+```
+
+`userflow-summary.json` is written automatically. `scanout_groups` contains the
+primary guest latency statistics; `groups` retains screenshot upper bounds.
+Incomplete flows exit nonzero. Offline reduction:
+`python3 -B tests/desktop-ux/userflow.py target/desktop-flow/<run>`.
+
+Validated 2026-11-01: `trace05` passed all 18 measured actions in three rounds,
+including the strict first-capture rule. Median input-to-framebuffer: Library
+3089 ms, Source 139 ms, CopyTarget 134 ms, cached Home 92 ms, PNG 4173 ms.
+These are diagnostic baselines, not a demonstrated OS speedup or ARM comparison.
+The predecessor `trace04` had 315 ring reads at median 1.09 ms QMP time (373 ms
+total), no drops; this excludes host decoding and is not an observer-on/off test.
+Native ring-only append microbenchmarks excluded guest clock/FFI costs (39.7 ns
+on mind, 3.1 ns on Spark2).
+
+Verification: desktop harness suite 204 tests (4 unrelated skips), followed by
+focused strict-capture/admission regressions; architecture/native contract
+checks; ARM/x86 renderer compilation and input-freezing checks; frontend unit
+tests and lint. The production compositor regression ran on mind and Spark2
+with delayed callbacks; a deliberately wrong late-watermark variant must fail.
+The final live desktop flow ran on mind. Regressions on a runner:
+`python3 -B -m unittest discover -s tests/desktop-ux -p 'test_*.py'`.
+
+Raw evidence, including failed attempts, remains under ignored
+`artifacts/desktop-flow/` locally and
+`mind:/home/crab/Projects/AluminOS-build/target/desktop-flow/`.
+Raw ring binaries for trace04/05 remain on mind; local copies contain events,
+checkpoints, logs and screenshots. `image-trace03` retains the image manifest.
+`frontend-source` on mind is the production frontend plus the same observation
+hooks; `frontend-working` validates the edited frontend tree. Earlier
+baseline01, userflow01/02 and trace01/02/03 are retained. The SIGTERM-ended perf
+capture in trace02 is partial exploratory evidence only.

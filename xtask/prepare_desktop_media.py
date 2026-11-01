@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze explicit shell assets and adapt one authenticated ARM compile row.
+"""Freeze explicit shell assets and adapt authenticated shell and renderer compile rows.
 
 Only path prefixes change for an allocated read-only copied cache. Engine
 archives are handled independently by the unchanged candidate freezer.
@@ -21,7 +21,12 @@ def prepare(commands,assets,output,target='aarch64'):
     if hashlib.sha256(data).hexdigest()!=expected:raise ValueError('compile database differs from the pinned target closure')
     if not assets.is_absolute() or assets.is_symlink() or not (assets/'index.html').is_file():raise ValueError('explicit built shell assets required')
     if not any(part in ('target','artifacts') for part in output.resolve().parts):raise ValueError('ignored output required')
-    row=next(e for e in json.loads(data) if e['file'].endswith('/AluminOSBrowser/NativeView.cpp'))
+    rows=[]
+    for suffix in ('/AluminOSBrowser/NativeView.cpp','/LibWeb/HTML/RenderingThread.cpp'):
+        selected=[e for e in json.loads(data) if e['file'].endswith(suffix)]
+        if len(selected)!=1:raise ValueError('unique native compile row required: '+suffix)
+        rows.extend(selected)
+    row=rows[0]
     work=commands.parent/'work'
     if not work.is_dir():work=Path(original)
     work=work.resolve();flags=[arg.replace(original,str(work)) for arg in shlex.split(row['command'])]
@@ -30,8 +35,13 @@ def prepare(commands,assets,output,target='aarch64'):
     libraries=work/'host/usr/lib/aarch64-linux-gnu'
     if not libraries.is_dir():raise ValueError('explicit copied compiler libraries required')
     output.mkdir()
-    entry={'directory':row['directory'].replace(original,str(work)),'file':row['file'].replace(original,str(work)),'command':shlex.join(flags)}
-    (output/'compile_commands.json').write_text(json.dumps([entry],indent=2)+'\n')
+    entries=[]
+    for row in rows:
+        remapped=[arg.replace(original,str(work)) for arg in shlex.split(row['command'])]
+        if remapped[0]!=str(compiler) or [flag for flag in remapped if flag.startswith('--target=')]!=[f'--target={target}-unknown-aluminos']:
+            raise ValueError('compile row compiler/target mismatch')
+        entries.append({'directory':row['directory'].replace(original,str(work)),'file':row['file'].replace(original,str(work)),'command':shlex.join(remapped)})
+    (output/'compile_commands.json').write_text(json.dumps(entries,indent=2)+'\n')
     spec=importlib.util.spec_from_file_location('desktop_snapshot',Path(__file__).with_name('snapshot.py'));snapshot=importlib.util.module_from_spec(spec);spec.loader.exec_module(snapshot)
     snapshot.snapshot(assets,output/'assets',output/'assets-manifest.json')
     metadata={'architecture':target,'upstream_compile_commands_sha256':expected,'compiler_sha256':COMPILER_SHA,'compiler_libraries':str(libraries),'path_remap':{'from':original,'to':str(work)},'source_commands':str(commands),'source_assets':str(assets)}

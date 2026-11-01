@@ -27,8 +27,9 @@ output.mkdir(parents=True,exist_ok=True)
 copy=output/'source/personality/derp-desktop';copy.mkdir(parents=True,exist_ok=True)
 shell=output/'source/personality/browser-shell';shell.mkdir(parents=True,exist_ok=True)
 shutil.copyfile(a.shell_header,shell/'Bindings.h')
+shutil.copyfile(a.shell_header.parent/'Trace.h',shell/'Trace.h')
 include,headers=stage_headers(source.parents[1],output,arch)
-records={'headers':headers,'target':arch,'compiler':sha(compiler),'compile_commands':sha(commands),'shell_header':sha(a.shell_header),'sources':{},'helper':sha(__file__),'input_selection':sha(source.parent/'browser-shell/compile_inputs.py')}
+records={'headers':headers,'target':arch,'compiler':sha(compiler),'compile_commands':sha(commands),'shell_header':sha(a.shell_header),'trace_header':sha(a.shell_header.parent/'Trace.h'),'sources':{},'helper':sha(__file__),'input_selection':sha(source.parent/'browser-shell/compile_inputs.py')}
 if a.embedding_headers:
     for name in ('Embedding.h','ShellView.h','Profile.h'):
         header=a.embedding_headers/name

@@ -41,6 +41,11 @@ class DispatchTests(unittest.TestCase):
         _, calls = self.dispatch('build', '--target', 'x86_64')
         self.assertIn('spark-2', calls)
 
+    def test_x86_desktop_build_reaches_the_existing_sdk_runner(self):
+        result,calls=self.dispatch('build','--target','x86_64','--case','browser-desktop-media')
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('spark-2',calls)
+
     def test_x86_cannot_override_execution_back_to_a_spark(self):
         result, calls = self.dispatch('host-test', '--target', 'x86_64', '--runner', 'spark-2')
         self.assertEqual(result.returncode, 2)
