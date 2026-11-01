@@ -11,6 +11,16 @@ class ClosedHost(unittest.TestCase):
   for name in inputs.HOST_FILES-inputs.HOST_CHANGED:
    changed=copy.deepcopy(self.source);changed['files'][name]='0'*64
    with self.subTest(name=name),self.assertRaisesRegex(ValueError,'unchanged helper'):inputs.host_contract(self.record,changed,self.guest)
+ def test_both_compiled_identities_are_exact_and_cannot_be_crossed(self):
+  for kernel,(source,candidate) in inputs.GUEST_IDENTITIES.items():
+   record=copy.deepcopy(self.record);record['guest'].update(kernel_sha256=kernel,source_manifest_sha256=source,candidate_selector=candidate+'@'+inputs.CANDIDATES[candidate])
+   self.assertEqual(inputs.host_contract(record,self.source,self.guest),self.files)
+   for field in ('source_manifest_sha256','candidate_selector'):
+    other=next(item for item in inputs.GUEST_IDENTITIES if item!=kernel)
+    other_source,other_candidate=inputs.GUEST_IDENTITIES[other]
+    changed=copy.deepcopy(record);changed['guest'][field]=other_source if field=='source_manifest_sha256' else other_candidate+'@'+inputs.CANDIDATES[other_candidate]
+    with self.subTest(kernel=kernel,field=field),self.assertRaises(ValueError):inputs.host_contract(changed,self.source,self.guest)
+  self.assertEqual(inputs.candidate(None),['gcrootdiagnostic01',inputs.CANDIDATE])
  def test_unknown_missing_duplicate_or_unpinned_host_module_rejected(self):
   for mutation in ('extra','missing','hash','revision','version'):
    changed=copy.deepcopy(self.source)

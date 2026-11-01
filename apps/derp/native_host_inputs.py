@@ -15,6 +15,7 @@ CANDIDATES={
     'gcrootdiagnostic01':CANDIDATE,
     'contextinitialized-runtime01':'cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411',
     'contextinitialized-reserve01':'099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d',
+    'focusfix099-draft01':'366171f8369f7be816449073faf7c0de2bc50ce642931f9b22dfc027468d7f38',
 }
 def candidate(selector):
     if selector is None:selector='gcrootdiagnostic01@'+CANDIDATE
@@ -40,13 +41,21 @@ def inventory(root):
 HOST_PROFILE='native-files-availability9c5-geometry01'
 GUEST_KERNEL='6e513b40b368f1ceb1ab7b9d579296b979d62d4f0a01f5a4e45940b072345c2b'
 GUEST_SOURCE='d56bd87136d00d56657c5ea45306a9f92b20d72fedabc492ba5a514deb5531f7'
+GUEST_IDENTITIES={
+    GUEST_KERNEL:(GUEST_SOURCE,'contextinitialized-reserve01'),
+    'c7562f1b8fac449e5a8d6defb6b07fd272eee2eb18278daa70e422d870f56b2f':
+        ('19a5155164e166e7d48364b90d4db3593e9ee7a80df1664effb8974c150c3269','focusfix099-draft01'),
+}
 HOST_LOADED=('apps/derp/native_host.py','apps/derp/native_host_inputs.py','apps/derp/bundle.py','apps/derp/native_host_oracle.py','apps/derp/native_platform.py','scripts/shell_oracle.py','scripts/test-gpu-mode.py','scripts/replay_firmware.py','tests/desktop-ux/oracle.py','apps/derp/native_oracle.py','apps/derp/image_oracle.py','apps/derp/native_file_gate.py','apps/derp/native_file_geometry.py')
 HOST_QUALIFIER='apps/derp/tests/native_files_qualify.py'
 HOST_FILES=frozenset((*HOST_LOADED,HOST_QUALIFIER))
 HOST_CHANGED=frozenset(('apps/derp/native_host.py','apps/derp/native_host_inputs.py','apps/derp/native_file_gate.py','apps/derp/native_file_geometry.py',HOST_QUALIFIER))
 def host_contract(record,source,guest_files):
     if set(record)!={'version','profile','guest','ui','host'}or type(record['version'])is not int or record['version']!=1 or record['profile']!=HOST_PROFILE:raise ValueError('closed HOST profile/schema required')
-    guest={'kernel_sha256':GUEST_KERNEL,'source_manifest_sha256':GUEST_SOURCE,'candidate_selector':'contextinitialized-reserve01@'+CANDIDATES['contextinitialized-reserve01'],'frontend_manifest_sha256':FILES_FRONTEND,'library_manifest_sha256':FILES_LIBRARY}
+    identity=GUEST_IDENTITIES.get(record['guest'].get('kernel_sha256'))
+    if identity is None:raise ValueError('compiled GUEST identity differs')
+    guest_source,guest_candidate=identity
+    guest={'kernel_sha256':record['guest']['kernel_sha256'],'source_manifest_sha256':guest_source,'candidate_selector':guest_candidate+'@'+CANDIDATES[guest_candidate],'frontend_manifest_sha256':FILES_FRONTEND,'library_manifest_sha256':FILES_LIBRARY}
     if record['guest']!=guest or set(record['ui'])!={'assets','manifest','manifest_sha256'}or record['ui']['manifest_sha256']!=geometry.UI_MANIFEST:raise ValueError('compiled GUEST/UI identity differs')
     host=record['host']
     if set(host)!={'revision','source_root','source_manifest','source_manifest_sha256'}or not isinstance(host['revision'],str)or not re.fullmatch('[0-9a-f]{40}',host['revision'])or not isinstance(host['source_manifest_sha256'],str)or not re.fullmatch('[0-9a-f]{64}',host['source_manifest_sha256']):raise ValueError('explicit HOST source revision/pin required')
@@ -66,9 +75,12 @@ def verify_host_tree(root,files):
     if inventory(root)!=files:raise ValueError('exact regular HOST source set/hashes required')
 
 def admit_host(manifest,pin,invocation,kernel_sha):
-    if kernel_sha!=GUEST_KERNEL or not re.fullmatch('[0-9a-f]{64}',pin or '')or manifest is None:raise ValueError('explicit reviewed HOST manifest and original compiled kernel required')
+    if kernel_sha not in GUEST_IDENTITIES or not re.fullmatch('[0-9a-f]{64}',pin or '')or manifest is None:raise ValueError('explicit reviewed HOST manifest and compiled kernel identity required')
     manifest=owned_host_path(manifest);verify(manifest,pin);record=json.loads(manifest.read_text(),object_pairs_hook=bundle.closed_object);invocation=owned_host_path(invocation)
-    verify(invocation/'source-manifest.json',GUEST_SOURCE);verify(invocation/'browser-kernel.elf',GUEST_KERNEL);guest=json.loads((invocation/'source-manifest.json').read_text(),object_pairs_hook=bundle.closed_object)['files']
+    guest_source,guest_candidate=GUEST_IDENTITIES[kernel_sha]
+    if record['guest']['kernel_sha256']!=kernel_sha:raise ValueError('HOST and actual compiled kernel differ')
+    verify(invocation/'browser-inputs/candidate-evidence/descriptor.json',CANDIDATES[guest_candidate])
+    verify(invocation/'source-manifest.json',guest_source);verify(invocation/'browser-kernel.elf',kernel_sha);guest=json.loads((invocation/'source-manifest.json').read_text(),object_pairs_hook=bundle.closed_object)['files']
     for name,digest in guest.items():verify(invocation/'source'/name,digest)
     host=record['host'];host_manifest=owned_host_path(host['source_manifest']);verify(host_manifest,host['source_manifest_sha256']);source=json.loads(host_manifest.read_text(),object_pairs_hook=bundle.closed_object);files=host_contract(record,source,guest);verify_host_tree(host['source_root'],files)
     for name,digest in files.items():verify(ROOT/name,digest)
@@ -77,7 +89,7 @@ def admit_host(manifest,pin,invocation,kernel_sha):
 
 def workflow_inputs(workflow,selected,data_receipt,data_sha):
     if workflow=='basic' and data_receipt is None and data_sha is None:return {'workflow':'basic'}
-    if workflow!='files' or selected[0]not in ('contextinitialized-runtime01','contextinitialized-reserve01') or data_receipt is None or not re.fullmatch('[0-9a-f]{64}',data_sha or ''):raise ValueError('file workflow requires explicit initialized candidate and pinned data')
+    if workflow!='files' or selected[0]not in ('contextinitialized-runtime01','contextinitialized-reserve01','focusfix099-draft01') or data_receipt is None or not re.fullmatch('[0-9a-f]{64}',data_sha or ''):raise ValueError('file workflow requires explicit initialized candidate and pinned data')
     def owned(path):
         path=Path(path).absolute()
         if path.resolve()!=path or not any(path.is_relative_to(ROOT/name)for name in ('target','artifacts')):raise ValueError('owned canonical native file data required')
@@ -104,6 +116,7 @@ def prepared_workflow(out,document):
     if document.get('candidate_sha256')!=selected[1]:raise ValueError('sealed native candidate differs')
     workflow=workflow_inputs(mode,selected,Path(out)/'data-receipt.json',document.get('data_receipt_sha256'))
     host=admit_host(Path(out)/'host-manifest.json',document.get('host_manifest_sha256'),Path(document['invocation']),document['kernel_sha256'])
+    if host['guest']['candidate_selector']!=document.get('candidate_selector'):raise ValueError('sealed HOST/candidate identity differs')
     if document.get('geometry_profile')!=HOST_PROFILE or document.get('host_revision')!=host['host']['revision']or document.get('host_source_manifest_sha256')!=host['host']['source_manifest_sha256']:raise ValueError('sealed HOST source identity differs')
     verify(Path(out)/'host-source-manifest.json',document['host_source_manifest_sha256']);verify_host_tree(Path(out)/'reviewed-host-source',host['files'])
     return {**workflow,'host':host}
@@ -119,6 +132,7 @@ def prepare(invocation,template,out,kernel_sha,*,candidate_selector=None,workflo
     workflow_record=workflow_inputs(workflow,[candidate_id,candidate_sha],data_receipt,data_sha)
     if workflow=='basic'and(host_manifest is not None or host_sha is not None):raise ValueError('HOST overlay is files-only')
     host_record=admit_host(host_manifest,host_sha,invocation,kernel_sha)if workflow=='files'else None
+    if host_record is not None and host_record['guest']['candidate_selector']!=candidate_id+'@'+candidate_sha:raise ValueError('HOST/candidate identity differs')
     source=invocation/'source';manifest=json.loads((invocation/'source-manifest.json').read_text())['files']
     for name in ('kernel/src/derp_native.rs','kernel/src/browser_services.rs','xtask/https_fixture.py','board/qemu-virt/browser-gpu-launch-contract.txt'):
         verify(source/name,manifest[name])
