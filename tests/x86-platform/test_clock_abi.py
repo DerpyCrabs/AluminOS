@@ -1,6 +1,8 @@
 """Compile actual x86 hypercall ABI; execute only an inert instruction substitute."""
 from pathlib import Path
-import hashlib,json,os,subprocess,tempfile
+import hashlib,json,os,platform,socket,subprocess,tempfile
+if platform.machine()!='x86_64' or socket.gethostname()!='lunarempire':
+ raise RuntimeError('x86 ABI execution requires the assigned mind runner')
 ROOT=Path(__file__).resolve().parents[2]
 source=(ROOT/'arch/x86_64/wall_clock.rs').read_text()
 start=source.index('pub unsafe fn hypercall(');opening=source.index('{',start);depth=0

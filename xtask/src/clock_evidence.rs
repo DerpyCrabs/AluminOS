@@ -44,6 +44,10 @@ pub fn verify(v:&Value)->Result<Value,String>{
                 else if end>begin || producer.is_some(){return Err("unbound or lost serial producer".into());}
                 cursor=end;previous=Some(read);
             }
+            let last_after=number(reads.last().unwrap(),"after_ns")?;
+            if number(v,"finish_ns")?.checked_sub(last_after).ok_or("serial read after finish")?>2_000_000_000 {
+                return Err("serial observation stopped before final qualification".into());
+            }
             let mut observations=Vec::new();let mut last_end=0;
             for entry in raw{
                 let begin=number(entry,"begin")?;let end=number(entry,"end")?;

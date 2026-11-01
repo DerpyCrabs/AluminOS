@@ -109,3 +109,17 @@ Executed rebased source is retained at
 The earlier CLI binary manifest SHA256 is
 `9fb3776eabb86702bfd06ddd7ad7dd62c4259d2d87873101ac4bbb91165b4558`;
 its source pins predate this rebase, so runtime must prepare a new validator.
+
+Coordinator review independently ran observer10, image7, workspace42, Rust9 and
+the four actual CLI cases on mind. A new regression then showed that a stopped
+read history could leave an unobserved 27-second tail. Final fresh qualification
+now requires a read within two seconds of finish; image/runtime hashing stays
+inside observation, and validator execution has a ten-second timeout so cleanup
+can proceed. The legacy450 predicate is unchanged. Raw independent checks and
+the tail red/green are in `AluminOS-clock-parent-review-20261101/` under
+`target/clock-adapter-parent01/`; initial image-test setup rejection was retained
+before using its separately archived, correctly named mind checkout. No guest
+or actual hypercall has run in this review.
+The architecture-independent protocol/evidence/observer controls are registered
+in host checks. The inert x86 instruction probe is dispatched only on x86 and
+independently refuses execution outside the assigned mind runner.

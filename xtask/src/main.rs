@@ -1145,9 +1145,13 @@ fn presentation_handoff_checks(root: &Path) -> Result<()> {
             .arg(root.join("toolchains/cxx/arm-browser/presentation-handoff").join(script)))?;
     }
     for script in ["test_workspace_pixels.py", "test_workspace_fault.py",
-        "test_clock_abi.py", "test_clock_evidence.py"] {
+        "test_clock_evidence.py", "test_clock_observer.py"] {
         checked(Command::new("python3").arg("-B")
             .arg(root.join("tests/x86-platform").join(script)))?;
+    }
+    if cfg!(target_arch="x86_64") {
+        checked(Command::new("python3").arg("-B")
+            .arg(root.join("tests/x86-platform/test_clock_abi.py")))?;
     }
     let protocol = root.join("target/x86-clock-protocol-tests");
     checked(Command::new("rustup").args(["run", TOOLCHAIN, "rustc", "--edition=2024", "--test"])

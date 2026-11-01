@@ -141,8 +141,6 @@ class ClockGate:
         if actual!=[os.fsencode(arg) for arg in self.args]:raise ObservationError('owned runtime argv differs from actual producer')
         if self.fresh:self.observer.bind(pid)
     def qualify(self):
-        observed=self.observer.stop() if self.fresh else dict(error=None,records=[]);self.finished=True
-        if observed['error']:raise ObservationError(observed['error'])
         # Reauthenticate the image/source/feature selection, never ambient env.
         import importlib.util
         spec=importlib.util.spec_from_file_location('clock_gate_image',ROOT/'tests/x86-platform/kvm_modes.py');mode=importlib.util.module_from_spec(spec);spec.loader.exec_module(mode)
@@ -151,6 +149,10 @@ class ClockGate:
         bundle=Path(self.prepared['loader_prefix'][0]).parents[1]
         if mode.sha(bundle/'manifest.json')!=self.prepared['bundle_manifest_sha256']:raise ObservationError('runtime bundle proof changed')
         mode.x86.command_prefix(bundle) # Complete loader/library/firmware closure again.
+        # Keep observing through image/runtime hashing. The final Rust gate
+        # requires the retained read history to reach the qualification window.
+        observed=self.observer.stop() if self.fresh else dict(error=None,records=[]);self.finished=True
+        if observed['error']:raise ObservationError(observed['error'])
         serial=(self.out/'serial.log').read_bytes()
         for row in observed['records']:
             if serial[row['begin']:row['end']].rstrip(b'\r\n').decode('ascii')!=row['line']:raise ObservationError('observed serial prefix/offset changed')
@@ -170,7 +172,7 @@ class ClockGate:
         (self.out/'executed-clock-validator.json').write_text(json.dumps(self.tool_proof,indent=2)+'\n')
         if verify_tool()[1]!=self.tool_proof:raise ObservationError('validator changed during guest')
         with(self.out/('clock-'+phase+'.log')).open('wb')as log:
-            result=subprocess.run([str(self.tool),'verify-clock-evidence',str(path)],stdout=log,stderr=subprocess.STDOUT,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+            result=subprocess.run([str(self.tool),'verify-clock-evidence',str(path)],stdout=log,stderr=subprocess.STDOUT,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'},timeout=10)
         if result.returncode:raise ObservationError('Rust clock qualification rejected; retained input/log')
     def close_quiet(self):
         try:return self.observer.stop() if self.fresh and not self.finished else dict(error=self.observer.error if self.fresh else None)

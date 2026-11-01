@@ -79,6 +79,15 @@ class Observations(unittest.TestCase):
    child=Child();result=clock.close_owned(child,None,Gate(),Path(temporary)/'cleanup.json',True)
    self.assertTrue(child.killed and child.reaped);self.assertIn('observer',result['errors'])
 class Tool(unittest.TestCase):
+ def test_validator_subprocess_is_bounded_before_owned_cleanup(self):
+  from unittest.mock import patch
+  with tempfile.TemporaryDirectory()as temporary:
+   gate=clock.ClockGate.__new__(clock.ClockGate);gate.out=Path(temporary);gate.args=[];gate.tool=Path('/pinned/tool');gate.tool_proof={'proof':'pinned'}
+   gate.prepared={'loader_prefix':[],'clock':{'stamp_realtime_ns':1,'stamp_monotonic_ns':1},'clock_policy':{'kind':'legacy-browser-450'},'bundle_manifest_sha256':'pinned'}
+   cert={'notBefore':'Jan  1 00:00:00 2020 GMT','notAfter':'Jan  1 00:00:00 2030 GMT'}
+   with patch.object(clock.ssl._ssl,'_test_decode_cert',return_value=cert),patch.object(clock,'verify_tool',return_value=(gate.tool,gate.tool_proof)),patch.object(clock.subprocess,'run',return_value=subprocess.CompletedProcess([],0))as run:
+    gate._invoke('final',[])
+    self.assertEqual(run.call_args.kwargs['timeout'],10)
  def test_binary_include_source_and_symlink_drift_reject_before_guest(self):
   with tempfile.TemporaryDirectory()as temporary:
    out=Path(temporary);(out/'xtask/src').mkdir(parents=True);(out/'target/kvm-clock-validator').mkdir(parents=True)
