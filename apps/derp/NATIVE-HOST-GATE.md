@@ -456,3 +456,35 @@ including the retained postmortem caches. The proposed
 remain false. The loaded closure stays13 helpers plus the separately pinned
 qualifier. Native/image/data inputs are unchanged; the new preparer hash reflects
 only style-proof admission. This proposal grants no new physical workflow pass.
+
+## Selection guest: modifier-domain oracle failure
+
+The single released1f243c26… capsule stops after48.90s while Ctrl is held, before
+Ctrl-up, the planned park or F2. Exact Library3 Ctrl-down token49/Window17
+completes with system modifiers4. Its actual same-window pointer down/up both
+complete at local160,206 with browser modifiers2. I reused the key-domain mask4
+in the pointer oracle; frozen kernel browser_modifiers maps4 to2 before pointer
+dispatch. This is my source-contract mistake, not missing Ctrl or an established
+product selection defect. No live predicate correction, rescue release or retry
+was performed. There was no new app admission, rename POST or clipboard/job flow.
+
+Initial focus/feed/green native Connected, original29-byte text, save, full
+retirement4, fresh view5/cold GET showing exactly `native saved 71`, retirement5
+and root-order inspection passed. The failed row capture shows hover gray; it
+does not qualify selected RGB61 or the unexecuted park. The files qualifier
+rejects incomplete operations/retirement. Owned cleanup reaps QEMU0/fixture-15,
+with both PIDs gone; full retirement/QMP quit remain unqualified. Same-peer
+running-state PCffffffff80048b68 is a failure snapshot, not a fatal. Outside app
+API/fatal/invalid-root counts are zero. Source14/loaded13, data/style/image pins
+reauthenticate; postmortems used `-B` and created no cache files. All534 older
+listed files, including their seven diagnostic caches, remain unchanged.
+
+Raw trace/classification, inspected captures and cleanup are under
+`artifacts/derp/native-files-selection-host01/` on the owned Spark3 tree.
+`outcome01.json` SHA256:
+`22e4a8a2be9950e8ea52b4d2d4c23c44769042b514e6dadffdfc4935692e22bc`.
+`evidence-manifest01.json` SHA256:
+`e65c640cb1df57df21919abef18a4b4aded9ee137f187664080d0bc565b48eee`
+retains148 files/349962568 bytes. A separately reviewed source-only correction
+must distinguish system-key Ctrl4, browser-pointer Ctrl2 and unmodified park0;
+this failed guest grants no file-workflow, capacity, stability or default pass.
