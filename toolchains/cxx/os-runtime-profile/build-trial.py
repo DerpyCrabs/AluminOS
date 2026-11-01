@@ -360,6 +360,10 @@ def main():
             for name,src,is_c in [('rpmalloc',rp_root/'rpmalloc.c',True),('native',recipe/'libc-rpmalloc/native.c',True),('bootstrap-services',recipe/'libc-rpmalloc/bootstrap-services.cpp',False),('aligned',recipe/'libc-rpmalloc-replacement/aligned.c',True),('initialize',recipe/'libc-rpmalloc-replacement/initialize.cpp',False)]:
                 flags=['-I'+str(rp_root)]
                 if is_c: flags+=['-x','c','-std=c11','-DENABLE_OVERRIDE=0','-DENABLE_PRELOAD=0','-DENABLE_STATISTICS=0','-DENABLE_DECOMMIT=0','-DNDEBUG']
+                if name in ('rpmalloc','native'):
+                    # Reserve each span's VA; commit only pages the allocator uses.
+                    flags[flags.index('-DENABLE_DECOMMIT=0')]='-DENABLE_DECOMMIT=1'
+                    flags+=['-DALUMINOS_RPMALLOC_RESERVE_COMMIT=1']
                 if name=='rpmalloc': flags+=['-D'+k+'='+v for k,v in macros.items()]
                 obj=objects/('rpmalloc-'+name+'.o')
                 compile_file(libdb,'/options/internal/generic/allocator.cpp',src,obj,trailing=flags,language_c=is_c)
