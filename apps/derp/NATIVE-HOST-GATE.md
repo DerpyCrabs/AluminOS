@@ -524,3 +524,40 @@ passing source extraction. All682 older listed files rehash unchanged. The
 proposed `native-files-domain-host01/capsule` is absent; preparation/build/guest
 authorizations are false. CompiledGUEST/data/UI/candidate and the381 preparer/style
 admission remain unchanged. This is not a retroactive workflow pass.
+
+## Domain guest: committed rename, unqualified cold reopen
+
+The one releasedb0a2cac8… capsule stops at native-files-19-reopened after113.03s.
+The first full modified selection passes actual offline native/QMP/key/clock/
+RGB61 replay. F2 opens Rename; agent reviews bind both arm-notes.txt input and
+renamed.txt intent. Native rename cpp110/g2/key108 dispatches Headers200/Finish0.
+A later readable normal root listing shows renamed.txt15B with arm-notes absent.
+
+The stage accepted as renamed still shows the Renaming… modal/blurred listing.
+The driver sends its existing CtrlShiftT before a post-mutation normal-render
+barrier. All six exact Library3 key edges(tokens81–86) complete, but there is no
+new native launch/rejection log or text GET for renamed.txt. The cause of the
+absent reopen remains UNESTABLISHED with that prerequisite confounded. This does
+not diagnose Root retained-target behavior. No copy/move/PNG input followed; no
+rescue, retry, second guest or predicate fix occurred.
+
+Connected/InAluminOS, original29-byte text, saved/cold-reopened native saved71,
+retirement4/5, selected row, rename input/intent and later renamed listing were
+inspected. Three file reviews plus both selectors complete; the full files
+qualifier rejects incomplete operations/retirement. An initial postmortem call
+to the full action-key contract also rejects missing future rename-save actions;
+the log is retained and subsequent replay is explicitly component-scoped.
+Owned cleanup reaps QEMU0/fixture-15/PIDs gone; full retirement/QMP quit remain
+unqualified. Running-state PCs8009bbf0/8009be04 are timeout/failure snapshots,
+not fatal records. Outside API/fatal/invalid-root counts are zero. Source14/
+loaded13 and prepared closure authenticate; `-B` creates no caches and all682
+older listed files remain unchanged.
+
+Raw evidence is `artifacts/derp/native-files-domain-host01/` on the owned Spark3
+tree. Outcome SHA256:
+`7e5d3f1e6294daea89ea66020a5326d30015d66416e2d270418a6e6081df4f1f`.
+Evidence-manifest SHA256:
+`c06e4d24e55f4020b1a67fd28ea0782440046a9179a946fe28339d103412bd86`
+retains317 files/720857403 bytes. Native file workflow, capacity, stability and
+default acceptance remain open. The next source-only barrier must bind native
+POST+fresh root GET and a fresh normal renamed-listing review before reopening.
