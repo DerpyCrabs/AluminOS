@@ -233,3 +233,51 @@ including its hashed Library and Connected captures and typed Start3/Data2 for
 subscription2. Raw replay is `artifacts/derp/external-feed-replay01.json` in the
 allocated Spark3 apps tree. This starts no guest and adds no new external,
 native-hosting, stability or backend-parity acceptance.
+
+## Native Alt+Tab gate preparation (no guest yet)
+
+The explicit `--alt-tab-controls` branch uses only physical QMP keys/pointer
+reports. It requires a reviewed SHA256-pinned contract and rejects server,
+backend, appearance, stress-cycle and old-address GDB options. Ordinary workspace
+and x86 replay paths keep their existing behavior. New controls are discovered
+by the existing workspace host-check registration:
+
+```sh
+python3 -B -m unittest discover -s tests/shell-workspace
+```
+
+Spark2 `artifacts/alt-tab/harness04.log` passes 42 controls. New negatives reject
+stale/wrong native focus or editor, missing current body/overlay, leaked Tab or
+Escape, modifier edges across blur, missing/duplicate presses/releases, reused
+native IDs, and changed source/runtime/ELF/FAT/helper/fixture/command pins.
+Native fatal detection captures existing live HMP/process diagnostics before
+teardown; this gate never enables the historical GDB addresses.
+
+The proposed one-guest sequence retains the existing two-browser layout setup,
+then gates each activation on fresh completed `ViewFocus`, the actual focused
+editor, and current retained-body/overlay pixels. Finite Ctrl+A/clear/c edits run
+without clicking the selected editor after switching. Cases cover successive
+commits, held Tab cycling, physical Shift held through Alt release, two Alt keys
+with cycling after the first releases, Escape and pointer cancellation. Adopted
+modifier edges must balance before blur; owned Tab/Escape must never reach a
+frontend. A real close/retire/reopen then requires a fresh native window ID and
+physical edits after shortcuts to both primary and reopened views. The native
+Rust fixtures additionally cover three-window MRU/reverse ordering; this guest
+has only two simultaneously live browsers.
+
+Build-only output is retained at Spark2
+`/home/crab/Projects/AluminOS-workspace-20261031-688be682/artifacts/alt-tab/build01/`.
+Invocation `run-1793496110698587382-1251601` passed layout/source verification.
+Its source is exactly reviewed `52aa8d81`: all 8672 tracked files match Git;
+the only additional file is an unused standalone browser-input Cargo.lock.
+Source manifest is `0ecf54de72bc26c085497bd64f7f4ddaad540fdcbb44b7a7da0aa3fe8b1eb835`;
+ELF/kernel is `14388c5cc18d0a4f051ccd7416e91107ee01024ac3dd852747a7442090af30bf`.
+The owned complete runtime copy is the standard-frozen
+`contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411`,
+with exact old selector-assets01 manifest `4607cb3d…`, fixture `80a80dc4…`,
+ShellInput and legacy idle. No pending native Root installation or new app
+frontend is included. The verified old13 FAT copy changes only kernel and its
+owned boot clock; resources, limine, launch contract, TLS root/nonce and runtime
+inputs remain identical. Preparation scripts, complete hashes and failures are
+ignored artifacts. Guest launch remains held for image/helper/contract review;
+this build and the host controls do not qualify Alt+Tab runtime behavior.

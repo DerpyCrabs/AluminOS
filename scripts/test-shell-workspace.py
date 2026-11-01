@@ -68,6 +68,9 @@ def main():
     parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64')
     parser.add_argument('--mind-kvm-bundle',type=Path,help='explicit mind runtime; boot is a packaged build-only x86 image')
     parser.add_argument('--x86-stack-preflight',action='store_true',help='explicit bounded HMP stack read and physical input resume check on mind')
+    parser.add_argument('--alt-tab-controls',action='store_true',help='bounded native two-browser physical switching gate; reviewed ARM contract required')
+    parser.add_argument('--alt-tab-contract',type=Path)
+    parser.add_argument('--alt-tab-contract-sha256')
     parser.add_argument('--cycles',type=int,default=0,help='additional bounded tile/input/restore/input cycles')
     parser.add_argument('--fatal-build13-gdb',action='store_true',help='read-only ARM build13 timeout registers and known vtable/canary addresses')
     parser.add_argument('--gdb-preflight',action='store_true',help='with build13 diagnostics, capture live regs after readiness and require resumed physical input')
@@ -86,7 +89,18 @@ def main():
     if options.x86_stack_preflight and (options.target!='x86_64' or not options.mind_kvm_bundle):raise ValueError('x86 stack preflight requires explicit mind bundle')
     if options.fatal_build13_gdb and options.target!='aarch64':raise ValueError('build13 diagnostic addresses require ARM')
     if not 0<=options.cycles<=20:raise ValueError('choose zero to20 bounded repeat cycles')
+    if options.alt_tab_controls:
+        if (options.target!='aarch64' or options.mind_kvm_bundle or options.x86_stack_preflight
+            or options.fatal_build13_gdb or options.gdb_preflight or options.cycles or options.appearance_only
+            or options.server_controls or options.server_connected or options.server_inspect or options.server_unavailable
+            or options.external_backend_origin):raise ValueError('AltTab gate is isolated ARM ShellInput only')
+        if not options.alt_tab_contract or not options.alt_tab_contract_sha256:raise ValueError('reviewed AltTab contract required')
+    elif options.alt_tab_contract or options.alt_tab_contract_sha256:raise ValueError('AltTab contract requires explicit gate')
     boot=options.boot.resolve();out=options.output.resolve()
+    if options.alt_tab_controls:
+        import shell_switching
+        shell_switching.validate_contract(root,boot,options.alt_tab_contract.resolve(),options.alt_tab_contract_sha256)
+
     if options.fatal_build13_gdb:
         expected='f1e7fd94a2f7c09d160bf5dfc03ff6d0c251ae0d911fef5167f527184734ca59'
         if (boot/'image.sha256').read_text().splitlines()[0]!=expected+'  kernel':
@@ -98,6 +112,9 @@ def main():
     shutil.copyfile(root/'scripts/shell_replay.py',out/'executed-replay-contract.py')
     shutil.copyfile(root/'scripts/shell_timeout.py',out/'executed-timeout-contract.py')
     shutil.copyfile(root/'scripts/shell_stress.py',out/'executed-stress-contract.py')
+    if options.alt_tab_controls:
+        shutil.copyfile(root/'scripts/shell_switching.py',out/'executed-switching-contract.py')
+        shutil.copyfile(options.alt_tab_contract,out/'alt-tab-contract.json')
     shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/oracle.py',out/'executed-workspace-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/server_oracle.py',out/'executed-server-oracle.py')
@@ -194,8 +211,10 @@ def main():
                         def wait(name, predicate, seconds=20):
                             deadline = time.monotonic()+seconds; attempt = 0
                             while True:
+                                if options.alt_tab_controls:shell_switching.native_failure(text(),name,diagnose)
                                 if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text(): raise RuntimeError(text()[-3000:])
                                 frame = capture(f'{name}-{attempt}.ppm'); attempt += 1
+                                if options.alt_tab_controls:shell_switching.native_failure(text(),name,diagnose)
                                 if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text(): raise RuntimeError(text()[-3000:])
                                 checked_serial=text()
                                 try:value=predicate(frame,checked_serial)
@@ -448,6 +467,15 @@ def main():
                             shell_stress.bounded_input(label,view,editors[(x,y,view)],window,body,
                                 text=text,capture=capture,chord=chord,tap=tap,wait=wait,
                                 admitted=admitted,changed=workspace.value_changed)
+                        switching_replay=None
+                        if options.alt_tab_controls:
+                            bindings=shell_stress.window_bindings(text())
+                            switching_views={view:(bindings[view],editors[(160,380,view)],body) for view,body in ((1,primary),(3,resized))}
+                            def switching_loaded(frame,serial,view):
+                                return loaded(frame,serial,view) and geometry.content(serial,frame,view)==list(switching_views[view][2])
+                            switching_replay=shell_switching.Replay(switching_views,text=text,key=key,tap=tap,chord=chord,
+                                point=point,wait=wait,capture=capture,admitted=switching_loaded,changed=workspace.value_changed)
+                            result['alt_tab']=switching_replay.run(1,3)
                         for cycle in range(options.cycles):
                             label=f'cycle-{cycle+1}'
                             resize_anchors.update({1:len(text()),3:len(text())});click(760,20)
@@ -464,7 +492,7 @@ def main():
                                     lambda f,s:match_body(*f,s,view=view) and match_overlay(*f,s))
                         result['additional_cycles']=options.cycles
                         result['stability_scope']='bounded nonreproduction only; historical guest07 remains open'
-                        appearance()
+                        if not options.alt_tab_controls:appearance()
                         x,y,w,h=resized;click(x+w-20,y-18)
                         wait('secondary-closed',lambda f,s:nav.retired(s,3) and geometry.content(s,f,1)==primary and pixel(f,950,132,(32,160,144)))
                         # Reopen uses ordinary launcher admission and a fresh native view.
@@ -472,8 +500,17 @@ def main():
                         click(70,20);wait('reopen-launcher',lambda f,s:match_overlay(*f,s,popup=True))
                         edit(160,398,2);chord('ctrl','a');chord('ctrl','v');tap('ret')
                         wait('reopened-new-view',lambda f,s:'view=4 status=0' in s and loaded(f,s,4) and pixel(f,806,132,(180,0,0)),40)
+                        if switching_replay is not None:
+                            edit(160,380,4)
+                            bindings=shell_stress.window_bindings(text())
+                            reopened_body=geometry.content(text(),capture('alt-reopened-reference.ppm'),4)
+                            result['alt_tab_reopen']=switching_replay.reopened(1,switching_replay.views[3],4,
+                                (bindings[4],editors[(160,380,4)],reopened_body))
                         call('quit');assert process.wait(timeout=10)==0
                         result.update(qemu_exit=0,live_simultaneous_views=True,theme='caffeine-light',secondary_retired=True,reopened_view=4)
+                        if options.alt_tab_controls:
+                            result.pop('theme',None);result.pop('stability_scope',None)
+                            result['scope']='bounded two-browser native AltTab physical gate; no general stability qualification'
                         (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     finally:
         if process is not None and process.poll() is None: process.kill(); process.wait()
