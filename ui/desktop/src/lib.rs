@@ -271,7 +271,8 @@ impl Desktop {
             || u64::from(r.x as u32)+u64::from(r.width)>u64::from(self.width)
             || u64::from(r.y as u32)+u64::from(r.height)>u64::from(self.height)) {return Err(Error::InvalidNode);}
         if regions==self.shell_interactive {return Ok(());}
-        for r in self.shell_interactive.clone() {self.invalidate(r);}
+        // Rect is Copy: invalidate the retained list without allocating a clone.
+        for i in 0..self.shell_interactive.len() {let r=self.shell_interactive[i];self.invalidate(r);}
         for r in &regions {self.invalidate(*r);}
         self.shell_interactive=regions;self.refresh_shell_regions(false)
     }

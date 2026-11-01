@@ -79,3 +79,30 @@ input and independent baseline/final whole-raster checks. Exact immutable run:
 Rendered final output was inspected. Initial failed host-test/firmware attempt is
 retained separately under `run-1793396279969285995-2706683/`; it is not a pass.
 No Ladybird-rendered shell or complete desktop acceptance is claimed here.
+
+## Shell hit-region invalidation allocation fix
+
+`set_shell_interactive_regions` now reads old Copy rectangles in place instead
+of cloning the whole old vector solely to invalidate them. Validation,
+invalidation order, hit-map publication and retained image ownership are
+unchanged. The production regression uses an installed shell canvas and browser
+surface, 512 valid old rectangles, and one moved popup. Before: 9 allocations /
+8,608 requested bytes, including the unnecessary 8,192-byte clone. After:
+8 allocations / 416 bytes. Rejecting that clone allocation aborts the old
+implementation; the fixed update succeeds without requesting it.
+
+The tests compare every rendered pixel and hit point, both old/new dirty
+rectangles, retained-reader exclusion and original surface backing addresses
+after retirement. Run remotely with `CARGO_BUILD_JOBS=2 cargo test -p
+aluminos-desktop --test shell_region_allocation -- --nocapture`. The full
+Desktop suite passes 59 tests; source policy passes. This removes the old-list
+copy; the remaining compositor metadata allocations are outside this fix.
+
+Spark2 raw evidence is under
+`/home/crab/Projects/AluminOS-workspace-20261031-688be682/artifacts/ui-region-clone/`:
+`red-final01.log` restores the exact original production method in an isolated
+snapshot and uses the same final regression source as `green01.log`.
+`red-final-provenance.json` records hashes. `desktop01.log` and `policy01.log`
+retain the broader checks. Initial `red01.log` is preserved. No guest or kernel
+image build was run for this fix; the cancelled three-window feature wrote no
+files or artifacts.
