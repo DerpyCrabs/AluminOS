@@ -669,3 +669,5 @@ version = 1
 "apps/derp/src/file_jobs.rs" = 0
 "personality/derp-desktop/file_jobs.rs" = 0
 "personality/derp-desktop/examples/file_jobs_contract.rs" = 0
+"tests/desktop-media/fixtures/primary-idle-handoff.rs" = 0
+"tests/x86-platform/fixtures/clock-open.rs" = 1 # ADR0053: test-only destruction of the fixture's sole ManuallyDrop Arc owner.

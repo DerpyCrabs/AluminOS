@@ -249,3 +249,12 @@ legacy fixture modes remain5s. A delayed-ClientHello negative/positive test
 checks the actual TLS server behavior without disabling certificate/hostname
 verification. This is still a finite fixture-clock qualification, not a new
 accuracy bound or refreshed production clock.
+
+The image15 clock/open causality fixture extracts the actual bounded clock,
+native wall hook, file-open method and errno mapping. Its one unsafe operation
+is test-only `ManuallyDrop::drop` for the sole Arc held by the inert OwnedFile;
+the fixture destructor runs once and never exposes or reuses the dropped value.
+There is no hardware, frame, mapping or production clock authority in that
+fixture. Parent source review accounts for this exact one-site ceiling; the
+event-only scheduler fixture has a zero-site ceiling. These tests do not extend
+the finite policy or establish a refreshed clock.

@@ -1221,7 +1221,7 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     for script in ["tests/desktop-ux/test_display.py", "tests/desktop-ux/test_arm.py",
         "tests/input-latency/test_compare_idle.py", "tests/input-latency/test_cpu_cost.py",
-        "tests/desktop-media/test_primary_idle_handoff.py"] {
+        "tests/desktop-media/test_primary_idle_handoff.py", "tests/desktop-ux/test_launcher_locator.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
     }
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
