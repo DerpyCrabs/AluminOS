@@ -110,6 +110,22 @@ mod jobs {
         let paths=paths.iter().map(|s|s.to_string()).collect::<Vec<_>>();let admission=jobs.prepare(lib,mode,&paths,destination,conflict).unwrap();let id=admission.id();jobs.commit(admission).unwrap();id
     }
     #[test]
+    fn ancestor_selection_collapses_descendants_despite_intervening_prefix_siblings(){
+        for mode in [TransferMode::Copy,TransferMode::Move]{
+            let mut lib=library(true);
+            lib.create_text("folder-else","sibling").unwrap();
+            lib.create_directory("destination").unwrap();
+            let mut jobs=Jobs::new();jobs.activate(G(1)).unwrap();
+            let id=admit(&mut jobs,&mut lib,mode,&["folder/notes.txt","folder-else","folder"],"destination",Conflict::Ask);
+            assert_eq!(jobs.get(id).unwrap().total(),2);
+            while let Some(step)=jobs.prepare_step(&mut lib).unwrap(){jobs.execute(&mut lib,step).unwrap();}
+            assert_eq!(jobs.get(id).unwrap().status(),Status::Completed);
+            assert_eq!(jobs.get(id).unwrap().bytes(),15);
+            assert_eq!(lib.read_text("destination/folder/notes.txt").unwrap().content,"original");
+            assert_eq!(lib.entry("destination/notes.txt"),Err(BackendError::Missing));
+        }
+    }
+    #[test]
     fn prepared_step_rejects_intervening_source_save_then_reprepares_logical_bytes(){
         let mut lib=library(true);let mut jobs=Jobs::new();jobs.activate(G(2)).unwrap();
         let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["folder"],"",Conflict::KeepBoth);

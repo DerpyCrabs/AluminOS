@@ -56,7 +56,16 @@ impl Jobs{
         let mut sources=Vec::new();sources.try_reserve_exact(paths.len()).map_err(|_|Error::Capacity)?;
         for path in paths{if !crate::native_backend::valid_relative(path,false){return Err(Error::Invalid);}sources.push(owned(path)?);}
         sources.sort_unstable();sources.dedup();
-        let mut index=1;while index<sources.len(){if within(&sources[index],&sources[index-1]){sources.remove(index);}else{index+=1;}}
+        // The immediate lexical predecessor need not be the ancestor: e.g.
+        // folder-else sorts between folder and folder/child. Search every
+        // component prefix in the sorted retained set, without allocating.
+        let mut kept=0;
+        for index in 0..sources.len(){
+            let path=&sources[index];
+            let nested=path.match_indices('/').any(|(end,_)|sources[..kept].binary_search_by(|parent|parent.as_str().cmp(&path[..end])).is_ok());
+            if !nested{sources.swap(kept,index);kept+=1;}
+        }
+        sources.truncate(kept);
         let mut items=Vec::new();items.try_reserve_exact(sources.len()).map_err(|_|Error::Capacity)?;
         let mut errors=Vec::new();errors.try_reserve_exact(sources.len()).map_err(|_|Error::Capacity)?;
         for source in sources{
