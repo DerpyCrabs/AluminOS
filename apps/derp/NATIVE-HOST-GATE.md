@@ -443,3 +443,16 @@ its10 mutations plus two retained root park captures are explicit read-only
 checks. No selected-row positive guest has run. Setup/expectation failures remain
 in ignored `target/native-files-selection-*.log`; earlier capsules/caches remain
 unchanged. A new sealed HOST proposal is required before any preparation or guest.
+
+The new source-only proposal is
+`artifacts/derp/native-files-selection01/host-plan01.json` SHA256
+`2bb9f92a859cf5ea3e4123d2b15aa481616973ce428756b618a69ad76e1d0fce`.
+HOST revision381f92c2… seals manifestac1a987c…/source2fb8e775…. Actual closed
+HOST admission passes13 controls, replay02 passes14 source/style/retained-red
+cases, and the real data workflow authenticates its added read-only style proof.
+All534 files listed by the three old evidence manifests rehash unchanged,
+including the retained postmortem caches. The proposed
+`native-files-selection-host01/capsule` is absent; preparation/build/guest flags
+remain false. The loaded closure stays13 helpers plus the separately pinned
+qualifier. Native/image/data inputs are unchanged; the new preparer hash reflects
+only style-proof admission. This proposal grants no new physical workflow pass.
