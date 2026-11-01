@@ -1,10 +1,66 @@
 # Memory06: fresh compiled-client staging
 
-Status: **released attempt stopped on host-fixture admission before any guest**.
-One eager image built; no reserve build or guest followed. The failed admission
-is not a guest workload result or allocator qualification.
+Status: **corrected03 completed once; both whole workflows remain unqualified**.
+The earlier preguest mode-admission veto is retained unchanged. A separately
+reviewed fixture correction and release permitted the pair recorded below.
 Memory05's failed/unqualified pair and immutable 9ed/9bab/ce37 inputs remain
 unchanged. This is a new full-workflow experiment, not a retry or relabelling.
+
+## Corrected03 observed pair
+
+The parent released exact plan
+`13cebd3bba761b05bd8c527809e9f8472dcee67f1c137d4c49dac9e28930f388`.
+Both actual build manifests equal guest116; host admission stays separately
+pinned to30105/169. Eager kernel00425988 was reused without rebuilding. Reserve
+was built once with two jobs from678/116; its kernel SHA is
+`d7ff71ca73813607a7b2c1eed4238b34435393bc79dc430e9427123a2d189f95`.
+Actual native inputs differ only in libc members421/422, with426 names/order and
+77 other leaves preserved. Both actual client/kernel graph gates, immediately
+prelaunch pinned fixture permission checks, KVM/one-CPU/8192MiB, fresh per-arm
+TLS/nonce/clock/VARS and strict1920×1080 initial extent/paint gates pass.
+
+| Arm | Passed / required | Whole-workflow outcome |
+|---|---:|---|
+| Eager cb26 | 6 / 11 | Three aligned backing OOM failures during audio loading, then ByteStringImpl.cpp:52 fatal. Later guest stages fail; window cleanup is partial. |
+| Reserve099c | 9 / 11 | Clipboard copy/move stage and ordered window cleanup block. No observed native OOM/fatal. |
+
+Both pass exact text save; the38-byte original-plus-`ux saved\n` payload and
+readable saved-text capture are retained. Reserve additionally passes the
+existing audio waveform gate (176117 observed frames, stereo error1), ordinary
+HTTPS and external Google. The actual Google homepage/URL was visually inspected;
+this is page-load evidence, not search interaction or first-glyph timing.
+
+Reserve's native copy contract has positive evidence: view13, clipboard epoch1,
+count1/cut=false read, then same-identity accepted successful completion; one
+fresh guest POST and guest GET job identity; separate HOST final200 response
+with completed1/total1, skipped0/errors empty and29 copied bytes. Exact host
+payload/source preservation and the actual action ACK pass. Offline replay of
+the typed barrier and raw response/body hashes passes. This does not qualify the
+whole clipboard/UI stage: the copy070 capture shows a File operations modal
+over a blurred listing. After its existing Escape, the helper immediately uses
+the same cached pre-Escape frame for row measurement and raises
+`no measured normal file rows`. Cut/Move is not reached; no input rescue follows.
+The source/capture lead does not establish the later live post-Escape UI state.
+
+Reserve's first Google-window close times out; its final capture still shows
+Google with the close mark highlighted. Seven further closes are blocked by
+uncertain window order/occlusion. Both workflows fail ordered window cleanup.
+Separately, both existing-peer diagnostics complete within3s, QMP quit is
+acknowledged, QEMU exits0 without forced termination, and gateway/backend PIDs
+are reaped. Wrapper exit0 is not acceptance. Fixed-port admission between arms
+passes within the declared bound; transient18444 EADDRINUSE attempts are retained.
+
+Raw commands, both runs, source/native/ABI/cert/mode receipts, serial/QMP/HTTP,
+WAV/captures and cleanup are under `target/memory06-corrected03/`. Its
+`comparison.json` rejects both arms; `review01/copy-barrier-replay.json` records
+the narrower copy evidence. `report01/` is the ordinary read-only reduction.
+Lossless inspected PNGs and pixel hashes are in `review01/`; initial offline
+conversion/replay bookkeeping failures are retained there, not guest retries.
+QEMU RSS peaks are8.198GB eager/2.664GB reserve over55.39s/114.58s flow sampling
+windows with different completed stages. Maximum proc-read wall times are
+49.25ms/139.61ms. These are descriptive observations, not matched-stage speed,
+guest-heap, leak, default-policy, complete-media or Linux-relative acceptance.
+No source, asset, profile or native change, extra guest or retry occurred.
 
 Spark1's owned root is
 `/home/crab/Projects/AluminOS-perf-20261031-t3-e47bbcd0`.

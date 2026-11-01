@@ -1,5 +1,16 @@
 # Desktop UX baseline: findings and next fixes
 
+The reviewed [Memory06 corrected03 pair](MEMORY06.md#corrected03-observed-pair)
+completed once with guest source116 and separately pinned host mode admission.
+Eager passes6/11 then fails native aligned backing allocation during audio;
+reserve passes9/11 including the existing audio gate and readable Google.
+Reserve has actual native read/complete, guest POST/poll, independent HOST final
+status and exact copied bytes/ACK, but its modal-covered row measurement blocks
+Cut/Move. Ordered window cleanup fails separately from successful owned process
+teardown. Both remain **unqualified**; raw evidence is in Spark1's
+`target/memory06-corrected03/`. The earlier mode veto and all prior failed runs
+remain unchanged, with no rescue or retry.
+
 The separate reviewed [Memory05 pair](MEMORY05.md#observed-pair) completed once
 on frozen9ed source: eager passes6/11 stages then fails native aligned backing
 allocation during audio; reserve passes8/11 including exact text save, the
