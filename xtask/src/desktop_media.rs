@@ -10,8 +10,9 @@ pub const RESERVE_COMMIT_CANDIDATE:&str="osreservecommit-perf01@a809f323dfa9ec3a
 pub const MEMORY_RUNTIME_CANDIDATE:&str="contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411";
 pub const MEMORY_RESERVE_CANDIDATE:&str="contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d";
 pub const IDLE_RETIREMENT_CANDIDATE:&str="idle-retirement099-draft01@9671dfa1e2ff070f66ec3b0950ad9e519bdcc206639c6a277117bdc256302384";
+pub const DOCUMENT_JOIN_CANDIDATE:&str="document-join9671-draft01@745cf09858e838b50cc3e06350f5aa2c0b9113a97f24d099e8c6d09df37bde37";
 pub fn validate_arm_candidate(value:&str)->Result<(),String> {
-    if [CANDIDATE,RESERVE_COMMIT_CANDIDATE,MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE].contains(&value) {Ok(())}
+    if [CANDIDATE,RESERVE_COMMIT_CANDIDATE,MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,DOCUMENT_JOIN_CANDIDATE].contains(&value) {Ok(())}
     else {Err("desktop media requires an exact explicitly admitted ARM closure candidate".into())}
 }
 /// Explicit diagnostic kernel only. Hardware, C++ object and closure stay pinned.
