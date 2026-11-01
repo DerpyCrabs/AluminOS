@@ -55,10 +55,10 @@ pub struct CloseToken { app:AppId, sequence:u64 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Phase { Loading, Ready, Closing(CloseToken,bool), Closed }
 struct Entry { id:AppId, target:Target, phase:Phase, target_current:bool }
-pub struct Applications { entries:Vec<Entry>, capacity:Option<usize>, next:u64, sequence:u64 }
+pub struct Applications { entries:Vec<Entry>, capacity:Option<usize>, next:u64, sequence:u64, path_owner:u64 }
 impl Applications {
-    pub fn new(capacity:usize)->Self {Self {entries:Vec::new(),capacity:Some(capacity),next:1,sequence:1}}
-    pub fn memory_backed()->Self {Self {entries:Vec::new(),capacity:None,next:1,sequence:1}}
+    pub fn new(capacity:usize)->Self {Self {entries:Vec::new(),capacity:Some(capacity),next:1,sequence:1,path_owner:0}}
+    pub fn memory_backed()->Self {Self {entries:Vec::new(),capacity:None,next:1,sequence:1,path_owner:0}}
     fn admit(&self)->Result<(),Error> {
         if self.capacity.is_some_and(|capacity|self.entries.iter().filter(|e|e.phase!=Phase::Closed).count()>=capacity) {return Err(Error::Capacity);}Ok(())
     }

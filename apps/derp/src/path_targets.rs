@@ -1,12 +1,16 @@
 //! Prepared changes to EXISTING retained launch/reopen targets. This is not a
 //! window registry and never navigates, closes or replaces an active view.
 use alloc::{string::String,vec::Vec};
+use core::sync::atomic::{AtomicU64,Ordering};
+// A monotonic private draft identity, not an app/window registry. Checked
+// exhaustion rejects preparation; no wrap can revive a former policy owner.
+static NEXT_OWNER:AtomicU64=AtomicU64::new(1);
 use crate::{Applications,Windows,AppId,Target,Kind,Phase,Entry,Error,owned_string};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Mutation<'a>{Move{source:&'a str,destination:&'a str,replace:bool},Remove(&'a str)}
 #[derive(Debug)]enum OwnedMutation{Move{source:String,destination:String,replace:bool},Remove(String)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Effect{None,Move,Invalidate}
 #[derive(Debug)]struct Change{id:AppId,before:Target,phase:Phase,next:Option<Target>}
-#[derive(Debug)]pub struct ApplicationUpdate{mutation:OwnedMutation,changes:Vec<Change>}
+#[derive(Debug)]pub struct ApplicationUpdate{owner:u64,mutation:OwnedMutation,changes:Vec<Change>}
 #[derive(Debug)]pub struct WindowUpdate{namespace:String,update:ApplicationUpdate}
 #[derive(Debug)]pub enum CommitError<P,E>{Stale(P),Operation{error:E,update:P}}
 impl ApplicationUpdate{pub fn affected(&self)->usize{self.changes.len()}}
@@ -45,7 +49,7 @@ impl OwnedMutation{
 impl Applications{
     /// All target strings/snapshots are owned before any storage operation.
     /// Loading, ready, closing and closed history retain identity and phase.
-    pub fn prepare_path_change(&self,mutation:Mutation<'_>)->Result<ApplicationUpdate,Error>{
+    pub fn prepare_path_change(&mut self,mutation:Mutation<'_>)->Result<ApplicationUpdate,Error>{
         let mutation=OwnedMutation::new(mutation)?;
         let count=self.entries.iter().filter(|entry|mutation.effect(entry)!=Effect::None).count();
         let mut changes=Vec::new();changes.try_reserve_exact(count).map_err(|_|Error::Capacity)?;
@@ -54,9 +58,12 @@ impl Applications{
             let before=Target::new(&entry.target.path,entry.target.kind,entry.target.reader)?;
             let next=if effect==Effect::Move{Some(mutation.moved(&entry.target)?)}else{None};
             changes.push(Change{id:entry.id,before,phase:entry.phase,next});
-        }Ok(ApplicationUpdate{mutation,changes})
+        }
+        let owner=if self.path_owner!=0{self.path_owner}else{NEXT_OWNER.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1)).map_err(|_|Error::Exhausted)?};
+        self.path_owner=owner;Ok(ApplicationUpdate{owner,mutation,changes})
     }
     fn accepts_path_change(&self,update:&ApplicationUpdate)->bool{
+        if self.path_owner==0||self.path_owner!=update.owner{return false;}
         if self.entries.iter().filter(|entry|update.mutation.effect(entry)!=Effect::None).count()!=update.changes.len(){return false;}
         update.changes.iter().all(|change|self.entries.iter().any(|entry|entry.id==change.id&&entry.target_current&&entry.phase==change.phase&&entry.target==change.before))
     }
@@ -74,7 +81,7 @@ impl Applications{
     }
 }
 impl Windows{
-    pub fn prepare_path_change(&self,namespace:&str,mutation:Mutation<'_>)->Result<WindowUpdate,Error>{
+    pub fn prepare_path_change(&mut self,namespace:&str,mutation:Mutation<'_>)->Result<WindowUpdate,Error>{
         if namespace!=self.service.namespace{return Err(Error::Namespace);}
         let namespace=owned_string(namespace)?;let update=self.service.apps.prepare_path_change(mutation)?;Ok(WindowUpdate{namespace,update})
     }

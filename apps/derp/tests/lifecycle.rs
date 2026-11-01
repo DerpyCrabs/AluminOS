@@ -317,3 +317,17 @@ fn retargeting_a_closing_loading_directory_preserves_veto_and_directory_associat
     assert!(!apps.finish_close(close,false).unwrap());assert_eq!(apps.ready(app).unwrap(),directory("Folder.PNG"));
     assert_eq!(apps.finish_close(close,true),Err(Error::State));
 }
+
+#[test]
+fn target_draft_cannot_cross_recreated_policy_with_identical_namespace_ids_and_targets(){
+    use aluminos_derp::path_targets::{Mutation,CommitError};use std::cell::Cell;
+    use aluminos_desktop::{Desktop,shell::Registry};use aluminos_scene::Rect;
+    fn policy()->Windows{let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(1);let mut windows=Windows::memory_backed("native").unwrap();let app=windows.open(&mut desktop,&mut registry,directory("Old"),Rect{x:20,y:40,width:640,height:480}).unwrap();assert_eq!(app.0,1);windows}
+    let mut old=policy();let update=old.prepare_path_change("native",Mutation::Move{source:"Old",destination:"New",replace:false}).unwrap();let mut replacement=policy();
+    // Bind both owners before attempting the cross-owner commit. Namespace,
+    // affected set, AppId, phase and Target are deliberately identical.
+    let own=replacement.prepare_path_change("native",Mutation::Move{source:"Old",destination:"New",replace:false}).unwrap();let called=Cell::new(false);
+    assert!(matches!(replacement.commit_path_change_with(update,||{called.set(true);Ok::<(),()>(())}),Err(CommitError::Stale(_))));assert!(!called.get());
+    replacement.commit_path_change_with(own,||Ok::<(),()>(())).unwrap();
+    let update=old.prepare_path_change("native",Mutation::Remove("Old")).unwrap();let mut moved=old;moved.commit_path_change_with(update,||Ok::<(),()>(())).unwrap();
+}

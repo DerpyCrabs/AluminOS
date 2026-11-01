@@ -334,3 +334,12 @@ real filesystem allocation rollback and retry with the returned draft. Raw
 `artifacts/derp/native-path-targets-{red01,green01,green02,green03}.log`.
 Root/State routing and queued-open Library revision admission are not installed
 by this pure component. No rendered rename/reopen or fresh clipboard guest claim.
+
+Drafts also bind a private, checked monotonic policy token, independent of AppId
+and namespace text. Recreated same-text policy instances cannot consume old
+drafts even with identical recycled AppIds/targets/phases; moving the original
+policy retains its token. Preparation binds it only after successful draft
+allocation and now requires `&mut self`. There is no identity lookup or additional
+registry. Spark3 cross-instance red fails before the fix; lifecycle22/transfer14
+then pass, including allocator rejection/retry. Raw
+`artifacts/derp/native-path-owner-{red01,green01}.log`.

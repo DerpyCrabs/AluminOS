@@ -238,10 +238,10 @@ mod retained_targets{
     fn every_retained_target_draft_allocation_rejects_without_state_change_or_namespace_escape(){
         let mut reached=false;let mut rejected=0;
         for allocation in 1..64{
-            let(windows,_desktop,registry,view)=windows();FAIL_AT.with(|v|v.set(allocation));let result=windows.prepare_path_change("native",Mutation::Move{source:"folder",destination:"renamed",replace:false});let left=FAIL_AT.with(|v|v.replace(0));
+            let(mut windows,_desktop,registry,view)=windows();FAIL_AT.with(|v|v.set(allocation));let result=windows.prepare_path_change("native",Mutation::Move{source:"folder",destination:"renamed",replace:false});let left=FAIL_AT.with(|v|v.replace(0));
             if left!=0{assert_eq!(result.unwrap().affected(),1);reached=true;break;}rejected+=1;assert!(matches!(result,Err(AppError::Capacity)));assert_eq!(windows.target(&registry,view).unwrap().path,"folder/notes.txt");assert_eq!(windows.app_for_view(&registry,view).unwrap().0,1);
         }assert!(reached&&rejected>=6);
-        let(windows,_,_,_)=windows();FAIL_AT.with(|v|v.set(1));let result=windows.prepare_path_change("other",Mutation::Remove("folder"));let left=FAIL_AT.with(|v|v.replace(0));assert_eq!(left,1);assert!(matches!(result,Err(AppError::Namespace)));
+        let(mut windows,_,_,_)=windows();FAIL_AT.with(|v|v.set(1));let result=windows.prepare_path_change("other",Mutation::Remove("folder"));let left=FAIL_AT.with(|v|v.replace(0));assert_eq!(left,1);assert!(matches!(result,Err(AppError::Namespace)));
     }
     #[test]
     fn actual_atomic_storage_failure_returns_exact_target_draft_and_retains_reader_then_retries(){
