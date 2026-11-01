@@ -27,6 +27,7 @@ ROOT=HERE.parents[1]
 sys.path.insert(0,str(HERE))
 import oracle
 import clipboard_completion
+import listing_ready
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -420,17 +421,56 @@ class Flow:
     def clipboard(self):
         # Operate in an independently opened fresh root explorer; failed text or
         # image stages cannot turn a random foreground control into file input.
-        view=self.fresh_explorer();x,y,w,h=self.body(view)
-        def select_root(path):self.activate_row(view,path,select=True)
-        payload=(self.library/'Source/payload.txt').read_bytes();select_root('Source');self.chord('ctrl','c');self.key('esc')
-        offset=len(self.s.requests());self.activate_row(view,'CopyTarget');self.wait('copy-directory',lambda f,s,r:'dir=CopyTarget&offset=0 status=200' in r[offset:] and self.painted(f,s,view))
+        view=self.fresh_explorer()
+        payload=(self.library/'Source/payload.txt').read_bytes()
+        listing=self.clipboard_listing(view,'clipboard-source-ready',self.now())
+        self.clipboard_row(view,'Source',listing,select=True);self.chord('ctrl','c')
+        listing=self.clipboard_escape(view,'clipboard-copy-dismissed')
+        offset=len(self.s.requests());self.clipboard_row(view,'CopyTarget',listing);after=self.now()
+        self.clipboard_listing(view,'copy-directory',after,directory='CopyTarget',request_after=offset)
         copied=self.library/'CopyTarget/Source/payload.txt'
         copied_record=self.clipboard_transfer('clipboard-copy',view,copied,payload,False)
-        self.key('esc');centers=oracle.row_centers(self.frame,self.body(view));self.press('ctrl',True);time.sleep(.12);self.click(x+150,centers[0]);time.sleep(.12);self.press('ctrl',False);self.chord('ctrl','x');self.key('esc')
-        view=self.fresh_explorer();offset=len(self.s.requests());self.activate_row(view,'MoveTarget');self.wait('move-directory',lambda f,s,r:'dir=MoveTarget&offset=0 status=200' in r[offset:])
+        listing=self.clipboard_escape(view,'clipboard-copy-normal')
+        point=self.clipboard_point(view,'CopyTarget/Source',listing,inset=150)
+        self.press('ctrl',True);time.sleep(.12);self.click(*point);time.sleep(.12);self.press('ctrl',False)
+        self.clipboard_listing(view,'clipboard-cut-ready',self.now())
+        self.chord('ctrl','x');self.clipboard_escape(view,'clipboard-cut-dismissed',require_all_rows=False)
+        view=self.fresh_explorer();listing=self.clipboard_listing(view,'clipboard-move-root-ready',self.now())
+        offset=len(self.s.requests());self.clipboard_row(view,'MoveTarget',listing);after=self.now()
+        self.clipboard_listing(view,'move-directory',after,directory='MoveTarget',request_after=offset)
         moved=self.library/'MoveTarget/Source/payload.txt'
         moved_record=self.clipboard_transfer('clipboard-move',view,moved,payload,True,removed=copied)
         return {'copy':copied_record,'move':moved_record,'source_preserved':(self.library/'Source/payload.txt').read_bytes()==payload,'moved_sha256':oracle.file_digest(moved)}
+    def clipboard_point(self,view,path,listing,inset=160):
+        # This finite fixture has visible rows. Reject unsupported/offscreen
+        # geometry; drive the explicit fresh receipt, never cached self.frame.
+        indices=[i for i,p in enumerate(listing['row_paths']) if p==path]
+        if listing['view']!=view or listing['bounds']!=list(self.bounds(view)) or len(indices)!=1 or len(listing['centers'])!=len(listing['row_paths']):
+            raise ValueError('clipboard row identity/geometry missing or offscreen')
+        x,y,w,h=oracle.body_bounds(listing['bounds'])
+        return x+min(inset,w//2),listing['centers'][indices[0]]
+    def clipboard_row(self,view,path,listing,select=False):
+        point=self.clipboard_point(view,path,listing)
+        if select:
+            self.press('ctrl',True);time.sleep(.12);self.click(*point);time.sleep(.12);self.press('ctrl',False)
+        else:self.click(*point)
+    def clipboard_escape(self,view,label,require_all_rows=True):
+        after=len(self.s.serial());self.key('esc')
+        return self.clipboard_listing(view,label,self.now(),escape_after=after,require_all_rows=require_all_rows)
+    def clipboard_listing(self,view,label,after_ns,directory=None,request_after=None,escape_after=None,require_all_rows=True):
+        directory=self.windows[view].get('directory','') if directory is None else directory
+        self.listing=self.get('/api/files?virtual_browser=true&dir='+quote(directory,safe='')+'&offset=0')['files']
+        def ready(frame,serial,requests):
+            if request_after is not None and f'dir={quote(directory,safe="")}&offset=0 status=200' not in requests[request_after:]:return False
+            capture=self.capture_cost[-1]
+            return listing_ready.ready(frame,serial,view,self.bounds(view),after_ns=after_ns,
+                capture_start_ns=capture['start_ns'],capture_end_ns=capture['end_ns'],
+                expected_count=len(self.listing) if require_all_rows else None,escape_after=escape_after)
+        frame,_,evidence=self.wait(label,ready)
+        self.windows[view]['directory']=directory
+        evidence['row_paths']=[row['path'] for row in self.listing]
+        (self.out/f'{label}-listing.json').write_text(json.dumps(evidence,indent=2)+'\n')
+        return evidence
     def clipboard_transfer(self,name,view,path,payload,cut,removed=None):
         host=None;host_error=None
         def complete(frame,serial,requests):

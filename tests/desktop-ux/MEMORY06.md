@@ -185,6 +185,41 @@ Remote regressions: `python3 -B tests/desktop-ux/test_closed_frontend.py` and
 
 ## Required future qualification
 
+### Source-only listing followup (no new guest qualification)
+
+`listing_ready.py` and the clipboard driver now require a capture which starts
+after the input boundary, current target-body and shell2 overlay proofs,
+measured foreground geometry and normal table rows. Existing Escape presses
+also require the same view's fresh adopted/completed key pair. Navigation and
+post-copy selection wait for the backend-declared row population. Row clicks
+use the explicit fresh receipt's paths/centers rather than cached `self.frame`;
+offscreen/ambiguous rows cannot enter the general keyboard fallback. The whole
+clipboard sequence is audited, including Cut and Library reopen; it has no F2
+operation. No key/click operation or palette threshold is added or relaxed.
+
+Eight readiness tests pass on Spark1, including exact retained normal068/modal070
+and real QMP/serial boundaries. Modal070 has valid body/overlay proofs but is
+rejected as a listing; normal068 is stale after the later post-copy Escape.
+Normal068 is accepted only as the genuinely fresh normal listing after the
+earlier Escape, before Copy. This does not invent a new post-copy capture.
+Ten affected completion tests and the selection-order regression also pass.
+Raw logs/source/receipts are in `target/clipboard-readiness01/`; default portable
+discovery skips the external-corpus test unless its explicit capture root is set.
+The initial synthetic proof-mismatch control failure is retained: its first
+test background shared the same sampled pixels, and the negative fixture was
+corrected to exercise an actual sampled mismatch. No workload was rerun.
+
+Separately, read-only classification of the Google close confirms bounds
+48,72,800,560 and accepted QMP click828,90. Native retirement cancels view15's
+four requests/ten controllers, with HTTPS437/442/443/445 cancelled, but no
+collected/barrier/native-closed/shell-closed stage appears before timeout.
+The final capture still shows Google. This is incomplete observed native
+retirement, not merely a helper proof-string mismatch; the cause is unresolved.
+`google-close-classification.json` retains the raw hashes/accepted packets.
+No retirement/GC/Apps/OS edit accompanies this classification. Corrected03 and
+all older results remain unqualified. Any future reserve-only functional plan
+requires separate source/image/fixture review; known eager OOM need not repeat.
+
 Verify frozen source before each build and compare both actual build manifests.
 Authenticate actual candidates/member delta and identical fresh client, fixture,
 shell, runtime/tool/firmware bytes before each launch. Require strict actual

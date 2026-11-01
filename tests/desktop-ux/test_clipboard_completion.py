@@ -103,9 +103,10 @@ class FlowCompletion(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             instance=flow.Flow.__new__(flow.Flow);instance.library=Path(temp);instance.out=Path(temp);instance.origin='http://127.0.0.1:32500'
             (instance.library/'Source').mkdir();(instance.library/'Source/payload.txt').write_bytes(b'payload')
-            events=[];instance.s=SimpleNamespace(requests=lambda:'');instance.body=lambda view:(0,0,720,484);instance.frame=None
+            events=[];instance.s=SimpleNamespace(requests=lambda:'',serial=lambda:'');instance.body=lambda view:(0,0,720,484);instance.frame=None
             def fresh():events.append('open');return 13
             instance.fresh_explorer=fresh;instance.activate_row=lambda *args,**kwargs:None;instance.wait=lambda *args:None
+            instance.clipboard_row=lambda *args,**kwargs:None
             instance.key=lambda *args:None;instance.press=lambda *args:None;instance.click=lambda *args:None
             instance.chord=lambda *keys:events.append(keys)
             def action(name,view,send,complete,**options):
@@ -117,9 +118,18 @@ class FlowCompletion(unittest.TestCase):
                 if not cut:self.assertNotIn(('ctrl','x'),events);self.assertEqual(events.count('open'),1)
                 result=complete(None,serial,HTTP);events.append(name+'-complete');return result
             instance.action=action;instance.painted=lambda *args:True
+            instance.now=lambda:1;instance.row=lambda *args:(100,100)
+            instance.bounds=lambda view:(0,0,720,520)
+            def listing(view,label,after,**kwargs):
+                events.append(label)
+                instance.listing=[{'path':'CopyTarget/Source'},{'path':'CopyTarget/keep.txt'}]
+                return {'view':13,'bounds':[0,0,720,520],'centers':[100,137],'row_paths':['CopyTarget/Source','CopyTarget/keep.txt']}
+            instance.clipboard_listing=listing
             with patch.object(clipboard,'verify_host',return_value={'namespace':'HOST'}),patch.object(flow.oracle,'row_centers',return_value=[100]),patch.object(flow.time,'sleep'):
                 result=instance.clipboard()
             self.assertLess(events.index('clipboard-copy-complete'),events.index(('ctrl','x')))
+            for before,after in [('clipboard-copy-normal','clipboard-cut-ready'),('clipboard-cut-ready',('ctrl','x')),('clipboard-cut-dismissed','clipboard-move-root-ready')]:
+                self.assertLess(events.index(before),events.index(after))
             self.assertLess(events.index('clipboard-copy-complete'),len(events)-1);self.assertTrue(result['source_preserved'])
 
 

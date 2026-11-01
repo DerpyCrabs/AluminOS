@@ -124,6 +124,17 @@ insufficient.
 
 Pure controls run remotely with
 `python3 -B -m unittest discover -s tests/desktop-ux -p test_oracle.py -v`.
+
+The source-only clipboard listing followup uses `test_listing_ready.py`.
+Its portable controls reject stale/modal/mismatched body or overlay, incomplete
+Escape handling, missing rows and ambiguous row geometry. To execute the exact
+corrected03 normal068/modal070 regression too, set
+`ALUMINOS_CLIPBOARD_CAPTURE_ROOT` to that run's retained `reserve/vm` directory
+and run the same unittest discovery with `-p test_listing_ready.py`. This checks
+actual capture/serial/QMP hashes and earlier/later Escape boundaries; it does
+not rerun a guest. Raw Spark1 logs/source and read-only Google-close retirement
+classification live in `target/clipboard-readiness01/`. Current rendered
+functional acceptance remains open; see [Memory06](MEMORY06.md).
 On mind set `ALUMINOS_UX_X86_FIXTURE_TESTS=1` to include the x86 raster fixture.
 Run `test_x86.py` and `test_remote_dispatch.py` only on mind; `test_arm.py` only
 on a Spark. `test_metrics.py`, `test_display.py` and `test_report.py` are shared

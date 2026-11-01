@@ -170,7 +170,7 @@ class Evidence(unittest.TestCase):
             instance=flow.Flow.__new__(flow.Flow);instance.library=Path(directory)
             (instance.library/'Source').mkdir();(instance.library/'Source/payload.txt').write_bytes(b'payload')
             instance.fresh_explorer=lambda:3;instance.body=lambda view:(0,0,720,484)
-            instance.s=SimpleNamespace(requests=lambda:'');state={'selected':[],'clipboard':[],'directory':''}
+            instance.s=SimpleNamespace(requests=lambda:'',serial=lambda:'');state={'selected':[],'clipboard':[],'directory':''}
             def activate(view,path,select=False):
                 if select or state['selected']:state['selected']=[path]
                 else:state['directory']=path
@@ -182,6 +182,12 @@ class Evidence(unittest.TestCase):
                 self.assertEqual(state['directory'],'CopyTarget');self.assertEqual(state['clipboard'],['Source'])
                 raise RuntimeError('navigation verified')
             instance.activate_row=activate;instance.chord=chord;instance.key=key;instance.wait=wait
+            instance.clipboard_row=lambda view,path,listing,select=False:activate(view,path,select)
+            instance.now=lambda:1;instance.row=lambda *args:(100,100)
+            def listing(view,label,after,**kwargs):
+                if label=='copy-directory':wait()
+                return {'centers':[100]}
+            instance.clipboard_listing=listing
             with self.assertRaisesRegex(RuntimeError,'navigation verified'):instance.clipboard()
     def test_editor_roi_rejects_single_line_caret_and_toolbar_but_accepts_appended_line(self):
         from collections import Counter
