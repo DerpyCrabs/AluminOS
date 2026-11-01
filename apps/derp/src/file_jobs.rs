@@ -34,7 +34,7 @@ impl Admission{pub fn id(&self)->Id{self.job.id}}
 #[derive(Debug)]pub struct Step{id:Id,cursor:usize,revision:u64,source:String,destination:String,mode:TransferMode,replace:bool,logical_bytes:u64,next_bytes:u64}
 impl Step{
     pub fn id(&self)->Id{self.id}pub fn source(&self)->&str{&self.source}pub fn destination(&self)->&str{&self.destination}
-    pub fn mode(&self)->TransferMode{self.mode}pub fn logical_bytes(&self)->u64{self.logical_bytes}
+    pub fn replacing(&self)->bool{self.replace}pub fn mode(&self)->TransferMode{self.mode}pub fn logical_bytes(&self)->u64{self.logical_bytes}
 }
 pub struct Jobs{generation:Option<ConnectionGeneration>,last:u64,next:u64,records:Vec<Job>}
 fn owned(value:&str)->Result<String,Error>{owned_string(value).map_err(|_|Error::Capacity)}

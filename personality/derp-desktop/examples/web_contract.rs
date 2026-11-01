@@ -140,8 +140,13 @@ fn main() {
     for(method,path,body)in[
         ("POST","/api/files/create",json!({"type":"folder","path":"Created"})),
         ("POST","/api/files/create",json!({"path":"Created/雪.txt","content":"transfer 🌍"})),
+        ("POST","/api/settings/autoSave",json!({"filePath":"Created/雪.txt","enabled":false,"readOnly":true})),
+        ("POST","/api/settings/viewMode",json!({"path":"Created","viewMode":"list"})),
+        ("POST","/api/settings/sortOrder",json!({"path":"Created","field":"size","direction":"desc"})),
         ("POST","/api/files/rename",json!({"oldPath":"Created/雪.txt","newPath":"Created/renamed.txt"})),
+        ("GET","/api/settings",Value::Null),
         ("POST","/api/files/rename",json!({"oldPath":"Created","newPath":"Renamed"})),
+        ("GET","/api/settings",Value::Null),
         ("GET","/api/files/text?path=Renamed%2Frenamed.txt",Value::Null),
         ("POST","/api/files/copy",json!({"sourcePath":"Renamed/renamed.txt","destinationDir":""})),
         ("POST","/api/files/edit",json!({"path":"renamed.txt","content":"copy changed"})),
@@ -150,6 +155,10 @@ fn main() {
         ("POST","/api/files/create",json!({"type":"folder","path":"Copies"})),
         ("POST","/api/files/copy",json!({"sourcePath":"Renamed","destinationDir":"Copies"})),
         ("GET","/api/files/text?path=Copies%2FRenamed%2Frenamed.txt",Value::Null),
+        ("GET","/api/settings",Value::Null),
+        ("POST","/api/settings/autoSave",json!({"filePath":"renamed.txt","enabled":true})),
+        ("POST","/api/files/delete",json!({"path":"renamed.txt"})),
+        ("GET","/api/settings",Value::Null),
     ]{let(result,events)=route_events(&mut route,request(method,path,body.clone()),200,Some(stream));transfer_cases.push(json!({"method":method,"path":path,"body":body,"response":result,"events":events}));}
     route.stop(generation);while let Some(delivery)=route.take().unwrap(){route.complete(delivery).unwrap();}
     println!(

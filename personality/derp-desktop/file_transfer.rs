@@ -33,3 +33,5 @@ pub(crate) fn events(source:&str,destination:&str,mode:TransferMode)->Result<Vec
     if mode==TransferMode::Move{events.bytes(b"data: {\"type\":\"path-moved\",\"oldPath\":")?;events.quote(source)?;events.bytes(b",\"newPath\":")?;events.quote(destination)?;events.bytes(b"}\n\n")?;changed(&mut events,source)?;}
     changed(&mut events,destination)?;Ok(events.0)
 }
+
+pub(crate) fn removed(path:&str)->Result<Vec<u8>,Error>{let mut out=Output::new();out.bytes(b"data: {\"type\":\"path-removed\",\"path\":")?;out.quote(path)?;out.bytes(b"}\n\n")?;changed(&mut out,path)?;Ok(out.0)}

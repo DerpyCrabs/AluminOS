@@ -158,7 +158,7 @@ fn creation_capability_and_read_only_policy_fail_honestly_without_mutation(){
 fn transfer_route()->Route<aluminos_filesystem::resource::ResourceVolume>{
     let mut fs=aluminos_filesystem::resource::ResourceVolume::empty(1024);
     fs.create_dir("/folder").unwrap();fs.install_file("/folder/notes.txt",b"original").unwrap();
-    Route::new(Library::new(fs,"/",true).unwrap(),ASSETS).unwrap().with_file_transfer()
+    Route::new(Library::new(fs,"/",true).unwrap(),ASSETS).unwrap().with_file_transfer().with_file_creation()
 }
 fn drain_transfer(route:&mut Route<aluminos_filesystem::resource::ResourceVolume>, stream:aluminos_derp::local::Key)->(Vec<u16>,String){
     let mut statuses=Vec::new();let mut events=String::new();
@@ -323,4 +323,32 @@ fn job_wire_rejects_unsupported_and_malformed_operations_without_source_mutation
     let(status,started)=json_request(&mut route,&request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["\\folder\\"],"destination":"","conflict":"skip"}"#));assert_eq!(status,200);assert_eq!(started["id"],"local-1-1");
     for path in ["/api/file-jobs/local-2-1","/api/file-jobs/local-01-1","/api/file-jobs/local-1-01"]{assert_eq!(json_request(&mut route,&request("GET",path,b"")).0,404);}
     let(_,progress)=json_request(&mut route,&request("GET","/api/file-jobs/local-1-1",b""));assert_eq!(progress["status"],"completed");assert_eq!(progress["skipped"],1);assert_eq!(progress["bytes"],0);
+}
+
+
+#[test]
+fn file_rename_move_replace_and_delete_preserve_or_remove_real_editor_preferences(){
+    let mut route=transfer_route();route.activate(Generation(1)).unwrap();
+    for(path,body)in[("/api/settings/viewMode",br#"{"path":"folder","viewMode":"list"}"#.as_slice()),("/api/settings/sortOrder",br#"{"path":"folder","field":"size","direction":"desc"}"#.as_slice()),("/api/settings/autoSave",br#"{"filePath":"folder/notes.txt","enabled":false,"readOnly":true}"#.as_slice()),("/api/settings/autoSave",br#"{"filePath":"folder2/unrelated","enabled":true}"#.as_slice())]{assert_eq!(json_request(&mut route,&request("POST",path,body)).0,200);}
+    assert_eq!(json_request(&mut route,&request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#)).0,200);
+    let(_,settings)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(settings["autoSave"]["renamed/notes.txt"],serde_json::json!({"enabled":false,"readOnly":true}));assert!(settings["autoSave"].get("folder/notes.txt").is_none());assert_eq!(settings["viewModes"]["renamed"],"list");assert_eq!(settings["sortOrders"]["renamed"]["field"],"size");
+    route.library().create_directory("Moved").unwrap();
+    assert_eq!(json_request(&mut route,&request("POST","/api/file-jobs",br#"{"operation":"move","paths":["renamed/notes.txt"],"destination":"Moved"}"#)).0,200);
+    let(_,settings)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(settings["autoSave"]["Moved/notes.txt"]["readOnly"],true);assert!(settings["autoSave"].get("renamed/notes.txt").is_none());
+    route.library().create_text("notes.txt","old target").unwrap();json_request(&mut route,&request("POST","/api/settings/autoSave",br#"{"filePath":"notes.txt","enabled":false,"readOnly":true}"#));
+    assert_eq!(json_request(&mut route,&request("POST","/api/file-jobs",br#"{"operation":"copy","paths":["Moved/notes.txt"],"destination":"","conflict":"replace"}"#)).0,200);
+    let(_,settings)=json_request(&mut route,&request("GET","/api/settings",b""));assert!(settings["autoSave"].get("notes.txt").is_none());assert_eq!(settings["autoSave"]["Moved/notes.txt"]["readOnly"],true);
+    json_request(&mut route,&request("POST","/api/settings/autoSave",br#"{"filePath":"notes.txt","enabled":true}"#));assert_eq!(json_request(&mut route,&request("POST","/api/files/delete",br#"{"path":"notes.txt"}"#)).0,200);
+    let(_,settings)=json_request(&mut route,&request("GET","/api/settings",b""));assert!(settings["autoSave"].get("notes.txt").is_none());assert!(settings["autoSave"].get("folder2/unrelated").is_some());
+}
+#[test]
+fn each_path_metadata_mutation_allocation_failure_preserves_files_and_preference_snapshot(){
+    let rename=request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#);let mut reached=false;let mut rejected=0;
+    for allocation in 1..180{
+        let mut route=transfer_route();route.activate(Generation(1)).unwrap();json_request(&mut route,&request("POST","/api/settings/autoSave",br#"{"filePath":"folder/notes.txt","enabled":false,"readOnly":true}"#));let(_,before)=json_request(&mut route,&request("GET","/api/settings",b""));
+        FAIL_AT.with(|v|v.set(allocation));let result=route.start(Generation(1),&rename);let left=FAIL_AT.with(|v|v.replace(0));
+        if left!=0{result.unwrap();finish(&mut route);reached=true;break;}
+        rejected+=1;assert_eq!(result,Err(Error::Capacity));assert_eq!(route.library().revision(),1);assert_eq!(route.library().read_text("folder/notes.txt").unwrap().content,"original");let(_,after)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(after,before);
+        assert_eq!(json_request(&mut route,&rename).0,200);let(_,after)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(after["autoSave"]["renamed/notes.txt"]["readOnly"],true);
+    }assert!(reached&&rejected>=12);
 }

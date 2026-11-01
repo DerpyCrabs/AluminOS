@@ -299,3 +299,18 @@ retry using the exact returned draft, plus source policy. Raw
 `artifacts/derp/native-path-preferences-{red01,green01,green02,green03,green04,policy01}.log`
 retains the initial missing-API red and two map-order test failures; final output
 matches copied map key ordering and assertions address policies by path.
+
+Supported route mutations now prepare and atomically publish path preferences:
+rename/move retarget keys, replacement copy clears destination keys, and supported
+file/empty-folder deletion removes keys. Failed filesystem operations retain the
+old preference snapshot. Deletion also owns path-removed stream bytes before the
+operation. Native job failures do not commit their prepared preference drafts.
+Spark3 route30/owner1/web11 and source policy pass; red missing moved readOnly
+and the full real allocator rollback sweep are retained. The expanded real copied
+server corpus matches57 operations including Unicode file/folder rename, moved
+view/sort/autosave/readOnly settings, copy and deletion cleanup. The real copied
+path handler accepts two moves and one removal. Raw:
+`artifacts/derp/native-path-preferences-{route-*,personality-green01.log,web-receipt01.*,real-server01/,real-frontend01.log}`.
+Receipt SHAac10593cc9ab64c5d068162def7f6f10b4060efa41c9a10fb983dcdd78e56e1e.
+These source/component results do not qualify a frozen compiled frontend ABI or
+native retained-target close/reopen after rename; those gates remain open.

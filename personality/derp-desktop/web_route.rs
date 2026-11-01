@@ -14,6 +14,11 @@ pub enum Error{Unavailable,Stale,NotDrained,Capacity,State}
 pub(crate) type Create<F>=fn(&mut Library<F>,&str,&str)->Result<(),aluminos_derp::native_backend::BackendError>;
 pub(crate) type Transfer<F>=fn(&mut Library<F>,&str,&str,aluminos_filesystem::TransferMode,bool)->Result<(),aluminos_derp::native_backend::BackendError>;
 type JobExecute<F>=fn(&mut aluminos_derp::file_jobs::Jobs,&mut Library<F>,aluminos_derp::file_jobs::Step)->Result<aluminos_derp::file_jobs::Outcome,aluminos_derp::file_jobs::Error>;
+enum MutationError<E>{Stale,Operation(E)}
+enum WireFailure{Response(Reply),Error(web::WebError)}
+fn transaction<T,E>(preferences:&mut aluminos_derp::preferences::Preferences,update:Option<aluminos_derp::preferences::Update>,operation:impl FnOnce()->Result<T,E>)->Result<T,MutationError<E>>{
+    match update{Some(update)=>preferences.commit_with(update,operation).map_err(|error|match error{aluminos_derp::preferences::CommitError::Stale(_)=>MutationError::Stale,aluminos_derp::preferences::CommitError::Operation{error,..}=>MutationError::Operation(error)}),None=>operation().map_err(MutationError::Operation)}
+}
 struct Event{key:Key,bytes:Option<Vec<u8>>,queued:usize}
 struct Reader<R>{key:Key,file:R,offset:u64,end:u64,done:bool}
 pub struct Route<F:AtomicReplace+ReadSnapshot>{
@@ -74,7 +79,8 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
             return self.transfer_response(request,path==b"/api/files/rename");
         }
 
-        if matches!(path,b"/api/files/create"|b"/api/files/delete"){
+        if path==b"/api/files/delete"{return self.remove_response(request);}
+        if path==b"/api/files/create"{
             let response=match self.create{Some(create)=>crate::file_mutation::dispatch(&mut self.library,create,request),None=>web::failure(501,"Native file creation/removal is not installed")};return response.map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State});
         }
         if path==b"/api/settings"||path.starts_with(b"/api/settings/"){
@@ -98,12 +104,33 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         if !self.library.editable(){return failure(403,"Path is not editable");}
         let plan=match crate::file_transfer::prepare(request,rename){Ok(plan)=>plan,Err(web::WebError::Capacity)=>return Err(Error::Capacity),Err(web::WebError::Invalid)=>return failure(400,"Invalid native file transfer")};
         if plan.source==plan.destination{return match self.library.entry(&plan.source){Ok(_)=>failure(409,"Destination already exists"),Err(error)=>web::backend(error).map_err(|_|Error::Capacity)};}
+        let update=match self.metadata_plan(&plan.source,&plan.destination,plan.mode,false){Ok(update)=>update,Err(aluminos_derp::Error::Capacity)=>return Err(Error::Capacity),Err(aluminos_derp::Error::Path)=>return failure(400,"Invalid native metadata path"),Err(_)=>return failure(500,"Native metadata admission failed")};
         let events=self.prepare_events(&plan.events)?;
-        match transfer(&mut self.library,&plan.source,&plan.destination,plan.mode,false){
+        let library=&mut self.library;
+        match transaction(&mut self.preferences,update,||transfer(library,&plan.source,&plan.destination,plan.mode,false)){
             Ok(())=>{self.events.extend(events);Ok(plan.reply)},
-            Err(aluminos_derp::native_backend::BackendError::Conflict)=>failure(409,"Destination already exists"),
-            Err(error)=>web::backend(error).map_err(|_|Error::Capacity),
+            Err(MutationError::Stale)=>failure(409,"Native metadata changed before transfer"),
+            Err(MutationError::Operation(aluminos_derp::native_backend::BackendError::Conflict))=>failure(409,"Destination already exists"),
+            Err(MutationError::Operation(error))=>web::backend(error).map_err(|_|Error::Capacity),
         }
+    }
+    fn metadata_plan(&self,source:&str,destination:&str,mode:aluminos_filesystem::TransferMode,replace:bool)->Result<Option<aluminos_derp::preferences::Update>,aluminos_derp::Error>{
+        use aluminos_derp::preferences::{Operation,PathChange};
+        let change=if mode==aluminos_filesystem::TransferMode::Move{Some(PathChange::Move{source,destination,replace})}else if replace{Some(PathChange::Remove(destination))}else{None};
+        change.map(|change|self.preferences.prepare(Operation::Paths(change))).transpose()
+    }
+    fn remove_response(&mut self,request:&Request)->Result<Reply,Error>{
+        let failure=|status,message|web::failure(status,message).map_err(|_|Error::Capacity);
+        let Some(create)=self.create else{return failure(501,"Native file creation/removal is not installed");};
+        if request.method!=b"POST"{return failure(501,"Native file mutation method is not installed");}
+        let object=match crate::web_json::Object::parse(&request.body){Ok(object)=>object,Err(web::WebError::Capacity)=>return Err(Error::Capacity),Err(_)=>return failure(400,"Invalid native file mutation")};
+        let path=match object.string("path"){Ok(path)=>path,Err(_)=>return failure(400,"Invalid native file mutation")};
+        if let Err(error)=self.library.removal_kind(path){return match error{aluminos_derp::native_backend::BackendError::Storage(aluminos_filesystem::Error::DirectoryNotEmpty)=>failure(501,"Recursive native directory deletion is not installed"),error=>web::backend(error).map_err(|_|Error::Capacity)};}
+        let update=match self.preferences.prepare(aluminos_derp::preferences::Operation::Paths(aluminos_derp::preferences::PathChange::Remove(path))){Ok(update)=>update,Err(aluminos_derp::Error::Capacity)=>return Err(Error::Capacity),Err(_)=>return failure(500,"Native metadata admission failed")};
+        let bytes=crate::file_transfer::removed(path).map_err(|_|Error::Capacity)?;let events=self.prepare_events(&bytes)?;
+        let library=&mut self.library;
+        let result=transaction(&mut self.preferences,Some(update),||match crate::file_mutation::dispatch(library,create,request){Ok(reply)if(200..300).contains(&reply.status)=>Ok(reply),Ok(reply)=>Err(WireFailure::Response(reply)),Err(error)=>Err(WireFailure::Error(error))});
+        match result{Ok(reply)=>{self.events.extend(events);Ok(reply)},Err(MutationError::Stale)=>failure(409,"Native metadata changed before deletion"),Err(MutationError::Operation(WireFailure::Response(reply)))=>Ok(reply),Err(MutationError::Operation(WireFailure::Error(error)))=>Err(match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State})}
     }
     // Pending event slots and every stream's immutable bytes are admitted
     // before namespace publication, with no callback/yield spanning commit.
@@ -138,10 +165,17 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
             Ok(Some(step))=>step,Ok(None)=>return,
             Err(error)=>{let error=match error{JobError::Backend(error)=>error,JobError::Capacity=>BackendError::Capacity,JobError::Exhausted=>BackendError::Exhausted,_=>BackendError::Path};let _=self.jobs.fail_current(id,error);return;},
         };
+        let update=match self.metadata_plan(step.source(),step.destination(),step.mode(),step.replacing()){
+            Ok(update)=>update,Err(error)=>{let error=match error{aluminos_derp::Error::Capacity=>BackendError::Capacity,aluminos_derp::Error::Exhausted=>BackendError::Exhausted,_=>BackendError::Path};let _=self.jobs.fail_current(id,error);return;},
+        };
         let events=match crate::file_transfer::events(step.source(),step.destination(),step.mode()).map_err(|_|Error::Capacity).and_then(|bytes|self.prepare_events(&bytes)){
             Ok(events)=>events,Err(_)=>{let _=self.jobs.fail_current(id,BackendError::Capacity);return;},
         };
-        if matches!(execute(&mut self.jobs,&mut self.library,step),Ok(Outcome::Committed)){self.events.extend(events);}
+        let jobs=&mut self.jobs;let library=&mut self.library;
+        // Failed native items already own their progress/error record; they
+        // must not publish the prepared path preference mutation or events.
+        let result=transaction(&mut self.preferences,update,||match execute(jobs,library,step){Ok(Outcome::Committed)=>Ok(()),Ok(Outcome::Failed(error))=>Err(JobError::Backend(error)),Err(error)=>Err(error)});
+        if result.is_ok(){self.events.extend(events);}
     }
     pub fn cancel(&mut self,key:Key)->bool{self.ledger.cancel(key)}
     fn publish_revision(&mut self){
