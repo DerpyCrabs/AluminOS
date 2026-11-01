@@ -68,10 +68,25 @@ int aluminos_libc_v1_AnonFree(void*p,size_t size){return release(p,size);}
 static void content(void*p,size_t size,unsigned char byte){for(size_t i=0;i<size;i++)assert(((unsigned char*)p)[i]==byte);}
 static void* worker(void*ignored){(void)ignored;void*p=public_allocate(257);assert(p);memset(p,0x61,257);return p;}
 int main(int argc,char**argv){
- assert(argc==2);int reserve=!strcmp(argv[1],"reserve");__mlibc_errno=EDOM;aluminos_rpmalloc_ensure_ready();assert(__mlibc_errno==EDOM);
+ assert(argc==2);int reserve=strcmp(argv[1],"eager")!=0;__mlibc_errno=EDOM;aluminos_rpmalloc_ensure_ready();assert(__mlibc_errno==EDOM);
  void*p=public_allocate(1024);
  if(!reserve){assert(!p&&__mlibc_errno==ENOMEM&&largest_eager==SPAN&&failures);printf("{\"policy\":\"eager\",\"rejected_span_bytes\":%zu,\"limit\":%lu}\n",largest_eager,LIMIT);return 0;}
  assert(p&&reserved>=SPAN&&eager==0&&live<LIMIT);memset(p,0x5a,1024);
+ if(!strcmp(argv[1],"reserve-retry")) {
+  void*held[128];size_t count=0,before=total,probe=aluminos_rpmalloc_probe(4),calls=commits;
+  deny_commit=1;__mlibc_errno=EDOM;
+  while(count<128&&(held[count]=public_allocate(1024)))++count;
+  assert(count>0&&count<128&&__mlibc_errno==ENOMEM&&total==before&&aluminos_rpmalloc_probe(4)==probe);content(p,1024,0x5a);
+  deny_commit=0;void*retry=public_allocate(1024);assert(retry&&commits==calls+1);content(p,1024,0x5a);public_free(retry);
+  for(size_t i=0;i<count;i++)public_free(held[i]);
+  before=total;probe=aluminos_rpmalloc_probe(4);size_t released=releases;
+  deny_commit=1;__mlibc_errno=EDOM;retry=public_reallocate(p,200000);
+  assert(!retry&&__mlibc_errno==ENOMEM&&total==before&&aluminos_rpmalloc_probe(4)==probe&&releases>released);content(p,1024,0x5a);
+  deny_commit=0;retry=public_reallocate(p,200000);assert(retry);content(retry,1024,0x5a);public_free(retry);
+  assert(total==aluminos_rpmalloc_probe(4)&&peak<LIMIT);
+  printf("{\"policy\":\"reserve-retry\",\"same_page_retry\":true,\"fresh_span_retry\":true,\"held_blocks\":%zu,\"peak_committed\":%zu}\n",count,peak);return 0;
+ }
+
  void*items[512];for(size_t i=0;i<512;i++){size_t n=32+i*13;items[i]=rpmalloc(n);assert(items[i]);memset(items[i],(unsigned char)i,n);}
  for(size_t i=0;i<512;i++){content(items[i],32+i*13,(unsigned char)i);rpfree(items[i]);}
  for(size_t alignment=16;alignment<=65536;alignment*=4){void*q=rpaligned_alloc(alignment,513);assert(q&&(uintptr_t)q%alignment==0);memset(q,0xc7,513);content(q,513,0xc7);rpfree(q);}

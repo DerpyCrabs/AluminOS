@@ -94,9 +94,12 @@ class PublicRuntime(unittest.TestCase):
             run(prefix+'-link', [compiler, '--driver-mode=gcc', '-target', 'aarch64-linux-gnu', '-no-pie', '-pthread',
                                  output/'fixture.o', output/'bridge.o', output/'aligned.o', *objects, '-o', binary])
             outcomes.append(json.loads(run(prefix+'-run', [binary, prefix])))
+            if reserve:
+                outcomes.append(json.loads(run('reserve-retry-run', [binary, 'reserve-retry'])))
         self.assertEqual(outcomes[0]['rejected_span_bytes'], 256*1024*1024)
         self.assertLessEqual(outcomes[1]['peak_committed'], 16*1024*1024)
         self.assertTrue(outcomes[1]['preservation'] and outcomes[1]['accounting'])
+        self.assertTrue(outcomes[2]['same_page_retry'] and outcomes[2]['fresh_span_retry'])
         (output/'result.json').write_text(json.dumps(dict(outcomes=outcomes, fixture_sha256=sha(fixture), public_facade_transform_sha256=sha(transform),
             production_sources_unchanged=True, both_objects_tls_only_el1_to_el0=True,
             scope='Real allocator and native objects with bounded host typed backing, not a guest memory measurement'), indent=2)+'\n')
