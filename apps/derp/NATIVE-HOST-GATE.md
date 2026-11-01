@@ -175,3 +175,38 @@ row gate; its inherited generic icon crop is used only by Basic. The cached-fram
 negative and fresh driver point/unchanged Basic controls are retained in
 `native-file-image-row-red01.log` and `native-file-driver-controls17.log` (20, actual call-site and cached-branch mutation).
 No image, guest or historical capsule was changed by this host-only followup.
+
+## First files guest: retained helper failure
+
+The single released099 files guest stops at `native-files-03-rows` after105.62s.
+The strict row helper imports the desktop-UX blue-titlebar geometry oracle, while
+this authenticated availability UI renders a gray titlebar. Actual view3's body
+matches the retained capture at48,124,720,484 and its six rows are readable;
+`focused_bounds` rejects it as `no focused native titlebar`. This establishes a
+helper/profile mismatch, not an OS focus or file-operation defect. No F2,
+clipboard-read or file-job POST occurred. Rename/copy/move,15-view retirement and
+final PNG remain unqualified. No retry, second guest or repair was performed.
+
+Before that failure, inspected captures show green Connected/In AluminOS, the
+original29-byte document and cold view5 reading exactly `native saved 71`.
+Actual local generation2 receipts are read cpp64/key62, save cpp67/key65 and
+fresh read cpp107/key105 after view4 retirement. Views4/5 fully retire; root3's
+full native retirement is unqualified. Same-peer timeout diagnostics show a
+running guest, with no fatal/invalid-root record. Owned host cleanup reaps QEMU
+(exit0 on termination) and the fixture(-15), with neither PID remaining. This
+is not the required QMP quit/full native cleanup. Outside app API requests are0.
+The offline files verifier correctly rejects incomplete operations/retirement.
+
+Raw Spark3 `artifacts/derp/native-files-image02/` retains the first error,
+source/build/tool/SDK/FAT receipts, every capture/key/clock/helper and diagnostics.
+`outcome01.json` SHA256 is
+`3a112746e38bcb1eb5d10de7599e7265d428fd80f5b5d23e3730bbf11dc293e6`;
+`evidence-manifest01.json` is
+`ea059e525c4d119351b0f08df17268c35c0cb5fe81efbfde5b8232bafe223abb`.
+`partial-manual-inspection01.json` records the limited inspected content without
+changing automation's exact-content flag. Kernel6e513b40… and consumed capsule
+e6df1b6e… remain frozen on plan03/sourceb620; all8703 actual source files and12
+executed helpers rehash unchanged. Only the approved boot-time scalar changed.
+The pre-build archive-count setup failure remains in `native-files-image01/`.
+No stability, capacity, audio, default-promotion or complete file-workflow claim
+follows from this partial run.
