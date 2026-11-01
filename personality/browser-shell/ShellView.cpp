@@ -7,6 +7,7 @@
 #endif
 #include <aluminos/browser-v1.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGC/Function.h>
 #include <LibURL/URL.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibJS/Runtime/Realm.h>
@@ -143,7 +144,16 @@ void ShellView::close()
 
         for (auto const& controller:controllers) controller->stop_fetch();
         m_retiring_navigable=GC::Weak<Web::HTML::Navigable>(*m_page->top_level_traversable());
-        m_page->top_level_traversable()->destroy_top_level_traversable();
+        // Keep descendant documents active until their queued cleanup finishes.
+        // Destroying the top-level first strands their tasks and timer roots.
+        auto traversable=m_page->top_level_traversable();
+        if (auto document=traversable->active_document(); document && document->is_fully_active()) {
+            document->destroy_a_document_and_its_descendants(GC::create_function(heap(),[traversable] {
+                traversable->destroy_top_level_traversable();
+            }));
+        } else {
+            traversable->destroy_top_level_traversable();
+        }
     }
     // Keep this client rooted until the navigable is collected and its renderer
     // has joined, then drain callbacks through an owner queue barrier.

@@ -1,0 +1,38 @@
+{
+  "LibWeb/DOM/Document.cpp": {
+    "full_source_sha256": "9521d108ae0819ee5ab0e3661d32c44dc33760a80306fef47a8038bdfa0aad4f",
+    "functions": [
+      "void Document::abort()",
+      "void Document::run_unloading_cleanup_steps()",
+      "void Document::destroy()",
+      "bool Document::is_fully_active() const",
+      "void increment_destroyed()",
+      "void Document::destroy_a_document_and_its_descendants("
+    ]
+  },
+  "LibWeb/HTML/TraversableNavigable.cpp": {
+    "full_source_sha256": "785c727bb2942c523f536b8097e41fc3b0fba72bd66c125d79a8f3cfcec84479",
+    "functions": [
+      "void TraversableNavigable::destroy_top_level_traversable()"
+    ]
+  },
+  "LibWeb/HTML/EventLoop/Task.cpp": {
+    "full_source_sha256": "ad6144241ac16ecffaceb81cca2b6de48db55c89b7d14aa8eadd4fb6c9e6861f",
+    "functions": [
+      "bool Task::is_runnable() const"
+    ]
+  },
+  "LibWeb/Fetch/Infrastructure/FetchController.cpp": {
+    "full_source_sha256": "52587dcc495ca69028d552a1f56ec017d34e911f89ec3676e0c32a9025391180",
+    "functions": [
+      "void FetchController::stop_fetch()"
+    ]
+  },
+  "LibWeb/HTML/WindowOrWorkerGlobalScope.cpp": {
+    "full_source_sha256": "af4da188ec39e490c6bc69dd734073c084cc4cbae1121d57cc878ea9eb542e0d",
+    "functions": [
+      "void WindowOrWorkerGlobalScopeMixin::clear_map_of_active_timers()"
+    ]
+  },
+  "fixture_sha256": "43e25e8847fb894119a5e75489115a65710b2de00884f1b32ecad0e861b13fcb"
+}
