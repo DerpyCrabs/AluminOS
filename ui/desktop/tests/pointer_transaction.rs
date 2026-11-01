@@ -1,24 +1,10 @@
 //! Native pointer batches survive allocation rejection without partial publication.
 use aluminos_desktop::Desktop;
 use aluminos_scene::{Color,Frame,PixelFormat,Rect,SurfaceError,SurfacePool};
-use std::{alloc::{GlobalAlloc,Layout,System},cell::Cell,process::Command};
-thread_local! {
-    static ACTIVE:Cell<bool>=const{Cell::new(false)};
-    static FAIL_AT:Cell<usize>=const{Cell::new(0)};
-    static CALLS:Cell<usize>=const{Cell::new(0)};
-}
-struct Allocator;
-fn reject()->bool {
-    if !ACTIVE.try_with(Cell::get).unwrap_or(false) {return false;}
-    CALLS.with(|v|v.set(v.get()+1));FAIL_AT.with(|v|{let n=v.get();if n==0 {false} else {v.set(n-1);n==1}})
-}
-// SAFETY: exact System forwarding; the chosen allocation alone returns null.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self,l:Layout)->*mut u8 {if reject(){core::ptr::null_mut()}else{unsafe{System.alloc(l)}}}
-    unsafe fn realloc(&self,p:*mut u8,l:Layout,n:usize)->*mut u8 {if reject(){core::ptr::null_mut()}else{unsafe{System.realloc(p,l,n)}}}
-    unsafe fn dealloc(&self,p:*mut u8,l:Layout){unsafe{System.dealloc(p,l)}}
-}
-#[global_allocator] static ALLOCATOR:Allocator=Allocator;
+use std::process::Command;
+#[path="support/fault_allocator.rs"]
+mod allocator;
+use allocator::{ACTIVE,FAIL_AT,CALLS};
 fn surface(pool:&mut SurfacePool,w:u32,h:u32,pixel:[u8;4])->(aluminos_scene::SurfaceId,*const u8) {
     let id=pool.create(w,h,w as usize*4,PixelFormat::Rgba8Premultiplied).unwrap();let frame=pool.begin_write(id).unwrap();let ptr=frame.bytes().as_ptr();
     for p in frame.bytes_mut().chunks_exact_mut(4){p.copy_from_slice(&pixel);}pool.finish_write(id).unwrap();(id,ptr)
@@ -45,7 +31,7 @@ fn case(ordinal:usize,mode:&str)->usize {
         "press"=>vec![down],"resync"=>vec![Event::Resynchronize],"resize"=>motion(319,239).to_vec(),"plain"=>motion(90,60).to_vec(),
         "release"=>{let mut v=motion(240,90).to_vec();v.push(up);v},_=>motion(240,90).to_vec(),
     };
-    FAIL_AT.with(|v|v.set(ordinal));CALLS.with(|v|v.set(0));ACTIVE.with(|v|v.set(true));let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||d.batch(&events)));ACTIVE.with(|v|v.set(false));let calls=CALLS.with(Cell::get);let failed=ordinal!=0&&ordinal<=calls;
+    FAIL_AT.with(|v|v.set(ordinal));CALLS.with(|v|v.set(0));ACTIVE.with(|v|v.set(true));let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||d.batch(&events)));ACTIVE.with(|v|v.set(false));let calls=CALLS.with(|v|v.get());let failed=ordinal!=0&&ordinal<=calls;
     let after_bounds:Vec<_>=order.iter().map(|id|(*id,d.bounds(*id))).collect();let after_focus=d.focused();let after_capture=d.pointer_capture();let after_pointer=d.pointer();let after_order:Vec<_>=d.ordered_window_ids().collect();
     let mut actual=Frame::new(320,240,1280).unwrap();d.render(&mut actual);
     let artifact_root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("target/pointer-transaction");
