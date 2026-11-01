@@ -289,3 +289,24 @@ Frozen `build01/hostrunner01` manifest is `6aa3dfe7…`; shared helper SHA256 is
 The real contract validator passes without starting QEMU. Exact proposed argv
 is `build01/proposed-guest-command.json`; refresh only the owned paired clock
 and its image manifest after review. No guest output exists yet.
+
+The released single run (`hostrunner01/artifacts/alt-tab-guest01`) failed at
+`alt-held-repeat`, return 1, after three of twelve planned activation gates.
+Forward and successive-return switching passed fresh native focus/editor plus
+current body/overlay admission and no-click physical clear/c edits in both
+views. The primary/secondary `Source: c` captures and task focus were inspected.
+
+The next stimulus sent Tab-down twice without Tab-up. No new focus/key/editor
+completion followed. The pinned virtio driver ignores value1 for an already
+held key; value2 is a distinct Repeat event. The raw evdev value was not logged,
+so QMP duplicate-down acceptance proves neither an admitted Repeat nor an OS
+switching defect. Guest service polls/presentation continued; HMP status was
+running and the exact ELF resolved PC to `BootstrapHost::now_ns`. No native fatal
+marker appeared. This is a failed stimulus gate, not full Alt+Tab acceptance.
+
+Existing-peer diagnostics preceded teardown; no owned QEMU/fixture remained.
+Shift/two-Alt/Escape/pointer/fresh-reopen and quit0 were not reached. There was no
+fix or rerun. Full serial/QMP/captures and `timeout-diagnostics.json` remain in the
+failed guest directory; `build01/analysis01/qualification.json` records the
+partial evidence and lossless PNG-format capture provenance. The immutable
+contract/image/host runner remain preserved; no broader stability claim follows.
