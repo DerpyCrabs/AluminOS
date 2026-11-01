@@ -442,13 +442,15 @@ impl Desktop {
     /// Native shell chrome within the existing title strip, below the pointer.
     /// The outer margins remain available for system window dragging.
     pub fn set_title_content(&mut self,id:WindowId,image:Image)->Result<(),Error> {
-        let window=self.windows.iter_mut().find(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let window=&self.windows[i];
         if image.width()>window.bounds.width.saturating_sub(96) || image.height()>24 {return Err(Error::InvalidNode);}
+        let (title,existing,bounds)=(window.title,window.title_content,window.bounds);
+        let rect=Rect{height:36,..bounds};self.reserve_damage(rect)?;
         let mut node=Node::group();node.position=Point{x:48,y:6};node.content=Content::Image(image);
-        if let Some(id)=window.title_content {self.scene.update(id,node)?;}
-        else {window.title_content=Some(self.scene.insert(Some(window.title),node)?);}
-        let bounds=window.bounds;
-        self.invalidate(Rect{height:36,..bounds});
+        if let Some(id)=existing {self.scene.update(id,node)?;}
+        else {self.windows[i].title_content=Some(self.scene.insert(Some(title),node)?);}
+        self.invalidate(rect);
         Ok(())
     }
     pub fn remove_window(&mut self, id: WindowId) -> Result<(), Error> {
@@ -598,6 +600,15 @@ impl Desktop {
         damage.extend_from_slice(&self.damage);
         for r in regions {accumulate_damage::<true>(&mut damage,self.width,self.height,r)?;}
         Ok(Some(damage))
+    }
+    // Reserve without changing logical damage. A single later invalidation
+    // cannot allocate after this succeeds, even when it removes covered areas.
+    fn reserve_damage(&mut self,rect:Rect)->Result<(),Error> {
+        let Some(r)=clip_damage(self.width,self.height,rect) else{return Ok(());};
+        let right=i64::from(r.x)+i64::from(r.width);let bottom=i64::from(r.y)+i64::from(r.height);
+        if self.damage.iter().any(|old|old.x<=r.x && old.y<=r.y
+            &&i64::from(old.x)+i64::from(old.width)>=right &&i64::from(old.y)+i64::from(old.height)>=bottom) {return Ok(());}
+        self.damage.try_reserve(1).map_err(|_|Error::NoSpace)
     }
     pub fn invalidate(&mut self,r:Rect) {
         accumulate_damage::<false>(&mut self.damage,self.width,self.height,r).expect("infallible damage path");
@@ -751,12 +762,17 @@ fn projected_bounds(window:&Window,prospective:GeometryProjection)->Rect {
     bounds
 }
 
-fn accumulate_damage<const FALLIBLE:bool>(damage:&mut Vec<Rect>,width:u32,height:u32,r:Rect)->Result<(),Error> {
+fn clip_damage(width:u32,height:u32,r:Rect)->Option<Rect> {
     let left=i64::from(r.x).max(0);let top=i64::from(r.y).max(0);
     let right=(i64::from(r.x)+i64::from(r.width)).min(i64::from(width));
     let bottom=(i64::from(r.y)+i64::from(r.height)).min(i64::from(height));
-    if right<=left || bottom<=top {return Ok(());}
-    let r=Rect{x:left as i32,y:top as i32,width:(right-left) as u32,height:(bottom-top) as u32};
+    if right<=left || bottom<=top {return None;}
+    Some(Rect{x:left as i32,y:top as i32,width:(right-left) as u32,height:(bottom-top) as u32})
+}
+
+fn accumulate_damage<const FALLIBLE:bool>(damage:&mut Vec<Rect>,width:u32,height:u32,r:Rect)->Result<(),Error> {
+    let Some(r)=clip_damage(width,height,r) else{return Ok(());};
+    let right=i64::from(r.x)+i64::from(r.width);let bottom=i64::from(r.y)+i64::from(r.height);
     if damage.iter().any(|old|old.x<=r.x && old.y<=r.y
         &&i64::from(old.x)+i64::from(old.width)>=right &&i64::from(old.y)+i64::from(old.height)>=bottom) {return Ok(());}
     damage.retain(|old|!(r.x<=old.x && r.y<=old.y

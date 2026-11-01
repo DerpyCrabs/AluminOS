@@ -717,3 +717,5 @@ version = 1
 "tests/browser-input/tests/desktop_pointer_oom.rs" = 0
 
 "ui/desktop/tests/switch_order_transaction.rs" = 0
+
+"ui/desktop/tests/title_transaction.rs" = 0
