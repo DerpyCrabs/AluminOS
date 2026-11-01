@@ -287,3 +287,33 @@ Its explicit HOST source revision99075a07… is separate from unchanged compiled
 GUEST b620/d56/kernel6e. All194 listed failed-run evidence files rehash unchanged.
 The proposed new capsule is absent; preparation, build and guest authorizations
 remain false. Component/replay results do not qualify native file operations.
+
+## Corrected HOST guest: pre-focus controller failure
+
+The one released f02da03a… capsule stops at `library-before-text` after83.29s.
+Native Library and real feed/green Connected pass, but dismissing the Server
+popup leaves the app unfocused. The readable six-row frame uses the correct
+inactive palette(card#282828/border#4f4f4f/foreground#b7b7b7), so the focused
+geometry rule correctly rejects it. I applied that rule to the pre-focus wait,
+before the original planned content click. The exact frame SHA f196f016… equals
+the earlier run's passed pre-text frame; read-only execution of old/new loaded
+functions accepts/rejects those same bytes respectively. This is a controller
+placement regression, not an OS focus or file-operation failure. No typing,
+write, F2, clipboard-read or file-job POST occurred. No rescue or retry followed.
+
+`artifacts/derp/native-files-host01/` retains the consumed capsule, raw failure,
+same-peer running-state/register diagnostics, capture and transition replay.
+The files verifier rejects incomplete operations/retirement. Owned host cleanup
+reaps QEMU0 on termination and fixture-15, with both PIDs gone; native root3
+retirement and QMP quit remain unqualified. No fatal/invalid-root record or
+outside app API request was found. The13 executed helpers and sealed HOST14
+reauthenticate against revision990; compiled6e/d56 and all194 earlier raw files
+remain unchanged. Only the approved private FAT boot-time scalar changed.
+
+`outcome01.json` SHA256:
+`0bf95a74f09f809a510ca217a70a68038c351c032a651ce69cd2d66adc40e2b4`.
+`evidence-manifest01.json` SHA256:
+`4a312a5adf6136b76c8142110ae9245c7a749adb40604784eadfb2acf0aa28d7`.
+All file-workflow, capacity, stability and default-promotion acceptance remains
+open. A separately reviewed explicit physical focus phase is needed; the strict
+focused-geometry predicate must not be waived for an unfocused frame.
