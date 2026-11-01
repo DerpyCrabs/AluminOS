@@ -61,13 +61,14 @@ fn idle_retirement_is_exact_explicit_and_preserves_defaults() {
 }
 
 #[test]
-fn document_join_and_parser_abort_are_exact_explicit_and_preserve_defaults() {
-    use xtask::desktop_media::{CANDIDATE,MEMORY_RESERVE_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,Selection,validate_arm_candidate};
+fn teardown_candidates_are_exact_explicit_and_preserve_defaults() {
+    use xtask::desktop_media::{CANDIDATE,MEMORY_RESERVE_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,GC_ENUMERATION_CANDIDATE,Selection,validate_arm_candidate};
     assert_eq!(DOCUMENT_JOIN_CANDIDATE,"document-join9671-draft01@745cf09858e838b50cc3e06350f5aa2c0b9113a97f24d099e8c6d09df37bde37");
     assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
     assert_eq!(PARSER_ABORT_CANDIDATE,"parser-abort745-draft01@0cdfaa87f122bd8c38582b778b7f95bd5af1885ed3ae5fc13ae374151d84179f");
     validate_arm_candidate(MEMORY_RESERVE_CANDIDATE).unwrap();
-    for candidate in [DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE] {
+    assert_eq!(GC_ENUMERATION_CANDIDATE,"gc-enumeration0cdf-draft01@238df6324a417e6950f72108a9de1287bb55ac231a6c6a2d236c1a668de4b0ad");
+    for candidate in [DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,GC_ENUMERATION_CANDIDATE] {
         validate_arm_candidate(candidate).unwrap();
         for bad in [candidate.to_uppercase(),candidate.replace("draft01","draft02"),
                     format!("{}0",&candidate[..candidate.len()-1]),

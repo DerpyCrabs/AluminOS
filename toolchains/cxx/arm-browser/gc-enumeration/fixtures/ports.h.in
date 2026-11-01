@@ -1,0 +1,40 @@
+// Controlled allocation/query ports; containers and collector bodies are real.
+#include <AK/HashMap.h>
+#include <AK/HashTable.h>
+#include <AK/Vector.h>
+#include <AK/StackInfo.h>
+#include <AK/Function.h>
+#include <LibGC/HeapRoot.h>
+#include <setjmp.h>
+#include <cstdio>
+#include <cassert>
+#include <cstdlib>
+#include <new>
+#define HEAP_DEBUG false
+#undef dbgln_if
+#define dbgln_if(...)
+#undef dbgln
+#define dbgln(...)
+namespace GC {
+struct Cell {enum class State{Live,Dead};virtual bool must_survive_garbage_collection() const;State state()const{return State::Live;}bool survive=false;};
+inline constexpr FlatPtr SHIFTED_IS_CELL_PATTERN=0xfffc000000000000;
+struct NanBoxedValue {FlatPtr bits;static FlatPtr extract_pointer_bits(FlatPtr v){return v&0xffffffffffff;}};
+struct HeapBlock {static constexpr size_t BLOCK_SIZE=16384;bool enumerate=true;size_t m_cell_size=64,m_next_lazy_freelist_index=1;alignas(16) unsigned char m_storage[64];
+size_t cell_size()const{return m_cell_size;}size_t cell_count()const{return 2;}bool has_lazy_freelist()const{return true;}
+Cell* cell(size_t index){return reinterpret_cast<Cell*>(&m_storage[index*cell_size()]);}
+static HeapBlock*from_cell(Cell const*p){return reinterpret_cast<HeapBlock*>(reinterpret_cast<FlatPtr>(p)&~(BLOCK_SIZE-1));}
+bool overrides_must_survive_garbage_collection()const{return enumerate;}
+BLOCK_METHODS
+};
+struct Allocator {HeapBlock*block;FlatPtr min_block_address()const{return reinterpret_cast<FlatPtr>(block);}FlatPtr max_block_address()const{return reinterpret_cast<FlatPtr>(block);}template<class F>IterationDecision for_each_block(F f){return f(*block);}};
+struct Root {Cell*cell(){return nullptr;}SourceLocation const&source_location(){static SourceLocation loc;return loc;}};
+struct VectorRoot {void gather_roots(HashMap<Cell*,HeapRoot>&){abort();}};
+struct Conservative {ReadonlySpan<FlatPtr> possible_values(){return{};}};
+struct Heap {Vector<Allocator>m_all_cell_allocators;Vector<Root>m_roots;Vector<VectorRoot>m_root_vectors,m_root_hash_maps;Vector<Conservative>m_conservative_vectors;StackInfo m_stack_info;Function<void(HashMap<Cell*,HeapRoot>&)>m_gather_embedder_roots=[](auto&){};
+BLOCK_ITERATOR
+void gather_roots(HashMap<Cell*,HeapRoot>&,HashTable<HeapBlock*>&);
+void gather_conservative_roots(HashMap<Cell*,HeapRoot>&,HashTable<HeapBlock*>const&);
+void gather_asan_fake_stack_roots(HashMap<FlatPtr,HeapRoot>&,FlatPtr,FlatPtr,FlatPtr){}
+void find_min_and_max_block_addresses(FlatPtr&,FlatPtr&);
+};
+}

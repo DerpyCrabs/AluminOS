@@ -33,6 +33,7 @@ MEMORY_RESERVE_CANDIDATE='contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5
 IDLE_RETIREMENT_CANDIDATE='idle-retirement099-draft01@9671dfa1e2ff070f66ec3b0950ad9e519bdcc206639c6a277117bdc256302384'
 DOCUMENT_JOIN_CANDIDATE='document-join9671-draft01@745cf09858e838b50cc3e06350f5aa2c0b9113a97f24d099e8c6d09df37bde37'
 PARSER_ABORT_CANDIDATE='parser-abort745-draft01@0cdfaa87f122bd8c38582b778b7f95bd5af1885ed3ae5fc13ae374151d84179f'
+GC_ENUMERATION_CANDIDATE='gc-enumeration0cdf-draft01@238df6324a417e6950f72108a9de1287bb55ac231a6c6a2d236c1a668de4b0ad'
 COMPILER='4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1'
 COMMANDS='8c379556e3fe4ddc9bb50d994d832a377e8eeaec0a9bad6320f4b85a62c038a9'
 AUDIO='a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113'
@@ -53,14 +54,14 @@ def ignored(path):
 
 def selection(candidate=None,trial_store=None,platform_root=PLATFORM):
     candidate=CANDIDATE if candidate is None else candidate
-    if candidate not in (CANDIDATE,RESERVE_COMMIT_CANDIDATE,MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE):raise ValueError('exact explicitly admitted ARM candidate required')
+    if candidate not in (CANDIDATE,RESERVE_COMMIT_CANDIDATE,MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,GC_ENUMERATION_CANDIDATE):raise ValueError('exact explicitly admitted ARM candidate required')
     if candidate!=CANDIDATE and trial_store is None:raise ValueError('nondefault candidate requires an explicit immutable trial store')
     store=Path(trial_store) if trial_store is not None else Path(platform_root)/'target/cxx-trials'
     if not store.is_absolute():raise ValueError('absolute trial store required')
     return candidate,store
 
 def allocator_policy(candidate):
-    return 'reserve/commit' if candidate in (RESERVE_COMMIT_CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE) else 'eager'
+    return 'reserve/commit' if candidate in (RESERVE_COMMIT_CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,GC_ENUMERATION_CANDIDATE) else 'eager'
 
 def inputs(platform_root=PLATFORM,candidate=None,trial_store=None):
     base=Path(platform_root).resolve()
