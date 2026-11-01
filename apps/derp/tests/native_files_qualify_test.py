@@ -16,7 +16,7 @@ class Contracts(unittest.TestCase):
             with self.assertRaises(ValueError):q.file_contract(prepared,r,launches)
         with self.assertRaises(ValueError):q.file_contract(prepared,{},launches)
     def test_every_dynamic_view_has_one_expected_root_text_or_image_role(self):
-        roots=[3,9,11,13,15,16];views=list(range(3,18));reviews=[3,3,3,6,6,7,8,10,12,14,15,17];q.view_contract(roots,views,reviews)
+        roots=[3,9,11,13,15,16];views=list(range(3,18));reviews=[3,3,3,3,6,6,7,8,10,12,14,15,17];q.view_contract(roots,views,reviews)
         for changed in (views[:-1],views+[99],views[:-1]+[99]):
             with self.assertRaises(ValueError):q.view_contract(roots,changed,reviews)
         for changed in (reviews[:-1],reviews[:7]+[9]+reviews[8:],reviews[:10]+[16,17]):

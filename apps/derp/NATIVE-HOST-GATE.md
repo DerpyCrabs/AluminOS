@@ -561,3 +561,34 @@ Evidence-manifest SHA256:
 retains317 files/720857403 bytes. Native file workflow, capacity, stability and
 default acceptance remain open. The next source-only barrier must bind native
 POST+fresh root GET and a fresh normal renamed-listing review before reopening.
+
+## Source-only post-rename rendered readiness
+
+Rename now observes successful unique native POST headers/finish, then a distinct
+same-generation root GET admitted after that finish. Both HOST observations
+require later capture START; the root readback must have strict current/focused
+body, latest overlay and six normal unblurred rows. A new observation-only
+post-rename-normal agent review binds its exact hash/sequence to renamed.txt
+present and arm-notes.txt absent. Only after receiving that review may the
+existing history-reopen chord begin. There is no extra physical input, Escape,
+sleep or retry. Missing/duplicate/wrong-view barriers stop before the chord.
+The full files protocol now requires13 file reviews plus the original2 selectors;
+15 lifetimes and the240s total/min60s review limits are unchanged.
+
+`rename-readiness.json` and the offline qualifier bind POST/GET request IDs,
+generation, native finish boundaries, HOST-seen clocks, normal frame/review and
+subsequent chord order. Wrong path/generation, failed/duplicate response,
+first-observation/stale capture and reordered/duplicate chord controls reject.
+Readiness3, existing Driver20/selection8 and updated qualifier7 controls pass.
+Actual retained replay02 shows the old predicate accepts the Renaming frame and
+the new normal predicate rejects it; cached old normal predates observed POST.
+The later actual normal renamed listing passes only a postmortem component
+review. Its old chord was sent earlier, so the failed guest cannot be recovered.
+
+The whole post-mutation audit preserves copy/move's exact Escape plus changed/
+fresh normal row/HTTP barriers. Saves retain native write receipts, explicit
+readable-content review and subsequent full-retirement/cold-read checks. No
+product/Root retarget behavior was diagnosed or changed. A separate approved
+launch-bound key-release ownership tranche must be implemented before another
+capsule: ordinary production Seat key-up targets current focus, while existing
+Driver launch chords still expect the old view. Basic remains unchanged.

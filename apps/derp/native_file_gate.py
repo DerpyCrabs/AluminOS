@@ -156,6 +156,31 @@ def selection_park(serial,node,*,after):
     if m['window']!=f'Some(WindowId(NodeId({node})))'or(int(m['x']),int(m['y']))!=(360,18)or int(m['modifiers'])!=BROWSER_POINTER_UNMODIFIED or any(int(m[n])for n in('button','buttons','dx','dy'))or m['result']!='Ok(Completed)':raise ValueError('owned zero-button toolbar park differs')
     return {'window_node':node,'point':[408,142],'move_offset':after+m.start(),'move_end':after+m.end()}
 
+POST_RENAME_REVIEW={'role':'post-rename-normal','directory':'','rows':['CopyTarget','MoveTarget','Source','arm-colors.png','arm-tone.wav','renamed.txt'],'present':'renamed.txt','absent':'arm-notes.txt','normal_listing':True}
+def _mutation_finish(serial,request):
+    prefix=rf'\bderp-local dispatch cpp={request["cpp"]} generation={request["generation"]} key={request["key"]} '
+    headers=list(re.finditer(prefix+r'headers=(\d+)(?=\s|$)',serial[request['offset']:]))
+    finishes=list(re.finditer(prefix+r'finish=(\d+)(?=\s|$)',serial[request['offset']:]))
+    if len(headers)>1 or len(finishes)>1:raise ValueError('duplicate native mutation response')
+    if headers and headers[0][1]!='200':raise ValueError('native mutation/readback failed')
+    if finishes and(not headers or finishes[0][1]!='0' or finishes[0].start()<=headers[0].end()):raise ValueError('native mutation/readback finish differs')
+    return request['offset']+finishes[0].end()if headers and finishes else None
+
+def rename_responses(serial,after,receipt):
+    posts=[row for row in receipt.requests(serial,'POST','/api/files/rename')if row['offset']>=after]
+    if len(posts)>1:raise ValueError('duplicate rename submission')
+    if not posts:return None
+    post=posts[0]
+    if post['generation']!=2:raise ValueError('rename connection generation differs')
+    post_end=_mutation_finish(serial,post)
+    if post_end is None:return None
+    reads=[row for row in receipt.requests(serial,'GET','/api/files?virtual_browser=true&dir=&offset=0')if row['offset']>post_end]
+    read=reads[0]if reads else None;read_end=None
+    if read:
+        if read['generation']!=post['generation']or read['cpp']<=post['cpp']or read['key']<=post['key']:raise ValueError('fresh native rename readback ownership differs')
+        read_end=_mutation_finish(serial,read)
+    return {'post':post,'post_finish_end':post_end,'get':read if read_end is not None else None,'get_finish_end':read_end}
+
 def focus_library(c,dismiss_after,baseline):
     """One planned safe title click; normal-row focused admission stays strict.
 
@@ -200,13 +225,14 @@ class Driver:
         if view<3:return True # Primary browser survival has no native app chrome.
         try:return self.c['geometry'].body(frame,serial,view,self.c['shell'],self.c['receipt'])is not None
         except ValueError:return False
-    def review(self,name,expected,*,point=False):
+    def review(self,name,expected,*,point=False,normal_names=None):
         import json,time
         c=self.c;out=c['out'];deadline=bounded_deadline(time.monotonic(),60,c['deadline']);sequence=0;checkpoint=out/(name+'-checkpoint.json');reviewed=out/(name+'-reviewed.json');refresh=out/(name+'-refresh.json')
         while True:
             if not c['alive']()or time.monotonic()>=deadline:raise TimeoutError('rendered review '+name)
             capture=f'{name}-inspection-{sequence:02}.ppm';frame=c['capture'](capture);serial=c['text']()
             if not self.loaded(frame,serial,self.foreground):raise ValueError('review capture is not the current native view')
+            if normal_names is not None and not self.observed_rows(frame,serial,self.foreground,len(normal_names)):raise ValueError('normal listing review is stale/modal/unfocused')
             digest=c['inputs'].sha(out/capture);checkpoint.write_text(json.dumps({'capture':capture,'sha256':digest,'expected':{**expected,'capture':capture,'inspection_sequence':sequence},'view':self.foreground,'serial_end':len(serial),'point_required':point},indent=2)+'\n')
             while not reviewed.exists()and not refresh.exists():
                 if not c['alive']()or time.monotonic()>deadline:raise TimeoutError('rendered review '+name)
@@ -236,14 +262,15 @@ class Driver:
         if not self.loaded(frame,serial,view):return False
         try:return len(self.c['rows'](frame,self.body(serial,view)))==count
         except ValueError:return False
-    def after_response(self,name,view,path,after,*,method='GET',extra=None):
+    def after_response(self,name,view,path,after,*,method='GET',extra=None,select_response=None):
         import time
         c=self.c;seen=None;boundary=None
         def ready(frame,serial):
             nonlocal seen,boundary
-            response=c['receipt'].response(serial,method,path,after=after)
+            response=select_response(serial)if select_response is not None else c['receipt'].response(serial,method,path,after=after)
             if not response:return False
             if seen is None:seen=time.monotonic_ns();self.observed_after[view]=seen;boundary=response;return False
+            if response!=boundary:raise ValueError('response ownership changed while observing')
             accepted=fresh_observation(c['observation'],frame,max(seen,c['last_completed'].get(view,0)))and self.loaded(frame,serial,view)and(extra(frame,serial)if extra else True)
             if accepted:
                 import json
@@ -251,6 +278,15 @@ class Driver:
                 (c['out']/'native-boundaries.json').write_text(json.dumps(entries,indent=2)+'\n')
             return accepted
         return c['wait'](name,ready,45)
+    def rename_ready(self,after):
+        c=self.c
+        if 'rename_readiness'in c['result']:raise ValueError('rename readiness cannot be retried')
+        record={'phase':'waiting','view':self.root,'source':'arm-notes.txt','destination':'renamed.txt','after':after};c['result']['rename_readiness']=record
+        def save():(c['out']/'rename-readiness.json').write_text(json.dumps(record,indent=2)+'\n')
+        def pair(serial):return rename_responses(serial,after,c['receipt'])
+        save();post_stage=self.stage('rename-post-observed');self.after_response(post_stage,self.root,'/api/files/rename',after,method='POST',select_response=lambda s:(value['post']if(value:=pair(s))else None));post=c['result']['native_observation_boundaries'][-1];value=pair(c['text']());record.update(post=post,post_finish_end=value['post_finish_end']);save();self.renamed=True;names=self.names('')
+        normal_stage=self.stage('rename-normal');self.after_response(normal_stage,self.root,'/api/files?virtual_browser=true&dir=&offset=0',value['post_finish_end'],extra=lambda f,s:self.normal_rows(f,s,self.root,len(names)),select_response=lambda s:(value['get']if(value:=pair(s))else None));read=c['result']['native_observation_boundaries'][-1];value=pair(c['text']());record.update(get=read,get_finish_end=value['get_finish_end']);save()
+        self.review(self.stage('post-rename-normal'),POST_RENAME_REVIEW,normal_names=names);record.update(phase='complete',review=dict(self.records[-1]),ready_ns=time.monotonic_ns());save();return record
     def dismiss(self,view,names):
         c=self.c;before=c['capture'](self.stage('before-dismiss')+'.ppm');body=self.body(c['text'](),view);was_modal=self.background(before,body)[:6]!=self.backgrounds[view][:6];after=c['anchor'](self.stage('dismiss'));c['tap']('esc',view=view)
         def changed(frame):
@@ -312,7 +348,13 @@ class Driver:
         return fresh,c['crop'](frame)
     def reopen(self,closed,path,expected_crop,label):
         from urllib.parse import quote
-        c=self.c;after=c['anchor'](self.stage('reopen'));c['chord']('ctrl','shift','t',view=self.foreground)
+        c=self.c
+        if closed==5 and path=='renamed.txt':
+            barrier=c['result'].get('rename_readiness')
+            if not barrier or(barrier.get('phase'),barrier.get('view'),barrier.get('source'),barrier.get('destination'))!=('complete',self.foreground,'arm-notes.txt','renamed.txt')or self.foreground!=self.root or'reopen_after'in barrier:raise ValueError('normal renamed listing barrier required before first history reopen')
+        name=self.stage('reopen');after=c['anchor'](name)
+        if closed==5 and path=='renamed.txt':barrier.update(reopen_action=name,reopen_after=after);(c['out']/'rename-readiness.json').write_text(json.dumps(barrier,indent=2)+'\n')
+        c['chord']('ctrl','shift','t',view=self.foreground)
         c['wait'](self.stage('reopened'),lambda f,s:(fresh:=reopened(s,closed,after))and c['native'].ready_for_view(s,fresh)and c['receipt'].response(s,'GET','/api/files/text?path='+quote(path,safe=''),after=after)and self.loaded(f,s,fresh)and c['crop'](f)==expected_crop,45)
         self.foreground=reopened(c['text'](),closed,after);self.review(self.stage('reopened-content'),{'path':path,'readable_text':label});return self.foreground
     def paste(self,view,cut):
@@ -325,7 +367,7 @@ class Driver:
         record=self.review(self.stage('rename-input'),{'dialog':'Rename','input_name':'arm-notes.txt'},point=True);c['click'](*record['input_point']);c['chord']('ctrl','a',view=root)
         for char in 'renamed.txt':c['tap']('dot'if char=='.'else char,view=root)
         self.review(self.stage('rename-intent'),{'dialog':'Rename','input_name':'renamed.txt'});after=c['anchor'](self.stage('rename-submit'));c['tap']('ret',view=root)
-        c['wait'](self.stage('renamed'),lambda f,s:c['receipt'].response(s,'POST','/api/files/rename',after=after)and self.loaded(f,s,root));self.renamed=True
+        self.rename_ready(after)
         fresh=self.reopen(closed_text,'renamed.txt',saved_crop,'native saved 71');original=c['capture'](self.stage('rename-original')+'.ppm');c['click'](180,184);c['chord']('ctrl','a',view=fresh)
         for char in 'native rename 74':c['tap']('spc'if char==' 'else char,view=fresh)
         after=c['anchor'](self.stage('rename-save'));c['chord']('ctrl','s',view=fresh);frame=c['wait'](self.stage('rename-saved'),lambda f,s:c['receipt'].response(s,'POST','/api/files/edit',after=after)and self.loaded(f,s,fresh)and c['crop'](f)!=c['crop'](original));c['click'](400,141);self.review(self.stage('rename-saved-content'),{'path':'renamed.txt','readable_text':'native rename 74','editor_caret_visible':False});saved=c['crop'](c['parse']((c['out']/self.records[-1]['capture']).read_bytes()));self.close(fresh,root);fresh=self.reopen(fresh,'renamed.txt',saved,'native rename 74');self.close(fresh,root)

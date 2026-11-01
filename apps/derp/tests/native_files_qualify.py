@@ -14,6 +14,7 @@ REVIEWS=[
  {'rows':['CopyTarget','MoveTarget','Source','arm-colors.png','arm-notes.txt','arm-tone.wav'],'normal_listing':True},
  {'dialog':'Rename','input_name':'arm-notes.txt'},
  {'dialog':'Rename','input_name':'renamed.txt'},
+ {'role':'post-rename-normal','directory':'','rows':['CopyTarget','MoveTarget','Source','arm-colors.png','arm-tone.wav','renamed.txt'],'present':'renamed.txt','absent':'arm-notes.txt','normal_listing':True},
  {'path':'renamed.txt','readable_text':'native saved 71'},
  {'path':'renamed.txt','readable_text':'native rename 74','editor_caret_visible':False},
  {'path':'renamed.txt','readable_text':'native rename 74'},
@@ -85,8 +86,8 @@ def verify_action_keys(keys,actions):
     require(transitions('-paste')==[chord('ctrl','v'),chord('ctrl','v')],'two exact native paste actions required')
 
 def view_contract(roots,views,review_views):
-    require(len(review_views)==12 and review_views[:3]==[3,3,3]and review_views[3]==review_views[4]and review_views[10]==roots[4],'review/root role differs')
-    text_views=[review_views[index]for index in (3,5,6,7,8,9,11)]
+    require(len(review_views)==13 and review_views[:4]==[3,3,3,3]and review_views[4]==review_views[5]and review_views[11]==roots[4],'review/root role differs')
+    text_views=[review_views[index]for index in (4,6,7,8,9,10,12)]
     require(len(set(text_views))==7 and not(set(text_views)&set(roots)),'distinct text/image lifetimes required')
     require(set(views)==set(roots)|set(text_views)|{4,5}and len(views)==15,'missing/arbitrary dynamic view admission')
 
@@ -140,6 +141,17 @@ def verify_selections(records,roots,stages,actions,metadata,keys,serial,frame,ba
     expected=[(roots[0],'','arm-notes.txt',['CopyTarget','MoveTarget','Source','arm-colors.png','arm-notes.txt','arm-tone.wav']),(roots[1],'','Source',['CopyTarget','MoveTarget','Source','arm-colors.png','arm-tone.wav','renamed.txt']),(roots[1],'CopyTarget','Source',['Source','keep.txt'])]
     for record,intent in zip(records,expected):
         require(previous<stages[record['row_stage']]['serial_end'],'selection record order differs');verify_selection(record,intent,stages,actions,metadata,keys,serial,frame,backgrounds,chrome,gate,receipt,shell,ppm,qmp,platform);previous=stages[record['selected_stage']]['serial_end']
+
+def verify_rename_readiness(record,stages,boundaries,actions,keys,metadata,serial,frame,review,baseline,chrome,gate,receipt,shell,ppm):
+    require(set(record)=={'phase','view','source','destination','after','post','post_finish_end','get','get_finish_end','review','ready_ns','reopen_action','reopen_after'}and(record['phase'],record['view'],record['source'],record['destination'])==('complete',3,'arm-notes.txt','renamed.txt'),'complete owned rename readiness required')
+    submits=[offset for name,offset in actions.items()if name.endswith('-rename-submit')];require(submits==[record['after']],'unique native rename action differs');post=record['post'];read=record['get'];require(post in boundaries and read in boundaries and post['view']==read['view']==3 and(post['method'],post['path'],post['after'])==('POST','/api/files/rename',record['after'])and(read['method'],read['path'],read['after'])==('GET','/api/files?virtual_browser=true&dir=&offset=0',record['post_finish_end']),'rename POST/fresh root GET boundaries differ')
+    pair=gate.rename_responses(serial[:read['serial_end']],record['after'],receipt);require(pair is not None and pair=={'post':post['receipt'],'post_finish_end':record['post_finish_end'],'get':read['receipt'],'get_finish_end':record['get_finish_end']},'rename raw request/dispatch ownership differs')
+    for boundary in(post,read):
+        stage=stages[boundary['stage']];require(stage['capture']==boundary['capture']and stage['serial_end']==boundary['serial_end'],'rename observation stage differs');observed(metadata[stage['capture']],frame(stage['capture']),boundary['seen_ns'])
+    require(post['seen_ns']<=read['seen_ns']and post['serial_end']<=read['serial_end'],'rename POST/GET host/native order differs');get_frame=frame(read['capture']);require(chrome.normal(get_frame,serial[:read['serial_end']],3,shell,receipt,baseline,6,ppm.row_centers),'fresh normal root required after rename GET')
+    require(record['review']==review and review['view']==3 and review['record']=={**gate.POST_RENAME_REVIEW,'capture':review['capture'],'inspection_sequence':review['record']['inspection_sequence'],'sha256':review['sha256']},'explicit renamed-present/old-absent review differs');entry=metadata[review['capture']];require(entry['started_ns']>metadata[read['capture']]['finished_ns']and review['serial_end']>=read['serial_end'],'renamed label review predates readback');observed(entry,frame(review['capture']),read['seen_ns']);require(chrome.normal(frame(review['capture']),serial[:review['serial_end']],3,shell,receipt,baseline,6,ppm.row_centers),'renamed listing review is modal/stale/unfocused')
+    require(type(record['ready_ns'])is int and record['ready_ns']>=entry['finished_ns']and actions.get(record['reopen_action'])==record['reopen_after']>=review['serial_end'],'normal rename barrier/reopen action order differs');following=[row for row in keys if row['serial_after']>=record['reopen_after']];chord=[('ctrl',True),('shift',True),('t',True),('t',False),('shift',False),('ctrl',False)];require(len(following)>=6 and following[0]['view']==3 and[(row['code'],row['down'])for row in following[:6]]==chord and all(row['sent_ns']>record['ready_ns']for row in following[:6]),'reopen chord sent before renamed readiness/reordered')
+    next_action=min([offset for offset in actions.values()if offset>record['reopen_after']]or[len(serial)+1]);window=[(row['code'],row['down'])for row in following if row['serial_after']<next_action];require(sum(window[index:index+6]==chord for index in range(max(0,len(window)-5)))==1,'duplicate reopen chord before next action')
 
 def qualify(capsule,pin):
     require(re.fullmatch('[0-9a-f]{64}',pin or '')and sha(child(capsule,'prepared.json'))==pin,'reviewed capsule pin differs')
@@ -207,6 +219,7 @@ def qualify(capsule,pin):
         if boundary['path']=='/api/files?virtual_browser=true&dir=&offset=0':
             checked=serial[:boundary['serial_end']];body=native.body_region_bounds(next(p[4]for p in reversed(shell.proofs(checked))if p[0]==boundary['view']));backgrounds[boundary['view']]=normal.background(frame(boundary['capture']),body)
     require(set(backgrounds)==set(roots),'missing fresh root listing baseline')
+    rename=document(capsule,'rename-readiness.json');require(rename==result.get('rename_readiness'),'rename readiness record changed');verify_rename_readiness(rename,stages,document(capsule,'native-boundaries.json'),actions,keys,metadata,serial,frame,reviews[3],backgrounds[3],chrome,gate,receipt,shell,ppm)
     geometry.authenticate_selection(data['frontend']['root'],ROOT/'artifacts/derp/clipboard-abi01/fresh')
     selections=document(capsule,'native-selections.json');require(selections==result.get('native_selections'),'modified selection records changed');qmp={row['send']['id']:row['send']for row in[json.loads(line)for line in child(capsule,'qmp.jsonl').read_text().splitlines()]if 'send'in row};platform=load('selection_platform',child(executed,'apps/derp/native_platform.py'));verify_selections(selections,roots,stages,actions,metadata,keys,serial,frame,backgrounds,chrome,gate,receipt,shell,ppm,qmp,platform)
     row_observations=document(capsule,'native-rows.json');require(row_observations==result['native_row_observations'],'row observations changed')
@@ -235,7 +248,7 @@ def qualify(capsule,pin):
     review_views=[row['view']for row in reviews]
     view_contract(roots,views,review_views)
     require(native.reopen_identity(serial,4)==(3,5),'initial saved app reopen differs')
-    for old,index in [(5,3),(review_views[3],5),(review_views[7],8)]:
+    for old,index in [(5,4),(review_views[4],6),(review_views[8],9)]:
         admission=next(row for row in launches if int(row[1])==review_views[index]);checked=serial[:reviews[index]['serial_end']]
         require(gate.reopened(checked,old,admission.start())==review_views[index],'wrong closed-history target retarget')
     # Cold text reviews must follow a new view admission and actual path GET.
@@ -247,12 +260,12 @@ def qualify(capsule,pin):
         if admission[3]=='true':
             prior=[row for row in launches if row.start()<admission.start()and row[2]==admission[2]];require(prior and gate.reopened(checked,int(prior[-1][1]),admission.start())==view,'closed-history identity/retirement differs')
     def crop(value):return b''.join(value[2][(y*value[0]+60)*3:(y*value[0]+350)*3]for y in range(176,198))
-    require(crop(frame(reviews[3]['capture']))==crop(frame(stages['native-reopened']['capture'])),'renamed closed history lost saved71')
-    require(crop(frame(reviews[4]['capture']))==crop(frame(reviews[5]['capture'])),'rename save/cold reopen glyphs differ')
-    require(len({crop(frame(reviews[index]['capture']))for index in (6,7,8,9)})==1,'original/copy/moved/reopened payload glyphs differ')
+    require(crop(frame(reviews[4]['capture']))==crop(frame(stages['native-reopened']['capture'])),'renamed closed history lost saved71')
+    require(crop(frame(reviews[5]['capture']))==crop(frame(reviews[6]['capture'])),'rename save/cold reopen glyphs differ')
+    require(len({crop(frame(reviews[index]['capture']))for index in (7,8,9,10)})==1,'original/copy/moved/reopened payload glyphs differ')
     for path,suffix in [('/api/files/rename','-rename-submit'),('/api/files/edit','-rename-save')]:
         anchors=[offset for name,offset in actions.items()if name.endswith(suffix)];require(len(anchors)==1,'unique mutation action required')
-        response=receipt.response(serial[:reviews[4]['serial_end']],'POST',path,after=anchors[0]);require(response and response['generation']==2,'missing native rename/replacement write')
+        response=receipt.response(serial[:reviews[5]['serial_end']],'POST',path,after=anchors[0]);require(response and response['generation']==2,'missing native rename/replacement write')
     for stage,method,path,after in [('native-library','GET','/api/config',0),('native-library','GET','/api/files?virtual_browser=true&dir=&offset=0',0),('native-text','GET','/api/files/text?path=arm-notes.txt',0),('native-saved','POST','/api/files/edit',stages['native-text']['serial_end']),('native-reopened','GET','/api/files/text?path=arm-notes.txt',stages['retired-4']['serial_end'])]:
         response=receipt.response(serial[:stages[stage]['serial_end']],method,path,after=after);require(response and response['generation']==2,'initial exact native path receipt missing')
     image_admission=next(row for row in launches if int(row[1])==reviews[-1]['view']);response=receipt.response(serial[:reviews[-1]['serial_end']],'GET','/api/media/arm-colors.png',after=image_admission.end());require(response and response['generation']==2,'fresh actual native image request missing')
@@ -271,7 +284,7 @@ def qualify(capsule,pin):
     require(not ppm.CRASH.search(serial)and not re.search(r'\bAluminOS-(?:gc|vm)-invalid-root\b|GCROOT[^\n]*invalid|invalid root',serial,re.I),'guest fatal/invalid root')
     require(document(capsule,'kvm.json')=={'enabled':True,'present':True},'actual KVM required')
     require(all(row.get('exit')is not None and 'error'not in row for row in result['cleanup'])and {row['name']for row in result['cleanup']}=={'qemu','fixture'},'owned process cleanup incomplete')
-    names=['prepared.json','result.json','stages.json','actions.json','serial.log','fixture.log','qmp.jsonl','run.claim','run-inputs.json','data-receipt.json','host-manifest.json','host-source-manifest.json','capture-metadata.json','physical-keys.json','native-boundaries.json','native-rows.json','native-selections.json','library-focus.json','executed-helpers/manifest.json','selection-checkpoint.json','selection-reviewed.json','selection-committed-checkpoint.json','selection-committed-reviewed.json','kvm.json','saved-before-close.ppm',*metadata,*[row['review']+'-reviewed.json'for row in reviews],*[row['review']+'-checkpoint.json'for row in reviews],*[path.name for path in capsule.glob('*-refresh-*.json')]]
+    names=['prepared.json','result.json','stages.json','actions.json','serial.log','fixture.log','qmp.jsonl','run.claim','run-inputs.json','data-receipt.json','host-manifest.json','host-source-manifest.json','capture-metadata.json','physical-keys.json','native-boundaries.json','native-rows.json','native-selections.json','rename-readiness.json','library-focus.json','executed-helpers/manifest.json','selection-checkpoint.json','selection-reviewed.json','selection-committed-checkpoint.json','selection-committed-reviewed.json','kvm.json','saved-before-close.ppm',*metadata,*[row['review']+'-reviewed.json'for row in reviews],*[row['review']+'-checkpoint.json'for row in reviews],*[path.name for path in capsule.glob('*-refresh-*.json')]]
     return {'passed':True,'scope':'short physical native RAM rename/history/save/copy/move/cold-reopen/PNG/full-retirement workflow','candidate':CANDIDATE,'kernel_sha256':prepared['kernel_sha256'],'data_receipt_sha256':prepared['data_receipt_sha256'],'source_manifest_sha256':prepared['source_manifest_sha256'],'host_revision':prepared['host_revision'],'host_manifest_sha256':prepared['host_manifest_sha256'],'host_source_manifest_sha256':prepared['host_source_manifest_sha256'],'executed_geometry_sha256':helpers['apps/derp/native_file_geometry.py'],'jobs':jobs,'cold_reads':cold,'retired_views':views,'reviews':len(reviews),'physical_transitions':len(keys),'outside_app_api_requests':0,'evidence_sha256':{name:sha(child(capsule,name))for name in names},'qualifier_sha256':sha(Path(__file__)),'full_backend_parity':False,'gc_stability_acceptance':False,'audio_acceptance':False,'capacity_acceptance':False,'default_promotion':False}
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('capsule',type=Path);parser.add_argument('output',type=Path);parser.add_argument('--prepared-sha256',required=True);args=parser.parse_args();capsule=args.capsule.absolute();out=args.output.absolute()
