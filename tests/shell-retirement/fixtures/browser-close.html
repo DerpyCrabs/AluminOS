@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>Retirement waiting</title>
+<style>
+body{margin:24px;background:#e4edf5;color:#172536;font:22px sans-serif}
+h1{margin:0;font-size:26px}#ready{position:absolute;left:24px;top:80px;width:320px;height:80px;background:rgb(180,50,70);color:white;padding:8px;box-sizing:border-box}
+iframe{position:absolute;left:24px;top:190px;width:550px;height:280px;border:4px solid #172536}
+</style>
+<h1>Controlled browser retirement</h1><div id="ready">Waiting for owned resources</div>
+<script>
+'use strict';
+const depth=Number(new URL(location.href).searchParams.get('depth')||0);
+if (!Number.isInteger(depth)||depth<0||depth>2) throw new Error('invalid fixture depth');
+const marker=document.getElementById('ready');
+const state={fetch:false,idle:false,mutation:false,microtask:false,child:depth===2};
+let announced=false;
+function ready(){
+ if(announced||!Object.values(state).every(Boolean))return;
+ announced=true;document.title='Retirement ready depth='+depth;
+ marker.textContent='Ready depth '+depth+' / owned fetch pending';
+ marker.style.background='rgb(30,160,80)';
+ if(depth)parent.postMessage({type:'shell-retirement-ready',depth},location.origin);
+}
+// One streamed response per document remains pending through close. The normal
+// copied backend owns this SSE route; the hard deadline bounds an unclosed page.
+const controller=new AbortController();
+const deadline=setTimeout(()=>controller.abort(),120000);
+fetch('/api/events/stream',{signal:controller.signal}).then(response=>{
+ if(!response.ok)throw new Error('stream status '+response.status);
+ state.fetch=true;ready();return response.text();
+}).then(()=>{marker.textContent='Unexpected stream completion';marker.style.background='rgb(180,50,70)';},()=>{}).finally(()=>clearTimeout(deadline));
+requestIdleCallback(()=>{state.idle=true;ready();},{timeout:1000});
+const observer=new MutationObserver(()=>{state.mutation=true;ready();});
+observer.observe(marker,{attributes:true,attributeFilter:['data-probe']});
+queueMicrotask(()=>{state.microtask=true;marker.setAttribute('data-probe','once');ready();});
+if(depth<2){
+ const child=document.createElement('iframe');child.title='Retirement child '+(depth+1);
+ addEventListener('message',event=>{
+  if(event.origin!==location.origin||event.source!==child.contentWindow||event.data?.type!=='shell-retirement-ready'||event.data.depth!==depth+1)return;
+  state.child=true;ready();
+ });
+ child.src='/assets/shell-retirement.html?depth='+(depth+1);document.body.appendChild(child);
+}
+</script>
