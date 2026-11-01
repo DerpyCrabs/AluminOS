@@ -59,6 +59,20 @@ class RowObservation(unittest.TestCase):
             def wait(name,predicate):self.assertTrue(predicate(frame,'current native body'));return frame
             context={'out':out,'result':result,'stages':{'row':stage},'last_completed':{13:90},'wait':wait};driver=gate.Driver(context);driver.observed_after[13]=95;driver.observed_rows=lambda f,s,v,n:(v,n)==(13,2)
             self.assertEqual(driver.rows_wait('row',13,2),frame);rows=json.loads((out/'native-rows.json').read_text());self.assertEqual(rows,result['native_row_observations']);self.assertEqual(rows,[{'stage':'row','view':13,'count':2,'capture':'row.ppm','serial_end':101,'completed_ns':95}])
+class FinalImageRow(unittest.TestCase):
+    def test_files_image_uses_fresh_driver_row_and_basic_preserves_icon_point(self):
+        from types import SimpleNamespace
+        spec=importlib.util.spec_from_file_location('native_file_host_controls',Path(__file__).parents[1]/'native_host.py');host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host);events=[];cached=(2,2,b'old'*4)
+        driver=SimpleNamespace(names=lambda directory:['arm-colors.png'],row=lambda view,names,name:(events.append((view,names,name))or(123,456)))
+        import ast
+        tree=ast.parse(Path(host.__file__).read_text());main=next(node for node in tree.body if isinstance(node,ast.FunctionDef)and node.name=='main');assignments=[node for node in ast.walk(main)if isinstance(node,ast.Assign)and any(isinstance(target,ast.Name)and target.id=='point'for target in node.targets)];self.assertEqual(len(assignments),1)
+        code=compile(ast.Module(body=assignments,type_ignores=[]),host.__file__,'exec')
+        env={'image_point':host.image_point,'frame':cached,'file_driver':driver,'library_view':16,'icon_row':lambda *args:(_ for _ in ()).throw(AssertionError('cached icon frame used'))};exec(code,env)
+        self.assertEqual(env['point'],(123,456));self.assertEqual(events,[(16,['arm-colors.png'],'arm-colors.png')])
+        import copy
+        mutant=copy.deepcopy(assignments[0]);mutant.value.args[1]=ast.Constant(value=None);mutant=ast.fix_missing_locations(ast.Module(body=[mutant],type_ignores=[]))
+        with self.assertRaisesRegex(AssertionError,'cached icon frame used'):exec(compile(mutant,host.__file__,'exec'),env)
+        env.update(file_driver=None,library_view=3,icon_row=lambda frame,kind:42 if frame is cached and kind=='image'else None);exec(code,env);self.assertEqual(env['point'],(200,42))
 class ReturnedFreshFrame(unittest.TestCase):
     def test_new_root_baseline_uses_returned_observed_frame_not_initial_wait(self):
         from types import SimpleNamespace

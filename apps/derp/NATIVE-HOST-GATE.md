@@ -168,3 +168,10 @@ python3 -B apps/derp/tests/native_files_qualify.py \
   artifacts/derp/FILES/capsule artifacts/derp/FILES-qualification.json \
   --prepared-sha256 REVIEWED_FILES_CAPSULE_SHA256
 ```
+
+
+The files-only final PNG selection also passes through the same fresh measured
+row gate; its inherited generic icon crop is used only by Basic. The cached-frame
+negative and fresh driver point/unchanged Basic controls are retained in
+`native-file-image-row-red01.log` and `native-file-driver-controls17.log` (20, actual call-site and cached-branch mutation).
+No image, guest or historical capsule was changed by this host-only followup.

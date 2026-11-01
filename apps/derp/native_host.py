@@ -12,6 +12,10 @@ ROOT=Path(__file__).resolve().parents[2]
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 inputs=load('native_host_inputs',ROOT/'apps/derp/native_host_inputs.py');receipt=load('native_host_oracle',ROOT/'apps/derp/native_host_oracle.py');platform=load('native_platform',ROOT/'apps/derp/native_platform.py');shell=load('native_shell_oracle',ROOT/'scripts/shell_oracle.py');mode=load('native_qmp',ROOT/'scripts/test-gpu-mode.py');ppm=load('native_ppm',ROOT/'tests/desktop-ux/oracle.py');native=load('native_app_oracle',ROOT/'apps/derp/native_oracle.py');image=load('native_image_oracle',ROOT/'apps/derp/image_oracle.py');files=load('native_file_gate',ROOT/'apps/derp/native_file_gate.py')
+def image_point(frame,driver,view,icon_row):
+    # Files uses the same fresh normal-listing gate as every measured row.
+    return driver.row(view,driver.names(''),'arm-colors.png')if driver is not None else(200,icon_row(frame,'image'))
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('output',type=Path);parser.add_argument('--invocation',type=Path);parser.add_argument('--template',type=Path);parser.add_argument('--kernel-sha256');parser.add_argument('--candidate',help='explicit closed ARM candidate id@sha256 for preparation only');parser.add_argument('--workflow',choices=('basic','files'));parser.add_argument('--data-receipt',type=Path);parser.add_argument('--data-sha256');parser.add_argument('--prepared-sha256');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--run-prepared',action='store_true');a=parser.parse_args();out=a.output.absolute()
     if a.prepare_only==a.run_prepared:parser.error('choose preparation only or run the reviewed prepared capsule')
@@ -169,7 +173,7 @@ def main():
                 if workflow['workflow']=='files':
                     context={'out':out,'inputs':inputs,'result':result,'stages':stages,'text':text,'capture':capture,'parse':ppm.parse_ppm,'loaded':loaded,'wait':wait,'anchor':anchor,'click':click,'press':press,'tap':tap,'chord':chord,'crop':crop,'rows':ppm.row_centers,'focused_bounds':ppm.focused_bounds,'body_bounds':ppm.body_bounds,'observation':observation,'last_completed':last_completed,'deadline':run_deadline,'native':native,'receipt':receipt,'shell':shell,'alive':lambda:process.poll()is None and(run_deadline is None or time.monotonic()<run_deadline)and 'TEST FAIL'not in text()and 'VERIFICATION FAILED'not in text()}
                     file_driver=files.Driver(context);library_view=file_driver.run(identity[1],crop(saved))
-                frame=wait('library-before-image',lambda f,s:loaded(f,s,library_view)and icon_row(f,'image'));image_after=anchor('image-open');click(200,icon_row(frame,'image'))
+                frame=wait('library-before-image',lambda f,s:loaded(f,s,library_view)and icon_row(f,'image'));point=image_point(frame,file_driver,library_view,icon_row);image_after=anchor('image-open');click(*point)
                 image_view=identity[1]+1 if file_driver is None else None
                 def image_ready(frame,s):
                     nonlocal image_view
