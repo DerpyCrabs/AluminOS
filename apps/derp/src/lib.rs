@@ -7,6 +7,7 @@ pub mod native_backend;
 pub mod file_jobs;
 pub mod local;
 pub mod preferences;
+pub mod path_targets;
 use alloc::{string::String,vec::Vec};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error { Path, Capacity, Unknown, State, Empty, Namespace, Exhausted }
@@ -53,7 +54,7 @@ pub use aluminos_desktop::shell::{AppWindowId as AppId, ViewId};
 pub struct CloseToken { app:AppId, sequence:u64 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Phase { Loading, Ready, Closing(CloseToken,bool), Closed }
-struct Entry { id:AppId, target:Target, phase:Phase }
+struct Entry { id:AppId, target:Target, phase:Phase, target_current:bool }
 pub struct Applications { entries:Vec<Entry>, capacity:Option<usize>, next:u64, sequence:u64 }
 impl Applications {
     pub fn new(capacity:usize)->Self {Self {entries:Vec::new(),capacity:Some(capacity),next:1,sequence:1}}
@@ -67,10 +68,10 @@ impl Applications {
         Target::validate(&target.path,target.kind)?;
         self.reserve_open()?;
         let id=AppId(self.next); self.next=self.next.checked_add(1).ok_or(Error::Exhausted)?;
-        self.entries.push(Entry{id,target,phase:Phase::Loading}); Ok(id)
+        self.entries.push(Entry{id,target,phase:Phase::Loading,target_current:true}); Ok(id)
     }
     pub fn ready(&mut self,id:AppId)->Result<Target,Error> {
-        let e=self.entry(id)?; if e.phase!=Phase::Loading {return Err(Error::State);}
+        let e=self.entry(id)?; if e.phase!=Phase::Loading||!e.target_current {return Err(Error::State);}
         let target=Target::new(&e.target.path,e.target.kind,e.target.reader)?;
         e.phase=Phase::Ready; Ok(target)
     }
@@ -100,7 +101,7 @@ impl Applications {
     pub fn reopen(&mut self,id:AppId)->Result<(),Error> {
         if !self.entries.iter().any(|e|e.id==id) {return Err(Error::Unknown);}
         self.admit()?;
-        let e=self.entry(id)?; if e.phase!=Phase::Closed {return Err(Error::State);}
+        let e=self.entry(id)?; if e.phase!=Phase::Closed||!e.target_current {return Err(Error::State);}
         e.phase=Phase::Loading; Ok(())
     }
 }
@@ -172,6 +173,7 @@ pub struct Windows { service:Service }
 #[derive(Clone,Copy)]
 pub struct WindowClose { policy:CloseToken, shell:aluminos_desktop::shell::CloseToken }
 impl Windows {
+    pub fn namespace(&self)->&str { &self.service.namespace }
     pub fn new(capacity:usize,namespace:&str)->Result<Self,Error> {
         Ok(Self {service:Service::new(capacity,namespace)?})
     }
@@ -180,7 +182,7 @@ impl Windows {
         Target::validate(&target.path,target.kind)?;
         self.service.apps.reserve_open()?;
         let id=registry.create(desktop,aluminos_desktop::shell::WindowRole::Application,bounds,aluminos_scene::Color::rgba(255,255,255,255)).map_err(|_|Error::State)?;
-        self.service.apps.entries.push(Entry{id,target,phase:Phase::Loading});
+        self.service.apps.entries.push(Entry{id,target,phase:Phase::Loading,target_current:true});
         Ok(id)
     }
     pub fn view(&self,registry:&aluminos_desktop::shell::Registry,id:AppId)->Option<ViewId> {self.service.apps.target(id).ok()?;registry.view(id)}
@@ -213,8 +215,14 @@ impl Windows {
         registry.finish_close(desktop,token.shell,ready).map_err(|_|Error::State)?;
         self.service.apps.finish_close(token.policy,ready)
     }
+    /// Closed launch policy; invalidated history cannot admit another view.
+    pub fn closed_target(&self,id:AppId)->Result<&Target,Error> {
+        let entry=self.service.apps.entries.iter().find(|entry|entry.id==id).ok_or(Error::Unknown)?;
+        if entry.phase!=Phase::Closed||!entry.target_current {return Err(Error::State);}
+        Ok(&entry.target)
+    }
     pub fn reopen(&mut self,desktop:&mut aluminos_desktop::Desktop,registry:&mut aluminos_desktop::shell::Registry,id:AppId)->Result<ViewId,Error> {
-        if self.service.apps.entry(id)?.phase!=Phase::Closed {return Err(Error::State);}
+        let entry=self.service.apps.entry(id)?;if entry.phase!=Phase::Closed||!entry.target_current {return Err(Error::State);}
         self.service.apps.admit()?;
         let view=registry.reopen(desktop,id).map_err(|_|Error::State)?;
         self.service.apps.entry(id)?.phase=Phase::Loading;
@@ -256,7 +264,7 @@ impl Windows {
 
 impl Windows {
     pub fn last_closed(&self)->Option<AppId> {
-        self.service.apps.entries.iter().rev().find(|e|e.phase==Phase::Closed).map(|e|e.id)
+        self.service.apps.entries.iter().rev().find(|e|e.phase==Phase::Closed&&e.target_current).map(|e|e.id)
     }
     /// Failed reopen retains its target/history and consumes the attempted view.
     /// Only an explicit no-producer factory result authorizes immediate rollback.

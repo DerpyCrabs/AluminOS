@@ -110,7 +110,7 @@ impl<F:aluminos_filesystem::AtomicTransfer> Library<F>{
 pub(crate) fn valid_relative(path:&str,root:bool)->bool{
     (root&&path.is_empty())||(!path.is_empty()&&!path.starts_with('/')&&!path.chars().any(|c|c.is_control()||c=='\\')&&!path.split('/').any(|part|part.is_empty()||part=="."||part==".."))
 }
-fn media_kind(path:&str)->Kind{
+pub(crate) fn media_kind(path:&str)->Kind{
     let name=path.rsplit('/').next().unwrap_or(path);
     if ["makefile","dockerfile","readme","license",".bashrc",".zshrc",".profile",".bash_profile",".bash_logout",".gitignore",".gitattributes",".editorconfig",".env",".npmrc"].iter().any(|special|name.eq_ignore_ascii_case(special))||name.get(..5).is_some_and(|prefix|prefix.eq_ignore_ascii_case(".env.")){return Kind::Text;}
     let kind=crate::associations::classify(path,false).unwrap_or(Kind::Other);

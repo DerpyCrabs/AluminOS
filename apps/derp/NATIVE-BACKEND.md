@@ -314,3 +314,23 @@ path handler accepts two moves and one removal. Raw:
 Receipt SHAac10593cc9ab64c5d068162def7f6f10b4060efa41c9a10fb983dcdd78e56e1e.
 These source/component results do not qualify a frozen compiled frontend ABI or
 native retained-target close/reopen after rename; those gates remain open.
+
+Prepared retained-target transactions (pure component)
+
+`Applications`/`Windows::prepare_path_change` own a fallible draft for a canonical
+component-prefix move or removal. `commit_path_change_with` validates every
+affected AppId, target and phase, holds the existing exclusive policy borrow
+across an atomic native storage operation, then publishes without allocation.
+Storage failure returns the complete draft. Loading/ready/closing/closed phases,
+close tokens, reader flags and live window/view identities survive moves;
+association follows the destination name, while directories remain directories.
+Deleted/replaced destination targets retain active lifetime identity and their
+original path, but cannot ready/reopen or reappear in closed history. Reusing a
+path does not revive invalidated history. `closed_target` rejects invalidated
+history; `namespace` exposes the existing service identity for admission.
+
+Spark3 lifecycle21/transfer14 pass, including every draft allocation failure,
+real filesystem allocation rollback and retry with the returned draft. Raw
+`artifacts/derp/native-path-targets-{red01,green01,green02,green03}.log`.
+Root/State routing and queued-open Library revision admission are not installed
+by this pure component. No rendered rename/reopen or fresh clipboard guest claim.

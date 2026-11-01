@@ -261,3 +261,59 @@ fn failed_reopen_retains_closed_target_and_never_reuses_attempted_view() {
     assert_eq!(windows.ready(&registry,retry).unwrap(),directory("Media"));
     assert_eq!(windows.abort_unpublished_reopen(&mut desktop,&mut registry,app,ProducerState::NeverStarted),Err(Error::State));
 }
+
+#[test]
+fn prepared_path_updates_preserve_loading_ready_closing_and_closed_window_identity(){
+    use aluminos_derp::path_targets::Mutation;
+    use aluminos_desktop::{Desktop,shell::Registry};use aluminos_scene::Rect;
+    let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(1);let mut windows=Windows::memory_backed("native").unwrap();let bounds=Rect{x:20,y:40,width:640,height:480};
+    let loading=windows.open(&mut desktop,&mut registry,Target::new("Old/load.txt",Kind::Text,false).unwrap(),bounds).unwrap();let loading_view=windows.view(&registry,loading).unwrap();
+    let ready=windows.open(&mut desktop,&mut registry,Target::new("Old/photo.JPG",Kind::Image,true).unwrap(),bounds).unwrap();let ready_view=windows.view(&registry,ready).unwrap();windows.ready(&registry,ready_view).unwrap();
+    let closing=windows.open(&mut desktop,&mut registry,Target::new("Old/movie.mp4",Kind::Video,false).unwrap(),bounds).unwrap();let closing_view=windows.view(&registry,closing).unwrap();windows.ready(&registry,closing_view).unwrap();let close=windows.begin_close(&mut registry,closing_view).unwrap();
+    let closed=windows.open(&mut desktop,&mut registry,Target::new("Old/book.epub",Kind::Reader,true).unwrap(),bounds).unwrap();let closed_view=windows.view(&registry,closed).unwrap();windows.ready(&registry,closed_view).unwrap();let token=windows.begin_close(&mut registry,closed_view).unwrap();windows.finish_close(&mut desktop,&mut registry,token,true).unwrap();
+    let update=windows.prepare_path_change("native",Mutation::Move{source:"Old",destination:"New",replace:false}).unwrap();assert_eq!(update.affected(),4);windows.commit_path_change_with(update,||Ok::<(),()>(())).unwrap();
+    assert_eq!(windows.view(&registry,loading),Some(loading_view));assert_eq!(windows.ready(&registry,loading_view).unwrap().path,"New/load.txt");assert_eq!(windows.target(&registry,ready_view).unwrap(),&Target::new("New/photo.JPG",Kind::Image,true).unwrap());assert_eq!(windows.view(&registry,ready),Some(ready_view));
+    assert!(!windows.finish_close(&mut desktop,&mut registry,close,false).unwrap());assert_eq!(windows.target(&registry,closing_view).unwrap().path,"New/movie.mp4");assert_eq!(windows.last_closed(),Some(closed));assert_eq!(windows.closed_target(closed).unwrap().path,"New/book.epub");
+    let reopened=windows.reopen(&mut desktop,&mut registry,closed).unwrap();assert_ne!(reopened,closed_view);let target=windows.ready(&registry,reopened).unwrap();assert_eq!(target,Target::new("New/book.epub",Kind::Reader,true).unwrap());
+    let update=windows.prepare_path_change("native",Mutation::Move{source:"New/load.txt",destination:"image.PNG",replace:false}).unwrap();windows.commit_path_change_with(update,||Ok::<(),()>(())).unwrap();assert_eq!(windows.target(&registry,loading_view).unwrap().kind,Kind::Image);
+}
+#[test]
+fn deleted_or_replaced_targets_never_reopen_history_or_retarget_unrelated_active_views(){
+    use aluminos_derp::path_targets::Mutation;
+    use aluminos_desktop::{Desktop,shell::Registry};use aluminos_scene::Rect;
+    let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(1);let mut windows=Windows::memory_backed("native").unwrap();let bounds=Rect{x:20,y:40,width:640,height:480};
+    let source=windows.open(&mut desktop,&mut registry,Target::new("Old/note.txt",Kind::Text,true).unwrap(),bounds).unwrap();let source_view=windows.view(&registry,source).unwrap();windows.ready(&registry,source_view).unwrap();let token=windows.begin_close(&mut registry,source_view).unwrap();windows.finish_close(&mut desktop,&mut registry,token,true).unwrap();
+    let dest=windows.open(&mut desktop,&mut registry,Target::new("New/note.txt",Kind::Text,false).unwrap(),bounds).unwrap();let dest_view=windows.view(&registry,dest).unwrap();windows.ready(&registry,dest_view).unwrap();
+    let unrelated=windows.open(&mut desktop,&mut registry,Target::new("Newer/note.txt",Kind::Text,false).unwrap(),bounds).unwrap();let unrelated_view=windows.view(&registry,unrelated).unwrap();windows.ready(&registry,unrelated_view).unwrap();
+    let update=windows.prepare_path_change("native",Mutation::Move{source:"Old",destination:"New",replace:true}).unwrap();windows.commit_path_change_with(update,||Ok::<(),()>(())).unwrap();
+    assert_eq!(windows.app_for_view(&registry,dest_view),Ok(dest));assert_eq!(windows.target(&registry,dest_view).unwrap().path,"New/note.txt");assert_eq!(windows.target(&registry,unrelated_view).unwrap().path,"Newer/note.txt");
+    let token=windows.begin_close(&mut registry,dest_view).unwrap();windows.finish_close(&mut desktop,&mut registry,token,true).unwrap();assert_eq!(windows.last_closed(),Some(source));assert_eq!(windows.closed_target(dest),Err(Error::State));assert_eq!(windows.reopen(&mut desktop,&mut registry,dest),Err(Error::State));
+    let update=windows.prepare_path_change("native",Mutation::Remove("New")).unwrap();windows.commit_path_change_with(update,||Ok::<(),()>(())).unwrap();assert_eq!(windows.last_closed(),None);assert_eq!(windows.reopen(&mut desktop,&mut registry,source),Err(Error::State));
+    assert_eq!(windows.app_for_view(&registry,unrelated_view),Ok(unrelated));
+}
+
+#[test]
+fn stale_target_drafts_reject_phase_changes_and_new_affected_apps_before_storage(){
+    use aluminos_derp::path_targets::{Mutation,CommitError};use std::cell::Cell;
+    let mut apps=Applications::memory_backed();let first=apps.open(directory("Old")).unwrap();let update=apps.prepare_path_change(Mutation::Move{source:"Old",destination:"New",replace:false}).unwrap();apps.ready(first).unwrap();let called=Cell::new(false);
+    assert!(matches!(apps.commit_path_change_with(update,||{called.set(true);Ok::<(),()>(())}),Err(CommitError::Stale(_))));assert!(!called.get());assert_eq!(apps.target(first).unwrap().path,"Old");
+    let update=apps.prepare_path_change(Mutation::Move{source:"Old",destination:"New",replace:false}).unwrap();apps.open(directory("Old/child")).unwrap();assert!(matches!(apps.commit_path_change_with(update,||{called.set(true);Ok::<(),()>(())}),Err(CommitError::Stale(_))));assert!(!called.get());
+}
+#[test]
+fn invalidated_loading_views_remain_live_closeable_and_are_never_revived_by_path_reuse(){
+    use aluminos_derp::path_targets::Mutation;use aluminos_desktop::{Desktop,shell::Registry};use aluminos_scene::Rect;
+    let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(1);let mut windows=Windows::memory_backed("native").unwrap();let bounds=Rect{x:20,y:40,width:640,height:480};
+    let old=windows.open(&mut desktop,&mut registry,Target::new("Old/file.txt",Kind::Text,true).unwrap(),bounds).unwrap();let old_view=windows.view(&registry,old).unwrap();let update=windows.prepare_path_change("native",Mutation::Remove("Old")).unwrap();windows.commit_path_change_with(update,||Ok::<(),()>(())).unwrap();
+    assert_eq!(windows.ready(&registry,old_view),Err(Error::State));assert_eq!(windows.app_for_view(&registry,old_view),Ok(old));assert_eq!(windows.view(&registry,old),Some(old_view));
+    let fresh=windows.open(&mut desktop,&mut registry,Target::new("Old/file.txt",Kind::Text,false).unwrap(),bounds).unwrap();let fresh_view=windows.view(&registry,fresh).unwrap();let update=windows.prepare_path_change("native",Mutation::Move{source:"Old",destination:"New",replace:false}).unwrap();assert_eq!(update.affected(),1);windows.commit_path_change_with(update,||Ok::<(),()>(())).unwrap();
+    assert_eq!(windows.target(&registry,old_view).unwrap().path,"Old/file.txt");assert_eq!(windows.ready(&registry,fresh_view).unwrap().path,"New/file.txt");let close=windows.begin_close(&mut registry,old_view).unwrap();windows.finish_close(&mut desktop,&mut registry,close,true).unwrap();assert_eq!(windows.last_closed(),None);assert_eq!(windows.reopen(&mut desktop,&mut registry,old),Err(Error::State));
+}
+
+#[test]
+fn retargeting_a_closing_loading_directory_preserves_veto_and_directory_association(){
+    use aluminos_derp::path_targets::Mutation;
+    let mut apps=Applications::memory_backed();let app=apps.open(directory("Old")).unwrap();let close=apps.begin_close(app).unwrap();
+    let update=apps.prepare_path_change(Mutation::Move{source:"Old",destination:"Folder.PNG",replace:false}).unwrap();apps.commit_path_change_with(update,||Ok::<(),()>(())).unwrap();
+    assert!(!apps.finish_close(close,false).unwrap());assert_eq!(apps.ready(app).unwrap(),directory("Folder.PNG"));
+    assert_eq!(apps.finish_close(close,true),Err(Error::State));
+}

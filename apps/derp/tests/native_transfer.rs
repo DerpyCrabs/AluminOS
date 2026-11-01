@@ -229,3 +229,29 @@ mod path_preferences{
         }assert!(reached&&rejected>=6);
     }
 }
+
+mod retained_targets{
+    use super::*;use aluminos_derp::{Windows,Target,Kind,Error as AppError,path_targets::{Mutation,CommitError}};
+    use aluminos_desktop::{Desktop,shell::Registry};use aluminos_scene::Rect;
+    fn windows()->(Windows,Desktop,Registry,aluminos_derp::ViewId){let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(1);let mut windows=Windows::memory_backed("native").unwrap();let id=windows.open(&mut desktop,&mut registry,Target::new("folder/notes.txt",Kind::Text,true).unwrap(),Rect{x:20,y:40,width:640,height:480}).unwrap();let view=windows.view(&registry,id).unwrap();windows.ready(&registry,view).unwrap();(windows,desktop,registry,view)}
+    #[test]
+    fn every_retained_target_draft_allocation_rejects_without_state_change_or_namespace_escape(){
+        let mut reached=false;let mut rejected=0;
+        for allocation in 1..64{
+            let(windows,_desktop,registry,view)=windows();FAIL_AT.with(|v|v.set(allocation));let result=windows.prepare_path_change("native",Mutation::Move{source:"folder",destination:"renamed",replace:false});let left=FAIL_AT.with(|v|v.replace(0));
+            if left!=0{assert_eq!(result.unwrap().affected(),1);reached=true;break;}rejected+=1;assert!(matches!(result,Err(AppError::Capacity)));assert_eq!(windows.target(&registry,view).unwrap().path,"folder/notes.txt");assert_eq!(windows.app_for_view(&registry,view).unwrap().0,1);
+        }assert!(reached&&rejected>=6);
+        let(windows,_,_,_)=windows();FAIL_AT.with(|v|v.set(1));let result=windows.prepare_path_change("other",Mutation::Remove("folder"));let left=FAIL_AT.with(|v|v.replace(0));assert_eq!(left,1);assert!(matches!(result,Err(AppError::Namespace)));
+    }
+    #[test]
+    fn actual_atomic_storage_failure_returns_exact_target_draft_and_retains_reader_then_retries(){
+        let mut reached=false;let mut rejected=0;
+        for allocation in 1..80{
+            let(mut windows,_desktop,registry,view)=windows();let mut lib=library(true);let reader=lib.reader("folder/notes.txt").unwrap();let update=windows.prepare_path_change("native",Mutation::Move{source:"folder",destination:"renamed",replace:false}).unwrap();
+            FAIL_AT.with(|v|v.set(allocation));let result=windows.commit_path_change_with(update,||lib.transfer_entry("folder","renamed",TransferMode::Move,false));let left=FAIL_AT.with(|v|v.replace(0));
+            if left!=0{result.unwrap();assert_eq!(windows.target(&registry,view).unwrap().path,"renamed/notes.txt");reached=true;break;}
+            rejected+=1;let update=match result{Err(CommitError::Operation{error:BackendError::Capacity,update})=>update,other=>panic!("unexpected result {other:?}")};assert_eq!(windows.target(&registry,view).unwrap().path,"folder/notes.txt");assert_eq!(lib.reader("folder/notes.txt").unwrap().bytes().as_ptr(),reader.bytes().as_ptr());
+            windows.commit_path_change_with(update,||lib.transfer_entry("folder","renamed",TransferMode::Move,false)).unwrap();let target=windows.target(&registry,view).unwrap();assert_eq!(target.path,"renamed/notes.txt");assert!(target.reader);assert_eq!(reader.bytes(),b"original");
+        }assert!(reached&&rejected>=6);
+    }
+}
