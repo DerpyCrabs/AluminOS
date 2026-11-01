@@ -328,6 +328,18 @@ The standalone native probe also begins with an event-only wait, explicitly
 woken by the foreground scheduler after eight bounded polls; it must return
 `Woken` with zero WFI attempts before the existing 7,000 timed waits.
 
+That actual one-CPU/512MiB ARM KVM probe passes in the parent's
+`AluminOS-parent-idle-event-20261101` tree. Invocation
+`target/xtask/logs/run-1793491504668384897-422878` records the explicit wake
+after eight polls with zero WFI, all 7,000 correct timed outcomes, and owned
+exit 0 without timeout. Independent `primary_idle_oracle.py check --policy deadline`
+accepts the lifecycle, raw samples and frozen sources (`artifacts/event-probe-replay01.json`).
+The only QMP commands are capabilities and cont; the wake is an explicit
+foreground scheduler operation, not a claimed physical device IRQ. This is a
+correctness check, not a new matched timing acceptance: p99 for the 10ms and
+16ms classes exceeds 1ms. Those distributions remain in the raw log; earlier
+matched timing and activity CPU/input results are unchanged.
+
 Run only on the assigned ARM runner, with existing pinned tools and two jobs:
 
 ```sh
