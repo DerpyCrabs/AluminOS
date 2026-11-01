@@ -183,10 +183,10 @@ reader/backing identities. Original/final baseline reds, a rejected missing-dirt
 mutation, raw logs and source hashes remain under the owned Spark2 tree in
 `artifacts/ui-clean-flush/`. Generated output is not committed.
 
-### Pending integrated validation plan (not executed)
+### Integrated validation (ARM check passed; popup pending)
 
-After parent source/input review, use a fresh ignored owned snapshot of combined
-main, explicit `contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411`,
+The released combined check used a fresh ignored owned snapshot of main
+`048863ff`, explicit `contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411`,
 standard-frozen authenticated browser inputs, unchanged selector assets4607,
 fixture80a80 and legacy idle. No allocator/runtime promotion or Apps backend is
 part of this repair. With the frozen input directory and existing pinned SDK/
@@ -208,4 +208,13 @@ pixel proofs and QMP quit/exit0. Inspect before/open/dismissed scanouts for popu
 clipping and body restoration; preserve exact source/ELF/input/helper pins and
 all failures. This is a one-body popup gate, not two-view/stability/performance
 acceptance. The two-view geometry matrix remains executable host evidence.
-No new qualification mode, image or guest has been prepared for this plan.
+The ARM check passed in 20.36 seconds. All eight actual shell/Derp C++ units
+produced objects; their commands, source/object hashes, compiler pin and 1,162
+unique current dependency-file hashes are retained. Source and original/owned
+cb26 inputs remained unchanged. This authenticates the current SDK bytes, not
+historical SDK object reproduction. Full logs/inputs/commands are under
+`artifacts/ui-compositor-check01/`; the eight-unit receipt is
+`cpp-receipts/result.json`, SHA256
+`698addedf0ac25e604dc891458b8d0d8a1910b4e10b647ff903f8c8dc4555532`.
+The popup replay remains pending. No qualification mode, image or guest was
+created.
