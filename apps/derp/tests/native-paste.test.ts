@@ -11,13 +11,13 @@ function deferred<T>() {
   const promise = new Promise<T>((done) => { resolve = done })
   return { promise, resolve }
 }
-function setup(snapshot = { paths: ['Source/notes.txt'], generation: '18446744073709551615', cut: true }, hasFiles = true) {
+function setup(snapshot = { paths: ['Source/notes.txt'], generation: '18446744073709551615', cut: true }, hasFiles = true, completion?: (...args: unknown[]) => Promise<void>) {
   const calls: unknown[] = []
   const bridge = {
     paste: async () => 99,
     hasFileClipboard: async () => hasFiles,
     readFileClipboard: async () => snapshot,
-    completeFileClipboard: async (...args: unknown[]) => { calls.push(args) },
+    completeFileClipboard: async (...args: unknown[]) => { calls.push(args); await completion?.(...args) },
   }
   const priorWindow = globalThis.window, priorFetch = globalThis.fetch
   ;(globalThis as any).window = { derpDesktop: bridge }
@@ -106,4 +106,60 @@ test('queued and conflict jobs keep clipboard and close pending until the server
     expect(await state.paste('Destination')).toBe(1)
     expect(polls).toBe(3); expect(state.calls).toEqual([['18446744073709551615', true]])
   } finally { state.cleanup() }
+})
+
+test('a rejected native success acknowledgement is attempted once, never followed by a false acknowledgement', async () => {
+  const state = setup(undefined, true, async () => { throw new Error('Native view is stale') })
+  globalThis.fetch = async (url) => Response.json(url === '/api/file-jobs' ? { id: 'job' } : complete)
+  try {
+    await expect(state.paste('Destination')).rejects.toThrow('Native view is stale')
+    expect(state.calls).toEqual([['18446744073709551615', true]])
+    await Effect.runPromise(flushDesktopClose())
+  } finally { state.cleanup() }
+})
+test('POST and exhausted read-only poll retries acknowledge failure once without resubmitting the operation', async () => {
+  for (const failing of ['POST', 'poll']) {
+    const state = setup(), requests: string[] = []
+    globalThis.fetch = async (url) => {
+      requests.push(String(url))
+      if (url === '/api/file-jobs' && failing !== 'POST') return Response.json({ id: 'job' })
+      return Response.json({ error: 'Backend unavailable' }, { status: 503 })
+    }
+    try {
+      await expect(state.paste('Destination')).rejects.toBeDefined()
+      expect(state.calls).toEqual([['18446744073709551615', false]])
+      expect(requests).toEqual(failing === 'POST' ? ['/api/file-jobs'] : ['/api/file-jobs', ...Array(4).fill('/api/file-jobs/job')])
+      await Effect.runPromise(flushDesktopClose())
+    } finally { state.cleanup() }
+  }
+})
+test('native view invalidation between clipboard read and job completion cannot double-complete', async () => {
+  const entered = deferred<void>(), response = deferred<Response>()
+  let live = true
+  const state = setup(undefined, true, async () => { if (!live) throw new Error('Native view is stale') })
+  globalThis.fetch = async (url) => {
+    if (url === '/api/file-jobs') return Response.json({ id: 'job' })
+    entered.resolve(); return response.promise
+  }
+  try {
+    const pending = state.paste('Destination'); await entered.promise
+    live = false; response.resolve(Response.json(complete))
+    await expect(pending).rejects.toThrow('Native view is stale')
+    expect(state.calls).toEqual([['18446744073709551615', true]])
+  } finally { state.cleanup() }
+})
+test('failure acknowledgement rejection preserves the original operation error', async () => {
+  for (const phase of ['POST', 'job']) {
+    const state = setup(undefined, true, async () => { throw new Error('Failure acknowledgement is stale') })
+    globalThis.fetch = async (url) => {
+      if (url === '/api/file-jobs' && phase === 'job') return Response.json({ id: 'job' })
+      return phase === 'POST'
+        ? Response.json({ error: 'Source capacity exhausted' }, { status: 409 })
+        : Response.json({ ...complete, status: 'failed', errors: [{ path: 'Source/notes.txt', message: 'Source capacity exhausted' }] })
+    }
+    try {
+      await expect(state.paste('Destination')).rejects.toThrow('Source capacity exhausted')
+      expect(state.calls).toEqual([['18446744073709551615', false]])
+    } finally { state.cleanup() }
+  }
 })

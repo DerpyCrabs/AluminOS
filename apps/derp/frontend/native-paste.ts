@@ -30,7 +30,7 @@ export function pasteDesktopFiles(bridge: DesktopBridge, directory: string, refr
               return Effect.sleep(250).pipe(Effect.andThen(Effect.suspend(() => wait(id))))
             if (job.status !== 'completed' || job.skipped !== 0 || job.errors.length)
               return Effect.fail(new Error(job.errors[0]?.message || `File transfer ${job.status}${job.skipped ? ' with skipped items' : ''}`))
-            return native(() => bridge.completeFileClipboard!(snapshot.generation, true)).pipe(Effect.as(snapshot.paths.length))
+            return Effect.succeed(snapshot.paths.length)
           }),
         )
         return postSchemaEffect(Schema.Struct({ id: Schema.String }), '/api/file-jobs', {
@@ -38,7 +38,12 @@ export function pasteDesktopFiles(bridge: DesktopBridge, directory: string, refr
         }).pipe(
           Effect.tap(() => Effect.sync(refresh)),
           Effect.flatMap(({ id }) => wait(id)),
-          Effect.tapError(() => native(() => bridge.completeFileClipboard!(snapshot.generation, false))),
+          Effect.tapError(() => native(() => bridge.completeFileClipboard!(snapshot.generation, false)).pipe(
+            Effect.catch(() => Effect.succeed(undefined)), // Keep the original transfer failure.
+          )),
+          // Native completion can reject a stale view. It is already the one
+          // terminal acknowledgement; do not follow it with a second failure.
+          Effect.tap(() => native(() => bridge.completeFileClipboard!(snapshot.generation, true))),
         )
       }),
     )),

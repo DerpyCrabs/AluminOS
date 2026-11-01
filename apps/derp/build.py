@@ -48,7 +48,7 @@ if stage in (0,1):
     subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(here/'overlays/native-shortcuts.patch')],cwd=reference,check=True)
 paste=reference/'src/desktop/aluminos-native-paste.ts'
 if paste.exists() and paste.read_bytes()!=(here/'frontend/native-paste.ts').read_bytes():
-    if hashlib.sha256(paste.read_bytes()).hexdigest()!='7d480bb076dc5e579a0aaf7b82e4ccc4e89ccb71e60b5edf09191ee72ade831e':raise SystemExit('unexpected existing native-paste helper')
+    if hashlib.sha256(paste.read_bytes()).hexdigest()not in ('7d480bb076dc5e579a0aaf7b82e4ccc4e89ccb71e60b5edf09191ee72ade831e','7e63e67c7489d0df2053fb60d039f329c151cdceb86b2c6895179ff830624498'):raise SystemExit('unexpected existing native-paste helper')
     shutil.copyfile(paste,reference.parent/'native-paste-before-readonly.ts')
 shutil.copyfile(here/'frontend/native-paste.ts',paste)
 if stage < 3:
