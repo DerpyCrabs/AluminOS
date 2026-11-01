@@ -361,3 +361,46 @@ hashes. Both failed evidence sets rehash all194+189 files unchanged. The propose
 false. Additional retained setup failures are a short revision rejected before
 admission and a plan script's initially incorrect log location. Corrected source
 controls/proposal creation do not grant a physical focus or file-workflow pass.
+
+## Planned-focus guest: modified selection ordering failure
+
+The single released0d306dd2… capsule uses unchanged kernel6e/d56/099/data608+760/
+UI9c5 and sealed HOSTc161. Preparation/authentication passed, including all8703
+compiled-source files, FAT8/HTTPS9/HOST14 copied by value, pristine VARS and the
+closed tools/certificates. No image rebuild occurred. The planned inactive-title
+click passed actual pointer-release/native-focus receipts and a later focused
+six-row capture; offline replay of that record also passes. Both selector
+captures were inspected before their hash-bound host reviews.
+
+The run then passed original29-byte text, native save, complete retirement4,
+fresh view5/cold GET showing exactly `native saved 71`, retirement5 and the
+fresh focused root-order review. It stopped after62.77s at the first F2-up
+expected for Library3. Actual guest delivery put Ctrl-release before the row
+pointer down/up, despite QMP calls requesting Ctrl-down/click/Ctrl-up. The row
+click therefore had modifiers0, opened arm-notes through desktop/resolve and
+admitted view6. F2-down completed on3(token51); F2-up correctly completed on6
+(token52), while the driver expected3. This does not establish a product F2 or
+rename defect. No rename POST, clipboard read, copy/move job or PNG gate ran.
+
+No rescue/retry followed. Same-peer diagnostics show running state and timeout
+PCffffffff8009be04, not a fatal. Owned cleanup reaped QEMU0/fixture-15 with both
+PIDs gone; QMP quit and full native retirement remain unqualified. Outside app
+API requests and fatal/invalid-root records are zero. The files qualifier rejects
+incomplete operations/retirement. Both older194+189-file evidence sets remain
+unchanged. Raw records, readable captures and the ordered input timeline are in
+`artifacts/derp/native-files-focus-host01/` on the owned Spark3 tree.
+
+Postmortem diagnostic error: my first outcome script imported helper copies
+without Python `-B`, adding seven bytecode-cache files after guest exit. The14
+source bytes still match their seals, but the copied exact-tree check now rejects
+those extras. The caches/timestamps and initial error are retained in place;
+prelaunch exact-tree success is distinguished from postdiagnostic failure.
+A separate outcome-script indentation failure is also retained. No cache was
+removed to repair the capsule or reinterpret the failed guest.
+
+`outcome01.json` SHA256:
+`be821e2a00cbdf19b64089d0c9b3d51d1bba85bab3905a78533dc1d42a60395a`.
+`evidence-manifest01.json` SHA256:
+`ab590289ca6b4357552d5e62f8759d4bacbf51965b70459074138684f590e54c`
+retains151 files/347752761 bytes. Full file-workflow/capacity/stability/default
+acceptance remains open; a separately reviewed input-completion fix is needed.
