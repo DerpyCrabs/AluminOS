@@ -142,3 +142,29 @@ against the later postcopy Escape, and rejects modal070 as a normal listing.
 It does not establish that postcopy dismissal was ever observed. Earlier logs,
 GUI captures and failed controls remain unchanged. A separate reviewed image,
 physical gate and file-workflow qualification are still required.
+
+
+The separate offline files verifier is `tests/native_files_qualify.py`. It rejects
+Basic results before reading a dynamic workflow, and checks the exact099 capsule,
+frozen source/executed helpers, fresh frontend/Library,15 role-bound view lifetimes,
+unique copy/move jobs, native read/write/cold path receipts, complete retirement,
+all inspected capture/review/refresh hashes and current observation metadata.
+Response boundaries and measured-row records retain their explicit view, capture,
+serial boundary and native completion timestamp for replay. A capture timestamp
+cannot filter out the later completion that makes that capture stale. Repeated
+physical keys are checked within their own native completion slices.
+
+Spark3 seven pure verifier controls and19 driver controls pass, retained as
+`native-files-qualifier-green08.log` and `native-file-driver-controls14.log`.
+`native-files-old-basic-rejection01.log` records actual historical native-host05
+rejection, with no output qualification or mutation. The missing-verifier red
+remains in `native-files-qualifier-red01.log`. These are source/record controls;
+there is no positive file-workflow guest replay yet. The existing Basic verifier
+and its passed historical evidence remain unchanged. A future reviewed capsule
+can be replayed without input using:
+
+```sh
+python3 -B apps/derp/tests/native_files_qualify.py \
+  artifacts/derp/FILES/capsule artifacts/derp/FILES-qualification.json \
+  --prepared-sha256 REVIEWED_FILES_CAPSULE_SHA256
+```

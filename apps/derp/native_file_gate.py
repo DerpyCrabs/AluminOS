@@ -150,18 +150,29 @@ class Driver:
             if tuple(c['body_bounds'](c['focused_bounds'](frame)))!=tuple(self.body(serial,view)):return False
         except ValueError:return False
         return self.normal_rows(frame,serial,view,count)
+    def rows_wait(self,name,view,count,extra=None):
+        import json
+        c=self.c;frame=c['wait'](name,lambda f,s:self.observed_rows(f,s,view,count)and(extra(f,s)if extra else True));stage=c['stages'][name]
+        entries=c['result'].setdefault('native_row_observations',[]);entries.append({'stage':name,'view':view,'count':count,'capture':stage['capture'],'serial_end':stage['serial_end'],'completed_ns':max(c['last_completed'].get(view,0),self.observed_after.get(view,0))})
+        (c['out']/'native-rows.json').write_text(json.dumps(entries,indent=2)+'\n');return frame
     def visible_rows(self,frame,serial,view,count):
         if not self.loaded(frame,serial,view):return False
         try:return len(self.c['rows'](frame,self.body(serial,view)))==count
         except ValueError:return False
     def after_response(self,name,view,path,after,*,method='GET',extra=None):
         import time
-        c=self.c;seen=None
+        c=self.c;seen=None;boundary=None
         def ready(frame,serial):
-            nonlocal seen
-            if not c['receipt'].response(serial,method,path,after=after):return False
-            if seen is None:seen=time.monotonic_ns();self.observed_after[view]=seen;return False
-            return fresh_observation(c['observation'],frame,max(seen,c['last_completed'].get(view,0)))and self.loaded(frame,serial,view)and(extra(frame,serial)if extra else True)
+            nonlocal seen,boundary
+            response=c['receipt'].response(serial,method,path,after=after)
+            if not response:return False
+            if seen is None:seen=time.monotonic_ns();self.observed_after[view]=seen;boundary=response;return False
+            accepted=fresh_observation(c['observation'],frame,max(seen,c['last_completed'].get(view,0)))and self.loaded(frame,serial,view)and(extra(frame,serial)if extra else True)
+            if accepted:
+                import json
+                entries=c['result'].setdefault('native_observation_boundaries',[]);entries.append({'stage':name,'view':view,'method':method,'path':path,'after':after,'receipt':boundary,'seen_ns':seen,'capture':c['observation']['capture'],'serial_end':len(serial)})
+                (c['out']/'native-boundaries.json').write_text(json.dumps(entries,indent=2)+'\n')
+            return accepted
         return c['wait'](name,ready,45)
     def dismiss(self,view,names):
         c=self.c;before=c['capture'](self.stage('before-dismiss')+'.ppm');body=self.body(c['text'](),view);was_modal=self.background(before,body)[:6]!=self.backgrounds[view][:6];after=c['anchor'](self.stage('dismiss'));c['tap']('esc',view=view)
@@ -171,7 +182,7 @@ class Driver:
         # Selection clearing can change pixels outside the coarse proof samples;
         # retain the latest matching owner proof then require fresh body pixels.
         # A real backdrop dismissal additionally requires a fresh body proof.
-        c['wait'](self.stage('dismissed-listing'),lambda f,s:self.observed_rows(f,s,view,len(names))and current_body(f,s,view,c['shell'],after=after if was_modal else 0)and changed(f)!=prior)
+        self.rows_wait(self.stage('dismissed-listing'),view,len(names),lambda f,s:current_body(f,s,view,c['shell'],after=after if was_modal else 0)and changed(f)!=prior)
     def names(self,directory):
         if directory=='':return ['CopyTarget','MoveTarget','Source','arm-colors.png','arm-tone.wav','renamed.txt']if self.renamed else ['CopyTarget','MoveTarget','Source','arm-colors.png','arm-notes.txt','arm-tone.wav']
         if directory=='CopyTarget':return ['Source','keep.txt']
@@ -180,8 +191,7 @@ class Driver:
     def row(self,view,names,name):
         c=self.c
         if names.count(name)!=1:raise ValueError('unambiguous native fixture row required')
-        def rows(frame,serial):return self.observed_rows(frame,serial,view,len(names))
-        frame=c['wait'](self.stage('rows'),rows);x,y,w,h=self.body(c['text'](),view);centers=c['rows'](frame,(x,y,w,h));return x+min(160,w//2),centers[names.index(name)]
+        frame=self.rows_wait(self.stage('rows'),view,len(names));x,y,w,h=self.body(c['text'](),view);centers=c['rows'](frame,(x,y,w,h));return x+min(160,w//2),centers[names.index(name)]
     def select(self,view,names,name):
         c=self.c;point=self.row(view,names,name);c['press']('ctrl',True,view);c['click'](*point);c['press']('ctrl',False,view)
     def navigate(self,view,names,name,path):

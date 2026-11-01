@@ -36,6 +36,29 @@ class PhysicalSequencing(unittest.TestCase):
         driver=gate.Driver({'wait':wait,'observation':{},'last_completed':{},'rows':lambda *args:(_ for _ in ()).throw(AssertionError('measured blurred rows'))});driver.body=lambda *args:body;driver.loaded=lambda *args:True;driver.backgrounds[13]=driver.background(normal,body)
         with self.assertRaises(TimeoutError):driver.row(13,['Source','keep.txt'],'Source')
         self.assertEqual(events,['fresh-observation'])
+class ResponseObservation(unittest.TestCase):
+    def test_response_requires_next_capture_start_and_retains_exact_boundary(self):
+        import time,json,hashlib,tempfile
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        root=Path(__file__).resolve().parents[3]/'target';root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root,prefix='native-file-boundary-')as temporary:
+            out=Path(temporary);frame=(2,2,b'RGB'*4);observation={'capture':'accepted.ppm','started_ns':100,'finished_ns':101,'width':2,'height':2,'rgb_sha256':hashlib.sha256(frame[2]).hexdigest()};response={'cpp':21,'generation':2,'key':8,'offset':5};result={}
+            def wait(name,predicate,timeout):
+                self.assertFalse(predicate(frame,'native receipt'));self.assertFalse(predicate(frame,'native receipt'));observation['started_ns']=201;observation['finished_ns']=202;self.assertTrue(predicate(frame,'native receipt'));return frame
+            context={'out':out,'result':result,'receipt':SimpleNamespace(response=lambda *args,**kwargs:response),'observation':observation,'last_completed':{13:150},'wait':wait}
+            driver=gate.Driver(context);driver.loaded=lambda *args:True
+            with patch.object(time,'monotonic_ns',return_value=200):self.assertEqual(driver.after_response('observed',13,'/api/files',4),frame)
+            entries=json.loads((out/'native-boundaries.json').read_text());self.assertEqual(entries,result['native_observation_boundaries']);self.assertEqual(entries[0]['receipt'],response);self.assertEqual(entries[0]['seen_ns'],200);self.assertEqual(entries[0]['capture'],'accepted.ppm')
+class RowObservation(unittest.TestCase):
+    def test_accepted_measured_rows_retain_exact_stage_view_and_completion_boundary(self):
+        import json,tempfile
+        root=Path(__file__).resolve().parents[3]/'target';root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root,prefix='native-row-boundary-')as temporary:
+            out=Path(temporary);result={};frame=(2,2,b'RGB'*4);stage={'capture':'row.ppm','serial_end':101}
+            def wait(name,predicate):self.assertTrue(predicate(frame,'current native body'));return frame
+            context={'out':out,'result':result,'stages':{'row':stage},'last_completed':{13:90},'wait':wait};driver=gate.Driver(context);driver.observed_after[13]=95;driver.observed_rows=lambda f,s,v,n:(v,n)==(13,2)
+            self.assertEqual(driver.rows_wait('row',13,2),frame);rows=json.loads((out/'native-rows.json').read_text());self.assertEqual(rows,result['native_row_observations']);self.assertEqual(rows,[{'stage':'row','view':13,'count':2,'capture':'row.ppm','serial_end':101,'completed_ns':95}])
 class ReturnedFreshFrame(unittest.TestCase):
     def test_new_root_baseline_uses_returned_observed_frame_not_initial_wait(self):
         from types import SimpleNamespace

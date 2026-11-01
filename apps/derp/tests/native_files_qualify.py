@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Offline native-files evidence verifier. Never starts a VM or app backend.
+
+A passed basic guest cannot qualify this workflow. The verifier reads the exact
+executed helpers and source/data pins, not a fabricated host filesystem result.
+"""
+import argparse,hashlib,importlib.util,json,re
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[3]
+CANDIDATE='contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d'
+FRONTEND='608fe7525890b86d6d0ccc419c680555a1751bfdb016c5c283f70833c5037214'
+LIBRARY='76013bdbca68650bf92ad4e4faf511779f21c29feaa6c1a6b77173453d44ef63'
+REVIEWS=[
+ {'rows':['CopyTarget','MoveTarget','Source','arm-colors.png','arm-notes.txt','arm-tone.wav'],'normal_listing':True},
+ {'dialog':'Rename','input_name':'arm-notes.txt'},
+ {'dialog':'Rename','input_name':'renamed.txt'},
+ {'path':'renamed.txt','readable_text':'native saved 71'},
+ {'path':'renamed.txt','readable_text':'native rename 74','editor_caret_visible':False},
+ {'path':'renamed.txt','readable_text':'native rename 74'},
+ {'path':'Source/payload.txt','readable_text':'Native file job 73'},
+ {'path':'CopyTarget/Source/payload.txt','readable_text':'Native file job 73'},
+ {'path':'MoveTarget/Source/payload.txt','readable_text':'Native file job 73'},
+ {'path':'Source/payload.txt','readable_text':'Native file job 73'},
+ {'directory':'CopyTarget','rows':['keep.txt']},
+ {'path':'arm-colors.png','quadrants':True},
+]
+def require(value,message):
+    if not value:raise ValueError(message)
+def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+def closed(pairs):
+    result={}
+    for key,value in pairs:
+        require(key not in result,'duplicate evidence field');result[key]=value
+    return result
+def child(root,name):
+    relative=Path(name);require(not relative.is_absolute()and '..'not in relative.parts,'escaping evidence path');path=root/relative
+    require(path.resolve()==path and path.is_file()and not path.is_symlink(),'regular canonical evidence required');return path
+def document(root,name):return json.loads(child(root,name).read_text(),object_pairs_hook=closed)
+def load(name,path):
+    spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+def file_contract(prepared,result,serial):
+    require(prepared.get('workflow')==result.get('workflow')=='files','files workflow required; Basic does not qualify')
+    require(prepared.get('candidate_selector')==CANDIDATE and prepared.get('candidate_sha256')==CANDIDATE.split('@')[1],'explicit099 candidate required')
+    require(prepared.get('frontend_manifest_sha256')==FRONTEND and prepared.get('library_manifest_sha256')==LIBRARY and prepared.get('library_files')==6 and prepared.get('max_run_seconds')==240,'sealed fresh frontend/six-file Library/deadline differs')
+    operations=result.get('native_file_operations',{});require(operations.get('complete')is True and operations.get('all_roots_retired')is True,'completed native operations/retirement required')
+    roots=operations.get('roots',[]);require(len(roots)==6 and all(type(v)is int and 0<v<2**64 for v in roots)and roots[0]==3 and roots==sorted(set(roots)),'six distinct monotonic native roots required')
+    launches=re.findall(r'\bderp-native launch view=(\d+) status=0 producer=1 app=(\d+) reopen=false(?=\s|$)',serial)
+    for view in roots:require(sum(int(row[0])==view for row in launches)==1,'missing/ambiguous actual root launch')
+    require(len({app for view,app in launches if int(view)in roots})==6,'new roots require distinct actual app identities')
+    return roots
+def observed(metadata,frame,completed):
+    width,height,pixels=frame;start=metadata.get('started_ns');end=metadata.get('finished_ns')
+    require(type(start)is int and type(end)is int and type(completed)is int and 0<=completed<start<=end,'capture START must follow native observation/completion')
+    require(metadata.get('width')==width and metadata.get('height')==height and metadata.get('rgb_sha256')==hashlib.sha256(pixels).hexdigest(),'capture metadata/raster differs');return True
+def review_contract(reviews):require(json.dumps(reviews,sort_keys=True)==json.dumps(REVIEWS,sort_keys=True),'complete ordered file-workflow review intents required')
+def completed_before(keys,view,serial_end):
+    # Select by native serial boundary, never by the capture timestamp being
+    # checked: filtering by that timestamp would hide a stale capture.
+    return max([row['completed_seen_ns']for row in keys if row['view']==view and row['serial_after']<serial_end]or[0])
+
+def verify_keys(keys,serial,receipt):
+    require(keys,'no physical native input evidence');seen=set();previous=-1;previous_seen=-1
+    for index,row in enumerate(keys):
+        view,token=row['view'],row['token'];after=row['serial_after']
+        require(type(view)is int and type(token)is int and(view,token)not in seen,'duplicate key identity');seen.add((view,token))
+        require(type(row['down'])is bool and type(after)is int and previous<=after<len(serial),'physical key boundary differs');previous=after
+        require(type(row['sent_ns'])is int and type(row['completed_seen_ns'])is int and previous_seen<=row['sent_ns']<=row['completed_seen_ns'],'key completion timing differs');previous_seen=row['completed_seen_ns']
+        # A later press of the same key is legitimate. Only this transition's
+        # native completion slice can satisfy this metadata row.
+        end=keys[index+1]['serial_after']if index+1<len(keys)else len(serial)
+        require(type(end)is int and after<=end<=len(serial),'next physical boundary differs')
+        require(receipt.key_completed(serial[:end],view,row['code'],row['down'],after=after)==token,'exact physical native key completion differs')
+def verify_action_keys(keys,actions):
+    def transitions(suffix):
+        found=[(name,offset)for name,offset in actions.items()if name.endswith(suffix)]
+        result=[]
+        for name,offset in found:
+            end=min([value for value in actions.values()if value>offset]or[2**63]);result.append([(row['code'],row['down'])for row in keys if offset<=row['serial_after']<end])
+        return result
+    def chord(*codes):return [(code,True)for code in codes]+[(code,False)for code in reversed(codes)]
+    def text(value):return [item for code in value for item in [(('dot'if code=='.'else code),True),(('dot'if code=='.'else code),False)]]
+    require(transitions('-rename')==[[('f2',True),('f2',False),*chord('ctrl','a'),*text('renamed.txt')]],'exact F2/rename native input differs')
+    require(transitions('-rename-submit')==[[('ret',True),('ret',False)]],'exact rename submission differs')
+    require(transitions('-rename-save')==[chord('ctrl','s')],'exact native replacement save differs')
+    require(transitions('-paste')==[chord('ctrl','v'),chord('ctrl','v')],'two exact native paste actions required')
+
+def view_contract(roots,views,review_views):
+    require(len(review_views)==12 and review_views[:3]==[3,3,3]and review_views[3]==review_views[4]and review_views[10]==roots[4],'review/root role differs')
+    text_views=[review_views[index]for index in (3,5,6,7,8,9,11)]
+    require(len(set(text_views))==7 and not(set(text_views)&set(roots)),'distinct text/image lifetimes required')
+    require(set(views)==set(roots)|set(text_views)|{4,5}and len(views)==15,'missing/arbitrary dynamic view admission')
+
+def qualify(capsule,pin):
+    require(re.fullmatch('[0-9a-f]{64}',pin or '')and sha(child(capsule,'prepared.json'))==pin,'reviewed capsule pin differs')
+    prepared=document(capsule,'prepared.json');result=document(capsule,'result.json');serial=child(capsule,'serial.log').read_text(errors='replace');roots=file_contract(prepared,result,serial)
+    require(type(result.get('qemu_exit'))is int and result['qemu_exit']==0 and type(result.get('outside_app_api_requests'))is int and result['outside_app_api_requests']==0 and type(result.get('elapsed_seconds'))in (int,float)and 0<result['elapsed_seconds']<=240,'bounded clean guest/native-only result required')
+    for field in ('native_library','native_feed_connected','native_save_receipt','native_reopen','native_image'):require(result.get(field)is True,'missing basic native gate: '+field)
+    require(document(capsule,'run.claim')['prepared_sha256']==pin,'exclusive run claim differs')
+    require(document(capsule,'run-inputs.json')=={**prepared,'guest_started':True},'executed sealed inputs differ')
+    source=Path(prepared['invocation']);require(source.resolve()==source and source.is_relative_to(ROOT/'target/xtask/logs'),'owned frozen source required')
+    require(sha(child(source,'source-manifest.json'))==prepared['source_manifest_sha256'],'source manifest changed')
+    source_files=document(source,'source-manifest.json')['files']
+    for name,digest in source_files.items():require(sha(child(source/'source',name))==digest,'frozen source changed: '+name)
+    for name,digest in prepared['image'].items():
+        if name!='boot-time':require(sha(child(capsule/'fat',name))==digest,'image changed: '+name)
+    require(prepared['image']['kernel']==prepared['kernel_sha256'],'kernel pin differs')
+    kernel=child(capsule/'fat','kernel').read_bytes();require(all(value.encode()in kernel for value in (FRONTEND,LIBRARY)),'actual kernel lacks native data pins')
+    executed=capsule/'executed-helpers';helpers=document(executed,'manifest.json')['files']
+    required=['apps/derp/native_host.py','apps/derp/native_host_inputs.py','apps/derp/bundle.py','apps/derp/native_file_gate.py','apps/derp/native_host_oracle.py','scripts/shell_oracle.py','apps/derp/native_oracle.py','apps/derp/image_oracle.py','tests/desktop-ux/oracle.py']
+    for name in required:require(name in helpers,'missing executed helper: '+name)
+    for name,digest in helpers.items():require(sha(child(executed,name))==digest==source_files.get(name),'executed helper/source differs: '+name)
+    require(sha(child(capsule,'executed-harness.py'))==helpers['apps/derp/native_host.py'],'executed harness differs')
+    require(prepared['preparer_sha256']==helpers['apps/derp/native_host_inputs.py']and prepared['bundle_sha256']==helpers['apps/derp/bundle.py'],'sealed admission helpers differ')
+    gate=load('executed_files_gate',child(executed,'apps/derp/native_file_gate.py'));receipt=load('executed_files_receipts',child(executed,'apps/derp/native_host_oracle.py'));shell=load('executed_files_shell',child(executed,'scripts/shell_oracle.py'));native=load('executed_files_native',child(executed,'apps/derp/native_oracle.py'));ppm=load('executed_files_ppm',child(executed,'tests/desktop-ux/oracle.py'));image=load('executed_files_image',child(executed,'apps/derp/image_oracle.py'));bundle=load('executed_files_bundle',child(executed,'apps/derp/bundle.py'))
+    require(sha(child(capsule,'data-receipt.json'))==prepared['data_receipt_sha256'],'sealed data receipt changed');data=document(capsule,'data-receipt.json');require(data['candidate']==CANDIDATE,'data candidate differs')
+    for key,pin_value in [('frontend',FRONTEND),('library',LIBRARY)]:
+        item=data[key];root=Path(item['root']);manifest=Path(item['manifest']);require(root.resolve()==root and manifest.resolve()==manifest and root.is_relative_to(ROOT/'artifacts')and manifest.is_relative_to(ROOT/'artifacts'),'owned closed data required')
+        payload=bundle.authenticate(root,manifest,pin_value,library=key=='library');require(len(payload)==(66 if key=='frontend'else 6),'data exact set differs')
+        if key=='library':require({name:hashlib.sha256(value).hexdigest()for name,value in payload.items()}==data['fixture_hashes'],'Library bytes differ')
+    stages=document(capsule,'stages.json');require(stages==result['stages']and len(stages)>17,'full dynamic stages required')
+    actions=document(capsule,'actions.json');metadata=document(capsule,'capture-metadata.json');keys=document(capsule,'physical-keys.json');records=result['native_file_operations']['records'];reviews=[row for row in records if 'review'in row];transfers=[row for row in records if 'transfer'in row]
+    require(len(records)==len(reviews)+len(transfers)and len(transfers)==2,'exact review/transfer records required')
+    frames={}
+    def frame(name):
+        if name not in frames:frames[name]=ppm.parse_ppm(child(capsule,name).read_bytes())
+        return frames[name]
+    verify_keys(keys,serial,receipt);verify_action_keys(keys,actions)
+    for name,stage in stages.items():
+        current=frame(stage['capture']);entry=metadata[stage['capture']];require(entry['capture']==stage['capture']and stage['capture_started_ns']==entry['started_ns'],'stage capture identity differs');observed(entry,current,0)
+        checked=serial[:stage['serial_end']];require(receipt._latest_overlay(current,checked,shell)is not None,'latest native shell overlay differs: '+name)
+    expected=[]
+    for index,review in enumerate(reviews):
+        name=review['capture'];entry=metadata[name];current=frame(name);checked=serial[:review['serial_end']];view=review['view'];require(gate.current_body(current,checked,view,shell),'review current body differs')
+        observed(entry,current,completed_before(keys,view,review['serial_end']));require(sha(child(capsule,name))==review['sha256'],'review capture changed')
+        require(tuple(review['body'])==native.body_region_bounds(next(p[4]for p in reversed(shell.proofs(checked))if p[0]==view)),'review native geometry differs')
+        saved=document(capsule,review['review']+'-reviewed.json');require(saved==review['record'],'review record changed');require(('input_point'in saved)==('dialog_bounds'in saved)==(index==1),'only Rename input review requires actual bounded input geometry');require(entry['capture']==name,'review metadata capture identity differs')
+        semantic={key:value for key,value in saved.items()if key not in ('capture','inspection_sequence','sha256','input_point','dialog_bounds')};expected.append(semantic)
+        number=re.fullmatch(re.escape(review['review'])+r'-inspection-(\d+)\.ppm',name);require(number is not None and int(number[1])==saved['inspection_sequence']and saved['capture']==name,'review refreshed identity differs')
+        gate.review_record(json.dumps(saved),{**semantic,'capture':name,'inspection_sequence':int(number[1])},review['sha256'],review['body']if 'input_point'in saved else None)
+        require(document(capsule,review['review']+'-checkpoint.json')=={'capture':name,'sha256':review['sha256'],'expected':{**semantic,'capture':name,'inspection_sequence':int(number[1])},'view':view,'serial_end':review['serial_end'],'point_required':index==1},'review checkpoint changed')
+        # Every earlier refresh and capture remains present and hash-bound.
+        for sequence in range(int(number[1])):
+            previous=f"{review['review']}-inspection-{sequence:02}.ppm";request=document(capsule,f"{review['review']}-refresh-{sequence:02}.json");require(request=={'sha256':sha(child(capsule,previous)),'capture':previous,'inspection_sequence':sequence},'refresh history changed');observed(metadata[previous],frame(previous),0)
+    review_contract(expected)
+    # Replay every measured row/dismissal against a normal root baseline.
+    normal=gate.Driver({});backgrounds={3:normal.background(frame(reviews[0]['capture']),tuple(reviews[0]['body']))}
+    for boundary in document(capsule,'native-boundaries.json'):
+        if boundary['path']=='/api/files?virtual_browser=true&dir=&offset=0':
+            checked=serial[:boundary['serial_end']];body=native.body_region_bounds(next(p[4]for p in reversed(shell.proofs(checked))if p[0]==boundary['view']));backgrounds[boundary['view']]=normal.background(frame(boundary['capture']),body)
+    require(set(backgrounds)==set(roots),'missing fresh root listing baseline')
+    row_observations=document(capsule,'native-rows.json');require(row_observations==result['native_row_observations'],'row observations changed')
+    require({row['stage']for row in row_observations}=={name for name in stages if name.endswith('-rows')or name.endswith('-dismissed-listing')}and len(row_observations)==len({row['stage']for row in row_observations}),'every measured row needs one observation')
+    for row in row_observations:
+        stage=stages[row['stage']];view=row['view'];require(view in roots and stage['capture']==row['capture']and stage['serial_end']==row['serial_end'],'row native identity/boundary differs')
+        current=frame(row['capture']);checked=serial[:row['serial_end']];body=ppm.body_bounds(ppm.focused_bounds(current));proofs=[p for p in shell.proofs(checked)if p[0]==view]
+        require(proofs and tuple(native.body_region_bounds(proofs[-1][4]))==tuple(body)and gate.current_body(current,checked,view,shell),'measured row current native body differs')
+        observed(metadata[row['capture']],current,max(row['completed_ns'],completed_before(keys,view,row['serial_end'])))
+        require(normal.background(current,body)==backgrounds[view]and len(ppm.row_centers(current,body))==row['count'],'cached/modal/wrong row count reached measurement')
+    jobs=[]
+    for cut,record in zip((False,True),transfers):
+        saved=record['transfer'];action=saved['after'];actual=gate.transfer(serial[:saved['complete_offset']],saved['view'],cut,after=action);require(actual=={k:v for k,v in saved.items()if k!='after'},'native transfer raw receipts differ');require(saved['connection_generation']==2 and saved['view']in roots,'native transfer selected generation/view differs');jobs.append(saved['job'])
+    require(len(set(jobs))==2,'copy and move require distinct job identities')
+    boundaries=document(capsule,'native-boundaries.json');require(boundaries==result['native_observation_boundaries']and boundaries,'native observation boundaries missing')
+    for boundary in boundaries:
+        stage=stages[boundary['stage']];require(stage['capture']==boundary['capture']and stage['serial_end']==boundary['serial_end'],'accepted response boundary/stage differs');observed(metadata[boundary['capture']],frame(boundary['capture']),max(boundary['seen_ns'],completed_before(keys,boundary['view'],boundary['serial_end'])))
+        require(receipt.response(serial[:boundary['serial_end']],boundary['method'],boundary['path'],after=boundary['after'])==boundary['receipt'],'native response observation receipt differs')
+        require(gate.current_body(frame(boundary['capture']),serial[:boundary['serial_end']],boundary['view'],shell),'observed native body differs')
+    # All dynamic views, including temporary roots, must finish the owner FIFO.
+    launches=list(gate._LAUNCH.finditer(serial));views=[int(row[1])for row in launches];require(len(views)==len(set(views))and set(roots)<=set(views),'unique actual native view admission required')
+    for view in views:require(receipt.retired(serial,view),'missing complete retirement: '+str(view))
+    # Bind each semantic role, including roots with no text review, to the
+    # exact actual admission set. Extra or recycled native views cannot hide.
+    review_views=[row['view']for row in reviews]
+    view_contract(roots,views,review_views)
+    require(native.reopen_identity(serial,4)==(3,5),'initial saved app reopen differs')
+    for old,index in [(5,3),(review_views[3],5),(review_views[7],8)]:
+        admission=next(row for row in launches if int(row[1])==review_views[index]);checked=serial[:reviews[index]['serial_end']]
+        require(gate.reopened(checked,old,admission.start())==review_views[index],'wrong closed-history target retarget')
+    # Cold text reviews must follow a new view admission and actual path GET.
+    from urllib.parse import quote
+    cold=[]
+    for review,intent in zip(reviews,REVIEWS):
+        if 'readable_text'not in intent:continue
+        checked=serial[:review['serial_end']];view=review['view'];admission=next(row for row in launches if int(row[1])==view);read=receipt.response(checked,'GET','/api/files/text?path='+quote(intent['path'],safe=''),after=admission.end());require(read and read['generation']==2,'missing cold native path read');cold.append(read)
+        if admission[3]=='true':
+            prior=[row for row in launches if row.start()<admission.start()and row[2]==admission[2]];require(prior and gate.reopened(checked,int(prior[-1][1]),admission.start())==view,'closed-history identity/retirement differs')
+    def crop(value):return b''.join(value[2][(y*value[0]+60)*3:(y*value[0]+350)*3]for y in range(176,198))
+    require(crop(frame(reviews[3]['capture']))==crop(frame(stages['native-reopened']['capture'])),'renamed closed history lost saved71')
+    require(crop(frame(reviews[4]['capture']))==crop(frame(reviews[5]['capture'])),'rename save/cold reopen glyphs differ')
+    require(len({crop(frame(reviews[index]['capture']))for index in (6,7,8,9)})==1,'original/copy/moved/reopened payload glyphs differ')
+    for path,suffix in [('/api/files/rename','-rename-submit'),('/api/files/edit','-rename-save')]:
+        anchors=[offset for name,offset in actions.items()if name.endswith(suffix)];require(len(anchors)==1,'unique mutation action required')
+        response=receipt.response(serial[:reviews[4]['serial_end']],'POST',path,after=anchors[0]);require(response and response['generation']==2,'missing native rename/replacement write')
+    for stage,method,path,after in [('native-library','GET','/api/config',0),('native-library','GET','/api/files?virtual_browser=true&dir=&offset=0',0),('native-text','GET','/api/files/text?path=arm-notes.txt',0),('native-saved','POST','/api/files/edit',stages['native-text']['serial_end']),('native-reopened','GET','/api/files/text?path=arm-notes.txt',stages['retired-4']['serial_end'])]:
+        response=receipt.response(serial[:stages[stage]['serial_end']],method,path,after=after);require(response and response['generation']==2,'initial exact native path receipt missing')
+    image_admission=next(row for row in launches if int(row[1])==reviews[-1]['view']);response=receipt.response(serial[:reviews[-1]['serial_end']],'GET','/api/media/arm-colors.png',after=image_admission.end());require(response and response['generation']==2,'fresh actual native image request missing')
+    # Initial native behavior and final PNG remain independently verified.
+    for name,kind,anchor,overlay in [('server-before','server','server-open',None),('native-selection','server','server-open','select-in-os'),('launcher','launcher','launcher-open',None),('native-connected','server','connected-server-open',None)]:
+        stage=stages[name];require(receipt.popup_ready(frame(stage['capture']),serial[:stage['serial_end']],kind,actions[anchor],shell,overlay_after=actions[overlay]if overlay else None),'initial native popup ownership differs')
+    for suffix,expected_record in [('selection',{'button_text':'In AluminOS','enabled':True,'point':[720,388]}),('selection-committed',{'selected':'In AluminOS','switching':False})]:
+        checkpoint=document(capsule,suffix+'-checkpoint.json');require(document(capsule,suffix+'-reviewed.json')=={**expected_record,'sha256':checkpoint['sha256']},'native selector review differs');capture_name=Path(checkpoint['capture']).name;require(sha(child(capsule,capture_name))==checkpoint['sha256'],'selector capture changed')
+    require(native.text_content_rendered(*frame(stages['native-text']['capture'])),'original29-byte glyphs missing')
+    original_saved=frame('saved-before-close.ppm');require(crop(original_saved)==crop(frame(stages['native-reopened']['capture'])),'base replacement/reopen differs')
+    require(receipt.feed(serial[:stages['native-connected']['serial_end']],3),'actual native typed feed missing');green=frame(stages['native-connected']['capture']);require(sum(tuple(green[2][(y*green[0]+x)*3:(y*green[0]+x)*3+3])==(47,158,68)for y in range(105,160)for x in range(674,700))>=20,'Connected green pixels missing')
+    last=reviews[-1];require(image.quadrants(*frame(last['capture']),tuple(last['body'])),'actual native PNG missing')
+    require(receipt.no_external_api(child(capsule,'fixture.log').read_text(errors='replace')),'outside app API detected')
+    require(not ppm.CRASH.search(serial)and not re.search(r'\bAluminOS-(?:gc|vm)-invalid-root\b|GCROOT[^\n]*invalid|invalid root',serial,re.I),'guest fatal/invalid root')
+    require(document(capsule,'kvm.json')=={'enabled':True,'present':True},'actual KVM required')
+    require(all(row.get('exit')is not None and 'error'not in row for row in result['cleanup'])and {row['name']for row in result['cleanup']}=={'qemu','fixture'},'owned process cleanup incomplete')
+    names=['prepared.json','result.json','stages.json','actions.json','serial.log','fixture.log','qmp.jsonl','run.claim','run-inputs.json','data-receipt.json','capture-metadata.json','physical-keys.json','native-boundaries.json','native-rows.json','executed-helpers/manifest.json','selection-checkpoint.json','selection-reviewed.json','selection-committed-checkpoint.json','selection-committed-reviewed.json','kvm.json','saved-before-close.ppm',*metadata,*[row['review']+'-reviewed.json'for row in reviews],*[row['review']+'-checkpoint.json'for row in reviews],*[path.name for path in capsule.glob('*-refresh-*.json')]]
+    return {'passed':True,'scope':'short physical native RAM rename/history/save/copy/move/cold-reopen/PNG/full-retirement workflow','candidate':CANDIDATE,'kernel_sha256':prepared['kernel_sha256'],'data_receipt_sha256':prepared['data_receipt_sha256'],'source_manifest_sha256':prepared['source_manifest_sha256'],'jobs':jobs,'cold_reads':cold,'retired_views':views,'reviews':len(reviews),'physical_transitions':len(keys),'outside_app_api_requests':0,'evidence_sha256':{name:sha(child(capsule,name))for name in names},'qualifier_sha256':sha(Path(__file__)),'full_backend_parity':False,'gc_stability_acceptance':False,'audio_acceptance':False,'capacity_acceptance':False,'default_promotion':False}
+def main():
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('capsule',type=Path);parser.add_argument('output',type=Path);parser.add_argument('--prepared-sha256',required=True);args=parser.parse_args();capsule=args.capsule.absolute();out=args.output.absolute()
+    require(capsule.resolve()==capsule and capsule.is_relative_to(ROOT/'artifacts')and out.resolve()==out and out.is_relative_to(ROOT/'artifacts')and not out.exists(),'owned canonical capsule/fresh ignored output required')
+    result=qualify(capsule,args.prepared_sha256);out.write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({key:value for key,value in result.items()if key!='evidence_sha256'},indent=2))
+if __name__=='__main__':main()
