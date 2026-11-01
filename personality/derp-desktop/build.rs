@@ -10,7 +10,7 @@ fn method<'a>(source:&'a str,name:&str)->&'a str{
 fn main(){
     let root=std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());let path=root.join("../../kernel/src/browser_services.rs");
     println!("cargo:rerun-if-changed={}",path.display());let source=std::fs::read_to_string(path).unwrap();
-    let names=["pub fn attach_shell<","pub fn is_shell_view(","pub(crate) fn install_local(","pub(crate) fn local_available(","pub(crate) fn local_activate(","pub(crate) fn local_stop(","pub(crate) fn local_retired("];
+    let names=["pub fn attach_shell<","pub fn is_shell_view(","pub(crate) fn install_local(","pub(crate) fn local_available(","pub(crate) fn local_activate(","pub(crate) fn local_stop(","pub(crate) fn local_launch_revision(","pub(crate) fn local_launch_current(","pub(crate) fn local_retired("];
     let methods=names.iter().map(|name|method(&source,name)).collect::<Vec<_>>().join("\n");let output=format!("impl AttachmentState<'_> {{\n{methods}\n}}\n");
     let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());std::fs::write(out.join("production_shell_attachment.rs"),output).unwrap();
     // Host composition tests include the actual kernel adapter. Production

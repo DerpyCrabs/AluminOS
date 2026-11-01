@@ -189,7 +189,7 @@ fn install_local_resources(assets:&'static[(&'static str,&'static str,&'static[u
         volume.install_file(path,bytes).map_err(map_error)?;
     }
     let library=aluminos_derp::native_backend::Library::new(volume,"/",true).map_err(|error|match error{aluminos_derp::native_backend::BackendError::Capacity=>Error::Capacity,_=>Error::State})?;
-    let route=aluminos_derp_desktop::web_route::Route::new(library,assets).map_err(|error|match error{aluminos_derp_desktop::web_route::Error::Capacity=>Error::Capacity,_=>Error::State})?.with_file_creation().with_file_transfer();
+    let route=aluminos_derp_desktop::web_route::Route::new(library,assets).map_err(|error|match error{aluminos_derp_desktop::web_route::Error::Capacity=>Error::Capacity,_=>Error::State})?.with_file_creation().with_file_transfer().with_retained_targets();
     owner().state(|state|state.install_local(route)).map_err(|_|Error::State)?;
     // This is the sole production publication, after all three are installed.
     state().connection.borrow_mut().native_installed();Ok(true)
@@ -213,8 +213,12 @@ pub(crate) fn request_reopen_last() -> Result<(), Error> {
     let Some(app) = app else {
         return Ok(());
     };
-    let url=selected_app_url()?;
-    enqueue(Job::Reopen(app,generation,url))
+    let (stamp,url)={
+        let _mask=owner().irq_mask();
+        let target=if local_generation()==Some(generation){let windows=state().windows.try_borrow().map_err(|_|Error::State)?;let target=windows.closed_target(app)?;Some(Target::new(&target.path,target.kind,target.reader)?)}else{None};
+        (prepare_launch(generation,target.as_ref())?,selected_app_url()?)
+    };
+    enqueue(Job::Reopen(app,stamp,url))
 }
 type Launch = (AppId, ViewId, u32, u32);
 // Native allocations may cross the foreign execution context only as owned
@@ -223,13 +227,15 @@ struct Owned<T>(Option<T>);
 impl<T> Owned<T>{fn as_ref(&self)->&T{self.0.as_ref().unwrap_or_else(||owner().die())}}
 impl<T> Drop for Owned<T>{fn drop(&mut self){let _mask=owner().irq_mask();drop(self.0.take());}}
 
+#[derive(Clone,Copy)]
+struct LaunchStamp{generation:ConnectionGeneration,native_revision:Option<u64>}
 enum Job {
     FeedPump,
     FeedDrain(aluminos_derp::feed::StopToken),
     FeedFence(aluminos_derp::feed::StopToken),
     Switch(Switch),
-    Open(Owned<Target>,ConnectionGeneration,Owned<alloc::string::String>),
-    Reopen(AppId,ConnectionGeneration,Owned<alloc::string::String>),
+    Open(Owned<Target>,LaunchStamp,Owned<alloc::string::String>),
+    Reopen(AppId,LaunchStamp,Owned<alloc::string::String>),
     Stop(ViewId, u64),
     Check(ViewId, u64),
     FailedStart(ViewId),
@@ -270,8 +276,8 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
         Job::FeedDrain(token)=>feed::drain(token),
         Job::FeedFence(token)=>feed::fence(token),
         Job::Switch(ticket)=>run_switch(ticket),
-        Job::Open(mut target,generation,url) => {
-            if !current_launch(generation){return;}
+        Job::Open(mut target,stamp,url) => {
+            if !current_launch(stamp){return;}
             let admitted = {
                 let _mask = owner().irq_mask();
                 let mut windows = state().windows.borrow_mut();
@@ -296,8 +302,8 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
             };
             launch(admitted, false,url.as_ref());
         }
-        Job::Reopen(app,generation,url) => {
-            if !current_launch(generation){return;}
+        Job::Reopen(app,stamp,url) => {
+            if !current_launch(stamp){return;}
             let admitted = {
                 let _mask = owner().irq_mask();
                 let mut windows = state().windows.borrow_mut();
@@ -495,13 +501,37 @@ fn control_view(view:ViewId)->Result<(),Failure>{
     let valid=owner().state(|state|state.is_shell_view(view.0));
     if valid{Ok(())}else{Err(Failure::Stale)}
 }
-fn current_launch(generation:ConnectionGeneration)->bool{
-    let connection=state().connection.borrow();connection.generation()==generation&&connection.can_launch()
+fn prepare_launch(generation:ConnectionGeneration,target:Option<&Target>)->Result<LaunchStamp,Error>{
+    // Caller owns the native allocator mask. Release all Root Windows borrows
+    // before entering State; this path never runs from State::start/poll.
+    let native_revision=if local_generation()==Some(generation){
+        Some(owner().state(|state|state.local_launch_revision(generation,target.ok_or(Error::State)?)))
+    }else{None};
+    Ok(LaunchStamp{generation,native_revision:match native_revision{Some(revision)=>Some(revision?),None=>None}})
+}
+fn current_launch(stamp:LaunchStamp)->bool{
+    let _mask=owner().irq_mask();
+    {let connection=state().connection.borrow();if connection.generation()!=stamp.generation||!connection.can_launch(){return false;}}
+    // State borrow ends before ANY Windows/Registry/factory admission. No
+    // callback/yield spans this freshness check and the following admission.
+    stamp.native_revision.is_none_or(|revision|owner().state(|state|state.local_launch_current(stamp.generation,revision)))
 }
 pub(crate) fn local_generation()->Option<ConnectionGeneration>{
     if STATE.load(Ordering::Acquire).is_null(){return None;}
     let connection=state().connection.borrow();
     matches!(connection.selected(),Some(ServerChoice::InOs)).then_some(connection.generation())
+}
+/// Called while BrowserOwner::State is already borrowed. Use only the direct
+/// typed Root Windows reference; never re-enter owner.state/desktop_registry.
+pub(crate) fn try_with_local_windows<R>(generation:ConnectionGeneration,operation:impl FnOnce(&mut Windows)->R)->Result<R,Error>{
+    if STATE.load(Ordering::Acquire).is_null(){return Err(Error::State);}
+    let root=state();
+    {let connection=root.connection.try_borrow().map_err(|_|Error::State)?;if connection.generation()!=generation||!matches!(connection.selected(),Some(ServerChoice::InOs)){return Err(Error::State);}}
+    let mut windows=root.windows.try_borrow_mut().map_err(|_|Error::State)?;
+    if windows.namespace()!=aluminos_derp_desktop::web_route::NAMESPACE{return Err(Error::Namespace);}
+    // Old generation remains authoritative during app close flush/veto/drain;
+    // can_launch is deliberately not required here. Route checks its own epoch.
+    Ok(operation(&mut windows))
 }
 fn selected_app_url()->Result<Owned<alloc::string::String>,Error>{
     let _mask=owner().irq_mask();
@@ -512,8 +542,8 @@ fn selected_app_url()->Result<Owned<alloc::string::String>,Error>{
 fn enqueue_open(target:Target)->Result<(),Error>{
     let target=Owned(Some(target));
     let generation={let c=state().connection.borrow();if !c.can_launch(){return Err(Error::State);}c.generation()};
-    let url=selected_app_url()?;
-    enqueue(Job::Open(target,generation,url))
+    let (stamp,url)={let _mask=owner().irq_mask();(prepare_launch(generation,Some(target.as_ref()))?,selected_app_url()?)};
+    enqueue(Job::Open(target,stamp,url))
 }
 fn begin_switch(choice:Option<ServerChoice>)->Result<(),Failure>{
     let ticket=state().connection.borrow_mut().begin(choice)?;

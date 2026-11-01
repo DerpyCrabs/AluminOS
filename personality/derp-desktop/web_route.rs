@@ -15,6 +15,16 @@ pub(crate) type Create<F>=fn(&mut Library<F>,&str,&str)->Result<(),aluminos_derp
 pub(crate) type Transfer<F>=fn(&mut Library<F>,&str,&str,aluminos_filesystem::TransferMode,bool)->Result<(),aluminos_derp::native_backend::BackendError>;
 type JobExecute<F>=fn(&mut aluminos_derp::file_jobs::Jobs,&mut Library<F>,aluminos_derp::file_jobs::Step)->Result<aluminos_derp::file_jobs::Outcome,aluminos_derp::file_jobs::Error>;
 enum MutationError<E>{Stale,Operation(E)}
+fn target_plan(windows:Option<&mut aluminos_derp::Windows>,change:Option<aluminos_derp::path_targets::Mutation<'_>>)->Result<Option<aluminos_derp::path_targets::WindowUpdate>,aluminos_derp::Error>{
+    match (windows,change){(Some(windows),Some(change))=>windows.prepare_path_change(NAMESPACE,change).map(Some),_=>Ok(None)}
+}
+fn target_transaction<T,E>(windows:Option<&mut aluminos_derp::Windows>,targets:Option<aluminos_derp::path_targets::WindowUpdate>,preferences:&mut aluminos_derp::preferences::Preferences,update:Option<aluminos_derp::preferences::Update>,operation:impl FnOnce()->Result<T,E>)->Result<T,MutationError<E>>{
+    let commit=||transaction(preferences,update,operation);
+    match targets{
+        Some(targets)=>windows.ok_or(MutationError::Stale)?.commit_path_change_with(targets,commit).map_err(|error|match error{aluminos_derp::path_targets::CommitError::Stale(_)=>MutationError::Stale,aluminos_derp::path_targets::CommitError::Operation{error,..}=>error}),
+        None=>commit(),
+    }
+}
 enum WireFailure{Response(Reply),Error(web::WebError)}
 fn transaction<T,E>(preferences:&mut aluminos_derp::preferences::Preferences,update:Option<aluminos_derp::preferences::Update>,operation:impl FnOnce()->Result<T,E>)->Result<T,MutationError<E>>{
     match update{Some(update)=>preferences.commit_with(update,operation).map_err(|error|match error{aluminos_derp::preferences::CommitError::Stale(_)=>MutationError::Stale,aluminos_derp::preferences::CommitError::Operation{error,..}=>MutationError::Operation(error)}),None=>operation().map_err(MutationError::Operation)}
@@ -24,12 +34,12 @@ struct Reader<R>{key:Key,file:R,offset:u64,end:u64,done:bool}
 pub struct Route<F:AtomicReplace+ReadSnapshot>{
     library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])],
     ledger:Ledger,streams:Vec<Key>,generation:Option<ConnectionGeneration>,last:u64,revision:(u64,u64),preferences:aluminos_derp::preferences::Preferences,
-    readers:Vec<Reader<F::Reader>>,create:Option<Create<F>>,transfer:Option<Transfer<F>>,events:Vec<Event>,jobs:aluminos_derp::file_jobs::Jobs,execute:Option<JobExecute<F>>,
+    readers:Vec<Reader<F::Reader>>,create:Option<Create<F>>,transfer:Option<Transfer<F>>,events:Vec<Event>,jobs:aluminos_derp::file_jobs::Jobs,execute:Option<JobExecute<F>>,retained_targets:bool,
 }
 impl<F:AtomicReplace+ReadSnapshot> Route<F>{
     pub fn new(library:Library<F>,assets:&'static[(&'static str,&'static str,&'static[u8])])->Result<Self,Error>{
         if !assets.iter().any(|(path,_,_)|*path=="/index.html"){return Err(Error::Unavailable);}
-        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences,create:None,transfer:None,events:Vec::new(),jobs:aluminos_derp::file_jobs::Jobs::new(),execute:None})
+        let preferences=aluminos_derp::preferences::Preferences::new();let revision=(library.revision(),preferences.revision());Ok(Self{library,assets,ledger:Ledger::memory_backed(),streams:Vec::new(),generation:None,last:0,revision,readers:Vec::new(),preferences,create:None,transfer:None,events:Vec::new(),jobs:aluminos_derp::file_jobs::Jobs::new(),execute:None,retained_targets:false})
     }
     pub fn activate(&mut self,generation:ConnectionGeneration)->Result<(),Error>{
         if self.generation.is_some()||self.ledger.active()!=0{return Err(Error::NotDrained);}
@@ -44,10 +54,18 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         self.events.retain(|event|event.key.generation()!=generation);
     }
     pub fn library(&mut self)->&mut Library<F>{&mut self.library}
+    pub fn library_revision(&self)->u64{self.library.revision()}
     pub fn active(&self)->usize{self.ledger.active()}
     pub fn generation(&self)->Option<ConnectionGeneration>{self.generation}
     pub fn retired(&self,generation:ConnectionGeneration)->bool{self.ledger.retired(generation)}
-    pub fn start(&mut self,generation:ConnectionGeneration,request:&Request)->Result<Key,Error>{
+    pub fn with_retained_targets(mut self)->Self{self.retained_targets=true;self}
+    fn windows_admission(&self,windows:Option<&aluminos_derp::Windows>)->Result<(),Error>{
+        match windows{Some(windows)if windows.namespace()!=NAMESPACE=>Err(Error::State),None if self.retained_targets=>Err(Error::State),_=>Ok(())}
+    }
+    pub fn start(&mut self,generation:ConnectionGeneration,request:&Request)->Result<Key,Error>{self.start_inner(generation,request,None)}
+    pub fn start_with_windows(&mut self,generation:ConnectionGeneration,request:&Request,windows:&mut aluminos_derp::Windows)->Result<Key,Error>{self.start_inner(generation,request,Some(windows))}
+    fn start_inner(&mut self,generation:ConnectionGeneration,request:&Request,windows:Option<&mut aluminos_derp::Windows>)->Result<Key,Error>{
+        self.windows_admission(windows.as_deref())?;
         let active=self.generation.ok_or(Error::Unavailable)?;if active!=generation{return Err(Error::Stale);}
         let path=request.path.split(|byte|*byte==b'?').next().unwrap_or(b"");
         let stream=request.method==b"GET"&&path==b"/api/events/stream";
@@ -59,7 +77,7 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         let mut reader=None;
         let response=if media{
             web::media_plan(&mut self.library,request).map(|plan|{reader=plan.reader;plan.reply}).map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State})
-        }else{self.response(path,request)};
+        }else{self.response(path,request,windows)};
         match response{
             Ok(reply)if self.generation==Some(generation)=>{
                 if self.ledger.commit(key,reply).is_err(){self.ledger.abort(key);return Err(Error::State);}
@@ -69,17 +87,17 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
             result=>{self.ledger.abort(key);Err(match result{Err(error)=>error,Ok(_)=>Error::Stale})}
         }
     }
-    fn response(&mut self,path:&[u8],request:&Request)->Result<Reply,Error>{
+    fn response(&mut self,path:&[u8],request:&Request,windows:Option<&mut aluminos_derp::Windows>)->Result<Reply,Error>{
         if path==b"/api/file-jobs"||path.starts_with(b"/api/file-jobs/"){
             let response=if self.execute.is_some(){crate::file_jobs::dispatch(&mut self.jobs,&mut self.library,request)}else{web::failure(501,"Native file operations are not installed")};
             return response.map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State});
         }
 
         if matches!(path,b"/api/files/rename"|b"/api/files/copy"){
-            return self.transfer_response(request,path==b"/api/files/rename");
+            return self.transfer_response(request,path==b"/api/files/rename",windows);
         }
 
-        if path==b"/api/files/delete"{return self.remove_response(request);}
+        if path==b"/api/files/delete"{return self.remove_response(request,windows);}
         if path==b"/api/files/create"{
             let response=match self.create{Some(create)=>crate::file_mutation::dispatch(&mut self.library,create,request),None=>web::failure(501,"Native file creation/removal is not installed")};return response.map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State});
         }
@@ -97,7 +115,7 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         if !path.starts_with(b"/api/"){return Ok(Reply{status:404,headers:Vec::new(),body:Body::Finite(Vec::new())});}
         web::dispatch(&mut self.library,request).map_err(|error|match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State})
     }
-    fn transfer_response(&mut self,request:&Request,rename:bool)->Result<Reply,Error>{
+    fn transfer_response(&mut self,request:&Request,rename:bool,mut windows:Option<&mut aluminos_derp::Windows>)->Result<Reply,Error>{
         let failure=|status,message|web::failure(status,message).map_err(|_|Error::Capacity);
         let Some(transfer)=self.transfer else{return failure(501,"Native file transfer is not installed");};
         if request.method!=b"POST"{return failure(501,"Native file transfer method is not installed");}
@@ -105,9 +123,11 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         let plan=match crate::file_transfer::prepare(request,rename){Ok(plan)=>plan,Err(web::WebError::Capacity)=>return Err(Error::Capacity),Err(web::WebError::Invalid)=>return failure(400,"Invalid native file transfer")};
         if plan.source==plan.destination{return match self.library.entry(&plan.source){Ok(_)=>failure(409,"Destination already exists"),Err(error)=>web::backend(error).map_err(|_|Error::Capacity)};}
         let update=match self.metadata_plan(&plan.source,&plan.destination,plan.mode,false){Ok(update)=>update,Err(aluminos_derp::Error::Capacity)=>return Err(Error::Capacity),Err(aluminos_derp::Error::Path)=>return failure(400,"Invalid native metadata path"),Err(_)=>return failure(500,"Native metadata admission failed")};
+        let change=rename.then_some(aluminos_derp::path_targets::Mutation::Move{source:&plan.source,destination:&plan.destination,replace:false});
+        let targets=target_plan(windows.as_deref_mut(),change).map_err(|error|match error{aluminos_derp::Error::Capacity=>Error::Capacity,_=>Error::State})?;
         let events=self.prepare_events(&plan.events)?;
         let library=&mut self.library;
-        match transaction(&mut self.preferences,update,||transfer(library,&plan.source,&plan.destination,plan.mode,false)){
+        match target_transaction(windows,targets,&mut self.preferences,update,||transfer(library,&plan.source,&plan.destination,plan.mode,false)){
             Ok(())=>{self.events.extend(events);Ok(plan.reply)},
             Err(MutationError::Stale)=>failure(409,"Native metadata changed before transfer"),
             Err(MutationError::Operation(aluminos_derp::native_backend::BackendError::Conflict))=>failure(409,"Destination already exists"),
@@ -119,7 +139,7 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         let change=if mode==aluminos_filesystem::TransferMode::Move{Some(PathChange::Move{source,destination,replace})}else if replace{Some(PathChange::Remove(destination))}else{None};
         change.map(|change|self.preferences.prepare(Operation::Paths(change))).transpose()
     }
-    fn remove_response(&mut self,request:&Request)->Result<Reply,Error>{
+    fn remove_response(&mut self,request:&Request,mut windows:Option<&mut aluminos_derp::Windows>)->Result<Reply,Error>{
         let failure=|status,message|web::failure(status,message).map_err(|_|Error::Capacity);
         let Some(create)=self.create else{return failure(501,"Native file creation/removal is not installed");};
         if request.method!=b"POST"{return failure(501,"Native file mutation method is not installed");}
@@ -127,9 +147,10 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         let path=match object.string("path"){Ok(path)=>path,Err(_)=>return failure(400,"Invalid native file mutation")};
         if let Err(error)=self.library.removal_kind(path){return match error{aluminos_derp::native_backend::BackendError::Storage(aluminos_filesystem::Error::DirectoryNotEmpty)=>failure(501,"Recursive native directory deletion is not installed"),error=>web::backend(error).map_err(|_|Error::Capacity)};}
         let update=match self.preferences.prepare(aluminos_derp::preferences::Operation::Paths(aluminos_derp::preferences::PathChange::Remove(path))){Ok(update)=>update,Err(aluminos_derp::Error::Capacity)=>return Err(Error::Capacity),Err(_)=>return failure(500,"Native metadata admission failed")};
+        let targets=target_plan(windows.as_deref_mut(),Some(aluminos_derp::path_targets::Mutation::Remove(path))).map_err(|error|match error{aluminos_derp::Error::Capacity=>Error::Capacity,_=>Error::State})?;
         let bytes=crate::file_transfer::removed(path).map_err(|_|Error::Capacity)?;let events=self.prepare_events(&bytes)?;
         let library=&mut self.library;
-        let result=transaction(&mut self.preferences,Some(update),||match crate::file_mutation::dispatch(library,create,request){Ok(reply)if(200..300).contains(&reply.status)=>Ok(reply),Ok(reply)=>Err(WireFailure::Response(reply)),Err(error)=>Err(WireFailure::Error(error))});
+        let result=target_transaction(windows,targets,&mut self.preferences,Some(update),||match crate::file_mutation::dispatch(library,create,request){Ok(reply)if(200..300).contains(&reply.status)=>Ok(reply),Ok(reply)=>Err(WireFailure::Response(reply)),Err(error)=>Err(WireFailure::Error(error))});
         match result{Ok(reply)=>{self.events.extend(events);Ok(reply)},Err(MutationError::Stale)=>failure(409,"Native metadata changed before deletion"),Err(MutationError::Operation(WireFailure::Response(reply)))=>Ok(reply),Err(MutationError::Operation(WireFailure::Error(error)))=>Err(match error{web::WebError::Capacity=>Error::Capacity,web::WebError::Invalid=>Error::State})}
     }
     // Pending event slots and every stream's immutable bytes are admitted
@@ -156,7 +177,7 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
             }
         }
     }
-    fn advance_job(&mut self){
+    fn advance_job(&mut self,mut windows:Option<&mut aluminos_derp::Windows>){
         if self.generation.is_none(){return;}
         let Some(execute)=self.execute else{return;};
         use aluminos_derp::{file_jobs::{Status,Error as JobError,Outcome},native_backend::BackendError};
@@ -168,13 +189,15 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         let update=match self.metadata_plan(step.source(),step.destination(),step.mode(),step.replacing()){
             Ok(update)=>update,Err(error)=>{let error=match error{aluminos_derp::Error::Capacity=>BackendError::Capacity,aluminos_derp::Error::Exhausted=>BackendError::Exhausted,_=>BackendError::Path};let _=self.jobs.fail_current(id,error);return;},
         };
+        let change=if step.mode()==aluminos_filesystem::TransferMode::Move{Some(aluminos_derp::path_targets::Mutation::Move{source:step.source(),destination:step.destination(),replace:step.replacing()})}else if step.replacing(){Some(aluminos_derp::path_targets::Mutation::Remove(step.destination()))}else{None};
+        let targets=match target_plan(windows.as_deref_mut(),change){Ok(targets)=>targets,Err(error)=>{let error=if error==aluminos_derp::Error::Capacity{BackendError::Capacity}else{BackendError::Path};let _=self.jobs.fail_current(id,error);return;}};
         let events=match crate::file_transfer::events(step.source(),step.destination(),step.mode()).map_err(|_|Error::Capacity).and_then(|bytes|self.prepare_events(&bytes)){
             Ok(events)=>events,Err(_)=>{let _=self.jobs.fail_current(id,BackendError::Capacity);return;},
         };
         let jobs=&mut self.jobs;let library=&mut self.library;
         // Failed native items already own their progress/error record; they
         // must not publish the prepared path preference mutation or events.
-        let result=transaction(&mut self.preferences,update,||match execute(jobs,library,step){Ok(Outcome::Committed)=>Ok(()),Ok(Outcome::Failed(error))=>Err(JobError::Backend(error)),Err(error)=>Err(error)});
+        let result=target_transaction(windows,targets,&mut self.preferences,update,||match execute(jobs,library,step){Ok(Outcome::Committed)=>Ok(()),Ok(Outcome::Failed(error))=>Err(JobError::Backend(error)),Err(error)=>Err(error)});
         if result.is_ok(){self.events.extend(events);}
     }
     pub fn cancel(&mut self,key:Key)->bool{self.ledger.cancel(key)}
@@ -210,7 +233,11 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
             if reader.offset==reader.end{reader.done=true;if self.ledger.finish(reader.key).is_err(){self.ledger.fail(reader.key,TerminalFailure::Storage);}}
         }
     }
-    pub fn take(&mut self)->Result<Option<Delivery>,Error>{self.advance_job();self.flush_events();self.publish_revision();self.fill_readers();self.ledger.take().map_err(|_|Error::Capacity)}
+    pub fn take(&mut self)->Result<Option<Delivery>,Error>{self.windows_admission(None)?;self.advance_job(None);self.take_without_mutations()}
+    pub fn take_with_windows(&mut self,windows:&mut aluminos_derp::Windows)->Result<Option<Delivery>,Error>{self.windows_admission(Some(windows))?;self.advance_job(Some(windows));self.take_without_mutations()}
+    /// Drain existing ownership even when target policy cannot be borrowed or
+    /// the executor has stopped. Never prepare/execute a namespace operation.
+    pub fn take_without_mutations(&mut self)->Result<Option<Delivery>,Error>{self.flush_events();self.publish_revision();self.fill_readers();self.ledger.take().map_err(|_|Error::Capacity)}
     pub fn decision(&self,delivery:&Delivery)->Decision{self.ledger.decision(delivery)}
     pub fn complete(&mut self,delivery:Delivery)->Result<(),Delivery>{
         let key=delivery.key();let terminal=matches!(delivery.output(),Output::Finish);

@@ -352,3 +352,49 @@ fn each_path_metadata_mutation_allocation_failure_preserves_files_and_preference
         assert_eq!(json_request(&mut route,&rename).0,200);let(_,after)=json_request(&mut route,&request("GET","/api/settings",b""));assert_eq!(after["autoSave"]["renamed/notes.txt"]["readOnly"],true);
     }assert!(reached&&rejected>=12);
 }
+
+#[test]
+fn installed_target_policy_requires_windows_and_completion_drain_never_advances_jobs(){
+    use aluminos_derp::Windows;use aluminos_derp_desktop::web_route::NAMESPACE;
+    let mut route=transfer_route().with_retained_targets();route.activate(Generation(1)).unwrap();let revision=route.library().revision();
+    let req=request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#);
+    assert_eq!(route.start(Generation(1),&req),Err(Error::State));assert_eq!(route.active(),0);assert_eq!(route.library().revision(),revision);
+    let mut wrong=Windows::memory_backed("wrong").unwrap();assert_eq!(route.start_with_windows(Generation(1),&req,&mut wrong),Err(Error::State));assert_eq!(route.library().revision(),revision);
+    let mut windows=Windows::memory_backed(NAMESPACE).unwrap();let key=route.start_with_windows(Generation(1),&request("POST","/api/file-jobs",br#"{"operation":"move","paths":["folder"],"destination":"","conflict":"keepBoth"}"#),&mut windows).unwrap();
+    assert!(matches!(route.take(),Err(Error::State)));while let Some(delivery)=route.take_without_mutations().unwrap(){assert_eq!(delivery.key(),key);route.complete(delivery).unwrap();}assert_eq!(route.library().revision(),revision);assert!(route.library().entry("folder (2)").is_err());
+    route.stop(Generation(1));while let Some(delivery)=route.take_without_mutations().unwrap(){route.complete(delivery).unwrap();}assert_eq!(route.library().revision(),revision);assert!(route.retired(Generation(1)));
+}
+
+fn retained_windows()->(aluminos_derp::Windows,aluminos_desktop::Desktop,aluminos_desktop::shell::Registry,aluminos_derp::AppId){
+    let mut windows=aluminos_derp::Windows::memory_backed(aluminos_derp_desktop::web_route::NAMESPACE).unwrap();let mut desktop=aluminos_desktop::Desktop::new(1024,768).unwrap();let mut registry=aluminos_desktop::shell::Registry::new(1);
+    let app=windows.open(&mut desktop,&mut registry,aluminos_derp::Target::new("folder/notes.txt",aluminos_derp::Kind::Text,true).unwrap(),aluminos_scene::Rect{x:20,y:40,width:640,height:480}).unwrap();let view=windows.view(&registry,app).unwrap();windows.ready(&registry,view).unwrap();(windows,desktop,registry,app)
+}
+fn finish_with_windows<F:aluminos_filesystem::AtomicReplace+aluminos_filesystem::ReadSnapshot>(route:&mut Route<F>,windows:&mut aluminos_derp::Windows){while let Some(delivery)=route.take_with_windows(windows).unwrap(){route.complete(delivery).unwrap();}}
+#[test]
+fn actual_route_move_retargets_closed_history_and_cold_reopen_resolves_saved_source_and_retained_lease(){
+    let mut route=transfer_route().with_retained_targets();route.activate(Generation(1)).unwrap();let(mut windows,mut desktop,mut registry,app)=retained_windows();let old=route.library().reader("folder/notes.txt").unwrap();let view=windows.view(&registry,app).unwrap();let close=windows.begin_close(&mut registry,view).unwrap();windows.finish_close(&mut desktop,&mut registry,close,true).unwrap();
+    let req=request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#);route.start_with_windows(Generation(1),&req,&mut windows).unwrap();finish_with_windows(&mut route,&mut windows);
+    let fresh=windows.reopen(&mut desktop,&mut registry,app).unwrap();assert_ne!(fresh,view);let target=windows.ready(&registry,fresh).unwrap();assert_eq!(target.path,"renamed/notes.txt");assert!(target.reader);assert_eq!(route.library().read_text(&target.path).unwrap().content,"original");route.library().save_text(&target.path,"new version",None).unwrap();assert_eq!(old.bytes(),b"original");
+    route.start_with_windows(Generation(1),&request("POST","/api/files/delete",br#"{"path":"renamed/notes.txt"}"#),&mut windows).unwrap();finish_with_windows(&mut route,&mut windows);assert_eq!(windows.app_for_view(&registry,fresh),Ok(app));let close=windows.begin_close(&mut registry,fresh).unwrap();windows.finish_close(&mut desktop,&mut registry,close,true).unwrap();assert_eq!(windows.last_closed(),None);assert_eq!(windows.reopen(&mut desktop,&mut registry,app),Err(aluminos_derp::Error::State));assert_eq!(old.bytes(),b"original");
+}
+#[test]
+fn all_route_target_preparation_and_storage_allocation_rejections_preserve_policy_and_retry(){
+    let req=request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#);let mut reached=false;let mut failures=0;
+    for allocation in 1..256{
+        let mut route=transfer_route().with_retained_targets();route.activate(Generation(1)).unwrap();let(mut windows,_desktop,registry,app)=retained_windows();let view=windows.view(&registry,app).unwrap();
+        FAIL_AT.with(|flag|flag.set(allocation));let result=route.start_with_windows(Generation(1),&req,&mut windows);let left=FAIL_AT.with(|flag|flag.replace(0));
+        if left!=0{result.unwrap();finish_with_windows(&mut route,&mut windows);assert_eq!(windows.target(&registry,view).unwrap().path,"renamed/notes.txt");reached=true;break;}
+        failures+=1;assert_eq!(result,Err(Error::Capacity));assert_eq!(route.active(),0);assert_eq!(route.library().revision(),1);assert_eq!(route.library().read_text("folder/notes.txt").unwrap().content,"original");assert_eq!(windows.target(&registry,view).unwrap().path,"folder/notes.txt");
+        route.start_with_windows(Generation(1),&req,&mut windows).unwrap();finish_with_windows(&mut route,&mut windows);assert_eq!(windows.target(&registry,view).unwrap().path,"renamed/notes.txt");
+    }assert!(reached&&failures>10);
+}
+
+#[test]
+fn installed_target_commit_retains_path_event_until_actual_body_ack_during_busy_drain(){
+    let mut route=transfer_route().with_retained_targets();route.activate(Generation(1)).unwrap();let(mut windows,_desktop,registry,app)=retained_windows();let view=windows.view(&registry,app).unwrap();
+    let stream=route.start_with_windows(Generation(1),&request("GET","/api/events/stream",b""),&mut windows).unwrap();finish_with_windows(&mut route,&mut windows);
+    route.start_with_windows(Generation(1),&request("POST","/api/files/rename",br#"{"oldPath":"folder","newPath":"renamed"}"#),&mut windows).unwrap();let event=route.take_with_windows(&mut windows).unwrap().unwrap();assert_eq!(event.key(),stream);assert!(matches!(event.output(),Output::Body(bytes)if std::str::from_utf8(bytes).unwrap().contains("path-moved")));assert_eq!(windows.target(&registry,view).unwrap().path,"renamed/notes.txt");
+    route.library().save_text("renamed/notes.txt","later version",None).unwrap();FAIL_AT.with(|flag|flag.set(1));let other=route.take_without_mutations().unwrap();let left=FAIL_AT.with(|flag|flag.replace(0));assert_eq!(left,1,"resync must not overtake the unacknowledged path event");if let Some(other)=other{route.complete(other).unwrap();}
+    route.return_delivery(event).unwrap();let event=loop{let delivery=route.take_without_mutations().unwrap().unwrap();if delivery.key()==stream{break delivery;}route.complete(delivery).unwrap();};assert!(matches!(event.output(),Output::Body(bytes)if std::str::from_utf8(bytes).unwrap().contains("path-moved")));route.complete(event).unwrap();
+    FAIL_AT.with(|flag|flag.set(1));let first=route.take_without_mutations().unwrap().unwrap();let left=FAIL_AT.with(|flag|flag.replace(0));assert_eq!(left,0);let terminal=if first.key()==stream{first}else{route.complete(first).unwrap();loop{let delivery=route.take_without_mutations().unwrap().unwrap();if delivery.key()==stream{break delivery;}route.complete(delivery).unwrap();}};assert_eq!(terminal.key(),stream);assert_eq!(route.decision(&terminal),Decision::CancelledFinish);route.complete(terminal).unwrap();finish_with_windows(&mut route,&mut windows);assert_eq!(windows.target(&registry,view).unwrap().path,"renamed/notes.txt");
+}

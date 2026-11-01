@@ -343,3 +343,47 @@ allocation and now requires `&mut self`. There is no identity lookup or addition
 registry. Spark3 cross-instance red fails before the fix; lifecycle22/transfer14
 then pass, including allocator rejection/retry. Raw
 `artifacts/derp/native-path-owner-{red01,green01}.log`.
+
+Installed retained-target composition and queued launch freshness
+
+The installed route now requires the existing Root Windows policy for start and
+job advancement. Root admission checks selected InOs, exact generation and
+namespace through direct fallible borrows while State is already borrowed;
+it never reenters Owner State/Registry. Missing/busy policy rejects new work
+before mutation, while existing responses/media/SSE still drain. Executor
+retirement uses the nonmutating drain and cannot execute a queued file job.
+Old-generation saves remain admitted during close flushing/veto until retirement.
+Moves/removal/replacement prepare target and preference drafts, replies and
+retained event bytes before atomic storage; publication is allocation-free.
+
+Existing queued Open/Reopen jobs now carry generation and native Library revision.
+Native enqueue resolves the exact target before owning a URL/capture; execution
+rejects any changed revision before window/view/factory admission. This includes
+same-generation rename/replace/save and conservatively unrelated writes. A retry
+must prepare again; queued URLs/targets are never rewritten. External launches
+retain their existing behavior. The State revision borrow ends before borrowing
+Windows or Desktop/Registry. No additional registry or foreign callback was added.
+
+Spark3 full personality suite passes (route34, owner1, web11 and boundary/feed
+controls), common production admission/poll/retire6 and source policy pass.
+Actual included Root plus extracted production State methods cover stale open
+and reopen with zero factory/view admission, fresh reopen, busy/wrong identity,
+allocator rejection and save-before-close-veto. Installed route tests cover cold
+typed reopen/read, immutable old readers, allocation rollback and exact SSE Body
+ACK retention during busy draining. ARM single-CPU shell-input and SMP shell
+kernel checks, including native C++ compilation, pass using existing frozen
+c752 inputs. This is a source/typecheck/component checkpoint, with no new image,
+guest or clipboard/rename rendered qualification.
+
+Raw Spark3 `artifacts/derp/native-retarget-{route-*,owner-*,common-*,combined-*,personality-green01.log,kernel-check01.log,kernel-smp-check01.log,policy01.log}`
+retains initial missing-API red and fixture failures (missing alloc import,
+incorrect request-ID reuse expectation and unrelated completion ordering).
+`native-retarget-negatives01/` and `native-retarget-negatives02/` retain isolated current-source guard negatives
+for launch revision, route enforcement, mutating retirement, busy poll fallback
+and old-generation close-flush rejection, with unique root Cargo directories.
+The first close-flush negative aborted in its test callback; the fixture now
+records that error and asserts outside the callback. Both runs remain retained.
+Reproduce host suites with `cargo test --manifest-path personality/derp-desktop/Cargo.toml
+--target-dir target/derp-retarget -j6` and `cargo test --manifest-path
+tests/browser-services/Cargo.toml --features test-browser-shell --test
+request_admission --target-dir target/derp-retarget-common -j6` on allocated Spark3.

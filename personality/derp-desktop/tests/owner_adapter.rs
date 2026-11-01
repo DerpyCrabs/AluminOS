@@ -33,6 +33,8 @@ thread_local! {
     static COMPOSITION_STOPPED:Cell<bool>=const{Cell::new(false)};
     static ATTACHMENT_REVISION:Cell<u64>=const{Cell::new(1)};
     static VETO_CONNECTION_CLOSE:Cell<bool>=const{Cell::new(false)};
+    static CLOSE_FLUSH_ERROR:Cell<Option<aluminos_derp::Error>>=const{Cell::new(None)};
+    static CLOSE_FLUSHES:Cell<usize>=const{Cell::new(0)};
     static CLOSE_REQUESTS:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
     static FEED_DELIVERIES:RefCell<Vec<(u64,u64,u64,u32)>>=const{RefCell::new(Vec::new())};
     static FEED_REQUESTS:RefCell<Vec<(u64,u64)>>=const{RefCell::new(Vec::new())};
@@ -200,32 +202,72 @@ mod adapter {
     }
     pub(super) fn installed_transfer_workflow(){
         let generation=state().connection.borrow().generation();
-        owner().state(|state|{
+        owner().state(|state|try_with_local_windows(generation,|windows|{
             let local=state.local.as_mut().unwrap();
             let old=local.library().reader("notes.txt").unwrap();
             for(path,body)in[("/api/files/rename",br#"{"oldPath":"notes.txt","newPath":"moved.txt"}"#.as_slice()),("/api/files/copy",br#"{"sourcePath":"moved.txt","destinationDir":"nested"}"#.as_slice())]{
-                let key=local.start(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:path.as_bytes().to_vec(),headers:vec![],body:body.to_vec()}).unwrap();
-                let mut status=0;while let Some(delivery)=local.take().unwrap(){assert_eq!(delivery.key(),key);if let aluminos_derp::local::Output::Headers{status:value,..}=delivery.output(){status=*value;}local.complete(delivery).unwrap();}assert_eq!(status,200);
+                let key=local.start_with_windows(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:path.as_bytes().to_vec(),headers:vec![],body:body.to_vec()},windows).unwrap();
+                let mut status=0;while let Some(delivery)=local.take_with_windows(windows).unwrap(){assert_eq!(delivery.key(),key);if let aluminos_derp::local::Output::Headers{status:value,..}=delivery.output(){status=*value;}local.complete(delivery).unwrap();}assert_eq!(status,200);
             }
             assert_eq!(local.library().read_text("moved.txt").unwrap().content,"saved native note");
             assert_eq!(local.library().read_text("nested/moved.txt").unwrap().content,"saved native note");
             assert_eq!(local.library().entry("notes.txt"),Err(aluminos_derp::native_backend::BackendError::Missing));
             assert_eq!(old.bytes(),b"saved native note");
-            let post=local.start(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:b"/api/file-jobs".to_vec(),headers:vec![],body:br#"{"operation":"move","paths":["moved.txt"],"destination":"nested","conflict":"keepBoth"}"#.to_vec()}).unwrap();
-            let mut body=Vec::new();while let Some(delivery)=local.take().unwrap(){assert_eq!(delivery.key(),post);match delivery.output(){aluminos_derp::local::Output::Headers{status,..}=>assert_eq!(*status,200),aluminos_derp::local::Output::Body(bytes)=>body.extend_from_slice(bytes),_=>{}}local.complete(delivery).unwrap();}
+            let post=local.start_with_windows(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:b"/api/file-jobs".to_vec(),headers:vec![],body:br#"{"operation":"move","paths":["moved.txt"],"destination":"nested","conflict":"keepBoth"}"#.to_vec()},windows).unwrap();
+            let mut body=Vec::new();while let Some(delivery)=local.take_with_windows(windows).unwrap(){assert_eq!(delivery.key(),post);match delivery.output(){aluminos_derp::local::Output::Headers{status,..}=>assert_eq!(*status,200),aluminos_derp::local::Output::Body(bytes)=>body.extend_from_slice(bytes),_=>{}}local.complete(delivery).unwrap();}
             let started:serde_json::Value=serde_json::from_slice(&body).unwrap();let id=started["id"].as_str().unwrap();assert!(id.starts_with(&format!("local-{}-",generation.0)));
-            let get=local.start(generation,&aluminos_http::client::Request{method:b"GET".to_vec(),path:format!("/api/file-jobs/{id}").into_bytes(),headers:vec![],body:vec![]}).unwrap();body.clear();
-            while let Some(delivery)=local.take().unwrap(){assert_eq!(delivery.key(),get);if let aluminos_derp::local::Output::Body(bytes)=delivery.output(){body.extend_from_slice(bytes);}local.complete(delivery).unwrap();}
+            let get=local.start_with_windows(generation,&aluminos_http::client::Request{method:b"GET".to_vec(),path:format!("/api/file-jobs/{id}").into_bytes(),headers:vec![],body:vec![]},windows).unwrap();body.clear();
+            while let Some(delivery)=local.take_with_windows(windows).unwrap(){assert_eq!(delivery.key(),get);if let aluminos_derp::local::Output::Body(bytes)=delivery.output(){body.extend_from_slice(bytes);}local.complete(delivery).unwrap();}
             let progress:serde_json::Value=serde_json::from_slice(&body).unwrap();assert_eq!(progress["status"],"completed");assert_eq!(progress["bytes"],17);
             assert_eq!(local.library().reader("nested/moved (2).txt").unwrap().bytes().as_ptr(),old.bytes().as_ptr());
 
-        });
+        }).unwrap());
+    }
+    fn native_rename(source:&str,destination:&str){
+        let generation=local_generation().unwrap();owner().state(|state|try_with_local_windows(generation,|windows|{
+            let local=state.local.as_mut().unwrap();let body=format!("{{\"oldPath\":\"{source}\",\"newPath\":\"{destination}\"}}").into_bytes();local.start_with_windows(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:b"/api/files/rename".to_vec(),headers:vec![],body},windows).unwrap();let mut status=0;while let Some(delivery)=local.take_with_windows(windows).unwrap(){if let aluminos_derp::local::Output::Headers{status:value,..}=delivery.output(){status=*value;}local.complete(delivery).unwrap();}assert_eq!(status,200);
+        }).unwrap());
+    }
+    pub(super) fn queued_launch_checks(){
+        let generation=local_generation().unwrap();let factories=super::CREATED.with(|created|created.borrow().len());let before=super::live();
+        // Real typed enqueue resolves the current file before any factory/view.
+        enqueue_open(Target::new("notes.txt",Kind::Text,true).unwrap()).unwrap();
+        owner().state(|state|state.local.as_mut().unwrap().library().save_text("notes.txt","intervening save",None).unwrap());
+        super::run_pending();assert_eq!(super::CREATED.with(|created|created.borrow().len()),factories);assert_eq!(super::live(),before);
+        owner().state(|state|state.local.as_mut().unwrap().library().create_text("queued.txt","queued bytes").unwrap());enqueue_open(Target::new("queued.txt",Kind::Text,false).unwrap()).unwrap();
+        native_rename("queued.txt","queued-renamed.txt");super::run_pending();assert_eq!(super::CREATED.with(|created|created.borrow().len()),factories);assert_eq!(super::live(),before);
+        assert_eq!(enqueue_open(Target::new("missing.txt",Kind::Text,false).unwrap()),Err(Error::State));
+        assert_eq!(enqueue_open(Target::new("notes.txt",Kind::Image,false).unwrap()),Err(Error::State));
+        // Resolve rejection is fallible before admission; the native allocator
+        // mask is supplied by enqueue_open, and the rejected capture is owned.
+        let target=Target::new("notes.txt",Kind::Text,false).unwrap();super::FAIL_INSTALL_AT.with(|flag|flag.set(1));assert_eq!(enqueue_open(target),Err(Error::Capacity));super::FAIL_INSTALL_AT.with(|flag|assert_eq!(flag.replace(0),0));assert_eq!(super::live(),before);
+        enqueue_open(Target::new("notes.txt",Kind::Text,true).unwrap()).unwrap();super::run_pending();let view=super::CREATED.with(|created|created.borrow().last().unwrap().0);super::adapter::ready(view);
+        let token=RUNTIME.begin_close(view).unwrap();RUNTIME.finish_close(view,token,true).unwrap();super::STOPPED.with(|stopped|stopped.set(true));for _ in 0..8{super::tick();super::run_pending();}
+        let app=state().windows.borrow().last_closed().unwrap();let factories=super::CREATED.with(|created|created.borrow().len());let before=super::live();request_reopen_last().unwrap();owner().state(|state|state.local.as_mut().unwrap().library().save_text("notes.txt","saved native note",None).unwrap());super::run_pending();assert_eq!(super::CREATED.with(|created|created.borrow().len()),factories);assert_eq!(super::live(),before);assert_eq!(state().windows.borrow().last_closed(),Some(app));
+        // The cached closed Target itself changes while this reopen is queued.
+        // Its old stamp must reject before any Registry::reopen/factory.
+        request_reopen_last().unwrap();native_rename("notes.txt","renamed-note.txt");super::run_pending();assert_eq!(super::CREATED.with(|created|created.borrow().len()),factories);assert_eq!(super::live(),before);assert_eq!(state().windows.borrow().closed_target(app).unwrap().path,"renamed-note.txt");
+        native_rename("renamed-note.txt","notes.txt");request_reopen_last().unwrap();super::run_pending();let fresh=super::CREATED.with(|created|created.borrow().last().unwrap().0);assert_ne!(fresh,view);assert_eq!(RUNTIME.ready(fresh).unwrap().path,"notes.txt");let close=RUNTIME.begin_close(fresh).unwrap();RUNTIME.finish_close(fresh,close,true).unwrap();for _ in 0..8{super::tick();super::run_pending();}
+        // Actual helper called WITHIN the already borrowed production State.
+        // It must never reenter owner.state/desktop/registry.
+        owner().state(|_|assert!(try_with_local_windows(generation,|windows|windows.namespace()==aluminos_derp_desktop::web_route::NAMESPACE).unwrap()));
+        let busy=state().windows.borrow_mut();owner().state(|_|assert_eq!(try_with_local_windows(generation,|_|()),Err(Error::State)));drop(busy);
+        let busy=state().connection.borrow_mut();owner().state(|_|assert_eq!(try_with_local_windows(generation,|_|()),Err(Error::State)));drop(busy);
+        owner().state(|_|assert_eq!(try_with_local_windows(ConnectionGeneration(generation.0+1),|_|()),Err(Error::State)));
+        let saved=state().windows.replace(Windows::memory_backed("wrong").unwrap());owner().state(|_|assert_eq!(try_with_local_windows(generation,|_|()),Err(Error::Namespace)));*state().windows.borrow_mut()=saved;
+    }
+    pub(super) fn flush_when_native_closing()->Result<(),Error>{
+        let Some(generation)=local_generation()else{return Ok(());};assert!(state().connection.borrow().switching());
+        owner().state(|state|try_with_local_windows(generation,|windows|{
+            let local=state.local.as_mut().unwrap();local.start_with_windows(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:b"/api/files/edit".to_vec(),headers:vec![],body:br#"{"path":"nested/moved (2).txt","content":"flushed before veto"}"#.to_vec()},windows).unwrap();
+            let mut status=0;while let Some(delivery)=local.take_with_windows(windows).unwrap(){if let aluminos_derp::local::Output::Headers{status:value,..}=delivery.output(){status=*value;}local.complete(delivery).unwrap();}assert_eq!(status,200);
+        }))?;super::CLOSE_FLUSHES.with(|count|count.set(count.get()+1));Ok(())
     }
     pub(super) fn local_body()->aluminos_derp::local::Delivery{
-        let generation=state().connection.borrow().generation();owner().state(|state|{let local=state.local.as_mut().unwrap();local.start(generation,&aluminos_http::client::Request{method:b"GET".to_vec(),path:b"/desktop".to_vec(),headers:vec![],body:vec![]}).unwrap();let headers=local.take().unwrap().unwrap();local.complete(headers).unwrap();local.take().unwrap().unwrap()})
+        let generation=state().connection.borrow().generation();owner().state(|state|try_with_local_windows(generation,|windows|{let local=state.local.as_mut().unwrap();local.start_with_windows(generation,&aluminos_http::client::Request{method:b"GET".to_vec(),path:b"/desktop".to_vec(),headers:vec![],body:vec![]},windows).unwrap();let headers=local.take_with_windows(windows).unwrap().unwrap();local.complete(headers).unwrap();local.take_with_windows(windows).unwrap().unwrap()}).unwrap())
     }
     pub(super) fn local_complete(delivery:aluminos_derp::local::Delivery){owner().state(|state|state.local.as_mut().unwrap().complete(delivery).unwrap());}
-    pub(super) fn local_take()->Option<aluminos_derp::local::Delivery>{owner().state(|state|state.local.as_mut().unwrap().take().unwrap())}
+    pub(super) fn local_take()->Option<aluminos_derp::local::Delivery>{owner().state(|state|state.local.as_mut().unwrap().take_without_mutations().unwrap())}
     pub(super) fn native_borrows_clear() -> bool {
         state().windows.try_borrow_mut().is_ok()
     }
@@ -258,7 +300,7 @@ extern "C" fn aluminos_derp_v1_configure() {
 extern "C" fn aluminos_derp_v1_request_close(view:u64)->u32 {
     foreign();CLOSE_REQUESTS.with(|c|c.borrow_mut().push(view));
     let token=adapter::begin(view);
-    if VETO_CONNECTION_CLOSE.with(Cell::get){adapter::veto(view,token);}else{adapter::finish(view,token).unwrap();}
+    if VETO_CONNECTION_CLOSE.with(Cell::get){let flush=adapter::flush_when_native_closing();CLOSE_FLUSH_ERROR.with(|error|error.set(flush.err()));adapter::veto(view,token);}else{adapter::finish(view,token).unwrap();}
     0
 }
 #[repr(C)]
@@ -648,7 +690,9 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     for _ in 0..30{tick();run_pending();if !adapter::connection().switching{break;}}
     let native=adapter::connection();assert_ne!(native.generation,external);assert_eq!(native.selected,Some(aluminos_derp::connection::ServerChoice::InOs));assert_eq!(native.state,ConnectionState::Connecting);
     adapter::request_root().unwrap();run_pending();assert_eq!(CREATED_URLS.with(|urls|urls.borrow().last().cloned()),Some("https://derp.in-os.aluminos.test/desktop".into()));
+    adapter::queued_launch_checks();
     adapter::installed_transfer_workflow();
+    VETO_CONNECTION_CLOSE.with(|veto|veto.set(true));adapter::select(Command::External(Origin::parse("https://other.example").unwrap())).unwrap();run_pending();assert_eq!(adapter::connection().generation,native.generation);assert_eq!(adapter::connection().error,Some(Failure::CloseVeto));assert_eq!(CLOSE_FLUSH_ERROR.with(Cell::get),None);assert_eq!(CLOSE_FLUSHES.with(Cell::get),1);VETO_CONNECTION_CLOSE.with(|veto|veto.set(false));
     let body=adapter::local_body();adapter::select(Command::External(Origin::parse("https://derp.in-os.aluminos.test").unwrap())).unwrap();
     for _ in 0..30{tick();run_pending();}assert_eq!(adapter::connection().generation,native.generation);assert!(adapter::connection().switching,"old generation owns the in-flight body");
     adapter::local_complete(body);let terminal=adapter::local_take().unwrap();assert!(matches!(terminal.output(),aluminos_derp::local::Output::Finish));for _ in 0..3{tick();run_pending();}assert_eq!(adapter::connection().generation,native.generation);

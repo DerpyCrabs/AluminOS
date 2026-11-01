@@ -353,8 +353,8 @@ impl State {
         if origin.server_name==aluminos_derp_desktop::web_route::HOST&&origin.port==443 {
             if let Some(generation)=crate::derp_native::local_generation(){
                 if let Some(local)=self.local.as_mut().filter(|local|local.generation()==Some(generation)){
-                    return match local.start(generation,&request){
-                        Ok(key)=>{
+                    return match crate::derp_native::try_with_local_windows(generation,|windows|local.start_with_windows(generation,&request,windows)){
+                        Ok(Ok(key))=>{
                             self.mapping.insert(r.id,ResourceId::Local(key)).unwrap_or_else(|_|owner.die());
                             #[cfg(not(feature="test-browser-smp"))]
                             if crate::browser_diagnostics::verbose_diagnostics(){
@@ -362,7 +362,7 @@ impl State {
                             }
                             0
                         },
-                        Err(_)=>8,
+                        Ok(Err(_))|Err(_)=>8,
                     };
                 }else{return 7;}
             }
@@ -543,6 +543,17 @@ impl State {
         self.local.as_mut().ok_or(aluminos_derp_desktop::web_route::Error::Unavailable)?.activate(generation)
     }
     #[cfg(feature="test-browser-shell")]
+    pub(crate) fn local_launch_revision(&mut self,generation:aluminos_derp::connection::ConnectionGeneration,target:&aluminos_derp::Target)->Result<u64,aluminos_derp::Error>{
+        use aluminos_derp::{Error,native_backend::BackendError};
+        let local=self.local.as_mut().filter(|local|!self.stopped&&local.generation()==Some(generation)).ok_or(Error::State)?;
+        let library=local.library();let resolved=library.resolve(&target.path,target.reader).map_err(|error|match error{BackendError::Capacity=>Error::Capacity,_=>Error::State})?;
+        if &resolved!=target{return Err(Error::State);}Ok(library.revision())
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn local_launch_current(&self,generation:aluminos_derp::connection::ConnectionGeneration,revision:u64)->bool{
+        !self.stopped&&self.local.as_ref().is_some_and(|local|local.generation()==Some(generation)&&local.library_revision()==revision)
+    }
+    #[cfg(feature="test-browser-shell")]
     pub(crate) fn local_stop(&mut self,generation:aluminos_derp::connection::ConnectionGeneration){if let Some(local)=self.local.as_mut(){local.stop(generation);}}
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn local_retired(&self,generation:aluminos_derp::connection::ConnectionGeneration)->bool{self.local.as_ref().is_none_or(|local|local.retired(generation))}
@@ -557,7 +568,12 @@ impl State {
     #[cfg(feature="test-browser-shell")]
     fn poll_local(&mut self,owner:&'static BrowserOwner){
         loop{
-            let delivery=match self.local.as_mut().and_then(|local|local.take().ok().flatten()){Some(delivery)=>delivery,None=>break};
+            let delivery=match self.local.as_mut().and_then(|local|{
+                let result=match local.generation(){
+                    Some(generation)=>match crate::derp_native::try_with_local_windows(generation,|windows|local.take_with_windows(windows)){Ok(result)=>result,Err(_)=>local.take_without_mutations()},
+                    None=>local.take_without_mutations(),
+                };result.ok().flatten()
+            }){Some(delivery)=>delivery,None=>break};
             let key=ResourceId::Local(delivery.key());let terminal=matches!(delivery.output(),aluminos_derp::local::Output::Finish);
             let cpp=self.mapping.cpp(key,false).unwrap_or_else(||owner.die());
             let task=match crate::derp_local::task(owner,cpp,delivery){Ok(task)=>task,Err(delivery)=>{self.local.as_mut().unwrap().return_delivery(delivery).unwrap_or_else(|_|owner.die());break;}};
@@ -573,7 +589,7 @@ impl State {
     #[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))]
     fn retire_local(&mut self,owner:&'static BrowserOwner)->bool{
         // Existing caller proved executor quit and all captures destroyed.
-        while let Some(delivery)=self.local.as_mut().and_then(|local|local.take().ok().flatten()){
+        while let Some(delivery)=self.local.as_mut().and_then(|local|local.take_without_mutations().ok().flatten()){
             let key=ResourceId::Local(delivery.key());let terminal=matches!(delivery.output(),aluminos_derp::local::Output::Finish);
             self.mapping.cpp(key,terminal).unwrap_or_else(||owner.die());
             self.local.as_mut().unwrap().complete(delivery).unwrap_or_else(|_|owner.die());
