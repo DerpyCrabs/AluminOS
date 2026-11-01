@@ -1126,7 +1126,7 @@ fn derp_host_checks(root: &Path) -> Result<()> {
         .current_dir(root))?;
     checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_open_binding_test.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_bundle.py")))?;
-    for script in ["native_host_inputs_test.py", "native_host_oracle_test.py", "native_file_gate_test.py", "native_files_qualify_test.py", "native_file_geometry_test.py", "native_file_host_inputs_test.py", "native_file_focus_test.py", "native_file_selection_test.py", "native_mutation_ready_test.py"] {
+    for script in ["native_host_inputs_test.py", "native_host_oracle_test.py", "native_file_gate_test.py", "native_files_qualify_test.py", "native_file_geometry_test.py", "native_file_host_inputs_test.py", "native_file_focus_test.py", "native_file_selection_test.py", "native_mutation_ready_test.py", "native_launch_test.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests").join(script)))?;
     }
     Ok(())
