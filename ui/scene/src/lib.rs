@@ -61,6 +61,9 @@ pub enum Content {
     Group,
     /// Exact-size pixels; position and clips apply without scaling.
     Image(Image),
+    /// Prepared immutable leaf images in local draw order. Owning the vector
+    /// lets callers reserve fallibly, then publish with allocation-free update.
+    Images(Vec<(Point,Image)>),
     Solid {
         width: u32,
         height: u32,
@@ -516,21 +519,24 @@ impl CpuRenderer {
                     }
                 }
             }
-            if let Content::Image(image) = &node.content {
-                let area = clip.intersect(Bounds::rect(x, y, image.width(), image.height()));
-                if area.left < area.right && area.top < area.bottom {
-                    // Select conversion once per image, outside pixel loops.
-                    if image.format() == frame.format {
-                        paint_image::<false>(image, frame, area, x, y)
-                    } else {
-                        paint_image::<true>(image, frame, area, x, y)
-                    }
+            if let Content::Image(image) = &node.content {paint_image_content(image,frame,clip,x,y);}
+            if let Content::Images(images) = &node.content {
+                for (position,image) in images {
+                    paint_image_content(image,frame,clip,x.saturating_add(i64::from(position.x)),y.saturating_add(i64::from(position.y)));
                 }
             }
             for child in entry.children.iter().rev() {
                 pending.push((*child, x, y, clip));
             }
         }
+    }
+}
+
+fn paint_image_content(image:&Image,frame:&mut Frame,clip:Bounds,x:i64,y:i64) {
+    let area=clip.intersect(Bounds::rect(x,y,image.width(),image.height()));
+    if area.left<area.right && area.top<area.bottom {
+        if image.format()==frame.format {paint_image::<false>(image,frame,area,x,y)}
+        else {paint_image::<true>(image,frame,area,x,y)}
     }
 }
 
@@ -698,18 +704,32 @@ impl DamageRect {
 /// Exact byte comparison of retained pixels, producing conservative dirty
 /// tiles. No hashes, pixel copies or retained references; padding is ignored.
 pub fn image_damage(previous: Option<&Image>, next: &Image) -> Vec<DamageRect> {
+    image_damage_impl::<false>(previous,next).expect("infallible damage path")
+}
+/// Same tile damage and merge policy, with recoverable metadata exhaustion.
+pub fn try_image_damage(previous:Option<&Image>,next:&Image)->Result<Vec<DamageRect>> {
+    image_damage_impl::<true>(previous,next)
+}
+fn push_damage<const FALLIBLE:bool>(damage:&mut Vec<DamageRect>,rect:DamageRect)->Result<()> {
+    if FALLIBLE {damage.try_reserve(1).map_err(|_|Error::NoSpace)?;}
+    damage.push(rect);Ok(())
+}
+fn image_damage_impl<const FALLIBLE:bool>(previous:Option<&Image>,next:&Image)->Result<Vec<DamageRect>> {
     let full = DamageRect { x: 0, y: 0, width: next.width(), height: next.height() };
-    if full.width == 0 || full.height == 0 { return Vec::new(); }
+    if full.width == 0 || full.height == 0 { return Ok(Vec::new()); }
     let Some(previous) = previous.filter(|p| p.width() == next.width()
         && p.height() == next.height() && p.format() == next.format()) else {
-        return alloc::vec![full];
+        if FALLIBLE {
+            let mut damage=Vec::new();damage.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;damage.push(full);return Ok(damage);
+        }
+        return Ok(alloc::vec![full]);
     };
     // Immutable readers of the same allocation and origin cannot differ.
     // Compare view geometry above and origin here: different crops of one
     // retained frame may contain different pixels and still need comparison.
     if Arc::ptr_eq(&previous.frame, &next.frame)
         && previous.bytes().as_ptr() == next.bytes().as_ptr() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut damage = Vec::new();
     for y in (0..full.height).step_by(32) {
@@ -726,7 +746,7 @@ pub fn image_damage(previous: Option<&Image>, next: &Image) -> Vec<DamageRect> {
             if !changed || x + width == full.width {
                 if let Some(start) = run.take() {
                     let end = if changed { x + width } else { x };
-                    damage.push(DamageRect { x: start, y, width: end - start, height });
+                    push_damage::<FALLIBLE>(&mut damage,DamageRect { x: start, y, width: end - start, height })?;
                 }
             }
         }
@@ -740,5 +760,5 @@ pub fn image_damage(previous: Option<&Image>, next: &Image) -> Vec<DamageRect> {
         } else {false}
     });
     damage.sort_unstable_by_key(|r| (r.y,r.x));
-    damage
+    Ok(damage)
 }

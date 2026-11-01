@@ -44,12 +44,13 @@ enum Capture {
 impl Capture {
     fn id(self) -> WindowId { match self { Self::Move{id,..} | Self::Resize{id,..} => id } }
 }
+struct PreparedShellRegions {regions:Vec<Rect>,node:Node}
 pub struct Desktop {
     scene: Scene,
     background: NodeId,
     shell_overlay: NodeId,
     shell_image: Option<Image>,
-    shell_regions: Vec<(Rect,NodeId)>,
+    shell_regions: Vec<Rect>,
     shell_interactive: Vec<Rect>,
     windows: Vec<Window>,
     cursor: NodeId,
@@ -222,11 +223,15 @@ impl Desktop {
         Ok(id)
     }
     pub fn visible_body_regions(&self,id:WindowId)->Result<Vec<Rect>,Error> {
+        self.visible_body_regions_for(id,&self.shell_interactive)
+    }
+    fn visible_body_regions_for(&self,id:WindowId,interactive:&[Rect])->Result<Vec<Rect>,Error> {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let b=self.windows[i].bounds;
-        let mut body=alloc::vec![Rect{y:b.y+36,height:b.height-36,..b}];
-        for upper in &self.windows[i+1..] {body=subtract_regions(body,upper.bounds);}
-        for overlay in &self.shell_interactive {body=subtract_regions(body,*overlay);}
+        let mut body=Vec::new();body.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
+        body.push(Rect{y:b.y+36,height:b.height-36,..b});
+        for upper in &self.windows[i+1..] {body=subtract_regions(body,upper.bounds)?;}
+        for overlay in interactive {body=subtract_regions(body,*overlay)?;}
         Ok(body)
     }
     pub fn body_proof(&self,id:WindowId,frame:&Frame)->Option<proof::BodyProof> {
@@ -242,48 +247,65 @@ impl Desktop {
     /// image regions, preserving upper titles that occlude lower bodies.
     pub fn set_shell_content(&mut self,image:Image)->Result<(),Error> {
         if image.width()<self.width || image.height()<self.height {return Err(Error::InvalidFrame);}
-        // Ladybird deliberately pads backing stores during resize. Retain only
-        // the current viewport without copying pixels or rejecting valid paints.
         let image=image.region(0,0,self.width,self.height)?;
-        let damage=aluminos_scene::image_damage(self.shell_image.as_ref(),&image);
-        self.shell_image=Some(image);self.refresh_shell_regions(true)?;
-        for r in damage {self.invalidate(Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height});}
+        let damage=aluminos_scene::try_image_damage(self.shell_image.as_ref(),&image)?;
+        let prepared=self.prepare_shell_regions(&image,&self.shell_interactive,true)?;
+        let damage=self.prepare_damage(damage.iter().map(|r|Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height}))?;
+        self.commit_shell_regions(prepared)?;
+        self.shell_image=Some(image);
+        if let Some(damage)=damage {self.damage=damage;}
+        Ok(())
+    }
+    fn prepare_shell_regions(&self,image:&Image,interactive:&[Rect],force:bool)->Result<Option<PreparedShellRegions>,Error> {
+        let mut regions=Vec::new();regions.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
+        regions.push(Rect{x:0,y:0,width:self.width.min(image.width()),height:self.height.min(image.height())});
+        for w in &self.windows {
+            for visible in self.visible_body_regions_for(w.id,interactive)? {regions=subtract_regions(regions,visible)?;}
+        }
+        if !force && regions==self.shell_regions {return Ok(None);}
+        let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
+        for r in &regions {images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));}
+        let mut node=Node::group();node.content=Content::Images(images);
+        Ok(Some(PreparedShellRegions{regions,node}))
+    }
+    // No allocation or foreign callbacks after preparation. All cropped leases
+    // and their geometry become visible together through the existing node.
+    fn commit_shell_regions(&mut self,prepared:Option<PreparedShellRegions>)->Result<(),Error> {
+        if let Some(prepared)=prepared {
+            self.scene.update(self.shell_overlay,prepared.node)?;
+            self.shell_regions=prepared.regions;
+        }
         Ok(())
     }
     fn refresh_shell_regions(&mut self,force:bool)->Result<(),Error> {
         let Some(image)=self.shell_image.as_ref() else{return Ok(());};
-        let mut regions=alloc::vec![Rect{x:0,y:0,width:self.width.min(image.width()),height:self.height.min(image.height())}];
-        for w in &self.windows {
-            for visible in self.visible_body_regions(w.id)? {regions=subtract_regions(regions,visible);}
-        }
-        if !force && regions.iter().eq(self.shell_regions.iter().map(|p|&p.0)) {return Ok(());}
-        for (i,r) in regions.iter().enumerate() {
-            let mut node=Node::group();node.position=Point{x:r.x,y:r.y};
-            node.content=Content::Image(image.region(r.x as u32,r.y as u32,r.width,r.height)?);
-            if let Some((old,id))=self.shell_regions.get_mut(i) {self.scene.update(*id,node)?;*old=*r;}
-            else {let id=self.scene.insert(Some(self.shell_overlay),node)?;self.shell_regions.push((*r,id));}
-        }
-        for (_,id) in self.shell_regions.drain(regions.len()..) {self.scene.remove(id)?;}
-        Ok(())
+        let prepared=self.prepare_shell_regions(image,&self.shell_interactive,force)?;
+        self.commit_shell_regions(prepared)
     }
     pub fn set_shell_interactive_regions(&mut self,regions:Vec<Rect>)->Result<(),Error> {
         if regions.iter().any(|r|r.x<0 || r.y<0 || r.width==0 || r.height==0
             || u64::from(r.x as u32)+u64::from(r.width)>u64::from(self.width)
             || u64::from(r.y as u32)+u64::from(r.height)>u64::from(self.height)) {return Err(Error::InvalidNode);}
         if regions==self.shell_interactive {return Ok(());}
-        // Rect is Copy: invalidate the retained list without allocating a clone.
-        for i in 0..self.shell_interactive.len() {let r=self.shell_interactive[i];self.invalidate(r);}
-        for r in &regions {self.invalidate(*r);}
-        self.shell_interactive=regions;self.refresh_shell_regions(false)
+        let prepared=match self.shell_image.as_ref() {
+            Some(image)=>self.prepare_shell_regions(image,&regions,false)?,None=>None,
+        };
+        let damage=self.prepare_damage(self.shell_interactive.iter().chain(&regions).copied())?;
+        self.commit_shell_regions(prepared)?;
+        self.shell_interactive=regions;
+        if let Some(damage)=damage {self.damage=damage;}
+        Ok(())
     }
     pub fn shell_interactive_hit(&self,p:Point)->bool {
         self.shell_interactive.iter().any(|r|p.x>=r.x && p.y>=r.y && i64::from(p.x)<i64::from(r.x)+i64::from(r.width) && i64::from(p.y)<i64::from(r.y)+i64::from(r.height))
     }
     /// Retire every region reader before the producer reacquires storage.
     pub fn clear_shell_content(&mut self)->Result<(),Error> {
-        self.shell_image=None;
-        for (_,id) in self.shell_regions.drain(..) {self.scene.remove(id)?;}
-        self.invalidate_all();Ok(())
+        let damage=self.prepare_damage(core::iter::once(Rect{x:0,y:0,width:self.width,height:self.height}))?;
+        self.scene.update(self.shell_overlay,Node::group())?;
+        self.shell_image=None;self.shell_regions.clear();
+        if let Some(damage)=damage {self.damage=damage;}
+        Ok(())
     }
     /// Transfer an immutable application surface into the retained body node.
     /// The system title, window clip, ordering and pointer policy remain owned here.
@@ -500,20 +522,18 @@ impl Desktop {
         Ok(())
     }
     /// Invalidate clipped output coordinates without retaining application readers.
-    pub fn invalidate(&mut self, r: Rect) {
-        let left=i64::from(r.x).max(0);let top=i64::from(r.y).max(0);
-        let right=(i64::from(r.x)+i64::from(r.width)).min(i64::from(self.width));
-        let bottom=(i64::from(r.y)+i64::from(r.height)).min(i64::from(self.height));
-        if right<=left || bottom<=top {return;}
-        let r=Rect{x:left as i32,y:top as i32,width:(right-left) as u32,height:(bottom-top) as u32};
-        if self.damage.iter().any(|old|old.x<=r.x && old.y<=r.y
-            && i64::from(old.x)+i64::from(old.width)>=right
-            && i64::from(old.y)+i64::from(old.height)>=bottom) {return;}
-        self.damage.retain(|old| !(r.x<=old.x && r.y<=old.y
-            && right>=i64::from(old.x)+i64::from(old.width)
-            && bottom>=i64::from(old.y)+i64::from(old.height)));
-        self.damage.push(r);
-        if self.damage.len()>128 {self.invalidate_all();}
+    fn prepare_damage(&self,regions:impl Iterator<Item=Rect>)->Result<Option<Vec<Rect>>,Error> {
+        let mut regions=regions.peekable();
+        if regions.peek().is_none() || self.damage.contains(&Rect{x:0,y:0,width:self.width,height:self.height}) {return Ok(None);}
+        // Damage is already bounded to 128 rectangles. Copy only this bounded
+        // metadata, never the potentially large old interactive-region list.
+        let mut damage=Vec::new();damage.try_reserve_exact(self.damage.len()).map_err(|_|Error::NoSpace)?;
+        damage.extend_from_slice(&self.damage);
+        for r in regions {accumulate_damage::<true>(&mut damage,self.width,self.height,r)?;}
+        Ok(Some(damage))
+    }
+    pub fn invalidate(&mut self,r:Rect) {
+        accumulate_damage::<false>(&mut self.damage,self.width,self.height,r).expect("infallible damage path");
     }
     pub fn invalidate_all(&mut self) {
         self.damage.clear();self.damage.push(Rect{x:0,y:0,width:self.width,height:self.height});
@@ -688,18 +708,37 @@ impl InputSink for Desktop {
     }
 }
 
-fn subtract_regions(parts:Vec<Rect>,hole:Rect)->Vec<Rect> {
+fn accumulate_damage<const FALLIBLE:bool>(damage:&mut Vec<Rect>,width:u32,height:u32,r:Rect)->Result<(),Error> {
+    let left=i64::from(r.x).max(0);let top=i64::from(r.y).max(0);
+    let right=(i64::from(r.x)+i64::from(r.width)).min(i64::from(width));
+    let bottom=(i64::from(r.y)+i64::from(r.height)).min(i64::from(height));
+    if right<=left || bottom<=top {return Ok(());}
+    let r=Rect{x:left as i32,y:top as i32,width:(right-left) as u32,height:(bottom-top) as u32};
+    if damage.iter().any(|old|old.x<=r.x && old.y<=r.y
+        &&i64::from(old.x)+i64::from(old.width)>=right &&i64::from(old.y)+i64::from(old.height)>=bottom) {return Ok(());}
+    damage.retain(|old|!(r.x<=old.x && r.y<=old.y
+        &&right>=i64::from(old.x)+i64::from(old.width) &&bottom>=i64::from(old.y)+i64::from(old.height)));
+    if FALLIBLE {damage.try_reserve(1).map_err(|_|Error::NoSpace)?;}
+    damage.push(r);
+    if damage.len()>128 {damage.clear();damage.push(Rect{x:0,y:0,width,height});}
+    Ok(())
+}
+
+fn push_region(parts:&mut Vec<Rect>,region:Rect)->Result<(),Error> {
+    parts.try_reserve(1).map_err(|_|Error::NoSpace)?;parts.push(region);Ok(())
+}
+fn subtract_regions(parts:Vec<Rect>,hole:Rect)->Result<Vec<Rect>,Error> {
     let mut out=Vec::new();
     for p in parts {
         let left=p.x.max(hole.x);let top=p.y.max(hole.y);
         let right=(i64::from(p.x)+i64::from(p.width)).min(i64::from(hole.x)+i64::from(hole.width));
         let bottom=(i64::from(p.y)+i64::from(p.height)).min(i64::from(hole.y)+i64::from(hole.height));
-        if i64::from(left)>=right || i64::from(top)>=bottom {out.push(p);continue;}
+        if i64::from(left)>=right || i64::from(top)>=bottom {push_region(&mut out,p)?;continue;}
         let pbottom=i64::from(p.y)+i64::from(p.height);let pright=i64::from(p.x)+i64::from(p.width);
-        if top>p.y {out.push(Rect{height:(top-p.y) as u32,..p});}
-        if bottom<pbottom {out.push(Rect{y:bottom as i32,height:(pbottom-bottom) as u32,..p});}
-        if left>p.x {out.push(Rect{x:p.x,y:top,width:(left-p.x) as u32,height:(bottom-i64::from(top)) as u32});}
-        if right<pright {out.push(Rect{x:right as i32,y:top,width:(pright-right) as u32,height:(bottom-i64::from(top)) as u32});}
+        if top>p.y {push_region(&mut out,Rect{height:(top-p.y) as u32,..p})?;}
+        if bottom<pbottom {push_region(&mut out,Rect{y:bottom as i32,height:(pbottom-bottom) as u32,..p})?;}
+        if left>p.x {push_region(&mut out,Rect{x:p.x,y:top,width:(left-p.x) as u32,height:(bottom-i64::from(top)) as u32})?;}
+        if right<pright {push_region(&mut out,Rect{x:right as i32,y:top,width:(pright-right) as u32,height:(bottom-i64::from(top)) as u32})?;}
     }
-    out
+    Ok(out)
 }

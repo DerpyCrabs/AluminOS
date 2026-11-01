@@ -692,3 +692,7 @@ version = 1
 "tests/shell-workspace/driver_switching.rs" = 0
 
 "ui/desktop/tests/shell_region_allocation.rs" = 7 # Test-only exact System allocator forwarding and selected layout rejection.
+
+"ui/desktop/tests/shell_region_transaction.rs" = 7 # Test-only exact System allocator forwarding and ordinal rejection.
+
+"ui/scene/tests/image_batch.rs" = 7 # Test-only exact System allocator forwarding and allocation-free commit checks.

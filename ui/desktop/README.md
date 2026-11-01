@@ -106,3 +106,48 @@ snapshot and uses the same final regression source as `green01.log`.
 retain the broader checks. Initial `red01.log` is preserved. No guest or kernel
 image build was run for this fix; the cancelled three-window feature wrote no
 files or artifacts.
+
+## Atomic shell-region publication under metadata exhaustion
+
+The next repair makes `set_shell_interactive_regions` and `set_shell_content`
+prepare fallible mask, cropped-image leases and damage metadata before publishing
+anything. One prepared image batch replaces the content of the existing overlay
+node through allocation-free `Scene::update`; it preserves identity and draw
+order without inserting/removing individual region nodes or cloning the batch
+while painting. Pixel storage remains shared. Clearing the overlay releases all
+region readers together. Existing non-transactional Scene insertion policy is
+unchanged.
+
+The original 18dc implementation aborts when the first viewport-vector allocation
+is rejected (`red-baseline01.log`). A diagnostic variant changing **only** that
+first reserve to fallible exposes the ordering bug: `NoSpace` leaves the new hit
+map with old pixels (`red-fallible02.log`); image replacement also retains the
+rejected candidate (`red-content01.log`). Those variants and failed tests remain
+archived separately; they are not described as baseline recoverable failures.
+
+The fixed production regression rejects all 68 preparation allocation ordinals
+across full/empty/already-pending damage, unchanged mask, identical pixels and
+changed pixels. Every rejection returns `NoSpace`, preserving every old pixel,
+hit point, pending damage and original retained surface; the rejected candidate
+is writable again. Every case then retries successfully. Six success sentinels
+also check the complete new raster/hitmap. Scene differentials cover ordered
+images, clipping/translation, alpha, both input/output channel formats,
+overlapping partial damage, unchanged padding and reader retirement. Reversed
+image order is an explicit negative; publication/clear run with all allocations
+rejected and request none.
+
+On Spark2, `CARGO_BUILD_JOBS=2 cargo test -p aluminos-desktop -p aluminos-scene`
+passes 87 tests (`suites02.log`). After adding pending-damage and draw-order
+negatives, the affected transaction and image-batch fixtures pass
+(`green03.log`, `batch04.log`); source policy passes (`policy01.log`). Reproduce
+with the same command, or select `--test shell_region_transaction` in Desktop
+and `--test image_batch` in Scene. Raw logs, intermediate red sources and final
+hash manifest are under the same owned remote checkout in
+`artifacts/ui-region-transaction/`. Initial test-oracle/compile/setup failures
+are retained. The earlier no-clone regression still passes.
+
+No guest/image build was run. Proposed later visual gate is a bounded existing
+ShellInput popup open/move/close with before/after scanout and body hit checks,
+after parent integration/release. Allocation faults are qualified by the actual
+production host regression, not by a proposed guest. Other Desktop geometry
+mutations and renderer scratch allocation policy are outside this transaction.
