@@ -592,3 +592,56 @@ product/Root retarget behavior was diagnosed or changed. A separate approved
 launch-bound key-release ownership tranche must be implemented before another
 capsule: ordinary production Seat key-up targets current focus, while existing
 Driver launch chords still expect the old view. Basic remains unchanged.
+
+## Source-only launch-bound release ownership
+
+The fresh66 capture listener invokes CtrlN/openRoot and CtrlShiftT/reopenClosed
+from keydown through its actual Effect operation path. The compiled bridge calls
+its typed host before constructing the returned promise. Admission and focus are
+asynchronous: the retained successful baseline reopen logs launch during the old
+T-up processing, then focus after the old releases. This is timing evidence only,
+not a successful new controller or CtrlN guest. The missing launch in b0a2 remains
+unestablished with the missing rendered-readiness prerequisite.
+
+All eight Driver launch chords now bind their down edges to the exact old native
+view/node/token, wait for one expected new admission/app, completed native read,
+actual old-false/new-true focus and a later current focused body/overlay capture,
+then send the existing reverse release edges to that exact new view/node. History
+requires completed prior retirement; new roots require a fresh app identity.
+There is no old-or-new fallback, extra physical edge or rescue release. Failure
+while held stops input. Generic chords and Basic's historical unpaced reopen keep
+their event sequences. Physical-key metadata additionally retains QMP IDs.
+
+`native-launch-handoffs.json` and the full files qualifier bind all three history
+and five root chords, paths/generation, admission/focus/read boundaries, capture
+START, native tokens, QMP packets and HOST clocks. Missing/duplicate/unrelated
+launches, old-target release, wrong modifiers/app/path/generation, missing/extra
+keys and stale/before-observation captures reject. The first history trigger still
+requires the separately recorded post-rename normal-listing review.
+
+On Spark3, launch10, Driver20, readiness3 and qualifier7 controls pass. Actual
+frozen production Seat T/N routing passes an ARM Cargo fixture; changing the
+release expectation to the old window fails with exit101. The authenticated
+frontend listener plus real Effect/effectweb path passes on pinned Bun1.4.4;
+changing its registration to keyup fails. Raw source/commands/logs are under
+`artifacts/derp/native-files-launch01/{seat01,trigger05}/` and ROOT
+`target/native-files-launch-*`. Initial trigger runner setup failures (missing
+ambient Node and exact C++ spelling assumptions), earlier stubbed-operation
+trigger controls, and the old root-baseline fixture failure are retained. The
+baseline fixture now stubs the ownership handoff and still proves the returned
+fresh response frame supplies the background. No kernel, UI, native ABI, image,
+old capsule or guest was changed. A combined HOST-only plan remains required
+before any new capsule preparation or VM.
+
+For a fresh owned ARM checkout, the source contracts reproduce with:
+
+```sh
+python3 -B apps/derp/tests/native_launch_test.py
+python3 -B apps/derp/tests/native_launch_seat_contract.py artifacts/derp/launch-seat-new
+python3 -B apps/derp/tests/native_launch_trigger_contract.py artifacts/derp/launch-trigger-new
+```
+
+The latter two require the authenticated immutable GUEST/fresh frontend inputs at
+the recorded paths. Cargo artifacts stay below ROOT `target/native-files-launch01`;
+these commands do not build a kernel or boot a VM. No full files/capacity/stability
+or default-candidate acceptance follows from these source checks.

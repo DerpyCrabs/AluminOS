@@ -78,6 +78,66 @@ def launch(serial,after,*,reopen=False):
     if not matches or (matches[0][3]=='true')!=reopen:return None
     return _positive(matches[0][1])
 
+# Authenticated fresh66 capture-keydown listener and compiled GUEST bridge/Seat.
+# The listener calls the bridge on keydown; native admission/focus is async.
+LAUNCH_SHORTCUT_SOURCE_SHA256='de606df25f80705988a6c660297a8005415c316025e3130a025d5033e702d326'
+LAUNCH_BRIDGE_SOURCE_SHA256='b0c88c1f1c9748c1946b01873c29e6137ba08cf73e8c4385857ab834c14ade84'
+_LAUNCH_KEY={'ctrl':(17,0,'LeftControl'),'shift':(16,0,'LeftShift'),'t':(84,116,"Us('t')"),'n':(78,110,"Us('n')")}
+def launch_key(serial,edge,modifiers,*,node=None):
+    """Bind one physical transition to the actual Seat target, never old-or-new."""
+    view,token,code,down,after=(edge[k]for k in('view','token','code','down','serial_after'));_positive(str(view));_positive(str(token));key,label,name=_LAUNCH_KEY[code];tail=serial[after:]
+    adopted=list(re.finditer(r'\bShell input adopted view=(\d+) token=(\d+) key=(\d+) label=(\d+) down=([01])(?=\r?\n|$)',tail))
+    completed=list(re.finditer(rf'\bShell input completed view={view} token={token} status=(\d+)(?=\r?\n|$)',tail))
+    if len(adopted)!=1 or tuple(map(int,adopted[0].groups()))!=(view,token,key,label,int(down))or len(completed)!=1 or completed[0][1]!='0' or completed[0].start()<=adopted[0].end():raise ValueError('unique launch key adoption/completion differs')
+    commands=list(re.compile(r'\binput-dispatch command=ViewKey \{ window: Some\(WindowId\(NodeId\((\d+)\)\)\), key: ([^,]+), state: (Pressed|Released), modifiers: (\d+) \} result=([^\r\n]+)').finditer(tail,adopted[0].end(),completed[0].start()))
+    if len(commands)!=1:raise ValueError('unique launch key target required')
+    command=commands[0];actual=_positive(command[1])
+    if(command[2],command[3],int(command[4]),command[5])!=(name,'Pressed'if down else'Released',modifiers,'Ok(Completed)')or(node is not None and actual!=node):raise ValueError('launch key current-focus owner/modifier differs')
+    return {'view':view,'token':token,'code':code,'down':down,'window_node':actual,'modifiers':modifiers,'adopt_offset':after+adopted[0].start(),'dispatch_offset':after+command.start(),'dispatch_end':after+command.end(),'complete_end':after+completed[0].end()}
+
+def launch_precondition(serial,old_view,closed,receipt):
+    launches=list(_LAUNCH.finditer(serial))
+    if sum(int(m[1])==old_view for m in launches)!=1 or receipt.retired(serial,old_view):raise ValueError('launch chord requires exact live old view')
+    if closed is not None:
+        old=[m for m in launches if int(m[1])==closed]
+        if len(old)!=1:raise ValueError('unique closed history app required before input')
+        cursor=old[0].end()
+        for pattern in [rf'\bShell retirement cancel view={closed}(?=\s|$)',rf'\bShell retirement collected view={closed}(?=\s|$)',rf'\bShell retirement barrier view={closed}(?=\s|$)',rf'\bderp-native closed view={closed} result=Ok\(\(\)\)(?=\s|$)']:
+            found=re.search(pattern,serial[cursor:])
+            if found is None:raise ValueError('complete history retirement required before input')
+            cursor+=found.end()
+
+def launch_handoff(serial,after,trigger,old_node,path,closed,receipt,native):
+    """One expected admission, actual new focus and owned native cold read.
+
+    Called before any release: unexpected/duplicate ownership fails closed.
+    A missing admission/focus/read returns pending, never permits a release.
+    """
+    tail=serial[after:]
+    if re.search(r'\bderp-native launch rejected\b',tail):raise ValueError('native launch rejected')
+    all_attempts=list(re.finditer(r'\bderp-native launch view=[^\r\n]+',tail));matches=list(_LAUNCH.finditer(serial,after))
+    if len(all_attempts)>1 or len(matches)>1:raise ValueError('duplicate/unrelated launch during held chord')
+    if not all_attempts:return None
+    if len(matches)!=1:raise ValueError('native launch admission failed')
+    admitted=matches[0];view,app=_positive(admitted[1]),_positive(admitted[2]);prior=list(_LAUNCH.finditer(serial[:after]));old_views=[int(m[1])for m in prior]
+    if admitted.start()<=trigger['dispatch_end']or view<=max(old_views or[0])or(admitted[3]=='true')!=(closed is not None):raise ValueError('launch trigger/new view/kind differs')
+    if closed is not None:
+        if reopened(serial,closed,after)!=view:raise ValueError('history app/retirement ownership differs')
+    elif any(int(m[2])==app for m in prior):raise ValueError('new Library reused app identity')
+    focus=list(re.compile(r'\binput-dispatch command=ViewFocus \{ window: Some\(WindowId\(NodeId\((\d+)\)\)\), active: (true|false) \} result=([^\r\n]+)').finditer(serial,admitted.end()))
+    if len(focus)>2:raise ValueError('extra focus change during held launch')
+    for index,m in enumerate(focus):
+        if m[3]!='Ok(Completed)'or(index==0 and(int(m[1])!=old_node or m[2]!='false'))or(index==1 and(int(m[1])==old_node or m[2]!='true')):raise ValueError('launch focus owner/order/status differs')
+    if len(focus)!=2:return None
+    if re.search(r'\bShell input adopted\b',serial[trigger['complete_end']:]):raise ValueError('key release/input before observed launch handoff')
+    reads=receipt.requests(serial,'GET',path);reads=[r for r in reads if r['offset']>admitted.end()]
+    if len(reads)>1:raise ValueError('duplicate cold launch read')
+    if not reads:return None
+    read=reads[0]
+    if read['generation']!=2:raise ValueError('launch connection generation differs')
+    if _mutation_finish(serial,read)is None or not native.ready_for_view(serial,view):return None
+    return {'view':view,'app':app,'closed':closed,'path':path,'generation':2,'admission_offset':admitted.start(),'admission_end':admitted.end(),'old_node':old_node,'new_node':_positive(focus[1][1]),'focus_old_offset':focus[0].start(),'focus_new_offset':focus[1].start(),'focus_end':focus[1].end(),'read':read,'read_finish_end':_mutation_finish(serial,read)}
+
 def current_body(frame,serial,view,shell,*,after=0):
     matches=[m for m in shell.PATTERN.finditer(serial)if m[1]=='body'and int(m[2])==view]
     if not matches or matches[-1].start()<after:return False
@@ -332,10 +392,37 @@ class Driver:
         from urllib.parse import quote
         c=self.c;point=self.row(view,names,name);after=c['anchor'](self.stage('navigate'));c['click'](*point)
         self.after_response(self.stage('directory'),view,f'/api/files?virtual_browser=true&dir={quote(path,safe="")}&offset=0',after);self.locations[view]=path;self.foreground=view
+    def launch_chord(self,action,after,path,*,closed=None):
+        c=self.c;records=c['result'].setdefault('native_launch_handoffs',[])
+        if any(r['action']==action or r.get('phase')!='complete'for r in records):raise ValueError('launch handoff cannot be retried after input/failure')
+        launch_precondition(c['text']()[:after],self.foreground,closed,c['receipt'])
+        codes=['ctrl','shift','t']if closed is not None else['ctrl','n'];masks=[4,5,5]if closed is not None else[4,4];record={'phase':'downs','action':action,'after':after,'old_view':self.foreground,'path':path,'closed':closed,'downs':[],'releases':[]};records.append(record)
+        def save():(c['out']/'native-launch-handoffs.json').write_text(json.dumps(records,indent=2)+'\n')
+        save();node=None
+        for code,mask in zip(codes,masks):
+            edge=c['press'](code,True,self.foreground);binding=launch_key(c['text'](),edge,mask,node=node);node=binding['window_node'];record['downs'].append({'physical':edge,'binding':binding});save()
+        trigger=record['downs'][-1]['binding'];prefix=c['text']()[after:trigger['dispatch_end']]
+        if _LAUNCH.search(prefix)or re.search(r'\binput-dispatch command=ViewFocus\b',prefix):raise ValueError('focus/admission changed before launch trigger')
+        record.update(phase='held-awaiting-new-owner',old_node=node);save();owned=None;seen=None
+        def ready(frame,serial):
+            nonlocal owned,seen
+            current=launch_handoff(serial,after,trigger,node,path,closed,c['receipt'],c['native'])
+            if current is None:return False
+            if owned is None:owned=current;seen=time.monotonic_ns();return False
+            if current!=owned:raise ValueError('launch ownership changed during observation')
+            return fresh_observation(c['observation'],frame,seen)and self.loaded(frame,serial,owned['view'])and current_body(frame,serial,owned['view'],c['shell'],after=owned['admission_end'])and(closed is not None or self.visible_rows(frame,serial,owned['view'],6))
+        stage=self.stage('launch-new-owner');frame=c['wait'](stage,ready,45);record.update(phase='releases',handoff=owned,seen_ns=seen,stage=stage,capture=c['stages'][stage]['capture'],serial_end=c['stages'][stage]['serial_end']);save()
+        # Only the actually admitted/current-focus view owns these existing
+        # reverse edges. No finally/rescue release if the held stage fails.
+        self.foreground=owned['view'];self.observed_after[self.foreground]=seen
+        for code,mask in zip(reversed(codes),[5,4,0]if closed is not None else[4,0]):
+            edge=c['press'](code,False,self.foreground);serial=c['text']();binding=launch_key(serial,edge,mask,node=owned['new_node'])
+            if re.search(r'\binput-dispatch command=ViewFocus\b',serial[owned['focus_end']:])or _LAUNCH.search(serial[owned['admission_end']:]):raise ValueError('launch release owner changed')
+            record['releases'].append({'physical':edge,'binding':binding});save()
+        record.update(phase='complete',completed_ns=time.monotonic_ns(),completed_serial_end=len(c['text']()));save();return owned['view'],frame
     def root_view(self):
-        c=self.c;after=c['anchor'](self.stage('new-root'));c['chord']('ctrl','n',view=self.foreground)
-        frame=c['wait'](self.stage('root'),lambda f,s:(view:=launch(s,after))and c['native'].ready_for_view(s,view)and c['receipt'].response(s,'GET','/api/files?virtual_browser=true&dir=&offset=0',after=after)and self.loaded(f,s,view)and self.visible_rows(f,s,view,6),45)
-        view=launch(c['text'](),after);frame=self.after_response(self.stage('root-observed'),view,'/api/files?virtual_browser=true&dir=&offset=0',after,extra=lambda f,s:self.visible_rows(f,s,view,6));self.locations[view]='';self.roots.append(view);self.foreground=view;self.backgrounds[view]=self.background(frame,self.body(c['text'](),view));return view
+        c=self.c;action=self.stage('new-root');after=c['anchor'](action);path='/api/files?virtual_browser=true&dir=&offset=0';view,_=self.launch_chord(action,after,path)
+        frame=self.after_response(self.stage('root-observed'),view,path,after,extra=lambda f,s:self.visible_rows(f,s,view,6));self.locations[view]='';self.roots.append(view);self.backgrounds[view]=self.background(frame,self.body(c['text'](),view));return view
     def close(self,view,fallback):
         c=self.c;x,y,w,h=self.body(c['text'](),view);c['click'](x+w-18,y-18)
         c['wait'](self.stage(f'retired-{view}'),lambda f,s:c['receipt'].retired(s,view)and self.loaded(f,s,fallback),35);self.foreground=fallback
@@ -354,9 +441,9 @@ class Driver:
             if not barrier or(barrier.get('phase'),barrier.get('view'),barrier.get('source'),barrier.get('destination'))!=('complete',self.foreground,'arm-notes.txt','renamed.txt')or self.foreground!=self.root or'reopen_after'in barrier:raise ValueError('normal renamed listing barrier required before first history reopen')
         name=self.stage('reopen');after=c['anchor'](name)
         if closed==5 and path=='renamed.txt':barrier.update(reopen_action=name,reopen_after=after);(c['out']/'rename-readiness.json').write_text(json.dumps(barrier,indent=2)+'\n')
-        c['chord']('ctrl','shift','t',view=self.foreground)
-        c['wait'](self.stage('reopened'),lambda f,s:(fresh:=reopened(s,closed,after))and c['native'].ready_for_view(s,fresh)and c['receipt'].response(s,'GET','/api/files/text?path='+quote(path,safe=''),after=after)and self.loaded(f,s,fresh)and c['crop'](f)==expected_crop,45)
-        self.foreground=reopened(c['text'](),closed,after);self.review(self.stage('reopened-content'),{'path':path,'readable_text':label});return self.foreground
+        fresh,_=self.launch_chord(name,after,'/api/files/text?path='+quote(path,safe=''),closed=closed)
+        c['wait'](self.stage('reopened'),lambda f,s:self.loaded(f,s,fresh)and fresh_observation(c['observation'],f,c['last_completed'][fresh])and c['crop'](f)==expected_crop,45)
+        self.review(self.stage('reopened-content'),{'path':path,'readable_text':label});return self.foreground
     def paste(self,view,cut):
         c=self.c;after=c['anchor'](self.stage('paste'));c['chord']('ctrl','v',view=view)
         c['wait'](self.stage('transfer'),lambda f,s:transfer(s,view,cut,after=after)and self.loaded(f,s,view),45);record=transfer(c['text'](),view,cut,after=after);record['after']=after;self.records.append({'transfer':record});self.dismiss(view,['Source','keep.txt'])

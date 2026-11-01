@@ -112,13 +112,13 @@ def main():
                     return sequence
                 def press(code,down,view=None):
                     if run_deadline is not None and time.monotonic()>=run_deadline:raise TimeoutError('native workflow total deadline')
-                    sent=time.monotonic_ns();after=len(text());call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]})
+                    sent=time.monotonic_ns();after=len(text());call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]});qmp_id=sequence
                     if view is None:return
                     deadline=files.bounded_deadline(time.monotonic(),5,run_deadline)
                     while receipt.key_completed(text(),view,code,down,after=after)is None:
                         if process.poll()is not None or 'TEST FAIL'in text()or time.monotonic()>deadline:raise TimeoutError(f'exact physical transition view={view} code={code} down={down}')
                         time.sleep(.02)
-                    token=receipt.key_completed(text(),view,code,down,after=after);seen=time.monotonic_ns();last_completed[view]=seen;physical_keys.append({'view':view,'code':code,'down':down,'token':token,'sent_ns':sent,'completed_seen_ns':seen,'serial_after':after});(out/'physical-keys.json').write_text(json.dumps(physical_keys,indent=2)+'\n')
+                    token=receipt.key_completed(text(),view,code,down,after=after);seen=time.monotonic_ns();last_completed[view]=seen;edge={'view':view,'code':code,'down':down,'token':token,'sent_ns':sent,'completed_seen_ns':seen,'serial_after':after,'qmp_id':qmp_id};physical_keys.append(edge);(out/'physical-keys.json').write_text(json.dumps(physical_keys,indent=2)+'\n');return edge
                 def tap(code,view=None):press(code,True,view);press(code,False,view)
                 def chord(*codes,view=None):
                     for code in codes:press(code,True,view)

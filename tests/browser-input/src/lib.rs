@@ -16,6 +16,27 @@ mod tests {
         Event::Absolute{axis:Axis::X,position:((u32::from(x)*65535+511)/1023)as u16},
         Event::Absolute{axis:Axis::Y,position:((u32::from(y)*65535+383)/767)as u16}]}
     #[test]
+    fn launch_chord_releases_follow_current_view_after_new_focus() {
+        for reopen in [true,false] {
+            let (mut desktop,old)=desktop();let mut seat=Seat::new();let mut commands=VecDeque::new();
+            seat.enable_shell();desktop.focus_window(old).unwrap();seat.focus_view(Some(old),old,&mut commands);commands.clear();
+            let trigger=if reopen{Key::Us('t')}else{Key::Us('n')};
+            let mut down=alloc::vec![Event::Key{key:Key::LeftControl,state:KeyState::Pressed}];
+            if reopen{down.push(Event::Key{key:Key::LeftShift,state:KeyState::Pressed});}
+            down.push(Event::Key{key:trigger,state:KeyState::Pressed});seat.batch(&mut desktop,old,&down,&mut commands).unwrap();
+            assert!(commands.iter().all(|command|matches!(command,Command::ViewKey{window:Some(window),state:KeyState::Pressed,..}if *window==old)));commands.clear();
+            // The real native factory/owner can focus its new window after the
+            // trigger down callback, before the host sends existing releases.
+            let new=desktop.add_window(Rect{x:48,y:88,width:720,height:520},Color::rgba(24,24,24,255)).unwrap();
+            desktop.focus_window(new).unwrap();seat.focus_view(Some(new),old,&mut commands);commands.clear();
+            let mut up=alloc::vec![Event::Key{key:trigger,state:KeyState::Released}];
+            if reopen{up.push(Event::Key{key:Key::LeftShift,state:KeyState::Released});}
+            up.push(Event::Key{key:Key::LeftControl,state:KeyState::Released});seat.batch(&mut desktop,old,&up,&mut commands).unwrap();
+            assert_eq!(commands.len(),up.len());
+            for command in &commands {let Command::ViewKey{window,state:KeyState::Released,..}=command else{panic!("release command differs")};assert_eq!(*window,Some(new),"release owner");}
+        }
+    }
+    #[test]
     fn mode_change_releases_delivered_buttons_and_waits_for_fresh_pointer() {
         let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
         seat.batch(&mut d,w,&point(200,200),&mut q).unwrap();

@@ -80,7 +80,11 @@ class ReturnedFreshFrame(unittest.TestCase):
         def wait(name,predicate,*args):self.assertTrue(predicate(old,serial));return old
         context={'anchor':lambda name:0,'chord':lambda *args,**kwargs:None,'wait':wait,'text':lambda:serial,'native':SimpleNamespace(ready_for_view=lambda *args:True),'receipt':SimpleNamespace(response=lambda *args,**kwargs:True),'rows':lambda *args:list(range(6))}
         driver=gate.Driver(context);driver.body=lambda *args:body;driver.loaded=lambda *args:True;driver.after_response=lambda *args,**kwargs:fresh
+        calls=[]
+        def launch_chord(action,after,path):calls.append((action,after,path));driver.foreground=9;return 9,old
+        driver.launch_chord=launch_chord # Ownership has its own actual-controller tests.
         self.assertEqual(driver.root_view(),9);self.assertEqual(driver.backgrounds[9],driver.background(fresh,body));self.assertNotEqual(driver.backgrounds[9],driver.background(old,body))
+        self.assertEqual(calls,[('native-files-01-new-root',0,'/api/files?virtual_browser=true&dir=&offset=0')])
 class InspectionBounds(unittest.TestCase):
     def test_local_waits_preserve_basic_and_cannot_extend_files_deadline(self):
         self.assertEqual(gate.bounded_deadline(20,60),80)
