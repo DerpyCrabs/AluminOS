@@ -21,17 +21,19 @@ pub fn idle_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>)->
         _=>Err("idle counters require explicit ARM browser-desktop-media and selector 0 or 1".into()),
     }
 }
-/// Policy is opt-in while matched timer/input/media qualification is underway.
-pub fn idle_policy_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>,latency:bool)->Result<Option<&'static str>,String>{
+/// Ordinary single-CPU ARM desktops use the existing bounded activity policy.
+/// An explicit legacy selection retains the polling control for comparisons.
+pub fn idle_policy_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>,_latency:bool)->Result<Option<&'static str>,String>{
     use crate::{Arch,ImageCase};
     match value {
         Some("legacy") if arch==Arch::Aarch64 && case==ImageCase::PrimaryIdle=>Ok(Some("test-primary-idle-probe-legacy")),
+        None if arch==Arch::Aarch64 && matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserDesktopMedia)=>Ok(Some("native-primary-idle-activity")),
         None|Some("legacy")=>Ok(None),
         Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::PrimaryIdle=>Ok(None),
         Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::BrowserDesktopMedia=>Ok(Some("native-primary-idle")),
-        Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::BrowserGpu && latency=>Ok(Some("native-primary-idle")),
-        Some("deadline-activity") if arch==Arch::Aarch64 && (case==ImageCase::BrowserDesktopMedia || case==ImageCase::BrowserGpu && latency)=>Ok(Some("native-primary-idle-activity")),
-        _=>Err("native idle policy requires an explicit ARM case: legacy/deadline for combined, latency-fixture or native-probe; deadline-activity for combined or latency-fixture".into()),
+        Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::BrowserGpu=>Ok(Some("native-primary-idle")),
+        Some("deadline-activity") if arch==Arch::Aarch64 && matches!(case,ImageCase::BrowserDesktopMedia|ImageCase::BrowserGpu)=>Ok(Some("native-primary-idle-activity")),
+        _=>Err("native idle policy requires ARM: legacy/deadline for GPU, combined or native-probe; deadline-activity for GPU or combined".into()),
     }
 }
 pub fn validate_origin(value:&str)->Result<(),String>{
