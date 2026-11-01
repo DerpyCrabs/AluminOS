@@ -712,6 +712,7 @@ version = 1
 "tests/desktop-media/fixtures/legacy-idle-poll.rs" = 1 # Real scheduler construction with the test Host's bounded mask model.
 "tests/desktop-media/fixtures/primary-idle-scheduler.rs" = 2 # Test Host implementation and real scheduler construction.
 "tests/desktop-media/fixtures/primary-idle-host.rs" = 3 # Test-only hardware/callback seams matching the extracted Host methods.
+"tests/shell-retirement/fixtures/pump.rs" = 30 # Actual runtime FFI callbacks and controlled host/collector seams; test-only.
 
 "ui/desktop/tests/support/fault_allocator.rs" = 7 # Shared test-only exact System forwarding and ordinal rejection.
 "tests/browser-input/tests/desktop_pointer_oom.rs" = 0
