@@ -17,10 +17,20 @@ class Ready(unittest.TestCase):
             for x in range(24,344):pixels[(y*width+x)*3:(y*width+x)*3+3]=bytes((30,160,80))
         frame=(width,height,bytes(pixels));regions=[(0,0,width,height)]
         digest,count=oracle.fingerprint(frame,regions)
-        serial=('Shell browser document view=5 id=100 complete=true url='+case.URL+'\n'
+        serial=('AluminOS: browser-native shell-created id=4 view=5\n'
+                'Shell browser document view=5 id=100 complete=true url='+case.URL+'\n'
                 f'AluminOS: browser-native shell-body view=5 source={digest:016x} output={digest:016x} samples={count} nonuniform=true regions={regions}\n')
         requests=''.join('DERP GET '+case.PATH+suffix+' status=200\n' for suffix in ('','?depth=1','?depth=2'))+'DERP GET /api/events/stream status=200\n'*3
         return frame,serial,requests
+    def test_production_identity_does_not_require_optional_probe_log(self):
+        f,s,r=self.inputs()
+        normal='\n'.join(line for line in s.splitlines() if not line.startswith('Shell browser document'))+'\n'
+        self.assertTrue(case.ready(f,normal,r,5,(0,0,800,560),oracle))
+        for bad in [normal.replace('id=4 view=5','id=4 view=6'),
+                    normal.replace('id=4 view=5','id=0 view=5'),
+                    normal.replace('AluminOS: browser-native shell-created id=4 view=5\n',''),
+                    normal+'AluminOS: browser-native shell-created id=8 view=7\n']:
+            self.assertFalse(case.ready(f,bad,r,5,(0,0,800,560),oracle))
     def test_exact_ready_requires_all_child_and_stream_requests_and_body_proof(self):
         f,s,r=self.inputs()
         self.assertTrue(case.ready(f,s,r,5,(0,0,800,560),oracle))

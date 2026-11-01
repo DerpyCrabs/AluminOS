@@ -10,10 +10,15 @@ URL='https://aluminos.test'+PATH
 def ready(frame,serial,requests,view,body,oracle):
     # Every input is fresh after launcher submission. The root only paints green
     # after its own and both descendants' idle/mutation/microtask/fetch signals.
+    launches=re.findall(r'\bshell-created id=(\d+) view=(\d+)(?=\s|$)',serial)
+    if len(launches)!=1 or int(launches[0][0])<=0 or int(launches[0][1])!=view:return False
     for suffix in ('','?depth=1','?depth=2'):
         if not re.search(r'GET '+re.escape(PATH+suffix)+r' status=200(?=\s|$)',requests):return False
     if len(re.findall(r'GET /api/events/stream status=200(?=\s|$)',requests))<3:return False
-    if not re.search(r'Shell browser document view='+str(view)+r' id=\d+ complete=true url='+re.escape(URL)+r'(?=\s|$)',serial):return False
+    # This document log exists only in the optional shell-input probe image.
+    # Normal images prove identity through launch, HTTP, body and ready pixels.
+    documents=re.findall(r'Shell browser document view='+str(view)+r' id=\d+ complete=(\w+) url=(\S+)',serial)
+    if documents and ('true',URL) not in documents:return False
     x,y,w,h=body
     if w<344 or h<160:return False
     width,height,pixels=frame
