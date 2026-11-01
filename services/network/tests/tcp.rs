@@ -517,3 +517,100 @@ fn absent_timeout_does_not_expire_a_connecting_socket_after_a_large_clock_advanc
     }
     network.release(id).unwrap();assert_eq!(network.state(id),Err(Error::InvalidConnection));
 }
+
+fn dns_answer(packet: &[u8], last_octet: u8) -> Vec<u8> {
+    let mut response = packet.to_vec();
+    response[2..12].copy_from_slice(&[0x81,0x80,0,1,0,1,0,0,0,0]);
+    response.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,30,0,4,192,0,2,last_octet]);
+    response
+}
+
+#[test]
+fn dns_lost_responses_retransmit_same_identity_without_extending_timeout() {
+    use smoltcp::socket::udp;
+    for dropped in [0, 1, 2, usize::MAX] {
+        let (mut network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
+        let server = dns_server(&mut sockets);
+        let query = network.start_resolve_ipv4([10,0,2,2], "www.google.com", 0).unwrap();
+        let mut packets = Vec::new();
+        let end = if dropped == usize::MAX { DNS_TIMEOUT_MS } else { 4000 };
+        for now in (0..end).step_by(10) {
+            network.poll(&mut wire, now).unwrap();
+            iface.poll(Instant::from_millis(now as i64), &mut peer, &mut sockets);
+            let socket = sockets.get_mut::<udp::Socket>(server);
+            while socket.can_recv() {
+                let (packet, metadata) = socket.recv().unwrap();
+                let packet = packet.to_vec();
+                packets.push((now, packet.clone(), metadata.endpoint));
+                if packets.len() > dropped {
+                    socket.send_slice(&dns_answer(&packet, 7), metadata.endpoint).unwrap();
+                }
+            }
+        }
+        assert!(!packets.is_empty());
+        for (_, packet, endpoint) in &packets {
+            assert_eq!((packet, endpoint), (&packets[0].1, &packets[0].2), "retry must retain question/txid/source port");
+        }
+        for (retry, pair) in packets.windows(2).enumerate() {
+            assert_eq!(pair[1].0-pair[0].0, 1000u64 << retry, "existing exponential retry spacing");
+        }
+        println!("DNS loss={dropped} packet observations={packets:?}");
+        if dropped == usize::MAX {
+            assert_eq!(packets.len(), 4, "existing 1/2/4-second backoff before the 10-second service deadline");
+            assert_eq!(network.resolve_result(query, DNS_TIMEOUT_MS-1), Ok(None));
+            assert_eq!(network.resolve_result(query, DNS_TIMEOUT_MS), Err(Error::DnsTimeout));
+        } else {
+            assert_eq!(packets.len(), dropped+1);
+            assert_eq!(network.resolve_result(query, end), Ok(Some([192,0,2,7])));
+        }
+        assert_eq!(network.resolve_result(query, end), Err(Error::InvalidQuery));
+    }
+}
+
+#[test]
+fn dns_delayed_reordered_replies_and_cancelled_identity_do_not_cross_queries() {
+    use smoltcp::socket::udp;
+    let (mut network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
+    let server = dns_server(&mut sockets);
+    let first = network.start_resolve_ipv4([10,0,2,2], "first.example", 0).unwrap();
+    let second = network.start_resolve_ipv4([10,0,2,2], "second.example", 0).unwrap();
+    let cancelled = network.start_resolve_ipv4([10,0,2,2], "cancel.example", 0).unwrap();
+    let names: [&[u8];4] = [b"\x05first\x07example\0\0\x01\0\x01", b"\x06second\x07example\0\0\x01\0\x01", b"\x06cancel\x07example\0\0\x01\0\x01", b"\x03new\x07example\0\0\x01\0\x01"];
+    let mut held = std::collections::BTreeMap::new();
+    let mut observations = Vec::new();
+    let mut replacement = None;
+    for now in (0..3000).step_by(10) {
+        if now == 500 {
+            assert!(held.contains_key(&2), "old request must actually be on the wire before cancellation");
+            network.cancel_resolve(cancelled).unwrap();
+            replacement = Some(network.start_resolve_ipv4([10,0,2,2], "new.example", now).unwrap());
+        }
+        network.poll(&mut wire, now).unwrap();
+        iface.poll(Instant::from_millis(now as i64), &mut peer, &mut sockets);
+        let socket = sockets.get_mut::<udp::Socket>(server);
+        while socket.can_recv() {
+            let (packet, metadata) = socket.recv().unwrap();
+            let index = names.iter().position(|name| *name == &packet[12..]).unwrap();
+            let packet = packet.to_vec();
+            observations.push((now,index,packet[0..2].to_vec(),metadata.endpoint));
+            held.entry(index).or_insert((packet,metadata.endpoint));
+        }
+        // The cancelled reply arrives after its slot has been reused. Then the
+        // second live query completes before the first, after both retried.
+        for (at,index,octet) in [(800,2,99),(1800,1,2),(2400,0,1),(2500,3,3)] {
+            if now == at {
+                let (packet,endpoint) = held.get(&index).unwrap();
+                socket.send_slice(&dns_answer(packet,octet),*endpoint).unwrap();
+            }
+        }
+        if (810..2500).contains(&now) {
+            assert_eq!(network.resolve_result(replacement.unwrap(), now), Ok(None), "stale old reply must not complete replacement");
+        }
+    }
+    println!("DNS concurrent delayed/cancelled packet observations={observations:?}");
+    assert_ne!(held[&2].1, held[&3].1, "replacement owns a fresh UDP source port");
+    assert_eq!(network.resolve_result(first, 3000), Ok(Some([192,0,2,1])));
+    assert_eq!(network.resolve_result(second, 3000), Ok(Some([192,0,2,2])));
+    assert_eq!(network.resolve_result(replacement.unwrap(), 3000), Ok(Some([192,0,2,3])));
+    assert_eq!(network.resolve_result(cancelled, 3000), Err(Error::InvalidQuery));
+}
