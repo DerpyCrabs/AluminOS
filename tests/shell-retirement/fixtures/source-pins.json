@@ -34,5 +34,41 @@
       "void WindowOrWorkerGlobalScopeMixin::clear_map_of_active_timers()"
     ]
   },
-  "fixture_sha256": "43e25e8847fb894119a5e75489115a65710b2de00884f1b32ecad0e861b13fcb"
+  "fixture_sha256": "43e25e8847fb894119a5e75489115a65710b2de00884f1b32ecad0e861b13fcb",
+  "LibWeb/HTML/Navigable.cpp": {
+    "full_source_sha256": "b4475e38605a805cac27a5ff875c73ee6a15440dd441ca31c4fe20e5245a5742",
+    "functions": [
+      "GC::Ptr<DOM::Document> Navigable::active_document() const",
+      "GC::Ptr<BrowsingContext> Navigable::active_browsing_context()",
+      "GC::Ptr<Navigable> Navigable::navigable_with_active_document("
+    ]
+  },
+  "LibWeb/HTML/BrowsingContext.cpp": {
+    "full_source_sha256": "2dc846e6d77275373c32f07dfa861145a18990e0159d253c673809c67111e109",
+    "functions": [
+      "void BrowsingContext::remove()",
+      "void BrowsingContext::visit_edges(Cell::Visitor& visitor)"
+    ]
+  },
+  "LibWeb/HTML/BrowsingContextGroup.cpp": {
+    "full_source_sha256": "6014927d165e1c325cf09de0498da031ebeba7fac8a563a19c9cf50c0dadc328",
+    "functions": [
+      "BrowsingContextGroup::BrowsingContextGroup(",
+      "void BrowsingContextGroup::visit_edges(Cell::Visitor& visitor)",
+      "void BrowsingContextGroup::append("
+    ]
+  },
+  "LibWeb/DOM/Node.cpp": {
+    "full_source_sha256": "ea211e78f8208663e5a2e1e166e33af8aec22b8ded0a2accf70c163ca8cbf99e",
+    "functions": [
+      "GC::Ptr<HTML::Navigable> Node::navigable() const"
+    ]
+  },
+  "LibWeb/Page/Page.cpp": {
+    "full_source_sha256": "e3ffaf8b0a07beab215d5c8b0fc121a29f87d3fa06ea60440a6f648daf99f0e9",
+    "functions": [
+      "void Page::visit_edges(JS::Cell::Visitor& visitor)"
+    ]
+  },
+  "fixture_browsing_context_sha256": "e6207fbdc6944fa3cb2f21672ffa8dadd3b4eeb31c707d876f0a37d1dd5a738b"
 }

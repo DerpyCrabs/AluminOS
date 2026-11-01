@@ -8,6 +8,7 @@
 #include <aluminos/browser-v1.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGC/Function.h>
+#include <LibWeb/HTML/BrowsingContext.h>
 #include <LibURL/URL.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibJS/Runtime/Realm.h>
@@ -147,9 +148,14 @@ void ShellView::close()
         // Keep descendant documents active until their queued cleanup finishes.
         // Destroying the top-level first strands their tasks and timer roots.
         auto traversable=m_page->top_level_traversable();
+        auto browsing_context=traversable->active_browsing_context();
         if (auto document=traversable->active_document(); document && document->is_fully_active()) {
-            document->destroy_a_document_and_its_descendants(GC::create_function(heap(),[traversable] {
+            document->destroy_a_document_and_its_descendants(GC::create_function(heap(),[traversable,browsing_context] {
                 traversable->destroy_top_level_traversable();
+                // Document destruction clears the active context before the
+                // traversable can snapshot it. Retain and retire that context,
+                // unless another completion already removed it.
+                if (browsing_context && browsing_context->group()) browsing_context->remove();
             }));
         } else {
             traversable->destroy_top_level_traversable();
