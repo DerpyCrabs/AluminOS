@@ -357,6 +357,7 @@ def main():
         else:
             rp_root=replacement_prepared/'rpmalloc-beef233c176b235587c0145f765e4316e5ca60d1/rpmalloc'
             macros=json.loads((recipe/'libc-rpmalloc/bootstrap-defines.json').read_text())
+            project=Path(__file__).resolve().parents[3]
             for name,src,is_c in [('rpmalloc',rp_root/'rpmalloc.c',True),('native',recipe/'libc-rpmalloc/native.c',True),('bootstrap-services',recipe/'libc-rpmalloc/bootstrap-services.cpp',False),('aligned',recipe/'libc-rpmalloc-replacement/aligned.c',True),('initialize',recipe/'libc-rpmalloc-replacement/initialize.cpp',False)]:
                 flags=['-I'+str(rp_root)]
                 if is_c: flags+=['-x','c','-std=c11','-DENABLE_OVERRIDE=0','-DENABLE_PRELOAD=0','-DENABLE_STATISTICS=0','-DENABLE_DECOMMIT=0','-DNDEBUG']
@@ -366,9 +367,13 @@ def main():
                     flags+=['-DALUMINOS_RPMALLOC_RESERVE_COMMIT=1']
                 if name=='rpmalloc': flags+=['-D'+k+'='+v for k,v in macros.items()]
                 obj=objects/('rpmalloc-'+name+'.o')
-                compile_file(libdb,'/options/internal/generic/allocator.cpp',src,obj,trailing=flags,language_c=is_c)
+                extra=['-I'+str(project/'personality/libc/include')] if name in ('rpmalloc','native') else ()
+                compile_file(libdb,'/options/internal/generic/allocator.cpp',src,obj,extra=extra,trailing=flags,language_c=is_c)
                 run([tools/'llvm-ar','rD',bundle/'libc.a',obj])
                 changes.append(dict(path='libc-rpmalloc/'+name,archive='libc.a',member=obj.name,source_sha256=sha(src),object_sha256=sha(obj)))
+                if name in ('rpmalloc','native'):
+                    runtime_header=(project/'personality/libc/include/aluminos/runtime-v1.h').resolve(strict=True)
+                    changes[-1].update(runtime_header=str(runtime_header),runtime_header_sha256=sha(runtime_header))
             mi_object=objects/'rpmalloc-rpmalloc.o' # Shared provenance record below.
         bridge=work/'accepted-allocator-overlay/allocator-bridge.cpp'
         assert sha(bridge)=='986e21c76d4d183737d6d0009f7a916b9e8ac0de0461f94a40c3f7a420581ec4'
