@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "source": "Memory05 reserve/vm/flow/launcher-154.ppm",
+  "source_sha256": "905bdd803b5d410d03be630678f83def1b95c965da4305eeebe16a4d464602ed",
+  "source_geometry": [
+    1920,
+    1080
+  ],
+  "crop": [
+    38,
+    370,
+    287,
+    54
+  ],
+  "rgb_sha256": "5c024e11e329539886777f742aeab44d4f64ebf163011e3d4e708d830133d390",
+  "expected_input": [
+    41,
+    379,
+    245,
+    37
+  ],
+  "old_oracle_sha256": "34c4e95041916795bd9b0353ffef2ce40323aae297aa54e6710741990778410e",
+  "scope": "Exact native filled-input crop only; other frame pixels are synthetic controls, not new guest evidence."
+}

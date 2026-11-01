@@ -204,17 +204,43 @@ def text_content(frame, body, target='aarch64'):
 
 
 def launcher_address(frame):
-    width,height,pixels=frame;rows=[]
+    width,height,pixels=frame
+    if len(pixels)!=width*height*3 or not launcher_open(frame):
+        raise ValueError('no current normal launcher')
+    background,border=b'\x11\x1d\x2e',b'\x3a\x50\x6f'
+    def pixel(x,y):return pixels[(y*width+x)*3:(y*width+x)*3+3]
+    # The existing closed launcher region/palette stays exact. Locate the
+    # single-line input's rendered outline, not text-free interior row runs:
+    # a retained URL may divide those rows even though the input is unchanged.
+    limit=min(width,325);lines=[]
     for y in range(330,min(height,510)):
-        points=[x for x in range(38,min(width,325)) if pixels[(y*width+x)*3:(y*width+x)*3+3]==b'\x11\x1d\x2e']
-        if len(points)>=100:rows.append((y,min(points),max(points)+1))
-    groups=[]
-    for row in rows:
-        if not groups or row[0]!=groups[-1][-1][0]+1:groups.append([])
-        groups[-1].append(row)
-    groups=[g for g in groups if len(g)>=20]
-    if len(groups)!=1:raise ValueError('no unique normal launcher URL field')
-    group=groups[0];return min(r[1] for r in group),group[0][0],max(r[2] for r in group)-min(r[1] for r in group),len(group)
+        start=None
+        for x in range(38,limit+1):
+            same=x<limit and pixel(x,y)==border
+            if same and start is None:start=x
+            if not same and start is not None:
+                if x-start>=100:lines.append((y,start,x))
+                start=None
+    candidates=[]
+    for i,(top,start,end) in enumerate(lines):
+        for bottom,lower_start,lower_end in lines[i+1:]:
+            if bottom-top>64:break
+            if bottom-top<21 or (start,end)!=(lower_start,lower_end):continue
+            # Five-pixel rounded corners leave straight one-pixel side edges.
+            # Both edges and both padding strips must belong to the same box.
+            sides=range(top+5,bottom-4)
+            lefts=[x for x in range(max(38,start-8),start+1)
+                   if all(pixel(x,y)==border for y in sides)]
+            rights=[x for x in range(end-1,min(limit,end+8))
+                    if all(pixel(x,y)==border for y in sides)]
+            if len(lefts)!=1 or len(rights)!=1:continue
+            left,right=lefts[0],rights[0]
+            if left>=start or right<end:continue
+            if any(sum(pixel(x,y)==background for x in range(left+1,right))<100
+                   for y in (top+2,bottom-2)):continue
+            candidates.append((left+1,top+1,right-left-1,bottom-top-1))
+    if len(candidates)!=1:raise ValueError('no unique normal launcher URL field')
+    return candidates[0]
 
 
 def launcher_open(frame):

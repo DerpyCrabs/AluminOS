@@ -155,6 +155,21 @@ response identity.
 | x86 run02 CopyTarget was selected and no CopyTarget GET occurred | Ordinary Escape clears explorer selection after Copy/Cut before destination navigation; clipboard ownership is retained. |
 | x86 run02 controlled document rendered, but its address field split the blue title into two12px bands | Recognize the matched native title edges and combined36px height; keep exact document-color checks. |
 | ARM run02 logged allocation failure followed by `VERIFICATION FAILED` | Recognize the fatal assertion, without treating allocation failure alone as fatal. Derive an overall failure and partial-cleanup verdict without rewriting raw results. |
+| Memory05's launcher154 visibly contained the previous URL, but text divided its background into groups shorter than20 rows | Measure the unique closed input outline and exact padding/background inside the current launcher. Preserve exact palette and region checks; never clear or change the URL before locating it. |
+
+The filled-field correction is source-only. Eight focused Spark1 executions
+pass, including the exact retained 1920×1080 capture with pinned old-oracle
+rejection and new bounds `(41,379,245,37)`. Blank, ambiguous, wrong-region,
+missing-launcher, wrong-palette and broken-outline controls reject. The small
+native field crop in `fixtures/launcher-filled-url.*` is consumed by the portable
+tests; it is not a new guest result. Run `python3 -B tests/desktop-ux/test_launcher_locator.py`.
+To include the retained full-frame regression, set `ALUMINOS_LAUNCHER_CAPTURE`
+to Memory05 reserve's `vm/flow/launcher-154.ppm` and
+`ALUMINOS_LAUNCHER_OLD_ORACLE` to its frozen source's `tests/desktop-ux/oracle.py`.
+Raw old-red/new-green logs and source/capture hashes remain in Spark1's
+`AluminOS-perf-20261031-t3-e47bbcd0/target/launcher-locator01/receipt02.json`.
+No flow, Apps, OS, assets or guest changes accompany this correction. Memory05's
+Google stage remains blocked and the complete pair remains unqualified.
 
 Historical run archives remain on Spark1 at
 `/home/crab/Projects/AluminOS-desktop-ux-arm-03/target/desktop-ux/run01` and `run02`,
