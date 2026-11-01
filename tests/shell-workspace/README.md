@@ -281,3 +281,11 @@ owned boot clock; resources, limine, launch contract, TLS root/nonce and runtime
 inputs remain identical. Preparation scripts, complete hashes and failures are
 ignored artifacts. Guest launch remains held for image/helper/contract review;
 this build and the host controls do not qualify Alt+Tab runtime behavior.
+
+Frozen `build01/hostrunner01` manifest is `6aa3dfe7…`; shared helper SHA256 is
+`8a462650…` and switching-module SHA256 is `dd3f4b50…`. The complete pin set is
+`build01/contract01.json`, SHA256
+`f9607b3bdd09fb912abe0fa822244019a9af35d0229a59b60d2e8e2386ead061`.
+The real contract validator passes without starting QEMU. Exact proposed argv
+is `build01/proposed-guest-command.json`; refresh only the owned paired clock
+and its image manifest after review. No guest output exists yet.
