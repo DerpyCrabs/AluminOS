@@ -156,3 +156,23 @@ captures were inspected. Raw frames, disassembly, executed helper824df942 and
 classification remain on mind in `artifacts/platform/x86-workspace-theme20-14/`.
 The initial output-directory setup error occurred before any guest/fixture and
 is retained separately as `x86-workspace-theme20-14-setup{,.log}`.
+
+Image15's single authorized replay uses candidate000867, unchanged guest14
+sources/assets4607 and executed helper824df942. All20 cycles, six palettes,
+final caffeine-light/Escape and secondary retirement pass (457 admitted stages).
+Independent offline replay passes160 clear/type phases with actual native key
+completion, current target editor selection, changed pixels and body/overlay
+proofs (`artifacts/platform/context20-15-input-audit.json`, SHA4f5cd72b).
+Cycle20 typed input, default-light and final timeout captures were inspected.
+
+Final reopen fails: view4 startup status5, then retirement proof2. The retained
+ThemeLoadDiagnostic reports kind1 (Syscall), is-errno1, code110, negative0,
+literal-length4/hash17892686645580689641. Pinned SDK errno110 is ETIMEDOUT;
+the literal hash matches `open`, consistent with System::open/openat's syscall
+error path. Why it timed out is not established. At timeout QMP is running,
+RIPffffffff8007e79b symbolizes Host::now_ns, HLT0/CR2zero, and both32-word
+RSP/RBP reads complete. Owned guest/TLS cleanup runs; there is no retry,
+full-gate pass, quit0, default promotion or universal/historical fatal closure.
+Raw serial, executed modules, captures, stacks and source-reference hashes stay
+on mind in `artifacts/platform/x86-workspace-context20-15/`;
+`classification.json` SHA9960a328 and timeout SHAe1e7535f describe this failure.

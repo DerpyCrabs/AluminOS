@@ -88,3 +88,12 @@ ELF `target/context-image15-elf/aluminos-kernel` is
 host/native delta. `context-image15-admission01/review.json` and kvm-inputs.json
 retain exact authenticated argv/loader/firmware/CPU pins matching run14. This
 admission starts neither QEMU nor TLS; guest qualification is still pending.
+
+The one authorized image15 guest completes20 cycles, all six palettes and
+secondary retirement; independent replay passes160 native/rendered input phases.
+Reopen still fails status5: the retained diagnostic reports Syscall errno110
+(ETIMEDOUT), with literal length/hash matching `open`. CPU remains running and
+both bounded stack reads complete. No fatal reproduced in this run, but full
+guest qualification remains incomplete. See `tests/x86-platform/KVM-WORKSPACE.md`
+and mind `artifacts/platform/x86-workspace-context20-15/`; no retry or default
+promotion followed.
