@@ -36,6 +36,15 @@ class Authentication(unittest.TestCase):
         output=self.root/'unprepared';command=[sys.executable,'-B',str(Path(__file__).parents[1]/'native_host.py'),str(output),'--run-prepared','--prepared-sha256','0'*64,'--candidate','contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d']
         result=subprocess.run(command,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,2);self.assertIn('run consumes only the reviewed prepared capsule',result.stderr);self.assertFalse(output.exists())
+    def test_file_workflow_requires_explicit_initialized_candidate_and_closed_data(self):
+        old=inputs.candidate(None);initialized=inputs.candidate('contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d')
+        self.assertEqual(inputs.workflow_inputs('basic',old,None,None),{'workflow':'basic'})
+        for mode,selected,path,pin in [('files',old,self.root/'missing','0'*64),('files',initialized,None,None),('files',initialized,self.root/'missing','bad'),('other',initialized,None,None),('basic',old,self.root/'missing','0'*64)]:
+            with self.assertRaises(ValueError):inputs.workflow_inputs(mode,selected,path,pin)
+    def test_bundle_helper_pin_is_checked_before_sealed_workflow_or_output(self):
+        path=self.root/'bundle.py';path.write_text('original bundle');pin=inputs.sha(path);path.write_text('changed bundle')
+        with patch.object(inputs.bundle,'__file__',str(path)),self.assertRaisesRegex(ValueError,'authenticated input changed'):inputs.prepared_workflow(self.root,{'workflow':'basic','bundle_sha256':pin})
+        with self.assertRaisesRegex(ValueError,'helper pin'):inputs.prepared_workflow(self.root,{'workflow':'files'})
     def test_inventory_hashes_owned_regular_files_and_rejects_symlinks_and_special_files(self):
         tree=self.root/'fat';tree.mkdir();(tree/'kernel').write_bytes(b'actual owned bytes');self.assertEqual(inputs.inventory(tree),{'kernel':inputs.sha(tree/'kernel')});(tree/'link').symlink_to(tree/'kernel')
         with self.assertRaisesRegex(ValueError,'symlink'):inputs.inventory(tree)

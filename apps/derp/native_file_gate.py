@@ -30,15 +30,18 @@ def transfer(serial,view,cut,*,after=0):
     read,complete=reads[0],completes[0];epoch=_positive(read[2])
     if _positive(read[1])!=view or _positive(complete[1])!=view or _positive(read[3])!=1 or (read[4]=='true')!=cut or _positive(complete[2])!=epoch or (complete[3],complete[4])!=('true','true') or complete.start()<=read.end():raise ValueError('native clipboard identity/order/outcome differs')
     if re.search(r'\bderp-native clipboard-set\b',serial[read.end():complete.start()]):raise ValueError('clipboard replaced during transfer')
-    requests=list(_REQUEST.finditer(serial));posts=[r for r in requests if r[3]=='POST'];polls=[r for r in requests if r[3]=='GET']
+    requests=list(_REQUEST.finditer(serial));posts=[r for r in requests if r[3]=='POST'];polls=[r for r in requests if r[3]=='GET'and r[4]!='/api/file-jobs']
     if len(posts)!=1 or not polls or posts[0][4]!='/api/file-jobs':raise ValueError('unique local job POST and poll required')
-    post=posts[0];generation=_positive(post[2]);cpp=_positive(post[1]);key=_positive(post[6]);seen_cpp={cpp};seen_key={key}
+    post=posts[0];generation=_positive(post[2]);cpp=_positive(post[1]);key=_positive(post[6]);seen_cpp=set();seen_key=set()
+    for request in requests:
+        owned_cpp,owned_key=_positive(request[1]),_positive(request[6])
+        if owned_cpp in seen_cpp or owned_key in seen_key or request[2]!=post[2] or request[5]!=post[2]:raise ValueError('local request ownership/generation differs')
+        seen_cpp.add(owned_cpp);seen_key.add(owned_key)
     if post[5]!=post[2] or post.start()<=read.end():raise ValueError('POST native generation/order differs')
     post_end=_delivered(serial,post,complete.start());jobs=set()
     for poll in polls:
-        identity=(_positive(poll[1]),_positive(poll[6]))
-        if identity[0] in seen_cpp or identity[1] in seen_key or poll[2]!=post[2] or poll[5]!=post[2] or poll.start()<=post_end:raise ValueError('local job poll ownership/order differs')
-        seen_cpp.add(identity[0]);seen_key.add(identity[1]);job=re.fullmatch(r'/api/file-jobs/(local-([1-9]\d*)-([1-9]\d*))',poll[4])
+        if poll.start()<=post_end:raise ValueError('local job poll ownership/order differs')
+        job=re.fullmatch(r'/api/file-jobs/(local-([1-9]\d*)-([1-9]\d*))',poll[4])
         if not job or int(job[2])!=generation:raise ValueError('local job identity/generation differs')
         _positive(job[3]);jobs.add(job[1]);_delivered(serial,poll,complete.start())
     if len(jobs)!=1:raise ValueError('ambiguous native job identity')
@@ -56,3 +59,212 @@ def reopened(serial,closed_view,after):
     if len(new)>1:raise ValueError('ambiguous new native launch')
     if len(new)!=1 or new[0][2]!=old[0][2] or new[0][3]!='true' or int(new[0][1])<=closed_view:return None
     return int(new[0][1])
+
+# The driver below uses ONLY the existing owned QMP peer and normal copied app.
+# It never reads/mutates native RAM through a host HTTP/API shortcut.
+def launch(serial,after,*,reopen=False):
+    matches=list(_LAUNCH.finditer(serial[after:]))
+    if len(matches)>1:raise ValueError('ambiguous native app launch')
+    if not matches or (matches[0][3]=='true')!=reopen:return None
+    return _positive(matches[0][1])
+
+def current_body(frame,serial,view,shell,*,after=0):
+    matches=[m for m in shell.PATTERN.finditer(serial)if m[1]=='body'and int(m[2])==view]
+    if not matches or matches[-1].start()<after:return False
+    proof=shell.proofs(matches[-1][0])[0];_,source,count,nonuniform,regions=proof
+    if not nonuniform or count<64:return False
+    actual,samples=shell.fingerprint(frame[2],frame[0],frame[1],regions)
+    return actual==source and samples==count
+
+def review_record(raw,expected,digest,body=None):
+    import json
+    def closed(pairs):
+        value={}
+        for key,item in pairs:
+            if key in value:raise ValueError('duplicate review field')
+            value[key]=item
+        return value
+    record=json.loads(raw,object_pairs_hook=closed);keys=set(expected)|{'sha256'}|({'input_point','dialog_bounds'}if body else set())
+    if set(record)!=keys or record['sha256']!=digest or any(record[key]!=value for key,value in expected.items()):raise ValueError('fresh rendered file review differs')
+    if body:
+        point=record['input_point'];bounds=record['dialog_bounds'];x,y,w,h=body
+        if not isinstance(point,list)or len(point)!=2 or not isinstance(bounds,list)or len(bounds)!=4 or any(type(v)is not int for v in point+bounds):raise ValueError('integer rendered dialog geometry required')
+        dx,dy,dw,dh=bounds;expected_width=min(448,w-32) # RenameDialog sm:max-w-md; Shadcn fixed centered dialog.
+        if abs(dw-expected_width)>2 or not 0<dh<=h-32 or abs(dx+dw/2-(x+w/2))>2 or abs(dy+dh/2-(y+h/2))>2 or not(dx+16<=point[0]<dx+dw-16 and dy+16<=point[1]<dy+dh-16):raise ValueError('reviewed input outside source-authenticated centered Rename dialog')
+    return record
+
+def fresh_observation(observation,frame,completed_ns):
+    import hashlib
+    started=observation.get('started_ns');finished=observation.get('finished_ns')
+    return (type(started)is int and type(finished)is int and type(completed_ns)is int and 0<=completed_ns<started<=finished and observation.get('width')==frame[0]and observation.get('height')==frame[1]and observation.get('rgb_sha256')==hashlib.sha256(frame[2]).hexdigest())
+
+def bounded_deadline(now, seconds, total=None):
+    """A stage can shorten, never renew, a sealed workflow deadline."""
+    return min(now+seconds,total)if total is not None else now+seconds
+
+class Driver:
+    def __init__(self,context):
+        self.c=context;self.root=3;self.foreground=3;self.roots=[3];self.counter=0;self.renamed=False;self.records=[];self.backgrounds={};self.observed_after={};self.locations={3:""}
+        import time
+        self.observed_after[3]=time.monotonic_ns()
+    def stage(self,name):
+        self.counter+=1;return f'native-files-{self.counter:02}-{name}'
+    def body(self,serial,view):
+        return self.c['native'].body_region_bounds(next(p[4]for p in reversed(self.c['shell'].proofs(serial))if p[0]==view))
+    def loaded(self,frame,serial,view):
+        return self.c['loaded'](frame,serial,view)and current_body(frame,serial,view,self.c['shell'])
+    def review(self,name,expected,*,point=False):
+        import json,time
+        c=self.c;out=c['out'];deadline=bounded_deadline(time.monotonic(),60,c['deadline']);sequence=0;checkpoint=out/(name+'-checkpoint.json');reviewed=out/(name+'-reviewed.json');refresh=out/(name+'-refresh.json')
+        while True:
+            if not c['alive']()or time.monotonic()>=deadline:raise TimeoutError('rendered review '+name)
+            capture=f'{name}-inspection-{sequence:02}.ppm';frame=c['capture'](capture);serial=c['text']()
+            if not self.loaded(frame,serial,self.foreground):raise ValueError('review capture is not the current native view')
+            digest=c['inputs'].sha(out/capture);checkpoint.write_text(json.dumps({'capture':capture,'sha256':digest,'expected':{**expected,'capture':capture,'inspection_sequence':sequence},'view':self.foreground,'serial_end':len(serial),'point_required':point},indent=2)+'\n')
+            while not reviewed.exists()and not refresh.exists():
+                if not c['alive']()or time.monotonic()>deadline:raise TimeoutError('rendered review '+name)
+                time.sleep(.1)
+            if not c['alive']()or time.monotonic()>=deadline:raise TimeoutError('rendered review '+name)
+            if reviewed.exists():
+                record=review_record(reviewed.read_text(),{**expected,'capture':capture,'inspection_sequence':sequence},digest,self.body(serial,self.foreground)if point else None);self.records.append({'review':name,'capture':capture,'sha256':digest,'view':self.foreground,'serial_end':len(serial),'body':list(self.body(serial,self.foreground)),'record':record});return record
+            # A refresh is observation through the SAME QMP peer, never replayed
+            # input or a restarted stage/VM. Every capture remains retained.
+            request=json.loads(refresh.read_text())
+            if request!={'sha256':digest,'capture':capture,'inspection_sequence':sequence}:raise ValueError('stale inspection refresh')
+            refresh.rename(out/f'{name}-refresh-{sequence:02}.json');sequence+=1
+    def background(self,frame,body):
+        x,y,w,h=body;rgb=frame[2];width=frame[0]
+        # Shadcn Dialog's fixed inset-0 bg-black/10 + backdrop blur changes
+        # these stable viewport corners. Normal row selection does not.
+        return bytes(value for px,py in [(x+4,y+4),(x+w-5,y+4),(x+4,y+h-5),(x+w-5,y+h-5)]for value in rgb[(int(py)*width+int(px))*3:(int(py)*width+int(px))*3+3])
+    def normal_rows(self,frame,serial,view,count):
+        if not self.loaded(frame,serial,view):return False
+        body=self.body(serial,view)
+        if self.background(frame,body)!=self.backgrounds.get(view):return False
+        try:return len(self.c['rows'](frame,body))==count
+        except ValueError:return False
+    def observed_rows(self,frame,serial,view,count):
+        c=self.c;completed=max(c['last_completed'].get(view,0),self.observed_after.get(view,0))
+        if not fresh_observation(c['observation'],frame,completed):return False
+        try:
+            if tuple(c['body_bounds'](c['focused_bounds'](frame)))!=tuple(self.body(serial,view)):return False
+        except ValueError:return False
+        return self.normal_rows(frame,serial,view,count)
+    def visible_rows(self,frame,serial,view,count):
+        if not self.loaded(frame,serial,view):return False
+        try:return len(self.c['rows'](frame,self.body(serial,view)))==count
+        except ValueError:return False
+    def after_response(self,name,view,path,after,*,method='GET',extra=None):
+        import time
+        c=self.c;seen=None
+        def ready(frame,serial):
+            nonlocal seen
+            if not c['receipt'].response(serial,method,path,after=after):return False
+            if seen is None:seen=time.monotonic_ns();self.observed_after[view]=seen;return False
+            return fresh_observation(c['observation'],frame,max(seen,c['last_completed'].get(view,0)))and self.loaded(frame,serial,view)and(extra(frame,serial)if extra else True)
+        return c['wait'](name,ready,45)
+    def dismiss(self,view,names):
+        c=self.c;before=c['capture'](self.stage('before-dismiss')+'.ppm');body=self.body(c['text'](),view);was_modal=self.background(before,body)[:6]!=self.backgrounds[view][:6];after=c['anchor'](self.stage('dismiss'));c['tap']('esc',view=view)
+        def changed(frame):
+            width=frame[0];x,y,w,h=map(int,body);return b''.join(frame[2][(py*width+x)*3:(py*width+x+w)*3]for py in range(y,y+h))
+        prior=changed(before)
+        # Selection clearing can change pixels outside the coarse proof samples;
+        # retain the latest matching owner proof then require fresh body pixels.
+        # A real backdrop dismissal additionally requires a fresh body proof.
+        c['wait'](self.stage('dismissed-listing'),lambda f,s:self.observed_rows(f,s,view,len(names))and current_body(f,s,view,c['shell'],after=after if was_modal else 0)and changed(f)!=prior)
+    def names(self,directory):
+        if directory=='':return ['CopyTarget','MoveTarget','Source','arm-colors.png','arm-tone.wav','renamed.txt']if self.renamed else ['CopyTarget','MoveTarget','Source','arm-colors.png','arm-notes.txt','arm-tone.wav']
+        if directory=='CopyTarget':return ['Source','keep.txt']
+        if directory=='MoveTarget':return ['keep.txt']
+        return ['payload.txt']
+    def row(self,view,names,name):
+        c=self.c
+        if names.count(name)!=1:raise ValueError('unambiguous native fixture row required')
+        def rows(frame,serial):return self.observed_rows(frame,serial,view,len(names))
+        frame=c['wait'](self.stage('rows'),rows);x,y,w,h=self.body(c['text'](),view);centers=c['rows'](frame,(x,y,w,h));return x+min(160,w//2),centers[names.index(name)]
+    def select(self,view,names,name):
+        c=self.c;point=self.row(view,names,name);c['press']('ctrl',True,view);c['click'](*point);c['press']('ctrl',False,view)
+    def navigate(self,view,names,name,path):
+        from urllib.parse import quote
+        c=self.c;point=self.row(view,names,name);after=c['anchor'](self.stage('navigate'));c['click'](*point)
+        self.after_response(self.stage('directory'),view,f'/api/files?virtual_browser=true&dir={quote(path,safe="")}&offset=0',after);self.locations[view]=path;self.foreground=view
+    def root_view(self):
+        c=self.c;after=c['anchor'](self.stage('new-root'));c['chord']('ctrl','n',view=self.foreground)
+        frame=c['wait'](self.stage('root'),lambda f,s:(view:=launch(s,after))and c['native'].ready_for_view(s,view)and c['receipt'].response(s,'GET','/api/files?virtual_browser=true&dir=&offset=0',after=after)and self.loaded(f,s,view)and self.visible_rows(f,s,view,6),45)
+        view=launch(c['text'](),after);frame=self.after_response(self.stage('root-observed'),view,'/api/files?virtual_browser=true&dir=&offset=0',after,extra=lambda f,s:self.visible_rows(f,s,view,6));self.locations[view]='';self.roots.append(view);self.foreground=view;self.backgrounds[view]=self.background(frame,self.body(c['text'](),view));return view
+    def close(self,view,fallback):
+        c=self.c;x,y,w,h=self.body(c['text'](),view);c['click'](x+w-18,y-18)
+        c['wait'](self.stage(f'retired-{view}'),lambda f,s:c['receipt'].retired(s,view)and self.loaded(f,s,fallback),35);self.foreground=fallback
+    def open_text(self,view,names,name,path,label,expected_crop=None):
+        from urllib.parse import quote
+        c=self.c;point=self.row(view,names,name);after=c['anchor'](self.stage('open-text'));c['click'](*point)
+        c['wait'](self.stage('text'),lambda f,s:(fresh:=launch(s,after))and c['native'].ready_for_view(s,fresh)and c['receipt'].response(s,'GET','/api/files/text?path='+quote(path,safe=''),after=after)and self.loaded(f,s,fresh),45)
+        fresh=launch(c['text'](),after);self.foreground=fresh;self.review(self.stage('text-content'),{'path':path,'readable_text':label});frame=c['parse']((c['out']/record_path(self.records[-1])).read_bytes())
+        if expected_crop is not None:frame=c['wait'](self.stage('cold-glyph-match'),lambda f,s:self.loaded(f,s,fresh)and c['crop'](f)==expected_crop)
+        return fresh,c['crop'](frame)
+    def reopen(self,closed,path,expected_crop,label):
+        from urllib.parse import quote
+        c=self.c;after=c['anchor'](self.stage('reopen'));c['chord']('ctrl','shift','t',view=self.foreground)
+        c['wait'](self.stage('reopened'),lambda f,s:(fresh:=reopened(s,closed,after))and c['native'].ready_for_view(s,fresh)and c['receipt'].response(s,'GET','/api/files/text?path='+quote(path,safe=''),after=after)and self.loaded(f,s,fresh)and c['crop'](f)==expected_crop,45)
+        self.foreground=reopened(c['text'](),closed,after);self.review(self.stage('reopened-content'),{'path':path,'readable_text':label});return self.foreground
+    def paste(self,view,cut):
+        c=self.c;after=c['anchor'](self.stage('paste'));c['chord']('ctrl','v',view=view)
+        c['wait'](self.stage('transfer'),lambda f,s:transfer(s,view,cut,after=after)and self.loaded(f,s,view),45);record=transfer(c['text'](),view,cut,after=after);record['after']=after;self.records.append({'transfer':record});self.dismiss(view,['Source','keep.txt'])
+    def run(self,closed_text,saved_crop):
+        c=self.c;root=self.root;c['wait'](self.stage('root-listing-ready'),lambda f,s:self.visible_rows(f,s,root,6)and fresh_observation(c['observation'],f,self.observed_after[root]));self.review(self.stage('root-order'),{'rows':self.names(''),'normal_listing':True});self.backgrounds[root]=self.background(c['parse']((c['out']/self.records[-1]['capture']).read_bytes()),self.records[-1]['body'])
+        self.select(root,self.names(''),'arm-notes.txt');after=c['anchor'](self.stage('rename'));c['tap']('f2',view=root)
+        c['wait'](self.stage('rename-dialog'),lambda f,s:self.loaded(f,s,root)and current_body(f,s,root,c['shell'],after=after))
+        record=self.review(self.stage('rename-input'),{'dialog':'Rename','input_name':'arm-notes.txt'},point=True);c['click'](*record['input_point']);c['chord']('ctrl','a',view=root)
+        for char in 'renamed.txt':c['tap']('dot'if char=='.'else char,view=root)
+        self.review(self.stage('rename-intent'),{'dialog':'Rename','input_name':'renamed.txt'});after=c['anchor'](self.stage('rename-submit'));c['tap']('ret',view=root)
+        c['wait'](self.stage('renamed'),lambda f,s:c['receipt'].response(s,'POST','/api/files/rename',after=after)and self.loaded(f,s,root));self.renamed=True
+        fresh=self.reopen(closed_text,'renamed.txt',saved_crop,'native saved 71');original=c['capture'](self.stage('rename-original')+'.ppm');c['click'](180,184);c['chord']('ctrl','a',view=fresh)
+        for char in 'native rename 74':c['tap']('spc'if char==' 'else char,view=fresh)
+        after=c['anchor'](self.stage('rename-save'));c['chord']('ctrl','s',view=fresh);frame=c['wait'](self.stage('rename-saved'),lambda f,s:c['receipt'].response(s,'POST','/api/files/edit',after=after)and self.loaded(f,s,fresh)and c['crop'](f)!=c['crop'](original));c['click'](400,141);self.review(self.stage('rename-saved-content'),{'path':'renamed.txt','readable_text':'native rename 74','editor_caret_visible':False});saved=c['crop'](c['parse']((c['out']/self.records[-1]['capture']).read_bytes()));self.close(fresh,root);fresh=self.reopen(fresh,'renamed.txt',saved,'native rename 74');self.close(fresh,root)
+        self.navigate(root,self.names(''),'Source','Source');source,source_crop=self.open_text(root,['payload.txt'],'payload.txt','Source/payload.txt','Native file job 73');self.close(source,root)
+        copy=self.root_view();self.select(copy,self.names(''),'Source');c['chord']('ctrl','c',view=copy);self.dismiss(copy,self.names(''));self.navigate(copy,self.names(''),'CopyTarget','CopyTarget');self.paste(copy,False)
+        self.navigate(copy,['Source','keep.txt'],'Source','CopyTarget/Source');copied,copied_crop=self.open_text(copy,['payload.txt'],'payload.txt','CopyTarget/Source/payload.txt','Native file job 73',source_crop)
+        if copied_crop!=source_crop:raise ValueError('cold native copy glyphs differ from original source')
+        self.close(copied,copy);after=c['anchor'](self.stage('copy-parent'));c['chord']('alt','up',view=copy);self.after_response(self.stage('copy-parent-ready'),copy,'/api/files?virtual_browser=true&dir=CopyTarget&offset=0',after);self.locations[copy]='CopyTarget';self.select(copy,['Source','keep.txt'],'Source');c['chord']('ctrl','x',view=copy);self.dismiss(copy,['Source','keep.txt'])
+        moved=self.root_view();self.navigate(moved,self.names(''),'MoveTarget','MoveTarget');self.paste(moved,True);fresh=self.reopen(copied,'MoveTarget/Source/payload.txt',source_crop,'Native file job 73');self.close(fresh,moved)
+        original=self.root_view();self.navigate(original,self.names(''),'Source','Source');source,again=self.open_text(original,['payload.txt'],'payload.txt','Source/payload.txt','Native file job 73',source_crop)
+        if again!=source_crop:raise ValueError('original native source changed after copy/move')
+        self.close(source,original);check=self.root_view();self.navigate(check,self.names(''),'CopyTarget','CopyTarget');self.row(check,['keep.txt'],'keep.txt');self.review(self.stage('copy-removed'),{'directory':'CopyTarget','rows':['keep.txt']})
+        final=self.root_view();c['result']['native_file_operations']={'complete':True,'records':self.records,'roots':self.roots};return final
+    def retire_all(self):
+        for index in range(len(self.roots)-1,-1,-1):self.close(self.roots[index],self.roots[index-1]if index else 1)
+        self.c['result']['native_file_operations']['all_roots_retired']=True
+
+def record_path(record):return record['capture']
+
+# These helpers manage only the Popen objects created by the harness. They never
+# search for or signal personal/unrelated processes.
+def cleanup_owned(children):
+    import subprocess
+    records=[]
+    for name,process in children:
+        if process is None:continue
+        record={'name':name,'pid':process.pid,'terminate':False,'kill':False}
+        try:
+            if process.poll()is None:
+                record['terminate']=True;process.terminate()
+                try:process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    record['termination_timeout']=True;record['kill']=True;process.kill();process.wait(timeout=10)
+            record['exit']=process.poll()
+        except Exception as error:record['error']=repr(error)
+        records.append(record)
+    return records
+
+from contextlib import contextmanager
+@contextmanager
+def failure_diagnostics(out,get_call):
+    try:yield
+    except BaseException as error:
+        import json
+        record={'error':repr(error)}
+        try:
+            call=get_call();record['status']=call('query-status');record['registers']=call('human-monitor-command',{'command-line':'info registers'})
+        except Exception as diagnostic_error:record['diagnostic_error']=repr(diagnostic_error)
+        (out/'failure.json').write_text(json.dumps(record,indent=2)+'\n')
+        raise

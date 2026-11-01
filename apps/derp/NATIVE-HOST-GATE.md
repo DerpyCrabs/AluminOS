@@ -102,3 +102,43 @@ key/label/down/token completion checks. Spark3 five receipt controls and two key
 controls pass; initial missing module/key support and a Match indexing test
 failure remain in `artifacts/derp/native-file-{gate,keys}-{red*,green*}.log`.
 These are helper/component results, with no new image or native transfer guest.
+
+## Staged native file workflow (source only)
+
+`native_host.py --prepare-only --workflow files` additionally requires an
+explicit initialized candidate and `--data-receipt PATH --data-sha256 SHA`.
+The closed receipt authenticates the fresh compiled66-asset clipboard adapter
+(manifest608fe752…) and separate six-file native Library (76013bdb…). Both
+manifest hashes must occur in the actual kernel. Preparation and replay verify
+regular files, exact sets and hashes; sealed replay accepts no input overrides.
+The staged099 candidate/data are under `artifacts/derp/native-files-stage01/`.
+No file-workflow image or guest has been qualified by this source checkpoint.
+
+The physical driver covers F2 rename and closed-history reopen, cold text
+replacement/save/reopen, copied Source payload, native copy then cut/move through
+read/complete + local POST/poll receipts, retargeted closed-history reopen,
+unchanged original Source, CopyTarget containing only keep.txt, PNG and full
+retirement. It uses the ordinary copied frontend and guest RAM services, without
+host app API or native RAM inspection shortcuts. A job overview GET is permitted
+but cannot satisfy the unique child-job poll requirement.
+
+Every row action obtains a new capture whose start follows the exact completed
+key/action observation. Current body, latest shell overlay, focused geometry,
+normal row icons and non-modal background must agree. New-root backgrounds use
+the returned post-response frame, never the initial wait frame. One Escape is
+followed by a fresh normal listing before measuring another row. Dialog input
+requires inspected448px centered Rename geometry. Reviews bind the capture name,
+sequence and hash; capture-only refresh requests remain archived, replay no input
+and cannot renew either the60s review deadline or the sealed files-only240s total
+deadline. Basic keeps its historical deadlines. All captured frames remain intact.
+
+Spark3 passes17 driver controls and13 capsule controls; nine actual closed-data
+controls pass. The old/new-background regression is retained red in
+`native-file-root-frame-red01.log`; current positives are
+`native-file-driver-controls11.log`, `native-file-capsule-green08.log` and
+`native-files-stage01/data-controls01/result.json`. Read-only actual Perf03
+`modal-replay02.json` accepts normal068 after the earlier Escape, rejects it
+against the later postcopy Escape, and rejects modal070 as a normal listing.
+It does not establish that postcopy dismissal was ever observed. Earlier logs,
+GUI captures and failed controls remain unchanged. A separate reviewed image,
+physical gate and file-workflow qualification are still required.

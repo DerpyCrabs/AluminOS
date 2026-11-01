@@ -6,10 +6,119 @@ def response(cpp,key,method,path,gen=2):
     return f'derp-local admission cpp={cpp} generation={gen} method={method} path={path} key=Key {{ generation: ConnectionGeneration({gen}), id: {key} }}\nderp-local dispatch cpp={cpp} generation={gen} key={key} headers=200\nderp-local dispatch cpp={cpp} generation={gen} key={key} finish=0\n'
 def transfer():
     return ('derp-native clipboard-read view=13 generation=18446744073709551615 count=1 cut=false\n'+response(21,8,'POST','/api/file-jobs')+response(22,9,'GET','/api/file-jobs/local-2-1')+'derp-native clipboard-complete view=13 generation=18446744073709551615 success=true accepted=true\n')
+shell_spec=importlib.util.spec_from_file_location('native_file_shell',Path(__file__).resolve().parents[3]/'scripts/shell_oracle.py');shell=importlib.util.module_from_spec(shell_spec);shell_spec.loader.exec_module(shell)
+class RenderedAnchors(unittest.TestCase):
+    def test_latest_body_freshness_and_raster_cannot_use_matching_history(self):
+        pixels=bytes([10,20,30])*64*64;frame=(64,64,pixels);regions=[(0,0,64,64)]
+        value,count=shell.fingerprint(pixels,64,64,regions);proof=f'shell-body view=13 source={value:016x} output={value:016x} samples={count} nonuniform=true regions={regions!r}\n'
+        self.assertTrue(gate.current_body(frame,proof,13,shell));self.assertFalse(gate.current_body(frame,proof,13,shell,after=len(proof)));self.assertFalse(gate.current_body(frame,proof,14,shell))
+        other=bytes([70,80,90])*64*64;value2,count=shell.fingerprint(other,64,64,regions);latest=f'shell-body view=13 source={value2:016x} output={value2:016x} samples={count} nonuniform=true regions={regions!r}\n'
+        self.assertTrue(shell.match_body(*frame,proof+latest,view=13));self.assertFalse(gate.current_body(frame,proof+latest,13,shell))
+    def test_review_binds_exact_fresh_capture_fields_and_bounded_real_input_point(self):
+        import json
+        expected={'dialog':'Rename','input_name':'arm-notes.txt'};record={**expected,'sha256':'a'*64,'input_point':[220,320],'dialog_bounds':[186,250,448,164]};self.assertEqual(gate.review_record(json.dumps(record),expected,'a'*64,(50,90,720,484)),record)
+        for bad in [{**record,'sha256':'b'*64},{**record,'input_name':'Loading'},{**record,'extra':True},{**record,'input_point':[True,250]},{**record,'input_point':[10,250]}]:
+            with self.assertRaises(ValueError):gate.review_record(json.dumps(bad),expected,'a'*64,(50,90,720,484))
+        with self.assertRaises(ValueError):gate.review_record('{"sha256":"a","sha256":"b"}',{},'b')
+class PhysicalSequencing(unittest.TestCase):
+    def test_one_escape_waits_fresh_normal_body_before_any_row_measurement(self):
+        events=[];normal=(64,64,bytes([100,110,120])*64*64);modal=(64,64,bytes([80,90,100])*64*64);body=(0,0,64,64)
+        def wait(name,predicate):
+            events.append('wait');self.assertFalse(predicate(modal,'old body'));raise TimeoutError('actual normal listing not yet rendered')
+        context={'capture':lambda name:(events.append('fresh-capture')or modal),'anchor':lambda name:(events.append('anchor')or 10),'tap':lambda code,**kwargs:events.append((code,kwargs['view'])),'wait':wait,'text':lambda:'','rows':lambda *args:(_ for _ in ()).throw(AssertionError('blurred modal reached row measurement')),'shell':shell,'observation':{'started_ns':12,'finished_ns':13,'width':64,'height':64,'rgb_sha256':__import__('hashlib').sha256(modal[2]).hexdigest()},'last_completed':{13:11},'focused_bounds':lambda f:body,'body_bounds':lambda b:b}
+        driver=gate.Driver(context);driver.body=lambda *args:body;driver.loaded=lambda *args:True;driver.backgrounds[13]=driver.background(normal,body)
+        with self.assertRaises(TimeoutError):driver.dismiss(13,['Source','keep.txt'])
+        self.assertEqual(events,['fresh-capture','anchor',('esc',13),'wait'])
+    def test_row_action_never_uses_a_cached_or_blurred_frame(self):
+        modal=(64,64,bytes([80,90,100])*64*64);normal=(64,64,bytes([100,110,120])*64*64);body=(0,0,64,64);events=[]
+        def wait(name,predicate):
+            events.append('fresh-observation');self.assertFalse(predicate(modal,''));raise TimeoutError('listing backdrop still visible')
+        driver=gate.Driver({'wait':wait,'observation':{},'last_completed':{},'rows':lambda *args:(_ for _ in ()).throw(AssertionError('measured blurred rows'))});driver.body=lambda *args:body;driver.loaded=lambda *args:True;driver.backgrounds[13]=driver.background(normal,body)
+        with self.assertRaises(TimeoutError):driver.row(13,['Source','keep.txt'],'Source')
+        self.assertEqual(events,['fresh-observation'])
+class ReturnedFreshFrame(unittest.TestCase):
+    def test_new_root_baseline_uses_returned_observed_frame_not_initial_wait(self):
+        from types import SimpleNamespace
+        old=(64,64,bytes([10,20,30])*64*64);fresh=(64,64,bytes([70,80,90])*64*64);body=(0,0,64,64);serial='derp-native launch view=9 status=0 producer=1 app=8 reopen=false\n'
+        def wait(name,predicate,*args):self.assertTrue(predicate(old,serial));return old
+        context={'anchor':lambda name:0,'chord':lambda *args,**kwargs:None,'wait':wait,'text':lambda:serial,'native':SimpleNamespace(ready_for_view=lambda *args:True),'receipt':SimpleNamespace(response=lambda *args,**kwargs:True),'rows':lambda *args:list(range(6))}
+        driver=gate.Driver(context);driver.body=lambda *args:body;driver.loaded=lambda *args:True;driver.after_response=lambda *args,**kwargs:fresh
+        self.assertEqual(driver.root_view(),9);self.assertEqual(driver.backgrounds[9],driver.background(fresh,body));self.assertNotEqual(driver.backgrounds[9],driver.background(old,body))
+class InspectionBounds(unittest.TestCase):
+    def test_local_waits_preserve_basic_and_cannot_extend_files_deadline(self):
+        self.assertEqual(gate.bounded_deadline(20,60),80)
+        self.assertEqual(gate.bounded_deadline(20,60,240),80)
+        self.assertEqual(gate.bounded_deadline(230,60,240),240)
+        self.assertEqual(gate.bounded_deadline(241,60,240),240)
+
+    def temporary(self):
+        import tempfile
+        root=Path(__file__).resolve().parents[3]/'target';root.mkdir(exist_ok=True);temporary=tempfile.TemporaryDirectory(dir=root,prefix='native-file-inspection-');self.addCleanup(temporary.cleanup);return Path(temporary.name)
+    def test_total_deadline_prevents_capture_and_refresh_never_resets_local_deadline(self):
+        import time,json,hashlib
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        out=self.temporary();captures=[];raw=b'same captured bytes';digest=hashlib.sha256(raw).hexdigest()
+        def capture(name):
+            captures.append(name);(out/name).write_bytes(raw);(out/'inspect-refresh.json').write_text(json.dumps({'sha256':digest,'capture':name,'inspection_sequence':0}));return (64,64,b'RGB'*4096)
+        context={'out':out,'deadline':10,'capture':capture,'alive':lambda:True,'inputs':SimpleNamespace(sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()),'text':lambda:''}
+        driver=gate.Driver(context);driver.loaded=lambda *args:True;driver.body=lambda *args:(0,0,64,64)
+        with patch.object(time,'monotonic',return_value=11),self.assertRaises(TimeoutError):driver.review('inspect',{})
+        self.assertEqual(captures,[])
+        context['deadline']=1000
+        with patch.object(time,'monotonic',side_effect=[0,0,1,61]),self.assertRaises(TimeoutError):driver.review('inspect',{})
+        self.assertEqual(len(captures),1);self.assertTrue((out/'inspect-refresh-00.json').is_file())
+    def test_identical_pixels_after_refresh_cannot_accept_old_capture_review_identity(self):
+        import time,json,hashlib
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        out=self.temporary();captures=[];raw=b'unchanged captured bytes';digest=hashlib.sha256(raw).hexdigest()
+        def capture(name):
+            captures.append(name);(out/name).write_bytes(raw)
+            if len(captures)==1:(out/'inspect-refresh.json').write_text(json.dumps({'sha256':digest,'capture':name,'inspection_sequence':0}))
+            else:(out/'inspect-reviewed.json').write_text(json.dumps({'sha256':digest,'capture':captures[0],'inspection_sequence':0,'readable_text':'payload'}))
+            return (64,64,b'RGB'*4096)
+        context={'out':out,'deadline':1000,'capture':capture,'alive':lambda:True,'inputs':SimpleNamespace(sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()),'text':lambda:''}
+        driver=gate.Driver(context);driver.loaded=lambda *args:True;driver.body=lambda *args:(0,0,64,64)
+        with patch.object(time,'monotonic',return_value=0),self.assertRaisesRegex(ValueError,'review differs'):driver.review('inspect',{'readable_text':'payload'})
+        self.assertEqual(len(captures),2);self.assertTrue(all((out/name).is_file()for name in captures));self.assertTrue((out/'inspect-refresh-00.json').is_file())
+class CaptureFreshness(unittest.TestCase):
+    def test_start_must_follow_completion_and_be_bound_to_this_frame(self):
+        import hashlib
+        frame=(2,2,b'RGB'*4);started=55304031451244;observation={'started_ns':started,'finished_ns':started+1000,'width':2,'height':2,'rgb_sha256':hashlib.sha256(frame[2]).hexdigest()}
+        self.assertTrue(gate.fresh_observation(observation,frame,55301685117147));self.assertFalse(gate.fresh_observation(observation,frame,55306107071003));self.assertFalse(gate.fresh_observation(observation,frame,started))
+        self.assertFalse(gate.fresh_observation({**observation,'finished_ns':started+100000},frame,started+1),'capture END cannot substitute for capture START')
+        self.assertFalse(gate.fresh_observation(observation,(2,2,b'old'*4),0));self.assertFalse(gate.fresh_observation({**observation,'width':3},frame,0));self.assertFalse(gate.fresh_observation({**observation,'started_ns':float(started)},frame,0))
+class FailureOwnership(unittest.TestCase):
+    def test_cleanup_escalates_only_owned_child_and_still_reaps_second_child(self):
+        import subprocess
+        class Child:
+            def __init__(self,pid,hang=False):self.pid=pid;self.hang=hang;self.code=None;self.events=[]
+            def poll(self):return self.code
+            def terminate(self):self.events.append('terminate')
+            def kill(self):self.events.append('kill');self.hang=False
+            def wait(self,timeout):
+                self.events.append(('wait',timeout))
+                if self.hang:raise subprocess.TimeoutExpired('owned-test-child',timeout)
+                self.code=-9;return self.code
+        first=Child(10,True);second=Child(11);records=gate.cleanup_owned([('qemu',first),('fixture',second)]);self.assertEqual(len(records),2);self.assertTrue(records[0]['termination_timeout']);self.assertTrue(records[0]['kill']);self.assertEqual(second.events,['terminate',('wait',10)]);self.assertEqual(records[1]['exit'],-9)
+    def test_failure_diagnostics_use_same_peer_before_rethrow_and_preserve_native_error(self):
+        import tempfile,json
+        from pathlib import Path
+        root=Path(__file__).resolve().parents[3]/'target';root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root,prefix='native-file-failure-')as temporary:
+            out=Path(temporary);calls=[]
+            def call(name,args=None):calls.append(name);return {'status':'paused'}if name=='query-status'else'PC=actual retained probe'
+            with self.assertRaisesRegex(RuntimeError,'native failed'):
+                with gate.failure_diagnostics(out,lambda:call):raise RuntimeError('native failed')
+            self.assertEqual(calls,['query-status','human-monitor-command']);record=json.loads((out/'failure.json').read_text());self.assertEqual(record['registers'],'PC=actual retained probe');self.assertIn('native failed',record['error'])
 class NativeTransfer(unittest.TestCase):
     def test_actual_local_identity_and_clipboard_epoch_are_distinct(self):
         result=gate.transfer(transfer(),13,False);self.assertEqual(result['clipboard_generation'],2**64-1);self.assertEqual(result['connection_generation'],2);self.assertEqual(result['job'],'local-2-1');self.assertEqual(result['post_cpp'],21)
         self.assertIsNone(gate.transfer(transfer().split('derp-native clipboard-complete')[0],13,False))
+    def test_actual_copied_dialog_overview_get_does_not_become_a_job_poll(self):
+        original=transfer();summary=response(19,6,'GET','/api/file-jobs');observed=gate.transfer(summary+original,13,False);self.assertEqual(observed['poll_cpp'],[22]);self.assertEqual(observed['job'],'local-2-1')
+        with self.assertRaises(ValueError):gate.transfer(summary+original.replace('/api/file-jobs/local-2-1','/api/file-jobs'),13,False)
     def test_wrong_receipt_generation_cpp_status_and_job_identity_cannot_qualify(self):
         original=transfer()
         for before,after in [('view=13 generation=18446744073709551615 success','view=14 generation=18446744073709551615 success'),('success=true','success=false'),('accepted=true','accepted=false'),('count=1','count=2'),('cut=false','cut=true'),('local-2-1','local-3-1'),('headers=200','headers=404'),('cpp=21 generation=2 key=8 finish=0','cpp=99 generation=2 key=8 finish=0'),('ConnectionGeneration(2)','ConnectionGeneration(3)'),('finish=0','finish=8')]:
