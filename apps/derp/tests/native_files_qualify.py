@@ -90,6 +90,25 @@ def view_contract(roots,views,review_views):
     require(len(set(text_views))==7 and not(set(text_views)&set(roots)),'distinct text/image lifetimes required')
     require(set(views)==set(roots)|set(text_views)|{4,5}and len(views)==15,'missing/arbitrary dynamic view admission')
 
+def verify_focus_record(record,stages,actions,metadata,keys,serial,frame,baseline,chrome,gate,receipt,shell,ppm):
+    fields={'phase','target_view','dismiss_after','baseline_hex','point','pre_capture','pre_serial_end','dismiss_key_token','dismiss_completion_seen_ns','after','sent_ns','receipt','completion_seen_ns','capture','serial_end'}
+    require(set(record)==fields and record['phase']=='complete'and record['target_view']==3,'one complete planned Library focus record required')
+    pre=stages['library-focus-precondition'];post=stages['library-focus-complete'];before=stages['library-before-text'];dismiss=actions['connected-server-dismiss'];after=actions['library-focus'];require(record['dismiss_after']==dismiss and record['after']==after>=pre['serial_end']>=dismiss,'planned focus native action boundaries differ')
+    require(record['pre_capture']==pre['capture']and record['pre_serial_end']==pre['serial_end']and record['capture']==post['capture']and record['serial_end']==post['serial_end'],'planned focus stage/capture differs')
+    require(record['baseline_hex']==baseline.hex(),'planned focus normal baseline differs');pre_serial=serial[:pre['serial_end']];post_serial=serial[:post['serial_end']]
+    point=chrome.inactive_library_focus_point(frame(pre['capture']),pre_serial,3,shell,receipt,baseline);require(list(point)==record['point'],'unsafe/wrong focus point')
+    require(receipt.popup_ready(frame(pre['capture']),pre_serial,None,dismiss,shell),'pre-focus popup dismissal ownership differs')
+    esc=[row for row in keys if row['view']==2 and row['code']=='esc'and row['down']is False and dismiss<=row['serial_after']<pre['serial_end']];require(len(esc)==1 and esc[0]['token']==record['dismiss_key_token']==receipt.key_completed(pre_serial,2,'esc',False,after=dismiss),'actual shell2 Escape completion required')
+    require(esc[0]['completed_seen_ns']==record['dismiss_completion_seen_ns'],'dismissal observation clock differs');observed(metadata[pre['capture']],frame(pre['capture']),record['dismiss_completion_seen_ns'])
+    require(not any(int(m['kind'])in (0,1,4,5)for m in gate._FOCUS_POINTER.finditer(serial[dismiss:after])),'unplanned pointer action before focus')
+    require(not any(int(view)>=3 for view in re.findall(r'Shell input adopted view=(\d+) ',serial[dismiss:post['serial_end']])),'application key before planned focus completion')
+    require(gate.library_focus_completion(post_serial,point,after=after)==record['receipt'],'owned pointer/focus native receipt differs')
+    require(type(record['sent_ns'])is int and type(record['completion_seen_ns'])is int and metadata[pre['capture']]['finished_ns']<=record['sent_ns']<=record['completion_seen_ns'],'focus action/completion clock differs')
+    observed(metadata[post['capture']],frame(post['capture']),record['completion_seen_ns']);require(chrome.normal(frame(post['capture']),post_serial,3,shell,receipt,baseline,6,ppm.row_centers),'focused normal Library required after native focus completion');require(receipt._latest_overlay(frame(post['capture']),post_serial,shell)[0]>=after,'focused overlay predates action')
+    require(before['serial_end']>=post['serial_end']and metadata[before['capture']]['started_ns']>metadata[post['capture']]['finished_ns'],'content measurement preceded completed focus capture')
+    require(gate.library_focus_completion(serial[:before['serial_end']],point,after=after)==record['receipt'],'focus retried before first content measurement')
+    require(chrome.normal(frame(before['capture']),serial[:before['serial_end']],3,shell,receipt,baseline,6,ppm.row_centers),'focused normal Library required before first content measurement')
+
 def qualify(capsule,pin):
     require(re.fullmatch('[0-9a-f]{64}',pin or '')and sha(child(capsule,'prepared.json'))==pin,'reviewed capsule pin differs')
     prepared=document(capsule,'prepared.json');result=document(capsule,'result.json');serial=child(capsule,'serial.log').read_text(errors='replace');roots=file_contract(prepared,result,serial)
@@ -132,6 +151,7 @@ def qualify(capsule,pin):
         if name not in frames:frames[name]=ppm.parse_ppm(child(capsule,name).read_bytes())
         return frames[name]
     verify_keys(keys,serial,receipt);verify_action_keys(keys,actions)
+    focus_record=document(capsule,'library-focus.json');require(focus_record==result.get('library_focus'),'planned focus record changed');verify_focus_record(focus_record,stages,actions,metadata,keys,serial,frame,geometry.background(frame(stages['native-library']['capture']),geometry.BODY),chrome,gate,receipt,shell,ppm)
     for name,stage in stages.items():
         current=frame(stage['capture']);entry=metadata[stage['capture']];require(entry['capture']==stage['capture']and stage['capture_started_ns']==entry['started_ns'],'stage capture identity differs');observed(entry,current,0)
         checked=serial[:stage['serial_end']];require(receipt._latest_overlay(current,checked,shell)is not None,'latest native shell overlay differs: '+name)
@@ -217,7 +237,7 @@ def qualify(capsule,pin):
     require(not ppm.CRASH.search(serial)and not re.search(r'\bAluminOS-(?:gc|vm)-invalid-root\b|GCROOT[^\n]*invalid|invalid root',serial,re.I),'guest fatal/invalid root')
     require(document(capsule,'kvm.json')=={'enabled':True,'present':True},'actual KVM required')
     require(all(row.get('exit')is not None and 'error'not in row for row in result['cleanup'])and {row['name']for row in result['cleanup']}=={'qemu','fixture'},'owned process cleanup incomplete')
-    names=['prepared.json','result.json','stages.json','actions.json','serial.log','fixture.log','qmp.jsonl','run.claim','run-inputs.json','data-receipt.json','host-manifest.json','host-source-manifest.json','capture-metadata.json','physical-keys.json','native-boundaries.json','native-rows.json','executed-helpers/manifest.json','selection-checkpoint.json','selection-reviewed.json','selection-committed-checkpoint.json','selection-committed-reviewed.json','kvm.json','saved-before-close.ppm',*metadata,*[row['review']+'-reviewed.json'for row in reviews],*[row['review']+'-checkpoint.json'for row in reviews],*[path.name for path in capsule.glob('*-refresh-*.json')]]
+    names=['prepared.json','result.json','stages.json','actions.json','serial.log','fixture.log','qmp.jsonl','run.claim','run-inputs.json','data-receipt.json','host-manifest.json','host-source-manifest.json','capture-metadata.json','physical-keys.json','native-boundaries.json','native-rows.json','library-focus.json','executed-helpers/manifest.json','selection-checkpoint.json','selection-reviewed.json','selection-committed-checkpoint.json','selection-committed-reviewed.json','kvm.json','saved-before-close.ppm',*metadata,*[row['review']+'-reviewed.json'for row in reviews],*[row['review']+'-checkpoint.json'for row in reviews],*[path.name for path in capsule.glob('*-refresh-*.json')]]
     return {'passed':True,'scope':'short physical native RAM rename/history/save/copy/move/cold-reopen/PNG/full-retirement workflow','candidate':CANDIDATE,'kernel_sha256':prepared['kernel_sha256'],'data_receipt_sha256':prepared['data_receipt_sha256'],'source_manifest_sha256':prepared['source_manifest_sha256'],'host_revision':prepared['host_revision'],'host_manifest_sha256':prepared['host_manifest_sha256'],'host_source_manifest_sha256':prepared['host_source_manifest_sha256'],'executed_geometry_sha256':helpers['apps/derp/native_file_geometry.py'],'jobs':jobs,'cold_reads':cold,'retired_views':views,'reviews':len(reviews),'physical_transitions':len(keys),'outside_app_api_requests':0,'evidence_sha256':{name:sha(child(capsule,name))for name in names},'qualifier_sha256':sha(Path(__file__)),'full_backend_parity':False,'gc_stability_acceptance':False,'audio_acceptance':False,'capacity_acceptance':False,'default_promotion':False}
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('capsule',type=Path);parser.add_argument('output',type=Path);parser.add_argument('--prepared-sha256',required=True);args=parser.parse_args();capsule=args.capsule.absolute();out=args.output.absolute()

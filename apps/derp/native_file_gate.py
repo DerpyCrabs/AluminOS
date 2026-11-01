@@ -3,7 +3,7 @@
 Clipboard epochs, connection generations and request/response keys are distinct.
 Cold guest reads/rendered inspection remain required in addition to these receipts.
 """
-import re,importlib.util
+import re,importlib.util,time,json
 from pathlib import Path
 _spec=importlib.util.spec_from_file_location("native_files_geometry",Path(__file__).with_name("native_file_geometry.py"));geometry=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(geometry)
 
@@ -103,6 +103,51 @@ def fresh_observation(observation,frame,completed_ns):
 def bounded_deadline(now, seconds, total=None):
     """A stage can shorten, never renew, a sealed workflow deadline."""
     return min(now+seconds,total)if total is not None else now+seconds
+
+_FOCUS_POINTER=re.compile(r'\binput-dispatch command=ViewPointer \{ window: (?P<window>None|Some\(WindowId\(NodeId\(\d+\)\)\)), kind: (?P<kind>\d+), x: (?P<x>-?\d+), y: (?P<y>-?\d+), button: (?P<button>\d+), buttons: (?P<buttons>\d+), modifiers: (?P<modifiers>\d+), dx: (?P<dx>-?\d+), dy: (?P<dy>-?\d+) \} result=(?P<result>[^\r\n]+)')
+_FOCUS_APPLIED=re.compile(r'\binput-dispatch command=ViewFocus \{ window: Some\(WindowId\(NodeId\((\d+)\)\)\), active: true \} result=([^\r\n]+)')
+def library_focus_completion(serial,point,*,after):
+    point=geometry.safe_library_focus_point(point);tail=serial[after:];pointers=list(_FOCUS_POINTER.finditer(tail));buttons=[m for m in pointers if int(m['kind'])in (0,1)]
+    if len(buttons)>2 or any(int(m['kind'])not in (0,1,2,3)or(int(m['kind'])in (2,3)and int(m['buttons']))for m in pointers):raise ValueError('duplicate/double/drag input during planned focus')
+    for index,match in enumerate(buttons):
+        expected=index
+        if match['window']!='None' or(int(match['x']),int(match['y']))!=point or int(match['kind'])!=expected or int(match['button'])!=1 or int(match['buttons'])!=(1 if index==0 else 0)or any(int(match[name])for name in ('modifiers','dx','dy'))or match['result']!='Ok(Completed)':raise ValueError('owned shell chrome press/release differs')
+    focus=list(_FOCUS_APPLIED.finditer(tail))
+    if len(focus)>1:raise ValueError('duplicate/ambiguous native focus completion')
+    if focus and(not buttons or focus[0].start()<=buttons[0].end()or focus[0][2]!='Ok(Completed)'):raise ValueError('native focus order/status differs')
+    if len(buttons)!=2 or len(focus)!=1:return None
+    down,up=buttons;applied=focus[0];node=_positive(applied[1])
+    return {'owner':'attached-shell-2','target_view':3,'point':list(point),'window_node':node,'pointer_down_offset':after+down.start(),'pointer_release_offset':after+up.start(),'pointer_release_end':after+up.end(),'focus_offset':after+applied.start(),'focus_end':after+applied.end()}
+
+def focus_library(c,dismiss_after,baseline):
+    """One planned safe title click; normal-row focused admission stays strict.
+
+    ViewPointer Completed acknowledges native enqueue/release ownership. Actual
+    ViewFocus Completed plus a later focused raster proves applied activation;
+    this does not invent an application key or DOM mouse-up completion token.
+    """
+    if 'library_focus'in c['result']:raise ValueError('planned Library focus cannot be retried')
+    record={'phase':'precondition','target_view':3,'dismiss_after':dismiss_after,'baseline_hex':baseline.hex()};c['result']['library_focus']=record
+    def save():(c['out']/'library-focus.json').write_text(json.dumps(record,indent=2)+'\n')
+    save();point=None;dismiss_token=None
+    def ready(frame,serial):
+        nonlocal point,dismiss_token
+        dismiss_token=c['receipt'].key_completed(serial,2,'esc',False,after=dismiss_after)
+        if dismiss_token is None or type(c['last_completed'].get(2))is not int or c['last_completed'][2]<=0 or not c['display_ready'](frame,serial)or not fresh_observation(c['observation'],frame,c['last_completed'].get(2,0))or not c['receipt'].popup_ready(frame,serial,None,dismiss_after,c['shell']):return False
+        try:point=c['geometry'].inactive_library_focus_point(frame,serial,3,c['shell'],c['receipt'],baseline);return True
+        except ValueError:return False
+    c['wait']('library-focus-precondition',ready);point=geometry.safe_library_focus_point(point);pre=c['stages']['library-focus-precondition'];after=c['anchor']('library-focus');sent=time.monotonic_ns();record.update(phase='click-attempt',point=list(point),pre_capture=pre['capture'],pre_serial_end=pre['serial_end'],dismiss_key_token=dismiss_token,dismiss_completion_seen_ns=c['last_completed'][2],after=after,sent_ns=sent);save();c['click'](*point);seen=None;owned=None
+    def completed(frame,serial):
+        nonlocal seen,owned
+        current=library_focus_completion(serial,point,after=after)
+        if current is None:return False
+        if seen is None:seen=time.monotonic_ns();owned=current;record.update(phase='completion-observed',receipt=owned,completion_seen_ns=seen);save();return False
+        if current!=owned:raise ValueError('planned focus receipt changed/duplicated')
+        if not fresh_observation(c['observation'],frame,max(sent,seen)):return False
+        if not c['geometry'].normal(frame,serial,3,c['shell'],c['receipt'],baseline,6,c['rows']):return False
+        overlay=c['receipt']._latest_overlay(frame,serial,c['shell'])
+        return overlay is not None and overlay[0]>=after
+    c['wait']('library-focus-complete',completed);stage=c['stages']['library-focus-complete'];record.update(phase='complete',capture=stage['capture'],serial_end=stage['serial_end']);save();return record
 
 class Driver:
     def __init__(self,context):

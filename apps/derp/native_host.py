@@ -164,10 +164,16 @@ def main():
                 dismissed_action=anchor('server-dismiss');tap('esc');wait('native-selected-dismissed',lambda f,s:popup(f,s,None,dismissed_action)and loaded(f,s,1))
                 launcher_open=anchor('launcher-open');click(85,20);wait('launcher',lambda f,s:popup(f,s,'launcher',launcher_open));click(180,310)
                 frame=wait('native-library',lambda f,s:native.ready_for_view(s,3)and receipt.response(s,'GET','/api/config')and receipt.response(s,'GET','/api/files?virtual_browser=true&dir=&offset=0')and loaded(f,s,3)and icon_row(f,'text')and icon_row(f,'image'),45);result['native_library']=True
+                library_baseline=files.geometry.background(frame,files.geometry.BODY)if file_geometry is not None else None
                 wait('native-feed',lambda f,s:receipt.feed(s,3)and loaded(f,s,3));connected_open=anchor('connected-server-open');click(685,20)
                 def green(frame,s):
                     w,h,p=frame;count=sum(tuple(p[(y*w+x)*3:(y*w+x)*3+3])==(47,158,68)for y in range(105,160)for x in range(674,700));return count>=20 and popup(frame,s,'server',connected_open)and receipt.feed(s,3)
-                wait('native-connected',green);result['native_feed_connected']=True;connected_dismiss=anchor('connected-server-dismiss');tap('esc');frame=wait('library-before-text',lambda f,s:popup(f,s,None,connected_dismiss)and loaded(f,s,3)and icon_row(f,'text'));click(200,icon_row(frame,'text'))
+                wait('native-connected',green);result['native_feed_connected']=True;connected_dismiss=anchor('connected-server-dismiss')
+                if file_geometry is None:tap('esc')
+                else:
+                    tap('esc',view=2)
+                    files.focus_library({'out':out,'result':result,'stages':stages,'geometry':file_geometry,'shell':shell,'receipt':receipt,'rows':ppm.row_centers,'observation':observation,'last_completed':last_completed,'anchor':anchor,'click':click,'wait':wait,'text':text,'display_ready':lambda f,s:platform.display_ready(*f[:2],s)},connected_dismiss,library_baseline)
+                frame=wait('library-before-text',lambda f,s:popup(f,s,None,connected_dismiss)and loaded(f,s,3)and icon_row(f,'text')and(file_geometry is None or file_geometry.normal(f,s,3,shell,receipt,library_baseline,6,ppm.row_centers)));click(200,icon_row(frame,'text'))
                 original=wait('native-text',lambda f,s:native.ready_for_view(s,4)and receipt.response(s,'GET','/api/files/text?path=arm-notes.txt')and loaded(f,s,4)and native.text_content_rendered(*f),45);original=capture('text-original.ppm');click(180,184);time.sleep(.2);chord('ctrl','a',view=4)
                 for char in 'native saved 71':tap('spc'if char==' 'else char,view=4)
                 after=len(text());chord('ctrl','s',view=4);saved=wait('native-saved',lambda f,s:receipt.response(s,'POST','/api/files/edit',after=after)and loaded(f,s,4)and crop(f)!=crop(original));result['native_save_receipt']=True;result['save_receipt']=receipt.response(text(),'POST','/api/files/edit',after=after)

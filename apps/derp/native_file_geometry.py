@@ -42,20 +42,26 @@ def background(frame,body):
  x,y,w,h=body;pixels=frame[2];width=frame[0]
  return bytes(value for px,py in [(x+4,y+4),(x+w-5,y+4),(x+4,y+h-5),(x+w-5,y+h-5)]for value in pixels[(int(py)*width+int(px))*3:(int(py)*width+int(px))*3+3])
 
-def _focused(frame,rect):
+def _title_signature(frame,rect,active):
  x,y,w,h=rect
  if min(x,y)<0 or w<240 or h!=36 or x+w>frame[0]or y+h>frame[1]:return False
  width,_,pixels=frame
  def rgb(px,py):return tuple(pixels[(py*width+px)*3:(py*width+px)*3+3])
- # style.css focused border var(--ring); themes.css default-dark ring#868686.
- if any(rgb(px,py)!=(134,134,134)for px,py in [*((px,y)for px in range(x,x+w)),*((px,y+h-1)for px in range(x,x+w)),*((x,py)for py in range(y+1,y+h-1)),*((x+w-1,py)for py in range(y+1,y+h-1))]):return False
+ # Inactive border #ffffff2e composited over card#28 is #4f.
+ primary,ring,foreground=((233,233,233),(134,134,134),(24,24,24))if active else((40,40,40),(79,79,79),(183,183,183))
+ if any(rgb(px,py)!=ring for px,py in [*((px,y)for px in range(x,x+w)),*((px,y+h-1)for px in range(x,x+w)),*((x,py)for py in range(y+1,y+h-1)),*((x+w-1,py)for py in range(y+1,y+h-1))]):return False
  colors=[rgb(px,py)for py in range(y+1,y+h-1)for px in range(x+1,x+w-1)]
  # Focused primary#e9e9e9 and real text/icons#181818, not an arbitrary gray box.
- return colors.count((233,233,233))*4>=len(colors)*3 and colors.count((24,24,24))>=32
+ return colors.count(primary)*4>=len(colors)*3 and colors.count(foreground)>=32
+
+FOCUS_POINT=(408,106)
+def safe_library_focus_point(point):
+ require(isinstance(point,(tuple,list))and len(point)==2 and all(type(v)is int for v in point)and tuple(point)==FOCUS_POINT,'only the closed safe Library title interior may be clicked')
+ x,y,w,h=TITLE;require(x+44<=point[0]<x+w-96 and y+4<=point[1]<y+h-4,'focus point overlaps title controls/body');return tuple(point)
 
 class Geometry:
  def __init__(self,profile):require(profile==UI_MANIFEST,'closed availability geometry profile required');self.profile=profile
- def body(self,frame,serial,view,shell,receipt):
+ def _owned(self,frame,serial,view,shell,receipt):
   require(self.profile==UI_MANIFEST and frame[:2]==(1024,768)and len(frame[2])==1024*768*3,'closed availability profile/scanout differs')
   require(type(view)is int and view>=3,'native app identity required');launches=[m for m in _LAUNCH.finditer(serial)if int(m[1])==view]
   require(len(launches)==1 and not re.search(rf'\b(?:derp-native closed|Shell retirement cancel) view={view}(?=\s|$)',serial),'native app missing/ambiguous/closing/closed')
@@ -74,10 +80,17 @@ class Geometry:
   batches=list(re.finditer(r'\bshell-regions count=(\d+)(?=\r?\n|$)',serial));require(batches,'native chrome interactive ownership missing');batch=batches[-1];interactive=[tuple(map(int,m.groups()))for m in re.finditer(r'\bshell-region x=(-?\d+) y=(-?\d+) width=(\d+) height=(\d+)(?=\r?\n|$)',serial[batch.end():])]
   require(len(interactive)==int(batch[1])and len(interactive)==len(set(interactive))and sorted(interactive)==sorted(visible),'interactive/visible chrome ownership differs')
   require(visible.count(TITLE)==visible.count(HANDLE)==1,'complete visible native title/resize required')
-  focused=[tuple(r)for r in visible if r[3]==36 and _focused(frame,r)];require(focused==[TITLE],'focused native chrome missing/ambiguous/wrong theme')
   x,y,w,h=HANDLE;pixels=frame[2];colors=[tuple(pixels[(py*1024+px)*3:(py*1024+px)*3+3])for py in range(y,y+h)for px in range(x,x+w)]
   require(colors.count((56,56,56))>=50 and colors.count((137,164,197))>=8,'current native resize chrome differs')
-  return BODY
+  return visible
+ def body(self,frame,serial,view,shell,receipt):
+  visible=self._owned(frame,serial,view,shell,receipt);focused=[tuple(r)for r in visible if r[3]==36 and _title_signature(frame,r,True)];require(focused==[TITLE],'focused native chrome missing/ambiguous/wrong theme');return BODY
+ def inactive_library_focus_point(self,frame,serial,view,shell,receipt,baseline):
+  # This admits ONE planned focus operation, never normal-row/editor input.
+  require(view==3,'only the first Library pre-focus transition is admitted');visible=self._owned(frame,serial,view,shell,receipt)
+  require(_title_signature(frame,TITLE,False)and not any(_title_signature(frame,r,True)for r in visible if r[3]==36),'exact inactive Library chrome required; duplicate focus forbidden')
+  require(background(frame,BODY)==baseline,'pre-focus Library backdrop differs'); # No file-row measurement while unfocused.
+  return safe_library_focus_point(FOCUS_POINT)
  def normal(self,frame,serial,view,shell,receipt,baseline,count,rows):
   try:
    body=self.body(frame,serial,view,shell,receipt)

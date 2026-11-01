@@ -317,3 +317,36 @@ remain unchanged. Only the approved private FAT boot-time scalar changed.
 All file-workflow, capacity, stability and default-promotion acceptance remains
 open. A separately reviewed explicit physical focus phase is needed; the strict
 focused-geometry predicate must not be waived for an unfocused frame.
+
+## Source-only planned first-Library focus
+
+The files profile now has one explicit title click after the Connected Server
+popup's real shell-view2 Escape completion. Its separate inactive admission
+requires pinned9c5 card#28/border#4f/foreground#b7, current live Library3 body,
+latest overlay/interactive ownership, complete title/handle and the normal
+listing background. Only the safe title interior(408,106) is admitted; controls,
+body clicks, dragging, duplicate focus and retries reject. Normal body/row
+admission still requires focused#e9 chrome. Basic behavior is unchanged.
+
+`library-focus.json` retains precondition, action and completion boundaries.
+The driver observes the actual shell pointer release and native ViewFocus
+completion, then requires capture START strictly after that observation and a
+current focused six-row raster. The pointer receipt proves native enqueue
+ownership, not a DOM mouse-up acknowledgement. No application key ACK is
+invented for shell chrome. The offline files qualifier replays the same helper,
+source pins and evidence, including rejecting a second focus before content.
+
+Remote source controls pass6 focus groups, geometry8, Driver20 and qualifier7.
+Read-only replay audits23 retained stage captures plus both terminal frames:
+f196 has old pre-wait=true, strict focused=false, inactive admission=true and
+normal=false. The original280 root and subsequent close/reopen fallback frames
+remain focused. No additional retained transition needs a focus click. Replay03
+initially lacked the extracted old function's workflow binding; that setup
+failure is retained alongside corrected replay04. Raw source checks and exact
+executed HOST14 snapshots are under `artifacts/derp/native-files-focus01/` and
+`target/native-files-focus-*.log` on the owned Spark3 tree.
+
+This is source/replay verification only: the new focus click has not executed
+in a guest. Both failed capsules, their raw evidence and compiledGUEST6e/d56,
+candidate099, frontend608, Library760 and UI9c5 remain unchanged. No new capsule,
+image, build or guest is authorized by this checkpoint.
