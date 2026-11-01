@@ -61,33 +61,36 @@ fn idle_retirement_is_exact_explicit_and_preserves_defaults() {
 }
 
 #[test]
-fn document_join_is_exact_explicit_and_preserves_defaults() {
-    use xtask::desktop_media::{CANDIDATE,MEMORY_RESERVE_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,Selection,validate_arm_candidate};
+fn document_join_and_parser_abort_are_exact_explicit_and_preserve_defaults() {
+    use xtask::desktop_media::{CANDIDATE,MEMORY_RESERVE_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,Selection,validate_arm_candidate};
     assert_eq!(DOCUMENT_JOIN_CANDIDATE,"document-join9671-draft01@745cf09858e838b50cc3e06350f5aa2c0b9113a97f24d099e8c6d09df37bde37");
     assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
+    assert_eq!(PARSER_ABORT_CANDIDATE,"parser-abort745-draft01@0cdfaa87f122bd8c38582b778b7f95bd5af1885ed3ae5fc13ae374151d84179f");
     validate_arm_candidate(MEMORY_RESERVE_CANDIDATE).unwrap();
-    validate_arm_candidate(DOCUMENT_JOIN_CANDIDATE).unwrap();
-    for bad in [DOCUMENT_JOIN_CANDIDATE.to_uppercase(),DOCUMENT_JOIN_CANDIDATE.replace("draft01","draft02"),
-                format!("{}0",&DOCUMENT_JOIN_CANDIDATE[..DOCUMENT_JOIN_CANDIDATE.len()-1]),
-                DOCUMENT_JOIN_CANDIDATE.split('@').next().unwrap().into(),format!("{DOCUMENT_JOIN_CANDIDATE}@extra")] {
-        assert!(validate_arm_candidate(&bad).is_err());
+    for candidate in [DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE] {
+        validate_arm_candidate(candidate).unwrap();
+        for bad in [candidate.to_uppercase(),candidate.replace("draft01","draft02"),
+                    format!("{}0",&candidate[..candidate.len()-1]),
+                    candidate.split('@').next().unwrap().into(),format!("{candidate}@extra")] {
+            assert!(validate_arm_candidate(&bad).is_err());
+        }
+        let inputs=|key:&str|match key {
+            "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
+            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/normal.o@{}",xtask::desktop_media::AUDIO_SHA)),
+            "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(candidate.into()),
+            "ALUMINOS_ARM_TRIAL_STORE"=>Some("/owned/store".into()),
+            "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
+            "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),_=>None,
+        };
+        Selection::from_lookup(inputs).unwrap();
+        for store in [None,Some("relative".into())] {
+            assert!(Selection::from_lookup(|key|if key=="ALUMINOS_ARM_TRIAL_STORE"{store.clone()}else{inputs(key)}).is_err());
+        }
+        assert!(Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
+            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
+            "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(candidate.into()),_=>inputs(key),
+        }).is_err());
     }
-    let inputs=|key:&str|match key {
-        "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
-        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/normal.o@{}",xtask::desktop_media::AUDIO_SHA)),
-        "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(DOCUMENT_JOIN_CANDIDATE.into()),
-        "ALUMINOS_ARM_TRIAL_STORE"=>Some("/owned/store".into()),
-        "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
-        "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),_=>None,
-    };
-    Selection::from_lookup(inputs).unwrap();
-    for store in [None,Some("relative".into())] {
-        assert!(Selection::from_lookup(|key|if key=="ALUMINOS_ARM_TRIAL_STORE"{store.clone()}else{inputs(key)}).is_err());
-    }
-    assert!(Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
-        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
-        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(DOCUMENT_JOIN_CANDIDATE.into()),_=>inputs(key),
-    }).is_err());
 }
 
 #[test]

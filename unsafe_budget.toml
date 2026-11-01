@@ -725,3 +725,5 @@ version = 1
 "ui/desktop/tests/clear_content_transaction.rs" = 0
 
 "ui/desktop/tests/resizable_transaction.rs" = 0
+
+"toolchains/cxx/arm-browser/parser-abort/fixtures/native.rs" = 2 # Test-only owner/mask adapter and its exported initializer.

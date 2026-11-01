@@ -140,11 +140,11 @@ class ArmProvisioning(unittest.TestCase):
         with self.assertRaises(ValueError):arm.selection(arm.RESERVE_COMMIT_CANDIDATE)
         with self.assertRaises(ValueError):arm.selection(arm.RESERVE_COMMIT_CANDIDATE,Path('relative'))
         rust=(arm.ROOT/'xtask/src/desktop_media.rs').read_text()
-        for name in ['CANDIDATE','RESERVE_COMMIT_CANDIDATE','MEMORY_RUNTIME_CANDIDATE','MEMORY_RESERVE_CANDIDATE','IDLE_RETIREMENT_CANDIDATE','DOCUMENT_JOIN_CANDIDATE']:
+        for name in ['CANDIDATE','RESERVE_COMMIT_CANDIDATE','MEMORY_RUNTIME_CANDIDATE','MEMORY_RESERVE_CANDIDATE','IDLE_RETIREMENT_CANDIDATE','DOCUMENT_JOIN_CANDIDATE','PARSER_ABORT_CANDIDATE']:
             self.assertEqual(re.search(r'pub const '+name+r':&str="([^"]+)"',rust)[1],getattr(arm,name))
 
     def test_memory05_exact_pair_needs_store_and_preserves_allocator_labels(self):
-        for candidate,policy in [(arm.MEMORY_RUNTIME_CANDIDATE,'eager'),(arm.MEMORY_RESERVE_CANDIDATE,'reserve/commit'),(arm.IDLE_RETIREMENT_CANDIDATE,'reserve/commit'),(arm.DOCUMENT_JOIN_CANDIDATE,'reserve/commit')]:
+        for candidate,policy in [(arm.MEMORY_RUNTIME_CANDIDATE,'eager'),(arm.MEMORY_RESERVE_CANDIDATE,'reserve/commit'),(arm.IDLE_RETIREMENT_CANDIDATE,'reserve/commit'),(arm.DOCUMENT_JOIN_CANDIDATE,'reserve/commit'),(arm.PARSER_ABORT_CANDIDATE,'reserve/commit')]:
             self.assertEqual(arm.selection(candidate,Path('/owned/store')),(candidate,Path('/owned/store')))
             self.assertEqual(arm.allocator_policy(candidate),policy)
             for store in [None,Path('relative')]:
@@ -170,8 +170,17 @@ class ArmProvisioning(unittest.TestCase):
         for bad in [arm.DOCUMENT_JOIN_CANDIDATE+'@extra',arm.DOCUMENT_JOIN_CANDIDATE.replace('draft01','draft02')]:
             with self.assertRaises(ValueError):arm.selection(bad,Path('/owned/store'))
 
+    def test_parser_abort_is_exact_opt_in_without_ambient_default_change(self):
+        candidate='parser-abort745-draft01@0cdfaa87f122bd8c38582b778b7f95bd5af1885ed3ae5fc13ae374151d84179f'
+        self.assertEqual(arm.PARSER_ABORT_CANDIDATE,candidate)
+        self.assertEqual(arm.selection(candidate,Path('/owned/store')),(candidate,Path('/owned/store')))
+        with patch.dict(os.environ,{'ALUMINOS_ARM_BROWSER_CANDIDATE':candidate,'ALUMINOS_ARM_TRIAL_STORE':'/owned/store'}):
+            self.assertEqual(arm.selection(),(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials'))
+        for bad in [candidate+'@extra',candidate.replace('draft01','draft02')]:
+            with self.assertRaises(ValueError):arm.selection(bad,Path('/owned/store'))
+
     def test_wrong_isa_and_descriptor_hash_reject_before_kvm_or_build(self):
-        for candidate in [arm.RESERVE_COMMIT_CANDIDATE,arm.MEMORY_RUNTIME_CANDIDATE,arm.MEMORY_RESERVE_CANDIDATE,arm.IDLE_RETIREMENT_CANDIDATE,arm.DOCUMENT_JOIN_CANDIDATE]:
+        for candidate in [arm.RESERVE_COMMIT_CANDIDATE,arm.MEMORY_RUNTIME_CANDIDATE,arm.MEMORY_RESERVE_CANDIDATE,arm.IDLE_RETIREMENT_CANDIDATE,arm.DOCUMENT_JOIN_CANDIDATE,arm.PARSER_ABORT_CANDIDATE]:
             with patch.object(arm.platform,'machine',return_value='x86_64'),patch.object(arm,'sha') as digest:
                 with self.assertRaises(RuntimeError):arm.inspect('/assets',candidate=candidate,trial_store=Path('/owned/store'))
                 digest.assert_not_called()
@@ -186,7 +195,7 @@ class ArmProvisioning(unittest.TestCase):
     def test_actual_build_plan_forwards_explicit_candidate_and_equal_legacy_policy(self):
         for candidate,store in [(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials')]+[
                 (candidate,Path('/owned/immutable-store')) for candidate in
-                [arm.RESERVE_COMMIT_CANDIDATE,arm.MEMORY_RUNTIME_CANDIDATE,arm.MEMORY_RESERVE_CANDIDATE,arm.IDLE_RETIREMENT_CANDIDATE,arm.DOCUMENT_JOIN_CANDIDATE]]:
+                [arm.RESERVE_COMMIT_CANDIDATE,arm.MEMORY_RUNTIME_CANDIDATE,arm.MEMORY_RESERVE_CANDIDATE,arm.IDLE_RETIREMENT_CANDIDATE,arm.DOCUMENT_JOIN_CANDIDATE,arm.PARSER_ABORT_CANDIDATE]]:
             with tempfile.TemporaryDirectory(dir=arm.ROOT/'target',prefix='arm-candidate-plan-') as directory:
                 with patch.dict(os.environ,{'CARGO_HOME':'/owned/cache','ALUMINOS_NATIVE_IDLE_POLICY':'deadline'}),patch.object(arm,'inspect',return_value={}) as inspect,patch.object(arm.subprocess,'run',side_effect=RuntimeError('captured plan')) as child:
                     with self.assertRaisesRegex(RuntimeError,'captured plan'):
