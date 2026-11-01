@@ -89,6 +89,7 @@ def workflow_inputs(workflow,selected,data_receipt,data_sha):
         record=data[name]
         if set(record)!=keys or record['sha256']!=expected or type(record['files'])is not int or record['files']!=count:raise ValueError('native file data manifest/count differs')
         files=bundle.authenticate(owned(record['root']),owned(record['manifest']),expected,library=name=='library')
+        if name=='frontend':geometry.authenticate_selection(owned(record['root']),ROOT/'artifacts/derp/clipboard-abi01/fresh')
         if len(files)!=count:raise ValueError('native file data exact set differs')
         if name=='library' and (sum(map(len,files.values()))!=record['bytes']or {name:hashlib.sha256(value).hexdigest()for name,value in files.items()}!=data['fixture_hashes']):raise ValueError('native Library data/bytes differ')
     if data['frontend']['original_provenance_sha256']!='9d4f0fca8d133906bcb9f52fc1f2d8a6d7c098d94b7a6d6ebd69c8547421400e':raise ValueError('fresh compiled ABI provenance differs')

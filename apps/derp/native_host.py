@@ -102,7 +102,14 @@ def main():
                 def click(x,y):
                     if run_deadline is not None and time.monotonic()>=run_deadline:raise TimeoutError('native workflow total deadline')
                     px,py=platform.pointer(x,y,1024,768);call('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':px}},{'type':'abs','data':{'axis':'y','value':py}}]})
-                    for down in (True,False):call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]})
+                    ids=[sequence]
+                    for down in (True,False):
+                        call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]});ids.append(sequence)
+                    return ids
+                def point(x,y):
+                    if run_deadline is not None and time.monotonic()>=run_deadline:raise TimeoutError('native workflow total deadline')
+                    px,py=platform.pointer(x,y,1024,768);call('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':px}},{'type':'abs','data':{'axis':'y','value':py}}]})
+                    return sequence
                 def press(code,down,view=None):
                     if run_deadline is not None and time.monotonic()>=run_deadline:raise TimeoutError('native workflow total deadline')
                     sent=time.monotonic_ns();after=len(text());call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':code}}}]})
@@ -184,7 +191,7 @@ def main():
                 wait('native-reopened',reopened,35);identity=native.reopen_identity(text(),4);result['native_reopen']=True;result['reopen_identity']=identity;close(identity[1])
                 file_driver=None;library_view=3
                 if workflow['workflow']=='files':
-                    context={'out':out,'inputs':inputs,'result':result,'stages':stages,'geometry':file_geometry,'text':text,'capture':capture,'parse':ppm.parse_ppm,'loaded':loaded,'wait':wait,'anchor':anchor,'click':click,'press':press,'tap':tap,'chord':chord,'crop':crop,'rows':ppm.row_centers,'focused_bounds':ppm.focused_bounds,'body_bounds':ppm.body_bounds,'observation':observation,'last_completed':last_completed,'deadline':run_deadline,'native':native,'receipt':receipt,'shell':shell,'alive':lambda:process.poll()is None and(run_deadline is None or time.monotonic()<run_deadline)and 'TEST FAIL'not in text()and 'VERIFICATION FAILED'not in text()}
+                    context={'out':out,'inputs':inputs,'result':result,'stages':stages,'geometry':file_geometry,'text':text,'capture':capture,'parse':ppm.parse_ppm,'loaded':loaded,'wait':wait,'anchor':anchor,'click':click,'point':point,'press':press,'tap':tap,'chord':chord,'crop':crop,'rows':ppm.row_centers,'focused_bounds':ppm.focused_bounds,'body_bounds':ppm.body_bounds,'observation':observation,'last_completed':last_completed,'deadline':run_deadline,'native':native,'receipt':receipt,'shell':shell,'alive':lambda:process.poll()is None and(run_deadline is None or time.monotonic()<run_deadline)and 'TEST FAIL'not in text()and 'VERIFICATION FAILED'not in text()}
                     file_driver=files.Driver(context);library_view=file_driver.run(identity[1],crop(saved))
                 frame=wait('library-before-image',lambda f,s:loaded(f,s,library_view)and icon_row(f,'image'));point=image_point(frame,file_driver,library_view,icon_row);image_after=anchor('image-open');click(*point)
                 image_view=identity[1]+1 if file_driver is None else None

@@ -119,6 +119,35 @@ def library_focus_completion(serial,point,*,after):
     down,up=buttons;applied=focus[0];node=_positive(applied[1])
     return {'owner':'attached-shell-2','target_view':3,'point':list(point),'window_node':node,'pointer_down_offset':after+down.start(),'pointer_release_offset':after+up.start(),'pointer_release_end':after+up.end(),'focus_offset':after+applied.start(),'focus_end':after+applied.end()}
 
+_CONTROL=re.compile(r'\binput-dispatch command=ViewKey \{ window: Some\(WindowId\(NodeId\((\d+)\)\)\), key: LeftControl, state: (Pressed|Released), modifiers: (\d+) \} result=([^\r\n]+)')
+def selection_control(serial,view,token,down,*,after):
+    tail=serial[after:];adopt=list(re.finditer(rf'\bShell input adopted view={view} token={token} key=17 label=0 down={int(down)}(?=\r?\n|$)',tail));complete=list(re.finditer(rf'\bShell input completed view={view} token={token} status=(\d+)(?=\r?\n|$)',tail))
+    if len(adopt)!=1 or len(complete)!=1 or complete[0][1]!='0' or complete[0].start()<=adopt[0].end():raise ValueError('unique same-view control adoption/completion required')
+    commands=list(_CONTROL.finditer(tail,adopt[0].end(),complete[0].start()))
+    if len(commands)!=1 or commands[0][2]!=('Pressed'if down else'Released')or int(commands[0][3])!=(4 if down else 0)or commands[0][4]!='Ok(Completed)':raise ValueError('actual control target/modifier dispatch differs')
+    return {'view':view,'token':token,'window_node':_positive(commands[0][1]),'down':down,'adopt_offset':after+adopt[0].start(),'dispatch_offset':after+commands[0].start(),'complete_end':after+complete[0].end()}
+
+def selection_unchanged(serial,*,after):
+    tail=serial[after:]
+    if re.search(r'\binput-dispatch command=ViewFocus\b',tail)or _LAUNCH.search(tail):raise ValueError('selection focus/new-view changed')
+
+def selection_pointer(serial,node,point,*,after):
+    selection_unchanged(serial,after=after);tail=serial[after:];packets=list(_FOCUS_POINTER.finditer(tail));buttons=[m for m in packets if int(m['kind'])in(0,1)]
+    if len(buttons)>2 or any(int(m['kind'])not in(0,1,2,3)or(int(m['kind'])in(2,3)and int(m['buttons']))for m in packets):raise ValueError('duplicate/drag selection pointer')
+    if any(m[2]=='Released'for m in _CONTROL.finditer(tail)):raise ValueError('control released before pointer completion')
+    for index,m in enumerate(buttons):
+        if m['window']!=f'Some(WindowId(NodeId({node})))'or(int(m['x']),int(m['y']))!=tuple(point)or int(m['kind'])!=index or int(m['button'])!=1 or int(m['buttons'])!=(1 if index==0 else 0)or int(m['modifiers'])!=4 or int(m['dx'])or int(m['dy'])or m['result']!='Ok(Completed)':raise ValueError('same-target modified row press/release differs')
+    if len(buttons)!=2:return None
+    return {'window_node':node,'point':list(point),'down_offset':after+buttons[0].start(),'release_offset':after+buttons[1].start(),'release_end':after+buttons[1].end()}
+
+def selection_park(serial,node,*,after):
+    selection_unchanged(serial,after=after);packets=list(_FOCUS_POINTER.finditer(serial[after:]));moves=[m for m in packets if int(m['kind'])==2]
+    if len(packets)>1 or any(int(m['kind'])!=2 for m in packets):raise ValueError('extra pointer event during planned park')
+    if not moves:return None
+    m=moves[0]
+    if m['window']!=f'Some(WindowId(NodeId({node})))'or(int(m['x']),int(m['y']))!=(360,18)or any(int(m[n])for n in('button','buttons','modifiers','dx','dy'))or m['result']!='Ok(Completed)':raise ValueError('owned zero-button toolbar park differs')
+    return {'window_node':node,'point':[408,142],'move_offset':after+m.start(),'move_end':after+m.end()}
+
 def focus_library(c,dismiss_after,baseline):
     """One planned safe title click; normal-row focused admission stays strict.
 
@@ -231,9 +260,30 @@ class Driver:
     def row(self,view,names,name):
         c=self.c
         if names.count(name)!=1:raise ValueError('unambiguous native fixture row required')
-        frame=self.rows_wait(self.stage('rows'),view,len(names));x,y,w,h=self.body(c['text'](),view);centers=c['rows'](frame,(x,y,w,h));return x+min(160,w//2),centers[names.index(name)]
+        frame=self.rows_wait(self.stage('rows'),view,len(names));x,y,w,h=self.body(c['text'](),view);centers=c['rows'](frame,(x,y,w,h));return x+min(160,w//2),round(centers[names.index(name)])
     def select(self,view,names,name):
-        c=self.c;point=self.row(view,names,name);c['press']('ctrl',True,view);c['click'](*point);c['press']('ctrl',False,view)
+        c=self.c;records=c['result'].setdefault('native_selections',[]);expected=[(3,'','arm-notes.txt'),(self.roots[1]if len(self.roots)>1 else None,'','Source'),(self.roots[1]if len(self.roots)>1 else None,'CopyTarget','Source')]
+        if len(records)>=3 or(view,self.locations.get(view),name)!=expected[len(records)]:raise ValueError('unexpected/retried modified selection')
+        record={'phase':'precondition','view':view,'directory':self.locations[view],'name':name,'names':list(names),'index':names.index(name)};records.append(record)
+        def save():(c['out']/'native-selections.json').write_text(json.dumps(records,indent=2)+'\n')
+        save();point=self.row(view,names,name);row_stage=list(c['stages'])[-1];record.update(row_stage=row_stage,point=list(point));down=c['anchor'](self.stage('select-control-down'));c['press']('ctrl',True,view);s=c['text']();token=c['receipt'].key_completed(s,view,'ctrl',True,after=down);control=selection_control(s,view,token,True,after=down);node=control['window_node'];after=c['anchor'](self.stage('select-pointer'));record.update(phase='pointer-attempt',down_after=down,control_down=control,pointer_after=after,pointer_sent_ns=time.monotonic_ns());save();record['click_qmp_ids']=c['click'](*point);save();owned=None;seen=None
+        def delivered(frame,serial):
+            nonlocal owned,seen
+            current=selection_pointer(serial,node,(point[0]-geometry.BODY[0],point[1]-geometry.BODY[1]),after=after)
+            if current is None:return False
+            owned=current;seen=time.monotonic_ns();return True
+        pointer_stage=self.stage('select-pointer-complete');c['wait'](pointer_stage,delivered);record.update(phase='pointer-complete',pointer=owned,pointer_seen_ns=seen,pointer_stage=pointer_stage);save()
+        # No finally/rescue release: pointer failure while Ctrl-held stops input.
+        up=c['anchor'](self.stage('select-control-up'));c['press']('ctrl',False,view);s=c['text']();control_up=selection_control(s,view,c['receipt'].key_completed(s,view,'ctrl',False,after=up),False,after=up);selection_unchanged(s,after=after)
+        if control_up['window_node']!=node or control_up['adopt_offset']<owned['release_end']:raise ValueError('selection control release target/order differs')
+        record.update(control_up=control_up,up_after=up,up_seen_ns=c['last_completed'][view]);ready=self.stage('select-park-ready-rows');frame=self.rows_wait(ready,view,len(names));park=c['geometry'].selection_park_point(frame,c['text'](),view,c['shell'],c['receipt'],self.backgrounds[view],names,c['rows']);park_after=c['anchor'](self.stage('select-park'));record.update(phase='park-attempt',park_ready_stage=ready,park_point=list(park),park_after=park_after,park_sent_ns=time.monotonic_ns());save();record['park_qmp_id']=c['point'](*park);save();parked=None;park_seen=None
+        def moved(frame,serial):
+            nonlocal parked,park_seen
+            current=selection_park(serial,node,after=park_after)
+            if current is None:return False
+            parked=current;park_seen=time.monotonic_ns();return True
+        park_stage=self.stage('select-park-complete');c['wait'](park_stage,moved);record.update(park=parked,park_seen_ns=park_seen,park_stage=park_stage);self.observed_after[view]=park_seen
+        selected=self.stage('selected-rows');self.rows_wait(selected,view,len(names),lambda f,s:c['geometry'].selected(f,s,view,c['shell'],c['receipt'],self.backgrounds[view],names,record['index'],c['rows']));selection_unchanged(c['text'](),after=after);record.update(phase='complete',selected_stage=selected);save()
     def navigate(self,view,names,name,path):
         from urllib.parse import quote
         c=self.c;point=self.row(view,names,name);after=c['anchor'](self.stage('navigate'));c['click'](*point)

@@ -404,3 +404,42 @@ removed to repair the capsule or reinterpret the failed guest.
 `ab590289ca6b4357552d5e62f8759d4bacbf51965b70459074138684f590e54c`
 retains151 files/347752761 bytes. Full file-workflow/capacity/stability/default
 acceptance remains open; a separately reviewed input-completion fix is needed.
+
+## Source-only modified-selection completion and hover clearing
+
+All three Driver.select calls now bind the exact Ctrl-down view/token to its
+actual native ViewKey window and modifiers4. The existing one row click must
+produce unique same-window down/up Completed receipts at the measured local
+coordinates with modifiers4 before Ctrl-up is sent. Pointer failure leaves Ctrl
+held and stops all input; there is no finally-release, rescue or retry. Exact
+same-view Ctrl-up completion precedes the separately approved pointer-only park.
+
+The planned park is(408,142), inside the owned normal blank toolbar gap, with
+no button/key/focus change. Its actual same-window zero-button/modifier move
+receipt is followed by capture START after host-observed completion. A strict
+normal listing must show exactly the expected selected row in source accent
+RGB61. Hover gray38/51, wrong/multiple selection, modal or stale ownership reject.
+The existing Basic click emits the same three QMP packets; the new point helper
+emits only the one two-axis packet. Files row centers are rounded to actual
+physical pixels before input/receipt comparison.
+
+The style binding authenticates the original fresh66 post-build source audit
+fea58911…/provenance9d4 plus five source files and the served JSfad0/CSS02a. Pane
+and Surface show hover's later specificity; parking does not enter a row or
+invoke selection. Root captures admit the blank point; the later CopyTarget
+path must independently pass the same current raster/ownership precondition.
+These read-only proof inputs remain at
+`artifacts/derp/clipboard-abi01/fresh/`, with the existing frontend608 bundle.
+No frontend asset, native API or OS code changes.
+
+`native-selections.json` retains exactly three path/view intents, native key/
+pointer/action/stage boundaries, QMP IDs and completion clocks. The offline
+qualifier replays these same executed helpers and rejects release-before-pointer,
+extra/reordered packets, wrong owner/modifiers/point/path/index, stale captures
+and shortcuts before selected observation. Source controls pass8 groups,
+including the actual controller and a rejected omitted-wait AST mutant. The
+actual failed0d306 trace is a retained red; real source/style authentication and
+its10 mutations plus two retained root park captures are explicit read-only
+checks. No selected-row positive guest has run. Setup/expectation failures remain
+in ignored `target/native-files-selection-*.log`; earlier capsules/caches remain
+unchanged. A new sealed HOST proposal is required before any preparation or guest.

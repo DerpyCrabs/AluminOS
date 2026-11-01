@@ -55,6 +55,21 @@ def _title_signature(frame,rect,active):
  return colors.count(primary)*4>=len(colors)*3 and colors.count(foreground)>=32
 
 FOCUS_POINT=(408,106)
+SELECTION_PARK=(408,142)
+SELECTION_SOURCES={
+ 'src/features/explorer/FileBrowserSurface.tsx':'b621ea52346685d20351bc3ac7f75ff130208a319587efb00ef471e7dfdfd926',
+ 'src/features/explorer/FileBrowserPane.tsx':'5ccf0445299b16aa6012aa9aa1ebfd45905b39bee9c388ce9881c810720f2533',
+ 'src/features/explorer/file-selection.ts':'d2b639995f4e29e3a3fb49fd7cb6d28f725e403f8a1ed7ba9e455c908883ac8c',
+ 'src/features/explorer/Breadcrumbs.tsx':'2e6b474b8e88e2f88faec7fa40d2bc931f9589cabe09209943e5866ec0127dc2',
+ 'src/globals.css':'7cbd5c50817afa7bce78767b07cf63be9e32f54cc421d6081cc3db073252cd01',
+}
+def authenticate_selection(frontend,source):
+ # The authenticated real build receipt binds the style source to served66.
+ source=Path(source);frontend=Path(frontend);audit=regular(source/'postbuild-source-audit.json');provenance=regular(source/'frontend-compatibility-provenance.json')
+ require(digest(audit)=='fea5891116a94915482d560521e5295f040537e8ad85e55fb6fe176631dba8fc'and digest(provenance)=='9d4f0fca8d133906bcb9f52fc1f2d8a6d7c098d94b7a6d6ebd69c8547421400e','closed fresh66 selection build proof differs');record=json.loads(audit.read_text());require(record['provenance_sha256']==digest(provenance),'selection build/source association differs')
+ for name,pin in SELECTION_SOURCES.items():require(record['fresh_sources'].get(name)==pin and digest(regular(source/'source'/name))==pin,'selection source differs')
+ for name,pin in {'assets/index-Dw_jPApg.js':'fad0a97cfc6ce13a43be44738ca44099ed2a28d169b8942461e702fa5a1bcc9e','assets/index-Nb3VOU2U.css':'02a368187356062f782196203c4f25e07b3f17ad3ea303c24f220f1c4d96fa55'}.items():require(digest(regular(frontend/name))==pin and json.loads(provenance.read_text())['assets']['dist/client/'+name]==pin,'selection compiled asset differs')
+ return True
 def safe_library_focus_point(point):
  require(isinstance(point,(tuple,list))and len(point)==2 and all(type(v)is int for v in point)and tuple(point)==FOCUS_POINT,'only the closed safe Library title interior may be clicked')
  x,y,w,h=TITLE;require(x+44<=point[0]<x+w-96 and y+4<=point[1]<y+h-4,'focus point overlaps title controls/body');return tuple(point)
@@ -96,3 +111,16 @@ class Geometry:
    body=self.body(frame,serial,view,shell,receipt)
    return type(count)is int and count>0 and background(frame,body)==baseline and len(rows(frame,body))==count
   except ValueError:return False
+ def selection_park_point(self,frame,serial,view,shell,receipt,baseline,names,rows):
+  require(self.normal(frame,serial,view,shell,receipt,baseline,len(names),rows),'current normal Library required before planned park')
+  # Home/CopyTarget breadcrumbs end left of this gap; action icons start580.
+  # This toolbar has no pointer-enter selection handler in pinned Surface/Pane.
+  width,_,pixels=frame;require(all(tuple(pixels[(y*width+x)*3:(y*width+x)*3+3])==(38,38,38)for y in range(136,149)for x in range(396,421)),'owned blank toolbar park is occluded/control/nonblank');return SELECTION_PARK
+ def selected(self,frame,serial,view,shell,receipt,baseline,names,index,rows):
+  if type(index)is not int or not 0<=index<len(names)or len(names)!=len(set(names))or not self.normal(frame,serial,view,shell,receipt,baseline,len(names),rows):return False
+  centers=rows(frame,BODY);width,_,pixels=frame;selected=[]
+  # Source bg-accent oklch(.36 0 0) -> sRGB61; hover muted/50 is NOT selection.
+  for row,center in enumerate(centers):
+   center=round(center);colors=[tuple(pixels[(y*width+x)*3:(y*width+x)*3+3])for y in range(center-7,center+8)for x in range(308,568)]
+   if colors.count((61,61,61))*100>=len(colors)*98:selected.append(row)
+  return selected==[index]
