@@ -51,6 +51,7 @@ pub struct Desktop {
     shell_overlay: NodeId,
     shell_image: Option<Image>,
     shell_regions: Vec<Rect>,
+    shell_regions_dirty: bool,
     shell_interactive: Vec<Rect>,
     windows: Vec<Window>,
     cursor: NodeId,
@@ -100,7 +101,7 @@ impl Desktop {
             background,
             shell_overlay,
             shell_image:None,
-            shell_regions:Vec::new(),
+            shell_regions:Vec::new(),shell_regions_dirty:false,
             shell_interactive:Vec::new(),
             windows: Vec::new(),
             cursor,
@@ -275,10 +276,14 @@ impl Desktop {
             self.scene.update(self.shell_overlay,prepared.node)?;
             self.shell_regions=prepared.regions;
         }
+        self.shell_regions_dirty=false;
         Ok(())
     }
     fn refresh_shell_regions(&mut self,force:bool)->Result<(),Error> {
         let Some(image)=self.shell_image.as_ref() else{return Ok(());};
+        // Geometry callers may already have changed their retained nodes. A
+        // failed preparation must remain retryable on the next composition.
+        self.shell_regions_dirty=true;
         let prepared=self.prepare_shell_regions(image,&self.shell_interactive,force)?;
         self.commit_shell_regions(prepared)
     }
@@ -303,7 +308,7 @@ impl Desktop {
     pub fn clear_shell_content(&mut self)->Result<(),Error> {
         let damage=self.prepare_damage(core::iter::once(Rect{x:0,y:0,width:self.width,height:self.height}))?;
         self.scene.update(self.shell_overlay,Node::group())?;
-        self.shell_image=None;self.shell_regions.clear();
+        self.shell_image=None;self.shell_regions.clear();self.shell_regions_dirty=false;
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
     }
@@ -541,7 +546,7 @@ impl Desktop {
     /// Render the union exactly once; the output must retain the previous pixels.
     pub fn render_pending(&mut self, frame: &mut Frame) -> Result<Vec<Rect>,Error> {
         if frame.width()!=self.width || frame.height()!=self.height {return Err(Error::InvalidFrame);}
-        self.refresh_shell_regions(false)?;
+        if self.shell_regions_dirty {self.refresh_shell_regions(false)?;}
         CpuRenderer.render_damage(&self.scene,frame,&self.damage)?;
         Ok(core::mem::take(&mut self.damage))
     }

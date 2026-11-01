@@ -151,3 +151,61 @@ ShellInput popup open/move/close with before/after scanout and body hit checks,
 after parent integration/release. Allocation faults are qualified by the actual
 production host regression, not by a proposed guest. Other Desktop geometry
 mutations and renderer scratch allocation policy are outside this transaction.
+
+## Skip already-published overlay-mask preparation
+
+A clean `render_pending` still rebuilt the shell mask after successful geometry
+publication. The actual two-populated-window/popup regression measured 15
+allocations / 1,072 requested bytes for an empty flush, which returned `NoSpace`
+when its first unnecessary reserve was rejected. A four-by-four-pixel repaint
+requested 21 allocations / 2,096 bytes. A private dirty bit now skips the
+already-published mask: empty flushes request zero allocations and the same
+pixel repaint requests 6 / 1,024 bytes. These are allocation measurements, not
+guest CPU/timing results or a claim that rendering allocates nothing.
+
+All existing geometry/hit/image refresh calls remain. Refresh marks the mask
+dirty **before** fallible preparation and successful publication clears it, so
+failed geometry refresh is retried rather than silently painting a stale mask.
+The regression compares pending output with a separately recomputed mask after
+bounds, focus, popup, body/shell paint, add/remove, actual native pointer drag,
+output shrink/growth, clear and reinstallation. It retains the current producer
+image during output growth. Initial oracle failures incorrectly supplied a new,
+larger producer image; the unchanged baseline failed at the identical pixel,
+and those logs remain archived. No geometry error-transaction policy changed.
+
+On Spark2, the affected full Desktop suite passes 66 tests (`desktop07.log`),
+and the final six-test fixture including the paired repaint measurement passes
+(`green09.log`); source policy passes (`policy09.log`). Reproduce with
+`CARGO_BUILD_JOBS=2 cargo test -p aluminos-desktop --test shell_refresh --
+--nocapture`. Tests reject allocations during no-work flushes, exercise failed
+preparation/retry, and verify exact pixels/damage and original SurfacePool
+reader/backing identities. Original/final baseline reds, a rejected missing-dirty
+mutation, raw logs and source hashes remain under the owned Spark2 tree in
+`artifacts/ui-clean-flush/`. Generated output is not committed.
+
+### Pending integrated validation plan (not executed)
+
+After parent source/input review, use a fresh ignored owned snapshot of combined
+main, explicit `contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411`,
+standard-frozen authenticated browser inputs, unchanged selector assets4607,
+fixture80a80 and legacy idle. No allocator/runtime promotion or Apps backend is
+part of this repair. With the frozen input directory and existing pinned SDK/
+assets passed through their normal environment variables, the minimal combined
+Rust check is:
+
+```sh
+cargo +nightly-2026-10-26 check -Zbuild-std=core,alloc -Zbuild-std-features= --locked \
+  -p aluminos-kernel --bin aluminos-kernel --release --target aarch64-unknown-none \
+  --features test-browser-shell-input --target-dir target/ui-compositor-verify01/check -j2
+```
+
+Only after separate parent build/guest release, use the existing ARM helper:
+`python3 -B scripts/test-shell-workspace.py OWNED_BOOT OWNED_OUTPUT
+--server-controls`. This existing bounded mode captures the populated native
+body, opens the Server popup, physically edits its field, exercises rejection/
+disconnect/retry, dismisses it with Escape, and requires current body/overlay
+pixel proofs and QMP quit/exit0. Inspect before/open/dismissed scanouts for popup
+clipping and body restoration; preserve exact source/ELF/input/helper pins and
+all failures. This is a one-body popup gate, not two-view/stability/performance
+acceptance. The two-view geometry matrix remains executable host evidence.
+No new qualification mode, image or guest has been prepared for this plan.

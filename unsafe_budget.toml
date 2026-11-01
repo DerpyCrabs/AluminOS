@@ -696,3 +696,5 @@ version = 1
 "ui/desktop/tests/shell_region_transaction.rs" = 7 # Test-only exact System allocator forwarding and ordinal rejection.
 
 "ui/scene/tests/image_batch.rs" = 7 # Test-only exact System allocator forwarding and allocation-free commit checks.
+
+"ui/desktop/tests/shell_refresh.rs" = 7 # Test-only exact System allocator forwarding and no-work/dirty-retry checks.
