@@ -410,7 +410,7 @@ acceptance remains open; a separately reviewed input-completion fix is needed.
 All three Driver.select calls now bind the exact Ctrl-down view/token to its
 actual native ViewKey window and modifiers4. The existing one row click must
 produce unique same-window down/up Completed receipts at the measured local
-coordinates with modifiers4 before Ctrl-up is sent. Pointer failure leaves Ctrl
+coordinates with browser modifiers2 before Ctrl-up is sent. Pointer failure leaves Ctrl
 held and stops all input; there is no finally-release, rescue or retry. Exact
 same-view Ctrl-up completion precedes the separately approved pointer-only park.
 
@@ -488,3 +488,28 @@ Raw trace/classification, inspected captures and cleanup are under
 retains148 files/349962568 bytes. A separately reviewed source-only correction
 must distinguish system-key Ctrl4, browser-pointer Ctrl2 and unmodified park0;
 this failed guest grants no file-workflow, capacity, stability or default pass.
+
+## Source-only modifier domains, with production proof
+
+The selection oracle now names SYSTEM_CTRL4, BROWSER_POINTER_CTRL2 and
+BROWSER_POINTER_UNMODIFIED0 separately. ViewKey adoption/dispatch stays strict4;
+modified pointer down/up require exactly2, never both2 and4. Park stays exactly0.
+Ownership, order, coordinates, unique packets, Ctrl-up pacing, RGB61 selected row,
+current body/overlay, QMP ledger and capture clocks are unchanged. All three
+central selections use the correction; Basic input and product/ABI are unchanged.
+
+`native_modifier_contract.py` extracts the byte-for-byte frozen production
+browser_modifiers function(source144c50bd…) and executes an ARM Rust host test
+against the authenticated LibWeb KeyCode.h enum(header7d8bcb48…, SDK inventory
+ e5f7842a…). The real function passes4→2; a changed function and the wrong key4-as-
+browser expectation each fail executable assertions. The compiler/version/hash,
+exact extraction, enum excerpt, binaries and red/green logs are retained under
+`artifacts/derp/native-files-domain01/production02/`. This builds no kernel/image.
+
+The corrected8 controller/qualifier groups pass, rejecting native4 pointer,
+browser2 key and nonzero parks. Actual0d306 remains a red(modifiers0/release-before-
+pointer); actual1f243's same-window modifiers2 pair passes only offline pointer-
+component replay before Ctrl-up. Controlled pointer4/0 mutants reject. BOTH old
+guests remain failed, with no live park/selected-row/rename/copy/move acceptance.
+The real style/source association and older root blank-toolbar captures retain
+their component scope. Postmortems use `-B`; no old capsule/cache repair occurred.

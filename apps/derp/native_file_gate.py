@@ -7,6 +7,14 @@ import re,importlib.util,time,json
 from pathlib import Path
 _spec=importlib.util.spec_from_file_location("native_files_geometry",Path(__file__).with_name("native_file_geometry.py"));geometry=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(geometry)
 
+# ViewKey logs the native seat mask; ViewPointer logs the converted LibWeb ABI.
+# Frozen browser_input.rs browser_modifiers(4)==2; KeyCode.h Mod_Ctrl=(1<<1).
+SYSTEM_CTRL=4
+BROWSER_POINTER_CTRL=2
+BROWSER_POINTER_UNMODIFIED=0
+MODIFIER_SOURCE_SHA256='144c50bda98976e398df64d5bcd8ebcf90d3472560f79bc5481fed069ddb87a2'
+MODIFIER_ABI_HEADER_SHA256='7d8bcb4886bcbca14b3c6599461a8cc7e135ac2378e826e02d32392acf68398f'
+
 _READ=re.compile(r'\bderp-native clipboard-read view=(\d+) generation=(\d+) count=(\d+) cut=(true|false)(?=\r?\n|$)')
 _COMPLETE=re.compile(r'\bderp-native clipboard-complete view=(\d+) generation=(\d+) success=(true|false) accepted=(true|false)(?=\r?\n|$)')
 _REQUEST=re.compile(r'\bderp-local admission cpp=(\d+) generation=(\d+) method=(POST|GET) path=(/api/file-jobs\S*) key=Key \{ generation: ConnectionGeneration\((\d+)\), id: (\d+) \}(?=\r?\n|$)')
@@ -124,7 +132,7 @@ def selection_control(serial,view,token,down,*,after):
     tail=serial[after:];adopt=list(re.finditer(rf'\bShell input adopted view={view} token={token} key=17 label=0 down={int(down)}(?=\r?\n|$)',tail));complete=list(re.finditer(rf'\bShell input completed view={view} token={token} status=(\d+)(?=\r?\n|$)',tail))
     if len(adopt)!=1 or len(complete)!=1 or complete[0][1]!='0' or complete[0].start()<=adopt[0].end():raise ValueError('unique same-view control adoption/completion required')
     commands=list(_CONTROL.finditer(tail,adopt[0].end(),complete[0].start()))
-    if len(commands)!=1 or commands[0][2]!=('Pressed'if down else'Released')or int(commands[0][3])!=(4 if down else 0)or commands[0][4]!='Ok(Completed)':raise ValueError('actual control target/modifier dispatch differs')
+    if len(commands)!=1 or commands[0][2]!=('Pressed'if down else'Released')or int(commands[0][3])!=(SYSTEM_CTRL if down else 0)or commands[0][4]!='Ok(Completed)':raise ValueError('actual control target/modifier dispatch differs')
     return {'view':view,'token':token,'window_node':_positive(commands[0][1]),'down':down,'adopt_offset':after+adopt[0].start(),'dispatch_offset':after+commands[0].start(),'complete_end':after+complete[0].end()}
 
 def selection_unchanged(serial,*,after):
@@ -136,7 +144,7 @@ def selection_pointer(serial,node,point,*,after):
     if len(buttons)>2 or any(int(m['kind'])not in(0,1,2,3)or(int(m['kind'])in(2,3)and int(m['buttons']))for m in packets):raise ValueError('duplicate/drag selection pointer')
     if any(m[2]=='Released'for m in _CONTROL.finditer(tail)):raise ValueError('control released before pointer completion')
     for index,m in enumerate(buttons):
-        if m['window']!=f'Some(WindowId(NodeId({node})))'or(int(m['x']),int(m['y']))!=tuple(point)or int(m['kind'])!=index or int(m['button'])!=1 or int(m['buttons'])!=(1 if index==0 else 0)or int(m['modifiers'])!=4 or int(m['dx'])or int(m['dy'])or m['result']!='Ok(Completed)':raise ValueError('same-target modified row press/release differs')
+        if m['window']!=f'Some(WindowId(NodeId({node})))'or(int(m['x']),int(m['y']))!=tuple(point)or int(m['kind'])!=index or int(m['button'])!=1 or int(m['buttons'])!=(1 if index==0 else 0)or int(m['modifiers'])!=BROWSER_POINTER_CTRL or int(m['dx'])or int(m['dy'])or m['result']!='Ok(Completed)':raise ValueError('same-target modified row press/release differs')
     if len(buttons)!=2:return None
     return {'window_node':node,'point':list(point),'down_offset':after+buttons[0].start(),'release_offset':after+buttons[1].start(),'release_end':after+buttons[1].end()}
 
@@ -145,7 +153,7 @@ def selection_park(serial,node,*,after):
     if len(packets)>1 or any(int(m['kind'])!=2 for m in packets):raise ValueError('extra pointer event during planned park')
     if not moves:return None
     m=moves[0]
-    if m['window']!=f'Some(WindowId(NodeId({node})))'or(int(m['x']),int(m['y']))!=(360,18)or any(int(m[n])for n in('button','buttons','modifiers','dx','dy'))or m['result']!='Ok(Completed)':raise ValueError('owned zero-button toolbar park differs')
+    if m['window']!=f'Some(WindowId(NodeId({node})))'or(int(m['x']),int(m['y']))!=(360,18)or int(m['modifiers'])!=BROWSER_POINTER_UNMODIFIED or any(int(m[n])for n in('button','buttons','dx','dy'))or m['result']!='Ok(Completed)':raise ValueError('owned zero-button toolbar park differs')
     return {'window_node':node,'point':[408,142],'move_offset':after+m.start(),'move_end':after+m.end()}
 
 def focus_library(c,dismiss_after,baseline):

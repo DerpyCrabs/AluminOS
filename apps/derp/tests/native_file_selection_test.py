@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parents[3]
 def load(n,p):
  s=importlib.util.spec_from_file_location(n,p);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
 gate=load('modified_selection_gate',ROOT/'apps/derp/native_file_gate.py')
-def pointer(kind,*,node=17,modifiers=4,point=(160,206),status='Ok(Completed)'):
+def pointer(kind,*,node=17,modifiers=2,point=(160,206),status='Ok(Completed)'):
  return f'input-dispatch command=ViewPointer {{ window: Some(WindowId(NodeId({node}))), kind: {kind}, x: {point[0]}, y: {point[1]}, button: 1, buttons: {1 if kind==0 else 0}, modifiers: {modifiers}, dx: 0, dy: 0 }} result={status}\n'
 def control(view=3,token=49,node=17,down=True):
  return f'Shell input adopted view={view} token={token} key=17 label=0 down={int(down)}\ninput-dispatch command=ViewKey {{ window: Some(WindowId(NodeId({node}))), key: LeftControl, state: {"Pressed"if down else"Released"}, modifiers: {4 if down else 0} }} result=Ok(Completed)\nShell input completed view={view} token={token} status=0\n'
@@ -18,11 +18,11 @@ class ModifiedSelection(unittest.TestCase):
   driver=ast.parse((ROOT/'apps/derp/native_file_gate.py').read_text());run=next(n for n in ast.walk(driver)if isinstance(n,ast.FunctionDef)and n.name=='run');self.assertEqual(sum(isinstance(n,ast.Call)and isinstance(n.func,ast.Attribute)and n.func.attr=='select'for n in ast.walk(run)),3)
  def test_control_adoption_binds_actual_target_before_click(self):
   self.assertEqual(gate.selection_control(control(),3,49,True,after=0)['window_node'],17)
-  for raw,view,token in[(control(),4,49),(control(),3,50),(control()+control(),3,49),(control().replace('modifiers: 4','modifiers: 0'),3,49),(control().replace('status=0','status=2'),3,49)]:
+  for raw,view,token in[(control(),4,49),(control(),3,50),(control()+control(),3,49),(control().replace('modifiers: 4','modifiers: 0'),3,49),(control().replace('modifiers: 4','modifiers: 2'),3,49),(control().replace('status=0','status=2'),3,49)]:
    with self.assertRaises(ValueError):gate.selection_control(raw,view,token,True,after=0)
  def test_owned_modified_pointer_pair_only_and_no_focus_or_launch(self):
   raw=pointer(0)+pointer(1);r=gate.selection_pointer(raw,17,(160,206),after=0);self.assertEqual(r['window_node'],17);self.assertIsNone(gate.selection_pointer(pointer(0),17,(160,206),after=0))
-  for bad in [pointer(0,modifiers=0)+pointer(1,modifiers=0),pointer(0,node=30)+pointer(1,node=30),raw+pointer(1),pointer(1)+pointer(0),pointer(0,point=(160,168))+pointer(1),raw+'derp-native launch view=6 status=0 producer=1 app=4 reopen=false\n',raw+'input-dispatch command=ViewFocus { window: Some(WindowId(NodeId(17))), active: true } result=Ok(Completed)\n',control(down=False)+raw]:
+  for bad in [pointer(0,modifiers=0)+pointer(1,modifiers=0),pointer(0,modifiers=4)+pointer(1,modifiers=4),pointer(0,node=30)+pointer(1,node=30),raw+pointer(1),pointer(1)+pointer(0),pointer(0,point=(160,168))+pointer(1),raw+'derp-native launch view=6 status=0 producer=1 app=4 reopen=false\n',raw+'input-dispatch command=ViewFocus { window: Some(WindowId(NodeId(17))), active: true } result=Ok(Completed)\n',control(down=False)+raw]:
    with self.subTest(bad=bad),self.assertRaises(ValueError):gate.selection_pointer(bad,17,(160,206),after=0)
 
 class SelectedRaster(unittest.TestCase):
@@ -41,7 +41,7 @@ class SelectedRaster(unittest.TestCase):
   with self.assertRaises(ValueError):g.selection_park_point(bad,fixtures.data.serial(bad),3,fixtures.shell,fixtures.receipt,baseline,names,fixtures.ppm.row_centers)
  def test_park_requires_exact_same_target_zero_buttons_modifiers_and_single_move(self):
   raw='input-dispatch command=ViewPointer { window: Some(WindowId(NodeId(17))), kind: 2, x: 360, y: 18, button: 0, buttons: 0, modifiers: 0, dx: 0, dy: 0 } result=Ok(Completed)\n';self.assertEqual(gate.selection_park(raw,17,after=0)['point'],[408,142])
-  for bad in [raw+raw,raw.replace('buttons: 0','buttons: 1'),raw.replace('modifiers: 0','modifiers: 4'),raw.replace('x: 360','x: 361'),raw.replace('NodeId(17)','NodeId(30)'),pointer(1)+raw]:
+  for bad in [raw+raw,raw.replace('buttons: 0','buttons: 1'),raw.replace('modifiers: 0','modifiers: 4'),raw.replace('modifiers: 0','modifiers: 2'),raw.replace('x: 360','x: 361'),raw.replace('NodeId(17)','NodeId(30)'),pointer(1)+raw]:
    with self.assertRaises(ValueError):gate.selection_park(bad,17,after=0)
 
 class ControllerOrder(unittest.TestCase):
@@ -63,7 +63,7 @@ class ControllerOrder(unittest.TestCase):
    if not down:self.assertTrue(state['delivered'],'mutant released Ctrl without waiting for pointer')
    sent=time.monotonic_ns();after=len(state['serial']);state['held']=down;state['events'].append(('ctrl',down));state['serial']+=control(token=49 if down else 50,down=down);completed[view]=time.monotonic_ns();physical.append({'view':view,'code':'ctrl','down':down,'token':49 if down else 50,'serial_after':after,'sent_ns':sent,'completed_seen_ns':completed[view]});i=19 if down else 23;qmp[i]={'execute':'input-send-event','arguments':{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':'ctrl'}}}]},'id':i}
   def click(x,y):
-   self.assertTrue(state['held']);state['events'].append('click');state['serial']+=pointer(0,modifiers=0 if bad_pointer else 4,point=(x-48,y-124))+pointer(1,modifiers=0 if bad_pointer else 4,point=(x-48,y-124));changed(38);platform=load('controller_platform',ROOT/'apps/derp/native_platform.py');px,py=platform.pointer(x,y,1024,768);packets=[{'events':[{'type':'abs','data':{'axis':'x','value':px}},{'type':'abs','data':{'axis':'y','value':py}}]},*[{'events':[{'type':'btn','data':{'button':'left','down':down}}]}for down in(True,False)]]
+   self.assertTrue(state['held']);state['events'].append('click');state['serial']+=pointer(0,modifiers=0 if bad_pointer else 2,point=(x-48,y-124))+pointer(1,modifiers=0 if bad_pointer else 2,point=(x-48,y-124));changed(38);platform=load('controller_platform',ROOT/'apps/derp/native_platform.py');px,py=platform.pointer(x,y,1024,768);packets=[{'events':[{'type':'abs','data':{'axis':'x','value':px}},{'type':'abs','data':{'axis':'y','value':py}}]},*[{'events':[{'type':'btn','data':{'button':'left','down':down}}]}for down in(True,False)]]
    for i,packet in zip([20,21,22],packets):qmp[i]={'execute':'input-send-event','arguments':packet,'id':i}
    return[20,21,22]
   def point(x,y):
