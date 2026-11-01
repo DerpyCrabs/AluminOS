@@ -158,7 +158,7 @@ public:u64 m_id=1;bool m_open=true;Vector<int>m_inputs;GC::Ptr<Interaction>m_int
  void* m_front=nullptr;void*m_back=nullptr;std::function<void()>on_error,on_input_finished,on_title,on_url;
  Heap& heap(){return heap_instance;}void close();u64 id(){return m_id;}bool rendering_retired(){return !m_open&&!m_retiring_navigable;}void page_did_close_top_level_traversable(){events.push_back("traversable-destroyed");if(on_traversable_closed)on_traversable_closed();}
 };
-static Vector<GC::Root<ShellView>>views,retired_views;static Ids pending_keys,retirement_barriers,stopped_views;static bool collection_requested=false;static int64_t next_collection_ms=0,current_ms=0;
+static Vector<GC::Root<ShellView>>views,retired_views;static Ids pending_keys,retirement_barriers,stopped_views;static bool collection_requested=false,retirement_wake_pending=false;static int64_t next_collection_ms=0,current_ms=0;
 static int native_finishes=0,native_cancels=0,active_callback_holds=0;static bool accept_barrier=true;static std::deque<std::function<void()>>owner_queue;
 void aluminos_browser_v1_assert_owner_thread(){}constexpr int ALUMINOS_BROWSER_NETWORK_CANCELLED=6;
 void aluminos_browser_v1_request_cancel(u64){++native_cancels;}
@@ -166,6 +166,8 @@ void aluminos_browser_v1_response_finish(u64 id,int error){assert(error==6);++na
 using AluminosBrowserTask=std::function<void()>;
 namespace AluminOSBrowser{template<class F>AluminosBrowserTask owned_task(F f){return f;}}
 u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask task){if(!accept_barrier){events.push_back("barrier-rejected");return 0;}owner_queue.push_back(move(task));return 1;}
+static Vector<AluminosBrowserTask>delayed_wakes;
+u64 aluminos_browser_v1_enqueue_after(u64,AluminosBrowserTask task){delayed_wakes.append(move(task));return delayed_wakes.size();}
 namespace AK{struct MonotonicTime{static MonotonicTime now(){return {};}int64_t milliseconds(){return current_ms;}};}
 #include "upstream.inc"
 #include "browsing-context.inc"

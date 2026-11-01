@@ -54,6 +54,7 @@ bool valid_key(u32 key) {
 }
 
 bool collection_requested=false;
+bool retirement_wake_pending=false;
 i64 next_collection_ms=0;
 extern "C" u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask);
 u64 last_view = 1;
@@ -366,7 +367,9 @@ extern "C" void aluminos_shell_v1_collect_retired()
 extern "C" uint32_t aluminos_shell_v1_retirement_due()
 {
     aluminos_browser_v1_assert_owner_thread();
-    return collection_requested && !retired_views.is_empty() && AK::MonotonicTime::now().milliseconds()>=next_collection_ms;
+    // Let the outstanding wake retire before advancing the next deadline.
+    // Otherwise unrelated long work can leave its old wake too early.
+    return collection_requested && !retirement_wake_pending && !retired_views.is_empty() && AK::MonotonicTime::now().milliseconds()>=next_collection_ms;
 }
 extern "C" [[clang::disable_tail_calls]] void aluminos_shell_v1_collect_retired_at_boundary()
 {
@@ -377,6 +380,14 @@ extern "C" [[clang::disable_tail_calls]] void aluminos_shell_v1_collect_retired_
     if (now<next_collection_ms) return;next_collection_ms=now+250;
     Web::Bindings::main_thread_vm().heap().collect_garbage();
     schedule_retirement_barriers();
+    // Return to this outer boundary even when the engine has no other work.
+    // The callback carries no view/GC root and never collects on its stack.
+    if (!retirement_wake_pending && retirement_barriers.size()<retired_views.size()) {
+        retirement_wake_pending=true;
+        aluminos_browser_v1_enqueue_after(250,AluminOSBrowser::owned_task([] {
+            retirement_wake_pending=false;
+        }));
+    }
 }
 extern "C" uint32_t aluminos_shell_v1_create(uint64_t id,uint32_t width,uint32_t height,
     uint8_t const* html,size_t length,AluminOSShell::ShellView::InstallBindings install)
