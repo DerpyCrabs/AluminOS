@@ -227,10 +227,22 @@ def main():
                             deadline = time.monotonic()+seconds; attempt = 0
                             while True:
                                 if options.alt_tab_controls:shell_switching.native_failure(text(),name,diagnose)
-                                if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text(): raise RuntimeError(text()[-3000:])
+                                if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text():
+                                    tail=text()[-3000:]
+                                    try:diagnose(name)
+                                    except BaseException as error:
+                                        with (out/'native-failure-diagnostics.jsonl').open('a') as failures:
+                                            failures.write(json.dumps({'stage':name,'native_error':tail,'diagnostic_error':repr(error)})+'\n')
+                                    finally:raise RuntimeError(tail)
                                 frame = capture(f'{name}-{attempt}.ppm'); attempt += 1
                                 if options.alt_tab_controls:shell_switching.native_failure(text(),name,diagnose)
-                                if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text(): raise RuntimeError(text()[-3000:])
+                                if 'TEST FAIL' in text() or 'VERIFICATION FAILED' in text():
+                                    tail=text()[-3000:]
+                                    try:diagnose(name)
+                                    except BaseException as error:
+                                        with (out/'native-failure-diagnostics.jsonl').open('a') as failures:
+                                            failures.write(json.dumps({'stage':name,'native_error':tail,'diagnostic_error':repr(error)})+'\n')
+                                    finally:raise RuntimeError(tail)
                                 checked_serial=text()
                                 try:value=predicate(frame,checked_serial)
                                 except ValueError as error:
