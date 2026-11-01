@@ -135,7 +135,8 @@ Spark2 raw results are retained under
 focus change. `seat-state05.log` retains the combined asynchronous-focus/output
 reset failure; `seat-state06.log` passes all 45 input/route tests after correcting
 late muted-Alt cancellation reset. The complete Desktop suite passes in
-`model04.log` (56 tests); the ARM kernel typecheck passes in
+`model05.log` (56 tests); the ARM kernel typecheck passes in
 `kernel-check01.log` using already frozen read-only browser inputs. `policy01.log`
-retains two baseline fixture-budget omissions corrected on newer main. No new
+retains two baseline fixture-budget omissions corrected on newer main;
+`policy02.log` passes after rebasing onto c2503110. No new
 Alt+Tab guest/runtime acceptance or candidate promotion is claimed here.
