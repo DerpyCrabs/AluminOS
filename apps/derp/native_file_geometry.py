@@ -42,6 +42,23 @@ def background(frame,body):
  x,y,w,h=body;pixels=frame[2];width=frame[0]
  return bytes(value for px,py in [(x+4,y+4),(x+w-5,y+4),(x+4,y+h-5),(x+w-5,y+h-5)]for value in pixels[(int(py)*width+int(px))*3:(int(py)*width+int(px))*3+3])
 
+def body_matches(frame,source,count,nonuniform,regions,shell):
+ # Ownership still requires the exact native source/scanout fingerprint. The
+ # 8x8 grid can miss sparse text; inspect only this closed profile's body,
+ # never its title, resize handle or desktop. This is not a text-content test.
+ width,height,pixels=frame
+ if len(pixels)!=width*height*3 or count<64:return False
+ try:
+  if shell.fingerprint(pixels,width,height,regions)!=(source,count):return False
+ except ValueError:return False
+ if (width,height)!=(1024,768)or regions!=BODY_REGIONS or count!=128:return nonuniform
+ x,y,_,_=regions[0];color=pixels[(y*width+x)*3:(y*width+x)*3+3]
+ for x,y,w,h in regions:
+  uniform=color*w
+  for row in range(y,y+h):
+   if pixels[(row*width+x)*3:(row*width+x+w)*3]!=uniform:return True
+ return False
+
 def _title_signature(frame,rect,active):
  x,y,w,h=rect
  if min(x,y)<0 or w<240 or h!=36 or x+w>frame[0]or y+h>frame[1]:return False
@@ -81,7 +98,7 @@ class Geometry:
   require(type(view)is int and view>=3,'native app identity required');launches=[m for m in _LAUNCH.finditer(serial)if int(m[1])==view]
   require(len(launches)==1 and not re.search(rf'\b(?:derp-native closed|Shell retirement cancel) view={view}(?=\s|$)',serial),'native app missing/ambiguous/closing/closed')
   bodies=[m for m in shell.PATTERN.finditer(serial)if m[1]=='body'and int(m[2])==view];require(bodies,'native target body missing');target=bodies[-1];require(target.start()>launches[0].end(),'target body predates native admission');proof=shell.proofs(target[0])[0];_,source,count,nonuniform,regions=proof
-  require(regions==BODY_REGIONS and nonuniform and count>=64 and shell.fingerprint(frame[2],1024,768,regions)==(source,count),'current complete target body differs')
+  require(regions==BODY_REGIONS and body_matches(frame,source,count,nonuniform,regions,shell),'current complete target body differs')
   # Proofs are retained per view. Reject a newer live owner at this same body,
   # rather than lending an older identical Library raster to the wrong view.
   admitted=[int(m[1])for m in _LAUNCH.finditer(serial)]

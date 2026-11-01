@@ -142,9 +142,7 @@ def current_body(frame,serial,view,shell,*,after=0):
     matches=[m for m in shell.PATTERN.finditer(serial)if m[1]=='body'and int(m[2])==view]
     if not matches or matches[-1].start()<after:return False
     proof=shell.proofs(matches[-1][0])[0];_,source,count,nonuniform,regions=proof
-    if not nonuniform or count<64:return False
-    actual,samples=shell.fingerprint(frame[2],frame[0],frame[1],regions)
-    return actual==source and samples==count
+    return geometry.body_matches(frame,source,count,nonuniform,regions,shell)
 
 def review_record(raw,expected,digest,body=None):
     import json

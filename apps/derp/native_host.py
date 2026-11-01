@@ -108,7 +108,7 @@ def main():
                     started=time.monotonic_ns();path=out/name;call('screendump',{'filename':str(path)});frame=ppm.parse_ppm(path.read_bytes())
                     record={'capture':name,'started_ns':started,'finished_ns':time.monotonic_ns(),'width':frame[0],'height':frame[1],'rgb_sha256':hashlib.sha256(frame[2]).hexdigest()};observations[name]=record;observation.clear();observation.update(record);(out/'capture-metadata.json').write_text(json.dumps(observations,indent=2)+'\n');return frame
                 def loaded(frame,s,view):
-                    if not(frame[:2]==(1024,768)and platform.display_ready(*frame[:2],s)and shell.match_body(*frame,s,view=view)and receipt.popup_ready(frame,s,None,0,shell)):return False
+                    if not(frame[:2]==(1024,768)and platform.display_ready(*frame[:2],s)and (shell.match_body(*frame,s,view=view)if file_geometry is None else files.current_body(frame,s,view,shell))and receipt.popup_ready(frame,s,None,0,shell)):return False
                     if file_geometry is None:return True
                     if not files.current_body(frame,s,view,shell):return False
                     if view<3:return True

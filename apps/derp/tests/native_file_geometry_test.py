@@ -61,4 +61,45 @@ class ClosedGeometry(unittest.TestCase):
   self.assertTrue(self.g.normal(self.f,self.s,3,shell,receipt,baseline,1,lambda *_:[180]))
  def test_wrong_profile_not_general_gray_acceptance(self):
   with self.assertRaises(ValueError):geometry.Geometry('0'*64)
+class SparseBody(unittest.TestCase):
+ def test_sparse_body_missed_by_grid_still_requires_exact_latest_fingerprint(self):
+  gate=load('sparse_grid_gate',ROOT/'apps/derp/native_file_gate.py');f=frame();s=serial(f).replace('nonuniform=true','nonuniform=false',1)
+  self.assertTrue(gate.current_body(f,s,3,shell));self.assertEqual(geometry.Geometry(geometry.UI_MANIFEST).body(f,s,3,shell,receipt),BODY)
+  self.assertFalse(gate.current_body(f,s,4,shell));self.assertFalse(gate.current_body(f,s,3,shell,after=len(s)))
+  pixels=bytearray(f[2]);paint(pixels,(48,124,1,1),(99,0,0));changed=(1024,768,bytes(pixels));self.assertFalse(gate.current_body(changed,s,3,shell))
+  with self.assertRaises(ValueError):geometry.Geometry(geometry.UI_MANIFEST).body(f,s+proof('body',3,REGIONS,changed[2]),3,shell,receipt)
+ def test_uniform_body_cannot_borrow_nonuniform_chrome_or_pixels_outside_regions(self):
+  gate=load('uniform_body_gate',ROOT/'apps/derp/native_file_gate.py');pixels=bytearray(frame()[2])
+  for region in REGIONS:paint(pixels,region,(24,24,24))
+  # Focused title, resize handle and colored desktop remain nonuniform outside.
+  f=(1024,768,bytes(pixels));s=serial(f).replace('nonuniform=true','nonuniform=false',1)
+  self.assertFalse(gate.current_body(f,s,3,shell))
+  self.assertFalse(gate.current_body(f,s.replace('nonuniform=false','nonuniform=true',1),3,shell))
+  with self.assertRaises(ValueError):geometry.Geometry(geometry.UI_MANIFEST).body(f,s,3,shell,receipt)
+ def test_current_popup_does_not_make_sparse_body_eligible(self):
+  gate=load('popup_sparse_gate',ROOT/'apps/derp/native_file_gate.py');f=frame();s=serial(f,overlay=[(0,0,1024,40),TITLE,HANDLE,(650,53,360,376)]).replace('nonuniform=true','nonuniform=false',1)
+  self.assertTrue(gate.current_body(f,s,3,shell)) # Body ownership and popup policy are separate.
+  with self.assertRaises(ValueError):geometry.Geometry(geometry.UI_MANIFEST).body(f,s,3,shell,receipt)
+ def test_actual_payload_all_compatible_prefixes_keep_path_ready_and_geometry_checks(self):
+  import os,json,hashlib,ast,re
+  from urllib.parse import quote
+  cap=os.environ.get('ALUMINOS_SPARSE_PAYLOAD_REPLAY')
+  if cap is None:self.skipTest('actual retained capsule required')
+  cap=Path(cap);raw=(cap/'native-files-08-text-137.ppm').read_bytes();self.assertEqual(hashlib.sha256(raw).hexdigest(),'777917b598a1fb3117aa7fc0ad433ce6be1823c1d323340e8b2d8134dded2cf4')
+  ppm=load('sparse_ppm',ROOT/'tests/desktop-ux/oracle.py');gate=load('sparse_actual_gate',ROOT/'apps/derp/native_file_gate.py');native=load('sparse_actual_native',ROOT/'apps/derp/native_oracle.py');platform=load('sparse_actual_platform',ROOT/'apps/derp/native_platform.py');f=ppm.parse_ppm(raw);trace=(cap/'serial.log').read_text(errors='replace');after=json.loads((cap/'actions.json').read_text())['native-files-07-open-text'];metadata=json.loads((cap/'capture-metadata.json').read_text())['native-files-08-text-137.ppm']
+  self.assertNotIn('serial_end',metadata) # Old failure lacks an exact capture boundary; never invent it.
+  self.assertTrue(gate.fresh_observation(metadata,f,metadata['started_ns']-1));self.assertFalse(gate.fresh_observation(metadata,f,metadata['started_ns']))
+  host=ast.parse((ROOT/'apps/derp/native_host.py').read_text());loaded=next(n for n in ast.walk(host)if isinstance(n,ast.FunctionDef)and n.name=='loaded');env={'platform':platform,'shell':shell,'receipt':receipt,'files':gate,'file_geometry':geometry.Geometry(geometry.UI_MANIFEST)};exec(compile(ast.Module(body=[loaded],type_ignores=[]),'actual-native-host-loaded','exec'),env)
+  driver=gate.Driver({'loaded':env['loaded'],'geometry':env['file_geometry'],'shell':shell,'receipt':receipt});tree=ast.parse((ROOT/'apps/derp/native_file_gate.py').read_text());method=next(n for n in ast.walk(tree)if isinstance(n,ast.FunctionDef)and n.name=='open_text');predicate=next(n for n in ast.walk(method)if isinstance(n,ast.Lambda)and any(isinstance(x,ast.NamedExpr)for x in ast.walk(n)));scope={'launch':gate.launch,'after':after,'c':{'native':native,'receipt':receipt},'path':'Source/payload.txt','quote':quote,'self':driver};check=eval(compile(ast.Expression(body=predicate),'actual-open-text-predicate','eval'),scope)
+  prefixes=[]
+  for end in [m.end()for m in re.finditer('\n',trace)if m.end()>after]:
+   serial=trace[:end]
+   if gate.launch(serial,after)==6 and native.ready_for_view(serial,6)and receipt.response(serial,'GET','/api/files/text?path=Source%2Fpayload.txt',after=after):prefixes.append(serial)
+  self.assertEqual(len(prefixes),48)
+  for serial in prefixes:
+   self.assertTrue(check(f,serial));scope['path']='Source/other.txt';self.assertFalse(check(f,serial));scope['path']='Source/payload.txt'
+   self.assertFalse(check(f,re.sub(r'derp-native ready view=6(?=\s|$)','derp-native ready view=99',serial)))
+   self.assertFalse(check(f,serial.replace('derp-native launch view=6 ','derp-native launch view=99 ')))
+  serial=prefixes[-1];pixels=bytearray(f[2]);paint(pixels,(48,124,1,1),(99,0,0));changed=(1024,768,bytes(pixels));self.assertFalse(check(changed,serial));self.assertFalse(check(f,serial+proof('body',6,REGIONS,changed[2])))
+  overlay=[(0,0,1024,40),TITLE,HANDLE,(650,53,360,376)];popup=f'shell-regions count={len(overlay)}\n'+''.join(f'shell-region x={x} y={y} width={w} height={h}\n'for x,y,w,h in overlay)+proof('overlay',2,overlay,f[2]);self.assertFalse(check(f,serial+popup))
 if __name__=='__main__':unittest.main()
