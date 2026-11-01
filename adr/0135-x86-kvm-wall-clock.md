@@ -1,8 +1,8 @@
 # ADR 0135: Explicit owned x86 KVM wall-clock pairing
 
-Status: proposed implementation checkpoint, pending coordinator review; no guest
-or default adoption. This records exact unsafe boundary/ceiling requests, not
-blanket approval. ADR0053's finite300/450-second policies remain unchanged.
+Status: implementation boundary reviewed; runtime integration and guest
+qualification pending. This accepts only the individually described ownership
+and unsafe sites below. ADR0053's finite300/450-second policies remain unchanged.
 
 ## Contract and ownership
 
@@ -109,3 +109,10 @@ validity and exact single-CPU KVM argv/bundle proof. Legacy ClockWindow remains
 exact. No shared QMP/workspace edits are included. Before image16 or a guest,
 review this boundary and the separate adapter/host-window integration hunks;
 then freeze exact image15 plus approved clock delta and review all image pins.
+
+Coordinator review independently executed the eight protocol tests, inert ABI
+and extracted evidence-hook controls, six fresh-window tests, candidate/network
+tests, seven board-clock tests and source policy against commit `a41d0a53` on
+mind. Evidence is retained in
+`AluminOS-clock-parent-review-20261101/target/clock-parent01/`.
+The actual hypercall and long-running guest remain unqualified.
