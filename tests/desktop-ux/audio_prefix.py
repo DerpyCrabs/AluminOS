@@ -1,7 +1,7 @@
-"""Observe exactly the bytes parsed by the existing live-WAV oracle.
+"""Exact live-WAV observations and typed baseline/new-PCM accounting.
 
-Classifications are diagnostic only. No retry, parser replacement, readiness
-decision, producer flush, waveform threshold or guest operation belongs here.
+Diagnostic labels do not qualify playback. The existing parser and complete
+waveform checks remain authoritative; no producer control or mode selector.
 """
 import hashlib
 import json
@@ -9,6 +9,122 @@ import os
 from pathlib import Path
 import stat
 import time
+from dataclasses import dataclass,field
+
+
+@dataclass(frozen=True)
+class PCMFormat:
+    rate:int
+    channels:int
+    sample_bits:int
+    block_align:int
+
+    @classmethod
+    def parsed(cls,info):return cls(*(info[k] for k in ('rate','channels','sample_bits','block_align')))
+
+
+# Exactly the existing complete-waveform qualifier's format, not a selector.
+QUALIFIED_PCM=PCMFormat(44100,2,16,4)
+
+
+@dataclass(frozen=True)
+class KnownPCM:
+    format:PCMFormat
+    frames:int
+    data_offset:int
+    snapshot:bytes=field(repr=False)
+    receipt:str
+
+    def summary(self):
+        return {'state':'known-pcm','frames':self.frames,'format':dict(self.format.__dict__),
+                'observed_extent_bytes':len(self.snapshot),'snapshot_sha256':hashlib.sha256(self.snapshot).hexdigest(),'receipt':self.receipt}
+
+
+@dataclass(frozen=True)
+class Unknown:
+    reason:str
+    snapshot:bytes|None=field(repr=False)
+    receipt:str
+
+    def summary(self):
+        return {'state':'unknown','frames':None,'format':None,'reason':self.reason,
+                'observed_extent_bytes':None if self.snapshot is None else len(self.snapshot),
+                'snapshot_sha256':None if self.snapshot is None else hashlib.sha256(self.snapshot).hexdigest(),'receipt':self.receipt}
+
+
+class AudioContractError(RuntimeError):pass
+
+
+def baseline(source,output,parser):
+    """Pre-action observation: only a successful parse measures frame count.
+
+    Expected parser rejection is Unknown, never measured zero. I/O/evidence
+    errors and unexpected parser exceptions remain failures. No producer reread.
+    """
+    captured=None;rejection=None
+    def parse(data):
+        nonlocal captured,rejection
+        captured=data
+        try:return parser(data)
+        except ValueError as error:rejection=error;raise
+    try:observation=observe(source,output,parse)
+    except ValueError as error:
+        if error is not rejection:raise
+        # A complete evidence receipt is required before allowing Unknown.
+        receipt=Path(output)/'receipt.json';json.loads(receipt.read_text())
+        return Unknown(str(error),captured,str(receipt))
+    receipt=Path(output)/'receipt.json';recorded=json.loads(receipt.read_text())
+    if observation is None:return Unknown(recorded['classification'],None,str(receipt))
+    data,info=observation
+    return KnownPCM(PCMFormat.parsed(info),info['observed_frames'],info['data_offset'],data,str(receipt))
+
+
+@dataclass(frozen=True)
+class PCMProgress:
+    format:PCMFormat
+    fence:int
+    payload:bytes=field(repr=False)
+    baseline_state:str
+
+    @property
+    def frames(self):return len(self.payload)//self.format.block_align
+
+    def summary(self):
+        return {'baseline_state':self.baseline_state,'new_payload_start':self.fence,
+                'new_payload_bytes':len(self.payload),'new_frames':self.frames,
+                'payload_sha256':hashlib.sha256(self.payload).hexdigest()}
+
+
+class LivePCMContract:
+    """Existing audio action: qualify only newly observable PCM after baseline.
+
+    This internal contract is not an optional mode. Unknown uses a conservative
+    raw-byte extent fence; it never invents a baseline frame count. Known PCM
+    also requires its previous payload to remain an unchanged prefix.
+    """
+    def __init__(self,initial):
+        if not isinstance(initial,(KnownPCM,Unknown)):raise TypeError('typed audio baseline required')
+        if isinstance(initial,KnownPCM) and initial.format!=QUALIFIED_PCM:
+            raise AudioContractError('audio baseline format differs from existing waveform qualifier')
+        self.initial=initial
+
+    def progress(self,data,info):
+        format=PCMFormat.parsed(info)
+        if format!=QUALIFIED_PCM:raise AudioContractError('audio output PCM format changed or unsupported')
+        offset=info['data_offset'];align=format.block_align
+        if isinstance(self.initial,KnownPCM):
+            old=self.initial.snapshot[self.initial.data_offset:]
+            if data[offset:offset+len(old)]!=old:raise AudioContractError('preexisting PCM payload changed or truncated')
+            fence=offset+len(old);state='known-pcm'
+        else:
+            # Byte extent is observed evidence, NOT a measured frame baseline.
+            if self.initial.snapshot is None:fence=offset
+            else:fence=offset+(max(0,len(self.initial.snapshot)-offset)+align-1)//align*align
+            state='unknown'
+        if len(data)<fence:raise AudioContractError('audio capture shrank below pre-action extent')
+        payload=data[fence:]
+        if len(payload)%align:raise AudioContractError('new PCM payload is not frame aligned')
+        return PCMProgress(format,fence,payload,state)
 
 
 def metadata(operation):

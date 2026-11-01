@@ -167,15 +167,17 @@ class Snapshot(unittest.TestCase):
 class FlowEvidence(unittest.TestCase):
     def instance(self,root,enabled):
         instance=flow.Flow.__new__(flow.Flow);instance.out=root/'out';instance.out.mkdir()
-        instance.s=SimpleNamespace(run=str(root));instance.stop=strict_stop.StopState(enabled)
+        instance.s=SimpleNamespace(run=str(root),serial=lambda:'');instance.stop=strict_stop.StopState(enabled)
         instance.open_file=Mock(side_effect=RuntimeError('after baseline'));instance.close=Mock();instance.capture_cost=[]
         return instance
-    def test_strict_zero_incomplete_malformed_still_stop_before_audio_open(self):
+    def test_zero_incomplete_rejected_baseline_remains_unknown_not_measured_zero(self):
         for data in (b'',b'RIF',b'bad header'):
             with self.subTest(data=data),tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary);(root/'audio.wav').write_bytes(data);instance=self.instance(root,True)
-                with self.assertRaisesRegex(ValueError,'not PCM WAV'):instance.audio()
-                self.assertEqual(instance.stop.primary['where'],'audio-prefix');instance.open_file.assert_not_called()
+                with self.assertRaisesRegex(RuntimeError,'after baseline'):instance.audio()
+                instance.open_file.assert_called_once();self.assertFalse(instance.stop.stopped)
+                baseline=json.loads((instance.out/'audio-baseline.json').read_text())
+                self.assertEqual(baseline['state'],'unknown');self.assertIsNone(baseline['frames'])
                 self.assertEqual(next(instance.out.rglob('snapshot.bin')).read_bytes(),data)
     def test_legacy_invalid_baseline_still_continues_and_missing_valid_zero_do_not_stop(self):
         for data,enabled in [(b'bad header',False),(None,True),(wav(),True)]:
@@ -192,7 +194,8 @@ class FlowEvidence(unittest.TestCase):
             instance.painted=Mock(return_value=True);instance.close=Mock()
             def open_file(path,label,predicate,timeout):
                 self.assertEqual((path,label,timeout),('arm-tone.wav','audio-open-output',45))
-                source.write_bytes(live);self.assertTrue(predicate(None,'',9));return {'view':9}
+                serial='AUDIO-CONSUMER begin worker=7 rate=48000 channels=2\nAUDIO-CONSUMER end frames=192000 completed=192000 nonzero=383360\n'
+                source.write_bytes(live);self.assertTrue(predicate(None,serial,9));return {'view':9}
             instance.open_file=Mock(side_effect=open_file)
             with patch.object(flow.audio,'check_wave',return_value={'existing_qualifier':True}) as qualify:result=instance.audio()
             receipts=[json.loads(p.read_text()) for p in sorted(instance.out.rglob('receipt.json'))]

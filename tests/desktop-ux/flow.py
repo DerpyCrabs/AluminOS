@@ -417,31 +417,41 @@ class Flow:
             strict_stop.fail(self,error,'text');raise
         finally:
             if not strict_stop.stopped(self):self.close(view)
-    def audio_snapshot(self,path,phase):
+    def audio_evidence(self,phase):
         sequence=getattr(self,'audio_snapshot_sequence',0);self.audio_snapshot_sequence=sequence+1
-        return audio_prefix.observe(path,self.out/'audio-prefix-observations'/f'{sequence:04d}-{phase}',oracle.wave_prefix)
+        return self.out/'audio-prefix-observations'/f'{sequence:04d}-{phase}'
+    def audio_snapshot(self,path,phase):
+        return audio_prefix.observe(path,self.audio_evidence(phase),oracle.wave_prefix)
     def audio(self):
         run_dir=Path(getattr(self.s,'run',getattr(self.s,'base',self.out.parent)))
         waveform=run_dir/'audio.wav'
-        before_frames=0
         try:
-            baseline=self.audio_snapshot(waveform,'baseline')
-            if baseline is not None:before_frames=baseline[1]['observed_frames']
-        except ValueError as error:
-            if getattr(getattr(self,'stop',None),'enabled',False):
-                strict_stop.fail(self,error,'audio-prefix');raise
+            baseline=audio_prefix.baseline(waveform,self.audio_evidence('baseline'),oracle.wave_prefix)
+            audio_prefix.record(self.out/'audio-baseline.json',baseline.summary())
+            contract=audio_prefix.LivePCMContract(baseline)
+        except BaseException as error:
+            strict_stop.fail(self,error,'audio-baseline');raise
+        serial_offset=len(self.s.serial())
         qualified={}
         def played(frame,serial,view):
             observation=self.audio_snapshot(waveform,'playback')
             if observation is None:return False
             data,info=observation
-            if not info['nonzero'] or info['observed_frames']-before_frames<info['rate']*3.9:return False
+            progress=contract.progress(data,info)
+            if not progress.payload or not any(progress.payload) or progress.frames<info['rate']*3.9:return False
             # QEMU updates RIFF lengths on close. Preserve actual prefix bytes
             # and finalize only this owned copy, then run the unchanged full
             # four-second440Hz/opposite-channel waveform qualifier.
-            checkpoint=self.out/f'audio-prefix-{len(self.capture_cost):03}.wav';copy=bytearray(data)
-            struct.pack_into('<I',copy,4,len(copy)-8);struct.pack_into('<I',copy,info['data_offset']-4,info['observed_data_bytes']);checkpoint.write_bytes(copy)
-            qualified.update(format=info,waveform=audio.check_wave(checkpoint),checkpoint=str(checkpoint))
+            checkpoint=self.out/f'audio-prefix-{len(self.capture_cost):03}.wav';copy=bytearray(data[:info['data_offset']]+progress.payload)
+            struct.pack_into('<I',copy,4,len(copy)-8);struct.pack_into('<I',copy,info['data_offset']-4,len(progress.payload));checkpoint.write_bytes(copy)
+            qualified.update(format=info,baseline=baseline.summary(),progress=progress.summary(),waveform=audio.check_wave(checkpoint),checkpoint=str(checkpoint))
+            worker,ends=audio.native_cycles(serial[serial_offset:],1)
+            frames,completed,nonzero=ends[0]
+            # Same complete-source window used by the existing native media
+            # oracle; normal playback retires192000 (the probe may pad480).
+            if not (192000<=frames<=193440 and frames%480==0 and completed==frames and nonzero==383360):
+                raise ValueError('native audio did not retire the complete fixed source')
+            qualified['native_output']={'worker':worker,'frames':frames,'completed':completed,'nonzero':nonzero}
             return self.painted(frame,serial,view)
         opened=self.open_file('arm-tone.wav','audio-open-output',played,timeout=45)
         view=opened['view']

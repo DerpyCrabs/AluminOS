@@ -121,11 +121,12 @@ class FlowStop(unittest.TestCase):
                 # Existing stat failure in the body is also terminal before finally.
                 with self.assertRaises(OSError):instance.audio()
             instance.close.assert_not_called();self.assertTrue(instance.stop.stopped)
-    def test_invalid_existing_audio_prefix_stops_before_open_in_strict_mode(self):
+    def test_unexpected_audio_parser_exception_stops_before_open_in_strict_mode(self):
         with tempfile.TemporaryDirectory() as temporary:
             instance=self.instance();instance.out=Path(temporary);instance.s.run=temporary
             (instance.out/'audio.wav').write_bytes(b'invalid existing prefix');instance.open_file=Mock()
-            with self.assertRaises(ValueError):instance.audio()
+            with patch.object(flow.oracle,'wave_prefix',side_effect=RuntimeError('unexpected parser failure')):
+                with self.assertRaisesRegex(RuntimeError,'unexpected parser failure'):instance.audio()
             instance.open_file.assert_not_called();self.assertTrue(instance.stop.stopped)
     def test_cleanup_stops_after_first_close_default_keeps_order(self):
         for enabled in (True,False):

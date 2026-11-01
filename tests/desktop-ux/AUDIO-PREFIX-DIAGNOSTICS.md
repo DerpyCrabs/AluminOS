@@ -1,5 +1,9 @@
 # Exact audio-prefix observations
 
+This records the earlier evidence-only checkpoint. The subsequent
+[live baseline bug fix](AUDIO-BASELINE-FIX.md) supersedes its caller-policy
+proposal; exact snapshot/parser-input evidence remains unchanged.
+
 This source checkpoint adds evidence only. The consumed rf02 fixture, old HOST943,
 admission920, guest, WAV, captures and unqualified result remain untouched. No
 producer, runtime, OS, ARM runner or gateway change, guest/build/schema/service,
