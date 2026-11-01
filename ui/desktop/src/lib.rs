@@ -251,11 +251,14 @@ impl Desktop {
         self.visible_body_regions_for(id,&self.shell_interactive,GeometryProjection::default(),None)
     }
     fn visible_body_regions_for(&self,id:WindowId,interactive:&[Rect],prospective:GeometryProjection,raised:Option<WindowId>)->Result<Vec<Rect>,Error> {
+        self.visible_body_regions_in(id,interactive,prospective,self.ordered_windows(raised))
+    }
+    fn visible_body_regions_in<'a>(&'a self,id:WindowId,interactive:&[Rect],prospective:GeometryProjection,order:impl Iterator<Item=&'a Window>)->Result<Vec<Rect>,Error> {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let b=projected_bounds(&self.windows[i],prospective);
         let mut body=Vec::new();body.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         body.push(Rect{y:b.y+36,height:b.height-36,..b});
-        for upper in self.ordered_windows(raised).skip_while(|w|w.id!=id).skip(1) {body=subtract_regions(body,projected_bounds(upper,prospective))?;}
+        for upper in order.skip_while(|w|w.id!=id).skip(1) {body=subtract_regions(body,projected_bounds(upper,prospective))?;}
         for overlay in interactive {body=subtract_regions(body,*overlay)?;}
         Ok(body)
     }
@@ -282,11 +285,14 @@ impl Desktop {
         Ok(())
     }
     fn prepare_shell_regions(&self,image:&Image,interactive:&[Rect],force:bool,prospective:GeometryProjection,raised:Option<WindowId>)->Result<Option<PreparedShellRegions>,Error> {
+        self.prepare_shell_regions_in(image,interactive,force,prospective,self.ordered_windows(raised))
+    }
+    fn prepare_shell_regions_in<'a>(&'a self,image:&Image,interactive:&[Rect],force:bool,prospective:GeometryProjection,order:impl Iterator<Item=&'a Window>+Clone)->Result<Option<PreparedShellRegions>,Error> {
         let mut regions=Vec::new();regions.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         let (width,height)=prospective.output.unwrap_or((self.width,self.height));
         regions.push(Rect{x:0,y:0,width:width.min(image.width()),height:height.min(image.height())});
-        for w in self.ordered_windows(raised) {
-            for visible in self.visible_body_regions_for(w.id,interactive,prospective,raised)? {regions=subtract_regions(regions,visible)?;}
+        for w in order.clone() {
+            for visible in self.visible_body_regions_in(w.id,interactive,prospective,order.clone())? {regions=subtract_regions(regions,visible)?;}
         }
         if !force && regions==self.shell_regions {return Ok(None);}
         let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
@@ -490,24 +496,44 @@ impl Desktop {
     pub fn focused(&self) -> Option<WindowId> {
         self.focused
     }
-    /// Restore a transient switcher's original relative stack without storing
-    /// another window list. New/unregistered windows keep their current slots;
+    /// Restore a transient switcher's original relative stack using prepared
+    /// indices, without another retained window list. New/unregistered windows keep their current slots;
     /// retired IDs are ignored. The caller then raises only committed focus.
-    pub(crate) fn restore_switch_order(&mut self, order: impl DoubleEndedIterator<Item=WindowId> + Clone) -> Result<bool,Error> {
-        let mut slot=0;let mut changed=false;
+    pub(crate) fn restore_switch_order(&mut self, order: impl DoubleEndedIterator<Item=WindowId> + Clone, target:Option<WindowId>) -> Result<bool,Error> {
+        let current=self.windows.iter().filter(|w|order.clone().any(|id|id==w.id)).map(|w|w.id);
+        let desired=order.clone().rev().filter(|id|self.windows.iter().any(|w|w.id==*id));
+        if current.eq(desired) {
+            if let Some(id)=target.filter(|id|self.focused!=Some(*id)||self.windows.last().map(|w|w.id)!=Some(*id)) {self.focus_window(id)?;return Ok(true);}
+            return Ok(false);
+        }
+        let mut proposed=Vec::new();proposed.try_reserve_exact(self.windows.len()).map_err(|_|Error::NoSpace)?;
+        proposed.extend(0..self.windows.len());
+        let mut slot=0;
         for id in order.clone().rev() {
-            let Some(index)=self.windows.iter().position(|w|w.id==id) else {continue;};
-            while slot<self.windows.len() && !order.clone().any(|id|id==self.windows[slot].id) {slot+=1;}
-            if slot==self.windows.len() {break;}
-            if slot!=index {self.windows.swap(slot,index);changed=true;}
-            slot+=1;
+            let Some(index)=proposed.iter().position(|index|self.windows[*index].id==id) else {continue;};
+            while slot<proposed.len() && !order.clone().any(|id|id==self.windows[proposed[slot]].id) {slot+=1;}
+            if slot==proposed.len() {break;}
+            proposed.swap(slot,index);slot+=1;
         }
-        if changed {
-            for window in &self.windows {self.scene.raise(window.id.0)?;}
-            self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
-            self.refresh_shell_regions(false)?;self.invalidate_all();
+        let focus_changes=target.is_some_and(|id|self.focused!=Some(id)||proposed.last().map(|index|self.windows[*index].id)!=Some(id));
+        if let Some(id)=target.filter(|_|focus_changes) {
+            let index=proposed.iter().position(|index|self.windows[*index].id==id).ok_or(Error::InvalidNode)?;proposed[index..].rotate_left(1);
         }
-        Ok(changed)
+        let prepared=match self.shell_image.as_ref() {
+            Some(image)=>self.prepare_shell_regions_in(image,&self.shell_interactive,false,GeometryProjection::default(),
+                proposed.iter().map(|index|&self.windows[*index]))?,None=>None,
+        };
+        let damage=self.prepare_damage(core::iter::once(Rect{x:0,y:0,width:self.width,height:self.height}))?;
+        for id in proposed.iter().map(|index|self.windows[*index].id.0).chain([self.shell_overlay,self.cursor]) {self.scene.get(id)?;}
+        for slot in 0..proposed.len() {
+            let index=proposed[slot];self.windows.swap(slot,index);
+            // Remaining proposed indices track their moved original slot.
+            for next in &mut proposed[slot+1..] {if *next==slot {*next=index;}}
+            self.scene.raise(self.windows[slot].id.0)?;
+        }
+        self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
+        self.commit_shell_regions(prepared)?;if let Some(damage)=damage {self.damage=damage;}
+        if focus_changes {self.focused=target;self.capture=None;}Ok(true)
     }
     /// System capture owner; consumers must not forward this gesture as app input.
     pub fn pointer_capture(&self) -> Option<WindowId> { self.capture.map(Capture::id) }

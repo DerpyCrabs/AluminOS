@@ -135,17 +135,12 @@ impl WindowSwitch {
         let selected=selected.filter(|c|Self::eligible(registry,desktop,*c))
             .or_else(||self.origin.filter(|c|Self::eligible(registry,desktop,*c)))
             .or_else(||self.candidates.iter().copied().find(|c|Self::eligible(registry,desktop,*c)));
-        match desktop.restore_switch_order(self.candidates.iter().map(|c|c.window)) {
-            Ok(changed)=>result.changed|=changed,Err(error)=>result.failure=Some(error),
-        }
-        // An asynchronous native focus is authoritative, including a newly
-        // created window that was deliberately absent from this gesture.
-        let target=if external {current} else {selected.map(|c|c.window)};
-        if let Some(window)=target.filter(|&window|desktop.bounds(window).is_some()) {
-            if desktop.focused()!=Some(window) || desktop.ordered_window_ids().next_back()!=Some(window) {
-                match desktop.focus_window(window) {Ok(())=>result.changed=true,Err(error)=>result.failure=Some(error)}
-            }
-            result.focus=desktop.focused();
+        // Restore order and the selected final focus in one prepared Desktop
+        // transaction; a second fallible raise could otherwise split cancel.
+        let target=(if external {current} else {selected.map(|c|c.window)}).filter(|&window|desktop.bounds(window).is_some());
+        match desktop.restore_switch_order(self.candidates.iter().map(|c|c.window),target) {
+            Ok(changed)=>{result.changed|=changed;if target.is_some(){result.focus=desktop.focused();}},
+            Err(error)=>result.failure=Some(error),
         }
         self.clear_snapshot();
     }

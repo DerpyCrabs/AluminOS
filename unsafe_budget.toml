@@ -715,3 +715,5 @@ version = 1
 
 "ui/desktop/tests/support/fault_allocator.rs" = 7 # Shared test-only exact System forwarding and ordinal rejection.
 "tests/browser-input/tests/desktop_pointer_oom.rs" = 0
+
+"ui/desktop/tests/switch_order_transaction.rs" = 0
