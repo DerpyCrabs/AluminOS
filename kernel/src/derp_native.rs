@@ -3,7 +3,7 @@
 use crate::browser_owner::{self, BrowserOwner, IrqMask};
 use alloc::{boxed::Box, vec::Vec};
 use aluminos_derp::{AppId, Error, Kind, ProducerState, Target, ViewId, Windows};
-use aluminos_derp_desktop::{NativeServices, Runtime};
+use aluminos_derp_desktop::{NativeServices,Runtime,ReopenObservation,ReopenStep,ReopenTrace,ReopenJob};
 use aluminos_executor::Task;
 use core::{
     cell::{Cell, RefCell},
@@ -98,8 +98,16 @@ unsafe impl NativeServices for Backend {
     fn request_open_resolved(&self, _source: ViewId, target: Target) -> Result<(), Error> {
         enqueue_open(target)
     }
-    fn request_reopen(&self, _source: ViewId) -> Result<(), Error> {
-        request_reopen_last()
+    fn request_reopen(&self,source:ViewId,observation:&mut ReopenObservation)->Result<(),Error>{
+        request_reopen_observed(Some(source),observation)
+    }
+    fn reopen_trace_enabled(&self)->bool{crate::browser_diagnostics::verbose_diagnostics()}
+    fn trace_reopen(&self,source:Option<ViewId>,event:ReopenTrace){
+        if !self.reopen_trace_enabled(){return;}
+        let installed=!STATE.load(Ordering::Acquire).is_null();let owned=self.is_owner();
+        let current_generation=if owned{{let _mask=owner().irq_mask();let generation=state().connection.borrow().generation().0;generation}}else{0};
+        // No State/Windows/Registry borrow or allocator mask crosses logging.
+        crate::browser_guest::native_failure(format_args!("derp-reopen trace source={} installed={} owner={} current-generation={} event={event:?}",source.map_or(0,|view|view.0),u32::from(installed),u32::from(owned),current_generation));
     }
     fn request_close(&self, view: ViewId, token: u64) -> Result<(), Error> {
         enqueue(Job::Stop(view, token))
@@ -205,24 +213,35 @@ pub(crate) fn request_root() -> Result<(), Error> {
     enqueue_open(Target::new("", Kind::Directory, false)?)
 }
 pub(crate) fn request_reopen_last() -> Result<(), Error> {
+    request_reopen_observed(None,&mut ReopenObservation::default())
+}
+fn request_reopen_observed(source:Option<ViewId>,observation:&mut ReopenObservation)->Result<(),Error>{
+    *observation=ReopenObservation{step:ReopenStep::State,..ReopenObservation::default()};
     if STATE.load(Ordering::Acquire).is_null() {
         return Err(Error::State);
     }
+    observation.step=ReopenStep::Connection;
     if !state().connection.borrow().can_launch(){return Err(Error::State);}
     let generation=state().connection.borrow().generation();
+    observation.generation=Some(generation.0);
     let app = {
         let _mask = owner().irq_mask();
         state().windows.borrow().last_closed()
     };
     let Some(app) = app else {
+        observation.step=ReopenStep::NoHistory;
         return Ok(());
     };
+    observation.app=Some(app.0);
     let (stamp,url)={
         let _mask=owner().irq_mask();
-        let target=if local_generation()==Some(generation){let windows=state().windows.try_borrow().map_err(|_|Error::State)?;let target=windows.closed_target(app)?;Some(Target::new(&target.path,target.kind,target.reader)?)}else{None};
-        (prepare_launch(generation,target.as_ref())?,selected_app_url()?)
+        observation.step=ReopenStep::Target;
+        let target=if local_generation()==Some(generation){observation.step=ReopenStep::WindowsBorrow;let windows=state().windows.try_borrow().map_err(|_|Error::State)?;observation.step=ReopenStep::ClosedTarget;let target=windows.closed_target(app)?;observation.step=ReopenStep::Target;Some(Target::new(&target.path,target.kind,target.reader)?)}else{None};
+        observation.step=ReopenStep::Stamp;let stamp=prepare_launch(generation,target.as_ref())?;observation.revision=stamp.native_revision;
+        observation.step=ReopenStep::Url;(stamp,selected_app_url()?)
     };
-    enqueue(Job::Reopen(app,stamp,url))
+    observation.step=ReopenStep::Enqueue;
+    enqueue(Job::Reopen(app,stamp,url,source))?;observation.step=ReopenStep::Queued;Ok(())
 }
 type Launch = (AppId, ViewId, u32, u32);
 // Native allocations may cross the foreign execution context only as owned
@@ -239,7 +258,7 @@ enum Job {
     FeedFence(aluminos_derp::feed::StopToken),
     Switch(Switch),
     Open(Owned<Target>,LaunchStamp,Owned<alloc::string::String>),
-    Reopen(AppId,LaunchStamp,Owned<alloc::string::String>),
+    Reopen(AppId,LaunchStamp,Owned<alloc::string::String>,Option<ViewId>),
     Stop(ViewId, u64),
     Check(ViewId, u64),
     FailedStart(ViewId),
@@ -306,8 +325,9 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
             };
             launch(admitted, false,url.as_ref());
         }
-        Job::Reopen(app,stamp,url) => {
-            if !current_launch(stamp){return;}
+        Job::Reopen(app,stamp,url,source) => {
+            let freshness=launch_freshness(stamp);
+            if freshness!=ReopenJob::Current{BACKEND.trace_reopen(source,ReopenTrace::Job{app:app.0,generation:stamp.generation.0,revision:stamp.native_revision,outcome:freshness});return;}
             let admitted = {
                 let _mask = owner().irq_mask();
                 let mut windows = state().windows.borrow_mut();
@@ -320,6 +340,7 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                     Ok((app, view, bounds.width, bounds.height.saturating_sub(36)))
                 })
             };
+            BACKEND.trace_reopen(source,ReopenTrace::Job{app:app.0,generation:stamp.generation.0,revision:stamp.native_revision,outcome:ReopenJob::Current});
             launch(admitted, true,url.as_ref());
         }
         Job::Stop(view, token) => {
@@ -514,11 +535,14 @@ fn prepare_launch(generation:ConnectionGeneration,target:Option<&Target>)->Resul
     Ok(LaunchStamp{generation,native_revision:match native_revision{Some(revision)=>Some(revision?),None=>None}})
 }
 fn current_launch(stamp:LaunchStamp)->bool{
+    launch_freshness(stamp)==ReopenJob::Current
+}
+fn launch_freshness(stamp:LaunchStamp)->ReopenJob{
     let _mask=owner().irq_mask();
-    {let connection=state().connection.borrow();if connection.generation()!=stamp.generation||!connection.can_launch(){return false;}}
+    {let connection=state().connection.borrow();if connection.generation()!=stamp.generation{return ReopenJob::Generation;}if !connection.can_launch(){return ReopenJob::Connection;}}
     // State borrow ends before ANY Windows/Registry/factory admission. No
     // callback/yield spans this freshness check and the following admission.
-    stamp.native_revision.is_none_or(|revision|owner().state(|state|state.local_launch_current(stamp.generation,revision)))
+    if stamp.native_revision.is_none_or(|revision|owner().state(|state|state.local_launch_current(stamp.generation,revision))){ReopenJob::Current}else{ReopenJob::Revision}
 }
 pub(crate) fn local_generation()->Option<ConnectionGeneration>{
     if STATE.load(Ordering::Acquire).is_null(){return None;}

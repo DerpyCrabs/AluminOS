@@ -313,3 +313,27 @@ stack descriptors and a disjoint caller-owned byte array. Demand and exact
 queries retain their existing pointer/lifetime contract. Allocation counting
 and rejection surround the actual production Backend, and are disarmed before
 assertions. Mutable composition detection remains unchanged.
+
+Reopen diagnosis adds one private, pointer-free C export
+`aluminos_derp_v1_reopen_trace(view, stage, status)`. Only nonzero views,
+begin/status0, and live/result status0-or1 are accepted; invalid input does
+nothing. The original live guard, native request and promise result are each
+computed once. The trace export grants no app/window authority and introduces
+no process protocol. This explicit linker entry raises runtime.rs's unsafe
+budget by one; there is no new unsafe block or pointer conversion.
+
+The backend enables output only through the existing verbose diagnostic policy.
+Root writes a fixed-size, caller-owned request observation; Runtime releases its
+native allocator guard before output. Nested busy observations are omitted while
+an outer guard remains live; no pending diagnostic state or logging from guard
+destruction is introduced. No allocation, owned task or new registry is added
+for observation. Runtime's existing unsafe Sync contract is unchanged.
+The production logger reads scalar connection context under its
+own short mask, releases it, then performs direct non-reentrant kernel logging.
+
+Queued Reopen jobs retain the source view for diagnosis. Generation, connection
+and native revision rejection still precede every window/factory admission.
+Successful freshness checks proceed directly to admission; diagnostic output is
+after the admission borrow ends. All original Results, capacity failures,
+completion ownership and lifecycle behavior remain authoritative. These receipts
+locate the failed CtrlShiftT boundary; instrumentation is not a reopen fix.

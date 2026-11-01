@@ -59,14 +59,28 @@ thread_local! {
     static STOPS:Cell<usize>=const{Cell::new(0)};
     static FORGOTTEN:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
     static LOCAL:RefCell<Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>>>=const{RefCell::new(None)};
+    static REOPEN_TRACE:Cell<bool>=const{Cell::new(false)};
+    static REOPEN_TRACE_BITS:Cell<u32>=const{Cell::new(0)};
+    static REOPEN_TRACE_COUNT:Cell<usize>=const{Cell::new(0)};
 }
 fn foreign() {
     assert_eq!(MASK.with(Cell::get), 0);
     assert!(!BORROW.with(Cell::get));
 }
 mod browser_guest {
-    pub fn native_failure(_: core::fmt::Arguments<'_>) {}
+    pub fn native_failure(arguments:core::fmt::Arguments<'_>){
+        if !super::REOPEN_TRACE.with(core::cell::Cell::get){return;}
+        struct Line{bytes:[u8;512],len:usize}
+        impl core::fmt::Write for Line{fn write_str(&mut self,text:&str)->core::fmt::Result{let end=self.len+text.len();if end>self.bytes.len(){return Err(core::fmt::Error);}self.bytes[self.len..end].copy_from_slice(text.as_bytes());self.len=end;Ok(())}}
+        let mut line=Line{bytes:[0;512],len:0};let written=core::fmt::write(&mut line,arguments);let text=core::str::from_utf8(&line.bytes[..line.len]).unwrap();
+        if !text.starts_with("derp-reopen trace "){return;}
+        assert!(written.is_ok());super::foreign();assert!(super::adapter::native_borrows_clear());super::COMPOSITION.with(|state|assert!(state.try_borrow_mut().is_ok()));
+        let mut bits=0;
+        for (needle,flag)in[("Runtime",1),("NoHistory",2),("Enqueue",4),("Err(Capacity)",8),("outcome: Revision",16),("outcome: Generation",32),("outcome: Current",64),("BridgeBegin",128),("BridgeLive(false)",256),("BridgeResult(false)",512)]{if text.contains(needle){bits|=flag;}}
+        super::REOPEN_TRACE_BITS.with(|value|value.set(value.get()|bits));super::REOPEN_TRACE_COUNT.with(|value|value.set(value.get()+1));
+    }
 }
+mod browser_diagnostics{pub fn verbose_diagnostics()->bool{super::REOPEN_TRACE.with(core::cell::Cell::get)}}
 mod browser_owner {
     use super::*;
     pub struct BrowserOwner;
@@ -260,6 +274,24 @@ mod adapter {
         let generation=local_generation().unwrap();owner().state(|state|try_with_local_windows(generation,|windows|{
             let local=state.local.as_mut().unwrap();let body=format!("{{\"oldPath\":\"{source}\",\"newPath\":\"{destination}\"}}").into_bytes();local.start_with_windows(generation,&aluminos_http::client::Request{method:b"POST".to_vec(),path:b"/api/files/rename".to_vec(),headers:vec![],body},windows).unwrap();let mut status=0;while let Some(delivery)=local.take_with_windows(windows).unwrap(){if let aluminos_derp::local::Output::Headers{status:value,..}=delivery.output(){status=*value;}local.complete(delivery).unwrap();}assert_eq!(status,200);
         }).unwrap());
+    }
+    pub(super) fn empty_reopen_observation(){
+        let mut observation=ReopenObservation::default();assert_eq!(request_reopen_observed(None,&mut observation),Ok(()));assert_eq!(observation.step,ReopenStep::NoHistory);assert_eq!(observation.app,None);assert_eq!(super::REOPEN_TRACE_COUNT.with(Cell::get),0);
+    }
+    pub(super) fn reopen_trace_checks(source:u64){
+        super::REOPEN_TRACE.with(|value|value.set(true));super::REOPEN_TRACE_BITS.with(|value|value.set(0));
+        for(stage,status)in[(0,0),(1,1),(2,1)]{assert_eq!(aluminos_derp_v1_reopen_trace(source,stage,status),0);}
+        let factories=super::CREATED.with(|created|created.borrow().len());let before=super::live();let app=state().windows.borrow().last_closed().unwrap();
+        super::REJECT.with(|value|value.set(true));assert_eq!(RUNTIME.reopen_closed(source),Err(Error::Capacity));super::REJECT.with(|value|value.set(false));assert_eq!(state().pending.get(),0);assert_eq!(super::live(),before);
+        // Same actual composition, real rename response/ACK and typed Runtime
+        // callback. A queued old revision cannot admit a window or factory.
+        RUNTIME.reopen_closed(source).unwrap();native_rename("notes.txt","trace-notes.txt");super::run_pending();assert_eq!(super::CREATED.with(|created|created.borrow().len()),factories);assert_eq!(super::live(),before);assert_eq!(state().windows.borrow().last_closed(),Some(app));native_rename("trace-notes.txt","notes.txt");
+        let generation=local_generation().unwrap();let stale=LaunchStamp{generation:ConnectionGeneration(generation.0-1),native_revision:None};let url={let _mask=owner().irq_mask();selected_app_url().unwrap()};enqueue(Job::Reopen(app,stale,url,Some(ViewId(source)))).unwrap();super::run_pending();assert_eq!(super::CREATED.with(|created|created.borrow().len()),factories);assert_eq!(super::live(),before);
+        // Decisive source control for the failed guest's native half: rename
+        // BEFORE the callback, then reopen the same closed AppId at fresh path.
+        native_rename("notes.txt","trace-notes.txt");RUNTIME.reopen_closed(source).unwrap();super::run_pending();let fresh=super::CREATED.with(|created|created.borrow().last().unwrap().0);assert_eq!(RUNTIME.ready(fresh).unwrap().path,"trace-notes.txt");assert_eq!(super::CREATED.with(|created|created.borrow().len()),factories+1);assert_eq!(owner().with_desktop_registry(|_,registry|state().windows.borrow().view(registry,app)),Some(ViewId(fresh)));
+        let token=RUNTIME.begin_close(fresh).unwrap();RUNTIME.finish_close(fresh,token,true).unwrap();super::STOPPED.with(|value|value.set(true));for _ in 0..8{super::tick();super::run_pending();}native_rename("trace-notes.txt","notes.txt");
+        let bits=super::REOPEN_TRACE_BITS.with(Cell::get);assert_eq!(bits&1021,1021,"real logger must see Runtime/enqueue/capacity/revision/generation/current and all bridge stages");assert!(super::REOPEN_TRACE_COUNT.with(Cell::get)>=8);super::REOPEN_TRACE.with(|value|value.set(false));
     }
     pub(super) fn queued_launch_checks(){
         let generation=local_generation().unwrap();let factories=super::CREATED.with(|created|created.borrow().len());let before=super::live();
@@ -475,6 +507,7 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     }
     // Match Qt's empty closed-history shortcut: successful no-op, no capture.
     assert_eq!(adapter::request_reopen_last(), Ok(()));
+    adapter::empty_reopen_observation();
     assert_eq!(adapter::pending(), 0);
     REJECT.with(|r| r.set(true));
     assert_eq!(adapter::request_root(), Err(aluminos_derp::Error::Capacity));
@@ -724,7 +757,9 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     for _ in 0..30{tick();run_pending();if !adapter::connection().switching{break;}}
     let native=adapter::connection();assert_ne!(native.generation,external);assert_eq!(native.selected,Some(aluminos_derp::connection::ServerChoice::InOs));assert_eq!(native.state,ConnectionState::Connecting);
     adapter::request_root().unwrap();run_pending();assert_eq!(CREATED_URLS.with(|urls|urls.borrow().last().cloned()),Some("https://derp.in-os.aluminos.test/desktop".into()));
+    let native_source=CREATED.with(|created|created.borrow().last().unwrap().0);adapter::ready(native_source);
     adapter::queued_launch_checks();
+    adapter::reopen_trace_checks(native_source);
     adapter::installed_transfer_workflow();
     VETO_CONNECTION_CLOSE.with(|veto|veto.set(true));adapter::select(Command::External(Origin::parse("https://other.example").unwrap())).unwrap();run_pending();assert_eq!(adapter::connection().generation,native.generation);assert_eq!(adapter::connection().error,Some(Failure::CloseVeto));assert_eq!(CLOSE_FLUSH_ERROR.with(Cell::get),None);assert_eq!(CLOSE_FLUSHES.with(Cell::get),1);VETO_CONNECTION_CLOSE.with(|veto|veto.set(false));
     let body=adapter::local_body();adapter::select(Command::External(Origin::parse("https://derp.in-os.aluminos.test").unwrap())).unwrap();

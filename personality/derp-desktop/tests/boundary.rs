@@ -15,6 +15,10 @@ thread_local! {
     static CLOSE_FAIL:Cell<bool>=const{Cell::new(false)};
     static STOPPED:Cell<bool>=const{Cell::new(false)};
     static NATIVE_AVAILABLE:Cell<bool>=const{Cell::new(false)};
+    static REOPEN_TRACE_ENABLED:Cell<bool>=const{Cell::new(false)};
+    static REOPEN_TRACES:RefCell<Vec<(Option<ViewId>,ReopenTrace)>>=const{RefCell::new(Vec::new())};
+    static REOPEN_FAIL:Cell<Option<Error>>=const{Cell::new(None)};
+    static REOPEN_NESTED:Cell<u8>=const{Cell::new(0)};
 }
 thread_local!{
     static TRACK_CLIPBOARD:Cell<bool>=const{Cell::new(false)};
@@ -59,8 +63,46 @@ unsafe impl NativeServices for Backend {
         assert!(NATIVE.with(Cell::get));
         // Simulated nested callback is rejected before any native borrow.
         assert!(!RUNTIME.live(view.0));
+        let nested=REOPEN_NESTED.with(Cell::get);
+        if nested!=0 {
+            assert_eq!(RUNTIME.reopen_closed(view.0),Err(Error::State));
+            if nested==2 {assert_eq!(RUNTIME.reopen_trace(view.0+1,0,0),0);}
+            REOPEN_TRACES.with(|traces|assert!(traces.borrow().is_empty(),"nested busy observations must be omitted while the outer mask is live"));
+        }
         OPENS.with(|p|p.borrow_mut().push(path));Ok(())
     }
+    fn request_reopen(&self,_view:ViewId,observation:&mut ReopenObservation)->Result<(),Error>{
+        assert!(NATIVE.with(Cell::get));observation.generation=Some(9);
+        if let Some(error)=REOPEN_FAIL.with(Cell::get){observation.step=ReopenStep::Enqueue;Err(error)}else{observation.step=ReopenStep::NoHistory;Ok(())}
+    }
+    fn reopen_trace_enabled(&self)->bool{REOPEN_TRACE_ENABLED.with(Cell::get)}
+    fn trace_reopen(&self,view:Option<ViewId>,event:ReopenTrace){
+        assert!(!NATIVE.with(Cell::get));STATE.with(|state|assert!(state.try_borrow_mut().is_ok()));
+        REOPEN_TRACES.with(|traces|traces.borrow_mut().push((view,event)));
+    }
+}
+#[test]
+fn reopen_observation_preserves_results_validates_abi_and_logs_after_all_entry_guards(){
+    let _fixture=TEST_LOCK.lock().unwrap();OWNER.with(|v|v.set(true));
+    let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(1);let mut windows=Windows::new(4,"reopen-trace").unwrap();
+    let app=windows.open(&mut desktop,&mut registry,Target::new("",Kind::Directory,false).unwrap(),aluminos_scene::Rect{x:48,y:88,width:720,height:520}).unwrap();let view=registry.view(app).unwrap().0;
+    STATE.with(|state|*state.borrow_mut()=Some((windows,desktop,registry)));REOPEN_TRACES.with(|v|v.borrow_mut().clear());
+    assert_eq!(RUNTIME.reopen_closed(view),Ok(()));REOPEN_TRACES.with(|v|assert!(v.borrow().is_empty(),"default tracing is off"));
+    REOPEN_TRACE_ENABLED.with(|v|v.set(true));
+    for (source,stage,status)in [(0,0,0),(view,3,0),(view,0,1),(view,1,2),(view,u32::MAX,0)]{assert_eq!(aluminos_derp_v1_reopen_trace(source,stage,status),1);}
+    REOPEN_TRACES.with(|v|assert!(v.borrow().is_empty()));
+    for (stage,status)in [(0,0),(1,1),(2,1)]{assert_eq!(aluminos_derp_v1_reopen_trace(view,stage,status),0);}
+    REOPEN_TRACES.with(|v|assert_eq!(&*v.borrow(),&[(Some(ViewId(view)),ReopenTrace::BridgeBegin),(Some(ViewId(view)),ReopenTrace::BridgeLive(false)),(Some(ViewId(view)),ReopenTrace::BridgeResult(false))]));
+    REOPEN_TRACES.with(|v|v.borrow_mut().clear());assert_eq!(RUNTIME.reopen_closed(view),Ok(()));
+    REOPEN_TRACES.with(|v|assert!(matches!(v.borrow().last(),Some((Some(source),ReopenTrace::Runtime{admission:ReopenAdmission::Request,observation:ReopenObservation{step:ReopenStep::NoHistory,..},result:Ok(())}))if source.0==view)));
+    REOPEN_FAIL.with(|v|v.set(Some(Error::Capacity)));assert_eq!(RUNTIME.reopen_closed(view),Err(Error::Capacity));
+    REOPEN_TRACES.with(|v|assert!(matches!(v.borrow().last(),Some((_,ReopenTrace::Runtime{observation:ReopenObservation{step:ReopenStep::Enqueue,..},result:Err(Error::Capacity),..})))));
+    REOPEN_FAIL.with(|v|v.set(None));assert_eq!(RUNTIME.reopen_closed(999),Err(Error::Unknown));
+    REOPEN_TRACES.with(|v|assert!(matches!(v.borrow().last(),Some((_,ReopenTrace::Runtime{admission:ReopenAdmission::Source,observation:ReopenObservation{step:ReopenStep::NotObserved,..},result:Err(Error::Unknown)})))));
+    OWNER.with(|v|v.set(false));assert_eq!(RUNTIME.reopen_closed(view),Err(Error::State));
+    REOPEN_TRACES.with(|v|assert!(matches!(v.borrow().last(),Some((_,ReopenTrace::Runtime{admission:ReopenAdmission::Owner,result:Err(Error::State),..})))));OWNER.with(|v|v.set(true));
+    for mode in [1,2]{REOPEN_TRACES.with(|v|v.borrow_mut().clear());REOPEN_NESTED.with(|v|v.set(mode));assert_eq!(RUNTIME.open(view,String::new(),false),Ok(()));REOPEN_TRACES.with(|v|assert!(v.borrow().is_empty(),"guard drop must not flush or log nested denial"));}
+    REOPEN_NESTED.with(|v|v.set(0));REOPEN_TRACE_ENABLED.with(|v|v.set(false));assert!(!NATIVE.with(Cell::get));
 }
 #[test]
 fn caller_owned_snapshot_converts_the_installed_capability_scalar(){

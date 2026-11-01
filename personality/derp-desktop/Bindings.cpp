@@ -19,6 +19,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Window.h>
 #include <aluminos/browser-v1.h>
+extern "C" uint32_t aluminos_derp_v1_reopen_trace(uint64_t, uint32_t, uint32_t);
 namespace AluminOSDerp {
 static Native const* host;
 static Utf16FlyString key(StringView text) { return Utf16FlyString::from_utf8(text); }
@@ -174,7 +175,12 @@ static JS::ThrowCompletionOr<JS::Value> root(u64 view, JS::VM& vm)
 }
 static JS::ThrowCompletionOr<JS::Value> reopen_closed(u64 view, JS::VM& vm)
 {
-    return promise(vm,live(view) && !host->reopen_closed(view).is_error());
+    (void)aluminos_derp_v1_reopen_trace(view,0,0);
+    auto valid=live(view);
+    (void)aluminos_derp_v1_reopen_trace(view,1,valid?0:1);
+    auto accepted=valid && !host->reopen_closed(view).is_error();
+    (void)aluminos_derp_v1_reopen_trace(view,2,accepted?0:1);
+    return promise(vm,accepted);
 }
 static JS::ThrowCompletionOr<JS::Value> copy(u64 view, JS::VM& vm, bool cut)
 {

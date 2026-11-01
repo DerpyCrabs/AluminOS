@@ -14,6 +14,21 @@ use alloc::{string::String,vec::Vec};
 use aluminos_derp::{Windows,WindowClose,ViewId,Target,Kind,Error,Transfer};
 use aluminos_desktop::{Desktop,shell::Registry};
 use core::{cell::UnsafeCell,sync::atomic::{AtomicBool,Ordering}};
+/// Reopen-only observations contain no paths, references or allocated payloads.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum ReopenStep {#[default] NotObserved,State,Connection,NoHistory,WindowsBorrow,ClosedTarget,Target,Stamp,Url,Enqueue,Queued,Unavailable}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct ReopenObservation {pub step:ReopenStep,pub generation:Option<u64>,pub app:Option<u64>,pub revision:Option<u64>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReopenAdmission {Owner,Busy,Source,Request}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReopenJob {Generation,Connection,Revision,Current}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReopenTrace {
+    BridgeBegin,BridgeLive(bool),BridgeResult(bool),
+    Runtime{admission:ReopenAdmission,observation:ReopenObservation,result:Result<(),Error>},
+    Job{app:u64,generation:u64,revision:Option<u64>,outcome:ReopenJob},
+}
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct Bytes {pub data:*const u8,pub size:usize}
@@ -46,7 +61,10 @@ pub unsafe trait NativeServices:Sync+'static {
     }
     fn request_open(&self,source:ViewId,path:String,reader:bool)->Result<(),Error>;
     fn request_open_resolved(&self,source:ViewId,target:Target)->Result<(),Error>;
-    fn request_reopen(&self,_source:ViewId)->Result<(),Error>{Err(Error::State)}
+    fn request_reopen(&self,_source:ViewId,observation:&mut ReopenObservation)->Result<(),Error>{*observation=ReopenObservation{step:ReopenStep::Unavailable,..ReopenObservation::default()};Err(Error::State)}
+    fn reopen_trace_enabled(&self)->bool{false}
+    /// Direct non-reentrant logging only, after all native guards/borrows end.
+    fn trace_reopen(&self,_source:Option<ViewId>,_event:ReopenTrace){}
     /// Queue stop/drain outside all native borrows. Never invoke completion inline.
     /// An error must admit no stop work, allowing the close handshake to cancel.
     fn request_close(&self,view:ViewId,token:u64)->Result<(),Error>;
@@ -66,9 +84,26 @@ impl<B:NativeServices> Drop for Enter<'_,B> {fn drop(&mut self){drop(self._mask.
 impl<B:NativeServices> Runtime<B> {
     pub const fn new(backend:&'static B)->Self {Self {backend,busy:AtomicBool::new(false),state:UnsafeCell::new(State{next:1,pending:Vec::new()})}}
     fn enter(&self)->Result<Enter<'_,B>,Error> {
-        if !self.backend.is_owner() {return Err(Error::State);}
-        self.busy.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).map_err(|_|Error::State)?;
+        self.enter_detailed().map_err(|_|Error::State)
+    }
+    fn enter_detailed(&self)->Result<Enter<'_,B>,ReopenAdmission> {
+        if !self.backend.is_owner() {return Err(ReopenAdmission::Owner);}
+        self.busy.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).map_err(|_|ReopenAdmission::Busy)?;
         Ok(Enter{runtime:self,_mask:Some(self.backend.enter_native())})
+    }
+    fn observe_reopen(&self,source:ViewId,event:ReopenTrace){
+        if !self.backend.reopen_trace_enabled(){return;}
+        // A nested denial may leave an outer mask live. Omit that observation;
+        // never retain diagnostic state or invoke logging from a guard drop.
+        if self.busy.load(Ordering::Acquire){return;}
+        self.backend.trace_reopen(Some(source),event);
+    }
+    /// Private diagnostic ABI: stage0 begin/status0, stage1 live, stage2 result;
+    /// status0 success/status1 rejection. Invalid values have no side effects.
+    pub fn reopen_trace(&self,view:u64,stage:u32,status:u32)->u32{
+        if view==0||status>1{return 1;}
+        let event=match(stage,status){(0,0)=>ReopenTrace::BridgeBegin,(1,status)=>ReopenTrace::BridgeLive(status==0),(2,status)=>ReopenTrace::BridgeResult(status==0),_=>return 1};
+        self.observe_reopen(ViewId(view),event);0
     }
     pub fn live(&self,view:u64)->bool {
         let Ok(_enter)=self.enter() else{return false;};
@@ -85,9 +120,15 @@ impl<B:NativeServices> Runtime<B> {
         self.backend.request_open(ViewId(view),path,reader)
     }
     pub fn reopen_closed(&self,view:u64)->Result<(),Error> {
-        let _enter=self.enter()?;
-        self.backend.with_windows_read(|apps,registry|apps.app_for_view(registry,ViewId(view)))?;
-        self.backend.request_reopen(ViewId(view))
+        let mut observation=ReopenObservation::default();let mut admission=ReopenAdmission::Request;
+        let result=(||{
+            let _enter=self.enter_detailed().map_err(|reason|{admission=reason;Error::State})?;
+            admission=ReopenAdmission::Source;
+            self.backend.with_windows_read(|apps,registry|apps.app_for_view(registry,ViewId(view)))?;
+            admission=ReopenAdmission::Request;
+            self.backend.request_reopen(ViewId(view),&mut observation)
+        })();
+        self.observe_reopen(ViewId(view),ReopenTrace::Runtime{admission,observation,result});result
     }
     pub fn copy(&self,view:u64,paths:Vec<String>,cut:bool)->Result<(),Error> {
         let _enter=self.enter()?;
@@ -254,6 +295,7 @@ macro_rules! export_derp {
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_clipboard_item(view:u64,generation:u64,index:u32,out:*mut $crate::TargetOutput)->u32 {u32::from(unsafe{$runtime.clipboard_item_into(view,generation,index,out)}.is_err())}
         #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_complete_transfer(view:u64,generation:u64,success:u32)->u32 {if success>1{return 1;}u32::from($runtime.complete_file_transfer(view,generation,success!=0).is_err())}
         #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_reopen_closed(view:u64)->u32 {u32::from($runtime.reopen_closed(view).is_err())}
+        #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_reopen_trace(view:u64,stage:u32,status:u32)->u32 {$runtime.reopen_trace(view,stage,status)}
         #[unsafe(no_mangle)] pub extern "C" fn aluminos_derp_v1_live(view:u64)->u32 {u32::from($runtime.live(view))}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_ready(view:u64,out:*mut $crate::TargetOutput)->u32 {u32::from(unsafe{$runtime.ready_into(view,out)}.is_err())}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn aluminos_derp_v1_open(view:u64,path:$crate::Bytes,reader:u32)->u32 {if reader>1{return 1;}u32::from(unsafe{$runtime.open_bytes(view,path,reader!=0)}.is_err())}

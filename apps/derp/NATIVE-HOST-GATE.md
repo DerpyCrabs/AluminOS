@@ -645,3 +645,20 @@ The latter two require the authenticated immutable GUEST/fresh frontend inputs a
 the recorded paths. Cargo artifacts stay below ROOT `target/native-files-launch01`;
 these commands do not build a kernel or boot a VM. No full files/capacity/stability
 or default-candidate acceptance follows from these source checks.
+
+Reopen-only native receipts distinguish bridge entry/live/result, Runtime source
+admission, Root NoHistory/target/stamp/URL/enqueue results and queued generation,
+connection or revision rejection. Root fills caller-owned scalars; Runtime logs
+after its entry guard ends. Nested busy observations are omitted while an outer
+guard remains live: there is no pending diagnostic Cell or logging from Drop.
+Existing Results and the successful freshness-to-admission ordering are retained.
+The validated pointer-free private export is documented in ADR0130.
+
+The parent independently passed the four boundary tests and real Root-adapter
+test on Spark3, including rename followed by same-AppId/fresh-target reopen,
+capacity/stale rejection and no logging under nested masks. Raw parent output is
+`AluminOS-apps-preferences-parent-20261101/target/reopen-trace-parent01/guards01.log`;
+the original lane receipts remain in `artifacts/derp/reopen-trace01/`. The original
+deferred-slot implementation is preserved there but excluded from this integration.
+These receipts diagnose the unresolved guest shortcut failure; no guest fix or
+new frontend/image acceptance follows from the source tests.
