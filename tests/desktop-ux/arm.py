@@ -18,6 +18,9 @@ import signal
 import socket
 import subprocess
 import time
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import strict_stop
 
 ROOT=Path(__file__).resolve().parents[2]
 PLATFORM=Path('/home/crab/Projects/AluminOS-platform-d72254c1')
@@ -189,8 +192,20 @@ def diagnostic_deadline():
 
 class Session:
     """ARM lifecycle around the shared Session protocol; owns exactly one VM."""
-    def __init__(self,runtime,run,fat,http_log,width=1920,height=1080):
+    def __init__(self,runtime,run,fat,http_log,width=1920,height=1080,stop=None):
+        self.stop=stop if stop is not None else strict_stop.StopState()
+        self.run_created=False
+        self.process=None;self.adapter=None;self.mode_peer=None;self.files=[];self.closed=False
+        if not self.stop.enabled:
+            self._start(runtime,run,fat,http_log,width,height);return
+        try:self._start(runtime,run,fat,http_log,width,height)
+        except BaseException as error:
+            self.stop.fail(error,'Session.startup')
+            self.close()
+            raise
+    def _start(self,runtime,run,fat,http_log,width,height):
         self.run=ignored(run);self.run.mkdir(parents=True,exist_ok=False)
+        self.run_created=True
         self.runtime=Path(runtime).resolve();self.process=None;self.adapter=None;self.mode_peer=None;self.files=[];self.closed=False
         manifest=json.loads((self.runtime/'manifest.json').read_text())
         if manifest['architecture']!='aarch64':raise ValueError('ARM runtime required')
@@ -228,15 +243,24 @@ class Session:
             while not (self.run/'qmp.sock').exists():
                 if self.process.poll() is not None or time.monotonic()>deadline:raise RuntimeError('owned ARM QEMU startup failed: '+(self.run/'stderr.log').read_text())
                 time.sleep(.02)
-            self.adapter=load_flow().Session(self.configuration)
+            adapter_class=load_flow().Session
+            if self.stop.enabled:
+                # Own even a partially initialized peer if greeting/handshake fails.
+                self.adapter=adapter_class.__new__(adapter_class)
+                adapter_class.__init__(self.adapter,self.configuration)
+            else:self.adapter=adapter_class(self.configuration)
             kvm=self.call('query-kvm')
             if kvm!={'enabled':True,'present':True}:raise RuntimeError('ARM baseline requires actual enabled KVM')
             record(self.run/'qmp-preflight.json',{'kvm':kvm,'status':self.call('query-status'),'cpus':self.call('query-cpus-fast'),
                 'mice':self.call('query-mice'),'pci':self.call('query-pci')})
             record(self.run/'session.json',self.configuration)
             self.call('cont')
-        except BaseException:self.close();raise
+        except BaseException:
+            if not self.stop.enabled:self.close()
+            raise
+    @strict_stop.terminal
     def call(self,name,args=None):
+        if name=='input-send-event':self.stop.input_allowed()
         start=time.monotonic_ns()
         with (self.run/'qmp.jsonl').open('a') as log:log.write(json.dumps({'execute':name,'arguments':args or {},'sent_ns':start})+'\n')
         result=self.adapter.call(name,args)
@@ -283,11 +307,59 @@ class Session:
                 if io_started and self.adapter is adapter:adapter.socket.settimeout(previous)
         result['finished_ns']=time.monotonic_ns()
         record(self.run/'failure-registers.json',result)
+        return result
     @staticmethod
     def monotonic_ns():return time.monotonic_ns()
     def __enter__(self):return self
-    def __exit__(self,*_):self.close()
+    def __exit__(self,kind,error,traceback):
+        if error is not None:self.stop.fail(error,'Session.context')
+        self.close()
+    def diagnose_strict(self):
+        def observe():
+            if self.adapter is None or getattr(self.adapter,'stream',None) is None:
+                return {'error':'owned QMP peer unavailable'}
+            return self.diagnose_failure(['strict-stop'])
+        self.stop.diagnose_once(observe)
+    def _close_strict(self):
+        if self.closed:return
+        # Diagnose before touching the owned transport; never reconnect.
+        self.diagnose_strict()
+        self.closed=True
+        result={'qmp_quit_ack':False,'terminated':False}
+        def attempt(where,operation):
+            try:return operation()
+            except BaseException as error:self.stop.teardown_error(error,where)
+        if self.mode_peer is not None:
+            attempt('mode-peer.close',self.mode_peer.close);self.mode_peer=None
+        if self.adapter is not None:
+            if self.alive():
+                def quit_owned():self.call('quit');result['qmp_quit_ack']=True
+                attempt('QMP.quit',quit_owned)
+            attempt('adapter.close',self.adapter.close)
+            peer_socket=getattr(self.adapter,'socket',None)
+            if peer_socket is not None:attempt('adapter.socket.close',peer_socket.close)
+            self.adapter=None
+        if self.process is not None:
+            if self.alive():
+                try:self.process.wait(timeout=10)
+                except BaseException as error:
+                    if not isinstance(error,subprocess.TimeoutExpired):self.stop.teardown_error(error,'process.wait')
+                    result['terminated']=True
+                    attempt('process.terminate',self.process.terminate)
+                    try:self.process.wait(timeout=5)
+                    except BaseException as error:
+                        if not isinstance(error,subprocess.TimeoutExpired):self.stop.teardown_error(error,'process.wait-terminated')
+                        attempt('process.kill',self.process.kill)
+                        attempt('process.reap',lambda:self.process.wait(timeout=5))
+            result['exit_code']=self.process.returncode
+            result['proc_gone']=not Path(f'/proc/{self.process.pid}').exists()
+        self.stop.session_cleanup_passed=(result.get('proc_gone') is True and result.get('exit_code')==0 and not result['terminated'])
+        for stream in self.files:attempt('stream.close',stream.close)
+        if self.run_created:
+            attempt('cleanup.receipt',lambda:record(self.run/'cleanup.json',result))
+            attempt('stop.receipt',lambda:record(self.run/'strict-stop.json',self.stop.receipt()))
     def close(self):
+        if getattr(getattr(self,'stop',None),'enabled',False):return self._close_strict()
         if self.closed:return
         self.closed=True;result={'qmp_quit_ack':False,'terminated':False}
         if self.mode_peer is not None:self.mode_peer.close();self.mode_peer=None
@@ -307,13 +379,47 @@ class Session:
         for stream in self.files:stream.close()
         result['loadavg']=Path('/proc/loadavg').read_text().strip();record(self.run/'cleanup.json',result)
 
-def run_flow(image_json,backend,runtime,output,width=1920,height=1080):
+def run_flow(image_json,backend,runtime,output,width=1920,height=1080,strict_stop_plan=None,strict_stop_plan_sha256=None):
+    invocation={'image':str(Path(image_json).resolve()),'backend':str(Path(backend).resolve()),
+                'runtime':str(Path(runtime).resolve()),'output':str(Path(output).resolve()),'width':width,'height':height}
+    try:stop=strict_stop.admit(strict_stop_plan,strict_stop_plan_sha256,invocation,Path(__file__).parent)
+    except BaseException as error:
+        # Bad explicit metadata cannot claim/create an output directory. Retain
+        # the unavailable-peer receipt on the exception and CLI transcript.
+        if strict_stop_plan is not None or strict_stop_plan_sha256 is not None:
+            rejected=strict_stop.StopState(True);rejected.fail(error,'strict.admission')
+            rejected.diagnose_once(lambda:{'error':'owned QMP peer unavailable; no children admitted'})
+            error.strict_stop_receipt=rejected.receipt()
+            try:print(json.dumps({'strict_stop':error.strict_stop_receipt}),file=sys.stderr)
+            except BaseException:pass
+        raise
+    if not stop.enabled:return _run_flow(image_json,backend,runtime,output,width,height)
+    result=None
+    try:
+        result=_run_flow(image_json,backend,runtime,output,width,height,stop)
+        return result
+    except BaseException as error:
+        stop.fail(error,'run_flow')
+        raise
+    finally:
+        # If startup failed before a Session existed, no peer can be borrowed.
+        stop.diagnose_once(lambda:{'error':'owned QMP peer unavailable; no Session established'})
+        destination=Path(output)
+        if getattr(stop,'output_created',False):
+            try:
+                if result is not None:
+                    result['strict_stop']=stop.receipt();record(destination/'result.json',result)
+                record(destination/'strict-stop.json',stop.receipt())
+            except BaseException as error:stop.teardown_error(error,'run_flow.receipt')
+
+def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None):
     import http.client
     import socket
     import ssl
     import struct
     from urllib.parse import urlsplit
     output=ignored(output);output.mkdir(parents=True,exist_ok=False)
+    if stop is not None:stop.output_created=True
     backend=ignored(backend);image=json.loads(Path(image_json).read_text());source_fat=Path(image['fat'])
     config=json.loads((backend/'inputs.json').read_text());origin=urlsplit(config['origin'])
     if origin.hostname!='127.0.0.1' or origin.port in (None,3001):raise ValueError('dedicated owned loopback backend required')
@@ -368,7 +474,7 @@ def run_flow(image_json,backend,runtime,output,width=1920,height=1080):
         record(output/'executed-sources.json',{str(path.relative_to(ROOT)):sha(path) for path in
             (Path(__file__),Path(__file__).with_name('flow.py'),Path(__file__).with_name('oracle.py'),Path(__file__).with_name('display.py'),Path(__file__).with_name('metrics.py'),gateway)})
         flow=load_flow()
-        with Session(runtime,output/'vm',fat,output/'gateway.log',width,height) as session:
+        with Session(runtime,output/'vm',fat,output/'gateway.log',width,height,**({'stop':stop} if stop is not None else {})) as session:
             spec=importlib.util.spec_from_file_location('desktop_ux_display',Path(__file__).with_name('display.py'))
             display=importlib.util.module_from_spec(spec);spec.loader.exec_module(display)
             session.mode_peer=display.negotiate(session,width,height,require_shell_paint=True)
@@ -378,17 +484,43 @@ def run_flow(image_json,backend,runtime,output,width=1920,height=1080):
             with metrics.Sampler(session.process.pid,output/'vm/metrics.jsonl',vcpus):
                 result=flow.run(session,backend/'library',config['origin'],output/'vm/flow')
             failed=[row['stage'] for row in result['stages'] if row['status']!='passed']
-            if failed:session.diagnose_failure(failed)
+            if failed:
+                if stop is not None:
+                    stop.fail(RuntimeError('failed required stages: '+','.join(failed)),'run_flow.stages')
+                    session.diagnose_strict()
+                else:session.diagnose_failure(failed)
         record(output/'result.json',result);return result
+    except BaseException as error:
+        if stop is not None:
+            stop.fail(error,'run_flow.owned')
+            stop.diagnose_once(lambda:{'error':'owned QMP peer unavailable; no Session established'})
+        raise
     finally:
         for name,child in reversed(children):
-            if child.poll() is None:
-                child.terminate()
-                try:child.wait(timeout=10)
-                except subprocess.TimeoutExpired:child.kill();child.wait()
+            if stop is None:
+                if child.poll() is None:
+                    child.terminate()
+                    try:child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:child.kill();child.wait()
+            else:
+                try:
+                    if child.poll() is None:
+                        try:child.terminate();child.wait(timeout=10)
+                        except BaseException as error:
+                            stop.teardown_error(error,'host-child.stop:'+name)
+                            child.kill();child.wait(timeout=5)
+                except BaseException as error:stop.teardown_error(error,'host-child:'+name)
             cleanup.append({'name':name,'pid':child.pid,'exit_code':child.returncode,'proc_gone':not Path(f'/proc/{child.pid}').exists()})
-        for stream in streams:stream.close()
-        record(output/'host-cleanup.json',cleanup)
+        for stream in streams:
+            try:stream.close()
+            except BaseException as error:
+                if stop is None:raise
+                stop.teardown_error(error,'host-stream.close')
+        try:record(output/'host-cleanup.json',cleanup)
+        except BaseException as error:
+            if stop is None:raise
+            stop.teardown_error(error,'host-cleanup.receipt')
+        if stop is not None:stop.host_cleanup_passed=all(row['proc_gone'] for row in cleanup)
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);sub=parser.add_subparsers(dest='mode',required=True)
@@ -398,10 +530,11 @@ if __name__=='__main__':
     p.add_argument('--candidate');p.add_argument('--trial-store',type=Path)
     p=sub.add_parser('runtime');p.add_argument('--output',type=Path,required=True)
     p=sub.add_parser('run');p.add_argument('--image',type=Path,required=True);p.add_argument('--backend',type=Path,required=True);p.add_argument('--runtime',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--strict-stop-plan',type=Path);p.add_argument('--strict-stop-plan-sha256')
     args=parser.parse_args()
     if args.mode=='inspect':
         result=inspect(args.assets,candidate=args.candidate,trial_store=args.trial_store)
         out=ignored(args.output);out.parent.mkdir(parents=True,exist_ok=True);record(out,result)
     elif args.mode=='build':build(args.assets,args.output,candidate=args.candidate,trial_store=args.trial_store)
     elif args.mode=='runtime':freeze_runtime(args.output)
-    else:print(json.dumps(run_flow(args.image,args.backend,args.runtime,args.output),indent=2))
+    else:print(json.dumps(run_flow(args.image,args.backend,args.runtime,args.output,strict_stop_plan=args.strict_stop_plan,strict_stop_plan_sha256=args.strict_stop_plan_sha256),indent=2))

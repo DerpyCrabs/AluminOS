@@ -5,6 +5,10 @@ no eager repeat, build, performance claim, or default-policy change. Memory05,
 Memory06, and corrected03 remain unqualified. Google close retirement remains an
 open product failure; corrected03 cannot be requalified by this proposal.
 
+The separately authorized [strict-stop source checkpoint](STRICT-STOP.md)
+implements the proposed HOST contract. The frozen proposal below remains
+unchanged; actual strict HOST and prepared-input admission still need review.
+
 All proposal artifacts are on Spark1 under
 `/home/crab/Projects/AluminOS-perf-20261031-t3-e47bbcd0/target/reserve-functional-plan01/`.
 Generated manifests, audits, and the initial planning assertion failure are

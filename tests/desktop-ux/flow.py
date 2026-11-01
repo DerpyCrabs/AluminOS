@@ -28,6 +28,7 @@ sys.path.insert(0,str(HERE))
 import oracle
 import clipboard_completion
 import listing_ready
+import strict_stop
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -114,6 +115,7 @@ class Session:
 
 class Flow:
     def __init__(self,session,library,origin,output):
+        self.stop=getattr(session,'stop',strict_stop.StopState())
         self.s=session;self.library=Path(library).resolve();self.origin=origin;self.out=Path(output).resolve()
         if not any(self.out.is_relative_to(ROOT/d) for d in ('target','artifacts')):raise ValueError('ignored output required')
         self.out.mkdir(parents=True,exist_ok=False);self.windows={};self.order=[];self.retired=set();self.uncertain=set();self.foreground=None;self.explorer_view=None;self.results=[];self.capture_cost=[];self.oracle_cost=[];self.last_capture=0;self.frame=None
@@ -128,7 +130,10 @@ class Flow:
         self.last_capture_ns=ended;self.last_capture_path=str(path)
         self.capture_cost.append({'path':str(path),'start_ns':started,'end_ns':ended,'duration_ms':(ended-started)/1e6})
         self.frame=frame;return frame,ended
-    def event(self,events):return self.s.call('input-send-event',{'events':events})
+    @strict_stop.terminal
+    def event(self,events):
+        if getattr(self,'stop',None) is not None:self.stop.input_allowed()
+        return self.s.call('input-send-event',{'events':events})
     def point(self,x,y):
         w,h=self.frame[:2]
         self.event([{'type':'abs','data':{'axis':'x','value':round(max(0,min(w-1,x))*32767/(w-1))}},
@@ -161,6 +166,7 @@ class Flow:
             if response.status!=200:raise ValueError(f'host read {path}: HTTP{response.status}')
             return json.loads(payload)
         finally:connection.close()
+    @strict_stop.terminal
     def wait(self,label,predicate,timeout=35):
         deadline=time.monotonic()+timeout;last=None;self.last_wait_reason=None
         while True:
@@ -219,6 +225,7 @@ class Flow:
                 r,g,b=pixels[(py*width+px)*3:(py*width+px)*3+3]
                 count+=r<100 and g>65 and b>100 and b>r+30
         return count>=16
+    @strict_stop.terminal
     def action(self,name,view,send,complete,*,timeout=35,new_window=False,affected='content'):
         before=self.frame;serial_offset=len(self.s.serial());request_offset=len(self.s.requests());sent=self.now();ack=None
         identity=f'{name}-{sent}'
@@ -245,6 +252,7 @@ class Flow:
                           capture_path=getattr(self,'last_capture_path',None))
             record.update(oracle.qualify(record));record.update(phase='finished',status='passed');self.write_action(record);return record
         except Exception as error:
+            strict_stop.fail(self,error,'action:'+name)
             captured=getattr(self,'last_capture_ns',None)
             record.update(phase='finished',status='blocked',ack_ns=ack,capture_ns=captured if captured and captured>=sent else None,
                           error=f'{type(error).__name__}: {error}',last_reason=getattr(self,'last_wait_reason',None),
@@ -253,12 +261,22 @@ class Flow:
         with (self.out/'actions.jsonl').open('a') as log:log.write(json.dumps(record)+'\n')
     def stage(self,name,function):
         started=self.now()
+        if strict_stop.stopped(self):
+            self.results.append({'stage':name,'status':'blocked','category':'strict-stop',
+                                 'started_ns':None,'finished_ns':started,'invoked':False})
+            self.save();return
         try:
             value=function();partial=name=='cleanup' and any(not row.get('closed',False) for row in value)
+            if partial:strict_stop.fail(self,RuntimeError('native cleanup incomplete'),name)
             self.results.append({'stage':name,'status':'blocked' if partial else 'passed',
                                  'category':'partial-cleanup' if partial else None,'started_ns':started,'finished_ns':self.now(),'result':value})
-        except Exception as error:
-            serial=self.s.serial();crash=bool(oracle.CRASH.search(serial)) or not self.s.alive()
+        except BaseException as error:
+            if not isinstance(error,Exception) and not getattr(getattr(self,'stop',None),'enabled',False):raise
+            strict_stop.fail(self,error,'stage:'+name)
+            try:serial=self.s.serial();crash=bool(oracle.CRASH.search(serial)) or not self.s.alive()
+            except BaseException:
+                if not strict_stop.stopped(self):raise
+                crash=False
             category='guest-crash' if crash else 'blocked' if isinstance(error,(KeyError,ValueError,AttributeError,TypeError)) else 'unresolved-outcome'
             self.results.append({'stage':name,'status':'failed' if crash else 'blocked','category':category,'started_ns':started,'finished_ns':self.now(),'error':f'{type(error).__name__}: {error}'})
             self.foreground=None
@@ -269,6 +287,7 @@ class Flow:
             'sampling_totals_ms':{'capture_and_parse':sum(row['duration_ms'] for row in self.capture_cost),'qualification':sum(row['duration_ms'] for row in self.oracle_cost)},
             'instrumentation':'existing-verbose' if 'shell-body view=' in serial else 'normal',
             'timing_policy':'host monotonic action-to-first-qualified sample upper bound; >=1s sample spacing; guest ACK unavailable unless observed; capture time reported separately'}
+        if getattr(self,'stop',None) is not None and self.stop.enabled:result['strict_stop']=self.stop.receipt()
         (self.out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     def initial(self):
         self.wait('desktop-ready',lambda f,s,r:'shell-start status=0' in s,90)
@@ -309,7 +328,9 @@ class Flow:
         self.focus(view)
         try:
             point=self.row(view,path)
-        except ValueError:
+        except ValueError as error:
+            if getattr(getattr(self,'stop',None),'enabled',False):
+                strict_stop.fail(self,error,'activate-row');raise
             # The current normal directory binding implements Home/ArrowDown
             # with scrollIntoView. Start from a measured row without opening it.
             centers=oracle.row_centers(self.frame,self.body(view));x,y,w,h=self.body(view)
@@ -391,14 +412,19 @@ class Flow:
             self.click(x+120,y+90);self.chord('ctrl','end');self.type('ux saved\n');self.chord('ctrl','s')
             frame,ns,_=self.wait('text-save',lambda f,s,r:file.read_bytes()==expected and 'POST /api/files/edit status=200' in r[request_offset:] and oracle.text_content(f,self.body(view),self.target) and oracle.changed_pixels(before_edit_frame,f,oracle.editor_text_region(self.body(view)))>=128 and oracle.attest(f,s,view),15)
             return {'opened':opened,'edit':'saved','sha256':oracle.file_digest(file),'exact_bytes':file.read_text()}
-        finally:self.close(view)
+        except BaseException as error:
+            strict_stop.fail(self,error,'text');raise
+        finally:
+            if not strict_stop.stopped(self):self.close(view)
     def audio(self):
         run_dir=Path(getattr(self.s,'run',getattr(self.s,'base',self.out.parent)))
         waveform=run_dir/'audio.wav'
         before_frames=0
         if waveform.is_file():
             try:before_frames=oracle.wave_prefix(waveform.read_bytes())['observed_frames']
-            except ValueError:pass
+            except ValueError as error:
+                if getattr(getattr(self,'stop',None),'enabled',False):
+                    strict_stop.fail(self,error,'audio-prefix');raise
         qualified={}
         def played(frame,serial,view):
             if not waveform.is_file():return False
@@ -417,7 +443,10 @@ class Flow:
         try:return {'opened':opened,'waveform':str(waveform),'bytes':waveform.stat().st_size,
                     'sha256_at_checkpoint':oracle.file_digest(waveform),'qualified':qualified,
                     'claim':'unchanged complete host waveform qualifier; native retirement/listening acceptance separate'}
-        finally:self.close(view)
+        except BaseException as error:
+            strict_stop.fail(self,error,'audio');raise
+        finally:
+            if not strict_stop.stopped(self):self.close(view)
     def clipboard(self):
         # Operate in an independently opened fresh root explorer; failed text or
         # image stages cannot turn a random foreground control into file input.
@@ -534,8 +563,12 @@ class Flow:
         outcomes=[]
         for view in sorted(self.windows,reverse=True):
             if view==getattr(self,'root',None):continue
+            if strict_stop.stopped(self):
+                outcomes.append({'view':view,'closed':False,'blocked':True});continue
             try:self.close(view);outcomes.append({'view':view,'closed':True})
-            except Exception as error:outcomes.append({'view':view,'closed':False,'error':str(error)})
+            except Exception as error:
+                strict_stop.fail(self,error,'cleanup-close')
+                outcomes.append({'view':view,'closed':False,'error':str(error)})
         return outcomes
 
 
@@ -559,7 +592,14 @@ def run(session,library,origin,output,stages=None):
     (flow.out/'workload-plan.json').write_text(json.dumps({'selected':selected,'skipped':[alias for alias,_,_ in plan if alias not in selected]},indent=2)+'\n')
     for alias,name,method in plan:
         if alias not in selected:continue
-        flow.stage(name,method)
+        invoked=not strict_stop.stopped(flow)
+        try:flow.stage(name,method)
+        except BaseException as error:
+            strict_stop.fail(flow,error,'stage:'+name)
+            if flow.stop.enabled:flow.stop.stages[alias]={'status':'failed','invoked':invoked}
+            raise
+        if flow.stop.enabled:flow.stop.stages[alias]={'status':flow.results[-1]['status'],'invoked':invoked}
+    if flow.stop.enabled:flow.save()
     return json.loads((flow.out/'result.json').read_text())
 
 if __name__=='__main__':
