@@ -55,6 +55,7 @@ fn install(cpu:usize){
     // SAFETY: preserve pinning by retaining the allocation permanently.
     let scheduler=Box::leak(unsafe{core::pin::Pin::into_inner_unchecked(scheduler)});
     require(s.homes.install(scheduler));
+    crate::thread_runtime::preemption::register(scheduler);
     DISPATCHERS[cpu].store(scheduler.current_id().get(),Ordering::Release);
     READY.fetch_or(1<<cpu,Ordering::Release);
 }

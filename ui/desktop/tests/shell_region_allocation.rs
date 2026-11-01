@@ -68,7 +68,7 @@ fn update(reject:bool)->Counts {
     for y in 0..240 {for x in 0..320 {
         let hit=(120..160).contains(&x)&&(100..140).contains(&y);
         assert_eq!(desktop.shell_interactive_hit(Point{x:x as i32,y:y as i32}),hit,"hit {x},{y}");
-        let expected=if y<76 || hit {[80,40,120,255]} else {[10,200,30,255]};
+        let expected=if y<40 || hit {[80,40,120,255]} else if y<76 {[60,86,140,255]} else {[10,200,30,255]};
         let offset=y*1280+x*4;assert_eq!(&frame.bytes()[offset..offset+4],&expected,"pixel {x},{y}");
     }}
     assert!(!desktop.shell_interactive_hit(Point{x:25,y:105}));assert!(desktop.shell_interactive_hit(Point{x:125,y:105}));

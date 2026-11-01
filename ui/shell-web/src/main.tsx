@@ -1,6 +1,6 @@
 import { Effect } from 'effect'
 import { domMount, list, makeMount, modelOwner, view } from 'effectweb'
-import { desktopRegions, gestureBounds, taskWindows, visibleChrome, TITLE_HEIGHT, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
+import { taskWindows, decorationChrome, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
 import './style.css'
 import './themes.css'
 import { WorkspaceLayout } from './workspace'
@@ -27,15 +27,14 @@ function refresh() {
     const state = bridge().snapshot()
     const current = owner.read()
     if (current.state?.revision === state.revision) return
+    if (state.theme) applyTheme(state.theme)
     const connectionState = readConnection()
     const connection = connectionState.connection
-    if (gesture && (current.state?.output.width !== state.output.width || current.state?.output.height !== state.output.height
-      || state.focused !== gesture.id || !state.windows.some(w => w.id === gesture?.id && !w.closing))) gesture = undefined
     layout.reconcile(state)
     const live = new Set(state.windows.map(w => w.id))
     const entries = Object.entries(current.drafts).filter(([id]) => live.has(id))
     const drafts = entries.length === Object.keys(current.drafts).length ? current.drafts : Object.fromEntries(entries)
-    owner.patch({ state, tasks: taskWindows(current.tasks, state.windows), error: '', drafts, canRestore: layout.hasFloating(), ...connectionState, ...(!current.serverDirty ? { serverOrigin: connection?.selected?.kind === 'external' ? connection.selected.origin : current.serverOrigin } : {}) })
+    owner.patch({ state, ...(state.theme ? { theme: state.theme } : {}), tasks: taskWindows(current.tasks, state.windows), error: '', drafts, canRestore: layout.hasFloating(), ...connectionState, ...(!current.serverDirty ? { serverOrigin: connection?.selected?.kind === 'external' ? connection.selected.origin : current.serverOrigin } : {}) })
   })
 }
 function accepted(ok: boolean, message = 'The window could not complete that action') { if (!ok) throw new Error(message) }
@@ -68,12 +67,12 @@ function applyTheme(theme: Theme) {
   document.documentElement.setAttribute('data-theme', resolveTheme(theme, (systemPreference?.matches ?? false)))
 }
 function selectTheme(theme: Theme) {
+  if (!perform(() => accepted(bridge().setTheme(theme.palette, theme.mode)))) return
   applyTheme(theme); owner.patch({ theme })
   try { writeTheme(window.localStorage, theme) } catch { /* Session selection still applies. */ }
 }
 function bounds(id: string, r: Rect) { accepted(bridge().setBounds(id, r.x, r.y, r.width, r.height)) }
 function maximize(id: string) {
-  gesture = undefined
   if (!focus(id)) return
   perform(() => {
     const state = bridge().snapshot(), item = state.windows.find(w => w.id === id)
@@ -82,7 +81,6 @@ function maximize(id: string) {
   })
 }
 function workspace(restore: boolean) {
-  gesture = undefined
   const ok = perform(() => {
     const state = bridge().snapshot()
     if (restore) layout.restore(state, bounds); else layout.tile(state, bounds)
@@ -125,13 +123,24 @@ function selectInOs() {
 function publishRegions() {
   const state = owner.read().state
   if (!state || document.querySelector('.desktop')?.getAttribute('data-layout-revision') !== state.layoutRevision) return
-  const output = state.output
+  const decoration = state.windows.find(window => window.id === state.surfaceWindowId)
+  const output = decoration ? decoration.bounds : state.output
   const regions: (Rect & { target: number })[] = []
   for (const element of promotedElements) {
     const b = element.getBoundingClientRect()
     const x = Math.max(0, Math.floor(b.left)), y = Math.max(0, Math.floor(b.top))
     const right = Math.min(output.width, Math.ceil(b.right)), bottom = Math.min(output.height, Math.ceil(b.bottom))
     if (right > x && bottom > y) regions.push({ x, y, width: right - x, height: bottom - y, target: 0 })
+  }
+  if (decoration) {
+    // Local coordinates and actions belong to the same immutable raster commit.
+    // Later controls override the title's default move action at hit testing.
+    for (const [target, selector] of [[100, '.titlebar'], [101, '.resize-handle'], [104, '.browser-controls'], [103, '.maximize'], [102, '.close']] as const) {
+      for (const element of document.querySelectorAll<HTMLElement>(selector)) {
+        const b = element.getBoundingClientRect()
+        if (b.width > 0 && b.height > 0) regions.push({ x: Math.floor(b.left), y: Math.floor(b.top), width: Math.ceil(b.width), height: Math.ceil(b.height), target })
+      }
+    }
   }
   // These stable semantic targets travel with the raster, not the current DOM.
   for (const [target, selector] of [[1, '#address'], [2, '[data-application="derp"]'], [3, '.launcher-toggle']] as const) {
@@ -165,45 +174,16 @@ function openApplication() {
   }, 'The application could not be opened')
 }
 function focus(id: string) { return perform(() => accepted(bridge().focus(id))) && refresh() }
-type Gesture = { readonly id: string; readonly pointer: number; readonly x: number; readonly y: number; readonly initial: Rect; readonly resize: boolean }
-let gesture: Gesture | undefined
-function start(event: PointerEvent, item: WindowRecord, resize: boolean) {
-  if (event.button !== 0 || item.closing) return
-  event.preventDefault(); gesture = undefined
-  if (!focus(item.id)) return
-  const state = owner.read().state
-  const current = state?.windows.find(w => w.id === item.id && !w.closing)
-  if (!current || state?.focused !== item.id) return
-  gesture = { id: item.id, pointer: event.pointerId, x: event.clientX, y: event.clientY, initial: current.bounds, resize }
-}
-function move(event: PointerEvent) {
-  const state = owner.read().state, g = gesture
-  if (!state || !g || g.pointer !== event.pointerId) return
-  if (!state.windows.some(w => w.id === g.id && !w.closing)) { gesture = undefined; return }
-  const r = gestureBounds(g.initial, Math.round(event.clientX - g.x), Math.round(event.clientY - g.y), g.resize, state.output)
-  perform(() => { accepted(bridge().setBounds(g.id, r.x, r.y, r.width, r.height)); refresh() })
-}
-function end(event: PointerEvent) { if (gesture?.pointer === event.pointerId) gesture = undefined }
 const position = (r: Rect) => ({ left: r.x, top: r.y, width: r.width, height: r.height })
 const key = (r: Rect) => `${r.x},${r.y},${r.width},${r.height}`
-function chrome(state: ShellState) {
-  return state.windows.flatMap((item, index) => {
-    const b = item.bounds
-    const title = { ...b, height: TITLE_HEIGHT }
-    const handle = { x: b.x + b.width - 12, y: b.y + b.height - 12, width: 12, height: 12 }
-    return [
-      ...visibleChrome(state, index, title).map(region => ({ id: `${item.id}/title/${key(region)}`, item, region, type: 'title' as const })),
-      ...visibleChrome(state, index, handle).map(region => ({ id: `${item.id}/resize/${key(region)}`, item, region, type: 'resize' as const })),
-    ]
-  })
-}
 const App = view<Model>(model => {
   const state = model.state
   if (!state) return <main class="connection"><span class="brand">AluminOS</span><p role="status">{model.error || 'Connecting to your desktop…'}</p></main>
+  const decoration = state.windows.find(window => window.id === state.surfaceWindowId)
   return <main class="desktop" aria-label="AluminOS desktop" data-layout-revision={state.layoutRevision}>
-    {list(desktopRegions(state), key, region => <div class="wallpaper" style={position(region)} />)}
-    {list(chrome(state), piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)} use={promotedSurface}>
-      {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onPointerDown={(e: PointerEvent) => start(e, piece.item, false)} onDblClick={(e: MouseEvent) => { if (!(e.target as Element).closest('button, input, form')) maximize(piece.item.id) }}>
+    {!decoration ? list([{ x: 0, y: 0, width: state.output.width, height: state.output.height }], key, region => <div class="wallpaper" style={position(region)} />) : null}
+    {list(decoration ? decorationChrome(decoration) : [], piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)} use={promotedSurface}>
+      {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onDblClick={(e: MouseEvent) => { if (!(e.target as Element).closest('button, input, form')) maximize(piece.item.id) }}>
         <span class="window-mark" title={piece.item.title}><Icon name={piece.item.role === 'browser' ? 'browser' : 'app'} /></span>
         {piece.item.role === 'browser' ? <div class="browser-controls" onPointerDown={(e: PointerEvent) => e.stopPropagation()}>
           <button class="history" aria-label={`Back in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoBack === false} onClick={() => perform(() => accepted(bridge().back(piece.item.id)))}><Icon name="back" /></button>
@@ -218,9 +198,9 @@ const App = view<Model>(model => {
         </div> : <span class="window-title">{piece.item.title || 'Application'}</span>}
         <button class="maximize" aria-label={`${layout.isMaximized(piece.item, state.output) ? 'Restore' : 'Maximize'} ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => maximize(piece.item.id)}><Icon name={layout.isMaximized(piece.item, state.output) ? 'restore' : 'maximize'} /></button>
         <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '...' : <Icon name="close" />}</button>
-      </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} onPointerDown={(e: PointerEvent) => start(e, piece.item, true)} />}
+      </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} />}
     </div>)}
-    <header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={toggleLauncher}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
+    {!decoration ? <><header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={toggleLauncher}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
       <nav class="tasks" aria-label="Open windows">{list(model.tasks, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} data-window-id={item.id} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
       <button class="server-toggle" aria-expanded={model.serverOpen} onClick={toggleServer}>Server</button>
       <div class="workspace-actions" aria-label="Workspace layout"><button onClick={() => workspace(false)} disabled={!state.windows.some(w => !w.closing)}>Tile windows</button><button onClick={() => workspace(true)} disabled={!model.canRestore}>Restore layout</button></div>
@@ -237,6 +217,7 @@ const App = view<Model>(model => {
       {model.connectionReadError ? <button class="refresh-server" type="button" onClick={refreshConnection}>Refresh status</button> : null}
     </section> : null}
     {model.error ? <aside class="error" role="alert" use={promotedSurface}><span>{model.error}</span><button onClick={() => owner.patch({ error: '' })} aria-label="Dismiss error">×</button></aside> : null}
+    </> : null}
   </main>
 })
 Effect.runFork(Effect.scoped(Effect.gen(function* () {
@@ -249,10 +230,6 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
     const observer = new MutationObserver(publishRegions)
     observer.observe(root, { subtree: true, childList: true, attributes: true })
     window.addEventListener('aluminos-shell-state', refresh)
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', end)
-    window.addEventListener('pointercancel', end)
-    window.addEventListener('blur', cancel)
     window.addEventListener('resize', publishRegions)
     window.addEventListener('keydown', addressShortcut, true)
     window.addEventListener('keydown', dismissLauncher)
@@ -262,25 +239,20 @@ Effect.runFork(Effect.scoped(Effect.gen(function* () {
   }), observer => Effect.sync(() => {
     observer.disconnect()
     window.removeEventListener('aluminos-shell-state', refresh)
-    window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', end)
-    window.removeEventListener('pointercancel', end)
-    window.removeEventListener('blur', cancel)
     window.removeEventListener('resize', publishRegions)
     window.removeEventListener('keydown', addressShortcut, true)
     window.removeEventListener('keydown', dismissLauncher)
     systemPreference?.removeEventListener('change', systemThemeChanged)
     systemPreference = undefined
     focusLauncherAddress = false
-    gesture = undefined
-  }))
+    }))
   let theme = DEFAULT_THEME
   try { theme = readTheme(window.localStorage) } catch { /* Opaque document storage. */ }
   applyTheme(theme); owner.patch({ theme })
+  if (!bridge().snapshot().surfaceWindowId) perform(() => accepted(bridge().setTheme(theme.palette, theme.mode)))
   refresh()
   yield* makeMount(root, App, owner.source)
   return yield* Effect.never
 })))
-function cancel() { gesture = undefined }
 
 function systemThemeChanged() { applyTheme(owner.read().theme) }

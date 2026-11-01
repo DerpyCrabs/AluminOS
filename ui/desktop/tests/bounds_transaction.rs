@@ -31,6 +31,7 @@ fn case(ordinal:usize,mode:&str)->usize {
     d.set_content(a,pool.image(body).unwrap()).unwrap();d.set_content(b,pool.image(upper).unwrap()).unwrap();d.focus_window(b).unwrap();
     if mode!="bare" {d.set_shell_content(pool.image(shell).unwrap()).unwrap();}
     let popup=Rect{x:120,y:100,width:40,height:40};d.set_shell_interactive_regions(vec![popup]).unwrap();
+    if mode=="published" {let ui=d.capture_shell_frame().unwrap();d.publish_shell_frame(ui,pool.image(shell).unwrap()).unwrap();}
     let mut frame=Frame::new(320,240,1280).unwrap();d.render_pending(&mut frame).unwrap();let before=frame.bytes().to_vec();
     let target=if mode=="upper" {b}else{a};let requested=if mode=="upper" {Rect{x:100,y:60,width:180,height:170}}else{Rect{x:30,y:50,width:240,height:180}};
     let old_bounds=d.bounds(target);let order:Vec<_>=d.ordered_window_ids().collect();let focus=d.focused();let capture=d.pointer_capture();let pointer=d.pointer();let visible=d.visible_body_regions(target).unwrap();
@@ -72,7 +73,7 @@ fn bounds_failure_child() {if let Ok(ordinal)=std::env::var("ALUMINOS_BOUNDS_FAI
 #[test]
 fn all_bounds_preparation_failures_preserve_geometry_pixels_hits_and_owners() {
     let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    for mode in ["empty","pending","full","upper","bare"] {
+    for mode in ["empty","pending","full","upper","bare","published"] {
         let calls=case(0,mode);eprintln!("bounds preparation mode={mode} allocations={calls}");
         for ordinal in 1..=calls+1 {
             let out=root.join("target/bounds-transaction").join(format!("{}-{}-{mode}-{ordinal}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));std::fs::create_dir_all(&out).unwrap();

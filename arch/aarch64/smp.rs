@@ -154,10 +154,11 @@ smp_fatal:
 1:  wfi
     b 1b
 smp_irq:
-    sub sp,sp,#48
+    sub sp,sp,#64
     stp x0,x1,[sp]
     stp x2,x3,[sp,#16]
     stp x4,x5,[sp,#32]
+    str x30,[sp,#48]
     mrs x0,icc_iar1_el1
     isb
     cmp x0,#1020
@@ -213,10 +214,14 @@ smp_irq:
 5:  dsb sy
     msr icc_eoir1_el1,x0
     isb
-4:  ldp x4,x5,[sp,#32]
+4:  cmp x0,#1020
+    b.hs 10f
+    bl aluminos_preempt_redirect_arm
+10: ldr x30,[sp,#48]
+    ldp x4,x5,[sp,#32]
     ldp x2,x3,[sp,#16]
     ldp x0,x1,[sp]
-    add sp,sp,#48
+    add sp,sp,#64
     eret
 "#, cpu_capacity=const MAX_CPUS, service_slots=const SERVICE_SLOTS, service_bytes=const (SERVICE_SLOTS*8));
 fn ticks() -> u64 {
@@ -781,6 +786,27 @@ fn spin_deadline(host:&crate::acpi_host::BootstrapHost,cpu:usize,target:u64,
     SPIN_NS[cpu].fetch_add(host.now_ns().saturating_sub(entered),Ordering::Relaxed);
 }
 /// Real native Host AP dispatcher idle. CPU0's device Runtime keeps its timer.
+#[cfg(feature="native-smp")]
+pub(crate) fn scheduler_deadline(deadline:Option<u64>)->Result<(), &'static str> {
+    let cpu=super::runtime::current_cpu_index().ok_or("scheduler CPU")?;
+    if cpu==0 || super::runtime::host_mask_depth()==0 || !WORK.load(Ordering::Acquire) {
+        return Err("scheduler timer admission");
+    }
+    let clock=super::time::CounterReader::for_current().map_err(|_|"scheduler counter")?;
+    let ticks=deadline.map(|ns|aluminos_platform::ns_to_ticks(ns,clock.frequency()))
+        .transpose().map_err(|_|"scheduler deadline")?;
+    // SAFETY: the admitted AP exclusively owns its physical timer; the caller
+    // holds its real Host mask. CPU0 continues to use its retained Runtime.
+    unsafe {
+        asm!("msr cntp_ctl_el0,xzr","isb",options(nostack));
+        if let Some(ticks)=ticks {
+            asm!("msr cntp_cval_el0,{ticks}","msr cntp_ctl_el0,{one}","isb",
+                ticks=in(reg)ticks,one=in(reg)1u64,options(nostack));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_scheduler::wait::WaitDomain,
     observed:u64,deadline:Option<u64>,irq_observed:impl Into<aluminos_platform::IrqObservations>)->Result<(),&'static str>{

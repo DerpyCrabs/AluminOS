@@ -28,7 +28,7 @@ fn check_new(d:&mut Desktop,frame:&mut Frame,small:bool,same:bool) {
     for y in 0..240usize {for x in 0..320usize {
         let popup=(120..160).contains(&x)&&(100..140).contains(&y);
         assert_eq!(d.shell_interactive_hit(Point{x:x as i32,y:y as i32}),popup);
-        let expected=if y<76||popup {[80,40,120,255]} else if !small||(x<160&&y<156) {
+        let expected=if y<40||popup {[80,40,120,255]} else if y<76 {[60,86,140,255]} else if !small||(x<160&&y<156) {
             if same {[10,200,30,255]} else {[60,90,180,255]}
         } else {[20,30,40,255]};
         let i=y*1280+x*4;assert_eq!(&frame.bytes()[i..i+4],&expected,"pixel {x},{y}");

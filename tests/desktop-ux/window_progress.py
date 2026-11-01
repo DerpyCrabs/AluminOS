@@ -143,3 +143,66 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     prepare(args.source, args.output)
+
+
+def assess_compositor(events, worker, workload, bounds, checkpoint=0, dropped=0):
+    """Certify a complete scanout of requested geometry inside a real JS stall."""
+    from frame_layout import Layouts
+    rows=sorted((e for e in events if e['sequence']>checkpoint),key=lambda e:e['sequence'])
+    if dropped or not rows or [e['sequence'] for e in rows]!=list(range(checkpoint+1,rows[-1]['sequence']+1)):
+        raise ValueError('incomplete trace')
+    marks=lambda name:[e for e in rows if e['view']==worker and e['kind']=='user-mark' and e['operation']==name_hash(name)]
+    starts=marks(f'aluminos.work.{workload}.start');ends=marks(f'aluminos.work.{workload}.end')
+    if len(starts)!=1 or len(ends)!=1:raise ValueError('one completed workload interval required')
+    start,end=starts[0]['guest_ns'],ends[0]['guest_ns']
+    if end-start<500_000_000:raise ValueError('long workload required')
+    layouts=Layouts();presented=[]
+    for row in rows:
+        layouts.observe(row)
+        current=layouts.current
+        if row['kind']=='layout-end' and current is not None and current['sequence']==row['sequence']:
+            if current['focused']==worker and current['windows'].get(worker)==tuple(bounds):presented.append(row)
+    inside=[e for e in presented if start<e['guest_ns']<end]
+    inputs=[e for e in rows if e['kind']=='input' and start<e['guest_ns']<end]
+    first=inside[0] if inside else None
+    preceding=[e for e in inputs if first and e['sequence']<first['sequence']]
+    latency=None if not preceding else (first['guest_ns']-preceding[-1]['guest_ns'])/1e6
+    return dict(worker=worker,workload=workload,work_ms=(end-start)/1e6,bounds=list(bounds),
+        presented_during_work=bool(first),input_to_scanout_ms=latency,budget_ms=100,
+        passed=latency is not None and latency<=100,
+        measures='native window placement and scanout during an uninterrupted JS/layout task')
+
+
+def run_compositor(flow):
+    import oracle
+    worker=flow.browser('https://aluminos.test/assets/browser-progress.html')['view']
+    results=[]
+    for key,workload in [('f8','js'),('f9','layout')]:
+        flow.focus(worker)
+        x,y,w,h=flow.bounds(worker)
+        dx=80 if x+w+80<flow.frame[0] else -80
+        expected=(x+dx,y+40,w,h)
+        checkpoint=flow.trace.collect(force=True)
+        lost=json.loads((flow.trace.output/'reads.jsonl').read_text().splitlines()[-1])['dropped']
+        flow.key(key)
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            flow.trace.collect(force=True)
+            if any(e['sequence']>checkpoint and e['view']==worker and e['kind']=='user-mark'
+                   and e['operation']==name_hash(f'aluminos.work.{workload}.start') for e in flow.trace.events):break
+            time.sleep(.01)
+        else:raise RuntimeError('workload did not start')
+        flow.drag((x+20,y+18),(x+dx+20,y+58))
+        result=None
+        while time.monotonic()<deadline:
+            flow.trace.collect(force=True)
+            dropped=json.loads((flow.trace.output/'reads.jsonl').read_text().splitlines()[-1])['dropped']-lost
+            try:result=assess_compositor(flow.trace.events,worker,workload,expected,checkpoint,dropped);break
+            except ValueError:time.sleep(.02)
+        if result is None:raise RuntimeError('workload did not finish or trace was incomplete')
+        results.append(result)
+        (flow.out/'compositor-progress.json').write_text(json.dumps(results,indent=2)+'\n')
+        frame,_,_=flow.wait('compositor-'+workload,lambda f,s,r:oracle.geometry_matches(oracle.focused_bounds(f),expected))
+        flow.windows[worker]['bounds']=oracle.focused_bounds(frame)
+    if not all(row['passed'] for row in results):raise AssertionError('compositor stalled; see compositor-progress.json')
+    return results

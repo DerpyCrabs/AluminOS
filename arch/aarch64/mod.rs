@@ -182,6 +182,7 @@ pub mod memory_probe;
 pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::AARCH64_4LVL;
 
 pub mod interrupt;
+pub use interrupt::preemption;
 pub mod time;
 pub mod irq_boot;
 pub mod runtime;

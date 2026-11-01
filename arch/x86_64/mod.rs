@@ -94,6 +94,7 @@ pub mod unwind;
 mod native_math;
 
 pub mod interrupt;
+pub use interrupt::preemption;
 pub mod time;
 #[cfg(feature="native-x86-kvm-wall-clock")]
 pub mod wall_clock;

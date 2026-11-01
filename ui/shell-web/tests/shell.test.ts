@@ -21,7 +21,6 @@ test('compiled shell routes controls through native identities and refreshes on 
   const commits: string[] = []
   let appLaunchAccepted = false
   let focusAccepted = true
-  let nextFocusState: ShellState | undefined
   window.HTMLElement.prototype.getBoundingClientRect = function () {
     if (this.classList.contains('panel')) return new window.DOMRect(0, 0, 1024, 40)
     if (this.classList.contains('server-panel')) return new window.DOMRect(650, 53, 360, 450)
@@ -30,12 +29,8 @@ test('compiled shell routes controls through native identities and refreshes on 
     return new window.DOMRect()
   }
   const ordered = (value: readonly Rect[]) => value.map(r => `${r.x},${r.y},${r.width},${r.height}`).sort()
-  const chromeRegions = [
-    { x: 80, y: 80, width: 400, height: 36 }, { x: 468, y: 368, width: 12, height: 12 },
-    { x: 600, y: 80, width: 400, height: 36 }, { x: 988, y: 368, width: 12, height: 12 },
-  ]
   const assertRegions = (extra: readonly Rect[] = []) => assert.deepEqual(ordered(regions.at(-1) as Rect[]), ordered([
-    ...chromeRegions, { x: 0, y: 0, width: 1024, height: 40 }, ...extra,
+    { x: 0, y: 0, width: 1024, height: 40 }, ...extra,
   ]))
   let state: ShellState = { revision: '1', layoutRevision: '1', output: { width: 1024, height: 768 }, focused: '9007199254740993', windows: [
     { id: '9007199254740993', viewId: '9007199254740995', title: 'Notes', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false },
@@ -43,6 +38,7 @@ test('compiled shell routes controls through native identities and refreshes on 
   ] }
   const bridge: ShellBridge = {
     snapshot: () => state,
+    setTheme: (palette, mode) => { state = { ...state, revision: `theme-${palette}-${mode}`, theme: { palette, mode } as ShellState['theme'] }; return true },
     commitFrame: (revision, value) => { commits.push(revision); regions.push(value); return true },
     createBrowser: url => { calls.push(['createBrowser', url]); return true },
     openApplication: id => { calls.push(['openApplication', id]); return appLaunchAccepted },
@@ -50,12 +46,17 @@ test('compiled shell routes controls through native identities and refreshes on 
     back: id => { calls.push(['back', id]); return true },
     forward: id => { calls.push(['forward', id]); return true },
     reload: id => { calls.push(['reload', id]); return true },
-    focus: id => { calls.push(['focus', id]); if (nextFocusState) { state = nextFocusState; nextFocusState = undefined }; return focusAccepted },
+    focus: id => { calls.push(['focus', id]); return focusAccepted },
     setBounds: (...args) => { calls.push(['setBounds', ...args]); return true },
     close: id => { calls.push(['close', id]); return true },
   }
   ;(window as any).aluminosShell = bridge
   const settle = () => new Promise(resolve => setTimeout(resolve, 15))
+  const surface = async (id: string | null) => {
+    state = { ...state, revision: `surface-${id}-${state.revision}`, surfaceWindowId: id }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+  }
   try {
     const assets = new URL('../../dist/assets/', import.meta.url)
     const files = await readdir(assets)
@@ -68,11 +69,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     document.head.append(style)
     await import(pathToFileURL(new URL(bundle, assets).pathname).href)
     await settle()
-    assert.equal(document.querySelector('.window-title')?.textContent, 'Notes')
-    assert.match(window.getComputedStyle(document.querySelector('.resize-handle')!).backgroundColor, /^(?:#44403c|rgb\(68, 64, 60\))$/, 'promoted resize bounds paint an opaque surface above browser content')
-    for (const selector of ['.window-mark svg', '.chevron svg', '.reload svg', '.close svg']) {
-      assert.equal(document.querySelector(selector)?.namespaceURI, 'http://www.w3.org/2000/svg', selector)
-    }
+    assert.equal(document.querySelector('.titlebar'), null, 'root surface contains no window decorations')
     assertRegions()
     const commitCount = commits.length
     state = { ...state, revision: 'new-layout-same-regions', layoutRevision: '2' }
@@ -86,7 +83,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     await settle()
     assert.deepEqual(Array.from(document.querySelectorAll('.task'), item => item.textContent), ['Notes', 'Web'], 'raising a window must not move its task button')
     assert.deepEqual(Array.from(document.querySelectorAll('.task'), item => item.getAttribute('data-window-id')), initialWindows.map(item => item.id), 'task IDs remain opaque and exact')
-    assert.ok(document.querySelector('.titlebar .browser-address'), 'chrome keeps native bottom-to-top stacking order')
+    assert.equal(document.querySelector('.titlebar'), null, 'raising native windows never paints their chrome into the root surface')
     state = { ...state, revision: 'task-metadata', windows: [{ ...initialWindows[1], title: 'Renamed web', closing: true }, initialWindows[0]] }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
@@ -105,6 +102,9 @@ test('compiled shell routes controls through native identities and refreshes on 
     state = { ...state, revision: 'address-browser', focused: '9007199254740994' }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
+    await surface('9007199254740994')
+    assert.equal(document.querySelector('.panel'), null, 'decoration has its own local surface')
+    assert.equal(document.querySelectorAll('.titlebar').length, 1)
     const focusedAddress = document.querySelector('[data-window-id="9007199254740994"]') as any
     const beforeShortcut = calls.length
     assert.equal(addressKey().defaultPrevented, true)
@@ -117,6 +117,7 @@ test('compiled shell routes controls through native identities and refreshes on 
       assert.equal(addressKey(options).defaultPrevented, false)
       assert.notEqual(document.activeElement, focusedAddress)
     }
+    await surface(null)
     state = { ...state, revision: 'address-app', focused: '9007199254740993' }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
@@ -135,6 +136,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     ;(document.querySelector('.launcher-toggle') as any).click()
     await settle()
     assertRegions()
+    await surface('9007199254740994')
     const address = document.querySelector('.browser-address input') as any
     address.value = 'https://example.com/next'
     address.dispatchEvent(new window.Event('input', { bubbles: true }))
@@ -147,6 +149,7 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.equal((document.querySelectorAll('.history')[1] as any).disabled, true)
     ;(document.querySelector('.reload') as any).click()
     assert.deepEqual(calls.pop(), ['reload', '9007199254740994'])
+    await surface(null)
     ;(document.querySelector('.task') as any).click()
     assert.deepEqual(calls.pop(), ['focus', '9007199254740993'])
     ;(document.querySelector('.launcher-toggle') as any).click()
@@ -174,27 +177,16 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.equal(document.querySelector('[role="alert"]'), null, 'accepted retry clears its previous error')
     assert.equal(document.querySelectorAll('.task').length, 2, 'admission waits for the native window snapshot')
     assertRegions()
+    await surface('9007199254740993')
     ;(document.querySelector('.close') as any).click()
     assert.deepEqual(calls.pop(), ['close', '9007199254740993'])
     // Only the native state event removes the window; the frontend never
     // invents successful close or creates a replacement browser texture.
     assert.ok(document.querySelector('.window-title'))
     calls.length = 0
-    focusAccepted = false
-    ;(document.querySelector('.titlebar') as any).dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 7, clientX: 100, clientY: 90 }))
+    ;(document.querySelector('.titlebar') as any).dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 7, clientX: 20, clientY: 10 }))
     window.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 7, clientX: 110, clientY: 110 }))
-    assert.deepEqual(calls, [['focus', '9007199254740993']], 'rejected focus cannot begin a drag')
-    focusAccepted = true
-    nextFocusState = { ...state, revision: '2', windows: state.windows.map((item, index) => index ? item : { ...item, bounds: { ...item.bounds, x: 96, y: 100 } }) }
-    ;(document.querySelector('.titlebar') as any).dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 7, clientX: 100, clientY: 90 }))
-    window.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 7, clientX: 110, clientY: 110 }))
-    assert.deepEqual(calls.pop(), ['setBounds', '9007199254740993', 106, 120, 400, 300], 'drag starts from geometry refreshed after native focus')
-    state = { ...state, revision: '3', output: { width: 800, height: 600 } }
-    window.dispatchEvent(new window.Event('aluminos-shell-state'))
-    await settle()
-    calls.length = 0
-    window.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 7, clientX: 200, clientY: 180 }))
-    assert.equal(calls.some(call => call[0] === 'setBounds'), false, 'output reflow cancels the old gesture')
+    assert.deepEqual(calls, [], 'window movement belongs exclusively to the compositor')
     state = { ...state, revision: 'layout-start', output: { width: 1024, height: 768 }, windows: initialWindows }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
@@ -213,13 +205,16 @@ test('compiled shell routes controls through native identities and refreshes on 
     ;(document.querySelector('.titlebar') as any).dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }))
     assert.deepEqual(calls.pop(), ['setBounds', initialWindows[0].id, 0, 40, 1024, 728], 'a title double-click uses native maximize admission')
     calls.length = 0
+    await surface('9007199254740994')
     ;(document.querySelector('.browser-address input') as any).dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }))
+    await surface('9007199254740993')
     assert.equal(calls.length, 0, 'word selection in browser controls must not maximize a window')
     focusAccepted = false
     ;(document.querySelector('.maximize') as any).click()
     assert.deepEqual(calls, [['focus', initialWindows[0].id]], 'maximize cannot move a window after native focus rejection')
     focusAccepted = true
     calls.length = 0
+    await surface(null)
     ;(document.querySelector('.workspace-actions button') as any).click()
     assert.deepEqual(calls.filter(call => call[0] === 'setBounds'), [
       ['setBounds', initialWindows[0].id, 0, 40, 512, 728], ['setBounds', initialWindows[1].id, 512, 40, 512, 728],
@@ -265,6 +260,9 @@ test('compiled shell routes controls through native identities and refreshes on 
     await settle()
     assert.equal(escape.defaultPrevented, true)
     assert.equal(document.querySelector('.launcher'), null, 'Escape dismisses the launcher and releases its mask')
+    await surface('9007199254740993')
+    assert.equal(document.documentElement.getAttribute('data-theme'), 'caffeine-dark', 'decoration clients consume the shared appearance')
+    await surface(null)
     let connection: ConnectionSnapshot = { generation: '9007199254740999', state: 'connected', selected: { kind: 'external', origin: 'https://old.example.com' }, pending: null, switching: false, error: null }
     let rejectConnection = false
     let rejectInOs = false

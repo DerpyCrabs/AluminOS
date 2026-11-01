@@ -59,8 +59,45 @@ fn slot(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'static>>> {
         _tls: Box::new(Local),
         wake: WaitResult::Woken,
         shared_wait: false,
+        preemption_tail: false,
         domain: None,
     }))
+}
+#[test]
+fn preemption_admission_is_task_local_and_excludes_dispatcher_and_nested_tail() {
+    let scheduler=unsafe {Scheduler::new(TestHost {depth:Rc::new(Cell::new(0))},2).unwrap()};
+    let drops=Rc::new(Cell::new(0));
+    scheduler.locked(|c| {
+        c.slots[0]=slot(State::Running,&drops);
+        c.slots[1]=slot(State::Ready,&drops);
+        c.current=Some(0);
+    });
+    // A dispatcher may still carry current until post-switch bookkeeping.
+    assert!(!scheduler.prepare_preemption());
+    scheduler.task_active.set(true);
+    assert!(scheduler.prepare_preemption());
+    assert!(!scheduler.prepare_preemption());
+    scheduler.locked(|c| {
+        c.slots[0].as_mut().unwrap().state=State::Ready;
+        c.slots[1].as_mut().unwrap().state=State::Running;
+        c.current=Some(1);
+    });
+    assert!(scheduler.prepare_preemption(),"suspended peer must not suppress this task's slice");
+    scheduler.finish_preemption();
+    assert!(scheduler.prepare_preemption());
+    scheduler.finish_preemption();
+    scheduler.locked(|c| {
+        c.slots[1].as_mut().unwrap().state=State::Exited(Exit(0));
+        c.slots[0].as_mut().unwrap().state=State::Running;
+        c.current=Some(0);
+    });
+    assert!(!scheduler.prepare_preemption());
+    scheduler.finish_preemption();
+    assert!(scheduler.prepare_preemption());
+    scheduler.finish_preemption();
+    scheduler.task_active.set(false);
+    scheduler.locked(|c| {c.slots[0].as_mut().unwrap().state=State::Exited(Exit(0));c.current=None;});
+    assert!(!scheduler.prepare_preemption());
 }
 #[test]
 fn round_robin_skips_waiters_and_zombies() {

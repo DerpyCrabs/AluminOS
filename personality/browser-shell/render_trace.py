@@ -27,8 +27,16 @@ def patch(text):
         if text.count(old) != 1: raise ValueError('unique renderer trace anchor required: ' + old)
         text = text.replace(old, new)
     replace('namespace Web::HTML {', '''#include "FrameCapture.h"
+#include <core/SkSurface.h>
+#include <core/SkPixmap.h>
+#include <time.h>
 extern "C" u64 aluminos_ux_trace_v1_revision();
 extern "C" u64 aluminos_ux_trace_v1_enter_frame(u64);
+extern "C" void aluminos_compositor_v1_pixels(u64,u64,uint8_t const*,u32,u32,size_t);
+#ifdef ALUMINOS_NATIVE_SURFACES
+extern "C" AluminosSurfaceWriteView aluminos_surface_v1_try_begin(uintptr_t);
+extern "C" void aluminos_compositor_v1_surface(u64,u64,uintptr_t);
+#endif
 
 namespace Web::HTML {''')
     replace('    NonnullRefPtr<Painting::DisplayList> display_list;',
@@ -39,6 +47,34 @@ namespace Web::HTML {''')
             '    RefPtr<Painting::DisplayList> m_cached_display_list;\n    u64 m_model_revision { 0 };\n    NativeFrameCapture m_native_frame;')
     replace('UpdateDisplayListCommand { move(display_list), move(scroll_state_snapshot) }',
             'UpdateDisplayListCommand { move(display_list), aluminos_ux_trace_v1_revision(), NativeFrameCapture::capture(), move(scroll_state_snapshot) }')
+    replace('                    m_queued_rasterization_tasks++;', '''                    if (m_native_frame.id()) {
+#ifdef ALUMINOS_NATIVE_SURFACES
+                        aluminos_compositor_v1_surface(m_native_frame.id(), m_model_revision, reinterpret_cast<uintptr_t>(lease.pixels));
+#else
+                        m_backing_stores.front_store->flush();
+                        SkPixmap pixels;
+                        VERIFY(m_backing_stores.front_store->sk_surface().peekPixels(&pixels));
+                        VERIFY(pixels.colorType() == kBGRA_8888_SkColorType);
+                        VERIFY(pixels.alphaType() == kPremul_SkAlphaType);
+                        aluminos_compositor_v1_pixels(m_native_frame.id(), m_model_revision,
+                            static_cast<uint8_t const*>(pixels.addr()), pixels.width(), pixels.height(), pixels.rowBytes());
+#endif
+                        continue;
+                    }
+                    m_queued_rasterization_tasks++;''')
+    if 'auto lease = aluminos_surface_v1_begin' in text:
+        replace('auto lease = aluminos_surface_v1_begin(reinterpret_cast<uintptr_t>(m_backing_stores.back_store.ptr()));', '''auto lease = aluminos_surface_v1_try_begin(reinterpret_cast<uintptr_t>(m_backing_stores.back_store.ptr()));
+                    if (!lease.handle) {
+                        {
+                            Threading::MutexLocker const locker { m_mutex };
+                            if (!m_needs_present)
+                                m_pending_viewport_rect = viewport_rect;
+                            m_needs_present = true;
+                        }
+                        timespec delay { 0, 1'000'000 };
+                        nanosleep(&delay, nullptr);
+                        continue;
+                    }''')
     replace('''                    invoke_on_main_thread([this, viewport_rect, rendered_bitmap_id]() {
                         m_presentation_callback(viewport_rect, rendered_bitmap_id);
                     });''', '''                    auto model_revision = m_model_revision;

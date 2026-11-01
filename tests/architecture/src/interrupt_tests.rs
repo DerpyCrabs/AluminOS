@@ -41,11 +41,28 @@ fn entry_boundary_is_assembly_only() {
         .split("\"#")
         .next()
         .unwrap();
+    // The sole call stays in integer-only assembly and merely edits the
+    // hardware return frame. Rust scheduling runs after ERET/IRET, on the task
+    // stack. Check the helper too; do not silently allow arbitrary IRQ calls.
+    let arm_call="bl aluminos_preempt_redirect_arm";
+    let x86_call="call aluminos_preempt_redirect_x86";
+    assert_eq!(arm.matches(arm_call).count(),1);
+    assert_eq!(x86.matches(x86_call).count(),1);
+    let arm=arm.replace(arm_call,"");
+    let x86=x86.replace(x86_call,"");
+    let arm_helper=include_str!("../../../arch/aarch64/preemption.rs")
+        .split("aluminos_preempt_redirect_arm:\n").nth(1).unwrap()
+        .split(".size aluminos_preempt_redirect_arm").next().unwrap();
+    let x86_helper=include_str!("../../../arch/x86_64/preemption.rs")
+        .split("aluminos_preempt_redirect_x86:\n").nth(1).unwrap()
+        .split(".size aluminos_preempt_redirect_x86").next().unwrap();
     for forbidden in [
         " bl ", "blr ", "call ", "xmm", "ymm", "zmm", " q0", " v0", "tpidr", "swapgs",
     ] {
         assert!(!arm.contains(forbidden));
         assert!(!x86.contains(forbidden));
+        assert!(!arm_helper.contains(forbidden));
+        assert!(!x86_helper.contains(forbidden));
     }
     assert!(arm.contains("ldar") && arm.contains("stlr") && arm.contains("dsb sy"));
     assert!(x86.contains("lock inc") && x86.contains("iretq"));

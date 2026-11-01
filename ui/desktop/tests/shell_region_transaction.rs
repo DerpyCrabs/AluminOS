@@ -70,7 +70,7 @@ fn case(fail_at:usize,mode:&str)->usize {
         for y in 0..240usize {for x in 0..320usize {
             let hit=if same {(20..60).contains(&x)&&(100..140).contains(&y)} else {((120..160).contains(&x)&&(100..140).contains(&y))||((220..250).contains(&x)&&(160..190).contains(&y))};
             assert_eq!(d.shell_interactive_hit(Point{x:x as i32,y:y as i32}),hit);
-            let expected=if y<76||hit {if mode=="changed-image" {[140,60,200,255]} else {[80,40,120,255]}} else {[10,200,30,255]};
+            let expected=if y<40||hit {if mode=="changed-image" {[140,60,200,255]} else {[80,40,120,255]}} else if y<76 {[60,86,140,255]} else {[10,200,30,255]};
             let index=y*1280+x*4;assert_eq!(&actual.bytes()[index..index+4],&expected);
         }}
     }

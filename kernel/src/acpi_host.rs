@@ -1399,6 +1399,18 @@ mod native {
         pub(crate) fn arm_idle_deadline(&self,deadline:u64)->Result<()> {
             self.with(|s|s.runtime.arm_timer(deadline).map_err(runtime_error))
         }
+        #[cfg(any(feature="native-primary-idle",feature="test-threads",feature="test-cxx",feature="test-smp-scheduler",feature="test-smp-personality",feature="test-smp-host"))]
+        pub(crate) fn scheduler_deadline(&self,deadline:Option<u64>)->Result<()> {
+            #[cfg(feature="native-smp")]
+            if crate::arch::runtime::current_cpu_index().is_some_and(|cpu|cpu!=0) {
+                return crate::arch::smp::scheduler_deadline(deadline).map_err(|_|HostError::Denied);
+            }
+            self.with(|s| {
+                #[cfg(feature="native-primary-idle")]
+                if s.idle_timer.active() {return Err(HostError::Denied);}
+                match deadline {Some(ns)=>s.runtime.arm_timer(ns),None=>s.runtime.cancel_timer()}.map_err(runtime_error)
+            })
+        }
         #[cfg(feature="native-smp")]
         pub(crate) fn cancel_idle_deadline(&self)->Result<()> {
             self.with(|s|s.runtime.cancel_timer().map_err(runtime_error))

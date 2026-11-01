@@ -1,3 +1,5 @@
+#include <pthread.h>
+#include <time.h>
 #include "NativeBridge.h"
 #include "Bindings.h"
 #include "../derp-desktop/GuestEntry.h"
@@ -34,13 +36,22 @@ ShellSnapshot aluminos_shell_snapshot_v1();
 struct ShellBytes {uint8_t const* data;size_t length;};
 ShellBytes aluminos_shell_initial_url_v1();
 u32 aluminos_shell_focus_v1(u64);
+u64 aluminos_shell_decoration_v1(u64);
+u64 aluminos_shell_decoration_revision_v1(u64);
+void aluminos_shell_decoration_configured_v1(u64,u32,u32);
 u32 aluminos_shell_open_application_v1(u32);
 u32 aluminos_shell_bounds_v1(u64,i32,i32,u32,u32);
 struct ShellRegion {i32 x,y;u32 width,height;u64 target;};
-u32 aluminos_shell_regions_v1(u64,ShellRegion const*,size_t);
+u32 aluminos_shell_regions_v1(u64,u64,ShellRegion const*,size_t);
 }
 namespace {
 u64 last_revision=0;
+HashMap<u64,u64> decoration_windows;
+HashMap<u64,String> decoration_signatures;
+String theme_palette="default"_string;
+String theme_mode="dark"_string;
+HashTable<u64> retired_decorations;
+ShellBytes desktop_html {};
 using JS::Value;
 void put(JS::Object& object,StringView name,Value value) {object.define_direct_property(Utf16FlyString::from_utf8(name),value,JS::Attribute::Enumerable);}
 struct Metadata {String title;String url;bool back=false,forward=false;u64 document=0;bool complete=false;};
@@ -91,14 +102,20 @@ void refresh_metadata(ShellSnapshot const& data) {
     }
 #endif
 }
-JS::ThrowCompletionOr<Value> snapshot(u64,JS::VM& vm)
+JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
 {
     auto data=aluminos_shell_snapshot_v1();refresh_metadata(data);
+    auto decoration=decoration_windows.get(surface_view);
     struct Record {ShellWindow native;Metadata metadata;};Vector<Record> records;
-    for (u32 i=0;i<data.count;++i) {auto window=aluminos_shell_window_v1(i);if (window.id) records.append({window,metadata(window.view)});}
+    for (u32 i=0;i<data.count;++i) {auto window=aluminos_shell_window_v1(i);if (window.id && (!decoration.has_value() || decoration.value()==window.id)) records.append({window,metadata(window.view)});}
     auto& realm=*vm.current_realm();auto result=JS::Object::create(realm,nullptr);
-    put(*result,"revision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,metadata_revision));
-    put(*result,"layoutRevision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,data.revision));
+    auto configure=decoration.has_value()?aluminos_shell_decoration_revision_v1(surface_view):0;
+    put(*result,"revision"sv,JS::PrimitiveString::create(vm,MUST(String::formatted("{}:{}",metadata_revision,configure))));
+    put(*result,"surfaceWindowId"sv,decoration.has_value()?Value(JS::PrimitiveString::create_from_unsigned_integer(vm,decoration.value())):JS::js_null());
+    auto theme=JS::Object::create(realm,nullptr);
+    put(*theme,"palette"sv,JS::PrimitiveString::create(vm,theme_palette));
+    put(*theme,"mode"sv,JS::PrimitiveString::create(vm,theme_mode));put(*result,"theme"sv,theme);
+    put(*result,"layoutRevision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,decoration.has_value()?aluminos_shell_decoration_revision_v1(surface_view):data.revision));
     auto output=JS::Object::create(realm,nullptr);
     put(*output,"width"sv,Value(data.output_width));put(*output,"height"sv,Value(data.output_height));put(*result,"output"sv,output);
     put(*result,"focused"sv,data.focused?Value(JS::PrimitiveString::create_from_unsigned_integer(vm,data.focused)):JS::js_null());
@@ -123,7 +140,7 @@ JS::ThrowCompletionOr<Value> bounds(u64,JS::VM& vm) {
     auto width=TRY(vm.argument(3).to_u32(vm));auto height=TRY(vm.argument(4).to_u32(vm));
     return Value(id.has_value() && aluminos_shell_bounds_v1(id.value(),x,y,width,height));
 }
-JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
+JS::ThrowCompletionOr<Value> regions(u64 view,JS::VM& vm) {
     auto revision=TRY(vm.argument(0).to_string(vm)).to_number<u64>();
     if (!revision.has_value()) return Value(false);
     auto array=TRY(vm.argument(1).to_object(vm));
@@ -139,7 +156,7 @@ JS::ThrowCompletionOr<Value> regions(u64,JS::VM& vm) {
         auto target=TRY(TRY(object->get("target"_utf16_fly_string)).to_u32(vm));
         data.append({x,y,width,height,target});
     }
-    return Value(aluminos_shell_regions_v1(revision.value(),data.data(),data.size())!=0);
+    return Value(aluminos_shell_regions_v1(view,revision.value(),data.data(),data.size())!=0);
 }
 HashTable<u64> browser_stops;
 ShellWindow window_by_id(u64 id) {
@@ -188,6 +205,9 @@ JS::ThrowCompletionOr<Value> close_window(u64,JS::VM& vm) {
     return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
 }
 void poll_browser_stops() {
+    Vector<u64> decorations_done;
+    for (auto view:retired_decorations) {if (aluminos_shell_v1_stopped(view)) decorations_done.append(view);}
+    for (auto view:decorations_done) {aluminos_shell_v1_forget_stopped(view);retired_decorations.remove(view);}
     Vector<u64> ready;
     for (auto view:browser_stops) {if (aluminos_shell_v1_stopped(view)) ready.append(view);}
     for (auto view:ready) {
@@ -234,19 +254,86 @@ JS::ThrowCompletionOr<Value> open_application(u64,JS::VM& vm) {
     auto name=TRY(vm.argument(0).to_string(vm));
     return Value(name=="derp"sv && aluminos_shell_open_application_v1(1)!=0);
 }
+JS::ThrowCompletionOr<Value> set_theme(u64,JS::VM& vm) {
+    auto palette=TRY(vm.argument(0).to_string(vm));auto mode=TRY(vm.argument(1).to_string(vm));
+    if (palette!="default"sv && palette!="caffeine"sv && palette!="cosmic-night"sv) return Value(false);
+    if (mode!="light"sv && mode!="dark"sv && mode!="system"sv) return Value(false);
+    if (palette!=theme_palette || mode!=theme_mode) {theme_palette=move(palette);theme_mode=move(mode);++metadata_revision;}
+    return Value(true);
+}
 void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
-    AluminOSShell::Method const methods[]={ {"commitFrame"sv,2,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
+    AluminOSShell::Method const methods[]={ {"setTheme"sv,2,set_theme},{"commitFrame"sv,2,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
         {"openApplication"sv,1,open_application},{"createBrowser"sv,1,create_browser},{"close"sv,1,close_window},{"setBounds"sv,5,bounds},
         {"navigate"sv,2,navigate},{"back"sv,1,back},{"forward"sv,1,forward},{"reload"sv,1,reload} };
     AluminOSShell::install_bindings(realm,global,view,"aluminosShell"sv,methods);
     AluminOSDerp::install_connection_bindings(realm,global,view);
 }
 }
+extern "C" void aluminos_compositor_v1_enter();
+extern "C" void aluminos_compositor_v1_tick();
+static void* compositor_main(void*)
+{
+    aluminos_compositor_v1_enter();
+    for (;;) {
+        aluminos_compositor_v1_tick();
+        timespec delay { 0, 4'000'000 };
+        while (nanosleep(&delay, &delay) != 0) { }
+    }
+}
 extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const* html,size_t length)
 {
     auto data=aluminos_shell_snapshot_v1();
-    return aluminos_shell_v1_create(view,data.output_width,data.output_height,html,length,install);
+    desktop_html={html,length};
+    auto status=aluminos_shell_v1_create(view,data.output_width,data.output_height,html,length,install);
+    if (status) return status;
+    pthread_t compositor;
+    VERIFY(pthread_create(&compositor,nullptr,compositor_main,nullptr)==0);
+    VERIFY(pthread_detach(compositor)==0);
+    return 0;
+}
+static bool sync_decoration_surfaces(ShellSnapshot const& snapshot)
+{
+    bool ready=true;
+    HashTable<u64> live;
+    for (u32 index=0;index<snapshot.count;++index) {
+        auto window=aluminos_shell_window_v1(index);
+        if (!window.id) continue;
+        auto view=aluminos_shell_decoration_v1(window.id);
+        VERIFY(view);
+        live.set(view);
+        auto m=metadata(window.view);
+        StringBuilder signature;
+        signature.appendff("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",window.width,window.height,
+            snapshot.focused==window.id,window.closing,m.title.byte_count(),m.title,m.url.byte_count(),m.url,m.back,m.forward,theme_palette,theme_mode);
+        auto next=signature.to_string_without_validation();
+        if (auto previous=decoration_signatures.get(view);previous.has_value() && previous.value()==next) continue;
+        if (!decoration_windows.contains(view)) {
+            decoration_windows.set(view,window.id);
+            VERIFY(!aluminos_shell_v1_create(view,window.width,window.height,
+                desktop_html.data,desktop_html.length,install));
+            aluminos_shell_decoration_configured_v1(view,window.width,window.height);
+            aluminos_shell_v1_notify(view);
+        } else {
+            auto status=aluminos_shell_v1_resize(view,window.width,window.height);
+            VERIFY(status==0 || status==ALUMINOS_INTERACTION_BUSY);
+            if (status==ALUMINOS_INTERACTION_BUSY) {ready=false;continue;}
+            if (!status) {
+                aluminos_shell_decoration_configured_v1(view,window.width,window.height);
+                aluminos_shell_v1_notify(view);
+            }
+        }
+        decoration_signatures.set(view,move(next));
+    }
+    Vector<u64> retired;
+    for (auto const& entry:decoration_windows) {
+        if (!live.contains(entry.key)) retired.append(entry.key);
+    }
+    for (auto view:retired) {
+        VERIFY(!aluminos_shell_v1_close(view));
+        decoration_windows.remove(view);decoration_signatures.remove(view);retired_decorations.set(view);
+    }
+    return ready;
 }
 extern "C" void aluminos_shell_v1_tick(uint64_t view)
 {
@@ -255,6 +342,7 @@ extern "C" void aluminos_shell_v1_tick(uint64_t view)
     auto data=aluminos_shell_snapshot_v1();
     refresh_metadata(data);
     if (last_revision!=metadata_revision) {
+        if (!sync_decoration_surfaces(data)) return;
         auto status=aluminos_shell_v1_resize(view,data.output_width,data.output_height);
         if (status==ALUMINOS_INTERACTION_BUSY) return;
         VERIFY(!status);

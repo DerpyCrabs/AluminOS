@@ -480,3 +480,48 @@ fn stale_resize_pointer_is_rejected_but_held_input_can_drain() {
         assert!(pointer_matches_configure(release,8));
     }
 }
+
+#[cfg(test)]
+mod surface_tests {
+    use super::routing::{Seat,Command};
+    use alloc::collections::VecDeque;
+    use aluminos_desktop::Desktop;
+    use aluminos_input::{Axis,Button,Event,Key,KeyState};
+    use aluminos_scene::{Color,Frame,Rect};
+    fn point(x:u32,y:u32)->[Event;2] {[
+        Event::Absolute{axis:Axis::X,position:((x*65535+511)/1023)as u16},
+        Event::Absolute{axis:Axis::Y,position:((y*65535+383)/767)as u16}]}
+    #[test]
+    fn decoration_input_is_local_generation_bound_and_balanced_on_output_loss() {
+        let mut d=Desktop::new(1024,768).unwrap();
+        let w=d.add_window(Rect{x:100,y:100,width:400,height:300},Color::rgba(0,0,0,255)).unwrap();
+        d.set_decoration(w,9,17,Frame::new(400,300,1600).unwrap().freeze().unwrap(),
+            vec![(100,Rect{x:0,y:0,width:400,height:36}),(104,Rect{x:40,y:0,width:300,height:36})]).unwrap();
+        let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+        seat.batch(&mut d,w,&point(160,115),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+        assert!(q.iter().any(|e|matches!(e,Command::SurfacePointer{view:9,configure:17,kind:0,x:60,y:15,..})));
+        assert_eq!(d.pointer_capture(),None);
+        assert_eq!(seat.active_surface(),Some(9));
+        seat.composition_focus(Some(w),w,&mut q);
+        assert_eq!(seat.active_surface(),Some(9),"metadata cannot steal an editor's keyboard focus");
+        seat.batch(&mut d,w,&[Event::Key{key:Key::Us('a'),state:KeyState::Pressed}],&mut q).unwrap();
+        assert!(matches!(q.back(),Some(Command::SurfaceKey{view:9,key:Key::Us('a'),..})));
+        q.clear();seat.suspend_output(&mut q);
+        assert_eq!(q.iter().filter(|e|matches!(e,Command::SurfacePointer{view:9,kind:1,button:1,buttons:0,..})).count(),1);
+        q.clear();seat.suspend_output(&mut q);assert!(q.is_empty());
+    }
+    #[test]
+    fn title_drag_moves_retained_surface_without_a_js_command() {
+        let mut d=Desktop::new(1024,768).unwrap();
+        let w=d.add_window(Rect{x:100,y:100,width:400,height:300},Color::rgba(0,0,0,255)).unwrap();
+        d.set_decoration(w,9,17,Frame::new(400,300,1600).unwrap().freeze().unwrap(),
+            vec![(100,Rect{x:0,y:0,width:400,height:36})]).unwrap();
+        let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+        seat.batch(&mut d,w,&point(120,115),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+        seat.batch(&mut d,w,&point(200,170),&mut q).unwrap();
+        assert_eq!(d.input_bounds(w),Some(Rect{x:180,y:155,width:400,height:300}));
+        assert!(q.is_empty(),"native movement must not depend on dispatching JS");
+    }
+}

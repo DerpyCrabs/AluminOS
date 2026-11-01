@@ -71,11 +71,19 @@ pub(crate) struct State {
     pub shell_revision:u64,
     shell_presented_frame:u64,
     shell_observed_frame:u64,
+    shell_observed_windows:Vec<(u64,aluminos_scene::Rect)>,
+    shell_observed_controls:Vec<(u64,aluminos_scene::Rect)>,
+    shell_observed_focus:u64,
+    shell_observed_output:(u32,u32),
     #[cfg(feature="test-browser-shell")]
     configures:alloc::collections::BTreeMap<u64,Configure>,
     #[cfg(feature="test-browser-shell")]
     next_configure:u64,
     #[cfg(feature="test-browser-shell")] pub shell_browser_closes:Vec<(u64,aluminos_desktop::shell::CloseToken)>,
+    #[cfg(feature="test-browser-shell")]
+    pub decoration_views:alloc::collections::BTreeMap<u64,WindowId>,
+    #[cfg(feature="test-browser-shell")]
+    pub decoration_regions:alloc::collections::BTreeMap<u64,(u64,Vec<(u64,aluminos_scene::Rect)>)>,
     #[cfg(feature="test-browser-shell")] shell_last_proofs:alloc::collections::BTreeMap<u64,(u64,u64)>,
     #[cfg(feature="test-browser-shell")] shell_last_overlay_proof:Option<(u64,u64)>,
     native_content: bool,
@@ -103,7 +111,9 @@ struct Overlay {
 impl State {
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn retire_configures(&mut self) {
-        self.configures.retain(|view,_|self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(*view)).is_some());
+        self.configures.retain(|view,_|self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(*view)).is_some() || self.decoration_views.get(view).is_some_and(|w|self.desktop.bounds(*w).is_some()));
+        self.decoration_views.retain(|_,window|self.desktop.bounds(*window).is_some());
+        self.decoration_regions.retain(|view,_|self.decoration_views.contains_key(view));
     }
     #[cfg(feature="test-browser-shell")]
     pub fn request_shell_bounds(&mut self,id:u64,bounds:aluminos_scene::Rect)->Option<(WindowId,u64)> {
@@ -130,6 +140,15 @@ impl State {
         if let Some(configure)=self.configures.get_mut(&view) {configure.applied=generation;}
     }
     #[cfg(feature="test-browser-shell")]
+    pub fn decoration_configured(&mut self,view:u64,width:u32,height:u32)->Result<bool,()> {
+        if !self.decoration_views.contains_key(&view) {return Err(());}
+        if self.configures.get(&view).is_some_and(|c|(c.bounds.width,c.bounds.height)==(width,height)) {return Ok(false);}
+        self.next_configure=self.next_configure.checked_add(1).ok_or(())?;
+        let generation=self.next_configure;
+        self.configures.insert(view,Configure{generation,applied:generation,bounds:aluminos_scene::Rect{x:0,y:0,width,height},pending:false,reflow:false});
+        Ok(true)
+    }
+    #[cfg(feature="test-browser-shell")]
     pub fn applied_configure(&self,view:u64)->u64 {self.configures.get(&view).map_or(0,|c|c.applied)}
     #[cfg(feature="test-smp-http-stress")]
     pub(crate) fn probe_http_retirement(&self) -> (usize, usize, bool, bool) {
@@ -154,12 +173,14 @@ impl State {
             window_registry:aluminos_desktop::shell::Registry::new(3),
             window: i.window,
             view_id: i.view_id,
-            shell_view:None,shell_revision:1,shell_presented_frame:0,shell_observed_frame:0,
+            shell_view:None,shell_revision:1,shell_presented_frame:0,shell_observed_frame:0,shell_observed_windows:Vec::new(),shell_observed_controls:Vec::new(),shell_observed_focus:0,shell_observed_output:(0,0),
             #[cfg(feature="test-browser-shell")]
             configures:alloc::collections::BTreeMap::new(),
             #[cfg(feature="test-browser-shell")]
             next_configure:0,
             #[cfg(feature="test-browser-shell")] shell_browser_closes:Vec::new(),
+            #[cfg(feature="test-browser-shell")] decoration_views:alloc::collections::BTreeMap::new(),
+            #[cfg(feature="test-browser-shell")] decoration_regions:alloc::collections::BTreeMap::new(),
             #[cfg(feature="test-browser-shell")] shell_last_proofs:alloc::collections::BTreeMap::new(),
             #[cfg(feature="test-browser-shell")] shell_last_overlay_proof:None,
             native_content: false,
@@ -209,6 +230,7 @@ impl State {
         Ok(crate::browser_input::Command::Resize{width:b.width,height:b.height-36})
     }
     pub fn refresh_chrome(&mut self)->Result<(),()> {
+        if self.shell_view.is_some() {self.chrome_dirty=false;return Ok(());}
         let width=self.desktop.bounds(self.window).ok_or(())?.width.saturating_sub(96).max(1);
         let frame=self.chrome.frame(self.font.as_ref().ok_or(())?,width)?;
         self.desktop.set_title_content(self.window,frame.freeze().map_err(|_|())?).map_err(|_|())?;
@@ -273,11 +295,34 @@ impl State {
     }
     pub fn route_input(&mut self,seat:&mut crate::browser_input::Seat,events:&[aluminos_input::Event],pending:&mut VecDeque<crate::browser_input::Command>)->Result<bool,()> {
         let before=self.desktop.bounds(self.window);
+        let windows:Vec<_>=if self.shell_view.is_some() {
+            self.window_registry.live().filter_map(|(app,view,window,_,closing)|
+                (!closing).then(||self.desktop.bounds(window).map(|bounds|(app,view,window,bounds))).flatten()).collect()
+        } else {Vec::new()};
         let focus_before=self.desktop.focused();
         let switched=if self.shell_view.is_some() {
             seat.batch_registered(&mut self.desktop,&mut self.window_registry,self.window,events,pending)?
         } else {seat.batch(&mut self.desktop,self.window,events,pending)?;false};
-        let moved = before!=self.desktop.bounds(self.window);
+        let mut moved = before!=self.desktop.bounds(self.window);
+        #[cfg(feature="test-browser-shell")]
+        for (app,view,window,old) in windows {
+            let Some(bounds)=self.desktop.bounds(window) else{continue;};
+            if old==bounds {continue;}
+            moved=true;
+            self.window_registry.set_bounds(&mut self.desktop,app,bounds).map_err(|_|())?;
+            if (old.width,old.height)!=(bounds.width,bounds.height) {
+                self.next_configure=self.next_configure.checked_add(1).ok_or(())?;
+                let generation=self.next_configure;
+                let applied=self.applied_configure(view.0);
+                self.configures.insert(view.0,Configure{generation,applied,bounds,pending:true,reflow:false});
+                let command=crate::browser_input::Command::ViewResize{window,generation,width:bounds.width,height:bounds.height-36};
+                if pending.len()>1 && matches!(pending.back(),Some(crate::browser_input::Command::ViewResize{window:w,..}) if *w==window) {
+                    *pending.back_mut().unwrap()=command;
+                } else {pending.push_back(command);}
+            }
+        }
+        #[cfg(not(feature="test-browser-shell"))]
+        let _=windows;
         let focus_changed=focus_before!=self.desktop.focused();
         if moved || focus_changed || switched {self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;}
         if moved || focus_changed || switched {self.invalidate_preedit();self.preedit=None;self.refresh_chrome()?;}
@@ -294,6 +339,8 @@ impl State {
         let changed=self.preedit.take().is_some();if changed {self.render();}changed
     }
     fn preedit_viewport(&self,view:u64)->Option<(aluminos_scene::Rect,Option<WindowId>)> {
+        #[cfg(feature="test-browser-shell")]
+        if let Some(&window)=self.decoration_views.get(&view) {return Some((self.desktop.input_bounds(window)?,Some(window)));}
         if self.shell_view==Some(view) {
             let info=self.output_info();return Some((aluminos_scene::Rect{x:0,y:0,width:info.width(),height:info.height()},None));
         }
@@ -653,9 +700,16 @@ impl State {
         self.window_registry.window(self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view))?)
     }
     pub fn is_shell_view(&self,view:u64)->bool{view!=0 && !self.stopped && self.shell_view==Some(view)}
-    pub fn accepts_view(&self, view: u64) -> bool { !self.stopped && (self.window_for_view(view).is_some() || self.shell_view==Some(view)) }
+    pub fn accepts_view(&self, view: u64) -> bool {
+        if self.stopped {return false;}
+        #[cfg(feature="test-browser-shell")]
+        if self.decoration_views.get(&view).is_some_and(|window|self.desktop.bounds(*window).is_some()) {return true;}
+        self.window_for_view(view).is_some() || self.shell_view==Some(view)
+    }
     pub fn replace_backing_stores(&mut self, view: u64) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
+        #[cfg(feature="test-browser-shell")]
+        if self.decoration_views.contains_key(&view) {return Ok(());}
         if self.shell_view==Some(view) {return Ok(());}
         if view!=self.view_id {
             return self.desktop.snapshot_content(self.window_for_view(view).ok_or(())?).map_err(|_|());
@@ -750,15 +804,28 @@ impl State {
             }
             self.output=Some(image.try_into_frame().map_err(|_| ())?);
             self.output_damage.clear();
+            #[cfg(feature="test-browser-shell")]
+            {
+                self.observe_shell_scanout(host.now_ns());
+            }
             Ok(())
         }
     }
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn observe_shell_scanout(&mut self, ns:u64) {
-        let frame=self.shell_presented_frame;
-        if frame==0 || frame==self.shell_observed_frame {return;}
         let live=|window|self.window_registry.live().find(|(_,_,w,_,_)|*w==window).map(|(_,v,_,_,_)|v.0);
-        let count=self.desktop.input_window_ids().filter(|w|live(*w).is_some()).count();
+        let windows=||self.desktop.input_window_ids().filter_map(|w|Some((live(w)?,self.desktop.input_bounds(w)?)));
+        let focused=self.desktop.input_focused().and_then(live).unwrap_or(0);
+        let output=self.output_info();let extent=(output.width(),output.height());
+        // Pixel-only progress does not change placement. Keeping this identity
+        // stable lets observers join a framebuffer to geometry without stopping
+        // the VM, even while an application animates continuously.
+        if self.shell_observed_frame!=0 && windows().eq(self.shell_observed_windows.iter().copied())
+            && self.desktop.input_controls()==self.shell_observed_controls
+            && focused==self.shell_observed_focus && extent==self.shell_observed_output {return;}
+        let observed:Vec<_>=windows().collect();
+        let count=observed.len();
+        let frame=self.shell_observed_frame.checked_add(1).expect("scanout layout sequence");
         crate::ux_trace::record(ns,18,2,frame,((self.desktop.input_controls().len() as u64)<<32)|count as u64);
         for window in self.desktop.input_window_ids() {
             let Some(view)=live(window) else {continue;};
@@ -774,6 +841,9 @@ impl State {
         let focused=self.desktop.input_focused().and_then(live).unwrap_or(0);
         crate::ux_trace::record(ns,20,2,frame,focused);
         self.shell_observed_frame=frame;
+        self.shell_observed_windows=observed;
+        self.shell_observed_controls=self.desktop.input_controls().to_vec();
+        self.shell_observed_focus=focused;self.shell_observed_output=extent;
     }
     pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image,
         #[cfg(feature="test-browser-shell")] submission:Option<alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>>) -> Result<bool, ()> {
@@ -785,6 +855,14 @@ impl State {
             if width>image.width() || height>image.height() {return Ok(false);}
             image.region(0,0,width,height).map_err(|_|())?
         } else {image};
+        #[cfg(feature="test-browser-shell")]
+        if let Some(&window)=self.decoration_views.get(&view) {
+            let Some(capture)=submission else{return Ok(false);};
+            if capture.configure!=self.applied_configure(view) {return Ok(false);}
+            let published=self.desktop.set_decoration(window,view,capture.configure,image,capture.regions.clone()).map_err(|error|{crate::browser_guest::native_failure(format_args!("decoration-publication view={view} configure={} viewport={:?} error={error:?}",capture.configure,capture.viewport));})?;
+            if published {self.render();}
+            return Ok(published);
+        }
         #[cfg(feature="test-browser-shell")]
         if self.shell_view==Some(view) {
             let info=self.output_info();

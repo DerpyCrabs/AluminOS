@@ -89,8 +89,14 @@ class Qmp:
                 return value['return']
 
     def close(self):
-        self.stream.close()
-        self.socket.close()
+        try:
+            self.stream.close()
+        except OSError:
+            # A dead guest can leave a buffered command to a closed socket.
+            # Teardown must still release the socket and owned VM resources.
+            pass
+        finally:
+            self.socket.close()
 
 
 def build_command(bundle, run, fat, width, height, memory_mib=8192):

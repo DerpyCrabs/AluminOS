@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 spec = importlib.util.spec_from_file_location('ux_x86', Path(__file__).with_name('x86.py'))
 x86 = importlib.util.module_from_spec(spec)
@@ -19,6 +19,13 @@ class AdapterBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         x86.require_mind_lane()
+
+    def test_dead_guest_does_not_interrupt_socket_cleanup(self):
+        qmp=x86.Qmp.__new__(x86.Qmp)
+        qmp.stream=Mock();qmp.stream.close.side_effect=BrokenPipeError()
+        qmp.socket=Mock()
+        qmp.close()
+        qmp.socket.close.assert_called_once()
 
     def test_only_assigned_mind_checkouts_are_admitted(self):
         for checkout in ('AluminOS-mind', 'AluminOS-build', 'AluminOS-platform-20261031-d4420fc8'):

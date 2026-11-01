@@ -769,8 +769,8 @@ class Flow:
 
 
 def stage_subset(stages):
-    known=('initial','launcher','browse','geometry','output','png','text','audio','clipboard','browser','google','userflow','window-progress','cleanup')
-    if stages is None:return tuple(name for name in known if name not in ('userflow','window-progress'))
+    known=('initial','launcher','browse','geometry','output','png','text','audio','clipboard','browser','google','userflow','window-progress','compositor-progress','cleanup')
+    if stages is None:return tuple(name for name in known if name not in ('userflow','window-progress','compositor-progress'))
     requested=stages.split(',') if isinstance(stages,str) else list(stages)
     if any(name not in known for name in requested):raise ValueError('unknown workload stage')
     selected=set(requested)|{'initial','cleanup'}
@@ -784,7 +784,7 @@ def run(session,library,origin,output,stages=None):
           ('png','png-open-rotate-original-reopen',flow.png),('text','text-display-edit-attempt',flow.text),
           ('audio','audio-open-output-attempt',flow.audio),('clipboard','clipboard-copy-move',flow.clipboard),
           ('browser','ordinary-https-browser',flow.browser),('google','external-google-independent',flow.google),('userflow','application-directory-image',flow.userflow),
-          ('window-progress','independent-window-progress',lambda:window_progress.run(flow)),('cleanup','cleanup',flow.cleanup)]
+          ('window-progress','independent-window-progress',lambda:window_progress.run(flow)),('compositor-progress','independent-compositor-progress',lambda:window_progress.run_compositor(flow)),('cleanup','cleanup',flow.cleanup)]
     selected=stage_subset(stages)
     (flow.out/'workload-plan.json').write_text(json.dumps({'selected':selected,'skipped':[alias for alias,_,_ in plan if alias not in selected]},indent=2)+'\n')
     for alias,name,method in plan:

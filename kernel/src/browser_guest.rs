@@ -784,6 +784,8 @@ pub unsafe fn run(
     let scheduler = require(unsafe {Scheduler::new(ClockIrq::new(host),64)});
     #[cfg(not(feature="test-browser-smp"))]
     let scheduler: &'static NativeScheduler = Box::leak(unsafe {Pin::into_inner_unchecked(scheduler)});
+    #[cfg(not(feature="test-browser-smp"))]
+    crate::thread_runtime::preemption::register(scheduler);
     let identity = require(scheduler.prepare_thread());
     // Google startup constructs the larger owned libc ledger in a measured
     // 3.56 MiB temporary frame; retain the 2 MiB mapping headroom underneath it.

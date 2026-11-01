@@ -335,3 +335,40 @@ These tests qualify GC ownership only, not concurrent LibWeb engines.
 The existing complete x86 userflow passes with this allocator change in mind
 `target/desktop-flow/engine-heap03/`. Current-phase command transcripts, including
 failed test builds/runs, are retained locally in `artifacts/engine-contexts/`.
+
+### Independent native compositor
+
+Window placement, stacking, clipping and retained scene ownership now live in
+one compositor scene. A dedicated fixed-home thread polls input and consumes
+one latest-frame slot per producer; neither moving a window nor publishing a
+completed raster calls JS. Rendering workers transfer owned pixels/leases
+straight to these slots. Decoration pages use window-local coordinates and
+share the existing engine. The frontend no longer moves or clips windows.
+Pixels, action regions and their viewport generation are published together;
+old configure/input submissions cannot target a newly resized document.
+
+The compositor uses the interrupt-return scheduler tails on x86 and ARM.
+The same-CPU non-yielding register-preservation probes passed in Spark runs
+`run-1793558955265161819-3808` (x86) and `run-1793559000833841198-12694` (ARM).
+GC/DOM still execute on their shared owner: independent browser/tab execution
+and promotion of application context menus to parent-anchored surfaces remain
+separate unfinished work. This implementation does not claim those guarantees.
+
+Mind `target/desktop-flow/surfaces09/` passed the complete eight-stage scenario,
+including native drag/resize, output reflow, browsing, directory/image actions,
+closing and `compositor-progress`. During 600 ms JS and layout tasks,
+requested movement reached scanout in 2.7 ms and 3.8 ms respectively, before the
+workload ended. These are guest input-to-scanout timestamps, not screenshot
+cadence. `test_compositor_progress.py` rejects eventual/slow publication,
+wrong geometry and incomplete traces. Failed runs and command transcripts are
+retained in `artifacts/engine-contexts/` and the corresponding remote run dirs.
+
+Reproduce using `run_x86.py --stages launcher,geometry,output,browser,userflow,compositor-progress`
+with the normal authenticated image and a fixture prepared by
+`window_progress.py`. Rust scene/input regressions cover pending UI regions,
+native movement without JS commands, configure-aware surface input, output-loss
+releases and allocation-failure transactions. Frontend tests exercise root and
+local decoration clients, shared appearance and stable editor identities.
+
+Final ARM native shell compilation passed (`surfaces-arm09`); ARM VM behavior
+was not requalified by this x86 run. Bootstrap source-policy checks passed.

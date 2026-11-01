@@ -1,6 +1,8 @@
 //! Bootstrap-owned GICv3 + physical LPIs/ITS, one destination PE and authenticated requesters.
 use aluminos_platform::OrderingBackend;
 use aluminos_platform::{Binding, Error, InterruptController, MsiMessage, Polarity, Trigger};
+#[path="preemption.rs"]
+pub mod preemption;
 use core::{
     arch::{asm, global_asm},
     mem::ManuallyDrop,
@@ -45,7 +47,8 @@ pub fn stack_extent() -> (u64, u64) {
     (start, start + 16384)
 }
 // Hardware saves PSTATE/PC in SPSR/ELR. IRQs remain masked throughout. The entire
-// entry is assembly, calls nothing, never touches FP/SIMD/SVE/SME/TLS state.
+// entry and its redirect helper are integer-only assembly. They never enter
+// Rust or touch FP/SIMD/SVE/SME/TLS; a reschedule tail runs only after ERET.
 global_asm!(
     r#"
 .section .text
@@ -81,10 +84,11 @@ aluminos_irq_fatal:
 1:  wfi
     b 1b
 aluminos_arm_irq:
-    sub sp,sp,#48
+    sub sp,sp,#64
     stp x0,x1,[sp]
     stp x2,x3,[sp,#16]
     stp x4,x5,[sp,#32]
+    str x30,[sp,#48]
     adrp x1,ALUMINOS_ARM_IRQ_DEPTH
     add x1,x1,:lo12:ALUMINOS_ARM_IRQ_DEPTH
     ldar x2,[x1]
@@ -153,10 +157,14 @@ aluminos_arm_irq:
     ldar x2,[x1]
     sub x2,x2,#1
     stlr x2,[x1]
+    cmp x0,#1020
+    b.hs 11f
+    bl aluminos_preempt_redirect_arm
+11: ldr x30,[sp,#48]
     ldp x4,x5,[sp,#32]
     ldp x2,x3,[sp,#16]
     ldp x0,x1,[sp]
-    add sp,sp,#48
+    add sp,sp,#64
     eret
 "#
 );

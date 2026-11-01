@@ -10,13 +10,15 @@ pub extern "C" fn aluminos_shell_snapshot_v1()->Snapshot {
  let owner=shell_owner();owner.assert_owner();
  owner.state(|s|{let o=s.output_info();
  let focused=s.window_registry.live().find(|(_,_,w,_,_)|Some(*w)==s.desktop.focused()).map_or(0,|(a,_,_,_,_)|a.0);
- Snapshot{revision:s.shell_revision,focused,output_width:o.width(),output_height:o.height(),count:s.window_registry.ordered_live(&s.desktop).count() as u32}})
+ Snapshot{revision:s.shell_revision,focused,output_width:o.width(),output_height:o.height(),count:s.window_registry.live().count() as u32}})
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
+ // Creation order is stable across compositor focus/stack changes. A sequence
+ // of owner reads cannot skip/duplicate clients when a native drag raises one.
  let owner=shell_owner();owner.assert_owner();
  owner.state(|s|{
-  let Some((id,view,w,role,closing))=s.window_registry.ordered_live(&s.desktop).nth(index as usize) else{return Window::default();};
+  let Some((id,view,w,role,closing))=s.window_registry.live().nth(index as usize) else{return Window::default();};
   let Some(b)=s.desktop.bounds(w) else{return Window::default();};
   Window{id:id.0,view:view.0,x:b.x,y:b.y,width:b.width,height:b.height,application:u32::from(role==aluminos_desktop::shell::WindowRole::Application),closing:u32::from(closing)}
  })
@@ -85,7 +87,7 @@ pub struct Region {pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub target:u
 /// # Safety
 /// Owner-only C++ binder passes count initialized Region values borrowed for call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aluminos_shell_regions_v1(revision:u64,regions:*const Region,count:usize)->u32 {
+pub unsafe extern "C" fn aluminos_shell_regions_v1(view:u64,revision:u64,regions:*const Region,count:usize)->u32 {
  let owner=shell_owner();owner.assert_owner();
  let Some(bytes)=count.checked_mul(core::mem::size_of::<Region>()).filter(|n|*n<=isize::MAX as usize) else{return 0;};
  if count!=0 && (regions.is_null() || (regions as usize)%core::mem::align_of::<Region>()!=0
@@ -103,7 +105,7 @@ pub unsafe extern "C" fn aluminos_shell_regions_v1(revision:u64,regions:*const R
    let rect=aluminos_scene::Rect{x:r.x,y:r.y,width:r.width,height:r.height};
    if r.target==0 {owned.push(rect);}else{controls.push((r.target,rect));}
   }
-  u32::from(owner.submit_shell_frame(revision,owned,controls))
+  u32::from(owner.submit_shell_frame(view,revision,owned,controls))
 }
 
 #[repr(C)]
@@ -138,8 +140,14 @@ unsafe extern "C" {
 }
 pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser_input::Command)->Option<Result<crate::browser_input::Dispatch,u32>> {
  use crate::browser_input::{Command,Dispatch};
+ let (surface,command)=match command {
+  Command::SurfacePointer{view,configure,kind,x,y,button,buttons,modifiers,dx,dy}=>(Some(view),Command::ViewPointer{window:None,configure,kind,x,y,button,buttons,modifiers,dx,dy}),
+  Command::SurfaceFocus{view,active}=>(Some(view),Command::ViewFocus{window:None,active}),
+  Command::SurfaceKey{view,key,state,modifiers}=>(Some(view),Command::ViewKey{window:None,key,state,modifiers}),
+  command=>(None,command),
+ };
  let window=match command {Command::ViewPointer{window,..}|Command::ViewKey{window,..}|Command::ViewFocus{window,..}=>window,Command::ViewResize{window,..}=>Some(window),_=>return None};
- let view=owner.state(|s| match window {Some(window)=>s.window_registry.live().find(|(_,_,w,_,closing)|*w==window && !closing).map(|(_,v,_,_,_)|v.0),None=>s.shell_view});
+ let view=owner.state(|s| if let Some(view)=surface {s.accepts_view(view).then_some(view)}else{match window {Some(window)=>s.window_registry.live().find(|(_,_,w,_,closing)|*w==window && !closing).map(|(_,v,_,_,_)|v.0),None=>s.shell_view}});
  let Some(view)=view else{return Some(Ok(Dispatch::Rejected(2)));};
  // A down/move/wheel measured against a retained pre-resize frame cannot
  // target the newly configured document. Releases/leave still drain held input.
@@ -223,4 +231,34 @@ pub extern "C" fn aluminos_shell_open_application_v1(application:u32)->u32 {
  let accepted=crate::derp_native::request_root().is_ok();
  crate::browser_guest::native_failure(format_args!("shell-application kind={application} accepted={accepted}"));
  u32::from(accepted)
+}
+
+/// Allocate one local-coordinate decoration producer for a registered window.
+/// The engine and executable code remain shared with the desktop shell.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_decoration_v1(id:u64)->u64 {
+    let owner=shell_owner();owner.assert_owner();
+    owner.state(|s| {
+        let Some(window)=s.window_registry.window(aluminos_desktop::shell::AppWindowId(id)) else{return 0;};
+        if let Some((&view,_))=s.decoration_views.iter().find(|(_,w)|**w==window) {return view;}
+        if s.desktop.set_resizable(window,true).is_err() {return 0;}
+        let Ok(view)=s.window_registry.allocate_surface_view() else{return 0;};
+        s.decoration_views.insert(view.0,window);
+        view.0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_decoration_configured_v1(view:u64,width:u32,height:u32) {
+    let owner=shell_owner();owner.assert_owner();
+    if owner.state(|s|s.decoration_configured(view,width,height).expect("live decoration configure")) {
+        // SAFETY: owner-thread view is live and has accepted this viewport.
+        unsafe {aluminos_shell_v1_configure_ready(view);}
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_decoration_revision_v1(view:u64)->u64 {
+    let owner=shell_owner();owner.assert_owner();
+    owner.state(|s|s.applied_configure(view))
 }

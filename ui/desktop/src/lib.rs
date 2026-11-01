@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod shell;
 pub mod switching;
 pub mod proof;
+pub mod presentation;
 use alloc::vec::Vec;
 use aluminos_input::{Axis, Button, Event, InputSink};
 pub use aluminos_scene::Error;
@@ -31,6 +32,9 @@ pub struct WindowId(NodeId);
 #[derive(Clone)]
 struct Window {
     configure: u64,
+    decoration_view: Option<u64>,
+    decoration_configure:u64,
+    decoration_regions: Vec<(u64,Rect)>,
     id: WindowId,
     bounds: Rect,
     content: NodeId,
@@ -50,18 +54,14 @@ struct PreparedShellRegions {regions:Vec<Rect>,node:Node}
 #[derive(Clone,Copy,Default)]
 struct GeometryProjection {bounds:Option<(WindowId,Rect)>,output:Option<(u32,u32)>}
 struct PreparedWindowBounds {index:usize,bounds:Rect,root:Node,title:Node,body:Node,handle:Option<Node>}
-/// Immutable layout captured when the UI submits its DOM geometry. Pixel leases
-/// are shared; a delayed raster cannot adopt a newer layout or input region.
+/// Immutable UI input metadata paired with a recorded raster. Native window
+/// placement and the retained scene have one owner and are never copied here.
 #[derive(Clone)]
 pub struct ShellFrame {
     pub controls: Vec<(u64,Rect)>,
-    scene: Scene,
-    windows: Vec<Window>,
-    regions: Vec<Rect>,
     interactive: Vec<Rect>,
     width: u32,
     height: u32,
-    focused: Option<WindowId>,
 }
 impl ShellFrame {
     pub fn output_size(&self)->(u32,u32) {(self.width,self.height)}
@@ -156,7 +156,7 @@ impl Desktop {
             if bounds!=w.bounds {changed.push((w.id,bounds));edits.push(self.prepare_window_bounds(i,bounds)?);}
         }
         let prepared=match self.shell_image.as_ref() {
-            Some(image)=>self.prepare_shell_regions(image,&self.shell_interactive,false,projection,None)?,None=>None,
+            Some(image)=>self.prepare_shell_regions(image,self.active_shell_regions(),false,projection,None)?,None=>None,
         };
         let mut damage=Vec::new();damage.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         damage.push(Rect{x:0,y:0,width,height});
@@ -194,14 +194,15 @@ impl Desktop {
         let old=self.windows[i].bounds;
         let edit=self.prepare_window_bounds(i,bounds)?;
         let prepared=match self.shell_image.as_ref() {
-            Some(image)=>self.prepare_shell_regions(image,&self.shell_interactive,false,GeometryProjection{bounds:Some((id,bounds)),output:None},None)?,None=>None,
+            Some(image)=>self.prepare_shell_regions(image,self.active_shell_regions(),false,GeometryProjection{bounds:Some((id,bounds)),output:None},None)?,None=>None,
         };
         let damage=self.prepare_damage([old,bounds].into_iter())?;
         self.scene.get(self.shell_overlay)?;
         // All node identities are validated and all metadata is prepared. No
         // allocation or external callback can split this owned publication.
         self.commit_window_bounds(edit)?;self.commit_shell_regions(prepared)?;
-        if let Some(damage)=damage {self.damage=damage;}Ok(())
+        if let Some(damage)=damage {self.damage=damage;}
+        Ok(())
     }
     fn prepare_window_bounds(&self,i:usize,bounds:Rect)->Result<PreparedWindowBounds,Error> {
         let w=&self.windows[i];let id=w.id;
@@ -213,7 +214,8 @@ impl Desktop {
         if let Content::Solid{width,..}=&mut title.content {*width=bounds.width;}
         let mut body=self.scene.get(body_id)?.clone();body.clip=Some(Rect{x:0,y:0,width:bounds.width,height:bounds.height-36});
         let handle=if let Some(id)=handle_id {
-            let mut node=self.scene.get(id)?.clone();node.position=Point{x:bounds.width.saturating_sub(10) as i32,y:bounds.height.saturating_sub(10) as i32};Some(node)
+            let inset=if w.decoration_view.is_some(){12}else{10};
+            let mut node=self.scene.get(id)?.clone();node.position=Point{x:bounds.width.saturating_sub(inset) as i32,y:bounds.height.saturating_sub(inset) as i32};Some(node)
         }else{None};
         Ok(PreparedWindowBounds{index:i,bounds,root,title,body,handle})
     }
@@ -260,7 +262,7 @@ impl Desktop {
         content.position.y = 36;
         content.clip = Some(Rect { x: 0, y: 0, width: bounds.width, height: bounds.height - 36 });
         let content = self.scene.insert(Some(id.0), content)?;
-        self.windows.push(Window { configure:0, id, bounds, content, title, title_content: None, resize_handle: None });
+        self.windows.push(Window { configure:0, decoration_view:None, decoration_configure:0, decoration_regions:Vec::new(), id, bounds, content, title, title_content: None, resize_handle: None });
         self.scene.raise(self.shell_overlay)?;
         self.scene.raise(self.cursor)?;
         self.invalidate(bounds);
@@ -268,7 +270,7 @@ impl Desktop {
         Ok(id)
     }
     pub fn visible_body_regions(&self,id:WindowId)->Result<Vec<Rect>,Error> {
-        self.visible_body_regions_for(id,&self.shell_interactive,GeometryProjection::default(),None)
+        self.visible_body_regions_for(id,self.active_shell_regions(),GeometryProjection::default(),None)
     }
     fn visible_body_regions_for(&self,id:WindowId,interactive:&[Rect],prospective:GeometryProjection,raised:Option<WindowId>)->Result<Vec<Rect>,Error> {
         self.visible_body_regions_in(id,interactive,prospective,self.ordered_windows(raised))
@@ -283,8 +285,7 @@ impl Desktop {
         Ok(body)
     }
     pub fn body_proof(&self,id:WindowId,frame:&Frame)->Option<proof::BodyProof> {
-        let (windows,scene,interactive)=self.presented.as_ref().map_or(
-            (&self.windows,&self.scene,&self.shell_interactive),|p|(&p.windows,&p.scene,&p.interactive));
+        let (windows,scene,interactive)=(&self.windows,&self.scene,self.active_shell_regions());
         let w=windows.iter().find(|w|w.id==id)?;
         let Content::Image(image)=&scene.get(w.content).ok()?.content else{return None;};
         let body=Rect{y:w.bounds.y+36,height:w.bounds.height-36,..w.bounds};
@@ -303,7 +304,7 @@ impl Desktop {
         if image.width()<self.width || image.height()<self.height {return Err(Error::InvalidFrame);}
         let image=image.region(0,0,self.width,self.height)?;
         let damage=aluminos_scene::try_image_damage(self.shell_image.as_ref(),&image)?;
-        let prepared=self.prepare_shell_regions(&image,&self.shell_interactive,true,GeometryProjection::default(),None)?;
+        let prepared=self.prepare_shell_regions(&image,self.active_shell_regions(),true,GeometryProjection::default(),None)?;
         let damage=self.prepare_damage(damage.iter().map(|r|Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height}))?;
         self.commit_shell_regions(prepared)?;
         self.shell_image=Some(image);
@@ -313,88 +314,64 @@ impl Desktop {
     /// Capture after the frontend has applied its snapshot and measured input
     /// regions, before recording the corresponding display list.
     pub fn capture_shell_frame(&self)->Result<ShellFrame,Error> {
-        let mut regions=alloc::vec![Rect{x:0,y:0,width:self.width,height:self.height}];
-        for window in &self.windows {
-            for visible in self.visible_body_regions(window.id)? {
-                regions=subtract_regions(regions,visible)?;
-            }
-        }
-        let mut scene=self.scene.clone();
-        // A cached display list may live indefinitely. Capturing layout must
-        // not pin a producer's old pixels and prevent its next write lease.
-        for window in &self.windows {
-            let mut node=scene.get(window.content)?.clone();node.content=Content::Group;
-            scene.update(window.content,node)?;
-        }
-        scene.update(self.shell_overlay,Node::group())?;
-        scene.update(self.cursor,Node::group())?;
-        Ok(ShellFrame {controls:Vec::new(),scene,windows:self.windows.clone(),regions,
-            interactive:self.shell_interactive.clone(),width:self.width,height:self.height,focused:self.focused})
+        let mut interactive=Vec::new();interactive.try_reserve_exact(self.shell_interactive.len()).map_err(|_|Error::NoSpace)?;
+        interactive.extend_from_slice(&self.shell_interactive);
+        Ok(ShellFrame {controls:Vec::new(),interactive,width:self.width,height:self.height})
     }
-    /// Publish the raster and the layout that produced it as one transaction.
-    /// Bodies with unchanged extents may advance independently while UI raster
-    /// is in flight; a resized body cannot enter an older window geometry.
-    pub fn publish_shell_frame(&mut self,mut frame:ShellFrame,image:Image)->Result<(),Error> {
+    pub fn publish_shell_frame(&mut self,frame:ShellFrame,image:Image)->Result<(),Error> {
         if (frame.width,frame.height)!=(self.width,self.height)
             || image.width()<frame.width || image.height()<frame.height {return Err(Error::InvalidFrame);}
-        let mut images=Vec::new();images.try_reserve_exact(frame.regions.len()).map_err(|_|Error::NoSpace)?;
-        for r in &frame.regions {
-            images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));
-        }
-        let mut overlay=Node::group();overlay.content=Content::Images(images);
-        frame.scene.update(self.shell_overlay,overlay)?;
-        for window in &mut frame.windows {
-            if let Some(current)=self.windows.iter().find(|w|w.id==window.id
-                && w.bounds.width==window.bounds.width && w.bounds.height==window.bounds.height) {
-                let mut node=frame.scene.get(window.content)?.clone();
-                node.content=self.scene.get(current.content)?.content.clone();
-                window.configure=current.configure;
-                frame.scene.update(window.content,node)?;
-            } else if let Some(previous)=self.presented.as_ref().and_then(|p|p.windows.iter()
-                .find(|w|w.id==window.id && w.bounds.width==window.bounds.width && w.bounds.height==window.bounds.height)
-                .map(|w|(p,w))) {
-                let mut node=frame.scene.get(window.content)?.clone();
-                node.content=previous.0.scene.get(previous.1.content)?.content.clone();
-                window.configure=previous.1.configure;
-                frame.scene.update(window.content,node)?;
-            }
-        }
-        // Keep the model's image lease for subsequent source proofs and native
-        // storage retirement; the visible scene above owns its own readers.
-        self.set_shell_content(image)?;
-        // Model damage may already have been consumed while the old frame was
-        // retained. Reintroduce geometry damage at publication, but do not
-        // repaint the entire output for an unchanged layout or title update.
-        match self.presented.take() {
-            Some(previous) if previous.windows.iter().map(|w|(w.id,w.bounds))
-                .eq(frame.windows.iter().map(|w|(w.id,w.bounds))) => {},
-            Some(previous) => {
-                for window in previous.windows.iter().chain(frame.windows.iter()) {self.invalidate(window.bounds);}
-            }
-            None => self.invalidate_all(),
-        }
-        self.presented=Some(frame);
+        let image=image.region(0,0,self.width,self.height)?;
+        let tiles=aluminos_scene::try_image_damage(self.shell_image.as_ref(),&image)?;
+        let prepared=self.prepare_shell_regions(&image,&frame.interactive,true,GeometryProjection::default(),None)?;
+        let regions_changed=self.active_shell_regions()!=frame.interactive;
+        let damage=self.prepare_damage(tiles.iter().map(|r|Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height})
+            .chain(self.active_shell_regions().iter().chain(&frame.interactive).copied().filter(|_|regions_changed)))?;
+        self.commit_shell_regions(prepared)?;
+        self.shell_image=Some(image);self.presented=Some(frame);
+        if let Some(damage)=damage {self.damage=damage;}
         Ok(())
+    }
+    fn active_shell_regions(&self)->&[Rect] {
+        self.presented.as_ref().map_or(self.shell_interactive.as_slice(),|frame|frame.interactive.as_slice())
     }
     /// Hit testing must use the same geometry as the displayed raster.
     pub fn input_bounds(&self,id:WindowId)->Option<Rect> {
-        match &self.presented {
-            Some(frame)=>frame.windows.iter().find(|w|w.id==id).map(|w|w.bounds),
-            None=>self.bounds(id),
-        }
+        self.bounds(id)
     }
     pub fn input_window_ids(&self)->impl DoubleEndedIterator<Item=WindowId>+'_ {
-        self.presented.as_ref().map_or(self.windows.as_slice(),|frame|frame.windows.as_slice()).iter().map(|w|w.id)
+        self.windows.as_slice().iter().map(|w|w.id)
     }
     pub fn input_configure(&self,id:WindowId)->Option<u64> {
-        self.presented.as_ref().map_or(self.windows.as_slice(),|p|p.windows.as_slice())
+        self.windows.as_slice()
             .iter().find(|w|w.id==id).map(|w|w.configure)
     }
     pub fn input_controls(&self)->&[(u64,Rect)] {
         self.presented.as_ref().map_or(&[],|frame|frame.controls.as_slice())
     }
     pub fn input_focused(&self)->Option<WindowId> {
-        self.presented.as_ref().map_or(self.focused,|frame|frame.focused)
+        self.focused
+    }
+    pub fn decoration_hit(&self,p:Point)->Option<(WindowId,u64,u64,Point)> {
+        if self.shell_interactive_hit(p) {return None;}
+        let windows=self.windows.as_slice();
+        let window=windows.iter().rev().find(|window|contains(window.bounds,p))?;
+        let local=Point{x:p.x-window.bounds.x,y:p.y-window.bounds.y};
+        let (action,_)=window.decoration_regions.iter().rev().find(|(_,r)|contains(*r,local))?;
+        Some((window.id,window.decoration_view?,*action,local))
+    }
+    pub fn decoration_configure(&self,view:u64)->Option<u64> {
+        self.windows.as_slice().iter()
+            .find(|w|w.decoration_view==Some(view)).map(|w|w.decoration_configure)
+    }
+    pub fn decoration_origin(&self,view:u64)->Option<Point> {
+        self.windows.as_slice().iter()
+            .find(|w|w.decoration_view==Some(view)).map(|w|Point{x:w.bounds.x,y:w.bounds.y})
+    }
+    pub fn decoration_editor_view(&self,id:WindowId)->Option<u64> {
+        let windows=self.windows.as_slice();
+        let window=windows.iter().find(|w|w.id==id)?;
+        window.decoration_regions.iter().any(|(action,_)|*action==104).then_some(window.decoration_view).flatten()
     }
     fn prepare_shell_regions(&self,image:&Image,interactive:&[Rect],force:bool,prospective:GeometryProjection,raised:Option<WindowId>)->Result<Option<PreparedShellRegions>,Error> {
         self.prepare_shell_regions_in(image,interactive,force,prospective,self.ordered_windows(raised))
@@ -404,7 +381,10 @@ impl Desktop {
         let (width,height)=prospective.output.unwrap_or((self.width,self.height));
         regions.push(Rect{x:0,y:0,width:width.min(image.width()),height:height.min(image.height())});
         for w in order.clone() {
-            for visible in self.visible_body_regions_in(w.id,interactive,prospective,order.clone())? {regions=subtract_regions(regions,visible)?;}
+            let mut visible=Vec::new();visible.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
+            visible.push(projected_bounds(w,prospective));
+            for overlay in interactive {visible=subtract_regions(visible,*overlay)?;}
+            for visible in visible {regions=subtract_regions(regions,visible)?;}
         }
         if !force && regions==self.shell_regions {return Ok(None);}
         let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
@@ -427,7 +407,7 @@ impl Desktop {
         // Geometry callers may already have changed their retained nodes. A
         // failed preparation must remain retryable on the next composition.
         self.shell_regions_dirty=true;
-        let prepared=self.prepare_shell_regions(image,&self.shell_interactive,force,GeometryProjection::default(),None)?;
+        let prepared=self.prepare_shell_regions(image,self.active_shell_regions(),force,GeometryProjection::default(),None)?;
         self.commit_shell_regions(prepared)
     }
     pub fn set_shell_interactive_regions(&mut self,regions:Vec<Rect>)->Result<(),Error> {
@@ -435,6 +415,9 @@ impl Desktop {
             || u64::from(r.x as u32)+u64::from(r.width)>u64::from(self.width)
             || u64::from(r.y as u32)+u64::from(r.height)>u64::from(self.height)) {return Err(Error::InvalidNode);}
         if regions==self.shell_interactive {return Ok(());}
+        // DOM measurement prepares a future frame. Pixels and hit regions
+        // become active together when its matching raster is published.
+        if self.presented.is_some() {self.shell_interactive=regions;return Ok(());}
         let prepared=match self.shell_image.as_ref() {
             Some(image)=>self.prepare_shell_regions(image,&regions,false,GeometryProjection::default(),None)?,None=>None,
         };
@@ -462,6 +445,33 @@ impl Desktop {
     pub fn set_content(&mut self, id: WindowId, image: Image) -> Result<(), Error> {
         self.set_configured_content(id,image,0)
     }
+    /// A decoration page paints in window-local coordinates. The compositor
+    /// owns placement; no screen-coordinate raster or inferred crop is used.
+    pub fn set_decoration(&mut self,id:WindowId,view:u64,configure:u64,image:Image,regions:Vec<(u64,Rect)>)->Result<bool,Error> {
+        let index=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let window=&self.windows[index];
+        let b=window.bounds;
+        if (image.width(),image.height())!=(b.width,b.height) {return Ok(false);}
+        if regions.iter().any(|(action,r)|!(100..=104).contains(action) || r.x<0 || r.y<0
+            || r.width==0 || r.height==0 || r.x as u64+u64::from(r.width)>u64::from(b.width)
+            || r.y as u64+u64::from(r.height)>u64::from(b.height)) {return Err(Error::InvalidFrame);}
+        let mut title=self.scene.get(window.title)?.clone();
+        title.content=Content::Image(image.region(0,0,b.width,36)?);
+        let handle=if let Some(handle)=window.resize_handle {
+            let mut node=self.scene.get(handle)?.clone();
+            node.position=Point{x:b.width as i32-12,y:b.height as i32-12};
+            node.content=Content::Image(image.region(b.width-12,b.height-12,12,12)?);
+            Some((handle,node))
+        } else {None};
+        let (title_id,editor)=(window.title,window.title_content);
+        self.reserve_damage(b)?;
+        self.scene.update(title_id,title)?;
+        if let Some(editor)=editor {self.scene.update(editor,Node::group())?;}
+        if let Some((id,node))=handle {self.scene.update(id,node)?;}
+        self.windows[index].decoration_view=Some(view);self.windows[index].decoration_configure=configure;
+        self.windows[index].decoration_regions=regions;
+        self.invalidate(b);Ok(true)
+    }
     pub fn set_configured_content(&mut self,id:WindowId,image:Image,configure:u64)->Result<(),Error> {
         let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
         let mut node = self.scene.get(window.content)?.clone();
@@ -469,9 +479,8 @@ impl Desktop {
         let previous=match &node.content {Content::Image(old)=>Some(old),_=>None};
         // Replaced geometry can expose old body pixels outside the new image.
         let same_extent=previous.is_some_and(|old|old.width()==image.width() && old.height()==image.height());
-        let shown_bounds=self.presented.as_ref().and_then(|frame|frame.windows.iter().find(|w|w.id==id)).map(|w|w.bounds);
-        let damage=if !same_extent || shown_bounds.is_some_and(|shown|shown!=bounds) {
-            self.prepare_damage(core::iter::once(bounds).chain(shown_bounds)
+        let damage=if !same_extent {
+            self.prepare_damage(core::iter::once(bounds)
                 .map(|r|Rect{y:r.y+36,height:r.height-36,..r}))?
         } else {
             let tiles=aluminos_scene::try_image_damage(previous,&image)?;
@@ -484,15 +493,6 @@ impl Desktop {
         // Prepare every fallible metadata allocation before replacing the
         // producer lease; NoSpace leaves both old pixels and damage intact.
         node.content = Content::Image(image);
-        if let Some(frame)=&mut self.presented {
-            if let Some(shown)=frame.windows.iter_mut().find(|w|w.id==id
-                && w.bounds.width==bounds.width && w.bounds.height==bounds.height) {
-                let mut visible=frame.scene.get(shown.content)?.clone();
-                visible.content=node.content.clone();
-                shown.configure=configure;
-                frame.scene.update(shown.content,visible)?;
-            }
-        }
         self.scene.update(window.content, node)?;
         self.windows.iter_mut().find(|w|w.id==id).expect("content window").configure=configure;
         if let Some(damage)=damage {self.damage=damage;}
@@ -516,12 +516,6 @@ impl Desktop {
         let bounds=window.bounds;let content=window.content;
         let rect=Rect{y:bounds.y+36,height:bounds.height-36,..bounds};
         self.reserve_damage(rect)?;
-        if let Some(frame)=&mut self.presented {
-            if let Some(shown)=frame.windows.iter().find(|w|w.id==id) {
-                let mut visible=frame.scene.get(shown.content)?.clone();
-                visible.content=Content::Group;frame.scene.update(shown.content,visible)?;
-            }
-        }
         self.scene.update(content, node)?;
         self.invalidate(rect);
         Ok(())
@@ -566,11 +560,7 @@ impl Desktop {
     pub fn snapshot_content(&mut self, id: WindowId) -> Result<(), Error> {
         let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
         let node=snapshot_node(self.scene.get(window.content)?)?;
-        let visible=match self.presented.as_ref().and_then(|p|p.windows.iter().find(|w|w.id==id).map(|w|(p,w))) {
-            Some((frame,shown))=>Some((shown.content,snapshot_node(frame.scene.get(shown.content)?)?)),None=>None,
-        };
         self.scene.update(window.content,node)?;
-        if let Some((id,node))=visible {self.presented.as_mut().unwrap().scene.update(id,node)?;}
         Ok(())
     }
     /// Native shell chrome within the existing title strip, below the pointer.
@@ -593,7 +583,6 @@ impl Desktop {
             .iter()
             .position(|w| w.id == id)
             .ok_or(Error::InvalidNode)?;
-        if self.presented.is_some() {self.snapshot_content(id)?;}
         self.scene.remove(id.0)?;
         let removed=self.windows.remove(i);
         self.invalidate(removed.bounds);
@@ -613,7 +602,7 @@ impl Desktop {
         let bounds=self.windows[i].bounds;
         for node in [id.0,self.shell_overlay,self.cursor] {self.scene.get(node)?;}
         let prepared=match self.shell_image.as_ref() {
-            Some(image)=>self.prepare_shell_regions(image,&self.shell_interactive,false,GeometryProjection::default(),Some(id))?,None=>None,
+            Some(image)=>self.prepare_shell_regions(image,self.active_shell_regions(),false,GeometryProjection::default(),Some(id))?,None=>None,
         };
         let damage=self.prepare_damage(core::iter::once(bounds))?;
         self.scene.raise(id.0)?;self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
@@ -657,7 +646,7 @@ impl Desktop {
             let index=proposed.iter().position(|index|self.windows[*index].id==id).ok_or(Error::InvalidNode)?;proposed[index..].rotate_left(1);
         }
         let prepared=match self.shell_image.as_ref() {
-            Some(image)=>self.prepare_shell_regions_in(image,&self.shell_interactive,false,GeometryProjection::default(),
+            Some(image)=>self.prepare_shell_regions_in(image,self.active_shell_regions(),false,GeometryProjection::default(),
                 proposed.iter().map(|index|&self.windows[*index]))?,None=>None,
         };
         let damage=self.prepare_damage(core::iter::once(Rect{x:0,y:0,width:self.width,height:self.height}))?;
@@ -761,12 +750,7 @@ impl Desktop {
             if let Some(damage)=self.prepare_damage(core::iter::once(rect))? {self.damage=damage;}
             self.deferred_cursor_damage=None;
         }
-        if let Some(presented)=&mut self.presented {
-            presented.scene.update(self.cursor,self.scene.get(self.cursor)?.clone())?;
-            CpuRenderer.render_damage(&presented.scene,frame,&self.damage)?;
-        } else {
-            CpuRenderer.render_damage(&self.scene,frame,&self.damage)?;
-        }
+        CpuRenderer.render_damage(&self.scene,frame,&self.damage)?;
         Ok(core::mem::take(&mut self.damage))
     }
     fn cursor_bounds(&self)->Option<Rect> {
@@ -777,7 +761,7 @@ impl Desktop {
         Some(Rect{x:node.position.x,y:node.position.y,width,height})
     }
     pub fn render(&self, frame: &mut Frame) {
-        CpuRenderer.render(self.presented.as_ref().map_or(&self.scene,|p|&p.scene), frame);
+        CpuRenderer.render(&self.scene, frame);
     }
     fn move_pointer(&mut self)->bool {
         match self.try_move_pointer() {Ok(())=>true,Err(Error::NoSpace)=>false,Err(error)=>panic!("owned pointer: {error:?}")}
@@ -801,7 +785,7 @@ impl Desktop {
                 },
             }
             new_bounds=Some(bounds);edit=Some(self.prepare_window_bounds(i,bounds)?);
-            if let Some(image)=self.shell_image.as_ref(){prepared=self.prepare_shell_regions(image,&self.shell_interactive,false,GeometryProjection{bounds:Some((w.id,bounds)),output:None},None)?;}
+            if let Some(image)=self.shell_image.as_ref(){prepared=self.prepare_shell_regions(image,self.active_shell_regions(),false,GeometryProjection{bounds:Some((w.id,bounds)),output:None},None)?;}
             self.scene.get(self.shell_overlay)?;
         }
         self.scene.get(self.cursor)?;
@@ -841,7 +825,8 @@ impl Desktop {
         }
         {
             let w = self.windows.last().expect("hit window");
-            let editor=self.title_content_bounds(w.id).is_some_and(|r|
+            let editor=self.decoration_hit(p).is_some_and(|(_,_,action,_)|action!=100 && action!=101)
+                || self.title_content_bounds(w.id).is_some_and(|r|
                 p.x>=r.x&&p.y>=r.y&&i64::from(p.x)<i64::from(r.x)+i64::from(r.width)
                 &&i64::from(p.y)<i64::from(r.y)+i64::from(r.height));
             if i64::from(p.y) - i64::from(w.bounds.y) < 36 && !editor {
@@ -955,4 +940,10 @@ fn subtract_regions(parts:Vec<Rect>,hole:Rect)->Result<Vec<Rect>,Error> {
         if right<pright {push_region(&mut out,Rect{x:right as i32,y:top,width:(pright-right) as u32,height:(bottom-i64::from(top)) as u32})?;}
     }
     Ok(out)
+}
+
+fn contains(rect:Rect,point:Point)->bool {
+    i64::from(point.x)>=i64::from(rect.x) && i64::from(point.y)>=i64::from(rect.y)
+        && i64::from(point.x)<i64::from(rect.x)+i64::from(rect.width)
+        && i64::from(point.y)<i64::from(rect.y)+i64::from(rect.height)
 }

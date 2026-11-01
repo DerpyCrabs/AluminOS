@@ -1,4 +1,4 @@
-"""Execute the patched production compositor with a delayed owner callback."""
+"""Execute the production raster loop and verify direct compositor publication."""
 import os
 from pathlib import Path
 import subprocess
@@ -11,12 +11,13 @@ sys.path.insert(0,str(ROOT/'personality/browser-shell'))
 import render_trace
 
 class RenderRevision(unittest.TestCase):
-    def test_queued_frame_keeps_its_model_revision_and_restores_owner_context(self):
+    def test_ready_frame_reaches_compositor_without_owner_callback(self):
         source=(ROOT/'toolchains/cxx/arm-browser/presentation-handoff/RenderingThread.cpp').read_text()
         patched=render_trace.patch(source)
         loop=patched[patched.index('    void compositor_loop()\n'):patched.index('\nprivate:')]
         fixture=(ROOT/'toolchains/cxx/arm-browser/presentation-handoff/fixtures/compositor.cpp').read_text()
-        fixture=fixture.replace('using i32 = int32_t;', '''using i32 = int32_t;
+        fixture=fixture.replace('using i32 = int32_t;', '''#include <ctime>
+using i32 = int32_t;
 using u64 = uint64_t;
 static u64 frame_revision=77;
 static u64 latest_model_revision=1;
@@ -26,15 +27,25 @@ extern "C" void aluminos_shell_frame_v1_retain(u64 value) { assert(!value || val
 extern "C" void aluminos_shell_frame_v1_release(u64 value) { assert(!value || value==42); }
 extern "C" u64 aluminos_shell_frame_v1_enter(u64 value) { auto old=native_frame; native_frame=value; return old; }
 #include "FrameCapture.h"
-u64 aluminos_ux_trace_v1_enter_frame(u64 value) { auto old=frame_revision; frame_revision=value; return old; }''')
+u64 aluminos_ux_trace_v1_enter_frame(u64 value) { auto old=frame_revision; frame_revision=value; return old; }
+static std::function<void(u64,u64,uintptr_t)> on_native;
+void aluminos_compositor_v1_surface(u64 capture,u64 revision,uintptr_t address) { on_native(capture,revision,address); }''')
         fixture=fixture.replace('int scroll_state_snapshot; };','int scroll_state_snapshot; u64 model_revision=2; NativeFrameCapture native_frame=NativeFrameCapture::capture(); };')
         fixture=fixture.replace('    Threading::Mutex m_mutex;', '    u64 m_model_revision=1;\n    NativeFrameCapture m_native_frame=NativeFrameCapture::capture();\n    Threading::Mutex m_mutex;')
-        fixture=fixture.replace('callback(); m_exit = true;', 'latest_model_revision=99; callback(); assert(frame_revision==77 && native_frame==7); m_exit = true;')
-        fixture=fixture.replace('assert(++callbacks == 1', 'assert(native_frame==42);\n            assert(frame_revision==(multiple_replacements ? 2u : 1u));\n            assert(++callbacks == 1')
+        fixture=fixture.replace('aluminos_surface_v1_begin(', 'aluminos_surface_v1_try_begin(')
+        fixture=fixture.replace('renderer.m_presentation_callback = [&](Gfx::IntRect viewport, i32 id) {', '''renderer.m_presentation_callback = [](Gfx::IntRect, i32) { assert(false && "JS queue must not gate publication"); };
+        on_native = [&](u64 capture, u64 revision, uintptr_t address) {
+            assert(capture==42 && address && finishes==writes);
+            assert(revision==(multiple_replacements ? 2u : 1u));
+            auto viewport=renderer.m_pending_viewport_rect;
+            auto id=renderer.m_backing_stores.front_bitmap_id;
+            renderer.m_exit=true;''')
+        fixture=fixture.replace('        renderer.compositor_loop();', '        latest_model_revision=99; renderer.compositor_loop();')
+        fixture=fixture.replace('assert(renderer.m_queued_rasterization_tasks == 1);', 'assert(renderer.m_queued_rasterization_tasks == 0);')
         parent=ROOT/'target/render-trace-tests';parent.mkdir(parents=True,exist_ok=True)
         output=Path(tempfile.mkdtemp(prefix='run-',dir=parent))
         (output/'AK').mkdir();(output/'AK/Types.h').write_text('#include <cstdint>\nusing u64=uint64_t; using u32=uint32_t;\n')
-        for name,body,success in [('production',loop,True),('late-watermark',loop.replace('enter_frame(model_revision)','enter_frame(latest_model_revision)'),False)]:
+        for name,body,success in [('production',loop,True),('late-watermark',loop.replace('aluminos_compositor_v1_surface(m_native_frame.id(), m_model_revision,', 'aluminos_compositor_v1_surface(m_native_frame.id(), latest_model_revision,'),False)]:
             run=output/name;run.mkdir();(run/'loop.inc').write_text(body);(run/'main.cpp').write_text(fixture)
             with (run/'build.log').open('w') as log:
                 subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-O0','-Wall','-Wextra','-Werror','-I'+str(output),'-I'+str(ROOT/'personality/browser-shell'),str(run/'main.cpp'),'-o',str(run/'test')],stdout=log,stderr=subprocess.STDOUT,check=True)

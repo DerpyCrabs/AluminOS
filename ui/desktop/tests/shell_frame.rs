@@ -9,37 +9,32 @@ fn pixel(f:&Frame,x:usize,y:usize)->[u8;4] {
     f.bytes()[y*f.stride()+x*4..y*f.stride()+x*4+4].try_into().unwrap()
 }
 #[test]
-fn delayed_shell_raster_keeps_geometry_and_hit_regions_together() {
+fn delayed_shell_raster_cannot_restore_compositor_geometry() {
     let mut desktop=Desktop::new(400,240).unwrap();
-    let old=Rect{x:10,y:10,width:100,height:100};
+    let old=Rect{x:10,y:40,width:100,height:100};
     let new=Rect{x:200,..old};
     let w=desktop.add_window(old,Color::rgba(0,0,0,255)).unwrap();
     desktop.set_content(w,image(100,64,[10,20,30,255])).unwrap();
-    desktop.set_shell_interactive_regions(vec![Rect{height:36,..old}]).unwrap();
+    desktop.set_shell_interactive_regions(vec![Rect{x:0,y:0,width:400,height:30}]).unwrap();
     let initial=desktop.capture_shell_frame().unwrap();
     desktop.publish_shell_frame(initial,image(400,240,[40,50,60,255])).unwrap();
+    let delayed=desktop.capture_shell_frame().unwrap();
+    desktop.set_decoration(w,7,4,image(100,100,[90,80,70,255]),vec![(100,Rect{x:0,y:0,width:100,height:36})]).unwrap();
+    desktop.set_bounds(w,new).unwrap();
     let mut output=Frame::new(400,240,1600).unwrap();
     desktop.render_pending(&mut output).unwrap();
-    desktop.set_bounds(w,new).unwrap();
-    desktop.set_shell_interactive_regions(vec![Rect{height:36,..new}]).unwrap();
-    let delayed=desktop.capture_shell_frame().unwrap();
-    desktop.render_pending(&mut output).unwrap();
-    assert_eq!(desktop.input_bounds(w),Some(old));
-    assert!(desktop.shell_interactive_hit(Point{x:20,y:20}));
-    assert!(!desktop.shell_interactive_hit(Point{x:210,y:20}));
-    assert_eq!(pixel(&output,20,60),[10,20,30,255]);
-    assert_eq!(pixel(&output,210,60),[40,50,60,255]);
-    // Body progress does not wait for UI raster; it stays at displayed geometry.
-    desktop.set_content(w,image(100,64,[70,80,90,255])).unwrap();
-    desktop.render_pending(&mut output).unwrap();
-    assert_eq!(pixel(&output,20,60),[70,80,90,255]);
+    assert_eq!(desktop.input_bounds(w),Some(new));
+    assert_eq!(pixel(&output,210,90),[10,20,30,255]);
+    assert_eq!(pixel(&output,210,50),[90,80,70,255]);
+    assert_eq!(pixel(&output,20,90),[40,50,60,255]);
+    assert_eq!(desktop.decoration_hit(Point{x:210,y:50}),Some((w,7,100,Point{x:10,y:10})));
+    assert_eq!(desktop.decoration_hit(Point{x:20,y:50}),None);
     desktop.publish_shell_frame(delayed,image(400,240,[100,110,120,255])).unwrap();
     desktop.render_pending(&mut output).unwrap();
     assert_eq!(desktop.input_bounds(w),Some(new));
-    assert!(!desktop.shell_interactive_hit(Point{x:20,y:20}));
-    assert!(desktop.shell_interactive_hit(Point{x:210,y:20}));
-    assert_eq!(pixel(&output,20,60),[100,110,120,255]);
-    assert_eq!(pixel(&output,210,60),[70,80,90,255]);
+    assert_eq!(pixel(&output,210,90),[10,20,30,255]);
+    assert_eq!(pixel(&output,210,50),[90,80,70,255]);
+    assert_eq!(pixel(&output,20,90),[100,110,120,255]);
 }
 #[test]
 fn capture_does_not_pin_producer_buffers() {
@@ -105,7 +100,7 @@ fn closed_window_retains_owned_pixels_until_atomic_removal() {
     desktop.publish_shell_frame(frame,image(200,140,[1,2,3,255])).unwrap();
     desktop.remove_window(w).unwrap();
     assert!(pool.begin_write(surface).is_ok(),"retirement releases producer storage even while old UI is visible");
-    assert_eq!(desktop.input_bounds(w),Some(bounds));
+    assert_eq!(desktop.input_bounds(w),None);
     let frame=desktop.capture_shell_frame().unwrap();
     desktop.publish_shell_frame(frame,image(200,140,[4,5,6,255])).unwrap();
     assert_eq!(desktop.input_bounds(w),None);
@@ -136,8 +131,8 @@ fn resize_input_uses_the_configuration_of_visible_content() {
     desktop.publish_shell_frame(frame,image(400,240,[40,50,60,255])).unwrap();
     desktop.set_bounds(w,Rect{width:120,..old}).unwrap();
     desktop.set_configured_content(w,image(120,64,[4,5,6,255]),12).unwrap();
-    assert_eq!(desktop.input_configure(w),Some(11));
-    assert_eq!(desktop.input_bounds(w),Some(old));
+    assert_eq!(desktop.input_configure(w),Some(12));
+    assert_eq!(desktop.input_bounds(w).unwrap().width,120);
     let frame=desktop.capture_shell_frame().unwrap();
     desktop.publish_shell_frame(frame,image(400,240,[70,80,90,255])).unwrap();
     assert_eq!(desktop.input_configure(w),Some(12));
@@ -168,10 +163,35 @@ fn output_reflow_waits_for_each_body_and_preserves_preferred_geometry() {
     assert!(registry.complete_reflow(&mut desktop,app,requested).is_err());
     registry.complete_reflow(&mut desktop,app,second).unwrap();
     desktop.set_configured_content(window,image(second.width,second.height-36,[4,5,6,255]),3).unwrap();
-    assert_eq!(desktop.input_bounds(window),Some(original));
+    assert_eq!(desktop.input_bounds(window),Some(second));
     let frame=desktop.capture_shell_frame().unwrap();
     desktop.publish_shell_frame(frame,image(400,300,[70,80,90,255])).unwrap();
     assert_eq!(desktop.input_bounds(window),Some(second));
     assert_eq!(desktop.input_configure(window),Some(3));
     assert_eq!(registry.reflow_output(&mut desktop,800,600).unwrap()[0].1,original);
+}
+
+#[test]
+fn pending_ui_regions_cannot_leak_through_native_window_movement() {
+    let mut desktop=Desktop::new(400,240).unwrap();
+    let w=desktop.add_window(Rect{x:0,y:40,width:300,height:180},Color::rgba(1,2,3,255)).unwrap();
+    let old=Rect{x:80,y:100,width:20,height:20};
+    let new=Rect{x:160,..old};
+    desktop.set_shell_interactive_regions(vec![old]).unwrap();
+    let first=desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(first,image(400,240,[40,50,60,255])).unwrap();
+    desktop.set_shell_interactive_regions(vec![new]).unwrap();
+    let queued=desktop.capture_shell_frame().unwrap();
+    desktop.set_bounds(w,Rect{x:10,y:40,width:300,height:180}).unwrap();
+    let mut output=Frame::new(400,240,1600).unwrap();desktop.render_pending(&mut output).unwrap();
+    assert!(desktop.shell_interactive_hit(Point{x:85,y:105}));
+    assert!(!desktop.shell_interactive_hit(Point{x:165,y:105}));
+    assert_eq!(pixel(&output,85,105),[40,50,60,255]);
+    assert_eq!(pixel(&output,165,105),[1,2,3,255]);
+    desktop.publish_shell_frame(queued,image(400,240,[70,80,90,255])).unwrap();
+    desktop.render_pending(&mut output).unwrap();
+    assert!(!desktop.shell_interactive_hit(Point{x:85,y:105}));
+    assert!(desktop.shell_interactive_hit(Point{x:165,y:105}));
+    assert_eq!(pixel(&output,85,105),[1,2,3,255]);
+    assert_eq!(pixel(&output,165,105),[70,80,90,255]);
 }

@@ -5,6 +5,8 @@ use crate::{
 };
 use aluminos_acpi::host::{Host as AcpiHost, InterruptState};
 use aluminos_scheduler::{Host, Stack};
+#[path="thread_preemption.rs"]
+pub(crate) mod preemption;
 
 pub struct ClockIrq<'a> {
     host: &'a BootstrapHost,
@@ -37,6 +39,10 @@ unsafe impl Host for ClockIrq<'_> {
     fn now_ns(&self) -> u64 {
         self.check_home();
         self.host.now_ns()
+    }
+    fn task_running(&self,running:bool) {
+        self.check_home();
+        preemption::task_running(self.host,running);
     }
 }
 /// Authentic RAM lease; no numeric-to-stack constructor and no fabricated guard.

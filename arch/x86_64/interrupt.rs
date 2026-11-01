@@ -1,8 +1,16 @@
 //! Primary LAPIC (CPUID-selected xAPIC/x2APIC) and retained IOAPIC ownership.
 //! See INTERRUPTS.md for installation and native SMP handoff contracts.
 use aluminos_platform::{Error, MsiMessage, Polarity, Trigger};
+#[cfg(target_arch="x86_64")]
+#[path="preemption.rs"]
+pub mod preemption;
 pub fn foreground_context_matches(installed_cpu: usize, current_cpu: usize, irq_depth: usize) -> bool {
     installed_cpu < 255 && installed_cpu == current_cpu && irq_depth == 0
+}
+// IA32_TSC_AUX is owned by interrupt installation and SMP local admission.
+const FOREGROUND_AUX_PREFIX: u32 = 0xa110_0000;
+pub fn foreground_aux_matches(installed_cpu: usize, aux: u32, irq_depth: usize) -> bool {
+    installed_cpu < 255 && aux == (FOREGROUND_AUX_PREFIX | installed_cpu as u32) && irq_depth == 0
 }
 /// Numeric LAPIC admission; no register or mapping authority is constructed.
 pub(crate) fn lapic_mode(x2_supported:bool,base:u64,physical:u64)->Result<bool,Error>{
@@ -52,17 +60,32 @@ mod hardware {
     const TIMER: u32 = 240;
     const SPURIOUS: u32 = 255;
     static CLAIMED: AtomicBool = AtomicBool::new(false);
+    static FAST_CPU_IDENTITY: AtomicBool = AtomicBool::new(false);
     static FOREGROUND_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
     #[unsafe(no_mangle)]
     static ALUMINOS_IRQ_DEPTH: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) fn has_rdtscp() -> bool {
+        core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+            && core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 27) != 0
+    }
+    pub(crate) fn fast_cpu_identity() -> bool { FAST_CPU_IDENTITY.load(Ordering::Acquire) }
     /// Published only by successful controller installation. Fatal exceptions
     /// never resume into callers; ordinary IRQ entry tracks its actual extent.
     pub fn is_foreground_context() -> bool {
-        foreground_context_matches(
-            FOREGROUND_CPU.load(Ordering::Acquire),
-            (core::arch::x86_64::__cpuid(1).ebx >> 24) as usize,
-            ALUMINOS_IRQ_DEPTH.load(Ordering::Acquire),
-        )
+        let installed = FOREGROUND_CPU.load(Ordering::Acquire);
+        if installed >= 255 { return false; }
+        if fast_cpu_identity() {
+            let mut aux = 0;
+            // SAFETY: controller installation admitted RDTSCP and reserved
+            // IA32_TSC_AUX on the owner. SMP admission clears it on every AP
+            // before publishing that CPU; foreign TLS only uses FS_BASE.
+            unsafe { core::arch::x86_64::__rdtscp(&mut aux); }
+            foreground_aux_matches(installed, aux, ALUMINOS_IRQ_DEPTH.load(Ordering::Acquire))
+        } else {
+            foreground_context_matches(installed,
+                (core::arch::x86_64::__cpuid(1).ebx >> 24) as usize,
+                ALUMINOS_IRQ_DEPTH.load(Ordering::Acquire))
+        }
     }
     #[unsafe(no_mangle)]
     static IRQ_LAPIC: AtomicUsize = AtomicUsize::new(0);
@@ -162,7 +185,11 @@ aluminos_irq_common:
     jmp 2f
 4:  mov rdx,qword ptr [rip+IRQ_LAPIC]
     mov dword ptr [rdx+0xb0],0
-2:  pop rdx
+2:  cmp dword ptr [rsp+24],240
+    jne 8f
+    lea rdx,[rsp+32]
+    call aluminos_preempt_redirect_x86
+8:  pop rdx
     pop rcx
     pop rax
     add rsp,8
@@ -286,6 +313,10 @@ aluminos_irq_stubs:
                 };
                 asm!("lidt [{}]",in(reg) &idtr,options(nostack,preserves_flags));
                 s.lapic_write(0xf0, 0x100 | SPURIOUS);
+                if has_rdtscp() {
+                    write_msr(0xc0000103, u64::from(FOREGROUND_AUX_PREFIX | u32::from(s.apic)));
+                    FAST_CPU_IDENTITY.store(true, Ordering::Release);
+                }
             }
             FOREGROUND_CPU.store(s.apic as usize, Ordering::Release);
             Ok(s)
@@ -487,7 +518,7 @@ aluminos_irq_stubs:
 #[cfg(target_arch = "x86_64")]
 pub use hardware::{Barrier, Controller, MmioRegion, TableMemory, disable_local, enable_local, is_foreground_context};
 #[cfg(target_arch = "x86_64")]
-pub(crate) use hardware::{read_msr, write_msr};
+pub(crate) use hardware::{read_msr, write_msr, has_rdtscp, fast_cpu_identity};
 
 #[cfg(test)]
 mod lapic_mode_tests{

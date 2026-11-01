@@ -1,0 +1,44 @@
+//! Fixed-home scheduler publication for full-state interrupt-return tails.
+use super::ClockIrq;
+use crate::{acpi_host::BootstrapHost, arch};
+use aluminos_acpi::host::Host;
+use aluminos_scheduler::Scheduler;
+use core::{ptr, sync::atomic::{AtomicPtr, AtomicU64, Ordering}};
+type Local = Scheduler<'static, ClockIrq<'static>>;
+const SLICE_NS:u64=5_000_000;
+static HOMES:[AtomicPtr<Local>;64]=[const {AtomicPtr::new(ptr::null_mut())};64];
+static PREEMPTIONS:[AtomicU64;64]=[const {AtomicU64::new(0)};64];
+static HOOKS:arch::preemption::Hooks=arch::preemption::Hooks {prepare,suspend,finish};
+
+fn current()->Option<&'static Local> {
+    let cpu=arch::runtime::current_cpu_index()?;
+    let pointer=HOMES.get(cpu)?.load(Ordering::Acquire);
+    // SAFETY: register publishes only the current home's immortal pinned
+    // scheduler. The architecture authenticates this CPU outside IRQ handling.
+    unsafe {pointer.as_ref()}
+}
+extern "C" fn prepare()->u32 {
+    u32::from(current().is_some_and(|scheduler|scheduler.prepare_preemption()))
+}
+extern "C" fn suspend() {
+    let cpu=arch::runtime::current_cpu_index().expect("preemption CPU");
+    PREEMPTIONS[cpu].fetch_add(1,Ordering::Relaxed);
+    current().expect("prepared home").preempt_prepared();
+}
+extern "C" fn finish() {current().expect("returning home").finish_preemption();}
+
+/// Register only after pinning/retaining the scheduler, on its dispatcher.
+pub(crate) fn register(scheduler:&'static Local) {
+    let cpu=arch::runtime::current_cpu_index().expect("scheduler home");
+    assert!(scheduler.target().cpu()==Some(cpu) || cpu==0 && scheduler.target().cpu().is_none());
+    assert!(HOMES[cpu].compare_exchange(ptr::null_mut(),ptr::from_ref(scheduler).cast_mut(),Ordering::Release,Ordering::Acquire).is_ok());
+    // SAFETY: callbacks use only the permanent authenticated home above. IRQ
+    // tails preserve complete baseline register state on the task's own stack.
+    unsafe {arch::preemption::install(&HOOKS);}
+}
+
+pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
+    if current().is_none() {return;}
+    let deadline=running.then(||host.now_ns().checked_add(SLICE_NS).expect("scheduler deadline"));
+    host.scheduler_deadline(deadline).expect("scheduler timer ownership");
+}

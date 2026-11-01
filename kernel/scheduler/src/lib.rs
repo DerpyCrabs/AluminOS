@@ -1,5 +1,7 @@
 #![no_std]
-//! Bounded cooperative home-CPU threads. No IRQ entry, preemption or migration.
+//! Bounded fixed-home threads with cooperative switches and interrupt-return
+//! preemption. IRQ handlers never enter the scheduler; architecture tails save
+//! asynchronous register state on the interrupted task's own stack. No migration.
 pub mod wait;
 pub mod home;
 extern crate alloc;
@@ -105,6 +107,10 @@ pub unsafe trait Host {
     fn disable(&self) -> Self::Mask;
     fn restore(&self, mask: Self::Mask);
     fn now_ns(&self) -> u64;
+    /// Called with local IRQs masked, outside Core/Slot borrows, immediately
+    /// before a task/dispatcher transition. The host owns the timer compare;
+    /// this hook must not allocate, dispatch, or enable interrupts.
+    fn task_running(&self, _running: bool) {}
 }
 /// # Safety
 /// Bounds identify exclusive, stable, mapped writable stack memory for the
@@ -253,6 +259,7 @@ struct Slot<'a> {
     _tls: Box<dyn Tls + 'a>,
     wake: WaitResult,
     shared_wait: bool,
+    preemption_tail: bool,
     domain: Option<Arc<wait::WaitDomain>>,
 }
 impl Drop for Slot<'_> {
@@ -276,6 +283,7 @@ pub struct Scheduler<'a, H: Host> {
     entered: Cell<bool>,
     running: Cell<bool>,
     dispatched: Cell<bool>,
+    task_active: Cell<bool>,
     shared: Option<(Arc<wait::WaitDomain>, usize)>,
     _pin: PhantomPinned,
 }
@@ -331,6 +339,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
             entered: Cell::new(false),
             running: Cell::new(false),
             dispatched: Cell::new(false),
+            task_active: Cell::new(false),
             shared,
             core: UnsafeCell::new(Core {
                 slots,
@@ -419,6 +428,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 _tls: tls,
                 wake: WaitResult::Woken,
                 shared_wait: false,
+                preemption_tail: false,
                 domain: self.shared.as_ref().map(|(domain, _)| Arc::clone(domain)),
             }));
             Ok(JoinHandle { id, joined: false })
@@ -550,6 +560,8 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 });
             };
             self.dispatched.set(true);
+            self.task_active.set(true);
+            self.host.task_running(true);
             // Transfer the sole outer mask; destination consumes it immediately.
             unsafe {
                 (*self.core.get()).transfer = Some(mask);
@@ -579,11 +591,50 @@ impl<'a, H: Host> Scheduler<'a, H> {
             s.state = state;
             (&mut s.context as *mut _, &c.dispatcher as *const _)
         });
+        self.leaving_task();
         unsafe {
             (*self.core.get()).transfer = Some(mask);
             context::switch(out, input);
         }
         self.arrived();
+    }
+    fn leaving_task(&self) {
+        self.task_active.set(false);
+        self.host.task_running(false);
+    }
+    /// Admit a reschedule tail on the interrupted task's own stack, after IRQ
+    /// acknowledgement and full architectural register preservation. The tail
+    /// calls this with raw local IRQs masked and no Host mask token outstanding.
+    /// Dispatcher execution and an already suspended tail are never preempted.
+    /// A successful preparation must be paired with preempt_prepared/finish.
+    pub fn prepare_preemption(&self) -> bool {
+        self.locked(|c| {
+            if !self.task_active.get() { return false; }
+            let slot=c.slots[c.current.expect("active task")].as_mut().unwrap();
+            if !matches!(slot.state,State::Running) || slot.preemption_tail { return false; }
+            slot.preemption_tail=true;
+            true
+        })
+    }
+    /// The architecture tail enables IRQs after preparation, then enters the
+    /// ordinary scheduler transition. Its full saved state stays on this task's
+    /// stack, never on a shared IRQ/IST stack. No IRQ or Host guard spans yield.
+    pub fn preempt_prepared(&self) {
+        assert!(self.locked(|c| self.task_active.get()
+            && c.current.is_some_and(|i|c.slots[i].as_ref().unwrap().preemption_tail)),
+            "unprepared preemption tail");
+        self.suspend(State::Ready);
+    }
+    /// Called after the same tail resumes and masks raw IRQs, immediately before
+    /// restoring the interrupted register/flags image. The flag belongs to the
+    /// task, so another task remains preemptible while this one is suspended.
+    pub fn finish_preemption(&self) {
+        self.locked(|c| {
+            assert!(self.task_active.get(),"preemption return on dispatcher");
+            let slot=c.slots[c.current.unwrap()].as_mut().unwrap();
+            assert!(slot.preemption_tail,"unprepared preemption return");
+            slot.preemption_tail=false;
+        });
     }
     extern "C" fn entry(pointer: usize) -> ! {
         // C ABI is a hard no-unwind boundary. Foreign exceptions prohibited.
@@ -639,6 +690,7 @@ impl<H: Host> Thread for Scheduler<'_, H> {
                 }
                 Ok(None) => self.host.restore(mask),
                 Ok(Some((out, input))) => {
+                    self.leaving_task();
                     unsafe {
                         (*self.core.get()).transfer = Some(mask);
                         context::switch(out, input);
@@ -677,6 +729,7 @@ impl<H: Host> Thread for Scheduler<'_, H> {
                 result
             }
             Ok((out, input)) => {
+                self.leaving_task();
                 unsafe {
                     (*self.core.get()).transfer = Some(mask);
                     context::switch(out, input);

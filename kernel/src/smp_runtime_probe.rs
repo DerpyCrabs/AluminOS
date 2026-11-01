@@ -1,7 +1,7 @@
 //! Generic native runtime qualification; no browser/personality dependencies.
 #![forbid(unsafe_code)]
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{fmt::Write, sync::atomic::{AtomicU64, Ordering}};
+use core::{fmt::Write, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_scheduler::{Exit, JoinHandle, RunResult, Scheduler, SendTask, TaskTransfer, WaitToken};
 use crate::{acpi_host::BootstrapHost, arch, board, frame_owner::Frames,
@@ -10,6 +10,8 @@ const ROUNDS: u64 = 128;
 struct Shared {
     tokens: Vec<WaitToken>, sequence: AtomicU64,
     receipts: Vec<AtomicU64>, joined: Vec<AtomicU64>, dropped: Vec<AtomicU64>,
+    busy_peer: Vec<AtomicU64>,
+    submitted: AtomicBool,
 }
 static SHARED: spin::Mutex<Option<Arc<Shared>>> = spin::Mutex::new(None);
 fn shared() -> Arc<Shared> { SHARED.lock().as_ref().expect("runtime probe initialized").clone() }
@@ -22,7 +24,7 @@ pub(crate) fn initialize(cpus: usize) -> Hooks {
     let counters = || (0..cpus).map(|_|AtomicU64::new(0)).collect();
     *SHARED.lock() = Some(Arc::new(Shared {
         tokens: (0..cpus*2).map(|_|WaitToken::new().expect("probe token")).collect(),
-        sequence: AtomicU64::new(0), receipts: counters(), joined: counters(), dropped: counters(),
+        sequence: AtomicU64::new(0), receipts: counters(), joined: counters(), dropped: counters(), busy_peer:counters(), submitted:AtomicBool::new(false),
     }));
     Hooks { service, log }
 }
@@ -45,7 +47,7 @@ impl HomeService for Service {
         let mut i=0;
         while i < self.handles.len() {
             match self.scheduler.try_join(&mut self.handles[i]).expect("home join") {
-                Some(Exit(0)) => { self.handles.swap_remove(i); s.joined[cpu].fetch_add(1, Ordering::Release); smp_runtime::notify_home(0); }
+                Some(Exit(0)) => { let _ = self.handles.swap_remove(i); s.joined[cpu].fetch_add(1, Ordering::Release); smp_runtime::notify_home(0); }
                 Some(_) => panic!("runtime probe task failed"),
                 None => i+=1,
             }
@@ -82,6 +84,21 @@ pub(crate) fn run(running: arch::smp::Running, host: &'static BootstrapHost, fra
             let task=SendTask::new(move |thread| {
                 let _witness=witness;
                 let local=smp_runtime::homes().current().expect("task home");
+                while !owner.submitted.load(Ordering::Acquire) {thread.yield_now();}
+                if index<cpus {
+                    // The later task on this very CPU must run while this one
+                    // does no wait, yield or blocking operation. A second CPU
+                    // cannot satisfy this gate on its behalf.
+                    let clock=arch::time::CounterReader::for_current().expect("probe counter");
+                    let deadline=clock.now_ticks().unwrap().checked_add(clock.frequency()*2).unwrap();
+                    owner.busy_peer[home].store(1,Ordering::Release);
+                    assert_eq!(arch::preemption::probe(&owner.busy_peer[home],deadline),0,
+                        "same-CPU preemption/register preservation");
+                } else {
+                    while owner.busy_peer[home].load(Ordering::Acquire)==0 {thread.yield_now();}
+                    arch::preemption::clobber_probe_registers();
+                    owner.busy_peer[home].store(2,Ordering::Release);
+                }
                 for round in 0..ROUNDS {
                     assert_eq!(arch::runtime::current_cpu_index(),Some(home));
                     assert_eq!(local.current_id(),identity);
@@ -102,6 +119,7 @@ pub(crate) fn run(running: arch::smp::Running, host: &'static BootstrapHost, fra
             if smp_runtime::homes().submit(home,package).is_err() {panic!("transfer admission");}
         }
         let started=host.now_ns();
+        s.submitted.store(true,Ordering::Release);
         while s.joined.iter().any(|n|n.load(Ordering::Acquire)!=2) {
             let observed=smp_runtime::epoch();
             primary.before_run();
@@ -125,6 +143,7 @@ pub(crate) fn run(running: arch::smp::Running, host: &'static BootstrapHost, fra
         for cpu in 0..cpus {
             assert_eq!(s.receipts[cpu].load(Ordering::Acquire),ROUNDS*2);
             assert_eq!(s.dropped[cpu].load(Ordering::Acquire),2);
+            writeln!(console,"AluminOS: SMP-RUNTIME PREEMPT id={cpu} no-yield=true integer=true fp=true").expect("console");
             writeln!(console,"AluminOS: SMP-RUNTIME CPU id={cpu} tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256").expect("console");
         }
         writeln!(console,"AluminOS: SMP-RUNTIME PASS cpus={cpus} tasks={tasks} transfers={tasks} turns={} fixed=true waits=complete stacks=owned backing=restored",ROUNDS*tasks as u64).expect("console");

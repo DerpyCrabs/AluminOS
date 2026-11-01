@@ -39,9 +39,9 @@ fn opaque_shell_canvas_is_masked_around_visible_browser_bodies() {
   let _=(x,y);p.copy_from_slice(&[80,40,120,255]);
  }
  d.set_shell_content(overlay.freeze().unwrap()).unwrap();
- d.focus_window(w).unwrap(); // focus must not raise native title above shell
+ d.focus_window(w).unwrap(); // native title is independent of the root shell
  let mut f=Frame::new(128,96,512).unwrap();d.render_pending(&mut f).unwrap();
- assert_eq!(&f.bytes()[20*512+20*4..20*512+20*4+4],&[80,40,120,255]);
+ assert_eq!(&f.bytes()[20*512+20*4..20*512+20*4+4],&[60,86,140,255]);
  assert_eq!(&f.bytes()[60*512+20*4..60*512+20*4+4],&[10,200,30,255]);
  assert_eq!(d.direct_body(w),None,"overlay requires retained composition");
  assert!(d.render_pending(&mut f).unwrap().is_empty());
@@ -57,7 +57,7 @@ fn shell_mask_keeps_upper_title_over_lower_body_and_tracks_focus() {
  let mut f=Frame::new(160,140,640).unwrap();d.render(&mut f);
  let px=|f:&Frame,x:usize,y:usize|{let i=y*f.stride()+x*4;f.bytes()[i..i+4].to_vec()};
  assert_eq!(px(&f,20,60),[10,200,30,255]);
- assert_eq!(px(&f,50,60),[80,40,120,255],"upper shell title covers lower body");
+ assert_eq!(px(&f,50,60),[60,86,140,255],"upper native title covers lower body");
  assert_eq!(px(&f,50,100),[30,40,210,255]);
  d.focus_window(low).unwrap();d.render(&mut f);
  assert_eq!(px(&f,50,60),[10,200,30,255],"new top body excludes old shell title");
@@ -73,7 +73,7 @@ fn native_bgra_shell_regions_preserve_channel_order_and_promoted_popup() {
  d.set_shell_interactive_regions(vec![Rect{x:20,y:50,width:80,height:50}]).unwrap();
  let mut f=Frame::new(160,140,640).unwrap();d.render_pending(&mut f).unwrap();
  let p=|x:usize,y:usize|{let i=y*f.stride()+x*4;&f.bytes()[i..i+4]};
- assert_eq!(p(10,10),[80,40,120,255]);assert_eq!(p(30,60),[80,40,120,255]);
+ assert_eq!(p(10,10),[60,86,140,255]);assert_eq!(p(30,60),[80,40,120,255]);
  assert_eq!(p(110,60),[10,200,30,255]);
 }
 #[test]

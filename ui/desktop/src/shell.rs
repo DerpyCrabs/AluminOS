@@ -42,6 +42,11 @@ struct Entry {
 }
 pub struct Registry { entries: Vec<Entry>, next_app: u64, next_view: u64, next_close: u64, adopting: bool }
 impl Registry {
+    /// Surface clients share the same monotonically allocated view namespace
+    /// as application pages. Retired identities are never reused.
+    pub fn allocate_surface_view(&mut self)->Result<ViewId,Error> {
+        Ok(ViewId(Self::allocate(&mut self.next_view)?))
+    }
     /// Reserve IDs below first_view for pre-existing views (e.g. legacy browser).
     pub fn new(first_view: u64) -> Self {
         Self { entries: Vec::new(), next_app: 1, next_view: first_view, next_close: 1, adopting: true }

@@ -286,7 +286,9 @@ x86_smp_irq:
     jmp 3f
 2:  mov rdx,qword ptr gs:[40]
     mov dword ptr [rdx+0xb0],0
-3:  pop rdx
+3:  lea rdx,[rsp+24]
+    call aluminos_preempt_redirect_x86
+    pop rdx
     pop rcx
     pop rax
     iretq
@@ -438,6 +440,14 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
 
     // SAFETY: actual Runtime-proven APIC/MSR support; no competing local owner.
     unsafe {
+        if super::interrupt::fast_cpu_identity() {
+            if !super::interrupt::has_rdtscp() { return Err("local CPU identity capability"); }
+            if cpu != 0 {
+                // APs must never inherit the bootstrap foreground identity.
+                super::interrupt::write_msr(0xc0000103, 0);
+                if super::interrupt::is_foreground_context() { return Err("AP foreground identity"); }
+            }
+        }
         let base = super::interrupt::read_msr(0x1b);
         if base & 0xffff_ffff_ffff_f000 != boot.physical || base & (1 << 11) == 0 {
             return Err("APIC base");
@@ -1146,6 +1156,19 @@ pub(crate) fn arm_local_deadline(target: u64) {
         asm!("mfence", options(nostack, preserves_flags));
         super::interrupt::write_msr(0x6e0, target.max(1));
     }
+}
+#[cfg(feature="native-smp")]
+pub(crate) fn scheduler_deadline(deadline:Option<u64>)->Result<(), &'static str> {
+    let cpu=current_cpu_index().ok_or("scheduler CPU")?;
+    if cpu==0 || !irq_vector_current(cpu) || super::runtime::host_mask_depth()==0 {
+        return Err("scheduler timer admission");
+    }
+    let ticks=deadline.map(|ns|aluminos_platform::ns_to_ticks(ns,counter_frequency().ok_or("counter")?)
+        .map_err(|_|"deadline range")).transpose()?.unwrap_or(0);
+    // SAFETY: admitted AP owns this compare; its Host mask excludes both the
+    // IRQ tail and idle programming. Zero cancels, nonzero arms the real timer.
+    unsafe {asm!("mfence",options(nostack,preserves_flags));super::interrupt::write_msr(0x6e0,ticks);}
+    Ok(())
 }
 
 /// Prepared topology count only; no per-CPU execution authority is returned.

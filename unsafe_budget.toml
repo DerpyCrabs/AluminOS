@@ -100,7 +100,7 @@ version = 1
 # Paired IRQ/timer source review; shared policy correction separately reviewed.
 "arch/aarch64/interrupt.rs" = 36 # Additional requester admission requires retained IORT/ITS proof.
 "arch/aarch64/time.rs" = 6
-"arch/x86_64/interrupt.rs" = 38 # xAPIC/x2APIC register backend and mode-specific EOI.
+"arch/x86_64/interrupt.rs" = 39
 "arch/x86_64/time.rs" = 6
 "tests/architecture/src/interrupt_tests.rs" = 0
 # B1 resolved and approved by audits/2026-10-26-interrupt-source-r2.md.
@@ -212,7 +212,7 @@ version = 1
 # ADR0115: fixed-CPU constructor and typed Send foreign-task constructor.
 "kernel/scheduler/src/lib.rs" = 25
 "kernel/scheduler/src/model_context.rs" = 2
-"kernel/scheduler/src/tests.rs" = 18
+"kernel/scheduler/src/tests.rs" = 19
 "arch/x86_64/context.rs" = 15
 "arch/aarch64/context.rs" = 11
 "kernel/src/thread_runtime.rs" = 3
@@ -314,7 +314,7 @@ version = 1
 "personality/browser-services/src/lib.rs" = 34
 "kernel/src/browser_services.rs" = 12 # Existing callbacks plus authentic local task adoption/rejection reclaim.
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 27 # Sole-engine heap growth; scalar-only no_mangle UX observation export.
+"kernel/src/browser_owner.rs" = 38
 "kernel/src/browser_diagnostics.rs" = 0
 "tests/browser-services/src/lib.rs" = 23 # Owned large-resize snapshot and live owned-ABI request buffer fixtures; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
@@ -585,7 +585,7 @@ version = 1
 "apps/derp/src/associations.rs" = 0
 "kernel/src/browser_audio.rs" = 14 # ADR0129: 12 PCM sites + 2 test-only scalar control sites.
 
-"kernel/src/shell_native.rs" = 21 # ADR0128: owner-only typed shell FFI
+"kernel/src/shell_native.rs" = 26
 
 "ui/desktop/src/proof.rs" = 0
 "kernel/src/derp_native.rs" = 16 # ADR0130 concrete owner adapter / deterministic retirement harness.
@@ -728,3 +728,17 @@ version = 1
 
 "toolchains/cxx/arm-browser/parser-abort/fixtures/native.rs" = 2 # Test-only owner/mask adapter and its exported initializer.
 "kernel/src/ux_trace.rs" = 0 # Bounded atomic observations, no unsafe memory access.
+
+"arch/aarch64/preemption.rs" = 6
+
+"arch/x86_64/preemption.rs" = 6
+
+"kernel/src/thread_preemption.rs" = 2
+
+"kernel/src/shell_frames.rs" = 0
+
+"ui/desktop/tests/shell_frame.rs" = 0
+
+"ui/desktop/src/presentation.rs" = 0
+
+"ui/desktop/tests/presentation.rs" = 0
