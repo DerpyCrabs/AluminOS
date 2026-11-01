@@ -7,6 +7,20 @@ Keep raw audits, research, measurements and run reports in ignored `target/` or
 `artifacts/`. Commit working code and necessary regressions in cohesive batches;
 keep documentation to short contracts, usage and reproduction instructions.
 
+### Ladybird bug fixes (2026-11-01)
+
+The user authorizes Ladybird patches for demonstrated engine bugs reproduced
+in native Linux Ladybird. Check the relevant web standard and compare the same
+minimal reproduction in Chromium; a browser difference alone is not proof of
+nonconformance. Keep one GitHub-ready English issue draft per bug in
+`ladybird-bugs/`, with a title, description, reproduction, expected/actual
+behavior, tested revision, and standards references. Keep deterministic repro
+files beside the draft and generated results under ignored `target/`.
+Add a regression and a focused patch for each confirmed bug. This supersedes
+older blanket prohibitions on browser-engine edits for this scope; unrelated
+algorithm substitutions and benchmark-specific changes remain prohibited.
+Native Linux reproduction on this desktop is authorized without a VM.
+
 ## Active continuous improvement goal (2026-10-31, latest request)
 
 Continue four parallel T3 Code GPT-6.1 Sol implementation workflows, each in
