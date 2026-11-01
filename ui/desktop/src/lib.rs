@@ -164,20 +164,29 @@ impl Desktop {
         if bounds.x<0 || bounds.y<0 || bounds.width==0 || bounds.height<36
             || u64::from(bounds.x as u32)+u64::from(bounds.width)>u64::from(self.width)
             || u64::from(bounds.y as u32)+u64::from(bounds.height)>u64::from(self.height) {return Err(Error::InvalidNode);}
-        let w=self.windows.iter_mut().find(|w|w.id==id).ok_or(Error::InvalidNode)?;
-        let old=w.bounds;
+        let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let w=&self.windows[i];let old=w.bounds;
+        let (title_id,body_id,handle_id)=(w.title,w.content,w.resize_handle);
         let mut root=self.scene.get(id.0)?.clone();root.position=Point{x:bounds.x,y:bounds.y};
         root.clip=Some(Rect{x:0,y:0,width:bounds.width,height:bounds.height});
         if let Content::Solid{width,height,..}=&mut root.content {*width=bounds.width;*height=bounds.height;}
-        self.scene.update(id.0,root)?;
-        let mut title=self.scene.get(w.title)?.clone();
+        let mut title=self.scene.get(title_id)?.clone();
         if let Content::Solid{width,..}=&mut title.content {*width=bounds.width;}
-        self.scene.update(w.title,title)?;
-        let mut body=self.scene.get(w.content)?.clone();body.clip=Some(Rect{x:0,y:0,width:bounds.width,height:bounds.height-36});
-        self.scene.update(w.content,body)?;
-        if let Some(handle)=w.resize_handle {let mut node=self.scene.get(handle)?.clone();node.position=Point{x:bounds.width.saturating_sub(10) as i32,y:bounds.height.saturating_sub(10) as i32};self.scene.update(handle,node)?;}
-        w.bounds=bounds;
-        self.refresh_shell_regions(false)?;self.invalidate(old);self.invalidate(bounds);Ok(())
+        let mut body=self.scene.get(body_id)?.clone();body.clip=Some(Rect{x:0,y:0,width:bounds.width,height:bounds.height-36});
+        let handle=if let Some(id)=handle_id {
+            let mut node=self.scene.get(id)?.clone();node.position=Point{x:bounds.width.saturating_sub(10) as i32,y:bounds.height.saturating_sub(10) as i32};Some((id,node))
+        }else{None};
+        let prepared=match self.shell_image.as_ref() {
+            Some(image)=>self.prepare_shell_regions(image,&self.shell_interactive,false,Some((id,bounds)))?,None=>None,
+        };
+        let damage=self.prepare_damage([old,bounds].into_iter())?;
+        self.scene.get(self.shell_overlay)?;
+        // All node identities are validated and all metadata is prepared. No
+        // allocation or external callback can split this owned publication.
+        self.scene.update(id.0,root)?;self.scene.update(title_id,title)?;self.scene.update(body_id,body)?;
+        if let Some((id,node))=handle {self.scene.update(id,node)?;}
+        self.windows[i].bounds=bounds;self.commit_shell_regions(prepared)?;
+        if let Some(damage)=damage {self.damage=damage;}Ok(())
     }
     pub fn add_window(&mut self, bounds: Rect, color: Color) -> Result<WindowId, Error> {
         if bounds.x < 0
@@ -224,14 +233,14 @@ impl Desktop {
         Ok(id)
     }
     pub fn visible_body_regions(&self,id:WindowId)->Result<Vec<Rect>,Error> {
-        self.visible_body_regions_for(id,&self.shell_interactive)
+        self.visible_body_regions_for(id,&self.shell_interactive,None)
     }
-    fn visible_body_regions_for(&self,id:WindowId,interactive:&[Rect])->Result<Vec<Rect>,Error> {
+    fn visible_body_regions_for(&self,id:WindowId,interactive:&[Rect],prospective:Option<(WindowId,Rect)>)->Result<Vec<Rect>,Error> {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
-        let b=self.windows[i].bounds;
+        let b=projected_bounds(&self.windows[i],prospective);
         let mut body=Vec::new();body.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         body.push(Rect{y:b.y+36,height:b.height-36,..b});
-        for upper in &self.windows[i+1..] {body=subtract_regions(body,upper.bounds)?;}
+        for upper in &self.windows[i+1..] {body=subtract_regions(body,projected_bounds(upper,prospective))?;}
         for overlay in interactive {body=subtract_regions(body,*overlay)?;}
         Ok(body)
     }
@@ -250,18 +259,18 @@ impl Desktop {
         if image.width()<self.width || image.height()<self.height {return Err(Error::InvalidFrame);}
         let image=image.region(0,0,self.width,self.height)?;
         let damage=aluminos_scene::try_image_damage(self.shell_image.as_ref(),&image)?;
-        let prepared=self.prepare_shell_regions(&image,&self.shell_interactive,true)?;
+        let prepared=self.prepare_shell_regions(&image,&self.shell_interactive,true,None)?;
         let damage=self.prepare_damage(damage.iter().map(|r|Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height}))?;
         self.commit_shell_regions(prepared)?;
         self.shell_image=Some(image);
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
     }
-    fn prepare_shell_regions(&self,image:&Image,interactive:&[Rect],force:bool)->Result<Option<PreparedShellRegions>,Error> {
+    fn prepare_shell_regions(&self,image:&Image,interactive:&[Rect],force:bool,prospective:Option<(WindowId,Rect)>)->Result<Option<PreparedShellRegions>,Error> {
         let mut regions=Vec::new();regions.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         regions.push(Rect{x:0,y:0,width:self.width.min(image.width()),height:self.height.min(image.height())});
         for w in &self.windows {
-            for visible in self.visible_body_regions_for(w.id,interactive)? {regions=subtract_regions(regions,visible)?;}
+            for visible in self.visible_body_regions_for(w.id,interactive,prospective)? {regions=subtract_regions(regions,visible)?;}
         }
         if !force && regions==self.shell_regions {return Ok(None);}
         let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
@@ -284,7 +293,7 @@ impl Desktop {
         // Geometry callers may already have changed their retained nodes. A
         // failed preparation must remain retryable on the next composition.
         self.shell_regions_dirty=true;
-        let prepared=self.prepare_shell_regions(image,&self.shell_interactive,force)?;
+        let prepared=self.prepare_shell_regions(image,&self.shell_interactive,force,None)?;
         self.commit_shell_regions(prepared)
     }
     pub fn set_shell_interactive_regions(&mut self,regions:Vec<Rect>)->Result<(),Error> {
@@ -293,7 +302,7 @@ impl Desktop {
             || u64::from(r.y as u32)+u64::from(r.height)>u64::from(self.height)) {return Err(Error::InvalidNode);}
         if regions==self.shell_interactive {return Ok(());}
         let prepared=match self.shell_image.as_ref() {
-            Some(image)=>self.prepare_shell_regions(image,&regions,false)?,None=>None,
+            Some(image)=>self.prepare_shell_regions(image,&regions,false,None)?,None=>None,
         };
         let damage=self.prepare_damage(self.shell_interactive.iter().chain(&regions).copied())?;
         self.commit_shell_regions(prepared)?;
@@ -715,6 +724,11 @@ impl InputSink for Desktop {
             self.move_pointer();
         }
     }
+}
+
+// A single proposed geometry change, not another retained window registry.
+fn projected_bounds(window:&Window,prospective:Option<(WindowId,Rect)>)->Rect {
+    prospective.filter(|(id,_)|*id==window.id).map_or(window.bounds,|(_,bounds)|bounds)
 }
 
 fn accumulate_damage<const FALLIBLE:bool>(damage:&mut Vec<Rect>,width:u32,height:u32,r:Rect)->Result<(),Error> {

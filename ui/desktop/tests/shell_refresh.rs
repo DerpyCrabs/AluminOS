@@ -90,13 +90,13 @@ fn geometry_popup_content_and_pointer_changes_match_fresh_masks() {
     d.set_shell_content(shell.clone()).unwrap();check_fresh_mask(&mut d,&mut frame);
 }
 #[test]
-fn failed_geometry_refresh_remains_dirty_until_successful_retry() {
+fn failed_focus_refresh_remains_dirty_until_successful_retry() {
     use aluminos_desktop::Error;
     let (mut d,mut frame)=populated();let id=d.ordered_window_ids().next().unwrap();
-    // The geometry mutator already has a non-transactional error boundary.
+    // Focus raising still has a non-transactional error boundary.
     // Keep full damage pending to isolate cache retry, not change that policy.
     d.invalidate_all();
-    arm(true);let changed=d.set_bounds(id,Rect{x:10,y:42,width:180,height:170});disarm();assert_eq!(changed,Err(Error::NoSpace));
+    arm(true);let changed=d.focus_window(id);disarm();assert_eq!(changed,Err(Error::NoSpace));
     arm(true);let retry=d.render_pending(&mut frame);let counts=disarm();assert_eq!(retry,Err(Error::NoSpace));assert_eq!(counts,(1,16),"dirty preparation was silently skipped");
     check_fresh_mask(&mut d,&mut frame);
     arm(true);let clean=d.render_pending(&mut frame);let counts=disarm();assert!(clean.unwrap().is_empty());assert_eq!(counts,(0,0));

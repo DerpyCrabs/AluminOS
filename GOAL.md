@@ -1,22 +1,11 @@
 # AluminOS · Goal for autonomous development
 
-## Current priority: bug and performance repair only (2026-11-01)
+## Current priority (2026-11-01)
 
-The latest user instruction is to fix known bugs and performance problems and
-stop feature work. It supersedes feature expansion in the historical scope
-below. Keep four existing lanes working on demonstrated defects: native history
-reopen/shortcut delivery, live audio-baseline handling, Google retirement after
-request cancellation, and desktop render/input allocation and publication paths.
-The proposed three-window Alt+Tab feature task was cancelled before any edits.
-
-Use failing executable regressions and retained actual failures to establish
-causes. Diagnostics are bounded tools for a repair, not a new product feature.
-Do not turn unknown observations into success or change an oracle merely to
-accept a failed run. Preserve existing browser semantics, typed service ownership,
-all raw failures and immutable historical inputs. Coordinate shared source
-hunks, integrate reviewed fixes, then verify the affected interaction/rendering
-and performance on the appropriate remote runner. Feature work remains stopped;
-none of the open bugs is considered fixed by this prioritization change.
+Fix demonstrated bugs and performance problems; feature work is stopped.
+Keep raw audits, research, measurements and run reports in ignored `target/` or
+`artifacts/`. Commit working code and necessary regressions in cohesive batches;
+keep documentation to short contracts, usage and reproduction instructions.
 
 ## Active continuous improvement goal (2026-10-31, latest request)
 

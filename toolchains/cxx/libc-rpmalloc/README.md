@@ -5,13 +5,11 @@ archiveSHA256085182699f556b8aa303bd99592e21a04e4348b36ff30045bb694cc7ff151410.
 Select upstream MIT license, retained in the archive. prepare.py verifies the pin
 and transforms only a new source copy with exact single-occurrence replacements.
 
-The default accepted allocator is unchanged. Private diagnostics and a separate
-opt-in public replacement use this port. Native map callbacks
-use exact aligned PageLease-backed AnonAllocateAligned/AnonFree, with offset0,
-truthful mapped size, fresh zeroing and eager commitment. Decommit is disabled
-in configuration and build; unexpected commit/decommit requests fail. Startup
-rejects default POSIX mapping fallback and unimplemented huge-page policies.
-It does not pretend to provide address-space reservation or partial unmap.
+The default accepted allocator is unchanged. Private probes retain eager aligned
+mapping. The public replacement reserves span VA and commits pages through the
+existing typed callbacks; it refuses decommit and releases only exact extents.
+Its rpmalloc/native objects include the current project runtime header before
+inherited SDK headers. Other object commands and historical recipes are unchanged.
 
 Foreground initialization uses the accepted sole-initial-owner contract and
 preserves errno. Internal mlibc TLS-key wrappers avoid early GlobalConfig tracing.
@@ -94,3 +92,9 @@ The exact derivative, freezer receipts and prospective full-workflow gates are
 recorded in [Memory05](../../../tests/desktop-ux/MEMORY05.md). Composition does
 not authorize a guest before parent source/candidate/plan review and runtime20
 release.
+
+Public replacement command and callback regressions are in
+`test_public_reserve_commit.py`. Its five command controls need Python;
+callback execution requires the explicit pinned ARM compiler/header/output
+variables described in the test. Keep build receipts and measurements ignored;
+callback mocks alone do not establish guest physical-memory savings.
