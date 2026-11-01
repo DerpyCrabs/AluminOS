@@ -3,6 +3,7 @@
 #include "ShellView.h"
 #include "Interaction.h"
 #include "Embedding.h"
+#include "NativeBridge.h"
 #ifdef ALUMINOS_NATIVE_SURFACES
 #include <aluminos/surface-v1.h>
 #endif
@@ -68,6 +69,7 @@ void ShellView::page_did_create_new_document(Web::DOM::Document& document)
 {
     // Document construction precedes parsing scripts, so native methods exist
     // before the shell application executes. Browser NativeView never does this.
+    install_menu_bindings(document.realm(),document.realm().global_object(),m_id);
     if (m_install) m_install(document.realm(), document.realm().global_object(), m_id);
 }
 Web::WebIDL::ExceptionOr<void> ShellView::initialize_page(JS::VM& vm)
@@ -287,4 +289,10 @@ void ShellView::page_did_request_prompt(String const&, String const&)
     if (on_error) on_error(Error::from_string_literal("Native prompt UI unavailable"));
     page().prompt_closed({});
 }
+}
+
+namespace AluminOSShell {
+void ShellView::page_did_request_context_menu(Web::CSSPixelPoint p) {context_menu(m_id,p);}
+void ShellView::page_did_request_link_context_menu(Web::CSSPixelPoint p,URL::URL const& url,ByteString const&,unsigned) {context_menu(m_id,p,url.serialize());}
+void ShellView::page_did_request_image_context_menu(Web::CSSPixelPoint p,URL::URL const& url,ByteString const&,unsigned,Optional<Gfx::Bitmap const*>) {context_menu(m_id,p,url.serialize());}
 }

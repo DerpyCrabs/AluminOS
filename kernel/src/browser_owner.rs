@@ -203,7 +203,7 @@ impl BrowserOwner {
         let (focused,primary,surfaces)=self.state(|s|{
             s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
             s.render();s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
-            (s.desktop.focused(),s.browser_window(),s.decoration_views.keys().copied().collect::<alloc::vec::Vec<_>>())
+            (s.desktop.focused(),s.browser_window(),s.decoration_views.keys().copied().chain(s.desktop.popup_views()).collect::<alloc::vec::Vec<_>>())
         });
         let _mask=self.irq_mask();let mut input=self.inputs.lock();
         let NativeSeat{routing,pending,..}=&mut *input;
@@ -986,7 +986,7 @@ pub extern "C" fn aluminos_shell_frame_v1_capture(view:u64,width:u32,height:u32)
     let owner=SERVICES.get();owner.assert_owner();let _mask=owner.irq_mask();
     let (configure,regions)=owner.state(|s| {
         if s.decoration_views.contains_key(&view) {s.decoration_regions.get(&view).cloned().unwrap_or((u64::MAX,Vec::new()))}
-        else {(s.applied_configure(view),Vec::new())}
+        else {(s.desktop.popup_capture_configure(view).unwrap_or_else(||s.applied_configure(view)),Vec::new())}
     });
     owner.shell_frames.lock().capture_regions(view,configure,(width,height),regions)
 }

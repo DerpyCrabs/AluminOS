@@ -91,3 +91,40 @@ Run the Desktop tests remotely with an explicit root target directory:
 `cargo +nightly-2026-10-26 test --offline --manifest-path ui/desktop/Cargo.toml --target-dir target/desktop-tests`.
 Scene batch rendering tests use `ui/scene/Cargo.toml` with the same target dir.
 Actual guest interaction remains a separate verification step.
+
+## Context surfaces
+
+`PopupParent` anchors a surface to a window, another popup, or the desktop.
+Popups are root scene nodes, so they can extend beyond their parent's clip.
+Native placement keeps the anchor when a window moves and constrains nested
+menus to the output. Window retirement/focus changes retire their transients;
+a mode too small for a menu retires it. Pixels and input appear together only
+after the UI's `ready()` and a matching subsequent display-list capture. Early
+blank captures and late retired frames cannot acquire input or resurrect a menu.
+The seat owns the popup grab, restores focus, and consumes outside-click and
+Escape/Tab pairs without dispatching them to covered controls.
+
+The JS contract and built-in integrations are documented in
+`personality/browser-shell/BINDINGS.md`. Rendering and actions still run in the
+shared engine; retained placement and native dismissal do not wait for JS.
+
+Remote regression commands:
+
+```sh
+cargo +nightly-2026-10-26 test -p aluminos-desktop
+cargo +nightly-2026-10-26 test --manifest-path tests/browser-input/Cargo.toml --target-dir target/browser-input
+python3 ui/shell-web/build.py
+python3 -B tests/desktop-ux/run_x86.py --image target/desktop-flow/image-menus08 --fixture target/desktop-flow/fixture-menus06 --output target/desktop-flow/menus-next --bundle /home/crab/Projects/AluminOS-mind/target/qemu-bundle --stages menus
+```
+
+Prepare a fresh owned fixture with `menus.prepare(source_fixture, new_fixture)`
+from `tests/desktop-ux`. The scenario covers desktop/title/browser menus,
+maximize/restore, nested selection/reopening outside the parent window, and
+scanout dismissal during a finite JS task. `mind:target/desktop-flow/menus08/`
+passed with 1.864 ms dismissal during 600.022 ms of blocked JS; rendered title
+and submenu captures were inspected. Rust and frontend regressions passed;
+Spark's normal x86 build and ARM C++ compilation passed. This is not an ARM VM
+qualification. Local logs/captures remain under `artifacts/engine-contexts/`;
+failed runs `menus02`, `menus06`, and `menus07` remain on mind. They exposed
+premature blank-frame publication and a dropped diagnostic mode line. Mode
+admission now also consumes the complete scanout transaction's output extent.

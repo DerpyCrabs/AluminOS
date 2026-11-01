@@ -1,3 +1,4 @@
+import { mountMenu, openMenu } from './menu'
 import { Effect } from 'effect'
 import { domMount, list, makeMount, modelOwner, view } from 'effectweb'
 import { taskWindows, decorationChrome, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
@@ -72,6 +73,21 @@ function selectTheme(theme: Theme) {
   try { writeTheme(window.localStorage, theme) } catch { /* Session selection still applies. */ }
 }
 function bounds(id: string, r: Rect) { accepted(bridge().setBounds(id, r.x, r.y, r.width, r.height)) }
+function desktopMenu(event: MouseEvent) {
+  event.preventDefault()
+  openMenu(event.clientX, event.clientY, [
+    { id: 1, label: 'Applications' },
+    { id: 2, label: 'Tile windows' },
+    { id: 3, label: 'Restore layout', disabled: !layout.hasFloating() },
+  ], id => { if (id === 1) toggleLauncher(); if (id === 2) workspace(false); if (id === 3) workspace(true) })
+}
+function windowMenu(event: MouseEvent, item: WindowRecord) {
+  event.preventDefault(); event.stopPropagation()
+  openMenu(event.clientX, event.clientY, [
+    { id: 1, label: 'Maximize / restore', disabled: item.closing },
+    { id: 2, label: 'Close', disabled: item.closing },
+  ], id => { if (id === 1) maximize(item.id); if (id === 2) perform(() => accepted(bridge().close(item.id))) })
+}
 function maximize(id: string) {
   if (!focus(id)) return
   perform(() => {
@@ -181,9 +197,9 @@ const App = view<Model>(model => {
   if (!state) return <main class="connection"><span class="brand">AluminOS</span><p role="status">{model.error || 'Connecting to your desktop…'}</p></main>
   const decoration = state.windows.find(window => window.id === state.surfaceWindowId)
   return <main class="desktop" aria-label="AluminOS desktop" data-layout-revision={state.layoutRevision}>
-    {!decoration ? list([{ x: 0, y: 0, width: state.output.width, height: state.output.height }], key, region => <div class="wallpaper" style={position(region)} />) : null}
+    {!decoration ? list([{ x: 0, y: 0, width: state.output.width, height: state.output.height }], key, region => <div class="wallpaper" style={position(region)} onContextMenu={desktopMenu} />) : null}
     {list(decoration ? decorationChrome(decoration) : [], piece => piece.id, piece => <div class="chrome-slice" style={position(piece.region)} use={promotedSurface}>
-      {piece.type === 'title' ? <div class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onDblClick={(e: MouseEvent) => { if (!(e.target as Element).closest('button, input, form')) maximize(piece.item.id) }}>
+      {piece.type === 'title' ? <div onContextMenu={(event: MouseEvent) => windowMenu(event, piece.item)} class={`titlebar ${state.focused === piece.item.id ? 'focused' : ''}`} style={{ left: piece.item.bounds.x - piece.region.x, top: piece.item.bounds.y - piece.region.y, width: piece.item.bounds.width }} onDblClick={(e: MouseEvent) => { if (!(e.target as Element).closest('button, input, form')) maximize(piece.item.id) }}>
         <span class="window-mark" title={piece.item.title}><Icon name={piece.item.role === 'browser' ? 'browser' : 'app'} /></span>
         {piece.item.role === 'browser' ? <div class="browser-controls" onPointerDown={(e: PointerEvent) => e.stopPropagation()}>
           <button class="history" aria-label={`Back in ${piece.item.title || 'browser'}`} disabled={piece.item.canGoBack === false} onClick={() => perform(() => accepted(bridge().back(piece.item.id)))}><Icon name="back" /></button>
@@ -220,7 +236,7 @@ const App = view<Model>(model => {
     </> : null}
   </main>
 })
-Effect.runFork(Effect.scoped(Effect.gen(function* () {
+if (!mountMenu()) Effect.runFork(Effect.scoped(Effect.gen(function* () {
   const root = document.getElementById('root')
   if (!root) throw new Error('Missing shell root')
   yield* Effect.addFinalizer(() => owner.close())

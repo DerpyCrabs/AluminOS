@@ -12,6 +12,7 @@ import socket
 import struct
 import time
 import oracle
+import trace_reader
 
 
 def exact(peer,count):
@@ -33,25 +34,27 @@ def ppm_size(data):
     return width,height
 
 
-def validate_ready(serial,ppm,width,height):
+def validate_ready(serial,ppm,width,height,native_output=None):
     actual=ppm_size(ppm)
     modes=re.findall(r'output-mode width=(\d+) height=(\d+)(?=\s|$)',serial)
     viewports=re.findall(r'Shell viewport view=2 width=(\d+) height=(\d+)(?=\s|$)',serial)
-    mode=tuple(map(int,modes[-1])) if modes else None
+    mode=tuple(native_output) if native_output is not None else tuple(map(int,modes[-1])) if modes else None
     viewport=tuple(map(int,viewports[-1])) if viewports else None
     if actual!=(width,height) or mode!=(width,height) or viewport!=(width,height):
         raise ValueError(f'unqualified display: requested={(width,height)} actual={actual} output-mode={mode} shell-viewport={viewport}')
     return {'requested':[width,height],'actual':list(actual),'output_mode':list(mode),'shell_viewport':list(viewport),'ready':True}
 
 
-def validate_observation(serial,ppm,width,height,initial,offset):
+def validate_observation(serial,ppm,width,height,initial,offset,layout=None,checkpoint=0):
     # A no-op request need not publish a new output generation. The VNC
     # handshake authenticates this case; requested dimensions alone do not.
     initial_mode=tuple(initial)==(width,height)
     evidence=serial if initial_mode else serial[offset:]
     if initial_mode and evidence.rfind('output-suspended ')>evidence.rfind('output-mode '):
         raise ValueError('current initial output is suspended')
-    result=validate_ready(evidence,ppm,width,height)
+    native_output=layout.get('output') if layout is not None and (initial_mode or layout['sequence']>checkpoint) else None
+    result=validate_ready(evidence,ppm,width,height,native_output)
+    if native_output is not None:result['native_scanout_layout']=layout['id']
     result['observation_scope']='current-initial-mode' if initial_mode else 'post-request-mode'
     return result
 
@@ -72,6 +75,7 @@ def negotiate(session,width,height,timeout=45,require_shell_paint=False):
         if not session.alive():raise RuntimeError('owned guest exited before shell mode admission')
         if time.monotonic()>deadline:raise TimeoutError('shell startup before mode admission')
         time.sleep(.05)
+    trace=trace_reader.Collector(session,out/'trace');checkpoint=trace.collect(force=True) or 0
     offset=len(session.serial());path=Path(session.configuration.get('vnc',run/'vnc.sock')).resolve()
     if path.parent!=run or path.is_symlink():raise ValueError('only the exact owned VNC Unix endpoint is admitted')
     peer=socket.socket(socket.AF_UNIX);peer.settimeout(10)
@@ -94,6 +98,7 @@ def negotiate(session,width,height,timeout=45,require_shell_paint=False):
         deadline=time.monotonic()+timeout;last_error=None
         while time.monotonic()<deadline:
             if not session.alive():raise RuntimeError('owned guest exited during mode admission')
+            trace.collect(force=True)
             serial=session.serial()
             if re.search(r'owner-failure|browserfatal|TEST ?FAIL|panicked at',serial,re.I):raise RuntimeError('guest failure during display admission')
             capture_start=time.monotonic_ns();capture=Path(session.capture(str(out/f'mode-{len(result["captures"]):03}.ppm')))
@@ -101,7 +106,7 @@ def negotiate(session,width,height,timeout=45,require_shell_paint=False):
             result['captures'].append({'path':str(capture),'start_ns':capture_start,'end_ns':capture_end,'duration_ms':(capture_end-capture_start)/1e6})
             try:
                 pixels=capture.read_bytes()
-                checked=validate_observation(serial,pixels,width,height,initial,offset)
+                checked=validate_observation(serial,pixels,width,height,initial,offset,trace.layouts.current,checkpoint)
                 if require_shell_paint:checked.update(validate_shell_paint(serial,pixels))
                 result.update(checked,ready_ns=capture_end)
                 (out/'mode.json').write_text(json.dumps(result,indent=2)+'\n')

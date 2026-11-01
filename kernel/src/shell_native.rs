@@ -262,3 +262,41 @@ pub extern "C" fn aluminos_shell_decoration_revision_v1(view:u64)->u64 {
     let owner=shell_owner();owner.assert_owner();
     owner.state(|s|s.applied_configure(view))
 }
+
+/// Allocate a transient with coordinates local to its owning producer. The
+/// compositor alone applies the window origin and constrains it to the output.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_popup_v1(parent:u64,x:i32,y:i32,width:u32,height:u32)->u64 {
+    let owner=shell_owner();owner.assert_owner();
+    owner.state(|s| {
+        use aluminos_desktop::PopupParent;
+        let (parent,y)=if s.shell_view==Some(parent) {(PopupParent::Desktop,y)}
+        else if s.desktop.popup_bounds(parent).is_some() {(PopupParent::Surface(parent),y)}
+        else if let Some(w)=s.decoration_views.get(&parent) {(PopupParent::Window(*w),y)}
+        else if let Some((_,_,w,_,_))=s.window_registry.live().find(|(_,v,_,_,closing)|v.0==parent && !closing) {
+            let Some(y)=y.checked_add(36) else{return 0;};(PopupParent::Window(w),y)
+        } else {return 0;};
+        if let PopupParent::Window(w)=parent {if s.desktop.focused()!=Some(w) && s.desktop.focus_window(w).is_err() {return 0;}}
+        let Ok(view)=s.window_registry.allocate_surface_view() else{return 0;};
+        let anchor=aluminos_scene::Rect{x,y,width:0,height:0};
+        if s.desktop.open_popup(view.0,parent,anchor,width,height,1).is_err() {return 0;}
+        view.0
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_popup_alive_v1(view:u64)->u32 {
+    let owner=shell_owner();owner.assert_owner();u32::from(owner.state(|s|s.desktop.popup_bounds(view).is_some()))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_popup_close_v1(view:u64)->u32 {
+    let owner=shell_owner();owner.assert_owner();
+    let closed=owner.state(|s|s.desktop.dismiss_popup(view).expect("owned popup"));
+    if closed {owner.composition_changed();}u32::from(closed)
+}
+
+/// UI has constructed its menu DOM. Only subsequent display-list captures may
+/// publish it; already-recorded blank/about:blank frames keep their old token.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_popup_ready_v1(view:u64)->u32 {
+    let owner=shell_owner();owner.assert_owner();u32::from(owner.state(|s|s.desktop.ready_popup(view)))
+}

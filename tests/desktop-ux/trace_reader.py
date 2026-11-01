@@ -9,7 +9,7 @@ import frame_layout
 MAGIC=0x3152435458554c41
 KINDS={1:'input',2:'key-adopted',3:'key-completed',4:'view-create',5:'bridge-ready',
        6:'request-start',7:'request-finish',8:'paint-ready',9:'presented',10:'content-ready',11:'operation-start',12:'operation-error',13:'operation-cancel',14:'content-presented',
-       15:'animation-pulse',16:'work-start',17:'work-end',18:'layout-begin',19:'layout-window',20:'layout-end',21:'layout-control',22:'user-mark'}
+       15:'animation-pulse',16:'work-start',17:'work-end',18:'layout-begin',19:'layout-window',20:'layout-end',21:'layout-control',22:'user-mark',23:'layout-popup',24:'layout-output'}
 
 
 def decode(data):

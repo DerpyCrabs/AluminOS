@@ -35,4 +35,33 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'stable scanout'):oracle.focused_bounds(frame)
         with self.assertRaisesRegex(ValueError,'stable scanout'):oracle.launcher_address(frame)
 
+
+class PopupLayoutTests(unittest.TestCase):
+    def test_output_extent_belongs_to_the_complete_scanout_transaction(self):
+        rows=LayoutTests().events()
+        output=dict(sequence=0,guest_ns=2,kind='layout-output',view=2,operation=(800<<32)|600,detail=7)
+        for wrong in (False,True):
+            events=[dict(e) for e in rows];events.insert(1,{**output,'detail':8 if wrong else 7})
+            state=Layouts()
+            for index,event in enumerate(events,1):event['sequence']=index;state.observe(event)
+            if wrong:self.assertIsNone(state.current)
+            else:self.assertEqual(state.current['output'],(800,600))
+    def test_popup_count_and_complete_transaction_required(self):
+        events=LayoutTests().events()
+        events[0]['detail']|=1<<48
+        events.insert(-1,dict(sequence=4,guest_ns=4,kind='layout-popup',view=40,operation=(310<<32)|20,detail=(200<<32)|100))
+        events[-1]['sequence']=5
+        state=Layouts()
+        for event in events:state.observe(event)
+        self.assertEqual(state.current['popups'],{40:(310,20,200,100)})
+        for mutation in ('missing','wrong-count','duplicate'):
+            changed=[dict(e) for e in events]
+            if mutation=='missing':changed.pop(-2)
+            if mutation=='wrong-count':changed[0]['detail']+=1<<48
+            if mutation=='duplicate':changed.insert(-1,dict(changed[-2]))
+            for index,event in enumerate(changed,1):event['sequence']=index
+            state=Layouts()
+            for event in changed:state.observe(event)
+            self.assertIsNone(state.current,mutation)
+
 if __name__=='__main__':unittest.main()

@@ -585,7 +585,7 @@ version = 1
 "apps/derp/src/associations.rs" = 0
 "kernel/src/browser_audio.rs" = 14 # ADR0129: 12 PCM sites + 2 test-only scalar control sites.
 
-"kernel/src/shell_native.rs" = 26
+"kernel/src/shell_native.rs" = 30
 
 "ui/desktop/src/proof.rs" = 0
 "kernel/src/derp_native.rs" = 16 # ADR0130 concrete owner adapter / deterministic retirement harness.
@@ -742,3 +742,7 @@ version = 1
 "ui/desktop/src/presentation.rs" = 0
 
 "ui/desktop/tests/presentation.rs" = 0
+
+# Retained context surfaces and their publication/lifetime regression tests.
+"ui/desktop/src/popup.rs" = 0
+"ui/desktop/tests/popups.rs" = 0

@@ -28,7 +28,7 @@ pub enum Command {
 }
 pub fn pointer_matches_configure(command:Command,applied:u64)->bool {
     match command {
-        Command::ViewPointer{configure,kind:0|2|4|5,..}=>configure==applied,
+        Command::ViewPointer{configure,kind:0|2|4|5,..}|Command::SurfacePointer{configure,kind:0|2|4|5,..}=>configure==applied,
         _=>true,
     }
 }
@@ -52,6 +52,9 @@ fn queue_view_pointer(out:&mut VecDeque<Command>,command:Command) {
 #[derive(Default)]
 pub struct Seat {
     surface_focus:Option<u64>,
+    popup_restore:Option<(Option<u64>,Option<WindowId>)>,
+    popup_button:Option<Button>,
+    popup_dismiss_key:Option<Key>,
     surface_capture:Option<u64>,
     surface_inside:Option<u64>,
     held:u16, caps:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
@@ -152,6 +155,15 @@ impl Seat {
             out.push_back(Command::SurfaceFocus{view,active:false});
         }
     }
+    fn reconcile_popup(&mut self,desktop:&Desktop,primary:WindowId,out:&mut VecDeque<Command>) {
+        if let Some(view)=desktop.active_popup() {
+            if self.popup_restore.is_none() {self.popup_restore=Some((self.surface_focus,self.view_focus));}
+            self.focus_surface(view,out);
+        } else if let Some((surface,window))=self.popup_restore.take() {
+            if let Some(view)=surface.filter(|v|desktop.decoration_origin(*v).is_some()) {self.focus_surface(view,out);}
+            else {self.switch_focus(window.filter(|w|desktop.bounds(*w).is_some()).or(desktop.focused()),primary,out);}
+        }
+    }
     pub fn active_surface(&self)->Option<u64> {self.surface_focus}
     pub fn active_view(&self)->Option<Option<WindowId>> {self.shell_mode.then_some(self.view_focus)}
     fn focus_surface(&mut self,view:u64,out:&mut VecDeque<Command>) {
@@ -169,13 +181,14 @@ impl Seat {
     fn view_pointer(&mut self,desktop:&Desktop,primary:WindowId,button:Option<(Button,bool)>,wheel:Option<(i32,i32)>,out:&mut VecDeque<Command>) {
         let Some(p)=desktop.pointer() else{return;};
         if desktop.pointer_capture().is_some() {return;}
-        let decoration=desktop.decoration_hit(p).filter(|(_,_,action,_)|*action!=100 && *action!=101);
-        if let Some(view)=self.surface_capture.or(decoration.filter(|_|self.view_capture.is_none()).map(|(_,view,_,_)|view)) {
+        let popup=desktop.popup_hit(p);
+        let decoration=desktop.decoration_hit(p).filter(|(_,_,action,_)|*action!=101 && (*action!=100 || button.is_none_or(|(b,_)|b!=Button::Primary)));
+        if let Some(view)=self.surface_capture.or(popup).or(decoration.filter(|_|self.view_capture.is_none()).map(|(_,view,_,_)|view)) {
             if let Some(window)=self.view_inside.take() {out.push_back(Command::ViewPointer{window,configure:0,kind:3,x:0,y:0,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
             if let Some(old)=self.surface_inside.replace(view).filter(|old|*old!=view) {out.push_back(Command::SurfacePointer{view:old,configure:0,kind:3,x:0,y:0,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
-            let Some(origin)=desktop.decoration_origin(view) else{self.surface_capture=None;return;};
+            let Some(origin)=desktop.popup_bounds(view).map(|r|aluminos_scene::Point{x:r.x,y:r.y}).or_else(||desktop.decoration_origin(view)) else{self.surface_capture=None;return;};
             let (x,y)=(p.x-origin.x,p.y-origin.y);
-            let configure=desktop.decoration_configure(view).unwrap_or(0);
+            let configure=desktop.popup_configure(view).or_else(||desktop.decoration_configure(view)).unwrap_or(0);
             let modifiers=browser_modifiers(self.modifiers());
             let (dx,dy)=wheel.unwrap_or((0,0));
             if let Some((button,down))=button {
@@ -193,6 +206,7 @@ impl Seat {
             return;
         }
         if let Some(view)=self.surface_inside.take() {out.push_back(Command::SurfacePointer{view,configure:0,kind:3,x:0,y:0,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
+        if desktop.active_popup().is_some() {return;}
         let hit=if desktop.shell_interactive_hit(p) || desktop.pointer_capture().is_some() {None} else {
             desktop.input_window_ids().rev().find(|&id|desktop.input_bounds(id).is_some_and(|b|
                 p.x>=b.x && p.y>=b.y && i64::from(p.x)<i64::from(b.x)+i64::from(b.width)
@@ -339,11 +353,27 @@ impl Seat {
         // Each input event can add a resize, a focus pair, a leave and a
         // pointer/key command. Reserve metadata before changing held state;
         // exhaustion is an allocation failure, not a fixed pending-input quota.
-        out.try_reserve(events.len().checked_mul(6).ok_or(())?).map_err(|_|())?;
+        out.try_reserve(events.len().checked_mul(8).and_then(|n|n.checked_add(4)).ok_or(())?).map_err(|_|())?;
+        self.reconcile_popup(desktop,window,out);
         let mut start=0;
         for (i,event) in events.iter().enumerate() {
             if matches!(event,Event::Absolute{..}) {continue;}
             if start<i {self.apply(desktop,window,&events[start..i],out);self.pointer(desktop,window,None,out);}
+            // Dismissal consumes the complete physical pair, so the click
+            // cannot activate the window which was hidden behind the menu.
+            let consumed=match *event {
+                Event::Button{button,pressed} if self.popup_button==Some(button)=>{if !pressed {self.popup_button=None;}true},
+                Event::Button{button,pressed:true} if desktop.popup_views().next().is_some()
+                    && desktop.pointer().is_none_or(|p|desktop.popup_hit(p).is_none())=>{
+                    desktop.dismiss_popups().map_err(|_|())?;self.release_pointer(out);self.popup_button=Some(button);true
+                },
+                Event::Key{key,state} if self.popup_dismiss_key==Some(key)=>{if state==KeyState::Released {self.popup_dismiss_key=None;}true},
+                Event::Key{key:key @ (Key::Escape|Key::Tab),state:KeyState::Pressed} if desktop.popup_views().next().is_some()=>{
+                    let view=if key==Key::Tab {desktop.popup_views().next()}else{desktop.popup_views().last()}.unwrap();desktop.dismiss_popup(view).map_err(|_|())?;self.popup_dismiss_key=Some(key);true
+                },
+                _=>false,
+            };
+            if consumed {self.reconcile_popup(desktop,window,out);start=i+1;continue;}
             desktop.batch(core::slice::from_ref(event));
             match *event {
                 Event::Button{button,pressed}=>{

@@ -28,6 +28,14 @@ class DisplayAdmission(unittest.TestCase):
                 ('Shell viewport view=2 width=8 height=6\n',frame(8,6))]:
             with self.subTest(evidence=evidence),self.assertRaises(ValueError):
                 validate_observation(evidence,ppm,8,6,[8,6],len(serial))
+    def test_complete_scanout_supplies_native_extent_when_diagnostic_was_dropped(self):
+        serial='Shell viewport view=2 width=8 height=6\n'
+        layout={'id':7,'sequence':30,'output':(8,6)}
+        result=validate_observation(serial,frame(8,6),8,6,[4,3],0,layout,20)
+        self.assertEqual(result['native_scanout_layout'],7)
+        for changed in ({**layout,'sequence':19},{**layout,'output':(4,3)},{**layout,'output':None}):
+            with self.subTest(layout=changed),self.assertRaises(ValueError):
+                validate_observation(serial,frame(8,6),8,6,[4,3],0,changed,20)
     def test_changed_extent_requires_fresh_native_and_public_evidence(self):
         old=tags(8,6)
         for tail in ('','output-mode width=8 height=6\n','Shell viewport view=2 width=8 height=6\n'):

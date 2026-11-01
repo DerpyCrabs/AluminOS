@@ -413,3 +413,9 @@ button:focus-visible, input:focus-visible { outline-color: var(--ring); }
 .connection-dot[data-state='failed'] { background: #d9485f; }
 .connection-dot[data-state='disconnected'] { background: #8193ad; }
 .connection-dot[data-state='switching'] { background: #428ee8; }
+
+/* The native surface owns placement, clipping, stacking and the input grab. */
+.context-menu { box-sizing: border-box; height: 100vh; overflow: auto; padding: 4px; background: var(--background, #20242d); color: var(--foreground, #f0f2f7); border: 1px solid var(--border, #596171); }
+.context-menu button { box-sizing: border-box; display: flex; align-items: center; justify-content: space-between; width: 100%; height: 32px; padding: 0 10px; border: 0; border-radius: 3px; background: transparent; color: inherit; text-align: left; white-space: nowrap; overflow: hidden; }
+.context-menu button:focus { outline: none; background: var(--accent, #375c98); }
+.context-menu button:disabled { opacity: .45; }

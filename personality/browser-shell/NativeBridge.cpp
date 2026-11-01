@@ -12,6 +12,7 @@
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/DOM/Event.h>
+#include <LibWeb/DOM/CustomEvent.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/DOM/Document.h>
@@ -261,6 +262,134 @@ JS::ThrowCompletionOr<Value> set_theme(u64,JS::VM& vm) {
     if (palette!=theme_palette || mode!=theme_mode) {theme_palette=move(palette);theme_mode=move(mode);++metadata_revision;}
     return Value(true);
 }
+// Menu payloads contain owned text and scalar action identities, never objects
+// or callbacks from another realm. Every producer uses the same raster mailbox.
+struct MenuItem {u32 id;String label;bool disabled;Vector<MenuItem> children;};
+struct MenuRecord {u64 parent,token,root;Vector<MenuItem> items;u32 selected=0;bool native=false;String url;u64 document=0;};
+struct MenuNotification {u64 parent,token;u32 selected;u64 document;};
+Vector<MenuNotification> menu_notifications;
+HashMap<u64,MenuRecord> menus;
+u64 next_menu_token=0;
+void install(JS::Realm&,JS::Object&,u64);
+extern "C" u64 aluminos_shell_popup_v1(u64,i32,i32,u32,u32);
+extern "C" u32 aluminos_shell_popup_alive_v1(u64);
+extern "C" u32 aluminos_shell_popup_ready_v1(u64);
+extern "C" u32 aluminos_shell_popup_close_v1(u64);
+u64 create_menu(u64 parent,i32 x,i32 y,MenuRecord record) {
+    auto output=aluminos_shell_snapshot_v1();
+    auto width=min(256u,output.output_width);
+    auto height=min(static_cast<u32>(record.items.size()*32+10),output.output_height);
+    auto view=aluminos_shell_popup_v1(parent,x,y,width,height);if (!view) {
+        if (!record.root && !record.native) menu_notifications.append({record.parent,record.token,0,metadata(record.parent).document});
+        return 0;
+    }
+    if (!record.root) {record.root=view;record.document=metadata(record.parent).document;}
+    menus.set(view,move(record));
+    auto status=aluminos_shell_v1_create(view,width,height,desktop_html.data,desktop_html.length,nullptr);
+    VERIFY(!status);
+    aluminos_shell_v1_configure_ready(view);return view;
+}
+JS::ThrowCompletionOr<Vector<MenuItem>> read_menu(JS::VM& vm,JS::Value value,HashTable<u32>& ids,u32 depth=0) {
+    Vector<MenuItem> result;
+    if (depth>8) return result;
+    auto array=TRY(value.to_object(vm));auto length=TRY(TRY(array->get("length"_utf16_fly_string)).to_length(vm));
+    if (!length || length>256 || ids.size()+length>256) return result;
+    for (size_t i=0;i<length;++i) {
+        auto item=TRY(TRY(array->get(i)).to_object(vm));
+        auto id=TRY(TRY(item->get("id"_utf16_fly_string)).to_u32(vm));
+        auto label=TRY(TRY(item->get("label"_utf16_fly_string)).to_string(vm));
+        auto disabled=TRY(item->get("disabled"_utf16_fly_string)).to_boolean();
+        if (!id || ids.contains(id) || label.is_empty() || label.byte_count()>4096) return Vector<MenuItem>{};
+        ids.set(id);Vector<MenuItem> children;
+        auto nested=TRY(item->get("children"_utf16_fly_string));
+        if (!nested.is_undefined() && !nested.is_null()) {children=TRY(read_menu(vm,nested,ids,depth+1));if (children.is_empty()) return Vector<MenuItem>{};}
+        result.append({id,move(label),disabled,move(children)});
+    }
+    return result;
+}
+JS::ThrowCompletionOr<Value> menu_open(u64 parent,JS::VM& vm) {
+    auto x=TRY(vm.argument(0).to_i32(vm)),y=TRY(vm.argument(1).to_i32(vm));
+    HashTable<u32> ids;auto items=TRY(read_menu(vm,vm.argument(2),ids));if (items.is_empty()) return JS::js_null();
+    auto token=++next_menu_token;
+    auto task=AluminOSBrowser::owned_task([parent,x,y,token,items=move(items)]() mutable {
+        create_menu(parent,x,y,{parent,token,0,move(items),0,false,{}});
+    });
+    if (!aluminos_shell_schedule_retirement_v1(task)) return JS::js_null();
+    return JS::PrimitiveString::create_from_unsigned_integer(vm,token);
+}
+JS::ThrowCompletionOr<Value> menu_snapshot(u64 view,JS::VM& vm) {
+    auto entry=menus.find(view);if (entry==menus.end()) return JS::js_null();
+    // Copy before allocations can run script/GC; no borrowed registry entry crosses it.
+    auto items=entry->value.items;
+    auto& realm=*vm.current_realm();auto result=JS::Object::create(realm,nullptr);
+    put(*result,"palette"sv,JS::PrimitiveString::create(vm,theme_palette));put(*result,"mode"sv,JS::PrimitiveString::create(vm,theme_mode));
+    auto array=TRY(JS::Array::create(realm,items.size()));
+    for (size_t i=0;i<items.size();++i) {
+        auto const& item=items[i];auto object=JS::Object::create(realm,nullptr);
+        put(*object,"id"sv,Value(item.id));put(*object,"label"sv,JS::PrimitiveString::create(vm,item.label));
+        put(*object,"disabled"sv,Value(item.disabled));put(*object,"submenu"sv,Value(!item.children.is_empty()));
+        TRY(array->create_data_property_or_throw(i,object));
+    }
+    put(*result,"items"sv,array);return result;
+}
+JS::ThrowCompletionOr<Value> menu_choose(u64 view,JS::VM& vm) {
+    auto id=TRY(vm.argument(0).to_u32(vm));
+    auto row_y=TRY(vm.argument(1).to_i32(vm));
+    auto entry=menus.find(view);if (entry==menus.end() || !aluminos_shell_popup_alive_v1(view)) return Value(false);
+    auto const& record=entry->value;
+    for (size_t i=0;i<record.items.size();++i) {
+        auto const& item=record.items[i];if (item.id!=id || item.disabled) continue;
+        if (!item.children.is_empty()) {
+            MenuRecord child{record.parent,record.token,record.root,item.children,0,false,{}};
+            auto task=AluminOSBrowser::owned_task([view,y=row_y,child=move(child)]() mutable {create_menu(view,256,y,move(child));});
+            return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
+        }
+        auto root=menus.find(record.root);if (root==menus.end()) return Value(false);
+        root->value.selected=id;return Value(aluminos_shell_popup_close_v1(record.root)!=0);
+    }
+    return Value(false);
+}
+JS::ThrowCompletionOr<Value> menu_ready(u64 view,JS::VM&) {return Value(aluminos_shell_popup_ready_v1(view)!=0);}
+JS::ThrowCompletionOr<Value> menu_dismiss(u64 view,JS::VM&) {return Value(aluminos_shell_popup_close_v1(view)!=0);}
+u32 dispatch_menu_notification(u64 parent,JS::VM& vm) {
+    if (menu_notifications.is_empty() || menu_notifications.first().parent!=parent) return 2;
+    auto notice=menu_notifications.take_first();
+    auto& realm=*vm.current_realm();auto detail=JS::Object::create(realm,nullptr);
+    put(*detail,"token"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,notice.token));
+    put(*detail,"id"sv,Value(notice.selected));
+    Web::DOM::CustomEventInit init;init.detail=detail;
+    auto event=Web::DOM::CustomEvent::create(realm,"aluminos-menu"_fly_string,init);
+    static_cast<Web::HTML::Window&>(realm.global_object()).dispatch_event(event);
+    return 0;
+}
+void poll_menus() {
+    for (auto const& entry:menus) {
+        if (entry.value.root==entry.key && metadata(entry.value.parent).document!=entry.value.document)
+            aluminos_shell_popup_close_v1(entry.key);
+    }
+    Vector<u64> closed;for (auto const& entry:menus) {if (!aluminos_shell_popup_alive_v1(entry.key)) closed.append(entry.key);}
+    for (auto view:closed) {
+        auto record=menus.take(view).release_value();
+        VERIFY(!aluminos_shell_v1_close(view));retired_decorations.set(view);
+        if (record.root!=view || metadata(record.parent).document!=record.document) continue;
+        if (record.native) {
+            if (auto target=traversable(record.parent);target && record.selected) {
+                if (record.selected==1) target->page().traverse_the_history_by_delta(-1);
+                if (record.selected==2) target->page().traverse_the_history_by_delta(1);
+                if (record.selected==3) target->page().reload();
+                if (record.selected==4 && browser_url(record.url)) {auto bytes=record.url.bytes();aluminos_shell_v1_load_url(record.parent,bytes.data(),bytes.size());}
+            }
+        } else {menu_notifications.append({record.parent,record.token,record.selected,record.document});}
+    }
+    while (!menu_notifications.is_empty()) {
+        auto const& notice=menu_notifications.first();
+        if (metadata(notice.parent).document!=notice.document) {menu_notifications.take_first();continue;}
+        auto status=aluminos_shell_v1_invoke(menu_notifications.first().parent,dispatch_menu_notification);
+        if (status==ALUMINOS_INTERACTION_BUSY) break;
+        if (status) menu_notifications.take_first();
+    }
+}
+
 void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
     AluminOSShell::Method const methods[]={ {"setTheme"sv,2,set_theme},{"commitFrame"sv,2,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
@@ -337,6 +466,7 @@ static bool sync_decoration_surfaces(ShellSnapshot const& snapshot)
 }
 extern "C" void aluminos_shell_v1_tick(uint64_t view)
 {
+    poll_menus();
     poll_browser_stops();
     AluminOSShell::report_notification_counts();
     auto data=aluminos_shell_snapshot_v1();
@@ -349,4 +479,20 @@ extern "C" void aluminos_shell_v1_tick(uint64_t view)
         aluminos_shell_v1_notify(view);last_revision=metadata_revision;
     }
 
+}
+
+namespace AluminOSShell {
+void install_menu_bindings(JS::Realm& realm,JS::Object& global,u64 view) {
+    Method const methods[]={{"open"sv,3,menu_open},{"snapshot"sv,0,menu_snapshot},{"ready"sv,0,menu_ready},{"choose"sv,2,menu_choose},{"dismiss"sv,0,menu_dismiss}};
+    install_bindings(realm,global,view,"aluminosMenu"sv,methods);
+}
+void context_menu(u64 parent,Web::CSSPixelPoint position,String url) {
+    auto m=metadata(parent);
+    Vector<MenuItem> items;items.append({1,"Back"_string,!m.back,{}});items.append({2,"Forward"_string,!m.forward,{}});items.append({3,"Reload"_string,false,{}});
+    if (browser_url(url)) items.append({4,"Open link"_string,false,{}});
+    auto task=AluminOSBrowser::owned_task([parent,x=position.x().to_int(),y=position.y().to_int(),items=move(items),url=move(url)]() mutable {
+        create_menu(parent,x,y,{parent,++next_menu_token,0,move(items),0,true,move(url)});
+    });
+    aluminos_shell_schedule_retirement_v1(task);
+}
 }

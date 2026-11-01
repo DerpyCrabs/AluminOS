@@ -37,6 +37,9 @@ public:
     uint32_t interaction_cancel();
     uint32_t interaction_snapshot(AluminosInteractionFrontendState&);
 
+    virtual void page_did_request_context_menu(Web::CSSPixelPoint) override;
+    virtual void page_did_request_link_context_menu(Web::CSSPixelPoint,URL::URL const&,ByteString const&,unsigned) override;
+    virtual void page_did_request_image_context_menu(Web::CSSPixelPoint,URL::URL const&,ByteString const&,unsigned,Optional<Gfx::Bitmap const*>) override;
     virtual ~ShellView() override;
     bool rendering_retired() const {return !m_open && !m_retiring_navigable;}
     virtual u64 id() const override { return m_id; }

@@ -27,3 +27,32 @@ This narrow checkpoint is a compiled factory, not complete shell startup,
 multiview, app lifecycle or UI acceptance. Derp-specific schemas/handlers belong
 to the app binding, never this generic factory. The unfinished embedding remains
 separate until the actual guest interaction gates pass.
+
+## Context menus
+
+Every ShellView document receives `window.aluminosMenu`. `open(x, y, items)`
+accepts viewport-local CSS coordinates and returns a request token, or `null`
+when admission fails. Items contain a unique positive `id`, a nonempty `label`,
+optional `disabled`, and optional `children`. A request is bounded to 256 items,
+eight submenu levels and 4096 UTF-8 bytes per label. Invalid trees are rejected
+as a whole. Applications receive one `aluminos-menu` CustomEvent with
+`detail: { token, id }`; `id: 0` means dismissal/admission failure. Match the token
+before applying an action. Closing/navigating the originating document retires
+its menu without invoking a replacement document.
+
+Menu documents render with the shared shell bundle and use `snapshot()`,
+`choose(id, rowY)` and `dismiss()`. After constructing and focusing their DOM,
+they call `ready()`. Earlier display-list captures retain an invalid configure
+token, so a late about:blank raster cannot acquire input or replace the menu. `rowY` is the actual visible row coordinate,
+including scrolling. User labels are text nodes, never interpolated HTML.
+Menus and nested menus have fresh native surface identities, local viewports,
+retained frames and parent-relative placement. Their input becomes active only
+when their matching raster is published. The compositor owns edge constraints,
+stacking, outside-click dismissal and Escape/Tab consumption, including the key
+or button release. An outside dismissal never activates the covered document.
+
+The built-in integrations are desktop-background and window-title menus and
+Ladybird's browser/link/image context-menu requests. Application-defined DOM
+popovers keep their ordinary web semantics: applications use `open()` to request
+an OS context surface instead of rendering their own DOM menu. This API does not
+serialize or copy a live DOM subtree into another document.

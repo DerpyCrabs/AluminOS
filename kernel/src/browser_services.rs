@@ -72,6 +72,8 @@ pub(crate) struct State {
     shell_presented_frame:u64,
     shell_observed_frame:u64,
     shell_observed_windows:Vec<(u64,aluminos_scene::Rect)>,
+    #[cfg(feature="test-browser-shell")]
+    shell_observed_popups:Vec<(u64,aluminos_scene::Rect)>,
     shell_observed_controls:Vec<(u64,aluminos_scene::Rect)>,
     shell_observed_focus:u64,
     shell_observed_output:(u32,u32),
@@ -111,7 +113,7 @@ struct Overlay {
 impl State {
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn retire_configures(&mut self) {
-        self.configures.retain(|view,_|self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(*view)).is_some() || self.decoration_views.get(view).is_some_and(|w|self.desktop.bounds(*w).is_some()));
+        self.configures.retain(|view,_|self.desktop.popup_bounds(*view).is_some() || self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(*view)).is_some() || self.decoration_views.get(view).is_some_and(|w|self.desktop.bounds(*w).is_some()));
         self.decoration_views.retain(|_,window|self.desktop.bounds(*window).is_some());
         self.decoration_regions.retain(|view,_|self.decoration_views.contains_key(view));
     }
@@ -149,7 +151,7 @@ impl State {
         Ok(true)
     }
     #[cfg(feature="test-browser-shell")]
-    pub fn applied_configure(&self,view:u64)->u64 {self.configures.get(&view).map_or(0,|c|c.applied)}
+    pub fn applied_configure(&self,view:u64)->u64 {if let Some(g)=self.desktop.popup_configure(view) {return g;}self.configures.get(&view).map_or(0,|c|c.applied)}
     #[cfg(feature="test-smp-http-stress")]
     pub(crate) fn probe_http_retirement(&self) -> (usize, usize, bool, bool) {
         self.http.probe_retirement()
@@ -173,7 +175,7 @@ impl State {
             window_registry:aluminos_desktop::shell::Registry::new(3),
             window: i.window,
             view_id: i.view_id,
-            shell_view:None,shell_revision:1,shell_presented_frame:0,shell_observed_frame:0,shell_observed_windows:Vec::new(),shell_observed_controls:Vec::new(),shell_observed_focus:0,shell_observed_output:(0,0),
+            shell_view:None,shell_revision:1,shell_presented_frame:0,shell_observed_frame:0,shell_observed_windows:Vec::new(),shell_observed_popups:Vec::new(),shell_observed_controls:Vec::new(),shell_observed_focus:0,shell_observed_output:(0,0),
             #[cfg(feature="test-browser-shell")]
             configures:alloc::collections::BTreeMap::new(),
             #[cfg(feature="test-browser-shell")]
@@ -299,6 +301,7 @@ impl State {
             self.window_registry.live().filter_map(|(app,view,window,_,closing)|
                 (!closing).then(||self.desktop.bounds(window).map(|bounds|(app,view,window,bounds))).flatten()).collect()
         } else {Vec::new()};
+        let popup_before=self.desktop.active_popup();
         let focus_before=self.desktop.focused();
         let switched=if self.shell_view.is_some() {
             seat.batch_registered(&mut self.desktop,&mut self.window_registry,self.window,events,pending)?
@@ -324,6 +327,7 @@ impl State {
         #[cfg(not(feature="test-browser-shell"))]
         let _=windows;
         let focus_changed=focus_before!=self.desktop.focused();
+        let switched=switched || popup_before!=self.desktop.active_popup();
         if moved || focus_changed || switched {self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;}
         if moved || focus_changed || switched {self.invalidate_preedit();self.preedit=None;self.refresh_chrome()?;}
         if self.display.cursor_plane() {
@@ -339,6 +343,8 @@ impl State {
         let changed=self.preedit.take().is_some();if changed {self.render();}changed
     }
     fn preedit_viewport(&self,view:u64)->Option<(aluminos_scene::Rect,Option<WindowId>)> {
+        #[cfg(feature="test-browser-shell")]
+        if let Some(bounds)=self.desktop.popup_bounds(view) {return Some((bounds,None));}
         #[cfg(feature="test-browser-shell")]
         if let Some(&window)=self.decoration_views.get(&view) {return Some((self.desktop.input_bounds(window)?,Some(window)));}
         if self.shell_view==Some(view) {
@@ -703,13 +709,15 @@ impl State {
     pub fn accepts_view(&self, view: u64) -> bool {
         if self.stopped {return false;}
         #[cfg(feature="test-browser-shell")]
+        if self.desktop.popup_bounds(view).is_some() {return true;}
+        #[cfg(feature="test-browser-shell")]
         if self.decoration_views.get(&view).is_some_and(|window|self.desktop.bounds(*window).is_some()) {return true;}
         self.window_for_view(view).is_some() || self.shell_view==Some(view)
     }
     pub fn replace_backing_stores(&mut self, view: u64) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
         #[cfg(feature="test-browser-shell")]
-        if self.decoration_views.contains_key(&view) {return Ok(());}
+        if self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some() {return Ok(());}
         if self.shell_view==Some(view) {return Ok(());}
         if view!=self.view_id {
             return self.desktop.snapshot_content(self.window_for_view(view).ok_or(())?).map_err(|_|());
@@ -821,18 +829,24 @@ impl State {
         // stable lets observers join a framebuffer to geometry without stopping
         // the VM, even while an application animates continuously.
         if self.shell_observed_frame!=0 && windows().eq(self.shell_observed_windows.iter().copied())
+            && self.desktop.visible_popups().eq(self.shell_observed_popups.iter().copied())
             && self.desktop.input_controls()==self.shell_observed_controls
             && focused==self.shell_observed_focus && extent==self.shell_observed_output {return;}
         let observed:Vec<_>=windows().collect();
         let count=observed.len();
         let frame=self.shell_observed_frame.checked_add(1).expect("scanout layout sequence");
-        crate::ux_trace::record(ns,18,2,frame,((self.desktop.input_controls().len() as u64)<<32)|count as u64);
+        crate::ux_trace::record(ns,18,2,frame,((self.desktop.visible_popups().count() as u64)<<48)|((self.desktop.input_controls().len() as u64)<<32)|count as u64);
+        crate::ux_trace::record(ns,24,2,(u64::from(extent.0)<<32)|u64::from(extent.1),frame);
         for window in self.desktop.input_window_ids() {
             let Some(view)=live(window) else {continue;};
             let b=self.desktop.input_bounds(window).expect("published window bounds");
             let position=(u64::from(b.x as u32)<<32)|u64::from(b.y as u32);
             let extent=(u64::from(b.width)<<32)|u64::from(b.height);
             crate::ux_trace::record(ns,19,view,position,extent);
+        }
+        for (view,b) in self.desktop.visible_popups() {
+            crate::ux_trace::record(ns,23,view,(u64::from(b.x as u32)<<32)|u64::from(b.y as u32),
+                (u64::from(b.width)<<32)|u64::from(b.height));
         }
         for &(target,b) in self.desktop.input_controls() {
             crate::ux_trace::record(ns,21,target,(u64::from(b.x as u32)<<32)|u64::from(b.y as u32),
@@ -842,6 +856,7 @@ impl State {
         crate::ux_trace::record(ns,20,2,frame,focused);
         self.shell_observed_frame=frame;
         self.shell_observed_windows=observed;
+        self.shell_observed_popups=self.desktop.visible_popups().collect();
         self.shell_observed_controls=self.desktop.input_controls().to_vec();
         self.shell_observed_focus=focused;self.shell_observed_output=extent;
     }
@@ -855,6 +870,12 @@ impl State {
             if width>image.width() || height>image.height() {return Ok(false);}
             image.region(0,0,width,height).map_err(|_|())?
         } else {image};
+        #[cfg(feature="test-browser-shell")]
+        if self.desktop.popup_bounds(view).is_some() {
+            let Some(capture)=submission else{return Ok(false);};
+            let published=self.desktop.publish_popup(view,capture.configure,image).map_err(|_|())?;
+            if published {self.render();}return Ok(published);
+        }
         #[cfg(feature="test-browser-shell")]
         if let Some(&window)=self.decoration_views.get(&view) {
             let Some(capture)=submission else{return Ok(false);};

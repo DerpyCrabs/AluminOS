@@ -6,6 +6,8 @@ pub mod shell;
 pub mod switching;
 pub mod proof;
 pub mod presentation;
+mod popup;
+pub use popup::PopupParent;
 use alloc::vec::Vec;
 use aluminos_input::{Axis, Button, Event, InputSink};
 pub use aluminos_scene::Error;
@@ -75,6 +77,7 @@ pub struct Desktop {
     shell_regions_dirty: bool,
     shell_interactive: Vec<Rect>,
     windows: Vec<Window>,
+    popups: Vec<popup::Popup>,
     cursor: NodeId,
     cursor_image: Image,
     cursor_plane: bool,
@@ -127,6 +130,7 @@ impl Desktop {
             shell_regions:Vec::new(),shell_regions_dirty:false,
             shell_interactive:Vec::new(),
             windows: Vec::new(),
+            popups: Vec::new(),
             cursor,
             cursor_image: cursor_image()?,
             cursor_plane: false,
@@ -164,7 +168,7 @@ impl Desktop {
         self.scene.update(self.background,solid(Rect{x:0,y:0,width,height},Color::rgba(24,28,38,255)))?;
         for edit in edits {self.commit_window_bounds(edit)?;}
         self.width=width;self.height=height;self.commit_pointer_reset()?;self.deferred_cursor_damage=None;
-        self.commit_shell_regions(prepared)?;self.damage=damage;Ok(changed)
+        self.commit_shell_regions(prepared)?;self.damage=damage;self.sync_popups()?;Ok(changed)
     }
     /// End native drag/capture without changing retained windows or output.
     /// A resumed output requires fresh absolute reports for both axes.
@@ -202,7 +206,7 @@ impl Desktop {
         // allocation or external callback can split this owned publication.
         self.commit_window_bounds(edit)?;self.commit_shell_regions(prepared)?;
         if let Some(damage)=damage {self.damage=damage;}
-        Ok(())
+        self.sync_popups()
     }
     fn prepare_window_bounds(&self,i:usize,bounds:Rect)->Result<PreparedWindowBounds,Error> {
         let w=&self.windows[i];let id=w.id;
@@ -585,6 +589,7 @@ impl Desktop {
             .ok_or(Error::InvalidNode)?;
         self.scene.remove(id.0)?;
         let removed=self.windows.remove(i);
+        self.sync_popups()?;
         self.invalidate(removed.bounds);
         if self.focused == Some(id) {
             self.focused = self.windows.last().map(|w|w.id);
@@ -604,12 +609,12 @@ impl Desktop {
         let prepared=match self.shell_image.as_ref() {
             Some(image)=>self.prepare_shell_regions(image,self.active_shell_regions(),false,GeometryProjection::default(),Some(id))?,None=>None,
         };
-        let damage=self.prepare_damage(core::iter::once(bounds))?;
+        let damage=self.prepare_damage(core::iter::once(bounds).chain(self.visible_popups().map(|(_,r)|r)))?;
         self.scene.raise(id.0)?;self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
         self.windows[i..].rotate_left(1);self.focused=Some(id);self.capture=None;
         self.commit_shell_regions(prepared)?;
         if let Some(damage)=damage {self.damage=damage;}
-        Ok(())
+        self.dismiss_popups()
     }
     fn ordered_windows(&self,raised:Option<WindowId>)->impl Iterator<Item=&Window> + Clone {
         self.windows.iter().filter(move |w|Some(w.id)!=raised)
@@ -725,6 +730,9 @@ impl Desktop {
         let mut damage=Vec::new();damage.try_reserve_exact(self.damage.len()).map_err(|_|Error::NoSpace)?;
         damage.extend_from_slice(&self.damage);
         for r in regions {accumulate_damage::<true>(&mut damage,self.width,self.height,r)?;}
+        // A native window move also moves its root-level transients. Reserve
+        // their old/new damage before committing any window geometry.
+        damage.try_reserve(self.popups.len().checked_mul(2).ok_or(Error::NoSpace)?).map_err(|_|Error::NoSpace)?;
         Ok(Some(damage))
     }
     // Reserve without changing logical damage. A single later invalidation
@@ -745,6 +753,7 @@ impl Desktop {
     /// Render the union exactly once; the output must retain the previous pixels.
     pub fn render_pending(&mut self, frame: &mut Frame) -> Result<Vec<Rect>,Error> {
         if frame.width()!=self.width || frame.height()!=self.height {return Err(Error::InvalidFrame);}
+        self.sync_popups()?;
         if self.shell_regions_dirty {self.refresh_shell_regions(false)?;}
         if let Some(rect)=self.deferred_cursor_damage {
             if let Some(damage)=self.prepare_damage(core::iter::once(rect))? {self.damage=damage;}
@@ -796,7 +805,7 @@ impl Desktop {
         if !self.cursor_plane {
             let mut node=Node::group();node.position=p;node.content=Content::Image(self.cursor_image.clone());self.scene.update(self.cursor,node)?;
         }
-        if let Some(damage)=damage {self.damage=damage;}self.deferred_cursor_damage=None;Ok(())
+        if let Some(damage)=damage {self.damage=damage;}self.deferred_cursor_damage=None;self.sync_popups()
     }
     fn press(&mut self, pressed: bool) {
         if !pressed {
@@ -811,6 +820,7 @@ impl Desktop {
         let Some(p) = self.pointer() else {
             return;
         };
+        if self.popup_hit(p).is_some() {self.capture=None;return;}
         if self.shell_interactive_hit(p) {self.focused=None;self.capture=None;return;}
         let hit = self.input_window_ids().rev().find(|&id|self.input_bounds(id).is_some_and(|bounds| {
             i64::from(p.x) >= i64::from(bounds.x)

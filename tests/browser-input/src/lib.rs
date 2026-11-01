@@ -512,6 +512,29 @@ mod surface_tests {
         q.clear();seat.suspend_output(&mut q);assert!(q.is_empty());
     }
     #[test]
+    fn popup_grab_routes_local_input_and_consumes_dismissal_pairs() {
+        use aluminos_desktop::PopupParent;
+        let mut d=Desktop::new(1024,768).unwrap();
+        let w=d.add_window(Rect{x:100,y:100,width:400,height:300},Color::rgba(0,0,0,255)).unwrap();
+        let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
+        seat.focus_view(Some(w),w,&mut q);
+        let show=|d:&mut Desktop| {
+            d.open_popup(40,PopupParent::Window(w),Rect{x:300,y:60,width:0,height:0},200,100,12).unwrap();
+            d.ready_popup(40);d.publish_popup(40,12,Frame::new(200,100,800).unwrap().freeze().unwrap()).unwrap();
+        };
+        show(&mut d);seat.batch(&mut d,w,&point(450,180),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true},Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
+        assert!(q.iter().any(|e|matches!(e,Command::SurfacePointer{view:40,configure:12,kind:0,x:50,y:20,..})));
+        assert_eq!(d.pointer_capture(),None);assert_eq!(seat.active_surface(),Some(40));
+        q.clear();seat.batch(&mut d,w,&[Event::Key{key:Key::Escape,state:KeyState::Pressed},Event::Key{key:Key::Escape,state:KeyState::Released}],&mut q).unwrap();
+        assert_eq!(d.active_popup(),None);assert_eq!(seat.active_surface(),None);
+        assert!(!q.iter().any(|e|matches!(e,Command::SurfaceKey{..}|Command::ViewKey{..})));
+        show(&mut d);seat.batch(&mut d,w,&point(150,180),&mut q).unwrap();q.clear();
+        seat.batch(&mut d,w,&[Event::Button{button:Button::Secondary,pressed:true},Event::Button{button:Button::Secondary,pressed:false}],&mut q).unwrap();
+        assert_eq!(d.active_popup(),None);
+        assert!(!q.iter().any(|e|matches!(e,Command::SurfacePointer{kind:0,..}|Command::ViewPointer{kind:0,..})),"outside dismissal must not click through");
+    }
+    #[test]
     fn title_drag_moves_retained_surface_without_a_js_command() {
         let mut d=Desktop::new(1024,768).unwrap();
         let w=d.add_window(Rect{x:100,y:100,width:400,height:300},Color::rgba(0,0,0,255)).unwrap();

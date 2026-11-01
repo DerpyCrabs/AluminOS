@@ -21,9 +21,9 @@ from metrics import Sampler
 
 ROOT=HERE.parents[1]
 # Helper pins are independent of the authenticated guest image.
-FLOW_SHA='c369033cf910cc3ea0b007c8969031357b3c7fec6a6979966aad9642d6de79ad'
+FLOW_SHA='95feaf5ffe0d70e9e4e800800c56e37229206e235f6e14c06b13275e2333893b'
 ORACLE_SHA='13ee951e2532a8e6db62936179d22abfbace5f4753f9bd9c0dbf1bc8f747b052'
-DISPLAY_SHA='e43e0675ab523ed9db5b9254be29d9b08675f6b87188a2f8de32b6a78879a4e8'
+DISPLAY_SHA='8a3d51534f2b5100ac09951b0f19f1e9f5715c5a66d952be0fbdbec045b3d813'
 
 
 def authenticate(image):
