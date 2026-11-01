@@ -1,6 +1,8 @@
 # Memory06: fresh compiled-client staging
 
-Status: **staging only**. No image build or guest is authorized by this checkpoint.
+Status: **released attempt stopped on host-fixture admission before any guest**.
+One eager image built; no reserve build or guest followed. The failed admission
+is not a guest workload result or allocator qualification.
 Memory05's failed/unqualified pair and immutable 9ed/9bab/ce37 inputs remain
 unchanged. This is a new full-workflow experiment, not a retry or relabelling.
 
@@ -11,6 +13,40 @@ helper, fixture, candidate and future command pins are in
 `target/memory06-stage02/plan.json`. Parent review/release is required before
 either image build or guest. A changed input requires a new plan.
 The earlier557 source and976 plan remain intact and unreleased in the01 paths.
+
+## Released build and admission failure
+
+The parent released source6780c8d7, manifest
+`11601dfa05e7a19713e84498fe227effb4cef7dde471bf552dcd13010dd14516`
+and plan `84fe69a20fb285418a795149d06aec367c81fbc98f54c80346c0d47bb173e03c`.
+Their original staged metadata remains historical; authorization is separately
+retained in `target/memory06/release.json`. No rebase or frozen-source edit
+occurred. Source verification and the two-job legacy eager build passed.
+Actual kernel SHA is
+`00425988474f793f7e8db24de9814a9ca112471f047317f0e9d0b68d858353e1`;
+actual build source equals116. The actual cb26 native manifest is854eff24,
+and the compiled reachable-client/kernel ABI gate passes with66 client/67 served
+files. Tool/runtime/shell/payload hashes and fixed-port binds pass. These are
+build/static/admission observations, not runtime clipboard acceptance.
+
+Before launching, a further admission inspection found the staging freeze had
+incorrectly set every library payload to mode0444, including editable
+`arm-notes.txt`. Effective write access fails although the containing directories
+are writable. The byte/hash check had omitted this permission requirement.
+The earlier byte/source `eager-prelaunch-auth.json` is retained and explicitly
+superseded by `fixture-admission-veto.json`; it does not authorize launch.
+No file modes were repaired, no probe or guest was retried and no dependent
+reserve build started. Whether a particular backend operation uses replacement
+or direct writes is not inferred from this host admission failure.
+
+Retained artifacts: `target/memory06/{build-eager,eager-build-wrapper.log,
+eager-build-exit.json,eager-source-verify.log,eager-prelaunch-auth.json,
+eager-compiled-abi.json,fixture-admission-veto.json}` and build invocation
+`target/xtask/logs/run-1793496713393863631-2782774/`. The checker uses a separately
+authenticated read-only copy of Apps' Bun/parser in `target/memory06-tools01/`.
+The staged pair fixtures,557/678 snapshots,976/84 plans and all Memory05 data
+remain unchanged. Future fixture changes and image reuse require a new reviewed
+checkpoint; the original no-repair/no-retry release was stopped as declared.
 
 Both arms retain the explicit cb26 eager and099c reserve descriptors in
 `target/memory05-inputs01`, authenticated read-only. No runtime composition or
