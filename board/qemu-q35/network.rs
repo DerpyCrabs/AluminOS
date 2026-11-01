@@ -32,16 +32,48 @@ fn owner_wall_time(stamp:u64,now_ns:u64)->Option<(u64,u32)> {
 /// Owned wrapper retaining the qualified reset-relative x86 clock policy.
 /// Browser uses the same450s bound independently checked by its host harness;
 /// legacy network/CXX and wall_time() continue to enforce300s.
-pub struct Clock { stamp: u64 }
+pub struct Clock {
+    stamp: u64,
+    #[cfg(feature="native-x86-kvm-wall-clock")]
+    fresh: Option<(FreshSource, crate::arch::wall_clock::Anchor)>,
+}
+#[cfg(feature="native-x86-kvm-wall-clock")]
+pub type FreshSource = crate::arch::wall_clock::Source<crate::frame_owner::Pages<'static>,crate::arch::wall_clock::Hardware>;
+// SAFETY: authentic Pages owns contiguous zeroed Normal RW/NX RAM and its
+// permanent HHDM view. Consumed into Source; no slice/other DMA owner escapes.
+#[cfg(feature="native-x86-kvm-wall-clock")]
+unsafe impl crate::arch::wall_clock::Ram for crate::frame_owner::Pages<'static> {
+    fn address(&self)->*mut u8 {core::ptr::with_exposed_provenance_mut(self.address())}
+    fn gpa(&self)->u64 {self.range().start().get()}
+    fn bytes(&self)->usize {(self.range().end().get()-self.range().start().get())as usize}
+}
 impl Clock {
     pub fn new(stamp: u64, now_ns: u64) -> Option<Self> {
         // Retain fresh-launch admission even for the persistent local desktop.
         // Only later reads drop the finite diagnostic workload horizon.
         if now_ns>OWNER_BUDGET_NS {return None;}
         owner_wall_time(stamp, now_ns)?;
-        Some(Self { stamp })
+        Some(Self { stamp, #[cfg(feature="native-x86-kvm-wall-clock")] fresh:None })
+    }
+    #[cfg(feature="native-x86-kvm-wall-clock")]
+    pub fn with_kvm(stamp:u64,source:FreshSource)->Option<Self> {
+        let initial=source.sample().ok()?;
+        let anchor=crate::arch::wall_clock::Anchor::new(stamp,initial).ok()?;
+        Some(Self{stamp,fresh:Some((source,anchor))})
+    }
+    #[cfg(feature="native-x86-kvm-wall-clock")]
+    pub fn fresh_sample(&self)->Option<(crate::arch::wall_clock::Sample,u64)> {
+        let (source,anchor)=self.fresh.as_ref()?;
+        let sample=source.sample().ok()?;
+        anchor.read(sample).ok()?;
+        Some((sample,anchor.origin_ns()))
     }
     pub fn read(&self, now_ns: u64) -> Option<(u64, u32)> {
+        #[cfg(feature="native-x86-kvm-wall-clock")]
+        if self.fresh.is_some() {
+            let (sample,_)=self.fresh_sample()?;
+            return Some((sample.unix_ns/1_000_000_000,(sample.unix_ns%1_000_000_000)as u32));
+        }
         owner_wall_time(self.stamp, now_ns)
     }
 }

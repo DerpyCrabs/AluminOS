@@ -48,7 +48,7 @@ pub mod network;
 #[cfg(all(feature="test-gpu",not(feature="test-browser-gpu")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
 
-#[cfg(all(feature="test-browser-gpu",not(feature="test-browser-audio")))]
+#[cfg(all(feature="test-browser-gpu",not(feature="test-browser-audio"),not(feature="native-x86-kvm-wall-clock")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
 
 #[cfg(all(feature="test-smp",not(feature="test-network")))]
@@ -88,3 +88,6 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-large-launch-contr
 pub const LAUNCH_CONTRACT:&[u8]=if cfg!(feature="test-browser-local-desktop") {
     include_bytes!("local-desktop-launch-contract.txt")
 } else {include_bytes!("browser-desktop-media-launch-contract.txt")};
+
+#[cfg(feature="native-x86-kvm-wall-clock")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-kvm-clock-launch-contract.txt");

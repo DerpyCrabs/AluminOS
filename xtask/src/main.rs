@@ -222,6 +222,9 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
         }
         cmd.args(["--features","test-deadline-trace"]);
     }
+    if let Some(feature)=xtask::x86_wall_clock::select("build",arch,Some(case),env::var("ALUMINOS_X86_WALL_CLOCK").ok().as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),env::var("ALUMINOS_SHELL_INPUT").as_deref()==Ok("1"),env::var_os("ALUMINOS_LOCAL_DESKTOP").is_some())? {
+        cmd.args(["--features",feature]);
+    }
     if let Some(feature) = image_feature(arch,case) {
         cmd.args(["--features", feature]);
     }
@@ -279,7 +282,9 @@ fn build(root: &Path, invocation: &Path, arch: Arch, case: ImageCase) -> Result<
     fs::copy(&kernel, fat.join("kernel"))?;
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
     fs::write(fat.join("limine.conf"), limine_config(arch, case))?;
-    fs::write(fat.join("launch-contract"), if env::var("ALUMINOS_LOCAL_DESKTOP").as_deref()==Ok("1") {
+    fs::write(fat.join("launch-contract"), if env::var("ALUMINOS_X86_WALL_CLOCK").as_deref()==Ok(xtask::x86_wall_clock::SELECTOR) {
+        xtask::x86_wall_clock::CONTRACT
+    } else if env::var("ALUMINOS_LOCAL_DESKTOP").as_deref()==Ok("1") {
         include_bytes!("../../board/qemu-q35/local-desktop-launch-contract.txt").as_slice()
     } else if case.uses_network() { xtask::launch::network_contract_for_case(arch, case) } else { xtask::launch::contract_for_case(arch, case) })?;
     if case.uses_network() {
@@ -1333,6 +1338,7 @@ fn run() -> Result<()> {
     let requested: Vec<String> = env::args().skip(1).collect();
     let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
     let _local_desktop=local_desktop_build(&action,&target,selected_case,env::var("ALUMINOS_LOCAL_DESKTOP").ok().as_deref())?;
+    xtask::x86_wall_clock::select(&action,if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64},selected_case,env::var("ALUMINOS_X86_WALL_CLOCK").ok().as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),env::var("ALUMINOS_SHELL_INPUT").as_deref()==Ok("1"),env::var_os("ALUMINOS_LOCAL_DESKTOP").is_some())?;
     let x86_inputs = xtask::x86_inputs::Selection::select(
         target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
             && matches!(action.as_str(), "build" | "run" | "test"),

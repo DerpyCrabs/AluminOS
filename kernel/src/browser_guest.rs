@@ -260,9 +260,30 @@ fn entropy(out: &mut [u8]) -> native::Result<()> {
     if !context_ok() { return Err(native::Error::Denied); }
     arch::entropy::fill(out).map_err(|_| native::Error::Io)
 }
+#[cfg(feature="native-x86-kvm-wall-clock")]
+static CLOCK_CADENCE:arch::wall_clock::Cadence=arch::wall_clock::Cadence::new();
 fn wall() -> native::Result<Timestamp> {
     if !context_ok() { return Err(native::Error::Denied); }
     let s = services().ok_or(native::Error::Denied)?;
+    #[cfg(feature="native-x86-kvm-wall-clock")]
+    let (seconds,nanos) = {
+        // sample() has returned and released the source guard/mask. Only
+        // copied scalars reach console exclusion; no HostState/foreign call.
+        let (sample,origin)=s.clock.fresh_sample().ok_or(native::Error::TimedOut)?;
+        let elapsed=sample.paired_ns.checked_sub(origin).ok_or(native::Error::TimedOut)?;
+        let reason=CLOCK_CADENCE.due(elapsed);
+        if reason!=0 {
+            // Single-CPU-only profile. Console holders only perform bounded
+            // scalar writes, never wall/allocator/libc callbacks. Reentry is a
+            // contract failure, not an indefinitely spinning/try-dropped record.
+            if s.console_busy.load(Ordering::Acquire){boundary_fatal("clock-console-reentry");}
+            let mut failed=false;
+            foreground_console(|c| {failed=writeln!(c,"AluminOS-kvm-wall-clock source=kvm-clock-pairing status=0 unix-ns={} paired-ns={} received-ns={} origin-ns={} reason={}",sample.unix_ns,sample.paired_ns,sample.received_ns,origin,reason).is_err();});
+            if failed {boundary_fatal("clock-console-write");}
+        }
+        (sample.unix_ns/1_000_000_000,(sample.unix_ns%1_000_000_000)as u32)
+    };
+    #[cfg(not(feature="native-x86-kvm-wall-clock"))]
     let (seconds, nanos) = s.clock.read(s.host.now_ns()).ok_or(native::Error::TimedOut)?;
     Ok(Timestamp { seconds: i64::try_from(seconds).map_err(|_| native::Error::Overflow)?, nanos })
 }
@@ -714,7 +735,18 @@ pub unsafe fn run(
     let setup_mask = Mask::new(host);
     #[cfg(feature="test-smp-browser-owner")]
     crate::browser_http_probe::configure(config.nonce());
-    let services = Box::leak(Box::new(Services {host,clock:require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut)),psci,
+    #[cfg(all(feature="native-x86-kvm-wall-clock",any(feature="test-smp",feature="test-browser-local-desktop")))]
+    compile_error!("fresh KVM wall clock requires the explicit single-CPU x86 profile");
+    #[cfg(feature="native-x86-kvm-wall-clock")]
+    let clock = {
+        let hardware=require(arch::wall_clock::Hardware::discover());
+        let pages=require(frames.allocate(1,1));
+        let source=require(arch::wall_clock::Source::new(pages,hardware));
+        require(board::network::Clock::with_kvm(require(config.unix_seconds(0)),source).ok_or(native::Error::TimedOut))
+    };
+    #[cfg(not(feature="native-x86-kvm-wall-clock"))]
+    let clock=require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut));
+    let services = Box::leak(Box::new(Services {host,clock,psci,
         console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
     if SERVICES.compare_exchange(ptr::null_mut(),services,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     if !context_ok() {fatal();}

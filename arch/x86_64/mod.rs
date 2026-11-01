@@ -95,6 +95,8 @@ mod native_math;
 
 pub mod interrupt;
 pub mod time;
+#[cfg(feature="native-x86-kvm-wall-clock")]
+pub mod wall_clock;
 pub mod irq_boot;
 pub mod runtime;
 

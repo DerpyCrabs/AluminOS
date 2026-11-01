@@ -266,7 +266,7 @@ version = 1
 "arch/x86_64/entropy.rs" = 1
 
 # Reviewed in audits/2026-10-26-native-https-integration.md.
-"board/qemu-q35/network.rs" = 0
+"board/qemu-q35/network.rs" = 1 # Authentic Frames page -> affine clock RAM lease.
 "kernel/src/network_guest.rs" = 0
 "tests/https-guest/src/lib.rs" = 0
 "xtask/src/network.rs" = 0
@@ -671,3 +671,10 @@ version = 1
 "personality/derp-desktop/examples/file_jobs_contract.rs" = 0
 "tests/desktop-media/fixtures/primary-idle-handoff.rs" = 0
 "tests/x86-platform/fixtures/clock-open.rs" = 1 # ADR0053: test-only destruction of the fixture's sole ManuallyDrop Arc owner.
+
+# ADR0135 proposed boundary: individually enumerated source/conduit operations.
+"arch/x86_64/wall_clock.rs" = 16
+"tests/x86-platform/clock_protocol.rs" = 12 # ADR0135 inert lease/conduit/allocator controls.
+"xtask/tests/x86_wall_clock.rs" = 0
+"xtask/src/x86_wall_clock.rs" = 0
+"tests/x86-platform/fixtures/clock-evidence.rs" = 5 # ADR0135 inert allocator/console hook fixture.
