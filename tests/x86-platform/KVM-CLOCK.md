@@ -3,7 +3,7 @@
 Source/ownership review: [ADR0135](../../adr/0135-x86-kvm-wall-clock.md).
 The new explicit build selector is `ALUMINOS_X86_WALL_CLOCK=kvm-pairing-v1`,
 only for build-only x86 BrowserGpu + shell/input. It leaves legacy policies,
-native000867, defaults and current images unchanged. No image16 or guest exists.
+native000867, defaults and current images unchanged. The initial checkpoint built no image and executed no guest.
 
 The owned RAM source returns a fresh synchronous UTC/TSC pairing. Its first
 sample must pass launch freshness before Services publication. Reads retain
@@ -123,3 +123,42 @@ or actual hypercall has run in this review.
 The architecture-independent protocol/evidence/observer controls are registered
 in host checks. The inert x86 instruction probe is dispatched only on x86 and
 independently refuses execution outside the assigned mind runner.
+
+## Image16 build-only checkpoint
+
+Image16 preserves exact image15 guest sources except seven reviewed clock files:
+x86 architecture module/protocol, Q35 module/network/contract, kernel feature
+manifest and BrowserGuest construction/wall hook. FrameOwner and both theme
+failure diagnostic files remain byte equal. The Cargo manifest also retains the
+reviewed inert activity-feature declaration; the actual feature closure excludes
+both idle features, SMP and local-desktop. All8555 other baseline files are equal.
+The only three host build changes are minimal reviewed xtask clock-selection
+hunks/module; runtime tools use a separate full `ffc3ad1e` host snapshot.
+
+Spark2 owned tree: `target/clock-image16-source`, invocation
+`run-1793498644264717560-1713471`. Build used the same pinned SDK/compiler,
+assets4607, native000867 and Limine as15, with two jobs and build-only xtask.
+All78 native archive/bridge/resource leaves equal15. Occurrence-aware comparison
+with the native predecessor retains269 JS members/order and exactly four changed
+occurrences9/27/85/264. UI/resources, C++ provenance and generated header closure
+are equal. C++ commands differ only in authenticated invocation/output paths;
+four rebuilt project objects differ and both hash maps are retained. Linked theme
+status5/logging and both hypercall instructions were inspected statically.
+
+Mind image: `target/image16-clock`; ELF:
+`target/clock-image16-elf/aluminos-kernel`. SHA256 respectively:
+`f182b87bcc77caa6a8691df43d1790f92f5db9e64ba27cd8344b967772e7b3c0`
+and `7b637f148588bea837f5d0c35d9f6ac54f8e4c2a45d7141c4f3d6f3fd7d9543e`.
+Reviewed host source/tool are isolated under
+`target/image16-host/AluminOS-platform-20261031-d4420fc8`; the newly built validator
+passes four actual CLI controls. Runtime admission confirms unchanged CPU,
+devices and bundle, and initial certificate/timestamp/topology admission only.
+No QEMU, TLS fixture or actual hypercall was executed. Final qualification is
+false; image15 failure and historical fatalities remain open.
+
+Executed recipes and full command/source/native/tool manifests are retained on
+Spark2 in `artifacts/x86-context/image16-prep/` and `image16/`, and on mind in
+`artifacts/platform/{clock-image16-review,clock-image16-admission01,image16-host}`.
+Recipes refuse reused output trees. Failed prep01 (patch backup rejected by the
+closed-set guard) and qualification01 (Cargo OUT_DIR fingerprint normalization)
+remain beside the passing prep02/qualification02 evidence. No default changed.
