@@ -742,6 +742,7 @@ pub(crate) fn error(e: &Error) -> u32 {
     match e {
         Error::Cancelled => 6,
         Error::Timeout => 3,
+        Error::Network(aluminos_network::Error::DnsFailed | aluminos_network::Error::DnsTimeout) => 1,
         Error::Network(_) => 2,
         Error::Tls(aluminos_tls::Error::Tls(rustls::Error::InvalidCertificate(_))) => 5,
         Error::Tls(_) => 4,
