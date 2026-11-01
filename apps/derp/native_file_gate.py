@@ -131,12 +131,23 @@ def launch_handoff(serial,after,trigger,old_node,path,closed,receipt,native):
     if len(focus)!=2:return None
     if re.search(r'\bShell input adopted\b',serial[trigger['complete_end']:]):raise ValueError('key release/input before observed launch handoff')
     reads=receipt.requests(serial,'GET',path);reads=[r for r in reads if r['offset']>admitted.end()]
-    if len(reads)>1:raise ValueError('duplicate cold launch read')
-    if not reads:return None
-    read=reads[0]
-    if read['generation']!=2:raise ValueError('launch connection generation differs')
-    if _mutation_finish(serial,read)is None or not native.ready_for_view(serial,view):return None
-    return {'view':view,'app':app,'closed':closed,'path':path,'generation':2,'admission_offset':admitted.start(),'admission_end':admitted.end(),'old_node':old_node,'new_node':_positive(focus[1][1]),'focus_old_offset':focus[0].start(),'focus_new_offset':focus[1].start(),'focus_end':focus[1].end(),'read':read,'read_finish_end':_mutation_finish(serial,read)}
+    # Mount and feed invalidation may both read this idempotent resource.
+    # Completion order is append-only: later arrivals cannot replace the bound read.
+    completed=[];identities=set()
+    for read in reads:
+        if read['generation']!=2:raise ValueError('launch connection generation differs')
+        identity=(read['cpp'],read['generation'],read['key'])
+        if identity in identities:raise ValueError('duplicate cold read identity')
+        identities.add(identity)
+        prefix=rf'\bderp-local dispatch cpp={read["cpp"]} generation={read["generation"]} key={read["key"]} '
+        tail=serial[read['offset']:]
+        headers=list(re.finditer(prefix+r'headers=(\d+)(?=\s|$)',tail));finishes=list(re.finditer(prefix+r'finish=(\d+)(?=\s|$)',tail))
+        if len(headers)>1 or len(finishes)>1:raise ValueError('duplicate cold read response')
+        if finishes and(not headers or finishes[0].start()<=headers[0].end()):raise ValueError('cold read response order differs')
+        if headers and finishes and headers[0][1]=='200'and finishes[0][1]=='0':completed.append((read['offset']+finishes[0].end(),read))
+    if not completed or not native.ready_for_view(serial,view):return None
+    finish,read=min(completed,key=lambda item:item[0])
+    return {'view':view,'app':app,'closed':closed,'path':path,'generation':2,'admission_offset':admitted.start(),'admission_end':admitted.end(),'old_node':old_node,'new_node':_positive(focus[1][1]),'focus_old_offset':focus[0].start(),'focus_new_offset':focus[1].start(),'focus_end':focus[1].end(),'read':read,'read_finish_end':finish}
 
 def current_body(frame,serial,view,shell,*,after=0):
     matches=[m for m in shell.PATTERN.finditer(serial)if m[1]=='body'and int(m[2])==view]

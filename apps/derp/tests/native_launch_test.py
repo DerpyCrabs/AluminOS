@@ -11,7 +11,7 @@ def key(view,node,code,down,token,mask):
 def launch(view,app,reopen):return f'derp-native launch view={view} status=0 producer=1 app={app} reopen={str(reopen).lower()}\n'
 def focus(node,active):return f'input-dispatch command=ViewFocus {{ window: Some(WindowId(NodeId({node}))), active: {str(active).lower()} }} result=Ok(Completed)\n'
 def retired(view):return f'Shell retirement cancel view={view}\nShell retirement collected view={view}\nShell retirement barrier view={view}\nderp-native closed view={view} result=Ok(())\n'
-def read(path,view,gen=2):return f'derp-local admission cpp=110 generation={gen} method=GET path={path} key=Key {{ generation: ConnectionGeneration({gen}), id: 108 }}\nderp-local dispatch cpp=110 generation={gen} key=108 headers=200\nderp-local dispatch cpp=110 generation={gen} key=108 finish=0\nderp-native ready view={view}\n'
+def read(path,view,gen=2,cpp=110,key_id=108):return f'derp-local admission cpp={cpp} generation={gen} method=GET path={path} key=Key {{ generation: ConnectionGeneration({gen}), id: {key_id} }}\nderp-local dispatch cpp={cpp} generation={gen} key={key_id} headers=200\nderp-local dispatch cpp={cpp} generation={gen} key={key_id} finish=0\nderp-native ready view={view}\n'
 PATH='/api/files/text?path=renamed.txt'
 def prefix():return launch(3,2,False)+launch(5,3,True)+retired(5)
 def trigger(prefix,code='t',mask=5):
@@ -29,6 +29,23 @@ class LaunchReceipts(unittest.TestCase):
    with self.subTest(tail=changed),self.assertRaises(ValueError):gate.launch_handoff(s+changed,after,t,17,PATH,5,receipt,native)
   self.assertIsNone(gate.launch_handoff(s+tail.replace('path=renamed.txt','path=old.txt'),after,t,17,PATH,5,receipt,native))
   with self.assertRaises(ValueError):gate.launch_handoff((s+tail).replace('retirement barrier view=5','retirement barrier view=4'),after,t,17,PATH,5,receipt,native)
+ def test_idempotent_reads_bind_first_successful_completion_stably(self):
+  s,e,t=trigger(prefix(),'n',4);path='/api/files?virtual_browser=true&dir=&offset=0';base=s+launch(6,4,False)+focus(17,False)+focus(30,True);after=e['serial_after']
+  call=lambda raw:gate.launch_handoff(raw,after,t,17,path,None,receipt,native)
+  first=read(path,6);second=read(path,6,cpp=111,key_id=109)
+  value=call(base+first);self.assertEqual(call(base+first+second),value)
+  self.assertIsNone(call(base));self.assertIsNone(call(base+first.replace('headers=200','headers=503')))
+  self.assertIsNone(call(base+first.replace('finish=0','finish=8')))
+  self.assertIsNone(call(base+first.replace(path,path+'wrong')))
+  failed=first.replace('headers=200','headers=503')
+  self.assertEqual(call(base+failed+second)['read']['cpp'],111)
+  # Earlier admission finishes later: the first completed successful response
+  # stays bound when that earlier request subsequently completes.
+  admitted,rest=first.split('derp-local dispatch',1)
+  early=base+admitted+second;bound=call(early)
+  self.assertEqual(bound['read']['cpp'],111);self.assertEqual(call(early+'derp-local dispatch'+rest),bound)
+  for bad in [first+read(path,6,gen=3,cpp=111,key_id=109),first+first,first+launch(7,5,False),first+focus(31,True)]:
+   with self.subTest(bad=bad),self.assertRaises(ValueError):call(base+bad)
  def test_new_root_requires_new_app_and_fresh_view(self):
   s,e,t=trigger(prefix(),'n',4);path='/api/files?virtual_browser=true&dir=&offset=0';tail=admitted(6,4,False,path);self.assertEqual(gate.launch_handoff(s+tail,e['serial_after'],t,17,path,None,receipt,native)['app'],4)
   for changed in [tail.replace('app=4','app=2'),tail.replace('view=6','view=5'),tail.replace('reopen=false','reopen=true')]:
@@ -82,7 +99,7 @@ class LaunchOffline(unittest.TestCase):
    def capture(name):
     observation.update(capture=name,started_ns=time.monotonic_ns(),finished_ns=time.monotonic_ns(),width=frame[0],height=frame[1],rgb_sha256=hashlib.sha256(frame[2]).hexdigest());metadata[name]=dict(observation)
    def wait(name,predicate,*args):
-    view,app,closed,path=state['intent'];state['serial']+=launch(view,app,closed is not None)+focus(state['node'],False)+focus(state['new_node'],True)+read(path,view)+fixtures.data.proof('body',view,fixtures.geometry.BODY_REGIONS,frame[2]);capture(name+'-first.ppm');self.assertFalse(predicate(frame,state['serial']));capture(name+'-fresh.ppm');self.assertTrue(predicate(frame,state['serial']));stages[name]={'capture':observation['capture'],'serial_end':len(state['serial'])};return frame
+    view,app,closed,path=state['intent'];state['serial']+=launch(view,app,closed is not None)+focus(state['node'],False)+focus(state['new_node'],True)+read(path,view)+read(path,view,cpp=111,key_id=109)+fixtures.data.proof('body',view,fixtures.geometry.BODY_REGIONS,frame[2]);capture(name+'-first.ppm');self.assertFalse(predicate(frame,state['serial']));capture(name+'-fresh.ppm');self.assertTrue(predicate(frame,state['serial']));stages[name]={'capture':observation['capture'],'serial_end':len(state['serial'])};return frame
    c={'out':Path(temporary),'result':result,'text':lambda:state['serial'],'press':press,'wait':wait,'observation':observation,'stages':stages,'last_completed':last,'receipt':receipt,'native':native,'shell':fixtures.shell};driver=gate.Driver(c);driver.loaded=lambda *_:True;driver.visible_rows=lambda *_:True
    root='/api/files?virtual_browser=true&dir=&offset=0';moved='/api/files/text?path=MoveTarget%2FSource%2Fpayload.txt';intents=[(3,5,6,3,PATH),(3,6,7,3,PATH),(3,None,9,5,root),(9,None,11,7,root),(11,10,12,6,moved),(11,None,13,8,root),(13,None,15,10,root),(15,None,16,11,root)]
    for index,(old,closed,new,app,path)in enumerate(intents):
@@ -132,4 +149,25 @@ class LaunchOffline(unittest.TestCase):
   for name in ['root_view','reopen']:
    method=next(n for n in driver.body if isinstance(n,ast.FunctionDef)and n.name==name);calls=[n for n in ast.walk(method)if isinstance(n,ast.Call)];self.assertEqual(sum(isinstance(n.func,ast.Attribute)and n.func.attr=='launch_chord'for n in calls),1);self.assertFalse(any(isinstance(n.func,ast.Subscript)and isinstance(n.func.slice,ast.Constant)and n.func.slice.value=='chord'for n in calls))
 
-if __name__=='__main__':unittest.main()
+def retained_cold_reads(capsule):
+ import json
+ capsule=Path(capsule);serial=(capsule/'serial.log').read_text();result=json.loads((capsule/'targeted-host-result.json').read_text());record=result['native_launch_handoffs'][-1];trigger=record['downs'][-1]['binding']
+ # Stop at the actual second successful completion, before cleanup/diagnostics.
+ requests=receipt.requests(serial,'GET',record['path']);fresh=[r for r in requests if r['offset']>record['after']]
+ assert [(r['cpp'],r['generation'],r['key'])for r in fresh]==[(165,2,163),(169,2,167)]
+ end=gate._mutation_finish(serial,fresh[-1]);raw=serial[:end]
+ call=lambda text:gate.launch_handoff(text,record['after'],trigger,record['old_node'],record['path'],record['closed'],receipt,native)
+ bound=call(raw);assert (bound['view'],bound['app'],bound['read']['cpp'])==(7,5,165)
+ assert call(raw[:gate._mutation_finish(raw,fresh[0])])==bound
+ for bad in [raw.replace(record['path'],record['path']+'wrong'),raw.replace('headers=200','headers=503'),raw[:fresh[0]['offset']]]:assert call(bad)is None
+ for bad in [raw.replace('generation=2 method=GET path='+record['path'],'generation=3 method=GET path='+record['path']),raw+'\n'+launch(8,6,False),raw+'\n'+focus(99,True)]:
+  try:call(bad)
+  except ValueError:pass
+  else:raise AssertionError('retained ownership mutant accepted')
+ print('retained two-GET launch replay PASS; missing/failed/path/generation/launch/focus negatives PASS')
+
+if __name__=='__main__':
+ import sys
+ if '--retained' in sys.argv:
+  index=sys.argv.index('--retained');retained_cold_reads(sys.argv[index+1]);del sys.argv[index:index+2]
+ unittest.main()
