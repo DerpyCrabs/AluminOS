@@ -164,6 +164,8 @@ class AudioBaseline(unittest.TestCase):
         for native in invalid:
             with self.subTest(native=native),tempfile.TemporaryDirectory() as temporary:
                 f=self.instance(Path(temporary),b'',[self.full],native=native)
-                stage=self.run_audio(f);self.assertEqual(stage['status'],'blocked');self.assert_stopped_without_late_input(f)
+                stage=self.run_audio(f);self.assertEqual(stage['status'],'blocked')
+                self.assertIn('AudioContractError',stage['error']);self.assertEqual(len(f.capture_cost),1)
+                self.assert_stopped_without_late_input(f)
 
 if __name__=='__main__':unittest.main()

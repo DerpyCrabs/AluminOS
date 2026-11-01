@@ -21,6 +21,8 @@ complete retirement is required using the existing complete-source frame window,
 The existing fresh file request, native body/overlay rendering and close checks
 remain mandatory. Action errors still latch strict stop and prohibit later
 physical input; no malformed or silent playback is accepted as Unknown.
+An arrived native END with invalid retirement counters is immediately terminal;
+missing not-yet-arrived native evidence remains bounded pending.
 
 This also fixes a demonstrated false positive: predecessor ce056444 accepted
 four seconds of old tone plus four seconds of newly appended silence, because

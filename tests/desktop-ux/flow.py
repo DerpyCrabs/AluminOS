@@ -450,7 +450,7 @@ class Flow:
             # Same complete-source window used by the existing native media
             # oracle; normal playback retires192000 (the probe may pad480).
             if not (192000<=frames<=193440 and frames%480==0 and completed==frames and nonzero==383360):
-                raise ValueError('native audio did not retire the complete fixed source')
+                raise audio_prefix.AudioContractError('native audio did not retire the complete fixed source')
             qualified['native_output']={'worker':worker,'frames':frames,'completed':completed,'nonzero':nonzero}
             return self.painted(frame,serial,view)
         opened=self.open_file('arm-tone.wav','audio-open-output',played,timeout=45)
