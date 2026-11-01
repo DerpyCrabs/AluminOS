@@ -172,9 +172,6 @@ namespace AK{struct MonotonicTime{static MonotonicTime now(){return {};}int64_t 
 #include "upstream.inc"
 #include "browsing-context.inc"
 #include "close.inc"
-#include "retirement-diagnostic.inc"
-extern "C" void aluminos_libc_v1_LibcLog(char const* text){std::fputs(text,stdout);}
-static void retirement_root_path(){} // Graph semantics require the actual engine; not this Ptr fixture.
 #include "embedding.inc"
 static int tasks_for(Web::Page*page){int n=0;for(auto t:Web::HTML::loop.queue.tasks)if(t->m_document&&t->m_document->m_page==page)++n;return n;}
 static std::vector<Web::DOM::Document*>documents;

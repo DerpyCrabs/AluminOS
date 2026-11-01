@@ -3,8 +3,6 @@
 #include <cassert>
 #include <cstdint>
 #include <utility>
-#include <cstdio>
-#include <cstring>
 #include <aluminos/browser-v1.h>
 using std::move;
 namespace AluminOSBrowser {
@@ -27,10 +25,6 @@ namespace AK {struct MonotonicTime {static MonotonicTime now(){return {};}int64_
 struct Heap {void collect_garbage(){fixture_outside_callback_and_mask();++collections;}};
 struct VM {Heap&heap(){static Heap h;return h;}};
 namespace Web::Bindings {VM&main_thread_vm(){static VM vm;return vm;}}
-#include "retirement-diagnostic.inc"
-extern "C" void aluminos_libc_v1_LibcLog(char const* text){std::fputs(text,stdout);}
-static unsigned graph_probes=0;
-static void retirement_root_path(){fixture_outside_callback_and_mask();assert(collections==2);assert(++graph_probes==1);}
 static void schedule_retirement_barriers(){fixture_outside_callback_and_mask();if(collections>=needed_collections)retired=true;}
 extern "C" void aluminos_shell_v1_tick(uint64_t){fixture_outside_callback_and_mask();++shell_ticks;}
 #include "entry-pump.inc"
@@ -48,11 +42,3 @@ extern "C" unsigned fixture_ticks(){return shell_ticks;}
 extern "C" bool fixture_pending(){return !retired;}
 extern "C" void fixture_configure(unsigned needed,bool empty,unsigned already_barriers){needed_collections=needed;retired=empty;barriers=already_barriers;}
 extern "C" bool fixture_wake_pending(){return retirement_wake_pending;}
-
-extern "C" void fixture_check_diagnostic_limit(){
-    auto deadline=next_collection_ms;auto pending=retirement_wake_pending;auto requested=collection_requested;
-    for(unsigned i=0;i<100;++i)retirement_phase(99);
-    assert(retirement_diagnostic_records==64);
-    assert(next_collection_ms==deadline&&retirement_wake_pending==pending&&collection_requested==requested);
-    assert(graph_probes==1);
-}

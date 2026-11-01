@@ -4,8 +4,6 @@
 #include <AluminOSBrowser/NativeView.h>
 #endif
 #include <AK/HashTable.h>
-#include <AK/JsonObject.h>
-#include <AK/JsonArray.h>
 #include <AK/NumericLimits.h>
 #include <AK/Time.h>
 #include <AluminOSBrowser/OwnedTask.h>
@@ -58,22 +56,6 @@ bool valid_key(u32 key) {
 bool collection_requested=false;
 bool retirement_wake_pending=false;
 i64 next_collection_ms=0;
-// Temporary bounded owner-boundary diagnostics. No GC values enter a task.
-unsigned retirement_diagnostic_records=0;
-unsigned retirement_diagnostic_due_state=~0u;
-unsigned retirement_diagnostic_collections=0;
-void retirement_phase(uint32_t phase,uint64_t id=0,uint64_t now=0,uint32_t due=0)
-{
-    if (retirement_diagnostic_records>=64) return;
-    ++retirement_diagnostic_records;
-    AluminosRetention12::Log log("AluminOS-shell-retirement-phase");
-    log.field("phase",phase);log.field("id",id);
-    log.field("requested",collection_requested);log.field("wake",retirement_wake_pending);
-    log.field("retired",retired_views.size());log.field("barriers",retirement_barriers.size());
-    log.field("now-ms",now);log.field("deadline-ms",next_collection_ms);log.field("due",due);
-    log.emit();
-}
-
 extern "C" u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask);
 u64 last_view = 1;
 AluminOSShell::ShellView* find(u64 id)
@@ -178,7 +160,7 @@ extern "C" uint32_t aluminos_shell_v1_close(uint64_t id)
             dbgln("Shell retired-notifications view={} focus=ignored control=ignored",id);
         }
 #endif
-        retired_views.append(views[i]);views.remove(i);collection_requested=true;retirement_phase(1,id);return 0;
+        retired_views.append(views[i]);views.remove(i);collection_requested=true;return 0;
     }
     return 2;
 }
@@ -350,84 +332,6 @@ extern "C" void aluminos_shell_v1_forget_stopped(uint64_t id)
     aluminos_browser_v1_assert_owner_thread();stopped_views.remove(id);
 }
 namespace {
-// Snapshot first, in a separate frame from every weak probe. Graph keys/edges
-// are integer strings, not new GC roots. This never runs inside a task or mask.
-[[gnu::noinline]] void retirement_root_path()
-{
-    retirement_phase(8);
-    auto graph=Web::Bindings::main_thread_vm().heap().dump_graph();
-    retirement_phase(9);
-    if (retired_views.is_empty()) return;
-    auto id=retired_views[0]->id();
-    auto target=retired_views[0]->diagnostic_retiring_navigable_address();
-    auto key=ByteString::number(target);
-    auto target_node=graph.get(key.view());
-    if (!target || !target_node.has_value()) {
-        AluminosRetention12::Log log("AluminOS-shell-retirement-root absent");
-        log.field("view",id);log.field("target",target);log.emit();return;
-    }
-    // Prefer a path from an explicit Root with its creation source location.
-    // Stack/Register roots in the fallback can be diagnostic-caller artifacts.
-    struct Node {StringView key;size_t parent;};
-    constexpr size_t limit=250000;
-    constexpr size_t no_parent=NumericLimits<size_t>::max();
-    for (unsigned pass=0;pass<2;++pass) {
-        Vector<Node> queue;
-        HashTable<StringView> seen;
-        graph.for_each_member([&](String const& name,JsonValue const& value) {
-            if (!value.is_object() || queue.size()>=limit) return;
-            auto root=value.as_object().get("root"sv);
-            if (!root.has_value() || !root->is_string()) return;
-            if (pass==0 && !root->as_string().bytes_as_string_view().starts_with("Root "sv)) return;
-            auto k=name.bytes_as_string_view();seen.set(k);queue.append({k,no_parent});
-        });
-        size_t found=no_parent;
-        for (size_t head=0;head<queue.size() && head<limit;++head) {
-            // Appending may reallocate queue: retain only the integer index.
-            auto current=queue[head].key;
-            if (current==key.view()) {found=head;break;}
-            auto value=graph.get(current);
-            if (!value.has_value() || !value->is_object()) continue;
-            auto edges=value->as_object().get("edges"sv);
-            if (!edges.has_value() || !edges->is_array()) continue;
-            for (size_t i=0;i<edges->as_array().size() && queue.size()<limit;++i) {
-                auto const& edge=edges->as_array().at(i);
-                if (!edge.is_string()) continue;
-                auto next=edge.as_string().bytes_as_string_view();
-                if (seen.contains(next)) continue;
-                seen.set(next);queue.append({next,head});
-            }
-        }
-        if (found==no_parent) {
-            AluminosRetention12::Log log("AluminOS-shell-retirement-root no-path");
-            log.field("view",id);log.field("target",target);log.field("pass",pass);
-            log.field("visited",queue.size());log.field("bounded",queue.size()>=limit);log.emit();continue;
-        }
-        Vector<size_t> path;
-        for (auto index=found;index!=no_parent;index=queue[index].parent) path.append(index);
-        // Emit root first, then at most 31 descendants. Explicit truncation
-        // preserves the distinction between a complete and a bounded path.
-        for (size_t step=0;step<path.size() && step<32;++step) {
-            auto const& node=queue[path[path.size()-1-step]];
-            auto value=graph.get(node.key);VERIFY(value.has_value() && value->is_object());
-            AluminosRetention12::Log log("AluminOS-shell-retirement-root path");
-            log.field("view",id);log.field("target",target);log.field("pass",pass);
-            log.field("step",step);log.field("length",path.size());log.field("truncated",path.size()>32);
-            auto emit_text=[&](char const* label,StringView text) {
-                char buffer[512];auto size=min(text.length(),sizeof(buffer)-1);
-                __builtin_memcpy(buffer,text.characters_without_null_termination(),size);buffer[size]=0;
-                log.text(label);log.text(buffer);log.field("text-truncated",size!=text.length());
-            };
-            emit_text(" node=",node.key);
-            for (auto field:{"class_name"sv,"root"sv}) {
-                auto text=value->as_object().get(field);
-                if (text.has_value() && text->is_string()) emit_text(field=="root"sv?" root=":" class=",text->as_string().bytes_as_string_view());
-            }
-            log.emit();
-        }
-        return;
-    }
-}
 // Keep all weak-pointer reads in a separate completed frame. The boundary
 // collector must not preserve its own previous probe as a conservative root.
 [[gnu::noinline]] void schedule_retirement_barriers()
@@ -465,14 +369,7 @@ extern "C" uint32_t aluminos_shell_v1_retirement_due()
     aluminos_browser_v1_assert_owner_thread();
     // Let the outstanding wake retire before advancing the next deadline.
     // Otherwise unrelated long work can leave its old wake too early.
-    bool eligible=collection_requested && !retirement_wake_pending && !retired_views.is_empty();
-    // Preserve the original short-circuit clock sampling.
-    auto now=eligible?AK::MonotonicTime::now().milliseconds():0;
-    bool due=eligible && now>=next_collection_ms;
-    unsigned state=collection_requested | (retirement_wake_pending<<1) | (retired_views.is_empty()<<2) | (eligible<<3) | (due<<4);
-    if (collection_requested && state!=retirement_diagnostic_due_state) retirement_phase(2,0,now,due);
-    retirement_diagnostic_due_state=state;
-    return due;
+    return collection_requested && !retirement_wake_pending && !retired_views.is_empty() && AK::MonotonicTime::now().milliseconds()>=next_collection_ms;
 }
 extern "C" [[clang::disable_tail_calls]] void aluminos_shell_v1_collect_retired_at_boundary()
 {
@@ -481,21 +378,15 @@ extern "C" [[clang::disable_tail_calls]] void aluminos_shell_v1_collect_retired_
     if (retired_views.is_empty()) {collection_requested=false;return;}
     auto now=AK::MonotonicTime::now().milliseconds();
     if (now<next_collection_ms) return;next_collection_ms=now+250;
-    retirement_phase(3,0,now);
     Web::Bindings::main_thread_vm().heap().collect_garbage();
-    retirement_phase(4);
-    if (++retirement_diagnostic_collections==2) retirement_root_path();
     schedule_retirement_barriers();
-    retirement_phase(5);
     // Return to this outer boundary even when the engine has no other work.
     // The callback carries no view/GC root and never collects on its stack.
     if (!retirement_wake_pending && retirement_barriers.size()<retired_views.size()) {
         retirement_wake_pending=true;
         aluminos_browser_v1_enqueue_after(250,AluminOSBrowser::owned_task([] {
             retirement_wake_pending=false;
-            retirement_phase(7);
         }));
-        retirement_phase(6);
     }
 }
 extern "C" uint32_t aluminos_shell_v1_create(uint64_t id,uint32_t width,uint32_t height,

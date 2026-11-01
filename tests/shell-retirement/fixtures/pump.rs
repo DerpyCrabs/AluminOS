@@ -47,7 +47,6 @@ aluminos_browser_runtime::export_browser_runtime!(BROWSER,Host,8,fatal);
 unsafe extern "C" {
  fn aluminos_browser_entry_v1_pump(count:u32)->u32;
  fn aluminos_shell_v1_collect_retired_at_boundary();fn aluminos_shell_v1_retirement_due()->u32;
- fn fixture_check_diagnostic_limit();
  fn fixture_close_producer();fn fixture_collections()->u32;fn fixture_ticks()->u32;fn fixture_pending()->bool;
  fn fixture_configure(needed:u32,empty:bool,barriers:u32);fn fixture_wake_pending()->bool;
 }
@@ -109,6 +108,5 @@ fn main(){
  if !mode().ends_with("-old"){
   let count=if matches!(mode(),"rearm"|"dedup"){2}else{1};assert_eq!(ARMS.load(Ordering::SeqCst),count);assert_eq!(RUNS.load(Ordering::SeqCst),count);assert_eq!(DESTROYS.load(Ordering::SeqCst),count);
  }
- if mode()=="progress"{unsafe{fixture_check_diagnostic_limit();}}
  println!("PASS {} now={}ms arms={} callbacks={} destructors={}",mode(),HOST.now_ms(),ARMS.load(Ordering::SeqCst),RUNS.load(Ordering::SeqCst),DESTROYS.load(Ordering::SeqCst));
 }
