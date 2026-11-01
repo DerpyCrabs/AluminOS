@@ -16,6 +16,24 @@ thread_local! {
     static STOPPED:Cell<bool>=const{Cell::new(false)};
     static NATIVE_AVAILABLE:Cell<bool>=const{Cell::new(false)};
 }
+thread_local!{
+    static TRACK_CLIPBOARD:Cell<bool>=const{Cell::new(false)};
+    static CLIPBOARD_ALLOCS:Cell<usize>=const{Cell::new(0)};
+    static REJECT_CLIPBOARD:Cell<bool>=const{Cell::new(false)};
+}
+struct ClipboardAllocator;
+fn clipboard_allocation()->bool{
+    if !TRACK_CLIPBOARD.try_with(Cell::get).unwrap_or(false){return false;}
+    assert!(NATIVE.with(Cell::get));CLIPBOARD_ALLOCS.with(|count|count.set(count.get()+1));REJECT_CLIPBOARD.with(Cell::get)
+}
+// SAFETY: exact System pointer/layout forwarding, with rejection only while an
+// explicitly armed synchronous clipboard output call owns the native mask.
+unsafe impl std::alloc::GlobalAlloc for ClipboardAllocator{
+    unsafe fn alloc(&self,layout:std::alloc::Layout)->*mut u8{if clipboard_allocation(){core::ptr::null_mut()}else{unsafe{std::alloc::System.alloc(layout)}}}
+    unsafe fn realloc(&self,pointer:*mut u8,layout:std::alloc::Layout,size:usize)->*mut u8{if clipboard_allocation(){core::ptr::null_mut()}else{unsafe{std::alloc::System.realloc(pointer,layout,size)}}}
+    unsafe fn dealloc(&self,pointer:*mut u8,layout:std::alloc::Layout){unsafe{std::alloc::System.dealloc(pointer,layout)}}
+}
+#[global_allocator]static CLIPBOARD_ALLOCATOR:ClipboardAllocator=ClipboardAllocator;
 struct Backend;
 struct Mask;
 impl Drop for Mask {fn drop(&mut self){NATIVE.with(|n|assert!(n.replace(false)));}}
@@ -178,4 +196,20 @@ fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
     OWNER.with(|o|o.set(false));assert_eq!(aluminos_derp_v1_live(next),0);
     assert_eq!(unsafe{aluminos_derp_v1_open(next,bytes("blocked"),0)},1);
     OWNER.with(|o|o.set(true));assert!(!NATIVE.with(Cell::get));
+}
+
+#[test]
+fn native_clipboard_output_never_allocates_and_survives_allocator_rejection(){
+    let _fixture=TEST_LOCK.lock().unwrap();let mut desktop=Desktop::new(1024,768).unwrap();let mut registry=Registry::new(1);let mut windows=Windows::memory_backed("host-library").unwrap();let app=windows.open(&mut desktop,&mut registry,Target::new("",Kind::Directory,false).unwrap(),aluminos_scene::Rect{x:20,y:40,width:640,height:480}).unwrap();let view=registry.view(app).unwrap().0;STATE.with(|state|*state.borrow_mut()=Some((windows,desktop,registry)));
+    let path=format!("folder/{}終.txt","é".repeat(65536));RUNTIME.copy(view,vec![path.clone()],true).unwrap();let generation=STATE.with(|state|{let state=state.borrow();let(windows,_,registry)=state.as_ref().unwrap();windows.file_clipboard(registry,ViewId(view)).unwrap().generation});
+    let read=|generation,index,out:&mut TargetOutput,reject|{
+        CLIPBOARD_ALLOCS.with(|count|count.set(0));REJECT_CLIPBOARD.with(|flag|flag.set(reject));TRACK_CLIPBOARD.with(|flag|flag.set(true));
+        // SAFETY: descriptor/buffer are caller-owned stack/Vec storage with no
+        // alias to the native clipboard; demand queries have null, zero capacity.
+        let result=unsafe{RUNTIME.clipboard_item_into(view,generation,index,out)};
+        TRACK_CLIPBOARD.with(|flag|flag.set(false));REJECT_CLIPBOARD.with(|flag|flag.set(false));assert_eq!(CLIPBOARD_ALLOCS.with(Cell::get),0);assert!(!NATIVE.with(Cell::get));result
+    };
+    let mut out=TargetOutput{path:core::ptr::null_mut(),capacity:0,size:0,kind:99,reader:99};assert_eq!(read(generation,0,&mut out,false),Err(Error::Capacity));assert_eq!(out.size,path.len());assert_eq!((out.kind,out.reader),(99,99));out.capacity=path.len();assert_eq!(read(generation,0,&mut out,true),Err(Error::Capacity));assert_eq!(out.size,path.len());
+    let mut buffer=vec![0;path.len()+1];out.path=buffer.as_mut_ptr();out.capacity=path.len()-1;assert_eq!(read(generation,0,&mut out,true),Err(Error::Capacity));assert!(buffer.iter().all(|byte|*byte==0));out.capacity=path.len();assert_eq!(read(generation,0,&mut out,true),Ok(()));assert_eq!(&buffer[..path.len()],path.as_bytes());assert_eq!(buffer[path.len()],0);assert_eq!((out.kind,out.reader),(4,0));
+    out.size=777;assert_eq!(read(generation,1,&mut out,true),Err(Error::Path));assert_eq!(out.size,777);RUNTIME.copy(view,vec!["replacement.txt".into()],false).unwrap();assert_eq!(read(generation,0,&mut out,true),Err(Error::State));assert_eq!(out.size,777);assert!(RUNTIME.has_files(view).unwrap());
 }

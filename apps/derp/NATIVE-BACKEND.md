@@ -387,3 +387,15 @@ Reproduce host suites with `cargo test --manifest-path personality/derp-desktop/
 --target-dir target/derp-retarget -j6` and `cargo test --manifest-path
 tests/browser-services/Cargo.toml --features test-browser-shell --test
 request_admission --target-dir target/derp-retarget-common -j6` on allocated Spark3.
+
+Clipboard output now copies directly from the validated native snapshot into
+the caller-owned buffer while the synchronous Windows borrow is held. It shares
+the existing target field/range checks, allocates no temporary path String, and
+preserves generation/index errors and demand-query size reporting. Spark3 red
+records the former query's one allocation; green boundary3 plus the added
+null-with-capacity case, ARM shell-input check and source policy pass. An armed
+rejecting allocator remains untouched for long UTF-8 paths, query/short/exact
+buffers and stale snapshot/index rejection. Raw
+`artifacts/derp/native-clipboard-output-{red01,green01,green02,kernel-check01,policy01}.log`.
+This is a caller-buffer capacity fix, without changes to the compiled frontend
+contract, legacy paste, frozen Memory05 or guest qualification.

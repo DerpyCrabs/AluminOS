@@ -153,10 +153,17 @@ pub unsafe fn text(bytes:Bytes)->Result<String,Error> {
 /// # Safety
 /// Caller lends a writable nonaliasing buffer of capacity bytes for this call.
 pub unsafe fn target(target:Target,out:&mut TargetOutput)->Result<(),Error> {
-    out.size=target.path.len();
+    // SAFETY: inherited caller buffer contract; owned target stays live.
+    unsafe{target_fields(&target.path,target.kind,target.reader,out)}
+}
+/// # Safety
+/// Caller lends a writable buffer disjoint from the borrowed immutable path;
+/// both ranges stay live through this synchronous copy. No reference escapes.
+unsafe fn target_fields(path:&str,kind:Kind,reader:bool,out:&mut TargetOutput)->Result<(),Error>{
+    out.size=path.len();
     if out.capacity<out.size || (out.size!=0&&out.path.is_null()) {return Err(Error::Capacity);}
-    if !target.path.is_empty() {unsafe{core::ptr::copy_nonoverlapping(target.path.as_ptr(),out.path,target.path.len())};}
-    out.size=target.path.len();out.kind=match target.kind {Kind::Directory=>0,Kind::Image=>1,Kind::Video=>2,Kind::Audio=>3,Kind::Text=>4,Kind::Reader=>5,Kind::Pdf=>6,Kind::Document=>7,Kind::Other=>8};out.reader=u32::from(target.reader);Ok(())
+    if !path.is_empty() {unsafe{core::ptr::copy_nonoverlapping(path.as_ptr(),out.path,path.len())};}
+    out.kind=match kind {Kind::Directory=>0,Kind::Image=>1,Kind::Video=>2,Kind::Audio=>3,Kind::Text=>4,Kind::Reader=>5,Kind::Pdf=>6,Kind::Document=>7,Kind::Other=>8};out.reader=u32::from(reader);Ok(())
 }
 impl<B:NativeServices> Runtime<B> {
     /// # Safety
@@ -191,12 +198,15 @@ impl<B:NativeServices> Runtime<B> {
         let _enter=self.enter()?;
         if out.is_null(){return Err(Error::Path);}
         let out=unsafe{&mut *out};
-        let path=self.backend.with_windows(|apps,_,registry|{
+        self.backend.with_windows(|apps,_,registry|{
             let files=apps.file_clipboard(registry,ViewId(view))?;
             if files.generation!=generation{return Err(Error::State);}
-            files.paths.get(index as usize).cloned().ok_or(Error::Path)
-        })?;
-        unsafe{target(Target{path,kind:Kind::Text,reader:false},out)}
+            let path=files.paths.get(index as usize).ok_or(Error::Path)?;
+            // SAFETY: foreign caller's nonaliasing output contract. The native
+            // borrow keeps clipboard bytes immutable/alive throughout this copy;
+            // no callback/yield/allocation or borrowed reference crosses it.
+            unsafe{target_fields(path,Kind::Text,false,out)}
+        })
     }
     /// # Safety
     /// Input range is readable, immutable and valid until return.
