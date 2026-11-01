@@ -719,3 +719,5 @@ version = 1
 "ui/desktop/tests/switch_order_transaction.rs" = 0
 
 "ui/desktop/tests/title_transaction.rs" = 0
+
+"ui/desktop/tests/clear_content_transaction.rs" = 0

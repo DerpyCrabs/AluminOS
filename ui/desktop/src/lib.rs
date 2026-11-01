@@ -384,9 +384,11 @@ impl Desktop {
         let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
         let mut node = self.scene.get(window.content)?.clone();
         node.content = Content::Group;
-        let bounds=window.bounds;
-        self.scene.update(window.content, node)?;
-        self.invalidate(Rect{y:bounds.y+36,height:bounds.height-36,..bounds});
+        let bounds=window.bounds;let content=window.content;
+        let rect=Rect{y:bounds.y+36,height:bounds.height-36,..bounds};
+        self.reserve_damage(rect)?;
+        self.scene.update(content, node)?;
+        self.invalidate(rect);
         Ok(())
     }
     /// A single unobscured body can occupy its original output allocation.
