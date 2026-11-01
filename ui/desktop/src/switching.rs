@@ -61,7 +61,9 @@ impl WindowSwitch {
     pub fn active(&self) -> bool { self.cycling }
     /// A composition/UI focus transition must cancel a held gesture without
     /// the next key restoring focus over the newly authoritative seat target.
-    pub fn external_focus(&mut self) { self.external_pending |= self.cycling; }
+    pub fn external_focus(&mut self) {
+        self.external_pending |= self.cycling || self.reset_pending;
+    }
 
     pub fn reconcile(&mut self, registry:&mut Registry, desktop:&mut Desktop) -> Outcome {
         let mut result=Outcome::default();

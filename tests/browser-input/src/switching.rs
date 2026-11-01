@@ -175,3 +175,15 @@ fn async_cancel_followed_by_output_loss_allows_a_fresh_gesture() {
     assert!(key(&mut s,&mut d,&mut r,&mut q,w[0],Key::Tab,KeyState::Pressed));
     assert_eq!(d.focused(),Some(w[2]));assert_eq!(s.active_view(),Some(Some(w[2])));
 }
+
+#[test]
+fn authoritative_shell_focus_after_output_reset_survives_deferred_restoration() {
+    let (mut d,mut r,mut s,mut q,w)=fixture();
+    for k in [Key::LeftAlt,Key::Tab] {key(&mut s,&mut d,&mut r,&mut q,w[0],k,KeyState::Pressed);}
+    s.output_changed(&mut q);
+    s.composition_focus(None,w[0],&mut q);
+    assert_eq!(s.active_view(),Some(None));q.clear();
+    s.batch_registered(&mut d,&mut r,w[0],&[],&mut q).unwrap();
+    assert_eq!(s.active_view(),Some(None));
+    assert!(q.is_empty(),"deferred stack restoration must not replace authoritative shell focus");
+}

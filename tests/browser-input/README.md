@@ -140,3 +140,10 @@ late muted-Alt cancellation reset. The complete Desktop suite passes in
 retains two baseline fixture-budget omissions corrected on newer main;
 `policy02.log` passes after rebasing onto c2503110. No new
 Alt+Tab guest/runtime acceptance or candidate promotion is claimed here.
+
+Coordinator review also exercises output reset followed by authoritative shell
+focus before deferred restoration. The old path stole that focus; the fix keeps
+the pending reset aware of the new focus. Spark2's separate
+`AluminOS-alt-tab-parent-20261101/target/alt-tab-parent01/` retains the failing
+`reset-focus-red01.log` and passing `input-green01.log` (46 tests) and
+`desktop-green01.log` (56 tests). No guest ran in this review.
