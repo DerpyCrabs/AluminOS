@@ -218,3 +218,33 @@ historical SDK object reproduction. Full logs/inputs/commands are under
 `698addedf0ac25e604dc891458b8d0d8a1910b4e10b647ff903f8c8dc4555532`.
 The popup replay remains pending. No qualification mode, image or guest was
 created.
+
+## Prepare body damage before replacing producer readers
+
+`set_content` now uses the existing fallible tile/damage preparation helpers
+before its allocation-free Scene update. A rejected preparation returns
+`NoSpace` with the old body reader, pixels and damage intact; the rejected
+candidate is immediately writable and can be retried. Extent changes prepare
+only full-body damage, avoiding an unused dirty-tile vector (measured smaller
+replacement: two metadata allocations before, one after). No Scene allocator,
+input/focus, native lifecycle or kernel service policy changed.
+
+The actual original setter aborts its isolated child on a rejected 64-byte tile
+metadata request (`red01.log`); it did not return a recoverable error there.
+The production regression faults all 11 preparation allocations across changed
+pixels, pending/full damage, smaller extent, offscreen-only changes in an
+oversized image, and first body admission. Identical visible pixels also retain
+correct replacement ownership without damage. Each failure preserves old pixels,
+damage and readers, releases the candidate, then retries; seven success sentinels
+check the entire raster/hitmap and final backing-address reuse. The obsolete
+extent-vector allocation has a separate baseline failing regression
+(`extent-red03.log`).
+
+Spark2 full Desktop tests pass 69 (`desktop02.log`), and the final three-test
+body fixture plus source policy pass (`green04.log`, `policy04.log`). Run
+`CARGO_BUILD_JOBS=2 cargo test -p aluminos-desktop --test
+body_content_transaction -- --nocapture`. Exact red/final source, logs and hash
+manifest remain under the owned remote checkout in
+`artifacts/ui-body-publication/`. This body repair is newer than the successful
+048863 combined ARM check above; its affected combined check and popup replay
+remain pending parent review/release. No image or guest was prepared.

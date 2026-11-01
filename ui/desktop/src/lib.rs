@@ -321,17 +321,21 @@ impl Desktop {
         let previous=match &node.content {Content::Image(old)=>Some(old),_=>None};
         // Replaced geometry can expose old body pixels outside the new image.
         let same_extent=previous.is_some_and(|old|old.width()==image.width() && old.height()==image.height());
-        let damage=aluminos_scene::image_damage(previous,&image);
+        let damage=if !same_extent {
+            self.prepare_damage(core::iter::once(Rect{y:bounds.y+36,height:bounds.height-36,..bounds}))?
+        } else {
+            let tiles=aluminos_scene::try_image_damage(previous,&image)?;
+            self.prepare_damage(tiles.iter().filter_map(|r| {
+                let width=r.width.min(bounds.width.saturating_sub(r.x));
+                let height=r.height.min(bounds.height.saturating_sub(36).saturating_sub(r.y));
+                (width!=0 && height!=0).then(||Rect{x:bounds.x+r.x as i32,y:bounds.y+36+r.y as i32,width,height})
+            }))?
+        };
+        // Prepare every fallible metadata allocation before replacing the
+        // producer lease; NoSpace leaves both old pixels and damage intact.
         node.content = Content::Image(image);
         self.scene.update(window.content, node)?;
-        if !same_extent {self.invalidate(Rect{y:bounds.y+36,height:bounds.height-36,..bounds});}
-        else {for r in damage {
-            let width=r.width.min(bounds.width.saturating_sub(r.x));
-            let height=r.height.min(bounds.height.saturating_sub(36).saturating_sub(r.y));
-            if width!=0 && height!=0 {
-                self.invalidate(Rect{x:bounds.x+r.x as i32,y:bounds.y+36+r.y as i32,width,height});
-            }
-        }}
+        if let Some(damage)=damage {self.damage=damage;}
         Ok(())
     }
     /// Select an independent display cursor plane without changing input routing.
