@@ -1,6 +1,7 @@
 //! Sole-CPU foreground handoff; no service/Core/device borrow spans WFI.
 #![forbid(unsafe_code)]
 use crate::acpi_host::{BootstrapHost,PrimaryIdleEvents};
+use aluminos_acpi::host::Host as _;
 use aluminos_scheduler::{Host,IdleReadiness,Scheduler};
 
 #[derive(Debug)]
@@ -8,7 +9,6 @@ pub(crate) enum Error {
     Host(aluminos_acpi::host::HostError),
     Scheduler(aluminos_scheduler::Error),
     Architecture(crate::arch::runtime::Error),
-    MissingDeadline,
 }
 impl From<aluminos_acpi::host::HostError> for Error {fn from(e:aluminos_acpi::host::HostError)->Self{Self::Host(e)}}
 impl From<aluminos_scheduler::Error> for Error {fn from(e:aluminos_scheduler::Error)->Self{Self::Scheduler(e)}}
@@ -23,7 +23,13 @@ pub(crate) fn try_once<H:Host>(host:&BootstrapHost,scheduler:&Scheduler<'_,H>,ev
     -> Result<bool,Error> {
     let deadline=match scheduler.idle_readiness()? {
         IdleReadiness::Runnable=>return Ok(false),
-        IdleReadiness::Quiescent {next_deadline:None}=>return Err(Error::MissingDeadline),
+        IdleReadiness::Quiescent {next_deadline:None}=>{
+            // An event-only wait is valid. Without an actual scheduler deadline
+            // there is no timer/WFI authority: retain the legacy bounded poll,
+            // then let the caller run/drain foreground work again.
+            host.stall_us(50);
+            return Ok(false);
+        },
         IdleReadiness::Quiescent {next_deadline:Some(d)}=>d,
     };
     #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]

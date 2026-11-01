@@ -11,6 +11,8 @@ pub(crate) fn run(host:&BootstrapHost,frames:&Frames,log:&dyn Fn(core::fmt::Argu
     log(format_args!("AluminOS: PRIMARY-IDLE probe=begin"));
     let stats=Cell::new([Stats::default();7]);
     let wfi=Cell::new(0u64);
+    let event_only_done=Cell::new(false);
+    let mut event_only_polls=0u8;
     let token=WaitToken::new().map_err(|_|"wait identity")?;
     // SAFETY: sole admitted home CPU, actual Host and no IRQ callbacks/reentry.
     // Every started owner is retained until its real off-stack join below.
@@ -19,6 +21,10 @@ pub(crate) fn run(host:&BootstrapHost,frames:&Frames,log:&dyn Fn(core::fmt::Argu
     let stack=Box::new(PageStack::allocate(frames,64).map_err(|_|"stack")?);
     let tls=Box::new(ProbeTls::allocate(frames,0xa110).map_err(|_|"TLS")?);
     let task=Task::new(|thread| {
+        // This has no timer deadline. Only the dispatcher's explicit scheduler
+        // wake below may complete it; a fabricated timeout must fail the probe.
+        if thread.wait(&token,None,&mut ||true)!=WaitResult::Woken {return Exit(2);}
+        event_only_done.set(true);
         for (class,delay) in [0,50_000,200_000,1_000_000,5_000_000,10_000_000,16_000_000].into_iter().enumerate() {
             log(format_args!("AluminOS: PRIMARY-IDLE begin-class={delay}"));
             let before=wfi.get();
@@ -60,12 +66,20 @@ pub(crate) fn run(host:&BootstrapHost,frames:&Frames,log:&dyn Fn(core::fmt::Argu
         }
         let events=host.primary_idle_events();
         host.dispatch().unwrap_or_else(|_|crate::arch::halt());
+        let event_only=matches!(run,RunResult::Idle {next_deadline:None})&&!event_only_done.get();
         if matches!(run,RunResult::Idle {..}) {
             #[cfg(not(feature="test-primary-idle-probe-legacy"))]
             if crate::primary_idle::try_once(host,&scheduler,events).unwrap_or_else(|e|{log(format_args!("AluminOS: PRIMARY-IDLE FAIL handoff={e:?}"));crate::arch::halt()}) {wfi.set(wfi.get()+1);}
             #[cfg(feature="test-primary-idle-probe-legacy")]
             if let RunResult::Idle {next_deadline}=run {
                 if next_deadline.is_none_or(|d|d>host.now_ns()) {host.stall_us(50);}
+            }
+        }
+        if event_only {
+            event_only_polls=event_only_polls.checked_add(1).ok_or("event-only poll overflow")?;
+            if event_only_polls==8 {
+                if wfi.get()!=0 || scheduler.wake(&token,false)!=1 {return Err("event-only wake ownership");}
+                log(format_args!("AluminOS: PRIMARY-IDLE event-only polls=8 wake=1 wfi=0"));
             }
         }
     }

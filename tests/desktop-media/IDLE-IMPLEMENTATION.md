@@ -284,6 +284,23 @@ matrix drivers remain under ignored `target/run_latency_comparison03.py` and
 
 ## Reproduction
 
+The later event-only fallback fixes a separate normal-state correctness defect:
+`Quiescent { next_deadline: None }` uses the existing bounded 50µs polling delay
+instead of a terminal `MissingDeadline`. It acquires no timer lease, mask or WFI
+permit. Foreground dispatch and fresh scheduler readiness remain with the caller.
+The finite-deadline and activity-veto paths are unchanged. This is not an idle
+CPU improvement for event-only waits or a default-promotion claim.
+
+`tests/desktop-media/test_primary_idle_handoff.py` executes the production function
+in deadline and activity configurations: 17 cases cover no-deadline polling,
+pending runnable wake, stale IRQ, changed readiness, post-arm veto and ordinary
+permit retirement. The old source fails both no-deadline cases; raw compiler and
+test files are retained under parent Spark2 `target/primary-idle-handoff/`, with
+red/green summaries in `artifacts/primary-idle-no-deadline-{red02,green01}.log`.
+The standalone native probe also begins with an event-only wait, explicitly
+woken by the foreground scheduler after eight bounded polls; it must return
+`Woken` with zero WFI attempts before the existing 7,000 timed waits.
+
 Run only on the assigned ARM runner, with existing pinned tools and two jobs:
 
 ```sh
