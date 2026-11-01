@@ -29,6 +29,7 @@ import oracle
 import clipboard_completion
 import listing_ready
 import strict_stop
+import audio_prefix
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -416,20 +417,24 @@ class Flow:
             strict_stop.fail(self,error,'text');raise
         finally:
             if not strict_stop.stopped(self):self.close(view)
+    def audio_snapshot(self,path,phase):
+        sequence=getattr(self,'audio_snapshot_sequence',0);self.audio_snapshot_sequence=sequence+1
+        return audio_prefix.observe(path,self.out/'audio-prefix-observations'/f'{sequence:04d}-{phase}',oracle.wave_prefix)
     def audio(self):
         run_dir=Path(getattr(self.s,'run',getattr(self.s,'base',self.out.parent)))
         waveform=run_dir/'audio.wav'
         before_frames=0
-        if waveform.is_file():
-            try:before_frames=oracle.wave_prefix(waveform.read_bytes())['observed_frames']
-            except ValueError as error:
-                if getattr(getattr(self,'stop',None),'enabled',False):
-                    strict_stop.fail(self,error,'audio-prefix');raise
+        try:
+            baseline=self.audio_snapshot(waveform,'baseline')
+            if baseline is not None:before_frames=baseline[1]['observed_frames']
+        except ValueError as error:
+            if getattr(getattr(self,'stop',None),'enabled',False):
+                strict_stop.fail(self,error,'audio-prefix');raise
         qualified={}
         def played(frame,serial,view):
-            if not waveform.is_file():return False
-            data=waveform.read_bytes()
-            info=oracle.wave_prefix(data)
+            observation=self.audio_snapshot(waveform,'playback')
+            if observation is None:return False
+            data,info=observation
             if not info['nonzero'] or info['observed_frames']-before_frames<info['rate']*3.9:return False
             # QEMU updates RIFF lengths on close. Preserve actual prefix bytes
             # and finalize only this owned copy, then run the unchanged full

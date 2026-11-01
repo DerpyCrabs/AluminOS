@@ -8,7 +8,7 @@ import time
 
 STAGES=('initial','launcher','browse','geometry','png','text','audio','clipboard','browser','google','cleanup')
 SOURCE_NAMES=('arm.py','flow.py','strict_stop.py','oracle.py','display.py','metrics.py',
-              'listing_ready.py','clipboard_completion.py','fixture_admission.py')
+              'listing_ready.py','clipboard_completion.py','fixture_admission.py','audio_prefix.py')
 ROOT_SOURCES=('apps/derp/image_oracle.py','apps/derp/prepare_media.py',
               'tests/desktop-media/audio_oracle.py','xtask/https_fixture.py')
 

@@ -114,12 +114,13 @@ class FlowStop(unittest.TestCase):
                 self.assertEqual(instance.close.call_count,0 if enabled else 1)
                 self.assertEqual(instance.stop.stopped,enabled)
     def test_audio_finally_does_not_close_failed_body(self):
-        instance=self.instance();instance.out=Path('/unused');instance.s.run='/unused'
-        instance.open_file=Mock(return_value={'view':4});instance.close=Mock()
-        with patch.object(flow.oracle,'file_digest',side_effect=RuntimeError('failed audio')):
-            # Existing stat failure in the body is also terminal before finally.
-            with self.assertRaises(OSError):instance.audio()
-        instance.close.assert_not_called();self.assertTrue(instance.stop.stopped)
+        with tempfile.TemporaryDirectory() as temporary:
+            instance=self.instance();instance.out=Path(temporary);instance.s.run=temporary
+            instance.open_file=Mock(return_value={'view':4});instance.close=Mock()
+            with patch.object(flow.oracle,'file_digest',side_effect=RuntimeError('failed audio')):
+                # Existing stat failure in the body is also terminal before finally.
+                with self.assertRaises(OSError):instance.audio()
+            instance.close.assert_not_called();self.assertTrue(instance.stop.stopped)
     def test_invalid_existing_audio_prefix_stops_before_open_in_strict_mode(self):
         with tempfile.TemporaryDirectory() as temporary:
             instance=self.instance();instance.out=Path(temporary);instance.s.run=temporary
