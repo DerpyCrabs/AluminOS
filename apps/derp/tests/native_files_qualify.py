@@ -42,14 +42,16 @@ def selection_review_contract(capsule,checkpoint,stage,metadata,serial,actions,r
     identity={'sha256':checkpoint['sha256']}
     identity.update(capture=checkpoint['capture'],inspection_sequence=checkpoint['inspection_sequence'])
     require(type(checkpoint['inspection_sequence'])is int and checkpoint['inspection_sequence']>=0,'selection sequence differs')
+    require(type(checkpoint['serial_end'])is int and type(stage['serial_end'])is int and type(stage['capture_started_ns'])is int,'selection stage integer identity differs')
     window=document(capsule,'selection-committed-review-window.json');require(set(window)=={'started_ns','deadline_ns','accepted_ns'}and all(type(v)is int for v in window.values())and 0<window['started_ns']<window['accepted_ns']<=window['deadline_ns']<=window['started_ns']+60_000_000_000,'selection review deadline differs');previous=window['started_ns']
     for sequence in range(checkpoint['inspection_sequence']+1):
         retained=document(capsule,f'selection-committed-checkpoint-{sequence:02}.json');name=f'selection-committed-inspection-{sequence:02}.ppm'
-        require(retained['capture']==name and retained['inspection_sequence']==sequence and sha(child(capsule,name))==retained['sha256'],'retained selection capture identity differs')
+        require(retained['capture']==name and type(retained['inspection_sequence'])is int and retained['inspection_sequence']==sequence and type(retained['serial_end'])is int and 0<=retained['serial_end']<=len(serial)and sha(child(capsule,name))==retained['sha256'],'retained selection capture identity differs')
         require(receipt.popup_ready(frame(name),serial[:retained['serial_end']],'server',actions['server-open'],shell,overlay_after=actions['select-in-os']),'selection review current popup differs')
-        require(previous<=metadata[name]['started_ns']<=metadata[name]['finished_ns']<=window['accepted_ns'],'selection inspection capture timing differs');previous=metadata[name]['finished_ns']
-        if sequence<checkpoint['inspection_sequence']:require(document(capsule,f'selection-committed-refresh-{sequence:02}.json')=={key:retained[key]for key in ('capture','inspection_sequence','sha256')},'selection refresh identity differs')
-        else:require(retained==checkpoint and stage['capture']==name and stage['serial_end']==retained['serial_end'],'accepted selection stage differs')
+        require(type(metadata[name]['started_ns'])is int and type(metadata[name]['finished_ns'])is int and previous<=metadata[name]['started_ns']<=metadata[name]['finished_ns']<=window['accepted_ns'],'selection inspection capture timing differs');previous=metadata[name]['finished_ns']
+        if sequence<checkpoint['inspection_sequence']:
+            refresh=document(capsule,f'selection-committed-refresh-{sequence:02}.json');require(type(refresh.get('inspection_sequence'))is int and refresh=={key:retained[key]for key in ('capture','inspection_sequence','sha256')},'selection refresh identity differs')
+        else:require(retained==checkpoint and stage['capture']==name and stage['serial_end']==retained['serial_end']and stage['capture_started_ns']==metadata[name]['started_ns'],'accepted selection stage differs')
     reviewed=document(capsule,'selection-committed-reviewed.json');require(type(reviewed.get('inspection_sequence'))is int and reviewed.get('switching')is False and reviewed=={**identity,'selected':'In AluminOS','switching':False},'native selector review differs')
     return identity
 

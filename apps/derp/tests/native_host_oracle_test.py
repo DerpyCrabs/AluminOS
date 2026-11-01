@@ -121,7 +121,7 @@ class SelectionReview(unittest.TestCase):
         import json,tempfile,copy
         from types import SimpleNamespace
         spec=importlib.util.spec_from_file_location('selection_offline_controls',Path(__file__).with_name('native_files_qualify.py'));q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q)
-        checkpoint=self.run_review(['refresh','accept']);saved=dict(self.last_files);metadata=copy.deepcopy(self.last_metadata);stage={'capture':checkpoint['capture'],'serial_end':checkpoint['serial_end']}
+        checkpoint=self.run_review(['refresh','accept']);saved=dict(self.last_files);metadata=copy.deepcopy(self.last_metadata);stage={'capture':checkpoint['capture'],'serial_end':checkpoint['serial_end'],'capture_started_ns':metadata[checkpoint['capture']]['started_ns']}
         root=Path(__file__).resolve().parents[3]/'target'
         with tempfile.TemporaryDirectory(dir=root,prefix='selection-offline-')as directory:
             out=Path(directory)
@@ -131,8 +131,20 @@ class SelectionReview(unittest.TestCase):
                     record=json.loads((out/name).read_text());record.update(change);(out/name).write_text(json.dumps(record))
                 return q.selection_review_contract(out,checkpoint,stage,metadata,'owned current popup',{'server-open':0,'select-in-os':1},SimpleNamespace(popup_ready=lambda *args,**kwargs:owned),None,lambda name:None)
             self.assertEqual(check()['inspection_sequence'],1)
-            for changes in [{'selection-committed-reviewed.json':{'inspection_sequence':0}},{'selection-committed-reviewed.json':{'selected':'Connecting...'}},{'selection-committed-reviewed.json':{'sha256':'0'*64}},{'selection-committed-refresh-00.json':{'capture':checkpoint['capture']}},{'selection-committed-review-window.json':{'accepted_ns':12_000_000_000}},{'selection-committed-checkpoint-00.json':{'capture':checkpoint['capture']}}]:
-                with self.assertRaises(ValueError):check(changes)
+            for changes in [{'selection-committed-reviewed.json':{'inspection_sequence':0}},{'selection-committed-reviewed.json':{'selected':'Connecting...'}},{'selection-committed-reviewed.json':{'sha256':'0'*64}},{'selection-committed-refresh-00.json':{'capture':checkpoint['capture']}},{'selection-committed-review-window.json':{'accepted_ns':12_000_000_000}},{'selection-committed-checkpoint-00.json':{'capture':checkpoint['capture']}},{'selection-committed-checkpoint-00.json':{'inspection_sequence':False}},{'selection-committed-refresh-00.json':{'inspection_sequence':False}},{'selection-committed-checkpoint-00.json':{'serial_end':False}}]:
+                with self.subTest(changes=changes),self.assertRaises(ValueError):check(changes)
+            for name in metadata:
+                for field in ('started_ns','finished_ns'):
+                    value=metadata[name][field];metadata[name][field]=float(value)
+                    with self.subTest(field=field),self.assertRaises(ValueError):check()
+                    metadata[name][field]=value
+            for field in ('serial_end','capture_started_ns'):
+                value=stage[field];stage[field]=float(value)
+                with self.subTest(field=field),self.assertRaises(ValueError):check()
+                stage[field]=value
+            value=checkpoint['serial_end'];checkpoint['serial_end']=float(value)
+            with self.assertRaises(ValueError):check()
+            checkpoint['serial_end']=value
             with self.assertRaises(ValueError):check(owned=False)
     def test_actual_retained_connecting_frame_is_pending_not_committed(self):
         import os,json,hashlib
