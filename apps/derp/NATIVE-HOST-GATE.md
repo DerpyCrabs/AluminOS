@@ -513,3 +513,14 @@ component replay before Ctrl-up. Controlled pointer4/0 mutants reject. BOTH old
 guests remain failed, with no live park/selected-row/rename/copy/move acceptance.
 The real style/source association and older root blank-toolbar captures retain
 their component scope. Postmortems use `-B`; no old capsule/cache repair occurred.
+
+The source-only domain proposal is
+`artifacts/derp/native-files-domain01/host-plan01.json` SHA256
+`d7c9d2e461815b3f2cbdb2ae111d169fbd5a0f03b2e4a35668b244ccfd56dec2`.
+HOSTc518dd05… seals manifest1079dbfa…/source6edb20ae…. Actual HOST admission
+passes13 controls, replay02 passes17 component/style/retained-trace cases, and
+production02 retains the actual Rust/SDK proof with two failing mutants and one
+passing source extraction. All682 older listed files rehash unchanged. The
+proposed `native-files-domain-host01/capsule` is absent; preparation/build/guest
+authorizations are false. CompiledGUEST/data/UI/candidate and the381 preparer/style
+admission remain unchanged. This is not a retroactive workflow pass.
