@@ -78,3 +78,14 @@ The green02 fixture abort assumed a content-type/body on an empty404; it remains
 retained. `native-popup-{red01,green02,replay02}.log` preserves the historical
 popup regression/classification; no OS hit-region defect was inferred. All
 failed images, edited fixtures and raw results remain unchanged.
+
+A new preparation may explicitly select either reviewed initialized candidate:
+`--candidate contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411`
+or `contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d`.
+The closed id/hash pair and actual frozen descriptor must both match, and are
+recorded in the new capsule. Omission retains the historical c752 default;
+ambient candidate variables cannot change it. Run-prepared cannot override its
+sealed candidate. No new image, run or initialized-candidate native-hosting claim
+follows from this preparation-only support. Spark3 authentication11 passes,
+including wrong descriptor/unknown pin, unchanged default and replay override
+rejection; raw `artifacts/derp/native-host-candidate-{red01,green01,green02}.log`.

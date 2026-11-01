@@ -7,6 +7,16 @@ import hashlib,json,os,re,shlex,shutil,stat
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 CANDIDATE='c7526e62d5e19de1920c9a044a937ad596624409afa88214089acf5bbfae4674'
+CANDIDATES={
+    'gcrootdiagnostic01':CANDIDATE,
+    'contextinitialized-runtime01':'cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411',
+    'contextinitialized-reserve01':'099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d',
+}
+def candidate(selector):
+    if selector is None:selector='gcrootdiagnostic01@'+CANDIDATE
+    parts=selector.split('@')
+    if len(parts)!=2 or parts[0]not in CANDIDATES or parts[1]!=CANDIDATES[parts[0]]:raise ValueError('explicit closed native candidate required')
+    return parts
 FILES={'kernel','limine.conf','launch-contract','EFI/BOOT/BOOTAA64.EFI','boot-time','https-root.der','https-nonce','browser-resources.tar'}
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def regular(path):
@@ -23,17 +33,18 @@ def inventory(root):
         regular(path);result[path.relative_to(root).as_posix()]=sha(path)
     return result
 
-def prepare(invocation,template,out,kernel_sha):
+def prepare(invocation,template,out,kernel_sha,*,candidate_selector=None):
     if os.uname().machine!='aarch64':raise ValueError('assigned ARM KVM host required')
     invocation,template,out=map(lambda path:Path(path).absolute(),(invocation,template,out))
     if any(path.resolve()!=path for path in (invocation,template,out)):raise ValueError('canonical owned paths required')
     if not re.fullmatch('[0-9a-f]{64}',kernel_sha or ''):raise ValueError('explicit lowercase kernel SHA256 required')
     if not invocation.is_relative_to(ROOT/'target/xtask/logs') or not template.is_relative_to(ROOT/'target/xtask/logs'):raise ValueError('owned xtask invocation/template required')
     if not any(out.is_relative_to(ROOT/name) for name in ('target','artifacts')) or out.exists():raise ValueError('fresh ignored output required')
+    candidate_id,candidate_sha=candidate(candidate_selector)
     source=invocation/'source';manifest=json.loads((invocation/'source-manifest.json').read_text())['files']
     for name in ('kernel/src/derp_native.rs','kernel/src/browser_services.rs','xtask/https_fixture.py','board/qemu-virt/browser-gpu-launch-contract.txt'):
         verify(source/name,manifest[name])
-    verify(invocation/'browser-inputs/candidate-evidence/descriptor.json',CANDIDATE)
+    verify(invocation/'browser-inputs/candidate-evidence/descriptor.json',candidate_sha)
     fat=invocation/'build/aarch64/browser-gpu/fat';hashes=inventory(fat)
     if set(hashes)!=FILES or hashes['kernel']!=kernel_sha:raise ValueError('closed populated native FAT/kernel required')
     verify(invocation/'browser-kernel.elf',kernel_sha)
@@ -79,7 +90,7 @@ def prepare(invocation,template,out,kernel_sha):
     # No historical readiness stamp may qualify a newly owned fixture.
     (out/'https/ready').unlink(missing_ok=True)
     shutil.copyfile(source/'xtask/https_fixture.py',out/'fixture.py')
-    receipt={'version':1,'invocation':str(invocation),'template':str(template),'kernel_sha256':kernel_sha,'candidate_sha256':CANDIDATE,'image':hashes,'argv':args,'environment':env,'fixture_sha256':sha(out/'fixture.py'),'qemu_sha256':contract['qemu-sha256'],'source_manifest_sha256':sha(invocation/'source-manifest.json'),'preparer_sha256':sha(Path(__file__)),'guest_started':False}
+    receipt={'version':1,'invocation':str(invocation),'template':str(template),'kernel_sha256':kernel_sha,'candidate_sha256':candidate_sha,'candidate_selector':candidate_id+'@'+candidate_sha,'image':hashes,'argv':args,'environment':env,'fixture_sha256':sha(out/'fixture.py'),'qemu_sha256':contract['qemu-sha256'],'source_manifest_sha256':sha(invocation/'source-manifest.json'),'preparer_sha256':sha(Path(__file__)),'guest_started':False}
     (out/'prepared.json').write_text(json.dumps(receipt,indent=2)+'\n');return receipt
 
 def claim_run(out,prepared_sha):

@@ -13,12 +13,12 @@ def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 inputs=load('native_host_inputs',ROOT/'apps/derp/native_host_inputs.py');receipt=load('native_host_oracle',ROOT/'apps/derp/native_host_oracle.py');platform=load('native_platform',ROOT/'apps/derp/native_platform.py');shell=load('native_shell_oracle',ROOT/'scripts/shell_oracle.py');mode=load('native_qmp',ROOT/'scripts/test-gpu-mode.py');ppm=load('native_ppm',ROOT/'tests/desktop-ux/oracle.py');native=load('native_app_oracle',ROOT/'apps/derp/native_oracle.py');image=load('native_image_oracle',ROOT/'apps/derp/image_oracle.py')
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('output',type=Path);parser.add_argument('--invocation',type=Path);parser.add_argument('--template',type=Path);parser.add_argument('--kernel-sha256');parser.add_argument('--prepared-sha256');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--run-prepared',action='store_true');a=parser.parse_args();out=a.output.absolute()
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('output',type=Path);parser.add_argument('--invocation',type=Path);parser.add_argument('--template',type=Path);parser.add_argument('--kernel-sha256');parser.add_argument('--candidate',help='explicit closed ARM candidate id@sha256 for preparation only');parser.add_argument('--prepared-sha256');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--run-prepared',action='store_true');a=parser.parse_args();out=a.output.absolute()
     if a.prepare_only==a.run_prepared:parser.error('choose preparation only or run the reviewed prepared capsule')
     if a.prepare_only:
         if not all((a.invocation,a.template,a.kernel_sha256)):parser.error('preparation requires explicit invocation/template/kernel SHA256')
-        inputs.prepare(a.invocation,a.template,out,a.kernel_sha256);return
-    if any((a.invocation,a.template,a.kernel_sha256)):parser.error('run consumes only the reviewed prepared capsule')
+        inputs.prepare(a.invocation,a.template,out,a.kernel_sha256,candidate_selector=a.candidate);return
+    if any((a.invocation,a.template,a.kernel_sha256,a.candidate)):parser.error('run consumes only the reviewed prepared capsule')
     if os.uname().machine!='aarch64':raise ValueError('assigned ARM KVM required')
     if not any(out.is_relative_to(ROOT/name) for name in ('target','artifacts')):raise ValueError('owned ignored capsule required')
     if not re.fullmatch('[0-9a-f]{64}',a.prepared_sha256 or ''):parser.error('run requires the reviewed prepared.json SHA256')

@@ -7,6 +7,35 @@ spec=importlib.util.spec_from_file_location('native_host_inputs',Path(__file__).
 class Authentication(unittest.TestCase):
     def setUp(self):
         (inputs.ROOT/'target').mkdir(exist_ok=True);self.temp=tempfile.TemporaryDirectory(dir=inputs.ROOT/'target',prefix='native-host-inputs-');self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+    def test_explicit_candidate_selection_is_closed_and_legacy_default_is_preserved(self):
+        old='gcrootdiagnostic01@c7526e62d5e19de1920c9a044a937ad596624409afa88214089acf5bbfae4674'
+        eager='contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411'
+        reserve='contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d'
+        self.assertEqual(inputs.candidate(None),old.split('@'))
+        with patch.dict(os.environ,{'ALUMINOS_ARM_BROWSER_CANDIDATE':reserve}):self.assertEqual(inputs.candidate(None),old.split('@'))
+        for selector in (old,eager,reserve):self.assertEqual(inputs.candidate(selector),selector.split('@'))
+        for selector in ('',reserve+' ',reserve.replace('099c','099C'),reserve.replace('contextinitialized-reserve01','unknown'),reserve.split('@')[1],reserve.replace('099c','199c'),reserve+'@extra'):
+            with self.assertRaisesRegex(ValueError,'candidate'):inputs.candidate(selector)
+    def test_rejected_candidate_precedes_missing_input_and_does_not_create_output(self):
+        invocation=inputs.ROOT/'target/xtask/logs/not-a-fixture';out=self.root/'output'
+        with patch.object(inputs.os,'uname',return_value=SimpleNamespace(machine='aarch64')),self.assertRaisesRegex(ValueError,'candidate'):
+            inputs.prepare(invocation,invocation,out,'0'*64,candidate_selector='unknown@'+'0'*64)
+        self.assertFalse(out.exists())
+    def test_selected_initialized_candidate_still_requires_exact_actual_descriptor(self):
+        logs=inputs.ROOT/'target/xtask/logs';logs.mkdir(parents=True,exist_ok=True);temp=tempfile.TemporaryDirectory(dir=logs,prefix='native-host-candidate-');self.addCleanup(temp.cleanup);invocation=Path(temp.name)
+        import json,hashlib
+        names=('kernel/src/derp_native.rs','kernel/src/browser_services.rs','xtask/https_fixture.py','board/qemu-virt/browser-gpu-launch-contract.txt');manifest={}
+        for name in names:
+            path=invocation/'source'/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'actual source fixture');manifest[name]=hashlib.sha256(path.read_bytes()).hexdigest()
+        (invocation/'source-manifest.json').write_text(json.dumps({'files':manifest}));descriptor=invocation/'browser-inputs/candidate-evidence/descriptor.json';descriptor.parent.mkdir(parents=True);descriptor.write_bytes(b'wrong actual descriptor')
+        with patch.object(inputs.os,'uname',return_value=SimpleNamespace(machine='aarch64')),self.assertRaisesRegex(ValueError,'authenticated input changed'):
+            inputs.prepare(invocation,invocation,self.root/'output','0'*64,candidate_selector='contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d')
+        self.assertFalse((self.root/'output').exists())
+    def test_run_prepared_cannot_override_its_authenticated_candidate(self):
+        import subprocess,sys
+        output=self.root/'unprepared';command=[sys.executable,'-B',str(Path(__file__).parents[1]/'native_host.py'),str(output),'--run-prepared','--prepared-sha256','0'*64,'--candidate','contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d']
+        result=subprocess.run(command,capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,2);self.assertIn('run consumes only the reviewed prepared capsule',result.stderr);self.assertFalse(output.exists())
     def test_inventory_hashes_owned_regular_files_and_rejects_symlinks_and_special_files(self):
         tree=self.root/'fat';tree.mkdir();(tree/'kernel').write_bytes(b'actual owned bytes');self.assertEqual(inputs.inventory(tree),{'kernel':inputs.sha(tree/'kernel')});(tree/'link').symlink_to(tree/'kernel')
         with self.assertRaisesRegex(ValueError,'symlink'):inputs.inventory(tree)
