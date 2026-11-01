@@ -2,19 +2,33 @@
 import importlib.util,json,tempfile,unittest,copy
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('native_files_qualify',Path(__file__).with_name('native_files_qualify.py'));q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q)
+admission=q.load('qualifier_identity_controls',Path(__file__).parents[1]/'native_host_inputs.py')
+LEGACY='contextinitialized-reserve01@'+admission.CANDIDATES['contextinitialized-reserve01']
 class Contracts(unittest.TestCase):
     def test_basic_missing_or_arbitrary_dynamic_views_cannot_qualify(self):
-        prepared={'workflow':'files','candidate_selector':q.CANDIDATE,'candidate_sha256':q.CANDIDATE.split('@')[1],'frontend_manifest_sha256':q.FRONTEND,'library_manifest_sha256':q.LIBRARY,'library_files':6,'max_run_seconds':240}
+        prepared={'workflow':'files','candidate_selector':LEGACY,'candidate_sha256':LEGACY.split('@')[1],'frontend_manifest_sha256':q.FRONTEND,'library_manifest_sha256':q.LIBRARY,'library_files':6,'max_run_seconds':240}
         result={'workflow':'files','native_file_operations':{'complete':True,'all_roots_retired':True,'roots':[3,8,10,12,14,16]}}
         launches=''.join(f'derp-native launch view={view} status=0 producer=1 app={view-1} reopen=false\n'for view in [3,8,10,12,14,16])
-        self.assertEqual(q.file_contract(prepared,result,launches),[3,8,10,12,14,16])
+        self.assertEqual(q.file_contract(prepared,result,launches,LEGACY),[3,8,10,12,14,16])
         for section,key,value in [('prepared','workflow','basic'),('result','workflow','basic'),('prepared','candidate_selector','gcrootdiagnostic01@'+'a'*64),('prepared','frontend_manifest_sha256','0'*64),('prepared','max_run_seconds',241)]:
             p,r=copy.deepcopy(prepared),copy.deepcopy(result);(p if section=='prepared'else r)[key]=value
-            with self.assertRaises(ValueError):q.file_contract(p,r,launches)
+            with self.assertRaises(ValueError):q.file_contract(p,r,launches,LEGACY)
         for roots in ([3],[3,8,8,12,14,16],[3,8,10,12,14,99],[True,8,10,12,14,16]):
             r=copy.deepcopy(result);r['native_file_operations']['roots']=roots
-            with self.assertRaises(ValueError):q.file_contract(prepared,r,launches)
-        with self.assertRaises(ValueError):q.file_contract(prepared,{},launches)
+            with self.assertRaises(ValueError):q.file_contract(prepared,r,launches,LEGACY)
+        with self.assertRaises(ValueError):q.file_contract(prepared,{},launches,LEGACY)
+    def test_selected_identity_uses_actual_admission_pairs_descriptor_host_and_data(self):
+        for kernel,(source,name)in admission.GUEST_IDENTITIES.items():
+            digest=admission.CANDIDATES[name];selector=name+'@'+digest
+            prepared={'kernel_sha256':kernel,'source_manifest_sha256':source,'candidate_selector':selector,'candidate_sha256':digest}
+            guest={'kernel_sha256':kernel,'source_manifest_sha256':source,'candidate_selector':selector,'frontend_manifest_sha256':q.FRONTEND,'library_manifest_sha256':q.LIBRARY};host={'guest':guest};data={'candidate':selector}
+            self.assertEqual(q.selected_identity(prepared,admission,host,data,digest),selector)
+            for other_kernel,(other_source,other_name)in admission.GUEST_IDENTITIES.items():
+                if other_kernel==kernel:continue
+                for changed in ({'kernel_sha256':other_kernel},{'source_manifest_sha256':other_source},{'candidate_selector':other_name+'@'+admission.CANDIDATES[other_name]},{'candidate_sha256':admission.CANDIDATES[other_name]}):
+                    with self.assertRaises(ValueError):q.selected_identity({**prepared,**changed},admission,host,data,digest)
+            for badhost,baddata,baddescriptor in [({'guest':{**guest,'source_manifest_sha256':'0'*64}},data,digest),(host,{'candidate':'wrong'},digest),(host,data,'0'*64)]:
+                with self.assertRaises(ValueError):q.selected_identity(prepared,admission,badhost,baddata,baddescriptor)
     def test_every_dynamic_view_has_one_expected_root_text_or_image_role(self):
         roots=[3,9,11,13,15,16];views=list(range(3,18));reviews=[3,3,3,3,6,6,7,8,10,12,14,15,17];q.view_contract(roots,views,reviews)
         for changed in (views[:-1],views+[99],views[:-1]+[99]):

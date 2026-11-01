@@ -62,4 +62,89 @@ class PopupQueue(unittest.TestCase):
         frame=self.frame();server=[(650,53,360,376)];opened=self.regions(server)+self.proof(frame,server);select=len(opened)
         self.assertFalse(oracle.popup_ready(frame,opened,'server',0,shell,overlay_after=select))
         self.assertTrue(oracle.popup_ready(frame,opened+self.proof(frame,server),'server',0,shell,overlay_after=select))
+class SelectionReview(unittest.TestCase):
+    def run_review(self,decisions,*,identical=False,popup=True,late=False,raw=None):
+        import tempfile,json,time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        spec=importlib.util.spec_from_file_location('selection_review_host',Path(__file__).parents[1]/'native_host.py');host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
+        root=Path(__file__).resolve().parents[3]/'target';root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root,prefix='selection-review-')as temporary:
+            out=Path(temporary);clock=[10.0];captures=[];decisions=list(decisions);first=None;metadata={}
+            def capture(name):
+                started=int(clock[0]*1e9);captures.append(name);data=raw[0]if raw else(b'pending'if identical or len(captures)==1 else b'committed');(out/name).write_bytes(data);clock[0]+=.01;metadata[name]={'started_ns':started,'finished_ns':int(clock[0]*1e9)}
+                return host.ppm.parse_ppm(data)if raw else data
+            def sleep(_):
+                nonlocal first
+                checkpoint=json.loads((out/'selection-committed-checkpoint.json').read_text());identity={key:checkpoint[key]for key in ('capture','inspection_sequence','sha256')}
+                if first is None:first=identity
+                action=decisions.pop(0)if decisions else 'none';clock[0]+=.1
+                if late:clock[0]=12.0
+                if action=='none':return
+                record={**identity,'selected':'In AluminOS','switching':False};name='selection-committed-reviewed.json'
+                if action.startswith('refresh'):record=dict(identity);name='selection-committed-refresh.json'
+                if action=='refreshwronghash':record['sha256']='0'*64
+                elif action=='refreshwrongsequence':record['inspection_sequence']+=1
+                elif action=='old':record={**first,'selected':'In AluminOS','switching':False}
+                elif action=='wronghash':record['sha256']='0'*64
+                elif action=='wrongsequence':record['inspection_sequence']+=1
+                elif action=='boolsequence':record['inspection_sequence']=True
+                elif action=='pending':record['selected']='Connecting...';record['switching']=True
+                elif action=='both':(out/'selection-committed-refresh.json').write_text(json.dumps(identity))
+                (out/name).write_text(json.dumps(record))
+            fake=SimpleNamespace(monotonic=lambda:clock[0],monotonic_ns=lambda:int(clock[0]*1e9),sleep=sleep)
+            current=lambda frame,serial:oracle.popup_ready(frame,serial,'server',raw[2],shell,overlay_after=raw[3])if raw else popup
+            with patch.object(host,'time',fake):
+                try:record=host.review_native_selection(out,capture,lambda:raw[1]if raw else 'owned current popup',current,lambda:True,11.0)
+                finally:self.last_metadata=metadata;self.last_captures=captures;self.last_files={p.name:p.read_bytes()for p in out.iterdir()}
+            return record
+    def test_pending_refresh_then_explicit_committed_review_preserves_both_captures(self):
+        record=self.run_review(['refresh','accept']);self.assertEqual(record['inspection_sequence'],1)
+        for name in ['selection-committed-inspection-00.ppm','selection-committed-inspection-01.ppm','selection-committed-checkpoint-00.json','selection-committed-checkpoint-01.json','selection-committed-refresh-00.json']:self.assertIn(name,self.last_files)
+        self.assertEqual(len(self.last_captures),2)
+    def test_identical_pixels_do_not_reuse_capture_identity(self):
+        with self.assertRaisesRegex(ValueError,'not committed'):self.run_review(['refresh','old'],identical=True)
+        self.assertEqual(len(self.last_captures),2)
+        self.assertEqual(self.last_files['selection-committed-inspection-00.ppm'],self.last_files['selection-committed-inspection-01.ppm'])
+    def test_wrong_hash_sequence_pending_and_ambiguous_messages_reject(self):
+        for action in ['wronghash','wrongsequence','boolsequence','pending','both','refreshwronghash','refreshwrongsequence']:
+            with self.subTest(action=action),self.assertRaises(ValueError):self.run_review([action])
+    def test_timeout_after_refresh_keeps_original_deadline_and_stops_capture(self):
+        with self.assertRaises(TimeoutError):self.run_review(['refresh','none','none','none','none','none','none','none','none','none'])
+        self.assertEqual(len(self.last_captures),2)
+        with self.assertRaises(TimeoutError):self.run_review(['accept'],late=True)
+        self.assertEqual(len(self.last_captures),1)
+    def test_wrong_current_popup_rejects_before_review(self):
+        with self.assertRaisesRegex(ValueError,'current popup'):self.run_review(['accept'],popup=False)
+        self.assertNotIn('selection-committed-reviewed.json',self.last_files)
+    def test_offline_verifier_binds_same_refresh_records_and_window(self):
+        import json,tempfile,copy
+        from types import SimpleNamespace
+        spec=importlib.util.spec_from_file_location('selection_offline_controls',Path(__file__).with_name('native_files_qualify.py'));q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q)
+        checkpoint=self.run_review(['refresh','accept']);saved=dict(self.last_files);metadata=copy.deepcopy(self.last_metadata);stage={'capture':checkpoint['capture'],'serial_end':checkpoint['serial_end']}
+        root=Path(__file__).resolve().parents[3]/'target'
+        with tempfile.TemporaryDirectory(dir=root,prefix='selection-offline-')as directory:
+            out=Path(directory)
+            def check(changes=None,owned=True):
+                for name,data in saved.items():(out/name).write_bytes(data)
+                for name,change in (changes or {}).items():
+                    record=json.loads((out/name).read_text());record.update(change);(out/name).write_text(json.dumps(record))
+                return q.selection_review_contract(out,checkpoint,stage,metadata,'owned current popup',{'server-open':0,'select-in-os':1},SimpleNamespace(popup_ready=lambda *args,**kwargs:owned),None,lambda name:None)
+            self.assertEqual(check()['inspection_sequence'],1)
+            for changes in [{'selection-committed-reviewed.json':{'inspection_sequence':0}},{'selection-committed-reviewed.json':{'selected':'Connecting...'}},{'selection-committed-reviewed.json':{'sha256':'0'*64}},{'selection-committed-refresh-00.json':{'capture':checkpoint['capture']}},{'selection-committed-review-window.json':{'accepted_ns':12_000_000_000}},{'selection-committed-checkpoint-00.json':{'capture':checkpoint['capture']}}]:
+                with self.assertRaises(ValueError):check(changes)
+            with self.assertRaises(ValueError):check(owned=False)
+    def test_actual_retained_connecting_frame_is_pending_not_committed(self):
+        import os,json,hashlib
+        root=os.environ.get('ALUMINOS_SELECTION_REPLAY')
+        if root is None:self.skipTest('actual retained capsule path required')
+        root=Path(root);checkpoint=json.loads((root/'selection-committed-checkpoint.json').read_text());data=(root/Path(checkpoint['capture']).name).read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(),'671cda945fe1a9b3d9faa6abdb5496b2fe44a06a69fb579411e8895473f9ad26')
+        spec=importlib.util.spec_from_file_location('selection_raw_ppm',Path(__file__).resolve().parents[3]/'tests/desktop-ux/oracle.py');ppm=importlib.util.module_from_spec(spec);spec.loader.exec_module(ppm)
+        frame=ppm.parse_ppm(data);before=ppm.parse_ppm((root/'selected-before-click.ppm').read_bytes());crop=lambda f:b''.join(f[2][(y*1024+674)*3:(y*1024+982)*3]for y in range(150,184))
+        self.assertNotEqual(crop(frame),crop(before),'old any-change predicate accepted actual Connecting frame')
+        stages=json.loads((root/'stages.json').read_text());serial=(root/'serial.log').read_text(errors='replace')[:stages['native-selection']['serial_end']];actions=json.loads((root/'actions.json').read_text());raw=(data,serial,actions['server-open'],actions['select-in-os'])
+        with self.assertRaisesRegex(ValueError,'not committed'):self.run_review(['pending'],raw=raw)
+        with self.assertRaises(TimeoutError):self.run_review(['refresh'],raw=raw)
+        self.assertEqual(len(self.last_captures),2)
 if __name__=='__main__':unittest.main()

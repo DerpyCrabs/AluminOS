@@ -16,6 +16,33 @@ def image_point(frame,driver,view,icon_row):
     # Files uses the same fresh normal-listing gate as every measured row.
     return driver.row(view,driver.names(''),'arm-colors.png')if driver is not None else(200,icon_row(frame,'image'))
 
+def review_native_selection(out,capture,text,popup,alive,deadline):
+    # A changed crop is only a candidate. Inspection may observe Connecting;
+    # refresh through the same peer without replaying input or renewing time.
+    sequence=0;reviewed=out/'selection-committed-reviewed.json';refresh=out/'selection-committed-refresh.json'
+    window={'started_ns':time.monotonic_ns(),'deadline_ns':int(deadline*1_000_000_000)};window_path=out/'selection-committed-review-window.json';window_path.write_text(json.dumps(window,indent=2)+'\n')
+    while True:
+        if not alive()or time.monotonic()>=deadline:raise TimeoutError('actual committed native selection review')
+        name=f'selection-committed-inspection-{sequence:02}.ppm';frame=capture(name);serial=text()
+        if not popup(frame,serial):raise ValueError('selection review lacks current popup ownership/raster')
+        checkpoint={'capture':name,'inspection_sequence':sequence,'sha256':inputs.sha(out/name),'serial_end':len(serial)}
+        raw=json.dumps(checkpoint,indent=2)+'\n'
+        (out/f'selection-committed-checkpoint-{sequence:02}.json').write_text(raw);(out/'selection-committed-checkpoint.json').write_text(raw)
+        while not reviewed.exists()and not refresh.exists():
+            if not alive()or time.monotonic()>=deadline:raise TimeoutError('actual committed native selection review')
+            time.sleep(.1)
+        if not alive()or time.monotonic()>=deadline:raise TimeoutError('actual committed native selection review')
+        identity={key:checkpoint[key]for key in ('capture','inspection_sequence','sha256')}
+        if reviewed.exists():
+            record=json.loads(reviewed.read_text(),object_pairs_hook=inputs.bundle.closed_object)
+            if refresh.exists()or type(record.get('inspection_sequence'))is not int or record.get('switching')is not False or record!={**identity,'selected':'In AluminOS','switching':False}:raise ValueError('native popup selection not committed/rendered')
+            window['accepted_ns']=time.monotonic_ns()
+            if window['accepted_ns']>=window['deadline_ns']:raise TimeoutError('actual committed native selection review')
+            window_path.write_text(json.dumps(window,indent=2)+'\n');return checkpoint
+        record=json.loads(refresh.read_text(),object_pairs_hook=inputs.bundle.closed_object)
+        if type(record.get('inspection_sequence'))is not int or record!=identity:raise ValueError('stale native selection refresh')
+        refresh.rename(out/f'selection-committed-refresh-{sequence:02}.json');sequence+=1
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('output',type=Path);parser.add_argument('--invocation',type=Path);parser.add_argument('--template',type=Path);parser.add_argument('--kernel-sha256');parser.add_argument('--candidate',help='explicit closed ARM candidate id@sha256 for preparation only');parser.add_argument('--workflow',choices=('basic','files'));parser.add_argument('--data-receipt',type=Path);parser.add_argument('--data-sha256');parser.add_argument('--host-manifest',type=Path);parser.add_argument('--host-sha256');parser.add_argument('--prepared-sha256');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--run-prepared',action='store_true');a=parser.parse_args();out=a.output.absolute()
     if a.prepare_only==a.run_prepared:parser.error('choose preparation only or run the reviewed prepared capsule')
@@ -163,11 +190,15 @@ def main():
                     width,height,pixels=frame;return b''.join(pixels[(y*width+674)*3:(y*width+982)*3]for y in range(150,184))
                 selected_action=anchor('select-in-os');click(720,388)
                 wait('native-selection',lambda f,s:popup(f,s,'server',server_open,selected_action)and selection_pixels(f)!=selection_pixels(before_selection))
-                selected_capture=out/stages['native-selection']['capture'];selected_sha=inputs.sha(selected_capture);(out/'selection-committed-checkpoint.json').write_text(json.dumps({'capture':str(selected_capture),'sha256':selected_sha},indent=2)+'\n');deadline=files.bounded_deadline(time.monotonic(),60,run_deadline)
-                while not (out/'selection-committed-reviewed.json').exists():
-                    if process.poll()is not None or 'TEST FAIL'in text()or time.monotonic()>deadline:raise TimeoutError('actual committed native selection review')
-                    time.sleep(.2)
-                if json.loads((out/'selection-committed-reviewed.json').read_text())!={'sha256':selected_sha,'selected':'In AluminOS','switching':False}:raise ValueError('native popup selection not committed/rendered')
+                if workflow['workflow']=='files':
+                    checkpoint=review_native_selection(out,capture,text,lambda f,s:popup(f,s,'server',server_open,selected_action),lambda:process.poll()is None and 'TEST FAIL'not in text(),files.bounded_deadline(time.monotonic(),60,run_deadline))
+                    stages['native-selection']={'capture':checkpoint['capture'],'serial_end':checkpoint['serial_end'],'capture_started_ns':observations[checkpoint['capture']]['started_ns']};(out/'stages.json').write_text(json.dumps(stages,indent=2)+'\n')
+                else:
+                    selected_capture=out/stages['native-selection']['capture'];selected_sha=inputs.sha(selected_capture);(out/'selection-committed-checkpoint.json').write_text(json.dumps({'capture':str(selected_capture),'sha256':selected_sha},indent=2)+'\n');deadline=files.bounded_deadline(time.monotonic(),60,run_deadline)
+                    while not (out/'selection-committed-reviewed.json').exists():
+                        if process.poll()is not None or 'TEST FAIL'in text()or time.monotonic()>deadline:raise TimeoutError('actual committed native selection review')
+                        time.sleep(.2)
+                    if json.loads((out/'selection-committed-reviewed.json').read_text())!={'sha256':selected_sha,'selected':'In AluminOS','switching':False}:raise ValueError('native popup selection not committed/rendered')
                 dismissed_action=anchor('server-dismiss');tap('esc');wait('native-selected-dismissed',lambda f,s:popup(f,s,None,dismissed_action)and loaded(f,s,1))
                 launcher_open=anchor('launcher-open');click(85,20);wait('launcher',lambda f,s:popup(f,s,'launcher',launcher_open));click(180,310)
                 frame=wait('native-library',lambda f,s:native.ready_for_view(s,3)and receipt.response(s,'GET','/api/config')and receipt.response(s,'GET','/api/files?virtual_browser=true&dir=&offset=0')and loaded(f,s,3)and icon_row(f,'text')and icon_row(f,'image'),45);result['native_library']=True
