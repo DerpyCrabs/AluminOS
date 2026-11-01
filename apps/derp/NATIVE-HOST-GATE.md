@@ -350,3 +350,14 @@ This is source/replay verification only: the new focus click has not executed
 in a guest. Both failed capsules, their raw evidence and compiledGUEST6e/d56,
 candidate099, frontend608, Library760 and UI9c5 remain unchanged. No new capsule,
 image, build or guest is authorized by this checkpoint.
+
+The subsequent source-only plan is
+`artifacts/derp/native-files-focus01/host-plan01.json` SHA256
+`a7eb68c56117d4cd7e4eaedac8f5189fe2a0b2e8e40b8a6036e09092032df372`.
+It seals HOST revision c161778d… with manifest9eca6fcc… and source53782e28…;
+actual admission passes13 cases and replay05 retains the final14 executed source
+hashes. Both failed evidence sets rehash all194+189 files unchanged. The proposed
+`native-files-focus-host01/capsule` is absent; preparation/build/guest flags are
+false. Additional retained setup failures are a short revision rejected before
+admission and a plan script's initially incorrect log location. Corrected source
+controls/proposal creation do not grant a physical focus or file-workflow pass.
