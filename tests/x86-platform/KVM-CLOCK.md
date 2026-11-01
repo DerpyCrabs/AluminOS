@@ -162,3 +162,44 @@ Spark2 in `artifacts/x86-context/image16-prep/` and `image16/`, and on mind in
 Recipes refuse reused output trees. Failed prep01 (patch backup rejected by the
 closed-set guard) and qualification01 (Cargo OUT_DIR fingerprint normalization)
 remain beside the passing prep02/qualification02 evidence. No default changed.
+
+## Image16 bounded guest qualification
+
+The single authorized mind run passed20 physical cycles, all six palettes,
+retirement/reopen4 and458 stages, followed by same-peer quit/reap0. Retained-frame
+replay independently passed all160 clear/type phases using actual target-window
+completion, current editor selection and fresh body/overlay/rendered change.
+View4 reopened with native status0; the theme error branch did not fire.
+
+Actual initial KVM pairing reported status0/reason1. A separate status0/reason2
+sample was recorded at450007643890ns from the source origin. The reviewed Rust
+final validator returned `qualified:true` over9 native records/9507 continuous
+serial reads and479497421079ns host elapsed. Maximum actual polling interval was
+75658935ns; last read to final qualification finish was29831921ns. Clock quit,
+observer and owned-cleanup error sets were empty. QMP records one quit followed
+by SHUTDOWN and ACK; the fixture was owned-terminated/reaped (-15).
+
+The separately named diagnostic-copy runner differs at exactly two native-failure
+checks: preserve the original serial error, attempt same-peer diagnostics before
+raising, retain diagnostic failures. Extracted production wait() controls passed
+both markers/pre- and post-capture, diagnostic exceptions, success and timeout.
+Original helper `ea606124...`, copied/executed helper `f6e7327c...`, validator
+`5b0ffbc2...`; complete hashes/closed host sets are in the once-only receipt.
+Post-run audit confirms the original frozen host, diagnostic copy, image, ELF
+and tool unchanged; only the owned runtime FAT boot timestamp was refreshed.
+
+All raw output remains in the mind owned tree at
+`target/image16-diagnostic-copy/AluminOS-platform-20261031-d4420fc8/artifacts/platform/x86-workspace-clock20-16`.
+Claim, argv, native-input audit, observer metrics, post-run pins and lossless
+capture encodings are under `artifacts/platform/clock-image16-launch01/`;
+diagnostic regression/diff/closed-copy receipt under
+`artifacts/platform/clock-image16-diagnostic-prep01/`. Input audit SHA256:
+`a0c093fff33adb72c5d7302b146839bc4cdc6bd4bbc1fcd9117f15f50b44e889`.
+The initial prelaunch bytecode-audit failure/cache is quarantined separately;
+no guest was started by it. Original failures15/14/05 remain retained.
+
+Inspected actual stack-resume input, cycle20 simultaneous tiled c/Source:c,
+default-light palette and fresh empty reopened view4 captures. Parent separately
+inspected the tiled/reopened captures and actual validator/QMP/cleanup receipts.
+This qualifies only this pinned native000867+fresh-clock single-CPU image16,
+not general stability, historical fatal causality or any default promotion.
