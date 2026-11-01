@@ -72,7 +72,7 @@ impl Selection {
                 PathBuf::from(required("ALUMINOS_ARM_TRIAL_STORE")?)
             },
             crate::Arch::X86_64=>{
-                if required("ALUMINOS_X86_BROWSER_CANDIDATE")?!=crate::x86_candidate::CANDIDATE{return Err("desktop media requires the separate exact x86 CPU presentation candidate".into());}
+                if ![crate::x86_candidate::CANDIDATE,crate::x86_candidate::BROWSER_CLOSE_CANDIDATE,crate::x86_candidate::IMAGE_REQUEST_CANDIDATE].contains(&required("ALUMINOS_X86_BROWSER_CANDIDATE")?.as_str()){return Err("desktop media requires an exact x86 desktop candidate".into());}
                 PathBuf::from(required("ALUMINOS_X86_TRIAL_STORE")?)
             },
         };

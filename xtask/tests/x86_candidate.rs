@@ -1,5 +1,31 @@
 use xtask::x86_candidate::{select,freezer,CANDIDATE,CPU_PRESENTATION_CANDIDATE,HANDOFF_CANDIDATE,CONTEXT_CANDIDATE,ORIGINAL};
 #[test]
+fn browser_close_candidate_is_exact_and_explicit_for_x86_desktop() {
+    use xtask::{Arch,desktop_media::{Selection,AUDIO_SHA,X86_AUDIO_SHA,ORIGIN}};
+    use xtask::x86_candidate::{BROWSER_CLOSE_CANDIDATE,IMAGE_REQUEST_CANDIDATE};
+    for candidate in [BROWSER_CLOSE_CANDIDATE,IMAGE_REQUEST_CANDIDATE] {
+    let store=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+    assert!(select(true,false,Some(candidate.into()),Some(store)).unwrap().is_some());
+    assert!(select(true,false,Some(candidate.into()),None).is_err());
+    assert!(freezer(&format!("{}@{}",candidate.split('@').next().unwrap(),"0".repeat(64))).is_err());
+    assert_eq!(freezer(candidate).unwrap(),"toolchains/cxx/x86-browser-close/inputs.py");
+    let inputs=|key:&str|match key {
+        "ALUMINOS_DERP_ORIGIN"=>Some(ORIGIN.into()),
+        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/audio.o@{X86_AUDIO_SHA}")),
+        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(candidate.into()),
+        "ALUMINOS_X86_TRIAL_STORE"=>Some("/owned/store".into()),
+        "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
+        "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),_=>None,
+    };
+    Selection::from_lookup_for_arch(Arch::X86_64,inputs).unwrap();
+    assert!(Selection::from_lookup_for_arch(Arch::Aarch64,|key|match key {
+        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/audio.o@{AUDIO_SHA}")),
+        "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(candidate.into()),
+        "ALUMINOS_ARM_TRIAL_STORE"=>Some("/owned/store".into()),_=>inputs(key),
+    }).is_err());
+    }
+}
+#[test]
 fn candidate_never_reuses_arm_selection_or_silently_ignores_original_inputs() {
     let store=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
     assert!(select(true,false,Some(CANDIDATE.into()),Some(store.clone())).unwrap().is_some());

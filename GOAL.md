@@ -20,6 +20,8 @@ Add a regression and a focused patch for each confirmed bug. This supersedes
 older blanket prohibitions on browser-engine edits for this scope; unrelated
 algorithm substitutions and benchmark-specific changes remain prohibited.
 Native Linux reproduction on this desktop is authorized without a VM.
+New harnesses and orchestration use Bun and TypeScript; use ts-rs for shared
+Rust/TypeScript contracts instead of adding further Python runner layers.
 
 ## Active continuous improvement goal (2026-10-31, latest request)
 
