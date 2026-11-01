@@ -282,6 +282,33 @@ with `python3 -B tests/input-latency/test_cpu_cost.py`. The original exact
 matrix drivers remain under ignored `target/run_latency_comparison03.py` and
 `target/cpu-cost-stage/run_{cpu,noinput}03.py`; use fresh output directories.
 
+## Remaining default-admission gates
+
+At Activity03 source053, the valid `IdleReadiness::Quiescent { next_deadline: None }`
+path returned `Error::MissingDeadline` in `primary_idle::try_once`; the browser
+dispatcher's `require` treated it as fatal. Legacy explicitly keeps bounded
+foreground service alive without a deadline. Finite-timer03 qualification
+cannot cover that ordinary state. Before default activation, separately review
+a no-new-sleep-authority fallback (parent-owned followup) and exercise no-deadline→runnable/IRQ/rearm
+transitions without fabricated periodic deadlines or callback changes.
+
+The original 50ms DOM-marker gate remains failed; the unchanged 100ms textarea
+debounce cannot be tuned away. First-visible-glyph timing needs its separate
+unchanged-fixture/actual-glyph endpoint. A single passing nonregression triplet
+does not establish a universal latency bound or justify pooling failed runs.
+
+The new JS-initialized presentation runtime and reserve composition still need
+their own full workload acceptance ([Memory05](../desktop-ux/MEMORY05.md)).
+Memory05 deliberately uses legacy idle; it cannot promote activity idle.
+Current-runtime combined activity qualification must also preserve input while
+PCM advances, pause/resume/replay, full source extent/waveform and rendered
+Ended, cancel→audio retirement→FIFO/closed→fresh reopen, and actual video output.
+Retain silent-gap results against the worse control plus one 10ms PCM period,
+the 1s visible-progress watchdog, and supported→small-mode suspension→same-size
+recovery/close with the existing 3s budget. Normal observer-disabled behavior,
+ownership completion and matched delivered work must pass; CPU savings alone
+cannot qualify them. None of these results establishes Linux superiority.
+
 ## Reproduction
 
 The later event-only fallback fixes a separate normal-state correctness defect:

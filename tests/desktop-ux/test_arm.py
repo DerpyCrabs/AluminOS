@@ -140,24 +140,37 @@ class ArmProvisioning(unittest.TestCase):
         with self.assertRaises(ValueError):arm.selection(arm.RESERVE_COMMIT_CANDIDATE)
         with self.assertRaises(ValueError):arm.selection(arm.RESERVE_COMMIT_CANDIDATE,Path('relative'))
         rust=(arm.ROOT/'xtask/src/desktop_media.rs').read_text()
-        for name in ['CANDIDATE','RESERVE_COMMIT_CANDIDATE']:
+        for name in ['CANDIDATE','RESERVE_COMMIT_CANDIDATE','MEMORY_RUNTIME_CANDIDATE','MEMORY_RESERVE_CANDIDATE']:
             self.assertEqual(re.search(r'pub const '+name+r':&str="([^"]+)"',rust)[1],getattr(arm,name))
 
+    def test_memory05_exact_pair_needs_store_and_preserves_allocator_labels(self):
+        for candidate,policy in [(arm.MEMORY_RUNTIME_CANDIDATE,'eager'),(arm.MEMORY_RESERVE_CANDIDATE,'reserve/commit')]:
+            self.assertEqual(arm.selection(candidate,Path('/owned/store')),(candidate,Path('/owned/store')))
+            self.assertEqual(arm.allocator_policy(candidate),policy)
+            for store in [None,Path('relative')]:
+                with self.assertRaises(ValueError):arm.selection(candidate,store)
+            for bad in [candidate.upper(),candidate[:-1]+'0',candidate.split('@')[0],candidate.replace('01@','02@')]:
+                with self.assertRaises(ValueError):arm.selection(bad,Path('/owned/store'))
+        self.assertEqual(arm.allocator_policy(arm.CANDIDATE),'eager')
+        self.assertEqual(arm.allocator_policy(arm.RESERVE_COMMIT_CANDIDATE),'reserve/commit')
+
     def test_wrong_isa_and_descriptor_hash_reject_before_kvm_or_build(self):
-        with patch.object(arm.platform,'machine',return_value='x86_64'),patch.object(arm,'sha') as digest:
-            with self.assertRaises(RuntimeError):arm.inspect('/assets',candidate=arm.RESERVE_COMMIT_CANDIDATE,trial_store=Path('/owned/store'))
-            digest.assert_not_called()
-        with patch.object(arm.platform,'machine',return_value='aarch64'),patch.object(arm,'inputs',return_value={'candidate':Path('/descriptor')}),patch.object(arm,'sha',return_value='0'*64),patch.object(arm.os,'open') as kvm:
-            with self.assertRaisesRegex(ValueError,'input mismatch: candidate'):
-                arm.inspect('/assets',candidate=arm.RESERVE_COMMIT_CANDIDATE,trial_store=Path('/owned/store'))
-            kvm.assert_not_called()
+        for candidate in [arm.RESERVE_COMMIT_CANDIDATE,arm.MEMORY_RUNTIME_CANDIDATE,arm.MEMORY_RESERVE_CANDIDATE]:
+            with patch.object(arm.platform,'machine',return_value='x86_64'),patch.object(arm,'sha') as digest:
+                with self.assertRaises(RuntimeError):arm.inspect('/assets',candidate=candidate,trial_store=Path('/owned/store'))
+                digest.assert_not_called()
+            with patch.object(arm.platform,'machine',return_value='aarch64'),patch.object(arm,'inputs',return_value={'candidate':Path('/descriptor')}),patch.object(arm,'sha',return_value='0'*64),patch.object(arm.os,'open') as kvm:
+                with self.assertRaisesRegex(ValueError,'input mismatch: candidate'):
+                    arm.inspect('/assets',candidate=candidate,trial_store=Path('/owned/store'))
+                kvm.assert_not_called()
         with patch.object(arm,'inspect') as inspect,patch.object(arm,'ignored') as output:
             with self.assertRaises(ValueError):arm.build('/assets','/output',candidate='wrong')
             inspect.assert_not_called();output.assert_not_called()
 
     def test_actual_build_plan_forwards_explicit_candidate_and_equal_legacy_policy(self):
-        for candidate,store in [(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials'),
-                                (arm.RESERVE_COMMIT_CANDIDATE,Path('/owned/immutable-store'))]:
+        for candidate,store in [(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials')]+[
+                (candidate,Path('/owned/immutable-store')) for candidate in
+                [arm.RESERVE_COMMIT_CANDIDATE,arm.MEMORY_RUNTIME_CANDIDATE,arm.MEMORY_RESERVE_CANDIDATE]]:
             with tempfile.TemporaryDirectory(dir=arm.ROOT/'target',prefix='arm-candidate-plan-') as directory:
                 with patch.dict(os.environ,{'CARGO_HOME':'/owned/cache','ALUMINOS_NATIVE_IDLE_POLICY':'deadline'}),patch.object(arm,'inspect',return_value={}) as inspect,patch.object(arm.subprocess,'run',side_effect=RuntimeError('captured plan')) as child:
                     with self.assertRaisesRegex(RuntimeError,'captured plan'):

@@ -82,3 +82,15 @@ controls (one existing ignored) pass remotely. Logs are respectively
 `cargo +nightly-2026-10-26 test -p xtask --test desktop_media`, two build jobs.
 Matched workload images are retained in `target/memory01/build-{eager,reserve}/`;
 both initial display-preflight failures remain there without workload claims.
+
+`compose-runtime-reserve.py RUNTIME DONOR BASELINE SDK NEW_OUTPUT ID` stages a
+distinct Memory05 derivative on the assigned Spark1 checkout. It pins cb26,
+a809 and d931, requires cb26's entire libc to equal d931, then copies only the
+two authenticated allocator occurrences using the reviewed occurrence-preserving
+archive helper. Every other runtime leaf stays byte-identical; descriptors and
+defaults remain unaccepted/unchanged. Run the five pure guards with
+`python3 -B toolchains/cxx/libc-rpmalloc/test_runtime_reserve.py`.
+The exact derivative, freezer receipts and prospective full-workflow gates are
+recorded in [Memory05](../../../tests/desktop-ux/MEMORY05.md). Composition does
+not authorize a guest before parent source/candidate/plan review and runtime20
+release.

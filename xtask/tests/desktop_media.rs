@@ -2,6 +2,35 @@ use std::path::Path;
 use xtask::{Arch,ImageCase};
 
 #[test]
+fn memory05_pair_is_exact_explicit_and_arm_only() {
+    use xtask::desktop_media::{CANDIDATE,MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE,Selection,validate_arm_candidate};
+    assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
+    for candidate in [MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE] {
+        validate_arm_candidate(candidate).unwrap();
+        for bad in [candidate.to_uppercase(),format!("{}0",&candidate[..candidate.len()-1]),candidate.split('@').next().unwrap().into()] {
+            assert!(validate_arm_candidate(&bad).is_err());
+        }
+        let inputs=|key:&str|match key {
+            "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
+            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/normal.o@{}",xtask::desktop_media::AUDIO_SHA)),
+            "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(candidate.into()),
+            "ALUMINOS_ARM_TRIAL_STORE"=>Some("/owned/store".into()),
+            "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
+            "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),
+            _=>None,
+        };
+        Selection::from_lookup(inputs).unwrap();
+        assert!(Selection::from_lookup(|key|if key=="ALUMINOS_ARM_TRIAL_STORE"{None}else{inputs(key)}).is_err());
+        assert!(Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
+            "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
+            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
+            "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(candidate.into()),
+            _=>None,
+        }).is_err());
+    }
+}
+
+#[test]
 fn reserve_commit_selection_is_exact_and_preserves_original_default() {
     use xtask::desktop_media::{CANDIDATE,RESERVE_COMMIT_CANDIDATE,validate_arm_candidate};
     assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");

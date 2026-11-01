@@ -7,8 +7,10 @@ pub const AUDIO_SHA:&str="a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540ae
 pub const X86_AUDIO_SHA:&str="e2b68f5f4966a37abdf1f6c199f89dda03168123cc6cfd09ca645f0c4de3ff33";
 pub const CANDIDATE:&str="osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c";
 pub const RESERVE_COMMIT_CANDIDATE:&str="osreservecommit-perf01@a809f323dfa9ec3a79dd6a3ef5804e287674cc5a90fc76a118e6bb4762addc42";
+pub const MEMORY_RUNTIME_CANDIDATE:&str="contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411";
+pub const MEMORY_RESERVE_CANDIDATE:&str="contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d";
 pub fn validate_arm_candidate(value:&str)->Result<(),String> {
-    if [CANDIDATE,RESERVE_COMMIT_CANDIDATE].contains(&value) {Ok(())}
+    if [CANDIDATE,RESERVE_COMMIT_CANDIDATE,MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE].contains(&value) {Ok(())}
     else {Err("desktop media requires an exact explicitly admitted ARM closure candidate".into())}
 }
 /// Explicit diagnostic kernel only. Hardware, C++ object and closure stay pinned.
