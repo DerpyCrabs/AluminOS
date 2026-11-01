@@ -2,6 +2,9 @@ use aluminos_derp_desktop::*;
 use aluminos_derp::{Windows,Target,Kind,ViewId,Error};
 use aluminos_desktop::{Desktop,shell::Registry};
 use std::cell::{RefCell,Cell};
+// Both exported-boundary fixtures share the ONE Runtime entry guard. Their
+// thread-local fake owner identities must not concurrently claim that owner.
+static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
 thread_local! {
     static STATE:RefCell<Option<(Windows,Desktop,Registry)>>=const{RefCell::new(None)};
     static OWNER:Cell<bool>=const{Cell::new(true)};
@@ -43,6 +46,7 @@ unsafe impl NativeServices for Backend {
 }
 #[test]
 fn caller_owned_snapshot_converts_the_installed_capability_scalar(){
+    let _fixture=TEST_LOCK.lock().unwrap();
     for installed in [false,true]{NATIVE_AVAILABLE.with(|available|available.set(installed));let mut output=connection::Output::default();
         // SAFETY: aligned local demand output, with zero-capacity buffers.
         assert_eq!(unsafe{RUNTIME.connection_into(2,&mut output)},Err(aluminos_derp::connection::Failure::Capacity));
@@ -55,6 +59,7 @@ aluminos_derp_desktop::export_derp!(RUNTIME);
 fn bytes(s:&str)->Bytes {Bytes{data:s.as_ptr(),size:s.len()}}
 #[test]
 fn actual_exports_admit_owner_validate_ranges_and_reject_retired_views() {
+    let _fixture=TEST_LOCK.lock().unwrap();
     use aluminos_desktop::shell::WindowRole;
     // Browser shares the composition-owned registry with the apps.
     let mut d=Desktop::new(1024,768).unwrap();let mut r=Registry::new(10);
