@@ -706,3 +706,5 @@ version = 1
 "ui/desktop/tests/focus_transaction.rs" = 7 # Test-only allocator ordinal rejection for atomic focus publication.
 
 "ui/desktop/tests/output_transaction.rs" = 7 # Test-only allocation ordinals for atomic output resize.
+
+"ui/desktop/tests/pointer_transaction.rs" = 7 # Test-only allocation ordinals for balanced native pointer transactions.

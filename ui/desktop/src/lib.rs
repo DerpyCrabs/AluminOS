@@ -60,6 +60,7 @@ pub struct Desktop {
     cursor: NodeId,
     cursor_image: Image,
     cursor_plane: bool,
+    deferred_cursor_damage:Option<Rect>,
     width: u32,
     height: u32,
     axes: [Option<i32>; 2],
@@ -110,6 +111,7 @@ impl Desktop {
             cursor,
             cursor_image: cursor_image()?,
             cursor_plane: false,
+            deferred_cursor_damage:None,
             width,
             height,
             axes: [None, None],
@@ -141,12 +143,25 @@ impl Desktop {
         for node in [self.background,self.cursor,self.shell_overlay] {self.scene.get(node)?;}
         self.scene.update(self.background,solid(Rect{x:0,y:0,width,height},Color::rgba(24,28,38,255)))?;
         for edit in edits {self.commit_window_bounds(edit)?;}
-        self.width=width;self.height=height;self.reset_pointer()?;
+        self.width=width;self.height=height;self.commit_pointer_reset()?;self.deferred_cursor_damage=None;
         self.commit_shell_regions(prepared)?;self.damage=damage;Ok(changed)
     }
     /// End native drag/capture without changing retained windows or output.
     /// A resumed output requires fresh absolute reports for both axes.
     pub fn reset_pointer(&mut self)->Result<(),Error> {
+        self.scene.get(self.cursor)?;
+        let pending=match (self.deferred_cursor_damage,self.cursor_bounds()) {
+            (Some(_),Some(_))=>Some(Rect{x:0,y:0,width:self.width,height:self.height}),
+            (Some(r),_)|(_,Some(r))=>Some(r),_=>None,
+        };
+        match self.prepare_damage(pending.into_iter()) {
+            Ok(damage)=>{if let Some(damage)=damage {self.damage=damage;}self.deferred_cursor_damage=None;},
+            Err(Error::NoSpace)=>self.deferred_cursor_damage=pending,
+            Err(error)=>return Err(error),
+        }
+        self.commit_pointer_reset()
+    }
+    fn commit_pointer_reset(&mut self)->Result<(),Error> {
         self.axes=[None,None];self.primary=false;self.capture=None;
         self.scene.update(self.cursor,Node::group())?;Ok(())
     }
@@ -350,11 +365,13 @@ impl Desktop {
     }
     /// Select an independent display cursor plane without changing input routing.
     pub fn set_cursor_plane(&mut self, enabled: bool) -> Result<(), Error> {
-        self.invalidate_cursor();
-        self.cursor_plane = enabled;
-        if enabled { self.scene.update(self.cursor, Node::group())?; }
-        else { self.move_pointer(); }
-        Ok(())
+        self.scene.get(self.cursor)?;
+        let point=self.pointer().filter(|_|!enabled);
+        let new=point.map(|p|Rect{x:p.x,y:p.y,width:CURSOR_WIDTH,height:CURSOR_HEIGHT});
+        let damage=self.prepare_damage([self.deferred_cursor_damage,self.cursor_bounds(),new].into_iter().flatten())?;
+        let mut node=Node::group();if let Some(p)=point {node.position=p;node.content=Content::Image(self.cursor_image.clone());}
+        self.scene.update(self.cursor,node)?;self.cursor_plane=enabled;
+        if let Some(damage)=damage {self.damage=damage;}self.deferred_cursor_damage=None;Ok(())
     }
     /// Release the scene reader before an exclusive system paint interval.
     pub fn clear_content(&mut self, id: WindowId) -> Result<(), Error> {
@@ -566,80 +583,57 @@ impl Desktop {
     pub fn render_pending(&mut self, frame: &mut Frame) -> Result<Vec<Rect>,Error> {
         if frame.width()!=self.width || frame.height()!=self.height {return Err(Error::InvalidFrame);}
         if self.shell_regions_dirty {self.refresh_shell_regions(false)?;}
+        if let Some(rect)=self.deferred_cursor_damage {
+            if let Some(damage)=self.prepare_damage(core::iter::once(rect))? {self.damage=damage;}
+            self.deferred_cursor_damage=None;
+        }
         CpuRenderer.render_damage(&self.scene,frame,&self.damage)?;
         Ok(core::mem::take(&mut self.damage))
     }
-    fn invalidate_cursor(&mut self) {
-        if let Ok(node)=self.scene.get(self.cursor) {
-            let size=match &node.content {Content::Solid{width,height,..}=>Some((*width,*height)),
-                Content::Image(image)=>Some((image.width(),image.height())),_=>None};
-            if let Some((width,height))=size {self.invalidate(Rect{x:node.position.x,y:node.position.y,width,height});}
-        }
+    fn cursor_bounds(&self)->Option<Rect> {
+        let node=self.scene.get(self.cursor).ok()?;
+        let (width,height)=match &node.content {
+            Content::Solid{width,height,..}=>(*width,*height),Content::Image(image)=>(image.width(),image.height()),_=>return None,
+        };
+        Some(Rect{x:node.position.x,y:node.position.y,width,height})
     }
     pub fn render(&self, frame: &mut Frame) {
         CpuRenderer.render(&self.scene, frame);
     }
-    fn move_pointer(&mut self) {
-        let Some(p) = self.pointer() else {
-            return;
-        };
-        if let Some(capture) = self.capture {
-            let id = capture.id();
-            if let Some(bounds)=self.bounds(id) {self.invalidate(bounds);}
-            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-                match capture {
-                    Capture::Move { offset, .. } => {
-                        w.bounds.x = (p.x - offset.x).clamp(0, self.width.saturating_sub(w.bounds.width) as i32);
-                        let visible_height = if w.resize_handle.is_some() { w.bounds.height } else { 36 };
-                        w.bounds.y = (p.y - offset.y).clamp(0, self.height.saturating_sub(visible_height) as i32);
-                        let mut node = self.scene.get(id.0).expect("owned window").clone();
-                        node.position = Point { x: w.bounds.x, y: w.bounds.y };
-                        self.scene.update(id.0, node).expect("owned window");
-                    }
-                    Capture::Resize { start, width, height, .. } => {
-                        // Wider intermediates also handle a large initial offscreen
-                        // extent. Bounds remain inside the output after a resize.
-                        let max_width = self.width - w.bounds.x as u32;
-                        let max_height = self.height - w.bounds.y as u32;
-                        w.bounds.width = (i64::from(width) + i64::from(p.x) - i64::from(start.x))
-                            .clamp(i64::from(64.min(max_width)), i64::from(max_width)) as u32;
-                        w.bounds.height = (i64::from(height) + i64::from(p.y) - i64::from(start.y))
-                            .clamp(i64::from(64.min(max_height)), i64::from(max_height)) as u32;
-                        let mut root = self.scene.get(id.0).expect("owned window").clone();
-                        if let Content::Solid { width, height, .. } = &mut root.content {
-                            *width = w.bounds.width; *height = w.bounds.height;
-                        }
-                        root.clip = Some(Rect { x:0, y:0, width:w.bounds.width, height:w.bounds.height });
-                        self.scene.update(id.0, root).expect("owned window");
-                        let mut title = self.scene.get(w.title).expect("owned title").clone();
-                        if let Content::Solid { width, .. } = &mut title.content { *width = w.bounds.width; }
-                        self.scene.update(w.title, title).expect("owned title");
-                        let mut body = self.scene.get(w.content).expect("owned body").clone();
-                        body.clip = Some(Rect { x:0, y:0, width:w.bounds.width, height:w.bounds.height.saturating_sub(36) });
-                        self.scene.update(w.content, body).expect("owned body");
-                        if let Some(handle) = w.resize_handle {
-                            let mut node = self.scene.get(handle).expect("owned resize handle").clone();
-                            node.position = Point { x:w.bounds.width as i32 - 10, y:w.bounds.height as i32 - 10 };
-                            self.scene.update(handle, node).expect("owned resize handle");
-                        }
-                    }
-                }
-            }
-        }
+    fn move_pointer(&mut self)->bool {
+        match self.try_move_pointer() {Ok(())=>true,Err(Error::NoSpace)=>false,Err(error)=>panic!("owned pointer: {error:?}")}
+    }
+    fn try_move_pointer(&mut self)->Result<(),Error> {
+        let Some(p)=self.pointer() else{return Ok(());};
+        let mut old_bounds=None;let mut new_bounds=None;let mut edit=None;let mut prepared=None;
         if let Some(capture)=self.capture {
-            if let Some(bounds)=self.bounds(capture.id()) {self.invalidate(bounds);}
+            let i=self.windows.iter().position(|w|w.id==capture.id()).ok_or(Error::InvalidNode)?;
+            let w=&self.windows[i];let mut bounds=w.bounds;old_bounds=Some(bounds);
+            match capture {
+                Capture::Move{offset,..}=>{
+                    bounds.x=(p.x-offset.x).clamp(0,self.width.saturating_sub(bounds.width) as i32);
+                    let visible=if w.resize_handle.is_some(){bounds.height}else{36};
+                    bounds.y=(p.y-offset.y).clamp(0,self.height.saturating_sub(visible) as i32);
+                },
+                Capture::Resize{start,width,height,..}=>{
+                    let max_width=self.width-bounds.x as u32;let max_height=self.height-bounds.y as u32;
+                    bounds.width=(i64::from(width)+i64::from(p.x)-i64::from(start.x)).clamp(i64::from(64.min(max_width)),i64::from(max_width)) as u32;
+                    bounds.height=(i64::from(height)+i64::from(p.y)-i64::from(start.y)).clamp(i64::from(64.min(max_height)),i64::from(max_height)) as u32;
+                },
+            }
+            new_bounds=Some(bounds);edit=Some(self.prepare_window_bounds(i,bounds)?);
+            if let Some(image)=self.shell_image.as_ref(){prepared=self.prepare_shell_regions(image,&self.shell_interactive,false,GeometryProjection{bounds:Some((w.id,bounds)),output:None},None)?;}
+            self.scene.get(self.shell_overlay)?;
         }
-        if self.capture.is_some() {self.refresh_shell_regions(false).expect("owned shell regions");}
-        if self.cursor_plane { return; }
-        self.invalidate_cursor();
-        self.invalidate(Rect{x:p.x,y:p.y,width:CURSOR_WIDTH,height:CURSOR_HEIGHT});
-        let mut pointer=Node::group();pointer.position=p;pointer.content=Content::Image(self.cursor_image.clone());
-        self.scene
-            .update(
-                self.cursor,
-                pointer,
-            )
-            .expect("owned cursor");
+        self.scene.get(self.cursor)?;
+        let cursor=if self.cursor_plane {None}else{Some(Rect{x:p.x,y:p.y,width:CURSOR_WIDTH,height:CURSOR_HEIGHT})};
+        let old_cursor=if self.cursor_plane {None}else{self.cursor_bounds()};
+        let damage=self.prepare_damage([self.deferred_cursor_damage,old_bounds,new_bounds,old_cursor,cursor].into_iter().flatten())?;
+        if let Some(edit)=edit {self.commit_window_bounds(edit)?;self.commit_shell_regions(prepared)?;}
+        if !self.cursor_plane {
+            let mut node=Node::group();node.position=p;node.content=Content::Image(self.cursor_image.clone());self.scene.update(self.cursor,node)?;
+        }
+        if let Some(damage)=damage {self.damage=damage;}self.deferred_cursor_damage=None;Ok(())
     }
     fn press(&mut self, pressed: bool) {
         if !pressed {
@@ -661,10 +655,12 @@ impl Desktop {
                 && i64::from(p.x) < i64::from(w.bounds.x) + i64::from(w.bounds.width)
                 && i64::from(p.y) < i64::from(w.bounds.y) + i64::from(w.bounds.height)
         });
-        self.focused = hit.map(|i| self.windows[i].id);
-        if let Some(i) = hit {
-            if i+1!=self.windows.len() {self.invalidate(self.windows[i].bounds);}
-            self.windows[i..].rotate_left(1);
+        let Some(i)=hit else {self.focused=None;self.capture=None;return;};
+        let id=self.windows[i].id;
+        if i+1!=self.windows.len() || self.focused!=Some(id) {
+            match self.focus_window(id) {Ok(())=>{},Err(Error::NoSpace)=>return,Err(error)=>panic!("owned focus: {error:?}")}
+        }
+        {
             let w = self.windows.last().expect("hit window");
             let editor=self.title_content_bounds(w.id).is_some_and(|r|
                 p.x>=r.x&&p.y>=r.y&&i64::from(p.x)<i64::from(r.x)+i64::from(r.width)
@@ -679,10 +675,6 @@ impl Desktop {
                 && i64::from(p.y) - i64::from(w.bounds.y) >= i64::from(w.bounds.height) - 12 {
                 self.capture = Some(Capture::Resize { id:w.id, start:p, width:w.bounds.width, height:w.bounds.height });
             }
-            self.scene.raise(w.id.0).expect("owned window");
-            self.scene.raise(self.shell_overlay).expect("owned shell overlay");
-            self.scene.raise(self.cursor).expect("owned cursor");
-            self.refresh_shell_regions(false).expect("owned shell regions");
         }
     }
 }
@@ -690,7 +682,7 @@ impl InputSink for Desktop {
     fn batch(&mut self, events: &[Event]) {
         // Absolute coordinates are a report, not two independently visible motions.
         // Flush pending axes before a button transition, and once at report end.
-        let mut moved = false;
+        let mut moved = false;let mut accepted_axes=self.axes;
         for e in events {
             match *e {
                 Event::Absolute { axis, position } => {
@@ -708,27 +700,18 @@ impl InputSink for Desktop {
                     pressed,
                 } => {
                     if moved {
-                        self.move_pointer();
+                        if self.move_pointer(){accepted_axes=self.axes;}else{self.axes=accepted_axes;}
                         moved = false;
                     }
                     self.press(pressed);
                 }
                 Event::Resynchronize => {
-                    self.invalidate_cursor();
-                    self.axes = [None, None];
-                    self.capture = None;
-                    self.primary = false;
-                    moved = false;
-                    self.scene
-                        .update(self.cursor, Node::group())
-                        .expect("owned cursor");
+                    self.reset_pointer().expect("owned cursor");accepted_axes=self.axes;moved=false;
                 }
                 _ => {}
             }
         }
-        if moved {
-            self.move_pointer();
-        }
+        if moved && !self.move_pointer() {self.axes=accepted_axes;}
     }
 }
 
