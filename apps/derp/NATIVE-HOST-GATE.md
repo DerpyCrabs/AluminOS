@@ -270,3 +270,20 @@ copies/seals the HOST tree/manifests. Run-prepared permits no HOST overrides.
 Offline replay authenticates compiled GUEST and revised HOST separately and
 uses the exact executed geometry bytes. This does not rebuild or modify GUEST
 b620/kernel6e, failed capsulee6, candidate099, UI9c5 or native data608/760.
+
+Actual HOST admission against compiled6e/d56 passes one valid14-file source set
+and rejects12 corruptions (`native-files-geometry01/host-controls01/`). Wired
+replay04 passes the actual retained failed-row frame through extracted current
+native_host.loaded and Driver with real capture metadata/native proofs;15
+controlled negatives reject. All14 HOST source snapshots/hashes are retained,
+separately from pure595's replay02. Source controls pass55 cases: HOST7,
+geometry8, Driver20, qualifier7 and capsule13; parent independently repeats
+these affected checks. No passing unrelated suite or guest was repeated.
+
+The no-VM HOST-only proposal is
+`artifacts/derp/native-files-geometry01/host-plan01.json` SHA256
+`49aaaa36f6c027248bede56ec94e145c52e7f5b573fb9d5202ab6e88bcbd6d38`.
+Its explicit HOST source revision99075a07… is separate from unchanged compiled
+GUEST b620/d56/kernel6e. All194 listed failed-run evidence files rehash unchanged.
+The proposed new capsule is absent; preparation, build and guest authorizations
+remain false. Component/replay results do not qualify native file operations.
