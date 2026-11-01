@@ -685,3 +685,6 @@ version = 1
 "tests/browser-input/src/switching.rs" = 0
 "tests/browser-input/src/state_switching.rs" = 0
 "tests/browser-input/build.rs" = 0
+"xtask/src/clock_evidence.rs" = 0
+"xtask/tests/clock_evidence.rs" = 0
+"xtask/tests/fixtures/kvm_clock_args.rs" = 0

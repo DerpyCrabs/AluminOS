@@ -27,9 +27,10 @@ class ImageBoundary(unittest.TestCase):
         https.mkdir()
         for name in ('https-root.der', 'https-nonce'):
             shutil.copyfile(fat/name, https/name)
-        for name in ('source-manifest.json', 'provenance.txt', 'requested-command.json'):
+        for name in ('provenance.txt', 'requested-command.json'):
             (self.invocation/name).write_text('{}')
-        (fat.parent/'build-command.txt').write_text('build only')
+        (self.invocation/'source-manifest.json').write_text(json.dumps({'files':{'kernel/Cargo.toml':mode.clock_policy.LEGACY_CARGO}}))
+        (fat.parent/'build-command.txt').write_text('cargo rustc --target /frozen/x86_64-unknown-none.json --features test-browser-gpu')
         self.image = self.root/'image'
         mode.freeze(self.invocation, self.image)
 
@@ -39,6 +40,19 @@ class ImageBoundary(unittest.TestCase):
         self.assertIn('fat/kernel', manifest['files'])
         with self.assertRaises(FileExistsError):
             mode.freeze(self.invocation, self.image)
+
+    def test_fresh_contract_requires_reviewed_sources_and_workspace_gate(self):
+        (self.image/'fat/launch-contract').write_bytes((mode.ROOT/'board/qemu-q35/browser-kvm-clock-launch-contract.txt').read_bytes())
+        (self.image/'source-manifest.json').write_text(json.dumps({'files':mode.clock_policy.FRESH_PINS}))
+        (self.image/'build-command.txt').write_text('cargo --target /frozen/x86_64-unknown-none.json --features test-browser-gpu,test-browser-shell,test-browser-shell-input,native-x86-kvm-wall-clock')
+        manifest=json.loads((self.image/'image.json').read_text())
+        for name in ('fat/launch-contract','source-manifest.json','build-command.txt'):manifest['files'][name]=mode.sha(self.image/name)
+        (self.image/'image.json').write_text(json.dumps(manifest));mode.verify_image(self.image)
+        with patch.object(mode.x86,'require_mind_lane'):
+            with self.assertRaisesRegex(ValueError,'workspace observation gate'):mode.prepare(self.image,self.root/'out',self.root/'bundle')
+        (self.image/'source-manifest.json').write_text(json.dumps({'files':{**mode.clock_policy.FRESH_PINS,'kernel/src/browser_guest.rs':'0'*64}}))
+        manifest['files']['source-manifest.json']=mode.sha(self.image/'source-manifest.json');(self.image/'image.json').write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError,'reviewed fresh clock source'):mode.verify_image(self.image)
 
     def test_changed_missing_extra_and_symlink_entries_rejected(self):
         target = self.image/'fat/kernel'

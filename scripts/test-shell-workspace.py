@@ -51,7 +51,7 @@ def prepare_launch(boot,out,target,bundle):
     if bundle:
         if target!='x86_64':raise ValueError('mind bundle requires explicit x86 target')
         kvm_inputs=load('workspace_mind_kvm',root/'tests/x86-platform/kvm_modes.py')
-        return kvm_inputs.prepare(boot,out,bundle)
+        return kvm_inputs.prepare_workspace(boot,out,bundle)
     else:
         if target!='aarch64':raise ValueError('x86 workspace replay requires an authenticated mind bundle')
         clock = (boot/'clock-prelaunch.txt').read_text()
@@ -137,6 +137,11 @@ def main():
     shutil.copyfile(root/'xtask/https_fixture.py',host_fixture)
     (out/'fixture-source.json').write_text(json.dumps({'source':str(root/'xtask/https_fixture.py'),'sha256':hashlib.sha256(host_fixture.read_bytes()).hexdigest()},indent=2)+'\n')
     fixture = process = None
+    clock_gate=clock_module=None
+    if kvm_args is not None:
+        clock_module=load('workspace_clock_observer',root/'tests/x86-platform/clock_observer.py')
+        shutil.copyfile(root/'tests/x86-platform/clock_observer.py',out/'executed-clock-observer.py')
+        shutil.copyfile(root/'tests/x86-platform/clock_policy.py',out/'executed-clock-policy.py')
     try:
         with (out/'fixture.log').open('wb') as log:
             fixture = subprocess.Popen([sys.executable, str(host_fixture), 'serve_browser', str(https)], env=environment, stdout=log, stderr=subprocess.STDOUT)
@@ -162,14 +167,19 @@ def main():
                 qmp = Path(sockets)/'qmp';vnc=Path(sockets)/'vnc'
                 args += ['-S', '-qmp', f'unix:{qmp},server=on,wait=off','-vnc',f'unix:{vnc}']
                 (out/'argv.json').write_text(json.dumps(args, indent=2)+'\n')
+                if clock_module is not None:
+                    clock_gate=clock_module.ClockGate(out,args)
+                    clock_gate.start() # Before serial file creation and owned VM spawn.
                 with (out/'serial.log').open('wb') as serial, (out/'stderr.log').open('wb') as error:
+                    if clock_gate is not None:clock_gate.ready()
                     process = subprocess.Popen(args, stdout=serial, stderr=error, cwd=out,env=kvm_env if kvm_args is not None else None)
+                    if clock_gate is not None:clock_gate.bind(process.pid)
                     with mode.connect(qmp, process) as peer, (out/'qmp.jsonl').open('w') as transcript:
                         reader = peer.makefile('rb')
                         def receive():
                             value = json.loads(reader.readline()); transcript.write(json.dumps(value)+'\n'); transcript.flush(); return value
                         assert 'QMP' in receive()
-                        def call(name, arguments=None):
+                        def transport(name, arguments=None):
                             request = {'execute':name,'arguments':arguments or {},'id':name}
                             transcript.write(json.dumps({'send':request})+'\n'); transcript.flush()
                             peer.sendall(json.dumps(request).encode()+b'\n')
@@ -178,6 +188,11 @@ def main():
                                 if reply.get('id') == name:
                                     if 'error' in reply: raise RuntimeError(reply)
                                     return reply['return']
+                        def call(name,arguments=None):
+                            if name=='quit' and clock_gate is not None:
+                                return clock_module.quit_and_reap(clock_gate.qualify,
+                                    lambda:transport(name,arguments),lambda:process.wait(timeout=10),out/'clock-quit-reap.json')
+                            return transport(name,arguments)
                         def text(): return (out/'serial.log').read_text(errors='replace')
                         def capture(name):
                             path = out/name; call('screendump', {'filename':str(path)})
@@ -513,8 +528,11 @@ def main():
                             result['scope']='bounded two-browser native AltTab physical gate; no general stability qualification'
                         (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     finally:
-        if process is not None and process.poll() is None: process.kill(); process.wait()
-        if fixture is not None and fixture.poll() is None: fixture.terminate(); fixture.wait(timeout=5)
+        if clock_module is not None:
+            clock_module.close_owned(process,fixture,clock_gate,out/'owned-cleanup.json',sys.exc_info()[0] is not None)
+        else:
+            if process is not None and process.poll() is None: process.kill(); process.wait()
+            if fixture is not None and fixture.poll() is None: fixture.terminate(); fixture.wait(timeout=5)
 
 
 if __name__ == '__main__': main()

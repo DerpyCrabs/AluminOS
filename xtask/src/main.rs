@@ -1343,6 +1343,12 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
 }
 fn run() -> Result<()> {
     let requested: Vec<String> = env::args().skip(1).collect();
+    if requested.first().map(String::as_str)==Some("verify-clock-evidence") {
+        if requested.len()!=2{return Err("verify-clock-evidence requires one retained input JSON".into());}
+        let input:serde_json::Value=serde_json::from_slice(&fs::read(&requested[1])?)?;
+        println!("{}",xtask::clock_evidence::verify(&input)?);
+        return Ok(());
+    }
     let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
     let _local_desktop=local_desktop_build(&action,&target,selected_case,env::var("ALUMINOS_LOCAL_DESKTOP").ok().as_deref())?;
     xtask::x86_wall_clock::select(&action,if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64},selected_case,env::var("ALUMINOS_X86_WALL_CLOCK").ok().as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),env::var("ALUMINOS_SHELL_INPUT").as_deref()==Ok("1"),env::var_os("ALUMINOS_LOCAL_DESKTOP").is_some())?;

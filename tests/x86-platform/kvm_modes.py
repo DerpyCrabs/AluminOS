@@ -10,6 +10,9 @@ import struct
 import subprocess
 import time
 
+_policy_spec=importlib.util.spec_from_file_location("kvm_clock_policy",Path(__file__).with_name("clock_policy.py"))
+clock_policy=importlib.util.module_from_spec(_policy_spec);_policy_spec.loader.exec_module(clock_policy)
+
 ROOT = Path(__file__).resolve().parents[2]
 BUNDLE_MANIFEST = '2a5db285a31d70b6b43a8e9c47dce6c0eb4980d2a94c35379c355d64c53b4cdd'
 spec = importlib.util.spec_from_file_location('platform_x86', ROOT/'tests/desktop-ux/x86.py')
@@ -63,9 +66,7 @@ def verify_image(image):
     if fat_files != {'kernel', 'limine.conf', 'launch-contract', 'EFI/BOOT/BOOTX64.EFI',
                      'boot-time', 'https-root.der', 'https-nonce', 'browser-resources.tar'}:
         raise ValueError('closed browser FAT file set required')
-    contract = (image/'fat/launch-contract').read_bytes()
-    if contract != (ROOT/'board/qemu-q35/browser-gpu-launch-contract.txt').read_bytes():
-        raise ValueError('explicit Q35 browser GPU contract required')
+    clock_policy.select(image)
     if (image/'fat/https-root.der').read_bytes() != (image/'https/https-root.der').read_bytes():
         raise ValueError('guest TLS root differs')
     if (image/'fat/https-nonce').read_bytes() != (image/'https/https-nonce').read_bytes():
@@ -96,9 +97,20 @@ def freeze(invocation, destination):
 
 
 def prepare(image, out, bundle, width=1024, height=768):
+    return _prepare(image,out,bundle,width,height,False)
+
+
+def prepare_workspace(image,out,bundle):
+    return _prepare(image,out,bundle,1024,768,True)
+
+
+def _prepare(image, out, bundle, width, height, workspace_gate):
     x86.require_mind_lane()
     image, out, bundle = map(lambda p: Path(p).resolve(), (image, out, bundle))
     manifest = verify_image(image)
+    policy=clock_policy.select(image)
+    if policy['kind'].startswith('fresh') and not workspace_gate:
+        raise ValueError('fresh clock requires the selected workspace observation gate')
     # The bundle verifier checks every loader, library, ROM and firmware byte.
     if sha(bundle/'manifest.json') != BUNDLE_MANIFEST:
         raise ValueError('accepted mind loader/library closure required')
@@ -112,7 +124,9 @@ def prepare(image, out, bundle, width=1024, height=768):
             raise ValueError('replay certificate outside validity')
     shutil.copytree(image/'fat', out/'fat')
     shutil.copytree(image/'https', out/'https')
-    fresh = int(time.time())
+    stamp_mono_ns=time.monotonic_ns()
+    stamp_real_ns=time.time_ns()
+    fresh = stamp_real_ns//1_000_000_000
     clock = out/'fat/boot-time'
     original = clock.read_bytes()
     clock.chmod(0o600)
@@ -133,11 +147,11 @@ def prepare(image, out, bundle, width=1024, height=768):
     for key in ('-qmp', '-vnc'):
         index = args.index(key)
         del args[index:index+2]
-    x86.record(out/'kvm-inputs.json', {'image': manifest, 'image_manifest_sha256': sha(image/'image.json'),
+    x86.record(out/'kvm-inputs.json', {'image': manifest, 'image_root':str(image),'clock_policy':policy, 'image_manifest_sha256': sha(image/'image.json'),
         'bundle_manifest_sha256': sha(bundle/'manifest.json'), 'loader_prefix': prefix,
         'cpu': x86.KVM_CPU, 'uart_helper_sha256': sha(helper),
         'initial_gpu_preference': [width, height],
-        'clock': {'original': int.from_bytes(original, 'little'), 'fresh': fresh, 'only_changed_image_file': 'boot-time'},
+        'clock': {'original': int.from_bytes(original, 'little'), 'fresh': fresh, 'stamp_realtime_ns':stamp_real_ns,'stamp_monotonic_ns':stamp_mono_ns,'only_changed_image_file': 'boot-time'},
         'adapter_sha256': sha(__file__), 'qemu_adapter_sha256': sha(ROOT/'tests/desktop-ux/x86.py')})
     executed = out/'executed-kvm'
     executed.mkdir()

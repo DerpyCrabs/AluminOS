@@ -10,6 +10,7 @@ pub mod block;
 pub mod x86_inputs;
 pub mod x86_candidate;
 pub mod x86_wall_clock;
+pub mod clock_evidence;
 pub mod memory_probe;
 pub mod mapping_benchmark;
 pub mod memory_compare;

@@ -19,7 +19,7 @@ class Launch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory);sentinel=(['authenticated-command'],{'authenticated':'environment'})
             with self.assertRaisesRegex(ValueError,'authenticated mind bundle'):helper.prepare_launch(path,path,'x86_64',None)
-            with patch.object(helper,'load',return_value=types.SimpleNamespace(prepare=lambda *args:sentinel)) as load:
+            with patch.object(helper,'load',return_value=types.SimpleNamespace(prepare_workspace=lambda *args:sentinel)) as load:
                 with self.assertRaisesRegex(ValueError,'explicit x86'):helper.prepare_launch(path,path,'aarch64',path)
                 load.assert_not_called()
                 self.assertIs(helper.prepare_launch(path,path,'x86_64',path),sentinel)

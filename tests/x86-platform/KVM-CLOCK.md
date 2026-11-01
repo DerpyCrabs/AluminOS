@@ -37,7 +37,75 @@ admission hunk, selected-policy host sample/certificate/time validation and
 workspace result gate. They must select policy from authenticated image contract
 and source/feature pins, never ambient environment. The legacy final450s gate
 must remain. The new pure validator must receive actual native clock records with owned bounded per-record UTC brackets
-and authenticated complete runtime argv/bundle proof. Current adapters are
-unchanged and reject this new contract, so the selector cannot admit an
-unqualified runtime. No QMP peer replacement, source/performance/default or
-native archive change is part of this checkpoint.
+and authenticated complete runtime argv/bundle proof. The following host adapter checkpoint implements that admission separately;
+no runtime qualification follows from host checks. No QMP peer replacement,
+source/performance/default or native archive change is part of this checkpoint.
+
+## Host adapter checkpoint
+
+`prepare_workspace` alone admits the fresh contract; generic mode callers stay
+legacy-only. Selection authenticates the closed image, launch contract, actual
+build features and eight reviewed guest source hashes. Ambient selector variables
+cannot select a runtime policy. Legacy images03/14/15 still select the exact
+legacy450 predicate.
+
+Before a future guest, prepare the mind-only native validator (private pinned
+Rust/Cargo, two jobs):
+
+```sh
+python3 -B tests/x86-platform/prepare_clock_validator.py
+python3 -B tests/x86-platform/test_clock_cli.py
+```
+
+Preparation refuses an existing `target/kvm-clock-validator`; preserve any prior
+version before preparing another. The immutable binary manifest pins all xtask
+Rust sources, literal include inputs, Cargo inputs and compiler. Runtime invokes
+its early `verify-clock-evidence` action without provisioning or compiling.
+Initial admission preserves timestamp/certificate checks and is explicitly not
+final qualification. Fresh final evidence delegates to the existing Rust fresh
+window validator; legacy final evidence delegates to the existing450s validator.
+
+The observer starts before serial creation, requires an empty-file handshake,
+and binds the actual owned process/argv/stdout inode before reading output. It
+retains serial byte offsets, raw read hashes, realtime/monotonic intervals and
+producer identity. Gaps/partial lines over2s, accumulated backlog, truncation,
+replacement or producer changes reject qualification. Final records must match
+the retained raw serial and actual read intervals. No retrospective host bracket
+is attached. Mandatory initial and actual beyond450s samples remain required.
+
+Qualification, same-peer QMP quit and reap have separate retained outcomes;
+qualification failure cannot skip quit/reap. Final cleanup preserves an existing
+native/helper failure while retaining observer and cleanup failures separately.
+There is no second QMP peer, guest change, image16 or actual hypercall execution
+in this checkpoint.
+
+Mind reproduction (no VM):
+
+```sh
+python3 -B tests/x86-platform/test_clock_observer.py
+python3 -B tests/x86-platform/test_kvm_modes.py
+python3 -B tests/shell-workspace/test_launch.py
+cargo test --locked -p xtask --test clock_evidence --test x86_wall_clock
+python3 -B scripts/arch-check.py
+```
+
+Raw logs: owned mind tree `artifacts/platform/clock-adapter01/`: observer04
+(10 controls), image02 (7), workspace01 (30 combined workspace controls), rust02
+(3 evidence +6 fresh window), cli01 (4 actual binary cases), policy02. Actual
+non-VM serial producer evidence is retained under `target/clock-observer-controls`;
+CLI inputs/results under `target/clock-cli-controls/validator-ekro3eot`.
+Validator binary SHA256 is
+`8029f7a3f578ca45efe41e9883e9922c6c0717e96268a23201e54f09bb60fd84`.
+Its exact source manifest stays beside it; later source changes require a newly
+prepared validator. Initial rust01 (known pre119087d3 registration borrow error)
+and policy01 (incomplete copied source set) failures remain retained. These are
+host/model controls, not guest clock qualification.
+
+After rebasing onto main `bca2ef61` (including ARM AltTab controls), affected
+workspace42/image7/source-policy controls passed on mind. Logs are
+`{workspace-rebase02,image-rebase02,policy-rebase02}.log` in the same archive.
+Executed rebased source is retained at
+`target/clock-adapter-rebased02/AluminOS-platform-20261031-d4420fc8`.
+The earlier CLI binary manifest SHA256 is
+`9fb3776eabb86702bfd06ddd7ad7dd62c4259d2d87873101ac4bbb91165b4558`;
+its source pins predate this rebase, so runtime must prepare a new validator.
