@@ -1152,7 +1152,7 @@ fn presentation_handoff_checks(root: &Path) -> Result<()> {
     let protocol = root.join("target/x86-clock-protocol-tests");
     checked(Command::new("rustup").args(["run", TOOLCHAIN, "rustc", "--edition=2024", "--test"])
         .arg(root.join("arch/x86_64/wall_clock.rs")).arg("-o").arg(&protocol))?;
-    checked(Command::new(&protocol))?;
+    checked(&mut Command::new(&protocol))?;
     Ok(())
 }
 fn host_checks(root: &Path) -> Result<()> {
