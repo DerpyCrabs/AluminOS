@@ -49,6 +49,15 @@ impl<F:Filesystem> Library<F>{
             result.push(Entry{path,name:entry.name,kind,size:entry.metadata.len});
         }Ok(result)
     }
+    /// Logical file bytes in an entry tree. Metadata traversal copies no
+    /// payloads, and all traversal/name storage is fallible before mutation.
+    pub fn tree_bytes(&mut self,path:&str)->Result<u64>{
+        let entry=self.entry(path)?;if entry.kind!=Kind::Directory{return Ok(entry.size);}
+        let mut directories=Vec::new();directories.try_reserve(1).map_err(|_|BackendError::Capacity)?;directories.push(entry.path);
+        let mut total=0u64;
+        while let Some(directory)=directories.pop(){for child in self.list(&directory)?{if child.kind==Kind::Directory{directories.try_reserve(1).map_err(|_|BackendError::Capacity)?;directories.push(child.path);}else{total=total.checked_add(child.size).ok_or(BackendError::TooLarge)?;}}}
+        Ok(total)
+    }
     pub fn read_media(&mut self,path:&str,offset:u64,output:&mut[u8])->Result<usize>{let absolute=self.absolute(path,false)?;self.files.read(&absolute,offset,output).map_err(storage)}
     pub fn read_text(&mut self,path:&str)->Result<Text>{
         let absolute=self.absolute(path,false)?;let size=self.text_size(&absolute)?;
@@ -98,7 +107,7 @@ impl<F:aluminos_filesystem::AtomicTransfer> Library<F>{
         Ok(())
     }
 }
-fn valid_relative(path:&str,root:bool)->bool{
+pub(crate) fn valid_relative(path:&str,root:bool)->bool{
     (root&&path.is_empty())||(!path.is_empty()&&!path.starts_with('/')&&!path.chars().any(|c|c.is_control()||c=='\\')&&!path.split('/').any(|part|part.is_empty()||part=="."||part==".."))
 }
 fn media_kind(path:&str)->Kind{

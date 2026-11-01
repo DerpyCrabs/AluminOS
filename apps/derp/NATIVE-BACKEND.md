@@ -223,3 +223,25 @@ VM or original-server mutation was performed. Reproduce component checks with
 on the allocated ARM checkout. Real-server comparison uses
 `apps/derp/tests/native_backend_contract.py` with the owned pinned binary/dist and
 native receipt; real-client replay uses `native_transfer_frontend.ts` with Bun1.4.4.
+
+The staged safe `file_jobs` service is not yet connected to HTTP/clipboard routes.
+It owns generation/scalar IDs, queued/conflict/terminal progress, copy/move choices,
+pre-reserved errors and a prepared admission that consumes no ID until commit.
+Prepared per-item steps own source/destination names and pin the Library revision;
+save, recreation or namespace changes reject stale execution without committing
+bytes/progress. Repreparation observes the new source version. Successful copies
+and moves count logical source-tree bytes, including immutable-lease copies;
+skips/failures add zero. Physical payload sharing is separate internal evidence.
+
+Spark3 passed native-transfer9 plus existing core4 with pinned nightly: logical
+counter/revision checks, all conflict choices, cancel-before-execute, old-generation
+rejection, source-disappeared failure, and real allocation rejection at every
+admission/step/execution allocation. Source disappearance now records a terminal
+failure rather than leaving polling active. Logs retained as
+`artifacts/derp/native-file-jobs-{red01,green01,green02,green03,green04,policy01}.log`
+and `native-file-jobs-source-missing-red01.{rs,log}`. Green03 reused Cargo's stale
+negative artifact after rsync restored an older source mtime; explicit source
+timestamp refresh rebuilt the authenticated current content for green04. Its
+source pins are `native-file-jobs-green04-sources.sha256`. Future destructive
+negative variants use separate build caches. Wire schema/handler/counter replay,
+actual clipboard routing and a reviewed later guest remain active acceptance work.

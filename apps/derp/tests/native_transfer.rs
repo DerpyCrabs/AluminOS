@@ -102,3 +102,89 @@ fn every_transfer_admission_allocation_rejects_without_revision_or_namespace_cha
         assert!(reached && rejected >= 6);
     }
 }
+
+mod jobs {
+    use super::*;
+    use aluminos_derp::{connection::ConnectionGeneration as G,file_jobs::{Jobs,Conflict,Status,Error,Outcome}};
+    fn admit(jobs:&mut Jobs,lib:&mut Library<ResourceVolume>,mode:TransferMode,paths:&[&str],destination:&str,conflict:Conflict)->aluminos_derp::file_jobs::Id{
+        let paths=paths.iter().map(|s|s.to_string()).collect::<Vec<_>>();let admission=jobs.prepare(lib,mode,&paths,destination,conflict).unwrap();let id=admission.id();jobs.commit(admission).unwrap();id
+    }
+    #[test]
+    fn prepared_step_rejects_intervening_source_save_then_reprepares_logical_bytes(){
+        let mut lib=library(true);let mut jobs=Jobs::new();jobs.activate(G(2)).unwrap();
+        let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["folder"],"",Conflict::KeepBoth);
+        let step=jobs.prepare_step(&mut lib).unwrap().unwrap();assert_eq!(step.logical_bytes(),8);
+        lib.save_text("folder/notes.txt","new version",None).unwrap();
+        assert_eq!(jobs.execute(&mut lib,step),Err(Error::Stale));assert_eq!(jobs.get(id).unwrap().bytes(),0);assert_eq!(jobs.get(id).unwrap().completed(),0);
+        assert_eq!(lib.entry("folder (2)"),Err(BackendError::Missing));
+        let step=jobs.prepare_step(&mut lib).unwrap().unwrap();assert_eq!(step.logical_bytes(),11);assert_eq!(jobs.execute(&mut lib,step),Ok(Outcome::Committed));
+        let job=jobs.get(id).unwrap();assert_eq!(job.status(),Status::Completed);assert_eq!(job.bytes(),11);assert_eq!(job.completed(),1);
+        assert_eq!(lib.read_text("folder (2)/notes.txt").unwrap().content,"new version");
+    }
+    #[test]
+    fn conflicts_skip_replace_keep_both_and_cancel_are_real_per_item_operations(){
+        let mut lib=library(true);let mut jobs=Jobs::new();jobs.activate(G(1)).unwrap();
+        let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["folder/notes.txt"],"folder",Conflict::Ask);
+        assert!(jobs.prepare_step(&mut lib).unwrap().is_none());assert_eq!(jobs.get(id).unwrap().status(),Status::Conflict);
+        jobs.decide(id,Conflict::KeepBoth,false).unwrap();let step=jobs.prepare_step(&mut lib).unwrap().unwrap();assert_eq!(step.destination(),"folder/notes (2).txt");jobs.execute(&mut lib,step).unwrap();assert_eq!(jobs.get(id).unwrap().bytes(),8);
+        let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["folder/notes.txt"],"folder",Conflict::Skip);
+        assert!(jobs.prepare_step(&mut lib).unwrap().is_none());assert_eq!(jobs.get(id).unwrap().status(),Status::Completed);assert_eq!(jobs.get(id).unwrap().skipped(),1);assert_eq!(jobs.get(id).unwrap().bytes(),0);
+        lib.save_text("folder/notes (2).txt","replacement",None).unwrap();
+        lib.create_directory("destination").unwrap();lib.create_text("destination/notes.txt","old").unwrap();let old=lib.reader("destination/notes.txt").unwrap();
+        let id=admit(&mut jobs,&mut lib,TransferMode::Move,&["folder/notes.txt"],"destination",Conflict::Replace);
+        let step=jobs.prepare_step(&mut lib).unwrap().unwrap();jobs.execute(&mut lib,step).unwrap();assert_eq!(jobs.get(id).unwrap().bytes(),8);assert_eq!(old.bytes(),b"old");
+        let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["destination/notes.txt"],"",Conflict::Ask);
+        let step=jobs.prepare_step(&mut lib).unwrap().unwrap();jobs.cancel(id).unwrap();assert_eq!(jobs.execute(&mut lib,step),Err(Error::Stale));assert_eq!(jobs.get(id).unwrap().status(),Status::Cancelled);assert_eq!(lib.entry("notes.txt"),Err(BackendError::Missing));
+        jobs.stop(G(1));jobs.activate(G(2)).unwrap();assert!(jobs.get(id).is_none());assert_eq!(jobs.cancel(id),Err(Error::Stale));
+    }
+    #[test]
+    fn every_job_admission_allocation_failure_keeps_id_namespace_and_records_unchanged(){
+        let paths=vec!["folder".to_string(),"folder/notes.txt".to_string(),"folder".to_string()];let mut reached=false;let mut rejected=0;
+        for allocation in 1..120{
+            let mut lib=library(true);let mut jobs=Jobs::new();jobs.activate(G(2)).unwrap();
+            FAIL_AT.with(|v|v.set(allocation));let result=jobs.prepare(&mut lib,TransferMode::Copy,&paths,"",Conflict::KeepBoth);let left=FAIL_AT.with(|v|v.replace(0));
+            if left!=0{let admission=result.unwrap();assert_eq!(admission.id().serial(),1);jobs.commit(admission).unwrap();assert_eq!(jobs.records().len(),1);assert_eq!(jobs.records()[0].total(),1);reached=true;break;}
+            rejected+=1;assert!(matches!(result,Err(Error::Capacity)|Err(Error::Backend(BackendError::Capacity))));assert!(jobs.records().is_empty());assert_eq!(lib.revision(),1);
+            let retry=jobs.prepare(&mut lib,TransferMode::Copy,&paths,"",Conflict::KeepBoth).unwrap();assert_eq!(retry.id().serial(),1);jobs.commit(retry).unwrap();
+        }assert!(reached&&rejected>=6);
+    }
+    #[test]
+    fn stale_steps_reject_replace_namespace_change_and_generation_stop_without_clearing_clipboard_work(){
+        let mut lib=library(true);let mut jobs=Jobs::new();jobs.activate(G(3)).unwrap();
+        let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["folder/notes.txt"],"",Conflict::Ask);
+        let step=jobs.prepare_step(&mut lib).unwrap().unwrap();
+        lib.remove_entry("folder/notes.txt").unwrap();lib.create_text("folder/notes.txt","recreated").unwrap();
+        assert_eq!(jobs.execute(&mut lib,step),Err(Error::Stale));assert_eq!(lib.entry("notes.txt"),Err(BackendError::Missing));
+        let step=jobs.prepare_step(&mut lib).unwrap().unwrap();lib.create_directory("other").unwrap();
+        assert_eq!(jobs.execute(&mut lib,step),Err(Error::Stale));assert_eq!(jobs.get(id).unwrap().completed(),0);
+        let step=jobs.prepare_step(&mut lib).unwrap().unwrap();jobs.stop(G(3));jobs.activate(G(4)).unwrap();assert_eq!(jobs.execute(&mut lib,step),Err(Error::Stale));assert!(jobs.records().is_empty());
+    }
+    #[test]
+    fn every_step_preparation_allocation_failure_preserves_job_and_namespace_then_retry(){
+        let mut reached=false;let mut rejected=0;
+        for allocation in 1..160{
+            let mut lib=library(true);let mut jobs=Jobs::new();jobs.activate(G(2)).unwrap();let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["folder"],"",Conflict::KeepBoth);
+            FAIL_AT.with(|v|v.set(allocation));let result=jobs.prepare_step(&mut lib);let left=FAIL_AT.with(|v|v.replace(0));
+            if left!=0{assert!(result.unwrap().is_some());reached=true;break;}
+            rejected+=1;assert!(matches!(result,Err(Error::Capacity)|Err(Error::Backend(BackendError::Capacity))));assert_eq!(jobs.get(id).unwrap().status(),Status::Queued);assert_eq!(jobs.get(id).unwrap().bytes(),0);assert_eq!(lib.revision(),1);
+            let step=jobs.prepare_step(&mut lib).unwrap().unwrap();jobs.execute(&mut lib,step).unwrap();assert_eq!(jobs.get(id).unwrap().bytes(),8);
+        }assert!(reached&&rejected>=10);
+    }
+    #[test]
+    fn each_execute_allocation_failure_records_accurate_failure_without_namespace_or_byte_commit(){
+        let mut reached=false;let mut rejected=0;
+        for allocation in 1..80{
+            let mut lib=library(true);let mut jobs=Jobs::new();jobs.activate(G(2)).unwrap();let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["folder"],"",Conflict::KeepBoth);let step=jobs.prepare_step(&mut lib).unwrap().unwrap();
+            FAIL_AT.with(|v|v.set(allocation));let result=jobs.execute(&mut lib,step);let left=FAIL_AT.with(|v|v.replace(0));
+            if left!=0{assert_eq!(result,Ok(Outcome::Committed));assert_eq!(jobs.get(id).unwrap().bytes(),8);reached=true;break;}
+            rejected+=1;assert_eq!(result,Ok(Outcome::Failed(BackendError::Capacity)));let job=jobs.get(id).unwrap();assert_eq!(job.status(),Status::Failed);assert_eq!(job.completed(),0);assert_eq!(job.bytes(),0);assert_eq!(job.errors()[0].error,BackendError::Capacity);assert_eq!(lib.revision(),1);assert_eq!(lib.entry("folder (2)"),Err(BackendError::Missing));
+        }assert!(reached&&rejected>=6);
+    }
+
+    #[test]
+    fn source_removed_after_admission_fails_job_without_spinning_or_false_completion(){
+        let mut lib=library(true);let mut jobs=Jobs::new();jobs.activate(G(2)).unwrap();let id=admit(&mut jobs,&mut lib,TransferMode::Copy,&["folder/notes.txt"],"",Conflict::Ask);
+        lib.remove_entry("folder/notes.txt").unwrap();assert!(jobs.prepare_step(&mut lib).unwrap().is_none());let job=jobs.get(id).unwrap();assert_eq!(job.status(),Status::Failed);assert_eq!(job.bytes(),0);assert_eq!(job.completed(),0);assert_eq!(job.errors()[0].error,BackendError::Missing);assert!(jobs.prepare_step(&mut lib).unwrap().is_none());
+    }
+
+}

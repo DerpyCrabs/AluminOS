@@ -4,6 +4,7 @@ extern crate alloc;
 pub mod feed;
 pub mod connection;
 pub mod native_backend;
+pub mod file_jobs;
 pub mod local;
 pub mod preferences;
 use alloc::{string::String,vec::Vec};

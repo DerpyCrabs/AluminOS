@@ -666,3 +666,4 @@ version = 1
 "personality/derp-desktop/file_mutation.rs" = 0
 "apps/derp/tests/native_transfer.rs" = 7 # Existing System allocator rejection pattern; test-only layout/pointer forwarding.
 "personality/derp-desktop/file_transfer.rs" = 0
+"apps/derp/src/file_jobs.rs" = 0
