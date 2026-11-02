@@ -96,7 +96,21 @@ class AssignmentTests(unittest.TestCase):
         inventory = 'AluminOS: NVIDIA displays supported=0xff00 connected=0x200'
         monitor = ('AluminOS: NVIDIA monitor id=0x200 edid-bytes=256 checksum=verified digital=true '
                    'detailed-modes=2 preferred=1280x720 pixel-clock=74250000 refresh-millihz=60000')
-        v.validate_display_inventory([inventory, monitor])
+        output = ('AluminOS: NVIDIA output id=0x200 signal=Tmds resource=2:4294967295 '
+                  'protocol=1 dcb=3 clock-limit=165000000 dongle-flags=0x13 dongle-clock=165000000')
+        v.validate_display_inventory([inventory, monitor, output])
+        for bad in [output.replace('id=0x200', 'id=0x400'),
+                    output.replace('clock-limit=165000000', 'clock-limit=165000001'),
+                    output.replace('clock-limit=165000000', 'clock-limit=0'),
+                    output.replace('signal=Tmds', 'signal=DisplayPort'),
+                    output.replace('dongle-flags=0x13', 'dongle-flags=0x23'),
+                    output.replace('resource=2:4294967295', 'resource=2:4294967296')]:
+            with self.subTest(output=bad), self.assertRaises(RuntimeError):
+                v.validate_display_inventory([inventory, monitor, bad])
+        with self.assertRaises(RuntimeError):
+            v.validate_display_inventory([inventory, monitor, output, output])
+        with self.assertRaises(RuntimeError):
+            v.validate_display_inventory([inventory, monitor])
         v.validate_display_inventory(['AluminOS: NVIDIA displays supported=0xff00 connected=0x0'])
         for lines in [[inventory], [inventory, monitor, monitor], [inventory, inventory, monitor],
                       [inventory.replace('connected=0x200', 'connected=0x1'), monitor],
@@ -107,7 +121,7 @@ class AssignmentTests(unittest.TestCase):
                       [inventory, monitor.replace('detailed-modes=2', 'detailed-modes=95')],
                       [inventory, monitor.replace('pixel-clock=74250000', 'pixel-clock=0')]]:
             with self.subTest(lines=lines), self.assertRaises(RuntimeError):
-                v.validate_display_inventory(lines)
+                v.validate_display_inventory([*lines, output])
 
     def test_native_probe_rejects_other_boot_contract_before_artifact_access(self):
         with tempfile.TemporaryDirectory() as tmp:

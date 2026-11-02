@@ -315,3 +315,15 @@ the generic display/EDID tests. Earlier discovery runs are retained at
 
 Display engine programming, link configuration, final hardware-filtered mode
 selection, scanout and physical image verification remain unfinished.
+
+The native path also queries signal type, output-resource metadata, OR pixel-clock
+limit and (only for TMDS) DP dual-mode adapter capabilities. Clock units and
+record identities are checked; adapter ceilings constrain the OR limit. The
+current adapter reports TMDS, HDMI type 1 and 165 MHz. Its SOR index is unassigned;
+DCB index and resource index are observations, not a routing policy. This does
+not yet validate a complete mode or train a DisplayPort link.
+
+Both native cycles: `target/remote-evidence/mind/run.0WnE5O51/`. Host regressions:
+`target/remote-evidence/mind/run.VC5ITlyC/`. Updated output-capability validators
+also passed against both saved native serial logs, with successful host outcomes.
+Reproduce using the same `host-test` and `run --case nvidia` commands above.

@@ -23,6 +23,8 @@ pub enum Error {
     GspCounter {head:u32,tail:u32,hardware_tail:u32},
     RmReply {function:u32,header:[u32;24]},
     Channel {method_bytes:usize,status:u32},
+    #[cfg(not(test))]
+    DisplayCaps(crate::nvidia_display::Error),
     DisplayEdid {display:u32,source:aluminos_display::edid::Error},
     FaultRecovery {events:u32},
     CopyIrq {count:u64,leaf:[u32;8],top:u32},
@@ -84,6 +86,7 @@ pub struct Evidence {
     pub copy_irq:u32,
     pub fault_wait:(u32,u64),
     pub displays:(u32,u32),
+    pub outputs:alloc::vec::Vec<crate::nvidia_display::OutputCaps>,
     pub monitors:alloc::vec::Vec<(u32,usize,aluminos_display::edid::Edid)>,
 }
 
@@ -485,6 +488,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     if supported==0 || connected&!supported!=0 {return Err(HostError::Invalid.into());}
     let displays=(supported,connected);
     let mut monitors=alloc::vec::Vec::new();
+    let mut outputs=alloc::vec::Vec::new();
     for bit in 0..32 {
         let id=1u32<<bit;if connected&id==0 {continue;}
         let mut params=[0u8;2064];params[4..8].copy_from_slice(&id.to_le_bytes());
@@ -498,6 +502,30 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         if bytes>2048 || reply[96..100]!=[0;4] || reply[100..104]!=id.to_le_bytes() {return Err(HostError::Invalid.into());}
         let edid=aluminos_display::edid::Edid::parse(&reply[112..112+bytes])
             .map_err(|source|Error::DisplayEdid {display:id,source})?;
+        let mut params=[0u8;16];params[4..8].copy_from_slice(&id.to_le_bytes());
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x731140,&params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        let dfp:[u8;16]=reply[96..112].try_into().unwrap();
+        let mut dongle=None;
+        if u32::from_le_bytes(dfp[8..12].try_into().unwrap())&7==0 {
+            let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x731142,&params).map_err(Error::GspInit)?;
+            let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+            check_rm_reply(&reply,&request)?;sequence+=1;
+            dongle=Some(<[u8;16]>::try_from(&reply[96..112]).unwrap());
+        }
+        let mut params=[0u8;20];params[4..8].copy_from_slice(&id.to_le_bytes());
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x73028a,&params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        let clocks:[u8;20]=reply[96..116].try_into().unwrap();
+        let mut params=[0u8;56];params[4..8].copy_from_slice(&id.to_le_bytes());
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x73028b,&params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        let caps=crate::nvidia_display::OutputCaps::decode(id,&dfp,&clocks,&reply[96..152],dongle.as_ref().map(|d|&d[..]))
+            .map_err(Error::DisplayCaps)?;
+        outputs.push(caps);
         monitors.push((id,bytes,edid));
     }
 
@@ -733,7 +761,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait, displays, monitors })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait, displays, monitors, outputs })
 }
 
 #[cfg(not(test))]

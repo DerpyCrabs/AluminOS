@@ -117,6 +117,8 @@ mod nvidia_gsp_init;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_gpu_vm;
 mod nvidia_ce;
+#[cfg(feature="test-nvidia")]
+mod nvidia_display;
 #[cfg(feature = "test-browser")]
 mod browser_resources;
 #[cfg(feature = "test-browser")]
@@ -709,6 +711,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             for (id,bytes,edid) in &nvidia.monitors {
                 let preferred=edid.preferred.map(|m|(m.width,m.height,m.pixel_clock_hz,m.refresh_millihz().unwrap_or(0))).unwrap_or((0,0,0,0));
                 writeln!(console, "AluminOS: NVIDIA monitor id={:#x} edid-bytes={} checksum=verified digital={} detailed-modes={} preferred={}x{} pixel-clock={} refresh-millihz={}",id,bytes,edid.digital,edid.detailed.len(),preferred.0,preferred.1,preferred.2,preferred.3).expect("serial failed");
+            }
+            for output in &nvidia.outputs {
+                writeln!(console, "AluminOS: NVIDIA output id={:#x} signal={:?} resource={}:{} protocol={} dcb={} clock-limit={} dongle-flags={:#x} dongle-clock={}",output.display,output.signal,output.resource_type,output.resource_index,output.protocol,output.dcb_index,output.pixel_clock_limit_hz,output.dongle_flags,output.dongle_clock_hz).expect("serial failed");
             }
             writeln!(console, "AluminOS: NVIDIA displays supported={:#x} connected={:#x}",nvidia.displays.0,nvidia.displays.1).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA RM objects=14 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset={:#x} vram-bytes={}",nvidia.vram.0,nvidia.vram.1).expect("serial failed");

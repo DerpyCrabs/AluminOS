@@ -235,6 +235,35 @@ def validate_display_inventory(lines):
         observed |= display
     if observed != connected:
         raise RuntimeError('Missing EDID for connected display')
+    outputs = 0
+    for line in lines:
+        if not line.startswith('AluminOS: NVIDIA output '):
+            continue
+        m = re.fullmatch(r'AluminOS: NVIDIA output id=(0x[0-9a-f]+) signal=(Tmds|DisplayPort) '
+                         r'resource=([0-9]+):([0-9]+) protocol=([0-9]+) dcb=([0-9]+) '
+                         r'clock-limit=([0-9]+) dongle-flags=(0x[0-9a-f]+) dongle-clock=([0-9]+)', line)
+        if m is None:
+            raise RuntimeError('Invalid native output capabilities')
+        display = int(m[1], 16)
+        values = [int(m[i]) for i in (3, 4, 5, 6, 7, 9)]
+        flags = int(m[8], 16)
+        limit, dongle_clock = int(m[7]), int(m[9])
+        if not display or display & (display - 1) or display & ~connected or display & outputs:
+            raise RuntimeError('Duplicate or disconnected output capabilities')
+        if any(value > 0xffffffff for value in [*values, flags]) or not limit:
+            raise RuntimeError('Invalid native output clock or numeric field')
+        if m[2] == 'DisplayPort' and (flags or dongle_clock):
+            raise RuntimeError('TMDS adapter reported for DisplayPort')
+        if m[2] == 'Tmds' and flags & 2:
+            kind = (flags >> 4) & 15
+            if kind not in (0, 1):
+                raise RuntimeError('Unsupported TMDS adapter')
+            ceiling = dongle_clock if kind == 1 and flags & 0x100 else 165000000
+            if not ceiling or limit > ceiling:
+                raise RuntimeError('Native output exceeds adapter clock')
+        outputs |= display
+    if outputs != connected:
+        raise RuntimeError('Missing capabilities for connected display')
 
 
 def validate_native_result(code, serial):
