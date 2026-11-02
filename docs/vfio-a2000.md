@@ -170,3 +170,27 @@ GSP path, so that vGPU-specific mapping attempt is not part of the driver.
 Root bind/unbind hardware evidence: `target/remote-evidence/mind/run.MEEITvhj/`
 (two VM cycles). Host checks: `target/remote-evidence/mind/run.T9dmbAlK/`.
 Failed mapping-attempt evidence remains at `target/remote-evidence/mind/run.MhSYcVR1/`.
+
+## Native CE channel lifecycle
+
+The test now allocates nine RM objects, adding a channel group, context share,
+C56F channel and C7B5 copy object. It queries the firmware's class list before
+requesting C7B5 and queries the method-save buffer size (20 KiB on this card).
+COPY2 uses explicitly assigned ChID 1; NVIDIA's GSP path reserves ChID 0.
+The 376-byte R615 channel parameters describe owned VRAM instance/RAMFC and
+USERD storage, with coherent RAM for the ring and method-save buffer. The
+allocation is 128 KiB: its first 64 KiB remains the PRAMIN data test; the second
+half supplies channel backing. The native root stays bound until channels
+are destroyed. All DMA backing remains retained through unload and FLR.
+
+The test obtains the work-submit token, enables and disables the idle group,
+then frees every object. This proves channel lifecycle, not command execution:
+no GPFIFO entry is submitted yet, and GPU translation, fences and IRQ delivery
+remain unverified. The host validator requires the channel assertion and
+rejects missing, duplicate or incomplete evidence. Host tests cover descriptor
+bounds, reply identity, reserved-channel selection and malformed class lists.
+
+Reproduce with the same `host-test` and `run --case nvidia` commands above.
+Hardware evidence: `target/remote-evidence/mind/run.QI1JEh0Z/` (both cycles,
+including final host outcomes). Host checks: `target/remote-evidence/mind/run.odKilTZx/`.
+Earlier rejected channel/class attempts remain in sibling invocation directories.

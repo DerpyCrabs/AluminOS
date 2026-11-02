@@ -342,3 +342,45 @@ fn nvidia_rm_control_preserves_header_only_errors_and_bounds_parameters() {
     assert_eq!(error.status,0x2a);assert!(error.payload.is_empty());
     w(&mut reply,40,0);assert!(init::rm_object_response(&reply,&control).is_err());
 }
+
+#[test]
+fn nvidia_channel_bounds_backing_and_matches_response() {
+    let request=init::rm_channel(19,1,2,3,4,0x10000,0x30000,0x40000,8192).unwrap();
+    let p=&request[88..464];
+    assert_eq!(get(p,8),0x220000);
+    // Independent SDK descriptor layout: instance and RAMFC alias in VRAM;
+    // USERD is a separate VRAM page; method-save backing is coherent RAM.
+    for (o,base,size,space) in [(152,0x10000,4096,2),(200,0x10000,512,2),
+        (176,0x30000,512,2),(224,0x40000,8192,1)] {
+        assert_eq!((get(p,o),get(p,o+8)),(base,size));
+        assert_eq!(u32::from_le_bytes(p[o+16..o+20].try_into().unwrap()),space);
+    }
+    let mut reply=request;w(&mut reply,40,0);
+    assert!(init::rm_object_response(&reply,&request).is_ok());
+    for o in [36,48,56,60,64,68,76] {
+        let mut bad=reply;bad[o]^=1;
+        assert!(init::rm_object_response(&bad,&request).is_err(),"offset {o}");
+    }
+    w(&mut reply,40,0x22);assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0x22);
+    assert_eq!(u32::from_le_bytes(p[20..24].try_into().unwrap()),0x2001a0);
+    assert_eq!(u32::from_le_bytes(p[252..256].try_into().unwrap()),0x16);
+    for (inst,userd,methods,size) in [(0,0x30000,0x40000,4096),
+        (1<<37,0x30000,0x40000,4096),(0x10000,1,0x40000,4096),
+        (0x10000,1<<37,0x40000,4096),(0x10000,0x10000,0x40000,4096),
+        (0x10000,0x30000,0x40000,0),(0x10000,0x30000,0x40000,2<<20),
+        (0x10000,0x30000,(1<<40)-4096,8192)] {
+        assert!(init::rm_channel(1,1,2,3,4,inst,userd,methods,size).is_err());
+    }
+    assert!(init::rm_channel(1,1,2,3,4,(1<<37)-4096,0x30000,(1<<40)-4096,4096).is_ok());
+}
+
+#[test]
+fn nvidia_class_query_rejects_truncation_and_ignores_unused_entries() {
+    let mut params=[0;804];w(&mut params,0,2);w(&mut params,4,0xc56f);w(&mut params,8,0xc7b5);
+    assert!(init::class_supported(&params,0xc7b5).unwrap());
+    assert!(!init::class_supported(&params,0xc6b5).unwrap());
+    w(&mut params,12,0xc6b5);assert!(!init::class_supported(&params,0xc6b5).unwrap());
+    for n in 0..804 {assert!(init::class_supported(&params[..n],0xc7b5).is_err());}
+    w(&mut params,0,201);assert!(init::class_supported(&params,0xc7b5).is_err());
+    w(&mut params,0,u32::MAX);assert!(init::class_supported(&params,0xc7b5).is_err());
+}

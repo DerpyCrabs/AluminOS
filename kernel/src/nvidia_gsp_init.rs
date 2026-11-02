@@ -365,6 +365,31 @@ pub fn rm_control(sequence:u32,client:u32,object:u32,command:u32,params:&[u8])->
     payload[40..40+params.len()].copy_from_slice(params);
     rm_request(76,sequence,&payload[..40+params.len()])
 }
+
+/// R615 public channel allocation parameters (376 bytes, eight subdevices).
+/// One idle COPY2 channel, with owned VRAM instance/USERD and coherent RAM
+/// GPFIFO and method-save backing. RAMFC aliases the instance's first 512 B.
+pub fn rm_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
+    instance:u64,userd:u64,methods:u64,method_bytes:usize)->Result<[u8;PAGE]> {
+    address(instance,PAGE)?;address(userd,PAGE)?;address(methods,method_bytes)?;
+    if instance+PAGE as u64>1<<37 || userd+PAGE as u64>1<<37
+        || instance==userd || method_bytes>1<<20 {
+        return Err(Error::Address);
+    }
+    let mut p=[0;376];
+    put64(&mut p,8,0x220000); // GPU VA of our 512-entry ring
+    put32(&mut p,16,512);
+    put32(&mut p,20,(1<<21)|(1<<8)|(1<<5)|(1<<7)); // owned ChID 1, kernel channel, deny physical CE
+    put32(&mut p,24,context);put32(&mut p,136,11);put32(&mut p,144,1);
+    put32(&mut p,252,0x16); // kernel-owned channel; both notifier types explicitly NONE
+    for (offset,base,size,space,cache) in [(152,instance,4096,2,1),(200,instance,512,2,1),
+        (176,userd,512,2,1),(224,methods,method_bytes as u64,1,0)] {
+        put64(&mut p,offset,base);put64(&mut p,offset+8,size);
+        put32(&mut p,offset+16,space);put32(&mut p,offset+20,cache);
+    }
+    rm_alloc(sequence,client,group,channel,0xc56f,&p)
+}
+
 /// Validate a contiguous, local allocation returned by RM. Numeric metadata
 /// alone is not ownership: callers must retain the corresponding RM handle.
 pub fn vram_extent(parameters: &[u8], limit: u64, requested: u64) -> Result<(u64,u64)> {
@@ -375,4 +400,12 @@ pub fn vram_extent(parameters: &[u8], limit: u64, requested: u64) -> Result<(u64
     if attr&(0xf<<25)!=2<<27 || requested==0 || size<requested || offset==0 || offset&4095!=0
         || offset.checked_add(size).is_none_or(|end|end>limit) {return Err(Error::Address);}
     Ok((offset,size))
+}
+
+/// Fixed-size GPU_GET_CLASSLIST_V2 response; bound the count before indexing.
+pub fn class_supported(parameters:&[u8],class:u32)->Result<bool> {
+    if parameters.len()!=804 {return Err(Error::Bounds);}
+    let count=read32(parameters,0) as usize;
+    if count>200 {return Err(Error::Bounds);}
+    Ok((0..count).any(|i|read32(parameters,4+i*4)==class))
 }
