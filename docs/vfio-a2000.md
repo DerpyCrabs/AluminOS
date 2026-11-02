@@ -489,3 +489,11 @@ Run `scripts/remote.sh host-test --target x86_64 --case nvidia` and
 Final code verification after removing temporary diagnostics: both native cycles
 and all host validators passed in `target/remote-evidence/mind/run.elpUxKBq/`;
 host regressions passed in `target/remote-evidence/mind/run.aSOrkDHH/`.
+
+UI upload preparation: C7B5 now encodes bounded virtual pitched rectangles with
+independent source/destination stride and an optional final semaphore/IRQ.
+The native round-trip uses that encoder in 256×256-byte multi-line mode;
+both full cycles passed in `target/remote-evidence/mind/run.k2RMTY9A/`.
+Host tests passed in `run.vjZ0ShKf`, including unequal strides, untouched padding,
+64-bit addresses and invalid/overlapping extents. This proves the copy command
+path, not UI integration or frame-rate performance.

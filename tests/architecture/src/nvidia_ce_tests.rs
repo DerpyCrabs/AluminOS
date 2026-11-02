@@ -18,7 +18,10 @@ fn nvidia_ce_round_trip_uses_virtual_addresses_and_releases_fence_last() {
                 assert_eq!(mode&3,2,"ordered, non-pipelined transfers");
                 assert_ne!(mode&4,0,"system visibility flush");
                 assert_eq!(mode&0x180,0x180,"linear source and destination");
-                assert_eq!(regs[0x418/4],65536);
+                assert_eq!(regs[0x418/4],256);
+                assert_eq!(regs[0x41c/4],256);
+                assert_eq!((regs[0x410/4],regs[0x414/4]),(256,256));
+                assert_ne!(mode&512,0);
                 assert_eq!((regs[0x400/4],regs[0x408/4]),(0,0));
                 launches.push((regs[0x404/4],regs[0x40c/4],(mode>>3)&3,(mode>>5)&3));
             }
@@ -51,7 +54,7 @@ fn nvidia_ce_fault_targets_unmapped_virtual_input_only() {
     assert_eq!((bad[3],bad[4],bad[5],bad[6]),(0,0x300000,0,0x200000));
     assert_eq!(u64::from(bad[4]),ce::FAULT_INPUT);
     assert_eq!(&bad[7..],&normal[7..]);
-    assert_eq!(bad[10]&0x3000,0,"a fault must not escape GPU translation");
+    assert_eq!(bad[16]&0x3000,0,"a fault must not escape GPU translation");
 }
 #[test]
 fn nvidia_ce_wait_bounds_deadline_stalled_clock_and_bad_clock() {
@@ -75,4 +78,55 @@ fn nvidia_ce_wait_accepts_only_the_expected_completion_value() {
     let mut values=[0,1,0xa2000000,ce::FENCE_VALUE].into_iter();let mut reads=0;
     assert_eq!(ce::wait_fence(||{reads+=1;Ok::<_,()>(values.next().unwrap())},||0,100,4),Ok(()));
     assert_eq!(reads,4);
+}
+
+#[test]
+fn nvidia_ce_pitched_damage_preserves_other_rows_and_padding() {
+    let source=0x100000000u64;let destination=source+0x10000;
+    let rect=ce::CopyRect {source:source+7,destination:destination+11,
+        source_pitch:37,destination_pitch:53,row_bytes:19,rows:5};
+    let command=ce::copy_rect(0x1c7b5,rect,Some(ce::Fence {address:destination+0x10000,value:42,interrupt:false})).unwrap();
+    // Interpret actual method writes, then execute the programmed rectangle.
+    let mut regs=[0u32;0x420/4];let mut cursor=0;let mut launched=false;
+    let input:Vec<u8>=(0..256).map(|i|(i*17) as u8).collect();let mut output=[0xa5u8;320];
+    while cursor<command.len() {
+        let h=command[cursor];cursor+=1;let first=(h&0xfff) as usize;let count=((h>>16)&0x1fff) as usize;
+        for i in 0..count {regs[first+i]=command[cursor+i];}
+        cursor+=count;
+        if first==0x300/4 {
+            assert!(!launched);launched=true;
+            assert_eq!(regs[first]&0x3000,0);
+            assert_eq!((regs[first]>>3)&3,1);assert_eq!((regs[first]>>5)&3,0);
+            let src=(u64::from(regs[0x400/4])<<32)|u64::from(regs[0x404/4]);
+            let dst=(u64::from(regs[0x408/4])<<32)|u64::from(regs[0x40c/4]);
+            for row in 0..regs[0x41c/4] as usize {
+                let a=(src-source) as usize+row*regs[0x410/4] as usize;
+                let b=(dst-destination) as usize+row*regs[0x414/4] as usize;
+                let n=regs[0x418/4] as usize;output[b..b+n].copy_from_slice(&input[a..a+n]);
+            }
+        }
+    }
+    assert!(launched);
+    for (i,&pixel) in output.iter().enumerate() {
+        let changed=(0..5).find(|row|i>=11+row*53 && i<30+row*53);
+        let expected=changed.map(|row|input[7+row*37+i-(11+row*53)]).unwrap_or(0xa5);
+        assert_eq!(pixel,expected,"offset {i}");
+    }
+    assert_eq!(regs[0x248/4],42);
+}
+
+#[test]
+fn nvidia_ce_rect_rejects_overlap_truncation_and_invalid_extents() {
+    let valid=ce::CopyRect {source:0x10000,destination:0x20000,source_pitch:32,destination_pitch:48,row_bytes:17,rows:3};
+    assert!(ce::copy_rect(0xc7b5,valid,None).is_ok());
+    for invalid in [ce::CopyRect {rows:0,..valid},ce::CopyRect {row_bytes:0,..valid},
+        ce::CopyRect {source_pitch:16,..valid},ce::CopyRect {destination_pitch:16,..valid},
+        ce::CopyRect {source:0,..valid},ce::CopyRect {source:(1<<40)-32,..valid},
+        ce::CopyRect {destination:u64::MAX-16,..valid},ce::CopyRect {destination:valid.source+1,..valid}] {
+        assert!(ce::copy_rect(0xc7b5,invalid,None).is_err());
+    }
+    for address in [0,3,valid.source,valid.destination+48,1<<40] {
+        assert!(ce::copy_rect(0xc7b5,valid,Some(ce::Fence {address,value:1,interrupt:false})).is_err());
+    }
+    assert!(ce::copy_rect(0xc6b5,valid,None).is_err());
 }
