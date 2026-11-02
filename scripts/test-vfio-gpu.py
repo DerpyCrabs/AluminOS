@@ -12,6 +12,81 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_browser_requires_shell_pixels_and_subsequent_presentation(self):
+        proof='AluminOS: browser-native shell-overlay view=2 source=1234567890abcdef output=1234567890abcdef samples=512 nonuniform=true regions=[(0, 0, 640, 480)]'
+        present='AluminOS: browser-native surface-composition damage-rectangles=1 scanout-copy-bytes=2457600'
+        prefix='AluminOS: LAUNCH contract=verified\nAluminOS: BROWSER entry-result=0 startup=ready\nAluminOS: browser-native shell-start status=0\n'
+        good=prefix+proof+'\n'+present+'\n'
+        v.validate_browser_startup(good)
+        for bad in [prefix, prefix+present+'\n'+proof, good.replace('nonuniform=true','nonuniform=false'),
+                    good.replace('output=1234567890abcdef','output=0000000000000000'),
+                    good.replace('view=2','view=1'),good.replace('scanout-copy-bytes=2457600','scanout-copy-bytes=0'),
+                    good+'AluminOS: TEST FAIL\n',good+'panic: presentation failed\n',good+prefix]:
+            with self.subTest(serial=bad), self.assertRaises(RuntimeError):
+                v.validate_browser_startup(bad)
+
+    def test_browser_launch_adds_only_root_network_and_input(self):
+        base=['-m','1024','-nic','none','-drive',
+              'if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd',
+              '-device',f'vfio-pci,host={v.GPU},bus=gpuport,addr=0x0,multifunction=on,rombar=0']
+        args=v.browser_arguments(base)
+        self.assertEqual(base[1],'1024')
+        self.assertEqual(args[1],'8192')
+        self.assertEqual(args[args.index('-nic')+1],'none')
+        devices=[args[i+1] for i,x in enumerate(args) if x=='-device']
+        self.assertEqual(devices,[base[-1],
+            'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
+            'virtio-keyboard-pci,disable-legacy=on,disable-modern=off',
+            'virtio-tablet-pci,disable-legacy=on,disable-modern=off'])
+        self.assertIn(f'if=pflash,format=raw,readonly=on,file={v.BROWSER_CODE}',args)
+
+    def test_browser_rejects_retained_probe_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(__file__).resolve().parents[1]
+            esp=Path(tmp)
+            (esp/'launch-contract').write_bytes((root/'board/qemu-q35/nvidia-launch-contract.txt').read_bytes())
+            with self.assertRaisesRegex(RuntimeError,'exact NVIDIA launch contract'):
+                v.validate_native_esp(esp,root,True)
+
+    def test_browser_esp_authenticates_the_closed_boot_file_set(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); esp=root/'esp'; (esp/'EFI/BOOT').mkdir(parents=True)
+            (root/'board/qemu-q35').mkdir(parents=True)
+            real_root=Path(__file__).resolve().parents[1]
+            contract=(real_root/'board/qemu-q35/browser-nvidia-launch-contract.txt').read_text()
+            digest=hashlib.sha256(b'pinned-test-artifact').hexdigest()
+            for line in contract.splitlines():
+                if line.startswith(('qemu-sha256=','ovmf-code-sha256=','ovmf-pristine-vars-sha256=','limine-efi-sha256=')):
+                    contract=contract.replace(line,line.split('=')[0]+'='+digest)
+            (root/'board/qemu-q35/browser-nvidia-launch-contract.txt').write_text(contract)
+            (esp/'launch-contract').write_text(contract)
+            config='timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n'
+            modules=[('launch-contract','aluminos-launch-v3'),('boot-time','aluminos-time-v1'),
+                ('https-root.der','aluminos-https-root-v1'),('https-nonce','aluminos-https-nonce-v1'),
+                ('browser-resources.tar','aluminos-browser-resources-v1')]
+            for name,marker in modules:
+                config+=f'    module_path: boot():/{name}\n    module_string: {marker}\n'
+                if name!='launch-contract': (esp/name).write_bytes(b'fixture')
+            (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
+            (esp/'kernel').write_bytes(b'kernel')
+            (esp/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'pinned-test-artifact')
+            original=Path.read_bytes
+            host_paths={Path('/usr/bin/qemu-system-x86_64'),Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),v.BROWSER_CODE}
+            def read(path):
+                return b'pinned-test-artifact' if path in host_paths else original(path)
+            with patch.object(Path,'read_bytes',read):
+                manifest=v.validate_native_esp(esp,root,True)
+                self.assertEqual(len(manifest),8)
+                (esp/'unreviewed').write_text('extra')
+                with self.assertRaisesRegex(RuntimeError,'ESP contents'): v.validate_native_esp(esp,root,True)
+                (esp/'unreviewed').unlink()
+                (esp/'kernel').unlink(); (esp/'kernel').symlink_to(esp/'https-root.der')
+                with self.assertRaisesRegex(RuntimeError,'symlinks'): v.validate_native_esp(esp,root,True)
+                (esp/'kernel').unlink(); (esp/'kernel').write_bytes(b'kernel')
+                (esp/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'changed')
+                with self.assertRaisesRegex(RuntimeError,'artifact changed'): v.validate_native_esp(esp,root,True)
+
     def test_retained_requires_post_prepare_presentations_and_source_release(self):
         line='AluminOS: NVIDIA retained mode=1920x1280 frames=2 source-release=verified lifetime=after-prepare'
         good=line+'\nAluminOS: TEST PASS\n'

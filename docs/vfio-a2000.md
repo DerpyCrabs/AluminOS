@@ -565,3 +565,34 @@ in `run.Kb6WFQjO`, including its full teardown. Reports are under ignored
 `target/remote-evidence/mind/`. UI/input integration, asynchronous firmware-event
 handling, fast DMA uploads and orderly shutdown of the retained session remain
 outstanding; a dropped published DMA buffer is quarantined, never freed live.
+
+The explicit `browser-nvidia` profile now routes the real C++ browser/shell to
+the retained NVIDIA Display, with separate root-only DMA admission for virtio
+network and input. Its cross-build passed in `spark-2/run.OlPYy4HK`. The native
+harness verifies the distinct launch contract, QEMU/firmware/EFI pins and closed
+boot file set, creates fresh HTTPS boot inputs, and runs two finite VM cycles.
+Use `scripts/remote.sh build --target x86_64 --case browser-nvidia` with the
+authenticated browser candidate and shell inputs, transfer its FAT directory
+to Mind, then run:
+
+```sh
+ALUMINOS_VFIO_ESP=/home/crab/Projects/AluminOS-build/target/nvidia/browser-ui-fat \
+  scripts/remote.sh run --target x86_64 --case browser-nvidia --timeout 100
+```
+
+Both startup cycles passed in `mind/run.CujiQlrv`; host checks, including 23
+VFIO tests, passed in `mind/run.8xtB1XT7`. The validator requires real shell
+startup, matching nonuniform shell-overlay composition samples, and a later
+completed Display presentation. This is not a physical appearance or input/FPS
+oracle. The first failed run `mind/run.kwMnVbg3` is retained: its validator
+incorrectly looked for the shell as a window body instead of the overlay; the
+corrected validator passes on its saved serial evidence. All run archives are
+under ignored `target/remote-evidence/`.
+
+Current limitations are material: only the primary output carries the UI;
+full-frame PRAMIN write/readback still blocks the owner loop for seconds
+(observed slow-pump intervals around 9–18 s), and the initial browser navigation
+failed with `Network(Device(Protocol))`. Startup success does not accept that
+network failure as correct behavior. CE uploads, network diagnosis, actual
+input interaction, visual inspection, sustained frame/latency measurements and
+orderly retained-driver shutdown remain required.

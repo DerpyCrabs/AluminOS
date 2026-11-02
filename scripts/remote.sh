@@ -42,7 +42,9 @@ case "$image_case" in ""|nvidia|nvidia-retained|browser-nvidia|smp|smp-topology|
 if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
-if [[ "$image_case" == browser-nvidia && "$action" == run ]]; then echo "browser-nvidia harness integration is not ready" >&2; exit 2; fi
+if [[ "$image_case" == browser-nvidia && "$action" == run && -z ${ALUMINOS_VFIO_ESP:-} ]]; then
+    echo 'browser-nvidia run requires ALUMINOS_VFIO_ESP from the authenticated cross-build' >&2; exit 2
+fi
 case "$image_case:$target" in
     primary-idle:aarch64|browser-scanout:aarch64|browser-gpu-smp:aarch64) ;;
     primary-idle:*|browser-scanout:*|browser-gpu-smp:*) echo 'Selected profile requires aarch64' >&2; exit 2 ;;
@@ -142,6 +144,9 @@ fi
 "${cargo_command[@]}" --version
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
+if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 browser startup' python3 scripts/vfio-gpu.py --seconds "$4" --esp "$ALUMINOS_VFIO_ESP" --browser
+fi
 if [[ "$2" == run && ( "${5:-}" == nvidia || "${5:-}" == nvidia-retained ) ]]; then
     mkdir -p target/nvidia
     build_log=$(mktemp target/nvidia/build.XXXXXXXX.log)
