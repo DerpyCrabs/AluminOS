@@ -109,13 +109,23 @@ pub fn core_pushbuffer(address:u64)->Result<[u8;56],Error> {
 pub const CORE_PROBE:[u32;3]=[0x60000001,0,0];
 #[derive(Debug,PartialEq,Eq)]
 pub enum DrainError<E> {Read(E),Clock,Timeout,Pointer}
-pub fn drain<E>(mut read:impl FnMut()->Result<u32,E>,mut now:impl FnMut()->u64,
+pub fn drain<E>(read:impl FnMut()->Result<u32,E>,now:impl FnMut()->u64,
     target:u32,timeout:u64,budget:u32)->Result<(),DrainError<E>> {
-    if target==0 || target>=4096 || target&3!=0 {return Err(DrainError::Pointer);}
+    drain_pointer(read,now,target,timeout,budget,false)
+}
+/// Ring GET may still be in the old tail while PUT has wrapped to the head.
+/// Equality proves consumption; numerical ordering is not meaningful here.
+pub fn drain_ring<E>(read:impl FnMut()->Result<u32,E>,now:impl FnMut()->u64,
+    target:u32,timeout:u64,budget:u32)->Result<(),DrainError<E>> {
+    drain_pointer(read,now,target,timeout,budget,true)
+}
+fn drain_pointer<E>(mut read:impl FnMut()->Result<u32,E>,mut now:impl FnMut()->u64,
+    target:u32,timeout:u64,budget:u32,ring:bool)->Result<(),DrainError<E>> {
+    if (!ring && target==0) || target>=4096 || target&3!=0 {return Err(DrainError::Pointer);}
     let start=now();let mut previous=start;
     for _ in 0..budget {
         let get=read().map_err(DrainError::Read)?;
-        if get&3!=0 || get>target {return Err(DrainError::Pointer);}
+        if get&3!=0 || get>=4096 || (!ring && get>target) {return Err(DrainError::Pointer);}
         if get==target {return Ok(());}
         let time=now();if time<previous {return Err(DrainError::Clock);}previous=time;
         if time-start>=timeout {return Err(DrainError::Timeout);}
@@ -376,4 +386,22 @@ impl VramPool {
         }
         Err(Error::Resources)
     }
+}
+
+/// Numeric write reservation for a display DMA ring. GET only proves command
+/// consumption, never presentation completion or permission to modify scanout.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct PushReservation {pub start:usize,pub put:usize,pub jump:Option<usize>}
+pub fn reserve_push(put:usize,get:usize,words:usize,bytes:usize)->Result<Option<PushReservation>,Error> {
+    // Keep one word for JUMP and the documented five-word pusher chase gap.
+    if !(32..=65536).contains(&bytes) || bytes&3!=0 || put&3!=0 || get&3!=0 || put>bytes-4 || get>bytes-4
+        || words==0 || words>(bytes-24)/4 {return Err(Error::Resources);}
+    let length=words*4;
+    if put<get {
+        return Ok((put+length+20<get).then_some(PushReservation {start:put,put:put+length,jump:None}));
+    }
+    if put+length<=bytes-4 {
+        return Ok(Some(PushReservation {start:put,put:put+length,jump:None}));
+    }
+    Ok((length+20<get).then_some(PushReservation {start:0,put:length,jump:Some(put)}))
 }

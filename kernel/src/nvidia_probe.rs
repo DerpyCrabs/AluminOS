@@ -28,6 +28,7 @@ pub enum Error {
     #[cfg(not(test))]
     DisplayModeCheck {source:crate::nvidia_display::Error,output:[u32;36]},
     DisplayCommit {phase:u32,step:u32,observed:u32,expected:u32},
+    DisplayRing {bar:u64,put:usize,get:u32,wrap:bool},
     DisplayEdid {display:u32,source:aluminos_display::edid::Error},
     FaultRecovery {events:u32},
     CopyIrq {count:u64,leaf:[u32;8],top:u32},
@@ -784,6 +785,14 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     })?;
     let request=crate::nvidia_gsp_init::rm_free(sequence,client,device_handle,sw_handle).map_err(Error::GspInit)?;
     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
+    // Exercise wrap/reuse before modesetting; only NOPs enter these batches.
+    // The subsequent real UPDATEs must still complete on the same channels.
+    for _ in 0..80 {
+        submit_display(&device,host,&mut display_push,&mut put,0x680000,&[0;32])?;
+        for (i,(window,_,_,_,window_put)) in window_channels.iter_mut().enumerate() {
+            submit_display(&device,host,&mut scanout_pushes[i],window_put,0x690000+u64::from(*window)*4096,&[0;32])?;
+        }
+    }
     // Establish window ownership while the armed windows are still disabled,
     // then enable the heads, present two frames, blank their windows, and
     // only after blanking completes disable the physical outputs.
@@ -811,12 +820,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         }
         let slot=32+phase*16;
         words.extend_from_slice(&crate::nvidia_display::interlocked_update(notify_context,slot,if (2..=4).contains(&phase) {used_windows} else {0}).map_err(Error::DisplayCaps)?);
-        for word in words {
-            unsafe {display_push.write_u16(put,word as u16)}.map_err(|_|HostError::Denied)?;
-            unsafe {display_push.write_u16(put+2,(word>>16) as u16)}.map_err(|_|HostError::Denied)?;put+=4;
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let mut control=device.bar_window(0,0x680000,4096)?;control.write32(0,put as u32)?;drop(control);
+        submit_display(&device,host,&mut display_push,&mut put,0x680000,&words)?;
         if (2..=4).contains(&phase) {
             for (i,(window,_,_,_,window_put)) in window_channels.iter_mut().enumerate() {
                 let mut words=alloc::vec![0x60000001u32];
@@ -832,17 +836,11 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
                 words.extend_from_slice(&[(1<<18)|0x21c,notify_context,(1<<18)|0x220,notify_slot]);
                 words.extend_from_slice(&crate::nvidia_display::window_update(used_windows));
                 let push=&mut scanout_pushes[i];
-                for word in words {
-                    unsafe {push.write_u16(*window_put,word as u16)}.map_err(|_|HostError::Denied)?;
-                    unsafe {push.write_u16(*window_put+2,(word>>16) as u16)}.map_err(|_|HostError::Denied)?;*window_put+=4;
-                }
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                let mut control=device.bar_window(0,0x690000+u64::from(*window)*4096,4096)?;
-                control.write32(0,*window_put as u32)?;
+                submit_display(&device,host,push,window_put,0x690000+u64::from(*window)*4096,&words)?;
             }
         }
         let mut control=device.bar_window(0,0x680000,4096)?;
-        let drained=crate::nvidia_display::drain(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),put as u32,2_000_000_000,20_000_000);
+        let drained=crate::nvidia_display::drain_ring(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),put as u32,2_000_000_000,20_000_000);
         if drained.is_err() {return Err(Error::DisplayCommit {phase,step:0,observed:control.read32(4)?,expected:put as u32});}drop(control);
         let completed=crate::nvidia_display::drain(||crate::nvidia_display::completion_progress(read_notify(slot as usize)?).map_err(|_|HostError::Invalid),
             ||aluminos_acpi::host::Host::now_ns(host),4,2_000_000_000,20_000_000);
@@ -852,7 +850,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         if phase!=0 {
             for (window,_,_,_,window_put) in &window_channels {
                 let mut control=device.bar_window(0,0x690000+u64::from(*window)*4096,4096)?;
-                let drained=crate::nvidia_display::drain(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),*window_put as u32,2_000_000_000,20_000_000);
+                let drained=crate::nvidia_display::drain_ring(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),*window_put as u32,2_000_000_000,20_000_000);
                 if drained.is_err() {return Err(Error::DisplayCommit {phase,step:2,observed:control.read32(4)?,expected:*window_put as u32});}
             }
             if (2..=4).contains(&phase) {for (i,(window,_,_,_,_)) in window_channels.iter().enumerate() {
@@ -1637,4 +1635,41 @@ fn upload_scanout_vram(device:&crate::pci_device::Device<'_>,extent:(u64,u64),by
     let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
     if bus.read32(0x700)?!=saved {return Err(HostError::Mapping.into());}
     result
+}
+
+
+/// Write only a GET-proven free span. Do not wait for an empty channel or a
+/// frame completion on the common path; bound backpressure when the ring fills.
+#[cfg(not(test))]
+fn submit_display(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    push:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,put:&mut usize,bar:u64,words:&[u32])->Result<(),Error> {
+    use aluminos_acpi::host::{Host,HostError};
+    let mut control=device.bar_window(0,bar,4096)?;
+    let mut reservation=None;
+    crate::nvidia_display::drain(|| {
+        reservation=crate::nvidia_display::reserve_push(*put,control.read32(4)? as usize,words.len(),4096)
+            .map_err(|_|HostError::Invalid)?;
+        Ok::<u32,HostError>(if reservation.is_some() {4} else {0})
+    },||host.now_ns(),4,1_000_000_000,10_000_000).map_err(|_|Error::DisplayRing {bar,put:*put,get:control.read32(4).unwrap_or(u32::MAX),wrap:false})?;
+    let plan=reservation.ok_or(HostError::Invalid)?;
+    for (i,&word) in words.iter().enumerate() {
+        let offset=plan.start+i*4;
+        // SAFETY: only the reserved span is written; it excludes all unread
+        // GPU commands. The caller exclusively owns this channel and buffer.
+        unsafe {push.write_u16(offset,word as u16)}.map_err(|_|HostError::Denied)?;
+        unsafe {push.write_u16(offset+2,(word>>16) as u16)}.map_err(|_|HostError::Denied)?;
+    }
+    if let Some(offset)=plan.jump {
+        unsafe {push.write_u16(offset,0)}.map_err(|_|HostError::Denied)?;
+        unsafe {push.write_u16(offset+2,0x2000)}.map_err(|_|HostError::Denied)?;
+    }
+    push.before_doorbell();
+    if plan.jump.is_some() {
+        // Publish the wrap before the head batch. The next reservation still
+        // observes GET; no per-batch empty-channel or frame wait is necessary.
+        control.write32(0,0)?;
+    }
+    control.write32(0,plan.put as u32)?;
+    *put=plan.put;
+    Ok(())
 }

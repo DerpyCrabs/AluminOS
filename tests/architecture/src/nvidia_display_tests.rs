@@ -397,3 +397,34 @@ fn nvidia_display_vram_pool_excludes_firmware_and_never_reuses_live_ranges() {
     let mut bad=b;bad[..4].copy_from_slice(&2u32.to_le_bytes());bad.copy_within(8..64,64);
     assert!(VramPool::from_regions(&bad,0x400000).is_err());
 }
+
+#[test]
+fn nvidia_display_ring_reservations_never_touch_unread_commands() {
+    for put in (0..256).step_by(4) {for get in (0..256).step_by(4) {
+        for words in 1..=58 {
+            let Some(p)=display::reserve_push(put,get,words,256).unwrap() else {continue;};
+            let unread=|at|if get<=put {at>=get && at<put} else {at>=get || at<put};
+            for at in (p.start..p.put).step_by(4) {assert!(!unread(at),"put={put} get={get} at={at}");}
+            assert!(p.put<=252);assert_eq!(p.put-p.start,words*4);
+            if let Some(jump)=p.jump {assert_eq!(jump,put);assert!(!unread(jump));assert_eq!(p.start,0);}
+        }
+    }}
+    assert!(display::reserve_push(240,0,8,256).unwrap().is_none());
+    assert_eq!(display::reserve_push(240,240,8,256).unwrap().unwrap(),display::PushReservation {start:0,put:32,jump:Some(240)});
+    for (put,get,words,bytes) in [(1,0,1,256),(0,1,1,256),(256,0,1,256),(0,256,1,256),(0,0,0,256),(0,0,59,256),(0,0,1,28),(0,0,1,65540)] {
+        assert!(display::reserve_push(put,get,words,bytes).is_err());
+    }
+}
+
+#[test]
+fn nvidia_display_ring_drain_accepts_wrap_but_bounds_invalid_or_stalled_get() {
+    use display::DrainError::*;
+    let mut gets=[4036,0,128].into_iter();
+    assert_eq!(display::drain_ring(||Ok::<_,()>(gets.next().unwrap()),||0,128,100,3),Ok(()));
+    let mut gets=[4036,0].into_iter();
+    assert_eq!(display::drain_ring(||Ok::<_,()>(gets.next().unwrap()),||0,0,100,2),Ok(()));
+    assert_eq!(display::drain_ring(||Ok::<_,()>(4036),||0,128,100,3),Err(Timeout));
+    for get in [1,4096,u32::MAX] {
+        assert_eq!(display::drain_ring(||Ok::<_,()>(get),||0,128,100,1),Err(Pointer));
+    }
+}

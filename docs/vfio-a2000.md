@@ -516,3 +516,13 @@ seeing the patterns on both monitors before changing the second cable. Parser
 and selection regressions passed in `run.nCBpiOPQ`. This does not establish
 continuous UI frame rate or mixed-refresh scheduling. Original EDID discovery
 and raw capture remain in `run.HZftboMU` and `run.occehGYn` respectively.
+
+Display command submission now reserves GET-proven free ring spans and publishes
+JUMP-to-zero before the new head PUT, without a per-batch empty-channel wait.
+Ring completion accepts old-tail GET values and zero; the linear probe wait
+retains its stricter bounds. Exhaustive reservation and wrap-wait regression
+checks passed in `run.uIylcx22`. Two native cycles in `run.FfEMi2FP` passed after
+80 × 128-byte NOP batches per core/window channel, followed by real frame
+updates and teardown on both outputs. Reports are under ignored
+`target/remote-evidence/mind/`; reproduce with the normal NVIDIA host-test and
+run commands above. This verifies reusable command submission, not UI FPS.
