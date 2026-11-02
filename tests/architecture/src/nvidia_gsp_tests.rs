@@ -447,3 +447,19 @@ fn display_ram_import_uses_owned_page_number_and_memory_list_class() {
     w(&mut reply,40,0x56);
     assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0x56);
 }
+
+#[test]
+fn display_vram_registration_preserves_host_ownership() {
+    let request=init::rm_scanout_memory(20,1,2,3,0x1900000,0x970000).unwrap();
+    let body=&request[56..120];
+    assert_eq!(u32::from_le_bytes(body[12..16].try_into().unwrap()),0x82);
+    assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()),0x10200);
+    assert_eq!(get(body,32),0x970000);assert_eq!(get(body,56),0x1900);
+    assert_eq!(u32::from_le_bytes(body[40..44].try_into().unwrap()),1);
+    assert_eq!(u32::from_le_bytes(body[48..52].try_into().unwrap()),1<<16);
+    for (base,size) in [(1,65536),(65536,0),(65536,4096),((1<<40)-65536,131072),(u64::MAX,65536)] {
+        assert!(init::rm_scanout_memory(20,1,2,3,base,size).is_err());
+    }
+    let mut reply=request;w(&mut reply,40,0);w(&mut reply,4,56);w(&mut reply,16,32);w(&mut reply,32,32);
+    assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0);
+}

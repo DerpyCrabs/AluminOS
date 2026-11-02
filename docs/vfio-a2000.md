@@ -447,3 +447,45 @@ zero performance outputs and missing/mismatched host evidence. The initial
 incorrect Tegra-output requirement is retained in `run.FOTMaXQP` and
 `run.9tLjn6Q5`. Mode feasibility is not activation or proof of visible pixels;
 interlocked modeset and synchronized flips remain required.
+
+## Verified physical scanout and synchronized flips
+
+The native probe now activates the dynamically discovered head/SOR/window and
+presents two distinct bordered ARGB8888 frames, each for eight seconds. Mode,
+pitch, dimensions and hardware identities come from EDID and device capabilities;
+there is no monitor-specific mode or framebuffer address. HDMI sinks identified
+by EDID receive the firmware HDMI-enable control before activation. Core/window
+updates interlock, and ordered window BEGUN timestamps confirm non-tearing
+presentation. Teardown first presents a null surface, waits for its notifier,
+then disables the SOR and verifies the armed route before freeing RM objects.
+
+The earlier coherent-RAM surface milestone above only proved assembly staging.
+Discrete ISO scanout requires VRAM. The driver now queries FB region information,
+excludes reserved/protected/non-ISO regions, allocates disjoint 64 KiB-aligned
+ranges in a probe-scoped arena, and registers them as MEMORY_LIST_FBMEM aliases.
+This avoids exhausting GSP's private allocation heap. CPU-generated pixels are
+uploaded through the saved/restored PRAMIN aperture with full readback. Aliases
+are removed after blanking; arena ranges are never reused during the probe and
+backing pushbuffer/notifier resources are retained through GSP unload and FLR.
+This is native display output; GPU rendering, Mesa and browser acceleration are
+not prerequisites and are not claimed by this test.
+
+The user visually confirmed both bordered patterns and the color swap on the
+A2000 mini-DP→HDMI monitor. The first visible run, `run.Ff92VXVu`, deliberately
+remains recorded as failed: it incorrectly waited for a window presentation
+notification after simultaneously turning off the head. Separating blanking and
+output disable fixed that lifecycle error. Both subsequent complete cycles passed
+in `target/remote-evidence/mind/run.jsVgDXL9/`. Earlier VRAM allocation failures
+are retained in `run.RlzsW1vG` and `run.QSSq1MOM`; the region-query diagnostic is
+`run.peUtoVdK`. All paths are under `target/remote-evidence/mind/`.
+
+Reproduce with `scripts/remote.sh run --target x86_64 --case nvidia --timeout 120`.
+Regression coverage includes VRAM region bounds/reservations/overlap/exhaustion,
+registration wire format, RAM versus VRAM descriptors, frame patterns and
+padding, interlocks, notifier states and strict host presentation validation.
+Run `scripts/remote.sh host-test --target x86_64 --case nvidia` and
+`python3 scripts/test-vfio-gpu.py` (18 validator tests).
+
+Final code verification after removing temporary diagnostics: both native cycles
+and all host validators passed in `target/remote-evidence/mind/run.elpUxKBq/`;
+host regressions passed in `target/remote-evidence/mind/run.aSOrkDHH/`.

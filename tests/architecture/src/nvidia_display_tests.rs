@@ -183,9 +183,9 @@ fn nvidia_display_update_notifier_is_ordered_and_slot_bounded() {
 #[test]
 fn nvidia_display_instance_routes_collisions_to_bounded_dma_descriptors() {
     use display::Binding;
-    let bindings=[Binding {client:0x101,handle:1,channel:0,address:0x12345000,bytes:4096},
-        Binding {client:0x101,handle:1024,channel:0,address:0x23456000,bytes:8192},
-        Binding {client:0x102,handle:1,channel:2,address:0xfffff000,bytes:4096}];
+    let bindings=[Binding {client:0x101,handle:1,channel:0,address:0x12345000,bytes:4096,memory:display::Memory::CoherentRam},
+        Binding {client:0x101,handle:1024,channel:0,address:0x23456000,bytes:8192,memory:display::Memory::CoherentRam},
+        Binding {client:0x102,handle:1,channel:2,address:0xfffff000,bytes:4096,memory:display::Memory::CoherentRam}];
     let mut bytes=vec![0xa5;display::INSTANCE_BYTES];
     display::instance_table(&mut bytes,&bindings).unwrap();
     let read=|at:usize|u32::from_le_bytes(bytes[at..at+4].try_into().unwrap());
@@ -339,4 +339,57 @@ fn nvidia_display_primary_path_preserves_rgb_and_has_matching_usage_bounds() {
         assert_eq!(methods[15+row*4+col],(0x400+(row*4+col) as u32*4,if row==col {65536} else {0}));
     }}
     assert!(methods.iter().enumerate().all(|(i,(a,_))|methods[..i].iter().all(|(b,_)|a!=b)));
+}
+#[test]
+fn nvidia_display_interlocked_commit_routes_only_selected_resources() {
+    for (sor,head,protocol) in [(0,0,1),(3,7,2),(2,3,5)] {
+        assert_eq!(display::routed_output(sor,head,protocol,true).unwrap(),(0x300+sor*32,(1<<head)|(protocol<<8)));
+        assert_eq!(display::routed_output(sor,head,protocol,false).unwrap(),(0x300+sor*32,0));
+    }
+    for (sor,head,protocol) in [(4,0,1),(0,8,1),(0,0,8)] {assert!(display::routed_output(sor,head,protocol,true).is_err());}
+    assert_eq!(display::window_update(0x80000008),[0x40370,1,0x40374,0x80000008,0x40200,1]);
+    let words=display::interlocked_update(7,64,0x80000008).unwrap();
+    assert_eq!((words[2],words[4],words[8]),(7,0x1040,0x80000008));
+    assert!(display::interlocked_update(7,65,1).is_err());
+}
+#[test]
+fn nvidia_display_vram_descriptors_and_frame_notifiers_are_distinct_from_ram_and_core() {
+    let mut table=vec![0;display::INSTANCE_BYTES];
+    let binding=display::Binding {client:1,handle:2,channel:1,address:0x12340000,bytes:65536,memory:display::Memory::VideoRam};
+    display::instance_table(&mut table,&[binding]).unwrap();
+    assert_eq!(u32::from_le_bytes(table[0x2000..0x2004].try_into().unwrap()),5);
+    display::instance_table(&mut table,&[display::Binding {memory:display::Memory::CoherentRam,..binding}]).unwrap();
+    assert_eq!(u32::from_le_bytes(table[0x2000..0x2004].try_into().unwrap()),7);
+    assert_eq!(display::presentation_progress(0),Ok(0));
+    assert_eq!(display::presentation_progress(0x40000003),Ok(4));
+    for value in [0x40000200,0x80000000,0xc0000000] {assert!(display::presentation_progress(value).is_err());}
+    assert_eq!(display::completion_progress(0x40000003),Ok(0));
+    let surface=display::Surface::new(257,129).unwrap();let mut a=vec![0;surface.bytes];let mut b=a.clone();
+    surface.paint_frame(&mut a,false).unwrap();surface.paint_frame(&mut b,true).unwrap();
+    let at=(surface.pitch+4) as usize;
+    assert_eq!(&a[at..at+4],&0xffd84040u32.to_le_bytes());
+    assert_eq!(&b[at..at+4],&0xff40c060u32.to_le_bytes());
+    assert_eq!(&a[..surface.pitch as usize],&b[..surface.pitch as usize]);
+    assert_eq!(&a[surface.pitch as usize*129..],&b[surface.pitch as usize*129..]);
+    let p=display::hdmi_enable(0x200,true).unwrap();assert_eq!(p,[0,0,0,0,0,2,0,0,1,0,0,0]);
+    assert!(display::hdmi_enable(3,true).is_err());
+}
+
+#[test]
+fn nvidia_display_vram_pool_excludes_firmware_and_never_reuses_live_ranges() {
+    use display::VramPool;
+    let mut b=[0u8;904];b[..4].copy_from_slice(&1u32.to_le_bytes());
+    b[8..16].copy_from_slice(&0x200000u64.to_le_bytes());
+    b[16..24].copy_from_slice(&0x3fffffu64.to_le_bytes());b[8+29]=1;
+    let mut pool=VramPool::from_regions(&b,0x400000).unwrap();
+    assert_eq!(pool.allocate(1).unwrap(),(0x200000,65536));
+    assert_eq!(pool.allocate(65537).unwrap(),(0x210000,131072));
+    assert!(pool.allocate(0).is_err());assert!(pool.allocate(u64::MAX).is_err());
+    assert!(pool.allocate(0x200000).is_err());
+    assert_eq!(pool.allocate(65536).unwrap(),(0x230000,65536));
+    assert!(VramPool::from_regions(&b,0x300000).is_err());
+    for offset in [8+16,8+30,8+52] {let mut bad=b;bad[offset]=1;assert!(VramPool::from_regions(&bad,0x400000).is_err());}
+    let mut bad=b;bad[8+29]=0;assert!(VramPool::from_regions(&bad,0x400000).is_err());
+    let mut bad=b;bad[..4].copy_from_slice(&2u32.to_le_bytes());bad.copy_within(8..64,64);
+    assert!(VramPool::from_regions(&bad,0x400000).is_err());
 }

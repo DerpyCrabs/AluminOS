@@ -12,6 +12,19 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_scanout_requires_two_ordered_presentations_and_disable(self):
+        window = 'AluminOS: NVIDIA window id=0x800 window=3'
+        line = 'AluminOS: NVIDIA scanout id=0x800 window=3 buffers=2 upload=verified timestamps=100,200,300 presentation=non-tearing notifier=begun disabled=verified'
+        v.validate_display_presentations([window, line])
+        v.validate_display_presentations([])
+        for lines in [[window], [window, line, line], [line],
+                      [window, line.replace('window=3', 'window=2')],
+                      [window, line.replace('100,200,300', '100,100,300')],
+                      [window, line.replace('non-tearing', 'tearing')],
+                      [window, line.replace('disabled=verified', 'disabled=false')]]:
+            with self.assertRaises(RuntimeError):
+                v.validate_display_presentations(lines)
+
     def test_display_mode_check_matches_full_configuration(self):
         line = 'AluminOS: NVIDIA mode-check heads=2 windows=2 possible=verified min-vpstate=0 min-pstate=8'
         v.validate_display_mode_check([line], 2)
@@ -175,7 +188,7 @@ class AssignmentTests(unittest.TestCase):
 
     def test_scanout_surface_matches_raster_and_owned_extent(self):
         raster = 'AluminOS: NVIDIA raster id=0x800 head=1 mode=257x129 clock=10000000 refresh-millihz=60000 pipeline=rgb-direct assembly=readback-verified active=false'
-        window = 'AluminOS: NVIDIA window id=0x800 window=3 size=257x129 pitch=1088 bytes=143360 format=argb8888 memory=owned-coherent-ram pipeline=rgb-direct assembly=readback-verified active=false'
+        window = 'AluminOS: NVIDIA window id=0x800 window=3 size=257x129 pitch=1088 bytes=143360 format=argb8888 memory=owned-vram pipeline=rgb-direct assembly=readback-verified active=false'
         self.assertEqual(v.validate_display_windows([raster, window]), 1)
         self.assertEqual(v.validate_display_windows([]), 0)
         for bad in [window.replace('pitch=1088', 'pitch=1028'), window.replace('bytes=143360', 'bytes=139264'),

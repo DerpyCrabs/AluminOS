@@ -327,6 +327,14 @@ pub fn rm_display_memory(sequence:u32,client:u32,device:u32,memory:u32,address_:
     put64(&mut p,32,bytes as u64);put64(&mut p,56,address_>>12);
     rm_request(4,sequence,&p)
 }
+/// Register host-owned contiguous VRAM with GSP; this does not allocate from its private heap.
+pub fn rm_scanout_memory(sequence:u32,client:u32,device:u32,memory:u32,base:u64,bytes:u64)->Result<[u8;PAGE]> {
+    if base&65535!=0 || bytes==0 || bytes&65535!=0 || base.checked_add(bytes).is_none_or(|end|end>1<<40) {return Err(Error::Bounds);}
+    let mut p=[0;64];
+    for (o,v) in [(0,client),(4,device),(8,memory),(12,0x82),(16,0x10200),(40,1),(48,1<<16)] {put32(&mut p,o,v);}
+    put64(&mut p,32,bytes);put64(&mut p,56,base>>12);
+    rm_request(4,sequence,&p)
+}
 pub fn rm_free(sequence: u32, client: u32, parent: u32, object: u32) -> Result<[u8; PAGE]> {
     let mut payload=[0;16];
     put32(&mut payload,0,client);put32(&mut payload,4,parent);put32(&mut payload,8,object);

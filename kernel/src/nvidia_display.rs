@@ -139,7 +139,9 @@ pub fn completion_progress(word:u32)->Result<u32,Error> {
 
 pub const INSTANCE_BYTES:usize=65536;
 #[derive(Clone,Copy,Debug)]
-pub struct Binding {pub client:u32,pub handle:u32,pub channel:u8,pub address:u64,pub bytes:usize}
+pub struct Binding {pub client:u32,pub handle:u32,pub channel:u8,pub address:u64,pub bytes:usize,pub memory:Memory}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Memory {CoherentRam,VideoRam}
 /// Build the C67D hardware hash/object table before publishing its owned RAM.
 /// Values are hardware descriptors, independent of the RM object's namespace.
 pub fn instance_table(out:&mut [u8],bindings:&[Binding])->Result<(),Error> {
@@ -154,7 +156,7 @@ pub fn instance_table(out:&mut [u8],bindings:&[Binding])->Result<(),Error> {
             ^(u32::from(b.channel)>>4)) as usize;
         let slot=(0..1024).map(|j|(hash+j)&1023).find(|j|word(out,j*8)==0).ok_or(Error::Resources)?;
         let offset=0x2000+i*32;
-        for (n,v) in [7,(b.address>>8) as u32,(b.address>>40) as u32,
+        for (n,v) in [match b.memory {Memory::CoherentRam=>7,Memory::VideoRam=>5},(b.address>>8) as u32,(b.address>>40) as u32,
             ((b.address+b.bytes as u64-1)>>8) as u32,((b.address+b.bytes as u64-1)>>40) as u32].iter().enumerate() {
             out[offset+n*4..offset+n*4+4].copy_from_slice(&v.to_le_bytes());
         }
@@ -221,12 +223,13 @@ impl Surface {
         let bytes=((u64::from(pitch)*u64::from(height)+4095)&!4095) as usize;
         Ok(Self {width,height,pitch,bytes})
     }
-    pub fn paint(self,out:&mut [u8])->Result<(),Error> {
+    pub fn paint(self,out:&mut [u8])->Result<(),Error> {self.paint_frame(out,false)}
+    pub fn paint_frame(self,out:&mut [u8],alternate:bool)->Result<(),Error> {
         if out.len()!=self.bytes {return Err(Error::Length);}
         out.fill(0);
         for y in 0..self.height {for x in 0..self.width {
             let color:u32=if x==0 || y==0 || x+1==self.width || y+1==self.height {0xffffffff}
-                else {match (x>=self.width/2,y>=self.height/2) {(false,false)=>0xffd84040,(true,false)=>0xff40c060,(false,true)=>0xff4070d8,(true,true)=>0xffe0c040}};
+                else {match ((x>=self.width/2)^alternate,y>=self.height/2) {(false,false)=>0xffd84040,(true,false)=>0xff40c060,(false,true)=>0xff4070d8,(true,true)=>0xffe0c040}};
             let at=(y*self.pitch+x*4) as usize;out[at..at+4].copy_from_slice(&color.to_le_bytes());
         }}
         Ok(())
@@ -318,5 +321,59 @@ impl Surface {
         // FMT is a 3x4 signed 5.16 matrix, not an implicit RGB conversion.
         for i in 0..12 {methods[15+i]=(0x400+i as u32*4,if i==0 || i==5 || i==10 {1<<16} else {0});}
         Ok(methods)
+    }
+}
+
+pub fn routed_output(sor:u32,head:u32,protocol:u32,enabled:bool)->Result<(u32,u32),Error> {
+    if sor>=4 || head>=8 || ![1,2,5].contains(&protocol) {return Err(Error::Resources);}
+    Ok((0x300+sor*32,if enabled {(1<<head)|(protocol<<8)} else {0}))
+}
+pub fn window_update(windows:u32)->[u32;6] {[(1<<18)|0x370,1,(1<<18)|0x374,windows,(1<<18)|0x200,1]}
+pub fn interlocked_update(notifier:u32,offset:u32,windows:u32)->Result<[u32;11],Error> {
+    let mut words=core_update(notifier,offset)?;words[8]=windows;Ok(words)
+}
+pub fn hdmi_enable(display:u32,enabled:bool)->Result<[u8;12],Error> {
+    if display.count_ones()!=1 {return Err(Error::Identity);}
+    let mut p=[0;12];p[4..8].copy_from_slice(&display.to_le_bytes());p[8]=u8::from(enabled);Ok(p)
+}
+
+/// A window reports the new frame as BEGUN; FINISHED belongs to core updates.
+/// Reject tearing flips in the native synchronized presentation path.
+pub fn presentation_progress(word:u32)->Result<u32,Error> {
+    match word>>30 {0=>Ok(0),1 if word&(1<<9)==0=>Ok(4),_=>Err(Error::Resources)}
+}
+
+/// Probe-scoped VRAM arena. Only unreserved ISO-capable regions explicitly
+/// delegated by GSP are usable. Allocations remain reserved until GPU teardown;
+/// neither unregistering an RM alias nor flipping away makes them reusable.
+#[derive(Debug)]
+pub struct VramPool {ranges:[(u64,u64);16]}
+impl VramPool {
+    pub fn from_regions(bytes:&[u8],firmware_boundary:u64)->Result<Self,Error> {
+        if bytes.len()!=904 {return Err(Error::Length);}
+        let count=word(bytes,0) as usize;
+        if count==0 || count>16 {return Err(Error::Resources);}
+        let mut ranges=[(0,0);16];
+        for i in 0..count {
+            let b=&bytes[8+i*56..8+(i+1)*56];
+            let base=u64::from_le_bytes(b[..8].try_into().unwrap());
+            let end=u64::from_le_bytes(b[8..16].try_into().unwrap()).checked_add(1).ok_or(Error::Resources)?;
+            let reserved=u64::from_le_bytes(b[16..24].try_into().unwrap());
+            if base>=end || reserved>end-base || b[29]>1 || b[30]>1 {return Err(Error::Resources);}
+            if word(b,52)!=0 || reserved!=0 || b[29]!=1 || b[30]!=0 {continue;}
+            if end>firmware_boundary || base&65535!=0 || end&65535!=0 {return Err(Error::Resources);}
+            if ranges[..i].iter().any(|&(lo,hi)|base<hi && lo<end) {return Err(Error::Resources);}
+            ranges[i]=(base,end);
+        }
+        if ranges.iter().all(|&(lo,hi)|lo==hi) {return Err(Error::Resources);}
+        Ok(Self {ranges})
+    }
+    pub fn allocate(&mut self,bytes:u64)->Result<(u64,u64),Error> {
+        let size=bytes.checked_add(65535).ok_or(Error::Resources)?&!65535;
+        if size==0 {return Err(Error::Resources);}
+        for (next,end) in &mut self.ranges {
+            if *end-*next>=size {let base=*next;*next+=size;return Ok((base,size));}
+        }
+        Err(Error::Resources)
     }
 }
