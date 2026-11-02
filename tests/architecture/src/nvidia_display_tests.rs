@@ -218,3 +218,48 @@ fn nvidia_display_instance_routes_collisions_to_bounded_dma_descriptors() {
     assert_eq!(u64::from_le_bytes(p[8..16].try_into().unwrap()),65536);
     assert_eq!(&p[16..],&[1,0,0,0,1,0,0,0]);
 }
+fn full_hd()->aluminos_display::edid::Timing {
+    aluminos_display::edid::Timing {pixel_clock_hz:148_500_000,width:1920,height:1080,
+        htotal:2200,vtotal:1125,hsync_start:2008,hsync_end:2052,vsync_start:1084,vsync_end:1089,
+        hsync_positive:true,vsync_positive:true}
+}
+#[test]
+fn nvidia_display_raster_converts_active_origin_to_sync_origin() {
+    let t=full_hd();let r=display::Raster::checked(t,165_000_000).unwrap();
+    let unpack=|word:u32|(word&65535,word>>16);
+    assert_eq!(unpack(r.size),(2200,1125));assert_eq!(unpack(r.sync_end),(43,4));
+    assert_eq!(unpack(r.blank_end),(191,40));assert_eq!(unpack(r.blank_start),(2111,1120));
+    assert_eq!(unpack(r.idle),(41,4));
+    for head in [0,3,7] {
+        let methods=r.methods(head).unwrap();
+        assert_eq!(methods[0],(0x2064+head*0x400,r.size));
+        assert_eq!(methods[5],(0x200c+head*0x400,148_500_000));
+        assert!(methods.iter().all(|(m,_)|*m&3==0 && *m<16384));
+    }
+    assert!(r.methods(8).is_err());
+    for t in [aluminos_display::edid::Timing {pixel_clock_hz:0,..t},
+        aluminos_display::edid::Timing {htotal:32768,..t},
+        aluminos_display::edid::Timing {hsync_end:2200,..t},
+        aluminos_display::edid::Timing {vsync_start:1080,..t},
+        aluminos_display::edid::Timing {width:u32::MAX,..t},
+        aluminos_display::edid::Timing {vsync_end:1083,..t}] {
+        assert!(display::Raster::checked(t,u32::MAX).is_err());
+    }
+    assert!(display::Raster::checked(t,148_499_999).is_err());
+}
+#[test]
+fn nvidia_display_mode_policy_uses_advertised_preference_and_link_limit() {
+    use aluminos_display::edid::{Edid,Timing};
+    let (d,c,r,a)=records();let mut caps=OutputCaps::decode(0x800,&d,&c,&r,Some(&a)).unwrap();
+    let high=full_hd();let low=Timing {pixel_clock_hz:74_250_000,width:1280,height:720,
+        htotal:1650,vtotal:750,hsync_start:1390,hsync_end:1430,vsync_start:725,vsync_end:730,
+        hsync_positive:true,vsync_positive:true};
+    let mut edid=Edid {digital:true,preferred:Some(low),detailed:vec![high,low]};
+    assert_eq!(display::Raster::select(&edid,&caps).unwrap().timing,low);
+    edid.preferred=None;assert_eq!(display::Raster::select(&edid,&caps).unwrap().timing,high);
+    edid.preferred=Some(high);caps.pixel_clock_limit_hz=100_000_000;
+    assert_eq!(display::Raster::select(&edid,&caps).unwrap().timing,low);
+    edid.detailed.clear();assert!(display::Raster::select(&edid,&caps).is_err());
+    edid.detailed.push(low);edid.digital=false;assert!(display::Raster::select(&edid,&caps).is_err());
+    edid.digital=true;caps.signal=Signal::DisplayPort;assert!(display::Raster::select(&edid,&caps).is_err());
+}

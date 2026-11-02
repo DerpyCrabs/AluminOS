@@ -170,3 +170,43 @@ pub fn instance_memory(address:u64)->Result<[u8;24],Error> {
     p[8..16].copy_from_slice(&(INSTANCE_BYTES as u64).to_le_bytes());
     p[16..20].copy_from_slice(&1u32.to_le_bytes());p[20..24].copy_from_slice(&1u32.to_le_bytes());Ok(p)
 }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Raster {pub timing:aluminos_display::edid::Timing,pub size:u32,pub sync_end:u32,pub blank_end:u32,pub blank_start:u32,pub idle:u32}
+impl Raster {
+    pub fn checked(t:aluminos_display::edid::Timing,clock_limit:u32)->Result<Self,Error> {
+        if t.pixel_clock_hz==0 || t.pixel_clock_hz>clock_limit || t.pixel_clock_hz>0x7fffffff
+            || t.width==0 || t.height==0 || t.width>8192 || t.height>8192
+            || t.width>=t.hsync_start || t.hsync_start>=t.hsync_end || t.hsync_end>=t.htotal || t.htotal>32767
+            || t.height>=t.vsync_start || t.vsync_start>=t.vsync_end || t.vsync_end>=t.vtotal || t.vtotal>32767 {
+            return Err(Error::Resources);
+        }
+        let pack=|x:u32,y:u32|x|(y<<16);
+        let hb=t.htotal-t.hsync_start;let vb=t.vtotal-t.vsync_start;
+        if vb<2 {return Err(Error::Resources);}
+        Ok(Self {timing:t,size:pack(t.htotal,t.vtotal),
+            sync_end:pack(t.hsync_end-t.hsync_start-1,t.vsync_end-t.vsync_start-1),
+            blank_end:pack(hb-1,vb-1),blank_start:pack(t.width+hb-1,t.height+vb-1),
+            idle:pack(vb,t.vsync_start-t.height)})
+    }
+    /// Conservative RGB 8-bit TMDS policy. DP needs bandwidth/link training
+    /// validation before it can enter this mode-setting path.
+    pub fn select(edid:&aluminos_display::edid::Edid,caps:&OutputCaps)->Result<Self,Error> {
+        if !edid.digital || caps.signal!=Signal::Tmds || caps.resource_type!=2 || ![1,2,5].contains(&caps.protocol) {return Err(Error::Signal);}
+        if let Some(t)=edid.preferred.filter(|t|edid.detailed.contains(t)) {
+            if let Ok(r)=Self::checked(t,caps.pixel_clock_limit_hz) {return Ok(r);}
+        }
+        edid.detailed.iter().filter_map(|t|Self::checked(*t,caps.pixel_clock_limit_hz).ok())
+            .max_by_key(|r|(u64::from(r.timing.width)*u64::from(r.timing.height),r.timing.refresh_millihz().unwrap_or(0)))
+            .ok_or(Error::Resources)
+    }
+    /// Methods for the selected head, excluding activation, routing and UPDATE.
+    pub fn methods(self,head:u32)->Result<[(u32,u32);10],Error> {
+        if head>=8 {return Err(Error::Resources);}
+        let base=head*0x400;
+        Ok([(0x2064+base,self.size),(0x2068+base,self.sync_end),(0x206c+base,self.blank_end),
+            (0x2070+base,self.blank_start),(0x2218+base,self.idle),
+            (0x200c+base,self.timing.pixel_clock_hz),(0x201c+base,0),(0x2028+base,self.timing.pixel_clock_hz),
+            (0x22d0+base,0),(0x2364+base,0)])
+    }
+}

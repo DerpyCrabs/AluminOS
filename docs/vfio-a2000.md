@@ -387,3 +387,23 @@ Regression suite: `target/remote-evidence/mind/run.nqyLEr5B/`, including instanc
 hash collisions, descriptor extents, notifier slots and completion-state decoding.
 The unsupported firmware BIND_CONTEXTDMA attempt is preserved in `run.EbrRYDhs`;
 MIT CPU-RM code shows that binding is implemented by the host instance table.
+
+## EDID mode selection and staged raster
+
+For the implemented RGB 8-bit TMDS path, mode selection prefers a representable
+advertised preferred timing; otherwise it chooses the largest supported detailed
+timing, breaking area ties by refresh rate. Analog/DP and unsupported protocols
+are rejected here until their output validation exists. Pixel clock must fit the
+reported transmitter/adapter limit, and timing/viewport fields must fit C67D.
+EDID active-origin timings are converted to the sync-origin, inclusive blank/sync
+coordinates required by the display engine, including computed frame-idle lines.
+
+The probe reads armed SOR head owners, chooses unused heads within the reported
+head count, submits ten raster/clock methods and checks every assembly-register
+value. Both native cycles selected 1920×1280 at 60 Hz and passed:
+`target/remote-evidence/mind/run.IiXnBd1G/`. Updated host validators passed on both
+saved cycles (`target/a2000-research/display-raster-revalidation.txt`); regression
+suite: `target/remote-evidence/mind/run.DJzCADdv/`. The rejected larger BAR mapping
+is retained in `run.Td2hSIGN`; readback now uses the existing page-sized BAR-window
+pattern. No head is activated yet; these are prepared assembly values, not proof
+of a visible mode or a complete scanout configuration.

@@ -714,6 +714,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             }
             writeln!(console, "AluminOS: NVIDIA display-engine class=c670 core-class=c67d heads={} common-caps={:#x} engine-caps={:#x} alloc-free=verified",nvidia.display_engine.0,nvidia.display_engine.1,nvidia.display_engine.2).expect("serial failed");
             writeln!(console,"AluminOS: NVIDIA display-core class=c67d memory=owned-coherent-ram bytes=4096 commands=100 get=100 updates=2 notifier=finished guards=unchanged alloc-free=verified").expect("serial failed");
+            for (display,head,raster) in &nvidia.rasters {
+                writeln!(console,"AluminOS: NVIDIA raster id={:#x} head={} mode={}x{} clock={} refresh-millihz={} assembly=readback-verified active=false",display,head,raster.timing.width,raster.timing.height,raster.timing.pixel_clock_hz,raster.timing.refresh_millihz().unwrap_or(0)).expect("serial failed");
+            }
             for (display,sor) in &nvidia.routes {
                 writeln!(console,"AluminOS: NVIDIA route id={:#x} sor={} assignment=readback-verified",display,sor).expect("serial failed");
             }

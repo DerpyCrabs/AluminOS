@@ -297,6 +297,35 @@ def validate_display_engine(lines):
         raise RuntimeError('Missing readback for display route')
 
 
+def validate_display_rasters(lines):
+    outputs = {}
+    for line in lines:
+        if line.startswith('AluminOS: NVIDIA output '):
+            fields = dict(part.split('=', 1) for part in line.split()[3:])
+            outputs[int(fields['id'], 16)] = int(fields['clock-limit'])
+    engine = next(line for line in lines if line.startswith('AluminOS: NVIDIA display-engine '))
+    heads = int(re.search(r' heads=([0-9]+)', engine)[1])
+    observed, used = set(), set()
+    for line in lines:
+        if not line.startswith('AluminOS: NVIDIA raster '):
+            continue
+        m = re.fullmatch(r'AluminOS: NVIDIA raster id=(0x[0-9a-f]+) head=([0-9]+) '
+                         r'mode=([0-9]+)x([0-9]+) clock=([0-9]+) refresh-millihz=([0-9]+) '
+                         r'assembly=readback-verified active=false', line)
+        if m is None:
+            raise RuntimeError('Invalid staged raster evidence')
+        display = int(m[1], 16)
+        head, width, height, clock, refresh = (int(m[i]) for i in range(2, 7))
+        if display not in outputs or display in observed or head in used or head >= heads:
+            raise RuntimeError('Invalid or duplicate raster assignment')
+        if not 0 < width <= 8192 or not 0 < height <= 8192 or not 0 < clock <= outputs[display] or not refresh:
+            raise RuntimeError('Invalid raster extent or clock')
+        observed.add(display)
+        used.add(head)
+    if observed != set(outputs):
+        raise RuntimeError('Missing raster for connected output')
+
+
 def validate_native_result(code, serial):
     lines = serial.splitlines()
     required = ['AluminOS: LAUNCH contract=verified',
@@ -324,6 +353,7 @@ def validate_native_result(code, serial):
         raise RuntimeError('GPU fault wait did not reach either bounded timeout')
     validate_display_inventory(lines)
     validate_display_engine(lines)
+    validate_display_rasters(lines)
     memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=18 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]

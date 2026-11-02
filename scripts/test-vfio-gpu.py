@@ -148,6 +148,20 @@ class AssignmentTests(unittest.TestCase):
             with self.subTest(lines=lines), self.assertRaises(RuntimeError):
                 v.validate_display_engine(lines)
 
+    def test_staged_raster_requires_output_limit_and_unique_head(self):
+        base = ['AluminOS: NVIDIA display-engine class=c670 core-class=c67d heads=2 common-caps=0x8 engine-caps=0x0 alloc-free=verified',
+                'AluminOS: NVIDIA output id=0x800 signal=Tmds resource=2:0 protocol=1 dcb=2 clock-limit=165000000 dongle-flags=0x13 dongle-clock=165000000']
+        raster = 'AluminOS: NVIDIA raster id=0x800 head=1 mode=1280x720 clock=74250000 refresh-millihz=60000 assembly=readback-verified active=false'
+        v.validate_display_rasters(base+[raster])
+        for bad in [raster.replace('head=1', 'head=2'), raster.replace('id=0x800', 'id=0x400'),
+                    raster.replace('clock=74250000', 'clock=165000001'), raster.replace('mode=1280', 'mode=0'),
+                    raster.replace('active=false', 'active=true')]:
+            with self.subTest(raster=bad), self.assertRaises(RuntimeError):
+                v.validate_display_rasters(base+[bad])
+        for extra in [[], [raster, raster]]:
+            with self.assertRaises(RuntimeError):
+                v.validate_display_rasters(base+extra)
+
     def test_native_probe_rejects_other_boot_contract_before_artifact_access(self):
         with tempfile.TemporaryDirectory() as tmp:
             esp = Path(tmp)
