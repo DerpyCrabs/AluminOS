@@ -21,7 +21,7 @@ class ShellView final : public Web::PageClient {
     GC_DECLARE_ALLOCATOR(ShellView);
 public:
     using InstallBindings = void (*)(JS::Realm&, JS::Object&, u64 view_id);
-    ShellView(u64 id, Gfx::Palette, Web::DevicePixelRect, InstallBindings, ViewProfile const* = nullptr);
+    ShellView(u64 id, Gfx::Palette, Web::DevicePixelRect, InstallBindings, ViewProfile const* = nullptr, bool displayed = true);
     virtual void page_did_create_new_document(Web::DOM::Document&) override;
     virtual void page_did_start_network_request(u64, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>) override;
     virtual void page_did_finish_network_request(u64, u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&) override;
@@ -86,6 +86,7 @@ private:
     WebView::StorageJar& storage(Web::StorageAPI::StorageEndpointType type) {
         return m_profile && type==Web::StorageAPI::StorageEndpointType::LocalStorage?*m_profile->local_storage:*m_storage;
     }
+    bool m_displayed;
     ViewProfile const* m_profile;
     GC::Weak<Web::HTML::Navigable> m_retiring_navigable;
     virtual void visit_edges(JS::Cell::Visitor&) override;

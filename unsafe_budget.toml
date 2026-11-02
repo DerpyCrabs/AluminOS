@@ -595,8 +595,8 @@ version = 1
 "kernel/src/shell_native.rs" = 30 # Owner-only shell and local decoration configure FFI.
 
 "ui/desktop/src/proof.rs" = 0
-"kernel/src/derp_native.rs" = 16 # ADR0130 concrete owner adapter / deterministic retirement harness.
-"personality/derp-desktop/tests/owner_adapter.rs" = 27 # Test-only owner/retirement plus synchronous caller-owned clipboard output buffers.
+"kernel/src/derp_native.rs" = 17 # ADR0130 owner adapter, including owner-only shared-runtime retirement FFI.
+"personality/derp-desktop/tests/owner_adapter.rs" = 28 # Test-only owner/window and service-runtime retirement exports; caller-owned clipboard buffers.
 
 "xtask/src/desktop_media.rs" = 0 # Explicit host-only combined profile input selection.
 "xtask/tests/desktop_media.rs" = 0 # Closed ARM desktop/media launch regressions.

@@ -30,7 +30,7 @@ extern "C" void aluminos_shell_v1_forget_stopped(uint64_t view);
 // already existing client with that ID. 0=NeverStarted,1=Running,2=Draining.
 struct AluminosShellOpenResult {uint32_t status;uint32_t producer_state;};
 extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t view,uint32_t width,uint32_t height,
-    const uint8_t* url,size_t length,AluminOSShell::ShellView::InstallBindings,AluminOSShell::ViewProfile const*);
+    const uint8_t* url,size_t length,AluminOSShell::ShellView::InstallBindings,AluminOSShell::ViewProfile const*, bool displayed = true);
 
 // Owner-only call into the live view's active realm. Callback is static and
 // returns its own admission/error status; no native borrow/mask may span it.
@@ -54,3 +54,5 @@ namespace AluminOSShell {void report_notification_counts();void poll_input_key(u
 // cleanup and status semantics as request_close; caller ends every native
 // borrow/mask first, owns any payload, and supplies a static callback.
 extern "C" uint32_t aluminos_shell_v1_invoke(uint64_t view,uint32_t (*invoke)(uint64_t,JS::VM&));
+
+namespace AluminOSShell { GC::Ptr<Web::DOM::Document> active_document(u64 view); }

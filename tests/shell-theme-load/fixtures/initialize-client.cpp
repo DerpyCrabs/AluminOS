@@ -52,8 +52,9 @@ namespace AluminOSShell {
 struct ViewProfile{};
 struct ShellView {
     using InstallBindings=void(*)();u64 id=0;
+    bool displayed=true;
     ShellView()=default;
-    ShellView(u64 value,Gfx::Palette,Web::DevicePixelRect,InstallBindings,ViewProfile const*):id(value){}
+    ShellView(u64 value,Gfx::Palette,Web::DevicePixelRect,InstallBindings,ViewProfile const*,bool visible=true):id(value),displayed(visible){}
     struct Initialized{bool is_exception()const{return page_exception;}};
     Initialized initialize_page(VM&){++page_calls;return {};}
     void close(){++closes;}
@@ -78,12 +79,16 @@ int main(int argc,char**argv){
     if(!strcmp(scenario,"syscall"))injected={Error::Kind::Syscall,9,{"open",4}};
     if(!strcmp(scenario,"literal")){static constexpr char value[]="theme-invalid\0detail";injected={Error::Kind::StringLiteral,0,{value,sizeof(value)-1}};}
     if(!strcmp(scenario,"negative"))injected={Error::Kind::Errno,INT_MIN,{"",0}};
-    if(!strcmp(scenario,"success")||!strcmp(scenario,"exception"))theme_error=false;
+    if(!strcmp(scenario,"success")||!strcmp(scenario,"exception")||!strcmp(scenario,"service"))theme_error=false;
     page_exception=!strcmp(scenario,"exception");
     AluminOSShell::ShellView* output=&slots[3];
     bool invalid_id=!strcmp(scenario,"invalid"),invalid_size=!strcmp(scenario,"dimensions");
     bool invalid=invalid_id||invalid_size;
-    forbid_allocation=true;auto status=initialize_client(invalid_id?7:8,invalid_size?0:800,600,nullptr,nullptr,output);forbid_allocation=false;
+    forbid_allocation=true;auto status=initialize_client(invalid_id?7:8,invalid_size?0:800,600,nullptr,nullptr,output
+#if EXPECT_ROLE
+        ,strcmp(scenario,"service")!=0
+#endif
+    );forbid_allocation=false;
     assert(trace_calls==EXPECT_TRACE);
     assert(!allocation_attempts);
     if(invalid){assert(status==1&&!output&&last_view==7&&theme_calls==0&&logs==0&&vm_calls==0);return 0;}
@@ -92,6 +97,7 @@ int main(int argc,char**argv){
         assert(logs==0&&last_view==8&&theme_calls==1&&palette_calls==1&&vm_calls==1&&heap_calls==1&&page_calls==1);
         if(page_exception)assert(status==6&&!output&&retired_views.count==1&&views.count==0&&collection_requested&&closes==1);
         else assert(status==0&&output==&slots[0]&&output->id==8&&views.count==1&&retired_views.count==0&&!collection_requested&&closes==0);
+        if(!page_exception)assert(output->displayed==(strcmp(scenario,"service")!=0));
         return 0;
     }
     assert(cache_calls==0);

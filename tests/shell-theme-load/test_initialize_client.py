@@ -57,6 +57,7 @@ class ThemeFailure(unittest.TestCase):
         binary=out/'test';argv=[self.compiler,'-std=c++23','-O0','-g0','-Wall','-Wextra','-Werror','-fno-builtin-malloc','-idirafter',str(ROOT/'personality/libc/include'),str(out/'fixture.cpp'),'-o',str(binary)]
         argv.append('-DEXPECT_TRACE='+str(int(TRACE in source)))
         argv.append('-DEXPECT_CACHE='+str(int(CACHE in source)))
+        argv.append('-DEXPECT_ROLE='+str(int('bool displayed=true' in source)))
         argv += ['-Wl,--wrap='+name for name in ('malloc','calloc','realloc','free')]
         (out/'command.txt').write_text(repr(argv)+'\n')
         with (out/'build.log').open('wb') as log:subprocess.run(argv,stdout=log,stderr=subprocess.STDOUT,check=True)
@@ -68,11 +69,11 @@ class ThemeFailure(unittest.TestCase):
     def test_production_lifecycle_retains_failure_reporting_and_observation(self):
         self.assertEqual(self.actual.count(BLOCK),1)
         self.assertEqual(self.actual.count(TRACE),1)
-        self.assertEqual(self.actual.replace(TRACE,'').replace(CACHE,'').replace(BLOCK,'    if (theme.is_error()) return 5;'),self.original)
+        self.assertEqual(self.actual.replace(TRACE,'').replace(CACHE,'').replace(BLOCK,'    if (theme.is_error()) return 5;').replace(',bool displayed=true','').replace(',profile,displayed)',',profile)'),self.original)
 
     def test_failure_categories_and_lifecycle_without_allocation(self):
         binary=self.compile('fixed',self.actual)
-        for case in ('errno','syscall','literal','negative','success','exception','invalid','dimensions'):
+        for case in ('errno','syscall','literal','negative','success','exception','invalid','dimensions','service'):
             self.assertEqual(self.run_case(binary,case),0,case)
 
     def test_original_failure_lacks_diagnostic_but_success_is_unchanged(self):

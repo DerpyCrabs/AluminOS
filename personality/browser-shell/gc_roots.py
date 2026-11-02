@@ -56,7 +56,8 @@ def compile_collector(database, output, arch, environment):
     source = Path(row['file'])
     if sha(source) != SOURCES[arch]: raise ValueError('Heap SDK source changed')
     from heap_context import heap
-    generated = Path(output)/'Heap.cpp'; generated.write_text(heap(patch(source.read_text())))
+    import ephemerons
+    generated = Path(output)/'Heap.cpp'; generated.write_text(heap(ephemerons.heap(patch(source.read_text()))))
     obj = Path(output)/'Heap.o'
     flags.insert(1, '-I'+str(Path(__file__).resolve().parent))
     flags[flags.index('-c')+1] = str(generated); flags[flags.index('-o')+1] = str(obj)

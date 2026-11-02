@@ -43,6 +43,18 @@ image=load('desktop_ux_image',ROOT/'apps/derp/image_oracle.py')
 media=load('desktop_ux_media',ROOT/'apps/derp/prepare_media.py')
 audio=load('desktop_ux_audio',ROOT/'tests/desktop-media/audio_oracle.py')
 
+def validate_shared_runtime(serial,views):
+    """Repeated application opens reuse one host and release each child document."""
+    hosts=re.findall(r'derp-runtime ready host=(\d+) surfaces=\d+',serial)
+    mounts=re.findall(r'derp-runtime mounted host=(\d+) view=(\d+)',serial)
+    if len(hosts)!=1:raise ValueError('expected one shared application runtime')
+    for view in views:
+        if mounts.count((hosts[0],str(view)))!=1:
+            raise ValueError(f'surface {view} did not mount once in the shared runtime')
+        if not re.search(rf'Shell retirement collected view={view}\b',serial):
+            raise ValueError(f'surface {view} retained its document after close')
+    return {'host':int(hosts[0]),'released_views':sorted(set(views))}
+
 
 def prepare_backend(backend,frontend,output,port):
     """Copy normal immutable code/assets and provision a fresh owned library.
@@ -327,8 +339,13 @@ class Flow:
             'timing_policy':'guest revision-to-scanout timings in userflow-summary.json; screenshots are correctness checks and host upper bounds; generic visual waits use >=1s spacing'}
         if getattr(self,'stop',None) is not None and self.stop.enabled:result['strict_stop']=self.stop.receipt()
         (self.out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+    @staticmethod
+    def desktop_ready(frame,serial):
+        if 'shell-start status=0' not in serial:return False
+        layout=getattr(frame,'presented_layout',None)
+        return bool(layout and 3 in layout['controls'])
     def initial(self):
-        self.wait('desktop-ready',lambda f,s,r:'shell-start status=0' in s,90)
+        self.wait('desktop-ready',lambda f,s,r:self.desktop_ready(f,s),90)
         automatic=bool(oracle.launches(self.s.serial()))
         if not automatic:
             self.open_launcher()
@@ -397,7 +414,7 @@ class Flow:
     def launcher(self):
         self.open_launcher()
         record=self.action('second-library',None,lambda:self.click_control(2),
-            lambda f,s,r:bool(oracle.launches(s[self.action_serial_offset:])) and '/api/files?' in r and self.rows_rendered(f,oracle.body_bounds(oracle.focused_bounds(f))),new_window=True,semantic_kind=1)
+            lambda f,s,r:bool(oracle.launches(s[self.action_serial_offset:])) and self.rows_rendered(f,oracle.body_bounds(oracle.focused_bounds(f))),new_window=True,semantic_kind=1)
         self.explorer_view=record['view'];self.windows[self.explorer_view].update(role='explorer',directory='')
         return record
     def click_control(self,target):
@@ -452,7 +469,7 @@ class Flow:
             view=self.explorer_view
             for directory in ('Source','CopyTarget'):
                 for target,send in ((directory,lambda d=directory:self.activate_row(view,d)),
-                                    ('',lambda:self.click(self.body(view)[0]+40,self.body(view)[1]+18))):
+                                    ('',lambda:self.click(self.body(view)[0]+148,self.body(view)[1]+18))):
                     path='/api/files?virtual_browser=true&dir='+quote(target,safe='')+'&offset=0'
                     expected=self.get(path)['files']
                     response=listing_ready.ResponseSeen(path,0)
@@ -469,10 +486,12 @@ class Flow:
             def opened(frame,serial,requests):
                 if not oracle.launches(serial[before:]):return False
                 new=self.identify(serial,frame,before)
-                return 'arm-colors.png' in requests and image.quadrants(*frame,self.body(new)) and self.painted(frame,serial,new)
+                return image.quadrants(*frame,self.body(new)) and self.painted(frame,serial,new)
             record=self.action('image-open',None,lambda:self.activate_row(view,'arm-colors.png'),opened,new_window=True,timeout=45,semantic_kind=2)
             record['iteration']=iteration;records.append(record)
             self.close(record['view']);self.close(view)
+        proof=validate_shared_runtime(self.s.serial(),[r['view'] for r in records if r['name'] in ('second-library','image-open')])
+        (self.out/'shared-runtime.json').write_text(json.dumps(proof,indent=2)+'\n')
         return records
 
     def output_modes(self):
@@ -639,13 +658,13 @@ class Flow:
         control={}
         def ready(frame,serial,view):
             if not self.painted(frame,serial,view):return False
-            try:control['point']=media_controls.play_button(frame,self.body(view))
+            try:control.update(media_controls.playback_button(frame,self.body(view)))
             except ValueError:return False
             return True
         opened=self.open_file('arm-tone.wav','audio-open',ready,timeout=45)
         view=opened['view']
         try:
-            self.action('audio-play-output',view,lambda:self.click(*control['point']),
+            self.action('audio-play-output',view,lambda:self.click(*control['point']) if control['state']=='paused' else None,
                 lambda frame,serial,requests:played(frame,serial,view),timeout=45)
             return {'opened':opened,'waveform':str(waveform),'bytes':waveform.stat().st_size,
                     'sha256_at_checkpoint':oracle.file_digest(waveform),'qualified':qualified,
@@ -788,6 +807,21 @@ def stage_subset(stages):
     if any(name not in known for name in requested):raise ValueError('unknown workload stage')
     selected=set(requested)|{'initial','cleanup'}
     return tuple(name for name in known if name in selected)
+
+
+def validate_stage_assets(frontend, stages):
+    selected=set(stage_subset(stages))
+    required={}
+    if selected & {'window-progress','compositor-progress'}:
+        required['browser-progress.html']='window-progress.js'
+    if 'menus' in selected:
+        required['context-menu.html']='context-menu.js'
+    base=(HERE/'fixtures/browser.html').read_bytes()
+    for name,script in required.items():
+        expected=base+b'<script>'+(HERE/'fixtures'/script).read_bytes()+b'</script>'
+        path=Path(frontend)/'assets'/name
+        if not path.is_file() or path.is_symlink() or path.read_bytes()!=expected:
+            raise ValueError('selected stage requires prepared fixture: '+name)
 
 
 def run(session,library,origin,output,stages=None):

@@ -12,6 +12,41 @@ import oracle
 from test_listing_ready import scene, BOUNDS
 
 class Userflow(unittest.TestCase):
+    def test_shared_runtime_requires_reuse_and_actual_document_collection(self):
+        serial='derp-runtime ready host=4 surfaces=0\n'
+        serial+='derp-runtime mounted host=4 view=5\nShell retirement collected view=5\n'
+        serial+='derp-runtime mounted host=4 view=7\nShell retirement collected view=7\n'
+        self.assertEqual(flow.validate_shared_runtime(serial,[5,7]),{'host':4,'released_views':[5,7]})
+        for broken in (serial.replace('host=4 view=7','host=6 view=7'),
+                       serial.replace('Shell retirement collected view=7','Shell retirement cancel view=7'),
+                       serial+'derp-runtime ready host=6 surfaces=0\n',
+                       serial+'derp-runtime mounted host=4 view=7\n'):
+            with self.assertRaises(ValueError):flow.validate_shared_runtime(broken,[5,7])
+
+    def test_launch_accepts_cached_listing_but_requires_new_window_and_rendered_rows(self):
+        instance=flow.Flow.__new__(flow.Flow)
+        instance.open_launcher=Mock();instance.action_serial_offset=0
+        instance.windows={7:{}};instance.rows_rendered=Mock(return_value=True)
+        def action(name,view,send,ready,**options):
+            with patch.object(oracle,'launches',return_value=[7]),patch.object(oracle,'focused_bounds',return_value=BOUNDS):
+                self.assertTrue(ready(scene(),'new launch',''))
+                instance.rows_rendered.return_value=False
+                self.assertFalse(ready(scene(),'new launch',''))
+                instance.rows_rendered.return_value=True
+            with patch.object(oracle,'launches',return_value=[]):
+                self.assertFalse(ready(scene(),'','HTTP response is insufficient'))
+            self.assertEqual(options['semantic_kind'],1)
+            return {'view':7}
+        instance.action=action
+        self.assertEqual(instance.launcher(),{'view':7})
+
+    def test_shell_creation_does_not_authorize_input_before_controls_are_presented(self):
+        frame=Mock(presented_layout={'controls':{}})
+        self.assertFalse(flow.Flow.desktop_ready(frame,'shell-start status=0'))
+        frame.presented_layout={'controls':{3:(0,0,100,40)}}
+        self.assertFalse(flow.Flow.desktop_ready(frame,''))
+        self.assertTrue(flow.Flow.desktop_ready(frame,'shell-start status=0'))
+
     def test_subset_uses_existing_runner_and_does_not_expand_default(self):
         self.assertEqual(flow.stage_subset('userflow'),('initial','userflow','cleanup'))
         self.assertNotIn('userflow',flow.stage_subset(None))

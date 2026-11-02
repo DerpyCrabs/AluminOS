@@ -49,6 +49,10 @@ from heap_context import compile_allocators
 records["heap_allocators"]=compile_allocators(args.compile_commands,output,arch,environment)
 from gc_roots import compile_collector
 records['collector']=compile_collector(args.compile_commands,output,arch,environment)
+from ephemerons import compile_weak_map
+records['weak_map']=compile_weak_map(args.compile_commands,output,arch,environment)
+from background_media import compile_event_loop
+records['background_media']=compile_event_loop(args.compile_commands,output,arch,environment)
 from user_timing import compile_observer
 records["user_timing"]=compile_observer(args.compile_commands,output,arch,environment)
 from module_validation import compile_module

@@ -452,6 +452,8 @@ def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None
     for name,digest in config['frontend'].items():
         if sha(backend/'dist/client'/name)!=digest:raise ValueError('normal frontend changed: '+name)
     if sha(backend/'dist/client/assets/desktop-ux.html')!=config['standalone_browser']:raise ValueError('ordinary browser document changed')
+    flow=load_flow()
+    flow.validate_stage_assets(backend/'dist/client',stages)
     children=[];streams=[];cleanup=[]
     def spawn(name,argv,cwd,env):
         stream=(output/(name+'.log')).open('wb');streams.append(stream)
@@ -497,7 +499,6 @@ def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None
         record(output/'owned-processes.json',{name:child.pid for name,child in children})
         record(output/'executed-sources.json',{str(path.relative_to(ROOT)):sha(path) for path in
             (Path(__file__),Path(__file__).with_name('flow.py'),Path(__file__).with_name('oracle.py'),Path(__file__).with_name('display.py'),Path(__file__).with_name('metrics.py'),Path(__file__).with_name('ports.py'),Path(__file__).with_name('topology.py'),Path(__file__).with_name('media_controls.py'),gateway)})
-        flow=load_flow()
         with Session(runtime,output/'vm',fat,output/'gateway.log',width,height,cpus=cpus,**({'stop':stop} if stop is not None else {})) as session:
             spec=importlib.util.spec_from_file_location('desktop_ux_display',Path(__file__).with_name('display.py'))
             display=importlib.util.module_from_spec(spec);spec.loader.exec_module(display)

@@ -1,5 +1,5 @@
 """Locate the rendered circular play control inside an admitted audio surface."""
-def play_button(frame, body):
+def playback_button(frame, body):
     width,height,pixels=frame
     x,y,w,h=body
     if min(x,y)<0 or min(w,h)<=0 or x+w>width or y+h>height:
@@ -21,8 +21,30 @@ def play_button(frame, body):
         bw,bh=right-left+1,bottom-top+1
         if not (28<=bw<=48 and abs(bw-bh)<=2 and .50<len(component)/(bw*bh)<.85):continue
         cx,cy=(left+right)//2,(top+bottom)//2
-        # Triangle at the center, bright disk around it, dark outside the disk.
-        if not bright(cx,cy) and not bright(cx-3,cy) and bright(cx-9,cy-8) and bright(cx+8,cy+8):
-            candidates.append((cx,cy))
-    if len(candidates)!=1:raise ValueError('one rendered audio play control required')
+        # Classify the glyph inside the disk. Both Play and Pause have a
+        # dark center at some pixel alignments; that alone cannot authorize a click.
+        dark={(px,py) for py in range(cy-9,cy+10) for px in range(cx-9,cx+10)
+              if max(pixels[(py*width+px)*3:(py*width+px)*3+3])<=100}
+        glyphs=[]
+        while dark:
+            pending=[dark.pop()];glyph=[]
+            while pending:
+                px,py=pending.pop();glyph.append((px,py))
+                for neighbor in ((px-1,py),(px+1,py),(px,py-1),(px,py+1)):
+                    if neighbor in dark:dark.remove(neighbor);pending.append(neighbor)
+            if len(glyph)>=8:glyphs.append(glyph)
+        if len(glyphs)==1:
+            candidates.append({'point':(cx,cy),'state':'paused'})
+        elif len(glyphs)==2:
+            bars=sorted(glyphs,key=lambda g:min(p[0] for p in g))
+            boxes=[(min(p[0] for p in g),max(p[0] for p in g),min(p[1] for p in g),max(p[1] for p in g)) for g in bars]
+            if all(box[1]-box[0]<=6 and box[3]-box[2]>=8 for box in boxes) and boxes[0][1]<boxes[1][0]:
+                candidates.append({'point':(cx,cy),'state':'playing'})
+    if len(candidates)!=1:raise ValueError('one rendered audio playback control required')
     return candidates[0]
+
+
+def play_button(frame,body):
+    control=playback_button(frame,body)
+    if control['state']!='paused':raise ValueError('audio is already playing')
+    return control['point']

@@ -29,6 +29,7 @@ struct State {
     pending: Cell<usize>,
     feed:feed::State,
     connection:RefCell<Connection>,
+    ui_runtime:Cell<Option<(ConnectionGeneration,ViewId)>>,
     switch_view:Cell<Option<ViewId>>,
     switch_queued:Cell<bool>,
     switch_windows:RefCell<Option<Windows>>,
@@ -137,16 +138,19 @@ unsafe impl NativeServices for Backend {
 struct CreateResult {
     status: u32,
     producer: u32,
+    runtime: u32,
 }
 unsafe extern "C" {
     fn aluminos_derp_v1_configure();
     fn aluminos_derp_v1_create(
+        runtime: u64,
         view: u64,
         width: u32,
         height: u32,
         url: *const u8,
         length: usize,
     ) -> CreateResult;
+    fn aluminos_derp_v1_retire_runtime(runtime:u64)->u32;
     fn aluminos_derp_v1_stop(view: u64) -> u32;
     fn aluminos_derp_v1_request_close(view:u64)->u32;
     fn aluminos_derp_v1_forget(view: u64);
@@ -170,6 +174,7 @@ pub(crate) fn initialize() -> Result<(), Error> {
             // The default is the explicitly external authenticated fixture;
             // selecting InOs never aliases this host endpoint.
             connection:RefCell::new(Connection::external(Origin::parse("https://aluminos.test").map_err(|_|Error::State)?)),
+            ui_runtime:Cell::new(None),
             switch_view:Cell::new(None),switch_queued:Cell::new(false),switch_windows:RefCell::new(None),
         }));
         STATE.store(state, Ordering::Release);
@@ -243,7 +248,13 @@ fn request_reopen_observed(source:Option<ViewId>,observation:&mut ReopenObservat
     observation.step=ReopenStep::Enqueue;
     enqueue(Job::Reopen(app,stamp,url,source))?;observation.step=ReopenStep::Queued;Ok(())
 }
-type Launch = (AppId, ViewId, u32, u32);
+type Launch = (AppId, ViewId, u32, u32, ViewId);
+fn ui_runtime(registry:&mut aluminos_desktop::shell::Registry,generation:ConnectionGeneration)->Result<ViewId,Error>{
+    if let Some((current,id))=state().ui_runtime.get(){if current==generation{return Ok(id);}}
+    let id=registry.allocate_surface_view().map_err(|_|Error::Capacity)?;
+    state().ui_runtime.set(Some((generation,id)));
+    Ok(id)
+}
 // Native allocations may cross the foreign execution context only as owned
 // values. Rejected/stale jobs release them under their native allocator mask.
 struct Owned<T>(Option<T>);
@@ -318,9 +329,10 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                         width: browser.width.saturating_sub(32).min(720),
                         height: browser.height.saturating_sub(32).min(520),
                     }).map_err(|_|Error::State)?;
+                    let runtime = ui_runtime(registry,stamp.generation)?;
                     let app = windows.open(desktop, registry, target.0.take().unwrap_or_else(||owner().die()), bounds)?;
                     let view = windows.view(registry, app).ok_or(Error::State)?;
-                    Ok::<_, Error>((app, view, bounds.width, bounds.height.saturating_sub(36)))
+                    Ok::<_, Error>((app, view, bounds.width, bounds.height.saturating_sub(36), runtime))
                 })
             };
             launch(admitted, false,url.as_ref());
@@ -332,12 +344,13 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                 let _mask = owner().irq_mask();
                 let mut windows = state().windows.borrow_mut();
                 owner().with_desktop_registry(|desktop, registry| {
+                    let runtime = ui_runtime(registry,stamp.generation)?;
                     let view = windows.reopen(desktop, registry, app)?;
                     let bounds = registry
                         .window(app)
                         .and_then(|window| desktop.bounds(window))
                         .ok_or(Error::State)?;
-                    Ok((app, view, bounds.width, bounds.height.saturating_sub(36)))
+                    Ok((app, view, bounds.width, bounds.height.saturating_sub(36), runtime))
                 })
             };
             BACKEND.trace_reopen(source,ReopenTrace::Job{app:app.0,generation:stamp.generation.0,revision:stamp.native_revision,outcome:ReopenJob::Current});
@@ -363,16 +376,17 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
 }
 fn launch(admitted: Result<Launch, Error>, reopen: bool,url:&str) {
     match admitted {
-        Ok((app, view, width, height)) => {
+        Ok((app, view, width, height, runtime)) => {
             owner().composition_changed();
             // SAFETY: real owner, owned URL retained through the synchronous call.
             let result = unsafe {
-                aluminos_derp_v1_create(view.0, width, height, url.as_ptr(), url.len())
+                aluminos_derp_v1_create(runtime.0, view.0, width, height, url.as_ptr(), url.len())
             };
             crate::browser_guest::native_failure(format_args!(
                 "derp-native launch view={} status={} producer={} app={} reopen={reopen}",
                 view.0, result.status, result.producer, app.0
             ));
+            if result.runtime == 0 { state().ui_runtime.set(None); }
             if result.status == 0 && result.producer == 1 {
                 let window=owner().with_desktop_registry(|_,registry|registry.window(app)).unwrap_or_else(||owner().die());
                 owner().shell_focus_view(window);
@@ -606,31 +620,38 @@ fn run_switch(ticket:Switch){
         if state().connection.borrow().ticket()!=Some(ticket){return;}
         state().switch_queued.set(false);
         if let Some(view)=state().switch_view.get(){if live_app(Some(view)).is_some(){return;}}
-        if let Some(view)=live_app(None){state().switch_view.set(Some(view));Some(view)}else{
-            // Every live old app passed flush and the full native stop/renderer/
-            // FIFO retirement. Only now discard old clipboard/history/feed.
-            if state().switch_windows.borrow().is_none(){cancel_switch(ticket,Failure::Stale);return;}
-            let previous=state().connection.borrow().generation();
-            let retired=owner().state(|state|{state.local_stop(previous);state.local_retired(previous)});
-            if !retired{return;}
-            let windows=state().switch_windows.borrow_mut().take().unwrap();
-            let committed=state().connection.borrow_mut().commit(ticket,true);
-            if let Err(error)=committed{state().connection.borrow_mut().failed(previous,error);return;}
-            *state().windows.borrow_mut()=windows;
-            feed::reset_after_retirement();state().switch_view.set(None);None
-        }
+        let view=live_app(None);
+        state().switch_view.set(view);
+        view
     };
     if let Some(view)=close_view{
         // SAFETY: owned view and static callback, after every native borrow/mask.
         let status=unsafe{aluminos_derp_v1_request_close(view.0)};
         if status!=0{cancel_switch(ticket,Failure::CloseVeto);}
-    }else{
-        let _mask=owner().irq_mask();let generation=local_generation();
-        if let Some(generation)=generation{if let Err(error)=owner().state(|state|state.local_activate(generation)){
-            let error=match error{aluminos_derp_desktop::web_route::Error::Capacity=>Failure::Capacity,aluminos_derp_desktop::web_route::Error::Unavailable=>Failure::InOsUnavailable,aluminos_derp_desktop::web_route::Error::NotDrained=>Failure::NotDrained,_=>Failure::Stale};state().connection.borrow_mut().failed(generation,error);
-        }}
-        drop(_mask);owner().composition_changed();
+        return;
     }
+    let runtime={let _mask=owner().irq_mask();state().ui_runtime.get()};
+    if let Some((_,runtime))=runtime {
+        // SAFETY: all old windows joined; service shutdown runs on the owner
+        // outside native borrows and includes asynchronous JS finalizers.
+        if unsafe{aluminos_derp_v1_retire_runtime(runtime.0)}!=1{return;}
+        let _mask=owner().irq_mask();state().ui_runtime.set(None);
+    }
+    let _mask=owner().irq_mask();
+    if state().connection.borrow().ticket()!=Some(ticket){return;}
+    if state().switch_windows.borrow().is_none(){cancel_switch(ticket,Failure::Stale);return;}
+    let previous=state().connection.borrow().generation();
+    let retired=owner().state(|state|{state.local_stop(previous);state.local_retired(previous)});
+    if !retired{return;}
+    let windows=state().switch_windows.borrow_mut().take().unwrap();
+    let committed=state().connection.borrow_mut().commit(ticket,true);
+    if let Err(error)=committed{state().connection.borrow_mut().failed(previous,error);return;}
+    *state().windows.borrow_mut()=windows;
+    feed::reset_after_retirement();state().switch_view.set(None);
+    if let Some(generation)=local_generation(){if let Err(error)=owner().state(|state|state.local_activate(generation)){
+        let error=match error{aluminos_derp_desktop::web_route::Error::Capacity=>Failure::Capacity,aluminos_derp_desktop::web_route::Error::Unavailable=>Failure::InOsUnavailable,aluminos_derp_desktop::web_route::Error::NotDrained=>Failure::NotDrained,_=>Failure::Stale};state().connection.borrow_mut().failed(generation,error);
+    }}
+    drop(_mask);owner().composition_changed();
 }
 
 /// Read by the existing shell metadata tick; no redraw, allocation or JS call.

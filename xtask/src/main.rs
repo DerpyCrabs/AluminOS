@@ -1084,6 +1084,7 @@ fn presentation_handoff_checks(root: &Path) -> Result<()> {
     }
     checked(Command::new("python3").arg("-B")
         .arg(root.join("tests/shell-theme-load/test_initialize_client.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("tests/shell-theme-load/test_service_view.py")))?;
     for script in ["test_handoff.py", "test_package.py"] {
         checked(Command::new("python3").arg("-B")
             .arg(root.join("toolchains/cxx/arm-browser/presentation-handoff").join(script)))?;
@@ -1190,7 +1191,8 @@ fn host_checks(root: &Path) -> Result<()> {
         "tests/desktop-ux/test_strict_stop.py", "tests/desktop-ux/test_audio_prefix.py", "tests/desktop-ux/test_audio_baseline.py",
         "tests/desktop-ux/test_retirement.py",
         "tests/desktop-ux/test_topology.py", "tests/desktop-ux/test_deadline.py",
-        "tests/desktop-ux/test_media_controls.py", "tests/desktop-ux/test_userflow.py"] {
+        "tests/desktop-ux/test_media_controls.py", "tests/desktop-ux/test_userflow.py",
+        "tests/desktop-ux/test_ephemerons.py", "tests/desktop-ux/test_stage_assets.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
     }
     if std::env::consts::ARCH == "x86_64" {

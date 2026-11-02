@@ -161,7 +161,7 @@ fn main() {
             let html=output.join("shell.html");
             assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
             println!("cargo:rustc-env=ALUMINOS_SHELL_HTML={}",html.display());
-            for name in ["ShellView","Bindings","Embedding","NativeBridge","RenderingThread","Navigable","Parser","SkOpts","MemoryCache","Fetching","Heap","CellAllocator","Performance"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
+            for name in ["ShellView","Bindings","Embedding","NativeBridge","RenderingThread","Navigable","Parser","SkOpts","MemoryCache","Fetching","Heap","WeakMap","EventLoop","CellAllocator","Performance"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
             // Route only the existing AluminOS host notifications for UI-owned
             // clients. Ordinary NativeView dispatch forwards to each real symbol.
             for symbol in ["_ZN15AluminOSBrowser26notify_native_focus_changeERN3Web3DOM8DocumentE","_ZN15AluminOSBrowser28notify_native_control_changeERN3Web4HTML32FormAssociatedTextControlElementE"] {

@@ -55,8 +55,8 @@ private:
 static RenderPulse s_render_pulse;
 
 GC_DEFINE_ALLOCATOR(ShellView);
-ShellView::ShellView(u64 id, Gfx::Palette palette, Web::DevicePixelRect screen, InstallBindings install, ViewProfile const* profile)
-    : m_profile(profile), m_id(id), m_palette(move(palette)), m_screen(screen)
+ShellView::ShellView(u64 id, Gfx::Palette palette, Web::DevicePixelRect screen, InstallBindings install, ViewProfile const* profile, bool displayed)
+    : m_displayed(displayed), m_profile(profile), m_id(id), m_palette(move(palette)), m_screen(screen)
     , m_cookies(WebView::CookieJar::create()), m_storage(WebView::StorageJar::create())
 {
     aluminos_browser_v1_assert_owner_thread();
@@ -77,11 +77,13 @@ Web::WebIDL::ExceptionOr<void> ShellView::initialize_page(JS::VM& vm)
     VERIFY(!m_page);
     m_page = Web::Page::create(vm, *this);
     TRY(Web::HTML::TraversableNavigable::create_a_fresh_top_level_traversable(*m_page, URL::about_blank()));
-    // This frontend owns a displayed window. Traversables start hidden, and
-    // LibWeb excludes hidden documents from its rendering update.
-    m_page->top_level_traversable()->set_system_visibility_state(Web::HTML::VisibilityState::Visible);
-    resize(m_screen.size());
-    s_render_pulse.add(m_id);
+    // Service runtimes have no viewport or backing stores. Giving a hidden
+    // service even a 1px viewport allocates raster surfaces on eager backends.
+    if (m_displayed) {
+        m_page->top_level_traversable()->set_system_visibility_state(Web::HTML::VisibilityState::Visible);
+        resize(m_screen.size());
+        s_render_pulse.add(m_id);
+    }
     return {};
 }
 void ShellView::visit_edges(JS::Cell::Visitor& visitor)

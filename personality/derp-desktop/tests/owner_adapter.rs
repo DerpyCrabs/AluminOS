@@ -51,6 +51,8 @@ thread_local! {
     static BORROW:Cell<bool>=const{Cell::new(false)};
     static NOW:Cell<u64>=const{Cell::new(0)};
     static OUTPUT:Cell<(u32,u32)>=const{Cell::new((1024,768))};
+    static RUNTIME_STOPPED:Cell<bool>=const{Cell::new(true)};
+    static CREATED_RUNTIMES:RefCell<Vec<u64>>=const{RefCell::new(Vec::new())};
     static CREATED_URLS:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};
     static CREATED:RefCell<Vec<(u64,u32,u32)>>=const{RefCell::new(Vec::new())};
     static FACTORY:Cell<(u32,u32)>=const{Cell::new((0,1))};
@@ -372,9 +374,16 @@ extern "C" fn aluminos_derp_v1_request_close(view:u64)->u32 {
 struct CreateResult {
     status: u32,
     producer: u32,
+    runtime: u32,
+}
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_derp_v1_retire_runtime(runtime:u64)->u32 {
+    foreign();assert!(runtime>2);assert_eq!(live(),[1,2]);
+    u32::from(RUNTIME_STOPPED.with(Cell::get))
 }
 #[unsafe(no_mangle)]
 extern "C" fn aluminos_derp_v1_create(
+    runtime: u64,
     view: u64,
     width: u32,
     height: u32,
@@ -382,6 +391,8 @@ extern "C" fn aluminos_derp_v1_create(
     length: usize,
 ) -> CreateResult {
     foreign();
+    assert!(runtime > 2 && runtime < view);
+    CREATED_RUNTIMES.with(|ids|ids.borrow_mut().push(runtime));
     assert!(!url.is_null());
     // SAFETY: production launch lends its immutable owned URL through this call.
     let url=std::str::from_utf8(unsafe{core::slice::from_raw_parts(url,length)}).unwrap();
@@ -399,7 +410,7 @@ extern "C" fn aluminos_derp_v1_create(
         REJECT.with(|r| r.set(true));
     }
     let (status, producer) = FACTORY.with(Cell::get);
-    CreateResult { status, producer }
+    CreateResult { status, producer, runtime: 1 }
 }
 #[unsafe(no_mangle)]
 extern "C" fn aluminos_derp_v1_stop(view: u64) -> u32 {
@@ -455,6 +466,9 @@ fn live()->Vec<u64>{
 fn tick() {
     NOW.with(|n| n.set(n.get() + 3));
     adapter::poll();
+}
+fn attempted_view(legacy_id:usize)->u64 {
+    CREATED.with(|created|created.borrow()[legacy_id-3].0)
 }
 #[test]
 fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
@@ -527,35 +541,35 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert_eq!(QUEUE.with(|q|q.borrow().len()), 1);
     assert_eq!(live(), [1, 2], "startup remains queued until the owner runs it");
     run_one();
-    assert_eq!(live(), [1, 2, 4]);
-    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4]);
+    assert_eq!(live(), [1, 2, attempted_view(4)]);
+    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[attempted_view(4)]);
     assert_eq!(CHANGES.with(Cell::get), 3);
-    let opened=adapter::ready(4);
+    let opened=adapter::ready(attempted_view(4));
     assert_eq!(opened.kind,aluminos_derp::Kind::Directory);
     assert_eq!(opened.path,"");
     assert!(!opened.reader);
     assert_eq!(CHANGES.with(Cell::get), 3); // Read/ready performs no redundant redraw.
-    let token = adapter::begin(4);
+    let token = adapter::begin(attempted_view(4));
     REJECT.with(|r| r.set(true));
     assert_eq!(
-        adapter::finish(4, token),
+        adapter::finish(attempted_view(4), token),
         Err(aluminos_derp::Error::Capacity)
     );
     assert_eq!(adapter::pending(), 0);
-    assert_eq!(live(), [1, 2, 4]);
+    assert_eq!(live(), [1, 2, attempted_view(4)]);
     REJECT.with(|r| r.set(false));
-    let token = adapter::begin(4);
-    adapter::finish(4, token).unwrap();
+    let token = adapter::begin(attempted_view(4));
+    adapter::finish(attempted_view(4), token).unwrap();
     assert_eq!(STOPS.with(Cell::get), 0);
     run_one();
     assert_eq!(STOPS.with(Cell::get), 1);
-    assert_eq!(live(), [1, 2, 4]);
+    assert_eq!(live(), [1, 2, attempted_view(4)]);
     assert!(FORGOTTEN.with(|v| v.borrow().is_empty()));
     STOPPED.with(|s| s.set(true));
     tick();
     run_one();
     assert_eq!(live(), [1, 2]);
-    assert_eq!(&*FORGOTTEN.with(|v| v.borrow().clone()), &[4]);
+    assert_eq!(&*FORGOTTEN.with(|v| v.borrow().clone()), &[attempted_view(4)]);
     // A partial factory failure is draining; rejection of its cleanup capture
     // must restore Loading and retry, never perform a no-producer rollback.
     STOPPED.with(|s| s.set(false));
@@ -563,7 +577,7 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     REJECT_AFTER_CREATE.with(|r| r.set(true));
     adapter::request_root().unwrap();
     run_one();
-    assert_eq!(live(), [1, 2, 5]);
+    assert_eq!(live(), [1, 2, attempted_view(5)]);
     assert_eq!(adapter::pending(), 0);
     REJECT_AFTER_CREATE.with(|r| r.set(false));
     REJECT.with(|r| r.set(false));
@@ -571,15 +585,15 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     run_one();
     assert_eq!(adapter::pending(), 1);
     run_one();
-    assert_eq!(live(), [1, 2, 5]);
+    assert_eq!(live(), [1, 2, attempted_view(5)]);
     STOPPED.with(|s| s.set(true));
     tick();
     run_one();
     assert_eq!(live(), [1, 2]);
     assert_eq!(adapter::pending(), 0);
     assert_eq!(CHANGES.with(Cell::get), 12);
-    assert_eq!(FORGOTTEN.with(|v| v.borrow().clone()), [4, 5]);
-    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4]);
+    assert_eq!(FORGOTTEN.with(|v| v.borrow().clone()), [attempted_view(4), attempted_view(5)]);
+    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[attempted_view(4)]);
     let closed = adapter::last_closed().unwrap();
     let before=live();let factories=CREATED.with(|c|c.borrow().len());
     for allocation in [1,2]{
@@ -605,61 +619,62 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     FACTORY.with(|f| f.set((0, 1)));
     adapter::request_reopen_last().unwrap();
     run_one();
-    assert_eq!(live(), [1, 2, 7]);
-    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4,7]);
-    adapter::ready(7);
+    assert_eq!(live(), [1, 2, attempted_view(7)]);
+    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[attempted_view(4), attempted_view(7)]);
+    adapter::ready(attempted_view(7));
     COMPOSITION.with(|s| {
         assert_eq!(
             s.borrow()
                 .as_ref()
                 .unwrap()
                 .1
-                .app_for_view(aluminos_desktop::shell::ViewId(7)),
+                .app_for_view(aluminos_desktop::shell::ViewId(attempted_view(7))),
             Some(closed)
         )
     });
-    assert_eq!(adapter::aluminos_derp_v1_live(5), 0);
-    assert_eq!(adapter::aluminos_derp_v1_live(6), 0);
+    assert_eq!(adapter::aluminos_derp_v1_live(attempted_view(5)), 0);
+    assert_eq!(adapter::aluminos_derp_v1_live(attempted_view(6)), 0);
     assert_eq!(adapter::aluminos_derp_v1_reopen_closed(1), 1); // Browser is not an app source.
-    assert_eq!(adapter::aluminos_derp_v1_reopen_closed(5), 1); // Retired app view.
-    assert_eq!(adapter::aluminos_derp_v1_reopen_closed(7), 0); // Reopens older closed target.
+    assert_eq!(adapter::aluminos_derp_v1_reopen_closed(attempted_view(5)), 1); // Retired app view.
+    assert_eq!(adapter::aluminos_derp_v1_reopen_closed(attempted_view(7)), 0); // Reopens older closed target.
     run_one();
-    assert_eq!(live(), [1, 2, 8, 7]);
-    adapter::ready(8);
+    assert_eq!(live(), [1, 2, attempted_view(8), attempted_view(7)]);
+    adapter::ready(attempted_view(8));
     assert_eq!(adapter::pending(), 0);
-    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[4,7,8]);
+    assert_eq!(&*FOCUSED.with(|f|f.borrow().clone()),&[attempted_view(4), attempted_view(7), attempted_view(8)]);
+    CREATED_RUNTIMES.with(|ids|assert_eq!(ids.borrow()[4],ids.borrow()[5]));
     // Four real policy/Registry instances share one source. Queue rejection must
     // retain the undispatched control and cannot leak an affine task capture.
     for _ in 0..2{adapter::request_root().unwrap();run_one();}
-    for view in [9,10]{adapter::ready(view);}
-    let subscriptions:Vec<_>=[7,8,9,10].into_iter().map(|v|(v,adapter::aluminos_derp_v1_feed_subscribe(v,0))).collect();
+    for view in [attempted_view(9), attempted_view(10)]{adapter::ready(view);}
+    let subscriptions:Vec<_>=[attempted_view(7), attempted_view(8), attempted_view(9), attempted_view(10)].into_iter().map(|v|(v,adapter::aluminos_derp_v1_feed_subscribe(v,0))).collect();
     assert!(subscriptions.iter().all(|(_,s)|s.status==0&&s.accepted==1));
     REJECT.with(|r|r.set(true));tick();assert_eq!(adapter::pending(),0);
     REJECT.with(|r|r.set(false));tick();run_pending();
     assert_eq!(FEED_DELIVERIES.with(|d|d.borrow().iter().filter(|d|d.3==0).count()),1);
-    let producer=adapter::producer().unwrap();assert_eq!(producer.view.0,7);
+    let producer=adapter::producer().unwrap();assert_eq!(producer.view.0,attempted_view(7));
     // An actual Runtime close veto retains the native producer lease.
-    let token=adapter::begin(7);adapter::veto(7,token);assert_eq!(adapter::producer(),Some(producer));
+    let token=adapter::begin(attempted_view(7));adapter::veto(attempted_view(7),token);assert_eq!(adapter::producer(),Some(producer));
     let connected="connected";let empty=aluminos_derp_desktop::Bytes{data:core::ptr::null(),size:0};
     let input=aluminos_derp_desktop::feed::EventInput{kind:aluminos_derp_desktop::Bytes{data:connected.as_ptr(),size:connected.len()},path:empty,old_path:empty,new_path:empty,present:0};
     // SAFETY: bounded immutable literal inputs, retained through synchronous call.
-    assert_eq!(unsafe{adapter::aluminos_derp_v1_feed_publish(7,producer.channel.0,producer.lease.0,input)}.accepted,1);
+    assert_eq!(unsafe{adapter::aluminos_derp_v1_feed_publish(attempted_view(7),producer.channel.0,producer.lease.0,input)}.accepted,1);
     for _ in 0..4{tick();run_pending();}
     assert_eq!(FEED_DELIVERIES.with(|d|d.borrow().iter().filter(|d|d.3==2).count()),4);
-    STOPPED.with(|s|s.set(false));let token=adapter::begin(7);adapter::finish(7,token).unwrap();run_pending();
+    STOPPED.with(|s|s.set(false));let token=adapter::begin(attempted_view(7));adapter::finish(attempted_view(7),token).unwrap();run_pending();
     assert_eq!(adapter::producer(),Some(producer));
     // SAFETY: same valid borrowed input; actual stop already revoked publication.
-    assert_eq!(unsafe{adapter::aluminos_derp_v1_feed_publish(7,producer.channel.0,producer.lease.0,input)}.accepted,0);
+    assert_eq!(unsafe{adapter::aluminos_derp_v1_feed_publish(attempted_view(7),producer.channel.0,producer.lease.0,input)}.accepted,0);
     assert_eq!(FEED_DELIVERIES.with(|d|d.borrow().iter().filter(|d|d.3==0).count()),1);
     STOPPED.with(|s|s.set(true));tick();run_pending();tick();run_pending();
-    let fresh=adapter::producer().unwrap();assert_eq!(fresh.view.0,8);assert!(fresh.lease.0>producer.lease.0);
-    assert_eq!(adapter::aluminos_derp_v1_feed_drain(7,producer.channel.0,producer.lease.0).status,1);
+    let fresh=adapter::producer().unwrap();assert_eq!(fresh.view.0,attempted_view(8));assert!(fresh.lease.0>producer.lease.0);
+    assert_eq!(adapter::aluminos_derp_v1_feed_drain(attempted_view(7),producer.channel.0,producer.lease.0).status,1);
     // Last local unsubscribe requests live transport drain, never handoff by
     // itself. Cancellation without native finish must remain stopped-in-flight.
-    for (view,s) in subscriptions.into_iter().filter(|(v,_)|*v!=7){assert_eq!(adapter::aluminos_derp_v1_feed_unsubscribe(view,s.channel,s.epoch).accepted,1);}
+    for (view,s) in subscriptions.into_iter().filter(|(v,_)|*v!=attempted_view(7)){assert_eq!(adapter::aluminos_derp_v1_feed_unsubscribe(view,s.channel,s.epoch).accepted,1);}
     tick();run_pending();tick();run_pending();tick();run_pending();
     assert_eq!(adapter::producer(),Some(fresh));
-    let source=FEED_REQUESTS.with(|r|r.borrow().iter().find(|(v,_)|*v==8).copied().unwrap());
+    let source=FEED_REQUESTS.with(|r|r.borrow().iter().find(|(v,_)|*v==attempted_view(8)).copied().unwrap());
     adapter::observed_finish(source.0,source.1);
     // Even an empty tracked set does not hand off synchronously in the callback.
     assert_eq!(adapter::producer(),Some(fresh));tick();run_pending();assert!(adapter::producer().is_none());
@@ -668,8 +683,8 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     // the producer its content dimensions. No frontend setBounds participates.
     COMPOSITION.with(|s|{let mut s=s.borrow_mut();let(d,r)=s.as_mut().unwrap();r.reflow_output(d,640,480).unwrap();});
     OUTPUT.with(|o|o.set((640,480)));adapter::request_root().unwrap();run_one();
-    assert_eq!(CREATED.with(|c|c.borrow().last().copied()),Some((11,608,372)));
-    COMPOSITION.with(|s|{let s=s.borrow();let(d,r)=s.as_ref().unwrap();let window=r.live().find(|(_,v,_,_,_)|v.0==11).unwrap().2;assert_eq!(d.bounds(window),Some(Rect{x:16,y:56,width:608,height:408}));});
+    assert_eq!(CREATED.with(|c|c.borrow().last().copied()),Some((attempted_view(11),608,372)));
+    COMPOSITION.with(|s|{let s=s.borrow();let(d,r)=s.as_ref().unwrap();let window=r.live().find(|(_,v,_,_,_)|v.0==attempted_view(11)).unwrap().2;assert_eq!(d.bounds(window),Some(Rect{x:16,y:56,width:608,height:408}));});
     let before=live();let history=adapter::last_closed();let factories=CREATED.with(|c|c.borrow().len());
     let placements=COMPOSITION.with(|s|{let mut s=s.borrow_mut();let(d,r)=s.as_mut().unwrap();let saved:Vec<_>=r.live().map(|(_,_,window,_,_)|(window,d.bounds(window).unwrap())).collect();d.resize_output(64,64).unwrap();saved});
     OUTPUT.with(|o|o.set((64,64)));adapter::request_root().unwrap();run_one();
@@ -677,11 +692,11 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     // Restore retained native geometry as the reviewed suspension consumer does.
     COMPOSITION.with(|s|{let mut s=s.borrow_mut();let(d,_)=s.as_mut().unwrap();d.resize_output(640,480).unwrap();for(window,bounds)in placements{d.set_bounds(window,bounds).unwrap();}});
     OUTPUT.with(|o|o.set((640,480)));adapter::request_root().unwrap();run_one();
-    assert_eq!(CREATED.with(|c|c.borrow().last().copied()),Some((12,608,372)),"failed fit consumed a view identity");
+    assert_eq!(CREATED.with(|c|c.borrow().last().copied()),Some((attempted_view(12),608,372)),"failed fit consumed a view identity");
 
     // Ordinary native open now resolves app HTTP metadata first. Its typed
     // result must reach the actual owner factory without suffix inference.
-    adapter::ready(12);
+    adapter::ready(attempted_view(12));
     let path="metadata-identifies-image";let media="image";
     let input=aluminos_derp_desktop::ResolvedInput{
         path:aluminos_derp_desktop::Bytes{data:path.as_ptr(),size:path.len()},
@@ -693,8 +708,8 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert_eq!(unsafe{
         // The legacy root-only native route cannot resolve a file. Bindings
         // must supply metadata through this typed route instead.
-        assert_eq!(adapter::aluminos_derp_v1_open(12,input.path,0),1);
-        adapter::aluminos_derp_v1_open_resolved(12,input)
+        assert_eq!(adapter::aluminos_derp_v1_open(attempted_view(12),input.path,0),1);
+        adapter::aluminos_derp_v1_open_resolved(attempted_view(12),input)
     },0);
     assert_eq!(adapter::pending(),1);assert_eq!(live(),before);
     run_one();
@@ -728,7 +743,11 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     assert_eq!(adapter::request_root(),Err(aluminos_derp::Error::State));
     // C++ stop admission is insufficient: every retained producer must join.
     for _ in 0..3{tick();run_pending();}assert_eq!(adapter::connection().generation,old);
-    STOPPED.with(|v|v.set(true));
+    STOPPED.with(|v|v.set(true));RUNTIME_STOPPED.with(|v|v.set(false));
+    for _ in 0..30{tick();run_pending();}
+    assert_eq!(live(),[1,2]);assert_eq!(adapter::connection().generation,old);
+    assert!(adapter::connection().switching,"service runtime must join before switching generations");
+    RUNTIME_STOPPED.with(|v|v.set(true));
     for _ in 0..30{tick();run_pending();if !adapter::connection().switching{break;}}
     let snapshot=adapter::connection();assert_ne!(snapshot.generation,old);assert_eq!(snapshot.state,ConnectionState::Disconnected);assert!(!snapshot.switching);
     assert_eq!(live(),[1,2]);assert_eq!(adapter::last_closed(),None);
@@ -738,6 +757,7 @@ fn real_adapter_rolls_back_rejections_and_waits_for_stop_proof() {
     adapter::request_root().unwrap();run_pending();
     assert!(live().iter().any(|v|*v>view));
     let latest=CREATED.with(|c|c.borrow().last().unwrap().0);assert!(!adapter::has_files(latest));
+    CREATED_RUNTIMES.with(|ids|assert_ne!(ids.borrow().last(),ids.borrow().get(4)));
     adapter::clipboard_queries_without_composition_snapshot(latest);
     assert_eq!(CREATED_URLS.with(|urls|urls.borrow().last().cloned()),Some("https://new.example:8443/desktop".into()));
 

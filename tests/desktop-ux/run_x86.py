@@ -22,7 +22,7 @@ from ports import require_port
 
 ROOT=HERE.parents[1]
 # Helper pins are independent of the authenticated guest image.
-FLOW_SHA='ea15fa70d59ddcb626012bce4c077e1b155e84855a68d0a049d0b0dc08d9d37c'
+FLOW_SHA='bdab468a552d7c4f96955c54a6d9cae3357d4eb170586a03a586856c2ed7bbe5'
 ORACLE_SHA='13ee951e2532a8e6db62936179d22abfbace5f4753f9bd9c0dbf1bc8f747b052'
 DISPLAY_SHA='8a3d51534f2b5100ac09951b0f19f1e9f5715c5a66d952be0fbdbec045b3d813'
 
@@ -65,6 +65,7 @@ def run(args):
     for name,expected in (('flow.py',FLOW_SHA),('oracle.py',ORACLE_SHA),('display.py',DISPLAY_SHA)):
         if x86._provision.sha(HERE/name)!=expected:raise ValueError('shared approved helper changed: '+name)
     import flow,display
+    flow.validate_stage_assets(fixture/'dist/client',args.stages)
     prepared=json.loads((fixture/'inputs.json').read_text())
     if prepared['origin']!='http://127.0.0.1:32500' or Path(prepared['cwd']).resolve()!=fixture:
         raise ValueError('explicit dedicated backend fixture required')

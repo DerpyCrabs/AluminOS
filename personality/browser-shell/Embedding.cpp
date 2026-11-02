@@ -104,7 +104,7 @@ namespace {
 // Return only clients already rooted in views. No script or navigation runs
 // before publication, and every instantiated identity remains consumed.
 u32 initialize_client(u64 id,u32 width,u32 height,AluminOSShell::ShellView::InstallBindings install,
-    AluminOSShell::ViewProfile const* profile,AluminOSShell::ShellView*& output)
+    AluminOSShell::ViewProfile const* profile,AluminOSShell::ShellView*& output,bool displayed=true)
 {
     output=nullptr;
     AluminOSShell::Trace::record(AluminOSShell::Trace::ViewCreate,id);
@@ -119,7 +119,7 @@ u32 initialize_client(u64 id,u32 width,u32 height,AluminOSShell::ShellView::Inst
     auto& vm=Web::Bindings::main_thread_vm();
     last_view=id;
     auto view=GC::make_root(vm.heap().allocate<AluminOSShell::ShellView>(id,move(palette),
-        Web::DevicePixelRect{0,0,static_cast<int>(width),static_cast<int>(height)},install,profile));
+        Web::DevicePixelRect{0,0,static_cast<int>(width),static_cast<int>(height)},install,profile,displayed));
     auto result=view->initialize_page(vm);
     if (result.is_exception()) {view->close();retired_views.append(view);collection_requested=true;return 6;}
     views.append(view);
@@ -416,7 +416,7 @@ extern "C" uint32_t aluminos_shell_v1_create(uint64_t id,uint32_t width,uint32_t
     return aluminos_shell_v1_create_profile(id,width,height,html,length,install,nullptr);
 }
 extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t id,uint32_t width,uint32_t height,
-    uint8_t const* url,size_t length,AluminOSShell::ShellView::InstallBindings install,AluminOSShell::ViewProfile const* profile)
+    uint8_t const* url,size_t length,AluminOSShell::ShellView::InstallBindings install,AluminOSShell::ViewProfile const* profile,bool displayed)
 {
     aluminos_browser_v1_assert_owner_thread();
     // Validate before creating a producer. A malformed request creates no
@@ -426,7 +426,7 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t id
     auto parsed=URL::Parser::basic_parse(text.value().bytes_as_string_view());
     if (!parsed.has_value() || parsed->scheme()!="https"sv || parsed->serialized_host().is_empty()) return {1,0};
     AluminOSShell::ShellView* view=nullptr;
-    auto status=initialize_client(id,width,height,install,profile,view);
+    auto status=initialize_client(id,width,height,install,profile,view,displayed);
     if (status) return {status,status==6?2u:0u};
     // Match NativeView URL startup: one real navigation. load_html itself
     // starts an asynchronous srcdoc navigation, not an inert initialization.
@@ -503,4 +503,13 @@ void AluminOSShell::report_notification_counts()
     if (reported==notifications) return;
     reported=notifications;
     dbgln("Shell interaction-notifications primary-focus={} primary-control={} ui-focus={} ui-control={} retired-focus={} retired-control={}",reported.primary_focus,reported.primary_control,reported.ui_focus,reported.ui_control,reported.retired_focus,reported.retired_control);
+}
+
+namespace AluminOSShell {
+GC::Ptr<Web::DOM::Document> active_document(u64 id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    auto* view=find(id);
+    return view ? view->page().top_level_traversable()->active_document() : nullptr;
+}
 }
