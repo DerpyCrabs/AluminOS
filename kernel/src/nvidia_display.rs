@@ -198,7 +198,7 @@ impl Raster {
         if let Some(t)=edid.preferred.filter(|t|edid.detailed.contains(t)) {
             if let Ok(r)=Self::checked(t,caps.pixel_clock_limit_hz) {return Ok(r);}
         }
-        edid.detailed.iter().filter_map(|t|Self::checked(*t,caps.pixel_clock_limit_hz).ok())
+        edid.detailed.iter().chain(&edid.cta).filter_map(|t|Self::checked(*t,caps.pixel_clock_limit_hz).ok())
             .max_by_key(|r|(u64::from(r.timing.width)*u64::from(r.timing.height),r.timing.refresh_millihz().unwrap_or(0)))
             .ok_or(Error::Resources)
     }

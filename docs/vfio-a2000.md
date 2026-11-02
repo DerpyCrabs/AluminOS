@@ -506,3 +506,13 @@ a 2 MiB leaf-table boundary while the command buffer and VRAM stay in a separate
 region. Two complete hardware cycles, including intentional fault recovery,
 passed in `target/remote-evidence/mind/run.6rEczx3c/`. This is address-translation
 coverage, not a 4K rendering or throughput claim.
+
+Dual-output fallback: EDID decoding now recognizes explicitly advertised
+progressive CTA VICs in addition to detailed timings. The mode selector checks
+both lists against the detected link limit; it never invents a monitor mode.
+Two native cycles passed with 1920×1280@60 and CTA 1920×1080@60 on independent
+heads/windows: `target/remote-evidence/mind/run.x5Pne2wn/`. The user confirmed
+seeing the patterns on both monitors before changing the second cable. Parser
+and selection regressions passed in `run.nCBpiOPQ`. This does not establish
+continuous UI frame rate or mixed-refresh scheduling. Original EDID discovery
+and raw capture remain in `run.HZftboMU` and `run.occehGYn` respectively.

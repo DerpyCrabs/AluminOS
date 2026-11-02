@@ -78,3 +78,16 @@ fn hdmi_requires_a_bounded_vendor_block_not_just_a_digital_input() {
     }
     let mut analog=b;analog[20]=0;checksum(&mut analog[..128]);assert!(!Edid::parse(&analog).unwrap().hdmi);
 }
+
+#[test]
+fn cta_modes_are_advertised_bounded_and_separate_from_detailed_timings() {
+    let mut b=[0;256];b[..128].copy_from_slice(&base());b[54..126].fill(0);b[126]=1;checksum(&mut b[..128]);
+    b[128]=2;b[129]=3;b[130]=12;b[132]=0x47;
+    b[133..140].copy_from_slice(&[0x90,16,4,5,0,255,31]);checksum(&mut b[128..]);
+    let e=Edid::parse(&b).unwrap();assert!(e.preferred.is_none());assert!(e.detailed.is_empty());
+    assert_eq!(e.cta.len(),3);
+    assert_eq!(e.cta.iter().map(|m|m.refresh_millihz().unwrap()).collect::<Vec<_>>(),[60000,60000,50000]);
+    let expected=Edid::parse(&base()).unwrap().preferred.unwrap();assert_eq!(e.cta[0],expected);
+    let mut bad=b;bad[132]=0x48;checksum(&mut bad[128..]);assert_eq!(Edid::parse(&bad).unwrap_err(),Error::Extension);
+    b[132]=0x67;checksum(&mut b[128..]);assert!(Edid::parse(&b).unwrap().cta.is_empty());
+}

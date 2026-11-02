@@ -25,6 +25,7 @@ pub struct Edid {
     pub hdmi:bool,
     pub preferred:Option<Timing>,
     pub detailed:Vec<Timing>,
+    pub cta:Vec<Timing>,
 }
 /// Progressive separate-sync timings are representable by the initial native
 /// display path. Other valid descriptor types remain unsupported, never guessed.
@@ -57,7 +58,7 @@ impl Edid {
         for block in bytes.chunks_exact(128) {
             if block.iter().fold(0u8,|sum,b|sum.wrapping_add(*b))!=0 {return Err(Error::Checksum);}
         }
-        let mut result=Self {digital:bytes[20]&0x80!=0,hdmi:false,preferred:None,detailed:Vec::new()};
+        let mut result=Self {digital:bytes[20]&0x80!=0,hdmi:false,preferred:None,detailed:Vec::new(),cta:Vec::new()};
         for (i,descriptor) in bytes[54..126].chunks_exact(18).enumerate() {
             if let Some(mode)=detailed(descriptor)? {
                 if i==0 && bytes[24]&2!=0 {result.preferred=Some(mode);}
@@ -74,6 +75,13 @@ impl Edid {
                 let tag=block[at]>>5;let length=usize::from(block[at]&31);
                 let end=at+1+length;
                 if end>start {return Err(Error::Extension);}
+                if tag==2 {
+                    for &svd in &block[at+1..end] {
+                        if let Some(mode)=cta_timing(svd) {
+                            if !result.cta.contains(&mode) {result.cta.push(mode);}
+                        }
+                    }
+                }
                 if tag==3 {
                     if length<3 {return Err(Error::Extension);}
                     // HDMI Licensing VSDB: IEEE OUI 00-0c-03, little endian,
@@ -93,4 +101,23 @@ impl Edid {
         }
         Ok(result)
     }
+}
+
+/// Progressive CTA VICs; wire timing facts from MIT NVIDIA R615 nvt_edidext_861.c.
+/// Only modes explicitly advertised in a Video Data Block are admitted. Unknown
+/// and interlaced VICs are skipped; no timings are synthesized from monitor names.
+fn cta_timing(svd:u8)->Option<Timing> {
+    let (clock,w,h,ht,vt,hf,hs,vf,vs,positive)=match svd&127 {
+        1=>(25_175_000,640,480,800,525,16,96,10,2,false),
+        2|3=>(27_000_000,720,480,858,525,16,62,9,6,false),
+        4=>(74_250_000,1280,720,1650,750,110,40,5,5,true),
+        16=>(148_500_000,1920,1080,2200,1125,88,44,4,5,true),
+        17|18=>(27_000_000,720,576,864,625,12,64,5,5,false),
+        19=>(74_250_000,1280,720,1980,750,440,40,5,5,true),
+        31=>(148_500_000,1920,1080,2640,1125,528,44,4,5,true),
+        _=>return None,
+    };
+    Some(Timing {pixel_clock_hz:clock,width:w,height:h,htotal:ht,vtotal:vt,
+        hsync_start:w+hf,hsync_end:w+hf+hs,vsync_start:h+vf,vsync_end:h+vf+vs,
+        hsync_positive:positive,vsync_positive:positive})
 }
