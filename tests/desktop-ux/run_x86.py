@@ -22,7 +22,7 @@ from ports import require_port
 
 ROOT=HERE.parents[1]
 # Helper pins are independent of the authenticated guest image.
-FLOW_SHA='bdab468a552d7c4f96955c54a6d9cae3357d4eb170586a03a586856c2ed7bbe5'
+FLOW_SHA='135518d6d00511e0f79f771f6877fa9af452172250839c1c9298726a25226a66'
 ORACLE_SHA='13ee951e2532a8e6db62936179d22abfbace5f4753f9bd9c0dbf1bc8f747b052'
 DISPLAY_SHA='8a3d51534f2b5100ac09951b0f19f1e9f5715c5a66d952be0fbdbec045b3d813'
 
@@ -78,7 +78,7 @@ def run(args):
     require_port(18444,reuse_address=True)
     output.mkdir(parents=True,exist_ok=False)
     executed=output/'executed';executed.mkdir()
-    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','frame_layout.py','guest_timing.py','userflow.py','window_progress.py','menus.py','http_cache.py','topology.py','media_controls.py','ports.py')]
+    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','frame_layout.py','guest_timing.py','userflow.py','window_progress.py','menus.py','http_cache.py','css_syntax.py','topology.py','media_controls.py','ports.py')]
     helpers += [ROOT/'xtask/https_fixture.py',ROOT/'tests/desktop-media/audio_oracle.py',ROOT/'apps/derp/image_oracle.py',ROOT/'apps/derp/prepare_media.py']
     for helper in helpers:shutil.copyfile(helper,executed/helper.name)
     x86.record(executed/'manifest.json',{helper.name:x86._provision.sha(helper) for helper in helpers})

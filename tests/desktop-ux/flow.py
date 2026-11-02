@@ -35,6 +35,8 @@ import trace_reader
 import guest_timing
 import window_progress
 import menus
+import css_syntax
+import font_selection
 import http_cache
 
 def load(name,path):
@@ -43,8 +45,10 @@ image=load('desktop_ux_image',ROOT/'apps/derp/image_oracle.py')
 media=load('desktop_ux_media',ROOT/'apps/derp/prepare_media.py')
 audio=load('desktop_ux_audio',ROOT/'tests/desktop-media/audio_oracle.py')
 
-def validate_shared_runtime(serial,views):
+def validate_shared_runtime(serial,views,requests=""):
     """Repeated application opens reuse one host and release each child document."""
+    if re.search(r'GET /desktop-surface\.html(?:[ ?])',requests):
+        raise ValueError('application surface bootstrap fetched over HTTP')
     hosts=re.findall(r'derp-runtime ready host=(\d+) surfaces=\d+',serial)
     mounts=re.findall(r'derp-runtime mounted host=(\d+) view=(\d+)',serial)
     if len(hosts)!=1:raise ValueError('expected one shared application runtime')
@@ -490,7 +494,7 @@ class Flow:
             record=self.action('image-open',None,lambda:self.activate_row(view,'arm-colors.png'),opened,new_window=True,timeout=45,semantic_kind=2)
             record['iteration']=iteration;records.append(record)
             self.close(record['view']);self.close(view)
-        proof=validate_shared_runtime(self.s.serial(),[r['view'] for r in records if r['name'] in ('second-library','image-open')])
+        proof=validate_shared_runtime(self.s.serial(),[r['view'] for r in records if r['name'] in ('second-library','image-open')],self.s.requests())
         (self.out/'shared-runtime.json').write_text(json.dumps(proof,indent=2)+'\n')
         return records
 
@@ -543,7 +547,7 @@ class Flow:
         def done(frame,serial,requests):
             if not oracle.launches(serial[before:]):return False
             new=self.identify(serial,frame,before)
-            requested=required_request in requests if required_request else path in requests
+            requested=required_request in requests if required_request else path in self.s.requests()
             return requested and predicate(frame,serial,new)
         return self.action(name,None,lambda:self.activate_row(view,path),done,timeout=timeout,new_window=True,affected=affected)
     def png(self):
@@ -633,6 +637,7 @@ class Flow:
         except BaseException as error:
             strict_stop.fail(self,error,'audio-baseline');raise
         serial_offset=len(self.s.serial())
+        native_baseline=audio.last_native_cycle(self.s.serial()[:serial_offset])
         qualified={}
         def played(frame,serial,view):
             observation=self.audio_snapshot(waveform,'playback')
@@ -647,7 +652,7 @@ class Flow:
             struct.pack_into('<I',copy,4,len(copy)-8);struct.pack_into('<I',copy,info['data_offset']-4,len(progress.payload));checkpoint.write_bytes(copy)
             qualified.update(format=info,baseline=baseline.summary(),progress=progress.summary(),waveform=audio.check_wave(checkpoint),checkpoint=str(checkpoint))
             worker,ends=audio.native_cycles(serial[serial_offset:],1)
-            frames,completed,nonzero=ends[0]
+            frames,completed,nonzero=audio.native_cycle_delta(worker,ends[0],native_baseline)
             # Same complete-source window used by the existing native media
             # oracle; normal playback retires192000 (the probe may pad480).
             if not (192000<=frames<=193440 and frames%480==0 and completed==frames and nonzero==383360):
@@ -673,6 +678,23 @@ class Flow:
             strict_stop.fail(self,error,'audio');raise
         finally:
             if not strict_stop.stopped(self):self.close(view)
+    def audio_retirement(self):
+        results=[]
+        output=self.out
+        for cycle in range(8):
+            before=set(self.windows)
+            self.out=output/f'audio-cycle-{cycle}'
+            self.out.mkdir()
+            try:
+                result=self.audio()
+                # Each cycle owns its explorer too. Preserve pre-existing windows.
+                for view in sorted(set(self.windows)-before,reverse=True):self.close(view)
+                results.append({'cycle':cycle,'audio':result})
+            finally:
+                self.out=output
+                (output/'audio-retirement.json').write_text(json.dumps(results,indent=2)+'\n')
+        return results
+
     def clipboard(self):
         # Operate in an independently opened fresh root explorer; failed text or
         # image stages cannot turn a random foreground control into file input.
@@ -801,8 +823,8 @@ class Flow:
 
 
 def stage_subset(stages):
-    known=('initial','launcher','browse','geometry','output','png','text','audio','clipboard','browser','google','userflow','window-progress','compositor-progress','menus','http-cache','cleanup')
-    if stages is None:return tuple(name for name in known if name not in ('userflow','window-progress','compositor-progress','menus','http-cache'))
+    known=('initial','launcher','browse','geometry','output','png','text','audio','audio-retirement','clipboard','browser','google','userflow','window-progress','compositor-progress','menus','http-cache','css-syntax','font-selection','cleanup')
+    if stages is None:return tuple(name for name in known if name not in ('userflow','window-progress','compositor-progress','menus','http-cache','css-syntax','font-selection','audio-retirement'))
     requested=stages.split(',') if isinstance(stages,str) else list(stages)
     if any(name not in known for name in requested):raise ValueError('unknown workload stage')
     selected=set(requested)|{'initial','cleanup'}
@@ -816,6 +838,10 @@ def validate_stage_assets(frontend, stages):
         required['browser-progress.html']='window-progress.js'
     if 'menus' in selected:
         required['context-menu.html']='context-menu.js'
+    if 'css-syntax' in selected:
+        required['css-syntax.html']='css-syntax.js'
+    if 'font-selection' in selected:
+        required['font-selection.html']='font-selection.js'
     base=(HERE/'fixtures/browser.html').read_bytes()
     for name,script in required.items():
         expected=base+b'<script>'+(HERE/'fixtures'/script).read_bytes()+b'</script>'
@@ -829,9 +855,9 @@ def run(session,library,origin,output,stages=None):
     plan=[('initial','initial-library',flow.initial),('launcher','launcher-second-library',flow.launcher),
           ('browse','populated-browse',flow.browse),('geometry','title-drag-corner-resize',flow.geometry),('output','output-reflow-transactions',flow.output_modes),
           ('png','png-open-rotate-original-reopen',flow.png),('text','text-display-edit-attempt',flow.text),
-          ('audio','audio-open-output-attempt',flow.audio),('clipboard','clipboard-copy-move',flow.clipboard),
+          ('audio','audio-open-output-attempt',flow.audio),('audio-retirement','repeated-audio-retirement',flow.audio_retirement),('clipboard','clipboard-copy-move',flow.clipboard),
           ('browser','ordinary-https-browser',flow.browser),('google','external-google-independent',flow.google),('userflow','application-directory-image',flow.userflow),
-          ('window-progress','independent-window-progress',lambda:window_progress.run(flow)),('compositor-progress','independent-compositor-progress',lambda:window_progress.run_compositor(flow)),('menus','context-menu-surfaces',lambda:menus.run(flow)),('http-cache','http-cache-correctness',lambda:http_cache.run(flow)),('cleanup','cleanup',flow.cleanup)]
+          ('window-progress','independent-window-progress',lambda:window_progress.run(flow)),('compositor-progress','independent-compositor-progress',lambda:window_progress.run_compositor(flow)),('menus','context-menu-surfaces',lambda:menus.run(flow)),('http-cache','http-cache-correctness',lambda:http_cache.run(flow)),('css-syntax','css-syntax-correctness',lambda:css_syntax.run(flow)),('font-selection','font-selection-parity',lambda:font_selection.run(flow)),('cleanup','cleanup',flow.cleanup)]
     selected=stage_subset(stages)
     (flow.out/'workload-plan.json').write_text(json.dumps({'selected':selected,'skipped':[alias for alias,_,_ in plan if alias not in selected]},indent=2)+'\n')
     for alias,name,method in plan:

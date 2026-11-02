@@ -56,3 +56,10 @@ namespace AluminOSShell {void report_notification_counts();void poll_input_key(u
 extern "C" uint32_t aluminos_shell_v1_invoke(uint64_t view,uint32_t (*invoke)(uint64_t,JS::VM&));
 
 namespace AluminOSShell { GC::Ptr<Web::DOM::Document> active_document(u64 view); }
+
+// Trusted application bootstrap: normal document/history lifecycle with an
+// embedded HTML resource, no network fetch. Never exposed to browser script.
+namespace AluminOSShell {
+AluminosShellOpenResult open_document(u64 view, u32 width, u32 height, URL::URL const&, StringView html,
+    ShellView::InstallBindings, ViewProfile const*);
+}

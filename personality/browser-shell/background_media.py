@@ -20,7 +20,14 @@ NEW = '''    // Media time, timeupdate and ended remain active in background pag
 
 def patch(text):
     if text.count(OLD) != 1: raise ValueError('unique media timeline update required')
-    return text.replace(OLD, NEW)
+    text = text.replace(OLD, NEW)
+    old = '        queue_global_task(Task::Source::Rendering, *navigable->active_window(), *m_rendering_task_function);'
+    if text.count(old) != 1: raise ValueError('unique rendering task dispatch required')
+    return text.replace(old, '''        // update_the_rendering visits every eligible document in this event loop.
+        // Own the task at loop level: closing the first eligible window must not
+        // cancel rendering for the remaining windows.
+        queue_a_task(Task::Source::Rendering, this, nullptr, *m_rendering_task_function);
+        break;''')
 
 def compile_event_loop(database, output, arch, environment):
     row, flags, _ = load(database, arch)

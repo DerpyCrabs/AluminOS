@@ -101,3 +101,16 @@ if __name__ == '__main__':
     parser.add_argument('--lifecycle', action='store_true')
     args = parser.parse_args()
     print(json.dumps(verify(args.serial.read_text(), args.requests.read_text(), args.wav, args.lifecycle), indent=2))
+
+
+def last_native_cycle(serial):
+    offset=serial.rfind('AUDIO-CONSUMER begin ')
+    if offset<0:return None
+    worker,ends=native_cycles(serial[offset:],1)
+    return worker,ends[0]
+
+def native_cycle_delta(worker, counters, baseline):
+    previous=baseline[1] if baseline and baseline[0]==worker else (0,0,0)
+    delta=tuple(value-old for value,old in zip(counters,previous))
+    if any(value<0 for value in delta):raise ValueError('native playback counters regressed')
+    return delta

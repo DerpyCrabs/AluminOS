@@ -13,7 +13,9 @@ class StageAssets(unittest.TestCase):
             assets=Path(root)/'assets';assets.mkdir()
             for stage,name,script in [('compositor-progress','browser-progress.html','window-progress.js'),
                                        ('window-progress','browser-progress.html','window-progress.js'),
-                                       ('menus','context-menu.html','context-menu.js')]:
+                                       ('menus','context-menu.html','context-menu.js'),
+                                       ('css-syntax','css-syntax.html','css-syntax.js'),
+                                       ('font-selection','font-selection.html','font-selection.js')]:
                 path=assets/name
                 path.unlink(missing_ok=True)
                 with self.assertRaisesRegex(ValueError,name):flow.validate_stage_assets(root,stage)

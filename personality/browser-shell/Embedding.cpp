@@ -513,3 +513,27 @@ GC::Ptr<Web::DOM::Document> active_document(u64 id)
     return view ? view->page().top_level_traversable()->active_document() : nullptr;
 }
 }
+
+AluminosShellOpenResult AluminOSShell::open_document(u64 id, u32 width, u32 height,
+    URL::URL const& url, StringView html, ShellView::InstallBindings install, ViewProfile const* profile)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (url.scheme() != "https"sv || url.serialized_host().is_empty() || html.is_empty()) return {1,0};
+    auto resource = String::from_utf8(html);
+    if (resource.is_error()) return {1,0};
+    ShellView* view = nullptr;
+    auto status = initialize_client(id,width,height,install,profile,view);
+    if (status) return {status,status==6?2u:0u};
+    auto traversable = view->page().top_level_traversable();
+    auto navigation = traversable->navigate({
+        .url = url,
+        .source_document = *traversable->active_document(),
+        .document_resource = resource.release_value(),
+        .user_involvement = Web::HTML::UserNavigationInvolvement::BrowserUI,
+    });
+    if (navigation.is_exception()) {
+        aluminos_shell_v1_close(id);
+        return {6,2};
+    }
+    return {0,1};
+}

@@ -1,4 +1,4 @@
-"""Bind native frame metadata at the real top-level display-list submission."""
+"""Compile native frame capture and embedded-document URL semantics."""
 import json
 from pathlib import Path
 import shlex
@@ -8,6 +8,12 @@ SOURCE='b4475e38605a805cac27a5ff875c73ee6a15440dd441ca31c4fe20e5245a5742'
 CALL='    m_rendering_thread.update_display_list(*display_list, move(scroll_state_snapshot_by_display_list));'
 def patch(text):
     if text.count(CALL)!=1:raise ValueError('unique display-list submission required')
+    anchor = '    response->url_list().append(URL::about_srcdoc());'
+    if text.count(anchor) != 1: raise ValueError('unique embedded document response required')
+    text = text.replace(anchor, '''    // Embedded top-level app documents carry their real URL in the history
+    // entry. iframe srcdoc and Page::load_html still use about:srcdoc.
+    // Derive origin, base URL and the environment from the same URL as history.
+    response->url_list().append(entry->url());''')
     return '#include "FrameCapture.h"\n'+text.replace(CALL,'''    auto native_viewport = page().css_to_device_rect(viewport_rect()).to_type<int>();
     NativeRecordingScope recording_scope(page().client().id(), native_viewport.width(), native_viewport.height());
 '''+CALL)

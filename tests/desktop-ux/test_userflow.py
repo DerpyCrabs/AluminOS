@@ -12,11 +12,56 @@ import oracle
 from test_listing_ready import scene, BOUNDS
 
 class Userflow(unittest.TestCase):
+    def test_native_replay_uses_same_worker_counter_delta(self):
+        counters=(192000,192000,383360)
+        self.assertEqual(flow.audio.native_cycle_delta(7,counters,None),counters)
+        self.assertEqual(flow.audio.native_cycle_delta(7,tuple(x*2 for x in counters),(7,counters)),counters)
+        self.assertEqual(flow.audio.native_cycle_delta(8,counters,(7,counters)),counters)
+        with self.assertRaises(ValueError):flow.audio.native_cycle_delta(7,(0,0,0),(7,counters))
+
+    def test_open_file_accepts_cached_resource_but_requires_new_view_and_content(self):
+        instance=flow.Flow.__new__(flow.Flow)
+        instance.fresh_explorer=Mock(return_value=7)
+        instance.s=Mock();instance.s.serial.return_value='old';instance.s.requests.return_value='GET /api/file/arm-tone.wav status=200'
+        instance.identify=Mock(return_value=9);instance.activate_row=Mock()
+        predicate=Mock(return_value=True)
+        def action(name,view,send,ready,**options):
+            with patch.object(oracle,'launches',return_value=[{'view':9}]):
+                self.assertTrue(ready(None,'oldnew',''))
+                predicate.return_value=False
+                self.assertFalse(ready(None,'oldnew',''))
+                predicate.return_value=True
+            with patch.object(oracle,'launches',return_value=[]):
+                self.assertFalse(ready(None,'oldnew',''))
+            return {}
+        instance.action=action
+        instance.open_file('arm-tone.wav','audio-open',predicate)
+
+    def test_audio_retirement_releases_only_cycle_owned_explorers(self):
+        instance=flow.Flow.__new__(flow.Flow)
+        instance.windows={5:{}}
+        next_view=iter(range(7,23,2))
+        def audio_cycle():
+            instance.windows[next(next_view)]={}
+            return {'qualified':True}
+        instance.audio=Mock(side_effect=audio_cycle)
+        instance.close=Mock(side_effect=lambda view:instance.windows.pop(view))
+        with tempfile.TemporaryDirectory() as output:
+            instance.out=Path(output)
+            results=instance.audio_retirement()
+            self.assertEqual(len(results),8)
+            self.assertEqual(instance.audio.call_count,8)
+            self.assertEqual(instance.close.call_count,8)
+            self.assertEqual(set(instance.windows),{5})
+            self.assertEqual(len(json.loads((instance.out/'audio-retirement.json').read_text())),8)
+
     def test_shared_runtime_requires_reuse_and_actual_document_collection(self):
         serial='derp-runtime ready host=4 surfaces=0\n'
         serial+='derp-runtime mounted host=4 view=5\nShell retirement collected view=5\n'
         serial+='derp-runtime mounted host=4 view=7\nShell retirement collected view=7\n'
         self.assertEqual(flow.validate_shared_runtime(serial,[5,7]),{'host':4,'released_views':[5,7]})
+        with self.assertRaisesRegex(ValueError,'bootstrap fetched'):
+            flow.validate_shared_runtime(serial,[5,7],'GET /desktop-surface.html status=200')
         for broken in (serial.replace('host=4 view=7','host=6 view=7'),
                        serial.replace('Shell retirement collected view=7','Shell retirement cancel view=7'),
                        serial+'derp-runtime ready host=6 surfaces=0\n',

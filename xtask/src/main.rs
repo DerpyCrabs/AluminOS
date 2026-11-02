@@ -1192,7 +1192,7 @@ fn host_checks(root: &Path) -> Result<()> {
         "tests/desktop-ux/test_retirement.py",
         "tests/desktop-ux/test_topology.py", "tests/desktop-ux/test_deadline.py",
         "tests/desktop-ux/test_media_controls.py", "tests/desktop-ux/test_userflow.py",
-        "tests/desktop-ux/test_ephemerons.py", "tests/desktop-ux/test_stage_assets.py"] {
+        "tests/desktop-ux/test_ephemerons.py", "tests/desktop-ux/test_stage_assets.py", "tests/desktop-ux/test_runtime_mount.py", "tests/desktop-ux/test_timer_tasks.py", "tests/desktop-ux/test_render_queue.py", "tests/desktop-ux/test_audio_mixer.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
     }
     if std::env::consts::ARCH == "x86_64" {

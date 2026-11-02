@@ -22,7 +22,7 @@
 namespace {
 enum class Producer : uint32_t { NeverStarted=0, Running=1, Draining=2 };
 struct AppProducer { Producer phase; URL::URL origin; u64 runtime; bool attached=false; bool unmounting=false; bool closed=false; };
-struct AppRuntime { URL::URL origin; bool obsolete=false; bool closed=false; };
+struct AppRuntime { URL::URL origin; bool obsolete=false; bool closed=false; bool ready=false; };
 HashMap<u64,AppRuntime> runtimes;
 u64 current_runtime=0;
 static Utf16FlyString key(StringView text) { return Utf16FlyString::from_utf8(text); }
@@ -58,6 +58,11 @@ JS::ThrowCompletionOr<void> mount_surface(u64 view,JS::VM& vm)
 {
     auto entry=producers.find(view);
     if (entry==producers.end() || !entry->value.attached || entry->value.phase!=Producer::Running) return {};
+    auto runtime=runtimes.find(entry->value.runtime);
+    if (runtime==runtimes.end() || !runtime->value.ready) {
+        dbgln("derp-runtime pending host={} view={}",entry->value.runtime,view);
+        return {};
+    }
     auto bridge=TRY(runtime_bridge(entry->value.runtime,vm));
     if (!bridge.is_object()) return {};
     auto callback=TRY(bridge.as_object().get(key("_mount"sv)));
@@ -82,6 +87,7 @@ JS::ThrowCompletionOr<JS::Value> register_runtime(u64 id,JS::VM& vm)
     bridge.as_object().define_direct_property(key("_mount"sv),vm.argument(0),JS::default_attributes);
     bridge.as_object().define_direct_property(key("_unmount"sv),vm.argument(1),JS::default_attributes);
     bridge.as_object().define_direct_property(key("_shutdown"sv),vm.argument(2),JS::default_attributes);
+    runtimes.find(id)->value.ready=true;
     Vector<u64> pending;
     for (auto const& entry:producers) if(entry.value.runtime==id && entry.value.attached) pending.append(entry.key);
     for (auto view:pending) TRY(mount_surface(view,vm));
@@ -228,8 +234,8 @@ extern "C" DerpCreateResult aluminos_derp_v1_create(uint64_t runtime,uint64_t vi
     producers.set(view,{Producer::NeverStarted,parsed.value(),runtime});
     auto surface=URL::Parser::basic_parse("/desktop-surface.html"sv,parsed.value());
     VERIFY(surface.has_value());
-    auto surface_url=surface->serialize();auto bytes=surface_url.bytes_as_string_view();
-    auto result=aluminos_shell_v1_open_url_result(view,width,height,reinterpret_cast<u8 const*>(bytes.characters_without_null_termination()),bytes.length(),install_surface,&profile());
+    constexpr auto bootstrap = R"HTML(<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>Derp</title></head><body><div id="root"></div><script>window.derpSurface.attach()</script></body></html>)HTML"sv;
+    auto result=AluminOSShell::open_document(view,width,height,*surface,bootstrap,install_surface,&profile());
     // Only the factory's construction lifetime can prove NeverStarted.
     auto producer=static_cast<Producer>(result.producer_state);
     VERIFY(result.producer_state<=2);

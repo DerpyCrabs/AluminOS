@@ -673,3 +673,167 @@ geometry/fresh-content and PNG-rotation stages also failed against unchanged
 image in userflow passes. Command transcripts and inspected image captures are
 in local ignored `artifacts/engine-contexts/`; failed and ineffective experiments
 remain there and in the corresponding remote run directories.
+
+### Shared-runtime launch work (2026-11-02)
+
+The normal engine build reuses immutable CSS syntax, then creates fresh CSSOM
+objects in each document's realm. The per-thread LRU keeps at most four entries,
+512 KiB of source in total and 256 KiB per entry. Small sheets and non-top-level
+parser contexts use the ordinary parser. No document or GC object is cached;
+relative URLs, quirks handling and namespace conversion remain per-document.
+
+Native application surfaces now navigate an embedded HTML resource at their
+real HTTPS URL. The existing document/history lifecycle builds the response
+without an HTTP fetch; iframe srcdoc keeps its existing about:srcdoc semantics.
+The browser and runtime host still use ordinary network navigation. Userflow
+rejects an HTTP request for the app surface bootstrap and verifies one runtime,
+one mount per child, and actual collection of closed child documents.
+
+`css_syntax.prepare(source_fixture, output_fixture)` adds the CSS regression
+page to an existing owned fixture. `--stages css-syntax` exercises mutation of
+one CSSOM without changing its peers, relative URLs, changed source, eviction,
+closed documents and standard/quirks contexts in the real engine. Fixture bytes
+are checked before boot. Combine with `userflow,menus,compositor-progress,audio`
+for the application and native-surface regressions; use `--cpus 1` for SMP1.
+
+On mind/x86 KVM/SMP4, baseline `runtime-baseline02` and final combined
+`app-fast-matched01`/`app-fast-matched02` give these guest input-to-scanout medians.
+Baseline has three repetitions, final has six; root navigation has twice as many
+samples. These use the same frontend and userflow. Directory navigation is not
+improved by these changes.
+
+| Action | Baseline | Final |
+| --- | ---: | ---: |
+| Open Library | 463 ms | 324 ms |
+| Open image | 690 ms | 555 ms |
+| Enter Source | 139 ms | 148 ms |
+| Enter CopyTarget | 129 ms | 118 ms |
+| Return to root | 113 ms | 119 ms |
+
+CSS reduced the launch median to 352 ms in its candidate run. An additional
+rendering-task consolidation was tried independently and in combination. It
+improved image opening to 499 ms in the combined x86 runs, but ARM `app-final-arm`
+failed audio-window retirement after cancellation, despite repeated GC; later
+userflow and cleanup were consequently unqualified. That failure led to the
+timer-retention investigation below; the failing trace and experiment patch remain.
+
+The retained CSS/bootstrap combination passed userflow, menus, compositor
+progress, audio/native ended, CSS isolation and cleanup on mind SMP4
+`app-fast-full04`, mind SMP1 `app-fast-single01`, and Spark1 `app-fast-arm01`.
+Normal ARM/x86 builds, the host suite, and updated harness regression tests also
+passed. These results do not qualify unrelated desktop workflows.
+
+Raw traces, failures, captures, input manifests, frozen images, experiment patch
+and all samples are retained under local ignored
+`artifacts/shared-runtime/optimization/`. Remote runs are in the build checkout's
+`target/desktop-flow/`; `comparison.json` in the local archive includes every
+candidate rather than only favorable runs. The normal build uses
+`scripts/remote.sh build`; there are no runtime optimization switches.
+
+### Rendering queue and timer retirement (2026-11-02)
+
+The rendering update already visits every eligible document in its event loop.
+Queue one loop-owned update, coalescing further pulses while it is pending.
+Closing the first eligible window cannot cancel another window's update.
+This does not make JavaScript execution independent within a shared runtime.
+
+A delayed GC marking trace on ARM (`retire-stress04`) found a timer callback
+retaining a closed document through an unrelated `SVGSVGBox`. The callback's
+raw capture storage was conservatively scanned; tagged/scalar payload storage
+could therefore act as an accidental GC edge. Timer payloads now live in a
+GC cell with explicit callback, argument and script edges. The remaining closure
+captures only its owner and that cell. No architecture-specific behavior or
+optimization switch is introduced. Temporary parent-map tracing is archived,
+not part of the normal build.
+
+Embedded surface bootstrap also exposed a cold-start ordering race: a child
+could attach before its host registered mount callbacks. Such children now stay
+pending until host registration; no uncommitted host document is accessed.
+
+`test_render_queue.py` executes the production rewrite and rejects duplicate
+per-window tasks and window-owned cancellation. `test_timer_tasks.py` executes
+the production GC visitor with poisoned inactive scalar storage and rejects
+missing live edges. `test_runtime_mount.py` checks both host/child orderings.
+The `audio-retirement` VM stage plays and closes eight successive players and
+checks full waveform output, native retirement and actual child collection.
+It handles cached file requests and cumulative counters of a reused worker.
+
+Reproduce with the normal desktop harness and prepared fixture:
+
+```sh
+python3 -B tests/desktop-ux/run_x86.py \
+  --image target/desktop-flow/image-mixer-x86-01 \
+  --fixture target/desktop-flow/fixture-app-fast01 \
+  --output target/desktop-flow/NEW-RUN \
+  --bundle /home/crab/Projects/AluminOS-mind/target/qemu-bundle \
+  --stages userflow,menus,compositor-progress,audio,audio-retirement,css-syntax
+```
+
+Use `--cpus 1` for x86 SMP1; ARM uses the same stages through `arm.py run`.
+Raw diagnostic sources, traces, failed attempts and normal build transcripts
+are in ignored `artifacts/render-retirement/`; remote VM runs remain under
+`/home/crab/Projects/AluminOS-build/target/desktop-flow/` on their runners.
+
+The SMP1 stress run `retirement-final2-smp1` also exposed excess silence after
+EOF: the seventh playback retired 194400 frames with exactly 383360 nonzero
+samples, exceeding the unchanged 193440-frame bound. The upstream mixer kept
+returning full zero-filled buffers after its available source extent ended,
+until its main thread processed the pause. The common mixer now returns only
+available timestamped data and advances its source clock by that extent.
+Actual silent samples and timestamp gaps remain valid output; no sample-value
+heuristic is used. `test_audio_mixer.py` checks EOF, partial blocks, starvation
+and recovery, silent data, timestamp gaps and overlapping tracks. The failed
+SMP1 run and its waveform remain archived; the gate was not relaxed.
+
+Final normal images `image-mixer-arm01` / `image-mixer-x86-01` passed all eight
+stages above on Spark1 ARM SMP4 (`retirement-mixer-arm01`), mind x86 SMP1
+(`retirement-mixer-smp1`) and SMP4 (`retirement-mixer-smp4`). Each run includes
+one normal playback plus eight repeated play/close cycles: every native delta
+is exactly 192000 submitted/completed frames and 383360 nonzero samples.
+All closed child documents were collected. Guest userflow timing validation,
+menu surfaces, compositor progress, CSS isolation and cleanup passed. Both
+normal builds and the full host suite passed; the added mixer regression was
+also executed on both runner architectures. `verification.json` in the ignored
+archive summarizes these runs. Native image-viewer captures were inspected.
+
+Those captures exposed a font-selection difference, investigated below.
+
+### Shared native font selection (2026-11-02)
+
+The historical ARM SDK had a FontPlugin fix absent from x86: passing generic
+family names to Fontconfig as literal `FC_FAMILY` values instead of parsing
+name-pattern syntax. On x86, `sans-serif` selected Liberation Mono even though
+a direct literal query correctly selected Liberation Sans. Font resources and
+fonts.conf were already identical. Normal builds now compile the same verified
+FontPlugin source for both targets, using its authenticated Fontconfig compile
+row; unsupported SDK revisions fail admission instead of silently diverging.
+
+The new regression also exposed a common `system-ui` issue: the pinned parser
+represents it as an unquoted identifier, so font lookup previously fell through
+to a default face without matching requested weight/slope. Shared FontComputer
+selection now resolves that generic identifier through normal UI font matching.
+Quoted `"system-ui"` stays a named family; generic identifiers are case-insensitive.
+Neither application CSS nor architecture-specific family overrides are used.
+
+`font_selection.prepare(source_fixture, output_fixture)` prepares the owned
+fixture. `--stages font-selection` checks eight generic families against explicit
+Liberation faces using DOM and canvas metrics, normal/bold/italic styles, Latin
+and Cyrillic, quoted-family semantics and proportional/monospaced widths. It also
+waits for the actual rendered result. Run alongside
+`userflow,menus,compositor-progress,audio,css-syntax` for application regressions.
+
+The original x86 image fails this test (`font-before02`); Fontconfig-only fixes
+on both architectures exposed the system-ui failure (`font-final-x86-01` and
+`font-final-arm01`). All failed runs, diagnostic source, build provenance and
+captures remain in ignored `artifacts/font-parity/` and the corresponding remote
+`target/desktop-flow/` directories. Temporary diagnostic logging is not shipped.
+
+Final builds `image-font-final-x86` and `image-font-final-arm` passed userflow,
+audio, compositor progress, menus, CSS isolation, font selection and cleanup on
+mind/Spark1 SMP4 (`font-final-x86-02`, `font-final-arm02`). The font-selection
+stage and cleanup also passed x86 SMP1 (`font-final-smp1`). Input-freezing tests
+passed for both target databases; harness stage-asset, userflow and x86 tests
+passed. The generated FontPlugin and FontComputer sources have identical hashes
+across targets (`font-provenance.json` in the archive). Native captures of the
+font panel and image viewer were inspected; the offline pixel comparison is retained
+with both SMP4 captures. Results are recorded in `verification.json`.

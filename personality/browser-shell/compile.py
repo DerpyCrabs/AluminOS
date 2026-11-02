@@ -53,6 +53,15 @@ from ephemerons import compile_weak_map
 records['weak_map']=compile_weak_map(args.compile_commands,output,arch,environment)
 from background_media import compile_event_loop
 records['background_media']=compile_event_loop(args.compile_commands,output,arch,environment)
+from css_syntax_cache import compile_cache as compile_css_cache
+records['css_syntax_cache']=compile_css_cache(args.compile_commands,output,arch,environment)
+from font_selection_build import compile_fonts,compile_font_computer
+records['font_selection']=compile_fonts(args.compile_commands,output,arch,environment)
+records['font_computer']=compile_font_computer(args.compile_commands,output,arch,environment)
+from audio_mixer import compile_mixer
+records['audio_mixer']=compile_mixer(args.compile_commands,output,arch,environment)
+from timer_tasks import compile_timers
+records['timer_tasks']=compile_timers(args.compile_commands,output,arch,environment)
 from user_timing import compile_observer
 records["user_timing"]=compile_observer(args.compile_commands,output,arch,environment)
 from module_validation import compile_module

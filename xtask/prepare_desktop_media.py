@@ -24,7 +24,7 @@ def prepare(commands,assets,output,target='aarch64'):
     if not assets.is_absolute() or assets.is_symlink() or not (assets/'index.html').is_file():raise ValueError('explicit built shell assets required')
     if not any(part in ('target','artifacts') for part in output.resolve().parts):raise ValueError('ignored output required')
     rows=[]
-    for suffix in ('/AluminOSBrowser/NativeView.cpp','/LibWeb/HTML/RenderingThread.cpp','/LibWeb/HTML/Navigable.cpp','/LibJS/Parser.cpp','/LibGC/Heap.cpp','/LibGC/CellAllocator.cpp','/LibWeb/HighResolutionTime/Performance.cpp','/LibHTTP/Cache/MemoryCache.cpp','/LibWeb/Fetch/Fetching/Fetching.cpp'):
+    for suffix in ('/AluminOSBrowser/NativeView.cpp','/LibWeb/HTML/RenderingThread.cpp','/LibWeb/HTML/Navigable.cpp','/LibJS/Parser.cpp','/LibGC/Heap.cpp','/LibGC/CellAllocator.cpp','/LibWeb/HighResolutionTime/Performance.cpp','/LibHTTP/Cache/MemoryCache.cpp','/LibWeb/Fetch/Fetching/Fetching.cpp','/LibWebView/Plugins/FontPlugin.cpp'):
         selected=[e for e in json.loads(data) if e['file'].endswith(suffix)]
         if len(selected)!=1:raise ValueError('unique native compile row required: '+suffix)
         rows.extend(selected)
