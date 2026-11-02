@@ -12,6 +12,16 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_display_mode_check_matches_full_configuration(self):
+        line = 'AluminOS: NVIDIA mode-check heads=2 windows=2 possible=verified min-vpstate=0 min-pstate=8'
+        v.validate_display_mode_check([line], 2)
+        for lines, count in [([], 2), ([line, line], 2), ([line], 1),
+                             ([line.replace('windows=2', 'windows=1')], 2),
+                             ([line.replace('verified', 'false')], 2),
+                             ([line.replace('min-vpstate=0', 'min-vpstate=4294967296')], 2)]:
+            with self.assertRaises(RuntimeError):
+                v.validate_display_mode_check(lines, count)
+
     def test_firmware_preparer_rejects_unpinned_extractor_before_execution(self):
         path = Path(__file__).with_name('prepare-nvidia-firmware.py')
         spec = importlib.util.spec_from_file_location('prepare_nvidia', path)
@@ -40,12 +50,13 @@ class AssignmentTests(unittest.TestCase):
                  'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',
                 'AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified',
                  'AluminOS: TEST PASS']
-        lines.insert(1, 'AluminOS: NVIDIA RM objects=18 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
+        lines.insert(1, 'AluminOS: NVIDIA RM objects=19 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
         lines.insert(2, 'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token=0x10001 method-bytes=20480')
         lines.append('AluminOS: NVIDIA CE IRQ source=gsp-table vector=7 delivered=1 acknowledged=verified')
         lines.append('AluminOS: NVIDIA recovery fault=unmapped-input va=0x300000 mmu-events=1 fence-timeout=verified polls=10000000 elapsed-ns=1000 buffers=unchanged vram=unchanged channel=recreated retry=copy-fence-irq-verified')
         lines.append('AluminOS: NVIDIA displays supported=0xff00 connected=0x0')
         lines.append('AluminOS: NVIDIA display-core class=c67d memory=owned-coherent-ram bytes=4096 commands=100 get=100 updates=2 notifier=finished guards=unchanged alloc-free=verified')
+        lines.append('AluminOS: NVIDIA mode-check heads=0 windows=0 possible=verified min-vpstate=0 min-pstate=0')
         lines.append('AluminOS: NVIDIA display-engine class=c670 core-class=c67d heads=4 common-caps=0x2f engine-caps=0x24 alloc-free=verified')
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)

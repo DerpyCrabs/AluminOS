@@ -287,3 +287,30 @@ fn nvidia_display_surface_has_aligned_pitch_and_bounded_pixels() {
     }
     assert!(display::window_channel(3,32).is_err());assert!(display::window_pushbuffer(4096,32).is_err());
 }
+#[test]
+fn nvidia_display_imp_uses_hardware_identities_and_discrete_performance_outputs() {
+    let raster=display::Raster::checked(full_hd(),165_000_000).unwrap();
+    let modes=[display::ModeUse {head:3,window:7,raster},display::ModeUse {head:1,window:4,raster}];
+    let p=display::mode_possible(&modes).unwrap();
+    let get=|at:usize|u32::from_le_bytes(p[at..at+4].try_into().unwrap());
+    assert_eq!((p[4],p[5],p[8],p[100]),(2,2,3,1));
+    assert_eq!((get(12),get(16),get(20)),(148500,2200,1125));
+    assert_eq!((get(744),get(748),get(780),get(784)),(7,3,4,1));
+    assert_eq!((get(752),get(760),get(764),p[772],p[777]),(4,1920,1024,2,1));
+    assert_eq!((get(52),get(60),get(1896)),(16,16,2));
+    let mut reply=p;reply[1904]=1;
+    reply[1920..1924].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(display::mode_possible_result(&reply,&p).unwrap(),display::ModePerformance {virtual_state:0,pstate:8});
+    reply[1920..1924].fill(0); // P0 and zero Tegra-only outputs are valid on dGPU.
+    assert_eq!(display::mode_possible_result(&reply,&p).unwrap().pstate,0);
+    reply[1904]=0;assert!(display::mode_possible_result(&reply,&p).is_err());
+    reply[1904]=2;assert!(display::mode_possible_result(&reply,&p).is_err());
+    reply[1904]=1;reply[8]=0;assert!(display::mode_possible_result(&reply,&p).is_err());
+    assert!(display::mode_possible_result(&reply[..2047],&p).is_err());
+    assert!(display::mode_possible(&[modes[0],modes[0]]).is_err());
+    for m in [display::ModeUse {head:8,..modes[0]},display::ModeUse {window:32,..modes[0]},
+        display::ModeUse {head:1,..modes[0]}] {
+        assert!(display::mode_possible(&[m,modes[1]]).is_err());
+    }
+    let empty=display::mode_possible(&[]).unwrap();assert_eq!((empty[4],empty[5]),(0,0));
+}

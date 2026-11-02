@@ -326,6 +326,17 @@ def validate_display_rasters(lines):
         raise RuntimeError('Missing raster for connected output')
 
 
+def validate_display_mode_check(lines, count):
+    records = [re.fullmatch(r'AluminOS: NVIDIA mode-check heads=([0-9]+) windows=([0-9]+) '
+                           r'possible=verified min-vpstate=([0-9]+) min-pstate=([0-9]+)', line)
+               for line in lines if line.startswith('AluminOS: NVIDIA mode-check ')]
+    if len(records) != 1 or records[0] is None:
+        raise RuntimeError('Missing or invalid mode feasibility evidence')
+    m = records[0]
+    if int(m[1]) != count or int(m[2]) != count or any(int(m[i]) > 0xffffffff for i in (3, 4)):
+        raise RuntimeError('Mode feasibility does not match the scanout configuration')
+
+
 def validate_display_windows(lines):
     rasters = {}
     for line in lines:
@@ -383,12 +394,13 @@ def validate_native_result(code, serial):
     validate_display_engine(lines)
     validate_display_rasters(lines)
     window_count = validate_display_windows(lines)
+    validate_display_mode_check(lines, window_count)
     memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=([0-9]+) alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]
     if len(memory) != 1 or memory[0] is None:
         raise RuntimeError('Missing native RM/VRAM lifecycle evidence')
-    if int(memory[0][1]) != 18 + 3 * window_count:
+    if int(memory[0][1]) != 19 + 3 * window_count:
         raise RuntimeError("Incomplete RM display window lifecycle")
     offset, size = int(memory[0][2], 16), int(memory[0][3])
     if offset == 0 or offset & 65535 or size < 131072:

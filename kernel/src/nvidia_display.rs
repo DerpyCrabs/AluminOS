@@ -246,3 +246,39 @@ pub fn window_pushbuffer(address:u64,window:u32)->Result<[u8;56],Error> {
     let mut p=core_pushbuffer(address)?;p[28..32].copy_from_slice(&0xc67eu32.to_le_bytes());
     p[32..36].copy_from_slice(&window.to_le_bytes());Ok(p)
 }
+
+#[derive(Clone,Copy,Debug)]
+pub struct ModeUse {pub head:u32,pub window:u32,pub raster:Raster}
+/// R615 IMP request for 1:1 RGB scanout, without cursor, LUTs, DSC or rotation.
+/// Arrays are packed by count; head/window indices remain hardware identities.
+pub fn mode_possible(modes:&[ModeUse])->Result<[u8;2048],Error> {
+    if modes.len()>8 {return Err(Error::Resources);}
+    let mut p=[0;2048];p[4]=modes.len() as u8;p[5]=modes.len() as u8;
+    let set=|p:&mut [u8],at:usize,value:u32|p[at..at+4].copy_from_slice(&value.to_le_bytes());
+    let mut heads=0u32;let mut windows=0u32;
+    for (i,m) in modes.iter().enumerate() {
+        if m.head>=8 || m.window>=32 || heads&(1<<m.head)!=0 || windows&(1<<m.window)!=0 {return Err(Error::Resources);}
+        heads|=1<<m.head;windows|=1<<m.window;
+        if Raster::checked(m.raster.timing,u32::MAX)?!=m.raster || m.raster.timing.pixel_clock_hz%1000!=0 {return Err(Error::Resources);}
+        let h=8+i*92;let r=m.raster;p[h]=m.head as u8;
+        for (o,v) in [(4,r.timing.pixel_clock_hz/1000),(8,r.size&65535),(12,r.size>>16),
+            (16,r.blank_start&65535),(20,r.blank_start>>16),(24,r.blank_end&65535),(28,r.blank_end>>16),
+            (44,0x10),(52,0x10),(56,1024),(60,1024),(68,r.idle)] {set(&mut p,h+o,v);}
+        p[h+64]=2;
+        let w=744+i*36;
+        for (o,v) in [(0,m.window),(4,m.head),(8,4),(16,r.timing.width),(20,1024),(24,1024)] {set(&mut p,w+o,v);}
+        p[w+28]=2;p[w+33]=1; // two vertical taps, pitch-only surface
+    }
+    set(&mut p,1896,2); // request the minimum required dGPU performance state
+    Ok(p)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ModePerformance {pub virtual_state:u32,pub pstate:u32}
+pub fn mode_possible_result(p:&[u8],request:&[u8;2048])->Result<ModePerformance,Error> {
+    if p.len()!=2048 {return Err(Error::Length);}
+    if p[..1904]!=request[..1904] {return Err(Error::Identity);}
+    if p[1904]!=1 {return Err(Error::Resources);}
+    // Zero is a valid v-state/P0. Bandwidth and hub-clock outputs are
+    // Tegra-only and must not gate a discrete GPU mode.
+    Ok(ModePerformance {virtual_state:word(p,1916),pstate:word(p,1920)})
+}

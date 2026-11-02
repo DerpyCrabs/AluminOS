@@ -429,3 +429,21 @@ Host regression suite: `target/remote-evidence/mind/run.yTIsARde/`. Surface test
 use a 257×129 image with row and allocation padding, independent of the monitor.
 `run.fvuhIWjo` retains the first guest success rejected by the obsolete fixed RM
 object count; validation now requires the base count plus three objects per window.
+
+## Firmware mode feasibility
+
+Before activation, the native path now allocates C372 and submits the complete
+selected head/window configuration to R615 IMP (IS_MODE_POSSIBLE). The request
+uses the selected hardware identities, raster totals, blanking, frame idle,
+pixel clock and 1:1 RGB packed-four-byte pitch surfaces. It requests the minimum
+dGPU virtual performance state and rejects an impossible mode or changed input
+identity. Tegra-only bandwidth outputs are not interpreted on this discrete GPU.
+
+Both complete native cycles passed with one head/window, possible=true,
+minimum virtual state 0 and P8: `target/remote-evidence/mind/run.T1im9tZC/`.
+Host regressions: `target/remote-evidence/mind/run.rmaicPOW/`; these cover sparse
+hardware IDs, duplicate resources, response identity, unsupported modes, valid
+zero performance outputs and missing/mismatched host evidence. The initial
+incorrect Tegra-output requirement is retained in `run.FOTMaXQP` and
+`run.9tLjn6Q5`. Mode feasibility is not activation or proof of visible pixels;
+interlocked modeset and synchronized flips remain required.

@@ -25,6 +25,8 @@ pub enum Error {
     Channel {method_bytes:usize,status:u32},
     #[cfg(not(test))]
     DisplayCaps(crate::nvidia_display::Error),
+    #[cfg(not(test))]
+    DisplayModeCheck {source:crate::nvidia_display::Error,output:[u32;36]},
     DisplayEdid {display:u32,source:aluminos_display::edid::Error},
     FaultRecovery {events:u32},
     CopyIrq {count:u64,leaf:[u32;8],top:u32},
@@ -88,6 +90,7 @@ pub struct Evidence {
     pub displays:(u32,u32),
     pub display_engine:(u32,u8,u8),
     pub routes:alloc::vec::Vec<(u32,u32)>,
+    pub mode_check:crate::nvidia_display::ModePerformance,
     pub windows:alloc::vec::Vec<(u32,u32,crate::nvidia_display::Surface)>,
     pub rasters:alloc::vec::Vec<(u32,u32,crate::nvidia_display::Raster)>,
     pub outputs:alloc::vec::Vec<crate::nvidia_display::OutputCaps>,
@@ -484,7 +487,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let request=crate::nvidia_gsp_init::rm_control(sequence,client,device_handle,0x800292,&[0;804]).map_err(Error::GspInit)?;
     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
     check_rm_reply(&reply,&request)?;sequence+=1;
-    for class in [0xc670,0xc67d,0xc67e] {
+    for class in [0xc670,0xc67d,0xc67e,0xc372] {
         if !crate::nvidia_gsp_init::class_supported(&reply[96..900],class).map_err(Error::GspInit)? {return Err(HostError::Invalid.into());}
     }
     let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x730101,&[0;2]).map_err(Error::GspInit)?;
@@ -731,6 +734,23 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
 
     }
 
+    let mut uses=alloc::vec::Vec::new();
+    for (id,head,raster) in &rasters {
+        let window=windows.iter().find(|w|w.0==*id).ok_or(HostError::Invalid)?.1;
+        uses.push(crate::nvidia_display::ModeUse {head:*head,window,raster:*raster});
+    }
+    let sw_handle=0xc100c372;
+    let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,device_handle,sw_handle,0xc372,&[]).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
+    let params=crate::nvidia_display::mode_possible(&uses).map_err(Error::DisplayCaps)?;
+    let request=crate::nvidia_gsp_init::rm_control(sequence,client,sw_handle,0xc3720101,&params).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
+    let mode_check=crate::nvidia_display::mode_possible_result(&reply[96..2144],&params).map_err(|source| {
+        let mut output=[0;36];for (word,b) in output.iter_mut().zip(reply[2000..2144].chunks_exact(4)) {*word=u32::from_le_bytes(b.try_into().unwrap());}
+        Error::DisplayModeCheck {source,output}
+    })?;
+    let request=crate::nvidia_gsp_init::rm_free(sequence,client,device_handle,sw_handle).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
     for (parent,object) in [(engine_handle,core_channel),(device_handle,push_context),(device_handle,push_memory)] {
         let request=crate::nvidia_gsp_init::rm_free(sequence,client,parent,object).map_err(Error::GspInit)?;
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
@@ -972,7 +992,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check })
 }
 
 #[cfg(not(test))]
