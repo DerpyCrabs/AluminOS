@@ -314,3 +314,29 @@ fn nvidia_display_imp_uses_hardware_identities_and_discrete_performance_outputs(
     }
     let empty=display::mode_possible(&[]).unwrap();assert_eq!((empty[4],empty[5]),(0,0));
 }
+#[test]
+fn nvidia_display_primary_path_preserves_rgb_and_has_matching_usage_bounds() {
+    let t=full_hd();let raster=display::Raster::checked(t,u32::MAX).unwrap();
+    for head in [0,3,7] {
+        let methods=raster.primary_head(head,0x800).unwrap();
+        let get=|m|methods.iter().find(|(a,_)|*a==m+head*0x400).unwrap().1;
+        assert_eq!(get(0x2004),0xfc000041);assert_eq!(get(0x2020),0x800);
+        assert_eq!(get(0x204c),1920|(1080<<16));assert_eq!(get(0x2058),get(0x204c));
+        assert_eq!(get(0x2030),1<<12);assert_eq!(get(0x202c),1024|(1024<<16));
+        for a in [0x2000,0x2008,0x2048,0x205c,0x2240,0x2288,0x229c] {assert_eq!(get(a),0);}
+    }
+    let negative=display::Raster::checked(aluminos_display::edid::Timing {hsync_positive:false,vsync_positive:false,..t},u32::MAX).unwrap();
+    assert_eq!(negative.primary_head(0,1).unwrap()[1].1,0xfc00004d);
+    assert!(raster.primary_head(8,1).is_err());assert!(raster.primary_head(0,3).is_err());
+    for w in [0,7,31] {
+        assert_eq!(raster.primary_usage(w).unwrap(),[(0x1004+w*128,4),(0x100c+w*128,1024|(1024<<16)),(0x1010+w*128,1920|(1<<20))]);
+    }
+    assert!(raster.primary_usage(32).is_err());
+    let methods=display::Surface::new(257,129).unwrap().primary_window().unwrap();
+    assert_eq!(methods[2],(0x298,257|(129<<16)));assert_eq!(methods[3],(0x2a4,257|(129<<16)));
+    assert_eq!(methods[5],(0x2ec,1<<16));
+    for row in 0..3 {for col in 0..4 {
+        assert_eq!(methods[15+row*4+col],(0x400+(row*4+col) as u32*4,if row==col {65536} else {0}));
+    }}
+    assert!(methods.iter().enumerate().all(|(i,(a,_))|methods[..i].iter().all(|(b,_)|a!=b)));
+}

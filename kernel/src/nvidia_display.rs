@@ -282,3 +282,41 @@ pub fn mode_possible_result(p:&[u8],request:&[u8;2048])->Result<ModePerformance,
     // Tegra-only and must not gate a discrete GPU mode.
     Ok(ModePerformance {virtual_state:word(p,1916),pstate:word(p,1920)})
 }
+
+impl Raster {
+    /// Full-size RGB head path, with no locks, cursor, output LUT or CSC.
+    /// This is the documented integer color-passthrough path for direct scanout.
+    pub fn primary_head(self,head:u32,display:u32)->Result<[(u32,u32);17],Error> {
+        if head>=8 || display.count_ones()!=1 {return Err(Error::Identity);}
+        if Self::checked(self.timing,u32::MAX)?!=self {return Err(Error::Resources);}
+        let size=self.timing.width|(self.timing.height<<16);
+        let output=1|(u32::from(!self.timing.hsync_positive)<<2)
+            |(u32::from(!self.timing.vsync_positive)<<3)|(4<<4)|(0x3f<<26);
+        let mut methods=[(0x2000,0),(0x2004,output),(0x2008,0),(0x2014,0x11),
+            (0x2020,display),(0x2024,0),(0x2048,0),(0x204c,size),(0x2058,size),
+            (0x205c,0),(0x209c,0xcf),(0x2240,0),(0x2288,0),(0x229c,0),
+            (0x2030,1<<12),(0x2034,0),(0x202c,1024|(1024<<16))];
+        for (m,_) in &mut methods {*m+=head*0x400;}
+        Ok(methods)
+    }
+    pub fn primary_usage(self,window:u32)->Result<[(u32,u32);3],Error> {
+        if window>=32 || Self::checked(self.timing,u32::MAX)?!=self {return Err(Error::Resources);}
+        Ok([(0x1004+window*0x80,4),(0x100c+window*0x80,1024|(1024<<16)),
+            (0x1010+window*0x80,self.timing.width|(1<<20))])
+    }
+}
+impl Surface {
+    /// Unscaled integer RGB with identity FMT, no pre-composition LUT/CSC,
+    /// and the hardware's direct composition bypass. One surface per head.
+    pub fn primary_window(self)->Result<[(u32,u32);27],Error> {
+        if Self::new(self.width,self.height)?!=self {return Err(Error::Resources);}
+        let size=self.width|(self.height<<16);
+        let mut methods=[(0x290,0),(0x294,0),(0x298,size),(0x2a4,size),
+            (0x2a8,0x11),(0x2ec,1<<16),(0x33c,0),(0x444,0),(0x528,0),
+            (0x45c,0),(0x4a0,0),(0x4bc,0),(0x53c,0),(0x580,0),(0x59c,0),
+            (0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0),(0,0)];
+        // FMT is a 3x4 signed 5.16 matrix, not an implicit RGB conversion.
+        for i in 0..12 {methods[15+i]=(0x400+i as u32*4,if i==0 || i==5 || i==10 {1<<16} else {0});}
+        Ok(methods)
+    }
+}

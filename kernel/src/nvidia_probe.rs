@@ -668,7 +668,8 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         let raster=crate::nvidia_display::Raster::select(edid,output).map_err(Error::DisplayCaps)?;
         let head=(0..8).find(|h|head_mask&(1<<h)!=0 && used_heads&(1<<h)==0).ok_or(HostError::Unsupported)?;
         used_heads|=1<<head;
-        for (method,value) in raster.methods(head).map_err(Error::DisplayCaps)? {
+        for (method,value) in raster.methods(head).map_err(Error::DisplayCaps)?.into_iter()
+            .chain(raster.primary_head(head,output.display).map_err(Error::DisplayCaps)?) {
             for word in [(1u32<<18)|method,value] {
                 unsafe {display_push.write_u16(put,word as u16)}.map_err(|_|HostError::Denied)?;
                 unsafe {display_push.write_u16(put+2,(word>>16) as u16)}.map_err(|_|HostError::Denied)?;put+=4;
@@ -680,12 +681,28 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
             .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;drop(control);
         let page=(0x2000+head*0x400)&!4095;
         let mut assembly=device.bar_window(0,0x680000+u64::from(page),4096)?;
-        for (method,value) in raster.methods(head).map_err(Error::DisplayCaps)? {
+        for (method,value) in raster.methods(head).map_err(Error::DisplayCaps)?.into_iter()
+            .chain(raster.primary_head(head,output.display).map_err(Error::DisplayCaps)?) {
             if assembly.read32((method-page) as usize)?!=value {return Err(HostError::Invalid.into());}
         }
         drop(assembly);rasters.push((output.display,head,raster));
         let window=(0..32).find(|w|window_mask&(1<<w)!=0 && used_windows&(1<<w)==0).ok_or(HostError::Unsupported)?;
         used_windows|=1<<window;
+        for (method,value) in raster.primary_usage(window).map_err(Error::DisplayCaps)? {
+            for word in [(1u32<<18)|method,value] {
+                unsafe {display_push.write_u16(put,word as u16)}.map_err(|_|HostError::Denied)?;
+                unsafe {display_push.write_u16(put+2,(word>>16) as u16)}.map_err(|_|HostError::Denied)?;put+=4;
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let mut control=device.bar_window(0,0x680000,4096)?;control.write32(0,put as u32)?;
+        crate::nvidia_display::drain(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),put as u32,1_000_000_000,10_000_000)
+            .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;drop(control);
+        let mut assembly=device.bar_window(0,0x681000,4096)?;
+        for (method,value) in raster.primary_usage(window).map_err(Error::DisplayCaps)? {
+            if assembly.read32((method-0x1000) as usize)?!=value {return Err(HostError::Invalid.into());}
+        }
+        drop(assembly);
         let surface=crate::nvidia_display::Surface::new(raster.timing.width,raster.timing.height).map_err(Error::DisplayCaps)?;
         let pages=frames.allocate((surface.bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
         let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
@@ -702,7 +719,8 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
         let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
         cpu.as_bytes_mut().fill(0);let mut stream=alloc::vec![0x60000001u32];
-        for (method,value) in surface.methods(frame_context).map_err(Error::DisplayCaps)? {stream.extend_from_slice(&[(1<<18)|method,value]);}
+        for (method,value) in surface.methods(frame_context).map_err(Error::DisplayCaps)?.into_iter()
+            .chain(surface.primary_window().map_err(Error::DisplayCaps)?) {stream.extend_from_slice(&[(1<<18)|method,value]);}
         for (i,word) in stream.iter().enumerate() {cpu.as_bytes_mut()[i*4..i*4+4].copy_from_slice(&word.to_le_bytes());}
         let push=cpu.publish();let memory=0xc3000000+window;let context=0xc4000000+window;let channel=0xc5000000+window;
         let request=crate::nvidia_gsp_init::rm_display_memory(sequence,client,device_handle,memory,push.address().get(),4096).map_err(Error::GspInit)?;
@@ -722,7 +740,8 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         let target=(stream.len()*4) as u32;control.write32(0,target)?;
         crate::nvidia_display::drain(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),target,1_000_000_000,10_000_000)
             .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
-        for (method,value) in surface.methods(frame_context).map_err(Error::DisplayCaps)? {
+        for (method,value) in surface.methods(frame_context).map_err(Error::DisplayCaps)?.into_iter()
+            .chain(surface.primary_window().map_err(Error::DisplayCaps)?) {
             if control.read32(method as usize)?!=value {return Err(HostError::Invalid.into());}
         }
         drop(control);

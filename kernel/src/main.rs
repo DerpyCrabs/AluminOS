@@ -716,10 +716,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             writeln!(console,"AluminOS: NVIDIA display-core class=c67d memory=owned-coherent-ram bytes=4096 commands=100 get=100 updates=2 notifier=finished guards=unchanged alloc-free=verified").expect("serial failed");
             writeln!(console,"AluminOS: NVIDIA mode-check heads={} windows={} possible=verified min-vpstate={} min-pstate={}",nvidia.rasters.len(),nvidia.windows.len(),nvidia.mode_check.virtual_state,nvidia.mode_check.pstate).expect("serial failed");
             for (display,window,surface) in &nvidia.windows {
-                writeln!(console,"AluminOS: NVIDIA window id={:#x} window={} size={}x{} pitch={} bytes={} format=argb8888 memory=owned-coherent-ram assembly=readback-verified active=false",display,window,surface.width,surface.height,surface.pitch,surface.bytes).expect("serial failed");
+                writeln!(console,"AluminOS: NVIDIA window id={:#x} window={} size={}x{} pitch={} bytes={} format=argb8888 memory=owned-coherent-ram pipeline=rgb-direct assembly=readback-verified active=false",display,window,surface.width,surface.height,surface.pitch,surface.bytes).expect("serial failed");
             }
             for (display,head,raster) in &nvidia.rasters {
-                writeln!(console,"AluminOS: NVIDIA raster id={:#x} head={} mode={}x{} clock={} refresh-millihz={} assembly=readback-verified active=false",display,head,raster.timing.width,raster.timing.height,raster.timing.pixel_clock_hz,raster.timing.refresh_millihz().unwrap_or(0)).expect("serial failed");
+                writeln!(console,"AluminOS: NVIDIA raster id={:#x} head={} mode={}x{} clock={} refresh-millihz={} pipeline=rgb-direct assembly=readback-verified active=false",display,head,raster.timing.width,raster.timing.height,raster.timing.pixel_clock_hz,raster.timing.refresh_millihz().unwrap_or(0)).expect("serial failed");
             }
             for (display,sor) in &nvidia.routes {
                 writeln!(console,"AluminOS: NVIDIA route id={:#x} sor={} assignment=readback-verified",display,sor).expect("serial failed");

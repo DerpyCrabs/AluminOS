@@ -311,7 +311,7 @@ def validate_display_rasters(lines):
             continue
         m = re.fullmatch(r'AluminOS: NVIDIA raster id=(0x[0-9a-f]+) head=([0-9]+) '
                          r'mode=([0-9]+)x([0-9]+) clock=([0-9]+) refresh-millihz=([0-9]+) '
-                         r'assembly=readback-verified active=false', line)
+                         r'pipeline=rgb-direct assembly=readback-verified active=false', line)
         if m is None:
             raise RuntimeError('Invalid staged raster evidence')
         display = int(m[1], 16)
@@ -349,7 +349,7 @@ def validate_display_windows(lines):
             continue
         m = re.fullmatch(r'AluminOS: NVIDIA window id=(0x[0-9a-f]+) window=([0-9]+) '
                          r'size=([0-9]+)x([0-9]+) pitch=([0-9]+) bytes=([0-9]+) '
-                         r'format=argb8888 memory=owned-coherent-ram assembly=readback-verified active=false', line)
+                         r'format=argb8888 memory=owned-coherent-ram pipeline=rgb-direct assembly=readback-verified active=false', line)
         if m is None:
             raise RuntimeError('Invalid scanout window evidence')
         display = int(m[1], 16)
