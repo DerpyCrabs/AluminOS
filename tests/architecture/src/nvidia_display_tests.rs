@@ -160,3 +160,61 @@ fn nvidia_display_core_drain_requires_consumption_and_bounds_wait() {
         assert_eq!(display::drain(||Ok::<_,()>(0),||0,target,20,1),Err(Pointer));
     }
 }
+#[test]
+fn nvidia_display_update_notifier_is_ordered_and_slot_bounded() {
+    for offset in [0,16,4080] {
+        let words=display::core_update(0xc1001002,offset).unwrap();
+        assert_eq!(words[0],0x60000001);
+        let mut methods=Vec::new();
+        for pair in words[1..].chunks_exact(2) {
+            assert_eq!(pair[0]>>29,0);assert_eq!((pair[0]>>18)&1023,1);
+            methods.push((pair[0]&0x3ffc,pair[1]));
+        }
+        assert_eq!(methods,[(0x208,0xc1001002),(0x20c,0x1000|offset),(0x218,0),(0x21c,0),(0x200,1)]);
+    }
+    assert!(display::core_update(0,0).is_err());
+    for offset in [1,4,4096,u32::MAX] {assert!(display::core_update(1,offset).is_err());}
+    assert_eq!(display::completion_progress(0),Ok(0));
+    assert_eq!(display::completion_progress(1<<30),Ok(0));
+    assert_eq!(display::completion_progress(2<<30),Ok(4));
+    assert_eq!(display::completion_progress((2<<30)|0x1234),Ok(4));
+    assert_eq!(display::completion_progress(3<<30),Err(Error::Resources));
+}
+#[test]
+fn nvidia_display_instance_routes_collisions_to_bounded_dma_descriptors() {
+    use display::Binding;
+    let bindings=[Binding {client:0x101,handle:1,channel:0,address:0x12345000,bytes:4096},
+        Binding {client:0x101,handle:1024,channel:0,address:0x23456000,bytes:8192},
+        Binding {client:0x102,handle:1,channel:2,address:0xfffff000,bytes:4096}];
+    let mut bytes=vec![0xa5;display::INSTANCE_BYTES];
+    display::instance_table(&mut bytes,&bindings).unwrap();
+    let read=|at:usize|u32::from_le_bytes(bytes[at..at+4].try_into().unwrap());
+    let mut entries=0;
+    for slot in 0..1024 {
+        let handle=read(slot*8);if handle==0 {continue;}entries+=1;
+        let data=read(slot*8+4);let client=data&0x3fff;let channel=data>>25;
+        let b=bindings.iter().find(|b|b.handle==handle && b.client==client && u32::from(b.channel)==channel).unwrap();
+        let offset=((data>>14)&2047) as usize*32;
+        assert!((0x2000..65536-32).contains(&offset));
+        assert_eq!(read(offset),7);
+        let base=(u64::from(read(offset+4))|(u64::from(read(offset+8))<<32))<<8;
+        let end=((u64::from(read(offset+12))|(u64::from(read(offset+16))<<32))<<8)|255;
+        assert_eq!((base,end),(b.address,b.address+b.bytes as u64-1));
+        assert!(bytes[offset+20..offset+32].iter().all(|b|*b==0));
+    }
+    assert_eq!(entries,3);
+    // These handles deliberately collide for the same client/channel.
+    let slots:Vec<_>=(0..1024).filter(|i|[1,1024].contains(&read(i*8)) && read(i*8+4)&0x3fff==0x101).collect();
+    assert_eq!(slots[1],(slots[0]+1)&1023);
+    assert!(bytes[0x2060..].iter().all(|b|*b==0));
+    assert!(display::instance_table(&mut bytes,&[bindings[0],bindings[0]]).is_err());
+    for (address,size) in [(0,4096),(4097,4096),(4096,0),(4096,4097),((1<<40)-4096,8192)] {
+        let b=Binding {address,bytes:size,..bindings[0]};assert!(display::instance_table(&mut bytes,&[b]).is_err());
+    }
+    assert!(display::instance_table(&mut bytes[..65535],&[]).is_err());
+    for address in [0,4096,1<<40,u64::MAX-65535] {assert!(display::instance_memory(address).is_err());}
+    let p=display::instance_memory(0x12340000).unwrap();
+    assert_eq!(u64::from_le_bytes(p[..8].try_into().unwrap()),0x12340000);
+    assert_eq!(u64::from_le_bytes(p[8..16].try_into().unwrap()),65536);
+    assert_eq!(&p[16..],&[1,0,0,0,1,0,0,0]);
+}

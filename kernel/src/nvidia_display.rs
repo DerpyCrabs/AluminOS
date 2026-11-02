@@ -123,3 +123,50 @@ pub fn drain<E>(mut read:impl FnMut()->Result<u32,E>,mut now:impl FnMut()->u64,
     }
     Err(DrainError::Timeout)
 }
+
+/// One core UPDATE, no head/window interlocks yet. Offset is a 16-byte
+/// completion slot in the separately owned notifier page.
+pub fn core_update(notifier:u32,offset:u32)->Result<[u32;11],Error> {
+    if notifier==0 {return Err(Error::Identity);}
+    if offset&15!=0 || offset>4096-16 {return Err(Error::Resources);}
+    Ok([0x60000001,0x40208,notifier,0x4020c,0x1000|offset,
+        0x40218,0,0x4021c,0,0x40200,1])
+}
+/// Convert the hardware notifier state to the bounded completion wait domain.
+pub fn completion_progress(word:u32)->Result<u32,Error> {
+    match word>>30 {0|1=>Ok(0),2=>Ok(4),_=>Err(Error::Resources)}
+}
+
+pub const INSTANCE_BYTES:usize=65536;
+#[derive(Clone,Copy,Debug)]
+pub struct Binding {pub client:u32,pub handle:u32,pub channel:u8,pub address:u64,pub bytes:usize}
+/// Build the C67D hardware hash/object table before publishing its owned RAM.
+/// Values are hardware descriptors, independent of the RM object's namespace.
+pub fn instance_table(out:&mut [u8],bindings:&[Binding])->Result<(),Error> {
+    if out.len()!=INSTANCE_BYTES || bindings.len()>1024 {return Err(Error::Length);}
+    out.fill(0);
+    for (i,b) in bindings.iter().enumerate() {
+        if b.handle==0 || b.channel>=128 || b.address==0 || b.address&4095!=0 || b.bytes==0 || b.bytes%4096!=0
+            || b.address.checked_add(b.bytes as u64).is_none_or(|end|end>1<<40) {return Err(Error::Resources);}
+        if bindings[..i].iter().any(|a|a.client&0x3fff==b.client&0x3fff && a.handle==b.handle && a.channel==b.channel) {return Err(Error::Identity);}
+        let hash=((b.handle&1023)^((b.handle>>10)&1023)^((b.handle>>20)&1023)
+            ^((b.client&255)<<2 | b.handle>>30)^((u32::from(b.channel)&15)<<6 | (b.client>>8)&63)
+            ^(u32::from(b.channel)>>4)) as usize;
+        let slot=(0..1024).map(|j|(hash+j)&1023).find(|j|word(out,j*8)==0).ok_or(Error::Resources)?;
+        let offset=0x2000+i*32;
+        for (n,v) in [7,(b.address>>8) as u32,(b.address>>40) as u32,
+            ((b.address+b.bytes as u64-1)>>8) as u32,((b.address+b.bytes as u64-1)>>40) as u32].iter().enumerate() {
+            out[offset+n*4..offset+n*4+4].copy_from_slice(&v.to_le_bytes());
+        }
+        out[slot*8..slot*8+4].copy_from_slice(&b.handle.to_le_bytes());
+        let data=(b.client&0x3fff)|(((offset>>5) as u32)<<14)|(u32::from(b.channel)<<25);
+        out[slot*8+4..slot*8+8].copy_from_slice(&data.to_le_bytes());
+    }
+    Ok(())
+}
+pub fn instance_memory(address:u64)->Result<[u8;24],Error> {
+    if address==0 || address&65535!=0 || address.checked_add(INSTANCE_BYTES as u64).is_none_or(|end|end>1<<40) {return Err(Error::Resources);}
+    let mut p=[0;24];p[..8].copy_from_slice(&address.to_le_bytes());
+    p[8..16].copy_from_slice(&(INSTANCE_BYTES as u64).to_le_bytes());
+    p[16..20].copy_from_slice(&1u32.to_le_bytes());p[20..24].copy_from_slice(&1u32.to_le_bytes());Ok(p)
+}

@@ -45,14 +45,17 @@ class AssignmentTests(unittest.TestCase):
         lines.append('AluminOS: NVIDIA CE IRQ source=gsp-table vector=7 delivered=1 acknowledged=verified')
         lines.append('AluminOS: NVIDIA recovery fault=unmapped-input va=0x300000 mmu-events=1 fence-timeout=verified polls=10000000 elapsed-ns=1000 buffers=unchanged vram=unchanged channel=recreated retry=copy-fence-irq-verified')
         lines.append('AluminOS: NVIDIA displays supported=0xff00 connected=0x0')
-        lines.append('AluminOS: NVIDIA display-core class=c67d memory=owned-coherent-ram bytes=4096 commands=12 get=12 alloc-free=verified')
+        lines.append('AluminOS: NVIDIA display-core class=c67d memory=owned-coherent-ram bytes=4096 commands=100 get=100 updates=2 notifier=finished guards=unchanged alloc-free=verified')
         lines.append('AluminOS: NVIDIA display-engine class=c670 core-class=c67d heads=4 common-caps=0x2f engine-caps=0x24 alloc-free=verified')
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)
         for code, text in [(0, serial), (35, serial), (None, serial),
                            (33, '\n'.join(lines[1:])), (33, '\n'.join(lines[::2])),
                            (33, serial.replace('init-status=0', 'init-status=64')),
-                           (33, serial.replace('commands=12 get=12', 'commands=12 get=0')),
+                           (33, serial.replace('commands=100 get=100', 'commands=100 get=0')),
+                           (33, serial.replace('updates=2', 'updates=1')),
+                           (33, serial.replace('notifier=finished', 'notifier=begun')),
+                           (33, serial.replace('guards=unchanged', 'guards=corrupted')),
                            (33, '\n'.join(line for line in lines if not line.startswith('AluminOS: NVIDIA display-core '))),
                            (33, serial+'\n'+next(line for line in lines if line.startswith('AluminOS: NVIDIA display-core '))),
                            (33, serial.replace('hs-executions=1', 'hs-executions=0')),

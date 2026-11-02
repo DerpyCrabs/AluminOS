@@ -368,3 +368,22 @@ Retained failed runs: `run.50xWFdNa` (wrong memory class), `run.JRTwIDm9`
 allocation/free path. Reproduce with the standard native and host-test commands.
 This establishes command fetching only; update completion notifiers, mode setting,
 scanout, synchronized frame changes and physical image verification remain open.
+
+## Native display UPDATE completion
+
+An owned 64 KiB instance table now binds display DMA descriptors independently of
+RM's object namespace. The hardware hash table handles collisions, bounds every
+physical extent and rejects duplicate bindings. Firmware receives the aligned
+instance-memory descriptor. This is a hardware data layout, not a Linux ABI.
+
+C67D now executes two ordered UPDATEs into different 16-byte slots in an owned
+notifier page. Each slot starts at zero and must reach hardware FINISHED, with
+bounded polling; all bytes outside the two slots remain zero. GET reaches 100
+bytes. Host RAM stays quarantined until GSP unload and FLR, after channel teardown.
+No framebuffer or mode is activated by these UPDATEs yet.
+
+Both native outcomes passed: `target/remote-evidence/mind/run.Yt9dOLO3/`.
+Regression suite: `target/remote-evidence/mind/run.nqyLEr5B/`, including instance
+hash collisions, descriptor extents, notifier slots and completion-state decoding.
+The unsupported firmware BIND_CONTEXTDMA attempt is preserved in `run.EbrRYDhs`;
+MIT CPU-RM code shows that binding is implemented by the host instance table.
