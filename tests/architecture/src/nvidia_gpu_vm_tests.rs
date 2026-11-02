@@ -41,3 +41,33 @@ fn gpu_vm_rejects_bad_extents_and_overlaps_before_mutating_tables() {
     assert_eq!(vm::build(&mut out,0x20000000,&[good,good]),Err(vm::Error::Overlap));
     assert!(out.iter().all(|b|*b==0xcc));
 }
+
+#[test]
+fn gpu_vm_maps_full_frames_across_leaf_tables_without_mapping_holes() {
+    let maps=[Mapping {va:0x200000,physical:0x10000000,bytes:4096,aperture:Aperture::CoherentRam},
+        Mapping {va:0x5f8000,physical:0x20000000,bytes:33*4096,aperture:Aperture::CoherentRam},
+        Mapping {va:0x2000000,physical:0x100000000,bytes:3840*2160*4,aperture:Aperture::Vram}];
+    let root=0x40000000;let mut out=vec![0xcc;vm::table_bytes(&maps).unwrap()];
+    vm::build(&mut out,root,&maps).unwrap();
+    let translate=|va:u64| {
+        let mut table=root;
+        for (shift,mask,stride,half) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)] {
+            let entry=read(&out,(table-root) as usize+((va>>shift)&mask) as usize*stride+half);
+            if entry==0 {return None;}
+            assert_eq!(entry&15,12);table=(entry&!255)<<4;
+        }
+        let pte=read(&out,(table-root) as usize+((va>>12)&511) as usize*8);
+        if pte==0 {None} else {Some(((pte&!255)<<4,pte&15))}
+    };
+    for m in maps {for offset in (0..m.bytes).step_by(4096) {
+        assert_eq!(translate(m.va+offset),Some((m.physical+offset,match m.aperture {Aperture::Vram=>1,Aperture::CoherentRam=>13})));
+    }
+        assert_eq!(translate(m.va+m.bytes),None);
+        assert_eq!(translate(m.va-4096),None);
+    }
+    assert_eq!(translate(0x1000000),None);
+    assert!(out.len()<40*4096,"sparse holes must not allocate leaf tables");
+    let mut bad=vec![0xcc;out.len()-4096];assert!(vm::build(&mut bad,root,&maps).is_err());
+    assert!(bad.iter().all(|&b|b==0xcc));
+    assert_eq!(vm::table_bytes(&[maps[1],maps[0]]),Err(vm::Error::Overlap));
+}

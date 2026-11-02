@@ -929,10 +929,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     }
     cpu.as_bytes_mut()[65536..131072].fill(0xa5);
     let transfer_buffer=cpu.publish();
-    let pages=frames.allocate(5,1).map_err(|_|HostError::NoMemory)?;
-    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
-    let root=cpu.address().get();
-    crate::nvidia_gpu_vm::build(cpu.as_bytes_mut(),root,&[crate::nvidia_gpu_vm::Mapping {
+    let mappings=[crate::nvidia_gpu_vm::Mapping {
         va:crate::nvidia_gpu_vm::VA_BASE,physical:memory_extent.0,bytes:65536,
         aperture:crate::nvidia_gpu_vm::Aperture::Vram,
     },crate::nvidia_gpu_vm::Mapping {va:0x220000,physical:channel_buffer.address().get()+4096,
@@ -941,7 +938,12 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         bytes:4096,aperture:crate::nvidia_gpu_vm::Aperture::CoherentRam,
     },crate::nvidia_gpu_vm::Mapping {va:crate::nvidia_ce::INPUT,physical:transfer_buffer.address().get(),
         bytes:33*4096,aperture:crate::nvidia_gpu_vm::Aperture::CoherentRam,
-    }]).map_err(|_|HostError::Invalid)?;
+    }];
+    let table_bytes=crate::nvidia_gpu_vm::table_bytes(&mappings).map_err(|_|HostError::Invalid)?;
+    let pages=frames.allocate((table_bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    let root=cpu.address().get();
+    crate::nvidia_gpu_vm::build(cpu.as_bytes_mut(),root,&mappings).map_err(|_|HostError::Invalid)?;
     let vm_tables=cpu.publish();
     bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
         client,device_handle,vaspace_handle,root)?;

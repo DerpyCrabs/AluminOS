@@ -28,9 +28,9 @@ fn nvidia_ce_round_trip_uses_virtual_addresses_and_releases_fence_last() {
         }
         cursor+=count;
     }
-    assert_eq!(launches,[(0x240000,0x200000,0,0),(0x200000,0x250000,1,2)]);
+    assert_eq!(launches,[(ce::INPUT as u32,0x200000,0,0),(0x200000,ce::OUTPUT as u32,1,2)]);
     assert_eq!(regs[0],0x1c7b5);
-    assert_eq!((regs[0x240/4],regs[0x244/4],regs[0x248/4]),(0,0x260000,ce::FENCE_VALUE));
+    assert_eq!((regs[0x240/4],regs[0x244/4],regs[0x248/4]),(0,ce::FENCE as u32,ce::FENCE_VALUE));
     assert_eq!(words[words.len()-2]&0xfff,0x300/4);
     assert!(ce::round_trip(0xc6b5).is_err());assert!(ce::round_trip(0x1fc7b5).is_err());
 }

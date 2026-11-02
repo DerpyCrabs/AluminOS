@@ -6,9 +6,9 @@ pub const BYTES: usize = 65536;
 pub const VRAM: u64 = 0x200000;
 pub const FIFO: u64 = 0x220000;
 pub const PUSH: u64 = 0x221000;
-pub const INPUT: u64 = 0x240000;
-pub const OUTPUT: u64 = 0x250000;
-pub const FENCE: u64 = 0x260000;
+pub const INPUT: u64 = 0x5f8000;
+pub const OUTPUT: u64 = INPUT + BYTES as u64;
+pub const FENCE: u64 = OUTPUT + BYTES as u64;
 pub const FENCE_VALUE: u32 = 0xa2000001;
 #[derive(Debug,PartialEq,Eq)]
 pub enum Error { Class, Address, Length }

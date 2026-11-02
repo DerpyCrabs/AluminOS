@@ -497,3 +497,12 @@ both full cycles passed in `target/remote-evidence/mind/run.k2RMTY9A/`.
 Host tests passed in `run.vjZ0ShKf`, including unequal strides, untouched padding,
 64-bit addresses and invalid/overlapping extents. This proves the copy command
 path, not UI integration or frame-rate performance.
+
+Full-frame GPU VA preparation: the GMMU builder now sizes sparse leaf tables for
+ordered mappings within a 512 MiB directory, validating before mutation. Host
+coverage walks every page of a 4K image and checks adjacent/unmapped guards;
+`target/remote-evidence/mind/run.VY0nRPta/` passed. The native CE input now straddles
+a 2 MiB leaf-table boundary while the command buffer and VRAM stay in a separate
+region. Two complete hardware cycles, including intentional fault recovery,
+passed in `target/remote-evidence/mind/run.6rEczx3c/`. This is address-translation
+coverage, not a 4K rendering or throughput claim.
