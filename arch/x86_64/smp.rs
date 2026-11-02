@@ -423,16 +423,14 @@ unsafe fn local_write(cpu: usize, reg: usize, value: u32) {
 unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
     CPUS[cpu].lapic.store(boot.lapic as u64, Ordering::Release);
     let features = core::arch::x86_64::__cpuid(1);
-    if core::arch::x86_64::__cpuid(0).eax < 0x15
-        || features.ecx & (1 << 24) == 0
+    if features.ecx & (1 << 24) == 0
         || core::arch::x86_64::__cpuid(0x8000_0000).eax < 0x8000_0007
         || core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) == 0
     {
         return Err("local deadline counter capability");
     }
-    let leaf = core::arch::x86_64::__cpuid(0x15);
-    if super::time::cpuid_frequency(leaf.eax, leaf.ebx, leaf.ecx)
-        .map_err(|_| "local counter ratio")?
+    if super::time::counter_frequency()
+        .map_err(|_| "local counter frequency unavailable")?
         != boot.hz
     {
         return Err("local counter frequency mismatch");

@@ -139,7 +139,7 @@ path = "tests/personality-tls"
 allow = []
 [[layer]]
 path = "tests/foreign-context"
-allow = ["kernel/platform", "firmware/acpi"]
+allow = ["kernel/platform", "firmware/acpi", "spin"]
 [[layer]]
 path = "tests/cxx-image"
 allow = ["kernel/memory"]

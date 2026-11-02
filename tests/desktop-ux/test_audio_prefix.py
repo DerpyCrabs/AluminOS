@@ -192,11 +192,11 @@ class FlowEvidence(unittest.TestCase):
             root=Path(temporary);source=root/'audio.wav';source.write_bytes(wav());instance=self.instance(root,True)
             payload=b'\1\0\xff\xff'*(44100*4);live=wav(payload,declared=0)
             instance.painted=Mock(return_value=True);instance.close=Mock()
-            def open_file(path,label,predicate,timeout):
-                self.assertEqual((path,label,timeout),('arm-tone.wav','audio-open-output',45))
+            def action(label,view,send,predicate,timeout):
+                self.assertEqual((label,view,timeout),('audio-play-output',9,45))
                 serial='AUDIO-CONSUMER begin worker=7 rate=48000 channels=2\nAUDIO-CONSUMER end frames=192000 completed=192000 nonzero=383360\n'
-                source.write_bytes(live);self.assertTrue(predicate(None,serial,9));return {'view':9}
-            instance.open_file=Mock(side_effect=open_file)
+                source.write_bytes(live);self.assertTrue(predicate(None,serial,''))
+            instance.open_file=Mock(return_value={'view':9});instance.action=Mock(side_effect=action)
             with patch.object(flow.audio,'check_wave',return_value={'existing_qualifier':True}) as qualify:result=instance.audio()
             receipts=[json.loads(p.read_text()) for p in sorted(instance.out.rglob('receipt.json'))]
             self.assertEqual([r['classification'] for r in receipts],['valid-zero-frames','valid-pcm-frames'])

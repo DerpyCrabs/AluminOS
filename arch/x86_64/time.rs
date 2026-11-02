@@ -59,6 +59,9 @@ pub fn kvm_cpuid_frequency(signature: [u32; 3], highest: u32, khz: u32) -> Resul
 }
 
 #[cfg(target_arch = "x86_64")]
+pub(crate) fn counter_frequency() -> Result<u64, Error> { hardware::counter_frequency() }
+
+#[cfg(target_arch = "x86_64")]
 mod hardware {
     use super::super::interrupt::{read_msr, write_msr};
     use super::{cpuid_frequency, kvm_cpuid_frequency};
@@ -75,6 +78,19 @@ mod hardware {
             asm!("lfence","rdtsc","lfence",out("eax") lo,out("edx") hi,options(nostack,preserves_flags));
         }
         ((hi as u64) << 32) | lo as u64
+    }
+    pub(super) fn counter_frequency() -> Result<u64, Error> {
+        let architectural = if __cpuid(0).eax >= 0x15 {
+            let leaf = __cpuid(0x15);
+            cpuid_frequency(leaf.eax, leaf.ebx, leaf.ecx)
+        } else { Err(Error::Unsupported) };
+        architectural.or_else(|_| {
+            if __cpuid(1).ecx & (1 << 31) == 0 { return Err(Error::Unsupported); }
+            let vendor = __cpuid(0x40000000);
+            // Check vendor/upper bound before reading its frequency leaf.
+            kvm_cpuid_frequency([vendor.ebx, vendor.ecx, vendor.edx], vendor.eax, 1)?;
+            kvm_cpuid_frequency([vendor.ebx, vendor.ecx, vendor.edx], vendor.eax, __cpuid(0x40000010).eax)
+        })
     }
     static CLAIMED: AtomicBool = AtomicBool::new(false);
     pub struct DeadlineTimer {
@@ -94,17 +110,7 @@ mod hardware {
             {
                 return Err(Error::Unsupported);
             }
-            let architectural = if __cpuid(0).eax >= 0x15 {
-                let leaf = __cpuid(0x15);
-                cpuid_frequency(leaf.eax, leaf.ebx, leaf.ecx)
-            } else { Err(Error::Unsupported) };
-            let hz = architectural.or_else(|_| {
-                if __cpuid(1).ecx & (1 << 31) == 0 { return Err(Error::Unsupported); }
-                let vendor = __cpuid(0x40000000);
-                // Check vendor/upper bound before reading its frequency leaf.
-                kvm_cpuid_frequency([vendor.ebx, vendor.ecx, vendor.edx], vendor.eax, 1)?;
-                kvm_cpuid_frequency([vendor.ebx, vendor.ecx, vendor.edx], vendor.eax, __cpuid(0x40000010).eax)
-            })?;
+            let hz = counter_frequency()?;
             if CLAIMED.swap(true, Ordering::AcqRel) {
                 return Err(Error::Busy);
             }

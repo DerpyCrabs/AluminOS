@@ -65,6 +65,7 @@ fn replacement_snapshot_retires_surface_without_changing_display() {
     // A skipped obsolete presentation leaves the old displayed reader alive.
     assert_eq!(pool.begin_write(old).unwrap_err(), SurfaceError::RetainedReaders);
     let other_reader = pool.image(old).unwrap();
+    assert_eq!(desktop.content_snapshot_bytes(window).unwrap(),other_reader.stride()*other_reader.height() as usize);
     desktop.snapshot_content(window).unwrap();
     // Retiring the desktop's reader does not revoke any independent reader.
     assert_eq!(pool.begin_write(old).unwrap_err(), SurfaceError::RetainedReaders);

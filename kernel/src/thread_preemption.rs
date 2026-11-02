@@ -18,6 +18,9 @@ fn current()->Option<&'static Local> {
     unsafe {pointer.as_ref()}
 }
 extern "C" fn prepare()->u32 {
+    // Owned native operations keep their unwind boundary on this CPU. Their
+    // bounded worker loop yields/rearms the slice after the operation ends.
+    if !crate::component_runtime::native_threads_allowed() {return 0;}
     u32::from(current().is_some_and(|scheduler|scheduler.prepare_preemption()))
 }
 extern "C" fn suspend() {

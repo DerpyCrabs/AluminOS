@@ -20,17 +20,33 @@ class AdapterBoundaryTests(unittest.TestCase):
     def setUpClass(cls):
         x86.require_mind_lane()
 
+    def test_desktop_defaults_to_four_virtual_cpus_and_can_exercise_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'uart.args').write_text('')
+            with patch.object(x86, 'command_prefix', return_value=['qemu']):
+                for cpus in (1, 4):
+                    command = x86.build_command(root, root, root, 1920, 1080, cpus=cpus)
+                    self.assertEqual(command[command.index('-smp') + 1], str(cpus))
+                command = x86.build_command(root, root, root, 1920, 1080)
+                self.assertEqual(command[command.index('-smp') + 1], '4')
+                for cpus in (0, -1, 65, True):
+                    with self.assertRaises(ValueError):
+                        x86.build_command(root, root, root, 1920, 1080, cpus=cpus)
+
     def test_failure_snapshot_resumes_guest_and_preserves_first_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             session = x86.Session.__new__(x86.Session)
             session.run = Path(directory)
-            session.call = Mock(return_value='register/stack data')
+            session.call = Mock(side_effect=lambda command, *args: [{'cpu-index': 0}, {'cpu-index': 1}] if command == 'query-cpus-fast' else ('RSP=0000040000ffdc20' if args and args[0]['command-line'] == 'info registers' else 'register/stack data'))
             session.capture = Mock(side_effect=RuntimeError('capture failed'))
             session.diagnostic_state('image-open')
             saved = json.loads((session.run / 'failure-state.json').read_text())
             self.assertEqual(saved['action'], 'image-open')
             self.assertEqual(saved['stack'], 'register/stack data')
             self.assertIn('capture failed', saved['error'])
+            self.assertEqual([cpu['index'] for cpu in saved['cpus']], [0, 1])
+            session.call.assert_any_call('human-monitor-command', {'command-line': 'x /192gx 0x0000040000ffdc20', 'cpu-index': 1})
             self.assertEqual(session.call.call_args.args, ('cont',))
             session.call.reset_mock()
             session.diagnostic_state('later failure')

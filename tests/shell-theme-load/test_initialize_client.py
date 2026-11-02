@@ -17,6 +17,7 @@ BLOCK='''    if (theme.is_error()) {
         AluminOSShell::Diagnostics::theme_load_failure(id,width,height,last_view,theme.error());
         return 5;
     }'''
+CACHE='    Web::Fetch::Fetching::set_http_memory_cache_enabled(true);\n'
 TRACE='    AluminOSShell::Trace::record(AluminOSShell::Trace::ViewCreate,id);\n'
 
 def function(source):
@@ -55,6 +56,7 @@ class ThemeFailure(unittest.TestCase):
         shutil.copyfile(HERE/'fixtures/initialize-client.cpp',out/'fixture.cpp');(out/'initialize-client.inc').write_text(source)
         binary=out/'test';argv=[self.compiler,'-std=c++23','-O0','-g0','-Wall','-Wextra','-Werror','-fno-builtin-malloc','-idirafter',str(ROOT/'personality/libc/include'),str(out/'fixture.cpp'),'-o',str(binary)]
         argv.append('-DEXPECT_TRACE='+str(int(TRACE in source)))
+        argv.append('-DEXPECT_CACHE='+str(int(CACHE in source)))
         argv += ['-Wl,--wrap='+name for name in ('malloc','calloc','realloc','free')]
         (out/'command.txt').write_text(repr(argv)+'\n')
         with (out/'build.log').open('wb') as log:subprocess.run(argv,stdout=log,stderr=subprocess.STDOUT,check=True)
@@ -66,7 +68,7 @@ class ThemeFailure(unittest.TestCase):
     def test_production_lifecycle_retains_failure_reporting_and_observation(self):
         self.assertEqual(self.actual.count(BLOCK),1)
         self.assertEqual(self.actual.count(TRACE),1)
-        self.assertEqual(self.actual.replace(TRACE,'').replace(BLOCK,'    if (theme.is_error()) return 5;'),self.original)
+        self.assertEqual(self.actual.replace(TRACE,'').replace(CACHE,'').replace(BLOCK,'    if (theme.is_error()) return 5;'),self.original)
 
     def test_failure_categories_and_lifecycle_without_allocation(self):
         binary=self.compile('fixed',self.actual)

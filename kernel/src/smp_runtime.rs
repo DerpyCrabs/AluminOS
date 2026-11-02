@@ -96,6 +96,7 @@ pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapH
         if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
         core::hint::spin_loop();
     }
+    (hooks.log)(format_args!("AluminOS: SMP ONLINE cpus={cpus} mask={:#x}", READY.load(Ordering::Acquire)));
     running
 }
 fn online_mask()->u64 {u64::MAX >> (64 - homes().cpu_count())}

@@ -62,12 +62,14 @@ fn x86_video_and_combined_hardware_do_not_borrow_arm_contracts() {
         let args=xtask::qemu_args_for_case(Arch::X86_64,p,p,p,case);
         xtask::launch::validate_network_for_case(Arch::X86_64,case,&args).unwrap();
         let contract=std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::X86_64,case)).unwrap();
-        for field in ["board=qemu-q35-8.2","memory=8192MiB","cpus=1","sound-queues=never-initialized-before-kernel"] {
+        for field in ["board=qemu-q35-8.2","memory=8192MiB","sound-queues=never-initialized-before-kernel"] {
             assert!(contract.lines().any(|line|line==field));
         }
         assert!(contract.lines().any(|line|line==format!("fixture-endpoint=10.0.2.2:{endpoint}")));
         assert_ne!(contract.as_bytes(),xtask::launch::network_contract_for_case(Arch::Aarch64,case));
-        for (key,value) in [("-m","2048M"),("-smp","4")] {
+        let cpus=if case==ImageCase::BrowserDesktopMedia {"4"} else {"1"};
+        assert!(contract.lines().any(|line|line==format!("cpus={cpus}")));
+        for (key,value) in [("-m","2048M"),("-smp",if cpus=="4" {"1"} else {"4"})] {
             let mut bad=args.clone();let i=bad.iter().position(|v|v==key).unwrap();bad[i+1]=value.into();
             assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&bad).is_err());
         }

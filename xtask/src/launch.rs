@@ -79,7 +79,7 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
     }
     if case.is_smp() {
         if arch == Arch::X86_64 {
-            if !matches!(case,ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime) { return Err("x86 SMP profile has no retained Host adapter"); }
+            if !matches!(case,ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserDesktopMedia) { return Err("x86 SMP profile has no retained Host adapter"); }
             let mut base=args.to_vec();
             let accel=base.iter().position(|arg|arg=="-accel").ok_or("missing accelerator")?;
             if base.get(accel+1).map(String::as_str)!=Some("tcg,thread=single") {return Err("x86 SMP requires reviewed single-thread TCG");}
@@ -123,7 +123,7 @@ pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
         Arch::X86_64 => include_bytes!("../../board/qemu-q35/gpu-launch-contract.txt"),
     }; }
 
-    if matches!(case,ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime) && arch == Arch::X86_64 { return include_bytes!("../../board/qemu-q35/smp-launch-contract.txt"); }
+    if matches!(case,ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserDesktopMedia) && arch == Arch::X86_64 { return include_bytes!("../../board/qemu-q35/smp-launch-contract.txt"); }
     if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) && arch==Arch::Aarch64 {
         include_bytes!("../../board/qemu-virt/smp-topology-launch-contract.txt")
     } else if case.is_smp() && arch == Arch::Aarch64 {
@@ -201,7 +201,7 @@ fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) ->
         if arch != Arch::Aarch64 && !matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia) { return Err("unsupported large browser profile on x86"); }
         "8192M"
     } else { "512M" };
-    if arch==Arch::X86_64&&case==ImageCase::BrowserSmp {
+    if arch==Arch::X86_64&&matches!(case,ImageCase::BrowserSmp|ImageCase::BrowserDesktopMedia) {
         let mut baseline=args.to_vec();
         let i=baseline.iter().position(|a|a=="-accel").ok_or("missing accelerator")?;
         if baseline.get(i+1).map(String::as_str)!=Some("tcg,thread=single"){return Err("SMP network requires reviewed single-thread TCG");}baseline[i+1]="tcg".into();

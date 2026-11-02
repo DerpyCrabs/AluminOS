@@ -162,7 +162,7 @@ mod hardware {
                 .unmask(&binding.inner)
                 .map_err(Error::Interrupt)
         }
-        /// Replace the owned native timer compare, then unmask its existing binding.
+        /// Unmask the owned timer binding, then program its native compare under IF=0.
         /// The incoming local mask is preserved; this does not enable local IRQs.
         /// After state checks pass, device/programming failures leave the compare
         /// cancelled and return the original cause.
@@ -175,13 +175,15 @@ mod hardware {
                 .controller
                 .mask(&self.prepared._timer_irq)
                 .map_err(Error::Interrupt)?;
-            self.prepared
-                .clock
-                .arm_deadline(absolute_ns)
-                .map_err(Error::Clock)?;
-            if let Err(error) = self.prepared.controller.unmask(&self.prepared._timer_irq) {
+            // IF stays clear throughout this transaction. Unmask the LVT
+            // before programming: an already expired compare can fire at the
+            // WRMSR, and a masked LAPIC would discard that sole wakeup.
+            self.prepared.controller.unmask(&self.prepared._timer_irq)
+                .map_err(Error::Interrupt)?;
+            if let Err(error) = self.prepared.clock.arm_deadline(absolute_ns) {
                 self.prepared.clock.cancel();
-                return Err(Error::Interrupt(error));
+                let _ = self.prepared.controller.mask(&self.prepared._timer_irq);
+                return Err(Error::Clock(error));
             }
             Ok(())
         }

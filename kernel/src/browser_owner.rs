@@ -175,6 +175,7 @@ impl BrowserOwner {
         crate::browser_guest::native_failure(format_args!("owner-failure at={}", core::panic::Location::caller()));
         (self.hooks.fatal)()
     }
+    #[track_caller]
     fn check(&self) {
         if !(self.hooks.context)() {
             self.die()
@@ -293,10 +294,10 @@ impl BrowserOwner {
     pub fn callbacks(&self) -> Callbacks {
         self.callbacks
     }
-    /// Admit one contiguous raster allocation in the sole-CPU native runtime.
-    /// This is explicit local-desktop resource growth, never an allocator hook.
-    fn ensure_heap(&self, bytes: usize) -> Result<(),()> {
-        if !cfg!(all(feature="test-browser-local-desktop",not(feature="test-browser-smp"))) {return Ok(());}
+    /// Ensure capacity for one contiguous raster allocation before entering the registry.
+    /// This is explicit desktop resource growth, never an allocator hook.
+    pub(crate) fn ensure_heap(&self, bytes: usize) -> Result<(),()> {
+        if !cfg!(feature="test-browser-desktop-media") {return Ok(());}
         self.check();
         let layout=core::alloc::Layout::from_size_align(bytes,1).map_err(|_|())?;
         let _mask=self.irq_mask();
@@ -304,7 +305,8 @@ impl BrowserOwner {
         let used=crate::HEAP.used_bytes();let capacity=crate::HEAP.capacity_bytes();
         let (_,free,largest)=self.frames.availability();
         // SAFETY: constructor retains genuine Frames and unchanged mappings;
-        // this profile is the sole affine non-SMP engine with IRQs masked.
+        // this CPU holds its local IRQ mask. Heap publication and frame leases
+        // use cross-CPU exclusion; other CPUs may allocate concurrently.
         // No allocator/Host lock is held. Growth never calls foreign code,
         // yields or reenters; an incoming service Frame remains owned until
         // consume_frame completes and invokes its separate release callback.
@@ -863,12 +865,20 @@ pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32)
     // presenting it during backing-store replacement. Retire the scene's old
     // reader before creating the new stores; preserve its pixels independently.
     // Owner-only State and its allocator mask exclude presentation/reentry.
-    owner.state(|s| s.replace_backing_stores(view).unwrap_or_else(|_| owner.die()));
+    owner.state(|s| s.replace_backing_stores(view,|bytes|owner.ensure_heap(bytes)).unwrap_or_else(|_| owner.die()));
     if cfg!(feature = "test-browser-google") {
         let _mask = owner.irq_mask();
         crate::browser_guest::native_failure(format_args!("surface-create view={view} width={width} height={height} heap-used={} heap-capacity={}", crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()));
     }
     let layout = owner.state(|s| s.surface_layout(view,width, height));
+    // Reserve room for the complete decorated backing store before taking the
+    // registry lock. Pixel-copy paths already admit their own heap demand;
+    // zero-copy producer surfaces must do the same on initial creation/resize.
+    let (storage_width,storage_height)=layout.map(|l|(l.width,l.height)).unwrap_or((width,height));
+    let bytes=(storage_width as usize).checked_mul(storage_height as usize)
+        .and_then(|n|n.checked_mul(4)).filter(|&n|n>0 && n<=aluminos_browser_services::PIXEL_ADDRESS_LIMIT)
+        .unwrap_or_else(||owner.die());
+    owner.ensure_heap(bytes).unwrap_or_else(|_|owner.die());
     if cfg!(feature="test-browser-google") {
         if let Some(layout) = layout {
             crate::browser_guest::native_failure(format_args!("surface-layout output={}x{} body={},{} {}x{} stride={}",

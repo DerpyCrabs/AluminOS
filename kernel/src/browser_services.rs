@@ -118,14 +118,14 @@ impl State {
         self.decoration_regions.retain(|view,_|self.decoration_views.contains_key(view));
     }
     #[cfg(feature="test-browser-shell")]
-    pub fn request_shell_bounds(&mut self,id:u64,bounds:aluminos_scene::Rect)->Option<(WindowId,u64)> {
+    pub fn request_shell_bounds(&mut self,id:u64,bounds:aluminos_scene::Rect,mut admit:impl FnMut(usize)->Result<(),()>)->Option<(WindowId,u64)> {
         let app=aluminos_desktop::shell::AppWindowId(id);
         let (_,view,window,_,_)=self.window_registry.live().find(|(a,_,_,_,closing)|*a==app && !closing)?;
         let old=self.desktop.bounds(window)?;
         if aluminos_desktop::shell::fit_window(&self.desktop,bounds).ok()?!=bounds {return None;}
         let pending=self.configures.get(&view.0).is_some_and(|c|c.pending);
         if (old.width,old.height)!=(bounds.width,bounds.height) || pending {
-            if !pending {self.desktop.snapshot_content(window).ok()?;}
+            if !pending {self.snapshot_content(window,&mut admit).ok()?;}
             let configure=self.configures.entry(view.0).or_insert(Configure{generation:0,applied:0,bounds:old,pending:false,reflow:false});
             self.next_configure=self.next_configure.checked_add(1)?;
             configure.generation=self.next_configure;
@@ -715,19 +715,24 @@ impl State {
         if self.decoration_views.get(&view).is_some_and(|window|self.desktop.bounds(*window).is_some()) {return true;}
         self.window_for_view(view).is_some() || self.shell_view==Some(view)
     }
-    pub fn replace_backing_stores(&mut self, view: u64) -> Result<(), ()> {
+    fn snapshot_content(&mut self,window:WindowId,admit:&mut impl FnMut(usize)->Result<(),()>)->Result<(),()> {
+        let bytes=self.desktop.content_snapshot_bytes(window).map_err(|_|())?;
+        if bytes!=0 {admit(bytes)?;}
+        self.desktop.snapshot_content(window).map_err(|_|())
+    }
+    pub fn replace_backing_stores(&mut self, view: u64, mut admit: impl FnMut(usize)->Result<(),()>) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
         #[cfg(feature="test-browser-shell")]
         if self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some() {return Ok(());}
         if self.shell_view==Some(view) {return Ok(());}
-        if view!=self.view_id {
-            return self.desktop.snapshot_content(self.window_for_view(view).ok_or(())?).map_err(|_|());
+        if view!=self.view_id || self.native_content {
+            let window=self.window_for_view(view).ok_or(())?;
+            self.snapshot_content(window,&mut admit)?;
         }
-        self.scanout = None;
-        self.scanout_source = None;
-        self.chrome_only = false;
-        if self.native_content {
-            self.desktop.snapshot_content(self.window).map_err(|_| ())?;
+        if view==self.view_id {
+            self.scanout = None;
+            self.scanout_source = None;
+            self.chrome_only = false;
             self.native_content = false;
         }
         Ok(())

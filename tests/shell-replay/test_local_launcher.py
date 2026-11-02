@@ -31,7 +31,8 @@ class Launcher(unittest.TestCase):
             def terminate(self):self.stopped=True
             def wait(self,timeout):return 0
         child=Child()
-        def failed(gui,image,server,children):
+        def failed(gui,image,server,children,cpus):
+            self.assertEqual(cpus,4)
             children.append(child)
             raise RuntimeError('failed admission')
         with patch.object(launcher,'_launch',failed):

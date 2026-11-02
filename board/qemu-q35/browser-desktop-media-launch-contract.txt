@@ -1,9 +1,10 @@
 AluminOS trusted launch v3
 board=qemu-q35-8.2
-qemu-sha256=659080b6827f0cba112618954d533136ecd5d978137196f3d1a64dcc8221b9d1
+qemu-sha256=588251a9f278946869b9f74f7a65854c377f86021cf244fb9a389ed657ecb37c
 memory=8192MiB
-cpus=1
-cpu=Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce
+cpus=4
+test-cpus=1
+cpu=Nehalem-v1,tcg-tsc-deadline=on,tcg-tsc-deadline-smp=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce
 entropy=host-crypto-rdrand-no-seed-or-replay
 pci=direct-built-in-emulated-devices
 remappers=none
@@ -43,7 +44,7 @@ libslirp-sha256=8323b74b15d0636350d559cdbf38ad9b8460f20580c1a45e9cad02ffe1164e0e
 sound=virtio-sound-pci-modern
 sound-queues=never-initialized-before-kernel
 audio-backend=host-wav-diagnostic-file-only
-audio-owner=single-cpu-native-callback-worker
+audio-owner=cpu0-native-callback-worker
 fixture-endpoint=10.0.2.2:18444
 initial-url=https://aluminos.test/desktop
 host-app-origin=http://127.0.0.1:31983

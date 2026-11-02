@@ -46,13 +46,15 @@ class AudioBaseline(unittest.TestCase):
             return None,f.now()
         f.snapshot=snapshot
         def open_file(path,label,predicate,timeout):
-            # The physical boundary is mocked; the production audio predicate,
-            # bounded wait, oracle, strict stage and input guard execute.
-            self.assertEqual((path,label,timeout),('arm-tone.wav','audio-open-output',45))
-            f.event([{'synthetic':'begin existing audio action'}]);f.s.serial=lambda:native
-            f.wait(label,lambda frame,serial,requests:predicate(frame,serial,9),timeout)
+            self.assertEqual((path,label,timeout),('arm-tone.wav','audio-open',45))
             return {'view':9}
-        f.open_file=Mock(side_effect=open_file)
+        def action(label,view,send,predicate,timeout):
+            # The physical click is mocked; the production PCM predicate,
+            # bounded wait, oracle, strict stage and input guard execute.
+            self.assertEqual((label,view,timeout),('audio-play-output',9,45))
+            f.event([{'synthetic':'play audio'}]);f.s.serial=lambda:native
+            f.wait(label,predicate,timeout)
+        f.open_file=Mock(side_effect=open_file);f.action=Mock(side_effect=action)
         f.audio=AUDIO_METHOD.__get__(f,flow.Flow)
         return f
 

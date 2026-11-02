@@ -24,7 +24,7 @@ class Admission(unittest.TestCase):
         backend=root/'backend';backend.mkdir();(backend/'inputs.json').write_text('{}')
         runtime=root/'runtime';runtime.mkdir();(runtime/'manifest.json').write_text('{}')
         image=root/'image.json';image.write_text('{}')
-        invocation=dict(image=str(image),backend=str(backend),runtime=str(runtime),output=str(root/'out'),width=1920,height=1080)
+        invocation=dict(image=str(image),backend=str(backend),runtime=str(runtime),output=str(root/'out'),width=1920,height=1080,cpus=4,stages=None)
         files=[p for p in root.rglob('*') if p.is_file()]
         plan=dict(schema=1,kind='standalone-reserve-functional',strict_stop=True,required_stages=list(stop.STAGES),
                   invocation=invocation,files=[dict(path=str(p),sha256=stop.digest(p)) for p in files])
@@ -116,7 +116,7 @@ class FlowStop(unittest.TestCase):
     def test_audio_finally_does_not_close_failed_body(self):
         with tempfile.TemporaryDirectory() as temporary:
             instance=self.instance();instance.out=Path(temporary);instance.s.run=temporary
-            instance.open_file=Mock(return_value={'view':4});instance.close=Mock()
+            instance.open_file=Mock(return_value={'view':4});instance.close=Mock();instance.action=Mock()
             with patch.object(flow.oracle,'file_digest',side_effect=RuntimeError('failed audio')):
                 # Existing stat failure in the body is also terminal before finally.
                 with self.assertRaises(OSError):instance.audio()
@@ -270,7 +270,7 @@ class Lifecycle(unittest.TestCase):
         state=stop.StopState(True)
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)
-            def fail_owned(*args):
+            def fail_owned(*args,**kwargs):
                 state.output_created=True
                 raise RuntimeError('bad preflight')
             with patch.object(stop,'admit',return_value=state),patch.object(arm,'_run_flow',side_effect=fail_owned),self.assertRaisesRegex(RuntimeError,'bad preflight'):
@@ -290,6 +290,6 @@ class Lifecycle(unittest.TestCase):
     def test_default_run_flow_has_no_new_argument_or_sequence(self):
         with patch.object(arm,'_run_flow',return_value='legacy') as execute:
             self.assertEqual(arm.run_flow('/image','/backend','/runtime','/output'),'legacy')
-        execute.assert_called_once_with('/image','/backend','/runtime','/output',1920,1080)
+        execute.assert_called_once_with('/image','/backend','/runtime','/output',1920,1080,cpus=4,stages=None)
 
 if __name__=='__main__':unittest.main()

@@ -518,10 +518,16 @@ fn setup(boot: Boot) -> Started {
     // publication completes here; parent owns its actual identity and owners.
     let assigned = require(unsafe {backend.register_task(initial().id,b"Ladybird",true)});
     require(unsafe {runtime.register_tcb(initial().tls.tcb_pointer() as *mut c_void,assigned)});
+    // Desktop devices and audio callbacks retain CPU0 authority. Ordinary
+    // pthreads inherit that home; independent native HTTP work uses its own home.
+    #[cfg(feature="test-browser-desktop-media")]
+    let reserved_workers:Vec<usize>=(1..crate::browser_smp::homes().cpu_count()).collect();
+    #[cfg(not(feature="test-browser-desktop-media"))]
+    let reserved_workers=alloc::vec![current_scheduler().target().cpu().unwrap_or(0)];
     let children: &'static personality_threads::Backend = Box::leak(Box::new(require(unsafe {
         personality_threads::Backend::new(host,frames,scheduler_access(),backend,prepared.tls,
             prepared.initialized(),&aluminos_libc_tcb_layout_v1,
-            &[current_scheduler().target().cpu().unwrap_or(0)],personality_threads::Hooks {
+            &reserved_workers,personality_threads::Hooks {
                 is_current_context:context_ok, entropy, register_tcb, unregister_tcb,
                 mapping_stack,terminate_component,fatal:thread_fatal})
     })));

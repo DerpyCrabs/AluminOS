@@ -152,9 +152,10 @@ impl BootstrapHeap {
     /// backing owner. The pointer must originate from that owner, whose normal
     /// WB RW/NX bytes remain mapped, initialized and free of external aliases.
     /// On rejection no backing is accessed, and the owner may be released.
-    /// The execution contract still applies: masked interrupts, sole CPU (or
-    /// sole affine non-SMP engine after startup), no ISR/fault allocation,
-    /// concurrent growth, allocator reentry or yield. Native service ABI entry
+    /// Local interrupts must be masked, with no ISR/fault allocation, allocator
+    /// reentry or yield. Concurrent allocation and publication on other CPUs
+    /// are serialized by the heap lock; metadata preparation occurs outside it.
+    /// Native service ABI entry
     /// is permitted with no Host/allocator lock held; growth invokes no foreign
     /// code and must not reenter the service or relinquish producer ownership.
     pub(crate) unsafe fn publish(&'static self, region: Region) -> Result<(), GrowError> {

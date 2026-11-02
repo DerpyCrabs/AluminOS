@@ -99,14 +99,16 @@ class Qmp:
             self.socket.close()
 
 
-def build_command(bundle, run, fat, width, height, memory_mib=8192):
+def build_command(bundle, run, fat, width, height, memory_mib=8192, cpus=4):
+    if type(cpus) is not int or not 1 <= cpus <= 64:
+        raise ValueError("virtual CPU count must be between 1 and 64")
     bundle, run, fat = map(lambda p: Path(p).resolve(), (bundle, run, fat))
     for dimension in (width, height):
         if dimension < 1 or dimension > 0xffffffff:
             raise ValueError('invalid virtio GPU geometry')
     return command_prefix(bundle) + [
         '-machine', 'pc-q35-8.2,acpi=on', '-accel', 'kvm', '-cpu', KVM_CPU,
-        '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-m', str(memory_mib) + 'M', '-smp', '1',
+        '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-m', str(memory_mib) + 'M', '-smp', str(cpus),
         '-display', 'none', '-monitor', 'none', '-nic', 'none', '-no-reboot', '-S',
         '-drive', f'if=pflash,format=raw,readonly=on,file={bundle}/firmware/CODE.fd',
         '-drive', f'if=pflash,format=raw,file={run}/VARS.fd',
@@ -124,7 +126,7 @@ def build_command(bundle, run, fat, width, height, memory_mib=8192):
 
 
 class Session:
-    def __init__(self, bundle, run, fat, width, height, requests_log=None, uart_helper=None):
+    def __init__(self, bundle, run, fat, width, height, requests_log=None, uart_helper=None, cpus=4):
         import shutil
         require_mind_lane()
         self.run, self.bundle = Path(run).resolve(), Path(bundle).resolve()
@@ -146,7 +148,7 @@ class Session:
         (self.run / 'VARS.fd').chmod(0o600)
         helper = Path(uart_helper) if uart_helper else self.bundle / 'provenance/board/qemu-q35/spcr.py'
         subprocess.run(['python3', '-B', str(helper), str(self.run)], check=True, env=self.environment)
-        argv = build_command(self.bundle, self.run, fat, width, height)
+        argv = build_command(self.bundle, self.run, fat, width, height, cpus=cpus)
         record(self.run / 'argv.json', argv)
         record(self.run / 'launch.json', {'host': socket.gethostname(), 'width': width, 'height': height,
                'pixel_mapping': 'guest scanout pixels to QMP PPM pixels, no host compositor or scaling',
@@ -200,8 +202,20 @@ class Session:
         stopped = False
         try:
             self.call('stop'); stopped = True
-            for label, command in (('registers', 'info registers'), ('stack', 'x /192gx $rsp')):
-                state[label] = self.call('human-monitor-command', {'command-line': command})
+            state['cpus'] = []
+            for cpu in self.call('query-cpus-fast'):
+                index = cpu['cpu-index']
+                registers = self.call('human-monitor-command',
+                    {'command-line': 'info registers', 'cpu-index': index})
+                match = re.search(r'\bRSP=([0-9a-fA-F]+)', registers)
+                snapshot = {'index': index, 'registers': registers}
+                if match:
+                    snapshot['stack'] = self.call('human-monitor-command',
+                        {'command-line': f'x /192gx 0x{match[1]}', 'cpu-index': index})
+                state['cpus'].append(snapshot)
+            if state['cpus']:
+                state.update({key: state['cpus'][0][key] for key in ('registers', 'stack')
+                    if key in state['cpus'][0]})
             self.capture('failure-scanout')
         except Exception as error:
             state['error'] = f'{type(error).__name__}: {error}'

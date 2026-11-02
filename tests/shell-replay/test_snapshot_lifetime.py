@@ -20,6 +20,7 @@ HARNESS = r'''
 #include <utility>
 #include <vector>
 using i32 = int32_t;
+namespace Trace { enum Kind { PaintReady }; void record(Kind,uint64_t,uint64_t) {} }
 template<class T> using NonnullRefPtr = std::shared_ptr<T>;
 template<class T> struct RefPtr : std::shared_ptr<T> {
     using std::shared_ptr<T>::shared_ptr;

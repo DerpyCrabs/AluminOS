@@ -1,5 +1,41 @@
 # Desktop UX baseline: findings and next fixes
 
+## SMP desktop default (2026-11-02)
+
+The ordinary desktop now boots the same SMP kernel with four vCPUs by default;
+`--cpus 1` selects the single-CPU regression without rebuilding. Guest online
+masks are checked against QEMU topology. The transition exposed and fixed an
+x86 lost-deadline wakeup, inconsistent BSP/AP KVM counter-frequency admission,
+preemptible HTTP mutex ownership, and missing native surface/snapshot heap demand
+admission. The timer regression fails on the previous production transaction.
+
+Final runs pass all six selected stages (initial readiness, audio, userflow,
+independent compositor progress, context menus, cleanup), with complete guest
+revision-to-scanout measurements and QMP quit/reap:
+
+- mind: `target/desktop-flow/shared-final18-{4,1}`, same `image-shared-smp18`.
+- Spark1: `target/desktop-flow/smp{4,1}-final12`, same `image-arm-smp12`.
+
+Reproduce using the existing adapter arguments in each run's launch/image
+records, `--stages userflow,menus,compositor-progress,audio`, and a fresh output
+path. Omit `--cpus` for the default four; add `--cpus 1` for the control. Local
+copies of results/topology/traces are in `artifacts/shared-runtime/final18-{4,1}`
+and `artifacts/shared-runtime/arm-final{4,1}-12`. Earlier failures are retained.
+
+Builds use the persistent `scripts/remote.sh` runner trees. Host checks passed
+in `target/remote-evidence/mind/run.r8ThXPxK/`; later shared-port admission checks
+are in `artifacts/shared-runtime/ports-tests.log`. Raw builds, failed attempts,
+traces and final summaries are retained under `artifacts/shared-runtime/` and
+`AluminOS-build/target/desktop-flow/` on mind/Spark1. No personal desktop guest
+was launched or changed.
+
+ARM qualification uses the existing `gc-enumeration0cdf-draft01` memory/GC
+candidate (`238df632…`). The earlier `osrasterinterface01` bundle exhausted its
+256 MiB aligned backing allocation during the combined workload; that failed
+run remains at Spark1 `target/desktop-flow/smp4-final/`. This does not promote
+that older bundle or establish an application-startup speedup from SMP alone.
+
+
 The reviewed [Memory06 corrected03 pair](MEMORY06.md#corrected03-observed-pair)
 completed once with guest source116 and separately pinned host mode admission.
 Eager passes6/11 then fails native aligned backing allocation during audio;

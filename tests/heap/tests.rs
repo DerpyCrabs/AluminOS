@@ -169,6 +169,27 @@ fn growth_font_sized_allocations_and_recovery() {
         HEAP.dealloc(b, font);
         HEAP.dealloc(bootstrap, full);
         assert_eq!(HEAP.used_bytes(), 0);
+        // Exercise the same retained regions while peers allocate and publish.
+        let before=HEAP.capacity_bytes();
+        let barrier=std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for worker in 0..4u8 {
+                let barrier=&barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let layout=Layout::from_size_align(4096,4096).unwrap();
+                    for _ in 0..16 {
+                        let live=HEAP.alloc(layout);assert!(!live.is_null());
+                        live.write_bytes(worker,layout.size());
+                        HEAP.publish(region(65536)).unwrap();
+                        assert!((0..layout.size()).all(|i|live.add(i).read()==worker));
+                        HEAP.dealloc(live,layout);
+                    }
+                });
+            }
+        });
+        assert_eq!(HEAP.capacity_bytes(),before+4*16*65536);
+        assert_eq!(HEAP.used_bytes(),0);
     }
 }
 

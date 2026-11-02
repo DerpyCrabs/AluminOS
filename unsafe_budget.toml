@@ -743,3 +743,7 @@ version = 1
 # Retained context surfaces and their publication/lifetime regression tests.
 "ui/desktop/src/popup.rs" = 0
 "ui/desktop/tests/popups.rs" = 0
+
+# IRQ-masked metadata access and deterministic timer model contain no unsafe code.
+"kernel/src/local_lock.rs" = 0
+"tests/desktop-ux/fixtures/deadline/driver.rs" = 0

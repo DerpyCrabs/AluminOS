@@ -2,7 +2,8 @@ AluminOS trusted launch v3
 board=qemu-q35-8.2
 qemu-sha256=75421bfe321ef9a003053fa1766fa5d6481e1aadf58378884337fa229f758985
 memory=8192MiB
-cpus=1
+cpus=4
+test-cpus=1
 accelerator=kvm
 cpu=host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce
 entropy=host-crypto-rdrand-no-seed-or-replay
@@ -44,7 +45,7 @@ libslirp-sha256=91ebce3a6429ccb3bf5331fdb06360ad2229d28c59cf0d43ae48e251535b4068
 sound=virtio-sound-pci-modern
 sound-queues=never-initialized-before-kernel
 audio-backend=host-pipewire-or-owned-wav-qualification
-audio-owner=single-cpu-native-callback-worker
+audio-owner=cpu0-native-callback-worker
 fixture-endpoint=10.0.2.2:18444
 initial-url=https://aluminos.test/desktop
 host-app-origin=runtime-configured-http-or-https

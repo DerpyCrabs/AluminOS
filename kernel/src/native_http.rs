@@ -56,21 +56,21 @@ pub(crate) struct Worker {
     clock: &'static Clock,
     tls: &'static Runtime,
     host: &'static BootstrapHost,
-    supervisor: Arc<spin::Mutex<Supervisor>>,
+    supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>,
     _affine: core::marker::PhantomData<Rc<()>>,
     #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))] fail_next: bool,
 }
 impl Worker {
     pub(crate) fn new(scheduler: &Scheduler<'_, ClockIrq<'_>>, host: &'static BootstrapHost,
         net: FixedNet, config: aluminos_network::Config, stamp: u64,
-        supervisor: Arc<spin::Mutex<Supervisor>>) -> Result<Self, Failed> {
+        supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>) -> Result<Self, Failed> {
         let result = Self::construct(scheduler, host, net, config, stamp, supervisor.clone());
-        if result.is_err() { supervisor.lock().fail(); }
+        if result.is_err() { supervisor.with(|state| state.fail()); }
         result
     }
     fn construct(scheduler: &Scheduler<'_, ClockIrq<'_>>, host: &'static BootstrapHost,
         net: FixedNet, config: aluminos_network::Config, stamp: u64,
-        supervisor: Arc<spin::Mutex<Supervisor>>) -> Result<Self, Failed> {
+        supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>) -> Result<Self, Failed> {
         if !net.check_home() { return Err(Failed); }
         let home = net.home();
         let clock = board::network::Clock::new(stamp, host.now_ns()).ok_or(Failed)?;
@@ -130,26 +130,26 @@ impl Worker {
             // Engine error is just as terminal as a caught Rust panic. Its
             // resources are gone BEFORE releasing accepted worker references.
             drop(self.owned.take());
-            supervisor.lock().fail();
+            supervisor.with(|state| state.fail());
         }
         result
     }
     fn drive_inner(&mut self, scheduler: &Scheduler<'_, ClockIrq<'_>>,
-        supervisor: &spin::Mutex<Supervisor>) -> Result<Flushed, Failed> {
+        supervisor: &crate::local_lock::LocalLock<Supervisor>) -> Result<Flushed, Failed> {
         #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))]
         if self.fail_next { return self.operate(scheduler, Operation::Panic).map(|_| Flushed::default()); }
-        let cancel = supervisor.lock().cancellation();
+        let cancel = supervisor.with(|state| state.cancellation());
         if let Some(key) = cancel {
             self.operate(scheduler, Operation::Cancel(key))?;
-            supervisor.lock().worker_finished(key, Terminal::Cancelled);
+            supervisor.with(|state| state.worker_finished(key, Terminal::Cancelled));
         }
         let ready = self.owned.as_ref().ok_or(Failed)?.engine.ready();
         if ready {
-            let submission = supervisor.lock().take_work();
+            let submission = supervisor.with(|state| state.take_work());
             let operation = submission.map_or(Operation::Poll, Operation::Admit);
             self.operate(scheduler, operation)?;
         }
-        self.owned.as_mut().ok_or(Failed)?.engine.flush(&mut supervisor.lock(), 64).map_err(|_| Failed)
+        supervisor.with(|state| self.owned.as_mut().ok_or(Failed)?.engine.flush(state, 64).map_err(|_| Failed))
     }
     #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))]
     pub(crate) fn probe_fail_next(&mut self) { self.fail_next = true; }
@@ -161,7 +161,7 @@ impl Worker {
     pub(crate) fn poll_at(&self) -> Option<u64> { self.owned.as_ref().and_then(|o| o.poll_at) }
     pub(crate) fn prepare_wait(&mut self, arm: bool) -> Result<bool, Failed> {
         let result = self.owned.as_mut().ok_or(Failed)?.net.prepare_wait(arm).map_err(|_| Failed);
-        if result.is_err() { drop(self.owned.take()); self.supervisor.lock().fail(); }
+        if result.is_err() { drop(self.owned.take()); self.supervisor.with(|state| state.fail()); }
         result
     }
     pub(crate) fn finish(mut self) -> Result<FixedNet, Failed> {
@@ -180,6 +180,6 @@ impl Drop for Worker {
         // teardown. Accepted requests never depend on the caller remembering
         // a second cleanup call. No Supervisor lock spans owner destruction.
         drop(self.owned.take());
-        self.supervisor.lock().fail();
+        self.supervisor.with(|state| state.fail());
     }
 }

@@ -39,9 +39,9 @@ def desktop_environment(source):
  for key in ('LD_LIBRARY_PATH','LD_PRELOAD','LD_AUDIT'):environment.pop(key,None)
  return environment
 
-def launch(gui, original, server):
+def launch(gui, original, server, cpus=4):
  children=[]
- try:return _launch(gui,original,server,children)
+ try:return _launch(gui,original,server,children,cpus)
  except BaseException:
   for child in reversed(children):
    if child.poll() is None:
@@ -50,7 +50,8 @@ def launch(gui, original, server):
     except subprocess.TimeoutExpired:child.kill();child.wait()
   raise
 
-def _launch(gui, original, server, children):
+def _launch(gui, original, server, children, cpus=4):
+ if type(cpus) is not int or cpus not in (1,4):raise ValueError("desktop CPU count must be 1 or 4")
  original=Path(original).resolve();manifest=json.loads((original/'local-desktop-original-manifest.json').read_text())
  for name,row in manifest['files'].items():
   path=original/'fat'/name
@@ -102,7 +103,7 @@ def _launch(gui, original, server, children):
  if not roms.exists():subprocess.run(['python3',str(ROOT/'toolchains/qemu/slirp/rom-snapshot.py'),str(ROOT/'target/x86-desktop-audio-build/src/pc-bios'),str(roms),str(BASE/'qemu-roms.json')],check=True)
  assert sha(BASE/'qemu-roms.json')==expected('qemu_deadline_rom_manifest')
  args=[str(qemu),'-machine','pc-q35-8.2,acpi=on','-accel','kvm','-cpu',KVM_CPU,
- '-device','isa-debug-exit,iobase=0xf4,iosize=0x04','-m','8192M','-smp','1','-display','gtk' if gui else 'none','-monitor','none','-nic','none','-no-reboot',
+ '-device','isa-debug-exit,iobase=0xf4,iosize=0x04','-m','8192M','-smp',str(cpus),'-display','gtk' if gui else 'none','-monitor','none','-nic','none','-no-reboot',
  '-drive',f'if=pflash,format=raw,readonly=on,file={run}/CODE.fd','-drive',f'if=pflash,format=raw,file={run}/VARS.fd',
  '-drive',f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{run}/fat','-device','virtio-blk-pci,drive=esp',
  '-device','virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off','-vga','none',
@@ -123,4 +124,4 @@ def _launch(gui, original, server, children):
  q=Qmp(run/'qmp.sock',run/'qmp.jsonl');assert q.call('query-status')['running'];assert q.call('query-kvm')['enabled'];q.close()
  (BASE/'current-run.txt').write_text(str(run)+'\n');print(run,flush=True)
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('--gui',action='store_true');p.add_argument('--image',type=Path,default=BASE/'image-current');p.add_argument('--server',default=_gateway.DEFAULT_APP_SERVER);a=p.parse_args();launch(a.gui,a.image,a.server)
+ p=argparse.ArgumentParser();p.add_argument('--gui',action='store_true');p.add_argument('--image',type=Path,default=BASE/'image-current');p.add_argument('--server',default=_gateway.DEFAULT_APP_SERVER);p.add_argument('--cpus',type=int,choices=(1,4),default=4);a=p.parse_args();launch(a.gui,a.image,a.server,a.cpus)

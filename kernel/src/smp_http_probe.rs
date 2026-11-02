@@ -8,7 +8,7 @@ use aluminos_scheduler::{Scheduler, Thread};
 use crate::{acpi_host::BootstrapHost, boot_https, net_device::FixedNet, thread_runtime::ClockIrq};
 struct Owner { key: Key, phase: u8, cancelled: bool, headers: usize, body: Vec<u8>, held: Option<Delivery> }
 struct Shared {
-    supervisor: Arc<spin::Mutex<Supervisor>>, owner: spin::Mutex<Owner>, cancel_work: spin::Mutex<Option<Work>>, panic_work: spin::Mutex<Option<Work>>,
+    supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>, owner: spin::Mutex<Owner>, cancel_work: spin::Mutex<Option<Work>>, panic_work: spin::Mutex<Option<Work>>,
     cancel_ready: AtomicBool, cancel_verified: AtomicBool, panic_requested: AtomicBool,
     expected: Vec<u8>, blocked: AtomicBool, live_blocked: AtomicBool, complete: AtomicBool,
 }
@@ -42,7 +42,7 @@ pub(crate) fn initialize(boot: &boot_https::Config) -> Result<(), &'static str> 
         roots: vec![boot.root_der().to_vec()], limits: Limits { timeout_ms: 60_000, max_polls: 10_000_000, max_body: 65536 },
     };
     let key = supervisor.submit(make_work(b"/aluminos")).map_err(|_| "HTTP admission")?;
-    *SHARED.lock() = Some(Arc::new(Shared { supervisor: Arc::new(spin::Mutex::new(supervisor)),
+    *SHARED.lock() = Some(Arc::new(Shared { supervisor: Arc::new(crate::local_lock::LocalLock::new(supervisor)),
         owner: spin::Mutex::new(Owner { key, phase: 0, cancelled: false, headers: 0, body: Vec::new(), held: None }),
         cancel_work: spin::Mutex::new(Some(make_work(b"/smp-cancel"))),
         panic_work: spin::Mutex::new(Some(make_work(b"/smp-panic"))),
@@ -61,10 +61,10 @@ pub(crate) fn deliver() -> bool {
     if owner.held.is_some() {
         if owner.phase == 0 {
             if !s.blocked.load(Ordering::Acquire) { return true; }
-            if s.supervisor.lock().complete_delivery(owner.held.take().unwrap()).is_err() { return false; }
+            if s.supervisor.with(|state| state.complete_delivery(owner.held.take().unwrap())).is_err() { return false; }
         } else if owner.phase == 1 {
             if !s.live_blocked.load(Ordering::Acquire) { return true; }
-            if !s.supervisor.lock().cancel(owner.key) { return false; }
+            if !s.supervisor.with(|state| state.cancel(owner.key)) { return false; }
             owner.phase = 2;
         } else if owner.phase == 3 {
             if !s.live_blocked.load(Ordering::Acquire) { return true; }
@@ -72,18 +72,18 @@ pub(crate) fn deliver() -> bool {
             s.panic_requested.store(true, Ordering::Release);
         }
     }
-    if owner.phase == 2 && owner.cancelled && s.supervisor.lock().active() == 0 {
+    if owner.phase == 2 && owner.cancelled && s.supervisor.with(|state| state.active()) == 0 {
         s.cancel_ready.store(true, Ordering::Release);
         if !s.cancel_verified.load(Ordering::Acquire) { return true; }
-        if s.supervisor.lock().complete_delivery(owner.held.take().expect("held cancel header")).is_err() { return false; }
+        if s.supervisor.with(|state| state.complete_delivery(owner.held.take().expect("held cancel header"))).is_err() { return false; }
         s.live_blocked.store(false, Ordering::Release);
         let work = s.panic_work.lock().take().expect("panic request");
-        let Ok(key) = s.supervisor.lock().submit(work) else { return false; };
+        let Ok(key) = s.supervisor.with(|state| state.submit(work)) else { return false; };
         owner.key = key; owner.phase = 3; owner.headers = 0;
         return true;
     }
     for _ in 0..8 {
-        let delivery = s.supervisor.lock().take_completion();
+        let delivery = s.supervisor.with(|state| state.take_completion());
         let Some(delivery) = delivery else { break; };
         let c = delivery.completion();
         if c.key != owner.key { return false; }
@@ -97,11 +97,11 @@ pub(crate) fn deliver() -> bool {
             }
             Output::Terminal(Terminal::Complete) if owner.phase == 0 && owner.headers == 1 && owner.body == s.expected
                 && s.blocked.load(Ordering::Acquire) => {
-                if s.supervisor.lock().complete_delivery(delivery).is_err() { return false; }
-                if s.supervisor.lock().active() != 0 { return false; }
+                if s.supervisor.with(|state| state.complete_delivery(delivery)).is_err() { return false; }
+                if s.supervisor.with(|state| state.active()) != 0 { return false; }
                 s.live_blocked.store(false, Ordering::Release);
                 let work = s.cancel_work.lock().take().expect("cancel request");
-                let Ok(key) = s.supervisor.lock().submit(work) else { return false; };
+                let Ok(key) = s.supervisor.with(|state| state.submit(work)) else { return false; };
                 owner.key = key; owner.phase = 1; owner.headers = 0; owner.body.clear();
                 return true;
             }
@@ -110,16 +110,15 @@ pub(crate) fn deliver() -> bool {
             }
             Output::Terminal(Terminal::WorkerFailed) if owner.phase == 4 && owner.held.is_some()
                 && DESTROYED.load(Ordering::Acquire) && UNWIND_PEERS.load(Ordering::Acquire) => {
-                if s.supervisor.lock().complete_delivery(delivery).is_err() { return false; }
-                if s.supervisor.lock().complete_delivery(owner.held.take().unwrap()).is_err() { return false; }
-                let supervisor = s.supervisor.lock();
-                if !supervisor.closed() || supervisor.active() != 0 || supervisor.has_output() { return false; }
+                if s.supervisor.with(|state| state.complete_delivery(delivery)).is_err() { return false; }
+                if s.supervisor.with(|state| state.complete_delivery(owner.held.take().unwrap())).is_err() { return false; }
+                if s.supervisor.with(|supervisor| !supervisor.closed() || supervisor.active() != 0 || supervisor.has_output()) { return false; }
                 s.complete.store(true, Ordering::Release);
                 return true;
             }
             _ => return false,
         }
-        if s.supervisor.lock().complete_delivery(delivery).is_err() { return false; }
+        if s.supervisor.with(|state| state.complete_delivery(delivery)).is_err() { return false; }
     }
     true
 }
@@ -151,7 +150,7 @@ pub(crate) fn run(thread: &dyn Thread, scheduler: &Scheduler<'_, ClockIrq<'_>>,
                     || worker.probe_state().is_some() || !FixedNet::probe_drop_denied() {
                     return Err("HTTP failed owner destruction");
                 }
-                if !s.supervisor.lock().closed() { return Err("HTTP failure accounting missing"); }
+                if !s.supervisor.with(|state| state.closed()) { return Err("HTTP failure accounting missing"); }
                 caught = true;
                 continue;
             }

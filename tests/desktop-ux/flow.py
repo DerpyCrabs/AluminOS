@@ -635,9 +635,19 @@ class Flow:
                 raise audio_prefix.AudioContractError('native audio did not retire the complete fixed source')
             qualified['native_output']={'worker':worker,'frames':frames,'completed':completed,'nonzero':nonzero}
             return self.painted(frame,serial,view)
-        opened=self.open_file('arm-tone.wav','audio-open-output',played,timeout=45)
+        import media_controls
+        control={}
+        def ready(frame,serial,view):
+            if not self.painted(frame,serial,view):return False
+            try:control['point']=media_controls.play_button(frame,self.body(view))
+            except ValueError:return False
+            return True
+        opened=self.open_file('arm-tone.wav','audio-open',ready,timeout=45)
         view=opened['view']
-        try:return {'opened':opened,'waveform':str(waveform),'bytes':waveform.stat().st_size,
+        try:
+            self.action('audio-play-output',view,lambda:self.click(*control['point']),
+                lambda frame,serial,requests:played(frame,serial,view),timeout=45)
+            return {'opened':opened,'waveform':str(waveform),'bytes':waveform.stat().st_size,
                     'sha256_at_checkpoint':oracle.file_digest(waveform),'qualified':qualified,
                     'claim':'unchanged complete host waveform qualifier; native retirement/listening acceptance separate'}
         except BaseException as error:

@@ -1,4 +1,4 @@
-//! Direct native audio adapter for the explicit single-CPU browser profile.
+//! Direct native audio adapter confined to the browser's CPU0 home.
 //! The compiled platform callback worker owns the device. No engine-owner DMA
 //! wait, remote device access, daemon or native protocol is introduced.
 use alloc::boxed::Box;
@@ -16,11 +16,11 @@ struct NativeAudio {
     state:Cell<Run>,pending:Cell<bool>,submitted:Cell<u64>,completed:Cell<u64>,nonzero:Cell<u64>,
 }
 #[derive(Clone,Copy,PartialEq,Eq)] enum Run {Idle,Playing,Stopping,Failed}
-// SAFETY: the explicit launch has one CPU. Every entry authenticates CPU0,
+// SAFETY: every entry authenticates CPU0,
 // current foreground task and a minted live token before access; all Cell and
 // RefCell access is inside the existing interrupt mask and never yields. Only
 // the bound non-engine callback worker can borrow the DMA driver. Nothing is
-// removed/freed after publication. This does not authorize SMP device access.
+// removed/freed after publication. Other SMP homes cannot access this device.
 unsafe impl Sync for NativeAudio {}
 static AUDIO:AtomicPtr<NativeAudio>=AtomicPtr::new(core::ptr::null_mut());
 pub(crate) fn install(host:&'static BootstrapHost,driver:Driver) {
@@ -31,7 +31,7 @@ pub(crate) fn install(host:&'static BootstrapHost,driver:Driver) {
 fn audio()->Option<&'static NativeAudio>{
     crate::browser_guest::audio_thread_identity()?;
     // SAFETY: installed once from Box::leak before foreign startup, retained
-    // forever, and the single-CPU foreground context was authenticated above.
+    // forever, and the CPU0 foreground context was authenticated above.
     unsafe {AUDIO.load(Ordering::Acquire).as_ref()}
 }
 fn owned<R>(token:u64,f:impl FnOnce(&NativeAudio)->R)->Option<R>{

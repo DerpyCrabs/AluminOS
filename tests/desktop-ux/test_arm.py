@@ -223,7 +223,9 @@ class ArmProvisioning(unittest.TestCase):
         args=arm.build_command('/owned/runtime','/owned/run','/owned/fat')
         def value(name):return args[args.index(name)+1]
         self.assertEqual(value('-accel'),'kvm');self.assertEqual(value('-cpu'),'host')
-        self.assertEqual(value('-m'),'8192M');self.assertEqual(value('-smp'),'1')
+        self.assertEqual(value('-m'),'8192M');self.assertEqual(value('-smp'),'4')
+        single=arm.build_command('/owned/runtime','/owned/run','/owned/fat',cpus=1)
+        self.assertEqual(single[single.index('-smp')+1],'1')
         self.assertEqual(value('-display'),'none');self.assertIn('-S',args)
         self.assertIn('virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres=1920,yres=1080',args)
         self.assertIn('virtio-keyboard-pci,disable-legacy=on,disable-modern=off',args)

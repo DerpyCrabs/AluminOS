@@ -82,8 +82,8 @@ pub(crate) unsafe fn prepare(
     }
     let response = MP.response().ok_or("Limine MP response")?;
     let mp = response.cpus();
-    if mp.len() != 4 {
-        return Err("native x86 profile requires four CPUs");
+    if mp.is_empty() || mp.len() > CAPACITY {
+        return Err("native x86 CPU topology exceeds capacity");
     }
     let madt = aluminos_acpi::interrupts::Madt::parse(acpi.madt()).map_err(|_| "MADT")?;
     let processors: Vec<_> = mp
@@ -261,7 +261,7 @@ impl Running {
             )
             .map_err(|_| "console")?;
         }
-        writeln!(out,"AluminOS: SMP-HOST STARTED cpus=4 primary-runtime=retained mappings=shared roots=admitted").map_err(|_|"console")?;
+        writeln!(out,"AluminOS: SMP-HOST STARTED cpus={} primary-runtime=retained mappings=shared roots=admitted", self.boot.count).map_err(|_|"console")?;
         Ok(())
     }
     pub(crate) fn finish(self, out: &mut impl Write) -> Result<(), &'static str> {

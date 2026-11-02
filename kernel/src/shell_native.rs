@@ -75,7 +75,7 @@ pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u
  let Some((_,body_height))=crate::browser_input::view_content_size(width,height) else{return 0;};
  let resize=owner.state(|s|{
   let requested=aluminos_scene::Rect{x,y,width,height};
-  s.request_shell_bounds(id,requested)
+  s.request_shell_bounds(id,requested,|bytes|owner.ensure_heap(bytes))
  });
  let Some((window,generation))=resize else{return 0;};
  crate::browser_guest::native_failure(format_args!("shell-bounds id={id} x={x} y={y} width={width} height={height}"));

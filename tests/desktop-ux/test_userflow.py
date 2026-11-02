@@ -5,8 +5,9 @@ import unittest
 import flow
 import userflow
 import run_x86
+import arm
 import socket
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import oracle
 from test_listing_ready import scene, BOUNDS
 
@@ -36,6 +37,7 @@ class Userflow(unittest.TestCase):
         self.assertEqual(len(oracle.row_centers((width,height,bytes(pixels)),oracle.body_bounds(BOUNDS))),2)
 
     def test_gateway_admission_reuses_retired_connection_not_live_listener(self):
+        self.assertIs(arm.require_port,run_x86.require_port)
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             listener.bind(('127.0.0.1',0));port=listener.getsockname()[1];listener.listen()
@@ -46,6 +48,21 @@ class Userflow(unittest.TestCase):
                 self.assertEqual(client.recv(1),b'')
                 connection.close()
         run_x86.require_port(port,True)
+
+    def test_audio_pcm_checks_do_not_require_a_visual_content_revision(self):
+        with tempfile.TemporaryDirectory(dir=flow.ROOT/'target') as directory:
+            root=Path(directory);(root/'vm/flow').mkdir(parents=True)
+            (root/'vm/flow/result.json').write_text(json.dumps({'target':'x86_64','stages':[]}))
+            (root/'gateway.log').write_text('')
+            rows=[{'action_id':name,'name':name,'sent_ns':1,'phase':'finished','status':'passed'}
+                  for name in ('image-open','audio-open','audio-play-output')]
+            (root/'vm/flow/actions.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            def timing(action,*args):
+                return {'valid':True,'input_to_scanout_ms':10 if action['name']=='image-open' else None}
+            with patch.object(userflow.guest_timing,'summarize',side_effect=timing):
+                self.assertTrue(userflow.summarize(root)['measurement_passed'])
+            with patch.object(userflow.guest_timing,'summarize',return_value={'valid':True,'input_to_scanout_ms':None}):
+                self.assertFalse(userflow.summarize(root)['measurement_passed'])
 
     def test_failed_actions_never_enter_latency_statistics(self):
         with tempfile.TemporaryDirectory(dir=flow.ROOT/'target') as directory:

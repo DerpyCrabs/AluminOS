@@ -7,3 +7,5 @@ edition = "2024"
 aluminos-platform = { path = "../../kernel/platform" }
 [dev-dependencies]
 aluminos-acpi = { path = "../../firmware/acpi" }
+
+spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }

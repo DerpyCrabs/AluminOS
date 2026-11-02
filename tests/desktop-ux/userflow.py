@@ -55,7 +55,9 @@ def summarize(run):
     for row in rows:
         duration=row['guest'].get('input_to_scanout_ms')
         if row['guest']['valid'] and duration is not None:scanout_groups.setdefault(row['name'],[]).append(duration)
-    measured=bool(rows) and all(row['guest']['valid'] and row['guest'].get('input_to_scanout_ms') is not None for row in rows)
+    # PCM/audio checks have their own completion oracle, not a content revision.
+    measured_rows=[row for row in rows if row['name'] in ('second-library','image-open','directory-Source','directory-CopyTarget','directory-root')]
+    measured=bool(measured_rows) and all(row['guest']['valid'] and row['guest'].get('input_to_scanout_ms') is not None for row in measured_rows)
     return {'schema':2,'measurement_passed':measured,
             'scanout_groups':{name:{'n':len(v),'median_ms':statistics.median(v),'min_ms':min(v),'max_ms':max(v)} for name,v in scanout_groups.items()},'target':result['target'],'stages':[{k:s.get(k) for k in ('stage','status','error')} for s in result['stages']],
             'actions':rows,'groups':groups,'observer_wall_ms':result.get('sampling_totals_ms'),

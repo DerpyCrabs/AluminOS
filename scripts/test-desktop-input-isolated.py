@@ -33,11 +33,11 @@ def mode_geometry_matches(serial,width,height,frame_size):
         and re.search(rf'output-mode width={width} height={height}(?=\s|$)',serial) is not None)
 
 KVM_CPU='host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
-TCG_CPU='Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce'
+TCG_CPU='Nehalem-v1,tcg-tsc-deadline=on,tcg-tsc-deadline-smp=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce'
 def launch_profile(contract):
     fields=dict(line.split('=',1) for line in contract.splitlines() if '=' in line)
     accelerator=fields.get('accelerator','tcg')
-    if fields.get('cpus')!='1' or fields.get('memory')!='8192MiB':raise ValueError('closed desktop geometry required')
+    if fields.get('cpus')!='4' or fields.get('memory')!='8192MiB':raise ValueError('closed desktop geometry required')
     if (accelerator,fields.get('cpu')) not in (('kvm',KVM_CPU),('tcg',TCG_CPU)):
         raise ValueError('unsupported desktop CPU/accelerator combination')
     return accelerator,fields['cpu']
@@ -139,7 +139,7 @@ def main():
         spawn('fixture',[sys.executable,'-B',str(out/'fixture.py'),'serve_desktop_media',str(out/'https')],fixture_env)
         wait_for(lambda:(out/'https/ready').exists(),10,'private HTTPS fixture')
         args=[str(a.qemu),'-machine','pc-q35-8.2,acpi=on','-accel',accelerator,'-cpu',cpu,
-            '-device','isa-debug-exit,iobase=0xf4,iosize=0x04','-m','8192M','-smp','1','-display','gtk,zoom-to-fit=on','-monitor','none','-nic','none','-no-reboot',
+            '-device','isa-debug-exit,iobase=0xf4,iosize=0x04','-m','8192M','-smp','4','-display','gtk,zoom-to-fit=on','-monitor','none','-nic','none','-no-reboot',
             '-drive',f'if=pflash,format=raw,readonly=on,file={out}/CODE.fd','-drive',f'if=pflash,format=raw,file={out}/VARS.fd',
             '-drive',f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{out}/fat','-device','virtio-blk-pci,drive=esp',
             '-device','virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off','-vga','none',

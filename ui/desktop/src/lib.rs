@@ -558,6 +558,15 @@ impl Desktop {
             Rect { x: 0, y: bottom as i32, width: self.width, height: self.height - bottom },
         ])
     }
+    /// Contiguous storage needed to preserve the current reader before reuse.
+    /// Includes row padding, matching the snapshot allocation exactly.
+    pub fn content_snapshot_bytes(&self, id: WindowId) -> Result<usize, Error> {
+        let window=self.windows.iter().find(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        match &self.scene.get(window.content)?.content {
+            Content::Image(image)=>image.stride().checked_mul(image.height() as usize).ok_or(Error::InvalidFrame),
+            _=>Ok(0),
+        }
+    }
     /// Preserve the displayed pixels while retiring an application's backing
     /// allocation. This is an ownership transition, not a presentation: geometry,
     /// format and scene contents stay identical, with independently owned bytes.

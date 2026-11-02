@@ -21,6 +21,7 @@ import time
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import strict_stop
+from ports import require_port
 metrics_spec=importlib.util.spec_from_file_location('desktop_ux_arm_metrics',Path(__file__).with_name('metrics.py'))
 metrics=importlib.util.module_from_spec(metrics_spec);metrics_spec.loader.exec_module(metrics)
 
@@ -98,7 +99,7 @@ def inspect(assets,platform_root=PLATFORM,candidate=None,trial_store=None):
         'cpuinfo':Path('/proc/cpuinfo').read_text(),'kvm_api_version':api,'kvm_enabled_attestation':'query-kvm required at actual launch',
         'wall_ns':time.time_ns(),'monotonic_ns':time.monotonic_ns(),'inputs':rows,
         'shell_assets':{str(p.relative_to(assets)):sha(p) for p in sorted(assets.rglob('*')) if p.is_file()},
-        'profile':{'case':'browser-desktop-media','shell':True,'input_probe':False,'guest_mib':8192,'guest_cpus':1,
+        'profile':{'case':'browser-desktop-media','shell':True,'input_probe':False,'guest_mib':8192,'guest_cpus':4,
             'accelerator':'kvm','cpu':'host','display':'none','local_desktop_feature':False,'verbose_diagnostics':True,
             'automatic_library_launch':False,'local_desktop_raster_demand_growth':False,
             'comparison':'per-platform current behavior; diagnostic/auto-launch/heap policy differs from x86 local desktop',
@@ -142,11 +143,12 @@ def build(assets,output,platform_root=PLATFORM,candidate=None,trial_store=None):
     record(output/'image.json',result);print(json.dumps(result,indent=2))
     return result
 
-def build_command(runtime,run,fat,width=1920,height=1080):
+def build_command(runtime,run,fat,width=1920,height=1080,cpus=4):
+    if type(cpus) is not int or cpus not in (1,4):raise ValueError("desktop CPU count must be 1 or 4")
     runtime,run,fat=map(lambda p:Path(p).resolve(),(runtime,run,fat))
     if not 1<=width<=0xffffffff or not 1<=height<=0xffffffff:raise ValueError('invalid GPU extent')
     return [str(runtime/'qemu-system-aarch64'),'-machine','virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
-        '-accel','kvm','-cpu','host','-m','8192M','-smp','1','-display','none','-serial','stdio','-monitor','none','-nic','none','-no-reboot','-S',
+        '-accel','kvm','-cpu','host','-m','8192M','-smp',str(cpus),'-display','none','-serial','stdio','-monitor','none','-nic','none','-no-reboot','-S',
         '-drive',f'if=pflash,format=raw,readonly=on,file={runtime}/CODE.fd','-drive',f'if=pflash,format=raw,file={run}/VARS.fd',
         '-drive',f'format=raw,readonly=on,file=fat:ro:{fat}',
         '-device',f'virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres={width},yres={height}',
@@ -198,18 +200,18 @@ def diagnostic_deadline():
 
 class Session:
     """ARM lifecycle around the shared Session protocol; owns exactly one VM."""
-    def __init__(self,runtime,run,fat,http_log,width=1920,height=1080,stop=None):
+    def __init__(self,runtime,run,fat,http_log,width=1920,height=1080,stop=None,cpus=4):
         self.stop=stop if stop is not None else strict_stop.StopState()
         self.run_created=False
         self.process=None;self.adapter=None;self.mode_peer=None;self.files=[];self.closed=False
         if not self.stop.enabled:
-            self._start(runtime,run,fat,http_log,width,height);return
-        try:self._start(runtime,run,fat,http_log,width,height)
+            self._start(runtime,run,fat,http_log,width,height,cpus);return
+        try:self._start(runtime,run,fat,http_log,width,height,cpus)
         except BaseException as error:
             self.stop.fail(error,'Session.startup')
             self.close()
             raise
-    def _start(self,runtime,run,fat,http_log,width,height):
+    def _start(self,runtime,run,fat,http_log,width,height,requested_cpus):
         self.run=ignored(run);self.run.mkdir(parents=True,exist_ok=False)
         self.run_created=True
         self.runtime=Path(runtime).resolve();self.process=None;self.adapter=None;self.mode_peer=None;self.files=[];self.closed=False
@@ -226,9 +228,9 @@ class Session:
         shutil.copyfile(self.runtime/'VARS.fd',self.run/'VARS.fd');(self.run/'VARS.fd').chmod(0o600)
         self.configuration={'target':'aarch64','run':str(self.run),'qmp':str(self.run/'qmp.sock'),
             'serial':str(self.run/'serial.log'),'http_log':str(Path(http_log).resolve()),'vnc':str(self.run/'vnc.sock')}
-        argv=build_command(self.runtime,self.run,fat,width,height);record(self.run/'argv.json',argv)
+        argv=build_command(self.runtime,self.run,fat,width,height,requested_cpus);record(self.run/'argv.json',argv)
         record(self.run/'launch.json',{'host':platform.node(),'host_cpus':os.cpu_count(),'loadavg':Path('/proc/loadavg').read_text().strip(),
-            'width':width,'height':height,'guest_cpus':1,'memory_mib':8192,'cpu':'host','accelerator':'kvm',
+            'width':width,'height':height,'guest_cpus':requested_cpus,'memory_mib':8192,'cpu':'host','accelerator':'kvm',
             'input':'QMP absolute tablet+keyboard','frontend':'headless PPM guest scanout, no host compositor/scaling',
             'adapter_sha256':sha(__file__),'runtime_manifest_sha256':sha(self.runtime/'manifest.json'),
             'normal_profile_asymmetries':{'verbose_diagnostics':True,'auto_library_launch':False,'local_raster_demand_growth':False}})
@@ -261,12 +263,15 @@ class Session:
                 'mice':self.call('query-mice'),'pci':self.call('query-pci')}
             record(self.run/'qmp-preflight.json',preflight) # Raw evidence before validation.
             cpus=preflight['cpus']
-            if not isinstance(cpus,list) or len(cpus)!=1 or not isinstance(cpus[0],dict):
-                raise ValueError('unique actual vCPU0 required')
-            cpu=cpus[0];tid=cpu.get('thread-id')
-            if type(cpu.get('cpu-index')) is not int or cpu['cpu-index']!=0 or type(tid) is not int or not 0<tid<=0x7fffffff:
-                raise ValueError('invalid actual vCPU0 thread identity')
-            self.vcpu_threads=(tid,)
+            if not isinstance(cpus,list) or len(cpus)!=requested_cpus or any(not isinstance(cpu,dict) for cpu in cpus):
+                raise ValueError('actual CPU topology does not match requested count')
+            if any(type(cpu.get('cpu-index')) is not int or type(cpu.get('thread-id')) is not int
+                   or not 0<cpu['thread-id']<=0x7fffffff for cpu in cpus):
+                raise ValueError('invalid actual vCPU thread identity')
+            if sorted(cpu['cpu-index'] for cpu in cpus)!=list(range(requested_cpus)):
+                raise ValueError('duplicate or missing vCPU index')
+            self.vcpu_threads=tuple(cpu['thread-id'] for cpu in cpus)
+            if len(set(self.vcpu_threads))!=requested_cpus:raise ValueError('duplicate vCPU thread identity')
             # Bind PID/TID/start identities before cont; no sampler thread yet.
             self.cpu_sampler=metrics.Sampler(self.process.pid,self.run/'metrics.jsonl',self.vcpu_threads)
             record(self.run/'session.json',self.configuration)
@@ -398,9 +403,9 @@ class Session:
         for stream in self.files:stream.close()
         result['loadavg']=Path('/proc/loadavg').read_text().strip();record(self.run/'cleanup.json',result)
 
-def run_flow(image_json,backend,runtime,output,width=1920,height=1080,strict_stop_plan=None,strict_stop_plan_sha256=None):
+def run_flow(image_json,backend,runtime,output,width=1920,height=1080,strict_stop_plan=None,strict_stop_plan_sha256=None,cpus=4,stages=None):
     invocation={'image':str(Path(image_json).resolve()),'backend':str(Path(backend).resolve()),
-                'runtime':str(Path(runtime).resolve()),'output':str(Path(output).resolve()),'width':width,'height':height}
+                'runtime':str(Path(runtime).resolve()),'output':str(Path(output).resolve()),'width':width,'height':height,'cpus':cpus,'stages':stages}
     try:stop=strict_stop.admit(strict_stop_plan,strict_stop_plan_sha256,invocation,Path(__file__).parent)
     except BaseException as error:
         # Bad explicit metadata cannot claim/create an output directory. Retain
@@ -412,10 +417,10 @@ def run_flow(image_json,backend,runtime,output,width=1920,height=1080,strict_sto
             try:print(json.dumps({'strict_stop':error.strict_stop_receipt}),file=sys.stderr)
             except BaseException:pass
         raise
-    if not stop.enabled:return _run_flow(image_json,backend,runtime,output,width,height)
+    if not stop.enabled:return _run_flow(image_json,backend,runtime,output,width,height,cpus=cpus,stages=stages)
     result=None
     try:
-        result=_run_flow(image_json,backend,runtime,output,width,height,stop)
+        result=_run_flow(image_json,backend,runtime,output,width,height,stop,cpus=cpus,stages=stages)
         return result
     except BaseException as error:
         stop.fail(error,'run_flow')
@@ -431,7 +436,7 @@ def run_flow(image_json,backend,runtime,output,width=1920,height=1080,strict_sto
                 record(destination/'strict-stop.json',stop.receipt())
             except BaseException as error:stop.teardown_error(error,'run_flow.receipt')
 
-def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None):
+def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None,cpus=4,stages=None):
     import http.client
     import socket
     import ssl
@@ -460,8 +465,8 @@ def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None
             time.sleep(.05)
     for name,expected in image['fat_files'].items():
         if sha(source_fat/name)!=expected['sha256']:raise ValueError('built image changed: '+name)
-    for port in (origin.port,18444):
-        with socket.socket() as available:available.bind(('127.0.0.1',port))
+    require_port(origin.port)
+    require_port(18444,reuse_address=True)
     try:
         env=environment(Path(runtime).resolve());env.pop('LD_LIBRARY_PATH',None);env['NODE_ENV']='production'
         env['CONFIG_PATH']=str(backend/'config.json');env['PORT']=str(origin.port)
@@ -491,14 +496,16 @@ def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None
         wait(tls_ready,'owned authenticated HTTPS gateway')
         record(output/'owned-processes.json',{name:child.pid for name,child in children})
         record(output/'executed-sources.json',{str(path.relative_to(ROOT)):sha(path) for path in
-            (Path(__file__),Path(__file__).with_name('flow.py'),Path(__file__).with_name('oracle.py'),Path(__file__).with_name('display.py'),Path(__file__).with_name('metrics.py'),gateway)})
+            (Path(__file__),Path(__file__).with_name('flow.py'),Path(__file__).with_name('oracle.py'),Path(__file__).with_name('display.py'),Path(__file__).with_name('metrics.py'),Path(__file__).with_name('ports.py'),Path(__file__).with_name('topology.py'),Path(__file__).with_name('media_controls.py'),gateway)})
         flow=load_flow()
-        with Session(runtime,output/'vm',fat,output/'gateway.log',width,height,**({'stop':stop} if stop is not None else {})) as session:
+        with Session(runtime,output/'vm',fat,output/'gateway.log',width,height,cpus=cpus,**({'stop':stop} if stop is not None else {})) as session:
             spec=importlib.util.spec_from_file_location('desktop_ux_display',Path(__file__).with_name('display.py'))
             display=importlib.util.module_from_spec(spec);spec.loader.exec_module(display)
             session.mode_peer=display.negotiate(session,width,height,require_shell_paint=True)
+            import topology
+            record(session.run/'topology.json',topology.validate(session.serial(),session.call('query-cpus-fast'),cpus))
             with session.cpu_sampler:
-                result=flow.run(session,backend/'library',config['origin'],output/'vm/flow')
+                result=flow.run(session,backend/'library',config['origin'],output/'vm/flow',stages)
             failed=[row['stage'] for row in result['stages'] if row['status']!='passed']
             if failed:
                 if stop is not None:
@@ -546,6 +553,8 @@ if __name__=='__main__':
     p.add_argument('--candidate');p.add_argument('--trial-store',type=Path)
     p=sub.add_parser('runtime');p.add_argument('--output',type=Path,required=True)
     p=sub.add_parser('run');p.add_argument('--image',type=Path,required=True);p.add_argument('--backend',type=Path,required=True);p.add_argument('--runtime',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--cpus',type=int,choices=(1,4),default=4)
+    p.add_argument('--stages',help='affected subset; initial and cleanup always run')
     p.add_argument('--strict-stop-plan',type=Path);p.add_argument('--strict-stop-plan-sha256')
     args=parser.parse_args()
     if args.mode=='inspect':
@@ -553,4 +562,7 @@ if __name__=='__main__':
         out=ignored(args.output);out.parent.mkdir(parents=True,exist_ok=True);record(out,result)
     elif args.mode=='build':build(args.assets,args.output,candidate=args.candidate,trial_store=args.trial_store)
     elif args.mode=='runtime':freeze_runtime(args.output)
-    else:print(json.dumps(run_flow(args.image,args.backend,args.runtime,args.output,strict_stop_plan=args.strict_stop_plan,strict_stop_plan_sha256=args.strict_stop_plan_sha256),indent=2))
+    else:
+        result=run_flow(args.image,args.backend,args.runtime,args.output,strict_stop_plan=args.strict_stop_plan,strict_stop_plan_sha256=args.strict_stop_plan_sha256,cpus=args.cpus,stages=args.stages)
+        print(json.dumps(result,indent=2))
+        sys.exit(0 if all(row['status']=='passed' for row in result['stages']) else 1)

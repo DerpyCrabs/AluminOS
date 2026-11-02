@@ -15,13 +15,13 @@ class Isolation(unittest.TestCase):
         q.close()
         self.assertTrue(q.s.closed)
     def test_accelerator_is_explicit_and_never_falls_back_to_emulation(self):
-        base='memory=8192MiB\ncpus=1\n'
+        base='memory=8192MiB\ncpus=4\n'
         self.assertEqual(isolated.launch_profile(base+'accelerator=kvm\ncpu='+isolated.KVM_CPU),('kvm',isolated.KVM_CPU))
         self.assertEqual(isolated.launch_profile(base+'cpu='+isolated.TCG_CPU),('tcg',isolated.TCG_CPU))
         for text in (base+'accelerator=kvm\ncpu='+isolated.TCG_CPU,
                      base+'accelerator=tcg\ncpu='+isolated.KVM_CPU,
                      base+'accelerator=kvm\ncpu=host',
-                     'memory=8192MiB\ncpus=4\naccelerator=kvm\ncpu='+isolated.KVM_CPU):
+                     'memory=8192MiB\ncpus=2\naccelerator=kvm\ncpu='+isolated.KVM_CPU):
             with self.assertRaises(ValueError):isolated.launch_profile(text)
     def test_mode_ack_does_not_authorize_the_previous_scanout_or_viewport(self):
         serial='output-mode width=2366 height=1273 viewport=960x604\nShell viewport view=2 width=2366 height=1273\n'

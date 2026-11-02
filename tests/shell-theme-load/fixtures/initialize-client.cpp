@@ -9,7 +9,8 @@
 #include "source/personality/browser-shell/ThemeLoadDiagnostic.h"
 using u64=uint64_t;using u32=uint32_t;using std::move;
 static bool forbid_allocation;static unsigned allocation_attempts,logs,theme_calls,palette_calls,vm_calls,heap_calls,page_calls,closes;
-static unsigned trace_calls;
+static unsigned trace_calls,cache_calls;
+namespace Web::Fetch::Fetching {void set_http_memory_cache_enabled(bool enabled){assert(enabled);++cache_calls;}}
 namespace AluminOSShell::Trace {
 enum Kind { ViewCreate=4 };
 void record(Kind kind,u64 view) { assert(kind==ViewCreate && (view==7 || view==8));++trace_calls; }
@@ -87,11 +88,13 @@ int main(int argc,char**argv){
     assert(!allocation_attempts);
     if(invalid){assert(status==1&&!output&&last_view==7&&theme_calls==0&&logs==0&&vm_calls==0);return 0;}
     if(!theme_error){
+        assert(cache_calls==EXPECT_CACHE);
         assert(logs==0&&last_view==8&&theme_calls==1&&palette_calls==1&&vm_calls==1&&heap_calls==1&&page_calls==1);
         if(page_exception)assert(status==6&&!output&&retired_views.count==1&&views.count==0&&collection_requested&&closes==1);
         else assert(status==0&&output==&slots[0]&&output->id==8&&views.count==1&&retired_views.count==0&&!collection_requested&&closes==0);
         return 0;
     }
+    assert(cache_calls==0);
     assert(status==5&&!output&&last_view==7&&theme_calls==1&&palette_calls==0&&vm_calls==0&&heap_calls==0&&page_calls==0&&views.count==0&&retired_views.count==0&&!collection_requested&&closes==0);
     assert(logs==1&&!strncmp(message,"AluminOS-shell-theme-load-error ",31)&&strchr(message,'\n'));
     assert(field("view")==8&&field("width")==800&&field("height")==600&&field("last-view")==7);

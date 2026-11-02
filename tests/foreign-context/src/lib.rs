@@ -118,3 +118,43 @@ fn rdtscp_identity_requires_installed_exact_cpu_and_foreground() {
     assert!(!interrupt::foreground_aux_matches(usize::MAX, 0xa110_0000, 0));
     assert!(!interrupt::foreground_aux_matches(255, 0xa110_00ff, 0));
 }
+
+#[cfg(test)]
+mod arch {
+    pub mod runtime {
+        use std::cell::Cell;
+        std::thread_local! {static MASKED:Cell<bool>=const{Cell::new(false)};}
+        pub fn masked()->bool {MASKED.get()}
+        pub fn with_local_interrupts_masked<R>(operation:impl FnOnce()->R)->R {
+            struct Restore(bool);
+            impl Drop for Restore {fn drop(&mut self){MASKED.set(self.0);}}
+            let _restore=Restore(MASKED.replace(true));
+            operation()
+        }
+    }
+}
+#[cfg(test)]
+#[path="../../../kernel/src/local_lock.rs"]
+mod local_lock;
+
+#[test]
+fn local_lock_masks_before_access_and_releases_before_restoring_interrupts() {
+    let state=local_lock::LocalLock::new(0);
+    assert!(!arch::runtime::masked());
+    state.with(|value| {assert!(arch::runtime::masked());*value+=1;});
+    assert!(!arch::runtime::masked());
+    arch::runtime::with_local_interrupts_masked(|| {
+        state.with(|value| {assert!(arch::runtime::masked());*value+=1;});
+        assert!(arch::runtime::masked());
+    });
+    let failure=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+        state.with(|_| {assert!(arch::runtime::masked());panic!("owned transaction failure")})));
+    assert!(failure.is_err());assert!(!arch::runtime::masked());
+    assert_eq!(state.with(|value|*value),2);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {scope.spawn(||for _ in 0..1000 {state.with(|value| {
+            assert!(arch::runtime::masked());*value+=1;
+        });});}
+    });
+    assert_eq!(state.with(|value|*value),4002);
+}

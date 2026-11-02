@@ -1019,6 +1019,9 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_navigation_fixture.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/board-network-clock/test_clock.py")))?;
+    if std::env::consts::ARCH == "x86_64" {
+        checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_x86.py")))?;
+    }
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-workspace")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
@@ -1185,8 +1188,13 @@ fn host_checks(root: &Path) -> Result<()> {
         "tests/desktop-ux/test_clipboard_completion.py", "tests/desktop-ux/test_fixture_admission.py",
         "tests/desktop-ux/test_listing_ready.py", "tests/desktop-ux/test_listing_navigation.py",
         "tests/desktop-ux/test_strict_stop.py", "tests/desktop-ux/test_audio_prefix.py", "tests/desktop-ux/test_audio_baseline.py",
-        "tests/desktop-ux/test_retirement.py"] {
+        "tests/desktop-ux/test_retirement.py",
+        "tests/desktop-ux/test_topology.py", "tests/desktop-ux/test_deadline.py",
+        "tests/desktop-ux/test_media_controls.py", "tests/desktop-ux/test_userflow.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
+    }
+    if std::env::consts::ARCH == "x86_64" {
+        checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_x86.py")))?;
     }
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
     checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-workspace")))?;
@@ -1275,7 +1283,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
     if matches!(selected_case,Some(ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("video/combined requires one explicit reviewed target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }
-        if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp)) {
+        if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp|ImageCase::BrowserDesktopMedia)) {
             return Err("x86 SMP profile has no retained Host adapter".into());
         }
     }
@@ -1455,7 +1463,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").arg(source.join("xtask/prepare_desktop_media.py"))
             .arg(&selection.commands).arg(&selection.assets).arg(inputs.join("desktop-media-inputs")).args(["--target",&target]))?;
         fs::write(invocation.join("desktop-media-selection.json"),serde_json::to_vec_pretty(&serde_json::json!({
-            "origin":selection.origin,"url":xtask::desktop_media::URL,"endpoint":"10.0.2.2:18444","memory_mib":8192,"cpus":1,"audio":selection.audio,
+            "origin":selection.origin,"url":xtask::desktop_media::URL,"endpoint":"10.0.2.2:18444","memory_mib":8192,"cpus":4,"test_cpus":[1],"audio":selection.audio,
         }))?)?;
     }
     if selected_case.is_some_and(ImageCase::uses_browser_audio) {

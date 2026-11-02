@@ -19,6 +19,26 @@ not inject diagnostic code into the application. The backend and TLS gateway
 are host processes owned by the runner. The user's server on port3001 and the
 reference checkout remain untouched.
 
+## CPU topology
+
+The ordinary desktop image includes SMP on both architectures. QEMU defaults to
+four vCPUs. Both `run_x86.py` and `arm.py run` accept `--cpus 1` for the single-CPU
+regression check; reuse the exact same image and fixture, with a fresh output
+path. `scripts/run-local-desktop.py` has the same default and override.
+The build continues through `scripts/remote.sh`; there is no separate UP image.
+
+Each run saves `topology.json` after matching QEMU CPU indices against the guest's
+completed `SMP ONLINE` count and mask. ARM CPU sampling includes every vCPU thread.
+Both adapters accept `--stages userflow,menus,compositor-progress,audio`; initial
+readiness and cleanup remain mandatory. PCM qualification explicitly clicks Play
+in the admitted audio window and checks the complete source waveform/retirement.
+Audio completion does not claim a visual content-revision latency.
+
+Desktop device callbacks and ordinary foreign pthreads retain CPU0 affinity.
+Native HTTP work uses CPU2 when available and CPU0 with one vCPU. Four online
+CPUs do not imply four-way JavaScript execution or fourfold application startup
+speed. Browser/window execution isolation remains a separate scheduling concern.
+
 ## Preparation and execution
 
 Run ARM tests and guests on Sparks. Run x86 tests and guests on mind. Do not run

@@ -69,7 +69,7 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
 #[cfg(all(feature="test-browser-gpu",not(feature="test-browser-gpu-smp"),not(feature="test-browser-audio")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
 
-#[cfg(feature="test-browser-gpu-smp")]
+#[cfg(all(feature="test-browser-gpu-smp",not(feature="test-browser-desktop-media")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-smp-launch-contract.txt");
 
 /// Finite focused native-runtime gate budget; TCG is protocol evidence only.

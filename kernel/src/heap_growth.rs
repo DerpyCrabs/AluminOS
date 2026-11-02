@@ -21,16 +21,17 @@ pub enum Error {
 /// Metadata OOM and lease failures are recoverable, without publishing a region.
 ///
 /// # Safety
-/// Call on the sole bootstrap CPU or sole affine non-SMP engine after startup,
-/// with interrupts masked, outside Host callbacks and allocator entry, with no
-/// ISR/fault/SMP allocation, yield, concurrent growth or reentrancy. Native
+/// Call with local interrupts masked, outside Host callbacks and allocator
+/// entry, with no ISR/fault allocation, yield or reentrancy. Other CPUs may
+/// allocate or grow concurrently: Frames grants disjoint exclusive leases and
+/// heap publication serializes metadata changes with acquire/release exclusion. Native
 /// service ABI entry is permitted with no Host/allocator lock held: growth must
 /// invoke no foreign code and retain every incoming producer's ownership. `frames`
 /// must be the authentic permanently retained FrameOwner's static borrow; its
 /// verified normal WB RW/NX mappings must remain unchanged forever. `heap` must
 /// be the initialized global allocator. No aliases may access the acquired RAM.
-/// Keep these execution restrictions after growth; the heap lock is not an
-/// IRQ masking or SMP ownership protocol.
+/// Every CPU must preserve the retained coherent mappings. The heap and frame
+/// locks protect metadata, not callers holding external aliases into the RAM.
 pub unsafe fn grow(
     heap: &'static BootstrapHeap,
     frames: &'static Frames,

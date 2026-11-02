@@ -126,6 +126,7 @@ mod native_surfaces;
 mod personality_threads;
 #[cfg(feature="test-browser")]
 mod thread_affinity;
+mod local_lock;
 #[cfg(feature="test-browser-smp")]
 mod browser_smp;
 #[cfg(feature="native-smp")]

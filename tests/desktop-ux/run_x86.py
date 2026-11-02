@@ -18,10 +18,11 @@ HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 import x86
 from metrics import Sampler
+from ports import require_port
 
 ROOT=HERE.parents[1]
 # Helper pins are independent of the authenticated guest image.
-FLOW_SHA='71ec13412c64626114a000156de2afa273f5d25f93785ef0f5fa7cdbb8a0ee56'
+FLOW_SHA='ea15fa70d59ddcb626012bce4c077e1b155e84855a68d0a049d0b0dc08d9d37c'
 ORACLE_SHA='13ee951e2532a8e6db62936179d22abfbace5f4753f9bd9c0dbf1bc8f747b052'
 DISPLAY_SHA='8a3d51534f2b5100ac09951b0f19f1e9f5715c5a66d952be0fbdbec045b3d813'
 
@@ -56,12 +57,6 @@ def freeze_image(invocation,destination):
     authenticate(destination)
 
 
-def require_port(port, reuse_address=False):
-    with socket.socket() as check:
-        if reuse_address:check.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-        check.bind(('127.0.0.1',port))
-
-
 def run(args):
     x86.require_mind_lane()
     image,fixture,output,bundle=(Path(p).resolve() for p in (args.image,args.fixture,args.output,args.bundle))
@@ -82,7 +77,7 @@ def run(args):
     require_port(18444,reuse_address=True)
     output.mkdir(parents=True,exist_ok=False)
     executed=output/'executed';executed.mkdir()
-    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','frame_layout.py','guest_timing.py','userflow.py','window_progress.py','menus.py','http_cache.py')]
+    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','frame_layout.py','guest_timing.py','userflow.py','window_progress.py','menus.py','http_cache.py','topology.py','media_controls.py','ports.py')]
     helpers += [ROOT/'xtask/https_fixture.py',ROOT/'tests/desktop-media/audio_oracle.py',ROOT/'apps/derp/image_oracle.py',ROOT/'apps/derp/prepare_media.py']
     for helper in helpers:shutil.copyfile(helper,executed/helper.name)
     x86.record(executed/'manifest.json',{helper.name:x86._provision.sha(helper) for helper in helpers})
@@ -130,10 +125,13 @@ def run(args):
             except OSError:
                 if gateway.poll() is not None or time.monotonic()>deadline:raise RuntimeError('owned TLS gateway startup failed')
                 time.sleep(.1)
-        session=x86.Session(bundle,output/'vm',output/'fat',1920,1080,requests_log=output/'gateway.log')
+        session=x86.Session(bundle,output/'vm',output/'fat',1920,1080,requests_log=output/'gateway.log',cpus=args.cpus)
         session.display_peer=display.negotiate(session,1920,1080)
         print(json.dumps({'owned_run':str(output),'qemu_pid':session.process.pid,'flow_output':str(session.run/'flow')}),flush=True)
-        tids=[row['thread-id'] for row in session.call('query-cpus-fast')]
+        import topology
+        cpus=session.call('query-cpus-fast')
+        x86.record(output/'topology.json',topology.validate(session.serial(),cpus,args.cpus))
+        tids=[row['thread-id'] for row in cpus]
         with Sampler(session.process.pid,output/'host-metrics.jsonl',tids,interval=1.0):
             result=flow.run(session,fixture/'library',prepared['origin'],session.run/'flow',args.stages)
         x86.record(output/'result.json',result)
@@ -146,6 +144,9 @@ def run(args):
             raise RuntimeError('selected desktop stage failed; see result.json')
         print(json.dumps({'stages':[(row['stage'],row['status']) for row in result['stages']]}),flush=True)
         return result
+    except Exception:
+        if session: session.diagnostic_state('desktop-run')
+        raise
     finally:
         if session:session.close()
         cleanup={}
@@ -162,6 +163,7 @@ def run(args):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('image','fixture','output','bundle'):parser.add_argument('--'+name,type=Path,required=True)
+    parser.add_argument('--cpus',type=int,choices=(1,4),default=4,help='virtual CPUs; one CPU exercises scheduler contention')
     parser.add_argument('--stages',help='affected subset; initial and cleanup always run')
     args=parser.parse_args();result=run(args)
     sys.exit(0 if all(s['status']=='passed' for s in result['stages']) else 1)

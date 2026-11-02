@@ -10,8 +10,8 @@ pub(crate) const REQUESTS: usize = 32;
 pub(crate) const DATA: usize = 128;
 pub(crate) const RESERVATION: usize = REQUESTS + DATA;
 pub(crate) struct Channel {
-    supervisor: Arc<spin::Mutex<Supervisor>>,
-    owner: spin::Mutex<Option<&'static BrowserOwner>>,
+    supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>,
+    owner: crate::local_lock::LocalLock<Option<&'static BrowserOwner>>,
     epoch: AtomicU64,
     token: WaitToken,
     finished: AtomicBool,
@@ -24,22 +24,22 @@ static LAUNCHED: AtomicBool = AtomicBool::new(false);
 impl Channel {
     pub(crate) fn launch(host: &'static BootstrapHost, net: NativeNet, config: aluminos_network::Config, home: usize, stamp: u64) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
-        let channel = Arc::new(Self { supervisor: Arc::new(spin::Mutex::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
-            owner: spin::Mutex::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.irq(), #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool::new(false) });
+        let channel = Arc::new(Self { supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
+            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.irq(), #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool::new(false) });
         *JOB.lock() = Some(Job { channel: channel.clone(), host, net: net.into_fixed(home).map_err(|_| ())?, config, stamp });
         crate::browser_smp::notify_home(home);
         Ok(channel)
     }
     pub(crate) fn attach(&self, owner: &'static BrowserOwner) {
         owner.assert_owner();
-        assert!(self.owner.lock().replace(owner).is_none());
+        assert!(self.owner.with(|slot|slot.replace(owner)).is_none());
     }
     fn wake_worker(&self) {
         if self.epoch.fetch_add(1, Ordering::Release) == u64::MAX { crate::browser_guest::smp_fatal(); }
         crate::browser_smp::homes().current().expect("HTTP sender home").wake(&self.token, true);
     }
     fn notify_owner(&self) {
-        let owner = *self.owner.lock();
+        let owner = self.owner.with(|slot|*slot);
         if let Some(owner) = owner {
             owner.notify_http();
             #[cfg(feature="test-worker-panic")]
@@ -57,28 +57,28 @@ impl Channel {
         self.notify_owner();
     }
     pub(crate) fn submit(&self, work: Work) -> Result<Key, Error> {
-        let result = self.supervisor.lock().submit(work).map_err(|_| Error::Capacity);
+        let result = self.supervisor.with(|state| state.submit(work)).map_err(|_| Error::Capacity);
         if result.is_ok() { self.wake_worker(); }
         result
     }
     pub(crate) fn cancel(&self, key: Key) {
-        self.supervisor.lock().cancel(key);
+        self.supervisor.with(|state| state.cancel(key));
         self.wake_worker(); self.notify_owner();
     }
     pub(crate) fn shutdown(&self) {
-        self.supervisor.lock().shutdown();
+        self.supervisor.with(|state| state.shutdown());
         self.wake_worker(); self.notify_owner();
     }
-    pub(crate) fn take(&self) -> Option<Delivery> { self.supervisor.lock().take_completion() }
+    pub(crate) fn take(&self) -> Option<Delivery> { self.supervisor.with(|state| state.take_completion()) }
     pub(crate) fn acknowledge(&self, delivery: Delivery) {
-        if self.supervisor.lock().complete_delivery(delivery).is_err() { crate::browser_guest::smp_fatal(); }
+        if self.supervisor.with(|state| state.complete_delivery(delivery)).is_err() { crate::browser_guest::smp_fatal(); }
         self.wake_worker();
     }
-    pub(crate) fn retired(&self) -> bool { self.supervisor.lock().retired() }
+    pub(crate) fn retired(&self) -> bool { self.supervisor.with(|state| state.retired()) }
     #[cfg(feature="test-smp-http-stress")]
     pub(crate) fn probe_retirement(&self) -> (usize, usize, bool, bool) {
-        let supervisor = self.supervisor.lock();
-        (supervisor.active(), supervisor.pending(), supervisor.cancellation().is_some(), supervisor.retired())
+        self.supervisor.with(|supervisor|
+            (supervisor.active(), supervisor.pending(), supervisor.cancellation().is_some(), supervisor.retired()))
     }
     pub(crate) fn finished(&self) -> bool { self.finished.load(Ordering::Acquire) }
     pub(crate) fn irq_observation(&self) -> Option<aluminos_platform::IrqObservation> { self.irq.map(|i| i.observe()) }
@@ -114,10 +114,8 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
             Err(_) => { drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
         };
         if result.published != 0 { channel.notify_owner(); }
-        let (closed, pending, cancelling) = {
-            let supervisor = channel.supervisor.lock();
-            (supervisor.closed(), supervisor.pending() != 0, supervisor.cancellation().is_some())
-        };
+        let (closed, pending, cancelling) = channel.supervisor.with(|supervisor|
+            (supervisor.closed(), supervisor.pending() != 0, supervisor.cancellation().is_some()));
         if closed && worker.quiescent() {
             drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(0);
         }
