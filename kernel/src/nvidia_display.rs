@@ -2,7 +2,7 @@
 //! These records grant no register, connector, routing or memory ownership.
 #![forbid(unsafe_code)]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Error {Length,Identity,Signal,Clock}
+pub enum Error {Length,Identity,Signal,Clock,Resources}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Signal {Tmds,DisplayPort}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -48,4 +48,39 @@ impl OutputCaps {
             protocol:word(resource,16),dcb_index:word(resource,36),pixel_clock_limit_hz:limit,
             dongle_flags,dongle_clock_hz})
     }
+}
+
+/// Physical heads from SYSTEM_GET_NUM_HEADS, with CLIENT filtering disabled.
+/// The C67D SOR owner mask represents eight heads; reject wider configurations.
+pub fn head_count(parameters:&[u8])->Result<u32,Error> {
+    if parameters.len()!=12 {return Err(Error::Length);}
+    if word(parameters,0)!=0 || word(parameters,4)!=0 {return Err(Error::Identity);}
+    let count=word(parameters,8);
+    if !(1..=8).contains(&count) {return Err(Error::Resources);}
+    Ok(count)
+}
+
+/// Assign an unused transmitter through RM's crossbar, never by connector index.
+/// Exclusions reserve earlier assignments until their heads become active.
+pub fn assign_sor(display:u32,excluded:u8)->Result<[u8;80],Error> {
+    if display.count_ones()!=1 || excluded&!15!=0 {return Err(Error::Identity);}
+    let mut p=[0;80];p[4..8].copy_from_slice(&display.to_le_bytes());p[8]=excluded;
+    Ok(p)
+}
+/// A single-stream assignment must identify exactly one non-excluded SOR in
+/// both the legacy map and the tagged map. A numeric SOR is not ownership alone.
+pub fn assigned_sor(p:&[u8],display:u32,excluded:u8)->Result<u32,Error> {
+    if p.len()!=80 {return Err(Error::Length);}
+    if display.count_ones()!=1 || word(p,0)!=0 || word(p,4)!=display || p[8]!=excluded
+        || word(p,12)!=0 || word(p,16)!=0 || p[20]!=0 || excluded&!15!=0 {return Err(Error::Identity);}
+    let mut selected=None;
+    for i in 0..4 {
+        let legacy=word(p,24+i*4);let mask=word(p,40+i*8);let kind=word(p,44+i*8);
+        if legacy!=mask {return Err(Error::Resources);}
+        if mask&display!=0 {
+            if kind!=1 || excluded&(1<<i)!=0 || selected.is_some() {return Err(Error::Resources);}
+            selected=Some(i as u32);
+        }
+    }
+    selected.ok_or(Error::Resources)
 }

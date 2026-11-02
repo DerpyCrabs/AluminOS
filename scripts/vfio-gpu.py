@@ -266,6 +266,37 @@ def validate_display_inventory(lines):
         raise RuntimeError('Missing capabilities for connected display')
 
 
+def validate_display_engine(lines):
+    engines = [re.fullmatch(r'AluminOS: NVIDIA display-engine class=c670 core-class=c67d '
+                            r'heads=([0-9]+) common-caps=(0x[0-9a-f]+) engine-caps=(0x[0-9a-f]+) '
+                            r'alloc-free=verified', line)
+               for line in lines if line.startswith('AluminOS: NVIDIA display-engine ')]
+    if len(engines) != 1 or engines[0] is None:
+        raise RuntimeError('Missing display engine lifetime evidence')
+    heads, common, engine = engines[0].groups()
+    if not 1 <= int(heads) <= 8 or max(int(common, 16), int(engine, 16)) > 255:
+        raise RuntimeError('Invalid display engine capabilities')
+    connected = next(int(line.rsplit('=', 1)[1], 16) for line in lines
+                     if line.startswith('AluminOS: NVIDIA displays '))
+    observed, used_sors = 0, set()
+    for line in lines:
+        if not line.startswith('AluminOS: NVIDIA route '):
+            continue
+        m = re.fullmatch(r'AluminOS: NVIDIA route id=(0x[0-9a-f]+) sor=([0-9]+) '
+                         r'assignment=readback-verified', line)
+        if m is None:
+            raise RuntimeError('Invalid display route evidence')
+        display, sor = int(m[1], 16), int(m[2])
+        if not display or display & (display - 1) or display & ~connected or display & observed:
+            raise RuntimeError('Duplicate or disconnected display route')
+        if sor >= 4 or sor in used_sors:
+            raise RuntimeError('Duplicate or invalid SOR')
+        observed |= display
+        used_sors.add(sor)
+    if observed != connected:
+        raise RuntimeError('Missing readback for display route')
+
+
 def validate_native_result(code, serial):
     lines = serial.splitlines()
     required = ['AluminOS: LAUNCH contract=verified',
@@ -291,7 +322,8 @@ def validate_native_result(code, serial):
     if not 1 <= polls <= 10_000_000 or (polls < 10_000_000 and elapsed < 5_000_000_000):
         raise RuntimeError('GPU fault wait did not reach either bounded timeout')
     validate_display_inventory(lines)
-    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=14 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
+    validate_display_engine(lines)
+    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=15 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]
     if len(memory) != 1 or memory[0] is None:
@@ -411,7 +443,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, fourteen RM objects allocated/freed, dynamic display discovery and raw EDID checksum/timing decoding, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, fifteen RM objects allocated/freed, dynamic display discovery and raw EDID checksum/timing decoding, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

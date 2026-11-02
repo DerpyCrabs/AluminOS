@@ -40,11 +40,12 @@ class AssignmentTests(unittest.TestCase):
                  'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',
                 'AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified',
                  'AluminOS: TEST PASS']
-        lines.insert(1, 'AluminOS: NVIDIA RM objects=14 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
+        lines.insert(1, 'AluminOS: NVIDIA RM objects=15 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
         lines.insert(2, 'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token=0x10001 method-bytes=20480')
         lines.append('AluminOS: NVIDIA CE IRQ source=gsp-table vector=7 delivered=1 acknowledged=verified')
         lines.append('AluminOS: NVIDIA recovery fault=unmapped-input va=0x300000 mmu-events=1 fence-timeout=verified polls=10000000 elapsed-ns=1000 buffers=unchanged vram=unchanged channel=recreated retry=copy-fence-irq-verified')
         lines.append('AluminOS: NVIDIA displays supported=0xff00 connected=0x0')
+        lines.append('AluminOS: NVIDIA display-engine class=c670 core-class=c67d heads=4 common-caps=0x2f engine-caps=0x24 alloc-free=verified')
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)
         for code, text in [(0, serial), (35, serial), (None, serial),
@@ -122,6 +123,23 @@ class AssignmentTests(unittest.TestCase):
                       [inventory, monitor.replace('pixel-clock=74250000', 'pixel-clock=0')]]:
             with self.subTest(lines=lines), self.assertRaises(RuntimeError):
                 v.validate_display_inventory([*lines, output])
+
+    def test_display_engine_requires_unique_complete_routes(self):
+        engine = 'AluminOS: NVIDIA display-engine class=c670 core-class=c67d heads=2 common-caps=0x8 engine-caps=0x0 alloc-free=verified'
+        inventory = 'AluminOS: NVIDIA displays supported=0xff00 connected=0x600'
+        a = 'AluminOS: NVIDIA route id=0x200 sor=3 assignment=readback-verified'
+        b = 'AluminOS: NVIDIA route id=0x400 sor=1 assignment=readback-verified'
+        v.validate_display_engine([engine, inventory, a, b])
+        for lines in [[inventory, a, b], [engine, engine, inventory, a, b],
+                      [engine, inventory, a], [engine, inventory, a, a, b],
+                      [engine, inventory, a, b.replace('sor=1', 'sor=3')],
+                      [engine, inventory, a, b.replace('sor=1', 'sor=4')],
+                      [engine, inventory, a, b.replace('id=0x400', 'id=0x800')],
+                      [engine.replace('heads=2', 'heads=0'), inventory, a, b],
+                      [engine.replace('heads=2', 'heads=9'), inventory, a, b],
+                      [engine.replace('common-caps=0x8', 'common-caps=0x100'), inventory, a, b]]:
+            with self.subTest(lines=lines), self.assertRaises(RuntimeError):
+                v.validate_display_engine(lines)
 
     def test_native_probe_rejects_other_boot_contract_before_artifact_access(self):
         with tempfile.TemporaryDirectory() as tmp:

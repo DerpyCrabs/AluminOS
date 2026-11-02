@@ -64,3 +64,51 @@ fn nvidia_display_rejects_mismatched_truncated_or_overflowing_records() {
         assert_eq!(OutputCaps::decode(0x800,&d,&bad,&r,Some(&a)),Err(Error::Clock));
     }
 }
+#[test]
+fn nvidia_display_heads_are_bounded_by_method_owner_mask() {
+    for n in 1..=8 {
+        let mut p=[0;12];word(&mut p,8,n);assert_eq!(display::head_count(&p),Ok(n));
+    }
+    for n in [0,9,u32::MAX] {
+        let mut p=[0;12];word(&mut p,8,n);assert_eq!(display::head_count(&p),Err(Error::Resources));
+    }
+    for offset in [0,4] {
+        let mut p=[0;12];word(&mut p,8,2);word(&mut p,offset,1);
+        assert_eq!(display::head_count(&p),Err(Error::Identity));
+    }
+    assert_eq!(display::head_count(&[0;11]),Err(Error::Length));
+    assert_eq!(display::head_count(&[0;13]),Err(Error::Length));
+}
+
+fn assignment(index:usize,excluded:u8)->[u8;80] {
+    let mut p=display::assign_sor(0x400,excluded).unwrap();
+    word(&mut p,24+index*4,0x400);word(&mut p,40+index*8,0x400);word(&mut p,44+index*8,1);p
+}
+#[test]
+fn nvidia_display_routes_follow_firmware_assignment_not_connector_order() {
+    for i in 0..4 {
+        let excluded=15&!(1<<i);let p=assignment(i,excluded);
+        assert_eq!(display::assigned_sor(&p,0x400,excluded),Ok(i as u32));
+    }
+    for id in [0,3,u32::MAX] {assert_eq!(display::assign_sor(id,0),Err(Error::Identity));}
+    assert_eq!(display::assign_sor(0x400,16),Err(Error::Identity));
+}
+#[test]
+fn nvidia_display_rejects_missing_duplicate_or_reserved_routes() {
+    let p=assignment(2,0);
+    assert_eq!(display::assigned_sor(&p[..79],0x400,0),Err(Error::Length));
+    assert_eq!(display::assigned_sor(&display::assign_sor(0x400,0).unwrap(),0x400,0),Err(Error::Resources));
+    for kind in [0,2,3,u32::MAX] {
+        let mut bad=p;word(&mut bad,44+2*8,kind);
+        assert_eq!(display::assigned_sor(&bad,0x400,0),Err(Error::Resources));
+    }
+    let mut bad=p;word(&mut bad,24+2*4,0x800);
+    assert_eq!(display::assigned_sor(&bad,0x400,0),Err(Error::Resources));
+    let mut bad=p;word(&mut bad,24,0x400);word(&mut bad,40,0x400);word(&mut bad,44,1);
+    assert_eq!(display::assigned_sor(&bad,0x400,0),Err(Error::Resources));
+    assert_eq!(display::assigned_sor(&assignment(2,4),0x400,4),Err(Error::Resources));
+    for offset in [0,4,8,12,16,20] {
+        let mut bad=p;word(&mut bad,offset,1);
+        assert_eq!(display::assigned_sor(&bad,0x400,0),Err(Error::Identity));
+    }
+}

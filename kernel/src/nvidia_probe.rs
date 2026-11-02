@@ -86,6 +86,8 @@ pub struct Evidence {
     pub copy_irq:u32,
     pub fault_wait:(u32,u64),
     pub displays:(u32,u32),
+    pub display_engine:(u32,u8,u8),
+    pub routes:alloc::vec::Vec<(u32,u32)>,
     pub outputs:alloc::vec::Vec<crate::nvidia_display::OutputCaps>,
     pub monitors:alloc::vec::Vec<(u32,usize,aluminos_display::edid::Edid)>,
 }
@@ -476,6 +478,30 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,device_handle,display_handle,0x73,&[]).map_err(Error::GspInit)?;
     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
     check_rm_reply(&reply,&request)?;sequence+=1;
+    // Only instantiate the display class whose method interface we implement.
+    let request=crate::nvidia_gsp_init::rm_control(sequence,client,device_handle,0x800292,&[0;804]).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    for class in [0xc670,0xc67d] {
+        if !crate::nvidia_gsp_init::class_supported(&reply[96..900],class).map_err(Error::GspInit)? {return Err(HostError::Invalid.into());}
+    }
+    let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x730101,&[0;2]).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    let common_caps=reply[97];
+    let engine_handle=0xc100c670;
+    let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,device_handle,engine_handle,0xc670,&[]).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x730102,&[0;12]).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    let engine_counts=crate::nvidia_display::head_count(&reply[96..108]).map_err(Error::DisplayCaps)?;
+    let request=crate::nvidia_gsp_init::rm_control(sequence,client,engine_handle,0x50700709,&[0;8]).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    if reply[96..100]!=[0;4] {return Err(HostError::Invalid.into());}
+    let display_engine=(engine_counts,common_caps,reply[100]);
     let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x730107,&[0;12]).map_err(Error::GspInit)?;
     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
     check_rm_reply(&reply,&request)?;sequence+=1;
@@ -529,6 +555,34 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         monitors.push((id,bytes,edid));
     }
 
+    let mut routes=alloc::vec::Vec::new();
+    let mut excluded=0u8;
+    for output in &outputs {
+        if output.resource_type!=2 {return Err(HostError::Unsupported.into());}
+        let sor=if common_caps&8!=0 {
+            let params=crate::nvidia_display::assign_sor(output.display,excluded).map_err(Error::DisplayCaps)?;
+            let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x731152,&params).map_err(Error::GspInit)?;
+            let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+            check_rm_reply(&reply,&request)?;sequence+=1;
+            crate::nvidia_display::assigned_sor(&reply[96..176],output.display,excluded).map_err(Error::DisplayCaps)?
+        } else {
+            if output.resource_index>=4 || excluded&(1<<output.resource_index)!=0 {return Err(HostError::Unsupported.into());}
+            output.resource_index
+        };
+        // Read back the independent resource query after assigning the crossbar.
+        let mut params=[0u8;56];params[4..8].copy_from_slice(&output.display.to_le_bytes());
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x73028b,&params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        if reply[96..100]!=[0;4] || reply[100..104]!=output.display.to_le_bytes()
+            || reply[104..108]!=sor.to_le_bytes() || reply[108..112]!=2u32.to_le_bytes() {
+            return Err(HostError::Invalid.into());
+        }
+        excluded|=1<<sor;routes.push((output.display,sor));
+    }
+    let request=crate::nvidia_gsp_init::rm_free(sequence,client,device_handle,engine_handle).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
     let request=crate::nvidia_gsp_init::rm_free(sequence,client,device_handle,display_handle).map_err(Error::GspInit)?;
     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
     check_rm_reply(&reply,&request)?;sequence+=1;
@@ -761,7 +815,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait, displays, monitors, outputs })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait, displays, monitors, outputs, display_engine, routes })
 }
 
 #[cfg(not(test))]

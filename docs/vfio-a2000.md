@@ -327,3 +327,23 @@ Both native cycles: `target/remote-evidence/mind/run.0WnE5O51/`. Host regression
 `target/remote-evidence/mind/run.VC5ITlyC/`. Updated output-capability validators
 also passed against both saved native serial logs, with successful host outcomes.
 Reproduce using the same `host-test` and `run --case nvidia` commands above.
+
+## Native display engine and crossbar ownership
+
+The probe now checks C670/C67D availability before allocating the display engine,
+queries its caps and physical head count, and assigns connected SOR outputs via
+RM's crossbar when advertised. Each assignment excludes earlier reservations,
+checks both returned routing maps and is independently read back through
+`SPECIFIC_OR_GET_INFO`. Fixed-routing devices use their reported resource index.
+The display engine is freed before the common display object and GSP teardown.
+These assignments are temporary until a head is actively driving the output;
+there is still no display command channel, scanout or visible-image claim.
+
+Both complete native cycles passed in `target/remote-evidence/mind/run.jJbu5HEV/`:
+four heads and a firmware-selected SOR 0 for the connected monitor. Regression
+suite: `target/remote-evidence/mind/run.70fIBBTC/`. Updated engine/route validators
+also passed on both saved serial logs; transcript:
+`target/a2000-research/display-routing-revalidation.txt`.
+The failed non-null C670 allocation is retained in `run.WfrH1m1T`; the corrected
+empty-parameter allocation follows NVIDIA's MIT modeset API usage. The intermediate
+engine-only two-cycle run is retained in `run.nrqjRQfb`.
