@@ -42,6 +42,7 @@ class AssignmentTests(unittest.TestCase):
                  'AluminOS: TEST PASS']
         lines.insert(1, 'AluminOS: NVIDIA RM objects=9 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
         lines.insert(2, 'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token=0x10001 method-bytes=20480')
+        lines.append('AluminOS: NVIDIA CE IRQ source=gsp-table vector=7 delivered=1 acknowledged=verified')
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)
         for code, text in [(0, serial), (35, serial), (None, serial),
@@ -53,6 +54,11 @@ class AssignmentTests(unittest.TestCase):
                            (33, serial.replace('enable-submit-disable', 'not-scheduled')),
                            (33, serial.replace('fence=a2000001', 'fence=0')),
                            (33, serial.replace('delivered=2', 'delivered=0')),
+                           (33, serial.replace('vector=7', 'vector=256')),
+                           (33, serial.replace('delivered=1', 'delivered=0')),
+                           (33, serial.replace('acknowledged=verified', 'acknowledged=not-tested')),
+                           (33, serial+'\n'+lines[-1]),
+                           (33, '\n'.join(line for line in lines if not line.startswith('AluminOS: NVIDIA CE IRQ '))),
                            (33, serial.replace('masked=verified', 'masked=not-tested')),
                            (33, serial.replace('ack-rearm=verified', 'ack-rearm=not-tested')),
                            (33, serial.replace('disabled=verified', 'disabled=not-tested')),

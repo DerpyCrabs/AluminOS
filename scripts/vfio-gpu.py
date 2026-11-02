@@ -217,6 +217,11 @@ def validate_native_result(code, serial):
                 'AluminOS: TEST PASS']
     if code != 33 or any(lines.count(line) != 1 for line in required) or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError(f'Native A2000 probe failed (exit {code}); inspect serial.log')
+    interrupts = [re.fullmatch(r'AluminOS: NVIDIA CE IRQ source=gsp-table vector=([0-9]+) '
+                               r'delivered=1 acknowledged=verified', line)
+                  for line in lines if line.startswith('AluminOS: NVIDIA CE IRQ ')]
+    if len(interrupts) != 1 or interrupts[0] is None or int(interrupts[0][1]) >= 256:
+        raise RuntimeError('Missing native CE completion interrupt evidence')
     memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=9 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]
@@ -337,7 +342,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, nine RM objects allocated/freed, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm. See outcome.json for pass/fail; CE completion interrupts and GPU workload error recovery are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, nine RM objects allocated/freed, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table. See outcome.json for pass/fail; GPU workload error recovery is not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

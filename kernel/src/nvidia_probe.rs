@@ -23,6 +23,7 @@ pub enum Error {
     GspCounter {head:u32,tail:u32,hardware_tail:u32},
     RmReply {function:u32,header:[u32;24]},
     Channel {method_bytes:usize,status:u32},
+    CopyIrq {count:u64,leaf:[u32;8],top:u32},
     Irq {expected:u64,count:u64,leaf:u32,top:u32},
     CopyTimeout {fence:u32,userd:[u32;4]},
     RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
@@ -78,6 +79,7 @@ pub struct Evidence {
     pub gsp: (usize,u32),
     pub vram: (u64,u64),
     pub channel: (u32,usize),
+    pub copy_irq:u32,
 }
 
 #[cfg(not(test))]
@@ -537,6 +539,11 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     check_rm_reply(&reply,&request)?;sequence+=1;
     let class_engine=u32::from_le_bytes(reply[100..104].try_into().unwrap());
     if u32::from_le_bytes(reply[104..108].try_into().unwrap())!=0xc7b5 {return Err(HostError::Invalid.into());}
+    let request=crate::nvidia_gsp_init::rm_control(sequence,client,subdevice_handle,0x20800a5c,&[0;2112]).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    // MC_ENGINE_IDX_CE2 is 17, distinct from RM's COPY2 engine type (11).
+    let copy_irq=crate::nvidia_gsp_init::notification_vector(&reply[96..2208],17).map_err(Error::GspInit)?;
     let push=crate::nvidia_ce::round_trip(class_engine).map_err(|_|HostError::Invalid)?;
     let entry=crate::nvidia_ce::entry(crate::nvidia_ce::PUSH,push.len()).map_err(|_|HostError::Invalid)?;
     for (offset,words) in [(0,&push[..]),(4096,&entry[..])] {
@@ -554,7 +561,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         check_rm_reply(&reply,&request)?;sequence+=1;
         if enabled==1 {
             channel_buffer.before_doorbell();
-            submit_copy(&device,host,memory_extent.0+65536,work_token,&transfer_buffer)?;
+            copy_with_irq(&device,host,&domain,memory_extent.0+65536,work_token,&transfer_buffer,copy_irq)?;
             verify_copy_vram(&device,memory_extent.0)?;
         }
     }
@@ -661,7 +668,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes) })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq })
 }
 
 #[cfg(not(test))]
@@ -1054,6 +1061,51 @@ fn verify_msi(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::Boot
     regs.write32(0x610,u32::MAX)?;regs.write32(0x400,1)?;regs.write32(0,1)?;
     device.disable_msi(route)?;
     if leaf&1!=0 {regs.write32(0x200,1)?;}
+    regs.write32(0x608,top)?;
+    result
+}
+
+#[cfg(all(not(test),target_arch="x86_64"))]
+fn copy_with_irq(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    domain:&crate::dma::Domain<'_, '_>,instance:u64,token:u32,
+    data:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,vector:u32)->Result<(),Error> {
+    use aluminos_acpi::host::{Host,HostError};
+    if vector>=256 {return Err(HostError::Invalid.into());}
+    let bank=vector as usize/32;let pair=bank&!1;let bit=1u32<<(vector%32);let subtree=1u32<<(vector/64);
+    let mut regs=device.bar_window(0,0xb81000,4096)?;
+    let top=regs.read32(0x608)?;
+    let saved=[regs.read32(0x200+pair*4)?,regs.read32(0x204+pair*4)?];
+    regs.write32(0x610,u32::MAX)?;
+    for i in pair..pair+2 {regs.write32(0x400+i*4,u32::MAX)?;}
+    regs.write32(bank*4,bit)?;regs.write32(0x200+bank*4,bit)?;
+    let route=device.enable_msi(domain)?;
+    let initial=route.binding.count();
+    regs.write32(0x608,subtree)?;
+    drop(regs);
+    let copy_result=submit_copy(device,host,instance,token,data);
+    let mut regs=device.bar_window(0,0xb81000,4096)?;
+    let result=(|| {
+        copy_result?;
+        let start=host.now_ns();
+        for _ in 0..1_000_000 {
+            if route.binding.count()!=initial {break;}
+            if host.now_ns().checked_sub(start).ok_or(HostError::Internal)?>=100_000_000 {break;}
+            core::hint::spin_loop();
+        }
+        regs.write32(0x610,u32::MAX)?;
+        let mut pending=[0;8];for (i,v) in pending.iter_mut().enumerate() {*v=regs.read32(i*4)?;}
+        let count=route.binding.count().checked_sub(initial).ok_or(HostError::Internal)?;
+        if count!=1 || pending[bank]&bit==0 {
+            return Err(Error::CopyIrq {count,leaf:pending,top:regs.read32(0x600)?});
+        }
+        Ok(())
+    })();
+    regs.write32(0x610,u32::MAX)?;
+    for i in pair..pair+2 {regs.write32(0x400+i*4,u32::MAX)?;}
+    regs.write32(bank*4,bit)?;
+    if regs.read32(bank*4)?&bit!=0 {return Err(HostError::Mapping.into());}
+    device.disable_msi(route)?;
+    for (i,v) in saved.iter().enumerate() {regs.write32(0x200+(pair+i)*4,*v)?;}
     regs.write32(0x608,top)?;
     result
 }

@@ -20,12 +20,12 @@ fn nvidia_ce_round_trip_uses_virtual_addresses_and_releases_fence_last() {
                 assert_eq!(mode&0x180,0x180,"linear source and destination");
                 assert_eq!(regs[0x418/4],65536);
                 assert_eq!((regs[0x400/4],regs[0x408/4]),(0,0));
-                launches.push((regs[0x404/4],regs[0x40c/4],(mode>>3)&3));
+                launches.push((regs[0x404/4],regs[0x40c/4],(mode>>3)&3,(mode>>5)&3));
             }
         }
         cursor+=count;
     }
-    assert_eq!(launches,[(0x240000,0x200000,0),(0x200000,0x250000,1)]);
+    assert_eq!(launches,[(0x240000,0x200000,0,0),(0x200000,0x250000,1,2)]);
     assert_eq!(regs[0],0x1c7b5);
     assert_eq!((regs[0x240/4],regs[0x244/4],regs[0x248/4]),(0,0x260000,ce::FENCE_VALUE));
     assert_eq!(words[words.len()-2]&0xfff,0x300/4);

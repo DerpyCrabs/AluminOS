@@ -409,3 +409,24 @@ pub fn class_supported(parameters:&[u8],class:u32)->Result<bool> {
     if count>200 {return Err(Error::Bounds);}
     Ok((0..count).any(|i|read32(parameters,4+i*4)==class))
 }
+
+/// R615 INTERNAL_INTR_GET_KERNEL_TABLE: 128 padded 16-byte entries followed
+/// by seven aligned subtree masks. Match the engine uniquely before routing.
+pub fn notification_vector(parameters:&[u8],engine:u16)->Result<u32> {
+    if parameters.len()!=2112 {return Err(Error::Bounds);}
+    let count=read32(parameters,0) as usize;
+    if count>128 {return Err(Error::Bounds);}
+    let mut found=None;
+    for i in 0..count {
+        let offset=4+i*16;
+        if u16::from_le_bytes(parameters[offset..offset+2].try_into().unwrap())==engine {
+            if found.replace(read32(parameters,offset+12)).is_some() {return Err(Error::Bounds);}
+        }
+    }
+    let vector=found.ok_or(Error::Bounds)?;
+    // GA106 exposes eight 32-bit leaf registers, two leaves per subtree.
+    if vector>=256 {return Err(Error::Bounds);}
+    let category=u64::from_le_bytes(parameters[2072..2080].try_into().unwrap());
+    if category&!15!=0 || category&(1u64<<(vector/64))==0 {return Err(Error::Bounds);}
+    Ok(vector)
+}

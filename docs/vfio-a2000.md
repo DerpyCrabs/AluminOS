@@ -111,7 +111,7 @@ response (896 bytes on this A2000), authenticated `EXEC_HS_BINARY`, normal
 suspend, FWSEC-SB, Booter Unload, WPR2 removal, and post-FLR GFW completion.
 The native implementation has no Linux/DRM interface. Register and wire facts
 come from NVIDIA's MIT source; firmware binaries retain their separate license.
-CE completion IRQ delivery and GPU workload error recovery remain unverified; the later
+GPU workload error recovery remains unverified; the later
 copy milestone below verifies GPU mappings and fences.
 
 Firmware is pinned to **615.78.08**, including the matching separate `ucodes`
@@ -213,7 +213,7 @@ the inverse pattern left by the earlier CPU test. This establishes actual GPU
 translation and copy execution, not just acceptance of a page-directory pointer.
 The wait is bounded; unexpected timeout retains all DMA backing and records
 fence and USERD positions. Orderly channel teardown, GSP unload and final FLR
-still precede reclamation. CE completion IRQ delivery and recovery after an injected workload
+still precede reclamation. Recovery after an injected workload
 fault remain required before claiming stage 3.
 
 Hardware evidence: `target/remote-evidence/mind/run.jR63HG6d/` (both complete
@@ -244,3 +244,19 @@ logs; hashes/results are in `target/a2000-research/msi-revalidation.json`.
 Host regression evidence: `target/remote-evidence/mind/run.Kpt3nvTD/`.
 The failed first register-window attempt remains in
 `target/remote-evidence/mind/run.ObIqnEU6/`.
+
+
+## Copy completion interrupts
+
+The last C7B5 transfer now requests a nonblocking interrupt as well as the
+flushed fence release. The driver queries GSP's kernel interrupt table, validates
+its bounds and notification subtree, and uniquely resolves the COPY2 engine.
+Only that source is enabled during submission. Acceptance requires one CPU IRQ,
+the matching GPU pending bit, correct fence/data, and successful W1C clearing.
+The A2000 reports vector 7; this value is discovered rather than hardcoded.
+
+Hardware evidence: `target/remote-evidence/mind/run.pkmXFOy4/` (both host
+outcomes). Updated validator replay: `target/a2000-research/ce-irq-revalidation.json`.
+Host regression evidence: `target/remote-evidence/mind/run.GdzPBVsc/`.
+The exploratory runs remain at `run.zJobc2Lp` and `run.vZN6Zm32` under the same
+remote-evidence directory. Controlled workload faults and recovery still remain.

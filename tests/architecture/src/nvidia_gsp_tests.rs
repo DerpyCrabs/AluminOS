@@ -384,3 +384,28 @@ fn nvidia_class_query_rejects_truncation_and_ignores_unused_entries() {
     w(&mut params,0,201);assert!(init::class_supported(&params,0xc7b5).is_err());
     w(&mut params,0,u32::MAX);assert!(init::class_supported(&params,0xc7b5).is_err());
 }
+
+#[test]
+fn nvidia_gsp_notification_vector_requires_unique_engine_and_matching_subtree() {
+    let mut b=[0u8;2112];w(&mut b,0,2);
+    w(&mut b,4,15);w(&mut b,16,5);
+    w(&mut b,20,17);w(&mut b,32,7);q(&mut b,2072,1);
+    assert_eq!(init::notification_vector(&b,17),Ok(7));
+    w(&mut b,32,255);q(&mut b,2072,8);
+    assert_eq!(init::notification_vector(&b,17),Ok(255));
+    for case in 0..7 {
+        let mut bad=b;
+        match case {
+            0=>w(&mut bad,0,129),
+            1=>w(&mut bad,4,17), // ambiguous duplicate
+            2=>w(&mut bad,20,16), // missing engine
+            3=>w(&mut bad,32,256),
+            4=>w(&mut bad,32,u32::MAX), // firmware's absent-vector sentinel
+            5=>q(&mut bad,2072,1), // wrong notification subtree
+            6=>q(&mut bad,2072,24), // nonexistent subtree
+            _=>unreachable!(),
+        }
+        assert!(init::notification_vector(&bad,17).is_err(),"case {case}");
+    }
+    assert!(init::notification_vector(&b[..2111],17).is_err());
+}

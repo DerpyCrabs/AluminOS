@@ -15,7 +15,7 @@ pub enum Error { Class, Address, Length }
 fn header(method:u32,count:u32)->u32 {(1<<29)|(count<<16)|(method>>2)}
 
 /// Both transfers are virtual, non-pipelined, pitch-linear and system-flushed.
-/// Only the final transfer releases the one-word semaphore. No IRQ yet.
+/// Only the final transfer releases the one-word semaphore and nonblocking IRQ.
 pub fn round_trip(class_engine:u32)->Result<[u32;24],Error> {
     if class_engine&0xffff!=0xc7b5 || class_engine>>16>=31 {return Err(Error::Class);}
     Ok([header(0,1),class_engine,
@@ -24,7 +24,7 @@ pub fn round_trip(class_engine:u32)->Result<[u32;24],Error> {
         header(0x400,4),0,VRAM as u32,0,OUTPUT as u32,
         header(0x418,1),BYTES as u32,
         header(0x240,3),0,FENCE as u32,FENCE_VALUE,
-        header(0x300,1),0x18e])
+        header(0x300,1),0x1ce])
 }
 
 /// GPFIFO points into our 40-bit DMA VA contract; length is in dwords.
