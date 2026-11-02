@@ -8,6 +8,8 @@ pub enum Error {
     Host(aluminos_acpi::host::HostError),
     #[cfg(not(test))]
     Firmware(crate::nvidia_firmware::Error),
+    #[cfg(not(test))]
+    Vbios(crate::nvidia_vbios::Error),
     FalconConfig {source:aluminos_acpi::host::HostError,fbif:u32,ctl:u32,hwcfg2:u32},
     Data { address:u64, word:usize, expected:u32, observed:u32 },
 }
@@ -52,6 +54,7 @@ pub struct Evidence {
     pub boot0: u32,
     pub register_bytes: u64,
     pub command: u32,
+    pub vbios: (usize,usize,usize,u8,usize),
 }
 
 #[cfg(not(test))]
@@ -186,9 +189,23 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     device.enable_memory()?;
     let mut pmc=device.bar_window(0,0,4096)?;
     if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
+    drop(pmc);
+    *stage=crate::pci_device::ClaimStage::VbiosRead;
+    // PROM is read-only here. Keep each lease below the native mapping journal limit.
+    let mut rom=alloc::vec![0u8;0x100000];
+    for offset in (0..rom.len()).step_by(0x10000) {
+        let mut window=device.bar_window(0,0x300000+offset as u64,0x10000)?;
+        for i in (0..0x10000).step_by(4) {
+            rom[offset+i..offset+i+4].copy_from_slice(&window.read32(i)?.to_le_bytes());
+        }
+    }
+    *stage=crate::pci_device::ClaimStage::VbiosParse;
+    let vbios=crate::nvidia_vbios::Vbios::parse(&rom).map_err(Error::Vbios)?;
+    let fwsec=vbios.fwsec().map_err(Error::Vbios)?;
+    let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios })
 }
 
 #[cfg(not(test))]
