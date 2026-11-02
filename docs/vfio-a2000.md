@@ -550,3 +550,18 @@ now use the existing owned 32 MiB heap growth path: the earlier 8 MiB bootstrap
 heap could not allocate a full frame (`run.QCIoYFIU`, fatal-allocation RIP retained
 in failure-state.json). `run.wPmiVMzo` retains the notifier-slot handoff failure
 fixed before the passing run. All reports remain under ignored remote evidence.
+
+`nvidia-retained` is an explicit, separate regression case. `prepare` returns a
+live `Display` backed by authentic retained Device/Domain owners, GSP buffers,
+queues, command rings and scanout allocations. The boot caller then presents two
+Images and proves their source ownership is returned. It keeps all DMA owners
+live until VM exit; this case does not claim orderly GSP shutdown or UI/FPS.
+It initially scans black buffers and exposes the first discovered output to the
+single-output Display interface. Other outputs and their allocations stay owned.
+Reproduce: `scripts/remote.sh run --target x86_64 --case nvidia-retained --timeout 120`.
+Two cycles passed in `run.Dfiy8uNH`; host checks passed in `run.3xtP8k8n` and all
+19 VFIO validator tests passed. The original `nvidia` case also passed two cycles
+in `run.Kb6WFQjO`, including its full teardown. Reports are under ignored
+`target/remote-evidence/mind/`. UI/input integration, asynchronous firmware-event
+handling, fast DMA uploads and orderly shutdown of the retained session remain
+outstanding; a dropped published DMA buffer is quarantined, never freed live.

@@ -697,7 +697,26 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             namespace.roots, namespace.memory_windows, namespace.bus_windows, namespace.pci_reads).expect("serial failed");
         writeln!(console, "AluminOS: PCI inventory roots={} buses={} functions={} reads={}",
             namespace.inventory.roots, namespace.inventory.buses, namespace.inventory.functions, namespace.inventory.reads).expect("serial failed");
-        #[cfg(feature = "test-nvidia")]
+        #[cfg(feature="test-nvidia-retained")]
+        {
+            use aluminos_display::Display;
+            let mut output=namespace.nvidia_display.take().expect("retained NVIDIA display");
+            let info=output.info();
+            let mut frame=aluminos_scene::Frame::new(info.width(),info.height(),info.pitch()).expect("retained frame");
+            for index in 0..2 {
+                for pixel in frame.bytes_mut().chunks_exact_mut(4) {pixel.copy_from_slice(&[32+index*16,40,48,255]);}
+                let image=frame.freeze().expect("retained image");
+                let damage=[aluminos_display::DamageRect {x:0,y:0,width:info.width(),height:info.height()}];
+                output.present_image(image.clone(),&damage).expect("retained presentation");
+                frame=image.try_into_frame().expect("completed source released");
+            }
+            writeln!(console,"AluminOS: NVIDIA retained mode={}x{} frames=2 source-release=verified lifetime=after-prepare",info.width(),info.height()).expect("serial");
+            writeln!(console,"AluminOS: TEST PASS").expect("serial");console.drain().ok();
+            // Keep all DMA owners live until the harness ends the VM. This
+            // regression does not claim normal firmware shutdown coverage.
+            board::exit(true,summary.psci);
+        }
+        #[cfg(all(feature = "test-nvidia",not(feature="test-nvidia-retained")))]
         {
             let nvidia = namespace.nvidia.as_ref().expect("A2000 native inventory");
             for function in [&nvidia.inventory.gpu, &nvidia.inventory.audio] {

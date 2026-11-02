@@ -439,6 +439,16 @@ def validate_native_result(code, serial):
         raise RuntimeError('Invalid channel method buffer extent')
 
 
+def validate_retained_result(code, serial):
+    lines = serial.splitlines()
+    records = [re.fullmatch(r'AluminOS: NVIDIA retained mode=([0-9]+)x([0-9]+) frames=2 source-release=verified lifetime=after-prepare', line)
+               for line in lines if line.startswith('AluminOS: NVIDIA retained ')]
+    if code != 33 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:
+        raise RuntimeError('Retained NVIDIA display failed')
+    if len(records) != 1 or records[0] is None or any(not 1 <= int(n) <= 8192 for n in records[0].groups()):
+        raise RuntimeError('Missing retained display presentation evidence')
+
+
 def vm(directory, seconds, esp=None, native_probe=False):
     import shutil
     directory.mkdir()
@@ -499,7 +509,7 @@ def vm(directory, seconds, esp=None, native_probe=False):
                             failure[command] = {'error': str(error)}
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native A2000 probe timed out')
-                validate_native_result(proc.returncode, (directory/'serial.log').read_text())
+                (validate_retained_result if native_probe == 'retained' else validate_native_result)(proc.returncode, (directory/'serial.log').read_text())
                 return
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -528,7 +538,7 @@ def vm(directory, seconds, esp=None, native_probe=False):
 
 
 def run_cycle(directory, seconds, esp=None, native_probe=False):
-    outcome = {'success': False, 'kind': 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
+    outcome = {'success': False, 'kind': 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
         vm(directory, seconds, esp, native_probe)
         require_reserved(preflight())
@@ -542,6 +552,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
+            'Acceptance scope: retained Display after prepare returns, two source-released full-image presentations. Firmware shutdown, UI, input and FPS are not tested.\n' if native_probe == 'retained' else
             'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
@@ -552,7 +563,11 @@ def main():
     p.add_argument('--esp', type=Path, help='existing x86 AluminOS FAT directory; omitted = firmware diagnostic')
     p.add_argument('--reserve', action='store_true', help='persistently reserve A2000 on this host')
     p.add_argument('--native-probe', action='store_true', help='validate an explicit AluminOS NVIDIA test image')
+    p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     opts = p.parse_args()
+    if opts.native_retained:
+        if opts.native_probe: p.error('choose one native mode')
+        opts.native_probe = 'retained'
     if opts.native_probe and (opts.esp is None or opts.reserve):
         p.error('native-probe requires ESP and cannot reserve the host device')
     if opts.esp is not None:
@@ -570,7 +585,7 @@ def main():
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
         'esp': str(opts.esp) if opts.esp else None}))
-    result = {'kind': 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
+    result = {'kind': 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
         raise RuntimeError(f'interrupted by signal {signum}')

@@ -106,11 +106,40 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     root: &aluminos_acpi::pci::PciRoot, inventory: &crate::pci_guest::Inventory<'static>,
     proof: &crate::boot_launch::VerifiedNvidiaHandoff,
     launch: &crate::boot_launch::Verified,
-    interpreter: &aluminos_acpi::pci::Interpreter<'_>, frames:&crate::frame_owner::Frames,
+    interpreter: &'static aluminos_acpi::pci::Interpreter<'static>, frames:&'static crate::frame_owner::Frames,
     stage: &mut crate::pci_device::ClaimStage) -> Result<Evidence,Error> {
+    match start(host,root,inventory,proof,launch,interpreter,frames,stage,false)? {
+        Started::Probe(evidence)=>Ok(evidence),
+        Started::Display(_)=>Err(aluminos_acpi::host::HostError::Invalid.into()),
+    }
+}
+#[cfg(not(test))]
+pub fn prepare(host: &'static crate::acpi_host::BootstrapHost,
+    root: &aluminos_acpi::pci::PciRoot, inventory: &crate::pci_guest::Inventory<'static>,
+    proof: &crate::boot_launch::VerifiedNvidiaHandoff,
+    launch: &crate::boot_launch::Verified,
+    interpreter: &'static aluminos_acpi::pci::Interpreter<'static>, frames:&'static crate::frame_owner::Frames,
+    stage: &mut crate::pci_device::ClaimStage) -> Result<RetainedDisplay,Error> {
+    match start(host,root,inventory,proof,launch,interpreter,frames,stage,true)? {
+        Started::Display(display)=>Ok(display),
+        Started::Probe(_)=>Err(aluminos_acpi::host::HostError::Invalid.into()),
+    }
+}
+#[cfg(not(test))]
+enum Started {Probe(Evidence),Display(RetainedDisplay)}
+#[cfg(not(test))]
+fn start(host: &'static crate::acpi_host::BootstrapHost,
+    root: &aluminos_acpi::pci::PciRoot, inventory: &crate::pci_guest::Inventory<'static>,
+    proof: &crate::boot_launch::VerifiedNvidiaHandoff,
+    launch: &crate::boot_launch::Verified,
+    interpreter: &'static aluminos_acpi::pci::Interpreter<'static>, frames:&'static crate::frame_owner::Frames,
+    stage: &mut crate::pci_device::ClaimStage,retain:bool) -> Result<Started,Error> {
     use aluminos_acpi::host::{HostError, Width};
     let description = discover(inventory.functions()).map_err(|_|HostError::Denied)?;
     let device = crate::pci_device::claim_nvidia(host, root, inventory, proof, stage)?;
+    // Like the virtio backend, these authentic service owners outlive every
+    // DMA buffer. No stack reference is lifetime-cast into a retained driver.
+    let device:&'static crate::pci_device::Device<'static>=alloc::boxed::Box::leak(alloc::boxed::Box::new(device));
     let mut bar = device.bar(0)?;
     if bar.len() != 4096 { return Err(HostError::Denied.into()); }
     device.enable_memory()?;
@@ -153,6 +182,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let dma_proof=launch.nvidia_dma().ok_or(HostError::Denied)?;
     let platform=crate::board::dma::Platform::from_vfio_contract(interpreter,&dma_proof).map_err(|_|HostError::Denied)?;
     let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
+    let domain:&'static crate::dma::Domain<'static,'static>=alloc::boxed::Box::leak(alloc::boxed::Box::new(domain));
     drop(pmc);
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
@@ -712,7 +742,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
         let frame_context=0xc2000000+window;
         for frame in 0..2u32 {
-            surface.paint_frame(cpu.as_bytes_mut(),frame!=0).map_err(Error::DisplayCaps)?;
+            if retain {cpu.as_bytes_mut().fill(0);} else {surface.paint_frame(cpu.as_bytes_mut(),frame!=0).map_err(Error::DisplayCaps)?;}
             let vram_handle=0xc6000000+window+frame*256;
             let extent=scanout_pool.allocate(surface.bytes as u64).map_err(Error::DisplayCaps)?;
             let request=crate::nvidia_gsp_init::rm_scanout_memory(sequence,client,device_handle,vram_handle,extent.0,extent.1).map_err(Error::GspInit)?;
@@ -872,6 +902,33 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
                 if observed!=expected {return Err(Error::DisplayCommit {phase,step:3,observed,expected});}
             }
             drop(armed);
+            if retain && phase==2 {
+                if windows.is_empty() {return Err(HostError::Unsupported.into());}
+                let mut retained_outputs=alloc::vec::Vec::new();
+                for (window,channel,context,memory,commands) in window_channels {
+                    let i=windows.iter().position(|w|w.1==window).ok_or(HostError::Invalid)?;
+                    let surface=windows[i].2;
+                    let mut extents=[(0,0);2];
+                    for (frame,extent) in extents.iter_mut().enumerate() {
+                        let binding=bindings.iter().find(|b|b.handle==0xc2000000+window+frame as u32*256).ok_or(HostError::Invalid)?;
+                        *extent=(binding.address,binding.bytes as u64);
+                    }
+                    let mut staging=alloc::vec::Vec::new();
+                    staging.try_reserve_exact(surface.bytes).map_err(|_|HostError::NoMemory)?;
+                    staging.resize(surface.bytes,0);
+                    retained_outputs.push(RetainedOutput {commands,surface,extents,
+                        contexts:[0xc2000000+window,0xc2000000+window+256],window,
+                        current:0,serial:0,stamp:presentations[i][0],failed:false,staging,
+                        _handles:(channel,context,memory)});
+                }
+                let mut backing=alloc::vec![image,flush_page,gsp_image,loader_image,signature_image,
+                    metadata_image,args_image,load_image,ucodes_image,monitor,rm_image,display_instance];
+                backing.extend(logs);
+                return Ok(Started::Display(RetainedDisplay {outputs:retained_outputs,
+                    notifier:display_notifier,notify_context,_core:display_commands,
+                    _queues:queues,_backing:backing,_rm_state:(client,device_handle,engine_handle,display_handle,vaspace_handle,sequence,tx_head,tail),
+                    _vram:scanout_pool,_aliases:scanout_vram,_rasters:rasters,_routes:routes}));
+            }
             if !windows.is_empty() && (phase==2 || phase==3) {
                 // Keep both diagnostic frames visible; no mutation of an active surface.
                 let start=aluminos_acpi::host::Host::now_ns(host);
@@ -1208,7 +1265,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations })
+    Ok(Started::Probe(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations }))
 }
 
 #[cfg(not(test))]
@@ -1836,5 +1893,59 @@ impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
         self.commit().map_err(|_|aluminos_display::Error::Device)?;
         result.copied_bytes+=self.surface.bytes as u64;
         Ok(result)
+    }
+}
+
+#[cfg(not(test))]
+type RetainedBuffer=crate::dma::DeviceBuffer<'static,'static,'static,'static>;
+#[cfg(not(test))]
+struct RetainedOutput {
+    commands:DisplayCommands<'static,'static,'static,'static>,
+    surface:crate::nvidia_display::Surface,
+    extents:[(u64,u64);2],contexts:[u32;2],window:u32,
+    current:usize,serial:u64,stamp:u64,failed:bool,staging:alloc::vec::Vec<u8>,
+    _handles:(u32,u32,u32),
+}
+/// Owns live scanout and all GSP-visible backing after preparation returns.
+/// Dropping published DMA buffers quarantines them; explicit orderly shutdown
+/// and asynchronous firmware-event handling are still required before release.
+#[cfg(not(test))]
+pub struct RetainedDisplay {
+    outputs:alloc::vec::Vec<RetainedOutput>,notifier:RetainedBuffer,notify_context:u32,
+    _core:DisplayCommands<'static,'static,'static,'static>,
+    _queues:RetainedBuffer,_backing:alloc::vec::Vec<RetainedBuffer>,
+    _rm_state:(u32,u32,u32,u32,u32,u32,u32,u32),
+    _vram:crate::nvidia_display::VramPool,_aliases:alloc::vec::Vec<u32>,
+    _rasters:alloc::vec::Vec<(u32,u32,crate::nvidia_display::Raster)>,
+    _routes:alloc::vec::Vec<(u32,u32)>,
+}
+#[cfg(not(test))]
+impl RetainedDisplay {
+    fn primary<T>(&mut self,run:impl FnOnce(&mut ScanoutDisplay<'_,'static,'static,'static,'static>)->T)->T {
+        let output=&mut self.outputs[0];
+        let mut view=ScanoutDisplay {commands:&mut output.commands,notifier:&mut self.notifier,
+            surface:output.surface,extents:output.extents,contexts:output.contexts,
+            notify_context:self.notify_context,window:output.window,current:output.current,
+            serial:output.serial,stamp:output.stamp,failed:output.failed,staging:core::mem::take(&mut output.staging)};
+        output.failed=true;
+        let result=run(&mut view);
+        output.current=view.current;output.serial=view.serial;output.stamp=view.stamp;
+        output.failed=view.failed;output.staging=view.staging;
+        result
+    }
+}
+#[cfg(not(test))]
+impl aluminos_display::Display for RetainedDisplay {
+    fn info(&self)->aluminos_display::DisplayInfo {
+        let s=self.outputs[0].surface;
+        aluminos_display::DisplayInfo::packed_rgba(s.width,s.height).expect("validated retained output")
+    }
+    fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
+    fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
+        self.primary(|view|aluminos_display::Display::present(view,frame))
+    }
+    fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
+        ->Result<aluminos_display::Presentation,aluminos_display::Error> {
+        self.primary(|view|aluminos_display::Display::present_image(view,image,damage))
     }
 }

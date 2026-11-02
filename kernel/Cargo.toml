@@ -11,6 +11,7 @@ bench = false
 
 [features]
 test-nvidia = []
+test-nvidia-retained = ["test-nvidia"]
 test-deadline-trace = ["test-browser-speedometer"]
 test-smp-deadlines = ["test-smp-runtime", "dep:aluminos-executor"]
 test-smp-runtime = ["native-smp", "test-smp-topology"]

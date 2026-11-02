@@ -12,6 +12,18 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_retained_requires_post_prepare_presentations_and_source_release(self):
+        line='AluminOS: NVIDIA retained mode=1920x1280 frames=2 source-release=verified lifetime=after-prepare'
+        good=line+'\nAluminOS: TEST PASS\n'
+        v.validate_retained_result(33,good)
+        for code,text in [(35,good),(33,'AluminOS: TEST PASS'),(33,good+line),
+                          (33,good+'AluminOS: TEST FAIL'),
+                          (33,good.replace('frames=2','frames=1')),
+                          (33,good.replace('1920x1280','0x1280')),
+                          (33,good.replace('verified lifetime','pending lifetime'))]:
+            with self.subTest(code=code,text=text),self.assertRaises(RuntimeError):
+                v.validate_retained_result(code,text)
+
     def test_scanout_requires_two_ordered_presentations_and_disable(self):
         window = 'AluminOS: NVIDIA window id=0x800 window=3'
         line = 'AluminOS: NVIDIA scanout id=0x800 window=3 buffers=2 upload=verified timestamps=100,200,300 presentation=non-tearing notifier=begun disabled=verified'

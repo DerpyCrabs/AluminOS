@@ -38,8 +38,8 @@ if [[ -n "$runner_override" ]]; then
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
-case "$image_case" in ""|nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
-if [[ "$image_case" == nvidia && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
+case "$image_case" in ""|nvidia|nvidia-retained|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
 case "$image_case:$target" in
@@ -141,13 +141,15 @@ fi
 "${cargo_command[@]}" --version
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
-if [[ "$2" == run && "${5:-}" == nvidia ]]; then
+if [[ "$2" == run && ( "${5:-}" == nvidia || "${5:-}" == nvidia-retained ) ]]; then
     mkdir -p target/nvidia
     build_log=$(mktemp target/nvidia/build.XXXXXXXX.log)
-    "${cargo_command[@]}" xtask build --target x86_64 --case nvidia 2>&1 | tee "$build_log"
+    "${cargo_command[@]}" xtask build --target x86_64 --case "$5" 2>&1 | tee "$build_log"
     esp=$(sed -n 's/^FAT directory: //p' "$build_log")
     [[ -d "$esp" ]] || { echo 'Missing unique built NVIDIA ESP'; exit 1; }
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 native probe' python3 scripts/vfio-gpu.py --seconds "$4" --esp "$esp" --native-probe
+    native_mode=--native-probe
+    if [[ "$5" == nvidia-retained ]]; then native_mode=--native-retained; fi
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 native probe' python3 scripts/vfio-gpu.py --seconds "$4" --esp "$esp" "$native_mode"
 fi
 "${cargo_command[@]}" xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
 REMOTE
