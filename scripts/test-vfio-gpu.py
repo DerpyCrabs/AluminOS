@@ -38,7 +38,7 @@ class AssignmentTests(unittest.TestCase):
                 'AluminOS: NVIDIA GSP init-status=0 static-bytes=896 hs-executions=1 suspend=verified unload=verified',
                  'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located fwsec=frts-verified gsp=init-unload-verified',
                  'AluminOS: TEST PASS']
-        lines.insert(1, 'AluminOS: NVIDIA RM objects=5 alloc-free=verified invalid-class=22 pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=65536')
+        lines.insert(1, 'AluminOS: NVIDIA RM objects=5 alloc-free=verified invalid-class=22 gpu-vm=external-root-bound pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=65536')
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)
         for code, text in [(0, serial), (35, serial), (None, serial),
@@ -46,6 +46,7 @@ class AssignmentTests(unittest.TestCase):
                            (33, serial.replace('init-status=0', 'init-status=64')),
                            (33, serial.replace('hs-executions=1', 'hs-executions=0')),
                            (33, serial.replace('invalid-class=22', 'invalid-class=0')),
+                           (33, serial.replace('gpu-vm=external-root-bound', 'gpu-vm=not-bound')),
                            (33, serial.replace('vram-bytes=65536', 'vram-bytes=4096')),
                            (33, serial.replace('0x172da0000', '0x172da0001')),
                            (33, serial+'\nAluminOS: TEST FAIL'),

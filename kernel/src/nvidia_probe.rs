@@ -429,10 +429,11 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let mut sequence=3;
     let device_handle=0xc1000080;
     let subdevice_handle=0xc1002080;
-    let vaspace_handle=0xc10090f1;
+    let vaspace_handle=0xc10090f1u32;
     let memory_handle=0xc1000040;
     let mut device_params=[0u8;56];device_params[48..52].copy_from_slice(&2u32.to_le_bytes());
-    let mut va_params=[0u8;56];va_params[8..16].copy_from_slice(&(1u64<<32).to_le_bytes());
+    let mut va_params=[0u8;56];va_params[4..8].copy_from_slice(&8u32.to_le_bytes());
+    va_params[8..16].copy_from_slice(&(1u64<<32).to_le_bytes());
     va_params[32..36].copy_from_slice(&65536u32.to_le_bytes());
     let mut memory_params=[0u8;128];
     memory_params[..4].copy_from_slice(&0x414c554du32.to_le_bytes());
@@ -457,6 +458,16 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         }
         sequence+=1;
     }
+    let pages=frames.allocate(5,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    let root=cpu.address().get();
+    crate::nvidia_gpu_vm::build(cpu.as_bytes_mut(),root,&[crate::nvidia_gpu_vm::Mapping {
+        va:crate::nvidia_gpu_vm::VA_BASE,physical:memory_extent.0,bytes:65536,
+        aperture:crate::nvidia_gpu_vm::Aperture::Vram,
+    }]).map_err(|_|HostError::Invalid)?;
+    let vm_tables=cpu.publish();
+    verify_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
+        client,device_handle,vaspace_handle,root)?;
     // An invalid class must fail as a matched RPC response while leaving the
     // established client and its valid objects usable for orderly teardown.
     let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,device_handle,0xc1bad001,u32::MAX,&[]).map_err(Error::GspInit)?;
@@ -526,6 +537,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         drop(signature_image.reclaim_quiesced());drop(metadata_image.reclaim_quiesced());
         drop(args_image.reclaim_quiesced());drop(load_image.reclaim_quiesced());
         drop(ucodes_image.reclaim_quiesced());drop(queues.reclaim_quiesced());
+        drop(vm_tables.reclaim_quiesced());
         drop(monitor.reclaim_quiesced());drop(rm_image.reclaim_quiesced());
         for log in logs {drop(log.reclaim_quiesced());}
     }
@@ -770,4 +782,25 @@ fn verify_vram(device:&crate::pci_device::Device<'_>,address:u64,bytes:u64)->Res
     let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
     if bus.read32(0x700)?!=saved {return Err(HostError::Mapping.into());}
     result
+}
+
+#[cfg(not(test))]
+fn verify_external_root(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,tx:&mut u32,rx:&mut u32,sequence:&mut u32,
+    client:u32,rm_device:u32,vaspace:u32,root:u64)->Result<(),Error> {
+    use crate::nvidia_gsp_init as wire;
+    let mut params=[0;32];params[..8].copy_from_slice(&root.to_le_bytes());
+    params[8..12].copy_from_slice(&4u32.to_le_bytes());
+    params[12..16].copy_from_slice(&9u32.to_le_bytes()); // coherent RAM, all idle channels
+    params[16..20].copy_from_slice(&vaspace.to_le_bytes());
+    let request=wire::rm_control(*sequence,client,rm_device,0x801813,&params).map_err(Error::GspInit)?;
+    let reply=queue_exchange(device,host,queues,tx,rx,&request)?;
+    check_rm_reply(&reply,&request)?;*sequence+=1;
+    // No channel exists yet. Restore RM's empty root before freeing the VASpace;
+    // table backing remains retained until the final successful requester FLR.
+    let mut unset=[0;8];unset[..4].copy_from_slice(&vaspace.to_le_bytes());
+    let request=wire::rm_control(*sequence,client,rm_device,0x801814,&unset).map_err(Error::GspInit)?;
+    let reply=queue_exchange(device,host,queues,tx,rx,&request)?;
+    check_rm_reply(&reply,&request)?;*sequence+=1;
+    Ok(())
 }

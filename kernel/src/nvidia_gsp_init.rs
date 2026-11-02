@@ -340,16 +340,31 @@ pub fn rm_response(packet: &[u8], function: u32, sequence: u32) -> Result<Respon
 pub fn rm_object_response<'a>(packet: &'a [u8], request: &[u8; PAGE]) -> Result<Response<'a>> {
     let function=read32(request,36);
     let reply=rm_response(packet,function,read32(request,48))?;
-    let (identity,status_offset)=match function {103=>(16,16),10=>(12,12),_=>return Err(Error::Packet)};
+    if reply.status!=0 && reply.payload.is_empty() {return Ok(reply);}
+    let (identity,status_offset)=match function {
+        103=>(16,16),10=>(12,12),76=>(12,12),
+        _=>return Err(Error::Packet)
+    };
     if reply.payload.len()<status_offset+4 || reply.payload[..identity]!=request[56..56+identity] {
         return Err(Error::Packet);
     }
     if function==103 && (reply.payload.len()<32 || read32(reply.payload,20)!=read32(request,76)
         || reply.payload.len()!=32+read32(request,76) as usize) {return Err(Error::Bounds);}
+    if function==76 && (reply.payload.len()<40 || read32(reply.payload,16)!=read32(request,72)
+        || reply.payload.len()!=40+read32(request,72) as usize) {return Err(Error::Bounds);}
     let object_status=read32(reply.payload,status_offset);
     Ok(Response {status:if reply.status!=0 {reply.status} else {object_status},payload:reply.payload})
 }
 
+pub fn rm_control(sequence:u32,client:u32,object:u32,command:u32,params:&[u8])->Result<[u8;PAGE]> {
+    if params.len()>PAGE-96 {return Err(Error::Bounds);}
+    let mut payload=[0;PAGE-56];
+    for (offset,value) in [(0,client),(4,object),(8,command),(16,params.len() as u32)] {
+        put32(&mut payload,offset,value);
+    }
+    payload[40..40+params.len()].copy_from_slice(params);
+    rm_request(76,sequence,&payload[..40+params.len()])
+}
 /// Validate a contiguous, local allocation returned by RM. Numeric metadata
 /// alone is not ownership: callers must retain the corresponding RM handle.
 pub fn vram_extent(parameters: &[u8], limit: u64, requested: u64) -> Result<(u64,u64)> {

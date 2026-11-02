@@ -110,3 +110,5 @@ mod nvidia_fwsec_tests;
 
 #[cfg(test)]
 mod nvidia_gsp_tests;
+#[cfg(test)]
+mod nvidia_gpu_vm_tests;

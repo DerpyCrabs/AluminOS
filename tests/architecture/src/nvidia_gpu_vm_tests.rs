@@ -1,0 +1,43 @@
+#[path="../../../kernel/src/nvidia_gpu_vm.rs"]
+mod vm;
+use vm::{Aperture,Mapping};
+fn read(bytes:&[u8],at:usize)->u64 {u64::from_le_bytes(bytes[at..at+8].try_into().unwrap())}
+
+#[test]
+fn gpu_vm_walks_owned_five_level_tables_and_leaves_guards_invalid() {
+    let root=0x12345000u64;
+    let mut out=vec![0xcc;vm::TABLE_BYTES];
+    let maps=[Mapping {va:0x200000,physical:0x172da0000,bytes:65536,aperture:Aperture::Vram},
+        Mapping {va:0x220000,physical:0x30000000,bytes:65536,aperture:Aperture::CoherentRam}];
+    vm::build(&mut out,root,&maps).unwrap();
+    // Independent VA-bit walker, including dual PDE's small-page half.
+    for map in maps {
+        for offset in (0..map.bytes).step_by(4096) {
+            let va=map.va+offset;let mut table=root;
+            for (shift,mask,stride,half) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)] {
+                let entry=read(&out,(table-root) as usize+((va>>shift)&mask) as usize*stride+half);
+                assert_eq!(entry&15,12);table=(entry&!255)<<4;
+            }
+            let pte=read(&out,(table-root) as usize+((va>>12)&511) as usize*8);
+            assert_eq!((pte&!255)<<4,map.physical+offset);
+            assert_eq!(pte&15,match map.aperture {Aperture::Vram=>1,Aperture::CoherentRam=>13});
+        }
+    }
+    assert_eq!(read(&out,3*4096+16),0); // no big-page alias
+    assert_eq!(read(&out,4*4096+16*8),0); // guard after VRAM
+    assert_eq!(read(&out,4*4096+48*8),0); // guard after sysmem
+    assert!(out[8..4096].iter().all(|b|*b==0));
+}
+#[test]
+fn gpu_vm_rejects_bad_extents_and_overlaps_before_mutating_tables() {
+    let good=Mapping {va:vm::VA_BASE,physical:0x100000,bytes:4096,aperture:Aperture::Vram};
+    let mut out=vec![0xcc;vm::TABLE_BYTES];
+    for root in [0,1,1<<40,u64::MAX-4095] {assert!(vm::build(&mut out,root,&[good]).is_err());}
+    for bad in [Mapping {va:0,..good},Mapping {va:vm::VA_BASE+1,..good},
+        Mapping {physical:0,..good},Mapping {physical:1<<37,..good},Mapping {physical:1<<40,..good},Mapping {bytes:0,..good},
+        Mapping {bytes:4097,..good},Mapping {bytes:vm::VA_BYTES+4096,..good}] {
+        assert!(vm::build(&mut out,0x20000000,&[bad]).is_err());
+    }
+    assert_eq!(vm::build(&mut out,0x20000000,&[good,good]),Err(vm::Error::Overlap));
+    assert!(out.iter().all(|b|*b==0xcc));
+}

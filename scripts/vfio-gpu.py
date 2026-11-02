@@ -215,7 +215,7 @@ def validate_native_result(code, serial):
                 'AluminOS: TEST PASS']
     if code != 33 or any(lines.count(line) != 1 for line in required) or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError(f'Native A2000 probe failed (exit {code}); inspect serial.log')
-    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=5 alloc-free=verified invalid-class=22 '
+    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=5 alloc-free=verified invalid-class=22 gpu-vm=external-root-bound '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]
     if len(memory) != 1 or memory[0] is None:
@@ -328,7 +328,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, five RM objects allocated/freed, invalid-class rejection and 64 KiB VRAM PRAMIN verification. See outcome.json for pass/fail; IRQ, GPU VM mappings and copy-engine execution are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, five RM objects allocated/freed, external GMMU root bind/unbind, invalid-class rejection and 64 KiB VRAM PRAMIN verification. See outcome.json for pass/fail; IRQ, GPU VM mappings and copy-engine execution are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

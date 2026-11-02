@@ -328,3 +328,17 @@ fn nvidia_vram_requires_contiguous_local_bounded_owned_extent() {
         let mut bad=p;q(&mut bad,64,size);assert!(init::vram_extent(&bad,limit,65536).is_err());
     }
 }
+
+#[test]
+fn nvidia_rm_control_preserves_header_only_errors_and_bounds_parameters() {
+    let control=init::rm_control(4,3,4,0x801813,&[0;32]).unwrap();
+    assert_eq!(get(&control,64) as u32,0x801813);
+    assert_eq!(get(&control,72),32);
+    let mut reply=control;w(&mut reply,40,0);
+    assert_eq!(init::rm_object_response(&reply,&control).unwrap().payload.len(),72);
+    w(&mut reply,72,33);assert!(init::rm_object_response(&reply,&control).is_err());
+    w(&mut reply,4,56);w(&mut reply,16,32);w(&mut reply,32,32);w(&mut reply,40,0x2a);
+    let error=init::rm_object_response(&reply,&control).unwrap();
+    assert_eq!(error.status,0x2a);assert!(error.payload.is_empty());
+    w(&mut reply,40,0);assert!(init::rm_object_response(&reply,&control).is_err());
+}

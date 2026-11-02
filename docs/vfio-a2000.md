@@ -154,3 +154,19 @@ Current two-cycle hardware evidence: `target/remote-evidence/mind/run.rCACfwSD/`
 Host regression evidence: `target/remote-evidence/mind/run.xDndB5o9/`.
 The strengthened host validator additionally requires the RM/VRAM assertion;
 `python3 scripts/test-vfio-gpu.py` covers missing/invalid proof fields.
+
+
+The native VASpace now uses `IS_EXTERNALLY_OWNED`. A bounded native GMMU v2
+builder creates five retained coherent-RAM page-table pages and maps a 64 KiB
+VRAM extent in the 2 MiB VA region beginning at `0x200000`. Unit tests walk
+the levels independently, check coherent-RAM versus VRAM PTEs, reject overlap
+and overflow, and verify invalid guard entries. RM accepts the physical root
+through `DMA_SET_PAGE_DIRECTORY` and releases it through
+`DMA_UNSET_PAGE_DIRECTORY`; backing stays retained until teardown and FLR.
+This verifies root binding, not GPU execution through the leaf mappings.
+Legacy RPC `MAP_MEMORY_DMA` returned `NV_ERR_INVALID_FUNCTION` on this physical
+GSP path, so that vGPU-specific mapping attempt is not part of the driver.
+
+Root bind/unbind hardware evidence: `target/remote-evidence/mind/run.MEEITvhj/`
+(two VM cycles). Host checks: `target/remote-evidence/mind/run.T9dmbAlK/`.
+Failed mapping-attempt evidence remains at `target/remote-evidence/mind/run.MhSYcVR1/`.
