@@ -664,7 +664,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let head_mask=caps.read32(0)?&255;let window_mask=caps.read32(4)?;
     if head_mask.count_ones()!=display_engine.0 || window_mask==0 {return Err(HostError::Invalid.into());}
     drop(caps);
-    let mut scanout_pushes=alloc::vec::Vec::new();let mut scanout_vram=alloc::vec::Vec::new();
+    let mut retired_pushes=alloc::vec::Vec::new();let mut scanout_vram=alloc::vec::Vec::new();
     let mut windows=alloc::vec::Vec::new();let mut window_channels=alloc::vec::Vec::new();let mut used_windows=0u32;
     let mut bindings=alloc::vec![crate::nvidia_display::Binding {client,handle:notify_context,channel:0,address:display_notifier.address().get(),bytes:4096,memory:crate::nvidia_display::Memory::CoherentRam}];
     // Select only inactive heads from the hardware's currently armed SOR owners.
@@ -763,8 +763,10 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
             if control.read32(method as usize)?!=value {return Err(HostError::Invalid.into());}
         }
         drop(control);
-        window_channels.push((window,channel,context,memory,target as usize));
-        scanout_pushes.push(push);windows.push((output.display,window,surface));
+        window_channels.push((window,channel,context,memory,DisplayCommands {
+            device:&device,host,push,put:target as usize,bar:0x690000+u64::from(window)*4096,
+        }));
+        windows.push((output.display,window,surface));
 
     }
 
@@ -785,12 +787,13 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     })?;
     let request=crate::nvidia_gsp_init::rm_free(sequence,client,device_handle,sw_handle).map_err(Error::GspInit)?;
     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
+    let mut display_commands=DisplayCommands {device:&device,host,push:display_push,put,bar:0x680000};
     // Exercise wrap/reuse before modesetting; only NOPs enter these batches.
     // The subsequent real UPDATEs must still complete on the same channels.
     for _ in 0..80 {
-        submit_display(&device,host,&mut display_push,&mut put,0x680000,&[0;32])?;
-        for (i,(window,_,_,_,window_put)) in window_channels.iter_mut().enumerate() {
-            submit_display(&device,host,&mut scanout_pushes[i],window_put,0x690000+u64::from(*window)*4096,&[0;32])?;
+        display_commands.submit(&[0;32])?;
+        for (_,_,_,_,commands) in &mut window_channels {
+            commands.submit(&[0;32])?;
         }
     }
     // Establish window ownership while the armed windows are still disabled,
@@ -820,9 +823,9 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         }
         let slot=32+phase*16;
         words.extend_from_slice(&crate::nvidia_display::interlocked_update(notify_context,slot,if (2..=4).contains(&phase) {used_windows} else {0}).map_err(Error::DisplayCaps)?);
-        submit_display(&device,host,&mut display_push,&mut put,0x680000,&words)?;
+        display_commands.submit(&words)?;
         if (2..=4).contains(&phase) {
-            for (i,(window,_,_,_,window_put)) in window_channels.iter_mut().enumerate() {
+            for (window,_,_,_,commands) in &mut window_channels {
                 let mut words=alloc::vec![0x60000001u32];
                 if phase==2 || phase==3 {
                     let surface=windows.iter().find(|w|w.1==*window).ok_or(HostError::Invalid)?.2;
@@ -835,23 +838,22 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
                 let notify_slot=256+*window*64+(phase-2)*16;
                 words.extend_from_slice(&[(1<<18)|0x21c,notify_context,(1<<18)|0x220,notify_slot]);
                 words.extend_from_slice(&crate::nvidia_display::window_update(used_windows));
-                let push=&mut scanout_pushes[i];
-                submit_display(&device,host,push,window_put,0x690000+u64::from(*window)*4096,&words)?;
+                commands.submit(&words)?;
             }
         }
         let mut control=device.bar_window(0,0x680000,4096)?;
-        let drained=crate::nvidia_display::drain_ring(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),put as u32,2_000_000_000,20_000_000);
-        if drained.is_err() {return Err(Error::DisplayCommit {phase,step:0,observed:control.read32(4)?,expected:put as u32});}drop(control);
+        let drained=crate::nvidia_display::drain_ring(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),display_commands.put as u32,2_000_000_000,20_000_000);
+        if drained.is_err() {return Err(Error::DisplayCommit {phase,step:0,observed:control.read32(4)?,expected:display_commands.put as u32});}drop(control);
         let completed=crate::nvidia_display::drain(||crate::nvidia_display::completion_progress(read_notify(slot as usize)?).map_err(|_|HostError::Invalid),
             ||aluminos_acpi::host::Host::now_ns(host),4,2_000_000_000,20_000_000);
         if completed.is_err() {
             return Err(Error::DisplayCommit {phase,step:1,observed:read_notify(slot as usize)?,expected:0x80000000});
         }
         if phase!=0 {
-            for (window,_,_,_,window_put) in &window_channels {
+            for (window,_,_,_,commands) in &window_channels {
                 let mut control=device.bar_window(0,0x690000+u64::from(*window)*4096,4096)?;
-                let drained=crate::nvidia_display::drain_ring(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),*window_put as u32,2_000_000_000,20_000_000);
-                if drained.is_err() {return Err(Error::DisplayCommit {phase,step:2,observed:control.read32(4)?,expected:*window_put as u32});}
+                let drained=crate::nvidia_display::drain_ring(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),commands.put as u32,2_000_000_000,20_000_000);
+                if drained.is_err() {return Err(Error::DisplayCommit {phase,step:2,observed:control.read32(4)?,expected:commands.put as u32});}
             }
             if (2..=4).contains(&phase) {for (i,(window,_,_,_,_)) in window_channels.iter().enumerate() {
                 let offset=(256+*window*64+(phase-2)*16) as usize;
@@ -886,7 +888,8 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x730273,&params).map_err(Error::GspInit)?;
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
     }}
-    for (_,channel,context,memory,_) in window_channels {
+    for (_,channel,context,memory,commands) in window_channels {
+        retired_pushes.push(commands.push);
         for (parent,object) in [(engine_handle,channel),(device_handle,context),(device_handle,memory)] {
             let request=crate::nvidia_gsp_init::rm_free(sequence,client,parent,object).map_err(Error::GspInit)?;
             let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
@@ -1114,10 +1117,10 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         drop(ucodes_image.reclaim_quiesced());drop(queues.reclaim_quiesced());
         drop(vm_tables.reclaim_quiesced());
         drop(channel_buffer.reclaim_quiesced());drop(method_buffer.reclaim_quiesced());
-        drop(transfer_buffer.reclaim_quiesced());drop(display_push.reclaim_quiesced());drop(display_notifier.reclaim_quiesced());drop(display_instance.reclaim_quiesced());
+        drop(transfer_buffer.reclaim_quiesced());drop(display_commands.push.reclaim_quiesced());drop(display_notifier.reclaim_quiesced());drop(display_instance.reclaim_quiesced());
         drop(monitor.reclaim_quiesced());drop(rm_image.reclaim_quiesced());
         for log in logs {drop(log.reclaim_quiesced());}
-        for buffer in scanout_pushes {drop(buffer.reclaim_quiesced());}
+        for buffer in retired_pushes {drop(buffer.reclaim_quiesced());}
     }
     device.enable_memory()?;
     // FLR starts autonomous GFW again. Its temporary WPR must not be mistaken
@@ -1641,9 +1644,19 @@ fn upload_scanout_vram(device:&crate::pci_device::Device<'_>,extent:(u64,u64),by
 /// Write only a GET-proven free span. Do not wait for an empty channel or a
 /// frame completion on the common path; bound backpressure when the ring fills.
 #[cfg(not(test))]
-fn submit_display(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
-    push:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,put:&mut usize,bar:u64,words:&[u32])->Result<(),Error> {
+struct DisplayCommands<'b,'d,'h,'p> {
+    device:&'d crate::pci_device::Device<'h>,
+    host:&'h crate::acpi_host::BootstrapHost,
+    push:crate::dma::DeviceBuffer<'b,'d,'h,'p>,
+    put:usize,
+    bar:u64,
+}
+#[cfg(not(test))]
+impl DisplayCommands<'_,'_,'_,'_> {
+fn submit(&mut self,words:&[u32])->Result<(),Error> {
     use aluminos_acpi::host::{Host,HostError};
+    let Self {device,host,push,put,bar}=self;
+    let bar=*bar;
     let mut control=device.bar_window(0,bar,4096)?;
     let mut reservation=None;
     crate::nvidia_display::drain(|| {
@@ -1672,4 +1685,6 @@ fn submit_display(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::
     control.write32(0,plan.put as u32)?;
     *put=plan.put;
     Ok(())
+}
+
 }
