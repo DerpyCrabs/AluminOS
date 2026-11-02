@@ -113,7 +113,14 @@ pub(crate) fn native_failure(args: core::fmt::Arguments<'_>) {
     #[cfg(feature="test-smp-foreign")]
     { crate::smp_foreign::diagnostic(args); return; }
     // Diagnostic only. In particular, do not query Host health or task state.
-    with_console(|c| { writeln!(c, "AluminOS: browser-native {args}").ok(); });
+    native_observation(args);
+}
+/// A deduplicating observer may advance its cache only after the record was
+/// written. Console contention must leave the observation eligible for retry.
+pub(crate) fn native_observation(args: core::fmt::Arguments<'_>)->bool {
+    let mut written=false;
+    with_console(|c| {written=writeln!(c,"AluminOS: browser-native {args}").is_ok();});
+    written
 }
 /// Measurement records must not use the try-only emergency diagnostic path.
 /// Timestamp arguments are captured before acquiring the console. The existing

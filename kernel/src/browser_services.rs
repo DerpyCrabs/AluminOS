@@ -408,16 +408,18 @@ impl State {
                 if let Some(proof)=self.desktop.body_proof(window,output) {
                     if self.shell_last_proofs.get(&view.0)!=Some(&(proof.source,proof.output)) {
                         let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
-                        crate::browser_guest::native_failure(format_args!("shell-body view={} source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",view.0,proof.source,proof.output,proof.samples,proof.nonuniform));
-                        self.shell_last_proofs.insert(view.0,(proof.source,proof.output));
+                        if crate::browser_guest::native_observation(format_args!("shell-body view={} source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",view.0,proof.source,proof.output,proof.samples,proof.nonuniform)) {
+                            self.shell_last_proofs.insert(view.0,(proof.source,proof.output));
+                        }
                     }
                 }
             }
             if let Some(proof)=self.desktop.overlay_proof(output) {
                 if self.shell_last_overlay_proof!=Some((proof.source,proof.output)) {
                     let regions:Vec<_>=proof.regions.iter().map(|r|(r.x,r.y,r.width,r.height)).collect();
-                    crate::browser_guest::native_failure(format_args!("shell-overlay view=2 source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",proof.source,proof.output,proof.samples,proof.nonuniform));
-                    self.shell_last_overlay_proof=Some((proof.source,proof.output));
+                    if crate::browser_guest::native_observation(format_args!("shell-overlay view=2 source={:016x} output={:016x} samples={} nonuniform={} regions={regions:?}",proof.source,proof.output,proof.samples,proof.nonuniform)) {
+                        self.shell_last_overlay_proof=Some((proof.source,proof.output));
+                    }
                 }
             }
         }

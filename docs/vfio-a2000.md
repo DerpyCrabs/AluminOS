@@ -619,3 +619,25 @@ startup runs, but initial navigation still failed with `Network(Device(Protocol)
 Input, visual appearance, sustained UI frame distributions, asynchronous
 completion and orderly shutdown remain outstanding. Raw logs and failed build
 `mind/run.pe9LpTo6` remain in ignored remote evidence.
+
+The NVIDIA browser profile now uses the existing authenticated desktop QEMU
+8.2.2/input build, with private pinned ROM and libslirp snapshots. The host
+QEMU 11.1.3 returned a zero modern RX `num_buffers`; the guest correctly
+rejected it. No guest network quirk was introduced. Initial navigation now
+requires successful headers, body and completion, and the harness injects
+normalized tablet motion plus Shift press/release, requiring completed UI
+dispatch and a subsequent presentation. Deduplicated shell pixel observations
+remain eligible for retry when the console is busy.
+
+Both 90-second cycles passed in `mind/run.gKVucrvr`, using the build in
+`spark-2/run.Jl9MZCR6`; the stricter post-key-release presentation validator also
+passes on both saved serial logs. QMP PCI inventory identifies the old QEMU's
+DMA-map warnings as exactly the GPU's BAR1/BAR3 peer mappings; RAM or unknown
+mapping failures are rejected. These unavailable peer mappings are retained
+in `dma-map-limitations.json`, not treated as working peer DMA. The earlier
+failed second-cycle shell observation remains in `mind/run.db2csRh4`.
+Reproduce with the authenticated ESP and `scripts/remote.sh run --target
+x86_64 --case browser-nvidia --timeout 90`. This accepts startup, response
+completion and basic input delivery; application interaction, visual UI
+correctness, sustained frame/latency distributions and orderly shutdown are
+still outstanding.

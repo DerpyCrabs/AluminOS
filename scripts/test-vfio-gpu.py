@@ -12,6 +12,42 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_browser_network_requires_initial_response_headers_body_and_success(self):
+        prefix='AluminOS: browser-response id=1 '
+        good='\n'.join(prefix+v for v in ['headers=200 fields=12','bytes=100','bytes=200','finish=0'])
+        v.validate_browser_network(good)
+        for bad in [good.replace('id=1 ','id=2 '),good.replace('headers=200','headers=500'),
+                    good.replace('finish=0','finish=2'),good.replace('bytes=100','bytes=0'),
+                    good+'\n'+prefix+'finish=0',prefix+'headers=200 fields=1\n'+prefix+'finish=0']:
+            with self.assertRaises(RuntimeError): v.validate_browser_network(bad)
+
+    def test_peer_dma_exception_never_accepts_guest_ram_or_other_devices(self):
+        inventory=[{'devices':[{'id':{'vendor':0x10de,'device':0x2531},
+            'regions':[{'bar':1,'type':'memory','address':0x38000000000,'size':0x10000000}]}]}]
+        message='qemu-system-x86_64: VFIO_MAP_DMA failed: Invalid argument\nqemu-system-x86_64: vfio_dma_map(0x123, 0x38000000000, 0x10000000, 0x456) = -22 (Invalid argument)\n'
+        self.assertEqual(v.classify_peer_dma(message,inventory)['peer_bar_dma_unavailable'],[{'address':0x38000000000,'bytes':0x10000000}])
+        self.assertEqual(v.classify_peer_dma('',inventory)['peer_bar_dma_unavailable'],[])
+        for text,devices in [(message,[]),(message.replace('0x38000000000','0x100000000'),inventory),
+                             (message.replace('0x10000000','0x20000000'),inventory),
+                             (message.replace('-22','-12'),inventory),(message.splitlines()[0],inventory)]:
+            with self.assertRaises(RuntimeError): v.classify_peer_dma(text,devices)
+
+    def test_browser_input_requires_both_edges_completed_motion_and_presentation(self):
+        prefix='AluminOS: browser-native input-dispatch command='
+        pointer=prefix+'ViewPointer { window: Some(WindowId(NodeId(3))), kind: 2, x: 1408, y: 852, button: 0, buttons: 0, modifiers: 0 } result=Ok(Completed)'
+        pressed=prefix+'ViewKey { window: Some(WindowId(NodeId(3))), key: LeftShift, state: Pressed, modifiers: 1 } result=Ok(Completed)'
+        released=pressed.replace('Pressed','Released').replace('modifiers: 1','modifiers: 0')
+        present='AluminOS: browser-native surface-composition damage-rectangles=1 scanout-copy-bytes=9830400'
+        good='\n'.join([pointer,pressed,released,present])
+        v.validate_browser_input(good)
+        for bad in [good.replace(pointer,''),good.replace(pressed,''),good.replace(released,''),good.replace(present,''),
+                    good.replace('Ok(Completed)','Ok(Busy)'), '\n'.join([pointer,released,pressed,present]), '\n'.join([present,pointer,pressed,released])]:
+            with self.assertRaises(RuntimeError): v.validate_browser_input(bad)
+        events=v.browser_input_events()
+        self.assertEqual([e['data']['axis'] for e in events[:2]],['x','y'])
+        self.assertTrue(all(0<=e['data']['value']<=32767 for e in events[:2]))
+        self.assertEqual([e['data']['down'] for e in events[2:]],[True,False])
+
     def test_browser_requires_shell_pixels_and_subsequent_presentation(self):
         proof='AluminOS: browser-native shell-overlay view=2 source=1234567890abcdef output=1234567890abcdef samples=512 nonuniform=true regions=[(0, 0, 640, 480)]'
         present='AluminOS: browser-native surface-composition damage-rectangles=1 scanout-copy-bytes=2457600'
@@ -26,12 +62,13 @@ class AssignmentTests(unittest.TestCase):
                 v.validate_browser_startup(bad)
 
     def test_browser_launch_adds_only_root_network_and_input(self):
-        base=['-m','1024','-nic','none','-drive',
+        base=['/usr/bin/qemu-system-x86_64','-m','1024','-nic','none','-drive',
               'if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd',
               '-device',f'vfio-pci,host={v.GPU},bus=gpuport,addr=0x0,multifunction=on,rombar=0']
         args=v.browser_arguments(base)
-        self.assertEqual(base[1],'1024')
-        self.assertEqual(args[1],'8192')
+        self.assertEqual(base[base.index('-m')+1],'1024')
+        self.assertEqual(args[args.index('-m')+1],'8192')
+        self.assertEqual(args[0],str(v.BROWSER_QEMU))
         self.assertEqual(args[args.index('-nic')+1],'none')
         devices=[args[i+1] for i,x in enumerate(args) if x=='-device']
         self.assertEqual(devices,[base[-1],
@@ -57,7 +94,7 @@ class AssignmentTests(unittest.TestCase):
             contract=(real_root/'board/qemu-q35/browser-nvidia-launch-contract.txt').read_text()
             digest=hashlib.sha256(b'pinned-test-artifact').hexdigest()
             for line in contract.splitlines():
-                if line.startswith(('qemu-sha256=','ovmf-code-sha256=','ovmf-pristine-vars-sha256=','limine-efi-sha256=')):
+                if line.startswith(('qemu-sha256=','ovmf-code-sha256=','ovmf-pristine-vars-sha256=','limine-efi-sha256=','libslirp-sha256=')):
                     contract=contract.replace(line,line.split('=')[0]+'='+digest)
             (root/'board/qemu-q35/browser-nvidia-launch-contract.txt').write_text(contract)
             (esp/'launch-contract').write_text(contract)
@@ -72,7 +109,7 @@ class AssignmentTests(unittest.TestCase):
             (esp/'kernel').write_bytes(b'kernel')
             (esp/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'pinned-test-artifact')
             original=Path.read_bytes
-            host_paths={Path('/usr/bin/qemu-system-x86_64'),Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),v.BROWSER_CODE}
+            host_paths={v.BROWSER_QEMU,v.BROWSER_SLIRP,Path('/usr/bin/qemu-system-x86_64'),Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),v.BROWSER_CODE}
             def read(path):
                 return b'pinned-test-artifact' if path in host_paths else original(path)
             with patch.object(Path,'read_bytes',read):

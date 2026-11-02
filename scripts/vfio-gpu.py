@@ -16,6 +16,9 @@ GPU = '0000:04:00.0'
 AUDIO = '0000:04:00.1'
 PCI = Path('/sys/bus/pci/devices')
 BROWSER_CODE = Path('/home/crab/Projects/AluminOS-mind/target/qemu-bundle/firmware/CODE.fd')
+BROWSER_QEMU = BROWSER_CODE.parents[1]/'bin/qemu-system-x86_64'
+BROWSER_SLIRP = BROWSER_CODE.parents[1]/'lib/libslirp.so.0'
+BROWSER_ROMS = BROWSER_CODE.parents[1]/'roms'
 
 
 def run(*args, **kw):
@@ -200,10 +203,11 @@ def validate_native_esp(esp, root, browser=False):
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
     pins = dict(line.split('=', 1) for line in contract.decode().splitlines() if '=' in line)
-    paths = {'qemu-sha256': Path('/usr/bin/qemu-system-x86_64'),
+    paths = {'qemu-sha256': BROWSER_QEMU if browser else Path('/usr/bin/qemu-system-x86_64'),
              'ovmf-code-sha256': BROWSER_CODE if browser else Path('/usr/share/edk2/x64/OVMF_CODE.4m.fd'),
              'ovmf-pristine-vars-sha256': Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),
              'limine-efi-sha256': esp/'EFI/BOOT/BOOTX64.EFI'}
+    if browser: paths['libslirp-sha256'] = BROWSER_SLIRP
     for key, path in paths.items():
         if hashlib.sha256(path.read_bytes()).hexdigest() != pins[key]:
             raise RuntimeError(f'Native probe artifact changed: {key}')
@@ -218,6 +222,7 @@ def validate_native_esp(esp, root, browser=False):
 def browser_arguments(args):
     """Extend only the fixed native launch; no caller-supplied device arguments."""
     args = args.copy()
+    args[0] = str(BROWSER_QEMU)
     args[args.index('-m')+1] = '8192'
     code = args.index('if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd')
     args[code] = f'if=pflash,format=raw,readonly=on,file={BROWSER_CODE}'
@@ -242,6 +247,64 @@ def validate_browser_startup(serial):
             r'AluminOS: browser-native surface-composition damage-rectangles=[1-9][0-9]* scanout-copy-bytes=[1-9][0-9]*',line)
             for line in lines[proofs[0]+1:]):
         raise RuntimeError('Missing shell pixels followed by completed NVIDIA presentation')
+
+
+def browser_input_events():
+    # Absolute tablet coordinates are normalized, independent of EDID geometry.
+    return [{'type':'abs','data':{'axis':'x','value':24575}},
+            {'type':'abs','data':{'axis':'y','value':24575}},
+            {'type':'key','data':{'down':True,'key':{'type':'qcode','data':'shift'}}},
+            {'type':'key','data':{'down':False,'key':{'type':'qcode','data':'shift'}}}]
+
+
+def validate_browser_input(serial):
+    lines=serial.splitlines()
+    completed=[(i,line) for i,line in enumerate(lines) if line.startswith('AluminOS: browser-native input-dispatch command=')
+               and line.endswith(' result=Ok(Completed)')]
+    pointer=any(re.search(r'command=(?:View|Surface)?Pointer \{ .*kind: 2,',line) for _,line in completed)
+    pressed=next((i for i,line in completed if 'key: LeftShift, state: Pressed,' in line),None)
+    released=next((i for i,line in completed if 'key: LeftShift, state: Released,' in line),None)
+    presented=any(re.fullmatch(r'AluminOS: browser-native surface-composition damage-rectangles=[1-9][0-9]* scanout-copy-bytes=[1-9][0-9]*',line) for i,line in enumerate(lines) if released is not None and i>released)
+    if not pointer or pressed is None or released is None or pressed>=released or not presented:
+        raise RuntimeError('Missing completed tablet/key input and subsequent UI presentation')
+
+
+def validate_browser_network(serial):
+    # Initial real browser navigation, rather than an unrelated background fetch.
+    records=[line.removeprefix('AluminOS: browser-response id=1 ') for line in serial.splitlines()
+             if line.startswith('AluminOS: browser-response id=1 ')]
+    if len(records)<3 or not re.fullmatch(r'headers=200 fields=[1-9][0-9]*',records[0]) or records[-1]!='finish=0' \
+            or any(not re.fullmatch(r'bytes=[1-9][0-9]*',line) for line in records[1:-1]) \
+            or 'Network(Device(Protocol))' in serial:
+        raise RuntimeError('Initial browser navigation did not complete successfully')
+
+
+def classify_peer_dma(stderr, inventory):
+    """Only known GPU BAR peer mappings may be unavailable; RAM failures reject."""
+    regions=set()
+    def walk(value):
+        if isinstance(value,dict):
+            identity=value.get('id',{})
+            if isinstance(identity,dict) and (identity.get('vendor'),identity.get('device'))==(0x10de,0x2531):
+                for region in value.get('regions',[]):
+                    if region.get('bar') in (1,3) and region.get('type')=='memory' and region.get('address',0)>0:
+                        regions.add((region['address'],region['size']))
+            for child in value.values(): walk(child)
+        elif isinstance(value,list):
+            for child in value: walk(child)
+    walk(inventory)
+    errors=[line for line in stderr.splitlines() if 'VFIO_MAP_DMA' in line or 'vfio_dma_map(' in line]
+    seen=set()
+    if len(errors)%2: raise RuntimeError('Unclassified VFIO DMA mapping error')
+    for a,b in zip(errors[::2],errors[1::2]):
+        match=re.fullmatch(r'qemu-system-x86_64: vfio_dma_map\(0x[0-9a-f]+, (0x[0-9a-f]+), (0x[0-9a-f]+), 0x[0-9a-f]+\) = -22 \(Invalid argument\)',b)
+        if a!='qemu-system-x86_64: VFIO_MAP_DMA failed: Invalid argument' or match is None:
+            raise RuntimeError('Unclassified VFIO DMA mapping error')
+        region=tuple(int(n,16) for n in match.groups())
+        if region not in regions: raise RuntimeError('VFIO DMA failure is not an admitted GPU peer BAR')
+        seen.add(region)
+    return {'peer_bar_dma_unavailable': [{'address':a,'bytes':n} for a,n in sorted(seen)],
+            'guest_ram_dma_errors':0}
 
 
 def validate_display_inventory(lines):
@@ -528,6 +591,16 @@ def vm(directory, seconds, esp=None, native_probe=False):
     fixture = None
     if browser:
         args = browser_arguments(args)
+        root = Path(__file__).resolve().parents[1]
+        pins = dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
+        run('python3',str(root/'toolchains/qemu/slirp/rom-snapshot.py'),str(BROWSER_ROMS),str(directory/'roms'),str(directory/'roms.json'))
+        if hashlib.sha256((directory/'roms.json').read_bytes()).hexdigest()!=pins['qemu-rom-manifest-sha256']:
+            raise RuntimeError('Browser QEMU ROM snapshot differs from launch contract')
+        (directory/'lib').mkdir()
+        shutil.copyfile(BROWSER_SLIRP,directory/'lib/libslirp.so.0')
+        if hashlib.sha256((directory/'lib/libslirp.so.0').read_bytes()).hexdigest()!=pins['libslirp-sha256']:
+            raise RuntimeError('Browser libslirp snapshot differs from launch contract')
+        args += ['-L',str(directory/'roms')]
         fixture_path = directory/'https'
         fixture_script = Path(__file__).resolve().parents[1]/'xtask/https_fixture.py'
         run('python3', str(fixture_script), 'prepare', str(fixture_path))
@@ -561,21 +634,51 @@ def vm(directory, seconds, esp=None, native_probe=False):
                     if fixture.poll() is not None or time.monotonic()>deadline:
                         raise RuntimeError('Browser HTTPS fixture failed to become ready')
                     time.sleep(.05)
-            proc = subprocess.Popen(args, stdout=err, stderr=err)
+            environment = dict(os.environ)
+            for name in ['LD_PRELOAD','LD_AUDIT','LD_LIBRARY_PATH']: environment.pop(name,None)
+            if browser: environment['LD_LIBRARY_PATH']=str(directory/'lib')
+            proc = subprocess.Popen(args, stdout=err, stderr=err,env=environment)
             deadline = time.monotonic()+15
             while not qmp_path.exists():
                 if proc.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError(f'QEMU did not open QMP; see {directory}')
                 time.sleep(.1)
             qmp = QMP(qmp_path, log)
+            if browser:
+                mappings=Path(f'/proc/{proc.pid}/maps').read_text()
+                (directory/'qemu-maps.txt').write_text(mappings)
+                if not any(line.endswith(str(directory/'lib/libslirp.so.0')) for line in mappings.splitlines()):
+                    raise RuntimeError('QEMU did not load the authenticated libslirp snapshot')
             qmp.call('cont')
             deadline = time.monotonic()+seconds
             if browser:
+                injected_at = None
                 while time.monotonic() < deadline:
                     if proc.poll() is not None or fixture.poll() is not None:
                         raise RuntimeError('Browser VM or HTTPS fixture exited prematurely')
-                    time.sleep(.1)
-                validate_browser_startup((directory/'serial.log').read_text())
+                    if injected_at is None:
+                        serial=(directory/'serial.log').read_text()
+                        try:
+                            validate_browser_startup(serial)
+                        except RuntimeError:
+                            pass
+                        else:
+                            injected_at=len(serial)
+                            events=browser_input_events()
+                            (directory/'input-injection.json').write_text(json.dumps({'serial_offset':injected_at,'events':events},indent=2))
+                            qmp.call('input-send-event',{'events':events[:2]})
+                            qmp.call('input-send-event',{'events':events[2:3]})
+                            qmp.call('input-send-event',{'events':events[3:]})
+                    time.sleep(.2)
+                serial=(directory/'serial.log').read_text()
+                inventory=qmp.call('query-pci')
+                (directory/'pci-inventory.json').write_text(json.dumps(inventory,indent=2))
+                peer=classify_peer_dma((directory/'qemu.stderr.log').read_text(),inventory)
+                (directory/'dma-map-limitations.json').write_text(json.dumps(peer,indent=2))
+                validate_browser_startup(serial)
+                validate_browser_network(serial)
+                if injected_at is None: raise RuntimeError('Browser input was not injected')
+                validate_browser_input(serial[injected_at:])
                 qmp.call('quit')
                 proc.wait(timeout=10)
                 if proc.returncode != 0:
@@ -654,7 +757,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: real browser/shell startup, composed shell pixels and completed Display presentation. Visual appearance, input, FPS and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
+            'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI. Visual appearance, application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Firmware shutdown, UI, input and FPS are not tested.\n' if native_probe == 'retained' else
             'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')

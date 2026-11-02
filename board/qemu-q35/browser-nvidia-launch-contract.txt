@@ -1,6 +1,6 @@
 AluminOS trusted launch v3
 board=qemu-q35-nvidia
-qemu-sha256=c43e631d642ba63a5af8f02a555fc679c30d38bdda8d4cd08897c3ca1dfa233a
+qemu-sha256=75421bfe321ef9a003053fa1766fa5d6481e1aadf58378884337fa229f758985
 memory=8192MiB
 cpus=1
 cpu=host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce
@@ -45,3 +45,5 @@ firmware-runtime-network-reconfiguration=absent
 boot-chain=ovmf-2024.02-2ubuntu0.10-no-VirtioNetDxe-ADR0044+limine-12.9.4
 firmware-build-provenance=ADR0044-retained-source-patches-toolchain-and-artifact-inventory
 firmware-binary-identity=new-build-not-official-binary-equivalence
+qemu-rom-manifest-sha256=ec54e007def69f4a8bc4dbbb48944b1dfd766e880fa75b8f7e077d26be389db4
+libslirp-sha256=91ebce3a6429ccb3bf5331fdb06360ad2229d28c59cf0d43ae48e251535b4068
