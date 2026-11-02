@@ -65,3 +65,16 @@ fn high_sync_bits_and_duplicate_descriptors_are_handled() {
     let m=e.detailed[0];assert_eq!((m.hsync_start-m.width,m.hsync_end-m.hsync_start),(256,256));
     assert_eq!((m.vsync_start-m.height,m.vsync_end-m.vsync_start),(16,16));
 }
+#[test]
+fn hdmi_requires_a_bounded_vendor_block_not_just_a_digital_input() {
+    assert!(!Edid::parse(&base()).unwrap().hdmi);
+    let mut b=[0;256];b[..128].copy_from_slice(&base());b[126]=1;checksum(&mut b[..128]);
+    b[128]=2;b[129]=3;b[130]=10;
+    b[132..138].copy_from_slice(&[0x65,3,12,0,0x10,0]);checksum(&mut b[128..]);
+    assert!(Edid::parse(&b).unwrap().hdmi);
+    for (at,value,valid) in [(132,0x66,false),(132,0x62,false),(130,9,false),(133,4,true)] {
+        let mut bad=b;bad[at]=value;checksum(&mut bad[128..]);
+        if valid {assert!(!Edid::parse(&bad).unwrap().hdmi);} else {assert_eq!(Edid::parse(&bad).unwrap_err(),Error::Extension);}
+    }
+    let mut analog=b;analog[20]=0;checksum(&mut analog[..128]);assert!(!Edid::parse(&analog).unwrap().hdmi);
+}

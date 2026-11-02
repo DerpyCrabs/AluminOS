@@ -254,7 +254,7 @@ fn nvidia_display_mode_policy_uses_advertised_preference_and_link_limit() {
     let high=full_hd();let low=Timing {pixel_clock_hz:74_250_000,width:1280,height:720,
         htotal:1650,vtotal:750,hsync_start:1390,hsync_end:1430,vsync_start:725,vsync_end:730,
         hsync_positive:true,vsync_positive:true};
-    let mut edid=Edid {digital:true,preferred:Some(low),detailed:vec![high,low]};
+    let mut edid=Edid {digital:true,hdmi:false,preferred:Some(low),detailed:vec![high,low]};
     assert_eq!(display::Raster::select(&edid,&caps).unwrap().timing,low);
     edid.preferred=None;assert_eq!(display::Raster::select(&edid,&caps).unwrap().timing,high);
     edid.preferred=Some(high);caps.pixel_clock_limit_hz=100_000_000;

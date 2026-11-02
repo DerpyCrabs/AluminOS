@@ -22,6 +22,7 @@ impl Timing {
 #[derive(Debug)]
 pub struct Edid {
     pub digital:bool,
+    pub hdmi:bool,
     pub preferred:Option<Timing>,
     pub detailed:Vec<Timing>,
 }
@@ -56,7 +57,7 @@ impl Edid {
         for block in bytes.chunks_exact(128) {
             if block.iter().fold(0u8,|sum,b|sum.wrapping_add(*b))!=0 {return Err(Error::Checksum);}
         }
-        let mut result=Self {digital:bytes[20]&0x80!=0,preferred:None,detailed:Vec::new()};
+        let mut result=Self {digital:bytes[20]&0x80!=0,hdmi:false,preferred:None,detailed:Vec::new()};
         for (i,descriptor) in bytes[54..126].chunks_exact(18).enumerate() {
             if let Some(mode)=detailed(descriptor)? {
                 if i==0 && bytes[24]&2!=0 {result.preferred=Some(mode);}
@@ -68,6 +69,22 @@ impl Edid {
             let start=usize::from(block[2]);
             if start==0 {continue;}
             if !(4..=127).contains(&start) {return Err(Error::Extension);}
+            let mut at=4;
+            while at<start {
+                let tag=block[at]>>5;let length=usize::from(block[at]&31);
+                let end=at+1+length;
+                if end>start {return Err(Error::Extension);}
+                if tag==3 {
+                    if length<3 {return Err(Error::Extension);}
+                    // HDMI Licensing VSDB: IEEE OUI 00-0c-03, little endian,
+                    // followed by the two-byte source physical address.
+                    if block[at+1..at+4]==[3,12,0] {
+                        if length<5 {return Err(Error::Extension);}
+                        result.hdmi=result.digital;
+                    }
+                }
+                at=end;
+            }
             for descriptor in block[start..127].chunks_exact(18) {
                 if let Some(mode)=detailed(descriptor)? {
                     if !result.detailed.contains(&mode) {result.detailed.push(mode);}
