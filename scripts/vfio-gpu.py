@@ -212,10 +212,11 @@ def validate_native_result(code, serial):
     required = ['AluminOS: LAUNCH contract=verified',
                 'AluminOS: NVIDIA GSP init-status=0 static-bytes=896 hs-executions=1 suspend=verified unload=verified',
                 'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located fwsec=frts-verified gsp=init-unload-verified',
+                'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',
                 'AluminOS: TEST PASS']
     if code != 33 or any(lines.count(line) != 1 for line in required) or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError(f'Native A2000 probe failed (exit {code}); inspect serial.log')
-    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=9 alloc-free=verified invalid-class=22 gpu-vm=external-root-bound '
+    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=9 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]
     if len(memory) != 1 or memory[0] is None:
@@ -224,7 +225,7 @@ def validate_native_result(code, serial):
     if offset == 0 or offset & 65535 or size < 131072:
         raise RuntimeError('Invalid native VRAM allocation extent')
     channels = [re.fullmatch(r'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 '
-                            r'schedule=idle-enable-disable token=(0x[0-9a-f]{1,8}) method-bytes=([0-9]+)', line)
+                            r'schedule=enable-submit-disable token=(0x[0-9a-f]{1,8}) method-bytes=([0-9]+)', line)
                 for line in lines if line.startswith('AluminOS: NVIDIA channel=')]
     if len(channels) != 1 or channels[0] is None:
         raise RuntimeError('Missing native CE channel lifecycle evidence')
@@ -335,7 +336,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, nine RM objects allocated/freed, C56F/C7B5 COPY2 idle scheduling and work token, external GMMU root bind/unbind, invalid-class rejection and 64 KiB VRAM PRAMIN verification. See outcome.json for pass/fail; IRQ, GPU VM mappings and copy-engine execution are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, nine RM objects allocated/freed, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks. See outcome.json for pass/fail; IRQ and GPU workload error recovery are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

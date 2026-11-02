@@ -1,0 +1,37 @@
+//! Original bounded C7B5 round-trip submission for the native bring-up test.
+//! Wire facts: NVIDIA MIT class/clc56f.h and class/clc7b5.h, R615.
+#![forbid(unsafe_code)]
+
+pub const BYTES: usize = 65536;
+pub const VRAM: u64 = 0x200000;
+pub const FIFO: u64 = 0x220000;
+pub const PUSH: u64 = 0x221000;
+pub const INPUT: u64 = 0x240000;
+pub const OUTPUT: u64 = 0x250000;
+pub const FENCE: u64 = 0x260000;
+pub const FENCE_VALUE: u32 = 0xa2000001;
+#[derive(Debug,PartialEq,Eq)]
+pub enum Error { Class, Address, Length }
+fn header(method:u32,count:u32)->u32 {(1<<29)|(count<<16)|(method>>2)}
+
+/// Both transfers are virtual, non-pipelined, pitch-linear and system-flushed.
+/// Only the final transfer releases the one-word semaphore. No IRQ yet.
+pub fn round_trip(class_engine:u32)->Result<[u32;24],Error> {
+    if class_engine&0xffff!=0xc7b5 || class_engine>>16>=31 {return Err(Error::Class);}
+    Ok([header(0,1),class_engine,
+        header(0x400,4),0,INPUT as u32,0,VRAM as u32,
+        header(0x418,1),BYTES as u32,header(0x300,1),0x186,
+        header(0x400,4),0,VRAM as u32,0,OUTPUT as u32,
+        header(0x418,1),BYTES as u32,
+        header(0x240,3),0,FENCE as u32,FENCE_VALUE,
+        header(0x300,1),0x18e])
+}
+
+/// GPFIFO points into our 40-bit DMA VA contract; length is in dwords.
+pub fn entry(address:u64,words:usize)->Result<[u32;2],Error> {
+    if words==0 || words>1024 {return Err(Error::Length);}
+    if address==0 || address&3!=0 || address.checked_add((words*4) as u64).is_none_or(|end|end>1<<40) {
+        return Err(Error::Address);
+    }
+    Ok([address as u32,((address>>32) as u32)|((words as u32)<<10)])
+}

@@ -111,7 +111,8 @@ response (896 bytes on this A2000), authenticated `EXEC_HS_BINARY`, normal
 suspend, FWSEC-SB, Booter Unload, WPR2 removal, and post-FLR GFW completion.
 The native implementation has no Linux/DRM interface. Register and wire facts
 come from NVIDIA's MIT source; firmware binaries retain their separate license.
-IRQ delivery, GPU VM mappings and copy-engine fences remain unverified.
+IRQ delivery and GPU workload error recovery remain unverified; the later
+copy milestone below verifies GPU mappings and fences.
 
 Firmware is pinned to **615.78.08**, including the matching separate `ucodes`
 image. Obtain NVIDIA's `open-gpu-kernel-modules` tag `615.78.08` and the matching
@@ -194,3 +195,31 @@ Reproduce with the same `host-test` and `run --case nvidia` commands above.
 Hardware evidence: `target/remote-evidence/mind/run.QI1JEh0Z/` (both cycles,
 including final host outcomes). Host checks: `target/remote-evidence/mind/run.odKilTZx/`.
 Earlier rejected channel/class attempts remain in sibling invocation directories.
+
+
+## Native GPU-VA copy and fence
+
+The test submits an original 24-word C7B5 pushbuffer through C56F GPFIFO.
+It queries `GET_CLASS_ENGINEID`, publishes one ring entry and USERD `GPPut`,
+then writes the work token to the physical-function doorbell at BAR0
+`0xBB0090`. Two non-pipelined, virtual-address transfers copy 64 KiB
+RAM→VRAM→RAM. The second releases a one-word semaphore after a system flush.
+Separate native mappings cover input, output, fence, pushbuffer and GPFIFO.
+
+Acceptance requires all 64 KiB of output to match the input pattern, the input
+to remain unchanged, and the remainder of the fence page to stay zero. An
+independent PRAMIN read verifies that VRAM contains the new pattern, replacing
+the inverse pattern left by the earlier CPU test. This establishes actual GPU
+translation and copy execution, not just acceptance of a page-directory pointer.
+The wait is bounded; unexpected timeout retains all DMA backing and records
+fence and USERD positions. Orderly channel teardown, GSP unload and final FLR
+still precede reclamation. IRQ delivery and recovery after an injected workload
+fault remain required before claiming stage 3.
+
+Hardware evidence: `target/remote-evidence/mind/run.jR63HG6d/` (both complete
+host outcomes). Host regression evidence: `target/remote-evidence/mind/run.TfNHe8mf/`.
+The earlier wrong-doorbell timeout is retained at
+`target/remote-evidence/mind/run.4jEPjJFa/`; it is not claimed as recovery proof.
+`host-test --case nvidia` now runs the CE tests explicitly, including an
+independent command decoder that checks transfer ordering, virtual addresses,
+flush and final semaphore release, plus GPFIFO bounds tests.

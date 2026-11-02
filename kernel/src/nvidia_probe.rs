@@ -23,6 +23,7 @@ pub enum Error {
     GspCounter {head:u32,tail:u32,hardware_tail:u32},
     RmReply {function:u32,header:[u32;24]},
     Channel {method_bytes:usize,status:u32},
+    CopyTimeout {fence:u32,userd:[u32;4]},
     RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
     FinalReset {source:aluminos_acpi::host::HostError},
     PostResetWpr {low:u32,high:u32},
@@ -471,8 +472,16 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     cpu.as_bytes_mut().fill(0);let method_buffer=cpu.publish();
     let pages=frames.allocate(2,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
-    cpu.as_bytes_mut().fill(0);let channel_buffer=cpu.publish();
+    cpu.as_bytes_mut().fill(0);let mut channel_buffer=cpu.publish();
     clear_instance_backing(&device,memory_extent.0+65536)?;
+    let pages=frames.allocate(33,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().fill(0);
+    for (i,word) in cpu.as_bytes_mut()[..65536].chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&pattern(i as u32).to_le_bytes());
+    }
+    cpu.as_bytes_mut()[65536..131072].fill(0xa5);
+    let transfer_buffer=cpu.publish();
     let pages=frames.allocate(5,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     let root=cpu.address().get();
@@ -481,6 +490,10 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         aperture:crate::nvidia_gpu_vm::Aperture::Vram,
     },crate::nvidia_gpu_vm::Mapping {va:0x220000,physical:channel_buffer.address().get()+4096,
         bytes:4096,aperture:crate::nvidia_gpu_vm::Aperture::CoherentRam,
+    },crate::nvidia_gpu_vm::Mapping {va:crate::nvidia_ce::PUSH,physical:channel_buffer.address().get(),
+        bytes:4096,aperture:crate::nvidia_gpu_vm::Aperture::CoherentRam,
+    },crate::nvidia_gpu_vm::Mapping {va:crate::nvidia_ce::INPUT,physical:transfer_buffer.address().get(),
+        bytes:33*4096,aperture:crate::nvidia_gpu_vm::Aperture::CoherentRam,
     }]).map_err(|_|HostError::Invalid)?;
     let vm_tables=cpu.publish();
     bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
@@ -517,10 +530,32 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
     check_rm_reply(&reply,&request)?;sequence+=1;
     let work_token=u32::from_le_bytes(reply[96..100].try_into().unwrap());
+    let mut params=[0u8;16];params[..4].copy_from_slice(&copy.to_le_bytes());
+    let request=crate::nvidia_gsp_init::rm_control(sequence,client,channel,0x906f0101,&params).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    let class_engine=u32::from_le_bytes(reply[100..104].try_into().unwrap());
+    if u32::from_le_bytes(reply[104..108].try_into().unwrap())!=0xc7b5 {return Err(HostError::Invalid.into());}
+    let push=crate::nvidia_ce::round_trip(class_engine).map_err(|_|HostError::Invalid)?;
+    let entry=crate::nvidia_ce::entry(crate::nvidia_ce::PUSH,push.len()).map_err(|_|HostError::Invalid)?;
+    for (offset,words) in [(0,&push[..]),(4096,&entry[..])] {
+        for (i,word) in words.iter().enumerate() {
+            // SAFETY: GPPut is still zero; no descriptor or push data is published.
+            unsafe {
+                channel_buffer.write_u16(offset+i*4,*word as u16).map_err(|_|HostError::Denied)?;
+                channel_buffer.write_u16(offset+i*4+2,(*word>>16) as u16).map_err(|_|HostError::Denied)?;
+            }
+        }
+    }
     for enabled in [1u8,0] {
         let request=crate::nvidia_gsp_init::rm_control(sequence,client,group,0xa06c0101,&[enabled,0,0]).map_err(Error::GspInit)?;
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
         check_rm_reply(&reply,&request)?;sequence+=1;
+        if enabled==1 {
+            channel_buffer.before_doorbell();
+            submit_copy(&device,host,memory_extent.0+65536,work_token,&transfer_buffer)?;
+            verify_copy_vram(&device,memory_extent.0)?;
+        }
     }
     for (parent,object) in [(channel,copy),(group,channel),(group,context),(device_handle,group)] {
         let request=crate::nvidia_gsp_init::rm_free(sequence,client,parent,object).map_err(Error::GspInit)?;
@@ -600,6 +635,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         drop(ucodes_image.reclaim_quiesced());drop(queues.reclaim_quiesced());
         drop(vm_tables.reclaim_quiesced());
         drop(channel_buffer.reclaim_quiesced());drop(method_buffer.reclaim_quiesced());
+        drop(transfer_buffer.reclaim_quiesced());
         drop(monitor.reclaim_quiesced());drop(rm_image.reclaim_quiesced());
         for log in logs {drop(log.reclaim_quiesced());}
     }
@@ -888,6 +924,83 @@ fn clear_instance_backing(device:&crate::pci_device::Device<'_>,address:u64)->Re
         let mut aperture=device.bar_window(0,0x700000,8192)?;
         for i in 0..2048 {aperture.write32(i*4,0)?;}
         for i in 0..2048 {if aperture.read32(i*4)?!=0 {return Err(aluminos_acpi::host::HostError::Mapping.into());}}
+        Ok(())
+    })();
+    let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
+    if bus.read32(0x700)?!=saved {return Err(HostError::Mapping.into());}
+    result
+}
+
+#[cfg(not(test))]
+fn submit_copy(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    instance:u64,token:u32,data:&crate::dma::DeviceBuffer<'_, '_, '_, '_>)->Result<(),Error> {
+    use aluminos_acpi::host::{Host,HostError};
+    let mut bus=device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
+    bus.write32(0x700,(saved&0xfc000000)|((instance>>16) as u32))?;drop(bus);
+    let mut aperture=device.bar_window(0,0x701000,4096)?;
+    if aperture.read32(0x8c)?!=0 {return Err(HostError::Invalid.into());}
+    aperture.write32(0x8c,1)?;
+    if aperture.read32(0x8c)?!=1 {return Err(HostError::Mapping.into());}
+    drop(aperture);
+    let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;drop(bus);
+    data.before_doorbell();
+    // Physical-function view: NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET + 0x30000.
+    let mut doorbell=device.bar_window(0,0xbb0000,4096)?;
+    doorbell.write32(0x90,token)?;drop(doorbell);
+    let read_word=|offset|->Result<u32,Error> {
+        // SAFETY: coherent allocation remains device-owned. The only writer of
+        // fence/output is this one submission; no CPU references alias it.
+        let lo=unsafe {data.read_u16(offset)}.map_err(|_|HostError::Denied)?;
+        let hi=unsafe {data.read_u16(offset+2)}.map_err(|_|HostError::Denied)?;
+        Ok(u32::from(lo)|(u32::from(hi)<<16))
+    };
+    let start=host.now_ns();let mut previous=start;let mut fence=0;
+    for _ in 0..10_000_000 {
+        fence=read_word(131072)?;
+        if fence==crate::nvidia_ce::FENCE_VALUE {
+            for i in 0..16384 {
+                let expected=pattern(i as u32);let observed=read_word(65536+i*4)?;
+                if observed!=expected {return Err(Error::Data {address:crate::nvidia_ce::OUTPUT,word:i,expected,observed});}
+            }
+            for i in 0..16384 {
+                let expected=pattern(i as u32);let observed=read_word(i*4)?;
+                if observed!=expected {return Err(Error::Data {address:crate::nvidia_ce::INPUT,word:i,expected,observed});}
+            }
+            for i in 1..1024 {
+                let observed=read_word(131072+i*4)?;
+                if observed!=0 {return Err(Error::Data {address:crate::nvidia_ce::FENCE,word:i,expected:0,observed});}
+            }
+            return Ok(());
+        }
+        let now=host.now_ns();if now<previous {return Err(HostError::Internal.into());}previous=now;
+        if now-start>=5_000_000_000 {break;}
+        core::hint::spin_loop();
+    }
+    let mut bus=device.bar_window(0,0x1000,4096)?;
+    bus.write32(0x700,(saved&0xfc000000)|((instance>>16) as u32))?;drop(bus);
+    let mut aperture=device.bar_window(0,0x701000,4096)?;
+    let userd=[aperture.read32(0x88)?,aperture.read32(0x8c)?,aperture.read32(0x44)?,aperture.read32(0x60)?];
+    drop(aperture);
+    let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
+    Err(Error::CopyTimeout {fence,userd})
+}
+
+#[cfg(not(test))]
+fn verify_copy_vram(device:&crate::pci_device::Device<'_>,address:u64)->Result<(),Error> {
+    use aluminos_acpi::host::HostError;
+    if address==0 || address&65535!=0 || address>=1<<37 {return Err(HostError::Invalid.into());}
+    let mut bus=device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
+    let window=(saved&0xfc000000)|((address>>16) as u32);
+    bus.write32(0x700,window)?;
+    if bus.read32(0x700)?!=window {return Err(HostError::Mapping.into());}drop(bus);
+    let result=(|| {
+        let mut aperture=device.bar_window(0,0x700000,65536)?;
+        // The earlier CPU PRAMIN test left the inverse pattern here. Only the
+        // copy engine has written the normal pattern since that verification.
+        for i in 0..16384 {
+            let expected=pattern(i as u32);let observed=aperture.read32(i*4)?;
+            if observed!=expected {return Err(Error::Data {address,word:i,expected,observed});}
+        }
         Ok(())
     })();
     let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
