@@ -526,3 +526,13 @@ checks passed in `run.uIylcx22`. Two native cycles in `run.FfEMi2FP` passed afte
 updates and teardown on both outputs. Reports are under ignored
 `target/remote-evidence/mind/`; reproduce with the normal NVIDIA host-test and
 run commands above. This verifies reusable command submission, not UI FPS.
+
+Independent window presentation uses non-tearing interval-one updates without
+core or other-window interlocks. The native regression now performs 48 updates
+per output while the other outputs receive no commands, alternating two notifier
+slots and checking fresh increasing GPU timestamps. Two cycles passed in
+`run.pf4G3mZr`; command-validation tests passed in `run.s6EkvUSl`.
+The preceding failures (`run.xC8wNJJN`, `run.m5B2oe9b`) are retained: a second
+identical update to the same notifier address was consumed with the channel idle
+but emitted no new notification. This test re-presents immutable content; it is
+not a measurement of UI rendering throughput or input latency.

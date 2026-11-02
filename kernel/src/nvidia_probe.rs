@@ -29,6 +29,7 @@ pub enum Error {
     DisplayModeCheck {source:crate::nvidia_display::Error,output:[u32;36]},
     DisplayCommit {phase:u32,step:u32,observed:u32,expected:u32},
     DisplayRing {bar:u64,put:usize,get:u32,wrap:bool},
+    IndependentFlip {window:u32,iteration:u32,put:usize,get:u32,state:u32,status:u32},
     DisplayEdid {display:u32,source:aluminos_display::edid::Error},
     FaultRecovery {events:u32},
     CopyIrq {count:u64,leaf:[u32;8],top:u32},
@@ -604,7 +605,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     check_rm_reply(&reply,&request)?;sequence+=1;
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
-    cpu.as_bytes_mut().fill(0);let display_notifier=cpu.publish();
+    cpu.as_bytes_mut().fill(0);let mut display_notifier=cpu.publish();
     let notify_context=0xc1001002;
     let pages=frames.allocate(16,16).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
@@ -636,14 +637,9 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     crate::nvidia_display::drain(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),12,1_000_000_000,10_000_000)
         .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
     drop(control);
-    let read_notify=|offset:usize|->Result<u32,HostError> {
-        let low=unsafe {display_notifier.read_u16(offset)}.map_err(|_|HostError::Denied)?;
-        let high=unsafe {display_notifier.read_u16(offset+2)}.map_err(|_|HostError::Denied)?;
-        Ok(u32::from(low)|(u32::from(high)<<16))
-    };
     let mut put=12usize;
     for slot in 0..2 {
-        if read_notify(slot*16)?!=0 {return Err(HostError::Invalid.into());}
+        if read_display_notifier(&display_notifier,slot*16)?!=0 {return Err(HostError::Invalid.into());}
         let words=crate::nvidia_display::core_update(notify_context,(slot*16) as u32).map_err(Error::DisplayCaps)?;
         for word in words {
             unsafe {display_push.write_u16(put,word as u16)}.map_err(|_|HostError::Denied)?;
@@ -655,11 +651,11 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         crate::nvidia_display::drain(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),put as u32,1_000_000_000,10_000_000)
             .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
         drop(control);
-        crate::nvidia_display::drain(||crate::nvidia_display::completion_progress(read_notify(slot*16)?).map_err(|_|HostError::Invalid),
+        crate::nvidia_display::drain(||crate::nvidia_display::completion_progress(read_display_notifier(&display_notifier,slot*16)?).map_err(|_|HostError::Invalid),
             ||aluminos_acpi::host::Host::now_ns(host),4,1_000_000_000,10_000_000)
             .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
     }
-    for offset in (32..4096).step_by(4) {if read_notify(offset)?!=0 {return Err(HostError::Invalid.into());}}
+    for offset in (32..4096).step_by(4) {if read_display_notifier(&display_notifier,offset)?!=0 {return Err(HostError::Invalid.into());}}
     let mut caps=device.bar_window(0,0x640000,4096)?;
     let head_mask=caps.read32(0)?&255;let window_mask=caps.read32(4)?;
     if head_mask.count_ones()!=display_engine.0 || window_mask==0 {return Err(HostError::Invalid.into());}
@@ -844,10 +840,10 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         let mut control=device.bar_window(0,0x680000,4096)?;
         let drained=crate::nvidia_display::drain_ring(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),display_commands.put as u32,2_000_000_000,20_000_000);
         if drained.is_err() {return Err(Error::DisplayCommit {phase,step:0,observed:control.read32(4)?,expected:display_commands.put as u32});}drop(control);
-        let completed=crate::nvidia_display::drain(||crate::nvidia_display::completion_progress(read_notify(slot as usize)?).map_err(|_|HostError::Invalid),
+        let completed=crate::nvidia_display::drain(||crate::nvidia_display::completion_progress(read_display_notifier(&display_notifier,slot as usize)?).map_err(|_|HostError::Invalid),
             ||aluminos_acpi::host::Host::now_ns(host),4,2_000_000_000,20_000_000);
         if completed.is_err() {
-            return Err(Error::DisplayCommit {phase,step:1,observed:read_notify(slot as usize)?,expected:0x80000000});
+            return Err(Error::DisplayCommit {phase,step:1,observed:read_display_notifier(&display_notifier,slot as usize)?,expected:0x80000000});
         }
         if phase!=0 {
             for (window,_,_,_,commands) in &window_channels {
@@ -857,14 +853,14 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
             }
             if (2..=4).contains(&phase) {for (i,(window,_,_,_,_)) in window_channels.iter().enumerate() {
                 let offset=(256+*window*64+(phase-2)*16) as usize;
-                crate::nvidia_display::drain(||crate::nvidia_display::presentation_progress(read_notify(offset)?).map_err(|_|HostError::Invalid),
+                crate::nvidia_display::drain(||crate::nvidia_display::presentation_progress(read_display_notifier(&display_notifier,offset)?).map_err(|_|HostError::Invalid),
                     ||aluminos_acpi::host::Host::now_ns(host),4,2_000_000_000,20_000_000)
-                    .map_err(|_|Error::DisplayCommit {phase,step:4,observed:read_notify(offset).unwrap_or(u32::MAX),expected:0x40000000})?;
+                    .map_err(|_|Error::DisplayCommit {phase,step:4,observed:read_display_notifier(&display_notifier,offset).unwrap_or(u32::MAX),expected:0x40000000})?;
                 // Firmware writes timestamp words separately; wait for publication.
-                crate::nvidia_display::drain(||Ok::<u32,HostError>(if read_notify(offset+12)?!=0 {4} else {0}),
+                crate::nvidia_display::drain(||Ok::<u32,HostError>(if read_display_notifier(&display_notifier,offset+12)?!=0 {4} else {0}),
                     ||aluminos_acpi::host::Host::now_ns(host),4,1_000_000_000,10_000_000)
                     .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
-                let stamp=u64::from(read_notify(offset+8)?)|(u64::from(read_notify(offset+12)?)<<32);
+                let stamp=u64::from(read_display_notifier(&display_notifier,offset+8)?)|(u64::from(read_display_notifier(&display_notifier,offset+12)?)<<32);
                 if phase>2 && stamp<=presentations[i][(phase-3) as usize] {return Err(HostError::Invalid.into());}
                 presentations[i][(phase-2) as usize]=stamp;
             }}
@@ -880,6 +876,41 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
                 // Keep both diagnostic frames visible; no mutation of an active surface.
                 let start=aluminos_acpi::host::Host::now_ns(host);
                 while aluminos_acpi::host::Host::now_ns(host).saturating_sub(start)<8_000_000_000 {core::hint::spin_loop();}
+            }
+            if phase==3 {
+                // Re-present the same immutable frame, avoiding flashing while
+                // checking independent window flips and notifier reuse.
+                for (window,_,_,_,commands) in &mut window_channels {
+                    let surface=windows.iter().find(|w|w.1==*window).ok_or(HostError::Invalid)?.2;
+                    let mut previous=presentations[windows.iter().position(|w|w.1==*window).ok_or(HostError::Invalid)?][1];
+                    for iteration in 0..48 {
+                        let offset=1024+*window*32+(iteration%2)*16;
+                        // Previous BEGUN and timestamp publication have completed;
+                        // no new update references this slot until submit below.
+                        for at in (offset as usize..offset as usize+16).step_by(2) {
+                            unsafe {display_notifier.write_u16(at,0)}.map_err(|_|HostError::Denied)?;
+                        }
+                        display_notifier.before_doorbell();
+                        commands.submit(&crate::nvidia_display::present_window(surface,
+                            0xc2000000+*window+256,notify_context,offset,*window).map_err(Error::DisplayCaps)?)?;
+                        crate::nvidia_display::drain(||crate::nvidia_display::presentation_progress(
+                            read_display_notifier(&display_notifier,offset as usize)?).map_err(|_|HostError::Invalid),
+                            ||aluminos_acpi::host::Host::now_ns(host),4,2_000_000_000,20_000_000)
+                            .map_err(|_| {
+                                let get=device.bar_window(0,commands.bar,4096).and_then(|mut b|b.read32(4)).unwrap_or(u32::MAX);
+                                let state=device.bar_window(0,0x610000,4096).and_then(|mut b|b.read32(0x664+*window as usize*4)).unwrap_or(u32::MAX);
+                                Error::IndependentFlip {window:*window,iteration,put:commands.put,get,state,
+                                    status:read_display_notifier(&display_notifier,offset as usize).unwrap_or(u32::MAX)}
+                            })?;
+                        crate::nvidia_display::drain(||Ok::<u32,HostError>(if read_display_notifier(&display_notifier,offset as usize+12)?!=0 {4} else {0}),
+                            ||aluminos_acpi::host::Host::now_ns(host),4,1_000_000_000,10_000_000)
+                            .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
+                        let stamp=u64::from(read_display_notifier(&display_notifier,offset as usize+8)?)
+                            |(u64::from(read_display_notifier(&display_notifier,offset as usize+12)?)<<32);
+                        if stamp<=previous {return Err(HostError::Invalid.into());}
+                        previous=stamp;
+                    }
+                }
             }
         }
     }
@@ -1687,4 +1718,13 @@ fn submit(&mut self,words:&[u32])->Result<(),Error> {
     Ok(())
 }
 
+}
+
+#[cfg(not(test))]
+fn read_display_notifier(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,offset:usize)
+    ->Result<u32,aluminos_acpi::host::HostError> {
+    use aluminos_acpi::host::HostError;
+    let low=unsafe {buffer.read_u16(offset)}.map_err(|_|HostError::Denied)?;
+    let high=unsafe {buffer.read_u16(offset+2)}.map_err(|_|HostError::Denied)?;
+    Ok(u32::from(low)|(u32::from(high)<<16))
 }

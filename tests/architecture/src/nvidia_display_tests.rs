@@ -428,3 +428,20 @@ fn nvidia_display_ring_drain_accepts_wrap_but_bounds_invalid_or_stalled_get() {
         assert_eq!(display::drain_ring(||Ok::<_,()>(get),||0,128,100,1),Err(Pointer));
     }
 }
+
+#[test]
+fn nvidia_present_window_has_no_cross_output_or_core_wait() {
+    let surface=display::Surface::new(1920,1080).unwrap();
+    for window in 0..32 {
+        let words=display::present_window(surface,7,9,1024,window).unwrap();
+        let methods:std::collections::BTreeMap<_,_>=words[1..].chunks_exact(2).map(|p|(p[0]&0x3ffff,p[1])).collect();
+        assert_eq!(methods[&0x240],7);
+        assert_eq!(methods[&0x21c],9);assert_eq!(methods[&0x220],1024);
+        assert_eq!(methods[&0x370],0);assert_eq!(methods[&0x374],1<<window);
+        assert_eq!(methods[&0x308],1); // interval one, non-tearing
+        assert_eq!(&words[23..],&[(1<<18)|0x200,1]);
+    }
+    for (context,notifier,offset,window) in [(0,9,0,0),(7,0,0,0),(7,9,1,0),(7,9,4096,0),(7,9,0,32)] {
+        assert!(display::present_window(surface,context,notifier,offset,window).is_err());
+    }
+}

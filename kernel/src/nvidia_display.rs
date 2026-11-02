@@ -405,3 +405,22 @@ pub fn reserve_push(put:usize,get:usize,words:usize,bytes:usize)->Result<Option<
     }
     Ok((length+20<get).then_some(PushReservation {start:0,put:length,jump:Some(put)}))
 }
+
+/// A page flip on an already configured window. No core or other-output
+/// interlock: topology/modesetting remains a separate transaction.
+/// Consecutive updates must alternate notifier slots; reusing an unchanged
+/// address with unchanged scanout state did not emit a second notification on
+/// A2000. Reclaim a slot only after its preceding timestamp is published.
+pub fn present_window(surface:Surface,context:u32,notifier:u32,offset:u32,window:u32)->Result<[u32;25],Error> {
+    if Surface::new(surface.width,surface.height)?!=surface || context==0 || notifier==0
+        || window>=32 || offset&15!=0 || offset>4096-16 {return Err(Error::Resources);}
+    let mut words=[0;25];words[0]=0x60000001;
+    for (i,(method,value)) in surface.methods(context)?.into_iter().enumerate() {
+        words[1+i*2]=(1<<18)|method;
+        // At least one refresh per presentation, without tearing.
+        words[2+i*2]=if method==0x308 {1} else {value};
+    }
+    words[15..].copy_from_slice(&[(1<<18)|0x21c,notifier,(1<<18)|0x220,offset,
+        (1<<18)|0x370,0,(1<<18)|0x374,1<<window,(1<<18)|0x200,1]);
+    Ok(words)
+}
