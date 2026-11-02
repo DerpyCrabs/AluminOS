@@ -580,6 +580,40 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         }
         excluded|=1<<sor;routes.push((output.display,sor));
     }
+    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().fill(0);
+    for (i,word) in crate::nvidia_display::CORE_PROBE.iter().enumerate() {cpu.as_bytes_mut()[i*4..i*4+4].copy_from_slice(&word.to_le_bytes());}
+    let display_push=cpu.publish();
+    let push_memory=0xc100003e;let push_context=0xc1000002;let core_channel=0xc100c67d;
+    let request=crate::nvidia_gsp_init::rm_display_memory(sequence,client,device_handle,push_memory,display_push.address().get(),4096).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    let params=crate::nvidia_display::push_context(push_memory).map_err(Error::DisplayCaps)?;
+    let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,device_handle,push_context,2,&params).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    let params=crate::nvidia_display::core_pushbuffer(display_push.address().get()).map_err(Error::DisplayCaps)?;
+    let request=crate::nvidia_gsp_init::rm_control(sequence,client,subdevice_handle,0x20800a58,&params).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    let params=crate::nvidia_display::core_channel(push_context).map_err(Error::DisplayCaps)?;
+    let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,engine_handle,core_channel,0xc67d,&params).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;sequence+=1;
+    // C67D core user area, defined by the display hardware interface.
+    let mut control=device.bar_window(0,0x680000,4096)?;
+    if control.read32(4)?!=0 {return Err(HostError::Invalid.into());}
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    control.write32(0,12)?;
+    crate::nvidia_display::drain(||control.read32(4),||aluminos_acpi::host::Host::now_ns(host),12,1_000_000_000,10_000_000)
+        .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
+    drop(control);
+    for (parent,object) in [(engine_handle,core_channel),(device_handle,push_context),(device_handle,push_memory)] {
+        let request=crate::nvidia_gsp_init::rm_free(sequence,client,parent,object).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+    }
     let request=crate::nvidia_gsp_init::rm_free(sequence,client,device_handle,engine_handle).map_err(Error::GspInit)?;
     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
     check_rm_reply(&reply,&request)?;sequence+=1;
@@ -791,7 +825,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         drop(ucodes_image.reclaim_quiesced());drop(queues.reclaim_quiesced());
         drop(vm_tables.reclaim_quiesced());
         drop(channel_buffer.reclaim_quiesced());drop(method_buffer.reclaim_quiesced());
-        drop(transfer_buffer.reclaim_quiesced());
+        drop(transfer_buffer.reclaim_quiesced());drop(display_push.reclaim_quiesced());
         drop(monitor.reclaim_quiesced());drop(rm_image.reclaim_quiesced());
         for log in logs {drop(log.reclaim_quiesced());}
     }

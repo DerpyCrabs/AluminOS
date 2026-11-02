@@ -347,3 +347,24 @@ also passed on both saved serial logs; transcript:
 The failed non-null C670 allocation is retained in `run.WfrH1m1T`; the corrected
 empty-parameter allocation follows NVIDIA's MIT modeset API usage. The intermediate
 engine-only two-cycle run is retained in `run.nrqjRQfb`.
+
+## Native C67D pushbuffer consumption
+
+The core channel now imports a driver-owned coherent 4 KiB RAM page using the
+R615 memory-list RPC, creates a bounded DMA context, supplies the physical
+pushbuffer descriptor to firmware, allocates C67D and submits a subdevice-mask
+command plus two protocol NOPs. Hardware GET must advance from zero to 12 bytes
+within both a time and poll budget. Channel, context and memory-list object are
+freed in dependency order; the host RAM allocation remains quarantined until
+normal GSP unload and FLR complete. No PRAMIN command upload is used.
+
+Both complete native cycles passed: `target/remote-evidence/mind/run.ThibjAqE/`.
+Regression suite: `target/remote-evidence/mind/run.vPQD8QCk/`; extra missing,
+duplicate and incomplete GET-evidence checks:
+`target/a2000-research/display-core-validator-final.log`.
+Retained failed runs: `run.50xWFdNa` (wrong memory class), `run.JRTwIDm9`
+(successful header-only memory acknowledgement rejected), `run.WsLXQkzb`
+(missing physical pushbuffer descriptor). `run.z1rKvqg8` verifies the intermediate
+allocation/free path. Reproduce with the standard native and host-test commands.
+This establishes command fetching only; update completion notifiers, mode setting,
+scanout, synchronized frame changes and physical image verification remain open.

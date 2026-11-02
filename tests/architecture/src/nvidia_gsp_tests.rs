@@ -425,3 +425,25 @@ fn nvidia_gsp_mmu_event_checks_framing_direction_and_empty_payload() {
     let ordinary=init::rm_request(76,1,&[]).unwrap();
     assert_eq!(init::mmu_fault_queued(&ordinary),Ok(false));
 }
+
+#[test]
+fn display_ram_import_uses_owned_page_number_and_memory_list_class() {
+    let request=init::rm_display_memory(19,0xc1000001,0xc1000080,0xc100003e,0x12345000,4096).unwrap();
+    let body=&request[56..120];
+    assert_eq!(&body[..16], &[1,0,0,193,128,0,0,193,62,0,0,193,129,0,0,0]);
+    assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()),0x101000);
+    assert_eq!(get(body,32),4096);assert_eq!(get(body,56),0x12345);
+    assert_eq!(u32::from_le_bytes(body[40..44].try_into().unwrap()),1);
+    assert_eq!(u32::from_le_bytes(body[48..52].try_into().unwrap()),1<<16);
+    for (address,size) in [(0,4096),(0x12345001,4096),(0x12345000,0),(0x12345000,4097),((1<<40)-4096,8192),(0x12345000,69632)] {
+        assert!(init::rm_display_memory(19,1,2,3,address,size).is_err());
+    }
+    let mut reply=request;w(&mut reply,40,0);w(&mut reply,4,56);w(&mut reply,16,32);w(&mut reply,32,32);
+    assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0);
+    for offset in [36,48] {
+        let mut bad=reply;bad[offset]^=1;
+        assert!(init::rm_object_response(&bad,&request).is_err());
+    }
+    w(&mut reply,40,0x56);
+    assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0x56);
+}

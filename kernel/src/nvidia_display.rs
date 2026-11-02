@@ -84,3 +84,42 @@ pub fn assigned_sor(p:&[u8],display:u32,excluded:u8)->Result<u32,Error> {
     }
     selected.ok_or(Error::Resources)
 }
+
+/// A 4 KiB coherent RAM pushbuffer, with an exact extent and no global hash entry.
+pub fn push_context(memory:u32)->Result<[u8;32],Error> {
+    if memory==0 {return Err(Error::Identity);}
+    let mut p=[0;32];p[4..8].copy_from_slice(&(1u32<<29).to_le_bytes());
+    p[8..12].copy_from_slice(&memory.to_le_bytes());p[24..32].copy_from_slice(&4095u64.to_le_bytes());Ok(p)
+}
+pub fn core_channel(context:u32)->Result<[u8;40],Error> {
+    if context==0 {return Err(Error::Identity);}
+    let mut p=[0;40];p[4..8].copy_from_slice(&context.to_le_bytes());Ok(p)
+}
+/// Firmware's physical display-channel descriptor, separate from RM handles.
+/// Single-subdevice C67D, contiguous 4 KiB coherent system-memory pushbuffer.
+pub fn core_pushbuffer(address:u64)->Result<[u8;56],Error> {
+    if address==0 || address&4095!=0 || address.checked_add(4096).is_none_or(|end|end>1<<40) {return Err(Error::Resources);}
+    let mut p=[0;56];p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[8..16].copy_from_slice(&address.to_le_bytes());p[16..24].copy_from_slice(&4095u64.to_le_bytes());
+    p[24..28].copy_from_slice(&1u32.to_le_bytes());p[28..32].copy_from_slice(&0xc67du32.to_le_bytes());
+    p[36]=1;p[40..44].copy_from_slice(&3u32.to_le_bytes());Ok(p)
+}
+
+/// Select our sole GPU and two protocol NOPs; no modeset side effects.
+pub const CORE_PROBE:[u32;3]=[0x60000001,0,0];
+#[derive(Debug,PartialEq,Eq)]
+pub enum DrainError<E> {Read(E),Clock,Timeout,Pointer}
+pub fn drain<E>(mut read:impl FnMut()->Result<u32,E>,mut now:impl FnMut()->u64,
+    target:u32,timeout:u64,budget:u32)->Result<(),DrainError<E>> {
+    if target==0 || target>=4096 || target&3!=0 {return Err(DrainError::Pointer);}
+    let start=now();let mut previous=start;
+    for _ in 0..budget {
+        let get=read().map_err(DrainError::Read)?;
+        if get&3!=0 || get>target {return Err(DrainError::Pointer);}
+        if get==target {return Ok(());}
+        let time=now();if time<previous {return Err(DrainError::Clock);}previous=time;
+        if time-start>=timeout {return Err(DrainError::Timeout);}
+        core::hint::spin_loop();
+    }
+    Err(DrainError::Timeout)
+}

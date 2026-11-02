@@ -112,3 +112,51 @@ fn nvidia_display_rejects_missing_duplicate_or_reserved_routes() {
         assert_eq!(display::assigned_sor(&bad,0x400,0),Err(Error::Identity));
     }
 }
+#[test]
+fn nvidia_display_core_owns_only_one_bounded_push_page() {
+    let p=display::push_context(0xc100003e).unwrap();
+    assert_eq!(&p[..4],&[0;4]);
+    assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()),1<<29);
+    assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()),0xc100003e);
+    assert_eq!(u64::from_le_bytes(p[16..24].try_into().unwrap()),0);
+    assert_eq!(u64::from_le_bytes(p[24..32].try_into().unwrap()),4095);
+    let p=display::core_channel(0xc1000002).unwrap();
+    assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()),0xc1000002);
+    assert!(p[..4].iter().chain(p[8..].iter()).all(|b|*b==0));
+    assert_eq!(display::push_context(0),Err(Error::Identity));
+    assert_eq!(display::core_channel(0),Err(Error::Identity));
+}
+#[test]
+fn nvidia_display_physical_descriptor_requires_owned_aligned_extent() {
+    let p=display::core_pushbuffer(0x12345000).unwrap();
+    assert_eq!(u64::from_le_bytes(p[8..16].try_into().unwrap()),0x12345000);
+    assert_eq!(u64::from_le_bytes(p[16..24].try_into().unwrap()),4095);
+    for (offset,value) in [(0,1),(24,1),(28,0xc67d),(32,0),(36,1),(40,3),(44,0),(48,0)] {
+        assert_eq!(u32::from_le_bytes(p[offset..offset+4].try_into().unwrap()),value);
+    }
+    for address in [0,1,0x12345004,1<<40,u64::MAX-4095] {assert!(display::core_pushbuffer(address).is_err());}
+    assert!(display::core_pushbuffer((1<<40)-4096).is_ok());
+}
+#[test]
+fn nvidia_display_core_drain_requires_consumption_and_bounds_wait() {
+    use display::DrainError::*;
+    assert_eq!(display::CORE_PROBE[0]>>29,3);
+    assert_eq!(display::CORE_PROBE[0]&0xfff,1);
+    assert_eq!(&display::CORE_PROBE[1..],&[0,0]);
+    let mut get=0;
+    assert_eq!(display::drain(||{get+=4;Ok::<_,()>(get)},||0,12,100,3),Ok(()));
+    let mut calls=0;
+    assert_eq!(display::drain(||{calls+=1;Ok::<_,()>(0)},||0,12,100,3),Err(Timeout));
+    assert_eq!(calls,3);
+    let mut time=0;
+    assert_eq!(display::drain(||Ok::<_,()>(0),||{time+=1;time},12,2,100),Err(Timeout));
+    let mut time=10;
+    assert_eq!(display::drain(||Ok::<_,()>(0),||{time-=1;time},12,20,100),Err(Clock));
+    assert_eq!(display::drain(||Err(7),||0,12,20,1),Err(Read(7)));
+    for get in [1,16,u32::MAX] {
+        assert_eq!(display::drain(||Ok::<_,()>(get),||0,12,20,1),Err(Pointer));
+    }
+    for target in [0,3,4096] {
+        assert_eq!(display::drain(||Ok::<_,()>(0),||0,target,20,1),Err(Pointer));
+    }
+}

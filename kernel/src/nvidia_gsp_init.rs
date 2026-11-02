@@ -317,6 +317,16 @@ pub fn rm_alloc(sequence: u32, client: u32, parent: u32, object: u32, class: u32
     payload[32..32+parameters.len()].copy_from_slice(parameters);
     rm_request(103,sequence,&payload[..32+parameters.len()])
 }
+/// Import an owned contiguous coherent RAM extent for NISO display DMA.
+/// R615 ALLOC_MEMORY v13_01 sends page numbers, not host virtual pointers.
+pub fn rm_display_memory(sequence:u32,client:u32,device:u32,memory:u32,address_:u64,bytes:usize)->Result<[u8;PAGE]> {
+    address(address_,bytes)?;
+    if bytes==0 || bytes%PAGE!=0 || bytes>65536 {return Err(Error::Bounds);}
+    let mut p=[0;64];
+    for (o,v) in [(0,client),(4,device),(8,memory),(12,0x81),(16,0x101000),(40,1),(48,1<<16)] {put32(&mut p,o,v);}
+    put64(&mut p,32,bytes as u64);put64(&mut p,56,address_>>12);
+    rm_request(4,sequence,&p)
+}
 pub fn rm_free(sequence: u32, client: u32, parent: u32, object: u32) -> Result<[u8; PAGE]> {
     let mut payload=[0;16];
     put32(&mut payload,0,client);put32(&mut payload,4,parent);put32(&mut payload,8,object);
@@ -341,6 +351,12 @@ pub fn rm_object_response<'a>(packet: &'a [u8], request: &[u8; PAGE]) -> Result<
     let function=read32(request,36);
     let reply=rm_response(packet,function,read32(request,48))?;
     if reply.status!=0 && reply.payload.is_empty() {return Ok(reply);}
+    if function==4 {
+        // ALLOC_MEMORY acknowledgement carries no object payload. Matching
+        // function and sequence above binds it to this sole in-flight request.
+        if !reply.payload.is_empty() {return Err(Error::Packet);}
+        return Ok(reply);
+    }
     let (identity,status_offset)=match function {
         103=>(16,16),10=>(12,12),76=>(12,12),
         _=>return Err(Error::Packet)
