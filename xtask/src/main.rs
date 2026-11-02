@@ -1377,6 +1377,7 @@ fn run() -> Result<()> {
     let host_result = if action == "host-test" && selected_case == Some(ImageCase::Nvidia) {
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "xtask", "nvidia"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "acpi_host_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "pci_device_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_probe_tests"]).current_dir(&root))
     } else if action=="test" && selected_case==Some(ImageCase::Browser) {

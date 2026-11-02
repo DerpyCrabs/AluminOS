@@ -689,7 +689,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     function.vendor_id, function.device_id, function.command, function.bars).expect("serial failed");
             }
             writeln!(console, "AluminOS: NVIDIA boot0={:08x} register-window-bytes={} command={:04x}", nvidia.boot0, nvidia.register_bytes, nvidia.command).expect("serial failed");
-            writeln!(console, "AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 native-dma=not-admitted").expect("serial failed");
+            writeln!(console, "AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=not-admitted").expect("serial failed");
         }
         writeln!(console, "AluminOS: DMA namespace roots={} nodes={} definitions={} coherent={}",
             namespace.roots, namespace.dma_nodes, namespace.dma_definitions, namespace.dma_coherent).expect("serial failed");

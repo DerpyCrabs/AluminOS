@@ -65,7 +65,29 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
         || !matches!(device.bar(5), Err(HostError::Invalid)) {
         return Err(HostError::Denied);
     }
+    let register_bytes=bar.len();
+    if !matches!(device.bar_window(0,0x1000,4096),Err(HostError::Denied)) {
+        return Err(HostError::Denied);
+    }
+    drop(bar);
+    // Exercise relocation to the PBUS and GSP pages needed by bring-up. These
+    // reads have no boot/reset side effects; no firmware has been started yet.
+    let mut bus=device.bar_window(0,0x1000,4096)?;
+    let _window=bus.read32(0x700)?;
+    if bus.read32(4096)!=Err(HostError::Invalid) {return Err(HostError::Denied);}
+    drop(bus);
+    let mut gsp=device.bar_window(0,0x110000,4096)?;
+    let _mailbox=gsp.read32(0x40)?;
+    drop(gsp);
+    if !matches!(device.bar_window(0,0x1000000,4096),Err(HostError::Invalid)) {
+        return Err(HostError::Denied);
+    }
+    if !matches!(device.bar_window(0,0,0x1000000),Err(HostError::Unsupported)) {
+        return Err(HostError::Denied);
+    }
+    let mut pmc=device.bar_window(0,0,4096)?;
+    if pmc.read32(0)?!=boot0 {return Err(HostError::Denied);}
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied); }
-    Ok(Evidence { inventory: description, boot0, register_bytes: bar.len(), command })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command })
 }

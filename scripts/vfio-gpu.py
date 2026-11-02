@@ -187,7 +187,7 @@ def validate_native_esp(esp, root):
 def validate_native_result(code, serial):
     lines = serial.splitlines()
     required = ['AluminOS: LAUNCH contract=verified',
-                'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 native-dma=not-admitted',
+                'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=not-admitted',
                 'AluminOS: TEST PASS']
     if code != 33 or any(lines.count(line) != 1 for line in required) or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError(f'Native A2000 probe failed (exit {code}); inspect serial.log')

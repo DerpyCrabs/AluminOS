@@ -4,6 +4,25 @@ use aluminos_acpi::host::{HostError, Result};
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// Reject driver-supplied oversized windows before entering the finite page
+/// publication journal. Resource reservations are independent of CPU mappings.
+pub(crate) fn bar_window_span(resource:Span,offset:u64,bytes:u64,max_pages:u64)->Result<Span> {
+    let requested=Span::new(resource.start.checked_add(offset).ok_or(HostError::Invalid)?,bytes)?;
+    if !resource.contains(requested) {return Err(HostError::Invalid);}
+    if max_pages==0 || requested.pages()?.bytes()/4096>max_pages {return Err(HostError::Unsupported);}
+    Ok(requested)
+}
+
+/// Translate a BAR-relative scalar access through a currently owned CPU window.
+/// The complete resource stays reserved even when only this subrange is mapped.
+pub(crate) fn bar_window_offset(resource: Span, mapped: Span, offset: u64, bytes: usize) -> Result<usize> {
+    if bytes == 0 || !resource.contains(mapped) { return Err(HostError::Invalid); }
+    let access=Span::new(resource.start.checked_add(offset).ok_or(HostError::Invalid)?,bytes as u64)?;
+    if !resource.contains(access) { return Err(HostError::Invalid); }
+    if !mapped.contains(access) { return Err(HostError::Denied); }
+    usize::try_from(access.start-mapped.start).map_err(|_|HostError::Invalid)
+}
+
 /// Mutable-state exclusion plus sticky health publication for independent,
 /// immutable counter reads and owned mappings. Device State remains CPU0-only;
 /// shared-service callers must authenticate their index through the architecture.
@@ -1825,6 +1844,7 @@ mod native {
                     if let Some(bar) = bar {
                         if d.borrowed_bars & (1 << i) == 0 { return Err(HostError::Denied); }
                         let lease = s.leases.get(bar.lease.ok_or(HostError::Denied)?)?;
+                        if lease.physical != bar.physical { return Err(HostError::Denied); }
                         bars[i] = Some((lease.pointer, bar.physical.bytes()));
                     }
                 }
@@ -2165,7 +2185,8 @@ mod native {
                 let mut config = s.device_config(token.0)?;
                 let device = s.devices.get(token.0)?;
                 let bars = core::array::from_fn(|i| device.bars[i]
-                    .filter(|b| b.lease.is_some() && device.borrowed_bars & (1 << i) != 0)
+                    .filter(|b| b.lease.and_then(|id|s.leases.get(id).ok())
+                        .is_some_and(|l|l.physical==b.physical) && device.borrowed_bars & (1 << i) != 0)
                     .map(|b| b.physical.bytes()));
                 let result = crate::pci_device::prepare_msix(&mut config, bars);
                 if result.is_err() { s.devices.get_mut(token.0)?.healthy = false; }
@@ -2188,9 +2209,31 @@ mod native {
             self.with(|s| {
                 s.device_config(id)?;
                 let bar = s.devices.get(id)?.bars.get(index as usize).copied().flatten().ok_or(HostError::Invalid)?;
-                let mapped = s.leases.get(bar.lease.ok_or(HostError::Denied)?)?.physical.bytes();
+                let mapping = s.leases.get(bar.lease.ok_or(HostError::Denied)?)?.physical;
+                if mapping.start != bar.physical.start { return Err(HostError::Denied); }
+                let mapped = mapping.bytes();
                 let resource = s.devices.get_mut(id)?.borrow_bar(index)?;
                 Ok(resource.min(mapped))
+            })
+        }
+        /// One live BAR borrow excludes window replacement. Existing mappings
+        /// remain retained, while their expired lease grants no further access.
+        pub(crate) fn device_bar_window(&self, token:&FunctionToken, index:u8, offset:u64, bytes:u64) -> Result<()> {
+            self.with(|s| {
+                let id=token.0;
+                s.device_config(id)?;
+                let d=s.devices.get(id)?;
+                if index>=6 || d.borrowed_bars & (1<<index)!=0 {return Err(HostError::Denied);}
+                let bar=d.bars[index as usize].ok_or(HostError::Invalid)?;
+                let requested=bar_window_span(bar.physical,offset,bytes,
+                    (crate::boot_store::EXTENSION_WRITES-4) as u64)?;
+                let lease=s.map_with_window(&self.active,requested.start,
+                    usize::try_from(bytes).map_err(|_|HostError::Invalid)?,Some(bar.physical.pages()?))?;
+                if let Some(old)=bar.lease {s.leases.remove(old)?;}
+                let d=s.devices.get_mut(id)?;
+                d.bars[index as usize].as_mut().unwrap().lease=Some(lease);
+                d.borrow_bar(index)?;
+                Ok(())
             })
         }
         pub(crate) fn device_release_bar(&self, token: &FunctionToken, index: u8) {
@@ -2217,9 +2260,8 @@ mod native {
                 let offset = usize::try_from(offset).map_err(|_| HostError::Invalid)?;
                 crate::pci_device::bounds(b.physical.bytes(), offset, width(w))?;
                 let l = s.leases.get(b.lease.ok_or(HostError::Denied)?)?;
-                let access = Span::new(b.physical.start.checked_add(offset as u64).ok_or(HostError::Invalid)?, width(w) as u64)?;
-                if !l.physical.contains(access) { return Err(HostError::Denied); }
-                let p = l.pointer.checked_add(offset).ok_or(HostError::Invalid)?;
+                let within=bar_window_offset(b.physical,l.physical,offset as u64,width(w))?;
+                let p = l.pointer.checked_add(within).ok_or(HostError::Invalid)?;
                 if p % width(w) != 0 {
                     return Err(HostError::Invalid);
                 }

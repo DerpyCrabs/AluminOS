@@ -465,6 +465,12 @@ mod native {
         pub fn enable_memory(&self) -> Result<()> {
             self.host.device_enable_memory(&self.id)
         }
+        /// Map and borrow a bounded BAR-relative window. All earlier handles
+        /// for this BAR must have been dropped; unrelated BARs remain reserved.
+        pub fn bar_window(&self, index:u8, offset:u64, length:u64) -> Result<Bar<'_>> {
+            self.host.device_bar_window(&self.id,index,offset,length)?;
+            Ok(Bar {host:self.host,id:&self.id,index,offset,length,release:true,_borrow:PhantomData})
+        }
         pub fn bar(&self, index: u8) -> Result<Bar<'_>> {
             let length = self.host.device_bar_length(&self.id, index)?;
             Ok(Bar {

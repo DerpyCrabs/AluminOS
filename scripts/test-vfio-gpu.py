@@ -14,7 +14,7 @@ spec.loader.exec_module(v)
 class AssignmentTests(unittest.TestCase):
     def test_native_result_requires_guest_inventory_and_normal_exit(self):
         lines = ['AluminOS: LAUNCH contract=verified',
-                 'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 native-dma=not-admitted',
+                 'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=not-admitted',
                  'AluminOS: TEST PASS']
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)

@@ -229,3 +229,30 @@ fn runtime_home_binds_any_selected_cpu_without_reopening_boot_authority() {
         assert!(home.boot());
     }
 }
+
+#[test]
+fn nvidia_bar_window_translation_bounds_resource_and_mapping_independently() {
+    let resource=Span::new(0x81000000,0x1000000).unwrap();
+    let mapped=Span::new(0x81110000,4096).unwrap();
+    assert_eq!(bar_window_offset(resource,mapped,0x110040,4),Ok(0x40));
+    assert_eq!(bar_window_offset(resource,mapped,0x110ffc,4),Ok(4092));
+    for offset in [0,0x10fffc,0x111000] {
+        assert_eq!(bar_window_offset(resource,mapped,offset,4),Err(HostError::Denied));
+    }
+    for (offset,bytes) in [(0x1000000,4),(u64::MAX,4),(0x110000,0)] {
+        assert_eq!(bar_window_offset(resource,mapped,offset,bytes),Err(HostError::Invalid));
+    }
+    assert_eq!(bar_window_offset(resource,Span::new(0x80000000,4096).unwrap(),0,4),Err(HostError::Invalid));
+}
+
+#[test]
+fn nvidia_bar_window_admission_accounts_for_page_rounding_and_capacity() {
+    let resource=Span::new(0x81000000,0x1000000).unwrap();
+    assert_eq!(bar_window_span(resource,0x110000,4096,60).unwrap(),Span::new(0x81110000,4096).unwrap());
+    assert!(bar_window_span(resource,0,60*4096,60).is_ok());
+    assert_eq!(bar_window_span(resource,1,60*4096,60),Err(HostError::Unsupported));
+    assert_eq!(bar_window_span(resource,0,0x1000000,60),Err(HostError::Unsupported));
+    for (offset,bytes) in [(0,0),(u64::MAX,4096),(0x1000000,1)] {
+        assert_eq!(bar_window_span(resource,offset,bytes,60),Err(HostError::Invalid));
+    }
+}
