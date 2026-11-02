@@ -1375,6 +1375,7 @@ fn run() -> Result<()> {
         return architecture_check(&root);
     }
     let host_result = if action == "host-test" && selected_case == Some(ImageCase::Nvidia) {
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-display"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "xtask", "nvidia"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "dma_owner_tests"]).current_dir(&root))?;

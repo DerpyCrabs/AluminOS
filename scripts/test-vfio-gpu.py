@@ -40,10 +40,11 @@ class AssignmentTests(unittest.TestCase):
                  'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',
                 'AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified',
                  'AluminOS: TEST PASS']
-        lines.insert(1, 'AluminOS: NVIDIA RM objects=13 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
+        lines.insert(1, 'AluminOS: NVIDIA RM objects=14 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
         lines.insert(2, 'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token=0x10001 method-bytes=20480')
         lines.append('AluminOS: NVIDIA CE IRQ source=gsp-table vector=7 delivered=1 acknowledged=verified')
         lines.append('AluminOS: NVIDIA recovery fault=unmapped-input va=0x300000 mmu-events=1 fence-timeout=verified polls=10000000 elapsed-ns=1000 buffers=unchanged vram=unchanged channel=recreated retry=copy-fence-irq-verified')
+        lines.append('AluminOS: NVIDIA displays supported=0xff00 connected=0x0')
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)
         for code, text in [(0, serial), (35, serial), (None, serial),
@@ -68,6 +69,7 @@ class AssignmentTests(unittest.TestCase):
                            (33, serial.replace('delivered=1', 'delivered=0')),
                            (33, serial.replace('acknowledged=verified', 'acknowledged=not-tested')),
                            (33, serial+'\n'+lines[-1]),
+                           (33, serial+'\n'+next(line for line in lines if line.startswith('AluminOS: NVIDIA recovery '))),
                            (33, serial+'\n'+next(line for line in lines if line.startswith('AluminOS: NVIDIA CE IRQ '))),
                            (33, '\n'.join(line for line in lines if not line.startswith('AluminOS: NVIDIA CE IRQ '))),
                            (33, serial.replace('masked=verified', 'masked=not-tested')),
@@ -89,6 +91,23 @@ class AssignmentTests(unittest.TestCase):
                            (33, serial+'\nAluminOS: TEST PASS')]:
             with self.subTest(code=code, text=text), self.assertRaises(RuntimeError):
                 v.validate_native_result(code, text)
+
+    def test_display_inventory_requires_unique_edid_for_each_connected_display(self):
+        inventory = 'AluminOS: NVIDIA displays supported=0xff00 connected=0x200'
+        monitor = ('AluminOS: NVIDIA monitor id=0x200 edid-bytes=256 checksum=verified digital=true '
+                   'detailed-modes=2 preferred=1280x720 pixel-clock=74250000 refresh-millihz=60000')
+        v.validate_display_inventory([inventory, monitor])
+        v.validate_display_inventory(['AluminOS: NVIDIA displays supported=0xff00 connected=0x0'])
+        for lines in [[inventory], [inventory, monitor, monitor], [inventory, inventory, monitor],
+                      [inventory.replace('connected=0x200', 'connected=0x1'), monitor],
+                      [inventory, monitor.replace('id=0x200', 'id=0x300')],
+                      [inventory, monitor.replace('edid-bytes=256', 'edid-bytes=255')],
+                      [inventory, monitor.replace('edid-bytes=256', 'edid-bytes=2176')],
+                      [inventory, monitor.replace('checksum=verified', 'checksum=bad')],
+                      [inventory, monitor.replace('detailed-modes=2', 'detailed-modes=95')],
+                      [inventory, monitor.replace('pixel-clock=74250000', 'pixel-clock=0')]]:
+            with self.subTest(lines=lines), self.assertRaises(RuntimeError):
+                v.validate_display_inventory(lines)
 
     def test_native_probe_rejects_other_boot_contract_before_artifact_access(self):
         with tempfile.TemporaryDirectory() as tmp:

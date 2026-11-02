@@ -207,6 +207,36 @@ def validate_native_esp(esp, root):
     return {name: hashlib.sha256((esp/name).read_bytes()).hexdigest() for name in files}
 
 
+def validate_display_inventory(lines):
+    inventories = [re.fullmatch(r'AluminOS: NVIDIA displays supported=(0x[0-9a-f]+) connected=(0x[0-9a-f]+)', line)
+                   for line in lines if line.startswith('AluminOS: NVIDIA displays ')]
+    if len(inventories) != 1 or inventories[0] is None:
+        raise RuntimeError('Missing native display inventory')
+    supported, connected = (int(value, 16) for value in inventories[0].groups())
+    if not 0 < supported <= 0xffffffff or connected & ~supported:
+        raise RuntimeError('Invalid native display masks')
+    observed = 0
+    for line in lines:
+        if not line.startswith('AluminOS: NVIDIA monitor '):
+            continue
+        m = re.fullmatch(r'AluminOS: NVIDIA monitor id=(0x[0-9a-f]+) edid-bytes=([0-9]+) '
+                         r'checksum=verified digital=(true|false) detailed-modes=([0-9]+) '
+                         r'preferred=([0-9]+)x([0-9]+) pixel-clock=([0-9]+) refresh-millihz=([0-9]+)', line)
+        if m is None:
+            raise RuntimeError('Invalid native monitor evidence')
+        display = int(m[1], 16)
+        size, modes, width, height, clock, refresh = [int(m[i]) for i in (2, 4, 5, 6, 7, 8)]
+        if not display or display & (display - 1) or display & ~connected or display & observed:
+            raise RuntimeError('Duplicate or disconnected monitor evidence')
+        if not 128 <= size <= 2048 or size % 128 or modes > 94:
+            raise RuntimeError('Invalid native EDID extent or timing count')
+        if any((width, height, clock, refresh)) and (not all((width, height, clock, refresh)) or not modes):
+            raise RuntimeError('Incomplete native preferred timing')
+        observed |= display
+    if observed != connected:
+        raise RuntimeError('Missing EDID for connected display')
+
+
 def validate_native_result(code, serial):
     lines = serial.splitlines()
     required = ['AluminOS: LAUNCH contract=verified',
@@ -231,7 +261,8 @@ def validate_native_result(code, serial):
     polls, elapsed = int(recovery[0][1]), int(recovery[0][2])
     if not 1 <= polls <= 10_000_000 or (polls < 10_000_000 and elapsed < 5_000_000_000):
         raise RuntimeError('GPU fault wait did not reach either bounded timeout')
-    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=13 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
+    validate_display_inventory(lines)
+    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=14 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]
     if len(memory) != 1 or memory[0] is None:
@@ -351,7 +382,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, thirteen RM objects allocated/freed, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, fourteen RM objects allocated/freed, dynamic display discovery and raw EDID checksum/timing decoding, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

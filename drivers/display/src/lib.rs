@@ -3,6 +3,7 @@
 //! Safe boot-display geometry and pixel formatting; no hardware ownership.
 
 extern crate alloc;
+pub mod edid;
 
 use aluminos_memory::{
     Mapping, MemoryKind, PAGE_SIZE, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,

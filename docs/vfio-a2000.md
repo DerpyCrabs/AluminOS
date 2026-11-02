@@ -293,3 +293,25 @@ recovery run at `run.FsuiObHZ` predates the complete recovery validator.
 Reproduce with the `host-test` and native `run --case nvidia` commands above.
 This completes the bring-up goal through stage 3; rendering, browser APIs and
 video decoding remain subsequent work.
+
+
+## Native display discovery and EDID
+
+The display bring-up goal now queries supported and connected display IDs through
+an owned `NV04_DISPLAY_COMMON` object. It reads raw EDID for every connected ID,
+validates the complete advertised block count and every checksum, and decodes
+progressive separate-sync detailed timings from the base and CTA blocks.
+Preferred timing comes from EDID, without fixed connector IDs, monitor identities
+or resolution selection. Interlaced/stereo/bordered timings and short-video or
+DisplayID mode descriptions are not yet candidates for this initial path.
+
+The connected mini-DP→HDMI monitor supplies a 256-byte EDID, five detailed modes
+and a preferred 1920×1280 at 60 Hz. These are observed values, not configuration.
+Hardware evidence: `target/remote-evidence/mind/run.eXFV397T/` (both complete
+host outcomes, including the earlier stage-3 checks). Host regression evidence:
+`target/remote-evidence/mind/run.jZ5e7Dnk/`; `host-test --case nvidia` now includes
+the generic display/EDID tests. Earlier discovery runs are retained at
+`run.oCSQ3JWW` (old object-count validator rejection) and `run.QFyIbk8N`.
+
+Display engine programming, link configuration, final hardware-filtered mode
+selection, scanout and physical image verification remain unfinished.
