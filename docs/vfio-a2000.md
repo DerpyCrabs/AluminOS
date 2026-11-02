@@ -111,7 +111,7 @@ response (896 bytes on this A2000), authenticated `EXEC_HS_BINARY`, normal
 suspend, FWSEC-SB, Booter Unload, WPR2 removal, and post-FLR GFW completion.
 The native implementation has no Linux/DRM interface. Register and wire facts
 come from NVIDIA's MIT source; firmware binaries retain their separate license.
-IRQ delivery, application VRAM/GPU VM and copy-engine fences remain unverified.
+IRQ delivery, GPU VM mappings and copy-engine fences remain unverified.
 
 Firmware is pinned to **615.78.08**, including the matching separate `ucodes`
 image. Obtain NVIDIA's `open-gpu-kernel-modules` tag `615.78.08` and the matching
@@ -138,3 +138,19 @@ Verified hardware evidence: `target/remote-evidence/mind/run.p0XdXmMm/`
 sibling invocation directories. The older hardware report's prose predates
 the expanded GSP acceptance wording; its serial logs contain the successful
 GSP assertions, and the updated validator was replayed on both saved logs.
+
+
+The next native milestone enables R615's explicit opt-in for version-specific
+RM RPC (`UNSTABLE_INTERFACE_SUPPORT_RPC`). `HOST_OS_TYPE` remains `OTHER`;
+a diagnostic UNIX value did not fix RPC without that opt-in. The test now
+allocates and frees client, device, subdevice, VASpace and local-memory objects.
+It checks returned identity, lengths, allocation status, contiguous VRAM
+attributes and bounds, then writes and reads all 64 KiB through PRAMIN with
+two inverse patterns. An unknown class must return `NV_ERR_INVALID_CLASS`
+(`0x22`) before valid teardown continues. Creating the VASpace object alone
+is not GPU page-table/mapping verification, and PRAMIN is not copy-engine DMA.
+
+Current two-cycle hardware evidence: `target/remote-evidence/mind/run.rCACfwSD/`.
+Host regression evidence: `target/remote-evidence/mind/run.xDndB5o9/`.
+The strengthened host validator additionally requires the RM/VRAM assertion;
+`python3 scripts/test-vfio-gpu.py` covers missing/invalid proof fields.

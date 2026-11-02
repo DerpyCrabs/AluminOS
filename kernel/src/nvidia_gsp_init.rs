@@ -168,6 +168,11 @@ pub fn init_request(pci_id: u32, subsystem: u32, revision: u32, bdf: u64) -> [u8
         put64(&mut out, offset, (1u64 << 32) | 0x3071);
         offset += 8;
     }
+    // R615 keeps version-specific RM RPC disabled unless the host explicitly
+    // opts in. This adapter is pinned to that firmware; unsolicited legacy
+    // events remain disabled until their handlers are implemented.
+    put64(&mut out, offset, (1u64 << 32) | 0x1110);
+    offset += 8;
     put32(&mut out, 0, 0x4d435450);
     put32(&mut out, 4, offset as u32);
     put32(&mut out, 8, 0xc0000001); // SOM|EOM, MCTP v1
@@ -286,4 +291,73 @@ pub fn wait_status_header(
         core::hint::spin_loop();
     }
     Err(Error::Timeout)
+}
+
+/// Legacy RM object RPC carried by the same queue, using NVDM type 0x25.
+/// The wire protocol is private to the firmware adapter, not an OS ABI.
+pub fn rm_request(function: u32, sequence: u32, payload: &[u8]) -> Result<[u8; PAGE]> {
+    if sequence == 0 || payload.len() > PAGE - 56 { return Err(Error::Bounds); }
+    let mut out = [0; PAGE];
+    for (offset,value) in [(0,0x4d435450),(4,(56+payload.len()) as u32),
+        (8,0xc0000001),(12,0x2510de7e),(16,(32+payload.len()) as u32),
+        (24,0x03000000),(28,0x43505256),(32,(32+payload.len()) as u32),
+        (36,function),(40,u32::MAX),(44,u32::MAX),(48,sequence)] {
+        put32(&mut out,offset,value);
+    }
+    out[56..56+payload.len()].copy_from_slice(payload);
+    Ok(out)
+}
+pub fn rm_alloc(sequence: u32, client: u32, parent: u32, object: u32, class: u32,
+    parameters: &[u8]) -> Result<[u8; PAGE]> {
+    if parameters.len() > PAGE - 88 { return Err(Error::Bounds); }
+    let mut payload = [0; PAGE - 56];
+    for (offset,value) in [(0,client),(4,parent),(8,object),(12,class),(20,parameters.len() as u32)] {
+        put32(&mut payload,offset,value);
+    }
+    payload[32..32+parameters.len()].copy_from_slice(parameters);
+    rm_request(103,sequence,&payload[..32+parameters.len()])
+}
+pub fn rm_free(sequence: u32, client: u32, parent: u32, object: u32) -> Result<[u8; PAGE]> {
+    let mut payload=[0;16];
+    put32(&mut payload,0,client);put32(&mut payload,4,parent);put32(&mut payload,8,object);
+    rm_request(10,sequence,&payload)
+}
+pub fn rm_response(packet: &[u8], function: u32, sequence: u32) -> Result<Response<'_>> {
+    if packet.len() < 56 { return Err(Error::Bounds); }
+    let total=read32(packet,4) as usize;
+    if total<56 || total>packet.len() {return Err(Error::Bounds);}
+    if read32(packet,0)!=0x4d435450 || read32(packet,8)!=0xc0000001
+        || read32(packet,12)!=0x2510de7e || read32(packet,16) as usize!=total-24
+        || read32(packet,20)!=0 || read32(packet,24)!=0x03000000
+        || read32(packet,28)!=0x43505256 || read32(packet,32) as usize!=total-24
+        || read32(packet,36)!=function || read32(packet,52)!=0
+    {return Err(Error::Packet);}
+    if read32(packet,48)!=sequence {return Err(Error::Sequence);}
+    Ok(Response {status:read32(packet,40),payload:&packet[56..total]})
+}
+
+/// Match object identity and parameter size before trusting returned metadata.
+pub fn rm_object_response<'a>(packet: &'a [u8], request: &[u8; PAGE]) -> Result<Response<'a>> {
+    let function=read32(request,36);
+    let reply=rm_response(packet,function,read32(request,48))?;
+    let (identity,status_offset)=match function {103=>(16,16),10=>(12,12),_=>return Err(Error::Packet)};
+    if reply.payload.len()<status_offset+4 || reply.payload[..identity]!=request[56..56+identity] {
+        return Err(Error::Packet);
+    }
+    if function==103 && (reply.payload.len()<32 || read32(reply.payload,20)!=read32(request,76)
+        || reply.payload.len()!=32+read32(request,76) as usize) {return Err(Error::Bounds);}
+    let object_status=read32(reply.payload,status_offset);
+    Ok(Response {status:if reply.status!=0 {reply.status} else {object_status},payload:reply.payload})
+}
+
+/// Validate a contiguous, local allocation returned by RM. Numeric metadata
+/// alone is not ownership: callers must retain the corresponding RM handle.
+pub fn vram_extent(parameters: &[u8], limit: u64, requested: u64) -> Result<(u64,u64)> {
+    if parameters.len()!=128 {return Err(Error::Bounds);}
+    let attr=read32(parameters,24);
+    let size=u64::from_le_bytes(parameters[64..72].try_into().unwrap());
+    let offset=u64::from_le_bytes(parameters[80..88].try_into().unwrap());
+    if attr&(0xf<<25)!=2<<27 || requested==0 || size<requested || offset==0 || offset&4095!=0
+        || offset.checked_add(size).is_none_or(|end|end>limit) {return Err(Error::Address);}
+    Ok((offset,size))
 }

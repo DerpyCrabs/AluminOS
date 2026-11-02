@@ -21,6 +21,8 @@ pub enum Error {
     GfwBoot {plm:u32,progress:u32,cpu:u32},
     Booter {cpu:u32,mailbox:u32,riscv:u32},
     GspCounter {head:u32,tail:u32,hardware_tail:u32},
+    RmReply {function:u32,header:[u32;24]},
+    RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
     FinalReset {source:aluminos_acpi::host::HostError},
     PostResetWpr {low:u32,high:u32},
     FwsecResult {cpu:u32,mailbox:u32,scratch:u32,lo:u32,hi:u32,expected:u64},
@@ -71,6 +73,7 @@ pub struct Evidence {
     pub vbios: (usize,usize,usize,u8,usize),
     pub frts: (u64,u32,u32,u32),
     pub gsp: (usize,u32),
+    pub vram: (u64,u64),
 }
 
 #[cfg(not(test))]
@@ -412,18 +415,70 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     }
     return Err(Error::GspQueue {pci:pci_snapshot,response,head,tail,header,first,logs:log_snapshot});
     }
-    // Consume the matched successful response, then send normal suspend in
-    // the second command slot. Firmware never owned this unpublished slot.
+    // Consume the matched init response before entering the RM object lifecycle.
     tail=tail.wrapping_add(1);
-    let suspend=crate::nvidia_gsp_init::suspend_request(2).map_err(Error::GspInit)?;
+    let mut tx_head=1;
+    let client=0xc1000001u32;
+    let mut parameters=[0u8;120];
+    parameters[..4].copy_from_slice(&client.to_le_bytes());
+    parameters[4..8].copy_from_slice(&1u32.to_le_bytes());
+    parameters[8..16].copy_from_slice(b"AluminOS");
+    let request=crate::nvidia_gsp_init::rm_alloc(2,client,0,client,0,&parameters).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    check_rm_reply(&reply,&request)?;
+    let mut sequence=3;
+    let device_handle=0xc1000080;
+    let subdevice_handle=0xc1002080;
+    let vaspace_handle=0xc10090f1;
+    let memory_handle=0xc1000040;
+    let mut device_params=[0u8;56];device_params[48..52].copy_from_slice(&2u32.to_le_bytes());
+    let mut va_params=[0u8;56];va_params[8..16].copy_from_slice(&(1u64<<32).to_le_bytes());
+    va_params[32..36].copy_from_slice(&65536u32.to_le_bytes());
+    let mut memory_params=[0u8;128];
+    memory_params[..4].copy_from_slice(&0x414c554du32.to_le_bytes());
+    memory_params[8..12].copy_from_slice(&0x100u32.to_le_bytes());
+    memory_params[24..28].copy_from_slice(&0x10000000u32.to_le_bytes());
+    memory_params[28..32].copy_from_slice(&4u32.to_le_bytes());
+    memory_params[64..72].copy_from_slice(&65536u64.to_le_bytes());
+    memory_params[72..80].copy_from_slice(&65536u64.to_le_bytes());
+    let mut memory_extent=(0,0);
+    for (parent,object,class,params) in [(client,device_handle,0x80,&device_params[..]),
+        (device_handle,subdevice_handle,0x2080,&[0u8;4][..]),
+        (device_handle,vaspace_handle,0x90f1,&va_params[..]),
+        (device_handle,memory_handle,0x40,&memory_params[..])] {
+        let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,parent,object,class,params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;
+        if class==0x40 {
+            let p=crate::nvidia_gsp_init::rm_response(&reply,103,sequence).map_err(Error::GspInit)?.payload;
+            if p.len()!=160 {return Err(Error::GspInit(crate::nvidia_gsp_init::Error::Bounds));}
+            memory_extent=crate::nvidia_gsp_init::vram_extent(&p[32..],layout.non_wpr,65536).map_err(Error::GspInit)?;
+            verify_vram(&device,memory_extent.0,memory_extent.1)?;
+        }
+        sequence+=1;
+    }
+    // An invalid class must fail as a matched RPC response while leaving the
+    // established client and its valid objects usable for orderly teardown.
+    let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,device_handle,0xc1bad001,u32::MAX,&[]).map_err(Error::GspInit)?;
+    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+    let rejected=crate::nvidia_gsp_init::rm_object_response(&reply,&request).map_err(Error::GspInit)?;
+    if rejected.status!=0x22 {return Err(Error::GspInit(crate::nvidia_gsp_init::Error::Packet));}
+    sequence+=1;
+    for (parent,object) in [(device_handle,memory_handle),(device_handle,vaspace_handle),
+        (device_handle,subdevice_handle),(client,device_handle),(0,client)] {
+        let request=crate::nvidia_gsp_init::rm_free(sequence,client,parent,object).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+    }
+    let suspend=crate::nvidia_gsp_init::suspend_request(u64::from(sequence)).map_err(Error::GspInit)?;
     for (i,word) in suspend.chunks_exact(2).enumerate() {
-        // SAFETY: slot one has not been published, and this driver is its sole producer.
-        unsafe {queues.write_u16(crate::nvidia_gsp_init::COMMAND+8192+i*2,u16::from_le_bytes(word.try_into().unwrap()))}
+        // SAFETY: this next slot has not been published; this driver is its sole producer.
+        unsafe {queues.write_u16(crate::nvidia_gsp_init::COMMAND+4096+(tx_head%crate::nvidia_gsp_init::SLOTS) as usize*4096+i*2,u16::from_le_bytes(word.try_into().unwrap()))}
             .map_err(|_|HostError::Denied)?;
     }
     queues.before_doorbell();
     let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
-    core.bar.write32(0xc84,tail)?;core.bar.write32(0xc00,2)?;
+    core.bar.write32(0xc84,tail)?;core.bar.write32(0xc00,tx_head+1)?;
     crate::nvidia_falcon::wait_bounded(&mut core,0x40,1<<31,1<<31,5_000_000_000,10_000_000)?;
     drop(core);
     *stage=crate::pci_device::ClaimStage::FwsecRestore;
@@ -494,7 +549,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count) })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent })
 }
 
 #[cfg(not(test))]
@@ -632,4 +687,87 @@ fn run_hs_binary(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::B
     let mut riscv=device.bar_window(0,0x111000,4096)?;let state=riscv.read32(0x388)?;drop(riscv);
     if mailbox!=0 || state&0x80==0 {return Err(Error::Booter {cpu,mailbox,riscv:state});}
     Ok(())
+}
+
+#[cfg(not(test))]
+fn queue_exchange(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,tx:&mut u32,rx:&mut u32,
+    request:&[u8;4096])->Result<[u8;4096],Error> {
+    use aluminos_acpi::host::HostError;
+    use crate::nvidia_gsp_init as wire;
+    let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    let consumer=core.bar.read32(0xc04)?;
+    if wire::occupied(*tx,consumer).map_err(Error::GspInit)?==wire::SLOTS {
+        return Err(HostError::Denied.into());
+    }
+    let offset=wire::COMMAND+4096+(*tx%wire::SLOTS) as usize*4096;
+    for (i,word) in request.chunks_exact(2).enumerate() {
+        // SAFETY: the validated producer/consumer distance grants this slot
+        // exclusively to the sole host producer until CMDQ_HEAD publication.
+        unsafe {queues.write_u16(offset+i*2,u16::from_le_bytes(word.try_into().unwrap()))}
+            .map_err(|_|HostError::Denied)?;
+    }
+    queues.before_doorbell();core.bar.write32(0xc84,*rx)?;
+    *tx=tx.wrapping_add(1);core.bar.write32(0xc00,*tx)?;
+    let start=aluminos_acpi::host::Host::now_ns(host);let mut previous=start;
+    for _ in 0..10_000_000 {
+        let head=core.bar.read32(0xc80)?;
+        if wire::occupied(head,*rx).map_err(Error::GspInit)?!=0 {
+            let mut reply=[0;4096];let offset=wire::STATUS+4096+(*rx%wire::SLOTS) as usize*4096;
+            for (i,word) in reply.chunks_exact_mut(2).enumerate() {
+                // SAFETY: published occupied slot remains immutable until TAIL advances.
+                word.copy_from_slice(&unsafe {queues.read_u16(offset+i*2)}.map_err(|_|HostError::Denied)?.to_le_bytes());
+            }
+            let length=u32::from_le_bytes(reply[4..8].try_into().unwrap());
+            if !(56..=4096).contains(&length) {return Err(Error::GspInit(wire::Error::Bounds));}
+            *rx=rx.wrapping_add(1);queues.before_doorbell();core.bar.write32(0xc84,*rx)?;
+            return Ok(reply);
+        }
+        let now=aluminos_acpi::host::Host::now_ns(host);
+        if now<previous {return Err(HostError::Internal.into());}previous=now;
+        if now-start>=5_000_000_000 {break;}
+        core::hint::spin_loop();
+    }
+    let mut registers=[0;8];
+    for (value,offset) in registers.iter_mut().zip([0xc00,0xc04,0xc80,0xc84,0x40,0x44,0x100,0x80]) {
+        *value=core.bar.read32(offset)?;
+    }
+    Err(Error::RmTimeout {tx:*tx,rx:*rx,registers})
+}
+
+#[cfg(not(test))]
+fn check_rm_reply(packet:&[u8],request:&[u8;4096])->Result<(),Error> {
+    let response=crate::nvidia_gsp_init::rm_object_response(packet,request);
+    if response.is_ok_and(|reply|reply.status==0) {return Ok(());}
+    let mut header=[0;24];
+    for (word,bytes) in header.iter_mut().zip(packet.chunks_exact(4)) {*word=u32::from_le_bytes(bytes.try_into().unwrap());}
+    Err(Error::RmReply {function:u32::from_le_bytes(request[36..40].try_into().unwrap()),header})
+}
+
+#[cfg(not(test))]
+fn verify_vram(device:&crate::pci_device::Device<'_>,address:u64,bytes:u64)->Result<(),Error> {
+    use aluminos_acpi::host::HostError;
+    // This bounded bring-up operation owns an RM allocation and the exclusive
+    // BAR0 claim. PRAMIN is used only for independent data verification, not
+    // as a substitute for the copy-engine submission test.
+    if bytes<65536 || address&65535!=0 || address>=1<<40 {return Err(HostError::Invalid.into());}
+    let mut bus=device.bar_window(0,0x1000,4096)?;
+    let saved=bus.read32(0x700)?;
+    let window=(saved&0xfc000000)|((address>>16) as u32);
+    bus.write32(0x700,window)?;
+    if bus.read32(0x700)?!=window {return Err(HostError::Mapping.into());}drop(bus);
+    let result=(|| {
+        let mut aperture=device.bar_window(0,0x700000,65536)?;
+        for pass in [0u32,0xffffffff] {
+            for i in 0..16384 {aperture.write32(i*4,pattern(i as u32)^pass)?;}
+            for i in 0..16384 {
+                let expected=pattern(i as u32)^pass;let observed=aperture.read32(i*4)?;
+                if observed!=expected {return Err(Error::Data {address,word:i,expected,observed});}
+            }
+        }
+        Ok(())
+    })();
+    let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
+    if bus.read32(0x700)?!=saved {return Err(HostError::Mapping.into());}
+    result
 }

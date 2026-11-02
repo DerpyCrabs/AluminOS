@@ -144,8 +144,8 @@ fn nvidia_gsp_libos3_logs_and_terminated_argument_regions() {
 fn nvidia_gsp_init_request_is_native_nvkv_with_bounded_response() {
     let p=init::init_request(0x253110de,0x151d10de,0xa1,0x100);
     let r=|o|u32::from_le_bytes(p[o..o+4].try_into().unwrap());
-    assert_eq!((r(0),r(4),r(8),r(12)),(0x4d435450,280,0xc0000001,0x2610de7e));
-    assert_eq!((r(16),r(24),r(28),get(&p,32),r(40)),(256,0x10001,216,1,49152));
+    assert_eq!((r(0),r(4),r(8),r(12)),(0x4d435450,288,0xc0000001,0x2610de7e));
+    assert_eq!((r(16),r(24),r(28),get(&p,32),r(40)),(264,0x10001,224,1,49152));
     assert_eq!(get(&p,64),0x253110de00000001);
     assert_eq!(get(&p,112),0x71); // HOST_OS_TYPE_OTHER
     assert_eq!(get(&p,128),0x1_20001020);assert_eq!(get(&p,136),0x100);
@@ -161,7 +161,8 @@ fn nvidia_gsp_init_request_is_native_nvkv_with_bounded_response() {
         assert!(p[at+count..at+count.next_multiple_of(8)].iter().all(|v|*v==0));
         at+=count.next_multiple_of(8);assert_eq!(get(&p,at),0x1_00003071);at+=8;
     }
-    assert_eq!(at,280);assert!(p[at..].iter().all(|v|*v==0));
+    assert_eq!(at,280);assert_eq!(get(&p,at),0x1_00001110);at+=8;
+    assert!(p[at..].iter().all(|v|*v==0));
 }
 
 #[test]
@@ -272,4 +273,58 @@ fn nvidia_gsp_normal_suspend_is_no_reply_and_no_pm_transition() {
     assert_eq!(&bytes[..72],&expected);
     assert!(bytes[72..].iter().all(|v|*v==0));
     for sequence in [0,1<<63,u64::MAX] {assert_eq!(init::suspend_request(sequence),Err(init::Error::Sequence));}
+}
+
+#[test]
+fn nvidia_rm_object_packets_bound_payload_and_match_reply_identity() {
+    let p=init::rm_alloc(2,0xc1000001,0,0xc1000001,0,&[0;120]).unwrap();
+    let r=|o|u32::from_le_bytes(p[o..o+4].try_into().unwrap());
+    assert_eq!((r(4),r(12),r(16),r(24),r(28),r(32)),(208,0x2510de7e,184,0x03000000,0x43505256,184));
+    assert_eq!((r(36),r(40),r(44),r(48)),(103,u32::MAX,u32::MAX,2));
+    assert_eq!((r(56),r(60),r(64),r(68),r(72),r(76),r(80)),(0xc1000001,0,0xc1000001,0,0,120,0));
+    let mut reply=p;w(&mut reply,40,0);w(&mut reply,44,0);
+    assert_eq!(init::rm_response(&reply,103,2).unwrap().payload.len(),152);
+    for offset in [0,4,8,12,16,20,24,28,32,36,48,52] {
+        let mut bad=reply;bad[offset]^=1;
+        assert!(init::rm_response(&bad,103,2).is_err(),"offset {offset}");
+    }
+    for size in 0..208 {assert!(init::rm_response(&reply[..size],103,2).is_err());}
+    assert!(init::rm_alloc(1,1,0,1,0,&vec![0;4009]).is_err());
+    let free=init::rm_free(3,0xc1000001,0,0xc1000001).unwrap();
+    assert_eq!(&free[56..72],&[1,0,0,0xc1,0,0,0,0,1,0,0,0xc1,0,0,0,0]);
+}
+
+#[test]
+fn nvidia_rm_reply_requires_object_identity_and_preserves_remote_errors() {
+    let request=init::rm_alloc(4,1,2,3,0x40,&[0;128]).unwrap();
+    let mut reply=request;w(&mut reply,40,0);w(&mut reply,44,0);
+    assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0);
+    for offset in [56,60,64,68,76] {
+        let mut bad=reply;bad[offset]^=1;
+        assert!(init::rm_object_response(&bad,&request).is_err());
+    }
+    w(&mut reply,72,0x22);
+    assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0x22);
+    w(&mut reply,40,0x33);
+    assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0x33);
+    let request=init::rm_free(5,1,2,3).unwrap();let mut reply=request;w(&mut reply,40,0);
+    w(&mut reply,68,0x33);
+    assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0x33);
+}
+
+#[test]
+fn nvidia_vram_requires_contiguous_local_bounded_owned_extent() {
+    let mut p=[0;128];w(&mut p,24,2<<27);q(&mut p,64,65536);q(&mut p,80,0x172da0000);
+    let limit=0x175d00000;
+    assert_eq!(init::vram_extent(&p,limit,65536),Ok((0x172da0000,65536)));
+    for size in 0..128 {assert!(init::vram_extent(&p[..size],limit,65536).is_err());}
+    for attr in [0,1<<27,3<<27,(2<<27)|(1<<25)] {
+        let mut bad=p;w(&mut bad,24,attr);assert!(init::vram_extent(&bad,limit,65536).is_err());
+    }
+    for offset in [0,1,0x172da0001,limit,u64::MAX-4095] {
+        let mut bad=p;q(&mut bad,80,offset);assert!(init::vram_extent(&bad,limit,65536).is_err());
+    }
+    for size in [0,65535,u64::MAX] {
+        let mut bad=p;q(&mut bad,64,size);assert!(init::vram_extent(&bad,limit,65536).is_err());
+    }
 }
