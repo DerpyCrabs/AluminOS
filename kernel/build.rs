@@ -283,18 +283,23 @@ fn derp_library(){
 
 fn nvidia_firmware() {
     if env::var_os("CARGO_FEATURE_TEST_NVIDIA").is_none() {return;}
-    let input="/usr/lib/firmware/nvidia/ga106/gsp/booter_load-535.113.01.bin.zst";
-    println!("cargo:rerun-if-changed={input}");
-    let bytes=std::process::Command::new("zstd").args(["-dc",input]).output().expect("NVIDIA firmware decompressor");
-    assert!(bytes.status.success(),"NVIDIA 535.113.01 GA106 booter is required");
-    let output=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("nvidia-booter-load.bin");
-    fs::write(&output,bytes.stdout).expect("retain NVIDIA firmware input");
-    let hash=std::process::Command::new("sha256sum").arg(&output).output().expect("NVIDIA firmware hash");
-    assert!(hash.status.success());
-    assert_eq!(String::from_utf8(hash.stdout).unwrap().split_whitespace().next(),
-        Some("3ab46bf4c70d72e8fc89d98e6bdc9b83a61954a586629d26b8b5653a620237e0"),"NVIDIA firmware pin changed");
+    let directory=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for (kind,pin) in [("booter_load","ad36e2044f76df6d0715031acb665c20cfcc70b0611748e41391b733a0d1db50"),
+        ("booter_unload","8f68eb5bc034009f5b874aa0aa5da81ecc1fdad8e892c16afd862d78cf34fdc2"),
+        ("gsp","a20100cafd5a85e22b3e13188339730c6ced94bd5f654984dd2ed274ed58d584"),
+        ("ucodes","eed53d76248582d71c629e8b6230aee48ce673c91d782301c94e98ac6a6db7aa"),
+        ("bootloader","82428f532240727e95bb3083fbaaba9b2cc7b937314323f2d546ce7245f27fad")] {
+        let input=format!("{}/../target/nvidia/firmware/615.78.08/{kind}-615.78.08.bin",env::var("CARGO_MANIFEST_DIR").unwrap());
+        println!("cargo:rerun-if-changed={input}");
+        let bytes=fs::read(&input).expect("pinned NVIDIA 615.78.08 GA106 firmware input required");
+        let output=directory.join(format!("nvidia-{}.bin",kind.replace('_',"-")));
+        fs::write(&output,bytes).expect("retain NVIDIA firmware input");
+        let hash=std::process::Command::new("sha256sum").arg(&output).output().expect("NVIDIA firmware hash");
+        assert!(hash.status.success());
+        assert_eq!(String::from_utf8(hash.stdout).unwrap().split_whitespace().next(),Some(pin),"NVIDIA firmware pin changed");
+    }
     // Retain the binary's separate redistribution license with the build input.
-    let license="/usr/share/licenses/linux-firmware-nvidia/LICENCE.nvidia";
+    let license=format!("{}/../target/nvidia/firmware/615.78.08/LICENSE",env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed={license}");
-    fs::copy(license,output.with_file_name("LICENCE.nvidia")).expect("NVIDIA firmware license");
+    fs::copy(license,directory.join("LICENCE.nvidia")).expect("NVIDIA firmware license");
 }

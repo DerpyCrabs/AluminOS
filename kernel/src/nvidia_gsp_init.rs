@@ -1,0 +1,289 @@
+//! Original R615/r000 initialization encoding, independent of the OS interface.
+//! Wire references: NVIDIA MIT gsp_init_args.h and msgq_priv.h, tag 615.78.08.
+//! These functions initialize CPU-owned buffers before DMA publication.
+#![forbid(unsafe_code)]
+
+pub const PAGE: usize = 4096;
+pub const QUEUE_BYTES: usize = 0x40000;
+pub const SHARED_BYTES: usize = PAGE + 2 * QUEUE_BYTES;
+pub const COMMAND: usize = PAGE;
+pub const STATUS: usize = PAGE + QUEUE_BYTES;
+pub const SLOTS: u32 = 63;
+pub const LOG_BYTES: usize = 65536;
+pub const LOG_COUNT: usize = 8;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Bounds,
+    Address,
+    Header,
+    Counter,
+    Packet,
+    Sequence,
+    Timeout,
+    Clock,
+}
+type Result<T> = core::result::Result<T, Error>;
+
+fn put32(out: &mut [u8], offset: usize, value: u32) {
+    out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+fn put64(out: &mut [u8], offset: usize, value: u64) {
+    out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+fn read32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+fn address(base: u64, size: usize) -> Result<()> {
+    if size == 0 || base == 0 || base & 4095 != 0
+        || base.checked_add(size as u64).is_none_or(|end| end > 1 << 40)
+    {
+        return Err(Error::Address);
+    }
+    Ok(())
+}
+
+/// LibOS3 logs carry a put pointer followed by their own physical address.
+/// Unlike the old LibOS2 format, this is not a list of every page address.
+pub fn initialize_log(out: &mut [u8], base: u64) -> Result<()> {
+    if out.len() != LOG_BYTES { return Err(Error::Bounds); }
+    address(base, out.len())?;
+    out.fill(0);
+    put64(out, 8, base);
+    Ok(())
+}
+
+pub fn libos_arguments(rm: u64, logs: [u64; LOG_COUNT]) -> Result<[u8; PAGE]> {
+    address(rm, PAGE)?;
+    for base in logs { address(base, LOG_BYTES)?; }
+    let mut out = [0; PAGE];
+    let names: [&[u8]; LOG_COUNT + 1] = [b"LOGINIT", b"LOGINTR", b"LOGRM", b"LOGMNOC",
+        b"LOGDBG", b"LOGROOT", b"LOGRMON", b"LOGKRNL", b"RMARGS"];
+    for (i, name) in names.into_iter().enumerate() {
+        let id = name.iter().fold(0u64, |id, byte| (id << 8) | u64::from(*byte));
+        put64(&mut out, i * 32, id);
+        put64(&mut out, i * 32 + 8, if i == LOG_COUNT { rm } else { logs[i] });
+        put64(&mut out, i * 32 + 16, if i == LOG_COUNT { PAGE as u64 } else { LOG_BYTES as u64 });
+        out[i * 32 + 24] = 1;
+        out[i * 32 + 25] = 1;
+    }
+    Ok(out)
+}
+
+/// Raw PTEs include the page table itself. Only the command header is ours;
+/// the firmware initializes the status header. Head/tail live in BAR0 in v2.
+pub fn initialize_shared(out: &mut [u8], base: u64) -> Result<()> {
+    if out.len() != SHARED_BYTES { return Err(Error::Bounds); }
+    address(base, out.len())?;
+    out.fill(0);
+    for page in 0..SHARED_BYTES / PAGE {
+        put64(out, page * 8, base + (page * PAGE) as u64);
+    }
+    for (offset, value) in [(0, 2), (4, QUEUE_BYTES as u32), (8, PAGE as u32),
+        (12, SLOTS), (16, PAGE as u32)] {
+        put32(out, COMMAND + offset, value);
+    }
+    Ok(())
+}
+
+/// Strictly validate our supported geometry before trusting firmware offsets.
+/// Minor revisions are compatible; unknown major revisions are not.
+pub fn validate_status_header(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 32 { return Err(Error::Bounds); }
+    if read32(bytes, 0) & 0xffff != 2 { return Err(Error::Header); }
+    for (offset, expected) in [(4, QUEUE_BYTES as u32), (8, PAGE as u32),
+        (12, SLOTS), (16, PAGE as u32)] {
+        if read32(bytes, offset) != expected { return Err(Error::Header); }
+    }
+    Ok(())
+}
+
+/// v2 uses wrapping monotonic counters, not modulo-slot indices. All 63 slots
+/// can be occupied; a distance larger than capacity is corrupt state.
+pub fn occupied(producer: u32, consumer: u32) -> Result<u32> {
+    let count = producer.wrapping_sub(consumer);
+    if count > SLOTS { return Err(Error::Counter); }
+    Ok(count)
+}
+/// A core resume clears MMIO queue indices, but does not revoke published
+/// slots. Only this known zero reset may use the last validated producer.
+pub fn resumed_producer(observed: u32, cached: u32, consumer: u32, resuming: bool) -> Result<u32> {
+    occupied(cached, consumer)?;
+    if occupied(observed, consumer).is_ok() { return Ok(observed); }
+    if resuming && observed == 0 { return Ok(cached); }
+    Err(Error::Counter)
+}
+
+pub fn rm_arguments(shared: u64, monitor: u64, ucodes_radix: u64, ucodes_size: usize) -> Result<[u8; 184]> {
+    address(shared, SHARED_BYTES)?;
+    address(monitor, PAGE)?;
+    address(ucodes_radix, PAGE)?;
+    if ucodes_size == 0 || ucodes_size > 128 * 1024 * 1024 { return Err(Error::Bounds); }
+    let mut out = [0; 184];
+    put32(&mut out, 0, 0x20505347); // GSP_ARGUMENTS_MAGIC_VALUE
+    out[4..6].copy_from_slice(&184u16.to_le_bytes());
+    put64(&mut out, 8, 2); // STACK_IN_DMEM, no PM transition or paging
+    put64(&mut out, 24, shared);
+    put64(&mut out, 32, COMMAND as u64);
+    put64(&mut out, 40, STATUS as u64);
+    for (offset, value) in [(48, 24), (52, PAGE as u32), (56, 65536), (60, 4),
+        (64, 12), (68, (SHARED_BYTES / PAGE) as u32)] {
+        put32(&mut out, offset, value);
+    }
+    put64(&mut out, 136, monitor);
+    put64(&mut out, 144, PAGE as u64);
+    put64(&mut out, 152, ucodes_radix);
+    put64(&mut out, 160, ucodes_size as u64);
+    Ok(out)
+}
+
+/// GSP_INIT for our pinned x86-64 QEMU/KVM passthrough contract. These are
+/// firmware capabilities, not an exported OS API or a Linux identity.
+pub fn init_request(pci_id: u32, subsystem: u32, revision: u32, bdf: u64) -> [u8; PAGE] {
+    let mut out = [0; PAGE];
+    let mut offset = 64; // 24-byte MCTP/NVDM envelope + 40-byte GMC header
+    for (key, value) in [(1, pci_id), (2, subsystem), (3, revision),
+        (0x10, 0x88000), (0x11, 0x1000), (0x70, 1), (0x71, 0), (0x78, PAGE as u32)] {
+        put64(&mut out, offset, (u64::from(value) << 32) | key);
+        offset += 8;
+    }
+    for (key, value) in [(0x1020, bdf),
+        (0x1000, 2), // FLR; directly attached to root port, no intervening bridge
+        (0x1001, 2), // physical function passed through by hypervisor
+        (0x1032, 0x0000_7fff_ffff_ffff)] { // four-level lower canonical VA limit
+        put64(&mut out, offset, (1u64 << 32) | (2 << 28) | key); // SEQ64, one value
+        put64(&mut out, offset + 8, value);
+        offset += 16;
+    }
+    put64(&mut out, offset, (3u64 << 32) | 0x40); // OS_HYPERVISOR_KVM
+    offset += 8;
+    // Preserve guest PCI configuration when RM resets the GPU during init.
+    // Registry names include their NUL in the NVKV ARRAY8 count; each value
+    // must immediately follow its name (gmcapi_system_info.h wire contract).
+    for name in [&b"RMSecBusResetEnable\0"[..], &b"RMForcePcieConfigSave\0"[..]] {
+        put64(&mut out, offset, ((name.len() as u64) << 32) | (3 << 28) | 0x3070);
+        offset += 8;
+        out[offset..offset+name.len()].copy_from_slice(name);
+        offset += name.len().next_multiple_of(8);
+        put64(&mut out, offset, (1u64 << 32) | 0x3071);
+        offset += 8;
+    }
+    put32(&mut out, 0, 0x4d435450);
+    put32(&mut out, 4, offset as u32);
+    put32(&mut out, 8, 0xc0000001); // SOM|EOM, MCTP v1
+    put32(&mut out, 12, 0x2610de7e); // GMCAPI, NVIDIA, vendor PCI
+    put32(&mut out, 16, (offset - 24) as u32);
+    put32(&mut out, 24, 0x10001); // GSP_INIT
+    put32(&mut out, 28, (offset - 64) as u32);
+    put64(&mut out, 32, 1); // request sequence, matched on response
+    put32(&mut out, 40, 48 * 1024); // bounded static-info response allocation
+    out
+}
+
+/// Normal driver unload, with no PM transition or forced teardown flags.
+/// This command is fire-and-forget; completion is the suspended mailbox bit.
+pub fn suspend_request(sequence: u64) -> Result<[u8; PAGE]> {
+    if sequence == 0 || sequence >> 63 != 0 { return Err(Error::Sequence); }
+    let mut out = [0; PAGE];
+    for (offset,value) in [(0,0x4d435450),(4,72),(8,0xc0000001),
+        (12,0x2610de7e),(16,48),(24,0x10004),(28,8)] {
+        put32(&mut out,offset,value);
+    }
+    put64(&mut out,32,sequence);
+    Ok(out)
+}
+
+/// A complete, unfragmented GMC response. The returned payload is bounded by
+/// both transport lengths before callers may interpret firmware-owned bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Response<'a> {
+    pub status: u32,
+    pub payload: &'a [u8],
+}
+/// The supported R615 fire-and-forget EXEC_HS_BINARY callback. All addresses
+/// are local VRAM; this descriptor never grants authority over host memory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HsBinary {
+    pub imem: u64,
+    pub dmem: u64,
+    pub code_va: u32,
+    pub code_pa: u32,
+    pub code_bytes: u32,
+    pub data_pa: u32,
+    pub data_bytes: u32,
+    pub signature: u32,
+    pub ucode: u32,
+}
+pub fn hs_binary(packet: &[u8], vram_limit: u64) -> Result<HsBinary> {
+    if packet.len() < 144 { return Err(Error::Bounds); }
+    for (offset, value) in [(0, 0x4d435450), (4, 144), (8, 0xc0000001),
+        (12, 0x2610de7e), (16, 120), (20, 0), (24, 0x10003), (28, 80)] {
+        if read32(packet, offset) != value { return Err(Error::Packet); }
+    }
+    if read32(packet, 36) & 0x80000000 == 0 { return Err(Error::Sequence); }
+    if packet[40..64].iter().any(|v| *v != 0) { return Err(Error::Packet); }
+    let p = &packet[64..144];
+    if p[16..32].iter().chain(&p[68..80]).any(|v| *v != 0)
+        || read32(p, 44) != u32::MAX || read32(p, 60) != 0x400
+    { return Err(Error::Packet); }
+    let h = HsBinary {
+        imem: u64::from_le_bytes(p[..8].try_into().unwrap()),
+        dmem: u64::from_le_bytes(p[8..16].try_into().unwrap()),
+        code_va: read32(p, 32), code_pa: read32(p, 36), code_bytes: read32(p, 40),
+        data_pa: read32(p, 48), data_bytes: read32(p, 52),
+        signature: read32(p, 56), ucode: read32(p, 64),
+    };
+    if vram_limit == 0 || vram_limit > 1 << 40 || !(1..=16).contains(&h.ucode)
+        || h.code_va & 255 != 0 || h.code_va > 0xffff00
+    { return Err(Error::Address); }
+    for (base, offset, local, size) in [(h.imem, h.code_va, h.code_pa, h.code_bytes),
+        (h.dmem, 0, h.data_pa, h.data_bytes)] {
+        if base == 0 || base & 255 != 0 || local & 255 != 0 || size == 0 || size & 255 != 0
+            || local.checked_add(size).is_none_or(|end| end > 65536)
+            || base.checked_add(u64::from(offset)).and_then(|v| v.checked_add(u64::from(size)))
+                .is_none_or(|end| end > vram_limit)
+        { return Err(Error::Address); }
+    }
+    if h.signature & 3 != 0 || h.signature < h.data_pa
+        || h.signature.checked_add(384).is_none_or(|end| end > h.data_pa + h.data_bytes)
+    { return Err(Error::Bounds); }
+    Ok(h)
+}
+pub fn response(packet: &[u8], command: u32, sequence: u64) -> Result<Response<'_>> {
+    if packet.len() < 64 { return Err(Error::Bounds); }
+    let total = read32(packet, 4) as usize;
+    if total < 64 || total > packet.len() { return Err(Error::Bounds); }
+    if read32(packet, 0) != 0x4d435450 || read32(packet, 8) != 0xc0000001
+        || read32(packet, 12) != 0x2610de7e || read32(packet, 20) != 0
+        || read32(packet, 16) as usize != total - 24
+        || read32(packet, 28) as usize != total - 64
+        || packet[44..64].iter().any(|b| *b != 0)
+        || command & 0xff000000 != 0
+        || read32(packet, 24) != command | 0x01000000
+    { return Err(Error::Packet); }
+    if u64::from_le_bytes(packet[32..40].try_into().unwrap()) != sequence {
+        return Err(Error::Sequence);
+    }
+    Ok(Response { status: read32(packet, 40), payload: &packet[64..total] })
+}
+
+/// Firmware owns the status header until it publishes compatible geometry.
+/// Both elapsed time and read count are bounded, including a stalled clock.
+pub fn wait_status_header(
+    mut read: impl FnMut() -> Result<[u8; 32]>,
+    mut now_ns: impl FnMut() -> u64,
+    timeout_ns: u64,
+    max_reads: usize,
+) -> Result<()> {
+    let start = now_ns();
+    let mut previous = start;
+    for _ in 0..max_reads {
+        if validate_status_header(&read()?).is_ok() { return Ok(()); }
+        let now = now_ns();
+        if now < previous { return Err(Error::Clock); }
+        previous = now;
+        if now - start >= timeout_ns { return Err(Error::Timeout); }
+        core::hint::spin_loop();
+    }
+    Err(Error::Timeout)
+}

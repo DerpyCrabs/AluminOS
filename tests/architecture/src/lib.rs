@@ -104,3 +104,9 @@ mod nvidia_firmware_tests;
 
 #[cfg(test)]
 mod nvidia_vbios_tests;
+
+#[cfg(test)]
+mod nvidia_fwsec_tests;
+
+#[cfg(test)]
+mod nvidia_gsp_tests;

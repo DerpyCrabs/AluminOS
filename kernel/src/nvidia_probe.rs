@@ -10,6 +10,20 @@ pub enum Error {
     Firmware(crate::nvidia_firmware::Error),
     #[cfg(not(test))]
     Vbios(crate::nvidia_vbios::Error),
+    #[cfg(not(test))]
+    Fwsec {source:crate::nvidia_fwsec::Error,descriptor:[u32;11]},
+    #[cfg(not(test))]
+    Gsp(crate::nvidia_gsp::Error),
+    #[cfg(not(test))]
+    GspInit(crate::nvidia_gsp_init::Error),
+    #[cfg(not(test))]
+    GspQueue {pci:[u32;128],response:core::result::Result<u32,crate::nvidia_gsp_init::Error>,head:u32,tail:u32,header:[u32;8],first:[u32;36],logs:[[u64;65];8]},
+    GfwBoot {plm:u32,progress:u32,cpu:u32},
+    Booter {cpu:u32,mailbox:u32,riscv:u32},
+    GspCounter {head:u32,tail:u32,hardware_tail:u32},
+    FinalReset {source:aluminos_acpi::host::HostError},
+    PostResetWpr {low:u32,high:u32},
+    FwsecResult {cpu:u32,mailbox:u32,scratch:u32,lo:u32,hi:u32,expected:u64},
     FalconConfig {source:aluminos_acpi::host::HostError,fbif:u32,ctl:u32,hwcfg2:u32},
     Data { address:u64, word:usize, expected:u32, observed:u32 },
 }
@@ -55,6 +69,8 @@ pub struct Evidence {
     pub register_bytes: u64,
     pub command: u32,
     pub vbios: (usize,usize,usize,u8,usize),
+    pub frts: (u64,u32,u32,u32),
+    pub gsp: (usize,u32),
 }
 
 #[cfg(not(test))]
@@ -109,6 +125,13 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let dma_proof=launch.nvidia_dma().ok_or(HostError::Denied)?;
     let platform=crate::board::dma::Platform::from_vfio_contract(interpreter,&dma_proof).map_err(|_|HostError::Denied)?;
     let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
+    drop(pmc);
+    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().fill(0);
+    let flush_page=cpu.publish();
+    program_sysmem_flush(&device,host,flush_page.address().get())?;
+    let pmc=device.bar_window(0,0,4096)?;
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     for (i,word) in cpu.as_bytes_mut().chunks_exact_mut(4).enumerate() {
@@ -118,7 +141,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let dma_address=buffer.address().get();
     domain.enable_bus_master().map_err(|_|HostError::Denied)?;
     drop(pmc);
-    let mut falcon=prepare_falcon(&device,host)?;
+    let mut falcon=prepare_falcon(&device,host,0x840000)?;
     *stage=crate::pci_device::ClaimStage::DmaRead;
     crate::nvidia_falcon::transfer(&mut falcon,buffer.address().get(),false)?;
     for i in 0..64 {
@@ -147,6 +170,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     }
     drop(cpu);
     device.enable_memory()?;
+    program_sysmem_flush(&device,host,flush_page.address().get())?;
     *stage=crate::pci_device::ClaimStage::FirmwarePrepare;
     let firmware=crate::nvidia_firmware::embedded().map_err(Error::Firmware)?;
     let mut fuses=device.bar_window(0,0x824000,4096)?;
@@ -160,7 +184,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let control=device.bar_window(0,0,4096)?;
     domain.enable_bus_master().map_err(|_|HostError::Denied)?;
     drop(control);
-    let mut falcon=prepare_falcon(&device,host)?;
+    let mut falcon=prepare_falcon(&device,host,0x840000)?;
     *stage=crate::pci_device::ClaimStage::FirmwareUpload;
     for offset in (0..firmware.code_bytes).step_by(256) {
         crate::nvidia_falcon::transfer_block(&mut falcon,image.address().get(),
@@ -187,6 +211,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     // and all DMA completed before reset. No stored address is resubmitted.
     drop(unsafe {image.reclaim_quiesced()});
     device.enable_memory()?;
+    program_sysmem_flush(&device,host,flush_page.address().get())?;
     let mut pmc=device.bar_window(0,0,4096)?;
     if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
     drop(pmc);
@@ -202,10 +227,274 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     *stage=crate::pci_device::ClaimStage::VbiosParse;
     let vbios=crate::nvidia_vbios::Vbios::parse(&rom).map_err(Error::Vbios)?;
     let fwsec=vbios.fwsec().map_err(Error::Vbios)?;
+    *stage=crate::pci_device::ClaimStage::FwsecPrepare;
+    // A requester FLR starts autonomous GFW/devinit. Do not reset its GSP
+    // Falcon for FWSEC until boot has lowered PLM and declared completion.
+    let mut gc6=Falcon {bar:device.bar_window(0,0x118000,4096)?,host};
+    let ready=crate::nvidia_falcon::wait_gfw_boot(&mut gc6);
+    let plm=gc6.bar.read32(0x128)?;let progress=if plm&1!=0 {gc6.bar.read32(0x234)?} else {0};drop(gc6);
+    let mut gsp_core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    let halted=crate::nvidia_falcon::wait_bounded(&mut gsp_core,0x100,0x10,0x10,2_050_000_000,10_000_000);
+    let cpu=gsp_core.bar.read32(0x100)?;drop(gsp_core);
+    if ready.is_err() || halted.is_err() {return Err(Error::GfwBoot {plm,progress,cpu});}
+    let mut descriptor=[0u32;11];
+    for (slot,b) in descriptor.iter_mut().zip(fwsec.descriptor.chunks_exact(4)) {*slot=u32::from_le_bytes(b.try_into().unwrap());}
+    let failure=|source|Error::Fwsec {source,descriptor};
+    let program=crate::nvidia_fwsec::Program::parse(fwsec.descriptor,fwsec.image).map_err(failure)?;
+    let mut gc6=device.bar_window(0,0x118000,4096)?;
+    let fb_mb=gc6.read32(0x3a4)?;drop(gc6);
+    let mut display=device.bar_window(0,0x625000,4096)?;let vga=display.read32(0xf04)?;drop(display);
+    let frts=crate::nvidia_fwsec::frts_offset(fb_mb,vga).map_err(failure)?;
+    let mut fuses=device.bar_window(0,0x824000,4096)?;
+    let fuse_bits=fuses.read32(0x1c0+4*(program.ucode as usize-1))?;drop(fuses);
+    let pages=frames.allocate((program.size() as u64).div_ceil(4096),1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    program.prepare(cpu.as_bytes_mut(),fuse_bits,frts).map_err(failure)?;
+    let expected=cpu.as_bytes_mut()[program.code_bytes..program.code_bytes+program.data_bytes].to_vec();
+    let image=cpu.publish();
+    let control=device.bar_window(0,0,4096)?;domain.enable_bus_master().map_err(|_|HostError::Denied)?;drop(control);
+    *stage=crate::pci_device::ClaimStage::FwsecUpload;
+    let (cpu,mailbox)=run_fwsec(&device,host,&program,image.address().get(),&expected,boot0)?;
+    let mut bus=device.bar_window(0,0x1000,4096)?;let scratch=bus.read32(0x438)?;drop(bus);
+    let mut mmu=device.bar_window(0,0x1fa000,4096)?;let lo=mmu.read32(0x824)?;let hi=mmu.read32(0x828)?;drop(mmu);
+    if scratch>>16!=0 || u64::from(lo>>4)<<12!=frts || (u64::from(hi>>4)<<12)<frts || (u64::from(hi>>4)<<12)>=frts+0x100000 {
+        return Err(Error::FwsecResult {cpu,mailbox,scratch,lo,hi,expected:frts});
+    }
+    *stage=crate::pci_device::ClaimStage::GspPrepare;
+    let (gsp,loader)=crate::nvidia_gsp::embedded().map_err(Error::Gsp)?;
+    let layout=crate::nvidia_gsp::Layout::ga106(fb_mb,frts,loader.image.len(),gsp.image.len()).map_err(Error::Gsp)?;
+    let radix=crate::nvidia_gsp::Radix::new(gsp.image.len()).map_err(Error::Gsp)?;
+    let pages=frames.allocate((radix.total_bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    let address=cpu.address().get();radix.encode(cpu.as_bytes_mut(),address,gsp.image).map_err(Error::Gsp)?;
+    let gsp_image=cpu.publish();
+    let pages=frames.allocate((loader.image.len() as u64).div_ceil(4096),1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().fill(0);cpu.as_bytes_mut()[..loader.image.len()].copy_from_slice(loader.image);let loader_image=cpu.publish();
+    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().copy_from_slice(gsp.signature);let signature_image=cpu.publish();
+    let metadata=layout.metadata(gsp_image.address().get(),gsp.image.len(),loader_image.address().get(),&loader,signature_image.address().get()).map_err(Error::Gsp)?;
+    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().fill(0);cpu.as_bytes_mut()[..256].copy_from_slice(&metadata);let metadata_image=cpu.publish();
+    let ucodes=crate::nvidia_gsp::embedded_ucodes();
+    let ucodes_radix=crate::nvidia_gsp::Radix::new(ucodes.len()).map_err(Error::Gsp)?;
+    let pages=frames.allocate((ucodes_radix.total_bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    let address=cpu.address().get();ucodes_radix.encode(cpu.as_bytes_mut(),address,ucodes).map_err(Error::Gsp)?;
+    let ucodes_image=cpu.publish();
+    let pages=frames.allocate((crate::nvidia_gsp_init::SHARED_BYTES/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    let address=cpu.address().get();crate::nvidia_gsp_init::initialize_shared(cpu.as_bytes_mut(),address).map_err(Error::GspInit)?;
+    let request=crate::nvidia_gsp_init::init_request(device.config_read(0,Width::U32)?,
+        device.config_read(0x2c,Width::U32)?,u32::from(description.gpu.revision),0x100);
+    cpu.as_bytes_mut()[crate::nvidia_gsp_init::COMMAND+4096..crate::nvidia_gsp_init::COMMAND+8192].copy_from_slice(&request);
+    let mut queues=cpu.publish();
+    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().fill(0);let monitor=cpu.publish();
+    let rm_args=crate::nvidia_gsp_init::rm_arguments(queues.address().get(),monitor.address().get(),ucodes_image.address().get(),ucodes.len()).map_err(Error::GspInit)?;
+    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().fill(0);cpu.as_bytes_mut()[..rm_args.len()].copy_from_slice(&rm_args);let rm_image=cpu.publish();
+    let mut logs=alloc::vec::Vec::new();let mut log_addresses=[0;crate::nvidia_gsp_init::LOG_COUNT];
+    for address in &mut log_addresses {
+        let pages=frames.allocate((crate::nvidia_gsp_init::LOG_BYTES/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
+        let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+        *address=cpu.address().get();crate::nvidia_gsp_init::initialize_log(cpu.as_bytes_mut(),*address).map_err(Error::GspInit)?;
+        logs.push(cpu.publish());
+    }
+    let args=crate::nvidia_gsp_init::libos_arguments(rm_image.address().get(),log_addresses).map_err(Error::GspInit)?;
+    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    cpu.as_bytes_mut().copy_from_slice(&args);let args_image=cpu.publish();
+    let load=crate::nvidia_firmware::embedded().map_err(Error::Firmware)?;
+    let mut fuses=device.bar_window(0,0x824000,4096)?;let load_fuses=fuses.read32(0x140+4*(load.ucode_id as usize-1))?;drop(fuses);
+    let pages=frames.allocate((load.image.len() as u64).div_ceil(4096),1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    load.prepare(cpu.as_bytes_mut(),load_fuses).map_err(Error::Firmware)?;let load_image=cpu.publish();
+    let mut pci_snapshot=[0u32;128];
+    for (i,value) in pci_snapshot[..64].iter_mut().enumerate() {*value=device.config_read(i*4,Width::U32)?;}
+    let mut mirror=device.bar_window(0,0x88000,4096)?;
+    for (i,value) in pci_snapshot[64..].iter_mut().enumerate() {*value=mirror.read32(i*4)?;}
+    drop(mirror);
+    *stage=crate::pci_device::ClaimStage::GspBoot;
+    let mut gsp_core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};crate::nvidia_falcon::reset(&mut gsp_core)?;
+    gsp_core.bar.write32(0xc00,0)?;gsp_core.bar.write32(0xc84,0)?;
+    gsp_core.bar.write32(0x40,args_image.address().get() as u32)?;gsp_core.bar.write32(0x44,(args_image.address().get()>>32) as u32)?;drop(gsp_core);
+    let mut riscv=device.bar_window(0,0x111000,4096)?;riscv.write32(0x668,0x111)?;drop(riscv);
+    let (cpu,mailbox)=run_booter(&device,host,&load,load_image.address().get(),boot0,metadata_image.address().get())?;
+    // Firmware publishes its boot version through FALCON_OS after BooterLoad.
+    let mut gsp_core=device.bar_window(0,0x110000,4096)?;
+    gsp_core.write32(0x80,loader.app_version)?;drop(gsp_core);
+    let mut riscv=device.bar_window(0,0x111000,4096)?;let riscv_state=riscv.read32(0x388)?;drop(riscv);
+    if mailbox!=0 || riscv_state&0x80==0 {return Err(Error::Booter {cpu,mailbox,riscv:riscv_state});}
+    let mut gsp_core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    // Link the firmware-owned status queue before publishing the first command.
+    crate::nvidia_gsp_init::wait_status_header(|| {
+        let mut bytes=[0u8;32];
+        for (i,word) in bytes.chunks_exact_mut(2).enumerate() {
+            // SAFETY: firmware permits observation of this shared header; no
+            // ownership is inferred until its complete geometry validates.
+            let value=unsafe {queues.read_u16(crate::nvidia_gsp_init::STATUS+i*2)}
+                .map_err(|_|crate::nvidia_gsp_init::Error::Bounds)?;
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(bytes)
+    },||aluminos_acpi::host::Host::now_ns(host),4_000_000_000,10_000_000)
+        .map_err(Error::GspInit)?;
+    queues.before_doorbell();gsp_core.bar.write32(0xc00,1)?;
+    drop(gsp_core);
+    let mut head=0;let mut tail=0;let mut resuming=false;
+    let mut header=[0u32;8];let mut first=[0u32;36];
+    let mut response=Err(crate::nvidia_gsp_init::Error::Timeout);
+    let mut static_bytes=0;let mut hs_count=0;
+    for _ in 0..16 {
+        let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+        let start=aluminos_acpi::host::Host::now_ns(host);let mut previous=start;
+        let mut available=false;
+        for _ in 0..10_000_000 {
+            let observed=core.bar.read32(0xc80)?;
+            head=crate::nvidia_gsp_init::resumed_producer(observed,head,tail,resuming)
+                .map_err(|_|Error::GspCounter {head:observed,tail,hardware_tail:core.bar.read32(0xc84).unwrap_or(u32::MAX)})?;
+            if observed!=0 {resuming=false;}
+            if crate::nvidia_gsp_init::occupied(head,tail).map_err(Error::GspInit)?!=0 {
+                available=true;break;
+            }
+            let now=aluminos_acpi::host::Host::now_ns(host);
+            if now<previous {return Err(HostError::Internal.into());}previous=now;
+            if now-start>=5_000_000_000 {break;}
+            core::hint::spin_loop();
+        }
+        drop(core);
+        if !available {break;}
+        let mut packet=[0u8;4096];
+        let offset=crate::nvidia_gsp_init::STATUS+4096+(tail%crate::nvidia_gsp_init::SLOTS) as usize*4096;
+        for (i,word) in packet.chunks_exact_mut(2).enumerate() {
+            // SAFETY: published occupied slot remains firmware-immutable until
+            // our consumer index advances. Copy it before returning ownership.
+            word.copy_from_slice(&unsafe {queues.read_u16(offset+i*2)}.map_err(|_|HostError::Denied)?.to_le_bytes());
+        }
+        for (i,word) in first.iter_mut().enumerate() {*word=u32::from_le_bytes(packet[i*4..i*4+4].try_into().unwrap());}
+        for (i,word) in header.iter_mut().enumerate() {
+            // SAFETY: immutable geometry already validated above.
+            let offset=crate::nvidia_gsp_init::STATUS+i*4;
+            *word=u32::from(unsafe {queues.read_u16(offset)}.map_err(|_|HostError::Denied)?)
+                |u32::from(unsafe {queues.read_u16(offset+2)}.map_err(|_|HostError::Denied)?)<<16;
+        }
+        if first[6]==0x10003 {
+            let hs=crate::nvidia_gsp_init::hs_binary(&packet,layout.non_wpr).map_err(Error::GspInit)?;
+            tail=tail.wrapping_add(1);
+            queues.before_doorbell();
+            let mut core=device.bar_window(0,0x110000,4096)?;core.write32(0xc84,tail)?;drop(core);
+            run_hs_binary(&device,host,&hs,args_image.address().get(),loader.app_version)?;
+            resuming=true;hs_count+=1;
+            continue;
+        }
+        response=crate::nvidia_gsp_init::response(&packet,0x10001,1).map(|reply|{static_bytes=reply.payload.len();reply.status});
+        break;
+    }
+    // Failed initialization quarantines every firmware-visible allocation.
+    if response!=Ok(0) || static_bytes==0 {
+    let mut log_snapshot=[[0u64;65];8];
+    for (log,snapshot) in logs.iter().zip(&mut log_snapshot) {
+        // SAFETY: diagnostic observation of firmware's log publication counter
+        // and ring. These snapshots confer no ownership or executable authority.
+        let read=|offset|->Result<u64,Error> {
+            let mut value=0u64;
+            for i in 0..4 {value|=u64::from(unsafe {log.read_u16(offset+i*2)}.map_err(|_|HostError::Denied)?)<<(i*16);}
+            Ok(value)
+        };
+        let put=read(0)?;snapshot[0]=put;
+        let start=put.saturating_sub(64);
+        for i in start..put {snapshot[1+(i-start) as usize]=read(8+(i%8191) as usize*8)?;}
+    }
+    return Err(Error::GspQueue {pci:pci_snapshot,response,head,tail,header,first,logs:log_snapshot});
+    }
+    // Consume the matched successful response, then send normal suspend in
+    // the second command slot. Firmware never owned this unpublished slot.
+    tail=tail.wrapping_add(1);
+    let suspend=crate::nvidia_gsp_init::suspend_request(2).map_err(Error::GspInit)?;
+    for (i,word) in suspend.chunks_exact(2).enumerate() {
+        // SAFETY: slot one has not been published, and this driver is its sole producer.
+        unsafe {queues.write_u16(crate::nvidia_gsp_init::COMMAND+8192+i*2,u16::from_le_bytes(word.try_into().unwrap()))}
+            .map_err(|_|HostError::Denied)?;
+    }
+    queues.before_doorbell();
+    let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    core.bar.write32(0xc84,tail)?;core.bar.write32(0xc00,2)?;
+    crate::nvidia_falcon::wait_bounded(&mut core,0x40,1<<31,1<<31,5_000_000_000,10_000_000)?;
+    drop(core);
+    *stage=crate::pci_device::ClaimStage::FwsecRestore;
+    let pages=frames.allocate((program.size() as u64).div_ceil(4096),1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    program.prepare_command(cpu.as_bytes_mut(),fuse_bits,crate::nvidia_fwsec::Command::RestoreBoot).map_err(failure)?;
+    let expected=cpu.as_bytes_mut()[program.code_bytes..program.code_bytes+program.data_bytes].to_vec();
+    let restore_image=cpu.publish();
+    let (cpu,mailbox)=run_fwsec(&device,host,&program,restore_image.address().get(),&expected,boot0)?;
+    let mut bus=device.bar_window(0,0x1000,4096)?;let restore_scratch=bus.read32(0x454)?;drop(bus);
+    let mut gc6=Falcon {bar:device.bar_window(0,0x118000,4096)?,host};
+    let restore_ready=crate::nvidia_falcon::wait_bounded(&mut gc6,0x234,0xff,0xff,5_000_000_000,10_000_000);
+    let restore_plm=gc6.bar.read32(0x128)?;let restore_progress=gc6.bar.read32(0x234)?;drop(gc6);
+    if restore_ready.is_err() || restore_scratch&0xffff!=0 || restore_plm&1==0 || restore_progress&0xff!=0xff {
+        return Err(Error::FwsecResult {cpu,mailbox,scratch:restore_scratch,lo:restore_plm,hi:restore_progress,expected:0});
+    }
+    *stage=crate::pci_device::ClaimStage::FwsecUnload;
+    let unload=crate::nvidia_firmware::embedded_unload().map_err(Error::Firmware)?;
+    let mut fuses=device.bar_window(0,0x824000,4096)?;
+    let fuse_bits=fuses.read32(0x140+4*(unload.ucode_id as usize-1))?;drop(fuses);
+    let pages=frames.allocate((unload.image.len() as u64).div_ceil(4096),1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    unload.prepare(cpu.as_bytes_mut(),fuse_bits).map_err(Error::Firmware)?;
+    let unload_image=cpu.publish();
+    // Normal unload has no SR metadata; Booter represents that with 0xff in
+    // each mailbox (the host API's zero argument is translated before launch).
+    let (cpu,mailbox)=run_booter(&device,host,&unload,unload_image.address().get(),boot0,0x000000ff000000ff)?;
+    let mut mmu=device.bar_window(0,0x1fa000,4096)?;let after_lo=mmu.read32(0x824)?;let after_hi=mmu.read32(0x828)?;drop(mmu);
+    if mailbox!=0 || after_hi>>4!=0 {
+        return Err(Error::FwsecResult {cpu,mailbox,scratch,lo:after_lo,hi:after_hi,expected:0});
+    }
+    *stage=crate::pci_device::ClaimStage::FwsecReset;
+    device.nvidia_reset().map_err(|source|Error::FinalReset {source})?;
+    // SAFETY: requester FLR completed after firmware halted; no buffer address
+    // is retained for later submission. Failure paths retain/quarantine backing.
+    drop(unsafe {image.reclaim_quiesced()});
+    // SAFETY: same completed requester FLR also revoked the unload image.
+    drop(unsafe {unload_image.reclaim_quiesced()});
+    // SAFETY: same completed requester FLR revoked the FWSEC-SB image.
+    drop(unsafe {restore_image.reclaim_quiesced()});
+    // SAFETY: same completed requester FLR revoked every GSP bootstrap buffer;
+    // no address is used again after firmware teardown and reset.
+    unsafe {
+        drop(gsp_image.reclaim_quiesced());drop(loader_image.reclaim_quiesced());
+        drop(signature_image.reclaim_quiesced());drop(metadata_image.reclaim_quiesced());
+        drop(args_image.reclaim_quiesced());drop(load_image.reclaim_quiesced());
+        drop(ucodes_image.reclaim_quiesced());drop(queues.reclaim_quiesced());
+        drop(monitor.reclaim_quiesced());drop(rm_image.reclaim_quiesced());
+        for log in logs {drop(log.reclaim_quiesced());}
+    }
+    device.enable_memory()?;
+    // FLR starts autonomous GFW again. Its temporary WPR must not be mistaken
+    // for an RM allocation until devinit and its Falcon have finished.
+    let mut gc6=Falcon {bar:device.bar_window(0,0x118000,4096)?,host};
+    crate::nvidia_falcon::wait_gfw_boot(&mut gc6)?;drop(gc6);
+    let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    crate::nvidia_falcon::wait_bounded(&mut core,0x100,0x10,0x10,2_050_000_000,10_000_000)?;drop(core);
+    let mut mmu=device.bar_window(0,0x1fa000,4096)?;
+    let low=mmu.read32(0x824)?;let high=mmu.read32(0x828)?;
+    if high>>4!=0 {return Err(Error::PostResetWpr {low,high});}drop(mmu);
+    let mut niso=device.bar_window(0,0x100000,4096)?;
+    let high=niso.read32(0xc40)?&0xff000000;niso.write32(0xc40,high)?;niso.write32(0xc10,0)?;
+    if niso.read32(0xc10)?!=0 || niso.read32(0xc40)?!=high {return Err(HostError::Mapping.into());}drop(niso);
+    // SAFETY: successful firmware teardown and FLR stopped DMA; its flush
+    // pointer has also been explicitly removed before freeing the page.
+    drop(unsafe {flush_page.reclaim_quiesced()});
+    let frts=(frts,lo,hi,fb_mb);
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count) })
 }
 
 #[cfg(not(test))]
@@ -219,12 +508,12 @@ impl crate::nvidia_falcon::Registers for Falcon<'_> {
 pub(crate) fn pattern(index:u32)->u32 {index.wrapping_mul(0x9e3779b9)^0xa2005a5a}
 
 #[cfg(not(test))]
-fn prepare_falcon<'a>(device:&'a crate::pci_device::Device<'_>,host:&'a crate::acpi_host::BootstrapHost)->Result<Falcon<'a>,Error> {
+fn prepare_falcon<'a>(device:&'a crate::pci_device::Device<'_>,host:&'a crate::acpi_host::BootstrapHost,base:u64)->Result<Falcon<'a>,Error> {
     use aluminos_acpi::host::HostError;
-    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
+    let mut falcon=Falcon {bar:device.bar_window(0,base,4096)?,host};
     crate::nvidia_falcon::reset(&mut falcon)?;
     drop(falcon);
-    let mut riscv=Falcon {bar:device.bar_window(0,0x841000,4096)?,host};
+    let mut riscv=Falcon {bar:device.bar_window(0,base+0x1000,4096)?,host};
     let bcr=riscv.bar.read32(0x668)?;
     if bcr==u32::MAX || bcr&0xffff0000==0xbadf0000 {return Err(HostError::Denied.into());}
     if bcr&0x10!=0 {
@@ -232,9 +521,115 @@ fn prepare_falcon<'a>(device:&'a crate::pci_device::Device<'_>,host:&'a crate::a
         crate::nvidia_falcon::wait(&mut riscv,0x668,0x11,1)?;
     }
     drop(riscv);
-    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
+    let mut falcon=Falcon {bar:device.bar_window(0,base,4096)?,host};
     if let Err(source)=crate::nvidia_falcon::configure(&mut falcon) {
         return Err(Error::FalconConfig {source,fbif:falcon.bar.read32(0x600)?,ctl:falcon.bar.read32(0x624)?,hwcfg2:falcon.bar.read32(0xf4)?});
     }
     Ok(falcon)
+}
+
+#[cfg(not(test))]
+fn run_fwsec(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    program:&crate::nvidia_fwsec::Program<'_>,dma:u64,expected:&[u8],boot0:u32)->Result<(u32,u32),Error> {
+    use aluminos_acpi::host::HostError;
+    let mut falcon=prepare_falcon(device,host,0x110000)?;
+    falcon.bar.write32(0x84,boot0)?;
+    let code_base=dma.checked_sub(u64::from(program.code_va)).ok_or(HostError::Invalid)?;
+    for offset in (0..program.code_bytes).step_by(256) {
+        crate::nvidia_falcon::transfer_block(&mut falcon,code_base,program.code_va+offset as u32,
+            program.code_pa+offset as u32,crate::nvidia_falcon::Transfer::SecureInstruction)?;
+    }
+    for offset in (0..program.data_bytes).step_by(256) {
+        crate::nvidia_falcon::transfer_block(&mut falcon,dma+program.code_bytes as u64,offset as u32,
+            program.data_pa+offset as u32,crate::nvidia_falcon::Transfer::ReadData)?;
+    }
+    for (i,bytes) in expected.chunks_exact(4).enumerate() {
+        falcon.bar.write32(0x1c0,(i*4) as u32)?;let observed=falcon.bar.read32(0x1c4)?;
+        let expected=u32::from_le_bytes(bytes.try_into().unwrap());
+        if observed!=expected {return Err(Error::Data {address:dma,word:i,expected,observed});}
+    }
+    drop(falcon);
+    let mut brom=device.bar_window(0,0x111000,4096)?;
+    brom.write32(0x210,program.signature_offset as u32)?;brom.write32(0x19c,program.engine)?;
+    brom.write32(0x198,program.ucode)?;brom.write32(0x180,1)?;drop(brom);
+    let mut falcon=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    let completion=crate::nvidia_falcon::execute(&mut falcon,program.code_va);
+    let cpu=falcon.bar.read32(0x100)?;let mailbox=falcon.bar.read32(0x40)?;drop(falcon);
+    completion?;
+    Ok((cpu,mailbox))
+}
+
+#[cfg(not(test))]
+fn run_booter(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    firmware:&crate::nvidia_firmware::Booter<'_>,dma:u64,boot0:u32,args:u64)->Result<(u32,u32),Error> {
+    let mut falcon=prepare_falcon(device,host,0x840000)?;
+    falcon.bar.write32(0x84,boot0)?;
+    for offset in (0..firmware.code_bytes).step_by(256) {
+        crate::nvidia_falcon::transfer_block(&mut falcon,dma,(firmware.code_offset+offset) as u32,
+            offset as u32,crate::nvidia_falcon::Transfer::SecureInstruction)?;
+    }
+    for offset in (0..firmware.data_bytes).step_by(256) {
+        crate::nvidia_falcon::transfer_block(&mut falcon,dma,(firmware.data_offset+offset) as u32,
+            offset as u32,crate::nvidia_falcon::Transfer::ReadData)?;
+    }
+    drop(falcon);
+    let mut brom=device.bar_window(0,0x841000,4096)?;
+    brom.write32(0x210,(firmware.signature_offset-firmware.data_offset) as u32)?;brom.write32(0x19c,firmware.engine_mask)?;
+    brom.write32(0x198,firmware.ucode_id)?;brom.write32(0x180,1)?;drop(brom);
+    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
+    falcon.bar.write32(0x40,args as u32)?;falcon.bar.write32(0x44,(args>>32) as u32)?;
+    let completion=crate::nvidia_falcon::execute(&mut falcon,firmware.code_offset as u32);
+    let cpu=falcon.bar.read32(0x100)?;let mailbox=falcon.bar.read32(0x40)?;drop(falcon);
+    completion?;
+    Ok((cpu,mailbox))
+}
+
+#[cfg(not(test))]
+fn program_sysmem_flush(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,address:u64)->Result<(),Error> {
+    let mut registers=Falcon {bar:device.bar_window(0,0x100000,4096)?,host};
+    crate::nvidia_falcon::configure_sysmem_flush(&mut registers,address)?;
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn run_hs_binary(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    hs:&crate::nvidia_gsp_init::HsBinary,args:u64,version:u32)->Result<(),Error> {
+    use aluminos_acpi::host::HostError;
+    let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    crate::nvidia_falcon::wait_bounded(&mut core,0x40,1<<31,1<<31,5_000_000_000,10_000_000)?;
+    drop(core);
+    let mut core=prepare_falcon(device,host,0x110000)?;
+    let trans=(core.bar.read32(0x600)?&!(7|1<<16))|4;
+    core.bar.write32(0x600,trans)?;
+    if core.bar.read32(0x600)?!=trans {return Err(HostError::Mapping.into());}
+    for offset in (0..hs.code_bytes).step_by(256) {
+        crate::nvidia_falcon::transfer_block(&mut core,hs.imem,hs.code_va+offset,
+            hs.code_pa+offset,crate::nvidia_falcon::Transfer::SecureInstruction)?;
+    }
+    for offset in (0..hs.data_bytes).step_by(256) {
+        crate::nvidia_falcon::transfer_block(&mut core,hs.dmem,offset,
+            hs.data_pa+offset,crate::nvidia_falcon::Transfer::ReadData)?;
+    }
+    drop(core);
+    let mut brom=device.bar_window(0,0x111000,4096)?;
+    brom.write32(0x210,hs.signature)?;brom.write32(0x19c,0x400)?;
+    brom.write32(0x198,hs.ucode)?;brom.write32(0x180,1)?;drop(brom);
+    let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    core.bar.write32(0x40,0xfe)?;
+    crate::nvidia_falcon::execute(&mut core,hs.code_va)?;
+    crate::nvidia_falcon::reset(&mut core)?;
+    drop(core);
+    let mut riscv=device.bar_window(0,0x111000,4096)?;riscv.write32(0x668,0x111)?;drop(riscv);
+    let mut core=device.bar_window(0,0x110000,4096)?;
+    core.write32(0x40,args as u32)?;core.write32(0x44,(args>>32) as u32)?;drop(core);
+    let mut sec2=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
+    crate::nvidia_falcon::start(&mut sec2)?;drop(sec2);
+    let mut gc6=Falcon {bar:device.bar_window(0,0x118000,4096)?,host};
+    crate::nvidia_falcon::wait_bounded(&mut gc6,0xf8,1<<26,1<<26,5_000_000_000,10_000_000)?;drop(gc6);
+    let mut sec2=device.bar_window(0,0x840000,4096)?;
+    let cpu=sec2.read32(0x100)?;let mailbox=sec2.read32(0x40)?;drop(sec2);
+    let mut core=device.bar_window(0,0x110000,4096)?;core.write32(0x80,version)?;drop(core);
+    let mut riscv=device.bar_window(0,0x111000,4096)?;let state=riscv.read32(0x388)?;drop(riscv);
+    if mailbox!=0 || state&0x80==0 {return Err(Error::Booter {cpu,mailbox,riscv:state});}
+    Ok(())
 }

@@ -101,3 +101,40 @@ If setup fails, its three persistent config files may already be installed even
 though live binding failed. Inspect `host-state.json`, `outcome.json` and the
 setup transcript; either retry setup or perform the documented undo procedure.
 Failure reports are retained alongside passing reports, not overwritten.
+
+## Native R615 bootstrap milestone
+
+`scripts/remote.sh run --target x86_64 --case nvidia --timeout 120` builds the
+separate native test image and runs two complete VM cycles. It now verifies
+Falcon coherent DMA, VBIOS FWSEC/FRTS, GSP boot, a successful GMC `GSP_INIT`
+response (896 bytes on this A2000), authenticated `EXEC_HS_BINARY`, normal
+suspend, FWSEC-SB, Booter Unload, WPR2 removal, and post-FLR GFW completion.
+The native implementation has no Linux/DRM interface. Register and wire facts
+come from NVIDIA's MIT source; firmware binaries retain their separate license.
+IRQ delivery, application VRAM/GPU VM and copy-engine fences remain unverified.
+
+Firmware is pinned to **615.78.08**, including the matching separate `ucodes`
+image. Obtain NVIDIA's `open-gpu-kernel-modules` tag `615.78.08` and the matching
+`NVIDIA-Linux-x86_64-615.78.08.run`, extracted with `--extract-only`.
+Prepare inputs on the build runner, without installing a Linux driver:
+
+```sh
+python3 scripts/prepare-nvidia-firmware.py \
+  --source /path/to/open-gpu-kernel-modules-615.78.08 \
+  --package /path/to/NVIDIA-Linux-x86_64-615.78.08
+scripts/remote.sh host-test --target x86_64 --case nvidia
+scripts/remote.sh run --target x86_64 --case nvidia --timeout 120
+```
+
+The preparer verifies NVIDIA's MIT extractor, adapts its NvU64 array reader
+in an ignored working copy, verifies all five outputs against the launch
+contract, and retains the package license. Inputs live under
+`target/nvidia/firmware/615.78.08/` on the runner; `remote.sh` does not transfer
+ignored firmware inputs. The kernel build checks every binary digest again.
+
+Verified hardware evidence: `target/remote-evidence/mind/run.p0XdXmMm/`
+(two successful init/unload cycles). Host regression evidence:
+`target/remote-evidence/mind/run.Cm4TiBZr/`. Raw earlier failures remain in
+sibling invocation directories. The older hardware report's prose predates
+the expanded GSP acceptance wording; its serial logs contain the successful
+GSP assertions, and the updated validator was replayed on both saved logs.

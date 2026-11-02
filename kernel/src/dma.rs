@@ -309,6 +309,9 @@ mod native {
         direction: Direction,
     }
     impl<'b, 'd, 'h, 'p> CpuBuffer<'b, 'd, 'h, 'p> {
+        /// Admitted bus address for constructing firmware-owned pointer tables.
+        /// The numeric address does not publish the buffer or confer device access.
+        pub fn address(&self) -> DmaAddr { self.address }
         pub fn as_bytes(&self) -> &[u8] {
             self.pages.as_bytes()
         }

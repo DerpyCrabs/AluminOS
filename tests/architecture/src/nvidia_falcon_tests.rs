@@ -55,6 +55,25 @@ fn falcon_configure_selects_physical_coherent_sysmem_preserving_other_fields() {
 }
 
 #[test]
+fn gfw_completion_never_reads_protected_status_and_requires_completed_byte() {
+    struct Gfw {clock:Cell<u64>,plm:u32,progress:u32,reads:Vec<usize>}
+    impl falcon::Registers for Gfw {
+        fn read(&mut self,o:usize)->Result<u32> {
+            self.reads.push(o);
+            match o {0x128=>Ok(self.plm),0x234=>{assert_ne!(self.plm&1,0);Ok(self.progress)},_=>panic!("unexpected register")}
+        }
+        fn write(&mut self,_:usize,_:u32)->Result<()> {panic!("GFW boot wait must be read-only")}
+        fn now_ns(&self)->u64 {let n=self.clock.get();self.clock.set(n+1_000_000_000);n}
+    }
+    for (plm,progress,expected) in [(0,0xff,Err(HostError::Timeout)),
+        (1,0x301,Err(HostError::Timeout)),(1,0x3ff,Ok(())),(0xbadf0001,0xff,Err(HostError::Denied))] {
+        let mut r=Gfw {clock:Cell::new(0),plm,progress,reads:vec![]};
+        assert_eq!(falcon::wait_gfw_boot(&mut r),expected);
+        if plm!=1 {assert!(!r.reads.contains(&0x234));}
+    }
+}
+
+#[test]
 fn falcon_wait_rejects_regressing_clock_and_stalled_clock_is_bounded() {
     struct Clock {samples:Cell<u64>,backwards:bool}
     impl falcon::Registers for Clock {
@@ -81,5 +100,56 @@ fn falcon_secure_upload_keeps_virtual_code_offset_separate_from_local_offset() {
         let mut r=Registers::new();
         assert_eq!(falcon::transfer_block(&mut r,base,host,local,falcon::Transfer::ReadData),Err(HostError::Invalid));
         assert!(r.writes.is_empty());
+    }
+}
+#[test]
+fn falcon_execution_uses_cpu_alias_and_allows_firmware_longer_than_dma() {
+    struct Cpu {writes:Vec<(usize,u32)>,clock:Cell<u64>,alias:bool,started:bool,halt_at:u64}
+    impl falcon::Registers for Cpu {
+        fn read(&mut self,o:usize)->Result<u32> {assert_eq!(o,0x100);Ok(if self.started && self.clock.get()>=self.halt_at {0x10} else if self.alias {0x40} else {0})}
+        fn write(&mut self,o:usize,v:u32)->Result<()> {self.writes.push((o,v));if o==0x100 || o==0x130 {self.started=true;}Ok(())}
+        fn now_ns(&self)->u64 {let n=self.clock.get();self.clock.set(n+10_000_000);n}
+    }
+    for alias in [false,true] {
+        let mut r=Cpu {writes:vec![],clock:Cell::new(0),alias,started:false,halt_at:300_000_000};
+        falcon::execute(&mut r,256).unwrap();assert_eq!(r.writes,[(0x104,256),(if alias {0x130} else {0x100},2)]);
+        assert!(r.clock.get()>=300_000_000);
+    }
+    let mut r=Cpu {writes:vec![],clock:Cell::new(0),alias:false,started:false,halt_at:u64::MAX};
+    assert_eq!(falcon::execute(&mut r,1),Err(HostError::Invalid));assert!(r.writes.is_empty());
+    assert_eq!(falcon::execute(&mut r,0),Err(HostError::Timeout));assert!(r.clock.get()<=5_020_000_000);
+}
+#[test]
+fn falcon_reset_ready_workaround_does_not_hide_invalid_register_access() {
+    let mut r=Registers::new();r.values.insert(0xf4,u32::MAX);
+    assert_eq!(falcon::reset(&mut r),Err(HostError::Denied));assert!(r.writes.is_empty());
+    let mut r=Registers::new();r.values.insert(0xf4,0);
+    falcon::reset(&mut r).unwrap();assert_eq!(r.writes,[(0x3c0,1),(0x3c0,0)]);
+}
+
+#[test]
+fn sysmem_flush_requires_owned_page_address_and_programs_high_before_low() {
+    for bad in [0, 1, 256, (1u64<<40), u64::MAX] {
+        let mut r=Registers::new();
+        assert_eq!(falcon::configure_sysmem_flush(&mut r,bad),Err(HostError::Invalid));
+        assert!(r.writes.is_empty());
+    }
+    for address in [4096,0x1234567000,(1u64<<40)-4096] {
+        let mut r=Registers::new();r.values.insert(0xc40,0xab00007f);
+        falcon::configure_sysmem_flush(&mut r,address).unwrap();
+        assert_eq!(r.writes,[(0xc40,0xab000000),(0xc10,(address>>8) as u32)]);
+    }
+    let mut r=Registers::new();r.values.insert(0xc40,0xbadf1000);
+    assert_eq!(falcon::configure_sysmem_flush(&mut r,4096),Err(HostError::Denied));
+    assert!(r.writes.is_empty());
+}
+
+#[test]
+fn falcon_resume_preserves_retained_boot_vector_and_selects_cpu_alias() {
+    for (control,port) in [(0,0x100),(0x40,0x130)] {
+        let mut r=Registers::new();r.values.insert(0x100,control);r.values.insert(0x104,256);
+        falcon::start(&mut r).unwrap();
+        assert_eq!(r.writes,[(port,2)]);
+        assert_eq!(r.values[&0x104],256);
     }
 }

@@ -108,6 +108,12 @@ mod nvidia_falcon;
 mod nvidia_firmware;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_vbios;
+#[cfg(feature = "test-nvidia")]
+mod nvidia_fwsec;
+#[cfg(feature = "test-nvidia")]
+mod nvidia_gsp;
+#[cfg(feature = "test-nvidia")]
+mod nvidia_gsp_init;
 #[cfg(feature = "test-browser")]
 mod browser_resources;
 #[cfg(feature = "test-browser")]
@@ -696,7 +702,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             }
             writeln!(console, "AluminOS: NVIDIA boot0={:08x} register-window-bytes={} command={:04x}", nvidia.boot0, nvidia.register_bytes, nvidia.command).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA VBIOS prom={} bytes={} FWSEC offset={} version={} bytes={}", nvidia.vbios.0,nvidia.vbios.1,nvidia.vbios.2,nvidia.vbios.3,nvidia.vbios.4).expect("serial failed");
-            writeln!(console, "AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located").expect("serial failed");
+            writeln!(console, "AluminOS: NVIDIA FWSEC frts={:#x} wpr2={:08x}:{:08x} fb-mb={}", nvidia.frts.0,nvidia.frts.1,nvidia.frts.2,nvidia.frts.3).expect("serial failed");
+            writeln!(console, "AluminOS: NVIDIA GSP init-status=0 static-bytes={} hs-executions={} suspend=verified unload=verified", nvidia.gsp.0,nvidia.gsp.1).expect("serial failed");
+            writeln!(console, "AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located fwsec=frts-verified gsp=init-unload-verified").expect("serial failed");
         }
         writeln!(console, "AluminOS: DMA namespace roots={} nodes={} definitions={} coherent={}",
             namespace.roots, namespace.dma_nodes, namespace.dma_definitions, namespace.dma_coherent).expect("serial failed");

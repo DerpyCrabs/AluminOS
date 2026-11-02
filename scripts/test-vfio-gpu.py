@@ -12,6 +12,19 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_firmware_preparer_rejects_unpinned_extractor_before_execution(self):
+        path = Path(__file__).with_name('prepare-nvidia-firmware.py')
+        spec = importlib.util.spec_from_file_location('prepare_nvidia', path)
+        prepare = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prepare)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'nouveau').mkdir()
+            (root/'nouveau/extract-firmware-nouveau.py').write_text('raise Exception("executed")')
+            with self.assertRaisesRegex(ValueError, 'pinned NVIDIA'):
+                prepare.prepare(root, root/'package', root/'work')
+            self.assertFalse((root/'work').exists())
+
     def test_dma_environment_requires_translated_group_and_safe_interrupts(self):
         good = {'group_type': 'DMA', 'unsafe_interrupts': 'N', 'noiommu': 'disabled', 'iommu': '/sys/devices/virtual/iommu/dmar1'}
         v.validate_dma_environment(good)
@@ -22,12 +35,15 @@ class AssignmentTests(unittest.TestCase):
 
     def test_native_result_requires_guest_inventory_and_normal_exit(self):
         lines = ['AluminOS: LAUNCH contract=verified',
-                 'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located',
+                'AluminOS: NVIDIA GSP init-status=0 static-bytes=896 hs-executions=1 suspend=verified unload=verified',
+                 'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located fwsec=frts-verified gsp=init-unload-verified',
                  'AluminOS: TEST PASS']
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)
         for code, text in [(0, serial), (35, serial), (None, serial),
                            (33, '\n'.join(lines[1:])), (33, '\n'.join(lines[::2])),
+                           (33, serial.replace('init-status=0', 'init-status=64')),
+                           (33, serial.replace('hs-executions=1', 'hs-executions=0')),
                            (33, serial+'\nAluminOS: TEST FAIL'),
                            (33, serial+'\nAluminOS: TEST PASS')]:
             with self.subTest(code=code, text=text), self.assertRaises(RuntimeError):

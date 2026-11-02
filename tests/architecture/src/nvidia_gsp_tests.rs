@@ -1,0 +1,275 @@
+#[path="../../../kernel/src/nvidia_gsp.rs"]
+mod gsp;
+#[path="../../../kernel/src/nvidia_gsp_init.rs"]
+mod init;
+fn w(b:&mut [u8],o:usize,v:u32) {b[o..o+4].copy_from_slice(&v.to_le_bytes());}
+fn q(b:&mut [u8],o:usize,v:u64) {b[o..o+8].copy_from_slice(&v.to_le_bytes());}
+fn get(b:&[u8],o:usize)->u64 {u64::from_le_bytes(b[o..o+8].try_into().unwrap())}
+fn loader()->Vec<u8> {
+    let mut b=vec![0;108+16384];
+    for (o,v) in [(0,0x10de),(4,1),(8,16640),(12,24),(16,108),(20,16384),(24,5),
+        (28,8192),(32,1024),(36,9216),(40,16),(56,0),(60,2048),(64,2048),(68,4096),(72,6144),(76,2048),(80,1),(100,16384)] {w(&mut b,o,v);}
+    b
+}
+fn container()->Vec<u8> {
+    let mut b=vec![0;12288];b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");b[18]=243;b[52]=64;b[58]=64;b[60]=5;b[62]=4;q(&mut b,40,64);
+    let names=b"\0.fwimage\0.fwsignature_ga10x\0.fwversion\0.shstrtab\0";b[512..512+names.len()].copy_from_slice(names);
+    for (index,name,offset,size,kind) in [(1,1,4096,4096,1),(2,10,8192,4096,1),(3,29,600,10,1),(4,40,512,names.len() as u64,3)] {
+        let o=64+index*64;w(&mut b,o,name);w(&mut b,o+4,kind);q(&mut b,o+24,offset);q(&mut b,o+32,size);
+    }
+    b[600..610].copy_from_slice(b"615.78.08\0");b
+}
+#[test]
+fn nvidia_gsp_parses_pinned_version_and_ga10x_signature() {
+    let b=container();let f=gsp::Firmware::parse(&b).unwrap();assert_eq!((f.image.len(),f.signature.len()),(4096,4096));
+    let b=loader();let l=gsp::Bootloader::parse(&b).unwrap();assert_eq!((l.image.len(),l.code,l.data,l.manifest),(16384,6144,2048,0));
+}
+#[test]
+fn nvidia_gsp_rejects_truncation_version_and_section_overflow() {
+    let good=container();for n in [0,6,40,64,200,8192,12287] {assert!(gsp::Firmware::parse(&good[..n]).is_err());}
+    for (o,v) in [(40,u64::MAX),(128+24,u64::MAX),(128+32,u64::MAX),(256+24,u64::MAX)] {
+        let mut b=good.clone();q(&mut b,o,v);assert!(gsp::Firmware::parse(&b).is_err());
+    }
+    let mut b=good.clone();b[600]=b'5';b[601]=b'3';assert!(gsp::Firmware::parse(&b).is_err());
+    let good=loader();for (o,v) in [(0,0),(24,4),(72,u32::MAX),(76,u32::MAX),(100,1)] {
+        let mut b=good.clone();w(&mut b,o,v);assert!(gsp::Bootloader::parse(&b).is_err());
+    }
+}
+#[test]
+fn nvidia_gsp_radix_three_levels_cover_page_boundaries_and_zero_padding() {
+    for size in [1,4096,512*4096,512*4096+1] {
+        let image=vec![0x5a;size];let r=gsp::Radix::new(size).unwrap();let base=0x100000u64;let mut out=vec![0xff;r.total_bytes];
+        r.encode(&mut out,base,&image).unwrap();assert_eq!(get(&out,0),base+4096);
+        for page in 0..size.div_ceil(4096) {
+            let middle=(get(&out,0)-base) as usize;
+            let leaf=(get(&out,middle+page/512*8)-base) as usize;
+            assert_eq!(get(&out,leaf+page%512*8),base+(r.data_offset+page*4096) as u64);
+        }
+        assert_eq!(&out[r.data_offset..r.data_offset+size],&image);assert!(out[r.data_offset+size..].iter().all(|v|*v==0));
+        for bad in [0,1,(1u64<<40)-4096] {let mut out=vec![0x55;r.total_bytes];assert!(r.encode(&mut out,bad,&image).is_err());assert!(out.iter().all(|v|*v==0x55));}
+    }
+}
+#[test]
+fn nvidia_gsp_wpr_metadata_stays_in_prescrubbed_vram() {
+    let fb=6138u64<<20;let layout=gsp::Layout::ga106(6138,fb-0x200000,24576,0x3c99000).unwrap();
+    assert!(layout.non_wpr>=fb-0x10000000);assert_eq!(layout.wpr-layout.non_wpr,0x100000);
+    let b=loader();let loader=gsp::Bootloader::parse(&b).unwrap();
+    let metadata=layout.metadata(0x100000,0x3c99000,0x200000,&loader,0x300000).unwrap();
+    assert_eq!(get(&metadata,0),0xdc3aae21371a60b3);assert_eq!(get(&metadata,16),0x100000);
+    assert_eq!(get(&metadata,112),layout.wpr);assert_eq!(get(&metadata,152),fb-0x200000);
+    assert_eq!(get(&metadata,248),0);assert_eq!(metadata[241],1);
+    assert!(gsp::Layout::ga106(6138,255<<20,24576,0x3c99000).is_err());
+    assert!(gsp::Layout::ga106(6138,u64::MAX & !0x1ffff,24576,0x3c99000).is_err());
+    assert!(gsp::Layout::ga106(6138,fb-0x200000,usize::MAX,0x3c99000).is_err());
+}
+
+#[test]
+fn nvidia_gsp_r615_shared_queue_maps_all_pages_without_owning_status() {
+    let base=0x100000;
+    let mut bytes=vec![0xcc;init::SHARED_BYTES];
+    init::initialize_shared(&mut bytes,base).unwrap();
+    for page in 0..129 {assert_eq!(get(&bytes,page*8),base+(page*4096) as u64);}
+    assert_eq!(&bytes[init::COMMAND..init::COMMAND+20], &[
+        2,0,0,0, 0,0,4,0, 0,16,0,0, 63,0,0,0, 0,16,0,0]);
+    assert!(bytes[init::COMMAND+20..].iter().all(|v|*v==0));
+    for address in [0,1,(1u64<<40)-4096,u64::MAX-4095] {
+        let mut bytes=vec![0xcc;init::SHARED_BYTES];
+        assert!(init::initialize_shared(&mut bytes,address).is_err());
+        assert!(bytes.iter().all(|v|*v==0xcc));
+    }
+}
+
+#[test]
+fn nvidia_gsp_r615_rejects_bad_geometry_and_handles_counter_wrap() {
+    let mut bytes=vec![0;init::SHARED_BYTES];init::initialize_shared(&mut bytes,0x100000).unwrap();
+    let header=&bytes[init::COMMAND..init::COMMAND+32];
+    init::validate_status_header(header).unwrap();
+    for offset in [0,4,8,12,16] {
+        let mut bad=header.to_vec();w(&mut bad,offset,u32::MAX);
+        assert!(init::validate_status_header(&bad).is_err());
+    }
+    let mut newer_minor=header.to_vec();newer_minor[2]=1;
+    init::validate_status_header(&newer_minor).unwrap();
+    assert!(init::validate_status_header(&header[..31]).is_err());
+    for consumer in [0,61,u32::MAX-31,u32::MAX] {
+        for count in 0..=init::SLOTS {
+            assert_eq!(init::occupied(consumer.wrapping_add(count),consumer),Ok(count));
+        }
+        assert!(init::occupied(consumer.wrapping_add(64),consumer).is_err());
+        assert!(init::occupied(consumer.wrapping_sub(1),consumer).is_err());
+    }
+}
+
+#[test]
+fn nvidia_gsp_r615_arguments_supply_separate_ucodes_and_monitor() {
+    let args=init::rm_arguments(0x100000,0x200000,0x300000,58215936).unwrap();
+    assert_eq!(&args[..8], &[b'G',b'S',b'P',b' ',184,0,0,0]);
+    assert_eq!(get(&args,8),2);assert_eq!(get(&args,16),0);
+    assert_eq!(get(&args,24),0x100000);assert_eq!(get(&args,32),init::COMMAND as u64);
+    assert_eq!(get(&args,40),init::STATUS as u64);
+    assert_eq!(get(&args,136),0x200000);assert_eq!(get(&args,144),4096);
+    assert_eq!(get(&args,152),0x300000);assert_eq!(get(&args,160),58215936);
+    assert!(args[72..136].iter().all(|v|*v==0));
+    assert!(args[168..].iter().all(|v|*v==0));
+    assert!(init::rm_arguments(1,0x200000,0x300000,4096).is_err());
+    assert!(init::rm_arguments(0x100000,0,0x300000,4096).is_err());
+    assert!(init::rm_arguments(0x100000,0x200000,0x300001,4096).is_err());
+    assert!(init::rm_arguments(0x100000,0x200000,0x300000,0).is_err());
+    assert!(init::rm_arguments(0x100000,0x200000,0x300000,usize::MAX).is_err());
+}
+
+#[test]
+fn nvidia_gsp_libos3_logs_and_terminated_argument_regions() {
+    let mut log=vec![0xff;init::LOG_BYTES];
+    init::initialize_log(&mut log,0x100000).unwrap();
+    assert_eq!(get(&log,0),0);assert_eq!(get(&log,8),0x100000);
+    assert!(log[16..].iter().all(|v|*v==0));
+    let addresses=core::array::from_fn(|i|0x100000+(i as u64)*0x10000);
+    let args=init::libos_arguments(0x200000,addresses).unwrap();
+    assert_eq!(get(&args,0),0x4c4f47494e4954); // LOGINIT, big-endian name packed in LE u64
+    for i in 0..init::LOG_COUNT {
+        assert_eq!(get(&args,i*32+8),addresses[i]);
+        assert_eq!(get(&args,i*32+16),init::LOG_BYTES as u64);
+        assert_eq!(&args[i*32+24..i*32+32],&[1,1,0,0,0,0,0,0]);
+    }
+    assert_eq!(get(&args,256),0x524d41524753);
+    assert_eq!(get(&args,264),0x200000);assert_eq!(get(&args,272),4096);
+    assert!(args[288..].iter().all(|v|*v==0));
+    let mut bad=addresses;bad[7]=u64::MAX & !4095;
+    assert!(init::libos_arguments(0x200000,bad).is_err());
+    assert!(init::initialize_log(&mut log[..4096],0x100000).is_err());
+}
+
+#[test]
+fn nvidia_gsp_init_request_is_native_nvkv_with_bounded_response() {
+    let p=init::init_request(0x253110de,0x151d10de,0xa1,0x100);
+    let r=|o|u32::from_le_bytes(p[o..o+4].try_into().unwrap());
+    assert_eq!((r(0),r(4),r(8),r(12)),(0x4d435450,280,0xc0000001,0x2610de7e));
+    assert_eq!((r(16),r(24),r(28),get(&p,32),r(40)),(256,0x10001,216,1,49152));
+    assert_eq!(get(&p,64),0x253110de00000001);
+    assert_eq!(get(&p,112),0x71); // HOST_OS_TYPE_OTHER
+    assert_eq!(get(&p,128),0x1_20001020);assert_eq!(get(&p,136),0x100);
+    assert_eq!(get(&p,144),0x1_20001000);assert_eq!(get(&p,152),2);
+    assert_eq!(get(&p,160),0x1_20001001);assert_eq!(get(&p,168),2);
+    assert_eq!(get(&p,176),0x1_20001032);assert_eq!(get(&p,184),0x7fff_ffff_ffff);
+    assert_eq!(get(&p,192),0x3_00000040);
+    let mut at=200;
+    for name in [&b"RMSecBusResetEnable\0"[..],&b"RMForcePcieConfigSave\0"[..]] {
+        let instruction=get(&p,at);assert_eq!(instruction as u32,0x30003070);
+        let count=(instruction>>32) as usize;assert_eq!(count,name.len());at+=8;
+        assert_eq!(&p[at..at+count],name);
+        assert!(p[at+count..at+count.next_multiple_of(8)].iter().all(|v|*v==0));
+        at+=count.next_multiple_of(8);assert_eq!(get(&p,at),0x1_00003071);at+=8;
+    }
+    assert_eq!(at,280);assert!(p[at..].iter().all(|v|*v==0));
+}
+
+#[test]
+fn nvidia_gsp_bootloader_preserves_app_version_for_falcon_os() {
+    let mut bytes = loader();
+    for version in [0, 1, 0x12345678, u32::MAX] {
+        w(&mut bytes, 24 + 28, version);
+        assert_eq!(gsp::Bootloader::parse(&bytes).unwrap().app_version, version);
+    }
+}
+
+#[test]
+fn nvidia_gsp_validates_response_before_exposing_status_or_payload() {
+    // Independently specified empty INVALID_STATE reply observed from R615.
+    let words: [u32; 16] = [0x4d435450, 64, 0xc0000001, 0x2610de7e,
+        40, 0, 0x01010001, 0, 1, 0, 0x40, 0, 0, 0, 0, 0];
+    let mut bytes = Vec::new();
+    for word in words { bytes.extend_from_slice(&word.to_le_bytes()); }
+    let parsed = init::response(&bytes, 0x10001, 1).unwrap();
+    assert_eq!(parsed.status, 0x40);
+    assert!(parsed.payload.is_empty());
+    for n in 0..64 { assert!(init::response(&bytes[..n], 0x10001, 1).is_err()); }
+    for offset in [0, 4, 8, 12, 16, 20, 24, 28, 44, 48, 52, 56, 60] {
+        let mut bad = bytes.clone();
+        let value = u32::from_le_bytes(bad[offset..offset+4].try_into().unwrap());
+        w(&mut bad, offset, value ^ 1);
+        assert!(init::response(&bad, 0x10001, 1).is_err(), "offset {offset}");
+    }
+    assert_eq!(init::response(&bytes, 0x10001, 2), Err(init::Error::Sequence));
+    assert!(init::response(&bytes, 0x10002, 1).is_err());
+    bytes.extend_from_slice(&[1, 2, 3, 4]);
+    w(&mut bytes, 4, 68); w(&mut bytes, 16, 44); w(&mut bytes, 28, 4);
+    w(&mut bytes, 40, 0);
+    bytes.extend_from_slice(&[0xcc; 16]); // queue padding is not payload
+    let parsed = init::response(&bytes, 0x10001, 1).unwrap();
+    assert_eq!(parsed.status, 0);
+    assert_eq!(parsed.payload, &[1, 2, 3, 4]);
+}
+
+#[test]
+fn nvidia_gsp_direct_root_port_does_not_claim_intervening_bridge() {
+    let packet = init::init_request(0x253110de, 0x151d10de, 0xa1, 0x100);
+    // NVGMC GPU_BEHIND_BRIDGE means root port != immediate upstream port.
+    // The admitted Q35 topology attaches A2000 directly to its root port.
+    assert_eq!(get(&packet, 144), (1u64 << 32) | (2 << 28) | 0x1000);
+    assert_eq!(get(&packet, 152), 2); // only FLR_SUPPORTED
+}
+
+#[test]
+fn nvidia_gsp_waits_for_complete_status_geometry_with_two_deadline_bounds() {
+    let mut shared=vec![0;init::SHARED_BYTES];
+    init::initialize_shared(&mut shared,0x100000).unwrap();
+    let ready:[u8;32]=shared[init::COMMAND..init::COMMAND+32].try_into().unwrap();
+    let mut reads=0;
+    init::wait_status_header(|| {
+        reads+=1;
+        let mut header=ready;
+        if reads<3 {header[4..8].fill(0);}
+        Ok(header)
+    },||0,100,3).unwrap();
+    assert_eq!(reads,3);
+    let mut reads=0;
+    assert_eq!(init::wait_status_header(||{reads+=1;Ok([0;32])},||0,100,4),Err(init::Error::Timeout));
+    assert_eq!(reads,4);
+    let mut clock=0;
+    assert_eq!(init::wait_status_header(||Ok([0;32]),||{clock+=10;clock},20,100),Err(init::Error::Timeout));
+    let mut clock=100;
+    assert_eq!(init::wait_status_header(||Ok([0;32]),||{clock-=1;clock},20,100),Err(init::Error::Clock));
+    assert_eq!(init::wait_status_header(||Err(init::Error::Bounds),||0,20,100),Err(init::Error::Bounds));
+}
+
+#[test]
+fn nvidia_gsp_hs_callback_bounds_vram_local_memory_and_signature() {
+    let words: [u32;36] = [0x4d435450,144,0xc0000001,0x2610de7e,120,0,0x10003,80,
+        0,0x80000000,0,0,0,0,0,0,0x75b44000,1,0x75b48100,1,0,0,0,0,
+        0x100,0,0x4000,0xffffffff,0,0x2400,0x1f10,0x400,1,0,0,0];
+    let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let limit=0x175d00000;
+    let h=init::hs_binary(&bytes,limit).unwrap();
+    assert_eq!((h.imem,h.dmem,h.code_va,h.data_bytes),(0x175b44000,0x175b48100,256,0x2400));
+    for size in 0..144 { assert!(init::hs_binary(&bytes[..size],limit).is_err()); }
+    for (offset,value) in [(4,145),(24,0x1010003),(36,0),(40,1),(64,1),(68,u32::MAX),
+        (80,1),(96,1),(100,65536),(104,0),(108,0),(112,65536),(116,0),
+        (120,0x2300),(124,1),(128,0),(128,17),(132,1)] {
+        let mut bad=bytes.clone();w(&mut bad,offset,value);
+        assert!(init::hs_binary(&bad,limit).is_err(),"offset {offset}");
+    }
+    assert!(init::hs_binary(&bytes,h.dmem+u64::from(h.data_bytes)-1).is_err());
+    assert!(init::response(&bytes,0x10001,1).is_err());
+}
+
+#[test]
+fn nvidia_gsp_resume_retains_only_validated_queue_position() {
+    assert_eq!(init::resumed_producer(0,1,1,true),Ok(1));
+    assert_eq!(init::resumed_producer(0,2,1,true),Ok(2));
+    assert_eq!(init::resumed_producer(2,1,1,true),Ok(2));
+    assert_eq!(init::resumed_producer(0,1,1,false),Err(init::Error::Counter));
+    assert_eq!(init::resumed_producer(100,1,1,true),Err(init::Error::Counter));
+    assert_eq!(init::resumed_producer(0,100,1,true),Err(init::Error::Counter));
+    assert_eq!(init::resumed_producer(0,u32::MAX,u32::MAX,true),Ok(0));
+}
+
+#[test]
+fn nvidia_gsp_normal_suspend_is_no_reply_and_no_pm_transition() {
+    let bytes=init::suspend_request(2).unwrap();
+    let words:[u32;18]=[0x4d435450,72,0xc0000001,0x2610de7e,48,0,0x10004,8,2,0,0,0,0,0,0,0,0,0];
+    let expected:Vec<u8>=words.iter().flat_map(|v|v.to_le_bytes()).collect();
+    assert_eq!(&bytes[..72],&expected);
+    assert!(bytes[72..].iter().all(|v|*v==0));
+    for sequence in [0,1<<63,u64::MAX] {assert_eq!(init::suspend_request(sequence),Err(init::Error::Sequence));}
+}

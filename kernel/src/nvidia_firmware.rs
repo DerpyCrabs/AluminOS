@@ -1,4 +1,4 @@
-//! Bounds-checked NVIDIA 535.113.01 GA10x booter container. Original parser.
+//! Bounds-checked NVIDIA 615 GA10x booter container. Original parser.
 //! Format: NVIDIA MIT nouveau/extract-firmware-nouveau.py and kernel_gsp_booter.c
 //! at tag 535.113.01. Firmware bytes retain NVIDIA's separate firmware license.
 #![forbid(unsafe_code)]
@@ -71,4 +71,9 @@ impl<'a> Booter<'a> {
 #[cfg(not(test))]
 pub fn embedded()->Result<Booter<'static>,Error> {
     Booter::parse(include_bytes!(concat!(env!("OUT_DIR"),"/nvidia-booter-load.bin")))
+}
+
+#[cfg(not(test))]
+pub fn embedded_unload()->Result<Booter<'static>,Error> {
+    Booter::parse(include_bytes!(concat!(env!("OUT_DIR"),"/nvidia-booter-unload.bin")))
 }
