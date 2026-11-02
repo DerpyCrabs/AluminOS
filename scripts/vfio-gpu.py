@@ -222,7 +222,16 @@ def validate_native_result(code, serial):
                   for line in lines if line.startswith('AluminOS: NVIDIA CE IRQ ')]
     if len(interrupts) != 1 or interrupts[0] is None or int(interrupts[0][1]) >= 256:
         raise RuntimeError('Missing native CE completion interrupt evidence')
-    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=9 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
+    recovery = [re.fullmatch(r'AluminOS: NVIDIA recovery fault=unmapped-input va=0x300000 '
+                             r'mmu-events=1 fence-timeout=verified polls=([0-9]+) elapsed-ns=([0-9]+) '
+                             r'buffers=unchanged vram=unchanged channel=recreated retry=copy-fence-irq-verified', line)
+                for line in lines if line.startswith('AluminOS: NVIDIA recovery ')]
+    if len(recovery) != 1 or recovery[0] is None:
+        raise RuntimeError('Missing native GPU fault recovery evidence')
+    polls, elapsed = int(recovery[0][1]), int(recovery[0][2])
+    if not 1 <= polls <= 10_000_000 or (polls < 10_000_000 and elapsed < 5_000_000_000):
+        raise RuntimeError('GPU fault wait did not reach either bounded timeout')
+    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=13 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]
     if len(memory) != 1 or memory[0] is None:
@@ -342,7 +351,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, nine RM objects allocated/freed, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table. See outcome.json for pass/fail; GPU workload error recovery is not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, thirteen RM objects allocated/freed, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

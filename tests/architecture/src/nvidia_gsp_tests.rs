@@ -409,3 +409,19 @@ fn nvidia_gsp_notification_vector_requires_unique_engine_and_matching_subtree() 
     }
     assert!(init::notification_vector(&b[..2111],17).is_err());
 }
+
+#[test]
+fn nvidia_gsp_mmu_event_checks_framing_direction_and_empty_payload() {
+    let mut event=[0u8;4096];
+    for (offset,value) in [(0,0x4d435450),(4,64),(8,0xc0000001),(12,0x2610de7e),
+        (16,40),(24,0x40001),(32,1),(36,0x80000000)] {w(&mut event,offset,value);}
+    assert_eq!(init::mmu_fault_queued(&event),Ok(true));
+    for (offset,value) in [(0,0),(4,65),(8,1),(16,41),(20,1),(24,0x40002),
+        (28,1),(36,0),(40,1),(44,1),(60,1)] {
+        let mut bad=event;w(&mut bad,offset,value);
+        assert!(init::mmu_fault_queued(&bad).is_err(),"offset {offset}");
+    }
+    assert!(init::mmu_fault_queued(&event[..63]).is_err());
+    let ordinary=init::rm_request(76,1,&[]).unwrap();
+    assert_eq!(init::mmu_fault_queued(&ordinary),Ok(false));
+}

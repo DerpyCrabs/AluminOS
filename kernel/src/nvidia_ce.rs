@@ -35,3 +35,30 @@ pub fn entry(address:u64,words:usize)->Result<[u32;2],Error> {
     }
     Ok([address as u32,((address>>32) as u32)|((words as u32)<<10)])
 }
+
+/// Deliberately unmapped source in the owned GPU VA region; destination and
+/// all physical-mode prohibitions remain identical to the valid submission.
+pub const FAULT_INPUT:u64=0x300000;
+pub fn unmapped_read(class_engine:u32)->Result<[u32;24],Error> {
+    let mut words=round_trip(class_engine)?;
+    words[4]=FAULT_INPUT as u32;
+    Ok(words)
+}
+#[derive(Debug,PartialEq,Eq)]
+pub enum CompletionError<E> {Read(E),Clock,Timeout {fence:u32,polls:u32,elapsed_ns:u64}}
+/// Bound a missing completion by both elapsed time and observation count.
+/// A backward clock is an error; a frozen clock cannot cause an infinite wait.
+pub fn wait_fence<E>(mut read:impl FnMut()->Result<u32,E>,mut now:impl FnMut()->u64,
+    timeout_ns:u64,max_polls:u32)->Result<(),CompletionError<E>> {
+    let start=now();let mut previous=start;let mut fence=0;let mut elapsed_ns=0;
+    for polls in 1..=max_polls {
+        fence=read().map_err(CompletionError::Read)?;
+        let time=now();
+        if time<previous {return Err(CompletionError::Clock);}previous=time;
+        elapsed_ns=time-start;
+        if fence==FENCE_VALUE {return Ok(());}
+        if elapsed_ns>=timeout_ns {return Err(CompletionError::Timeout {fence,polls,elapsed_ns});}
+        core::hint::spin_loop();
+    }
+    Err(CompletionError::Timeout {fence,polls:max_polls,elapsed_ns})
+}

@@ -43,3 +43,36 @@ fn nvidia_ce_gpfifo_bounds_address_and_word_count() {
     assert!(ce::entry(ce::PUSH,0).is_err());assert!(ce::entry(ce::PUSH,1025).is_err());
     assert!(ce::entry((1<<40)-4,1).is_ok());
 }
+
+#[test]
+fn nvidia_ce_fault_targets_unmapped_virtual_input_only() {
+    let normal=ce::round_trip(0x1c7b5).unwrap();let bad=ce::unmapped_read(0x1c7b5).unwrap();
+    assert_eq!(bad[2]&0xfff,0x400/4);
+    assert_eq!((bad[3],bad[4],bad[5],bad[6]),(0,0x300000,0,0x200000));
+    assert_eq!(u64::from(bad[4]),ce::FAULT_INPUT);
+    assert_eq!(&bad[7..],&normal[7..]);
+    assert_eq!(bad[10]&0x3000,0,"a fault must not escape GPU translation");
+}
+#[test]
+fn nvidia_ce_wait_bounds_deadline_stalled_clock_and_bad_clock() {
+    use ce::CompletionError::*;
+    let mut reads=0;let mut clock=0;
+    assert_eq!(ce::wait_fence(||{reads+=1;Ok::<_,()>(0)},||{let n=clock;clock+=2;n},5,100),
+        Err(Timeout {fence:0,polls:3,elapsed_ns:6}));
+    assert_eq!(reads,3);
+    let mut reads=0;
+    assert_eq!(ce::wait_fence(||{reads+=1;Ok::<_,()>(17)},||0,5,4),
+        Err(Timeout {fence:17,polls:4,elapsed_ns:0}));
+    assert_eq!(reads,4);
+    let mut clock=[2,1].into_iter();
+    assert_eq!(ce::wait_fence(||Ok::<_,()>(0),||clock.next().unwrap(),5,4),Err(Clock));
+    assert_eq!(ce::wait_fence(||Err::<u32,_>("DMA"),||0,5,4),Err(Read("DMA")));
+    assert_eq!(ce::wait_fence(||panic!("no reads allowed"),||0,5,0),
+        Err::<(),_>(ce::CompletionError::<()>::Timeout {fence:0,polls:0,elapsed_ns:0}));
+}
+#[test]
+fn nvidia_ce_wait_accepts_only_the_expected_completion_value() {
+    let mut values=[0,1,0xa2000000,ce::FENCE_VALUE].into_iter();let mut reads=0;
+    assert_eq!(ce::wait_fence(||{reads+=1;Ok::<_,()>(values.next().unwrap())},||0,100,4),Ok(()));
+    assert_eq!(reads,4);
+}

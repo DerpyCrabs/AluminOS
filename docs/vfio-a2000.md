@@ -111,8 +111,8 @@ response (896 bytes on this A2000), authenticated `EXEC_HS_BINARY`, normal
 suspend, FWSEC-SB, Booter Unload, WPR2 removal, and post-FLR GFW completion.
 The native implementation has no Linux/DRM interface. Register and wire facts
 come from NVIDIA's MIT source; firmware binaries retain their separate license.
-GPU workload error recovery remains unverified; the later
-copy milestone below verifies GPU mappings and fences.
+The later milestones below culminate in the verified stage-3 copy, IRQ and
+controlled fault-recovery path.
 
 Firmware is pinned to **615.78.08**, including the matching separate `ucodes`
 image. Obtain NVIDIA's `open-gpu-kernel-modules` tag `615.78.08` and the matching
@@ -213,8 +213,7 @@ the inverse pattern left by the earlier CPU test. This establishes actual GPU
 translation and copy execution, not just acceptance of a page-directory pointer.
 The wait is bounded; unexpected timeout retains all DMA backing and records
 fence and USERD positions. Orderly channel teardown, GSP unload and final FLR
-still precede reclamation. Recovery after an injected workload
-fault remain required before claiming stage 3.
+still precede reclamation. The fault-recovery milestone below completes stage 3.
 
 Hardware evidence: `target/remote-evidence/mind/run.jR63HG6d/` (both complete
 host outcomes). Host regression evidence: `target/remote-evidence/mind/run.TfNHe8mf/`.
@@ -259,4 +258,38 @@ Hardware evidence: `target/remote-evidence/mind/run.pkmXFOy4/` (both host
 outcomes). Updated validator replay: `target/a2000-research/ce-irq-revalidation.json`.
 Host regression evidence: `target/remote-evidence/mind/run.GdzPBVsc/`.
 The exploratory runs remain at `run.zJobc2Lp` and `run.vZN6Zm32` under the same
-remote-evidence directory. Controlled workload faults and recovery still remain.
+remote-evidence directory. The following milestone adds controlled faults and recovery.
+
+
+## Verified stage 3: controlled fault and channel recovery
+
+The test first submits a virtual read from unmapped GPU VA `0x300000`. It
+requires a bounded fence timeout with zero completion IRQs, exactly one validated
+GMC `MMU_FAULT_QUEUED` notification, successful channel/context/group destruction,
+and unchanged input, output, fence/guard page and independently read VRAM.
+All DMA backing stays owned throughout recovery. A replacement channel then
+performs the verified 64 KiB round trip with fence and its GSP-selected IRQ.
+Only successful GSP unload and FLR allow final DMA reclamation.
+
+The wait has both a five-second clock bound and a ten-million-observation bound;
+these hardware runs reached the observation bound in about 0.54 seconds.
+Regression tests also exercise elapsed-time expiry, a frozen/backward clock,
+DMA observation failure, malformed fault events and invalid host evidence.
+
+Final evidence: `target/remote-evidence/mind/run.zLhJCdFx/`, with successful
+`outcome.json` for both complete VM cycles and identical kernel hashes.
+Host regression evidence: `target/remote-evidence/mind/run.0DtE6Oxk/`.
+The earlier fault-dispatch failure remains at `run.Ry1gricS`; the exploratory
+recovery run at `run.FsuiObHZ` predates the complete recovery validator.
+
+| Stage-3 requirement | Verified outcome in each final cycle |
+| --- | --- |
+| PCI/VFIO DMA and IRQ ownership | Dedicated function pair, host IOMMU enabled, unsafe interrupts disabled, native DMA ownership, real MSI masking/acknowledgement/rearm |
+| Reproducible GSP lifecycle | Pinned R615 images, authenticated HS callback, init/suspend/unload, WPR teardown and FLR |
+| VRAM and GPU VM | Owned VRAM allocation, independent PRAMIN checks, actual transfers through our GMMU tables |
+| GPU work and completion | 64 KiB RAM→VRAM→RAM, exact data, unchanged input/guard, fence and CE IRQ |
+| Controlled error and restart | Unmapped-input MMU fault, bounded timeout, unchanged backing, channel recreation and successful replacement work; second VM cycle reuses the device |
+
+Reproduce with the `host-test` and native `run --case nvidia` commands above.
+This completes the bring-up goal through stage 3; rendering, browser APIs and
+video decoding remain subsequent work.

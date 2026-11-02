@@ -430,3 +430,16 @@ pub fn notification_vector(parameters:&[u8],engine:u16)->Result<u32> {
     if category&!15!=0 || category&(1u64<<(vector/64))==0 {return Err(Error::Bounds);}
     Ok(vector)
 }
+
+/// The stable GMC MMU_FAULT_QUEUED event has no payload and needs no reply.
+/// It is admitted only by the caller's explicit fault-recovery transaction.
+pub fn mmu_fault_queued(packet:&[u8])->Result<bool> {
+    if packet.len()<64 {return Err(Error::Bounds);}
+    if read32(packet,12)!=0x2610de7e {return Ok(false);}
+    if read32(packet,0)!=0x4d435450 || read32(packet,4)!=64
+        || read32(packet,8)!=0xc0000001 || read32(packet,16)!=40
+        || read32(packet,20)!=0 || read32(packet,24)!=0x40001
+        || read32(packet,28)!=0 || read32(packet,36)&0x80000000==0
+        || packet[40..64].iter().any(|b|*b!=0) {return Err(Error::Packet);}
+    Ok(true)
+}

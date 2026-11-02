@@ -23,9 +23,10 @@ pub enum Error {
     GspCounter {head:u32,tail:u32,hardware_tail:u32},
     RmReply {function:u32,header:[u32;24]},
     Channel {method_bytes:usize,status:u32},
+    FaultRecovery {events:u32},
     CopyIrq {count:u64,leaf:[u32;8],top:u32},
     Irq {expected:u64,count:u64,leaf:u32,top:u32},
-    CopyTimeout {fence:u32,userd:[u32;4]},
+    CopyTimeout {fence:u32,userd:[u32;4],polls:u32,elapsed_ns:u64},
     RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
     FinalReset {source:aluminos_acpi::host::HostError},
     PostResetWpr {low:u32,high:u32},
@@ -80,6 +81,7 @@ pub struct Evidence {
     pub vram: (u64,u64),
     pub channel: (u32,usize),
     pub copy_irq:u32,
+    pub fault_wait:(u32,u64),
 }
 
 #[cfg(not(test))]
@@ -472,11 +474,10 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let method_pages=method_bytes.div_ceil(4096);
     let pages=frames.allocate(method_pages as u64,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
-    cpu.as_bytes_mut().fill(0);let method_buffer=cpu.publish();
+    cpu.as_bytes_mut().fill(0);let mut method_buffer=cpu.publish();
     let pages=frames.allocate(2,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     cpu.as_bytes_mut().fill(0);let mut channel_buffer=cpu.publish();
-    clear_instance_backing(&device,memory_extent.0+65536)?;
     let pages=frames.allocate(33,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     cpu.as_bytes_mut().fill(0);
@@ -501,76 +502,102 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let vm_tables=cpu.publish();
     bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
         client,device_handle,vaspace_handle,root)?;
-    let group=0xc100a06cu32;let context=0xc1009067;let channel=0xc100c56f;
-    let mut params=[0u8;28];params[8..12].copy_from_slice(&vaspace_handle.to_le_bytes());
-    params[12..16].copy_from_slice(&11u32.to_le_bytes());
-    let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,device_handle,group,0xa06c,&params).map_err(Error::GspInit)?;
-    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-    check_rm_reply(&reply,&request)?;sequence+=1;
-    let mut params=[0u8;12];params[..4].copy_from_slice(&vaspace_handle.to_le_bytes());
-    let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,group,context,0x9067,&params).map_err(Error::GspInit)?;
-    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-    check_rm_reply(&reply,&request)?;sequence+=1;
-    let request=crate::nvidia_gsp_init::rm_channel(sequence,client,group,channel,context,
-        memory_extent.0+65536,memory_extent.0+65536+4096,method_buffer.address().get(),method_bytes).map_err(Error::GspInit)?;
-    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-    let result=crate::nvidia_gsp_init::rm_object_response(&reply,&request).map_err(Error::GspInit)?;
-    if result.status!=0 {return Err(Error::Channel {method_bytes,status:result.status});}
-    sequence+=1;
-    let request=crate::nvidia_gsp_init::rm_control(sequence,client,device_handle,0x800292,&[0;804]).map_err(Error::GspInit)?;
-    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-    check_rm_reply(&reply,&request)?;sequence+=1;
-    if !crate::nvidia_gsp_init::class_supported(&reply[96..900],0xc7b5).map_err(Error::GspInit)? {
-        return Err(HostError::Invalid.into());
-    }
-    let copy=0xc100c7b5;
-    let mut params=[0u8;8];params[..4].copy_from_slice(&1u32.to_le_bytes());
-    params[4..].copy_from_slice(&11u32.to_le_bytes());
-    let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,channel,copy,0xc7b5,&params).map_err(Error::GspInit)?;
-    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-    check_rm_reply(&reply,&request)?;sequence+=1;
-    let request=crate::nvidia_gsp_init::rm_control(sequence,client,channel,0xc36f0108,&[0;4]).map_err(Error::GspInit)?;
-    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-    check_rm_reply(&reply,&request)?;sequence+=1;
-    let work_token=u32::from_le_bytes(reply[96..100].try_into().unwrap());
-    let mut params=[0u8;16];params[..4].copy_from_slice(&copy.to_le_bytes());
-    let request=crate::nvidia_gsp_init::rm_control(sequence,client,channel,0x906f0101,&params).map_err(Error::GspInit)?;
-    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-    check_rm_reply(&reply,&request)?;sequence+=1;
-    let class_engine=u32::from_le_bytes(reply[100..104].try_into().unwrap());
-    if u32::from_le_bytes(reply[104..108].try_into().unwrap())!=0xc7b5 {return Err(HostError::Invalid.into());}
-    let request=crate::nvidia_gsp_init::rm_control(sequence,client,subdevice_handle,0x20800a5c,&[0;2112]).map_err(Error::GspInit)?;
-    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-    check_rm_reply(&reply,&request)?;sequence+=1;
-    // MC_ENGINE_IDX_CE2 is 17, distinct from RM's COPY2 engine type (11).
-    let copy_irq=crate::nvidia_gsp_init::notification_vector(&reply[96..2208],17).map_err(Error::GspInit)?;
-    let push=crate::nvidia_ce::round_trip(class_engine).map_err(|_|HostError::Invalid)?;
-    let entry=crate::nvidia_ce::entry(crate::nvidia_ce::PUSH,push.len()).map_err(|_|HostError::Invalid)?;
-    for (offset,words) in [(0,&push[..]),(4096,&entry[..])] {
-        for (i,word) in words.iter().enumerate() {
-            // SAFETY: GPPut is still zero; no descriptor or push data is published.
-            unsafe {
-                channel_buffer.write_u16(offset+i*4,*word as u16).map_err(|_|HostError::Denied)?;
-                channel_buffer.write_u16(offset+i*4+2,(*word>>16) as u16).map_err(|_|HostError::Denied)?;
+    let mut work_token=0;let mut copy_irq=0;let mut fault_events=0;let mut fault_wait=(0,0);
+    for fault in [true,false] {
+        clear_instance_backing(&device,memory_extent.0+65536)?;
+        if !fault {
+            for i in 0..method_bytes/2 {
+                // SAFETY: the previous channel has been freed by GSP; no live
+                // object can access this backing until the new allocation below.
+                unsafe {method_buffer.write_u16(i*2,0)}.map_err(|_|HostError::Denied)?;
             }
         }
-    }
-    for enabled in [1u8,0] {
-        let request=crate::nvidia_gsp_init::rm_control(sequence,client,group,0xa06c0101,&[enabled,0,0]).map_err(Error::GspInit)?;
+        let group=0xc100a06cu32;let context=0xc1009067;let channel=0xc100c56f;
+        let mut params=[0u8;28];params[8..12].copy_from_slice(&vaspace_handle.to_le_bytes());
+        params[12..16].copy_from_slice(&11u32.to_le_bytes());
+        let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,device_handle,group,0xa06c,&params).map_err(Error::GspInit)?;
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
         check_rm_reply(&reply,&request)?;sequence+=1;
-        if enabled==1 {
-            channel_buffer.before_doorbell();
-            copy_with_irq(&device,host,&domain,memory_extent.0+65536,work_token,&transfer_buffer,copy_irq)?;
-            verify_copy_vram(&device,memory_extent.0)?;
+        let mut params=[0u8;12];params[..4].copy_from_slice(&vaspace_handle.to_le_bytes());
+        let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,group,context,0x9067,&params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        let request=crate::nvidia_gsp_init::rm_channel(sequence,client,group,channel,context,
+            memory_extent.0+65536,memory_extent.0+65536+4096,method_buffer.address().get(),method_bytes).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        let result=crate::nvidia_gsp_init::rm_object_response(&reply,&request).map_err(Error::GspInit)?;
+        if result.status!=0 {return Err(Error::Channel {method_bytes,status:result.status});}
+        sequence+=1;
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,device_handle,0x800292,&[0;804]).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        if !crate::nvidia_gsp_init::class_supported(&reply[96..900],0xc7b5).map_err(Error::GspInit)? {
+            return Err(HostError::Invalid.into());
+        }
+        let copy=0xc100c7b5;
+        let mut params=[0u8;8];params[..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..].copy_from_slice(&11u32.to_le_bytes());
+        let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,channel,copy,0xc7b5,&params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,channel,0xc36f0108,&[0;4]).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        work_token=u32::from_le_bytes(reply[96..100].try_into().unwrap());
+        let mut params=[0u8;16];params[..4].copy_from_slice(&copy.to_le_bytes());
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,channel,0x906f0101,&params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        let class_engine=u32::from_le_bytes(reply[100..104].try_into().unwrap());
+        if u32::from_le_bytes(reply[104..108].try_into().unwrap())!=0xc7b5 {return Err(HostError::Invalid.into());}
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,subdevice_handle,0x20800a5c,&[0;2112]).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+        check_rm_reply(&reply,&request)?;sequence+=1;
+        // MC_ENGINE_IDX_CE2 is 17, distinct from RM's COPY2 engine type (11).
+        copy_irq=crate::nvidia_gsp_init::notification_vector(&reply[96..2208],17).map_err(Error::GspInit)?;
+        let push=if fault {crate::nvidia_ce::unmapped_read(class_engine)}
+            else {crate::nvidia_ce::round_trip(class_engine)}.map_err(|_|HostError::Invalid)?;
+        let entry=crate::nvidia_ce::entry(crate::nvidia_ce::PUSH,push.len()).map_err(|_|HostError::Invalid)?;
+        for (offset,words) in [(0,&push[..]),(4096,&entry[..])] {
+            for (i,word) in words.iter().enumerate() {
+                // SAFETY: GPPut is still zero; no descriptor or push data is published.
+                unsafe {
+                    channel_buffer.write_u16(offset+i*4,*word as u16).map_err(|_|HostError::Denied)?;
+                    channel_buffer.write_u16(offset+i*4+2,(*word>>16) as u16).map_err(|_|HostError::Denied)?;
+                }
+            }
+        }
+        for enabled in [1u8,0] {
+            let request=crate::nvidia_gsp_init::rm_control(sequence,client,group,0xa06c0101,&[enabled,0,0]).map_err(Error::GspInit)?;
+            let reply=queue_exchange_events(&device,host,&mut queues,&mut tx_head,&mut tail,&request,
+                if fault && enabled==0 {Some(&mut fault_events)}else{None})?;
+            check_rm_reply(&reply,&request)?;sequence+=1;
+            if enabled==1 {
+                channel_buffer.before_doorbell();
+                let result=copy_with_irq(&device,host,&domain,memory_extent.0+65536,work_token,&transfer_buffer,copy_irq);
+                if fault {
+                    match result {
+                        Err(Error::CopyTimeout {fence:0,polls,elapsed_ns,..})=>{fault_wait=(polls,elapsed_ns);},
+                        Err(e)=>return Err(e),
+                        Ok(())=>return Err(HostError::Invalid.into()),
+                    }
+                } else {result?;verify_copy_vram(&device,memory_extent.0,false)?;}
+
+            }
+        }
+        for (parent,object) in [(channel,copy),(group,channel),(group,context),(device_handle,group)] {
+            let request=crate::nvidia_gsp_init::rm_free(sequence,client,parent,object).map_err(Error::GspInit)?;
+            let reply=queue_exchange_events(&device,host,&mut queues,&mut tx_head,&mut tail,&request,
+                if fault {Some(&mut fault_events)}else{None})?;
+            check_rm_reply(&reply,&request)?;sequence+=1;
+        }
+        if fault {
+            if fault_events!=1 {return Err(Error::FaultRecovery {events:fault_events});}
+            verify_fault_data(&transfer_buffer)?;
+            verify_copy_vram(&device,memory_extent.0,true)?;
         }
     }
     verify_msi(&device,host,&domain)?;
-    for (parent,object) in [(channel,copy),(group,channel),(group,context),(device_handle,group)] {
-        let request=crate::nvidia_gsp_init::rm_free(sequence,client,parent,object).map_err(Error::GspInit)?;
-        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
-        check_rm_reply(&reply,&request)?;sequence+=1;
-    }
     unset_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
         client,device_handle,vaspace_handle)?;
     // An invalid class must fail as a matched RPC response while leaving the
@@ -668,7 +695,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq })
+    Ok(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, fault_wait })
 }
 
 #[cfg(not(test))]
@@ -812,6 +839,12 @@ fn run_hs_binary(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::B
 fn queue_exchange(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
     queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,tx:&mut u32,rx:&mut u32,
     request:&[u8;4096])->Result<[u8;4096],Error> {
+    queue_exchange_events(device,host,queues,tx,rx,request,None)
+}
+#[cfg(not(test))]
+fn queue_exchange_events(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,tx:&mut u32,rx:&mut u32,
+    request:&[u8;4096],mut faults:Option<&mut u32>)->Result<[u8;4096],Error> {
     use aluminos_acpi::host::HostError;
     use crate::nvidia_gsp_init as wire;
     let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
@@ -840,7 +873,11 @@ fn queue_exchange(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::
             let length=u32::from_le_bytes(reply[4..8].try_into().unwrap());
             if !(56..=4096).contains(&length) {return Err(Error::GspInit(wire::Error::Bounds));}
             *rx=rx.wrapping_add(1);queues.before_doorbell();core.bar.write32(0xc84,*rx)?;
-            return Ok(reply);
+            if wire::mmu_fault_queued(&reply).map_err(Error::GspInit)? {
+                let events=faults.as_deref_mut().ok_or(HostError::Denied)?;
+                if *events!=0 {return Err(HostError::Invalid.into());}
+                *events+=1;
+            } else {return Ok(reply);}
         }
         let now=aluminos_acpi::host::Host::now_ns(host);
         if now<previous {return Err(HostError::Internal.into());}previous=now;
@@ -963,10 +1000,9 @@ fn submit_copy(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::Boo
         let hi=unsafe {data.read_u16(offset+2)}.map_err(|_|HostError::Denied)?;
         Ok(u32::from(lo)|(u32::from(hi)<<16))
     };
-    let start=host.now_ns();let mut previous=start;let mut fence=0;
-    for _ in 0..10_000_000 {
-        fence=read_word(131072)?;
-        if fence==crate::nvidia_ce::FENCE_VALUE {
+    let (fence,polls,elapsed_ns)=match crate::nvidia_ce::wait_fence(
+        ||read_word(131072),||host.now_ns(),5_000_000_000,10_000_000) {
+        Ok(())=>{
             for i in 0..16384 {
                 let expected=pattern(i as u32);let observed=read_word(65536+i*4)?;
                 if observed!=expected {return Err(Error::Data {address:crate::nvidia_ce::OUTPUT,word:i,expected,observed});}
@@ -980,22 +1016,22 @@ fn submit_copy(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::Boo
                 if observed!=0 {return Err(Error::Data {address:crate::nvidia_ce::FENCE,word:i,expected:0,observed});}
             }
             return Ok(());
-        }
-        let now=host.now_ns();if now<previous {return Err(HostError::Internal.into());}previous=now;
-        if now-start>=5_000_000_000 {break;}
-        core::hint::spin_loop();
-    }
+        },
+        Err(crate::nvidia_ce::CompletionError::Read(error))=>return Err(error),
+        Err(crate::nvidia_ce::CompletionError::Clock)=>return Err(HostError::Internal.into()),
+        Err(crate::nvidia_ce::CompletionError::Timeout {fence,polls,elapsed_ns})=>(fence,polls,elapsed_ns),
+    };
     let mut bus=device.bar_window(0,0x1000,4096)?;
     bus.write32(0x700,(saved&0xfc000000)|((instance>>16) as u32))?;drop(bus);
     let mut aperture=device.bar_window(0,0x701000,4096)?;
     let userd=[aperture.read32(0x88)?,aperture.read32(0x8c)?,aperture.read32(0x44)?,aperture.read32(0x60)?];
     drop(aperture);
     let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
-    Err(Error::CopyTimeout {fence,userd})
+    Err(Error::CopyTimeout {fence,userd,polls,elapsed_ns})
 }
 
 #[cfg(not(test))]
-fn verify_copy_vram(device:&crate::pci_device::Device<'_>,address:u64)->Result<(),Error> {
+fn verify_copy_vram(device:&crate::pci_device::Device<'_>,address:u64,inverse:bool)->Result<(),Error> {
     use aluminos_acpi::host::HostError;
     if address==0 || address&65535!=0 || address>=1<<37 {return Err(HostError::Invalid.into());}
     let mut bus=device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
@@ -1005,9 +1041,9 @@ fn verify_copy_vram(device:&crate::pci_device::Device<'_>,address:u64)->Result<(
     let result=(|| {
         let mut aperture=device.bar_window(0,0x700000,65536)?;
         // The earlier CPU PRAMIN test left the inverse pattern here. Only the
-        // copy engine has written the normal pattern since that verification.
+        // copy engine may replace it; a fault must leave the inverse intact.
         for i in 0..16384 {
-            let expected=pattern(i as u32);let observed=aperture.read32(i*4)?;
+            let expected=if inverse {!pattern(i as u32)}else{pattern(i as u32)};let observed=aperture.read32(i*4)?;
             if observed!=expected {return Err(Error::Data {address,word:i,expected,observed});}
         }
         Ok(())
@@ -1085,6 +1121,10 @@ fn copy_with_irq(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::B
     let copy_result=submit_copy(device,host,instance,token,data);
     let mut regs=device.bar_window(0,0xb81000,4096)?;
     let result=(|| {
+        if copy_result.is_err() && route.binding.count()!=initial {
+            let mut pending=[0;8];for (i,v) in pending.iter_mut().enumerate() {*v=regs.read32(i*4)?;}
+            return Err(Error::CopyIrq {count:route.binding.count()-initial,leaf:pending,top:regs.read32(0x600)?});
+        }
         copy_result?;
         let start=host.now_ns();
         for _ in 0..1_000_000 {
@@ -1108,4 +1148,19 @@ fn copy_with_irq(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::B
     for (i,v) in saved.iter().enumerate() {regs.write32(0x200+(pair+i)*4,*v)?;}
     regs.write32(0x608,top)?;
     result
+}
+
+#[cfg(not(test))]
+fn verify_fault_data(data:&crate::dma::DeviceBuffer<'_, '_, '_, '_>)->Result<(),Error> {
+    use aluminos_acpi::host::HostError;
+    for i in 0..33792 {
+        let expected=if i<16384 {pattern(i as u32)}else if i<32768 {0xa5a5a5a5}else{0};
+        // SAFETY: the faulty channel/group were freed by GSP. The backing is
+        // retained and not published to the replacement channel yet.
+        let lo=unsafe {data.read_u16(i*4)}.map_err(|_|HostError::Denied)?;
+        let hi=unsafe {data.read_u16(i*4+2)}.map_err(|_|HostError::Denied)?;
+        let observed=u32::from(lo)|(u32::from(hi)<<16);
+        if observed!=expected {return Err(Error::Data {address:crate::nvidia_ce::INPUT,word:i,expected,observed});}
+    }
+    Ok(())
 }
