@@ -445,3 +445,30 @@ fn nvidia_present_window_has_no_cross_output_or_core_wait() {
         assert!(display::present_window(surface,context,notifier,offset,window).is_err());
     }
 }
+
+#[test]
+fn nvidia_display_staging_converts_both_formats_and_preserves_pitch_padding() {
+    use aluminos_scene::{Frame,PixelFormat};
+    let surface=display::Surface::new(2,2).unwrap();
+    for format in [PixelFormat::Rgba8Premultiplied,PixelFormat::Bgra8Premultiplied] {
+        let mut frame=Frame::new_with_format(2,2,16,format).unwrap();
+        for y in 0..2 {for x in 0..2 {
+            let rgba=[10+x as u8,20+y as u8,30,255];
+            let pixel=if format==PixelFormat::Rgba8Premultiplied {rgba} else {[rgba[2],rgba[1],rgba[0],rgba[3]]};
+            frame.bytes_mut()[y*16+x*4..y*16+x*4+4].copy_from_slice(&pixel);
+        }}
+        let mut out=vec![0xa5;surface.bytes];
+        surface.stage_frame(&mut out,&frame).unwrap();
+        for y in 0..2 {for x in 0..2 {
+            let at=y*surface.pitch as usize+x*4;
+            assert_eq!(&out[at..at+4],&[30,20+y as u8,10+x as u8,0]);
+        }
+        assert!(out[y*surface.pitch as usize+8..(y+1)*surface.pitch as usize].iter().all(|&v|v==0xa5));}
+        let image=frame.freeze().unwrap();let mut second=vec![0xa5;surface.bytes];
+        assert_eq!(surface.stage_image(&mut second,&image).unwrap().copied_bytes,16);
+        assert_eq!(second,out);
+        let before=second.clone();
+        assert!(surface.stage_image(&mut second[..surface.bytes-1],&image).is_err());
+        assert_eq!(second,before);
+    }
+}

@@ -883,8 +883,43 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
                 for (window,_,_,_,commands) in &mut window_channels {
                     let surface=windows.iter().find(|w|w.1==*window).ok_or(HostError::Invalid)?.2;
                     let mut previous=presentations[windows.iter().position(|w|w.1==*window).ok_or(HostError::Invalid)?][1];
+                    {
+                        use aluminos_display::Display;
+                        let mut extents=[(0,0);2];
+                        for frame in 0..2 {
+                            let binding=bindings.iter().find(|b|b.handle==0xc2000000+*window+frame as u32*256)
+                                .ok_or(HostError::Invalid)?;
+                            extents[frame]=(binding.address,binding.bytes as u64);
+                        }
+                        let mut output=ScanoutDisplay {
+                            commands,notifier:&mut display_notifier,surface,extents,
+                            contexts:[0xc2000000+*window,0xc2000000+*window+256],
+                            notify_context,window:*window,current:1,serial:0,stamp:previous,failed:false,
+                            staging:alloc::vec![0;surface.bytes],
+                        };
+                        let mut frame=aluminos_scene::Frame::new_with_format(surface.width,surface.height,
+                            surface.pitch as usize,aluminos_scene::PixelFormat::Bgra8Premultiplied).map_err(|_|HostError::Invalid)?;
+                        surface.paint_frame(&mut output.staging,true).map_err(Error::DisplayCaps)?;
+                        let frame_bytes=frame.bytes().len();
+                        frame.bytes_mut().copy_from_slice(&output.staging[..frame_bytes]);
+                        let image=frame.freeze().map_err(|_|HostError::Invalid)?;
+                        let damage=[aluminos_display::DamageRect {x:0,y:0,width:surface.width,height:surface.height}];
+                        let invalid=[aluminos_display::DamageRect {x:surface.width,y:0,width:1,height:1}];
+                        if !matches!(output.present_image(image.clone(),&invalid),Err(aluminos_display::Error::InvalidFrame)) {
+                            return Err(HostError::Invalid.into());
+                        }
+                        let empty=output.present_image(image.clone(),&[]).map_err(|_|HostError::Invalid)?;
+                        if empty.copied_bytes!=0 || output.serial!=0 {return Err(HostError::Invalid.into());}
+                        let result=output.present_image(image.clone(),&damage).map_err(|_|HostError::Invalid)?;
+                        if result.copied_bytes!=u64::from(surface.width)*u64::from(surface.height)*4+surface.bytes as u64 {return Err(HostError::Invalid.into());}
+                        // The Display contract requires all source reads complete;
+                        // the backend must release the Image before returning.
+                        image.try_into_frame().map_err(|_|HostError::Invalid)?;
+                        previous=output.stamp;
+                    }
                     for iteration in 0..48 {
-                        let offset=1024+*window*32+(iteration%2)*16;
+                        // The Display frontend above completed slot zero.
+                        let offset=1024+*window*32+((iteration+1)%2)*16;
                         // Previous BEGUN and timestamp publication have completed;
                         // no new update references this slot until submit below.
                         for at in (offset as usize..offset as usize+16).step_by(2) {
@@ -1727,4 +1762,79 @@ fn read_display_notifier(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,offset
     let low=unsafe {buffer.read_u16(offset)}.map_err(|_|HostError::Denied)?;
     let high=unsafe {buffer.read_u16(offset+2)}.map_err(|_|HostError::Denied)?;
     Ok(u32::from(low)|(u32::from(high)<<16))
+}
+
+/// Scoped owner used by the native regression and the Display frontend. Its
+/// borrows must become genuinely retained owners before handing it to the UI.
+#[cfg(not(test))]
+struct ScanoutDisplay<'a,'b,'d,'h,'p> {
+    commands:&'a mut DisplayCommands<'b,'d,'h,'p>,
+    notifier:&'a mut crate::dma::DeviceBuffer<'b,'d,'h,'p>,
+    surface:crate::nvidia_display::Surface,
+    extents:[(u64,u64);2],
+    contexts:[u32;2],
+    notify_context:u32,
+    window:u32,
+    current:usize,
+    serial:u64,
+    stamp:u64,
+    failed:bool,
+    staging:alloc::vec::Vec<u8>,
+}
+#[cfg(not(test))]
+impl ScanoutDisplay<'_,'_,'_,'_,'_> {
+    fn commit(&mut self)->Result<(),Error> {
+        use aluminos_acpi::host::{Host,HostError};
+        if self.failed {return Err(HostError::Denied.into());}
+        // A failed upload/flip can leave ownership uncertain. Never overwrite
+        // another surface until recovery has established a fresh session.
+        self.failed=true;
+        let next=self.current^1;
+        upload_scanout_vram(self.commands.device,self.extents[next],&self.staging)?;
+        aluminos_display::record_copy(self.surface.bytes as u64);
+        let offset=1024+self.window*32+(self.serial%2) as u32*16;
+        for at in (offset as usize..offset as usize+16).step_by(2) {
+            unsafe {self.notifier.write_u16(at,0)}.map_err(|_|HostError::Denied)?;
+        }
+        self.notifier.before_doorbell();
+        self.commands.submit(&crate::nvidia_display::present_window(self.surface,self.contexts[next],
+            self.notify_context,offset,self.window).map_err(Error::DisplayCaps)?)?;
+        crate::nvidia_display::drain(||crate::nvidia_display::presentation_progress(
+            read_display_notifier(self.notifier,offset as usize)?).map_err(|_|HostError::Invalid),
+            ||self.commands.host.now_ns(),4,2_000_000_000,20_000_000)
+            .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
+        crate::nvidia_display::drain(||Ok::<u32,HostError>(if read_display_notifier(self.notifier,offset as usize+12)?!=0 {4} else {0}),
+            ||self.commands.host.now_ns(),4,1_000_000_000,10_000_000)
+            .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
+        let stamp=u64::from(read_display_notifier(self.notifier,offset as usize+8)?)
+            |(u64::from(read_display_notifier(self.notifier,offset as usize+12)?)<<32);
+        if stamp<=self.stamp {return Err(HostError::Invalid.into());}
+        self.stamp=stamp;self.current=next;self.serial+=1;self.failed=false;
+        Ok(())
+    }
+}
+#[cfg(not(test))]
+impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
+    fn info(&self)->aluminos_display::DisplayInfo {
+        aluminos_display::DisplayInfo::packed_rgba(self.surface.width,self.surface.height).expect("validated surface")
+    }
+    fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
+    fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
+        self.surface.stage_frame(&mut self.staging,frame)?;
+        self.commit().map_err(|_|aluminos_display::Error::Device)
+    }
+    fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
+        ->Result<aluminos_display::Presentation,aluminos_display::Error> {
+        let info=self.info();
+        if image.width()<info.width() || image.height()<info.height()
+            || damage.iter().any(|r|!r.valid(info.width(),info.height())) {return Err(aluminos_display::Error::InvalidFrame);}
+        if self.failed {return Err(aluminos_display::Error::Device);}
+        if damage.is_empty() {return Ok(aluminos_display::Presentation {copied_bytes:0});}
+        // Initial correctness path: upload the entire inactive surface. Damage
+        // tracking and CE DMA replace this readback-verified PRAMIN transfer.
+        let mut result=self.surface.stage_image(&mut self.staging,&image)?;
+        self.commit().map_err(|_|aluminos_display::Error::Device)?;
+        result.copied_bytes+=self.surface.bytes as u64;
+        Ok(result)
+    }
 }

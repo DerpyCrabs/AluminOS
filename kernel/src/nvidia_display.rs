@@ -424,3 +424,27 @@ pub fn present_window(surface:Surface,context:u32,notifier:u32,offset:u32,window
         (1<<18)|0x370,0,(1<<18)|0x374,1<<window,(1<<18)|0x200,1]);
     Ok(words)
 }
+
+impl Surface {
+    fn stage_word(self,out:&mut [u8],at:usize,rgba:u32) {
+        let row=self.width as usize*4;
+        let dst=at/row*self.pitch as usize+at%row;
+        let bgra=(rgba&0x0000ff00)|((rgba&255)<<16)|((rgba>>16)&255);
+        out[dst..dst+4].copy_from_slice(&bgra.to_le_bytes());
+    }
+    pub fn stage_frame(self,out:&mut [u8],frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
+        if Self::new(self.width,self.height)!=Ok(self) || out.len()!=self.bytes {
+            return Err(aluminos_display::Error::InvalidGeometry);
+        }
+        let info=aluminos_display::DisplayInfo::packed_rgba(self.width,self.height)?;
+        aluminos_display::present_words(info,frame,|at,word|self.stage_word(out,at,word))
+    }
+    pub fn stage_image(self,out:&mut [u8],image:&aluminos_scene::Image)->Result<aluminos_display::Presentation,aluminos_display::Error> {
+        if Self::new(self.width,self.height)!=Ok(self) || out.len()!=self.bytes {
+            return Err(aluminos_display::Error::InvalidGeometry);
+        }
+        let info=aluminos_display::DisplayInfo::packed_rgba(self.width,self.height)?;
+        let all=[aluminos_display::DamageRect {x:0,y:0,width:self.width,height:self.height}];
+        aluminos_display::present_image_words(info,image,&all,|at,word|self.stage_word(out,at,word))
+    }
+}

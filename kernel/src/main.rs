@@ -70,7 +70,7 @@ mod primary_idle;
 mod primary_idle_probe;
 mod desktop;
 mod heap;
-#[cfg(any(feature = "test-text", feature = "test-network"))]
+#[cfg(any(feature = "test-text", feature = "test-network", feature = "test-nvidia"))]
 mod heap_growth;
 #[cfg(feature = "test-text")]
 mod text_guest;
@@ -568,7 +568,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // Runtime intentions/free-VA metadata can now grow with actual memory;
         // bootstrap arrays and descriptor publication journals remain intact.
         active.enable_memory_backed_metadata().expect("runtime mapping metadata");
-        #[cfg(any(feature = "test-text", feature = "test-network"))]
+        #[cfg(any(feature = "test-text", feature = "test-network", feature = "test-nvidia"))]
         {
             // SAFETY: authentic permanently retained Frames, initialized global
             // allocator, sole bootstrap CPU still masked before Runtime/Host.

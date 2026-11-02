@@ -536,3 +536,17 @@ The preceding failures (`run.xC8wNJJN`, `run.m5B2oe9b`) are retained: a second
 identical update to the same notifier address was consumed with the channel idle
 but emitted no new notification. This test re-presents immutable content; it is
 not a measurement of UI rendering throughput or input latency.
+
+A scoped NVIDIA `Display` adapter now accepts real scene `Frame`/`Image` inputs,
+stages RGBA/BGRA into pitched scanout storage, uploads the inactive VRAM buffer,
+and returns after its independent presentation notification. The native test
+checks invalid and empty damage, copy accounting and release of the input Image;
+CPU tests cover format conversion and untouched pitch padding. Two cycles passed
+in `run.5U7tZyEL`; host tests passed in `run.C7bXDIWL`.
+This correctness path performs a full CPU staging copy plus a PRAMIN upload and
+readback, and waits for presentation. It is not the final 60 FPS transport and
+is not yet retained beyond the probe or connected to the shell. NVIDIA tests
+now use the existing owned 32 MiB heap growth path: the earlier 8 MiB bootstrap
+heap could not allocate a full frame (`run.QCIoYFIU`, fatal-allocation RIP retained
+in failure-state.json). `run.wPmiVMzo` retains the notifier-slot handoff failure
+fixed before the passing run. All reports remain under ignored remote evidence.
