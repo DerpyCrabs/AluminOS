@@ -703,14 +703,19 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             let mut output=namespace.nvidia_display.take().expect("retained NVIDIA display");
             let info=output.info();
             let mut frame=aluminos_scene::Frame::new(info.width(),info.height(),info.pitch()).expect("retained frame");
-            for index in 0..2 {
-                for pixel in frame.bytes_mut().chunks_exact_mut(4) {pixel.copy_from_slice(&[32+index*16,40,48,255]);}
+            for pixel in frame.bytes_mut().chunks_exact_mut(4) {pixel.copy_from_slice(&[32,40,48,255]);}
+            for index in 0..1026u32 {
+                // Change one pixel, not a flashing full-screen pattern. Full
+                // upload/readback still verifies both buffers across ring wrap.
+                frame.bytes_mut()[..4].copy_from_slice(&[32,index as u8,48,255]);
                 let image=frame.freeze().expect("retained image");
                 let damage=[aluminos_display::DamageRect {x:0,y:0,width:info.width(),height:info.height()}];
                 output.present_image(image.clone(),&damage).expect("retained presentation");
                 frame=image.try_into_frame().expect("completed source released");
             }
-            writeln!(console,"AluminOS: NVIDIA retained mode={}x{} frames=2 source-release=verified lifetime=after-prepare",info.width(),info.height()).expect("serial");
+            writeln!(console,"AluminOS: NVIDIA retained mode={}x{} frames=1026 source-release=verified lifetime=after-prepare",info.width(),info.height()).expect("serial");
+            let (uploads,verified,total_ns,max_ns)=output.copy_evidence();
+            writeln!(console,"AluminOS: NVIDIA uploads engine=ce frames={uploads} readbacks={verified} staging=owned-dma cpu-copies=1 total-ns={total_ns} max-ns={max_ns}").expect("serial");
             writeln!(console,"AluminOS: TEST PASS").expect("serial");console.drain().ok();
             // Keep all DMA owners live until the harness ends the VM. This
             // regression does not claim normal firmware shutdown coverage.

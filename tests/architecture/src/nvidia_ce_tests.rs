@@ -81,6 +81,17 @@ fn nvidia_ce_wait_accepts_only_the_expected_completion_value() {
 }
 
 #[test]
+fn nvidia_ce_reused_channel_rejects_an_older_fence() {
+    let mut samples=[ce::FENCE_VALUE,0,7,8].into_iter();
+    assert_eq!(ce::wait_value(||Ok::<u32,()>(samples.next().unwrap()),||0,8,100,4),Ok(()));
+    assert_eq!(ce::wait_value(||Ok::<u32,()>(7),||0,8,100,4),
+        Err(ce::CompletionError::Timeout {fence:7,polls:4,elapsed_ns:0}));
+    // The GPFIFO consumer may legitimately wrap to zero; fence identities do
+    // not wrap because the channel owner refuses u32 sequence exhaustion.
+    assert_eq!(ce::wait_value(||Ok::<u32,()>(0),||0,0,100,1),Ok(()));
+}
+
+#[test]
 fn nvidia_ce_pitched_damage_preserves_other_rows_and_padding() {
     let source=0x100000000u64;let destination=source+0x10000;
     let rect=ce::CopyRect {source:source+7,destination:destination+11,

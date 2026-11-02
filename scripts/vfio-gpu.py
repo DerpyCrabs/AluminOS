@@ -478,12 +478,19 @@ def validate_native_result(code, serial):
 
 def validate_retained_result(code, serial):
     lines = serial.splitlines()
-    records = [re.fullmatch(r'AluminOS: NVIDIA retained mode=([0-9]+)x([0-9]+) frames=2 source-release=verified lifetime=after-prepare', line)
+    records = [re.fullmatch(r'AluminOS: NVIDIA retained mode=([0-9]+)x([0-9]+) frames=1026 source-release=verified lifetime=after-prepare', line)
                for line in lines if line.startswith('AluminOS: NVIDIA retained ')]
     if code != 33 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError('Retained NVIDIA display failed')
     if len(records) != 1 or records[0] is None or any(not 1 <= int(n) <= 8192 for n in records[0].groups()):
         raise RuntimeError('Missing retained display presentation evidence')
+    uploads = [re.fullmatch(r'AluminOS: NVIDIA uploads engine=ce frames=1026 readbacks=1026 staging=owned-dma cpu-copies=1 total-ns=([0-9]+) max-ns=([0-9]+)',line)
+               for line in lines if line.startswith('AluminOS: NVIDIA uploads ')]
+    if len(uploads)!=1 or uploads[0] is None:
+        raise RuntimeError('Missing retained CE upload/readback evidence')
+    total, maximum = map(int, uploads[0].groups())
+    if not 0 < maximum <= total <= maximum*1026:
+        raise RuntimeError('Invalid retained CE transfer timings')
 
 
 def vm(directory, seconds, esp=None, native_probe=False):
@@ -648,7 +655,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
             'Acceptance scope: real browser/shell startup, composed shell pixels and completed Display presentation. Visual appearance, input, FPS and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
-            'Acceptance scope: retained Display after prepare returns, two source-released full-image presentations. Firmware shutdown, UI, input and FPS are not tested.\n' if native_probe == 'retained' else
+            'Acceptance scope: retained Display after prepare returns, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Firmware shutdown, UI, input and FPS are not tested.\n' if native_probe == 'retained' else
             'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 

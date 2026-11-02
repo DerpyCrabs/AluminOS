@@ -589,10 +589,33 @@ incorrectly looked for the shell as a window body instead of the overlay; the
 corrected validator passes on its saved serial evidence. All run archives are
 under ignored `target/remote-evidence/`.
 
-Current limitations are material: only the primary output carries the UI;
-full-frame PRAMIN write/readback still blocks the owner loop for seconds
+At this first shell integration, only the primary output carried the UI;
+full-frame PRAMIN write/readback blocked the owner loop for seconds
 (observed slow-pump intervals around 9–18 s), and the initial browser navigation
 failed with `Network(Device(Protocol))`. Startup success does not accept that
 network failure as correct behavior. CE uploads, network diagnosis, actual
 input interaction, visual inspection, sustained frame/latency measurements and
 orderly retained-driver shutdown remain required.
+
+Retained display uploads now use an owned persistent C56F/C7B5 CE channel and
+external GMMU mappings. Pixel conversion writes directly into owned DMA RAM
+(one driver CPU copy), then CE copies into the inactive VRAM surface. Matching
+monotonic fences and an empty GPFIFO gate buffer/command reuse; errors poison
+the channel and retain backing. The ordinary UI checks its first upload by a
+full CE VRAM-to-RAM readback; subsequent uploads omit this verification copy.
+The finite retained regression checks every upload and changes a small pixel
+without flashing the screen. It now performs 1026 full-frame transfers and
+readbacks, exercising two wraps of the 512-entry GPFIFO.
+
+Two cycles passed in `mind/run.Hu6BWwAP`; host regressions passed in
+`mind/run.wp3LgZst`. Reproduce with `scripts/remote.sh run --target x86_64
+--case nvidia-retained --timeout 300`. At 1920×1280, CE transfer plus full
+verification averaged about 9.4 ms, with maxima about 31 ms; these exclude CPU
+pixel staging and display presentation and are not FPS evidence. Actual shell
+startup passed twice in `mind/run.SyuZDSUy` using the cross-build in
+`spark-2/run.i3ebc7dc`. Driver CPU copy accounting is now 9,830,400 bytes per
+full UI frame. The earlier multi-second pump stalls did not recur in these
+startup runs, but initial navigation still failed with `Network(Device(Protocol))`.
+Input, visual appearance, sustained UI frame distributions, asynchronous
+completion and orderly shutdown remain outstanding. Raw logs and failed build
+`mind/run.pe9LpTo6` remain in ignored remote evidence.
