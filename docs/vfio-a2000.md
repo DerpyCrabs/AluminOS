@@ -1,0 +1,103 @@
+# Mind A2000 passthrough mode
+
+The Mind 2s RTX A2000 is dedicated to QEMU. Both `10de:2531` (GPU)
+and `10de:228e` (audio) bind to `vfio-pci`; nouveau is blacklisted on this
+host. Intel graphics remains available to the host. Connect the host monitor
+to Mind rather than A2000. No ACS override or IOMMU bypass is used.
+
+Ordinary `scripts/remote.sh run`, `test`, and `demo` retain their existing
+virtual GPU configuration. They never capture A2000. The VFIO mode is a
+separate diagnostic, not an extension of the normal acceptance results.
+
+One-time host reservation (already applied on Mind):
+
+```sh
+scripts/remote.sh vfio-setup --target x86_64
+```
+
+This stops GDM once, binds both functions to VFIO, and restarts GDM on the
+remaining GPU. It installs `/etc/modprobe.d/aluminos-vfio.conf`,
+`/etc/modules-load.d/aluminos-vfio.conf`, and
+`/etc/mkinitcpio.conf.d/aluminos-vfio.conf`, then rebuilds both installed kernel
+initramfs images. Existing differing files are rejected. It does not reboot.
+The blacklist is host-wide for nouveau; this machine has only one NVIDIA GPU.
+
+Explicit passthrough diagnostic:
+
+```sh
+scripts/remote.sh vfio --target x86_64 --timeout 10
+```
+
+Two QEMU/KVM + OVMF cycles each run for the specified number of seconds.
+The test checks guest PCI enumeration of both NVIDIA functions after firmware
+initialization, VM running state, and clean QEMU exit. The second cycle tests
+reuse after releasing the first VM. Both functions remain bound to VFIO after
+success or failure. A2000's option ROM is disabled and virtual VGA retained:
+this is PCI assignment verification, not physical display, rendering, VRAM,
+CUDA, native AluminOS NVIDIA-driver, or suspend/resume validation.
+
+The diagnostic uses the host QEMU and OVMF, unlike the pinned standard test
+profiles. To additionally boot an existing long-running x86 AluminOS ESP
+prepared by the normal build process, supply its **Mind-local** directory:
+
+```sh
+ALUMINOS_VFIO_ESP=/absolute/path/to/build/fat \
+  scripts/remote.sh vfio --target x86_64 --timeout 120
+```
+
+This is experimental: KVM/host CPU, default virtual VGA, and additional PCIe
+hardware differ from standard launch contracts. Short self-terminating test
+images fail this diagnostic's running-state assertion. No native NVIDIA
+rendering is implied. Without ESP, only OVMF boots. This optional ESP path has
+not been exercised by the initial hardware validation.
+
+The profile checks exact PCI IDs at `04:00.0/1` and rejects unrelated endpoints
+in the IOMMU group. Bridges are allowed and stay on the host. If BDFs/topology
+change, inspect them before updating the profile. A host lock prevents concurrent
+profile runs; active VM ownership is additionally enforced by VFIO.
+
+Evidence, including failed attempts, is retained under
+`target/remote-evidence/mind/`; `latest.json` locates the report. Per-invocation
+`outcome.json` records aggregate status; `cycle-*/outcome.json` covers each VM.
+Source regression checks: `python3 scripts/test-vfio-gpu.py`.
+
+To undo persistent reservation, shut down GPU guests, remove only the three
+project-owned config files listed above, run `sudo mkinitcpio -P`, and reboot.
+Do not use `modprobe -r nouveau` as a reservation step: its soft dependencies
+can also unload unused VFIO modules. Setup unloads nouveau alone with `rmmod`.
+
+## Troubleshooting and reboot verification
+
+After a cold boot or reconnect, inspect without changing driver ownership:
+
+```sh
+ssh mind 'lspci -nnk -s 04:00'
+ssh mind 'ls /sys/bus/thunderbolt/devices'
+ssh mind 'sudo -n journalctl -k -b --no-pager | tail -80'
+```
+
+Both functions must report `Kernel driver in use: vfio-pci`. The separate
+`Kernel modules: nouveau` line only lists a compatible module; it does not mean
+nouveau is loaded or owns the GPU. `test -d /sys/module/nouveau` checks whether
+it is actually loaded. Persistent config and both initramfs images were checked;
+reservation after reboot still needs a cold-boot check.
+
+* Missing dock: check its power, Thunderbolt cable and authorization first.
+* Dock present but GPU missing: check slot power and seating with power off.
+* Group mismatch: inspect every group member; do not bypass isolation with ACS
+  override. BDFs can change after reconnecting through another port.
+* VFIO busy: inspect `sudo fuser /dev/vfio/<group>` and the owning QEMU process;
+  do not unbind or reset a device that a VM is using.
+* Failure after a previous guest: read the retained QEMU stderr, QMP and kernel
+  logs before another attempt. A full power cycle of the dock may be necessary;
+  a successful firmware-only cycle does not prove reset after a real GPU workload.
+
+A blank monitor attached to A2000 is expected while it belongs to VFIO without
+a guest display driver. This diagnostic keeps a virtual VGA device and disables
+the A2000 option ROM, so even a successful run does not promise output there.
+Use Mind's Intel display output or SSH for host access.
+
+If setup fails, its three persistent config files may already be installed even
+though live binding failed. Inspect `host-state.json`, `outcome.json` and the
+setup transcript; either retry setup or perform the documented undo procedure.
+Failure reports are retained alongside passing reports, not overwritten.
